@@ -6032,50 +6032,78 @@ class AssignmentAuditReaderTests(unittest.TestCase):
                 self.assertEqual(self.log_file.read_bytes(), payload)
 
 
+    def _shared_append_writers(self) -> tuple[tuple[str, Any, Any], ...]:
+        common = ai_status.orchestrator_common
+        cfg = {"paths": {"activity_log": str(self.log_file)}}
+        return (
+            ("append_log", ai_status.append_log, lambda entry: entry),
+            ("append_jsonl", lambda entry: common.append_jsonl(self.log_file, entry), lambda entry: entry),
+            (
+                "write_activity_log",
+                lambda entry: common.write_activity_log(cfg, entry),
+                lambda entry: {"ts": "2026-12-29T10:00:00Z", "agent": "Orchestrator", **entry},
+            ),
+        )
+
     def test_append_log_starts_a_new_record_on_any_existing_ending(self) -> None:
         earlier = [{"type": "blocker", "message": "first"}, {"type": "note", "message": "a\u0085b\u2028c\u2029"}]
         lines = [json.dumps(e, ensure_ascii=False).encode("utf-8") for e in earlier]
         added = [{"type": "note", "message": "\u2028\u65b0\u589e"}, {"type": "note", "message": "again"}]
-        new_lines = [json.dumps(e, ensure_ascii=False).encode("utf-8") + b"\n" for e in added]
-        for label, existing, separator, rows in (
-            ("missing", None, b"", []),
-            ("empty", b"", b"", []),
-            ("lf", b"\n".join(lines) + b"\n", b"", earlier),
-            ("crlf", b"\r\n".join(lines) + b"\r\n", b"", earlier),
-            ("unterminated", b"\n".join(lines), b"\n", earlier),
-            ("unterminated_crlf", b"\r\n".join(lines), b"\n", earlier),
-            ("half_crlf", b"\r\n".join(lines) + b"\r", b"\n", earlier),
-            ("trailing_blank", b"\n".join(lines) + b" \t", b"\n", earlier),
+        with (
+            mock.patch.object(ai_status.orchestrator_common, "ROOT", self.log_file.parent),
+            mock.patch.object(ai_status.orchestrator_common, "utc_now", return_value="2026-12-29T10:00:00Z"),
         ):
-            with self.subTest(ending=label):
-                self.log_file.unlink(missing_ok=True)
-                if existing is not None:
-                    self.log_file.write_bytes(existing)
-                expected = (existing or b"") + separator
-                for count, entry in enumerate(added, start=1):
-                    ai_status.append_log(entry)
-                    expected += new_lines[count - 1]
-                    self.assertEqual(self.log_file.read_bytes(), expected)
-                    self.assertEqual(ai_status.load_logs(strict=True), rows + added[:count])
+            for writer_name, writer, shape in self._shared_append_writers():
+                shaped = [shape(entry) for entry in added]
+                new_lines = [json.dumps(e, ensure_ascii=False).encode("utf-8") + b"\n" for e in shaped]
+                for label, existing, separator, rows in (
+                    ("missing", None, b"", []),
+                    ("empty", b"", b"", []),
+                    ("lf", b"\n".join(lines) + b"\n", b"", earlier),
+                    ("crlf", b"\r\n".join(lines) + b"\r\n", b"", earlier),
+                    ("unterminated", b"\n".join(lines), b"\n", earlier),
+                    ("unterminated_crlf", b"\r\n".join(lines), b"\n", earlier),
+                    ("half_crlf", b"\r\n".join(lines) + b"\r", b"\n", earlier),
+                    ("trailing_blank", b"\n".join(lines) + b" \t", b"\n", earlier),
+                ):
+                    with self.subTest(writer=writer_name, ending=label):
+                        self.log_file.unlink(missing_ok=True)
+                        if existing is not None:
+                            self.log_file.write_bytes(existing)
+                        expected = (existing or b"") + separator
+                        for count, entry in enumerate(added, start=1):
+                            writer(entry)
+                            expected += new_lines[count - 1]
+                            self.assertEqual(self.log_file.read_bytes(), expected)
+                            self.assertEqual(ai_status.load_logs(strict=True), rows + shaped[:count])
 
     def test_append_log_neither_repairs_nor_spreads_a_corrupt_ending(self) -> None:
         good, added = {"type": "note", "message": "kept"}, {"type": "note", "message": "added"}
         prefix = json.dumps(good).encode("utf-8") + b"\n"
-        for label, tail, pattern in (
-            ("truncated_json", b'{"type": "no', "malformed JSON in canonical activity log line 2"),
-            ("glued_records", b"{}{}", "malformed JSON in canonical activity log line 2"),
-            ("truncated_utf8", b'{"m": "\xe2\x80', "canonical activity log is unreadable"),
+        with (
+            mock.patch.object(ai_status.orchestrator_common, "ROOT", self.log_file.parent),
+            mock.patch.object(ai_status.orchestrator_common, "utc_now", return_value="2026-12-29T10:00:00Z"),
         ):
-            with self.subTest(corrupt=label):
-                self.log_file.write_bytes(prefix + tail)
-                ai_status.append_log(added)
-                self.assertEqual(self.log_file.read_bytes(),
-                                 prefix + tail + b"\n" + json.dumps(added).encode("utf-8") + b"\n")
-                with self.assertRaisesRegex(ValueError, pattern):
-                    ai_status.load_logs(strict=True)
-                if label != "truncated_utf8":
-                    with mock.patch("sys.stderr", new_callable=io.StringIO):
-                        self.assertEqual(ai_status.load_logs(), [good, added])
+            for writer_name, writer, shape in self._shared_append_writers():
+                shaped = shape(added)
+                for label, tail, pattern in (
+                    ("truncated_json", b'{"type": "no', "malformed JSON in canonical activity log line 2"),
+                    ("glued_records", b"{}{}", "malformed JSON in canonical activity log line 2"),
+                    ("truncated_utf8", b'{"m": "\xe2\x80', "canonical activity log is unreadable"),
+                    ("bare_cr", b'{"m": 1}\r{"m": 2}', "malformed JSON in canonical activity log line 2"),
+                ):
+                    with self.subTest(writer=writer_name, corrupt=label):
+                        self.log_file.write_bytes(prefix + tail)
+                        writer(added)
+                        self.assertEqual(
+                            self.log_file.read_bytes(),
+                            prefix + tail + b"\n" + json.dumps(shaped, ensure_ascii=False).encode("utf-8") + b"\n",
+                        )
+                        with self.assertRaisesRegex(ValueError, pattern):
+                            ai_status.load_logs(strict=True)
+                        if label != "truncated_utf8":
+                            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                                self.assertEqual(ai_status.load_logs(), [good, shaped])
 
 
 class AssignOptionalPinCorrectionTests(unittest.TestCase):
@@ -9682,6 +9710,169 @@ class TaskEventPersistenceTests(unittest.TestCase):
                     self.run_command("Orchestrator", "note", self.TASK_ID, "Not engineering authority",
                                      f"--legacy-event-id={ref[1]}")
                 self.assertEqual(ai_status.STATUS_FILE.read_bytes(), before)
+
+    def test_legacy_native_blocker_validates_formal_roles_and_independence_atomically(self) -> None:
+        known_snapshot = copy.deepcopy(ai_status.KNOWN_AGENTS)
+        quarantined_snapshot = set(ai_status.QUARANTINED_AGENTS)
+        self.addCleanup(lambda: (ai_status.KNOWN_AGENTS.clear(), ai_status.KNOWN_AGENTS.update(known_snapshot)))
+        self.addCleanup(lambda: (ai_status.QUARANTINED_AGENTS.clear(), ai_status.QUARANTINED_AGENTS.update(quarantined_snapshot)))
+
+        def seed_with_roles(
+            owner: Any,
+            reviewer: Any,
+            *,
+            extra_agents: str | None = "Pi",
+            register_loaded: bool = False,
+            quarantine_name: str | None = None,
+        ) -> tuple[dict[str, Any], str]:
+            ai_status.KNOWN_AGENTS.clear()
+            ai_status.KNOWN_AGENTS.update(copy.deepcopy(known_snapshot))
+            ai_status.QUARANTINED_AGENTS.clear()
+            ai_status.QUARANTINED_AGENTS.update(quarantined_snapshot)
+            env_patch: dict[str, str] = {}
+            if extra_agents is not None:
+                env_patch["AI_STATUS_EXTRA_AGENTS"] = extra_agents
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                if extra_agents is None:
+                    os.environ.pop("AI_STATUS_EXTRA_AGENTS", None)
+                ai_status.clear_ai_status_caches()
+                created_at = "2026-12-27T21:26:29Z"
+                message = "NativeParserConflict: NATIVE_PARSER_ROOT_DEADLINE_EXPIRED"
+                blocker = {
+                    "task_id": self.TASK_ID,
+                    "owner": owner,
+                    "waiting_for": "Orchestrator",
+                    "status": "open",
+                    "message": message,
+                    "created_at": created_at,
+                }
+                task = {
+                    "id": self.TASK_ID,
+                    "title": "Legacy role check",
+                    "status": "blocked",
+                    "owner": owner,
+                    "reviewer": reviewer,
+                    "waiting_for": "Orchestrator",
+                    "depends_on": [],
+                    "next": message,
+                    "last_update": created_at,
+                }
+                handoff = {
+                    "task_id": self.TASK_ID,
+                    "from": "Pi",
+                    "to": "Orchestrator",
+                    "status": "pending",
+                    "message": "pending handover",
+                    "created_at": "2026-12-27T21:20:00Z",
+                }
+                agents: list[dict[str, Any]] = []
+                if register_loaded:
+                    for candidate in (owner, reviewer):
+                        if isinstance(candidate, str) and candidate.strip():
+                            ai_status.ensure_agent(candidate)
+                            agents.append({"name": candidate, "status": "idle"})
+                if quarantine_name is not None:
+                    ai_status.QUARANTINED_AGENTS.add(quarantine_name)
+                state = {"tasks": [task], "blockers": [blocker], "handoffs": [handoff], "agents": agents}
+                ai_status.STATUS_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+                log_rows = [
+                    {
+                        "ts": "2026-12-27T21:00:00Z",
+                        "agent": "Orchestrator",
+                        "type": "assign",
+                        "task_id": self.TASK_ID,
+                        "message": f"Assigned {self.TASK_ID} to {owner} with reviewer {reviewer}",
+                    },
+                    {
+                        "ts": created_at,
+                        "agent": owner,
+                        "type": "blocker",
+                        "task_id": self.TASK_ID,
+                        "message": f"Blocked on Orchestrator: {message}",
+                    },
+                ]
+                ai_status.LOG_FILE.write_text(
+                    "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in log_rows),
+                    encoding="utf-8",
+                )
+                ref = ai_status._legacy_native_blocker_ref(self.TASK_ID, blocker)
+                assert ref is not None
+                return state, ref[1]
+
+        def assert_refused(label: str, owner: Any, reviewer: Any, **kwargs: Any) -> None:
+            with self.subTest(case=label):
+                _, legacy_id = seed_with_roles(owner, reviewer, **kwargs)
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                env_patch = {"AI_STATUS_EXTRA_AGENTS": kwargs["extra_agents"]} if kwargs.get("extra_agents") is not None else {}
+                with (
+                    mock.patch.dict(os.environ, env_patch, clear=False),
+                    mock.patch.object(ai_status, "iso_now", return_value="2026-12-28T01:00:00Z"),
+                ):
+                    if kwargs.get("extra_agents", "Pi") is None:
+                        os.environ.pop("AI_STATUS_EXTRA_AGENTS", None)
+                    ai_status.clear_ai_status_caches()
+                    with self.assertRaisesRegex(SystemExit, "Cannot decide legacy blocker"):
+                        self.run_command("Orchestrator", "note", self.TASK_ID, "Attempt decision",
+                                         f"--legacy-event-id={legacy_id}")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+        # Reviewer negative cases (unknown, prose/invalid, quarantined, non-worker, dispatch slot, empty/non-str)
+        for name in ("GhostReviewer", "Codex999", "Copilot"):
+            assert_refused(f"reviewer_unknown:{name}", "Codex", name)
+            assert_refused(f"reviewer_unknown_loaded:{name}", "Codex", name, register_loaded=True)
+        for bad in ("please review this", "待人工審查", "ODP-FAKE-001", "Codex\nClaude", "A" * 45):
+            assert_refused(f"reviewer_invalid:{bad!r}", "Codex", bad)
+            assert_refused(f"reviewer_invalid_loaded:{bad!r}", "Codex", bad, register_loaded=True)
+        assert_refused("reviewer_quarantined_extra", "Codex", "QuarantinedWorker",
+                       extra_agents="QuarantinedWorker", quarantine_name="QuarantinedWorker")
+        for non_worker in ("Human/Ops", "Orchestrator", "CodexCoordinator", "human ops"):
+            assert_refused(f"reviewer_non_worker:{non_worker}", "Codex", non_worker)
+        for slot in ("claude_slot_1", "antigravity_slot_1"):
+            assert_refused(f"reviewer_slot:{slot}", "Codex", slot)
+        for empty in ("", "   ", None, 123):
+            assert_refused(f"reviewer_empty:{empty!r}", "Codex", empty)
+
+        # Same actor and same account pool
+        assert_refused("same_actor", "Codex", "Codex")
+        assert_refused("same_pool_claude", "Claude", "Claude2")
+        assert_refused("same_pool_antigravity", "Antigravity", "Antigravity2")
+
+        # Owner negative cases (matching blocker['owner'] and log agent)
+        for name in ("GhostOwner", "Codex999", "Copilot"):
+            assert_refused(f"owner_unknown:{name}", name, "Codex")
+            assert_refused(f"owner_unknown_loaded:{name}", name, "Codex", register_loaded=True)
+        for bad in ("please own this", "ODP-FAKE-002", "A" * 45):
+            assert_refused(f"owner_invalid:{bad!r}", bad, "Codex")
+            assert_refused(f"owner_invalid_loaded:{bad!r}", bad, "Codex", register_loaded=True)
+        assert_refused("owner_quarantined_extra", "QuarantinedOwner", "Codex",
+                       extra_agents="QuarantinedOwner", quarantine_name="QuarantinedOwner")
+        for non_worker in ("Human/Ops", "Orchestrator", "CodexCoordinator"):
+            assert_refused(f"owner_non_worker:{non_worker}", non_worker, "Codex")
+        assert_refused("owner_slot", "claude_slot_1", "Codex")
+        for empty in ("", "   ", None, 123):
+            assert_refused(f"owner_empty:{empty!r}", empty, "Codex")
+
+        # Positive contrasts: valid registered independent current roles settle cleanly.
+        for owner, reviewer, extra in (
+            ("Pi", "Codex", "Pi"),
+            ("Antigravity2", "Codex", None),
+        ):
+            with self.subTest(valid_pair=(owner, reviewer)):
+                state, legacy_id = seed_with_roles(owner, reviewer, extra_agents=extra)
+                state["handoffs"] = []
+                ai_status.save_state(state)
+                with (
+                    mock.patch.dict(os.environ, {"AI_STATUS_EXTRA_AGENTS": extra} if extra is not None else {}, clear=False),
+                    mock.patch.object(ai_status, "iso_now", return_value="2026-12-28T01:00:00Z"),
+                ):
+                    if extra is None:
+                        os.environ.pop("AI_STATUS_EXTRA_AGENTS", None)
+                    ai_status.clear_ai_status_caches()
+                    settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Valid role decision",
+                                               f"--legacy-event-id={legacy_id}")
+                self.assertEqual(settled["blockers"][-1]["status"], "resolved")
+                self.assertEqual(self.task(settled)["status"], "in_progress")
 
     def test_legacy_native_blocker_refuses_a_wait_handed_away_and_back(self) -> None:
         """The original record proves the original wait, not one handed back later."""
@@ -13537,6 +13728,37 @@ class ActivityLogRotationTests(unittest.TestCase):
         self.assertEqual(log_path.read_bytes(), corrupt + b'\n{"m": 3}\n')
         with self.assertRaisesRegex(ValueError, "malformed JSON in canonical activity log line 1"):
             ai_status.load_logs(strict=True)
+
+    def test_common_write_activity_log_rotation_archives_verbatim_and_starts_clean(self) -> None:
+        common = ai_status.orchestrator_common
+        for label, original in (
+            ("unterminated_unicode", b'{"type": "note", "message": "a\xc2\x85b\xe2\x80\xa8c\xe2\x80\xa9"}'),
+            ("corrupt_bare_cr", b'{"m": 1}\r{"m": 2}'),
+            ("truncated_json", b'{"type": "broken'),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                log_path = root / "ai-activity-log.jsonl"
+                log_path.write_bytes(original)
+                cfg = {"paths": {"activity_log": str(log_path), "activity_log_rotate_bytes": 1}}
+                with (
+                    mock.patch.object(common, "ROOT", root),
+                    mock.patch.object(common, "utc_now", return_value="2026-12-29T10:00:00Z"),
+                    mock.patch.object(ai_status, "LOG_FILE", log_path),
+                ):
+                    common.write_activity_log(cfg, {"type": "wake_queued", "message": "after rotation"})
+                    archive_dir = root / common.ACTIVITY_LOG_ARCHIVE_SUBDIR
+                    (archive,) = archive_dir.glob("*.jsonl.gz")
+                    self.assertEqual(gzip.decompress(archive.read_bytes()), original)
+                    self.assertEqual(
+                        ai_status.load_logs(strict=True),
+                        [{
+                            "ts": "2026-12-29T10:00:00Z",
+                            "agent": "Orchestrator",
+                            "type": "wake_queued",
+                            "message": "after rotation",
+                        }],
+                    )
 
 
 class StatusCheckEmissionTests(unittest.TestCase):

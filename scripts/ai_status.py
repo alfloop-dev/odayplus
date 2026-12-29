@@ -1888,6 +1888,27 @@ def _may_share_legacy_blocker_source(task_id: str, row: dict[str, Any], blocker:
     )
 
 
+def _legacy_worker_role_error(
+    raw: Any, role: str, registered: set[str],
+) -> tuple[str, str | None]:
+    if not isinstance(raw, str) or not raw.strip():
+        return "", f"task lacks a valid {role}"
+    canonical = active_agent_name(raw)
+    problem = actor_reference_problem(canonical)
+    if problem is not None:
+        return canonical, f"task {role} {canonical!r} is invalid ({problem})"
+    if is_quarantined_agent(canonical):
+        return canonical, f"task {role} {canonical!r} is quarantined"
+    is_slot, _, _ = resolve_dispatch_slot_info(canonical)
+    if is_slot:
+        return canonical, f"task {role} {canonical!r} is a dispatch slot, not an assignable worker"
+    if canonical in NON_WORKER_ACTORS:
+        return canonical, f"task {role} {canonical!r} is not a worker actor"
+    if canonical not in registered:
+        return canonical, f"task {role} {canonical!r} is not a registered worker"
+    return canonical, None
+
+
 def _verify_legacy_native_blocker_source(
     state: dict[str, Any], task: dict[str, Any], ref: tuple[str, str, int],
 ) -> None:
@@ -1902,8 +1923,8 @@ def _verify_legacy_native_blocker_source(
                if _legacy_native_blocker_ref(task_id, b) == ref]
     error = None
     blocker: dict[str, Any] | None = None
-    task_owner = canonical_agent_name(task.get("owner"))
-    task_reviewer = canonical_agent_name(task.get("reviewer"))
+    task_owner = ""
+    task_reviewer = ""
     blocker_owner = ""
     blocker_waiting_for = ""
     blocker_created_at: datetime | None = None
@@ -1912,7 +1933,7 @@ def _verify_legacy_native_blocker_source(
         error = "identity must match exactly one unversioned blocker"
     else:
         blocker = matches[0]
-        blocker_owner = _legacy_actor_name(blocker.get("owner"))
+        blocker_owner = active_agent_name(blocker["owner"]) if isinstance(blocker.get("owner"), str) else ""
         blocker_waiting_for = _legacy_actor_name(blocker.get("waiting_for"))
         blocker_created_at = _parse_utc_timestamp(blocker.get("created_at"))
         now_utc = _parse_utc_timestamp(iso_now())
@@ -1934,21 +1955,36 @@ def _verify_legacy_native_blocker_source(
             # retarget_blocker keeps created_at and message, so a wait handed
             # away and back has the original fingerprint and activity record.
             error = "blocker was retargeted; its original record does not prove the current wait"
-        elif (not blocker_owner
-              or blocker_owner in NON_WORKER_ACTORS
-              or blocker_owner != task_owner):
-            error = "blocker owner does not match current task owner"
-        elif (not str(task.get("reviewer") or "").strip()
-              or task_reviewer in NON_WORKER_ACTORS
-              or task_reviewer == task_owner):
-            error = "task lacks a valid distinct reviewer"
-        elif (blocker_created_at is None
-              or (now_utc is not None and blocker_created_at > now_utc)
-              or blocker_message is None):
-            error = "blocker lacks a valid creation time or message"
-        elif any(row is not blocker and _may_share_legacy_blocker_source(task_id, row, blocker)
-                 for row in _dict_entries(state.get("blockers"))):
-            error = "another blocker row could come from the same original activity record"
+        else:
+            try:
+                registered = registered_agent_names()
+                task_owner, owner_error = _legacy_worker_role_error(task.get("owner"), "owner", registered)
+                task_reviewer, reviewer_error = _legacy_worker_role_error(task.get("reviewer"), "reviewer", registered)
+                independence_reason = (
+                    None
+                    if owner_error or reviewer_error or task_reviewer == task_owner
+                    else review_independence_block_reason(task_owner, task_reviewer)
+                )
+            except orchestrator_common.ConfigError as exc:
+                error = f"cannot verify registered roles ({exc})"
+            else:
+                if owner_error:
+                    error = owner_error
+                elif not blocker_owner or blocker_owner != task_owner:
+                    error = "blocker owner does not match current task owner"
+                elif reviewer_error:
+                    error = reviewer_error
+                elif task_reviewer == task_owner:
+                    error = "task reviewer cannot equal task owner"
+                elif independence_reason:
+                    error = f"task lacks an independent reviewer ({independence_reason})"
+                elif (blocker_created_at is None
+                      or (now_utc is not None and blocker_created_at > now_utc)
+                      or blocker_message is None):
+                    error = "blocker lacks a valid creation time or message"
+                elif any(row is not blocker and _may_share_legacy_blocker_source(task_id, row, blocker)
+                         for row in _dict_entries(state.get("blockers"))):
+                    error = "another blocker row could come from the same original activity record"
     if error:
         raise SystemExit(f"Cannot decide legacy blocker for {task_id}: {error}")
     assert blocker is not None and blocker_created_at is not None and blocker_message is not None
@@ -4008,21 +4044,9 @@ def maybe_rotate_activity_log(path: Path | None = None) -> Path | None:
 
 
 def append_log(entry: dict[str, Any]) -> None:
-    """Append one record, first ending a last line that has no LF.
-
-    Readers accept a complete last record without LF, so writing straight after
-    it would glue two records into one unreadable line. Existing bytes are never
-    changed: a damaged last line stays damaged and strict reads still refuse it.
-    """
+    """Rotate if needed, then append one JSONL record via the shared append boundary."""
     maybe_rotate_activity_log()
-    record = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
-    with LOG_FILE.open("a+b") as handle:
-        if handle.seek(0, os.SEEK_END):
-            handle.seek(-1, os.SEEK_END)
-            if handle.read(1) != b"\n":
-                record = b"\n" + record
-        # Append mode puts this at the end whatever the read position.
-        handle.write(record)
+    orchestrator_common.append_jsonl(LOG_FILE, entry)
 
 
 def ensure_agent(name: str) -> dict[str, Any]:

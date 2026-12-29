@@ -208,9 +208,22 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
+    """Append one JSONL record, first ending a last line that has no LF.
+
+    Strict readers accept a complete last record without LF, so writing
+    straight after it would glue two records into one unreadable line.
+    Existing bytes are never rewritten: a damaged last line stays damaged
+    and strict reads continue to refuse it.
+    """
     ensure_parent(path)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    record = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    with path.open("a+b") as handle:
+        if handle.seek(0, os.SEEK_END):
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                record = b"\n" + record
+        # Append mode writes at EOF regardless of the read position.
+        handle.write(record)
 
 
 def deep_merge(base: Any, overlay: Any) -> Any:

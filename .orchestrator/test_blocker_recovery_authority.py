@@ -17,17 +17,32 @@ import pytest
 THIS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(THIS_DIR.parent / "scripts"))
 import ai_status
+import common
 import dispatch_engine
 import supervisor
 import worker_failure_policy
+
+
+def activity_log_path(status_path: Path) -> Path:
+    """Return the shared isolated canonical activity log path for a board."""
+    return status_path.parent / "ai-activity-log.jsonl"
 
 
 @pytest.fixture
 def board(tmp_path, monkeypatch):
     monkeypatch.setenv("PANTHEON_STATUS_ROOT", str(tmp_path))
     monkeypatch.setenv("ORCH_STATUS_ROOT", str(tmp_path))
+    monkeypatch.setenv("ORCH_CONFIG_PATH", str(THIS_DIR / "config.example.json"))
+    monkeypatch.setenv("PANTHEON_CONFIG_PATH", str(THIS_DIR / "config.example.json"))
+    monkeypatch.delenv("AI_STATUS_EXTRA_AGENTS", raising=False)
+    monkeypatch.setattr(common, "ROOT", tmp_path)
+    ai_status.clear_ai_status_caches()
     config = {
-        "paths": {key: str(tmp_path / key) for key in ("status_file", "activity_log", "event_queue")},
+        "paths": {
+            "status_file": str(tmp_path / "status_file"),
+            "activity_log": str(tmp_path / "ai-activity-log.jsonl"),
+            "event_queue": str(tmp_path / "event_queue"),
+        },
         "schema": {"tasks_path": "tasks", "task_id_field": "id", "assignee_field": "owner", "reviewer_field": "reviewer"},
         "agents": {
             "codex": {"id": "codex", "display_name": "Codex", "provider": "codex", "account_pool": "owner"},
@@ -40,7 +55,10 @@ def board(tmp_path, monkeypatch):
     status = {"tasks": [task], "blockers": [], "handoffs": [], "_status_write_revision": "initial"}
     path = Path(config["paths"]["status_file"])
     Path(config["paths"]["event_queue"]).write_text("")
-    return config, status, path
+    try:
+        yield config, status, path
+    finally:
+        ai_status.clear_ai_status_caches()
 
 
 def save(path, status):
@@ -55,7 +73,7 @@ def native_note(status, path, message, *, actor=None):
     """Use the real note mutation, not a hand-built task.next approximation."""
     with (
         mock.patch.object(ai_status, "current_actor_validated", return_value=actor or status["tasks"][0]["owner"]),
-        mock.patch.object(ai_status, "LOG_FILE", path.parent / "note.jsonl"),
+        mock.patch.object(ai_status, "LOG_FILE", activity_log_path(path)),
     ):
         ai_status.command_note(status, ["AUTHORITY-001", message])
     save(path, status)
@@ -75,7 +93,7 @@ def orchestrator_note(status, path, message, *, event_id=None, event_version=Non
         extra = [f"--legacy-event-id={legacy_event_id}"]
     with (
         mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
-        mock.patch.object(ai_status, "LOG_FILE", path.parent / "note.jsonl"),
+        mock.patch.object(ai_status, "LOG_FILE", activity_log_path(path)),
     ):
         ai_status.command_note(status, ["AUTHORITY-001", message, *extra])
     save(path, status)
@@ -120,7 +138,8 @@ def dispatch_boundary(config, *, mock_churn=True):
         stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
         stack.enter_context(mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None))
         stack.enter_context(mock.patch.object(supervisor, "queue_delivery_event", side_effect=_enqueue))
-        audit = stack.enter_context(mock.patch.object(supervisor, "write_activity_log"))
+        stack.enter_context(mock.patch.object(common, "ROOT", Path(config["paths"]["status_file"]).parent))
+        audit = stack.enter_context(mock.patch.object(supervisor, "write_activity_log", wraps=supervisor.write_activity_log))
         launch = stack.enter_context(mock.patch.object(supervisor, "start_worker_for_request", side_effect=AssertionError("no real launch")))
         yield events, audit, launch
 
@@ -714,7 +733,7 @@ def test_native_engineering_decision_dispatches_once_without_bypassing_other_obl
         source.update(identity)
         task["task_event_version"] = 1
     status["blockers"] = [blocker]
-    log_path = path.parent / "note.jsonl"
+    log_path = activity_log_path(path)
     log_path.write_text(json.dumps(source) + "\n")
     if extra_gate in {"human", "independent"}:
         status["blockers"].append(hard_blocker(
@@ -777,7 +796,7 @@ def native_blocker(status, path, message, *, versioned, actor="Codex"):
     An unversioned one is then reduced, on the board and in the log, to the
     shape cards had before blockers carried an event identity.
     """
-    log_path = path.parent / "note.jsonl"
+    log_path = activity_log_path(path)
     task = status["tasks"][0]
     before = {key: deepcopy(task[key]) for key in ("task_event_version", "last_task_event") if key in task}
     with (mock.patch.object(ai_status, "current_actor_validated", return_value=actor),
@@ -831,7 +850,7 @@ def test_engineering_and_handed_over_decisions_settle_separately_then_dispatch_o
     config, status, path = board
     task = status["tasks"][0]
     task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"])
-    log_path = path.parent / "note.jsonl"
+    log_path = activity_log_path(path)
     if kind == "note":
         native_note(status, path, "Owner asks which way to go", actor="Codex")
         history = task["note_history"]
@@ -941,7 +960,7 @@ def test_ambiguous_legacy_blocker_source_never_dispatches(board, copy_fields):
     native_blocker(status, path, "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", versioned=False)
     status["blockers"].append({**deepcopy(status["blockers"][0]), **copy_fields})
     save(path, status)
-    before, log = deepcopy(status), (path.parent / "note.jsonl").read_bytes()
+    before, log = deepcopy(status), activity_log_path(path).read_bytes()
     runtime = {"workers": {}, "queue": {"events": {}}}
     with dispatch_boundary(config, mock_churn=False) as (events, audit, launch):
         for row in before["blockers"]:
@@ -956,7 +975,7 @@ def test_ambiguous_legacy_blocker_source_never_dispatches(board, copy_fields):
     assert events == []
     assert latest["tasks"] == before["tasks"]
     assert latest["blockers"] == before["blockers"]
-    assert (path.parent / "note.jsonl").read_bytes() == log
+    assert activity_log_path(path).read_bytes() == log
     launch.assert_not_called()
 
 
@@ -967,7 +986,7 @@ def test_retargeted_legacy_blocker_is_not_decided_or_dispatched_by_its_original_
                            created_at="2026-12-27T21:26:29Z")
     task.update(waiting_for="Orchestrator", next=blocker["message"], branch="task/AUTHORITY-001")
     status["blockers"] = [blocker]
-    log_path = path.parent / "note.jsonl"
+    log_path = activity_log_path(path)
     log_path.write_text(json.dumps({
         "task_id": task["id"], "type": "blocker", "agent": "Codex", "ts": blocker["created_at"],
         "message": f"Blocked on Orchestrator: {blocker['message']}"}) + "\n")
@@ -1006,7 +1025,7 @@ def test_assign_round_trip_legacy_blocker_never_decides_or_dispatches(board, mon
     status.setdefault("agents", [])
     task.update(status="in_progress", owner="Pi", reviewer="Codex",
                 branch="task/AUTHORITY-001", artifacts=["preserved.py"])
-    log_path = path.parent / "note.jsonl"
+    log_path = activity_log_path(path)
     with (mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
           mock.patch.object(ai_status, "LOG_FILE", log_path)):
         ai_status.command_assign(status, [task["id"], "Pi", "Codex", "Initial assignment"])
@@ -1048,7 +1067,7 @@ def test_equivalent_timestamp_duplicate_legacy_source_never_dispatches(board):
     status["handoffs"].append({"task_id": task["id"], "from": "Codex", "to": "Orchestrator",
                                "status": "pending", "message": "pending handover",
                                "created_at": "2026-12-27T21:20:00Z"})
-    log_path = path.parent / "note.jsonl"
+    log_path = activity_log_path(path)
     rows = [json.loads(line) for line in log_path.read_text().splitlines()]
     dup = deepcopy(rows[-1])
     dup["ts"] = dup["ts"].replace("Z", "+00:00")
@@ -1084,7 +1103,7 @@ def test_versioned_legacy_prefixed_blocker_settles_and_dispatches_once(board):
     v1_ver = decision["event_version"]
     status["blockers"][-1]["event_id"] = v1_id
     task["last_task_event"]["event_id"] = v1_id
-    log_path = path.parent / "note.jsonl"
+    log_path = activity_log_path(path)
     rows = [json.loads(line) for line in log_path.read_text().splitlines()]
     rows[-1]["event_id"] = v1_id
     log_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -1121,7 +1140,7 @@ def test_raw_legacy_blocker_whitespace_exact_dispatch_and_diff_rejected(board, r
     task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
                 review_reopen_history=[])
     decision = native_blocker(status, path, raw_message, versioned=False)
-    log_path = path.parent / "note.jsonl"
+    log_path = activity_log_path(path)
     rows = [json.loads(line) for line in log_path.read_text().splitlines()]
     # Match exact historical unversioned activity record shape (no waiting_for / blocker_message).
     rows[-1].pop("waiting_for", None)
@@ -1204,7 +1223,7 @@ def test_raw_legacy_blocker_ambiguous_twin_and_distinct_sibling_dispatch(board):
     task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
                 review_reopen_history=[])
     decision = native_blocker(status, path, "  原因", versioned=False)
-    log_path = path.parent / "note.jsonl"
+    log_path = activity_log_path(path)
     rows = [json.loads(line) for line in log_path.read_text().splitlines()]
     rows[-1].pop("waiting_for", None)
     rows[-1].pop("blocker_message", None)
@@ -1275,7 +1294,7 @@ def test_unicode_line_separators_legacy_blocker_dispatches_once_and_rejects_corr
                 review_reopen_history=[])
     raw_message = f"  a{unicode_char}b  " if placement == "blocker_message" else "plain reason"
     decision = native_blocker(status, path, raw_message, versioned=False)
-    log_path = path.parent / "note.jsonl"
+    log_path = activity_log_path(path)
     if placement == "other_activity":
         with mock.patch.object(ai_status, "LOG_FILE", log_path):
             ai_status.append_log({
@@ -1355,7 +1374,7 @@ def test_decisions_on_an_unterminated_log_keep_the_next_blocker_decidable(board,
                 review_reopen_history=[])
     protected = {key: deepcopy(task.get(key)) for key in
                  ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
-    log_path = path.parent / "note.jsonl"
+    log_path = activity_log_path(path)
 
     def file_blocker(message):
         decision = native_blocker(status, path, message, versioned=False)
@@ -1403,6 +1422,302 @@ def test_decisions_on_an_unterminated_log_keep_the_next_blocker_decidable(board,
         assert latest["tasks"][0].get(key) == value
 
 
+def test_supervisor_activity_on_unterminated_same_log_keeps_legacy_decisions_and_dispatch_intact(board):
+    """Real supervisor.write_activity_log and ai_status share one log; neither may glue onto an unterminated record."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    assert Path(config["paths"]["activity_log"]) == log_path
+    task = status["tasks"][0]
+    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
+                review_reopen_history=[])
+    protected = {key: deepcopy(task.get(key)) for key in
+                 ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
+    runtime = {"workers": {}, "queue": {"events": {}}}
+
+    def strict_rows():
+        with mock.patch.object(ai_status, "LOG_FILE", log_path):
+            return ai_status.load_logs(strict=True)
+
+    # First legacy blocker source with no trailing LF, followed immediately by real supervisor activity.
+    first = native_blocker(status, path, "First shared-log engineering wait", versioned=False)
+    drop_final_newline(log_path)
+    raw_before_first_sup = log_path.read_bytes()
+    first_source_rows = strict_rows()
+    supervisor.write_activity_log(
+        config,
+        {"type": "wake_queued", "task_id": task["id"], "message": "ordinary supervisor activity 1"},
+    )
+    assert log_path.read_bytes().startswith(raw_before_first_sup)
+    after_first_sup = strict_rows()
+    assert after_first_sup[:-1] == first_source_rows
+    assert after_first_sup[-1]["type"] == "wake_queued"
+    assert after_first_sup[-1]["message"] == "ordinary supervisor activity 1"
+
+    with dispatch_boundary(config) as (events, audit, launch):
+        orchestrator_note(status, path, "Ordinary note cannot unlock shared-log blocker")
+        assert status["tasks"][0]["status"] == "blocked"
+        dispatch(config, state=runtime)
+        dispatch(config, state=runtime)
+        assert events == []
+
+        with appends_one_record(log_path, "Exact first legacy decision"):
+            orchestrator_note(status, path, "Exact first legacy decision", **first)
+        assert status["blockers"][-1]["status"] == "resolved"
+        assert status["tasks"][0]["status"] == "in_progress"
+        dispatch(config, state=runtime)
+        dispatch(config, state=runtime)
+        assert [event["task_id"] for event in events] == [task["id"]]
+
+        settled_first, settled_log = deepcopy(status), log_path.read_bytes()
+        with pytest.raises(SystemExit, match="resolved"):
+            orchestrator_note(status, path, "Replay first", **first)
+        assert status == settled_first
+        assert log_path.read_bytes() == settled_log
+        dispatch(config, state=runtime)
+        assert [event["task_id"] for event in events] == [task["id"]]
+    launch.assert_not_called()
+
+    # Finalize the first delivered queue event so the second legacy blocker can resume cleanly.
+    (delivered,) = supervisor.load_event_queue(config)
+    supervisor.finalize_queue_event_record(
+        config, runtime, {"run_id": "shared-log-run-1", "queue_event_id": delivered["event_id"]}, "completed",
+    )
+
+    # Second legacy blocker source with no trailing LF, followed by real supervisor activity.
+    second = native_blocker(status, path, "Second shared-log engineering wait", versioned=False)
+    drop_final_newline(log_path)
+    raw_before_second_sup = log_path.read_bytes()
+    second_source_rows = strict_rows()
+    supervisor.write_activity_log(
+        config,
+        {"type": "wake_queued", "task_id": task["id"], "message": "ordinary supervisor activity 2"},
+    )
+    assert log_path.read_bytes().startswith(raw_before_second_sup)
+    after_second_sup = strict_rows()
+    assert after_second_sup[:-1] == second_source_rows
+    assert after_second_sup[-1]["message"] == "ordinary supervisor activity 2"
+
+    with dispatch_boundary(config) as (events, audit, launch):
+        with appends_one_record(log_path, "Exact second legacy decision"):
+            orchestrator_note(status, path, "Exact second legacy decision", **second)
+        assert [b["status"] for b in status["blockers"]] == ["resolved", "resolved"]
+        assert status["tasks"][0]["status"] == "in_progress"
+        dispatch(config, state=runtime)
+        dispatch(config, state=runtime)
+        assert [event["task_id"] for event in events] == [task["id"]]
+    launch.assert_not_called()
+
+    latest = json.loads(path.read_text())
+    assert [b["status"] for b in latest["blockers"]] == ["resolved", "resolved"]
+    for key, value in protected.items():
+        assert latest["tasks"][0].get(key) == value
+
+
+@pytest.mark.parametrize("failure_mode", ["corrupt_ending", "ambiguous_row"])
+def test_supervisor_activity_same_log_still_refuses_corrupt_or_ambiguous_legacy_source(board, failure_mode):
+    """Unified append boundary must never mask a corrupt log ending or ambiguous board row."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    task = status["tasks"][0]
+    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
+                review_reopen_history=[])
+    decision = native_blocker(status, path, "Shared-log guarded wait", versioned=False)
+    status["handoffs"].append({
+        "task_id": task["id"], "from": "Codex", "to": "Orchestrator",
+        "status": "pending", "message": "pending handover", "created_at": "2026-12-27T21:20:00Z",
+    })
+    if failure_mode == "corrupt_ending":
+        drop_final_newline(log_path)
+        log_path.write_bytes(log_path.read_bytes() + b'{"truncated":')
+        match = "malformed JSON"
+    else:
+        status["blockers"].append(deepcopy(status["blockers"][-1]))
+        drop_final_newline(log_path)
+        match = "Cannot decide legacy blocker"
+    supervisor.write_activity_log(
+        config,
+        {"type": "wake_queued", "task_id": task["id"], "message": "ordinary supervisor activity"},
+    )
+    save(path, status)
+    before, log = deepcopy(status), log_path.read_bytes()
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, audit, launch):
+        with pytest.raises(SystemExit, match=match):
+            orchestrator_note(status, path, "Must fail closed", **decision)
+        assert status == before
+        assert log_path.read_bytes() == log
+        dispatch(config, state=runtime)
+        dispatch(config, state=runtime)
+    latest = json.loads(path.read_text())
+    assert events == []
+    assert latest["tasks"] == before["tasks"]
+    assert latest["blockers"] == before["blockers"]
+    assert latest["handoffs"] == before["handoffs"]
+    launch.assert_not_called()
+
+
+def test_legacy_blocker_invalid_or_non_independent_roles_refuse_atomically_and_never_dispatch(board, monkeypatch):
+    """Legacy native decisions must enforce formal owner/reviewer registration, quarantine, and independence."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    known_snapshot = deepcopy(ai_status.KNOWN_AGENTS)
+    quarantined_snapshot = set(ai_status.QUARANTINED_AGENTS)
+    config_template = deepcopy(config)
+
+    def setup_case(owner, reviewer, *, extra_agents=None, register_loaded=False, quarantine_name=None, pending_handoff=True):
+        ai_status.KNOWN_AGENTS.clear()
+        ai_status.KNOWN_AGENTS.update(deepcopy(known_snapshot))
+        ai_status.QUARANTINED_AGENTS.clear()
+        ai_status.QUARANTINED_AGENTS.update(quarantined_snapshot)
+        if extra_agents is None:
+            monkeypatch.delenv("AI_STATUS_EXTRA_AGENTS", raising=False)
+        else:
+            monkeypatch.setenv("AI_STATUS_EXTRA_AGENTS", extra_agents)
+        ai_status.clear_ai_status_caches()
+        case_config = deepcopy(config_template)
+        for name in (owner, reviewer):
+            if isinstance(name, str) and name.strip() and name.casefold() not in case_config["agents"]:
+                case_config["agents"][name.casefold()] = {
+                    "id": name.casefold(),
+                    "display_name": name,
+                    "provider": "codex" if name != "Antigravity2" else "antigravity2",
+                    "account_pool": "codex_bjoe" if name == "Codex" else "other_pool",
+                }
+        created_at = "2026-12-27T21:26:29Z"
+        message = "Legacy role authority wait"
+        blocker = {
+            "task_id": "AUTHORITY-001",
+            "owner": owner,
+            "waiting_for": "Orchestrator",
+            "status": "open",
+            "message": message,
+            "created_at": created_at,
+        }
+        task = {
+            "id": "AUTHORITY-001",
+            "status": "blocked",
+            "owner": owner,
+            "reviewer": reviewer,
+            "waiting_for": "Orchestrator",
+            "depends_on": [],
+            "next": message,
+            "branch": "task/AUTHORITY-001",
+            "artifacts": ["preserved.py"],
+            "review_reopen_history": [],
+        }
+        agents = []
+        if register_loaded:
+            for name in (owner, reviewer):
+                if isinstance(name, str) and name.strip():
+                    ai_status.ensure_agent(name)
+                    agents.append({"name": name, "status": "idle"})
+        if quarantine_name is not None:
+            ai_status.QUARANTINED_AGENTS.add(quarantine_name)
+        handoffs = ([{
+            "task_id": "AUTHORITY-001", "from": "Codex", "to": "Orchestrator",
+            "status": "pending", "message": "pending handover", "created_at": "2026-12-27T21:20:00Z",
+        }] if pending_handoff else [])
+        case_status = {
+            "tasks": [task],
+            "blockers": [blocker],
+            "handoffs": handoffs,
+            "agents": agents,
+            "_status_write_revision": "initial",
+        }
+        log_rows = [
+            {
+                "ts": "2026-12-27T21:00:00Z",
+                "agent": "Orchestrator",
+                "type": "assign",
+                "task_id": "AUTHORITY-001",
+                "message": f"Assigned AUTHORITY-001 to {owner} with reviewer {reviewer}",
+            },
+            {
+                "ts": created_at,
+                "agent": owner,
+                "type": "blocker",
+                "task_id": "AUTHORITY-001",
+                "message": f"Blocked on Orchestrator: {message}",
+            },
+        ]
+        log_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in log_rows), encoding="utf-8")
+        save(path, case_status)
+        ref = ai_status._legacy_native_blocker_ref("AUTHORITY-001", blocker)
+        assert ref is not None
+        return case_config, case_status, {"legacy_event_id": ref[1]}
+
+    negative_cases = [
+        ("reviewer_unknown", "Codex", "GhostReviewer", {}),
+        ("reviewer_unknown_loaded", "Codex", "GhostReviewer", {"register_loaded": True}),
+        ("reviewer_prose", "Codex", "please review this", {}),
+        ("reviewer_prose_loaded", "Codex", "待人工審查", {"register_loaded": True}),
+        ("reviewer_quarantined_extra", "Codex", "QuarantinedWorker",
+         {"extra_agents": "QuarantinedWorker", "quarantine_name": "QuarantinedWorker"}),
+        ("reviewer_non_worker_human", "Codex", "Human/Ops", {}),
+        ("reviewer_non_worker_orch", "Codex", "Orchestrator", {}),
+        ("reviewer_dispatch_slot", "Codex", "claude_slot_1", {}),
+        ("same_actor", "Codex", "Codex", {}),
+        ("same_pool_claude", "Claude", "Claude2", {}),
+        ("same_pool_antigravity", "Antigravity", "Antigravity2", {}),
+        ("owner_unknown_loaded", "GhostOwner", "Codex", {"register_loaded": True}),
+        ("owner_prose_loaded", "please own this", "Codex", {"register_loaded": True}),
+        ("owner_quarantined_extra", "QuarantinedOwner", "Codex",
+         {"extra_agents": "QuarantinedOwner", "quarantine_name": "QuarantinedOwner"}),
+        ("owner_non_worker", "Human/Ops", "Codex", {}),
+        ("owner_dispatch_slot", "claude_slot_1", "Codex", {}),
+    ]
+
+    try:
+        for _label, owner, reviewer, opts in negative_cases:
+            case_config, case_status, decision = setup_case(owner, reviewer, **opts)
+            before, log = deepcopy(case_status), log_path.read_bytes()
+            runtime = {"workers": {}, "queue": {"events": {}}}
+            queue_path = Path(case_config["paths"]["event_queue"])
+            queue_path.write_text("")
+            with dispatch_boundary(case_config) as (events, audit, launch):
+                with pytest.raises(SystemExit, match="Cannot decide legacy blocker"):
+                    orchestrator_note(case_status, path, "Refused role decision", **decision)
+                assert case_status == before
+                assert log_path.read_bytes() == log
+                dispatch(case_config, state=runtime)
+                dispatch(case_config, state=runtime)
+            latest = json.loads(path.read_text())
+            assert events == []
+            assert queue_path.read_text() == ""
+            assert latest["tasks"] == before["tasks"]
+            assert latest["blockers"] == before["blockers"]
+            assert latest["handoffs"] == before["handoffs"]
+            launch.assert_not_called()
+
+        # Positive contrast: valid registered independent roles settle and dispatch exactly once.
+        for owner, reviewer in (("Codex", "Claude"), ("Antigravity2", "Codex")):
+            case_config, case_status, decision = setup_case(owner, reviewer, pending_handoff=False)
+            if owner == "Antigravity2":
+                case_config["providers"]["antigravity2"] = {}
+                case_config["agents"]["antigravity2"]["account_pool"] = "antigravity_main"
+            Path(case_config["paths"]["event_queue"]).write_text("")
+            protected = {key: deepcopy(case_status["tasks"][0].get(key)) for key in
+                         ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
+            runtime = {"workers": {}, "queue": {"events": {}}}
+            with dispatch_boundary(case_config) as (events, audit, launch):
+                orchestrator_note(case_status, path, "Valid role decision", **decision)
+                assert case_status["blockers"][-1]["status"] == "resolved"
+                assert case_status["tasks"][0]["status"] == "in_progress"
+                dispatch(case_config, agent_id=owner.casefold(), state=runtime)
+                dispatch(case_config, agent_id=owner.casefold(), state=runtime)
+            latest = json.loads(path.read_text())["tasks"][0]
+            assert [event["task_id"] for event in events] == ["AUTHORITY-001"]
+            for key, value in protected.items():
+                assert latest.get(key) == value
+            launch.assert_not_called()
+    finally:
+        ai_status.KNOWN_AGENTS.clear()
+        ai_status.KNOWN_AGENTS.update(known_snapshot)
+        ai_status.QUARANTINED_AGENTS.clear()
+        ai_status.QUARANTINED_AGENTS.update(quarantined_snapshot)
+        ai_status.clear_ai_status_caches()
+
+
 def test_multihop_retarget_ambiguous_legacy_blocker_never_dispatches(board):
     config, status, path = board
     task = status["tasks"][0]
@@ -1414,7 +1729,7 @@ def test_multihop_retarget_ambiguous_legacy_blocker_never_dispatches(board):
         "task_id": task["id"], "from": "Codex", "to": "Human/Ops",
         "status": "pending", "message": "pending approval", "created_at": "2026-12-27T21:20:00Z",
     })
-    log_path = path.parent / "note.jsonl"
+    log_path = activity_log_path(path)
     for actor, target in (("Orchestrator", "Codex"), ("Codex", "Claude")):
         with (mock.patch.object(ai_status, "current_actor_validated", return_value=actor),
               mock.patch.object(ai_status, "LOG_FILE", log_path)):
