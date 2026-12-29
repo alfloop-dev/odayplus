@@ -11,8 +11,8 @@ import importlib.util
 import json
 import subprocess
 import sys
-from collections.abc import Callable
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -865,7 +865,9 @@ def build_urllib_response(request: Any, resp: Any) -> Any:
         headers[key] = value
     for name, value in (getattr(resp, "cookies", None) or {}).items():
         headers.add_header("Set-Cookie", f"{name}={value}; Path=/; HttpOnly")
-    raw = json.dumps(resp.payload).encode("utf-8") if resp.payload else b""
+    raw = getattr(resp, "raw", None)
+    if raw is None:
+        raw = json.dumps(resp.payload).encode("utf-8") if resp.payload else b""
     try:
         phrase = http.HTTPStatus(resp.status).phrase
     except ValueError:
@@ -877,6 +879,10 @@ def build_urllib_response(request: Any, resp: Any) -> Any:
     return wrapped
 
 
+# Captured at import so an installed transport never builds on another one.
+_REAL_BUILD_OPENER = gate.urllib.request.build_opener
+
+
 class UrllibWireTransport:
     """Shared network-only urllib wire replacing HTTP(S) handlers and ``urlopen``.
 
@@ -884,16 +890,14 @@ class UrllibWireTransport:
     through a real ``OpenerDirector`` with fake HTTP(S) handlers and an empty
     ``ProxyHandler``, so production redirect handlers always execute and the
     module-level ``urllib.request._opener`` cache is never read or mutated.
+
+    ``patch_urllib`` is the only place that replaces and restores urllib; every
+    caller (this file, the staging lifecycle suite, the runbook preflight)
+    enters it, directly or on an ``ExitStack``.
     """
 
-    def __init__(
-        self,
-        sender: Callable[[Any], Any],
-        *,
-        real_build_opener: Any = None,
-    ) -> None:
+    def __init__(self, sender: Callable[[Any], Any]) -> None:
         self._sender = sender
-        self._real_build_opener = real_build_opener or gate.urllib.request.build_opener
         self.handler_calls: list[tuple[Any, ...]] = []
 
     def build_opener(self, *handlers: Any) -> Any:
@@ -908,7 +912,7 @@ class UrllibWireTransport:
             def https_open(self, req: Any) -> Any:
                 return transport._sender(req)
 
-        return self._real_build_opener(
+        return _REAL_BUILD_OPENER(
             *handlers,
             _FakeHTTPHandler(),
             _FakeHTTPSHandler(),
@@ -928,39 +932,32 @@ class UrllibWireTransport:
         return opener.open(request, data, timeout)
 
     @contextmanager
-    def patch_urllib(self) -> Any:
-        orig_opener = gate.urllib.request._opener
-        prev_real = self._real_build_opener
-        self._real_build_opener = gate.urllib.request.build_opener
-        try:
-            with (
-                patch.object(gate.urllib.request, "urlopen", side_effect=self.urlopen),
-                patch.object(gate.urllib.request, "build_opener", side_effect=self.build_opener),
-            ):
-                yield self
-        finally:
-            self._real_build_opener = prev_real
-            gate.urllib.request._opener = orig_opener
-
-    def install(self, stack: Any) -> Any:
-        return stack.enter_context(self.patch_urllib())
-
-    def install_monkeypatch(self, monkeypatch: pytest.MonkeyPatch) -> UrllibWireTransport:
-        monkeypatch.setattr(self, "_real_build_opener", gate.urllib.request.build_opener)
-        monkeypatch.setattr(gate.urllib.request, "_opener", gate.urllib.request._opener)
-        monkeypatch.setattr(gate.urllib.request, "urlopen", self.urlopen)
-        monkeypatch.setattr(gate.urllib.request, "build_opener", self.build_opener)
-        return self
+    def patch_urllib(self) -> Iterator[UrllibWireTransport]:
+        request = gate.urllib.request
+        with (
+            patch.object(request, "_opener", request._opener),
+            patch.object(request, "urlopen", self.urlopen),
+            patch.object(request, "build_opener", self.build_opener),
+        ):
+            yield self
 
 
-def _capture_requests(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+@pytest.fixture
+def wire_scope() -> Iterator[ExitStack]:
+    """Test-long LIFO scope for entering ``UrllibWireTransport.patch_urllib``."""
+
+    with ExitStack() as stack:
+        yield stack
+
+
+def _capture_requests(wire_scope: ExitStack) -> list[Any]:
     sink: list[Any] = []
 
     def send(request: Any) -> Any:
         sink.append(request)
         return build_urllib_response(request, response(200, {}))
 
-    UrllibWireTransport(send).install_monkeypatch(monkeypatch)
+    wire_scope.enter_context(UrllibWireTransport(send).patch_urllib())
     return sink
 
 
@@ -978,9 +975,9 @@ def _api_client(transport_token: str = TRANSPORT_TOKEN) -> Any:
 
 
 def test_anonymous_api_request_keeps_transport_identity_without_app_credentials(
-    monkeypatch: pytest.MonkeyPatch,
+    wire_scope: ExitStack,
 ) -> None:
-    sent = _capture_requests(monkeypatch)
+    sent = _capture_requests(wire_scope)
 
     _api_client().request("GET", "/api/v1/operator/bootstrap", authenticated=False)
 
@@ -994,9 +991,9 @@ def test_anonymous_api_request_keeps_transport_identity_without_app_credentials(
 
 
 def test_authenticated_api_request_separates_app_and_transport_tokens(
-    monkeypatch: pytest.MonkeyPatch,
+    wire_scope: ExitStack,
 ) -> None:
-    sent = _capture_requests(monkeypatch)
+    sent = _capture_requests(wire_scope)
 
     _api_client().request(
         "POST",
@@ -1012,9 +1009,9 @@ def test_authenticated_api_request_separates_app_and_transport_tokens(
 
 
 def test_web_client_never_receives_the_api_transport_token(
-    monkeypatch: pytest.MonkeyPatch,
+    wire_scope: ExitStack,
 ) -> None:
-    sent = _capture_requests(monkeypatch)
+    sent = _capture_requests(wire_scope)
     web = gate._web_client(config(), CORRELATION_ID)
     assert web is not None
 
@@ -1026,16 +1023,17 @@ def test_web_client_never_receives_the_api_transport_token(
     assert "authorization" not in headers
 
 
-def _capture_web_login(monkeypatch: pytest.MonkeyPatch, location: str) -> list[Any]:
+def _capture_web_login(wire_scope: ExitStack, location: str) -> list[Any]:
     sink: list[Any] = []
-    _QueuedWebTransport(
+    transport = _QueuedWebTransport(
         sink,
         {
             "/operator": [response(302, location=location)],
             LOGIN_LANDING: [response(200)],
         },
         expected_origin=WEB_URL,
-    ).install_monkeypatch(monkeypatch)
+    )
+    wire_scope.enter_context(transport.wire.patch_urllib())
     return sink
 
 
@@ -1053,9 +1051,9 @@ def _transport_web_client() -> Any:
 
 
 def test_login_landing_reuses_only_the_transport_identity_on_the_approved_origin(
-    monkeypatch: pytest.MonkeyPatch,
+    wire_scope: ExitStack,
 ) -> None:
-    sent = _capture_web_login(monkeypatch, f"{WEB_URL}{LOGIN_LANDING}")
+    sent = _capture_web_login(wire_scope, f"{WEB_URL}{LOGIN_LANDING}")
     checks: list[Any] = []
 
     gate._check_web_login(http=_transport_web_client(), web_url=WEB_URL, checks=checks)
@@ -1074,10 +1072,10 @@ def test_login_landing_reuses_only_the_transport_identity_on_the_approved_origin
 
 
 def test_cross_origin_login_destination_never_receives_the_transport_identity(
-    monkeypatch: pytest.MonkeyPatch,
+    wire_scope: ExitStack,
 ) -> None:
     sent = _capture_web_login(
-        monkeypatch, "https://login.example.net/login?returnTo=%2Foperator"
+        wire_scope, "https://login.example.net/login?returnTo=%2Foperator"
     )
     checks: list[Any] = []
 
@@ -1101,11 +1099,11 @@ def test_cross_origin_login_destination_never_receives_the_transport_identity(
     ],
 )
 def test_staging_lifecycle_web_readback_runs_the_same_login_landing_check(
-    monkeypatch: pytest.MonkeyPatch, location: str, expected: tuple[bool, str]
+    wire_scope: ExitStack, location: str, expected: tuple[bool, str]
 ) -> None:
     from product_ops.deployment import staging_lifecycle as lifecycle
 
-    sent = _capture_web_login(monkeypatch, location)
+    sent = _capture_web_login(wire_scope, location)
 
     result = lifecycle._live_web_operator_requires_login(
         WEB_URL, transport_token=TRANSPORT_TOKEN, correlation_id=CORRELATION_ID
@@ -1557,25 +1555,13 @@ class _QueuedWebTransport:
         *,
         forbidden_origin: str = "",
         expected_origin: str = "",
-        real_build_opener: Any = None,
     ) -> None:
         self.sink = sink
         self.routes = {key: list(values) for key, values in routes.items()}
         self.forbidden_origin = forbidden_origin.rstrip("/")
         self.expected_origin = expected_origin.rstrip("/")
-        self.wire = UrllibWireTransport(self._send, real_build_opener=real_build_opener)
+        self.wire = UrllibWireTransport(self._send)
         self.exchanges: list[tuple[str, str, int, str]] = []
-
-    @property
-    def handler_calls(self) -> list[tuple[Any, ...]]:
-        return self.wire.handler_calls
-
-    def patch_urllib(self) -> Any:
-        return self.wire.patch_urllib()
-
-    def install_monkeypatch(self, monkeypatch: pytest.MonkeyPatch) -> _QueuedWebTransport:
-        self.wire.install_monkeypatch(monkeypatch)
-        return self
 
     def _send(self, request: Any) -> Any:
         self.sink.append(request)
@@ -1622,7 +1608,7 @@ def _staging_public_origin_clients(direct_web_uri: str) -> tuple[Any, Any, Any]:
 
 
 def test_staging_public_origin_502_blocks_without_retry_or_direct_fallback(
-    monkeypatch: pytest.MonkeyPatch,
+    wire_scope: ExitStack,
 ) -> None:
     from product_ops.deployment import staging_lifecycle as lifecycle
 
@@ -1637,7 +1623,6 @@ def test_staging_public_origin_502_blocks_without_retry_or_direct_fallback(
     assert web_client._bearer_token == ""
 
     no_redirect_type = lifecycle._live_e2e_gate()._NoRedirect
-    real_build_opener = gate.urllib.request.build_opener
     sent: list[Any] = []
     transport = _QueuedWebTransport(
         sent,
@@ -1650,13 +1635,13 @@ def test_staging_public_origin_502_blocks_without_retry_or_direct_fallback(
         },
         forbidden_origin=direct_web_uri,
         expected_origin=public_origin,
-        real_build_opener=real_build_opener,
-    ).install_monkeypatch(monkeypatch)
+    )
+    wire_scope.enter_context(transport.wire.patch_urllib())
 
     checks: list[Any] = []
     gate._check_web_login(http=web_client, web_url=cfg.web_url, checks=checks)
 
-    assert transport.handler_calls == [(no_redirect_type,)]
+    assert transport.wire.handler_calls == [(no_redirect_type,)]
     assert transport.exchanges == [("GET", f"{public_origin}/operator", 502, "")]
     assert len(checks) == 1
     check = checks[0]
@@ -1803,7 +1788,7 @@ def test_staging_public_origin_502_blocks_without_retry_or_direct_fallback(
     ],
 )
 def test_staging_public_origin_307_login_landing_positive_and_negative_contrasts(
-    monkeypatch: pytest.MonkeyPatch,
+    wire_scope: ExitStack,
     location: str,
     landing: Any,
     expected_ok: bool,
@@ -1818,7 +1803,6 @@ def test_staging_public_origin_307_login_landing_positive_and_negative_contrasts
     cfg, _api_client, web_client = _staging_public_origin_clients(direct_web_uri)
 
     no_redirect_type = lifecycle._live_e2e_gate()._NoRedirect
-    real_build_opener = gate.urllib.request.build_opener
     sent: list[Any] = []
     transport = _QueuedWebTransport(
         sent,
@@ -1829,8 +1813,8 @@ def test_staging_public_origin_307_login_landing_positive_and_negative_contrasts
         },
         forbidden_origin=direct_web_uri,
         expected_origin=public_origin,
-        real_build_opener=real_build_opener,
-    ).install_monkeypatch(monkeypatch)
+    )
+    wire_scope.enter_context(transport.wire.patch_urllib())
 
     checks: list[Any] = []
     gate._check_web_login(http=web_client, web_url=cfg.web_url, checks=checks)
@@ -1853,7 +1837,7 @@ def test_staging_public_origin_307_login_landing_positive_and_negative_contrasts
             ("GET", f"{public_origin}/operator", 307, location),
             ("GET", f"{public_origin}{LOGIN_LANDING}", landing.status, landing.location),
         ]
-    assert transport.handler_calls == [(no_redirect_type,)] * len(sent)
+    assert transport.wire.handler_calls == [(no_redirect_type,)] * len(sent)
     for req in sent:
         headers = {key.lower(): value for key, value in req.header_items()}
         assert "authorization" not in headers
@@ -1871,7 +1855,6 @@ def test_staging_public_origin_real_opener_runs_production_redirect_handlers(
     cfg, _api_client, web_client = _staging_public_origin_clients(direct_web_uri)
     no_redirect_type = lifecycle._live_e2e_gate()._NoRedirect
     orig_redirect_request = no_redirect_type.redirect_request
-    real_build_opener = gate.urllib.request.build_opener
 
     def _run_with_transport(
         routes: dict[str, list[Any]],
@@ -1883,9 +1866,8 @@ def test_staging_public_origin_real_opener_runs_production_redirect_handlers(
             routes,
             forbidden_origin=direct_web_uri,
             expected_origin=public_origin,
-            real_build_opener=real_build_opener,
         )
-        with transport.patch_urllib():
+        with transport.wire.patch_urllib():
             result = fn()
         return result, transport
 
@@ -1950,62 +1932,108 @@ def test_staging_public_origin_real_opener_runs_production_redirect_handlers(
     ]
 
 
-@pytest.mark.parametrize("opener_mode", ["populated", "empty"])
-def test_wire_transport_intercepts_direct_urlopen_and_preserves_global_opener(
-    monkeypatch: pytest.MonkeyPatch,
-    opener_mode: str,
-) -> None:
+def _capture_public_origin_login(wire_scope: ExitStack) -> list[Any]:
     from product_ops.deployment import staging_lifecycle as lifecycle
 
     public_origin = lifecycle.STAGING_WEB_PUBLIC_ORIGIN
+    sink: list[Any] = []
+    transport = _QueuedWebTransport(
+        sink,
+        {
+            "/operator": [response(307, location=f"{public_origin}{LOGIN_LANDING}")],
+            LOGIN_LANDING: [response(200)],
+        },
+        expected_origin=public_origin,
+    )
+    wire_scope.enter_context(transport.wire.patch_urllib())
+    return sink
+
+
+@pytest.mark.parametrize("exit_mode", ["normal", "exception"])
+@pytest.mark.parametrize("opener_mode", ["populated", "empty"])
+@pytest.mark.parametrize(
+    ("install", "url", "expected_paths"),
+    [
+        pytest.param(
+            _capture_requests, f"{API_URL}/readiness", ["/readiness"], id="capture-requests"
+        ),
+        pytest.param(
+            lambda scope: _capture_web_login(scope, f"{WEB_URL}{LOGIN_LANDING}"),
+            f"{WEB_URL}/operator",
+            ["/operator", "/login"],
+            id="capture-web-login",
+        ),
+        pytest.param(
+            _capture_public_origin_login,
+            "https://console-staging.oday-plus.com.tw/operator",
+            ["/operator", "/login"],
+            id="staging-public-origin",
+        ),
+    ],
+)
+def test_every_wire_caller_blocks_network_and_restores_urllib_layer_by_layer(
+    monkeypatch: pytest.MonkeyPatch,
+    install: Callable[[ExitStack], list[Any]],
+    url: str,
+    expected_paths: list[str],
+    opener_mode: str,
+    exit_mode: str,
+) -> None:
+    import socket
 
     class _SentinelOpener:
         def open(self, *_args: Any, **_kwargs: Any) -> Any:
             raise AssertionError("cached global _opener must never be called")
 
+    def no_network(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("the wire must never reach the network")
+
+    request = gate.urllib.request
     sentinel: Any = _SentinelOpener() if opener_mode == "populated" else None
-    monkeypatch.setattr(gate.urllib.request, "_opener", sentinel)
-    orig_urlopen = gate.urllib.request.urlopen
-    orig_build_opener = gate.urllib.request.build_opener
+    monkeypatch.setattr(request, "_opener", sentinel)
+    monkeypatch.setattr(socket, "getaddrinfo", no_network)
+    monkeypatch.setattr(socket, "create_connection", no_network)
 
-    routes = {
-        "/operator": [response(307, location=f"{public_origin}{LOGIN_LANDING}")],
-        LOGIN_LANDING: [response(200)],
-    }
+    def installed() -> tuple[Any, Any, Any]:
+        return request.urlopen, request.build_opener, request._opener
 
-    # Normal exit: direct urlopen uses the wire transport and default redirect handler.
-    sent: list[Any] = []
-    transport = _QueuedWebTransport(sent, routes, expected_origin=public_origin)
-    with transport.patch_urllib():
-        with gate.urllib.request.urlopen(f"{public_origin}/operator", timeout=1.0) as resp:
-            assert resp.status == 200
-        assert gate.urllib.request._opener is sentinel
-    assert gate.urllib.request._opener is sentinel
-    assert gate.urllib.request.urlopen is orig_urlopen
-    assert gate.urllib.request.build_opener is orig_build_opener
-    assert transport.exchanges == [
-        ("GET", f"{public_origin}/operator", 307, f"{public_origin}{LOGIN_LANDING}"),
-        ("GET", f"{public_origin}{LOGIN_LANDING}", 200, ""),
-    ]
+    def assert_layer(expected: tuple[Any, Any, Any]) -> None:
+        assert all(now is then for now, then in zip(installed(), expected, strict=True))
 
-    # Exception exit: global _opener, urlopen, and build_opener are all restored.
-    sent_err: list[Any] = []
-    transport_err = _QueuedWebTransport(sent_err, routes, expected_origin=public_origin)
-    with pytest.raises(RuntimeError, match="wire boom"):
-        with transport_err.patch_urllib():
-            with gate.urllib.request.urlopen(f"{public_origin}/operator", timeout=1.0) as resp:
-                assert resp.status == 200
-            assert gate.urllib.request._opener is sentinel
-            raise RuntimeError("wire boom")
-    assert gate.urllib.request._opener is sentinel
-    assert gate.urllib.request.urlopen is orig_urlopen
-    assert gate.urllib.request.build_opener is orig_build_opener
+    original = installed()
+    outer_sent: list[Any] = []
+
+    def outer_send(req: Any) -> Any:
+        outer_sent.append(req)
+        return build_urllib_response(req, response(204))
+
+    with UrllibWireTransport(outer_send).patch_urllib():
+        outer = installed()
+        with pytest.raises(RuntimeError, match="wire boom") if exit_mode == "exception" else nullcontext():
+            with ExitStack() as scope:
+                sent = install(scope)
+                assert request.urlopen is not outer[0]
+                assert request.build_opener is not outer[1]
+                # A direct urlopen follows redirects through urllib's own handler.
+                with request.urlopen(url, timeout=1.0) as resp:
+                    assert resp.status == 200
+                assert request._opener is sentinel
+                if exit_mode == "exception":
+                    raise RuntimeError("wire boom")
+        assert [gate.urllib.parse.urlsplit(req.full_url).path for req in sent] == expected_paths
+        assert outer_sent == []
+        assert_layer(outer)
+        with request.urlopen(url, timeout=1.0) as resp:
+            assert resp.status == 204
+        assert len(outer_sent) == 1
+    assert_layer(original)
 
 
 def test_capture_web_login_runs_real_production_no_redirect_handler(
+    wire_scope: ExitStack,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sent = _capture_web_login(monkeypatch, f"{WEB_URL}{LOGIN_LANDING}")
+    sent = _capture_web_login(wire_scope, f"{WEB_URL}{LOGIN_LANDING}")
     monkeypatch.setattr(
         gate._NoRedirect,
         "redirect_request",
@@ -2068,6 +2096,348 @@ def test_evaluate_gate_502_on_public_origin_operator_never_retries_and_redacts_r
         ("GET /operator", False, False),
         (f"GET {LOGIN_LANDING}", False, False),
     ]
+
+
+# ---------------------------------------------------------------------------
+# Remote visual audit runbook: the documented command block, run as written
+# ---------------------------------------------------------------------------
+
+VISUAL_AUDIT_RUNBOOK = ROOT / "docs/runbooks/remote-visual-audit-capture.md"
+RUNBOOK_SHA = "a" * 40
+RUNBOOK_OTHER_SHA = "c" * 40
+RUNBOOK_USERNAME = "synthetic.viewer"
+RUNBOOK_PASSWORD = "synthetic-password-value"
+RUNBOOK_COOKIE = "synthetic-session-value"
+RUNBOOK_COOKIE_NAME = "__Host-oday_web_session"
+RUNBOOK_CANARY = "unverified-body-canary"
+RUNBOOK_LOGIN = "POST /login"
+RUNBOOK_IDENTITY = "GET /api/v1/platform/release-identity"
+RUNBOOK_LOGOUT = "POST /auth/logout"
+RUNBOOK_REPLAY = "GET /auth/session"
+RUNBOOK_FULL_PREFLIGHT = [RUNBOOK_LOGIN, RUNBOOK_IDENTITY, RUNBOOK_LOGOUT, RUNBOOK_REPLAY]
+
+
+def _runbook_reply(status: int, body: Any = None, *, cookie: bool = False) -> dict[str, Any]:
+    """One queued Web answer; every body carries a canary that must stay unprinted."""
+
+    if body is None:
+        body = {"error": RUNBOOK_CANARY}
+    raw = body if isinstance(body, str) else json.dumps(body)
+    return {"status": status, "raw": raw, "cookie": cookie}
+
+
+def _runbook_identity(**overrides: Any) -> dict[str, Any]:
+    body = {"release_sha": RUNBOOK_SHA, "web_release_sha": RUNBOOK_SHA, "note": RUNBOOK_CANARY}
+    body.update(overrides)
+    return {key: value for key, value in body.items() if value is not ...}
+
+
+RUNBOOK_PASSING_REPLIES: dict[str, dict[str, Any]] = {
+    RUNBOOK_LOGIN: _runbook_reply(200, {"ok": True, "subject": RUNBOOK_USERNAME}, cookie=True),
+    RUNBOOK_IDENTITY: _runbook_reply(200, _runbook_identity()),
+    RUNBOOK_LOGOUT: _runbook_reply(200, {"ok": True, "summary": RUNBOOK_CANARY}),
+    RUNBOOK_REPLAY: _runbook_reply(401),
+}
+RUNBOOK_TRANSPORT_ERROR = {"status": 0, "raw": "", "cookie": False}
+
+
+def _runbook_preflight_child(replies_path: str, requests_path: str) -> None:
+    """Run the runbook's stdin program over the shared wire (child process entry)."""
+
+    from types import SimpleNamespace
+
+    replies = json.loads(Path(replies_path).read_text(encoding="utf-8"))
+
+    def send(request: Any) -> Any:
+        parts = gate.urllib.parse.urlsplit(request.full_url)
+        key = f"{request.get_method()} {parts.path}"
+        record = {
+            "call": key,
+            "origin": f"{parts.scheme}://{parts.netloc}",
+            "headers": {name.lower(): value for name, value in request.header_items()},
+        }
+        with Path(requests_path).open("a", encoding="utf-8") as log:
+            log.write(json.dumps(record) + "\n")
+        reply = replies[key]
+        if not reply["status"]:
+            raise gate.urllib.error.URLError(RUNBOOK_CANARY)
+        cookies = {RUNBOOK_COOKIE_NAME: f"{RUNBOOK_COOKIE}; Secure"} if reply["cookie"] else {}
+        return build_urllib_response(
+            request,
+            SimpleNamespace(
+                status=reply["status"],
+                raw=reply["raw"].encode("utf-8"),
+                location="https://login.example.net/" if 300 <= reply["status"] < 400 else "",
+                cookies=cookies,
+            ),
+        )
+
+    program = compile(sys.stdin.read(), "<runbook>", "exec")
+    with UrllibWireTransport(send).patch_urllib():
+        exec(program, {"__name__": "__main__"})  # noqa: S102 - the documented program itself
+
+
+def _runbook_command_block() -> str:
+    text = VISUAL_AUDIT_RUNBOOK.read_text(encoding="utf-8")
+    section = text.split("\n## 執行指令\n", 1)[1].split("\n## ", 1)[0]
+    return section.split("```bash\n", 1)[1].split("\n```", 1)[0]
+
+
+def _run_runbook(
+    tmp_path: Path,
+    *,
+    block: str | None = None,
+    replies: dict[str, dict[str, Any]] | None = None,
+    expected_sha: str = RUNBOOK_SHA,
+    capture_exit: int = 0,
+    receipt_exit: int = 0,
+) -> tuple[subprocess.CompletedProcess[str], list[str], list[dict[str, Any]]]:
+    """Paste the whole block into a plain Bash whose ``uv`` and ``node`` are stand-ins."""
+
+    block = _runbook_command_block() if block is None else block
+    for placeholder, value in {
+        "<帳號>": RUNBOOK_USERNAME,
+        "<密碼>": RUNBOOK_PASSWORD,
+        "<40碼小寫commit-sha>": expected_sha,
+        "<輸出目錄>": str(tmp_path / "out"),
+    }.items():
+        assert placeholder in block
+        block = block.replace(placeholder, value)
+
+    calls, requests, replies_path = (
+        tmp_path / "calls", tmp_path / "requests", tmp_path / "replies.json"
+    )
+    calls.touch()
+    requests.touch()
+    replies_path.write_text(
+        json.dumps({**RUNBOOK_PASSING_REPLIES, **(replies or {})}), encoding="utf-8"
+    )
+    child = (
+        "import importlib.util, sys; "
+        f"spec = importlib.util.spec_from_file_location('runbook_wire', {str(Path(__file__))!r}); "
+        "module = importlib.util.module_from_spec(spec); sys.modules[spec.name] = module; "
+        "spec.loader.exec_module(module); "
+        f"module._runbook_preflight_child({str(replies_path)!r}, {str(requests)!r})"
+    )
+    stand_in = f"""#!{sys.executable}
+import os, sys
+name, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+def log(step):
+    with open({str(calls)!r}, "a", encoding="utf-8") as handle:
+        handle.write(step + "\\n")
+if name == "uv" and args == ["run", "python", "-"]:
+    log("preflight")
+    os.execv({sys.executable!r}, [{sys.executable!r}, "-c", {child!r}])
+if name == "node" and args[0] == "delivery_toolchain/e2e/capture_visual_audit.mjs":
+    log("capture")
+    sys.exit({capture_exit})
+if args[:3] == ["run", "python", "delivery_toolchain/e2e/build_visual_approval_receipt.py"]:
+    log("receipt")
+    sys.exit({receipt_exit})
+log("unexpected")
+sys.exit(97)
+"""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("uv", "node"):
+        path = bin_dir / name
+        path.write_text(stand_in, encoding="utf-8")
+        path.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc"],
+        input=block,
+        cwd=tmp_path,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "LANG": "C.UTF-8"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    sent = [json.loads(line) for line in requests.read_text(encoding="utf-8").splitlines()]
+    return result, calls.read_text(encoding="utf-8").splitlines(), sent
+
+
+def _assert_runbook_output_is_deidentified(result: subprocess.CompletedProcess[str]) -> None:
+    output = result.stdout + result.stderr
+    for forbidden in (
+        RUNBOOK_USERNAME,
+        RUNBOOK_PASSWORD,
+        RUNBOOK_COOKIE,
+        RUNBOOK_CANARY,
+        RUNBOOK_OTHER_SHA,
+        "Traceback",
+    ):
+        assert forbidden not in output, output
+
+
+def test_visual_audit_runbook_runs_each_step_only_after_the_previous_succeeds(
+    tmp_path: Path,
+) -> None:
+    result, calls, sent = _run_runbook(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert calls == ["preflight", "capture", "receipt"]
+    assert [row["call"] for row in sent] == RUNBOOK_FULL_PREFLIGHT
+    assert {row["origin"] for row in sent} == {"https://console-staging.oday-plus.com.tw"}
+    cookie = f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}"
+    assert [row["headers"].get("cookie") for row in sent] == [None, cookie, cookie, cookie]
+    for row in sent:
+        assert "authorization" not in row["headers"]
+        assert "x-serverless-authorization" not in row["headers"]
+    assert result.stdout.strip() == (
+        "OK: release_identity(status=200) api=match web=match session_revocation=confirmed"
+    )
+    _assert_runbook_output_is_deidentified(result)
+
+
+@pytest.mark.parametrize(
+    ("replies", "expected_calls", "expected_error"),
+    [
+        *(
+            pytest.param(
+                {RUNBOOK_IDENTITY: reply},
+                RUNBOOK_FULL_PREFLIGHT,
+                f"release_identity(status={status}) api={api} web={web} session_revocation=confirmed",
+                id=f"identity-{label}",
+            )
+            for label, reply, status, api, web in (
+                ("api-mismatch", _runbook_reply(200, _runbook_identity(release_sha=RUNBOOK_OTHER_SHA)), 200, "mismatch", "match"),
+                ("web-mismatch", _runbook_reply(200, _runbook_identity(web_release_sha=RUNBOOK_OTHER_SHA)), 200, "match", "mismatch"),
+                ("api-missing", _runbook_reply(200, _runbook_identity(release_sha=...)), 200, "missing", "match"),
+                ("web-null", _runbook_reply(200, _runbook_identity(web_release_sha=None)), 200, "match", "missing"),
+                ("not-an-object", _runbook_reply(200, [RUNBOOK_CANARY]), 200, "missing", "missing"),
+                ("unreadable", _runbook_reply(200, f"<html>{RUNBOOK_CANARY}"), 200, "missing", "missing"),
+                ("503-with-matching-body", _runbook_reply(503, _runbook_identity()), 503, "match", "match"),
+                ("201-with-matching-body", _runbook_reply(201, _runbook_identity()), 201, "match", "match"),
+                ("redirect", _runbook_reply(307), 307, "missing", "missing"),
+                ("transport-error", RUNBOOK_TRANSPORT_ERROR, 0, "missing", "missing"),
+            )
+        ),
+        pytest.param(
+            {RUNBOOK_LOGIN: _runbook_reply(401)},
+            [RUNBOOK_LOGIN],
+            "login=failed(status=401) session_revocation=not_needed",
+            id="login-refused",
+        ),
+        pytest.param(
+            {RUNBOOK_LOGIN: _runbook_reply(503)},
+            [RUNBOOK_LOGIN],
+            "login=failed(status=503) session_revocation=unconfirmed",
+            id="login-503",
+        ),
+        pytest.param(
+            {RUNBOOK_LOGIN: RUNBOOK_TRANSPORT_ERROR},
+            [RUNBOOK_LOGIN],
+            "login=failed(status=0) session_revocation=unconfirmed",
+            id="login-transport-error",
+        ),
+        pytest.param(
+            {RUNBOOK_LOGIN: _runbook_reply(200)},
+            [RUNBOOK_LOGIN],
+            "login=failed(status=200) session_revocation=unconfirmed",
+            id="login-without-session",
+        ),
+        pytest.param(
+            {RUNBOOK_LOGIN: _runbook_reply(303, cookie=True)},
+            [RUNBOOK_LOGIN, RUNBOOK_LOGOUT, RUNBOOK_REPLAY],
+            "login=failed(status=303) session_revocation=confirmed",
+            id="login-redirect-still-revokes",
+        ),
+        *(
+            pytest.param(
+                {call: reply},
+                RUNBOOK_FULL_PREFLIGHT,
+                "release_identity(status=200) api=match web=match "
+                f"session_revocation=unconfirmed(logout={logout},replay={replay})",
+                id=f"revocation-{label}",
+            )
+            for label, call, reply, logout, replay in (
+                ("logout-503", RUNBOOK_LOGOUT, _runbook_reply(503), 503, 401),
+                ("logout-403", RUNBOOK_LOGOUT, _runbook_reply(403), 403, 401),
+                ("logout-redirect", RUNBOOK_LOGOUT, _runbook_reply(307), 307, 401),
+                ("logout-not-ok", RUNBOOK_LOGOUT, _runbook_reply(200, {"ok": False}), 200, 401),
+                ("logout-transport-error", RUNBOOK_LOGOUT, RUNBOOK_TRANSPORT_ERROR, 0, 401),
+                ("session-still-alive", RUNBOOK_REPLAY, _runbook_reply(200), 200, 200),
+                ("replay-503", RUNBOOK_REPLAY, _runbook_reply(503), 200, 503),
+                ("replay-transport-error", RUNBOOK_REPLAY, RUNBOOK_TRANSPORT_ERROR, 200, 0),
+            )
+        ),
+    ],
+)
+def test_visual_audit_runbook_preflight_failure_never_captures_or_builds_a_receipt(
+    tmp_path: Path,
+    replies: dict[str, dict[str, Any]],
+    expected_calls: list[str],
+    expected_error: str,
+) -> None:
+    result, calls, sent = _run_runbook(tmp_path, replies=replies)
+
+    assert calls == ["preflight"]
+    assert result.returncode == 1
+    assert [row["call"] for row in sent] == expected_calls
+    assert result.stdout == ""
+    assert result.stderr.strip() == f"STOP: {expected_error}"
+    _assert_runbook_output_is_deidentified(result)
+
+
+def test_visual_audit_runbook_refuses_an_invalid_candidate_before_signing_in(tmp_path: Path) -> None:
+    result, calls, sent = _run_runbook(tmp_path, expected_sha=RUNBOOK_OTHER_SHA.upper())
+
+    assert (result.returncode, calls, sent) == (1, ["preflight"], [])
+    assert result.stderr.strip() == "STOP: expected_sha=invalid"
+
+
+@pytest.mark.parametrize(
+    ("capture_exit", "receipt_exit", "expected_calls", "expected_exit"),
+    [
+        pytest.param(3, 0, ["preflight", "capture"], 3, id="capture-failed"),
+        pytest.param(4, 0, ["preflight", "capture"], 4, id="capture-refused-admin"),
+        pytest.param(0, 1, ["preflight", "capture", "receipt"], 1, id="receipt-rejected"),
+    ],
+)
+def test_visual_audit_runbook_later_failures_stop_the_chain_and_surface_their_exit_code(
+    tmp_path: Path, capture_exit: int, receipt_exit: int, expected_calls: list[str], expected_exit: int
+) -> None:
+    result, calls, _sent = _run_runbook(
+        tmp_path, capture_exit=capture_exit, receipt_exit=receipt_exit
+    )
+
+    assert calls == expected_calls
+    assert result.returncode == expected_exit
+
+
+@pytest.mark.parametrize(
+    ("chained", "unchained", "scenario", "expected_calls"),
+    [
+        pytest.param(
+            "<<'PY' &&",
+            "<<'PY'",
+            {"replies": {RUNBOOK_IDENTITY: _runbook_reply(503)}},
+            ["preflight", "capture", "receipt"],
+            id="preflight-unchained",
+        ),
+        pytest.param(
+            '--environment "staging" &&',
+            '--environment "staging"',
+            {"capture_exit": 3},
+            ["preflight", "capture", "receipt"],
+            id="capture-unchained",
+        ),
+    ],
+)
+def test_visual_audit_runbook_harness_exposes_a_block_that_keeps_going_after_failure(
+    tmp_path: Path, chained: str, unchained: str, scenario: dict[str, Any], expected_calls: list[str]
+) -> None:
+    block = _runbook_command_block()
+    assert block.count(chained) == 1
+
+    result, calls, _sent = _run_runbook(
+        tmp_path, block=block.replace(chained, unchained), **scenario
+    )
+
+    # Without the chain the block runs on and even reports overall success.
+    assert calls == expected_calls
+    assert result.returncode == 0
 
 
 # ---------------------------------------------------------------------------

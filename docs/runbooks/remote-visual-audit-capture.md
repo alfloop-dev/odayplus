@@ -46,84 +46,112 @@ export ODP_VISUAL_AUDIT_PASSWORD="<密碼>"
 export EXPECTED_SHA="<40碼小寫commit-sha>"
 export BASE_URL="https://console-staging.oday-plus.com.tw"
 
-# 0. 擷取前必做：先確認環境獨占與帳號全可讀範圍均為虛構資料，再透過同源唯讀
-#    GET /api/v1/platform/release-identity 核對 API/Web 實際執行版本。
-#    --expected-sha 只是候選輸入；capture_visual_audit.mjs 在 release-identity
-#    失敗或不符時仍會繼續探索可讀案件與截圖，收據腳本只會事後拒絕。
-#    此步驟不將憑證或 cookie 寫入磁碟，也不跟隨跨來源導向；HTTP 非 200、版本未知或不符立即停止。
-uv run python - <<'PY'
+# 0. 擷取前必做：先確認環境獨占與帳號全可讀範圍均為虛構資料，再以同源 Web session 唯讀
+#    GET /api/v1/platform/release-identity，核對 API/Web 實際執行版本（原則同 core-ops.md §2.3 路徑 A）。
+#    --expected-sha 只是候選輸入；capture_visual_audit.mjs 在版本不符時仍會繼續探索與截圖，
+#    所以三個步驟以 && 串接：前一步明確成功（exit 0）才執行下一步，請整段一起執行，不要拆開貼上。
+#    本步驟會多建立一個 session，必須確認撤銷成功；憑證與 cookie 只留在記憶體，不跟隨任何導向。
+uv run python - <<'PY' &&
 import http.cookiejar, json, os, re, sys, urllib.error, urllib.request
 
-base = os.environ["BASE_URL"].rstrip("/")
-expected = os.environ["EXPECTED_SHA"].strip()
+base = os.environ.get("BASE_URL", "").rstrip("/")
+expected = os.environ.get("EXPECTED_SHA", "")
+username = os.environ.get("ODP_VISUAL_AUDIT_USERNAME", "")
+password = os.environ.get("ODP_VISUAL_AUDIT_PASSWORD", "")
+if not (base.startswith("https://") and username and password):
+    sys.exit("STOP: input=missing_or_invalid")
 if not re.fullmatch(r"[0-9a-f]{40}", expected):
-    sys.exit("STOP: EXPECTED_SHA 必須為 40 碼小寫 hex")
+    sys.exit("STOP: expected_sha=invalid")
+
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
 
-opener = urllib.request.build_opener(
-    _NoRedirect,
-    urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
-)
 
-def req(method: str, path: str, body=None, origin: str = ""):
-    headers = {"Accept": "application/json"}
-    if origin:
-        headers["Origin"] = origin
+jar = http.cookiejar.CookieJar()
+opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPCookieProcessor(jar))
+
+
+def req(method, path, body=None, **headers):
+    """回傳 (status, JSON 物件或 None)。連線或讀取失敗的 status 為 0；例外與回應內容一律不輸出。"""
+    headers = {"Accept": "application/json", "Origin": base, **headers}
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
     try:
-        with opener.open(request, timeout=30) as resp:
-            raw = resp.read()
-            return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
-    except urllib.error.HTTPError as exc:
-        raw = exc.read()
+        request = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
         try:
-            payload = json.loads(raw.decode("utf-8")) if raw else {}
-        except ValueError:
-            payload = {}
-        return exc.code, payload
+            response = opener.open(request, timeout=30)
+        except urllib.error.HTTPError as exc:
+            response = exc
+        with response:
+            status, raw = response.status, response.read()
+    except Exception:
+        return 0, None
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        payload = None
+    return status, payload if isinstance(payload, dict) else None
 
-login_status, _ = req(
-    "POST",
-    "/login",
-    {"username": os.environ["ODP_VISUAL_AUDIT_USERNAME"], "password": os.environ["ODP_VISUAL_AUDIT_PASSWORD"]},
-    origin=base,
-)
-if login_status != 200:
-    sys.exit(f"STOP: 同源登入失敗 (HTTP {login_status})")
+
+def classify(payload, field):
+    value = payload.get(field) if payload else None
+    if not isinstance(value, str) or not value:
+        return "missing"
+    return "match" if value == expected else "mismatch"
+
+
+login_status, identity_status, identity, held_cookie = 0, 0, None, ""
+revocation = "unconfirmed"
 try:
-    status, payload = req("GET", "/api/v1/platform/release-identity")
+    login_status, _ = req("POST", "/login", {"username": username, "password": password})
+    held_cookie = "; ".join(f"{cookie.name}={cookie.value}" for cookie in jar)
+    if not held_cookie and 400 <= login_status < 500:
+        revocation = "not_needed"
+    if login_status == 200 and held_cookie:
+        identity_status, identity = req("GET", "/api/v1/platform/release-identity")
 finally:
-    req("POST", "/auth/logout", origin=base)
+    # 只要拿到 cookie 就撤銷，不論前面成功與否。/auth/session 在 session 儲存庫故障時也回 401，
+    # 因此必須「登出明確回 200 ok」且「舊 cookie 重放回 401」兩者都成立才算撤銷成功。
+    if held_cookie:
+        logout_status, logout = req("POST", "/auth/logout")
+        replay_status, _ = req("GET", "/auth/session", Cookie=held_cookie)
+        if logout_status == 200 and logout and logout.get("ok") is True and replay_status == 401:
+            revocation = "confirmed"
+        else:
+            revocation = f"unconfirmed(logout={logout_status},replay={replay_status})"
 
-api_sha = payload.get("release_sha") if isinstance(payload, dict) else None
-web_sha = payload.get("web_release_sha") if isinstance(payload, dict) else None
-if status != 200 or api_sha != expected or web_sha != expected:
-    sys.exit(
-        f"STOP: release-identity 未符合核准候選 "
-        f"(status={status}, api_sha={api_sha!r}, web_sha={web_sha!r}, expected={expected!r})"
-    )
-print("OK: API/Web release-identity 均等於核准候選")
+if login_status != 200 or not held_cookie:
+    sys.exit(f"STOP: login=failed(status={login_status}) session_revocation={revocation}")
+api, web = classify(identity, "release_sha"), classify(identity, "web_release_sha")
+summary = f"release_identity(status={identity_status}) api={api} web={web} session_revocation={revocation}"
+if identity_status != 200 or (api, web) != ("match", "match") or revocation != "confirmed":
+    sys.exit(f"STOP: {summary}")
+print(f"OK: {summary}")
 PY
 
-# 1. 步驟 0 通過後才擷取原始稽核 JSON 與全寬度截圖（Staging 一律使用受治理公開 Web 入口）
+# 1. 步驟 0 成功後才擷取原始稽核 JSON 與全寬度截圖（Staging 一律使用受治理公開 Web 入口）
 node delivery_toolchain/e2e/capture_visual_audit.mjs \
   --base-url "${BASE_URL}" \
   --expected-sha "${EXPECTED_SHA}" \
   --output-dir "<輸出目錄>" \
-  --environment "staging"
+  --environment "staging" &&
 
-# 2. 不經人工修改，直接交給既有收據腳本產生 tier1 收據
+# 2. 擷取成功後才不經人工修改，直接交給既有收據腳本產生 tier1 收據
 uv run python delivery_toolchain/e2e/build_visual_approval_receipt.py \
   --audit "<輸出目錄>/staging-business-visual-audit.json" \
   --output "<輸出目錄>/tier1-visual-approval-receipt.json"
 ```
+
+失敗即停與輸出規則：
+
+- 步驟 0 只要有一項不成立（輸入缺漏、登入失敗、HTTP 非 `200`、讀取失敗、版本缺失、任一側不符、session 撤銷未確認）就以非 `0` 結束，擷取與收據都不會執行；步驟 1 失敗時不產生收據。整段的退出碼就是首個失敗步驟的退出碼。
+- 步驟 0 只輸出 HTTP 狀態（`0` 代表連線或讀取失敗）與 `match`／`mismatch`／`missing`／`confirmed`／`unconfirmed`／`not_needed`（登入被拒、未建立 session）分類，不回顯伺服器回傳的版本值、回應內容、例外訊息、帳號、密碼或 cookie。需要實際版本值時，依 [core-ops.md](core-ops.md) §2.3 路徑 A 在瀏覽器讀回，不要改成把回應印出來。
+- 出現 `session_revocation=unconfirmed` 時（例如登出回 `503`，或登入連線中斷而不知道 session 是否已建立），即使版本相符也必須停止並回報，不得自行重跑步驟 0 直到通過；該 session 會依伺服器閒置 `30` 分鐘、最長 `8` 小時的限制失效。
+- 步驟 1 的擷取工具另以正式表單建立自己的 session；它的只讀防護不允許登出請求，所以該 session 不會主動撤銷，同樣依上述時限失效。步驟 0 的撤銷結果不涵蓋這個 session。
 
 `capture_visual_audit.mjs` 可選參數：
 
@@ -165,7 +193,7 @@ uv run python delivery_toolchain/e2e/build_visual_approval_receipt.py \
 ## 正式入口、候選版本、環境獨占與未驗證部署之證據界線
 
 - **正式公開 Web 入口與 API 入口界線**：Staging 正式視覺收證（`capture_visual_audit.mjs --base-url`）與 `live_e2e_gate` 的 Web 登入／密碼流程（`web_url`）一律使用受治理的公開 Web 網域 `https://console-staging.oday-plus.com.tw`（`STAGING_WEB_PUBLIC_ORIGIN`）；`live_e2e_gate` 的正式 API 請求（`api_url`）仍使用私有 Cloud Run API 端點 `staging_api_uri`（攜帶 `X-Serverless-Authorization`）。**不得**以直接 Cloud Run Web 服務網址（`staging_web_uri`，`https://stg-*.a.run.app`）代替公開 Web 入口或作為 fallback，也不得混用 Web 與 API 入口。直接服務回 `307` 不代表公開網域的登入導向與落地頁面正常，也不得將直接服務網址傳給正式視覺收證。
-- **候選版本與同版對照**：執行擷取前必須先完成上述「步驟 0」的同源唯讀 `GET /api/v1/platform/release-identity` 核對，確認 HTTP `200` 且 `release_sha`（API）與 `web_release_sha`（Web）皆等於當次核准候選的 40 碼小寫 SHA；版本未知、HTTP 非 `200` 或任一側不符時立即停止，**不得**繼續執行 `capture_visual_audit.mjs`（避免 `--expected-sha` 僅為候選輸入卻仍探索可讀案件與寫出截圖）。正式收證結果亦須同時滿足 `release_identity.status == 200`、`api_release_sha == web_release_sha == expected_release_sha` 及 `production_fixture_count == 0`。`DEV-FIX-EE3D05FD80DCDF99` 同版查證基準：最初對照 `origin/dev`（`df3b4c1f793daf566d8ef57a86f08b9eced39587`）與 R6 發布分支 `a2406047910ea94f8b9ba32d33dcbdf895c7b9b2`（候選 `d00527660d7ad229597396ea8b34fb2b12fb578a`），`product_ops/deployment/staging_lifecycle.py`、`delivery_toolchain/e2e/check_live_e2e_gate.py`、`delivery_toolchain/e2e/capture_visual_audit.mjs`、`delivery_toolchain/e2e/build_visual_approval_receipt.py` 與本手冊皆無程式碼差異；併入 `origin/dev` `68d7134da1fe`（含 PR `#2262`）後，僅 `check_live_e2e_gate.py` 有 worker backlog drain 調整，Web 登入驗證（`_check_web_login`、`UrllibHttpClient`）與其餘三個正式入口皆無差異。
+- **候選版本與同版對照**：執行擷取前必須先完成上述「步驟 0」的同源唯讀 `GET /api/v1/platform/release-identity` 核對，確認 HTTP `200`、`release_sha`（API）與 `web_release_sha`（Web）皆等於當次核准候選的 40 碼小寫 SHA，且步驟 0 自建的 session 已確認撤銷；版本未知、HTTP 非 `200`、讀取失敗、任一側不符或撤銷未確認時立即停止，**不得**繼續執行 `capture_visual_audit.mjs`（避免 `--expected-sha` 僅為候選輸入卻仍探索可讀案件與寫出截圖）。正式收證結果亦須同時滿足 `release_identity.status == 200`、`api_release_sha == web_release_sha == expected_release_sha` 及 `production_fixture_count == 0`。`DEV-FIX-EE3D05FD80DCDF99` 同版查證基準：最初對照 `origin/dev`（`df3b4c1f793daf566d8ef57a86f08b9eced39587`）與 R6 發布分支 `a2406047910ea94f8b9ba32d33dcbdf895c7b9b2`（候選 `d00527660d7ad229597396ea8b34fb2b12fb578a`），`product_ops/deployment/staging_lifecycle.py`、`delivery_toolchain/e2e/check_live_e2e_gate.py`、`delivery_toolchain/e2e/capture_visual_audit.mjs`、`delivery_toolchain/e2e/build_visual_approval_receipt.py` 與本手冊皆無程式碼差異；併入 `origin/dev` `68d7134da1fe`（含 PR `#2262`）後，僅 `check_live_e2e_gate.py` 有 worker backlog drain 調整，Web 登入驗證（`_check_web_login`、`UrllibHttpClient`）與其餘三個正式入口皆無差異。
 - **F11 Package 10 逐區差異對照基準**：完成版本核對與擷取後，視覺比對須對照既有 [package10-region-diff.md](../evidence/completion/ODP-P10-REMOTE-VISUAL-APPROVAL-001/package10-region-diff.md)（repo 路徑 `docs/evidence/completion/ODP-P10-REMOTE-VISUAL-APPROVAL-001/package10-region-diff.md`），按**同路由**（7 條 `REQUIRED_VISUAL_ROUTES`）與**同寬度**（`390`、`1024`、`1440`）逐區對照；若擷取來自未驗證環境，該差異表對照結果仍僅屬準備性觀測草稿，**不得**代替原卡 `ODP-P10-REMOTE-VISUAL-APPROVAL-001` 的正式 `F11` 視覺核准、`VDC-005` 或 staging admission 通過證據。
 - **環境獨占、可讀資料範圍與安全執行前提**：遠端收證（含保留期內的準備性觀測）前必須同時確認：
   1. **環境獨占**：目標環境沒有其他收證、部署、流量切換或資料異動，由單一收證者獨占執行；
