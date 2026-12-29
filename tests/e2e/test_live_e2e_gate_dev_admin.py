@@ -2074,6 +2074,96 @@ def test_receipt_projection_rejects_the_twenty_review_counterexamples(
     assert gate_blockers(readiness, profile) == {f"runtime:model_capability:{service}": "mlflow"}
 
 
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
+@pytest.mark.parametrize("receipt,observed,eligible", [
+    (MISSING, 0, 0), (NOT_QUERIED, None, None), (COMPLETE, 3, 5),
+])
+@pytest.mark.parametrize("defect", [
+    "no-relation", "no-version", "blank-relation", "blank-version", "extra-separator",
+    "non-string-source", "both-numeric", "reversed-coercion", "both-boolean", "same-wrong-reason",
+])
+def test_model_projection_does_not_coerce_source_or_governance(
+    service: str, receipt: Any, observed: Any, eligible: Any, defect: str,
+) -> None:
+    readiness = receipt_readiness(receipt=receipt, observed=observed, eligible=eligible)
+    models = readiness["details"]["models"]
+    capability = models["capabilities"][service]
+    evidence = capability["governedDisabledEvidence"]
+    relation, version = evidence["sourceContract"].split("@")
+    sources = {
+        "no-relation": f"@{version}", "no-version": f"{relation}@",
+        "blank-relation": f"  @{version}", "blank-version": f"{relation}@  ",
+        "extra-separator": f"{relation}@{version}@extra", "non-string-source": 123,
+    }
+    reasons = {
+        "both-numeric": (123, 123), "reversed-coercion": ("123", 123),
+        "both-boolean": (True, True), "same-wrong-reason": ("OTHER", "OTHER"),
+    }
+    if defect in sources:
+        evidence["sourceContract"] = sources[defect]
+    else:
+        capability["reasonCode"], evidence["reasonCode"] = reasons[defect]
+    checks = []
+    gate._check_model_capabilities(models, refused_in_scope=True, checks=checks)
+    assert {c.name for c in checks if not c.ok} == {f"runtime:model_capability:{service}"}
+
+
+@pytest.mark.parametrize("profile", ["full", "dev-admin", "core-ops"])
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
+@pytest.mark.parametrize("defect", ["missing-version", "coerced-reason", "same-wrong-reason"])
+def test_historical_bound_models_still_need_complete_source_and_governance(
+    profile: str, service: str, defect: str,
+) -> None:
+    readiness = receipt_readiness(profile, bound=True, receipt=MISSING, observed=0, eligible=0)
+    capability = readiness["details"]["models"]["capabilities"][service]
+    evidence = capability["governedDisabledEvidence"]
+    if defect == "missing-version":
+        evidence["sourceContract"] = evidence["sourceContract"].split("@")[0]
+    elif defect == "coerced-reason":
+        capability["reasonCode"], evidence["reasonCode"] = 123, "123"
+    else:
+        capability["reasonCode"] = evidence["reasonCode"] = "SOME_OTHER_REASON"
+    assert gate_blockers(readiness, profile) == {f"runtime:model_capability:{service}": "mlflow"}
+
+
+@pytest.mark.parametrize("available,reason", [
+    *((False, value) for value in (None, True, False, 0, 123, "", " ", [], {}, ["CODE"])),
+    *((True, value) for value in (True, False, 0, "", [], {})),
+])
+@pytest.mark.parametrize("refused_in_scope", [True, False])
+def test_forecastops_requires_a_string_refusal_or_a_null_success_reason(
+    available: bool, reason: Any, refused_in_scope: bool,
+) -> None:
+    models = bound_readiness("full")["details"]["models"]
+    models["capabilities"]["forecastops"].update(available=available, reasonCode=reason)
+    checks = []
+    gate._check_model_capabilities(models, refused_in_scope=refused_in_scope, checks=checks)
+    assert {c.name for c in checks if not c.ok} == {"runtime:model_capability:forecastops"}
+
+
+@pytest.mark.parametrize("profile", ["dev-admin", "core-ops"])
+@pytest.mark.parametrize("receipt,observed,eligible", [
+    (MISSING, 0, 0), (NOT_QUERIED, None, None), (COMPLETE, 3, 5),
+])
+def test_projection_checks_match_the_production_contract(
+    profile: str, receipt: Any, observed: Any, eligible: Any,
+) -> None:
+    from models.shared_ml.production_contracts import PRODUCTION_MODEL_CONTRACTS
+
+    readiness = receipt_readiness(profile, receipt=receipt, observed=observed, eligible=eligible)
+    capabilities = readiness["details"]["models"]["capabilities"]
+    for service in DISABLED_SERVICES:
+        contract = PRODUCTION_MODEL_CONTRACTS[service]
+        evidence = capabilities[service]["governedDisabledEvidence"]
+        assert capabilities[service]["reasonCode"] == evidence["reasonCode"] == (
+            contract.unavailable_reason
+        ) == "DATA_CONTRACT_NOT_MATURE"
+        assert evidence["sourceContract"] == contract.governed_disabled_binding.source_contract
+    # Actual composition error code, not a fabricated typed substitute.
+    capabilities["forecastops"]["reasonCode"] = "PRODUCTION_MODEL_REGISTRY_UNAVAILABLE"
+    assert gate_blockers(readiness, profile) == {}
+
+
 @pytest.mark.parametrize(
     "model_name", ["dealroom_avm", "heatzone_priority", "sitescore_propensity"]
 )
