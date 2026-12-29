@@ -3476,7 +3476,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             "T-BIDIR-B", progress_note=note_b, state=copy.deepcopy(ctx_a["state"])
         )
         task_a, branch_a = ctx_a["task_id"], ctx_a["branch"]
-        task_b, branch_b = ctx_b["task_id"], ctx_b["branch"]
+        task_b = ctx_b["task_id"]
         warning_a = self._exact_missing_branch_warning(task_a)
 
         review_id = "T-BIDIR-REVIEW"
