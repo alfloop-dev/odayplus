@@ -2076,6 +2076,9 @@ def round7_dir(tmp_path: Path) -> dict[str, Any]:
     files = {
         "caller.mjs": f"await import({imported});\n{resumed}",
         "vm-first.mjs": f'import vm from "node:vm";\n{vm_import}{resumed}',
+        "vm-argv.mjs": (
+            f'import vm from "node:vm";\nprocess.argv[1] = {json.dumps(str(link))};\n{vm_import}{resumed}'
+        ),
         "vm-again.mjs": f'import vm from "node:vm";\nawait import({imported});\n{vm_import}{resumed}',
         # The caller looks the link up by absolute path and names it in argv[1] before importing it.
         "lookup-caller.mjs": (
@@ -2145,15 +2148,22 @@ def test_round7_cli_modes(
     [
         pytest.param("./caller.mjs", None, id="plain-caller"),
         pytest.param("--no-async-stack-traces ./caller.mjs", None, id="no-async-stacks-caller"),
-        pytest.param("./vm-first.mjs", "vm_main_context_loader", id="vm-import"),
-        pytest.param("./vm-again.mjs", "vm_main_context_loader", id="vm-import-after-import"),
+        pytest.param("--no-warnings ./vm-first.mjs", "vm_main_context_loader", id="vm-import"),
         pytest.param(
-            "--no-async-stack-traces ./vm-again.mjs",
+            "--no-warnings ./vm-again.mjs", "vm_main_context_loader", id="vm-import-after-import"
+        ),
+        pytest.param(
+            "--no-warnings ./vm-argv.mjs", "vm_main_context_loader", id="vm-import-names-link-in-argv"
+        ),
+        pytest.param(
+            "--no-warnings --no-async-stack-traces ./vm-again.mjs",
             "vm_main_context_loader",
             id="no-async-stacks-vm-import-after-import",
         ),
         pytest.param(
-            "--import={link_url} ./vm-again.mjs", "vm_main_context_loader", id="preload-then-vm-import"
+            "--no-warnings --import={link_url} ./vm-again.mjs",
+            "vm_main_context_loader",
+            id="preload-then-vm-import",
         ),
         pytest.param("./lookup-caller.mjs {link}", None, id="caller-looks-link-up"),
         pytest.param(

@@ -1472,27 +1472,31 @@ function runCliIfResolvedAsEntry() {
  * Start the CLI only when this module is the process entry; an import leaves the caller alone.
  *
  * - Workers and eval/print/stdin code have no entry file.
- * - Node >= 22.18 states the entry in `import.meta.main`. It is false for a preload that is
- *   also the entry, because the module is evaluated once, so the entry resolution is watched.
- *   A `--require` preload can import this module after that resolution; Node's record, backed
- *   by argv[1] because `--entry-url` leaves no record, then shows it is the entry.
- * - Older versions have only that record.
+ * - `import.meta.main` (Node >= 22.18) really means "imported without a parent URL", which
+ *   `vm` code using the default loader also does. A record naming another file rules it out,
+ *   unless argv[1] is a URL naming this module: `--entry-url` leaves no record of its own.
+ * - It is false for a preload that is also the entry, because the module is evaluated once, so
+ *   the entry resolution is watched. A `--require` preload can import this module after that
+ *   resolution; the record and argv[1] together then show it is the entry.
+ * - Older versions have only the record.
  *
- * Known limit: before 22.18, `--experimental-default-type=module` and `--entry-url` skip that
- * record. argv[1] is then the only evidence, so code that rewrites it, changes directory or
- * looks this file up by absolute path before importing it cannot be told from a CLI start.
+ * Known limits: `--entry-url`, and `--experimental-default-type=module` before 22.18, leave no
+ * record. Before 22.18 argv[1] is then the only evidence, so code that rewrites it, changes
+ * directory or looks this file up by absolute path before importing it cannot be told from a
+ * CLI start. From 22.18 on, that is left only for `vm` code first importing this module there.
  */
 if (isMainThread && (process._eval === undefined || process._forceRepl)) {
+  const entryFile = nodeResolvedEntryFile();
+  const recorded = entryFile !== undefined && pathToFileURL(entryFile).href === SCRIPT_URL.href;
   if (import.meta.main) {
-    await runCli();
+    const namedByUrl = !path.isAbsolute(process.argv[1] ?? "") && argvNamesThisModule();
+    if (entryFile === undefined || recorded || namedByUrl) await runCli();
   } else {
     if (nodeModule.registerHooks) runCliIfResolvedAsEntry();
-    const entryFile = nodeResolvedEntryFile();
-    const recorded = entryFile && pathToFileURL(entryFile).href === SCRIPT_URL.href;
-    const isEntry =
-      import.meta.main === false
-        ? recorded && argvNamesThisModule()
-        : (entryFile ? recorded : argvNamesThisModule());
-    if (isEntry) runCliAfterEntryLoads();
+    const needsRecord = import.meta.main === false || entryFile !== undefined;
+    const needsArgv = import.meta.main === false || entryFile === undefined;
+    if ((recorded || !needsRecord) && (!needsArgv || argvNamesThisModule())) {
+      runCliAfterEntryLoads();
+    }
   }
 }
