@@ -398,10 +398,13 @@ def _remote_branch_names(timeout_seconds: float = 60.0) -> set[str] | None:
     """Every branch that exists on `origin`, or None when it cannot be read."""
     import subprocess
 
+    from common import ROOT as _root
     from github_bus import parse_remote_head_names, run_git_network_process
 
     try:
-        proc = run_git_network_process(["ls-remote", "--heads", "origin"], timeout_seconds=timeout_seconds)
+        proc = run_git_network_process(
+            ["-C", str(_root), "ls-remote", "--heads", "origin"], timeout_seconds=timeout_seconds
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     return set(parse_remote_head_names(proc.stdout or "")) if proc.returncode == 0 else None

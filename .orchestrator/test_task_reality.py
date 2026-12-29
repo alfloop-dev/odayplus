@@ -1155,6 +1155,10 @@ class DriverTests(unittest.TestCase):
     def setUp(self) -> None:
         import dispatch_engine
 
+        # Loaded here, not first inside a case that patches `common.ROOT`: it would
+        # keep that case's deleted directory as its own ROOT for all later ones.
+        import github_bus  # noqa: F401
+
         self.dispatch_engine = dispatch_engine
 
     def _local_repo_config(self) -> tuple[dict, str]:

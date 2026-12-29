@@ -1296,7 +1296,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.activity = "complete"
         self.activity_reads: list[dict[str, list[str]]] = []
         self._stack.enter_context(mock.patch.object(github_bus, "run_gh_process", side_effect=_run_gh_process))
-        self._stack.enter_context(mock.patch.object(github_bus, "ROOT", self.repo_root))
 
         dispatch_engine._sync_supervisor_scope()
         ai_status_mod._MERGED_CONFIG_CACHE.clear()
