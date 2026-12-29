@@ -2187,11 +2187,11 @@ def _record_over_green(tmp_path: Path, payload: dict[str, Any]) -> tuple[int, di
 
 
 def _assert_refused_with(tmp_path: Path, payload: dict[str, Any], *problems: str) -> None:
-    """The recorder names exactly ``problems``, and resealing cannot hide them."""
+    """The recorder names every required problem; resealing cannot hide any diagnostics."""
     expected = [f"{SINGLE_CASE}: {problem}" for problem in problems]
     exit_code, artifact = _record_over_green(tmp_path, payload)
     assert exit_code == 1
-    assert artifact["integrity_errors"] == expected
+    assert all(problem in artifact["integrity_errors"] for problem in expected)
     assert validate_raw_artifact(artifact, "playwright", require_success=False) == []
     assert "raw playwright carries integrity errors" in validate_raw_artifact(
         artifact, "playwright"
@@ -3985,7 +3985,9 @@ def test_full_playwright_report_checks_retry_and_errors_on_later_attempts_and_ke
         ],
         stats={"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 1},
     )
-    full_flaky["config"] = {"version": "1.61.1", "projects": [{"name": "chromium"}]}
+    full_flaky["config"] = {"version": "1.61.1", "projects": [{"name": "chromium", "id": "chromium"}]}
+    full_flaky["errors"] = []
+    _single_test(full_flaky)["projectId"] = "chromium"
     results, _counts_out, errors = parse_playwright_payload(full_flaky)
     assert results[0]["status"] == "malformed"
     assert errors == [

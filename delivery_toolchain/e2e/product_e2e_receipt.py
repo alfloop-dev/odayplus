@@ -805,7 +805,7 @@ def _playwright_attempt_error_errors(
     if isinstance(listed, list):
         for index, member in enumerate(listed):
             problems.extend(_playwright_error_shape_errors(member, f"errors[{index}]"))
-    if "error" in attempt:
+    if isinstance(attempt.get("error"), dict):
         problems.extend(_playwright_error_shape_errors(attempt["error"], "error"))
     if "error" not in attempt:
         if isinstance(listed, list) and listed:
@@ -958,7 +958,7 @@ def _playwright_configured_projects(
 ) -> tuple[dict[str, set[str]] | None, set[str], list[str]]:
     """Return ``({project_name: {declared_ids}}, {projects_with_explicit_id}, errors)``."""
     if "config" not in payload:
-        return None, set(), []
+        return None, set(), ["Playwright payload config is missing"] if full_report else []
     config = payload["config"]
     projects = config.get("projects") if isinstance(config, dict) else None
     if not isinstance(projects, list) or not all(
@@ -1279,6 +1279,8 @@ def parse_playwright_payload(
             if not isinstance(tests, list) or not tests:
                 errors.append(f"{normalized_file}::{title} has zero project results")
                 continue
+            if full_report and "ok" not in spec:
+                errors.append(f"{normalized_file}::{title}: spec ok is missing")
             errors.extend(
                 f"{normalized_file}::{title}: {item}"
                 for item in _playwright_spec_ok_errors(spec, tests)
@@ -1687,12 +1689,6 @@ def validate_raw_artifact(
         payload_results, payload_counts, payload_errors = parse_playwright_payload(
             payload, expected_project=project
         )
-        if not _json_exactly_equal(results, payload_results):
-            errors.append(f"{label} results do not exactly match parsed payload")
-        if not _json_exactly_equal(counts, payload_counts):
-            errors.append(f"{label} counts do not exactly match parsed payload")
-        if not _json_exactly_equal(integrity_errors, payload_errors):
-            errors.append(f"{label} integrity_errors do not exactly match parsed payload")
         if "native_verification" in artifact:
             native_errors = validate_native_verification(
                 artifact["native_verification"],
@@ -1710,6 +1706,7 @@ def validate_raw_artifact(
             payload,
             expected_source=source,
         )
+    if expected_runner in {"playwright", "pytest"}:
         if not _json_exactly_equal(results, payload_results):
             errors.append(f"{label} results do not exactly match parsed payload")
         if not _json_exactly_equal(counts, payload_counts):
