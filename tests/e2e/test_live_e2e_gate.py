@@ -11,11 +11,14 @@ import importlib.util
 import json
 import subprocess
 import sys
+from collections.abc import Callable
+from contextlib import contextmanager
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -847,34 +850,117 @@ def test_report_never_contains_the_transport_token() -> None:
     assert report["inputs"]["api_transport_credential_configured"] is True
 
 
-class _CapturingOpener:
-    def __init__(self, sink: list[Any]) -> None:
-        self.sink = sink
+def build_urllib_response(request: Any, resp: Any) -> Any:
+    """Build a raw ``urllib`` HTTP response for fake HTTP(S) wire handlers."""
+    import http
+    import io
+    import urllib.response
+    from email.message import Message
 
-    def open(self, request: Any, timeout: float) -> Any:
-        self.sink.append(request)
+    headers = Message()
+    location = getattr(resp, "location", "") or ""
+    if location:
+        headers["Location"] = location
+    for key, value in (getattr(resp, "headers", None) or {}).items():
+        headers[key] = value
+    for name, value in (getattr(resp, "cookies", None) or {}).items():
+        headers.add_header("Set-Cookie", f"{name}={value}; Path=/; HttpOnly")
+    raw = json.dumps(resp.payload).encode("utf-8") if resp.payload else b""
+    try:
+        phrase = http.HTTPStatus(resp.status).phrase
+    except ValueError:
+        phrase = "OK" if 200 <= resp.status < 300 else "Error"
+    wrapped = urllib.response.addinfourl(
+        io.BytesIO(raw), headers, request.full_url, code=resp.status
+    )
+    wrapped.msg = phrase
+    return wrapped
 
-        class _Response:
-            status = 200
-            headers: dict[str, str] = {}
 
-            def read(self) -> bytes:
-                return b"{}"
+class UrllibWireTransport:
+    """Shared network-only urllib wire replacing HTTP(S) handlers and ``urlopen``.
 
-            def __enter__(self) -> Any:
-                return self
+    Routes both ``urllib.request.build_opener`` and ``urllib.request.urlopen``
+    through a real ``OpenerDirector`` with fake HTTP(S) handlers and an empty
+    ``ProxyHandler``, so production redirect handlers always execute and the
+    module-level ``urllib.request._opener`` cache is never read or mutated.
+    """
 
-            def __exit__(self, *exc: Any) -> None:
-                return None
+    def __init__(
+        self,
+        sender: Callable[[Any], Any],
+        *,
+        real_build_opener: Any = None,
+    ) -> None:
+        self._sender = sender
+        self._real_build_opener = real_build_opener or gate.urllib.request.build_opener
+        self.handler_calls: list[tuple[Any, ...]] = []
 
-        return _Response()
+    def build_opener(self, *handlers: Any) -> Any:
+        self.handler_calls.append(handlers)
+        transport = self
+
+        class _FakeHTTPHandler(gate.urllib.request.HTTPHandler):
+            def http_open(self, req: Any) -> Any:
+                return transport._sender(req)
+
+        class _FakeHTTPSHandler(gate.urllib.request.HTTPSHandler):
+            def https_open(self, req: Any) -> Any:
+                return transport._sender(req)
+
+        return self._real_build_opener(
+            *handlers,
+            _FakeHTTPHandler(),
+            _FakeHTTPSHandler(),
+            gate.urllib.request.ProxyHandler({}),
+        )
+
+    def urlopen(
+        self,
+        request: Any,
+        data: Any = None,
+        timeout: Any = None,
+        **_kwargs: Any,
+    ) -> Any:
+        opener = self.build_opener()
+        if timeout is None:
+            return opener.open(request, data)
+        return opener.open(request, data, timeout)
+
+    @contextmanager
+    def patch_urllib(self) -> Any:
+        orig_opener = gate.urllib.request._opener
+        prev_real = self._real_build_opener
+        self._real_build_opener = gate.urllib.request.build_opener
+        try:
+            with (
+                patch.object(gate.urllib.request, "urlopen", side_effect=self.urlopen),
+                patch.object(gate.urllib.request, "build_opener", side_effect=self.build_opener),
+            ):
+                yield self
+        finally:
+            self._real_build_opener = prev_real
+            gate.urllib.request._opener = orig_opener
+
+    def install(self, stack: Any) -> Any:
+        return stack.enter_context(self.patch_urllib())
+
+    def install_monkeypatch(self, monkeypatch: pytest.MonkeyPatch) -> UrllibWireTransport:
+        monkeypatch.setattr(self, "_real_build_opener", gate.urllib.request.build_opener)
+        monkeypatch.setattr(gate.urllib.request, "_opener", gate.urllib.request._opener)
+        monkeypatch.setattr(gate.urllib.request, "urlopen", self.urlopen)
+        monkeypatch.setattr(gate.urllib.request, "build_opener", self.build_opener)
+        return self
 
 
 def _capture_requests(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     sink: list[Any] = []
-    monkeypatch.setattr(
-        gate.urllib.request, "build_opener", lambda *handlers: _CapturingOpener(sink)
-    )
+
+    def send(request: Any) -> Any:
+        sink.append(request)
+        return build_urllib_response(request, response(200, {}))
+
+    UrllibWireTransport(send).install_monkeypatch(monkeypatch)
     return sink
 
 
@@ -940,35 +1026,16 @@ def test_web_client_never_receives_the_api_transport_token(
     assert "authorization" not in headers
 
 
-class _RedirectingWebOpener:
-    """urllib opener double: /operator redirects, any other path answers 200."""
-
-    def __init__(self, sink: list[Any], location: str) -> None:
-        self.sink = sink
-        self.location = location
-
-    def open(self, request: Any, timeout: float) -> Any:
-        import io
-        import urllib.error
-        from email.message import Message
-
-        self.sink.append(request)
-        if gate.urllib.parse.urlsplit(request.full_url).path == "/operator":
-            headers = Message()
-            headers["Location"] = self.location
-            raise urllib.error.HTTPError(
-                request.full_url, 302, "Found", headers, io.BytesIO(b"")
-            )
-        return _CapturingOpener([]).open(request, timeout)
-
-
 def _capture_web_login(monkeypatch: pytest.MonkeyPatch, location: str) -> list[Any]:
     sink: list[Any] = []
-    monkeypatch.setattr(
-        gate.urllib.request,
-        "build_opener",
-        lambda *handlers: _RedirectingWebOpener(sink, location),
-    )
+    _QueuedWebTransport(
+        sink,
+        {
+            "/operator": [response(302, location=location)],
+            LOGIN_LANDING: [response(200)],
+        },
+        expected_origin=WEB_URL,
+    ).install_monkeypatch(monkeypatch)
     return sink
 
 
@@ -1477,10 +1544,10 @@ def test_web_operator_route_served_without_login_redirect_blocks(status: int) ->
 class _QueuedWebTransport:
     """Network-only urllib transport returning queued raw HTTP responses.
 
-    Replaces only HTTP(S) wire handlers inside ``urllib.request.build_opener``
-    so Python's real ``OpenerDirector``, ``HTTPErrorProcessor``, and the
-    production redirect handlers (``_NoRedirect``, ``_SameOriginRedirect``)
-    process every 3xx/4xx/5xx response.
+    Delegates HTTP(S) wire interception to :class:`UrllibWireTransport` so
+    Python's real ``OpenerDirector``, ``HTTPErrorProcessor``, and production
+    redirect handlers (``_NoRedirect``, ``_SameOriginRedirect``) process every
+    3xx/4xx/5xx response and ``urllib.request.urlopen`` is always intercepted.
     """
 
     def __init__(
@@ -1496,35 +1563,21 @@ class _QueuedWebTransport:
         self.routes = {key: list(values) for key, values in routes.items()}
         self.forbidden_origin = forbidden_origin.rstrip("/")
         self.expected_origin = expected_origin.rstrip("/")
-        self._real_build_opener = real_build_opener or gate.urllib.request.build_opener
-        self.handler_calls: list[tuple[Any, ...]] = []
+        self.wire = UrllibWireTransport(self._send, real_build_opener=real_build_opener)
         self.exchanges: list[tuple[str, str, int, str]] = []
 
-    def build_opener(self, *handlers: Any) -> Any:
-        self.handler_calls.append(handlers)
-        transport = self
+    @property
+    def handler_calls(self) -> list[tuple[Any, ...]]:
+        return self.wire.handler_calls
 
-        class _FakeHTTPHandler(gate.urllib.request.HTTPHandler):
-            def http_open(self, req: Any) -> Any:
-                return transport._send(req)
+    def patch_urllib(self) -> Any:
+        return self.wire.patch_urllib()
 
-        class _FakeHTTPSHandler(gate.urllib.request.HTTPSHandler):
-            def https_open(self, req: Any) -> Any:
-                return transport._send(req)
-
-        return self._real_build_opener(
-            *handlers,
-            _FakeHTTPHandler(),
-            _FakeHTTPSHandler(),
-            gate.urllib.request.ProxyHandler({}),
-        )
+    def install_monkeypatch(self, monkeypatch: pytest.MonkeyPatch) -> _QueuedWebTransport:
+        self.wire.install_monkeypatch(monkeypatch)
+        return self
 
     def _send(self, request: Any) -> Any:
-        import http
-        import io
-        import urllib.response
-        from email.message import Message
-
         self.sink.append(request)
         if self.forbidden_origin and request.full_url.startswith(self.forbidden_origin):
             raise AssertionError(f"unexpected direct-service request: {request.full_url}")
@@ -1539,22 +1592,10 @@ class _QueuedWebTransport:
         item = queue.pop(0) if len(queue) > 1 else queue[0]
         if isinstance(item, Exception):
             raise item
-        headers = Message()
-        if item.location:
-            headers["Location"] = item.location
-        raw = json.dumps(item.payload).encode("utf-8") if item.payload else b""
         self.exchanges.append(
             (request.get_method().upper(), request.full_url, item.status, item.location)
         )
-        try:
-            phrase = http.HTTPStatus(item.status).phrase
-        except ValueError:
-            phrase = "OK" if 200 <= item.status < 300 else "Error"
-        resp = urllib.response.addinfourl(
-            io.BytesIO(raw), headers, request.full_url, code=item.status
-        )
-        resp.msg = phrase
-        return resp
+        return build_urllib_response(request, item)
 
 
 def _staging_public_origin_clients(direct_web_uri: str) -> tuple[Any, Any, Any]:
@@ -1610,8 +1651,7 @@ def test_staging_public_origin_502_blocks_without_retry_or_direct_fallback(
         forbidden_origin=direct_web_uri,
         expected_origin=public_origin,
         real_build_opener=real_build_opener,
-    )
-    monkeypatch.setattr(gate.urllib.request, "build_opener", transport.build_opener)
+    ).install_monkeypatch(monkeypatch)
 
     checks: list[Any] = []
     gate._check_web_login(http=web_client, web_url=cfg.web_url, checks=checks)
@@ -1790,8 +1830,7 @@ def test_staging_public_origin_307_login_landing_positive_and_negative_contrasts
         forbidden_origin=direct_web_uri,
         expected_origin=public_origin,
         real_build_opener=real_build_opener,
-    )
-    monkeypatch.setattr(gate.urllib.request, "build_opener", transport.build_opener)
+    ).install_monkeypatch(monkeypatch)
 
     checks: list[Any] = []
     gate._check_web_login(http=web_client, web_url=cfg.web_url, checks=checks)
@@ -1846,8 +1885,7 @@ def test_staging_public_origin_real_opener_runs_production_redirect_handlers(
             expected_origin=public_origin,
             real_build_opener=real_build_opener,
         )
-        with monkeypatch.context() as mp:
-            mp.setattr(gate.urllib.request, "build_opener", transport.build_opener)
+        with transport.patch_urllib():
             result = fn()
         return result, transport
 
@@ -1909,6 +1947,80 @@ def test_staging_public_origin_real_opener_runs_production_redirect_handlers(
     assert t_mutated.exchanges == [
         ("GET", f"{public_origin}/operator", 307, f"{public_origin}{LOGIN_LANDING}"),
         ("GET", f"{public_origin}{LOGIN_LANDING}", 200, ""),
+    ]
+
+
+@pytest.mark.parametrize("opener_mode", ["populated", "empty"])
+def test_wire_transport_intercepts_direct_urlopen_and_preserves_global_opener(
+    monkeypatch: pytest.MonkeyPatch,
+    opener_mode: str,
+) -> None:
+    from product_ops.deployment import staging_lifecycle as lifecycle
+
+    public_origin = lifecycle.STAGING_WEB_PUBLIC_ORIGIN
+
+    class _SentinelOpener:
+        def open(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("cached global _opener must never be called")
+
+    sentinel: Any = _SentinelOpener() if opener_mode == "populated" else None
+    monkeypatch.setattr(gate.urllib.request, "_opener", sentinel)
+    orig_urlopen = gate.urllib.request.urlopen
+    orig_build_opener = gate.urllib.request.build_opener
+
+    routes = {
+        "/operator": [response(307, location=f"{public_origin}{LOGIN_LANDING}")],
+        LOGIN_LANDING: [response(200)],
+    }
+
+    # Normal exit: direct urlopen uses the wire transport and default redirect handler.
+    sent: list[Any] = []
+    transport = _QueuedWebTransport(sent, routes, expected_origin=public_origin)
+    with transport.patch_urllib():
+        with gate.urllib.request.urlopen(f"{public_origin}/operator", timeout=1.0) as resp:
+            assert resp.status == 200
+        assert gate.urllib.request._opener is sentinel
+    assert gate.urllib.request._opener is sentinel
+    assert gate.urllib.request.urlopen is orig_urlopen
+    assert gate.urllib.request.build_opener is orig_build_opener
+    assert transport.exchanges == [
+        ("GET", f"{public_origin}/operator", 307, f"{public_origin}{LOGIN_LANDING}"),
+        ("GET", f"{public_origin}{LOGIN_LANDING}", 200, ""),
+    ]
+
+    # Exception exit: global _opener, urlopen, and build_opener are all restored.
+    sent_err: list[Any] = []
+    transport_err = _QueuedWebTransport(sent_err, routes, expected_origin=public_origin)
+    with pytest.raises(RuntimeError, match="wire boom"):
+        with transport_err.patch_urllib():
+            with gate.urllib.request.urlopen(f"{public_origin}/operator", timeout=1.0) as resp:
+                assert resp.status == 200
+            assert gate.urllib.request._opener is sentinel
+            raise RuntimeError("wire boom")
+    assert gate.urllib.request._opener is sentinel
+    assert gate.urllib.request.urlopen is orig_urlopen
+    assert gate.urllib.request.build_opener is orig_build_opener
+
+
+def test_capture_web_login_runs_real_production_no_redirect_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = _capture_web_login(monkeypatch, f"{WEB_URL}{LOGIN_LANDING}")
+    monkeypatch.setattr(
+        gate._NoRedirect,
+        "redirect_request",
+        gate.urllib.request.HTTPRedirectHandler.redirect_request,
+    )
+    checks: list[Any] = []
+
+    gate._check_web_login(http=_transport_web_client(), web_url=WEB_URL, checks=checks)
+
+    assert len(checks) == 1
+    assert checks[0].ok is False
+    assert checks[0].detail == "operator status=200 (expected redirect to /login)"
+    assert [req.full_url for req in sent] == [
+        f"{WEB_URL}/operator",
+        f"{WEB_URL}{LOGIN_LANDING}",
     ]
 
 

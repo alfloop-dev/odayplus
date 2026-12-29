@@ -43,11 +43,79 @@ uv run python delivery_toolchain/e2e/check_chromium_prerequisites.py
 ```bash
 export ODP_VISUAL_AUDIT_USERNAME="<帳號>"
 export ODP_VISUAL_AUDIT_PASSWORD="<密碼>"
+export EXPECTED_SHA="<40碼小寫commit-sha>"
+export BASE_URL="https://console-staging.oday-plus.com.tw"
 
-# 1. 擷取原始稽核 JSON 與全寬度截圖（Staging 一律使用受治理公開 Web 入口）
+# 0. 擷取前必做：先確認環境獨占與帳號全可讀範圍均為虛構資料，再透過同源唯讀
+#    GET /api/v1/platform/release-identity 核對 API/Web 實際執行版本。
+#    --expected-sha 只是候選輸入；capture_visual_audit.mjs 在 release-identity
+#    失敗或不符時仍會繼續探索可讀案件與截圖，收據腳本只會事後拒絕。
+#    此步驟不將憑證或 cookie 寫入磁碟，也不跟隨跨來源導向；HTTP 非 200、版本未知或不符立即停止。
+uv run python - <<'PY'
+import http.cookiejar, json, os, re, sys, urllib.error, urllib.request
+
+base = os.environ["BASE_URL"].rstrip("/")
+expected = os.environ["EXPECTED_SHA"].strip()
+if not re.fullmatch(r"[0-9a-f]{40}", expected):
+    sys.exit("STOP: EXPECTED_SHA 必須為 40 碼小寫 hex")
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+opener = urllib.request.build_opener(
+    _NoRedirect,
+    urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+)
+
+def req(method: str, path: str, body=None, origin: str = ""):
+    headers = {"Accept": "application/json"}
+    if origin:
+        headers["Origin"] = origin
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+    try:
+        with opener.open(request, timeout=30) as resp:
+            raw = resp.read()
+            return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError:
+            payload = {}
+        return exc.code, payload
+
+login_status, _ = req(
+    "POST",
+    "/login",
+    {"username": os.environ["ODP_VISUAL_AUDIT_USERNAME"], "password": os.environ["ODP_VISUAL_AUDIT_PASSWORD"]},
+    origin=base,
+)
+if login_status != 200:
+    sys.exit(f"STOP: 同源登入失敗 (HTTP {login_status})")
+try:
+    status, payload = req("GET", "/api/v1/platform/release-identity")
+finally:
+    req("POST", "/auth/logout", origin=base)
+
+api_sha = payload.get("release_sha") if isinstance(payload, dict) else None
+web_sha = payload.get("web_release_sha") if isinstance(payload, dict) else None
+if status != 200 or api_sha != expected or web_sha != expected:
+    sys.exit(
+        f"STOP: release-identity 未符合核准候選 "
+        f"(status={status}, api_sha={api_sha!r}, web_sha={web_sha!r}, expected={expected!r})"
+    )
+print("OK: API/Web release-identity 均等於核准候選")
+PY
+
+# 1. 步驟 0 通過後才擷取原始稽核 JSON 與全寬度截圖（Staging 一律使用受治理公開 Web 入口）
 node delivery_toolchain/e2e/capture_visual_audit.mjs \
-  --base-url "https://console-staging.oday-plus.com.tw" \
-  --expected-sha "<40碼小寫commit-sha>" \
+  --base-url "${BASE_URL}" \
+  --expected-sha "${EXPECTED_SHA}" \
   --output-dir "<輸出目錄>" \
   --environment "staging"
 
@@ -97,7 +165,8 @@ uv run python delivery_toolchain/e2e/build_visual_approval_receipt.py \
 ## 正式入口、候選版本、環境獨占與未驗證部署之證據界線
 
 - **正式公開 Web 入口與 API 入口界線**：Staging 正式視覺收證（`capture_visual_audit.mjs --base-url`）與 `live_e2e_gate` 的 Web 登入／密碼流程（`web_url`）一律使用受治理的公開 Web 網域 `https://console-staging.oday-plus.com.tw`（`STAGING_WEB_PUBLIC_ORIGIN`）；`live_e2e_gate` 的正式 API 請求（`api_url`）仍使用私有 Cloud Run API 端點 `staging_api_uri`（攜帶 `X-Serverless-Authorization`）。**不得**以直接 Cloud Run Web 服務網址（`staging_web_uri`，`https://stg-*.a.run.app`）代替公開 Web 入口或作為 fallback，也不得混用 Web 與 API 入口。直接服務回 `307` 不代表公開網域的登入導向與落地頁面正常，也不得將直接服務網址傳給正式視覺收證。
-- **候選版本與同版對照**：執行擷取時 `--expected-sha` 須等於當次核准候選的 40 碼 SHA，收證結果須同時滿足 `release_identity.status == 200`、`api_release_sha == web_release_sha == expected_release_sha` 及 `production_fixture_count == 0`。`DEV-FIX-EE3D05FD80DCDF99` 同版查證基準：`origin/dev`（`df3b4c1f793daf566d8ef57a86f08b9eced39587`）對照 R6 發布分支 `a2406047910ea94f8b9ba32d33dcbdf895c7b9b2`（候選 `d00527660d7ad229597396ea8b34fb2b12fb578a`），`product_ops/deployment/staging_lifecycle.py`、`delivery_toolchain/e2e/check_live_e2e_gate.py`、`delivery_toolchain/e2e/capture_visual_audit.mjs`、`delivery_toolchain/e2e/build_visual_approval_receipt.py` 與本手冊皆無程式碼差異。
+- **候選版本與同版對照**：執行擷取前必須先完成上述「步驟 0」的同源唯讀 `GET /api/v1/platform/release-identity` 核對，確認 HTTP `200` 且 `release_sha`（API）與 `web_release_sha`（Web）皆等於當次核准候選的 40 碼小寫 SHA；版本未知、HTTP 非 `200` 或任一側不符時立即停止，**不得**繼續執行 `capture_visual_audit.mjs`（避免 `--expected-sha` 僅為候選輸入卻仍探索可讀案件與寫出截圖）。正式收證結果亦須同時滿足 `release_identity.status == 200`、`api_release_sha == web_release_sha == expected_release_sha` 及 `production_fixture_count == 0`。`DEV-FIX-EE3D05FD80DCDF99` 同版查證基準：最初對照 `origin/dev`（`df3b4c1f793daf566d8ef57a86f08b9eced39587`）與 R6 發布分支 `a2406047910ea94f8b9ba32d33dcbdf895c7b9b2`（候選 `d00527660d7ad229597396ea8b34fb2b12fb578a`），`product_ops/deployment/staging_lifecycle.py`、`delivery_toolchain/e2e/check_live_e2e_gate.py`、`delivery_toolchain/e2e/capture_visual_audit.mjs`、`delivery_toolchain/e2e/build_visual_approval_receipt.py` 與本手冊皆無程式碼差異；併入 `origin/dev` `68d7134da1fe`（含 PR `#2262`）後，僅 `check_live_e2e_gate.py` 有 worker backlog drain 調整，Web 登入驗證（`_check_web_login`、`UrllibHttpClient`）與其餘三個正式入口皆無差異。
+- **F11 Package 10 逐區差異對照基準**：完成版本核對與擷取後，視覺比對須對照既有 [package10-region-diff.md](../evidence/completion/ODP-P10-REMOTE-VISUAL-APPROVAL-001/package10-region-diff.md)（repo 路徑 `docs/evidence/completion/ODP-P10-REMOTE-VISUAL-APPROVAL-001/package10-region-diff.md`），按**同路由**（7 條 `REQUIRED_VISUAL_ROUTES`）與**同寬度**（`390`、`1024`、`1440`）逐區對照；若擷取來自未驗證環境，該差異表對照結果仍僅屬準備性觀測草稿，**不得**代替原卡 `ODP-P10-REMOTE-VISUAL-APPROVAL-001` 的正式 `F11` 視覺核准、`VDC-005` 或 staging admission 通過證據。
 - **環境獨占、可讀資料範圍與安全執行前提**：遠端收證（含保留期內的準備性觀測）前必須同時確認：
   1. **環境獨占**：目標環境沒有其他收證、部署、流量切換或資料異動，由單一收證者獨占執行；
   2. **可讀範圍全為虛構資料**：僅使用既有受控非管理員（非 `platform_admin`）帳號並透過 `ODP_VISUAL_AUDIT_USERNAME`、`ODP_VISUAL_AUDIT_PASSWORD` 安全注入，且須事前確認該帳號的**全部可讀範圍僅含虛構／合成測試資料**。因 `capture_visual_audit.mjs` 會查詢唯讀 intake 清單端點（探索可讀案件）並寫出整頁 PNG 截圖，僅「禁止寫入真實資料」與「禁止提交含個資截圖」**不足以**滿足資料限制；
