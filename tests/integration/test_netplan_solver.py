@@ -46,6 +46,9 @@ from shared.governance import (
     InMemoryDecisionPolicyRepository,
     default_netplan_disclosure_policy,
 )
+from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+from shared.infrastructure.persistence.engine import SqliteEngine
+from shared.infrastructure.persistence.repositories import DurableNetPlanRepository
 from solver.netplan import (
     NETPLAN_POLICY_VERSION,
     STATUS_FEASIBLE,
@@ -63,6 +66,18 @@ from tests.integration._operation_flag_fixtures import (
     NETPLAN_MOVE_EXIT_FLAG,
     enable_operation_flag,
     new_operation_flags,
+)
+from tests.integration.test_native_avm_netplan_request_owner import (
+    STORE as OWNED_STORE,
+)
+from tests.integration.test_native_avm_netplan_request_owner import (
+    TENANT as OWNER_TENANT,
+)
+from tests.integration.test_native_avm_netplan_request_owner import (
+    case as native_owner,  # noqa: F401  -- pytest fixture
+)
+from tests.integration.test_native_avm_netplan_request_owner import (
+    headers as owner_headers,
 )
 
 MOMENT = datetime(2026, 6, 28, 9, 0, tzinfo=UTC)
@@ -2100,3 +2115,195 @@ def test_multiperiod_problem_hash_and_result_validation() -> None:
         solve_result=solved,
         alternative_limit=1,
     ) == ()
+
+
+PERIOD_CAPS = (
+    "max_budget_by_period",
+    "max_construction_days_by_period",
+    "max_equipment_units_by_period",
+    "max_labour_headcount_by_period",
+)
+
+
+def _as_persisted_without(obj, *fields: str):
+    """``obj`` as a process that did not have ``fields`` yet pickled it.
+
+    The keys are absent from the instance state, not blanked, so the document
+    store writes the same bytes shape the earlier release wrote.
+    """
+    shadow = object.__new__(type(obj))
+    shadow.__dict__.update({k: v for k, v in obj.__dict__.items() if k not in fields})
+    return shadow
+
+
+def _with_historical_constraints(scenario, *fields: str):
+    return replace(
+        scenario, constraints=_as_persisted_without(scenario.constraints, *fields)
+    )
+
+
+def _draft(scenario_id: str, constraints: NetPlanConstraints, *, tenant_id=NETPLAN_TENANT_ID):
+    return NetPlanService(repository=InMemoryNetPlanRepository()).create_scenario(
+        tenant_id=tenant_id,
+        scenario_name=scenario_id,
+        planning_horizon="2026Q3",
+        existing_stores=_stores(),
+        candidate_sites=_sites(),
+        constraints=constraints,
+        scenario_id=scenario_id,
+        correlation_id=f"corr-{scenario_id}",
+        created_at=MOMENT,
+    )
+
+
+def test_mixed_historical_and_current_scenarios_all_read_back_through_the_api(tmp_path) -> None:
+    all_caps = {
+        "max_budget_by_period": {"2026Q3": 400_000.0},
+        "max_construction_days_by_period": {"2026Q3": 40.0},
+        "max_equipment_units_by_period": {"2026Q3": 6.0},
+        "max_labour_headcount_by_period": {"2026Q3": 8.0},
+    }
+    source = InMemoryNetPlanRepository()
+    service = NetPlanService(repository=source)
+    source.save_scenario(_draft("solved-before-caps", _constraints()))
+    solve = service.solve("solved-before-caps")
+    assert solve.result.alternatives
+
+    # The same scenarios as current code writes them: the expected read-back.
+    current = {
+        "draft-before-caps": _draft("draft-before-caps", _constraints()),
+        "solved-before-caps": source.get_scenario("solved-before-caps"),
+        "partly-missing-caps": _draft(
+            "partly-missing-caps",
+            _constraints(max_budget_by_period=all_caps["max_budget_by_period"]),
+        ),
+        "current-single-period": _draft("current-single-period", _constraints()),
+        "current-with-caps": _draft("current-with-caps", _constraints(**all_caps)),
+    }
+    path = str(tmp_path / "netplan.sqlite3")
+    engine = SqliteEngine(path)
+    writer = DurableNetPlanRepository(SqliteDocumentStore(engine))
+    writer.save_scenario(
+        _with_historical_constraints(
+            current["draft-before-caps"], "enforce_multiperiod_sequencing", *PERIOD_CAPS
+        )
+    )
+    writer.save_scenario(
+        _with_historical_constraints(
+            current["solved-before-caps"], "enforce_multiperiod_sequencing", *PERIOD_CAPS
+        )
+    )
+    writer.save_scenario(
+        _with_historical_constraints(current["partly-missing-caps"], *PERIOD_CAPS[1:])
+    )
+    writer.save_scenario(current["current-single-period"])
+    writer.save_scenario(current["current-with-caps"])
+    # The oldest solves also predate execution metadata and the constraint
+    # classes on each alternative; the detail route serializes both.
+    classes = ("modelled_constraint_classes", "unmodelled_constraint_classes")
+    writer.save_solve(
+        _as_persisted_without(
+            replace(
+                solve,
+                result=replace(
+                    solve.result,
+                    alternatives=tuple(
+                        _as_persisted_without(item, *classes, "is_multiperiod")
+                        for item in solve.result.alternatives
+                    ),
+                ),
+            ),
+            "execution_metadata",
+        )
+    )
+    engine.close()
+
+    engine = SqliteEngine(path)
+    try:
+        repository = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        app = create_app(netplan_repository=repository)
+        client = TestClient(app, headers=auth_headers(Role.EXECUTIVE))
+
+        listed = client.get("/api/v1/netplan/scenarios")
+        assert listed.status_code == 200, listed.text
+        assert listed.json()["count"] == len(current)
+        assert listed.json()["items"] == [item.to_dict() for item in current.values()]
+
+        details = {}
+        for scenario_id, expected in current.items():
+            response = client.get(f"/api/v1/netplan/scenarios/{scenario_id}")
+            assert response.status_code == 200, response.text
+            details[scenario_id] = response.json()
+            assert expected.to_dict().items() <= details[scenario_id].items()
+        for name, caps in all_caps.items():
+            assert details["current-with-caps"]["constraints"][name] == caps
+
+        # Nothing is inferred for what the old solve never recorded: the solve
+        # stays current, and an undeclared alternative still cannot be approved.
+        restored = details["solved-before-caps"]["solve"]
+        assert restored["execution_metadata"] == {}
+        assert restored["problem_hash"] == solve.problem_hash
+        assert restored["is_stale"] is False
+        assert [item["modelled_constraint_classes"] for item in restored["result"]["alternatives"]] == (
+            [[]] * len(solve.result.alternatives)
+        )
+        with pytest.raises(NetPlanApprovalError, match="declares neither modelled nor unmodelled"):
+            NetPlanService(repository=repository)._require_disclosed_classes(
+                repository.get_scenario("solved-before-caps"),
+                repository.get_solve("solved-before-caps"),
+                selected_candidate_id="solved-before-caps:alternative:1",
+            )
+
+        assert client.get("/api/v1/netplan/scenarios/unknown").status_code == 404
+        anonymous = TestClient(app)
+        assert anonymous.get("/api/v1/netplan/scenarios").status_code in {401, 403}
+        assert (
+            anonymous.get("/api/v1/netplan/scenarios/draft-before-caps").status_code
+            in {401, 403}
+        )
+    finally:
+        engine.close()
+
+
+def test_historical_scenarios_stay_inside_their_tenant_and_object_scope(native_owner) -> None:  # noqa: F811
+    def owned(scenario_id: str, tenant_id: str):
+        scenario = _draft(scenario_id, _constraints(), tenant_id=tenant_id)
+        return replace(
+            scenario,
+            options_by_entity={
+                OWNED_STORE: tuple(
+                    replace(option, entity_id=OWNED_STORE)
+                    for option in scenario.options_by_entity["store-001"]
+                )
+            },
+        )
+
+    current = owned("owner-current", OWNER_TENANT)
+    historical = owned("owner-historical", OWNER_TENANT)
+    foreign = owned("foreign-historical", "foreign-tenant")
+    native_owner.netplan(OWNER_TENANT).save_scenario(
+        _with_historical_constraints(historical, *PERIOD_CAPS)
+    )
+    native_owner.netplan(OWNER_TENANT).save_scenario(current)
+    native_owner.netplan("foreign-tenant").save_scenario(
+        _with_historical_constraints(foreign, *PERIOD_CAPS)
+    )
+
+    path = "/api/v1/netplan/scenarios"
+    get = native_owner.client.get
+    listed = get(path, headers=owner_headers())
+    assert listed.status_code == 200, listed.text
+    assert listed.json() == {"items": [historical.to_dict(), current.to_dict()], "count": 2}
+    for scenario in (historical, current):
+        detail = get(f"{path}/{scenario.scenario_id}", headers=owner_headers())
+        assert detail.status_code == 200, detail.text
+        assert scenario.to_dict().items() <= detail.json().items()
+
+    assert get(f"{path}/foreign-historical", headers=owner_headers()).status_code == 404
+    assert get(f"{path}/unknown", headers=owner_headers()).status_code == 404
+    for actor, status in (("foreign", 404), ("outside", 404), ("viewer", 403)):
+        refused = get(f"{path}/owner-historical", headers=owner_headers(actor))
+        assert refused.status_code == status, refused.text
+    assert get(path, headers=owner_headers("outside")).json() == {"items": [], "count": 0}
+    assert get(path, headers=owner_headers("viewer")).status_code == 403
+    assert get(path).status_code == 401

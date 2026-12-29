@@ -35,6 +35,9 @@ from shared.governance import (
     InMemoryDecisionPolicyRepository,
     default_netplan_disclosure_policy,
 )
+from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+from shared.infrastructure.persistence.engine import SqliteEngine
+from shared.infrastructure.persistence.repositories import DurableNetPlanRepository
 from solver.netplan import (
     BUSINESS_UAT_VERIFIED,
     FixedManagementApprovalReceiptVerifier,
@@ -5178,3 +5181,141 @@ def test_multiperiod_period_key_delimiter_rejected_and_at_in_entity_id_preserved
     ) == (
         ("A@P", "KEEP"),
     )
+
+
+_PERIOD_CAPS = {
+    "max_budget_by_period": {"2026Q4": 100_000.0, "2027Q1": 50_000.0},
+    "max_construction_days_by_period": {"2026Q4": 10.0, "2027Q1": 10.0},
+    "max_equipment_units_by_period": {"2026Q4": 5.0, "2027Q1": 5.0},
+    "max_labour_headcount_by_period": {"2026Q4": 5.0, "2027Q1": 5.0},
+}
+
+
+def _reloaded_without(tmp_path, scenario: NetPlanScenario, *fields: str):
+    """Persist ``scenario`` as a release without ``fields`` did, then reopen it."""
+    state = {k: v for k, v in scenario.constraints.__dict__.items() if k not in fields}
+    historical = object.__new__(NetPlanConstraints)
+    historical.__dict__.update(state)
+    path = str(tmp_path / "netplan.sqlite3")
+    engine = SqliteEngine(path)
+    DurableNetPlanRepository(SqliteDocumentStore(engine)).save_scenario(
+        replace(scenario, constraints=historical)
+    )
+    engine.close()
+    return SqliteEngine(path)
+
+
+def _capped_options():
+    return {
+        "store-a": tuple(
+            ActionOption(
+                "store-a",
+                action,
+                margin,
+                cost,
+                0.1,
+                construction_days=days,
+                equipment_units=1.0,
+                labour_headcount=1.0,
+                period_key=period,
+                source_snapshot_ids=("store-a-live",),
+            )
+            for period in ("2026Q4", "2027Q1")
+            for action, margin, cost, days in (
+                (NetworkAction.KEEP, 100_000.0, 0.0, 0.0),
+                (NetworkAction.IMPROVE, 180_000.0, 60_000.0, 8.0),
+            )
+        )
+    }
+
+
+def test_single_period_constraints_saved_before_period_caps_keep_their_hash(tmp_path) -> None:
+    options = {
+        "store-a": (
+            ActionOption("store-a", NetworkAction.KEEP, 100_000.0, 0.0, 0.1),
+            ActionOption("store-a", NetworkAction.IMPROVE, 180_000.0, 60_000.0, 0.2),
+        )
+    }
+    constraints = NetPlanConstraints(max_budget=80_000.0, max_average_risk=0.5)
+    scenario = _multiperiod_scenario(options, constraints)
+    engine = _reloaded_without(
+        tmp_path, scenario, "enforce_multiperiod_sequencing", *_PERIOD_CAPS
+    )
+    try:
+        restored = DurableNetPlanRepository(SqliteDocumentStore(engine)).get_scenario(
+            scenario.scenario_id
+        )
+    finally:
+        engine.close()
+
+    assert restored == scenario
+    for name in _PERIOD_CAPS:
+        assert getattr(restored.constraints, name) == {}
+        assert name not in restored.constraints.to_dict()
+    assert restored.constraints.has_period_caps is False
+    assert restored.constraints.sequencing_constraint_active is False
+    assert restored.constraints.modelled_classes() == (ConstraintClass.CAPITAL,)
+    # Recorded by the release that preceded the period caps, not by this code.
+    assert (
+        compute_solver_problem_hash(options, restored.constraints, 100_000.0, 3)
+        == "6aabe1385359457e3f15021d048d6449da1eebacaf3e42dcb6cb44dc900bee95"
+    )
+
+
+@pytest.mark.parametrize("missing", _PERIOD_CAPS)
+def test_partly_missing_period_caps_keep_the_recorded_ones_and_replay(tmp_path, missing) -> None:
+    recorded = {name: caps for name, caps in _PERIOD_CAPS.items() if name != missing}
+    scenario = _multiperiod_scenario(
+        _capped_options(),
+        NetPlanConstraints(
+            max_budget=150_000.0,
+            max_construction_days=20.0,
+            enforce_multiperiod_sequencing=True,
+            **recorded,
+        ),
+    )
+    engine = _reloaded_without(tmp_path, scenario, missing)
+    try:
+        repository = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        restored = repository.get_scenario(scenario.scenario_id)
+        assert restored == scenario
+        assert getattr(restored.constraints, missing) == {}
+        for name, caps in recorded.items():
+            assert getattr(restored.constraints, name) == caps
+
+        solve = NetPlanService(repository=repository).solve(
+            scenario.scenario_id, alternative_limit=1
+        )
+        persisted = repository.get_solve(scenario.scenario_id)
+    finally:
+        engine.close()
+
+    expected = optimizer.solve_network_plan(
+        options_by_entity=scenario.options_by_entity,
+        constraints=scenario.constraints,
+        alternative_limit=1,
+        isolate_process=False,
+    )
+    assert solve.result == persisted.result == expected
+    assert persisted.is_stale(restored) is False
+    assert validate_network_plan_solve_result(
+        options_by_entity=restored.options_by_entity,
+        constraints=restored.constraints,
+        solve_result=persisted.result,
+        alternative_limit=1,
+    ) == ()
+    # Q1 can afford no IMPROVE only while its recorded budget cap still binds.
+    improved = {
+        option.period_key
+        for option in persisted.result.selected_actions
+        if option.action is NetworkAction.IMPROVE
+    }
+    assert improved == (
+        {"2026Q4", "2027Q1"} if missing == "max_budget_by_period" else {"2026Q4"}
+    )
+
+    # Reloading history relaxes nothing about new input.
+    with pytest.raises(ValueError, match=missing):
+        replace(restored.constraints, **{missing: {"2026Q4": -1.0}})
+    with pytest.raises(ValueError, match=missing):
+        NetPlanConstraints.from_mapping({"max_budget": 1.0, missing: ["2026Q4"]})

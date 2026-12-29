@@ -571,6 +571,12 @@ class ScenarioSolveRecord:
     problem_hash: str = ""
     model_version: str = NETPLAN_MODEL_VERSION
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Reload a solve persisted before execution metadata was recorded."""
+        restored = dict(state)
+        restored.setdefault("execution_metadata", {})
+        self.__dict__.update(restored)
+
     def is_stale(self, scenario: NetPlanScenario, risk_penalty: float = 100_000.0) -> bool:
         if not self.problem_hash:
             return True

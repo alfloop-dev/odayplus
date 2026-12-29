@@ -90,6 +90,19 @@ class NetworkPlanCandidate:
     # possibly truncated selection.
     is_multiperiod: bool = False
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Reload an alternative persisted before it declared constraint classes.
+
+        Both sets reload empty, exactly as ``NetworkPlanSolveResult`` already
+        reloads: nothing was declared. They are never inferred from the current
+        constraints, so the approval gate still refuses such an alternative as
+        an undisclosed solve until the scenario is solved again.
+        """
+        restored = dict(state)
+        restored.setdefault("modelled_constraint_classes", ())
+        restored.setdefault("unmodelled_constraint_classes", ())
+        self.__dict__.update(restored)
+
     @property
     def action_signature(self) -> tuple[tuple[str, str], ...]:
         return _action_signature_for_actions(self.actions, is_multiperiod=self.is_multiperiod)
