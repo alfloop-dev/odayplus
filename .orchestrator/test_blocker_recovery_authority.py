@@ -2708,59 +2708,144 @@ def test_named_human_reviewer_stays_blocked_and_never_dispatches(board, monkeypa
     assert_never_dispatches(config, path)
 
 
-@pytest.mark.parametrize("rotator", ["supervisor", "cli_0", "cli_2"])
-def test_mixed_version_mcp_legacy_append_survives_rotation(board, rotator):
-    """Legacy unlocked MCP append after EOF read is never lost during Supervisor or CLI rotation."""
-    import claude_permission_prompt_mcp
+ROTATORS = ["supervisor", "cli_0", "cli_2"]
 
-    config, status, path = board
+
+def rotate_activity_log(config, path, rotator, *, limit=1):
+    """Run one of the two entry points that rotate the shared activity log."""
     log_path = activity_log_path(path)
-    config["paths"]["activity_log_rotate_bytes"] = 1
-    initial = [{"type": "note", "message": f"old-{i}\u2028"} for i in range(4)]
-    log_path.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in initial), encoding="utf-8")
-
-    def legacy_unlocked_write(_cfg, entry):
-        payload = {"ts": "2026-12-27T21:26:30Z", "agent": "Orchestrator", **entry}
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write("\n" + json.dumps(payload, ensure_ascii=False) + "\n")
-
-    real_replace = os.replace
-    fired = {"done": False}
-
-    def hooked_replace(src, dst):
-        if not fired["done"] and Path(dst) == log_path:
-            fired["done"] = True
-            with (
-                mock.patch.object(claude_permission_prompt_mcp, "write_activity_log", side_effect=legacy_unlocked_write),
-                mock.patch.object(claude_permission_prompt_mcp, "evaluate_tool_request", return_value={"decision": "allow", "risk_class": "low"}),
-                mock.patch.object(claude_permission_prompt_mcp, "claude_approval_provider", return_value="claude"),
-                mock.patch.object(claude_permission_prompt_mcp, "provider_config", return_value={}),
-            ):
-                claude_permission_prompt_mcp.handle_tool_call(config, {"tool_name": "Read", "input": {"file_path": "a.py"}})
-        return real_replace(src, dst)
-
+    config["paths"]["activity_log_rotate_bytes"] = limit
     with (
         mock.patch.object(common, "ROOT", path.parent),
-        mock.patch.object(os, "replace", side_effect=hooked_replace),
         mock.patch.object(ai_status, "LOG_FILE", log_path),
-        mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+        mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", limit),
+        mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 2 if rotator == "cli_2" else 0),
     ):
         if rotator == "supervisor":
             common._rotate_activity_log_if_needed(config, log_path)
         else:
-            keep = int(rotator.split("_")[1])
-            with mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", keep):
-                ai_status.maybe_rotate_activity_log(log_path)
+            ai_status.maybe_rotate_activity_log(log_path)
 
-    with mock.patch.object(ai_status, "LOG_FILE", log_path):
-        live_rows = ai_status.load_logs(strict=True)
-    archived_rows = [
-        json.loads(line)
-        for arch in path.parent.rglob("*.gz")
-        for line in common.split_jsonl_lines(gzip.decompress(arch.read_bytes()).decode("utf-8"))
-        if line.strip()
-    ]
-    all_messages = {r.get("message") for r in [*archived_rows, *live_rows]}
-    assert "Auto-approved Read" in all_messages
-    for item in initial:
-        assert item["message"] in all_messages
+
+def activity_evidence(path):
+    """(live, archived, not yet archived) records, each read strictly."""
+    def rows(raw):
+        return [json.loads(line) for line in common.split_jsonl_lines(raw.decode("utf-8")) if line.strip()]
+
+    with mock.patch.object(ai_status, "LOG_FILE", activity_log_path(path)):
+        live = ai_status.load_logs(strict=True)
+    archived = [row for item in sorted(path.parent.rglob("*.gz")) for row in rows(gzip.decompress(item.read_bytes()))]
+    return live, archived, [row for item in sorted(path.parent.rglob("*.raw")) for row in rows(item.read_bytes())]
+
+
+@pytest.mark.parametrize("rotator", ROTATORS)
+def test_mixed_version_mcp_legacy_append_survives_rotation(board, rotator):
+    """A permission process of an earlier release has the log open and writes once rotation has read to EOF."""
+    import claude_permission_prompt_mcp
+
+    config, _status, path = board
+    log_path = activity_log_path(path)
+    initial = [{"type": "note", "message": f"old-{i}\u2028"} for i in range(4)]
+    log_path.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in initial), encoding="utf-8")
+
+    with log_path.open("a", encoding="utf-8") as opened_before:
+        def legacy_unlocked_write(_cfg, entry):
+            payload = {"ts": "2026-12-27T21:26:30Z", "agent": "Orchestrator", **entry}
+            opened_before.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            opened_before.flush()
+
+        rotate_activity_log(config, path, rotator)
+        with (
+            mock.patch.object(claude_permission_prompt_mcp, "write_activity_log", side_effect=legacy_unlocked_write),
+            mock.patch.object(claude_permission_prompt_mcp, "evaluate_tool_request", return_value={"decision": "allow", "risk_class": "low"}),
+            mock.patch.object(claude_permission_prompt_mcp, "claude_approval_provider", return_value="claude"),
+            mock.patch.object(claude_permission_prompt_mcp, "provider_config", return_value={}),
+        ):
+            claude_permission_prompt_mcp.handle_tool_call(config, {"tool_name": "Read", "input": {"file_path": "a.py"}})
+        live, archived, raw = activity_evidence(path)
+        assert [row["message"] for row in live][-1] == "Auto-approved Read"
+        assert (archived, len(raw)) == ([], 5)
+
+    rotate_activity_log(config, path, rotator, limit=10**9)
+    live, archived, raw = activity_evidence(path)
+    assert [row["message"] for row in live].count("Auto-approved Read") == 1
+    assert [row["message"] for row in archived] == [*(row["message"] for row in initial), "Auto-approved Read"]
+    assert raw == []
+
+
+@pytest.mark.parametrize("failure", [None, "temp", "gzip", "publish"])
+@pytest.mark.parametrize("rotator", ROTATORS)
+def test_wait_logged_late_or_during_a_failed_archive_is_decided_and_dispatched_once(board, rotator, failure):
+    """The wait's only record reaches a log that was already rotated; its decision still finds exactly one."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    *earlier, wait = log_path.read_bytes().splitlines(keepends=True)
+    log_path.write_bytes(b"".join(earlier))
+
+    real_temp, real_replace = common.tempfile.mkstemp, os.replace
+
+    def temp(*args, **kwargs):
+        if failure == "temp" and kwargs.get("suffix") == ".tmp":
+            raise OSError("no space")
+        return real_temp(*args, **kwargs)
+
+    def replace(src, dst):
+        if failure == "publish" and str(dst).endswith(".gz"):
+            raise OSError("no space")
+        return real_replace(src, dst)
+
+    with ExitStack() as broken, log_path.open("ab") as opened_before:
+        broken.enter_context(mock.patch.object(common.tempfile, "mkstemp", side_effect=temp))
+        broken.enter_context(mock.patch.object(os, "replace", side_effect=replace))
+        if failure == "gzip":
+            broken.enter_context(mock.patch.object(common.gzip, "open", side_effect=OSError("no space")))
+        rotate_activity_log(config, path, rotator)
+        opened_before.write(wait)
+        opened_before.close()
+        if failure:
+            rotate_activity_log(config, path, rotator, limit=10**9)
+            assert not list(path.parent.rglob("*.gz"))
+            assert activity_evidence(path)[2] == [json.loads(line) for line in (*earlier, wait)]
+        ordinary_note(status, path, "Still waiting")
+        assert status["tasks"][0]["status"] == "blocked" and status["blockers"][0]["status"] == "open"
+        assert_never_dispatches(config, path)
+        # The owner's note is a second open item; deciding it does not decide the wait.
+        note = status["tasks"][0]["last_task_event"]
+        orchestrator_note(status, path, "Note seen", event_id=note["event_id"], event_version=note["event_version"])
+        assert status["blockers"][0]["status"] == "open"
+        assert_never_dispatches(config, path)
+        assert_settles_and_dispatches_once(config, path, decision)
+
+    rotate_activity_log(config, path, rotator, limit=10**9)
+    live, archived, raw = activity_evidence(path)
+    assert raw == []
+    assert archived == [json.loads(line) for line in (*earlier, wait)]
+    assert live.count(json.loads(wait)) == 1
+
+
+@pytest.mark.parametrize("writer_open", [True, False])
+@pytest.mark.parametrize("rotator", ROTATORS)
+def test_role_change_logged_late_to_a_rotated_log_keeps_the_wait(board, rotator, writer_open):
+    """Evidence against a decision counts from the moment it is written, archived or not."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    seed_assigned_card(config, status, path)
+    with log_path.open("a", encoding="utf-8") as opened_before:
+        rotate_activity_log(config, path, rotator)
+        with clock("2026-12-27T21:26:29Z"):
+            decision = native_blocker(status, path, "Engineering wait", versioned=False)
+        task = status["tasks"][0]
+        opened_before.write(json.dumps({
+            "ts": "2026-12-27T21:30:00Z", "agent": "Supervisor", "type": "task_assignment_integrity_repaired",
+            "task_id": task["id"], "message": "Reassigned review and back",
+        }) + "\n")
+        opened_before.flush()
+        if not writer_open:
+            opened_before.close()
+            rotate_activity_log(config, path, rotator, limit=10**9)
+            assert not list(path.parent.rglob("*.raw"))
+        assert_refused_without_change(status, path, decision, "Cannot decide legacy blocker")
+        assert_never_dispatches(config, path)

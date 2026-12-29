@@ -4352,10 +4352,10 @@ def guard_cross_repo_delivery_gate(
 def maybe_rotate_activity_log(path: Path | None = None) -> Path | None:
     """Atomically rotate ai-activity-log.jsonl when it exceeds LOG_ROTATE_MAX_BYTES.
 
-    Returns the gzipped archive path on rotation, None when no rotation happened.
-    Delegates to ``orchestrator_common.rotate_jsonl`` so CLI and Supervisor share
-    one rotation contract without truncating an inode an older unlocked writer
-    may still append to.
+    Returns the gzipped archive path on rotation (the raw file while it cannot be
+    archived yet), None when no rotation happened. Delegates to
+    ``orchestrator_common.rotate_jsonl`` so CLI and Supervisor share one rotation
+    contract and finish each other's interrupted rotations.
     """
     log_path = path if path is not None else LOG_FILE
     if LOG_ROTATE_MAX_BYTES <= 0:
