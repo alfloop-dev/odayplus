@@ -774,9 +774,21 @@ def test_a_registry_that_does_not_refuse_blocks_dev_admin(registry: Any, depende
     assert blockers(report)["models:registry_refused"] == dependency
 
 
-def bound_registry_readiness() -> dict[str, Any]:
-    payload = missing_model_readiness()
-    payload["details"]["models"]["learninghubRegistryBound"] = True
+def bound_registry_readiness(profile: str = "dev-admin") -> dict[str, Any]:
+    """A genuine bound registry whose ForecastOps alias is not yet verified.
+
+    Mirrors apps/api/oday_api/main.py:2296-2335 and production_runtime.py:254-256:
+    the MLflow client started and Learning Hub bound it, so the registry flag is
+    True, while ForecastOps failed with a post-init runtime refusal rather than
+    the historical MLFLOW_TRACKING_URI_REQUIRED error.
+    """
+    payload = missing_model_readiness(profile)
+    set_forecastops_refusal(
+        payload,
+        reason_code="PRODUCTION_MODEL_REGISTRY_UNAVAILABLE",
+        error="forecast_revenue_interval: configured MLflow registry has no production alias",
+        registry_bound=True,
+    )
     return payload
 
 
@@ -799,7 +811,23 @@ def test_a_bound_registry_with_no_versions_passes_dev_admin(registry: Any) -> No
         )
     )
 
-    assert "models:registry_refused" not in blockers(report)
+    assert report["ok"] is True, report["blockers"]
+    assert blockers(report) == {}
+
+
+def test_a_bound_registry_with_no_versions_passes_core_ops() -> None:
+    api = core_ops_api(
+        "dev",
+        **{
+            "anon GET /readiness": base.response(200, bound_registry_readiness("core-ops")),
+            "GET /api/v1/learninghub/models": base.response(200, {"items": [], "count": 0}),
+        },
+    )
+
+    _, report = base.run_gate(api, cfg=core_ops_config("dev"))
+
+    assert report["ok"] is True, report["blockers"]
+    assert blockers(report) == {}
 
 
 @pytest.mark.parametrize(
@@ -861,6 +889,7 @@ def test_a_bound_dev_registry_with_only_unpromoted_dev_versions_passes_dev_admin
     _, report, _ = run_dev_admin(api=bound_registry_serving(unpromoted_dev_listing()))
 
     assert "models:registry_refused" not in blockers(report)
+    assert "runtime:model_capability:forecastops" not in blockers(report)
 
 
 @pytest.mark.parametrize(
@@ -913,9 +942,8 @@ def test_unpromoted_dev_versions_from_an_unbound_registry_still_block_dev_admin(
 
 @pytest.mark.parametrize("deployment", ["staging", "production"])
 def test_unpromoted_dev_versions_block_outside_dev(deployment: str) -> None:
-    readiness = missing_model_readiness("core-ops")
+    readiness = bound_registry_readiness("core-ops")
     readiness["details"]["deploymentMode"] = deployment
-    readiness["details"]["models"]["learninghubRegistryBound"] = True
     api = core_ops_api(
         deployment,
         **{
@@ -927,11 +955,11 @@ def test_unpromoted_dev_versions_block_outside_dev(deployment: str) -> None:
     _, report = base.run_gate(api, cfg=core_ops_config(deployment), web_http=core_ops_web(deployment))
 
     assert blockers(report)["models:registry_refused"] == "mlflow"
+    assert "runtime:model_capability:forecastops" not in blockers(report)
 
 
 def test_unpromoted_dev_versions_pass_core_ops_on_dev() -> None:
-    readiness = missing_model_readiness("core-ops")
-    readiness["details"]["models"]["learninghubRegistryBound"] = True
+    readiness = bound_registry_readiness("core-ops")
     api = core_ops_api(
         "dev",
         **{
@@ -943,6 +971,66 @@ def test_unpromoted_dev_versions_pass_core_ops_on_dev() -> None:
     _, report = base.run_gate(api, cfg=core_ops_config("dev"))
 
     assert "models:registry_refused" not in blockers(report)
+    assert "runtime:model_capability:forecastops" not in blockers(report)
+
+
+@pytest.mark.parametrize("profile", ["dev-admin", "core-ops"])
+@pytest.mark.parametrize(
+    ("flag", "accepted"),
+    [
+        (False, True),
+        ("missing", True),
+        (True, False),
+    ],
+)
+def test_legacy_tracking_uri_required_refuses_bound_registry_flag(
+    profile: str, flag: Any, accepted: bool
+) -> None:
+    readiness = missing_model_readiness(profile)
+    models = readiness["details"]["models"]
+    if flag == "missing":
+        del models["learninghubRegistryBound"]
+    else:
+        models["learninghubRegistryBound"] = flag
+    api = api_routes(**{"anon GET /readiness": base.response(200, readiness)})
+    if profile == "dev-admin":
+        _, report, _ = run_dev_admin(api=api)
+    else:
+        _, report = base.run_gate(api, cfg=core_ops_config("dev"))
+    if accepted:
+        assert report["ok"] is True, report["blockers"]
+        assert blockers(report) == {}
+    else:
+        assert report["ok"] is False
+        assert blockers(report) == {"runtime:model_capability:forecastops": "mlflow"}
+
+
+@pytest.mark.parametrize("profile", ["dev-admin", "core-ops"])
+@pytest.mark.parametrize(
+    "registry",
+    [
+        pytest.param(registry_refused(), id="refused-503"),
+        pytest.param(base.response(200, {"items": [], "count": 0}), id="empty-200"),
+        pytest.param(base.response(200, unpromoted_dev_listing()), id="unpromoted-dev-200"),
+    ],
+)
+def test_legacy_tracking_uri_required_with_bound_registry_blocks_every_listing(
+    profile: str, registry: Any
+) -> None:
+    readiness = missing_model_readiness(profile)
+    readiness["details"]["models"]["learninghubRegistryBound"] = True
+    api = api_routes(
+        **{
+            "anon GET /readiness": base.response(200, readiness),
+            "GET /api/v1/learninghub/models": registry,
+        }
+    )
+    if profile == "dev-admin":
+        _, report, _ = run_dev_admin(api=api)
+    else:
+        _, report = base.run_gate(api, cfg=core_ops_config("dev"))
+    assert report["ok"] is False
+    assert blockers(report)["runtime:model_capability:forecastops"] == "mlflow"
 
 
 # ---------------------------------------------------------------------------
@@ -2592,6 +2680,104 @@ def test_a_measurement_of_another_view_version_blocks(
 
 @pytest.mark.parametrize("profile", RESTRICTED)
 @pytest.mark.parametrize("service", DISABLED_SERVICES)
+@pytest.mark.parametrize(
+    ("snapshot", "version_mode", "installer", "reason", "accepted"),
+    [
+        # PostgreSQL snapshot, expected view version:
+        # installerSha256=None ONLY matches MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING.
+        ("10:12:10,11", "expected", None, "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", True),
+        ("10:12:10,11", "expected", None, "MODEL_READY_RELATION_MISSING", False),
+        ("10:12:10,11", "expected", None, "MODEL_READY_COLUMNS_MISSING", False),
+        ("10:12:10,11", "expected", None, "MODEL_READY_CONTRACT_BLOCKED", False),
+        ("10:12:10,11", "expected", None, "OFF", False),
+        ("10:12:10,11", "expected", None, "MODEL_READY_CONTRACT_VERSION_MISMATCH", False),
+        # Valid digest retains blocked/relation/columns reasons; rejects sha-missing/mismatch/impossible.
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_BLOCKED", True),
+        ("10:12:10,11", "expected", "b" * 64, "OFF", True),
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_RELATION_MISSING", True),
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_COLUMNS_MISSING", True),
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", False),
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_VERSION_MISMATCH", False),
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_REGISTRY_MISSING", False),
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_NOT_REGISTERED", False),
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_QUALITY_UNMEASURED", False),
+        # PostgreSQL snapshot, mismatched view version: VERSION_MISMATCH wins regardless of digest.
+        ("10:12:10,11", "legacy@import", "b" * 64, "MODEL_READY_CONTRACT_VERSION_MISMATCH", True),
+        ("10:12:10,11", "legacy@import", None, "MODEL_READY_CONTRACT_VERSION_MISMATCH", True),
+        ("10:12:10,11", "legacy@import", None, "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", False),
+        # Unbound observation: preserves honest double-null and sha-missing positives;
+        # still rejects relation/columns missing without a digest and sha-missing with a digest.
+        (None, "expected", None, "MODEL_READY_CONTRACT_BLOCKED", True),
+        (None, "expected", None, "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", True),
+        (None, "expected", "b" * 64, "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", False),
+        (None, "expected", None, "MODEL_READY_RELATION_MISSING", False),
+        (None, "expected", None, "MODEL_READY_COLUMNS_MISSING", False),
+        (None, "expected", None, "MODEL_READY_CONTRACT_REGISTRY_MISSING", False),
+        (None, "expected", None, "MODEL_READY_CONTRACT_NOT_REGISTERED", False),
+        (None, "expected", None, "MODEL_READY_QUALITY_UNMEASURED", False),
+    ],
+)
+def test_not_queried_blocked_reason_follows_storage_precedence(
+    profile: str,
+    service: str,
+    snapshot: str | None,
+    version_mode: str,
+    installer: str | None,
+    reason: str,
+    accepted: bool,
+) -> None:
+    base_receipt = {
+        **NOT_QUERIED,
+        "databaseSnapshot": snapshot,
+        "installerSha256": installer,
+        "blockedReason": reason,
+    }
+    readiness = receipt_readiness(
+        profile,
+        receipt={**NOT_QUERIED, "databaseSnapshot": snapshot},
+    )
+    set_evidence(readiness, service, observed=None, eligible=None, receipt=base_receipt)
+    relation, expected = gate._GOVERNED_DISABLED_SOURCES[service]
+    evidence = readiness["details"]["models"]["capabilities"][service]["governedDisabledEvidence"]
+    evidence["sourceContract"] = (
+        f"{relation}@{expected if version_mode == 'expected' else version_mode}"
+    )
+    assert gate_blockers(readiness, profile) == (
+        {} if accepted else {f"runtime:model_capability:{service}": "mlflow"}
+    )
+
+
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
+@pytest.mark.parametrize(
+    ("installer", "reason"),
+    [
+        (None, "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING"),
+        ("b" * 64, "MODEL_READY_RELATION_MISSING"),
+        ("b" * 64, "MODEL_READY_COLUMNS_MISSING"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("profile", "bound"),
+    [("full", False), ("full", True), ("dev-admin", True), ("core-ops", True)],
+)
+def test_honest_not_queried_storage_reasons_still_block_full_and_bound(
+    service: str, installer: str | None, reason: str, profile: str, bound: bool
+) -> None:
+    receipt = {
+        **NOT_QUERIED,
+        "databaseSnapshot": "10:12:10,11",
+        "installerSha256": installer,
+        "blockedReason": reason,
+    }
+    readiness = bound_readiness(profile) if bound else missing_model_readiness(profile)
+    set_evidence(readiness, service, observed=None, eligible=None, receipt=receipt)
+    failed = gate_blockers(readiness, profile)
+    assert failed[f"runtime:model_capability:{service}"] == "mlflow"
+    assert failed["runtime:model_receipt_projection"] == "mlflow"
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
 @pytest.mark.parametrize("registered,receipt,accepted", [
     ("expected", NOT_QUERIED, True),
     ("legacy@import", VERSION_MISMATCH, True),
@@ -2746,8 +2932,9 @@ def test_a_version_1_runtime_never_reports_a_receipt_refusal(profile: str) -> No
     for reason in ("PRODUCTION_MODEL_NOT_APPROVED", "MLFLOW_TRACKING_URI_REQUIRED"):
         readiness = set_forecastops_refusal(
             receipt_readiness(profile, receipt=MISSING, observed=0, eligible=0),
-            reason_code=reason, error=receipt_refusal_error("MODEL_READY_SOURCE_UNKNOWN"),
-            registry_bound=True,
+            reason_code=reason,
+            error=receipt_refusal_error("MODEL_READY_SOURCE_UNKNOWN"),
+            registry_bound=(reason != "MLFLOW_TRACKING_URI_REQUIRED"),
         )
         assert gate_blockers(readiness, profile) == {
             "runtime:model_capability:forecastops": "mlflow"
@@ -3470,6 +3657,154 @@ def test_version_2_not_queried_legacy_import_version_reaches_the_gate(
     assert {name for name in full_blockers if name.startswith("runtime:model_capability:")} == {
         f"runtime:model_capability:{service}" for service in ("forecastops", *DISABLED_SERVICES)
     }
+
+
+@pytest.mark.skipif(
+    not _runtime_emits_version_2(),
+    reason="this source emits version 1 receipts only; version 2 arrives with PR #2225",
+)
+@pytest.mark.parametrize(
+    ("scenario", "expected_reason", "expected_digest", "contract_version"),
+    [
+        ("version-mismatch-with-digest", "MODEL_READY_CONTRACT_VERSION_MISMATCH", "b" * 64, "legacy@import"),
+        ("version-mismatch-without-digest", "MODEL_READY_CONTRACT_VERSION_MISMATCH", None, "legacy@import"),
+        ("installer-sha-missing", "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", None, None),
+        ("contract-blocked", "OFF", "b" * 64, None),
+        ("relation-missing", "MODEL_READY_RELATION_MISSING", "b" * 64, None),
+        ("columns-missing", "MODEL_READY_COLUMNS_MISSING", "b" * 64, None),
+    ],
+)
+def test_postgres_inventory_not_queried_precedence_reaches_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    expected_reason: str,
+    expected_digest: str | None,
+    contract_version: str | None,
+) -> None:
+    """Exercise the real PostgresModelReadySource.inventory -> build_receipt -> API -> gate."""
+    from contextlib import contextmanager
+    from datetime import UTC, datetime
+
+    from apps.api.oday_api import main as api_main
+    from models.model_ready.contracts import MODEL_SPECS
+    from models.model_ready.storage import PostgresModelReadySource
+    from models.shared_ml import model_ready_receipt, production_contracts
+    from product_ops.modeling.model_ready_receipt import build_receipt
+
+    expected_versions = {
+        spec.relation: spec.expected_view_version for spec in MODEL_SPECS.values()
+    }
+    observed_at = datetime(2026, 1, 1, tzinfo=UTC)
+
+    class _FakePgClient:
+        @contextmanager
+        def transaction(self):
+            yield
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            return None
+
+        def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+            if "information_schema.columns" in sql:
+                if scenario == "columns-missing":
+                    return [{"column_name": "entity_id"}]
+                raise AssertionError(f"unexpected query: {sql}")
+            raise AssertionError(f"unexpected query: {sql}")
+
+        def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+            if "pg_current_snapshot()" in sql:
+                return {
+                    "observed_at": observed_at,
+                    "isolation": "repeatable read",
+                    "read_only": "on",
+                    "major_version": 16,
+                    "snapshot": "10:12:10,11",
+                }
+            if "set_config" in sql:
+                return None
+            if "pg_settings" in sql:
+                return {"setting": "0"}
+            if "to_regclass(?)" in sql and params == ("model_ready.view_contracts",):
+                return {"relation": "model_ready.view_contracts"}
+            if "FROM model_ready.view_contracts" in sql:
+                relation_name = params[2]
+                base_ver = expected_versions[relation_name]
+                if "expected_view_version" in sql:
+                    return None
+                return {
+                    "view_version": contract_version or base_ver,
+                    "contract_state": "ACTIVE" if scenario != "contract-blocked" else "BLOCKED",
+                    "training_enabled": scenario != "contract-blocked",
+                    "blocked_reason": "OFF" if scenario == "contract-blocked" else None,
+                    "installer_sha256": expected_digest,
+                    "row_xmin": "1",
+                    "row_ctid": "(0,1)",
+                    "transaction_isolation": "read committed",
+                    "relation_oid": None if scenario == "relation-missing" else "1001",
+                    "rule_xmin": None if scenario == "relation-missing" else "1",
+                    "view_tree_fingerprint": None if scenario == "relation-missing" else "fp-1",
+                }
+            if "SELECT r AS relation, r::oid::text AS relation_oid" in sql:
+                if scenario == "relation-missing":
+                    return {"relation": None, "relation_oid": None}
+                return {"relation": params[0], "relation_oid": "1001"}
+            raise AssertionError(f"unexpected query_one: {sql} params={params}")
+
+    receipt = build_receipt(
+        PostgresModelReadySource(_FakePgClient()),
+        inventory_version="SIMULATED",
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_live_e2e_pg_precedence_contracts", production_contracts.__file__
+    )
+    assert spec and spec.loader
+    contracts = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, contracts)
+    with monkeypatch.context() as loading:
+        loading.setattr(model_ready_receipt, "load_model_ready_receipt", lambda: receipt)
+        spec.loader.exec_module(contracts)
+    monkeypatch.setattr(production_contracts, "MODEL_READY_RECEIPT", receipt)
+    monkeypatch.setattr(
+        api_main, "PRODUCTION_MODEL_CONTRACTS", contracts.PRODUCTION_MODEL_CONTRACTS
+    )
+    _, body = _real_readiness(
+        monkeypatch,
+        ODP_REQUIRE_LIVE_DATA="true",
+        ODP_DEPLOY_ENV="dev",
+        ODP_EXTERNAL_PROVIDER_MODE="disabled",
+        ODP_RELEASE_PROFILE="core-ops",
+    )
+    models = body["details"]["models"]
+    for service in DISABLED_SERVICES:
+        ev = models["capabilities"][service]["governedDisabledEvidence"]
+        rec = ev["receiptEvidence"]
+        assert rec["measurementStatus"] == "NOT_QUERIED"
+        assert rec["blockedReason"] == expected_reason
+        assert rec["installerSha256"] == expected_digest
+        assert ev["observedCount"] is None
+        assert ev["eligibleCount"] is None
+    for profile in RESTRICTED:
+        r = missing_model_readiness(profile)
+        r["details"]["models"] = deepcopy(models)
+        assert gate_blockers(r, profile) == {}
+    full = missing_model_readiness("full")
+    full["details"]["models"] = deepcopy(models)
+    full_failed = gate_blockers(full, "full")
+    assert full_failed["runtime:model_bindings"] == "mlflow"
+    for service in DISABLED_SERVICES:
+        assert full_failed[f"runtime:model_capability:{service}"] == "mlflow"
+    if scenario in {"relation-missing", "columns-missing"}:
+        for profile in RESTRICTED:
+            for service in DISABLED_SERVICES:
+                tampered = deepcopy(models)
+                tampered["capabilities"][service]["governedDisabledEvidence"][
+                    "receiptEvidence"
+                ]["installerSha256"] = None
+                r = missing_model_readiness(profile)
+                r["details"]["models"] = tampered
+                assert gate_blockers(r, profile) == {
+                    f"runtime:model_capability:{service}": "mlflow"
+                }
 
 
 @pytest.mark.parametrize(

@@ -4588,12 +4588,28 @@ class EphemeralStagingVerificationAndHoldTests(unittest.TestCase):
                     staging_release_profile_errors(self._readiness(), expected_profile=expected)
                 )
 
+    @classmethod
+    def _bound_registry_readiness(cls, profile: str = "core-ops") -> dict[str, Any]:
+        """A bound registry whose ForecastOps production alias is not yet verified."""
+        payload = cls._readiness(profile)
+        models = payload["details"]["models"]
+        error = "forecast_revenue_interval: configured MLflow registry has no production alias"
+        models["learninghubRegistryBound"] = True
+        models["error"] = f"forecastops: PRODUCTION_MODEL_REGISTRY_UNAVAILABLE: {error}"
+        models["capabilities"]["forecastops"].update(
+            {
+                "available": False,
+                "reasonCode": "PRODUCTION_MODEL_REGISTRY_UNAVAILABLE",
+                "error": error,
+            }
+        )
+        return payload
+
     def test_staging_model_gate_accepts_truthful_runtimes(self) -> None:
         # core-ops without models: limitation reported, registry really refuses.
         self.assertEqual(self._model_failures(self._readiness(), self.REGISTRY_REFUSED), {})
         # The gate's bound-registry exception: an empty listing is honest.
-        bound = self._readiness()
-        bound["details"]["models"]["learninghubRegistryBound"] = True
+        bound = self._bound_registry_readiness()
         self.assertEqual(self._model_failures(bound, (200, {"items": [], "count": 0})), {})
         # Claimed bindings (core-ops or full) pass only with the full assertions.
         self.assertEqual(self._model_failures(self._readiness(ready=True), self._registry()), {})
@@ -4684,8 +4700,13 @@ class EphemeralStagingVerificationAndHoldTests(unittest.TestCase):
                 mutate(payload["details"])
                 self.assertIn(check, self._model_failures(payload, self.REGISTRY_REFUSED))
 
-        bound = self._readiness()
-        bound["details"]["models"]["learninghubRegistryBound"] = True
+        bound = self._bound_registry_readiness()
+        contradictory = self._readiness()
+        contradictory["details"]["models"]["learninghubRegistryBound"] = True
+        self.assertIn(
+            "runtime:model_capability:forecastops",
+            self._model_failures(contradictory, (200, {"items": [], "count": 0})),
+        )
         registry_cases: list[tuple[str, dict[str, Any], tuple[int, dict[str, Any]], str]] = [
             # Reports missing models while the registry serves a non-empty listing.
             ("served-versions", self._readiness(), self._registry(), "models:registry_refused"),

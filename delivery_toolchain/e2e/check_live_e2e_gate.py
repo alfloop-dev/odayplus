@@ -303,6 +303,16 @@ _RECEIPT_MEASUREMENT_REFUSAL_PREFIX = "MODEL_READY_MEASUREMENT_"
 _RECEIPT_OBSERVATION_UNBOUND_REFUSAL = "MODEL_READY_OBSERVATION_UNBOUND"
 _RECEIPT_QUALITY_UNMEASURED = "MODEL_READY_QUALITY_UNMEASURED"
 _RECEIPT_VERSION_MISMATCH = "MODEL_READY_CONTRACT_VERSION_MISMATCH"
+_RECEIPT_INSTALLER_SHA_MISSING = "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING"
+_RECEIPT_RELATION_MISSING = "MODEL_READY_RELATION_MISSING"
+_RECEIPT_COLUMNS_MISSING = "MODEL_READY_COLUMNS_MISSING"
+_RECEIPT_IMPOSSIBLE_NOT_QUERIED_REASONS = frozenset(
+    {
+        "MODEL_READY_CONTRACT_REGISTRY_MISSING",
+        "MODEL_READY_CONTRACT_NOT_REGISTERED",
+        _RECEIPT_QUALITY_UNMEASURED,
+    }
+)
 _RECEIPT_DIGEST = re.compile(r"[0-9a-f]{64}")
 _RECEIPT_PG_SNAPSHOT = re.compile(r"\d+:\d+:(?:\d+(?:,\d+)*)?", re.ASCII)
 _RECEIPT_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
@@ -1420,7 +1430,7 @@ def _receipt_period_valid(
 
 
 def _disablement_counts_valid(
-    evidence: Mapping[str, Any], *, refused_in_scope: bool
+    evidence: Mapping[str, Any], *, refused_in_scope: bool, version_matches: bool = True
 ) -> bool:
     """Whether the counts are what the evidence's own receipt says they are.
 
@@ -1465,6 +1475,31 @@ def _disablement_counts_valid(
 
     status, reason = receipt["measurementStatus"], receipt["blockedReason"]
     if status == _RECEIPT_NOT_QUERIED:
+        # PostgresModelReadySource.inventory checks in order:
+        # 1. view_version != expected -> MODEL_READY_CONTRACT_VERSION_MISMATCH
+        #    (installerSha256 may be a digest or null)
+        # 2. installer_sha256 is None -> MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING
+        # 3. contract blocked / relation missing / columns missing
+        #    (all retain a valid installerSha256 digest in a PostgreSQL snapshot)
+        installer_missing = receipt["installerSha256"] is None
+        if not version_matches:
+            reason_consistent = reason == _RECEIPT_VERSION_MISMATCH
+        elif receipt["databaseSnapshot"] is not None:
+            reason_consistent = (
+                reason != _RECEIPT_VERSION_MISMATCH
+                and reason not in _RECEIPT_IMPOSSIBLE_NOT_QUERIED_REASONS
+                and installer_missing is (reason == _RECEIPT_INSTALLER_SHA_MISSING)
+            )
+        else:
+            reason_consistent = (
+                reason != _RECEIPT_VERSION_MISMATCH
+                and reason not in _RECEIPT_IMPOSSIBLE_NOT_QUERIED_REASONS
+                and (reason != _RECEIPT_INSTALLER_SHA_MISSING or installer_missing)
+                and (
+                    reason not in (_RECEIPT_RELATION_MISSING, _RECEIPT_COLUMNS_MISSING)
+                    or not installer_missing
+                )
+            )
         return (
             refused_in_scope
             and {"observedCount", "eligibleCount"} <= set(evidence)
@@ -1472,6 +1507,7 @@ def _disablement_counts_valid(
             and eligible is None
             and all(receipt[field] is None for field in _RECEIPT_MEASURED_FIELDS)
             and _is_text(reason)
+            and reason_consistent
             and receipt["releaseRefusal"] == _expected_receipt_release_refusal(receipt)
         )
 
@@ -1570,7 +1606,11 @@ def _active_refusal_valid(
             and _composition_error_valid(models, entry)
         )
     if reason == _LEGACY_REGISTRY_UNCONFIGURED:
-        return _RECEIPT_REFUSAL_ERROR not in error and models.get("error") == entry
+        return (
+            _RECEIPT_REFUSAL_ERROR not in error
+            and models.get("learninghubRegistryBound") is not True
+            and models.get("error") == entry
+        )
     return (
         reason in _ACTIVE_MODEL_RUNTIME_REFUSALS
         # A version 1 receipt refuses nothing.
@@ -1650,6 +1690,7 @@ def _check_model_capabilities(
                 source_contract if isinstance(source_contract, str) else ""
             ).partition("@")
             expected_relation, expected_version = _GOVERNED_DISABLED_SOURCES[service]
+            version_matches = view_version == expected_version
             source_valid = relation == expected_relation and _is_text(view_version)
             if "receiptEvidence" in evidence:
                 # Another version is refused before its rows are read: it can be
@@ -1659,9 +1700,11 @@ def _check_model_capabilities(
                     receipt.get("measurementStatus") == _RECEIPT_NOT_QUERIED
                     and receipt.get("blockedReason") == _RECEIPT_VERSION_MISMATCH
                 )
-                source_valid = source_valid and (view_version != expected_version) is mismatch
+                source_valid = source_valid and (not version_matches) is mismatch
             counts_valid = _disablement_counts_valid(
-                evidence, refused_in_scope=refused_in_scope
+                evidence,
+                refused_in_scope=refused_in_scope,
+                version_matches=version_matches,
             )
             activation_threshold = evidence.get("activationThreshold")
             activation_threshold_valid = (
