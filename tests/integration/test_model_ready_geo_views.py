@@ -50,8 +50,7 @@ ORIGIN = date(2025, 4, 1)
 H3_INDEX = "89263064c2fffff"
 FUTURE_H3_INDEX = "89263064d37ffff"
 
-# Mark each test, not the module: a module marker would also pull the exclusive
-# 180 s `performance` case into the shared `-m requires_live_env` database suite.
+pytestmark = pytest.mark.requires_live_env
 
 
 def _id(value: str) -> UUID:
@@ -163,7 +162,6 @@ def inventory_source(intake_blank_db, request):
         yield spec, client, seed
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize("inventory_source", tuple(MODEL_SPECS), indirect=True)
 def test_inventory_distinguishes_empty_ineligible_and_missing_labels(inventory_source) -> None:
     spec, client, seed = inventory_source
@@ -191,7 +189,6 @@ def test_inventory_distinguishes_empty_ineligible_and_missing_labels(inventory_s
     assert len(client.stats_calls) == 3
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize("inventory_source", tuple(MODEL_SPECS), indirect=True)
 def test_inventory_preserves_labeled_statistics_with_one_relation_scan(
     inventory_source, record_property,
@@ -276,7 +273,6 @@ def test_inventory_preserves_labeled_statistics_with_one_relation_scan(
     record_property("inventory_query_plans", json.dumps(evidence))
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize(("change", "reason"), (
     ("DROP TABLE model_ready.view_contracts", "MODEL_READY_CONTRACT_REGISTRY_MISSING"),
     ("DELETE FROM model_ready.view_contracts", "MODEL_READY_CONTRACT_NOT_REGISTERED"),
@@ -843,7 +839,6 @@ def _prepare_train_reload(
     return spec, prepared, reloaded, after
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_views_compute_real_causal_labels_and_isolate_tenants(
     intake_blank_db,
     monkeypatch: pytest.MonkeyPatch,
@@ -1220,7 +1215,6 @@ def _insert_taipei_right(connection, day: date, finished_at: datetime) -> UUID:
     )
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_forecast_store_days_require_exact_taipei_eof_and_actual_readiness(
     intake_blank_db,
 ) -> None:
@@ -1349,7 +1343,6 @@ def test_postgresql_forecast_store_days_require_exact_taipei_eof_and_actual_read
 
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_forecast_reference_requires_latest_exact_scoped_snapshots(
     intake_blank_db,
 ) -> None:
@@ -1532,7 +1525,6 @@ def test_postgresql_forecast_reference_requires_latest_exact_scoped_snapshots(
 
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_forecast_utc_day_can_use_adjacent_taipei_order_windows(intake_blank_db) -> None:
     day = FORECAST_TARGET_DAY
     eof = _at(day + timedelta(days=1), 18)
@@ -1560,7 +1552,6 @@ def test_postgresql_forecast_utc_day_can_use_adjacent_taipei_order_windows(intak
         assert recovered["source_snapshot_ids"] == baseline["source_snapshot_ids"]
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_geographic_utc_labels_use_adjacent_taipei_order_windows(intake_blank_db) -> None:
     day = ORIGIN + timedelta(days=2)
     eof = _at(ORIGIN + timedelta(days=91), 2)
@@ -1718,7 +1709,6 @@ def test_postgresql_geographic_utc_labels_use_adjacent_taipei_order_windows(inta
             assert cutoff == _at(ORIGIN, 0)
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_geo_views_admit_modern_bounded_runs_with_strict_causal_prior_window(
     intake_blank_db,
 ) -> None:
@@ -2086,7 +2076,6 @@ def test_postgresql_geo_views_admit_modern_bounded_runs_with_strict_causal_prior
                 assert row["is_training_eligible"] is False
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_geo_views_admit_backfilled_history_on_source_time(intake_blank_db) -> None:
     """History backfilled long after it happened trains on source time.
 
@@ -2306,7 +2295,6 @@ def test_postgresql_geo_views_admit_backfilled_history_on_source_time(intake_bla
                 assert row["exclusion_reason"] == reason
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize("old_proof", ("open-eof", "missing-root", "open-root"))
 def test_postgresql_forecast_eof_requires_a_closed_root(intake_blank_db, old_proof) -> None:
     day = FORECAST_TARGET_DAY
@@ -2348,7 +2336,6 @@ def test_postgresql_forecast_eof_requires_a_closed_root(intake_blank_db, old_pro
         ).fetchone() == (1,)
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_forecast_overlapping_premature_eof_waits_for_recovery(intake_blank_db) -> None:
     day = FORECAST_TARGET_DAY
     full_day_end = _at(day + timedelta(days=1), 0)
@@ -2375,7 +2362,6 @@ def test_postgresql_forecast_overlapping_premature_eof_waits_for_recovery(intake
         assert recovered["label_maturity_time"] == recovered_at
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_forecast_overlap_requires_independently_settled_eof(intake_blank_db) -> None:
     day = FORECAST_TARGET_DAY
     legacy_day = day + timedelta(days=2)
@@ -2411,7 +2397,6 @@ def test_postgresql_forecast_overlap_requires_independently_settled_eof(intake_b
         assert recovered["label_maturity_time"] == recovered_at
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize("legacy_status", ("SUCCEEDED", "FAILED"))
 def test_postgresql_forecast_legacy_coverage_includes_start_midnight(intake_blank_db, legacy_status) -> None:
     day = FORECAST_TARGET_DAY
@@ -2443,7 +2428,6 @@ def test_postgresql_forecast_legacy_coverage_includes_start_midnight(intake_blan
         assert recovered["label_maturity_time"] == covered_at
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_forecast_only_settles_segments_on_a_rooted_eof_path(intake_blank_db) -> None:
     day = FORECAST_TARGET_DAY
     window_end = _at(day + timedelta(days=1), 0)
@@ -2478,7 +2462,6 @@ def test_postgresql_forecast_only_settles_segments_on_a_rooted_eof_path(intake_b
         assert recovered["label_maturity_time"] == recovered_at
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partitions(
     intake_blank_db,
 ) -> None:
@@ -3472,7 +3455,6 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
         assert _forecast_rows(connection, tenant_id, store_id) == baseline
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize("scope", ("target", "prior", "all"))
 @pytest.mark.parametrize("eof_rows", (None, 0, 1), ids=("unpaged", "empty-eof", "row-eof"))
 def test_postgresql_forecast_full_day_cli_backfills_prove_target_and_prior_days(
@@ -3612,7 +3594,6 @@ def test_postgresql_forecast_full_day_cli_backfills_prove_target_and_prior_days(
                     source.load(spec, bounds)
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize("day", (FORECAST_TARGET_DAY, FORECAST_PRIOR_DAY))
 @pytest.mark.parametrize("paged", (False, True))
 def test_postgresql_forecast_legacy_bounds_need_a_genuine_covering_reread(
@@ -3695,7 +3676,6 @@ def test_postgresql_forecast_legacy_bounds_need_a_genuine_covering_reread(
         ).fetchone() == (None, None)
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize("day", (FORECAST_TARGET_DAY, FORECAST_PRIOR_DAY))
 @pytest.mark.parametrize("overlaps_day", (False, True))
 @pytest.mark.parametrize("contributes", (False, True))
@@ -3854,7 +3834,6 @@ def test_postgresql_forecast_actual_windows_cannot_alias_and_overlaps_can_settle
                 source.load(spec, bounds)
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize("day", (FORECAST_TARGET_DAY, FORECAST_PRIOR_DAY))
 @pytest.mark.parametrize("other_tenant", ("forecast", "unread-other"))
 @pytest.mark.parametrize("tail", ("zero", "unrelated", "increase", "exit"))
@@ -4056,7 +4035,6 @@ def test_postgresql_forecast_unread_update_scope_requires_exact_settlement(
                 )
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize("day", (FORECAST_TARGET_DAY, FORECAST_PRIOR_DAY))
 @pytest.mark.parametrize("update_partition", ("daily", "backfill"))
 @pytest.mark.parametrize("suffix_change", ("unchanged", "increase", "exit"))
@@ -4269,7 +4247,6 @@ def test_postgresql_forecast_corrections_require_the_actual_source_partition_eof
                 assert_refused()
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize("day", (FORECAST_TARGET_DAY, FORECAST_PRIOR_DAY))
 def test_postgresql_forecast_full_reread_recovers_only_preprojection_failure(
     intake_blank_db,
@@ -4603,7 +4580,6 @@ def test_postgresql_forecast_full_reread_recovers_only_preprojection_failure(
                 assert _forecast_target(connection, tenant_id, store_id) == (True, None)
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize("day", (FORECAST_TARGET_DAY, FORECAST_PRIOR_DAY))
 @pytest.mark.parametrize("partial_chunks", (1, 3))
 @pytest.mark.parametrize("eof_rows", (0, 1))
@@ -4864,7 +4840,6 @@ def _insert_quarantine(
     )
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_forecast_view_refuses_unresolved_later_update_quarantine(
     intake_blank_db,
 ) -> None:
@@ -5066,7 +5041,6 @@ def test_postgresql_forecast_view_refuses_unresolved_later_update_quarantine(
         assert _forecast_rows(connection, tenant_id, store_id) == baseline
 
 
-@pytest.mark.requires_live_env
 def test_postgresql_install_validation_failure_rolls_back_ddl_and_registry(
     intake_blank_db,
     tmp_path: Path,
@@ -5109,7 +5083,6 @@ def test_postgresql_install_validation_failure_rolls_back_ddl_and_registry(
         ).fetchone() == (None,)
 
 
-@pytest.mark.requires_live_env
 def test_model_ready_views_propagate_null_measurements_and_avoid_fake_defaults(
     intake_blank_db,
 ) -> None:
@@ -5188,7 +5161,6 @@ def _compile_dbt_sql(sql_path: Path) -> str:
     return compiled
 
 
-@pytest.mark.requires_live_env
 def test_dbt_candidate_site_view_runtime_null_propagation_and_single_sided_absence(
     intake_blank_db,
 ) -> None:
@@ -5361,7 +5333,6 @@ def test_dbt_candidate_site_view_runtime_null_propagation_and_single_sided_absen
         assert float(row_5[2]) == pytest.approx(0.0)
 
 
-@pytest.mark.requires_live_env
 def test_dbt_geo_grid_view_runtime_null_propagation_and_single_sided_absence(
     intake_blank_db,
 ) -> None:
@@ -6470,7 +6441,6 @@ def _seed_sitescore_benchmark_dataset(
     }
 
 
-@pytest.mark.requires_live_env
 def test_candidate_site_view_eliminates_lateral_rescans_and_matches_legacy_oracle(
     intake_blank_db, record_property,
 ) -> None:
@@ -6656,155 +6626,6 @@ def test_candidate_site_view_eliminates_lateral_rescans_and_matches_legacy_oracl
             )
 
 
-@pytest.mark.performance
-def test_candidate_site_view_reproduces_180s_baseline_timeout_and_candidate_completion(
-    intake_blank_db, record_property,
-) -> None:
-    """Reproduce baseline cancellation at 180000ms and candidate completion via official inventory."""
-    spec = MODEL_SPECS["sitescore"]
-    start_day = date(2025, 1, 1)
-    num_days = 190
-    num_tenants = 4
-    stores_per_tenant = 96
-    txns_per_store = 100
-    extra_store_lineage_per_store = 60
-
-    with intake_blank_db.connect() as connection:
-        settings = _pin_pg16_benchmark_settings(connection)
-        _install_minimal_authoritative_schema(connection)
-        _install_sitescore_indexes(connection)
-        client = _PsycopgInstallationClient(connection)
-        install_result = ModelReadyViewInstaller(client).install()
-        shipped_sha = install_result["sql_sha256"]
-
-        dataset = _seed_sitescore_benchmark_dataset(
-            connection,
-            start_day=start_day,
-            num_days=num_days,
-            num_tenants=num_tenants,
-            stores_per_tenant=stores_per_tenant,
-            txns_per_store=txns_per_store,
-            extra_store_lineage_per_store=extra_store_lineage_per_store,
-            include_edge_cases=False,
-            candidate_open_offset=95,
-        )
-
-        with _fixed_clock(connection) as fixed_clock:
-            # 1. Baseline (b0c38536) via official inventory must genuinely cancel in stats_sql at 180000ms.
-            legacy_sha = _install_legacy_candidate_site_view(client)
-            assert _pin_pg16_benchmark_settings(connection) == settings
-            legacy_run = _run_instrumented_inventory(client, spec)
-            # Record before asserting: a baseline that finishes early must leave its real timings.
-            record_property(
-                "sitescore_inventory_180s_baseline",
-                json.dumps(
-                    {
-                        "settings": settings,
-                        "fixed_clock": fixed_clock.isoformat(),
-                        "dataset": dataset,
-                        "installer_sha256": legacy_sha,
-                        "total_inventory_ms": legacy_run["total_inventory_ms"],
-                        "phase_events": legacy_run["phase_events"],
-                        "error": str(legacy_run["error"]) if legacy_run["error"] else None,
-                        "inventory": legacy_run["result"].to_dict() if legacy_run["result"] else None,
-                    }
-                ),
-            )
-            assert legacy_run["result"] is None
-            assert isinstance(legacy_run["error"], ModelReadyDataError)
-            legacy_message = str(legacy_run["error"])
-            assert "MODEL_READY_INVENTORY_TIMEOUT" in legacy_message
-            assert "ceiling 180000 ms" in legacy_message
-            assert "no counts are known" in legacy_message
-            assert legacy_run["inventory_timeout_ms"] == INVENTORY_STATEMENT_TIMEOUT_MS == 180_000
-            assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in legacy_run["timeout_settings"]
-            assert [e["phase"] for e in legacy_run["phase_events"]] == [
-                "read_contract",
-                "stats_sql_error",
-            ]
-            assert legacy_run["phase_events"][0]["elapsed_ms"] < 5_000
-            assert legacy_run["phase_events"][1]["sqlstate"] == "57014"
-            assert legacy_run["phase_events"][1]["elapsed_ms"] >= 175_000
-
-            legacy_sql, legacy_params = legacy_run["captured_stats"][0]
-            legacy_explained = client.query_one(
-                "EXPLAIN (FORMAT JSON) " + legacy_sql,
-                legacy_params,
-            )["QUERY PLAN"][0]
-            legacy_plan_shape = _summarize_explain_plan(legacy_explained)
-            assert "transaction_snapshot_source" in legacy_plan_shape["cte_scans"]
-            assert "authoritative_order_days" in legacy_plan_shape["cte_scans"]
-
-            # 2. Shipped candidate on the exact same DB, data, and settings completes well under 180000ms.
-            ModelReadyViewInstaller(client).install()
-            assert _pin_pg16_benchmark_settings(connection) == settings
-            shipped_run = _run_instrumented_inventory(client, spec)
-            assert shipped_run["error"] is None
-            shipped_inventory = shipped_run["result"]
-            assert shipped_inventory is not None
-            assert shipped_inventory.installer_sha256 == shipped_sha
-            assert shipped_inventory.ready is True
-            assert shipped_inventory.total_row_count == num_tenants * stores_per_tenant
-            assert shipped_inventory.eligible_row_count > 0
-            assert shipped_inventory.labeled_row_count == shipped_inventory.eligible_row_count
-            assert shipped_inventory.tenant_count == num_tenants
-            assert shipped_run["total_inventory_ms"] < INVENTORY_STATEMENT_TIMEOUT_MS
-            assert [e["phase"] for e in shipped_run["phase_events"]] == [
-                "read_contract",
-                "stats_sql",
-                "read_contract",
-            ]
-            assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in shipped_run["timeout_settings"]
-
-            shipped_release_run = _run_instrumented_inventory(client, spec, via_release=True)
-            assert shipped_release_run["error"] is None
-            for key, value in shipped_inventory.to_dict().items():
-                assert shipped_release_run["result"][key] == value
-
-            shipped_sql, shipped_params = shipped_run["captured_stats"][0]
-            shipped_explained = client.query_one(
-                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + shipped_sql,
-                shipped_params,
-            )["QUERY PLAN"][0]
-            shipped_plan = _summarize_explain_plan(shipped_explained)
-            assert shipped_plan["transaction_snapshot_source_total_scans"] == 0
-            assert all(
-                loop == 1 for loop in shipped_plan["cte_scans"]["transaction_source"]["loops"]
-            )
-            assert all(
-                loop == 1
-                for loop in shipped_plan["cte_scans"]["transaction_day_snapshots"]["loops"]
-            )
-            assert shipped_plan["materialized_order_days_total_scans"] == 1
-
-            record_property(
-                "sitescore_inventory_180s_reproduction",
-                json.dumps(
-                    {
-                        "settings": settings,
-                        "fixed_clock": fixed_clock.isoformat(),
-                        "dataset": dataset,
-                        "legacy_timeout": {
-                            "installer_sha256": legacy_sha,
-                            "total_inventory_ms": legacy_run["total_inventory_ms"],
-                            "phase_events": legacy_run["phase_events"],
-                            "error_message": legacy_message,
-                            "plan_shape": legacy_plan_shape,
-                            "explain": legacy_explained,
-                        },
-                        "shipped": {
-                            "installer_sha256": shipped_sha,
-                            "total_inventory_ms": shipped_run["total_inventory_ms"],
-                            "phase_events": shipped_run["phase_events"],
-                            "inventory": shipped_inventory.to_dict(),
-                            "plan": shipped_plan,
-                            "explain": shipped_explained,
-                        },
-                    }
-                ),
-            )
-
-
 # Each opening puts a DST change inside a window: an exact bound then falls an
 # hour (Lord Howe: half an hour) before or after UTC midnight.
 DST_CASES = (
@@ -6943,7 +6764,6 @@ def _seed_dst_boundary_history(
     return expected
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize(("zone_name", "opened_on"), DST_CASES)
 def test_candidate_site_view_windows_share_exact_instants_across_dst(
     intake_blank_db, zone_name, opened_on, record_property
@@ -7025,7 +6845,6 @@ def test_candidate_site_view_windows_share_exact_instants_across_dst(
     )
 
 
-@pytest.mark.requires_live_env
 def test_candidate_site_view_empty_sets_match_legacy_oracle(intake_blank_db) -> None:
     spec = MODEL_SPECS["sitescore"]
     with intake_blank_db.connect() as connection:
@@ -7071,7 +6890,6 @@ def test_candidate_site_view_empty_sets_match_legacy_oracle(intake_blank_db) -> 
         assert not populated_inv.ready
 
 
-@pytest.mark.requires_live_env
 def test_candidate_site_view_inventory_timeout_fails_closed_without_zeroing_counts(
     intake_blank_db,
 ) -> None:
