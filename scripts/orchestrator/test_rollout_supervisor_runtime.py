@@ -428,6 +428,24 @@ class WatchdogRolloutTests(WatchdogRolloutHarness):
                 prepare.assert_not_called()
                 self.assert_untouched(old, config, recorded)
 
+    def test_budget_preflight_uses_only_started_attempts_without_writing_state(self) -> None:
+        self.write_config(backoff_schedule_seconds=[30])
+        context = rollout.load_watchdog_context(
+            rollout.SelectionClaim(self.link), self.target, self.status_root, self.config_file, self.pid_file,
+        )
+        now = datetime.now(UTC).replace(microsecond=0)
+        at = rollout.supervisor_watchdog.isoformat_utc(now - timedelta(seconds=10))
+        for recorded, expected in (
+            ({"new_pid": None}, None),
+            ({"new_pid": 123}, "restart_backoff_active"),
+            ({}, "restart_backoff_active"),  # Older watchdogs did not record new_pid.
+        ):
+            with self.subTest(recorded=recorded):
+                self.watchdog_state.write_text(json.dumps({"restart_attempts": [{"at": at, **recorded}]}))
+                before = self.watchdog_state.read_bytes()
+                self.assertEqual(rollout.budget_refusal(context, now), expected)
+                self.assertEqual(self.watchdog_state.read_bytes(), before)
+
     def test_relative_budget_state_is_read_where_the_target_watchdog_keeps_it(self) -> None:
         old = self.spawn_supervisor(self.previous)
         self.write_config(state_file=".orchestrator/watchdog-state.json")
