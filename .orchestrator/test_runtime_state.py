@@ -1639,8 +1639,10 @@ class WorktreeLeasePublicationMergeTests(unittest.TestCase):
     @staticmethod
     def _lease(task_id: str = "T-1", **fields) -> dict:
         return {
-            "task_id": task_id, "branch": f"task/{task_id}", "path": f"/worktrees/{task_id}",
+            "task_id": task_id, "workspace_task_id": task_id,
+            "branch": f"task/{task_id}", "path": f"/worktrees/{task_id}",
             "last_queue_event_id": f"evt-{task_id}", "last_used_at": "2026-12-29T00:00:00Z",
+            runtime_state.LEASE_ALLOCATION_ID_FIELD: f"wlease-{task_id}",
             "repository_id": "pantheon", "base_ref": "origin/dev", "base_sha": "a" * 40,
             "workspace_launch_head": "a" * 40, **fields,
         }
@@ -1750,6 +1752,46 @@ class WorktreeLeasePublicationMergeTests(unittest.TestCase):
         state["worker_worktrees"]["leases"]["T-1"] = self._lease()
         runtime_state.save_runtime_state(self.config, state)
         self.assertEqual(self._saved(), {"T-1": self._seen(self._lease())})
+
+    def test_same_second_identical_value_replacement_does_not_inherit_observation(self) -> None:
+        """A rebuilt lease with identical fields in the same second is a new generation."""
+        old = self._lease()
+        new = self._lease(**{runtime_state.LEASE_ALLOCATION_ID_FIELD: "wlease-T-1-rebuilt"})
+        self.assertEqual(
+            {k: v for k, v in old.items() if k != runtime_state.LEASE_ALLOCATION_ID_FIELD},
+            {k: v for k, v in new.items() if k != runtime_state.LEASE_ALLOCATION_ID_FIELD},
+        )
+        for read_before in (True, False):
+            with self.subTest(read_before=read_before):
+                self.state_path.unlink(missing_ok=True)
+                self._write(lambda leases: leases.update({"T-1": self._seen(old)}))
+                state = (
+                    runtime_state.load_runtime_state(self.config) if read_before else runtime_state.default_state()
+                )
+                state["worker_worktrees"]["leases"]["T-1"] = deepcopy(new)
+                runtime_state.save_runtime_state(self.config, state)
+                self.assertEqual(self._saved(), {"T-1": new})
+                reloaded = runtime_state.load_runtime_state(self.config)
+                self.assertEqual(reloaded["worker_worktrees"]["leases"], {"T-1": new})
+                # A stale watchdog save carrying the old observation cannot pollute the new generation.
+                stale_wd = runtime_state.load_runtime_state(self.config)
+                stale_wd["worker_worktrees"]["leases"]["T-1"] = self._seen(old)
+                stale_wd.pop(runtime_state.READ_BASE_KEY, None)
+                supervisor_watchdog.enter_watchdog_safe_mode(
+                    self.config, stale_wd, datetime.now(UTC), {"safe_mode_seconds": 60}, "fixture"
+                )
+                self.assertEqual(self._saved(), {"T-1": new})
+
+    def test_legacy_leases_without_allocation_id_do_not_inherit_observation(self) -> None:
+        old = self._lease()
+        old.pop(runtime_state.LEASE_ALLOCATION_ID_FIELD)
+        self._write(lambda leases: leases.update({"T-1": self._seen(old)}))
+        fresh = runtime_state.default_state()
+        fresh["worker_worktrees"]["leases"]["T-1"] = deepcopy(old)
+        runtime_state.save_runtime_state(self.config, fresh)
+        self.assertEqual(self._saved(), {"T-1": old})
+        reloaded = runtime_state.load_runtime_state(self.config)
+        self.assertNotIn(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, reloaded["worker_worktrees"]["leases"]["T-1"])
 
     def test_malformed_leases_do_not_stop_a_save(self) -> None:
         for disk, mem in ((["x"], {}), ({"T-1": "x"}, {"T-1": self._lease()}), ({}, None)):

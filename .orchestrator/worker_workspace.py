@@ -17,6 +17,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -26,7 +27,13 @@ from capacity_controller import is_capacity_sidecar, parent_sidecar_refusal
 from common import execution_context_files, normalize_agent_id, utc_now
 from dispatch_policy import REASON_HELPER_CLAIM, REASON_OWNED_FINALIZE, REASON_OWNED_IN_PROGRESS, REASON_OWNED_READY, REASON_REVIEW_READY, worker_logical_dispatch_agent_id
 import verification_evidence
-from runtime_state import ACTIVE_WORKER_STATUSES, active_worker_statuses, queue_event_moved_from_worker, worker_queue_record
+from runtime_state import (
+    ACTIVE_WORKER_STATUSES,
+    LEASE_ALLOCATION_ID_FIELD,
+    active_worker_statuses,
+    queue_event_moved_from_worker,
+    worker_queue_record,
+)
 from task_archive import archive_task_path, load_archived_task
 
 # Compatibility aliases remain exports while Supervisor callers migrate to the
@@ -379,15 +386,39 @@ def worker_task_worktree_path(
     repo_slug = re.sub(r"[^a-z0-9]+", "-", str(repository_id or root.name).lower()).strip("-") or "repo"
     return _worker_worktree_base_root(config, active_settings) / repo_slug / _task_id_slug(task_id)
 
+NO_NETWORK_GIT_ENV: dict[str, str] = {
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_ALLOW_PROTOCOL": "",
+}
+
+
+def _remaining_timeout(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
 @_entrypoint
-def _git_worktree_records(repo_root: Path) -> list[dict[str, str]]:
-    proc = subprocess.run(
-        ["git", "worktree", "list", "--porcelain"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def _git_worktree_records(
+    repo_root: Path,
+    *,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> list[dict[str, str]]:
+    if timeout is not None and timeout <= 0:
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, **env} if env else None,
+            timeout=timeout,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
     if proc.returncode != 0:
         return []
     records: list[dict[str, str]] = []
@@ -447,8 +478,40 @@ def _detached_head_is_merged(repo_root: Path, worktree_path: Path, base_refs: li
 
 
 @_entrypoint
-def _worktree_matches_repo_common_dir(repo_root: Path, path: Path, *, protected_paths: tuple[str, ...] = ()) -> bool:
-    return shares_git_common_dir(repo_root, path, protected_paths=protected_paths)
+def _worktree_matches_repo_common_dir(
+    repo_root: Path,
+    path: Path,
+    *,
+    protected_paths: tuple[str, ...] = (),
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
+) -> bool:
+    if deadline is None and env is None:
+        return shares_git_common_dir(repo_root, path, protected_paths=protected_paths)
+    try:
+        repo_root = Path(repo_root)
+        path = Path(path).resolve()
+        if any(git_metadata_source_refusal(place, protected_paths=protected_paths) for place in (repo_root, path)):
+            return False
+
+        def _git_path(cwd: Path, *args: str) -> Path | None:
+            if not cwd.exists():
+                return None
+            rc, out = _git_output(cwd, *args, env=env, timeout=_remaining_timeout(deadline))
+            if rc != 0 or not out:
+                return None
+            reported = out.splitlines()[0]
+            candidate = Path(reported)
+            return (candidate if candidate.is_absolute() else cwd / candidate).resolve()
+
+        expected = _git_path(repo_root, "rev-parse", "--git-common-dir")
+        if expected is None:
+            return False
+        if _git_path(path, "rev-parse", "--show-toplevel") != path:
+            return False
+        return _git_path(path, "rev-parse", "--git-common-dir") == expected
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 @_entrypoint
@@ -459,10 +522,22 @@ def _existing_worktree_for_branch(
     exclude_root: bool,
     expected_path: Path | None = None,
     protected_paths: tuple[str, ...] = (),
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
 ) -> Path | None:
     resolved_repo_root = repo_root.resolve()
+    git_kwargs: dict[str, Any] = {}
+    if env is not None:
+        git_kwargs["env"] = env
+    if deadline is not None:
+        git_kwargs["timeout"] = _remaining_timeout(deadline)
+    match_kwargs: dict[str, Any] = {"protected_paths": protected_paths}
+    if env is not None:
+        match_kwargs["env"] = env
+    if deadline is not None:
+        match_kwargs["deadline"] = deadline
 
-    records = _git_worktree_records(repo_root)
+    records = _git_worktree_records(repo_root, **git_kwargs)
     for record in records:
         if _worktree_record_branch(record) != branch:
             continue
@@ -476,9 +551,9 @@ def _existing_worktree_for_branch(
             continue
         if not (path / ".git").exists():
             continue
-        if not _worktree_matches_repo_common_dir(repo_root, path, protected_paths=protected_paths):
+        if not _worktree_matches_repo_common_dir(repo_root, path, **match_kwargs):
             continue
-        if _git_output(path, "rev-parse", "--is-inside-work-tree")[0] != 0:
+        if _git_output(path, "rev-parse", "--is-inside-work-tree", **git_kwargs)[0] != 0:
             continue
         return path
 
@@ -493,9 +568,9 @@ def _existing_worktree_for_branch(
             return None
         if not (resolved_expected / ".git").exists():
             return None
-        if not _worktree_matches_repo_common_dir(repo_root, resolved_expected, protected_paths=protected_paths):
+        if not _worktree_matches_repo_common_dir(repo_root, resolved_expected, **match_kwargs):
             return None
-        if _git_output(resolved_expected, "rev-parse", "--is-inside-work-tree")[0] != 0:
+        if _git_output(resolved_expected, "rev-parse", "--is-inside-work-tree", **git_kwargs)[0] != 0:
             return None
         for record in records:
             rec_path = record.get("worktree")
@@ -1351,8 +1426,15 @@ def _classify_worktree_dirt(
     return "real", []
 
 @_entrypoint
-def _git_output(cwd: Path, *args: str, env: dict[str, str] | None = None) -> tuple[int, str]:
+def _git_output(
+    cwd: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> tuple[int, str]:
     if not cwd or not Path(cwd).exists():
+        return 1, ""
+    if timeout is not None and timeout <= 0:
         return 1, ""
     try:
         proc = subprocess.run(
@@ -1362,9 +1444,10 @@ def _git_output(cwd: Path, *args: str, env: dict[str, str] | None = None) -> tup
             text=True,
             check=False,
             env={**os.environ, **env} if env else None,
+            timeout=timeout,
         )
         return proc.returncode, (proc.stdout or "").strip()
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return 1, ""
 
 @_entrypoint
@@ -1398,8 +1481,19 @@ def _run_git_network_command(
         return None, f"git network command could not start: {type(exc).__name__}: {exc}"
 
 @_entrypoint
-def _git_commit_oid(cwd: Path, ref: str) -> str | None:
-    returncode, output = _git_output(cwd, "rev-parse", "--verify", f"{ref}^{{commit}}")
+def _git_commit_oid(
+    cwd: Path,
+    ref: str,
+    *,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> str | None:
+    kwargs: dict[str, Any] = {}
+    if env is not None:
+        kwargs["env"] = env
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    returncode, output = _git_output(cwd, "rev-parse", "--verify", f"{ref}^{{commit}}", **kwargs)
     oid = output.splitlines()[0].strip() if output else ""
     return oid if returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{40,64}", oid) else None
 
@@ -5282,6 +5376,7 @@ def _lease_worker_workspace(
     # then tells the worker to run `$PANTHEON_STATUS_ROOT/scripts/ai-status.sh`
     # inside a repository that has no `scripts/` at all.
     fleet_root = config_path(config, "status_file").parents[0]
+    allocation_id = f"wlease-{secrets.token_hex(16)}"
     request.metadata.update(
         {
             "workspace_mode": "isolated_worktree",
@@ -5292,6 +5387,7 @@ def _lease_worker_workspace(
             "base_ref": base.remote_ref,
             "base_sha": base.sha,
             "base_relation": base_relation,
+            LEASE_ALLOCATION_ID_FIELD: allocation_id,
         }
     )
     if protected_paths:
@@ -5320,6 +5416,7 @@ def _lease_worker_workspace(
         "last_queue_event_id": queue_event_id,
         "last_target_agent": target_agent,
         "last_used_at": utc_now(),
+        LEASE_ALLOCATION_ID_FIELD: allocation_id,
         "materialized_context_files": materialized_context_files,
         "materialized_file_metadata": seed_metadata,
         "materialized_source_manifest": request.metadata.get("materialized_source_manifest", []),

@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import sys
 import tempfile
 from collections.abc import Callable
@@ -140,6 +141,12 @@ READ_BASE_KEY = "_read_base"
 #: On a worktree lease: when a poll first learned that the leased branch had been
 #: on origin, from its branch list or from GitHub's record of updates.
 REMOTE_BRANCH_OBSERVED_FIELD = "remote_branch_observed_at"
+
+#: Unique generation identity written on each worktree lease allocation so a
+#: same-second, identical-field replacement never inherits an earlier observation.
+LEASE_ALLOCATION_ID_FIELD = "lease_allocation_id"
+
+_EVENT_ID_TS_RE = re.compile(r"^evt-(\d{8}T\d{6}Z)-[0-9a-fA-F]{8}$")
 
 
 def _remember_read_base(state: dict[str, Any], evidence: set[str]) -> None:
@@ -1369,6 +1376,22 @@ def _lease_version(lease: Any) -> Any:
     return {key: value for key, value in lease.items() if key != REMOTE_BRANCH_OBSERVED_FIELD}
 
 
+def _same_lease_generation(first: Any, second: Any) -> bool:
+    """True only when both records name the same lease allocation generation."""
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False
+    first_id = first.get(LEASE_ALLOCATION_ID_FIELD)
+    second_id = second.get(LEASE_ALLOCATION_ID_FIELD)
+    if (
+        not isinstance(first_id, str)
+        or not first_id.strip()
+        or not isinstance(second_id, str)
+        or first_id != second_id
+    ):
+        return False
+    return _lease_version(first) == _lease_version(second)
+
+
 def _lease_versions(leases: Any) -> dict[str, Any]:
     return {task_id: _lease_version(lease) for task_id, lease in leases.items()} if isinstance(leases, dict) else {}
 
@@ -1377,24 +1400,26 @@ def _merge_worktree_leases(base: dict[str, Any] | None, disk: Any, mem: Any) -> 
     """Merge worktree leases, keeping what any writer saw published under each.
 
     That a branch was on origin stays true for its lease however old the snapshot
-    is that gets saved next. It is a fact about that one lease, which is recognised
-    by everything its allocation recorded: another task does not inherit it, and
-    neither does a later lease of the same task, even one made for the same event
-    in the same second. Without a ``base`` nobody knows what this writer changed,
-    and its own leases stand.
+    is that gets saved next. It is a fact about that one lease generation, which
+    is recognised by its ``lease_allocation_id`` together with everything its
+    allocation recorded: another task does not inherit it, and neither does a
+    later lease of the same task, even one made for the same event in the same
+    second with identical fields. Without a ``base`` the writer's own leases
+    stand, retaining only observations belonging to the exact same generation.
     """
     disk = {task_id: lease for task_id, lease in disk.items() if isinstance(lease, dict)} if isinstance(disk, dict) else {}
     mem = {task_id: lease for task_id, lease in mem.items() if isinstance(lease, dict)} if isinstance(mem, dict) else {}
-    merged = _merge_by_read_base(
-        _lease_versions(disk) if base is None else base, disk, mem, changed_at="last_used_at", version=_lease_version
-    )
+    if base is None:
+        merged = {task_id: deepcopy(lease) for task_id, lease in mem.items()}
+    else:
+        merged = _merge_by_read_base(base, disk, mem, changed_at="last_used_at", version=_lease_version)
     for task_id, lease in merged.items():
         seen = [
             other[REMOTE_BRANCH_OBSERVED_FIELD]
             for other in (disk.get(task_id), mem.get(task_id))
             if other
             and other.get(REMOTE_BRANCH_OBSERVED_FIELD)
-            and _lease_version(other) == _lease_version(lease)
+            and _same_lease_generation(other, lease)
         ]
         if seen:
             lease[REMOTE_BRANCH_OBSERVED_FIELD] = min(seen, key=str)
@@ -1605,6 +1630,17 @@ def event_queue_transaction_lock(queue_path: Path):
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
+def _event_id_timestamp(event_id: str) -> str | None:
+    match = _EVENT_ID_TS_RE.match(event_id)
+    if not match:
+        return None
+    try:
+        parsed = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return parsed.isoformat().replace("+00:00", "Z")
+
+
 def _normalize_event(event: dict[str, Any]) -> dict[str, Any]:
     """Validate and complete the only event envelope accepted by the queue."""
     if not isinstance(event, dict):
@@ -1616,7 +1652,8 @@ def _normalize_event(event: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"queue event field {field} must be a non-empty string")
         payload[field] = value.strip()
     payload["event_id"] = str(payload.get("event_id") or new_runtime_id("evt")).strip()
-    payload["created_at"] = str(payload.get("created_at") or utc_now()).strip()
+    raw_created_at = str(payload.get("created_at") or "").strip()
+    payload["created_at"] = raw_created_at or _event_id_timestamp(payload["event_id"]) or utc_now()
     for field in ("context_files", "target_files"):
         value = payload.get(field)
         if value is None:
