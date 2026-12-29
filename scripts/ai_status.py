@@ -1912,85 +1912,250 @@ def _legacy_worker_role_error(
     return canonical, None
 
 
+_ASSIGNMENT_EVENT_ROLE_FIELDS = ("from_owner", "to_owner", "from_reviewer", "to_reviewer")
+
+
+def _assignment_note_digest(note: str) -> str:
+    return hashlib.sha256(note.encode("utf-8")).hexdigest()
+
+
+def record_assignment_event(
+    task: dict[str, Any], *, task_id: str, from_owner: str, from_reviewer: str, message: str, at: str,
+) -> dict[str, Any] | None:
+    """Identify one scheduler reassignment inside the board write that makes it.
+
+    Its text repeats and its activity record is appended later, so neither says
+    which change it was or when. `assignment_event` belongs to the current
+    `assignment_note`; `role_change_event` is the last one that moved a role and
+    stays when later notes replace the text. Returns the event if a role moved:
+    the same record goes into that change's handoff and activity entry.
+    """
+    event = {
+        "event_schema_version": 1,
+        "event_id": uuid.uuid4().hex,
+        "task_id": task_id,
+        "at": at,
+        "from_owner": from_owner,
+        "to_owner": str(task.get("owner") or ""),
+        "from_reviewer": from_reviewer,
+        "to_reviewer": str(task.get("reviewer") or ""),
+        "message_sha256": _assignment_note_digest(message),
+    }
+    task["assignment_event"] = event
+    if not _assignment_event_moves_role(event):
+        return None
+    task["role_change_event"] = dict(event)
+    return event
+
+
+def committed_assignment_event(state: dict[str, Any], task_id: str, message: str) -> dict[str, Any]:
+    """The activity-entry fields that tie its record to the reassignment just committed with `message`."""
+    task = next((item for item in _dict_entries(state.get("tasks")) if item.get("id") == task_id), {})
+    event = task.get("assignment_event")
+    if not isinstance(event, dict) or event.get("message_sha256") != _assignment_note_digest(message):
+        return {}
+    return {"assignment_event": dict(event)}
+
+
+def _assignment_event_moves_role(event: dict[str, Any]) -> bool:
+    return any(
+        active_agent_name(event[f"from_{role}"]) != active_agent_name(event[f"to_{role}"])
+        for role in ("owner", "reviewer")
+    )
+
+
+def _assignment_event_is_valid(task_id: str, event: Any) -> bool:
+    return (
+        isinstance(event, dict)
+        and event.get("event_schema_version") == 1
+        and event.get("task_id") == task_id
+        and all(
+            isinstance(event.get(field), str)
+            for field in ("event_id", "message_sha256", *_ASSIGNMENT_EVENT_ROLE_FIELDS)
+        )
+        and bool(event["event_id"].strip())
+        and _parse_utc_timestamp(event.get("at")) is not None
+    )
+
+
+class _RolesSeen(NamedTuple):
+    """Roles some record shows the task held before the blocker was written."""
+
+    at: datetime
+    idx: int | None  # Position in the activity log, if it was appended there.
+    roles: dict[str, str | None]
+    is_assign: bool = False
+    exact: bool = True  # False when `at` is only when it was logged.
+
+    def settles(self, earlier: _RolesSeen) -> bool:
+        """Whether this record provably came after `earlier`, or the two agree."""
+        return (
+            earlier.roles == self.roles
+            or (self.exact and self.at > earlier.at)
+            # `assign` logs as it changes the roles and nothing logs a change early,
+            # so whatever was logged before it had happened before it.
+            or (self.is_assign and earlier.idx is not None and self.idx is not None and earlier.idx < self.idx)
+        )
+
+
 def _legacy_blocker_role_change(
     state: dict[str, Any], task: dict[str, Any], entries: list[dict[str, Any]], blocker_idx: int,
-    created_at: datetime, blocker_message: str, current: dict[str, str],
+    created_at: datetime, current: dict[str, str],
 ) -> str | None:
     """Why the current roles are not proven to be those of the blocker record, or None.
 
     Two writers move roles. `assign` logs before it commits the board, and
     rotation drops only the oldest records, so with the blocker record still in
     the log every later `assign` is there too. The scheduler commits the board
-    first and logs afterwards, so between the two only the board knows: the
-    handoff and `assignment_note` that `persist_task_reassignment` wrote with
-    the roles. Both have to be accounted for by an earlier or logged event.
+    first and logs afterwards, so its record can be missing or can follow a
+    blocker it preceded. What orders its changes is the event that
+    `record_assignment_event` wrote with the roles: dated before the blocker,
+    or, within one second, already logged ahead of it. Text proves nothing here:
+    a later change repeats it word for word, and so can anybody's note.
     """
     task_id = str(task.get("id") or "").strip()
     changed = "task assignment or roles changed after the original blocker record"
-    known: dict[str, str | None] = {"owner": None, "reviewer": None}
-    logged = {blocker_message}
-    logged_before: set[str] = set()
+    unproven = (
+        "the board records a scheduler reassignment that no event places before the "
+        "original blocker record; task roles are not proven unchanged"
+    )
+    conflicting = "scheduler reassignment evidence is malformed or conflicting; task roles are not proven unchanged"
+    seen: list[_RolesSeen] = []
+    handoffs = [
+        item for item in _dict_entries(state.get("handoffs")) if str(item.get("task_id") or "").strip() == task_id
+    ]
+
+    events: dict[str, dict[str, Any]] = {}
+    logged_at: dict[str, int] = {}
+
+    def register(event: Any) -> bool:
+        return _assignment_event_is_valid(task_id, event) and events.setdefault(event["event_id"], event) == event
+
+    note_event, last_change = task.get("assignment_event"), task.get("role_change_event")
+    for event in (note_event, last_change, *(item.get("assignment_event") for item in handoffs)):
+        if event is not None and not register(event):
+            return conflicting
+    on_board = set(events)
+
+    reassigned: list[dict[str, Any]] = []
     for idx, entry in enumerate(entries):
-        texts = {entry[key] for key in ("message", "blocker_message") if isinstance(entry.get(key), str)}
-        logged |= texts
-        if idx == blocker_idx:
-            continue
         entry_type = str(entry.get("type") or "").strip()
+        if idx == blocker_idx or not (
+            entry_type == "assign" or entry_type in ROLE_TRANSFER_LOG_TYPES or entry_type == ASSIGNMENT_REPAIR_LOG_TYPE
+        ):
+            continue
         entry_ts = _parse_utc_timestamp(entry.get("ts"))
         before = idx < blocker_idx and (entry_ts is None or entry_ts <= created_at)
-        if before:
-            logged_before |= texts
-        if entry_type in ROLE_TRANSFER_LOG_TYPES or entry_type == ASSIGNMENT_REPAIR_LOG_TYPE:
-            if not before:
-                return changed
-            moved = {role: active_agent_name(entry.get(f"to_{role}")) for role in known}
-            # A record that names neither actor leaves both unknown.
-            known = {role: moved[role] or (known[role] if any(moved.values()) else None) for role in known}
-        elif entry_type == "assign":
+        if entry_type == "assign":
             message = str(entry.get("message") or "").strip()
             named = re.match(rf"Assigned {re.escape(task_id)} to (\S+) with reviewer (\S+)(?: |$)", message)
-            assigned = (
+            assigned: dict[str, str | None] = (
                 {"owner": active_agent_name(named[1]), "reviewer": active_agent_name(named[2])}
                 if named else {"owner": message, "reviewer": message}
             )
             if before:
-                known = dict(assigned)
+                seen.append(_RolesSeen(entry_ts or created_at, idx, assigned, True, entry_ts is not None))
             elif (
                 entry_ts is None
                 or entry_ts < created_at
                 or canonical_agent_name(entry.get("agent")) != "Orchestrator"
                 or assigned != current
-                or known != current
             ):
                 return changed
-    if any(name is not None and name != current[role] for role, name in known.items()):
-        return "task roles no longer match the assignment active at the original blocker record"
+            else:
+                reassigned.append(entry)
+            continue
+        event = entry.get("assignment_event")
+        if event is not None:
+            if not register(event) or any(
+                field in entry and _legacy_actor_name(entry[field]) != _legacy_actor_name(event[field])
+                for field in _ASSIGNMENT_EVENT_ROLE_FIELDS
+            ):
+                return conflicting
+            logged_at.setdefault(event["event_id"], idx)
+        elif not before:
+            return changed
+        else:
+            # Logged before the blocker, so it happened before it; when exactly is not recorded.
+            moved: dict[str, str | None] = {
+                role: active_agent_name(entry.get(f"to_{role}")) or None for role in current
+            }
+            seen.append(_RolesSeen(entry_ts or created_at, idx, moved, exact=False))
 
-    unproven = (
-        "the board records a scheduler reassignment that no activity record places before the "
-        "original blocker record; task roles are not proven unchanged"
-    )
-    note = task.get("assignment_note")
-    note_accounted = not isinstance(note, str) or not note.strip() or note in logged
-    for handoff in _dict_entries(state.get("handoffs")):
+    for event_id, event in events.items():
+        at = _parse_utc_timestamp(event["at"])
+        assert at is not None
+        logged_first = logged_at.get(event_id, blocker_idx) < blocker_idx
+        roles: dict[str, str | None] = {role: active_agent_name(event[f"to_{role}"]) for role in current}
+        if at > created_at:
+            if _assignment_event_moves_role(event) or roles != current:
+                return changed
+            continue  # The scheduler wrote to the card later and found the roles it still has.
+        if at < created_at and (event_id in on_board or logged_first) or at == created_at and logged_first:
+            seen.append(_RolesSeen(at, logged_at.get(event_id), roles))
+        elif _assignment_event_moves_role(event):
+            return unproven
+
+    for handoff in handoffs:
         message = handoff.get("message")
-        if str(handoff.get("task_id") or "").strip() != task_id or not isinstance(message, str):
+        if handoff.get("assignment_event") is not None or not isinstance(message, str):
             continue
         sent_at = _parse_utc_timestamp(handoff.get("created_at"))
-        if message == note and (
-            (sent_at is not None and sent_at < created_at)
-            # The scheduler gives a role to a worker; what it sends here asks for a decision.
-            or canonical_agent_name(handoff.get("to")) in NON_WORKER_ACTORS
-        ):
-            note_accounted = True
         if (sent_at is None or sent_at >= created_at) and (
             _recorded_role_transfer(task, handoff, entries)
             or _role_transfer_named_by(
                 message, canonical_agent_name(handoff.get("from")), canonical_agent_name(handoff.get("to"))
             )
-        ) and not (sent_at == created_at and message in logged_before):
+        ):
             return unproven
-    return None if note_accounted else unproven
+    if not _assignment_note_is_accounted_for(task, handoffs, entries, created_at):
+        return unproven
+
+    seen.sort(key=lambda item: (item.at, -1 if item.idx is None else item.idx))
+    if not seen:
+        return changed if reassigned else None
+    last = seen[-1]
+    if any(name is not None and name != current[role] for role, name in last.roles.items()):
+        return "task roles no longer match the assignment active at the original blocker record"
+    # Assigning the same pair again changes nothing, if it is certain that it was the same pair.
+    if reassigned and (last.roles != current or not all(last.settles(item) for item in seen)):
+        return changed
+    return None
+
+
+def _assignment_note_is_accounted_for(
+    task: dict[str, Any], handoffs: list[dict[str, Any]], entries: list[dict[str, Any]], created_at: datetime,
+) -> bool:
+    """Whether the reassignment that wrote the current `assignment_note` is known, or moved no role.
+
+    A note its event does not cover was written by an earlier release. The board
+    write that moved a role then also added a handoff with the same words, so
+    all of those have to precede the blocker. Only the wait repairs, which move
+    no role, sent none.
+    """
+    note = task.get("assignment_note")
+    if not isinstance(note, str) or not note.strip():
+        return True
+    event = task.get("assignment_event")
+    if isinstance(event, dict) and event.get("message_sha256") == _assignment_note_digest(note):
+        return True
+    sent = [item for item in handoffs if item.get("message") == note and item.get("assignment_event") is None]
+    if sent:
+        return all(
+            # The scheduler gives a role to a worker; what it sends here asks for a decision.
+            canonical_agent_name(item.get("to")) in NON_WORKER_ACTORS
+            or ((sent_at := _parse_utc_timestamp(item.get("created_at"))) is not None and sent_at < created_at)
+            for item in sent
+        )
+    return any(
+        entry.get("message") == note
+        and (
+            entry.get("type") == "task_assignment_waiting_for_restored"
+            or entry.get("type") == ASSIGNMENT_REPAIR_LOG_TYPE
+            and note.startswith("Auto-reconciled task assignment integrity: waiting_for ")
+        )
+        for entry in entries
+    )
 
 
 def _verify_legacy_native_blocker_source(
@@ -2118,7 +2283,7 @@ def _verify_legacy_native_blocker_source(
             "missing/rotated, duplicate or versioned source evidence is not authority"
         )
     role_change = _legacy_blocker_role_change(
-        state, task, task_entries, source_indices[0], blocker_created_at, blocker_message,
+        state, task, task_entries, source_indices[0], blocker_created_at,
         {"owner": task_owner, "reviewer": task_reviewer},
     )
     if role_change:
@@ -3303,20 +3468,6 @@ def load_state() -> dict[str, Any]:
     return state
 
 
-def _split_jsonl_lines(raw_text: str) -> list[str]:
-    """Split JSONL text on physical LF/CRLF record boundaries only.
-
-    Unlike ``str.splitlines()``, this does not treat valid JSON string
-    characters such as U+0085, U+2028 or U+2029 as record separators.
-    """
-    if not raw_text:
-        return []
-    lines = raw_text.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    return [line[:-1] if line.endswith("\r") else line for line in lines]
-
-
 def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
     if not LOG_FILE.exists():
         if strict:
@@ -3325,8 +3476,7 @@ def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
             )
         return []
     try:
-        with orchestrator_common.locked_jsonl(LOG_FILE, "rb"):
-            raw_lines = _split_jsonl_lines(LOG_FILE.read_bytes().decode("utf-8"))
+        raw_lines = orchestrator_common.read_jsonl_lines(LOG_FILE)
     except (OSError, UnicodeDecodeError) as exc:
         if strict:
             raise ValueError(f"canonical activity log is unreadable: {exc}") from exc
@@ -9573,7 +9723,7 @@ def _validate_assign_optional_pin_removal(
             "event queue file is missing; pending dispatch absence cannot be proven."
         )
     try:
-        eq_lines = _split_jsonl_lines(event_queue_path.read_bytes().decode("utf-8"))
+        eq_lines = orchestrator_common.read_jsonl_lines(event_queue_path)
     except (OSError, UnicodeDecodeError) as exc:
         raise SystemExit(
             f"Cannot clear frozen_evidence_base_sha on {task_id}: "

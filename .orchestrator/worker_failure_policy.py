@@ -3418,6 +3418,11 @@ def persist_task_reassignment(
         task["waiting_for"] = new_waiting_for
     task["last_update"] = timestamp
     task["assignment_note"] = message
+    # Committed with the roles, before any activity record of this change exists.
+    role_change = runtime_ai_status.record_assignment_event(
+        task, task_id=task_id, from_owner=old_owner, from_reviewer=old_reviewer, message=message, at=timestamp,
+    )
+    role_change_link = {"assignment_event": dict(role_change)} if role_change else {}
     if isinstance(task_updates, dict):
         task.update(task_updates)
     # Reassignment is coordination metadata, not resolution of an external
@@ -3506,13 +3511,13 @@ def persist_task_reassignment(
             None,
         )
         if existing_handoff is not None:
-            existing_handoff["status"] = "pending"
-            existing_handoff["message"] = message
+            existing_handoff.update(status="pending", message=message, **role_change_link)
             existing_handoff.pop("resolved_at", None)
         else:
             handoffs.append(
                 {
                     **(event_reference or {}),
+                    **role_change_link,
                     "task_id": task_id,
                     "from": handoff_from or old_owner or old_reviewer or new_owner,
                     "to": handoff_to,

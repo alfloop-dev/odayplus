@@ -78,6 +78,7 @@ from common import (
     PROVIDER_CLI_FAMILY,
     provider_launcher_missing_cli,
     PROVIDER_LAUNCHER_MISSING_PATTERN,
+    read_jsonl_lines,
     relpath,
     resolve_path,
     runtime_selection_refusal,
@@ -4076,12 +4077,12 @@ def _recoverable_mismatched_management_waiting_for(
     if not log_path.is_file():
         return None
     try:
-        raw_lines = log_path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+        raw_lines = read_jsonl_lines(log_path)
+    except (OSError, UnicodeDecodeError):
         return None
     task_entries: list[dict[str, Any]] = []
     for raw_line in raw_lines:
-        stripped = raw_line.strip()
+        stripped = raw_line.strip(" \t")
         if not stripped:
             continue
         try:
@@ -4137,6 +4138,8 @@ def _recoverable_mismatched_management_waiting_for(
         return None
     if str(repair_event.get("message") or "").strip() != assignment_note:
         return None
+    if repair_event.get("assignment_event") != task.get("assignment_event"):
+        return None  # The same words, but the record of another reassignment.
     if _parse_waiting_for_repair_clause(str(repair_event.get("message") or "").strip()) != note_clause:
         return None
     repair_issues = repair_event.get("issues")
@@ -4574,6 +4577,7 @@ def normalize_task_assignment_integrity(
             "task_id": task_id,
             "message": message,
             "issues": issues,
+            **runtime_ai_status.committed_assignment_event(status, task_id, message),
         },
     )
     return True
@@ -5181,6 +5185,7 @@ def normalize_mainline_task_assignment(
             "from_reviewer": reviewer,
             "to_reviewer": new_reviewer,
             "policy": "sidecar_only_agent_mainline_guard",
+            **runtime_ai_status.committed_assignment_event(status_snapshot, task_id, message),
         },
     )
     console_log(

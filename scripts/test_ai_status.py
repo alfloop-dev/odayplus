@@ -5,6 +5,7 @@ import ast
 import contextlib
 import copy
 import gzip
+import hashlib
 import io
 import json
 import multiprocessing
@@ -5964,7 +5965,7 @@ class AssignmentAuditReaderTests(unittest.TestCase):
     def test_io_errors_propagate_in_legacy_mode_and_are_chained_in_strict_mode(self) -> None:
         self.log_file.write_text('{"type": "assign"}\n', encoding="utf-8")
         error = PermissionError("canonical activity log is not readable")
-        with mock.patch.object(Path, "read_bytes", side_effect=error):
+        with mock.patch.object(Path, "open", side_effect=error):
             with self.assertRaises(PermissionError) as legacy:
                 ai_status.load_logs()
             self.assertIs(legacy.exception, error)
@@ -10433,7 +10434,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
                         elif placement == "other_note":
                             self.run_command("Codex", "note", self.OTHER_ID, f"other{ch}note")
 
-                        raw_lines = ai_status._split_jsonl_lines(ai_status.LOG_FILE.read_bytes().decode("utf-8"))
+                        raw_lines = ai_status.orchestrator_common.split_jsonl_lines(ai_status.LOG_FILE.read_bytes().decode("utf-8"))
                         if ending == "crlf":
                             log_bytes = ("\r\n".join(raw_lines) + "\r\n").encode("utf-8")
                         elif ending == "no_trailing_newline":
@@ -10460,7 +10461,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
                             for bad_msg in (f"Blocked on Orchestrator: {msg.strip()}",
                                             f"Blocked on Orchestrator: {msg[1:]}"):
                                 ai_status.save_state(copy.deepcopy(initial))
-                                drifted = ai_status._split_jsonl_lines(log_bytes.decode("utf-8"))
+                                drifted = ai_status.orchestrator_common.split_jsonl_lines(log_bytes.decode("utf-8"))
                                 rec = json.loads(drifted[-1])
                                 rec["message"] = bad_msg
                                 drifted[-1] = json.dumps(rec, ensure_ascii=False)
@@ -10716,6 +10717,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
         moved = "Automatically reassigned reviewer to Codex while reviewer Claude is paused."
         repaired = "Auto-reconciled task assignment integrity: reviewer Claude -> Codex."
         asked = "Supervisor decision required on note event v2 by Pi."
+        waited = "Auto-reconciled task assignment integrity: waiting_for Claude -> Pi."
         early, same, late = "2026-12-27T21:00:00Z", "2026-12-27T21:26:29Z", "2026-12-27T22:00:00Z"
 
         def sent(message: str, at: Any, to: str = "Codex", sender: str = "Claude") -> dict[str, Any]:
@@ -10733,14 +10735,21 @@ class TaskEventPersistenceTests(unittest.TestCase):
             ("sent before the blocker", moved, [sent(moved, early)], [], True),
             ("sent after the blocker", moved, [sent(moved, late)], [], False),
             ("sent in the blocker's second", moved, [sent(moved, same)], [], False),
-            ("same second, logged first", moved, [sent(moved, same)], [logged(moved)], True),
+            # Nothing says the logged words are those of this handoff and not of an earlier change.
+            ("same second, same words logged first", moved, [sent(moved, same)], [logged(moved)], False),
             ("sent at an unknown time", moved, [sent(moved, None)], [], False),
             ("same words sent before and after", moved, [sent(moved, early), sent(moved, late)], [logged(moved)], False),
             ("later note hides the transfer", asked,
              [sent(repaired, late), sent(asked, late, "Orchestrator", "Pi")], [], False),
             ("decision request not logged yet", asked, [sent(asked, late, "Orchestrator", "Pi")], [], True),
-            ("logged to the current reviewer", moved, [], [logged(moved, to_owner="Pi", to_reviewer="Codex")], True),
-            ("logged to another reviewer", moved, [], [logged(moved, to_owner="Pi", to_reviewer="Claude")], False),
+            ("same words logged, no handoff", moved, [], [logged(moved, to_owner="Pi", to_reviewer="Codex")], False),
+            ("same words in a note, no handoff", moved, [], [logged(moved, type="note", agent="Pi")], False),
+            ("sent and logged to the current reviewer", moved, [sent(moved, early)],
+             [logged(moved, to_owner="Pi", to_reviewer="Codex")], True),
+            ("logged to another reviewer", moved, [sent(moved, early)],
+             [logged(moved, to_owner="Pi", to_reviewer="Claude")], False),
+            ("wait repaired, no role named", waited, [], [logged(waited, type="task_assignment_integrity_repaired")], True),
+            ("wait repair in a note only", waited, [], [logged(waited, type="note", agent="Pi")], False),
             ("transfer on another card", None, [{**sent(moved, late), "task_id": self.OTHER_ID}], [], True),
         )
         for label, note, handoffs, rows, proven in cases:
@@ -10760,6 +10769,72 @@ class TaskEventPersistenceTests(unittest.TestCase):
                     self.assertEqual(settled["handoffs"], handoffs)
                 else:
                     self.assert_legacy_decision_refused(legacy_id, "roles are not proven|roles no longer match")
+
+    def test_legacy_native_blocker_checks_the_reassignment_event_itself(self) -> None:
+        """One change, one event: its copies must agree, name this card and be dated."""
+        initial, legacy_id = self.seed_legacy_blocker()
+        source = ai_status.load_logs()[-1]
+        words = "Reassigned review to Codex: Claude is unavailable"
+        early, same, late = "2026-12-27T21:00:00Z", "2026-12-27T21:26:29Z", "2026-12-27T22:00:00Z"
+        event = {
+            "event_schema_version": 1, "event_id": "change-1", "task_id": self.TASK_ID, "at": early,
+            "from_owner": "Pi", "to_owner": "Pi", "from_reviewer": "Claude", "to_reviewer": "Codex",
+            "message_sha256": hashlib.sha256(words.encode()).hexdigest(),
+        }
+        row = {"ts": early, "agent": "Orchestrator", "type": "task_reassigned", "task_id": self.TASK_ID,
+               "message": words, "to_reviewer": "Codex"}
+        assign = {"ts": late, "agent": "Orchestrator", "type": "assign", "task_id": self.TASK_ID,
+                  "message": f"Assigned {self.TASK_ID} to Pi with reviewer Codex"}
+        other = {**event, "event_id": "change-2"}
+        at_same, at_late = {**event, "at": same}, {**event, "at": late}
+        # events on the card, its last change, its handoff; rows before and after the source; refusal, if any
+        cases: tuple[tuple[str, Any, Any, Any, list[dict[str, Any]], list[dict[str, Any]], str], ...] = (
+            ("dated before", event, event, event, [], [], ""),
+            ("dated before, logged after", event, event, event, [], [{**row, "ts": late, "assignment_event": event}], ""),
+            ("then assigned the same pair", event, event, event, [], [assign], ""),
+            ("dated after", at_late, at_late, at_late, [], [], "roles changed after"),
+            ("same second", at_same, at_same, at_same, [], [], "not proven unchanged"),
+            ("same second, own record ahead", at_same, at_same, at_same, [{**row, "assignment_event": at_same}], [], ""),
+            ("same second, another record ahead", at_same, at_same, at_same,
+             [{**row, "assignment_event": other}], [], "not proven unchanged"),
+            ("only the handoff left", None, None, at_late, [], [], "roles changed after"),
+            ("logged after, not on the board", None, None, None, [],
+             [{**row, "ts": late, "assignment_event": event}], "not proven unchanged"),
+            ("logged after without an event", event, event, event, [], [{**row, "ts": late}], "roles changed after"),
+            ("copies disagree", event, event, {**event, "to_reviewer": "Claude"}, [], [], "conflicting"),
+            ("record names another reviewer", event, event, event,
+             [{**row, "to_reviewer": "Claude", "assignment_event": event}], [], "conflicting"),
+            ("another card's event", {**event, "task_id": self.OTHER_ID}, None, None, [], [], "malformed"),
+            ("undated", {**event, "at": "today"}, None, None, [], [], "malformed"),
+            ("no identity", {**event, "event_id": " "}, None, None, [], [], "malformed"),
+            ("not an event", "change-1", None, None, [], [], "malformed"),
+            ("left another reviewer", {**event, "to_reviewer": "Claude2"}, None, None, [], [], "no longer match"),
+            ("event of other words", {**event, "message_sha256": "0"}, event, None, [], [], "conflicting"),
+        )
+        for label, note_event, last_change, handoff_event, before, after, refusal in cases:
+            with self.subTest(case=label):
+                state = copy.deepcopy(initial)
+                task = self.task(state)
+                for key, value in (("assignment_note", words if note_event else None),
+                                   ("assignment_event", note_event), ("role_change_event", last_change)):
+                    task.pop(key, None)
+                    if value is not None:
+                        task[key] = copy.deepcopy(value)
+                state["handoffs"] = [] if handoff_event is None else [{
+                    "task_id": self.TASK_ID, "from": "Claude", "to": "Codex", "message": words, "status": "done",
+                    "created_at": handoff_event["at"], "assignment_event": copy.deepcopy(handoff_event),
+                }]
+                ai_status.save_state(state)
+                ai_status.LOG_FILE.write_text(
+                    "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in [*before, source, *after]),
+                    encoding="utf-8")
+                if refusal:
+                    self.assert_legacy_decision_refused(legacy_id, refusal)
+                else:
+                    settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact decision",
+                                               f"--legacy-event-id={legacy_id}")
+                    self.assertEqual(settled["blockers"][-1]["status"], "resolved")
+                    self.assertEqual(settled["handoffs"], state["handoffs"])
 
     def use_roster(self, agents: dict[str, dict[str, Any]], *, extra: str = "", policy: Any = None) -> None:
         """Run the commands against a fleet whose agent ids differ from its display names."""
@@ -14010,6 +14085,12 @@ class _PausingLog:
             self._pause()
         return position
 
+    def read(self, *args: Any) -> bytes:
+        data = self._handle.read(*args)
+        if self._step == "read":
+            self._pause()
+        return data
+
     def truncate(self, *args: Any) -> int:
         size = self._handle.truncate(*args)
         if self._step == "truncated":
@@ -14145,6 +14226,51 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
             assert ai_status.load_logs(strict=True) == self.OLD[-2:]
 
         self.interleave(lambda: self.rotate("2"), "truncated", read)
+
+    def seed_misrepaired_wait(self) -> Any:
+        """The log and board of a wait the Supervisor can restore; returns its recovery read."""
+        sys.path.insert(0, str(Path(self.common.__file__).parent))
+        self.addCleanup(sys.path.remove, str(Path(self.common.__file__).parent))
+        import supervisor
+
+        self.seed()
+        blocked, note = "2026-12-27T21:26:29Z", "Auto-reconciled task assignment integrity: waiting_for Orchestrator -> Codex."
+        for entry in (
+            {"ts": blocked, "agent": "Codex", "type": "blocker", "task_id": "T-1", "message": "Blocked on Orchestrator: wait"},
+            {"ts": "2026-12-27T21:27:00Z", "agent": "Orchestrator", "type": "task_assignment_integrity_repaired",
+             "task_id": "T-1", "message": note, "issues": ["waiting_for_unavailable:unregistered actor Orchestrator"]},
+        ):
+            self.common.append_jsonl(self.log_path, entry)
+        config = {**self.config(10**9), "schema": {}, "agents": {}}
+        config["paths"]["status_file"] = str(self.root / "ai-status.json")
+        task = {"id": "T-1", "status": "blocked", "owner": "Codex", "reviewer": "Claude", "waiting_for": "Codex",
+                "assignment_note": note}
+        status = {"tasks": [task], "handoffs": [], "_status_write_revision": "r1", "blockers": [
+            {"task_id": "T-1", "owner": "Codex", "waiting_for": "Orchestrator", "message": "wait", "status": "open",
+             "created_at": blocked}]}
+        result = self.root / "recovery.json"
+        result.unlink(missing_ok=True)
+
+        def recover() -> None:
+            found = supervisor._recoverable_mismatched_management_waiting_for(config, status, task)
+            result.write_text(json.dumps(found and found["to_waiting_for"]), encoding="utf-8")
+
+        return recover, lambda: json.loads(result.read_text(encoding="utf-8"))
+
+    def test_supervisor_wait_recovery_waits_for_a_rotation_to_finish(self) -> None:
+        """It never decides on the empty file between truncation and write-back."""
+        for rotator, expected in (("2", "Orchestrator"), ("1", None), ("0", None), ("supervisor", None)):
+            with self.subTest(rotator=rotator):
+                recover, result = self.seed_misrepaired_wait()
+                self.interleave(lambda rotator=rotator: self.rotate(rotator), "truncated", recover)
+                self.assertEqual(result(), expected)
+
+    def test_rotation_waits_for_the_supervisor_wait_recovery_to_read(self) -> None:
+        for rotator in ("2", "0", "supervisor"):
+            with self.subTest(rotator=rotator):
+                recover, result = self.seed_misrepaired_wait()
+                self.interleave(recover, "read", lambda rotator=rotator: self.rotate(rotator))
+                self.assertEqual(result(), "Orchestrator")
 
     def test_append_follows_a_log_replaced_while_it_waited(self) -> None:
         """A Supervisor still running an earlier release rotates by renaming the log away."""

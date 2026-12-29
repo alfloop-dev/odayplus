@@ -810,7 +810,7 @@ def native_blocker(status, path, message, *, versioned, actor="Codex"):
         for key in ("task_event_version", "last_task_event"):
             task.pop(key, None)
         task.update(before)
-        rows = [json.loads(line) for line in ai_status._split_jsonl_lines(log_path.read_bytes().decode("utf-8")) if line.strip(" \t")]
+        rows = [json.loads(line) for line in common.split_jsonl_lines(log_path.read_bytes().decode("utf-8")) if line.strip(" \t")]
         for field in ("event_schema_version", "event_id", "event_version"):
             blocker.pop(field)
             rows[-1].pop(field)
@@ -1305,7 +1305,7 @@ def test_unicode_line_separators_legacy_blocker_dispatches_once_and_rejects_corr
                 "task_id": "OTHER-001",
                 "message": f"other{unicode_char}entry",
             })
-    lines = ai_status._split_jsonl_lines(log_path.read_bytes().decode("utf-8"))
+    lines = common.split_jsonl_lines(log_path.read_bytes().decode("utf-8"))
     if ending == "crlf":
         log_bytes = ("\r\n".join(lines) + "\r\n").encode("utf-8")
     elif ending == "no_trailing_newline":
@@ -1719,6 +1719,16 @@ def test_legacy_blocker_invalid_or_non_independent_roles_refuse_atomically_and_n
         ai_status.clear_ai_status_caches()
 
 
+@contextmanager
+def clock(at):
+    """One second for both writers: the native commands and the Supervisor."""
+    with ExitStack() as stack:
+        stack.enter_context(mock.patch.object(ai_status, "iso_now", return_value=at))
+        for module in (common, supervisor):  # worker_failure_policy takes its clock from supervisor on each call.
+            stack.enter_context(mock.patch.object(module, "utc_now", return_value=at))
+        yield
+
+
 def repair_reviewer(config, path, in_window=None):
     """Move the reviewer through the real assignment repair; run `in_window` between its board commit and its log."""
     task = json.loads(path.read_text())["tasks"][0]
@@ -1788,6 +1798,9 @@ def seed_assigned_card(config, status, path):
     save(path, status)
 
 
+REPAIR_NOTE = "Auto-reconciled task assignment integrity: reviewer Claude -> Antigravity."
+
+
 @pytest.mark.parametrize("assign_rotated_away", [True, False])
 @pytest.mark.parametrize("supervisor_dies", [True, False])
 def test_reviewer_repair_committed_before_its_log_record_keeps_the_wait(board, assign_rotated_away, supervisor_dies):
@@ -1799,7 +1812,7 @@ def test_reviewer_repair_committed_before_its_log_record_keeps_the_wait(board, a
         decision = native_blocker(status, path, "Engineering wait before the repair", versioned=False)
     if assign_rotated_away:
         assert [row["type"] for row in rotate_to_last_record(log_path)] == ["blocker"]
-    match = "not proven unchanged" if assign_rotated_away else "no longer match the assignment"
+    match = "roles changed after"
 
     class SupervisorDied(Exception):
         pass
@@ -1818,7 +1831,6 @@ def test_reviewer_repair_committed_before_its_log_record_keeps_the_wait(board, a
             repair_reviewer(config, path, in_window)
     else:
         repair_reviewer(config, path, in_window)
-        match = "roles changed after"
     latest = json.loads(path.read_text())
     assert_refused_without_change(latest, path, decision, match)
     runtime = {"workers": {}, "queue": {"events": {}}}
@@ -1834,21 +1846,32 @@ def test_reviewer_repair_committed_before_its_log_record_keeps_the_wait(board, a
     launch.assert_not_called()
 
 
-@pytest.mark.parametrize("evidence", ["log", "handoff", "none"])
-def test_reviewer_repair_before_the_blocker_needs_a_record_that_says_so(board, evidence):
-    """A repair that finished before the wait does not hold it back, as long as something still proves the order."""
+@pytest.mark.parametrize("evidence, proven", [
+    ("event_on_card", True), ("dated_handoff", True), ("words_in_log", False), ("none", False),
+])
+def test_reviewer_repair_before_the_blocker_needs_a_record_that_says_so(board, evidence, proven):
+    """A repair that finished before the wait does not hold it back, as long as something still proves the order.
+
+    Only the first case keeps the reassignment event; the others are what an earlier release left behind.
+    """
     config, status, path = board
     log_path = activity_log_path(path)
     seed_assigned_card(config, status, path)
     status = repair_reviewer(config, path)
     with mock.patch.object(ai_status, "iso_now", return_value="2030-01-01T00:00:00Z"):
         decision = native_blocker(status, path, "Engineering wait after the repair", versioned=False)
-        if evidence != "log":
+        if evidence != "words_in_log":
             assert [row["type"] for row in rotate_to_last_record(log_path)] == ["blocker"]
-        if evidence != "handoff":
+        if evidence != "event_on_card":
+            rows = [json.loads(line) for line in common.read_jsonl_lines(log_path)]
+            for record in (status["tasks"][0], *status["handoffs"], *rows):
+                record.pop("assignment_event", None)
+                record.pop("role_change_event", None)
+            log_path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+        if evidence != "dated_handoff":
             status["handoffs"] = []
-            save(path, status)
-        if evidence == "none":
+        save(path, status)
+        if not proven:
             assert_refused_without_change(status, path, decision, "not proven unchanged")
             return
         handoffs = deepcopy(status["handoffs"])
@@ -1864,6 +1887,338 @@ def test_reviewer_repair_before_the_blocker_needs_a_record_that_says_so(board, e
     assert latest["tasks"][0]["branch"] == "task/AUTHORITY-001"
     assert latest["handoffs"] == handoffs
     launch.assert_not_called()
+
+
+def assert_never_dispatches(config, path):
+    before = json.loads(path.read_text())
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, _audit, launch):
+        dispatch(config, state=runtime)
+        dispatch(config, state=runtime)
+    after = json.loads(path.read_text())
+    assert events == []
+    assert (after["tasks"], after["blockers"], after["handoffs"]) == (
+        before["tasks"], before["blockers"], before["handoffs"])
+    launch.assert_not_called()
+
+
+def assert_settles_and_dispatches_once(config, path, decision):
+    """The exact decision resumes the card once; a replay changes nothing and wakes nobody."""
+    status = json.loads(path.read_text())
+    keep = ("owner", "reviewer", "branch", "artifacts", "review_reopen_history", "assignment_note",
+            "assignment_event", "role_change_event")
+    protected = {key: deepcopy(status["tasks"][0].get(key)) for key in keep}
+    handoffs = deepcopy(status["handoffs"])
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, _audit, launch):
+        dispatch(config, state=runtime)
+        assert events == []
+        orchestrator_note(status, path, "Exact decision", **decision)
+        dispatch(config, state=runtime)
+        dispatch(config, state=runtime)
+        assert_refused_without_change(status, path, decision, "resolved")
+        dispatch(config, state=runtime)
+    assert [event["task_id"] for event in events] == ["AUTHORITY-001"]
+    latest = json.loads(path.read_text())
+    assert {key: latest["tasks"][0].get(key) for key in keep} == protected
+    assert latest["handoffs"] == handoffs
+    launch.assert_not_called()
+
+
+def one_change(path):
+    """The one reassignment event that the board, its handoff and its activity record all carry."""
+    status = json.loads(path.read_text())
+    task = status["tasks"][0]
+    with mock.patch.object(ai_status, "LOG_FILE", activity_log_path(path)):
+        rows = [row for row in ai_status.load_logs(strict=True) if row.get("assignment_event")]
+    (sent,) = [item for item in status["handoffs"] if item.get("assignment_event")]
+    (row,) = rows
+    event = task["assignment_event"]
+    assert task["role_change_event"] == sent["assignment_event"] == row["assignment_event"] == event
+    assert sent["created_at"] == event["at"]
+    assert row["message"] == sent["message"] == task["assignment_note"]
+    return event
+
+
+@pytest.mark.parametrize("decoy", ["earlier_repair", "ordinary_note"])
+@pytest.mark.parametrize("repaired_at", ["2026-12-27T21:26:29Z", "2026-12-27T21:26:40Z"])
+@pytest.mark.parametrize("handoff_kept", [True, False])
+def test_same_words_logged_earlier_do_not_vouch_for_a_repair_still_being_logged(
+    board, decoy, repaired_at, handoff_kept,
+):
+    """A reviewer replaced in or after the blocker's second is not covered by an older record of the same words."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:00:00Z"):
+        if decoy == "earlier_repair":
+            supervisor.write_activity_log(config, {
+                "type": ai_status.ASSIGNMENT_REPAIR_LOG_TYPE, "task_id": "AUTHORITY-001", "message": REPAIR_NOTE,
+                "issues": ["owner_reviewer_same_account_pool"],
+            })
+        else:
+            ordinary_note(status, path, REPAIR_NOTE)
+            noted = status["tasks"][0]["last_task_event"]
+            orchestrator_note(status, path, "Read", event_id=noted["event_id"], event_version=noted["event_version"])
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait before the repair", versioned=False)
+    # The misleading record is left with the source; the assignment is not.
+    kept = 2 if decoy == "earlier_repair" else 3
+    with (mock.patch.object(ai_status, "LOG_FILE", log_path), mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+          mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", kept)):
+        assert ai_status.maybe_rotate_activity_log() is not None
+        rows = ai_status.load_logs(strict=True)
+    assert len(rows) == kept and rows[0]["message"] == REPAIR_NOTE and rows[-1]["type"] == "blocker"
+    match = "not proven unchanged" if repaired_at.endswith(":29Z") else "roles changed after"
+
+    def in_window():
+        latest = json.loads(path.read_text())
+        assert latest["tasks"][0]["assignment_note"] == REPAIR_NOTE
+        assert latest["tasks"][0]["reviewer"] == "Antigravity"
+        if not handoff_kept:
+            latest["handoffs"] = []
+            save(path, latest)
+        assert_refused_without_change(latest, path, decision, match)
+
+    with clock(repaired_at):
+        repair_reviewer(config, path, in_window)
+    # Appended after the blocker: still no proof within one second, and proof of the opposite later.
+    assert_refused_without_change(json.loads(path.read_text()), path, decision, match)
+    assert_never_dispatches(config, path)
+
+
+@pytest.mark.parametrize("decided", ["before_the_record", "after_the_record"])
+@pytest.mark.parametrize("assign_rotated_away", [True, False])
+@pytest.mark.parametrize("blocked_at, proven", [("2026-12-27T21:26:30Z", True), ("2026-12-27T21:26:29Z", False)])
+def test_repair_committed_before_the_blocker_but_logged_after_it(
+    board, blocked_at, proven, assign_rotated_away, decided,
+):
+    """Its commit orders a repair, not its append; within one second neither is known to be first."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    seed_assigned_card(config, status, path)
+    decisions = []
+
+    def in_window():
+        latest = json.loads(path.read_text())
+        with clock(blocked_at):
+            decisions.append(native_blocker(latest, path, "Engineering wait after the repair", versioned=False))
+        if assign_rotated_away:
+            assert [row["type"] for row in rotate_to_last_record(log_path)] == ["blocker"]
+        if decided == "before_the_record":
+            decide()
+
+    def decide():
+        if proven:
+            with clock("2026-12-27T21:27:00Z"):
+                assert_settles_and_dispatches_once(config, path, decisions[0])
+        else:
+            assert_refused_without_change(
+                json.loads(path.read_text()), path, decisions[0], "not proven unchanged")
+            assert_never_dispatches(config, path)
+
+    with clock("2026-12-27T21:26:29Z"):
+        repair_reviewer(config, path, in_window)
+    with mock.patch.object(ai_status, "LOG_FILE", log_path):
+        assert [row["type"] for row in ai_status.load_logs(strict=True)][-1] == ai_status.ASSIGNMENT_REPAIR_LOG_TYPE
+    if decided == "after_the_record":
+        decide()
+    assert one_change(path)["to_reviewer"] == "Antigravity"
+
+
+def test_repair_logged_ahead_of_a_blocker_in_the_same_second_is_proven_earlier(board):
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:26:29Z"):
+        status = repair_reviewer(config, path)
+        decision = native_blocker(status, path, "Engineering wait after the repair", versioned=False)
+    assert_settles_and_dispatches_once(config, path, decision)
+
+
+@pytest.mark.parametrize("handed_back_by", ["assign", "scheduler"])
+def test_reviewer_moved_after_the_blocker_and_handed_back_keeps_the_wait(board, handed_back_by):
+    """The pair on the card is the original one again, but it did not stay that way."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait before the round trip", versioned=False)
+
+    class SupervisorDied(Exception):
+        pass
+
+    def die():
+        raise SupervisorDied
+
+    with clock("2026-12-27T21:27:00Z"), pytest.raises(SupervisorDied):
+        repair_reviewer(config, path, die)  # Its activity record is never written.
+    config["agents"]["claude"]["account_pool"] = "reviewer"
+    latest = json.loads(path.read_text())
+    with clock("2026-12-27T21:28:00Z"):
+        if handed_back_by == "assign":
+            with (mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
+                  mock.patch.object(ai_status, "LOG_FILE", log_path)):
+                ai_status.command_assign(latest, ["AUTHORITY-001", "Codex", "Claude"])
+            save(path, latest)
+        else:
+            with mock.patch.object(supervisor, "sync_status_pipeline", return_value=True):
+                assert worker_failure_policy.persist_task_reassignment(
+                    config, task_id="AUTHORITY-001", new_owner="Codex", new_reviewer="Claude",
+                    message="Reassigned review to Claude: Antigravity is unavailable", handoff_to="Claude",
+                    handoff_from="Antigravity",
+                )
+    latest = json.loads(path.read_text())
+    assert latest["tasks"][0]["reviewer"] == "Claude"
+    assert_refused_without_change(latest, path, decision, "roles changed after")
+    latest["handoffs"] = []  # The card alone still remembers the last change.
+    save(path, latest)
+    assert_refused_without_change(latest, path, decision, "roles changed after")
+    assert_never_dispatches(config, path)
+
+
+@pytest.mark.parametrize("repaired_at, proven", [("2026-12-27T21:00:00Z", True), ("2026-12-27T21:27:00Z", False)])
+def test_later_scheduler_write_without_a_role_change_keeps_the_last_change_known(board, repaired_at, proven):
+    """A decision request replaces the note; it neither moves a role nor hides the reassignment before it."""
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    decision = None
+    if not proven:
+        with clock("2026-12-27T21:26:29Z"):
+            decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    with clock(repaired_at):
+        status = repair_reviewer(config, path)
+    if proven:
+        with clock("2026-12-27T21:26:29Z"):
+            decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    moved = one_change(path)
+    with clock("2026-12-27T21:30:00Z"), mock.patch.object(supervisor, "sync_status_pipeline", return_value=True):
+        assert worker_failure_policy.persist_task_reassignment(
+            config, task_id="AUTHORITY-001", new_owner="Codex", new_reviewer="Antigravity",
+            message="Coordination metadata only",
+        )
+    latest = json.loads(path.read_text())
+    task = latest["tasks"][0]
+    assert task["role_change_event"] == moved
+    assert task["assignment_event"]["event_id"] != moved["event_id"]
+    assert (task["assignment_event"]["from_reviewer"], task["assignment_event"]["to_reviewer"]) == (
+        "Antigravity", "Antigravity")
+    if proven:
+        assert_settles_and_dispatches_once(config, path, decision)
+    else:
+        latest["handoffs"] = []
+        save(path, latest)
+        assert_refused_without_change(latest, path, decision, "roles changed after")
+
+
+def test_mainline_reassignment_records_one_change_on_board_handoff_and_log(board):
+    """The other scheduler path that moves roles links its three records the same way."""
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    config["agents"]["antigravity"] = {
+        "id": "antigravity", "display_name": "Antigravity", "provider": "antigravity", "account_pool": "third",
+    }
+    config["providers"]["antigravity"] = {}
+    config["worker_reassignment"] = {
+        "enabled": True, "eligible_statuses": ["in_progress"], "owner_fallbacks": {"Codex": ["Antigravity"]},
+    }
+    real = supervisor.agent_can_take_task
+    snapshot = json.loads(path.read_text())
+    with (
+        clock("2026-12-27T21:00:00Z"),
+        mock.patch.object(supervisor, "sync_status_pipeline", return_value=True),
+        mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None),
+        mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None),
+        mock.patch.object(supervisor, "agent_can_take_task",
+                          side_effect=lambda cfg, name, *a, **kw: name != "Codex" and real(cfg, name, *a, **kw)),
+    ):
+        assert supervisor.normalize_mainline_task_assignment(config, snapshot["tasks"][0], status_snapshot=snapshot)
+    event = one_change(path)
+    assert (event["from_owner"], event["to_owner"], event["to_reviewer"]) == ("Codex", "Antigravity", "Claude")
+    status = json.loads(path.read_text())
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False, actor="Antigravity")
+    orchestrator_note(status, path, "Exact decision", **decision)
+    assert status["blockers"][-1]["status"] == "resolved"
+
+
+def seed_misrepaired_wait(config, status, path):
+    """An Orchestrator wait an earlier release pointed at the owner, leaving its note and its record."""
+    config["agents"]["codex"]["account_pool"] = "owner"
+    status["agents"] = []
+    task = status["tasks"][0]
+    task.update(status="in_progress", priority="P1", branch="task/AUTHORITY-001")
+    with clock("2026-12-27T21:26:29Z"):
+        native_blocker(status, path, "Engineering\u2028wait", versioned=False)
+    note = "Auto-reconciled task assignment integrity: waiting_for Orchestrator -> Codex."
+    task.update(waiting_for="Codex", assignment_note=note)
+    save(path, status)
+    with clock("2026-12-27T21:27:00Z"):
+        for separator in ("\u0085", "\u2028", "\u2029"):
+            supervisor.write_activity_log(
+                config, {"type": "wake_queued", "task_id": "OTHER-001", "message": f"before{separator}after"})
+        supervisor.write_activity_log(config, {
+            "type": ai_status.ASSIGNMENT_REPAIR_LOG_TYPE, "task_id": task["id"], "message": note,
+            "issues": ["waiting_for_unavailable:unregistered actor Orchestrator"],
+        })
+
+
+def restore_wait(config, path):
+    snapshot = json.loads(path.read_text())
+    with mock.patch.object(supervisor, "sync_status_pipeline", return_value=True), mock.patch.object(
+        supervisor, "task_assignment_integrity_issues", return_value=[],
+    ):
+        return supervisor.normalize_task_assignment_integrity(
+            config, {"workers": {}, "queue": {"events": {}}}, snapshot, snapshot["tasks"][0])
+
+
+@pytest.mark.parametrize("final_newline", [True, False])
+def test_supervisor_wait_recovery_reads_whole_records(board, final_newline):
+    """Line separators inside a record and a missing last LF hide nothing; the wait is restored, not decided."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    seed_misrepaired_wait(config, status, path)
+    if not final_newline:
+        drop_final_newline(log_path)
+    log = log_path.read_bytes()
+    assert restore_wait(config, path)
+    latest = json.loads(path.read_text())
+    task = latest["tasks"][0]
+    assert (task["status"], task["waiting_for"]) == ("blocked", "Orchestrator")
+    assert (task["owner"], task["reviewer"], task["branch"]) == ("Codex", "Claude", "task/AUTHORITY-001")
+    assert latest["blockers"][0]["status"] == "open"
+    assert log_path.read_bytes().startswith(log)
+    with mock.patch.object(ai_status, "LOG_FILE", log_path):
+        assert ai_status.load_logs(strict=True)[-1]["type"] == "task_assignment_waiting_for_restored"
+    assert_never_dispatches(config, path)
+
+
+@pytest.mark.parametrize("damage", [
+    b"{broken\n", b'["not an object"]\n', b'{"message": "\xff"}\n', b'{"a": 1}\r{"b": 2}\n', b"\xe2\x80\xa8\n",
+])
+def test_supervisor_wait_recovery_still_refuses_a_damaged_log(board, damage):
+    config, status, path = board
+    log_path = activity_log_path(path)
+    seed_misrepaired_wait(config, status, path)
+    log_path.write_bytes(damage + log_path.read_bytes())
+    board_bytes, log = path.read_bytes(), log_path.read_bytes()
+    assert not restore_wait(config, path)
+    assert (path.read_bytes(), log_path.read_bytes()) == (board_bytes, log)
+
+
+def test_supervisor_wait_recovery_needs_the_record_of_the_reassignment_on_the_card(board):
+    """The logged repair says the same words, but the card names another reassignment."""
+    config, status, path = board
+    seed_misrepaired_wait(config, status, path)
+    latest = json.loads(path.read_text())
+    task = latest["tasks"][0]
+    ai_status.record_assignment_event(
+        task, task_id=task["id"], from_owner="Codex", from_reviewer="Claude", message=task["assignment_note"],
+        at="2026-12-27T21:28:00Z",
+    )
+    save(path, latest)
+    board_bytes = path.read_bytes()
+    assert not restore_wait(config, path)
+    assert path.read_bytes() == board_bytes
 
 
 def test_two_legacy_waits_survive_rotation_between_supervisor_records_and_dispatch_once_each(board):

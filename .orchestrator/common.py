@@ -195,7 +195,7 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
     for attempt in range(10):
         rows: list[dict[str, Any]] = []
         try:
-            for line in path.read_text(encoding="utf-8").splitlines():
+            for line in split_jsonl_lines(path.read_text(encoding="utf-8")):
                 line = line.strip()
                 if line:
                     rows.append(json.loads(line))
@@ -236,6 +236,25 @@ def locked_jsonl(path: Path, mode: str) -> Iterator[BinaryIO]:
             return
         finally:
             handle.close()
+
+
+def split_jsonl_lines(raw_text: str) -> list[str]:
+    """Split JSONL text on physical LF/CRLF record boundaries only.
+
+    Unlike ``str.splitlines()``, this does not treat valid JSON string
+    characters such as U+0085, U+2028 or U+2029 as record separators.
+    """
+    lines = raw_text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
+def read_jsonl_lines(path: Path) -> list[str]:
+    """Every physical line of a JSONL file, read from the handle that holds its lock."""
+    with locked_jsonl(path, "rb") as handle:
+        raw = handle.read()
+    return split_jsonl_lines(raw.decode("utf-8"))
 
 
 def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
@@ -1848,7 +1867,7 @@ def _recent_task_activity(config: dict[str, Any], task_id: str, *, limit: int = 
             chunk = handle.read(read_size)
             scanned += read_size
             buffer = chunk + buffer
-            lines = buffer.splitlines()
+            lines = buffer.split(b"\n")  # LF is the only record boundary.
 
             if position > 0:
                 buffer = lines[0] if lines else buffer
