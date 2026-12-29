@@ -25,8 +25,10 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
+import { isMainThread } from "node:worker_threads";
 
-const SCRIPT_REALPATH = fs.realpathSync(fileURLToPath(import.meta.url));
+const SCRIPT_URL = new URL(import.meta.url);
+const SCRIPT_REALPATH = fs.realpathSync(fileURLToPath(SCRIPT_URL));
 const SCRIPT_DIR = path.dirname(SCRIPT_REALPATH);
 const GATE_SCRIPT_PATH = path.resolve(SCRIPT_DIR, "check_product_grade_ci_gates.py");
 const requireFromScript = createRequire(SCRIPT_REALPATH);
@@ -1351,15 +1353,21 @@ async function main() {
 }
 
 // Exclude non-script launch modes:
+// - Worker threads (data URL, eval, or file workers) are never direct CLI entries.
 // - `node -e|-p|-pe|--eval|--print ...` puts user arguments in argv[1].
 // - `node -` (stdin) keeps literal "-" in argv[1], whereas executing a file
 //   named "-" (`node ./-` or an absolute path) resolves argv[1] to an absolute path.
+// - Imports with URL query/hash suffixes are never direct CLI entries.
 const isNonScriptExec = process.execArgv.some((arg) =>
   /^(?:-e|-p|-pe|--eval|--print)(?:=|$)/.test(arg),
 );
 const entryArg = process.argv[1];
 const isDirectEntry =
+  isMainThread &&
+  (typeof import.meta.main !== "boolean" || import.meta.main) &&
   !isNonScriptExec &&
+  SCRIPT_URL.search === "" &&
+  SCRIPT_URL.hash === "" &&
   typeof entryArg === "string" &&
   entryArg.length > 0 &&
   entryArg !== "-" &&

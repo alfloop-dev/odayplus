@@ -798,6 +798,8 @@ def test_cli_entry_paths_and_module_import(tmp_path: Path) -> None:
     }
     file_link = tmp_path / "audit link.mjs"
     file_link.symlink_to(CAPTURE_SCRIPT)
+    special_link = tmp_path / "audit #?link.mjs"
+    special_link.symlink_to(CAPTURE_SCRIPT)
     dash_link = tmp_path / "-"
     dash_link.symlink_to(CAPTURE_SCRIPT)
     dir_link = tmp_path / "e2e-link"
@@ -816,12 +818,14 @@ def test_cli_entry_paths_and_module_import(tmp_path: Path) -> None:
         (CAPTURE_SCRIPT.relative_to(ROOT), (), ROOT),
         (file_link, (), tmp_path),
         (Path(file_link.name), (), tmp_path),
+        (special_link, (), tmp_path),
         (dir_link / CAPTURE_SCRIPT.name, (), tmp_path),
         ("./-", (), tmp_path),
         (dash_link, (), tmp_path),
         (CAPTURE_SCRIPT, ("--preserve-symlinks-main",), ROOT),
         (file_link, ("--preserve-symlinks-main",), tmp_path),
         (Path(file_link.name), ("--preserve-symlinks-main",), tmp_path),
+        (special_link, ("--preserve-symlinks-main",), tmp_path),
         (dir_link / CAPTURE_SCRIPT.name, ("--preserve-symlinks-main",), tmp_path),
         (file_link, ("--preserve-symlinks",), tmp_path),
     ):
@@ -948,6 +952,263 @@ def test_module_import_never_starts_capture(tmp_path: Path) -> None:
     assert contract_via_preserved_symlink.returncode == 0, contract_via_preserved_symlink.stderr
     assert contract_via_preserved_symlink.stderr == ""
     assert contract_via_preserved_symlink.stdout == direct_contract.stdout
+
+
+def test_worker_and_tricky_imports_never_start_capture(tmp_path: Path) -> None:
+    """Worker threads, query/hash imports, and --import preloads never trigger the CLI."""
+    import base64
+
+    env = os.environ | {
+        "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
+        "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
+    }
+    file_link = tmp_path / "audit link.mjs"
+    file_link.symlink_to(CAPTURE_SCRIPT)
+    special_link = tmp_path / "audit #?link.mjs"
+    special_link.symlink_to(CAPTURE_SCRIPT)
+    dir_link = tmp_path / "e2e-link"
+    dir_link.symlink_to(CAPTURE_SCRIPT.parent, target_is_directory=True)
+    unused_out_dir = tmp_path / "should-not-exist"
+
+    worker_importer_src = (
+        'import { parentPort } from "node:worker_threads";\n'
+        'import { pathToFileURL } from "node:url";\n'
+        "await import(pathToFileURL(process.argv[1]).href);\n"
+        'parentPort.postMessage("imported");\n'
+    )
+    worker_file_src = (
+        'import { parentPort } from "node:worker_threads";\n'
+        'import { pathToFileURL } from "node:url";\n'
+        "await import(pathToFileURL(process.argv[2]).href);\n"
+        'parentPort.postMessage("imported");\n'
+    )
+    worker_query_src = (
+        'import { parentPort } from "node:worker_threads";\n'
+        'import { pathToFileURL } from "node:url";\n'
+        'await import(pathToFileURL(process.argv[1]).href + "?imported=1#frag");\n'
+        'parentPort.postMessage("imported");\n'
+    )
+    eval_worker_src = (
+        'const { pathToFileURL } = require("node:url");\n'
+        'const { parentPort } = require("node:worker_threads");\n'
+        'import(pathToFileURL(process.argv[2]).href).then(() => parentPort.postMessage("imported"));\n'
+    )
+    worker_file = tmp_path / "worker-importer.mjs"
+    worker_file.write_text(worker_file_src, encoding="utf-8")
+    plain_importer = tmp_path / "plain-importer.mjs"
+    plain_importer.write_text('console.log("imported");\n', encoding="utf-8")
+
+    data_url = (
+        "data:text/javascript;base64,"
+        + base64.b64encode(worker_importer_src.encode("utf-8")).decode("ascii")
+    )
+    query_data_url = (
+        "data:text/javascript;base64,"
+        + base64.b64encode(worker_query_src.encode("utf-8")).decode("ascii")
+    )
+
+    worker_driver = (
+        'import { Worker } from "node:worker_threads";\n'
+        "const spec = JSON.parse(process.argv[1]);\n"
+        "const target = spec.useUrl ? new URL(spec.entry) : spec.entry;\n"
+        "const w = new Worker(target, spec.options);\n"
+        "const messages = [];\n"
+        'w.on("message", (msg) => messages.push(msg));\n'
+        'w.on("error", (err) => { console.error(err); process.exitCode = 1; });\n'
+        'w.on("exit", (code) => {\n'
+        "  if (code !== 0) {\n"
+        "    console.error(`worker exited ${code}`);\n"
+        "    process.exit(code);\n"
+        "  }\n"
+        "  if (spec.expectMessage) {\n"
+        '    if (messages.length !== 1 || messages[0] !== "imported") {\n'
+        "      console.error(`unexpected messages: ${JSON.stringify(messages)}`);\n"
+        "      process.exit(1);\n"
+        "    }\n"
+        '    console.log("imported");\n'
+        "  } else if (messages.length !== 0) {\n"
+        "    console.error(`unexpected messages: ${JSON.stringify(messages)}`);\n"
+        "    process.exit(1);\n"
+        "  }\n"
+        "});\n"
+    )
+
+    for module in (CAPTURE_SCRIPT, file_link, special_link, dir_link / CAPTURE_SCRIPT.name):
+        worker_cases: list[tuple[str, tuple[str, ...], dict[str, Any]]] = [
+            (
+                "data-url-bare",
+                (),
+                {
+                    "entry": data_url,
+                    "useUrl": True,
+                    "expectMessage": True,
+                    "options": {"argv": [str(module)], "execArgv": []},
+                },
+            ),
+            (
+                "data-url-print-contract",
+                (),
+                {
+                    "entry": data_url,
+                    "useUrl": True,
+                    "expectMessage": True,
+                    "options": {"argv": [str(module), "--print-contract"], "execArgv": []},
+                },
+            ),
+            (
+                "data-url-output-dir",
+                (),
+                {
+                    "entry": data_url,
+                    "useUrl": True,
+                    "expectMessage": True,
+                    "options": {
+                        "argv": [str(module), "--output-dir", str(unused_out_dir)],
+                        "execArgv": [],
+                    },
+                },
+            ),
+            (
+                "data-url-preserve-parent-empty-exec",
+                ("--preserve-symlinks-main",),
+                {
+                    "entry": data_url,
+                    "useUrl": True,
+                    "expectMessage": True,
+                    "options": {"argv": [str(module), "--print-contract"], "execArgv": []},
+                },
+            ),
+            (
+                "data-url-preserve-both",
+                ("--preserve-symlinks-main",),
+                {
+                    "entry": data_url,
+                    "useUrl": True,
+                    "expectMessage": True,
+                    "options": {
+                        "argv": [str(module), "--print-contract"],
+                        "execArgv": ["--preserve-symlinks-main"],
+                    },
+                },
+            ),
+            (
+                "eval-worker",
+                (),
+                {
+                    "entry": eval_worker_src,
+                    "useUrl": False,
+                    "expectMessage": True,
+                    "options": {
+                        "eval": True,
+                        "argv": [str(module), "--output-dir", str(unused_out_dir)],
+                        "execArgv": [],
+                    },
+                },
+            ),
+            (
+                "file-worker",
+                (),
+                {
+                    "entry": str(worker_file),
+                    "useUrl": False,
+                    "expectMessage": True,
+                    "options": {"argv": [str(module), "--print-contract"], "execArgv": []},
+                },
+            ),
+            (
+                "direct-worker-empty",
+                (),
+                {
+                    "entry": str(module),
+                    "useUrl": False,
+                    "expectMessage": False,
+                    "options": {"argv": [], "execArgv": []},
+                },
+            ),
+            (
+                "direct-worker-print-contract",
+                (),
+                {
+                    "entry": str(module),
+                    "useUrl": False,
+                    "expectMessage": False,
+                    "options": {"argv": ["--print-contract"], "execArgv": []},
+                },
+            ),
+            (
+                "query-hash-data-url-worker",
+                (),
+                {
+                    "entry": query_data_url,
+                    "useUrl": True,
+                    "expectMessage": True,
+                    "options": {"argv": [str(module)], "execArgv": []},
+                },
+            ),
+        ]
+        for case_name, node_args, spec in worker_cases:
+            proc = subprocess.run(
+                ["node", *node_args, "--input-type=module", "-e", worker_driver, json.dumps(spec)],
+                cwd=tmp_path,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            label = f"{module.name}: {case_name}"
+            assert proc.returncode == 0, f"{label}: rc={proc.returncode} stderr={proc.stderr}"
+            expected_stdout = "imported\n" if spec["expectMessage"] else ""
+            assert proc.stdout == expected_stdout, label
+            assert proc.stderr == "", label
+            _assert_no_secrets_leaked(proc.stdout, proc.stderr)
+            assert not unused_out_dir.exists(), label
+
+        query_eval = subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                (
+                    'import { pathToFileURL } from "node:url";\n'
+                    'await import(pathToFileURL(process.argv[1]).href + "?imported=1#frag");\n'
+                    'console.log("imported");\n'
+                ),
+                str(module),
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        label = f"{module.name}: query-hash-eval-import"
+        assert query_eval.returncode == 0, f"{label}: {query_eval.stderr}"
+        assert query_eval.stdout == "imported\n", label
+        assert query_eval.stderr == "", label
+        _assert_no_secrets_leaked(query_eval.stdout, query_eval.stderr)
+
+        for preload_label, preload_cmd, preload_stdin in (
+            ("preload-file", [f"--import={module.as_uri()}", str(plain_importer)], None),
+            (
+                "preload-stdin",
+                [f"--import={module.as_uri()}", "--input-type=module", "-"],
+                'console.log("imported");\n',
+            ),
+        ):
+            preload = subprocess.run(
+                ["node", *preload_cmd],
+                input=preload_stdin,
+                cwd=tmp_path,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            label = f"{module.name}: {preload_label}"
+            assert preload.returncode == 0, f"{label}: {preload.stderr}"
+            assert preload.stdout == "imported\n", label
+            assert preload.stderr == "", label
+            _assert_no_secrets_leaked(preload.stdout, preload.stderr)
 
 
 def test_print_contract_matches_gate_without_duplicating_route_list() -> None:
