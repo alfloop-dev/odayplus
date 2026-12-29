@@ -1648,6 +1648,17 @@ def set_evidence(
     return readiness
 
 
+def receipt_readiness(
+    profile: str = "dev-admin", *, receipt: Any = NOT_QUERIED,
+    observed: Any = None, eligible: Any = None, bound: bool = False,
+) -> dict[str, Any]:
+    """All disabled services are projections of the same receipt version."""
+    readiness = bound_readiness(profile) if bound else missing_model_readiness(profile)
+    for service in DISABLED_SERVICES:
+        set_evidence(readiness, service, observed=observed, eligible=eligible, receipt=receipt)
+    return readiness
+
+
 def bound_readiness(profile: str) -> dict[str, Any]:
     """The runtime reports verified production bindings under ``profile``."""
     readiness = deepcopy(base.disabled_readiness_payload())
@@ -1706,8 +1717,14 @@ def test_an_unqueried_model_never_supports_a_full_or_bound_release(
     before = gate_blockers(readiness(), profile)
     after = gate_blockers(set_evidence(readiness(), service, receipt=NOT_QUERIED), profile)
 
-    # Nothing else moves: the same release with historical counts lacks only this.
-    assert after == {**before, f"runtime:model_capability:{service}": "mlflow"}
+    # A single v2 service also contradicts its v1 peers and cannot bind ForecastOps.
+    assert after == {
+        **before,
+        f"runtime:model_capability:{service}": "mlflow",
+        "runtime:model_receipt_projection": "mlflow",
+        **({"runtime:model_receipt_bindings": "mlflow",
+            "runtime:model_capability:forecastops": "mlflow"} if bound else {}),
+    }
     if bound:
         assert before == {}
 
@@ -1783,19 +1800,24 @@ def test_counts_must_be_what_the_receipt_says_they_are(
     observed: Any, eligible: Any, receipt: Any, accepted: bool, service: str
 ) -> None:
     readiness = set_evidence(
-        missing_model_readiness(), service, observed=observed, eligible=eligible, receipt=receipt
+        receipt_readiness(receipt=COMPLETE, observed=3, eligible=5)
+        if receipt is not MISSING else missing_model_readiness(),
+        service, observed=observed, eligible=eligible, receipt=receipt,
     )
 
     expected = {} if accepted else {f"runtime:model_capability:{service}": "mlflow"}
+    if receipt is not MISSING and not isinstance(receipt, dict):
+        expected["runtime:model_receipt_projection"] = "mlflow"
+    if receipt == {}:
+        expected["runtime:model_receipt_projection"] = "mlflow"
     assert gate_blockers(readiness, "dev-admin") == expected
 
 
 @pytest.mark.parametrize("profile", ["full", "dev-admin", "core-ops"])
-@pytest.mark.parametrize("receipt", [MISSING, COMPLETE], ids=["v1", "v2-measured"])
-def test_measured_counts_keep_passing_a_bound_release(receipt: Any, profile: str) -> None:
+def test_historical_measured_counts_keep_passing_a_bound_release(profile: str) -> None:
     readiness = bound_readiness(profile)
     for service in DISABLED_SERVICES:
-        set_evidence(readiness, service, observed=3, eligible=5, receipt=receipt)
+        set_evidence(readiness, service, observed=3, eligible=5)
 
     assert gate_blockers(readiness, profile) == {}
 
@@ -1838,13 +1860,15 @@ def test_receipt_release_refusal_must_match_contract_precedence(
     observed: Any, eligible: Any, receipt: dict[str, Any], accepted: bool
 ) -> None:
     readiness = set_evidence(
-        missing_model_readiness(),
+        receipt_readiness(receipt=receipt, observed=observed, eligible=eligible),
         "sitescore",
         observed=observed,
         eligible=eligible,
         receipt=receipt,
     )
-    expected = {} if accepted else {"runtime:model_capability:sitescore": "mlflow"}
+    expected = {} if accepted else {
+        f"runtime:model_capability:{service}": "mlflow" for service in DISABLED_SERVICES
+    }
     assert gate_blockers(readiness, "dev-admin") == expected
 
 
@@ -1905,16 +1929,25 @@ def test_v2_receipt_temporal_period_and_observed_at_contract(
     observed_at: str, observed: Any, eligible: Any, receipt: dict[str, Any], accepted: bool
 ) -> None:
     readiness = set_evidence(
-        missing_model_readiness(),
+        receipt_readiness(
+            receipt=NOT_QUERIED if observed is None else EMPTY if observed == 0 else COMPLETE,
+            observed=observed, eligible=eligible,
+        ),
         "sitescore",
         observed=observed,
         eligible=eligible,
         receipt=receipt,
     )
-    readiness["details"]["models"]["capabilities"]["sitescore"]["governedDisabledEvidence"][
-        "observedAt"
-    ] = observed_at
+    for service in DISABLED_SERVICES:
+        readiness["details"]["models"]["capabilities"][service]["governedDisabledEvidence"][
+            "observedAt"
+        ] = observed_at
     expected = {} if accepted else {"runtime:model_capability:sitescore": "mlflow"}
+    if observed_at in {
+        "not-a-date", "2026-07-25", "2026-07-25T15:20:00",
+        "2026-07-25T23:20:00+08:00", "2026-02-30T00:00:00Z",
+    }:
+        expected = {f"runtime:model_capability:{service}": "mlflow" for service in DISABLED_SERVICES}
     assert gate_blockers(readiness, "dev-admin") == expected
 
 
@@ -1952,16 +1985,20 @@ def test_incomplete_or_malformed_receipt_evidence_blocks(
     if value is MISSING:
         del receipt[field]
     readiness = set_evidence(
-        missing_model_readiness(),
+        receipt_readiness(
+            receipt=NOT_QUERIED if unread else COMPLETE,
+            observed=None if unread else 3, eligible=None if unread else 5,
+        ),
         "sitescore",
         observed=None if unread else 3,
         eligible=None if unread else 5,
         receipt=receipt,
     )
 
-    assert gate_blockers(readiness, "dev-admin") == {
-        "runtime:model_capability:sitescore": "mlflow"
-    }
+    expected = {"runtime:model_capability:sitescore": "mlflow"}
+    if field in gate._RECEIPT_SHARED_FIELDS:
+        expected["runtime:model_receipt_projection"] = "mlflow"
+    assert gate_blockers(readiness, "dev-admin") == expected
 
 
 @pytest.mark.parametrize("service", DISABLED_SERVICES)
@@ -1998,14 +2035,17 @@ def test_incomplete_or_malformed_receipt_evidence_blocks(
 def test_an_unqueried_model_excuses_no_other_fact(
     profile: str, target: str, changes: dict[str, Any], service: str
 ) -> None:
-    readiness = set_evidence(missing_model_readiness(profile), service, receipt=NOT_QUERIED)
+    readiness = receipt_readiness(profile)
     capability = readiness["details"]["models"]["capabilities"][service]
     evidence = capability["governedDisabledEvidence"]
     {"capability": capability, "evidence": evidence, "receipt": evidence["receiptEvidence"]}[
         target
     ].update(changes)
 
-    assert gate_blockers(readiness, profile) == {f"runtime:model_capability:{service}": "mlflow"}
+    expected = {f"runtime:model_capability:{service}": "mlflow"}
+    if target == "evidence" and set(changes) & set(gate._RECEIPT_SHARED_EVIDENCE_FIELDS):
+        expected["runtime:model_receipt_projection"] = "mlflow"
+    assert gate_blockers(readiness, profile) == expected
 
 
 @pytest.mark.parametrize(
@@ -2019,7 +2059,8 @@ def test_an_alias_for_an_unqueried_model_blocks(model_name: str) -> None:
     )
     listing["count"] = 2
     registry = {"GET /api/v1/learninghub/models": base.response(200, listing)}
-    refused, bound = missing_model_readiness(), bound_readiness("full")
+    refused = receipt_readiness()
+    bound = receipt_readiness("full", bound=True)
     refused["details"]["models"]["learninghubRegistryBound"] = True
     service = next(k for k, v in gate.REQUIRED_MODEL_BINDINGS.items() if v == model_name)
     for readiness in (refused, bound):
@@ -2034,7 +2075,9 @@ def test_an_alias_for_an_unqueried_model_blocks(model_name: str) -> None:
         cfg=base.disabled_config(),
     )
     assert blockers(report) == {
-        f"runtime:model_capability:{service}": "mlflow",
+        **{f"runtime:model_capability:{disabled}": "mlflow" for disabled in DISABLED_SERVICES},
+        "runtime:model_capability:forecastops": "mlflow",
+        "runtime:model_receipt_bindings": "mlflow",
         f"models:{service}:no_fabricated_alias": "mlflow",
     }
 
@@ -2109,6 +2152,94 @@ def test_the_real_runtime_reports_missing_models_the_way_dev_admin_requires(
         "runtime:model_bindings",
         "runtime:model_capability:forecastops",
     }
+
+
+@pytest.mark.parametrize("profile,bound", [
+    ("dev-admin", False), ("core-ops", False), ("full", False),
+    ("dev-admin", True), ("core-ops", True), ("full", True),
+])
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
+@pytest.mark.parametrize("receipt,observed,eligible", [(NOT_QUERIED, None, None), (COMPLETE, 3, 5)])
+@pytest.mark.parametrize("target,field,value", [
+    ("receipt", "receiptSha256", "e" * 64),
+    ("receipt", "sourceOrigin", "SIMULATED"),
+    ("receipt", "databaseSnapshot", "20:22:20,21"),
+    ("receipt", "rowScope", "TRAINING_SELECTION"),
+    ("receipt", "receiptSha256", MISSING),
+    ("receipt", "sourceOrigin", MISSING),
+    ("receipt", "databaseSnapshot", MISSING),
+    ("receipt", "rowScope", MISSING),
+    ("evidence", "observedAt", "2026-07-26T15:20:00Z"),
+    ("evidence", "inventoryVersion", "another-inventory"),
+    ("evidence", "autoSeeded", True),
+    ("evidence", "receiptEvidence", MISSING),
+    ("evidence", "receiptEvidence", None),
+])
+def test_one_receipt_cannot_drift_or_downgrade_one_service(
+    profile: str, bound: bool, service: str, receipt: Any, observed: Any, eligible: Any,
+    target: str, field: str, value: Any,
+) -> None:
+    readiness = receipt_readiness(profile, bound=bound, receipt=receipt,
+                                  observed=observed, eligible=eligible)
+    evidence = readiness["details"]["models"]["capabilities"][service]["governedDisabledEvidence"]
+    changed = evidence["receiptEvidence"] if target == "receipt" else evidence
+    if value is MISSING:
+        del changed[field]
+    else:
+        changed[field] = value
+    if field == "receiptEvidence":
+        # The review counterexample: nulls changed to zeros must not look like v1.
+        evidence.update(observedCount=0, eligibleCount=0)
+    if field == "sourceOrigin" and value == "SIMULATED" and observed is not None:
+        changed["releaseRefusal"] = "MODEL_READY_SOURCE_SIMULATED"
+    assert gate_blockers(readiness, profile)["runtime:model_receipt_projection"] == "mlflow"
+
+
+@pytest.mark.parametrize("profile", ["full", "dev-admin", "core-ops"])
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("receipt,observed,eligible", [
+    (NOT_QUERIED, None, None), (PARTIAL, 3, 5), (COMPLETE, 3, 5),
+])
+def test_v2_cannot_claim_forecastops_available_or_production_bindings(
+    profile: str, bound: bool, receipt: Any, observed: Any, eligible: Any,
+) -> None:
+    readiness = receipt_readiness(profile, bound=bound, receipt=receipt,
+                                  observed=observed, eligible=eligible)
+    readiness["details"]["models"]["capabilities"]["forecastops"].update(
+        available=True, reasonCode=None,
+    )
+    failed = gate_blockers(readiness, profile)
+    assert failed["runtime:model_capability:forecastops"] == "mlflow"
+    assert ("runtime:model_receipt_bindings" in failed) is bound
+
+
+@pytest.mark.parametrize("profile", ["dev-admin", "core-ops"])
+@pytest.mark.parametrize("receipt,observed,eligible", [(EMPTY, 0, 0), (PARTIAL, 3, 5), (COMPLETE, 3, 5)])
+def test_measured_v2_reports_truthful_limitation_without_claiming_release(
+    profile: str, receipt: Any, observed: Any, eligible: Any,
+) -> None:
+    readiness = receipt_readiness(profile, receipt=receipt, observed=observed, eligible=eligible)
+    assert gate_blockers(readiness, profile) == {}
+    full = deepcopy(readiness)
+    full["details"]["releaseProfile"] = missing_model_readiness("full")["details"]["releaseProfile"]
+    assert gate_blockers(full, "full")["runtime:model_bindings"] == "mlflow"
+
+
+@pytest.mark.parametrize("profile", ["full", "dev-admin", "core-ops"])
+@pytest.mark.parametrize("observed,eligible", [(0, 0), (3, 5)])
+def test_complete_historical_projection_still_binds(profile: str, observed: int, eligible: int) -> None:
+    assert gate_blockers(receipt_readiness(profile, bound=True, receipt=MISSING,
+                                          observed=observed, eligible=eligible), profile) == {}
+
+
+def test_common_receipt_fields_do_not_include_service_measurements_or_policy() -> None:
+    readiness = receipt_readiness(receipt=COMPLETE, observed=3, eligible=5)
+    set_evidence(readiness, "avm", receipt=NOT_QUERIED)
+    set_evidence(readiness, "heatzone", observed=0, eligible=0, receipt={
+        **EMPTY, "measurementStatus": "PARTIAL", "installerSha256": None,
+        "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL",
+    })
+    assert gate_blockers(readiness, "dev-admin") == {}
 
 
 def _runtime_emits_version_2() -> bool:
@@ -2225,6 +2356,7 @@ def _version_2_receipt(
         ("COMPLETE", True, True, True, True, "MODEL_READY_QUALITY_UNMEASURED"),
         ("COMPLETE", False, True, True, False, "MODEL_READY_SOURCE_UNKNOWN"),
         ("COMPLETE", True, True, True, False, "MODEL_READY_SOURCE_SIMULATED"),
+        ("MIXED", True, True, True, False, "service-specific"),
     ],
 )
 def test_a_version_2_receipt_reaches_the_gate_through_the_real_runtime(
@@ -2244,8 +2376,12 @@ def test_a_version_2_receipt_reaches_the_gate_through_the_real_runtime(
     from apps.api.oday_api import main as api_main
     from models.shared_ml import model_ready_receipt, production_contracts
 
+    states = (
+        dict(zip(DISABLED_SERVICES, ("NOT_QUERIED", "PARTIAL", "COMPLETE"), strict=True))
+        if state == "MIXED" else dict.fromkeys(DISABLED_SERVICES, state)
+    )
     receipt = _version_2_receipt(
-        dict.fromkeys(DISABLED_SERVICES, state),
+        states,
         simulated=simulated,
         bound=bound,
         measured=measured,
@@ -2273,15 +2409,18 @@ def test_a_version_2_receipt_reaches_the_gate_through_the_real_runtime(
         ODP_RELEASE_PROFILE="core-ops",
     )
     models = body["details"]["models"]
-    expected_observed = None if state == "NOT_QUERIED" else (3 if measured else 0)
-    expected_eligible = None if state == "NOT_QUERIED" else (5 if measured else 0)
     for service in DISABLED_SERVICES:
+        expected_observed = None if states[service] == "NOT_QUERIED" else (3 if measured else 0)
+        expected_eligible = None if states[service] == "NOT_QUERIED" else (5 if measured else 0)
         evidence = models["capabilities"][service]["governedDisabledEvidence"]
         assert set(evidence["receiptEvidence"]) == gate._RECEIPT_EVIDENCE_FIELDS
-        assert evidence["receiptEvidence"]["measurementStatus"] == state
-        assert evidence["receiptEvidence"]["releaseRefusal"] == expected_refusal
-        assert evidence["observedCount"] is expected_observed
-        assert evidence["eligibleCount"] is expected_eligible
+        assert evidence["receiptEvidence"]["measurementStatus"] == states[service]
+        assert evidence["receiptEvidence"]["releaseRefusal"] == (
+            model_ready_receipt.receipt_release_refusal(receipt, service)
+            if state == "MIXED" else expected_refusal
+        )
+        assert evidence["observedCount"] == expected_observed
+        assert evidence["eligibleCount"] == expected_eligible
 
     # Only the model block is under test; the fixture supplies the live database.
     def judged(profile: str, mutated_models: dict[str, Any] = models) -> dict[str, str]:
@@ -2292,11 +2431,31 @@ def test_a_version_2_receipt_reaches_the_gate_through_the_real_runtime(
     assert judged("dev-admin") == {}
     assert judged("core-ops") == {}
     full = judged("full")
-    unread = DISABLED_SERVICES if state == "NOT_QUERIED" else ()
+    unread = [service for service in DISABLED_SERVICES if states[service] == "NOT_QUERIED"]
     assert full["runtime:model_bindings"] == "mlflow"
     assert {name for name in full if name.startswith("runtime:model_capability:")} == {
         f"runtime:model_capability:{service}" for service in ("forecastops", *unread)
     }
+
+    # These are real projections, then one fact is corrupted offline. Every
+    # profile must reject shared drift, per-service v1 downgrades, and v2 release.
+    for profile in ("dev-admin", "core-ops", "full"):
+        for service in DISABLED_SERVICES:
+            for field in (*gate._RECEIPT_SHARED_FIELDS, "receiptEvidence"):
+                tampered = deepcopy(models)
+                evidence = tampered["capabilities"][service]["governedDisabledEvidence"]
+                if field == "receiptEvidence":
+                    del evidence[field]
+                    evidence.update(observedCount=0, eligibleCount=0)
+                else:
+                    del evidence["receiptEvidence"][field]
+                assert judged(profile, tampered)["runtime:model_receipt_projection"] == "mlflow"
+        tampered = deepcopy(models)
+        tampered["capabilities"]["forecastops"].update(available=True, reasonCode=None)
+        assert judged(profile, tampered)["runtime:model_capability:forecastops"] == "mlflow"
+        tampered.update(mode="mlflow-production", productionBindingsReady=True,
+                        error=None, blockingReasons=[])
+        assert judged(profile, tampered)["runtime:model_receipt_bindings"] == "mlflow"
 
     # Mutating the real runtime projection fails closed.
     if state == "PARTIAL":

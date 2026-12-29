@@ -256,6 +256,12 @@ _RECEIPT_EVIDENCE_FIELDS = frozenset(
         *_RECEIPT_MEASURED_FIELDS,
     }
 )
+# Only these fields are projected from the receipt root. Measurements,
+# installers, periods and refusal reasons belong to individual capabilities.
+_RECEIPT_SHARED_FIELDS = (
+    "receiptSha256", "sourceOrigin", "databaseSnapshot", "rowScope",
+)
+_RECEIPT_SHARED_EVIDENCE_FIELDS = ("observedAt", "inventoryVersion", "autoSeeded")
 _RECEIPT_SOURCE_ORIGINS = ("UNKNOWN", "SIMULATED")
 _RECEIPT_ROW_SCOPE = "ENTIRE_VIEW_VERSION"
 _RECEIPT_NOT_QUERIED = "NOT_QUERIED"
@@ -1462,6 +1468,43 @@ def _check_model_capabilities(
     models: Mapping[str, Any], *, refused_in_scope: bool, checks: list[CheckResult]
 ) -> None:
     capabilities = _as_dict(models.get("capabilities"))
+    # production_contracts projects all three disabled services from ONE
+    # MODEL_READY_RECEIPT. Decide the version across that projection, not per
+    # service: removing one receiptEvidence must not downgrade it to v1 zeros.
+    evidences = [
+        _as_dict(_as_dict(capabilities.get(service)).get("governedDisabledEvidence"))
+        for service in sorted(GOVERNED_DISABLED_SERVICES)
+    ]
+    version_2 = any("receiptEvidence" in evidence for evidence in evidences)
+    projections = [
+        (
+            "receiptEvidence" in evidence,
+            *(evidence.get(field) for field in _RECEIPT_SHARED_EVIDENCE_FIELDS),
+            *(
+                _as_dict(evidence.get("receiptEvidence")).get(field)
+                for field in _RECEIPT_SHARED_FIELDS
+            ),
+        )
+        for evidence in evidences
+    ]
+    _check(
+        checks,
+        all(projection == projections[0] for projection in projections[1:]),
+        "runtime:model_receipt_projection",
+        "governed-disabled services must share receipt version and root evidence",
+        "mlflow",
+    )
+    if version_2:
+        # Every v2 receipt refuses ForecastOps production release, even COMPLETE.
+        # API readiness requires ForecastOps to be available before claiming
+        # productionBindingsReady. A model-free profile cannot waive this fact.
+        _check(
+            checks,
+            models.get("productionBindingsReady") is False,
+            "runtime:model_receipt_bindings",
+            "version 2 inventory cannot support productionBindingsReady",
+            "mlflow",
+        )
     for service in sorted(REQUIRED_MODEL_BINDINGS):
         capability = _as_dict(capabilities.get(service))
         if service in GOVERNED_DISABLED_SERVICES:
@@ -1529,7 +1572,7 @@ def _check_model_capabilities(
             # "available" with a reason -- is a manufactured state.
             available = capability.get("available")
             reason_code = str(capability.get("reasonCode") or "").strip()
-            truthful = (available is True and not reason_code) or (
+            truthful = (not version_2 and available is True and not reason_code) or (
                 available is False and bool(reason_code)
             )
             _check(
@@ -1546,7 +1589,9 @@ def _check_model_capabilities(
             # Active service (ForecastOps): must be available=True with no reasonCode.
             _check(
                 checks,
-                capability.get("available") is True and not capability.get("reasonCode"),
+                not version_2
+                and capability.get("available") is True
+                and not capability.get("reasonCode"),
                 f"runtime:model_capability:{service}",
                 (
                     f"available={capability.get('available')} "
