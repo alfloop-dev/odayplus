@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -2301,6 +2302,8 @@ def test_playwright_present_error_must_be_an_object(
 
 
 _STACK = "Error: boom\n    at /repo/tests/e2e/example.spec.ts:5:47"
+_STACK_FRAME = "    at /repo/tests/e2e/example.spec.ts:5:47"
+_LOC = {"file": "/repo/tests/e2e/example.spec.ts", "line": 5, "column": 47}
 _MISMATCH = "attempt 0 error does not match the first entry of errors"
 
 
@@ -2315,8 +2318,67 @@ _MISMATCH = "attempt 0 error does not match the first entry of errors"
         (
             {
                 "error": {"message": "Error: boom", "stack": _STACK, "snippet": "> 5 |"},
-                "errors": [{"message": f"Error: boom\n\n> 5 |\n{_STACK}"}, {"message": "later"}],
+                "errors": [
+                    {"message": f"Error: boom\n\n> 5 |\n{_STACK_FRAME}"},
+                    {"message": "later"},
+                ],
                 "errorLocation": {"file": "example.spec.ts", "line": 5, "column": 47},
+            },
+            None,
+        ),
+        (
+            {
+                "error": {
+                    "message": "Error: boom",
+                    "stack": _STACK,
+                    "snippet": "\x1b[31m> 5 |\x1b[39m",
+                },
+                "errors": [
+                    {
+                        "message": (
+                            f"Error: boom\n\n\x1b[31m> 5 |\x1b[39m\n"
+                            f"\x1b[2m{_STACK_FRAME}\x1b[22m"
+                        )
+                    }
+                ],
+            },
+            None,
+        ),
+        (
+            {
+                "error": {
+                    "message": "Error: boom",
+                    "stack": _STACK,
+                    "snippet": "\x1b[31m> 5 |\x1b[39m",
+                },
+                "errors": [{"message": f"Error: boom\n\n> 5 |\n{_STACK_FRAME}"}],
+            },
+            None,
+        ),
+        (
+            {
+                "error": {"message": "Error: boom", "location": _LOC},
+                "errors": [{"message": "Error: boom", "location": _LOC}],
+            },
+            None,
+        ),
+        (
+            {
+                "error": {"message": "Error: boom", "location": _LOC, "snippet": "> 5 |"},
+                "errors": [{"message": "Error: boom\n\n> 5 |", "location": _LOC}],
+            },
+            None,
+        ),
+        (
+            {
+                "error": {
+                    "message": "Error: outer",
+                    "stack": "Error: outer\n    at a.ts:1:1",
+                    "cause": {"message": "Error: inner"},
+                },
+                "errors": [
+                    {"message": "Error: outer\n    at a.ts:1:1\n[cause]: Error: inner"}
+                ],
             },
             None,
         ),
@@ -2329,6 +2391,43 @@ _MISMATCH = "attempt 0 error does not match the first entry of errors"
         ({"error": {"message": ["boom"]}, "errors": [{"message": "boom"}]}, _MISMATCH),
         (
             {"error": {"message": "Error: boom", "stack": _STACK}, "errors": [{"message": "x"}]},
+            _MISMATCH,
+        ),
+        (
+            {
+                "error": {"message": "Error: boom", "stack": _STACK},
+                "errors": [{"message": "Error: boom DIFFERENT"}],
+            },
+            _MISMATCH,
+        ),
+        (
+            {
+                "error": {"message": "Error: boom", "stack": _STACK},
+                "errors": [{"message": "Error: boom"}],
+            },
+            _MISMATCH,
+        ),
+        (
+            {
+                "error": {"message": "Error: boom", "stack": _STACK},
+                "errors": [{"message": "Error: boom\n    at /repo/tests/e2e/other.spec.ts:9:1"}],
+            },
+            _MISMATCH,
+        ),
+        (
+            {
+                "error": {"message": "Error: boom", "location": _LOC},
+                "errors": [{"message": "Error: boom DIFFERENT", "location": _LOC}],
+            },
+            _MISMATCH,
+        ),
+        (
+            {
+                "error": {"message": "Error: boom", "location": _LOC},
+                "errors": [
+                    {"message": "Error: boom", "location": {**_LOC, "line": 99}}
+                ],
+            },
             _MISMATCH,
         ),
         (
@@ -2438,12 +2537,65 @@ def test_playwright_results_field_must_be_a_present_list(
 @pytest.mark.parametrize(
     "fields,configured,problems",
     [
-        # Named and unnamed projects as Playwright 1.61.1 writes them.
+        # Named projects matching --project chromium and declared config.projects ids.
         ({"projectName": "chromium"}, None, []),
-        ({"projectName": "chromium", "projectId": "chromium"}, ["chromium", "firefox"], []),
-        ({"projectName": "chromium", "projectId": "chromium1"}, ["chromium", "chromium"], []),
-        ({"projectName": ""}, None, []),
-        ({"projectName": "", "projectId": ""}, [""], []),
+        ({"projectName": "chromium", "projectId": "chromium"}, None, []),
+        (
+            {"projectName": "chromium", "projectId": "chromium"},
+            [{"name": "chromium", "id": "chromium"}, {"name": "firefox", "id": "firefox"}],
+            [],
+        ),
+        (
+            {"projectName": "chromium", "projectId": "chromium1"},
+            [{"name": "chromium"}, {"name": "chromium"}],
+            [],
+        ),
+        (
+            {"projectName": "chromium", "projectId": "chromium1"},
+            [{"name": "chromium", "id": "chromium"}, {"name": "chromium", "id": "chromium1"}],
+            [],
+        ),
+        # Unnamed project is rejected when recorded for --project chromium.
+        (
+            {"projectName": ""},
+            None,
+            ["test project '' is not the recorded project 'chromium'"],
+        ),
+        (
+            {"projectName": "", "projectId": ""},
+            [{"name": "", "id": ""}],
+            ["test project '' is not the recorded project 'chromium'"],
+        ),
+        (
+            {"projectName": ""},
+            [{"name": "chromium", "id": "chromium"}],
+            [
+                "test project '' is not the recorded project 'chromium'",
+                "test project '' is not in config.projects ['chromium']",
+            ],
+        ),
+        # Undeclared numeric suffix ids must be rejected.
+        (
+            {"projectName": "chromium", "projectId": "chromium1"},
+            [{"name": "chromium", "id": "chromium"}],
+            [
+                "test projectId 'chromium1' is not declared for project 'chromium' "
+                "in config.projects ['chromium']"
+            ],
+        ),
+        (
+            {"projectName": "chromium", "projectId": "chromium1"},
+            None,
+            ["test projectId 'chromium1' does not belong to project 'chromium'"],
+        ),
+        (
+            {"projectName": "chromium", "projectId": "chromium2"},
+            [{"name": "chromium", "id": "chromium"}, {"name": "chromium", "id": "chromium1"}],
+            [
+                "test projectId 'chromium2' is not declared for project 'chromium' "
+                "in config.projects ['chromium', 'chromium1']"
+            ],
+        ),
         (
             {"projectName": "firefox"},
             None,
@@ -2451,21 +2603,19 @@ def test_playwright_results_field_must_be_a_present_list(
         ),
         (
             {"projectName": "firefox", "projectId": "firefox"},
-            ["chromium"],
+            [{"name": "chromium", "id": "chromium"}],
             [
                 "test project 'firefox' is not the recorded project 'chromium'",
                 "test project 'firefox' is not in config.projects ['chromium']",
             ],
         ),
         (
-            {"projectName": ""},
-            ["chromium"],
-            ["test project '' is not in config.projects ['chromium']"],
-        ),
-        (
             {"projectName": "chromium", "projectId": "firefox"},
-            ["chromium", "firefox"],
-            ["test projectId 'firefox' does not belong to project 'chromium'"],
+            [{"name": "chromium", "id": "chromium"}, {"name": "firefox", "id": "firefox"}],
+            [
+                "test projectId 'firefox' is not declared for project 'chromium' "
+                "in config.projects ['chromium']"
+            ],
         ),
         (
             {"projectName": "chromium", "projectId": None},
@@ -2479,7 +2629,7 @@ def test_playwright_results_field_must_be_a_present_list(
 def test_playwright_results_belong_to_the_recorded_project(
     tmp_path: Path,
     fields: dict[str, Any],
-    configured: list[str] | None,
+    configured: list[dict[str, Any]] | None,
     problems: list[str],
 ) -> None:
     payload = _single_playwright_payload()
@@ -2487,7 +2637,7 @@ def test_playwright_results_belong_to_the_recorded_project(
     del test["projectName"]
     test.update(fields)
     if configured is not None:
-        payload["config"] = {"projects": [{"name": name} for name in configured]}
+        payload["config"] = {"projects": configured}
     if problems:
         _assert_refused_with(tmp_path, payload, *problems)
         return
@@ -2499,10 +2649,7 @@ def test_playwright_results_belong_to_the_recorded_project(
     artifact["run"]["environment"]["project"] = "webkit"
     seal_normalized(artifact, "normalized_artifact_sha256")
     rebound = validate_raw_artifact(artifact, "playwright")
-    if fields["projectName"]:
-        assert "raw playwright integrity_errors do not exactly match parsed payload" in rebound
-    else:
-        assert rebound == []
+    assert "raw playwright integrity_errors do not exactly match parsed payload" in rebound
     del artifact["run"]["environment"]["project"]
     seal_normalized(artifact, "normalized_artifact_sha256")
     assert validate_raw_artifact(artifact, "playwright") == [
@@ -2511,16 +2658,79 @@ def test_playwright_results_belong_to_the_recorded_project(
 
 
 @pytest.mark.parametrize(
-    "config", [None, [], {}, {"projects": None}, {"projects": ["chromium"]}, {"projects": [{}]}]
+    "configured",
+    [None, [{"name": "", "id": ""}]],
+    ids=["no-config", "explicit-unnamed-config"],
 )
-def test_playwright_config_projects_must_be_readable(tmp_path: Path, config: Any) -> None:
+def test_playwright_unnamed_project_accepted_only_when_unscoped(
+    tmp_path: Path, configured: list[dict[str, Any]] | None
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    payload = _single_playwright_payload(project_name="")
+    if configured is not None:
+        _single_test(payload)["projectId"] = ""
+        payload["config"] = {"projects": configured}
+    payload_path.write_text(json.dumps(payload), encoding="utf-8")
+    argv = [*_recorder_argv(payload_path, output_path, source=source), "--project", ""]
+    assert record_playwright_main(argv) == 0
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    assert validate_raw_artifact(artifact, "playwright", require_success=True) == []
+
+    # Resealing an unnamed run as webkit must fail.
+    artifact["run"]["environment"]["project"] = "webkit"
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    assert "raw playwright integrity_errors do not exactly match parsed payload" in (
+        validate_raw_artifact(artifact, "playwright", require_success=True)
+    )
+
+    # A named result under --project "" must also fail.
+    named_payload = _single_playwright_payload(project_name="chromium")
+    payload_path.write_text(json.dumps(named_payload), encoding="utf-8")
+    assert record_playwright_main(argv) == 1
+    refused = json.loads(output_path.read_text(encoding="utf-8"))
+    assert refused["integrity_errors"] == [
+        f"{SINGLE_CASE}: test project 'chromium' is not the recorded project ''"
+    ]
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        (None, "Playwright config.projects must be a list of named objects"),
+        ([], "Playwright config.projects must be a list of named objects"),
+        ({}, "Playwright config.projects must be a list of named objects"),
+        ({"projects": None}, "Playwright config.projects must be a list of named objects"),
+        ({"projects": ["chromium"]}, "Playwright config.projects must be a list of named objects"),
+        ({"projects": [{}]}, "Playwright config.projects must be a list of named objects"),
+        (
+            {"projects": [{"name": "chromium", "id": 123}]},
+            "Playwright config.projects entries must have string ids",
+        ),
+        (
+            {"projects": [{"name": "chromium", "id": "firefox"}]},
+            "Playwright config.projects id 'firefox' does not belong to project 'chromium'",
+        ),
+        (
+            {
+                "projects": [
+                    {"name": "chromium", "id": "chromium"},
+                    {"name": "chromium", "id": "chromium"},
+                ]
+            },
+            "Playwright config.projects contains duplicate id 'chromium'",
+        ),
+    ],
+)
+def test_playwright_config_projects_must_be_readable(
+    tmp_path: Path, config: Any, expected: str
+) -> None:
     payload = _single_playwright_payload()
     payload["config"] = config
     exit_code, artifact = _record_over_green(tmp_path, payload)
     assert exit_code == 1
-    assert artifact["integrity_errors"] == [
-        "Playwright config.projects must be a list of named objects"
-    ]
+    assert expected in artifact["integrity_errors"]
 
 
 @pytest.mark.parametrize(
@@ -2616,3 +2826,301 @@ def test_record_playwright_results_cli_removes_stale_output_on_bad_utf8(tmp_path
 def test_checked_in_raw_playwright_artifact_remains_valid() -> None:
     artifact = json.loads((ROOT / RAW_PLAYWRIGHT_PATH).read_text(encoding="utf-8"))
     assert validate_raw_artifact(artifact, "playwright", require_success=True) == []
+
+
+@pytest.mark.parametrize("bad_exit_code", ["not-an-exit", "", "1.5", "1_0"])
+def test_record_playwright_results_cli_removes_stale_output_on_invalid_exit_code(
+    tmp_path: Path, bad_exit_code: str
+) -> None:
+    script = ROOT / "delivery_toolchain/e2e/record_playwright_results.py"
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+
+    payload_path.write_text(json.dumps(_single_playwright_payload()), encoding="utf-8")
+    first = subprocess.run(
+        [sys.executable, str(script), *_recorder_argv(payload_path, output_path, exit_code=0)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert first.returncode == 0
+    assert output_path.is_file()
+
+    argv = _recorder_argv(payload_path, output_path, exit_code=0)
+    argv[argv.index("--exit-code") + 1] = bad_exit_code
+    second = subprocess.run(
+        [sys.executable, str(script), *argv],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert second.returncode != 0
+    assert not output_path.exists()
+    assert "invalid --exit-code" in second.stderr
+
+
+def _valid_native_verification(
+    *, run_id: str = "run-1234", source: dict[str, str] | None = None
+) -> dict[str, Any]:
+    src = source or {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    return {
+        "run_id": run_id,
+        "source": src,
+        "native_exit_code": 0,
+        "browser_returncode": 0,
+        "profile": "URL_MANUAL",
+        "web_mode": "production",
+        "worker_errors": [],
+        "confirmed_intake_id": "intake-1",
+        "resolved_listing_id": "listing-1",
+        "new_url_manual_admissions": [{"job_id": "job-url", "intake_id": "intake-1"}],
+        "pure_manual_admissions": [{"job_id": "job-manual", "intake_id": "intake-2"}],
+        "new_url_parser_admissions": [
+            {"job_id": "job-parser", "intake_id": "intake-1", "parser_run_id": "run-1"}
+        ],
+        "new_url_matches": [
+            {"match_case_id": "case-1", "intake_id": "intake-1", "outcome": "NEW"}
+        ],
+    }
+
+
+def _clean_env(**extra: str) -> dict[str, str]:
+    base = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("ODP_E2E_NATIVE_VERIFICATION_FILE", "ODP_E2E_RUN_ID")
+    }
+    base.update(extra)
+    return base
+
+
+def test_record_playwright_results_seals_same_run_native_verification(tmp_path: Path) -> None:
+    script = ROOT / "delivery_toolchain/e2e/record_playwright_results.py"
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    native_path = tmp_path / "native-verification.json"
+    expected_native = _valid_native_verification(run_id="run-ok", source=source)
+
+    payload_path.write_text(json.dumps(_single_playwright_payload()), encoding="utf-8")
+    native_path.write_text(json.dumps(expected_native), encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            *_recorder_argv(payload_path, output_path, exit_code=0, source=source),
+        ],
+        cwd=ROOT,
+        env=_clean_env(
+            ODP_E2E_RUN_ID="run-ok",
+            ODP_E2E_NATIVE_VERIFICATION_FILE=str(native_path),
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    assert artifact["native_verification"] == expected_native
+    assert validate_raw_artifact(artifact, "playwright", require_success=True) == []
+
+    # Tampering native_verification breaks the sealed hash.
+    tampered = copy.deepcopy(artifact)
+    tampered["native_verification"]["confirmed_intake_id"] = "intake-tampered"
+    assert "raw playwright normalized artifact hash mismatch" in validate_raw_artifact(
+        tampered, "playwright", require_success=True
+    )
+
+    # Resealing with an invalid native_verification is still rejected.
+    tampered["native_verification"]["native_exit_code"] = 1
+    seal_normalized(tampered, "normalized_artifact_sha256")
+    assert any(
+        "native_exit_code" in err
+        for err in validate_raw_artifact(tampered, "playwright", require_success=True)
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing-file",
+        "corrupt-json",
+        "invalid-utf8",
+        "duplicate-keys",
+        "nan-constant",
+        "missing-run-id-env",
+        "empty-file-env",
+        "wrong-run-id",
+        "wrong-commit-sha",
+        "wrong-tree-sha",
+        "nonzero-failure-shape",
+        "nonzero-tampered-success-shape",
+        "worker-error-strips-detail",
+        "foreign-worker-error-dropped",
+        "incomplete-evidence",
+        "extra-field",
+        "disallowed-row-key",
+        "browser-returncode-mismatch",
+    ],
+)
+def test_record_playwright_results_refuses_bad_native_verification_over_green(
+    tmp_path: Path, case: str
+) -> None:
+    script = ROOT / "delivery_toolchain/e2e/record_playwright_results.py"
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    native_path = tmp_path / "native-verification.json"
+    argv = _recorder_argv(payload_path, output_path, exit_code=0, source=source)
+
+    payload_path.write_text(json.dumps(_single_playwright_payload()), encoding="utf-8")
+    first = subprocess.run(
+        [sys.executable, str(script), *argv],
+        cwd=ROOT,
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert first.returncode == 0
+    assert output_path.is_file()
+
+    env_extra: dict[str, str] = {
+        "ODP_E2E_RUN_ID": "run-expected",
+        "ODP_E2E_NATIVE_VERIFICATION_FILE": str(native_path),
+    }
+    valid = _valid_native_verification(run_id="run-expected", source=source)
+    if case == "missing-file":
+        pass
+    elif case == "corrupt-json":
+        native_path.write_text("{broken", encoding="utf-8")
+    elif case == "invalid-utf8":
+        native_path.write_bytes(b"\xff\xfe\x80")
+    elif case == "duplicate-keys":
+        raw = json.dumps(valid)[:-1] + ', "native_exit_code": 1}'
+        native_path.write_text(raw, encoding="utf-8")
+    elif case == "nan-constant":
+        raw = json.dumps(valid).replace('"native_exit_code": 0', '"native_exit_code": NaN')
+        native_path.write_text(raw, encoding="utf-8")
+    elif case == "missing-run-id-env":
+        env_extra.pop("ODP_E2E_RUN_ID")
+        native_path.write_text(json.dumps(valid), encoding="utf-8")
+    elif case == "empty-file-env":
+        env_extra["ODP_E2E_NATIVE_VERIFICATION_FILE"] = ""
+    elif case == "wrong-run-id":
+        valid["run_id"] = "other-run"
+        native_path.write_text(json.dumps(valid), encoding="utf-8")
+    elif case == "wrong-commit-sha":
+        valid["source"] = {"commit_sha": "0" * 40, "tree_sha": source["tree_sha"]}
+        native_path.write_text(json.dumps(valid), encoding="utf-8")
+    elif case == "wrong-tree-sha":
+        valid["source"] = {"commit_sha": source["commit_sha"], "tree_sha": "0" * 40}
+        native_path.write_text(json.dumps(valid), encoding="utf-8")
+    elif case == "nonzero-failure-shape":
+        native_path.write_text(
+            json.dumps(
+                {
+                    "run_id": "run-expected",
+                    "source": source,
+                    "native_exit_code": 1,
+                    "browser_returncode": 0,
+                    "worker_errors": [],
+                    "failure": "native verification exited 1",
+                }
+            ),
+            encoding="utf-8",
+        )
+    elif case == "nonzero-tampered-success-shape":
+        valid["native_exit_code"] = 1
+        native_path.write_text(json.dumps(valid), encoding="utf-8")
+    elif case == "worker-error-strips-detail":
+        native_path.write_text(
+            json.dumps(
+                {
+                    "run_id": "run-expected",
+                    "source": source,
+                    "native_exit_code": 1,
+                    "browser_returncode": 0,
+                    "worker_errors": [
+                        {
+                            "kind": "worker_exception",
+                            "stage": "worker_run_once",
+                            "error_class": "RuntimeError",
+                            "detail": "private secret detail",
+                        }
+                    ],
+                    "failure": "native worker failure was recorded",
+                }
+            ),
+            encoding="utf-8",
+        )
+    elif case == "foreign-worker-error-dropped":
+        native_path.write_text(
+            json.dumps(
+                {
+                    "run_id": "foreign-run",
+                    "source": source,
+                    "native_exit_code": 9,
+                    "browser_returncode": 0,
+                    "worker_errors": [{"kind": "foreign_error", "stage": "other"}],
+                    "failure": "foreign failure",
+                }
+            ),
+            encoding="utf-8",
+        )
+    elif case == "incomplete-evidence":
+        valid["pure_manual_admissions"] = []
+        native_path.write_text(json.dumps(valid), encoding="utf-8")
+    elif case == "extra-field":
+        valid["unexpected"] = "extra"
+        native_path.write_text(json.dumps(valid), encoding="utf-8")
+    elif case == "disallowed-row-key":
+        valid["new_url_matches"] = [
+            {"match_case_id": "case-1", "intake_id": "intake-1", "reason": "private text"}
+        ]
+        native_path.write_text(json.dumps(valid), encoding="utf-8")
+    elif case == "browser-returncode-mismatch":
+        valid["browser_returncode"] = 1
+        native_path.write_text(json.dumps(valid), encoding="utf-8")
+
+    second = subprocess.run(
+        [sys.executable, str(script), *argv],
+        cwd=ROOT,
+        env=_clean_env(**env_extra),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert second.returncode == 1, case
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    native = artifact["native_verification"]
+    assert set(native) == {
+        "run_id",
+        "source",
+        "native_exit_code",
+        "browser_returncode",
+        "worker_errors",
+        "failure",
+    }, case
+    assert native["source"] == source
+    assert validate_raw_artifact(artifact, "playwright", require_success=False) == [], case
+    assert any(
+        "native_verification" in err
+        for err in validate_raw_artifact(artifact, "playwright", require_success=True)
+    ), case
+    if case == "worker-error-strips-detail":
+        assert native["worker_errors"] == [
+            {
+                "kind": "worker_exception",
+                "stage": "worker_run_once",
+                "error_class": "RuntimeError",
+            }
+        ]
+        assert "private secret detail" not in json.dumps(native)
+    if case == "foreign-worker-error-dropped":
+        assert native["worker_errors"] == []
+        assert native["native_exit_code"] is None
+        assert "foreign" not in native["failure"]

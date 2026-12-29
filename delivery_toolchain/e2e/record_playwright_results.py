@@ -6,8 +6,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,10 +21,14 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     SCHEMA_VERSION,
     canonical_json_bytes,
     parse_playwright_payload,
+    sanitize_native_worker_errors,
     seal_normalized,
     sha256_bytes,
+    validate_native_verification,
     validate_raw_artifact,
 )
+
+_EXIT_CODE_RE = re.compile(r"^[+-]?[0-9]+$")
 
 
 def build_artifact(
@@ -36,6 +42,7 @@ def build_artifact(
     ended_at: str,
     exit_code: int,
     environment: dict[str, str],
+    native_verification: dict[str, object] | None = None,
 ) -> dict[str, object]:
     results, counts, integrity_errors = parse_playwright_payload(
         payload, expected_project=environment.get("project")
@@ -61,6 +68,8 @@ def build_artifact(
         "results": results,
         "integrity_errors": integrity_errors,
     }
+    if native_verification is not None:
+        artifact["native_verification"] = native_verification
     return seal_normalized(artifact, "normalized_artifact_sha256")
 
 
@@ -105,6 +114,104 @@ def _decode_payload(raw: bytes) -> object:
     )
 
 
+def _parse_exit_code(raw: str) -> int:
+    stripped = raw.strip()
+    if not _EXIT_CODE_RE.fullmatch(stripped):
+        raise ValueError(f"invalid --exit-code {raw!r}: expected an integer")
+    return int(stripped)
+
+
+def _load_native_verification(
+    env: Mapping[str, str],
+    *,
+    source_sha: str,
+    tree_sha: str,
+    playwright_exit_code: int,
+) -> dict[str, object] | None:
+    """Load, bind, and sanitize the same-run native verification handoff record.
+
+    Standalone Playwright recording sets neither env var and returns ``None``.
+    Once either variable is present, this recorder never infers native success
+    from Playwright: missing, corrupt, foreign or failing handoffs return a
+    safe 6-key failure record containing no admission evidence.
+    """
+    if "ODP_E2E_NATIVE_VERIFICATION_FILE" not in env and "ODP_E2E_RUN_ID" not in env:
+        return None
+
+    expected_source = {"commit_sha": source_sha, "tree_sha": tree_sha}
+    raw_run_id = env.get("ODP_E2E_RUN_ID", "").strip()
+
+    def make_failure(
+        reason: str,
+        *,
+        native_exit: int | None = None,
+        worker_errors: list[dict[str, str]] | None = None,
+    ) -> dict[str, object]:
+        return {
+            "run_id": raw_run_id or None,
+            "source": expected_source,
+            "native_exit_code": native_exit,
+            "browser_returncode": playwright_exit_code,
+            "worker_errors": worker_errors or [],
+            "failure": " ".join(reason.split())[:300],
+        }
+
+    if not raw_run_id:
+        return make_failure("ODP_E2E_RUN_ID is missing or empty")
+    raw_path = env.get("ODP_E2E_NATIVE_VERIFICATION_FILE", "").strip()
+    if not raw_path:
+        return make_failure("ODP_E2E_NATIVE_VERIFICATION_FILE is missing or empty")
+    try:
+        raw_bytes = Path(raw_path).read_bytes()
+    except OSError:
+        return make_failure("native verification file is missing or unreadable")
+    try:
+        decoded = _decode_payload(raw_bytes)
+    except (ValueError, RecursionError) as exc:
+        return make_failure(f"native verification file is malformed: {exc}")
+    if not isinstance(decoded, dict):
+        return make_failure("native verification payload must be an object")
+
+    # Enforce same-run and same-source identity before retaining any diagnostic field.
+    if decoded.get("run_id") != raw_run_id:
+        return make_failure("native verification run_id does not match ODP_E2E_RUN_ID")
+    if decoded.get("source") != expected_source:
+        return make_failure("native verification source/tree does not match recorded source")
+
+    errors = validate_native_verification(
+        decoded,
+        expected_source=expected_source,
+        expected_run_id=raw_run_id,
+        expected_browser_returncode=playwright_exit_code,
+        require_success=True,
+    )
+    if not errors:
+        return decoded
+
+    raw_native_exit = decoded.get("native_exit_code")
+    safe_native_exit = (
+        raw_native_exit
+        if isinstance(raw_native_exit, int) and not isinstance(raw_native_exit, bool)
+        else None
+    )
+    safe_worker_errors = sanitize_native_worker_errors(decoded.get("worker_errors"))
+    raw_failure = decoded.get("failure")
+    if isinstance(raw_failure, str) and raw_failure.strip():
+        extra_errors = [
+            err for err in errors if not err.startswith("native_verification failed:")
+        ]
+        reason = raw_failure.strip()
+        if extra_errors:
+            reason = f"{reason}; {'; '.join(extra_errors)}"
+    else:
+        reason = "; ".join(errors)
+    return make_failure(
+        reason,
+        native_exit=safe_native_exit,
+        worker_errors=safe_worker_errors,
+    )
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--payload", required=True, type=Path)
@@ -115,23 +222,34 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--version", required=True)
     parser.add_argument("--started-at", required=True)
     parser.add_argument("--ended-at", required=True)
-    parser.add_argument("--exit-code", required=True, type=int)
+    parser.add_argument("--exit-code", required=True)
     parser.add_argument("--project", default="chromium")
     parser.add_argument("--workers", default="1")
     parser.add_argument("--retries", default="0")
     return parser.parse_args(argv)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> int:
     args = parse_args(argv)
+    exit_code: int | None = None
+    env = os.environ if environ is None else environ
     try:
-        try:
-            raw_payload = args.payload.read_bytes()
-        finally:
-            # Invalidate the previous run before interpreting this one, so that no
-            # later failure can leave an earlier green artifact in place.
-            _remove_stale_output(args.output)
+        # Invalidate any previous output before parsing --exit-code or reading inputs,
+        # so that no early failure can leave an earlier green artifact in place.
+        _remove_stale_output(args.output)
+        exit_code = _parse_exit_code(args.exit_code)
+        raw_payload = args.payload.read_bytes()
         payload = _decode_payload(raw_payload)
+        native_verification = _load_native_verification(
+            env,
+            source_sha=args.source_sha,
+            tree_sha=args.tree_sha,
+            playwright_exit_code=exit_code,
+        )
         artifact = build_artifact(
             payload,
             source_sha=args.source_sha,
@@ -140,12 +258,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             version=args.version,
             started_at=args.started_at,
             ended_at=args.ended_at,
-            exit_code=args.exit_code,
+            exit_code=exit_code,
             environment={
                 "project": args.project,
                 "workers": args.workers,
                 "retries": args.retries,
             },
+            native_verification=native_verification,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(
@@ -153,19 +272,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             encoding="utf-8",
         )
     except (OSError, ValueError, RecursionError) as exc:
-        # ValueError covers undecodable bytes, malformed JSON and unencodable text.
+        # ValueError covers undecodable bytes, malformed JSON, invalid exit code and
+        # unencodable text.
         print(
             f"Playwright JSON payload is missing or malformed: {exc}",
             file=sys.stderr,
         )
-        return _failure_exit_code(args.exit_code)
+        return _failure_exit_code(exit_code if exit_code is not None else 1)
     validation_errors = validate_raw_artifact(
         artifact,
         "playwright",
         require_success=True,
     )
     if validation_errors:
-        return _failure_exit_code(args.exit_code)
+        return _failure_exit_code(exit_code)
     return 0
 
 

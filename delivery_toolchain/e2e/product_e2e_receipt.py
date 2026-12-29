@@ -42,6 +42,43 @@ PLAYWRIGHT_ATTEMPT_STATUSES = frozenset(
     {"passed", "failed", "timedOut", "skipped", "interrupted"}
 )
 UTC_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+_ANSI_ESCAPE_RE = re.compile(
+    r"[\x1b\x9b][\[\]()#?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?\x07)|(?:(?:\d{0,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-ntqry=><~]))"
+)
+NATIVE_VERIFICATION_ADMISSION_KEYS = (
+    "new_url_manual_admissions",
+    "pure_manual_admissions",
+    "new_url_parser_admissions",
+    "new_url_matches",
+)
+NATIVE_VERIFICATION_ROW_KEYS = frozenset(
+    {"intake_id", "job_id", "parser_run_id", "match_case_id", "outcome"}
+)
+NATIVE_WORKER_ERROR_KEYS = ("kind", "stage", "error_class", "error_code", "occurred_at")
+NATIVE_VERIFICATION_SUCCESS_KEYS = frozenset(
+    {
+        "run_id",
+        "source",
+        "native_exit_code",
+        "browser_returncode",
+        "profile",
+        "web_mode",
+        "worker_errors",
+        "confirmed_intake_id",
+        "resolved_listing_id",
+        *NATIVE_VERIFICATION_ADMISSION_KEYS,
+    }
+)
+NATIVE_VERIFICATION_FAILURE_KEYS = frozenset(
+    {
+        "run_id",
+        "source",
+        "native_exit_code",
+        "browser_returncode",
+        "worker_errors",
+        "failure",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -401,26 +438,77 @@ def _playwright_outcome(expected: str, attempts: list[str]) -> str:
     return "flaky"
 
 
-def _playwright_error_is_first(error: dict[str, Any], first: Any) -> bool:
-    """Whether ``errors[0]`` is what Playwright's ``formatError`` makes of ``error``.
+def _dim_lines(text: str) -> str:
+    return "\n".join(f"\x1b[2m{line}\x1b[22m" for line in text.split("\n"))
 
-    The JSON reporter writes the raw first error as ``error`` and a formatted copy
-    in ``errors``. The copy opens with the message, taken from the stack when there
-    is one, and only a stack or location lets it carry more text after that.
-    """
-    message = first.get("message") if isinstance(first, dict) else None
-    texts = [error.get(field, "") for field in ("message", "value", "stack")]
-    if not isinstance(message, str) or not all(isinstance(text, str) for text in texts):
+
+def _format_playwright_error_1_61(
+    error: dict[str, Any],
+    *,
+    colored: bool,
+    depth: int = 0,
+) -> str | None:
+    """Reproduce Playwright 1.61.1 ``formatError(nonTerminalScreen, error)``."""
+    if depth > 16:
+        return None
+    raw_message = error.get("message", "")
+    raw_value = error.get("value", "")
+    raw_stack = error.get("stack", "")
+    raw_snippet = error.get("snippet", "")
+    if not all(
+        isinstance(text, str) for text in (raw_message, raw_value, raw_stack, raw_snippet)
+    ):
+        return None
+    location = error.get("location")
+    if "location" in error and location is not None and not isinstance(location, dict):
+        return None
+    head = raw_message or raw_value
+    if not raw_stack and not location:
+        return head
+    if raw_stack:
+        lines = raw_stack.split("\n")
+        first_at = next(
+            (idx for idx, line in enumerate(lines) if line.startswith("    at ")),
+            len(lines),
+        )
+        stack_message = "\n".join(lines[:first_at])
+        stack_lines = lines[first_at:]
+    else:
+        stack_message = ""
+        stack_lines = []
+    tokens = [stack_message or head]
+    if raw_snippet:
+        tokens.append("")
+        tokens.append(raw_snippet if colored else _ANSI_ESCAPE_RE.sub("", raw_snippet))
+    if stack_lines:
+        joined_stack = "\n".join(stack_lines)
+        tokens.append(_dim_lines(joined_stack) if colored else joined_stack)
+    if "cause" in error and error["cause"] is not None:
+        cause = error["cause"]
+        if not isinstance(cause, dict):
+            return None
+        cause_message = _format_playwright_error_1_61(cause, colored=colored, depth=depth + 1)
+        if cause_message is None:
+            return None
+        prefix = "\x1b[2m[cause]: \x1b[22m" if colored else "[cause]: "
+        tokens.append(prefix + cause_message)
+    return "\n".join(tokens)
+
+
+def _playwright_error_is_first(error: dict[str, Any], first: Any) -> bool:
+    """Whether ``errors[0]`` is what Playwright 1.61.1 ``formatError`` makes of ``error``."""
+    if not isinstance(first, dict):
         return False
-    head = texts[0] or texts[1]
-    if not texts[2] and "location" not in error:
-        return message == head
-    stack_head: list[str] = []
-    for line in texts[2].split("\n"):
-        if line.startswith("    at "):
-            break
-        stack_head.append(line)
-    return message.startswith("\n".join(stack_head) or head)
+    message = first.get("message")
+    if not isinstance(message, str):
+        return False
+    if error.get("location") is not None and first.get("location") != error["location"]:
+        return False
+    expected_plain = _format_playwright_error_1_61(error, colored=False)
+    if expected_plain is None:
+        return False
+    expected_colored = _format_playwright_error_1_61(error, colored=True)
+    return message == expected_plain or message == expected_colored
 
 
 def _playwright_attempt_error_errors(attempt: dict[str, Any]) -> list[str]:
@@ -556,47 +644,219 @@ def _playwright_spec_ok_errors(spec: dict[str, Any], tests: list[Any]) -> list[s
     return []
 
 
-def _playwright_configured_projects(payload: dict[str, Any]) -> tuple[set[str] | None, list[str]]:
-    """Return the project names the report's own config lists, if it carries one."""
+def _playwright_configured_projects(
+    payload: dict[str, Any],
+) -> tuple[dict[str, set[str]] | None, list[str]]:
+    """Return ``{project_name: {declared_ids}}`` from ``config.projects``, if present."""
     if "config" not in payload:
         return None, []
     config = payload["config"]
     projects = config.get("projects") if isinstance(config, dict) else None
-    names = [
-        project.get("name") if isinstance(project, dict) else None
-        for project in (projects if isinstance(projects, list) else [None])
-    ]
-    if not all(isinstance(name, str) for name in names):
+    if not isinstance(projects, list) or not all(
+        isinstance(project, dict) and isinstance(project.get("name"), str)
+        for project in projects
+    ):
         return None, ["Playwright config.projects must be a list of named objects"]
-    return set(names), []
+    configured: dict[str, set[str]] = {}
+    seen_ids: set[str] = set()
+    errors: list[str] = []
+    for project in projects:
+        name = project["name"]
+        if "id" in project:
+            project_id = project["id"]
+            if not isinstance(project_id, str):
+                errors.append("Playwright config.projects entries must have string ids")
+                continue
+            if not re.fullmatch(re.escape(name) + r"[0-9]*", project_id):
+                errors.append(
+                    f"Playwright config.projects id {project_id!r} does not belong to project {name!r}"
+                )
+                continue
+            if project_id in seen_ids:
+                errors.append(f"Playwright config.projects contains duplicate id {project_id!r}")
+                continue
+        else:
+            suffix = 0
+            while True:
+                project_id = f"{name}{suffix}" if suffix else name
+                if project_id not in seen_ids:
+                    break
+                suffix += 1
+        seen_ids.add(project_id)
+        configured.setdefault(name, set()).add(project_id)
+    return configured, errors
 
 
 def _playwright_project_errors(
-    test: dict[str, Any], expected_project: str | None, configured: set[str] | None
+    test: dict[str, Any],
+    expected_project: str | None,
+    configured: dict[str, set[str]] | None,
 ) -> list[str]:
-    """Bind one test to the project the run was recorded for.
-
-    Playwright writes ``""`` for an unnamed project, which no ``--project`` value can
-    select, so that name is accepted for any recorded project unless the report's
-    config shows that it had no unnamed project.
-    """
+    """Bind one test to the exact project name and declared id for this run."""
     if "projectName" not in test:
         return ["test projectName is missing"]
     name = test["projectName"]
     if not isinstance(name, str):
         return [f"test projectName must be a string, got {type(name).__name__}"]
     errors: list[str] = []
-    if name and expected_project is not None and name != expected_project:
+    if expected_project is not None and name != expected_project:
         errors.append(f"test project {name!r} is not the recorded project {expected_project!r}")
     if configured is not None and name not in configured:
         errors.append(f"test project {name!r} is not in config.projects {sorted(configured)!r}")
     if "projectId" in test:
-        # The id is the name, plus a number when several projects share it.
         project_id = test["projectId"]
-        if not isinstance(project_id, str) or not re.fullmatch(
-            re.escape(name) + "[0-9]*", project_id
-        ):
+        if not isinstance(project_id, str):
             errors.append(f"test projectId {project_id!r} does not belong to project {name!r}")
+        elif configured is not None:
+            if name in configured and project_id not in configured[name]:
+                errors.append(
+                    f"test projectId {project_id!r} is not declared for project {name!r} "
+                    f"in config.projects {sorted(configured[name])!r}"
+                )
+            elif name not in configured and project_id != name:
+                errors.append(f"test projectId {project_id!r} does not belong to project {name!r}")
+        elif project_id != name:
+            errors.append(f"test projectId {project_id!r} does not belong to project {name!r}")
+    return errors
+
+
+def _is_non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def sanitize_native_worker_errors(raw: Any) -> list[dict[str, str]]:
+    """Keep only safe allow-listed diagnostic fields from native worker errors."""
+    if not isinstance(raw, list):
+        return []
+    sanitized: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        kept = {
+            key: " ".join(value.split())[:200]
+            for key, value in item.items()
+            if key in NATIVE_WORKER_ERROR_KEYS and _is_non_empty_str(value)
+        }
+        if kept:
+            sanitized.append(kept)
+    return sanitized
+
+
+def validate_native_verification(
+    native: Any,
+    *,
+    expected_source: dict[str, Any] | None = None,
+    expected_run_id: str | None = None,
+    expected_browser_returncode: int | None = None,
+    require_success: bool = True,
+) -> list[str]:
+    """Validate a sealed same-run ``native_verification`` handoff record."""
+    if not isinstance(native, dict):
+        return ["native_verification must be an object"]
+
+    errors: list[str] = []
+    source = native.get("source")
+    source_valid = (
+        isinstance(source, dict)
+        and isinstance(source.get("commit_sha"), str)
+        and bool(SHA_RE.fullmatch(source["commit_sha"]))
+        and isinstance(source.get("tree_sha"), str)
+        and bool(SHA_RE.fullmatch(source["tree_sha"]))
+    )
+    if not source_valid:
+        errors.append("native_verification source commit_sha/tree_sha is invalid")
+    elif (
+        isinstance(expected_source, dict)
+        and isinstance(expected_source.get("commit_sha"), str)
+        and SHA_RE.fullmatch(expected_source["commit_sha"])
+        and isinstance(expected_source.get("tree_sha"), str)
+        and SHA_RE.fullmatch(expected_source["tree_sha"])
+        and source != expected_source
+    ):
+        errors.append("native_verification source/tree does not match recorded source")
+
+    browser_rc = native.get("browser_returncode")
+    if not _is_strict_int(browser_rc):
+        errors.append("native_verification browser_returncode must be an integer")
+    elif (
+        expected_browser_returncode is not None
+        and browser_rc != expected_browser_returncode
+    ):
+        errors.append(
+            f"native_verification browser_returncode={browser_rc} "
+            f"does not match recorded exit_code={expected_browser_returncode}"
+        )
+
+    worker_errors = native.get("worker_errors")
+    if "failure" in native:
+        if set(native) != NATIVE_VERIFICATION_FAILURE_KEYS:
+            errors.append(
+                "native_verification failure record has missing or unexpected fields"
+            )
+        run_id = native.get("run_id")
+        if run_id is not None and not _is_non_empty_str(run_id):
+            errors.append("native_verification run_id must be a non-empty string or null")
+        elif expected_run_id is not None and run_id != expected_run_id:
+            errors.append("native_verification run_id does not match ODP_E2E_RUN_ID")
+        native_exit = native.get("native_exit_code")
+        if native_exit is not None and not _is_strict_int(native_exit):
+            errors.append("native_verification native_exit_code must be an integer or null")
+        if not isinstance(worker_errors, list) or not all(
+            isinstance(item, dict)
+            and bool(item)
+            and set(item).issubset(NATIVE_WORKER_ERROR_KEYS)
+            and all(_is_non_empty_str(val) for val in item.values())
+            for item in worker_errors
+        ):
+            errors.append(
+                "native_verification failure worker_errors must contain only allow-listed string fields"
+            )
+        failure = native.get("failure")
+        if not _is_non_empty_str(failure):
+            errors.append("native_verification failure message must be a non-empty string")
+        if require_success:
+            msg = failure.strip() if _is_non_empty_str(failure) else "native verification failed"
+            if _is_strict_int(native_exit) and native_exit != 0 and f"{native_exit}" not in msg:
+                msg = f"{msg} (native_exit_code={native_exit})"
+            errors.append(f"native_verification failed: {msg}")
+        return errors
+
+    if set(native) != NATIVE_VERIFICATION_SUCCESS_KEYS:
+        errors.append("native_verification result has missing or unexpected fields")
+    run_id = native.get("run_id")
+    if not _is_non_empty_str(run_id):
+        errors.append("native_verification run_id must be a non-empty string")
+    elif expected_run_id is not None and run_id != expected_run_id:
+        errors.append("native_verification run_id does not match ODP_E2E_RUN_ID")
+    native_exit = native.get("native_exit_code")
+    if not _is_strict_int(native_exit) or native_exit != 0:
+        errors.append(f"native_verification native_exit_code is {native_exit!r}, expected 0")
+    if _is_strict_int(browser_rc) and browser_rc != 0:
+        errors.append(f"native_verification browser_returncode is {browser_rc!r}, expected 0")
+    for field in ("profile", "web_mode", "confirmed_intake_id", "resolved_listing_id"):
+        if not _is_non_empty_str(native.get(field)):
+            errors.append(f"native_verification {field} must be a non-empty string")
+    if not isinstance(worker_errors, list) or worker_errors != []:
+        errors.append("native_verification worker_errors must be empty for a passing run")
+    for key in NATIVE_VERIFICATION_ADMISSION_KEYS:
+        rows = native.get(key)
+        if not isinstance(rows, list) or not rows:
+            errors.append(f"native_verification {key} must be a non-empty list")
+            continue
+        for index, row in enumerate(rows):
+            if (
+                not isinstance(row, dict)
+                or not row
+                or not set(row).issubset(NATIVE_VERIFICATION_ROW_KEYS)
+                or not all(_is_non_empty_str(val) for val in row.values())
+            ):
+                errors.append(
+                    f"native_verification {key}[{index}] must contain only allow-listed non-empty string fields"
+                )
     return errors
 
 
@@ -1080,6 +1340,18 @@ def validate_raw_artifact(
             errors.append(f"{label} counts do not exactly match parsed payload")
         if integrity_errors != payload_errors:
             errors.append(f"{label} integrity_errors do not exactly match parsed payload")
+        if "native_verification" in artifact:
+            native_errors = validate_native_verification(
+                artifact["native_verification"],
+                expected_source=source if isinstance(source, dict) else None,
+                expected_browser_returncode=(
+                    exit_code
+                    if isinstance(exit_code, int) and not isinstance(exit_code, bool)
+                    else None
+                ),
+                require_success=require_success,
+            )
+            errors.extend(f"{label} {item}" for item in native_errors)
     elif expected_runner == "pytest":
         payload_results, payload_counts, payload_errors = parse_pytest_payload(
             payload,
