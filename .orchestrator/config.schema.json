@@ -1129,6 +1129,9 @@
         "heartbeat_stale_seconds": {
           "type": "integer"
         },
+        "loop_stall_seconds": {
+          "type": "number"
+        },
         "max_active_workers": {
           "type": "integer"
         },
@@ -1136,6 +1139,9 @@
           "type": "number"
         },
         "max_load_1m": {
+          "type": "number"
+        },
+        "max_loop_seconds": {
           "type": "number"
         },
         "max_restarts_per_hour": {
