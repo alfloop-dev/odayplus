@@ -14000,3 +14000,121 @@ def test_round23_persisted_evidence_of_another_document_fails_the_authorized_dig
     assert new_row["_artifact_sha256"] not in raw
     _assert_no_unconfirmed_export_saved(entry)
     assert _r21_problems(entry)
+
+
+def test_live_playwright_harness_isolates_network_map_and_forbids_interception() -> None:
+    config = (ROOT / "tests/e2e/live/playwright.live.config.ts").read_text(encoding="utf-8")
+    code_lines = "\n".join(
+        line for line in config.splitlines() if not line.lstrip().startswith("//")
+    )
+    for token in (
+        'if (!suite || suite === "business-ui") return "business-ui.live.ts";',
+        'if (suite === "network-map") return "network-map.live.ts";',
+        "workers: 1",
+        "retries: 0",
+        'trace: "off"',
+        'screenshot: "off"',
+        'video: "off"',
+    ):
+        assert token in code_lines
+    for forbidden in ("webServer", "extraHTTPHeaders"):
+        assert forbidden not in code_lines
+
+    for name in ("business-ui.live.ts", "network-map.live.ts"):
+        body = (ROOT / "tests/e2e/live" / name).read_text(encoding="utf-8")
+        for forbidden in ("page.route(", "context.route(", "route.fulfill(", "route.abort("):
+            assert forbidden not in body, f"{name} must not intercept live traffic: {forbidden}"
+
+    map_body = (ROOT / "tests/e2e/live/network-map.live.ts").read_text(encoding="utf-8")
+    for required in (
+        'const IGNORED_ABORTED_TILE_ERROR = "net::ERR_ABORTED";',
+        "if (errorText === IGNORED_ABORTED_TILE_ERROR) return;",
+        "getClientRects()",
+        "scrollWidth",
+        "elementFromPoint",
+        "click({ trial: true })",
+        "setViewportSize(NARROW_VIEWPORT)",
+        "width: 360",
+    ):
+        assert required in map_body, f"network-map.live.ts missing required check: {required}"
+
+
+def test_playwright_ui_driver_strips_live_map_suite_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    captured_env: dict[str, str] = {}
+
+    def fake_runner(command: Any, **kwargs: Any) -> Any:
+        captured_env.update(kwargs["env"])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setenv("ODP_LIVE_UI_SUITE", "network-map")
+    monkeypatch.setenv("ODP_LIVE_MAP_EXPECT_STATE", "ready")
+    monkeypatch.setenv("ODP_LIVE_MAP_EXPECTED_TILE_ORIGIN", "https://tiles.example.invalid")
+    monkeypatch.setenv("ODP_LIVE_MAP_SEARCH_QUERY", "synthetic address")
+
+    driver = bj.PlaywrightUiDriver(root=tmp_path, runner=fake_runner, which=lambda name: f"/offline/{name}")
+    outcome = driver.run(
+        check="disclosure",
+        web_origin="https://web.example.invalid",
+        path="/operator?ws=network",
+        credential=bj.Credential("synthetic-user", "synthetic-pass"),
+        assertions=[{"action": "visible", "selector": "x", "text": ""}],
+    )
+    assert outcome.status == bj.STATUS_PASSED
+    assert outcome.command == bj.LIVE_UI_COMMAND
+    assert "ODP_LIVE_UI_SUITE" not in captured_env
+    assert not any(key.startswith("ODP_LIVE_MAP_") for key in captured_env)
+
+
+def test_live_playwright_suite_selection_lists_expected_file_only() -> None:
+    import os
+    import shutil
+    import subprocess
+
+    npx = shutil.which("npx")
+    if not npx or not (ROOT / "node_modules/@playwright/test").is_dir():
+        pytest.skip("npx or node_modules/@playwright/test unavailable")
+
+    def run_list(suite: str | None) -> subprocess.CompletedProcess[str]:
+        env = {k: v for k, v in os.environ.items() if k != "ODP_LIVE_UI_SUITE"}
+        if suite is not None:
+            env["ODP_LIVE_UI_SUITE"] = suite
+        return subprocess.run(
+            [
+                npx,
+                "--no-install",
+                "playwright",
+                "test",
+                "--config",
+                "tests/e2e/live/playwright.live.config.ts",
+                "--list",
+            ],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    default_res = run_list(None)
+    assert default_res.returncode == 0, default_res.stderr
+    assert "business-ui.live.ts" in default_res.stdout
+    assert "network-map.live.ts" not in default_res.stdout
+
+    explicit_default = run_list("business-ui")
+    assert explicit_default.returncode == 0, explicit_default.stderr
+    assert "business-ui.live.ts" in explicit_default.stdout
+    assert "network-map.live.ts" not in explicit_default.stdout
+
+    map_res = run_list("network-map")
+    assert map_res.returncode == 0, map_res.stderr
+    assert "network-map.live.ts" in map_res.stdout
+    assert "business-ui.live.ts" not in map_res.stdout
+
+    invalid_res = run_list("invalid-suite")
+    assert invalid_res.returncode != 0
+    assert "Unsupported ODP_LIVE_UI_SUITE" in (invalid_res.stdout + invalid_res.stderr)

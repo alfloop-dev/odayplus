@@ -12,6 +12,7 @@ import {
 import { CanonicalIdentityDecisionPanel, CanonicalIntakeFailure as ReadFailure } from "./CanonicalIdentityDecisionPanel";
 import { AddListingFromUrlDialog } from "./AddListingFromUrlDialog";
 import { AssistedEntryForm } from "./AssistedEntryForm";
+import { supportsAssistedEntry } from "./intakeTypes";
 import { useCanonicalIntakeCommand, useCanonicalIntakeCommandState } from "./useCanonicalIntakeCommand";
 import { CanonicalMatchCaseCreation } from "./CanonicalMatchCaseCreation";
 import { parseUrlState, intakePathSelection, buildDurableDetailHref, buildInboxReturnHref, intakeNavigationHash } from "./urlState";
@@ -153,7 +154,7 @@ function SelectionDialog({ context, selectedId, cursor, onClose, onSelect, onPag
     activeSection={activeSection} onSectionChange={onSectionChange} busy={commandBusy}
     recovery={detail.status === "ready" && ["AWAITING_ASSISTED_ENTRY", "AWAITING_SOURCE_AUTHORIZATION"].includes(detail.value.intake.processing_state)
       ? <section data-intake-section="error" aria-label="人工補錄與來源恢復" className={styles.sectionBox}>
-        {["URL", "MANUAL"].includes(detail.value.intake.intake_method) && detail.value.intake.processing_state === "AWAITING_ASSISTED_ENTRY"
+        {supportsAssistedEntry(detail.value.intake.intake_method) && detail.value.intake.processing_state === "AWAITING_ASSISTED_ENTRY"
           ? <CanonicalAssistedEntry key={`${detail.value.intake.intake_id}:${detail.value.intake.version}`}
             context={context} intake={detail.value.intake} /> : null}
         {detail.value.intake.processing_state === "AWAITING_SOURCE_AUTHORIZATION"
