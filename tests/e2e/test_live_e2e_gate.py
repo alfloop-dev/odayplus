@@ -1474,8 +1474,14 @@ def test_web_operator_route_served_without_login_redirect_blocks(status: int) ->
 # ---------------------------------------------------------------------------
 
 
-class _QueuedWebOpener:
-    """urllib opener double returning queued responses without retries."""
+class _QueuedWebTransport:
+    """Network-only urllib transport returning queued raw HTTP responses.
+
+    Replaces only HTTP(S) wire handlers inside ``urllib.request.build_opener``
+    so Python's real ``OpenerDirector``, ``HTTPErrorProcessor``, and the
+    production redirect handlers (``_NoRedirect``, ``_SameOriginRedirect``)
+    process every 3xx/4xx/5xx response.
+    """
 
     def __init__(
         self,
@@ -1483,65 +1489,49 @@ class _QueuedWebOpener:
         routes: dict[str, list[Any]],
         *,
         forbidden_origin: str = "",
-        no_redirect_type: type[Any] | None = None,
+        expected_origin: str = "",
+        real_build_opener: Any = None,
     ) -> None:
         self.sink = sink
         self.routes = {key: list(values) for key, values in routes.items()}
         self.forbidden_origin = forbidden_origin.rstrip("/")
-        self.no_redirect_type = no_redirect_type or gate._NoRedirect
+        self.expected_origin = expected_origin.rstrip("/")
+        self._real_build_opener = real_build_opener or gate.urllib.request.build_opener
         self.handler_calls: list[tuple[Any, ...]] = []
+        self.exchanges: list[tuple[str, str, int, str]] = []
 
     def build_opener(self, *handlers: Any) -> Any:
         self.handler_calls.append(handlers)
-        no_redirect = bool(handlers) and all(
-            handler is self.no_redirect_type or isinstance(handler, self.no_redirect_type)
-            for handler in handlers
+        transport = self
+
+        class _FakeHTTPHandler(gate.urllib.request.HTTPHandler):
+            def http_open(self, req: Any) -> Any:
+                return transport._send(req)
+
+        class _FakeHTTPSHandler(gate.urllib.request.HTTPSHandler):
+            def https_open(self, req: Any) -> Any:
+                return transport._send(req)
+
+        return self._real_build_opener(
+            *handlers,
+            _FakeHTTPHandler(),
+            _FakeHTTPSHandler(),
+            gate.urllib.request.ProxyHandler({}),
         )
-        follow_redirects = not no_redirect
-        redirect_handler: Any = None
-        if follow_redirects:
-            for handler in handlers:
-                if isinstance(handler, gate.urllib.request.HTTPRedirectHandler):
-                    redirect_handler = handler
-                    break
-                if isinstance(handler, type) and issubclass(
-                    handler, gate.urllib.request.HTTPRedirectHandler
-                ):
-                    redirect_handler = handler()
-                    break
-        opener = self
 
-        class _Opener:
-            def open(self, request: Any, timeout: float) -> Any:
-                return opener._open(
-                    request,
-                    timeout,
-                    follow_redirects=follow_redirects,
-                    redirect_handler=redirect_handler,
-                )
-
-        return _Opener()
-
-    def open(self, request: Any, timeout: float) -> Any:
-        return self._open(request, timeout, follow_redirects=False)
-
-    def _open(
-        self,
-        request: Any,
-        timeout: float,
-        *,
-        follow_redirects: bool,
-        redirect_handler: Any = None,
-        _redirects: int = 0,
-    ) -> Any:
+    def _send(self, request: Any) -> Any:
+        import http
         import io
-        import urllib.error
+        import urllib.response
         from email.message import Message
 
         self.sink.append(request)
         if self.forbidden_origin and request.full_url.startswith(self.forbidden_origin):
             raise AssertionError(f"unexpected direct-service request: {request.full_url}")
         parts = gate.urllib.parse.urlsplit(request.full_url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        if self.expected_origin and origin != self.expected_origin:
+            raise AssertionError(f"unexpected origin request: {request.full_url}")
         key = parts.path + (f"?{parts.query}" if parts.query else "")
         queue = self.routes.get(key)
         if not queue:
@@ -1553,51 +1543,17 @@ class _QueuedWebOpener:
         if item.location:
             headers["Location"] = item.location
         raw = json.dumps(item.payload).encode("utf-8") if item.payload else b""
-        if 300 <= item.status < 400:
-            if follow_redirects and item.location:
-                if _redirects >= 5:
-                    raise urllib.error.HTTPError(
-                        request.full_url,
-                        item.status,
-                        "too many redirects",
-                        headers,
-                        io.BytesIO(raw),
-                    )
-                newurl = gate.urllib.parse.urljoin(request.full_url, item.location)
-                if redirect_handler is not None:
-                    next_req = redirect_handler.redirect_request(
-                        request, io.BytesIO(raw), item.status, "Found", headers, newurl
-                    )
-                    if next_req is None:
-                        raise urllib.error.HTTPError(
-                            request.full_url, item.status, "error", headers, io.BytesIO(raw)
-                        )
-                else:
-                    next_method = (
-                        "GET" if item.status in (301, 302, 303) else request.get_method()
-                    )
-                    next_req = gate.urllib.request.Request(
-                        newurl,
-                        headers=dict(request.header_items()),
-                        method=next_method,
-                    )
-                return self._open(
-                    next_req,
-                    timeout,
-                    follow_redirects=True,
-                    redirect_handler=redirect_handler,
-                    _redirects=_redirects + 1,
-                )
-            raise urllib.error.HTTPError(
-                request.full_url, item.status, "error", headers, io.BytesIO(raw)
-            )
-        if item.status >= 400:
-            raise urllib.error.HTTPError(
-                request.full_url, item.status, "error", headers, io.BytesIO(raw)
-            )
-        resp = io.BytesIO(raw)
-        resp.status = item.status  # type: ignore[attr-defined]
-        resp.headers = headers  # type: ignore[attr-defined]
+        self.exchanges.append(
+            (request.get_method().upper(), request.full_url, item.status, item.location)
+        )
+        try:
+            phrase = http.HTTPStatus(item.status).phrase
+        except ValueError:
+            phrase = "OK" if 200 <= item.status < 300 else "Error"
+        resp = urllib.response.addinfourl(
+            io.BytesIO(raw), headers, request.full_url, code=item.status
+        )
+        resp.msg = phrase
         return resp
 
 
@@ -1640,8 +1596,9 @@ def test_staging_public_origin_502_blocks_without_retry_or_direct_fallback(
     assert web_client._bearer_token == ""
 
     no_redirect_type = lifecycle._live_e2e_gate()._NoRedirect
+    real_build_opener = gate.urllib.request.build_opener
     sent: list[Any] = []
-    opener = _QueuedWebOpener(
+    transport = _QueuedWebTransport(
         sent,
         {
             "/operator": [
@@ -1651,14 +1608,16 @@ def test_staging_public_origin_502_blocks_without_retry_or_direct_fallback(
             LOGIN_LANDING: [response(200)],
         },
         forbidden_origin=direct_web_uri,
-        no_redirect_type=no_redirect_type,
+        expected_origin=public_origin,
+        real_build_opener=real_build_opener,
     )
-    monkeypatch.setattr(gate.urllib.request, "build_opener", opener.build_opener)
+    monkeypatch.setattr(gate.urllib.request, "build_opener", transport.build_opener)
 
     checks: list[Any] = []
     gate._check_web_login(http=web_client, web_url=cfg.web_url, checks=checks)
 
-    assert opener.handler_calls == [(no_redirect_type,)]
+    assert transport.handler_calls == [(no_redirect_type,)]
+    assert transport.exchanges == [("GET", f"{public_origin}/operator", 502, "")]
     assert len(checks) == 1
     check = checks[0]
     assert check.name == "auth:web_operator_requires_login"
@@ -1819,8 +1778,9 @@ def test_staging_public_origin_307_login_landing_positive_and_negative_contrasts
     cfg, _api_client, web_client = _staging_public_origin_clients(direct_web_uri)
 
     no_redirect_type = lifecycle._live_e2e_gate()._NoRedirect
+    real_build_opener = gate.urllib.request.build_opener
     sent: list[Any] = []
-    opener = _QueuedWebOpener(
+    transport = _QueuedWebTransport(
         sent,
         {
             "/operator": [response(307, location=location)],
@@ -1828,9 +1788,10 @@ def test_staging_public_origin_307_login_landing_positive_and_negative_contrasts
             "/login": [response(200)],
         },
         forbidden_origin=direct_web_uri,
-        no_redirect_type=no_redirect_type,
+        expected_origin=public_origin,
+        real_build_opener=real_build_opener,
     )
-    monkeypatch.setattr(gate.urllib.request, "build_opener", opener.build_opener)
+    monkeypatch.setattr(gate.urllib.request, "build_opener", transport.build_opener)
 
     checks: list[Any] = []
     gate._check_web_login(http=web_client, web_url=cfg.web_url, checks=checks)
@@ -1844,12 +1805,111 @@ def test_staging_public_origin_307_login_landing_positive_and_negative_contrasts
     for token in forbidden:
         assert token not in check.detail
     assert [req.full_url for req in sent] == [f"{public_origin}{p}" for p in expected_paths]
-    assert opener.handler_calls == [(no_redirect_type,)] * len(sent)
+    if len(expected_paths) == 1:
+        assert transport.exchanges == [("GET", f"{public_origin}/operator", 307, location)]
+    elif isinstance(landing, Exception):
+        assert transport.exchanges == [("GET", f"{public_origin}/operator", 307, location)]
+    else:
+        assert transport.exchanges == [
+            ("GET", f"{public_origin}/operator", 307, location),
+            ("GET", f"{public_origin}{LOGIN_LANDING}", landing.status, landing.location),
+        ]
+    assert transport.handler_calls == [(no_redirect_type,)] * len(sent)
     for req in sent:
         headers = {key.lower(): value for key, value in req.header_items()}
         assert "authorization" not in headers
         assert "x-serverless-authorization" not in headers
         assert "cookie" not in headers
+
+
+def test_staging_public_origin_real_opener_runs_production_redirect_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from product_ops.deployment import staging_lifecycle as lifecycle
+
+    direct_web_uri = "https://stg-odp-d00527660d7a-web.a.run.app"
+    public_origin = lifecycle.STAGING_WEB_PUBLIC_ORIGIN
+    cfg, _api_client, web_client = _staging_public_origin_clients(direct_web_uri)
+    no_redirect_type = lifecycle._live_e2e_gate()._NoRedirect
+    orig_redirect_request = no_redirect_type.redirect_request
+    real_build_opener = gate.urllib.request.build_opener
+
+    def _run_with_transport(
+        routes: dict[str, list[Any]],
+        fn: Any,
+    ) -> tuple[Any, _QueuedWebTransport]:
+        sent: list[Any] = []
+        transport = _QueuedWebTransport(
+            sent,
+            routes,
+            forbidden_origin=direct_web_uri,
+            expected_origin=public_origin,
+            real_build_opener=real_build_opener,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(gate.urllib.request, "build_opener", transport.build_opener)
+            result = fn()
+        return result, transport
+
+    same_origin_routes = {
+        "/operator": [response(307, location=f"{public_origin}{LOGIN_LANDING}")],
+        LOGIN_LANDING: [response(200)],
+    }
+
+    # 1. follow_redirects=False stops at 307 via real _NoRedirect.
+    res_no_follow, t_no_follow = _run_with_transport(
+        same_origin_routes,
+        lambda: web_client.request("GET", "/operator", authenticated=False, follow_redirects=False),
+    )
+    assert res_no_follow.status == 307
+    assert res_no_follow.location == f"{public_origin}{LOGIN_LANDING}"
+    assert t_no_follow.exchanges == [
+        ("GET", f"{public_origin}/operator", 307, f"{public_origin}{LOGIN_LANDING}")
+    ]
+
+    # 2. follow_redirects=True follows same-origin 307 via real _SameOriginRedirect.
+    res_follow, t_follow = _run_with_transport(
+        same_origin_routes,
+        lambda: web_client.request("GET", "/operator", authenticated=False, follow_redirects=True),
+    )
+    assert res_follow.status == 200
+    assert t_follow.exchanges == [
+        ("GET", f"{public_origin}/operator", 307, f"{public_origin}{LOGIN_LANDING}"),
+        ("GET", f"{public_origin}{LOGIN_LANDING}", 200, ""),
+    ]
+
+    # 3. follow_redirects=True refuses cross-origin redirect without contacting it.
+    cross_location = "https://login.example.net/login?returnTo=%2Foperator"
+    res_cross, t_cross = _run_with_transport(
+        {"/operator": [response(307, location=cross_location)]},
+        lambda: web_client.request("GET", "/operator", authenticated=False, follow_redirects=True),
+    )
+    assert res_cross.status == 0
+    assert res_cross.error == "refused cross-origin redirect for /operator"
+    assert t_cross.exchanges == [("GET", f"{public_origin}/operator", 307, cross_location)]
+
+    # 4. Mutating _NoRedirect.redirect_request to urllib's default MUST be caught.
+    mutated_checks: list[Any] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            no_redirect_type,
+            "redirect_request",
+            gate.urllib.request.HTTPRedirectHandler.redirect_request,
+        )
+        _, t_mutated = _run_with_transport(
+            same_origin_routes,
+            lambda: gate._check_web_login(
+                http=web_client, web_url=cfg.web_url, checks=mutated_checks
+            ),
+        )
+    assert no_redirect_type.redirect_request is orig_redirect_request
+    assert len(mutated_checks) == 1
+    assert mutated_checks[0].ok is False
+    assert mutated_checks[0].detail == "operator status=200 (expected redirect to /login)"
+    assert t_mutated.exchanges == [
+        ("GET", f"{public_origin}/operator", 307, f"{public_origin}{LOGIN_LANDING}"),
+        ("GET", f"{public_origin}{LOGIN_LANDING}", 200, ""),
+    ]
 
 
 def test_evaluate_gate_502_on_public_origin_operator_never_retries_and_redacts_report() -> None:

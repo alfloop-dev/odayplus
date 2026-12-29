@@ -6356,6 +6356,11 @@ class StagingLiveE2EGateTests(unittest.TestCase):
 class _StagingReleaseEdge:
     """One release's private Cloud Run edge plus the API auth boundary.
 
+    Replaces only the HTTP(S) wire transport inside ``urllib.request`` so
+    Python's real ``OpenerDirector``, ``HTTPErrorProcessor``, and the gate's
+    production redirect handlers (``_NoRedirect``, ``_SameOriginRedirect``)
+    process every 3xx/4xx/5xx response.
+
     Mirrors what Terraform configures for the release: Cloud Run admits a
     caller only on an ID token for the service URL, read from
     ``X-Serverless-Authorization`` when present and otherwise from
@@ -6378,8 +6383,10 @@ class _StagingReleaseEdge:
         admin_web: Any = None,
         direct_web_routes: Mapping[str, Any] | None = None,
         public_web_queues: Mapping[str, Sequence[Any]] | None = None,
-        no_redirect_type: type[Any] | None = None,
+        real_build_opener: Any = None,
     ) -> None:
+        import urllib.request
+
         self.app = app
         self.api_origin = api_origin.rstrip("/")
         self.web_origin = web_origin.rstrip("/")
@@ -6390,11 +6397,20 @@ class _StagingReleaseEdge:
         self.public_web_queues = {
             path: list(responses) for path, responses in (public_web_queues or {}).items()
         }
-        self.no_redirect_type = no_redirect_type
+        self._real_build_opener = real_build_opener or urllib.request.build_opener
         self.protected_reads: list[tuple[str, str, str]] = []
-        self.direct_web_calls: list[tuple[str, bool, bool]] = []
-        self.public_web_calls: list[tuple[str, str, dict[str, str], bool]] = []
-        self.web_opener_handlers: list[tuple[str, str, tuple[Any, ...]]] = []
+        self.direct_web_calls: list[tuple[str, bool, int, str]] = []
+        self.public_web_calls: list[tuple[str, str, dict[str, str], int, str]] = []
+        self.unexpected_origin_calls: list[tuple[str, str]] = []
+        self.opener_handlers: list[tuple[Any, ...]] = []
+
+    def install_urllib(self, stack: Any) -> None:
+        import urllib.request
+        from unittest.mock import patch
+
+        self._real_build_opener = urllib.request.build_opener
+        stack.enter_context(patch("urllib.request.urlopen", side_effect=self.open))
+        stack.enter_context(patch("urllib.request.build_opener", side_effect=self.build_opener))
 
     @staticmethod
     def token(audience: str) -> str:
@@ -6405,129 +6421,56 @@ class _StagingReleaseEdge:
         token = header.removeprefix("Bearer ")
         return token.removeprefix("id-token-aud:") if token.startswith("id-token-aud:") else ""
 
-    def _to_urllib_response(
-        self,
-        request: Any,
-        resp: Any,
-        *,
-        timeout: float = 0.0,
-        follow_redirects: bool = True,
-        redirect_handler: Any = None,
-        opener_handlers: tuple[Any, ...] = (),
-        _redirects: int = 0,
-    ) -> Any:
+    def _to_urllib_response(self, request: Any, resp: Any) -> Any:
         import email.message
+        import http
         import io
-        import urllib.error
-        import urllib.parse
-        import urllib.request
+        import urllib.response
 
         message = email.message.Message()
-        if resp.location:
-            message["Location"] = resp.location
+        location = getattr(resp, "location", "") or ""
+        if location:
+            message["Location"] = location
         for key, value in (getattr(resp, "headers", None) or {}).items():
             message[key] = value
         for name, value in (getattr(resp, "cookies", None) or {}).items():
             message.add_header("Set-Cookie", f"{name}={value}; Path=/; HttpOnly")
         raw = json.dumps(resp.payload).encode("utf-8") if resp.payload else b""
-        if 300 <= resp.status < 400:
-            if follow_redirects and resp.location:
-                if _redirects >= 5:
-                    raise urllib.error.HTTPError(
-                        request.full_url,
-                        resp.status,
-                        "too many redirects",
-                        message,
-                        io.BytesIO(raw),
-                    )
-                newurl = urllib.parse.urljoin(request.full_url, resp.location)
-                if redirect_handler is not None:
-                    next_req = redirect_handler.redirect_request(
-                        request, io.BytesIO(raw), resp.status, "Found", message, newurl
-                    )
-                    if next_req is None:
-                        raise urllib.error.HTTPError(
-                            request.full_url, resp.status, "error", message, io.BytesIO(raw)
-                        )
-                else:
-                    next_method = (
-                        "GET" if resp.status in (301, 302, 303) else request.get_method()
-                    )
-                    next_req = urllib.request.Request(
-                        newurl,
-                        headers=dict(request.header_items()),
-                        method=next_method,
-                    )
-                return self.open(
-                    next_req,
-                    timeout,
-                    follow_redirects=True,
-                    redirect_handler=redirect_handler,
-                    opener_handlers=opener_handlers,
-                    _redirects=_redirects + 1,
-                )
-            raise urllib.error.HTTPError(
-                request.full_url, resp.status, "error", message, io.BytesIO(raw)
-            )
-        if resp.status >= 400:
-            raise urllib.error.HTTPError(
-                request.full_url, resp.status, "error", message, io.BytesIO(raw)
-            )
-
-        class _Response(io.BytesIO):
-            def __init__(self) -> None:
-                super().__init__(raw)
-                self.status = resp.status
-                self.headers = message
-
-        return _Response()
+        try:
+            phrase = http.HTTPStatus(resp.status).phrase
+        except ValueError:
+            phrase = "OK" if 200 <= resp.status < 300 else "Error"
+        wrapped = urllib.response.addinfourl(
+            io.BytesIO(raw), message, request.full_url, code=resp.status
+        )
+        wrapped.msg = phrase
+        return wrapped
 
     def build_opener(self, *handlers: Any) -> Any:
         import urllib.request
 
-        if self.no_redirect_type is not None:
-            no_redirect = bool(handlers) and all(
-                handler is self.no_redirect_type or isinstance(handler, self.no_redirect_type)
-                for handler in handlers
-            )
-            follow_redirects = not no_redirect
-        else:
-            follow_redirects = True
-        redirect_handler: Any = None
-        if follow_redirects:
-            for handler in handlers:
-                if isinstance(handler, urllib.request.HTTPRedirectHandler):
-                    redirect_handler = handler
-                    break
-                if isinstance(handler, type) and issubclass(
-                    handler, urllib.request.HTTPRedirectHandler
-                ):
-                    redirect_handler = handler()
-                    break
+        self.opener_handlers.append(handlers)
         edge = self
 
-        class _Opener:
-            def open(self, request: Any, timeout: float = 0.0) -> Any:
-                return edge.open(
-                    request,
-                    timeout,
-                    follow_redirects=follow_redirects,
-                    redirect_handler=redirect_handler,
-                    opener_handlers=handlers,
-                )
+        class _FakeHTTPHandler(urllib.request.HTTPHandler):
+            def http_open(self, req: Any) -> Any:
+                return edge._send(req)
 
-        return _Opener()
+        class _FakeHTTPSHandler(urllib.request.HTTPSHandler):
+            def https_open(self, req: Any) -> Any:
+                return edge._send(req)
 
-    def open(
-        self,
-        request: Any,
-        timeout: float = 0.0,
-        *,
-        follow_redirects: bool = True,
-        redirect_handler: Any = None,
-        opener_handlers: tuple[Any, ...] = (),
-        _redirects: int = 0,
-    ) -> Any:
+        return self._real_build_opener(
+            *handlers,
+            _FakeHTTPHandler(),
+            _FakeHTTPSHandler(),
+            urllib.request.ProxyHandler({}),
+        )
+
+    def open(self, request: Any, timeout: float = 0.0) -> Any:
+        return self.build_opener().open(request, timeout=timeout)
+
+    def _send(self, request: Any) -> Any:
         import urllib.parse
 
         parts = urllib.parse.urlsplit(request.full_url)
@@ -6545,23 +6488,19 @@ class _StagingReleaseEdge:
             assert "x-serverless-authorization" not in headers, (
                 f"public origin must never receive X-Serverless-Authorization: {method} {path}"
             )
-            self.public_web_calls.append((method, path, dict(headers), follow_redirects))
-            self.web_opener_handlers.append((origin, path, opener_handlers))
             has_cookie = bool(headers.get("cookie"))
             if method == "GET" and not has_cookie and path in self.public_web_queues:
                 queue = self.public_web_queues[path]
                 if not queue:
                     raise AssertionError(f"exhausted public web queue for {path}")
                 resp = queue.pop(0) if len(queue) > 1 else queue[0]
-                return self._to_urllib_response(
-                    request,
-                    resp,
-                    timeout=timeout,
-                    follow_redirects=follow_redirects,
-                    redirect_handler=redirect_handler,
-                    opener_handlers=opener_handlers,
-                    _redirects=_redirects,
+                if isinstance(resp, Exception):
+                    self.public_web_calls.append((method, path, dict(headers), 0, ""))
+                    raise resp
+                self.public_web_calls.append(
+                    (method, path, dict(headers), resp.status, getattr(resp, "location", "") or "")
                 )
+                return self._to_urllib_response(request, resp)
 
             body: Any = None
             if request.data:
@@ -6578,22 +6517,15 @@ class _StagingReleaseEdge:
                 authenticated=False,
                 body=body,
                 headers=headers,
-                follow_redirects=follow_redirects,
+                follow_redirects=False,
             )
-            return self._to_urllib_response(
-                request,
-                resp,
-                timeout=timeout,
-                follow_redirects=follow_redirects,
-                redirect_handler=redirect_handler,
-                opener_handlers=opener_handlers,
-                _redirects=_redirects,
+            self.public_web_calls.append(
+                (method, path, dict(headers), resp.status, getattr(resp, "location", "") or "")
             )
+            return self._to_urllib_response(request, resp)
 
         if origin == self.web_origin and self.direct_web_routes is not None:
             has_valid_transport = self._audience(headers.get("x-serverless-authorization", "")) == self.web_origin
-            self.direct_web_calls.append((path, has_valid_transport, follow_redirects))
-            self.web_opener_handlers.append((origin, path, opener_handlers))
             if not has_valid_transport:
                 resp = type(
                     "_R",
@@ -6610,20 +6542,30 @@ class _StagingReleaseEdge:
                 resp = self.direct_web_routes[path]
             else:
                 raise AssertionError(f"unexpected direct web request: {method} {path}")
-            return self._to_urllib_response(
-                request,
-                resp,
-                timeout=timeout,
-                follow_redirects=follow_redirects,
-                redirect_handler=redirect_handler,
-                opener_handlers=opener_handlers,
-                _redirects=_redirects,
+            self.direct_web_calls.append(
+                (path, has_valid_transport, resp.status, getattr(resp, "location", "") or "")
             )
+            return self._to_urllib_response(request, resp)
+
+        if origin not in {self.api_origin, self.web_origin}:
+            self.unexpected_origin_calls.append((method, request.full_url))
+            resp = type(
+                "_R",
+                (),
+                {
+                    "status": 403,
+                    "payload": {"error": "cloud run invoker denied"},
+                    "location": "",
+                    "headers": {},
+                    "cookies": {},
+                },
+            )()
+            return self._to_urllib_response(request, resp)
 
         status: int
         payload: Mapping[str, Any]
         location = ""
-        if origin not in {self.api_origin, self.web_origin} or self._audience(transport) != origin:
+        if self._audience(transport) != origin:
             status, payload = 403, {"error": "cloud run invoker denied"}
         elif origin == self.web_origin:
             status, payload = 200, {"status": "ok"}
@@ -6655,15 +6597,7 @@ class _StagingReleaseEdge:
                 "cookies": {},
             },
         )()
-        return self._to_urllib_response(
-            request,
-            resp,
-            timeout=timeout,
-            follow_redirects=follow_redirects,
-            redirect_handler=redirect_handler,
-            opener_handlers=opener_handlers,
-            _redirects=_redirects,
-        )
+        return self._to_urllib_response(request, resp)
 
 
 class _StagingLifecycleVerifyMixin:
@@ -6701,14 +6635,16 @@ class _StagingLifecycleVerifyMixin:
             **edge_kwargs,
         )
 
-    def _executor(
+    @contextmanager
+    def _executor_scope(
         self,
         edge: _StagingReleaseEdge,
         *,
         cloud: _FakeStagingLoadBalancer | None = None,
         patch_web_helpers: bool = True,
+        attach_admin_web: bool = False,
     ) -> Any:
-        """The real live executor; only gcloud and the network are doubles."""
+        """Per-execution LIFO scope owning one Web-origin, lifecycle, and urllib patch layer."""
 
         from contextlib import ExitStack
         from unittest.mock import patch
@@ -6724,48 +6660,48 @@ class _StagingLifecycleVerifyMixin:
                 return cloud(argv, **kwargs)
             return gcloud_non_compute(argv, **kwargs)
 
-        stack = ExitStack()
-        stack.enter_context(_staging_web_origin(self.fx, outputs))
-        patches: list[tuple[str, dict[str, Any]]] = [
-            ("_live_gcloud", {"side_effect": gcloud}),
-            ("_live_cloud_run_description", {"side_effect": describe}),
-            ("_live_identity_token", {"side_effect": lambda *, audience, **kw: edge.token(audience)}),
-            ("_live_gate_worker_driver", {"return_value": self.fx.base.FakeWorkerDriver(ok=True)}),
-            ("_live_gate_correlation_id", {"return_value": self.fx.base.CORRELATION_ID}),
-            ("STAGING_LIVE_E2E_POLL_INTERVAL_SECONDS", {"new": 0.001}),
-        ]
-        if cloud is not None:
-            patches.extend([
-                ("_live_resolved_addresses", {"return_value": [cloud.ADDRESS]}),
-                ("STAGING_WEB_CUSTOM_DOMAIN_POLL_SECONDS", {"new": 0.0}),
-                ("STAGING_WEB_CUSTOM_DOMAIN_DEADLINE_SECONDS", {"new": 0.0}),
-            ])
-        if patch_web_helpers:
-            real_clients = lifecycle._live_gate_clients
+        with ExitStack() as stack:
+            stack.enter_context(_staging_web_origin(self.fx, outputs))
+            if attach_admin_web and edge.admin_web is None:
+                edge.admin_web = self.fx.AdminWeb(self.fx.web_routes(), is_fresh=True)
+            patches: list[tuple[str, dict[str, Any]]] = [
+                ("_live_gcloud", {"side_effect": gcloud}),
+                ("_live_cloud_run_description", {"side_effect": describe}),
+                ("_live_identity_token", {"side_effect": lambda *, audience, **kw: edge.token(audience)}),
+                ("_live_gate_worker_driver", {"return_value": self.fx.base.FakeWorkerDriver(ok=True)}),
+                ("_live_gate_correlation_id", {"return_value": self.fx.base.CORRELATION_ID}),
+                ("STAGING_LIVE_E2E_POLL_INTERVAL_SECONDS", {"new": 0.001}),
+            ]
+            if cloud is not None:
+                patches.extend([
+                    ("_live_resolved_addresses", {"return_value": [cloud.ADDRESS]}),
+                    ("STAGING_WEB_CUSTOM_DOMAIN_POLL_SECONDS", {"new": 0.0}),
+                    ("STAGING_WEB_CUSTOM_DOMAIN_DEADLINE_SECONDS", {"new": 0.0}),
+                ])
+            if patch_web_helpers:
+                real_clients = lifecycle._live_gate_clients
 
-            def clients(config: Any, **kwargs: Any) -> Any:
-                # The API client is the gate's real urllib client; only the Web
-                # origin (the browser redirect check and the password journey)
-                # keeps the gate's own double.
-                api, _web = real_clients(config, **kwargs)
-                return api, self.fx.AdminWeb(self.fx.web_routes(), is_fresh=True)
+                def clients(config: Any, **kwargs: Any) -> Any:
+                    # The API client is the gate's real urllib client; only the Web
+                    # origin (the browser redirect check and the password journey)
+                    # keeps the gate's own double.
+                    api, _web = real_clients(config, **kwargs)
+                    return api, self.fx.AdminWeb(self.fx.web_routes(), is_fresh=True)
 
-            patches.extend([
-                ("_live_gate_clients", {"side_effect": clients}),
-                # Web is judged by the gate's own redirect rule, as in `clients`.
-                ("_live_web_operator_requires_login", {"return_value": (True, "")}),
-            ])
-        for target, kwargs in patches:
-            stack.enter_context(patch.object(lifecycle, target, **kwargs))
-        stack.enter_context(patch("urllib.request.urlopen", side_effect=edge.open))
-        stack.enter_context(patch("urllib.request.build_opener", side_effect=edge.build_opener))
-        self.addCleanup(stack.close)  # type: ignore[attr-defined]
-        return lifecycle.make_live_rehearsal_executor(
-            outputs,
-            project_id=self.project_id,
-            region=cloud.REGION if cloud is not None else "asia-east1",
-            operator_identity=outputs["staging_runtime_service_account"],
-        )
+                patches.extend([
+                    ("_live_gate_clients", {"side_effect": clients}),
+                    # Web is judged by the gate's own redirect rule, as in `clients`.
+                    ("_live_web_operator_requires_login", {"return_value": (True, "")}),
+                ])
+            for target, kwargs in patches:
+                stack.enter_context(patch.object(lifecycle, target, **kwargs))
+            edge.install_urllib(stack)
+            yield lifecycle.make_live_rehearsal_executor(
+                outputs,
+                project_id=self.project_id,
+                region=cloud.REGION if cloud is not None else "asia-east1",
+                operator_identity=outputs["staging_runtime_service_account"],
+            )
 
     def _verify(
         self,
@@ -6775,39 +6711,44 @@ class _StagingLifecycleVerifyMixin:
         real_stages: Sequence[str] = ("api_web_authenticated_smoke", "live_e2e_gate"),
         cloud: _FakeStagingLoadBalancer | None = None,
         patch_web_helpers: bool = True,
+        attach_admin_web: bool = False,
         status_sink: dict[str, str] | None = None,
     ) -> Any:
         """Live verify with the selected stages running their real code paths."""
 
         from product_ops.deployment import staging_lifecycle as lifecycle
 
-        live = self._executor(edge, cloud=cloud, patch_web_helpers=patch_web_helpers)
         real_stage_set = set(real_stages)
+        with self._executor_scope(
+            edge,
+            cloud=cloud,
+            patch_web_helpers=patch_web_helpers,
+            attach_admin_web=attach_admin_web,
+        ) as live:
+            def executor(stage: str, context: Mapping[str, Any]) -> Mapping[str, Any]:
+                return live(stage, context) if stage in real_stage_set else {"success": True}
 
-        def executor(stage: str, context: Mapping[str, Any]) -> Mapping[str, Any]:
-            return live(stage, context) if stage in real_stage_set else {"success": True}
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            state_dir = Path(tmpdir)
-            EphemeralStagingVerificationAndHoldTests._seed_live_state(self, state_dir)  # type: ignore[arg-type]
-            marker_path = lifecycle._lifecycle_state_path(self.release_id, state_dir)
-            seeded = json.loads(marker_path.read_text(encoding="utf-8"))
-            marker_path.write_text(json.dumps({**seeded, "outputs": self.outputs}), encoding="utf-8")
-            receipt = lifecycle.verify_ephemeral_staging(
-                release_id=self.release_id,
-                candidate_sha=self.candidate_sha,
-                manifest_digest=self.manifest_digest,
-                project_id=self.project_id,
-                state_dir=state_dir,
-                operator_identity=self.outputs["staging_runtime_service_account"],
-                lifecycle_outputs=self.outputs,
-                stage_executor=executor,
-                now=self.now,
-                release_profile=profile,
-            )
-            if status_sink is not None:
-                status_sink["status"] = json.loads(marker_path.read_text(encoding="utf-8"))["status"]
-            return receipt
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state_dir = Path(tmpdir)
+                EphemeralStagingVerificationAndHoldTests._seed_live_state(self, state_dir)  # type: ignore[arg-type]
+                marker_path = lifecycle._lifecycle_state_path(self.release_id, state_dir)
+                seeded = json.loads(marker_path.read_text(encoding="utf-8"))
+                marker_path.write_text(json.dumps({**seeded, "outputs": self.outputs}), encoding="utf-8")
+                receipt = lifecycle.verify_ephemeral_staging(
+                    release_id=self.release_id,
+                    candidate_sha=self.candidate_sha,
+                    manifest_digest=self.manifest_digest,
+                    project_id=self.project_id,
+                    state_dir=state_dir,
+                    operator_identity=self.outputs["staging_runtime_service_account"],
+                    lifecycle_outputs=self.outputs,
+                    stage_executor=executor,
+                    now=self.now,
+                    release_profile=profile,
+                )
+                if status_sink is not None:
+                    status_sink["status"] = json.loads(marker_path.read_text(encoding="utf-8"))["status"]
+                return receipt
 
     def _stage(self, receipt: Any, name: str) -> Mapping[str, Any]:
         return next(row for row in receipt.resources if row["stage"] == name)
@@ -6854,7 +6795,8 @@ class StagingSmokeAudienceIntegrationTests(unittest.TestCase, _StagingLifecycleV
             "GET /api/v1/learninghub/models": base.response(status, models),
         }))
 
-        result = self._executor(edge)("api_web_authenticated_smoke", {"release_profile": "full"})
+        with self._executor_scope(edge) as live:
+            result = live("api_web_authenticated_smoke", {"release_profile": "full"})
 
         self.assertTrue(result["success"])
         self.assertIn("models:registry", result["release_profile"]["model_checks"])
@@ -8414,7 +8356,10 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
         *,
         gate_operator_responses: Sequence[Any],
         gate_login_responses: Sequence[Any] = (),
+        extra_public_queues: Mapping[str, Sequence[Any]] | None = None,
     ) -> tuple[Any, str, _StagingReleaseEdge]:
+        import urllib.request
+
         from product_ops.deployment import staging_lifecycle as lifecycle
 
         base = self.fx.base
@@ -8431,65 +8376,87 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
             "/operator": base.response(307, location=f"{direct_web_origin}{base.LOGIN_LANDING}"),
             base.LOGIN_LANDING: base.response(200, {"status": "ok"}),
         }
+        public_web_queues: dict[str, list[Any]] = {
+            "/operator": [preflight_operator, *gate_operator_responses],
+            base.LOGIN_LANDING: [preflight_login, *gate_login_responses],
+        }
+        for path, responses in (
+            extra_public_queues if extra_public_queues is not None else {"/login": [base.response(200)]}
+        ).items():
+            public_web_queues[path] = list(responses)
+
+        edge = self._edge(
+            app,
+            public_web_origin=public_origin,
+            direct_web_routes=direct_web_routes,
+            public_web_queues=public_web_queues,
+        )
+        orig_web_url = self.fx.base.WEB_URL
+        orig_username = self.fx.USERNAME
+        orig_urlopen = urllib.request.urlopen
+        orig_build_opener = urllib.request.build_opener
+        orig_gcloud = lifecycle._live_gcloud
         status_sink: dict[str, str] = {}
-        with _staging_web_origin(self.fx, outputs):
-            admin_web = self.fx.AdminWeb(self.fx.web_routes(), is_fresh=True)
-            edge = self._edge(
-                app,
-                public_web_origin=public_origin,
-                admin_web=admin_web,
-                direct_web_routes=direct_web_routes,
-                public_web_queues={
-                    "/operator": [preflight_operator, *gate_operator_responses],
-                    base.LOGIN_LANDING: [preflight_login, *gate_login_responses],
-                },
-                no_redirect_type=lifecycle._live_e2e_gate()._NoRedirect,
-            )
+        try:
             receipt = self._verify(
                 edge,
                 real_stages=("api_web_authenticated_smoke", "web_custom_domain", "live_e2e_gate"),
                 cloud=cloud,
                 patch_web_helpers=False,
+                attach_admin_web=True,
                 status_sink=status_sink,
             )
+        finally:
+            self.assertEqual(self.fx.base.WEB_URL, orig_web_url)
+            self.assertEqual(self.fx.USERNAME, orig_username)
+            self.assertIs(urllib.request.urlopen, orig_urlopen)
+            self.assertIs(urllib.request.build_opener, orig_build_opener)
+            self.assertIs(lifecycle._live_gcloud, orig_gcloud)
         return receipt, status_sink["status"], edge
 
-    def _assert_no_redirect_web_probes(self, edge: _StagingReleaseEdge) -> None:
-        from product_ops.deployment import staging_lifecycle as lifecycle
-
+    def _assert_web_probe_exchanges(
+        self,
+        edge: _StagingReleaseEdge,
+        *,
+        expected_public_probes: Sequence[tuple[str, int, str]],
+    ) -> None:
         base = self.fx.base
-        no_redirect = lifecycle._live_e2e_gate()._NoRedirect
         direct_origin = self.outputs["staging_web_uri"].rstrip("/")
-        public_origin = lifecycle.STAGING_WEB_PUBLIC_ORIGIN
-        probe_paths = {"/operator", base.LOGIN_LANDING}
 
+        self.assertEqual(edge.unexpected_origin_calls, [])
         self.assertEqual(
             edge.direct_web_calls,
-            [("/operator", True, False), (base.LOGIN_LANDING, True, False)],
+            [
+                ("/operator", True, 307, f"{direct_origin}{base.LOGIN_LANDING}"),
+                (base.LOGIN_LANDING, True, 200, ""),
+            ],
         )
-        anon_public_probes = [
+        all_anon_public_gets = [
             call
             for call in edge.public_web_calls
-            if call[0] == "GET" and call[1] in probe_paths and not call[2].get("cookie")
+            if call[0] == "GET" and not call[2].get("cookie")
         ]
-        self.assertTrue(anon_public_probes)
-        for _method, path, headers, follow_redirects in anon_public_probes:
-            self.assertFalse(follow_redirects, f"anonymous public GET {path} must not follow redirects")
-            self.assertNotIn("authorization", headers)
-            self.assertNotIn("x-serverless-authorization", headers)
-            self.assertNotIn("cookie", headers)
-        probe_handlers = [
-            entry
-            for entry in edge.web_opener_handlers
-            if entry[0] in {direct_origin, public_origin} and entry[1] in probe_paths
-        ]
-        self.assertTrue(probe_handlers)
-        for origin, path, handlers in probe_handlers:
-            self.assertEqual(
-                handlers,
-                (no_redirect,),
-                f"probe {origin}{path} must use _NoRedirect handler, got {handlers!r}",
+        self.assertTrue(all_anon_public_gets)
+        for _method, path, headers, _status, _location in all_anon_public_gets:
+            self.assertNotIn("authorization", headers, f"anonymous public GET {path} leaked Authorization")
+            self.assertNotIn(
+                "x-serverless-authorization",
+                headers,
+                f"anonymous public GET {path} leaked X-Serverless-Authorization",
             )
+            self.assertNotIn("cookie", headers, f"anonymous public GET {path} sent Cookie")
+        # Exclude the password journey's own unauthenticated session/bootstrap
+        # probes so every login-redirect probe (including any unexpected GET
+        # such as /login or /signin) is matched strictly in order.
+        anon_login_probes = [
+            call
+            for call in all_anon_public_gets
+            if call[1] not in {"/auth/session", "/api/v1/operator/bootstrap"}
+        ]
+        self.assertEqual(
+            [(path, status, location) for _method, path, _headers, status, location in anon_login_probes],
+            list(expected_public_probes),
+        )
 
     def _assert_deidentified_live_gate_receipt(
         self,
@@ -8535,16 +8502,24 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
         from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
 
         base = self.fx.base
+        preflight_login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
         receipt, marker_status, edge = self._run_verify(
             gate_operator_responses=[
                 base.response(502),
-                base.response(307, location=f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"),
+                base.response(307, location=preflight_login_url),
             ],
             gate_login_responses=[base.response(200)],
         )
 
         self.assertEqual(self._stage(receipt, "api_web_authenticated_smoke")["status"], "passed")
-        self._assert_no_redirect_web_probes(edge)
+        self._assert_web_probe_exchanges(
+            edge,
+            expected_public_probes=[
+                ("/operator", 307, preflight_login_url),
+                (base.LOGIN_LANDING, 200, ""),
+                ("/operator", 502, ""),
+            ],
+        )
         domain_stage = self._stage(receipt, "web_custom_domain")
         self.assertEqual(domain_stage["status"], "passed")
         self.assertEqual(domain_stage["proof"]["custom_domain"]["host"], "console-staging.oday-plus.com.tw")
@@ -8567,27 +8542,30 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
             any("operator status=502 (expected redirect to /login)" in err for err in receipt.errors),
             receipt.errors,
         )
-        public_operator_calls = [
-            call for call in edge.public_web_calls if call[0] == "GET" and call[1] == "/operator"
-        ]
-        self.assertEqual(len(public_operator_calls), 2)
         self._assert_deidentified_live_gate_receipt(receipt, gate_stage)
 
     def test_public_origin_307_same_origin_login_200_passes_and_verifies_release(self) -> None:
         from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
 
         base = self.fx.base
+        login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
         receipt, marker_status, edge = self._run_verify(
-            gate_operator_responses=[
-                base.response(307, location=f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}")
-            ],
+            gate_operator_responses=[base.response(307, location=login_url)],
             gate_login_responses=[base.response(200)],
         )
 
         self.assertTrue(receipt.success, receipt.errors)
         self.assertFalse(receipt.remediation_required)
         self.assertEqual(marker_status, "verified")
-        self._assert_no_redirect_web_probes(edge)
+        self._assert_web_probe_exchanges(
+            edge,
+            expected_public_probes=[
+                ("/operator", 307, login_url),
+                (base.LOGIN_LANDING, 200, ""),
+                ("/operator", 307, login_url),
+                (base.LOGIN_LANDING, 200, ""),
+            ],
+        )
         for stage_name in ("api_web_authenticated_smoke", "web_custom_domain", "live_e2e_gate"):
             self.assertEqual(self._stage(receipt, stage_name)["status"], "passed")
         gate_stage = self._stage(receipt, "live_e2e_gate")
@@ -8595,37 +8573,44 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
         self.assertTrue(proof["ok"])
         self.assertEqual(proof["blocking_dependencies"], [])
         self.assertIn({"name": "auth:web_operator_requires_login", "ok": True}, proof["checks"])
-
-        public_operator_calls = [
-            call for call in edge.public_web_calls if call[0] == "GET" and call[1] == "/operator"
-        ]
-        public_login_calls = [
-            call for call in edge.public_web_calls if call[0] == "GET" and call[1] == base.LOGIN_LANDING
-        ]
-        self.assertEqual(len(public_operator_calls), 2)
-        self.assertEqual(len(public_login_calls), 2)
         self._assert_deidentified_live_gate_receipt(receipt, gate_stage)
 
     def test_public_origin_307_valid_redirect_but_failed_login_landing_blocks_verified(self) -> None:
         from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
 
         base = self.fx.base
-        for landing_status in (502, 503, 307):
-            with self.subTest(landing_status=landing_status):
-                if landing_status == 307:
-                    gate_login_responses = [
-                        base.response(307, location=f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"),
-                        base.response(200),
-                    ]
-                else:
-                    gate_login_responses = [base.response(landing_status)]
+        login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
+        cases = (
+            ("502", 502, [base.response(502)], ""),
+            ("503", 503, [base.response(503)], ""),
+            (
+                "307_loop",
+                307,
+                [base.response(307, location=login_url), base.response(200)],
+                login_url,
+            ),
+            (
+                "307_to_login",
+                307,
+                [base.response(307, location=f"{STAGING_WEB_PUBLIC_ORIGIN}/login")],
+                f"{STAGING_WEB_PUBLIC_ORIGIN}/login",
+            ),
+        )
+        for label, landing_status, gate_login_responses, landing_location in cases:
+            with self.subTest(case=label):
                 receipt, marker_status, edge = self._run_verify(
-                    gate_operator_responses=[
-                        base.response(307, location=f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}")
-                    ],
+                    gate_operator_responses=[base.response(307, location=login_url)],
                     gate_login_responses=gate_login_responses,
                 )
-                self._assert_no_redirect_web_probes(edge)
+                self._assert_web_probe_exchanges(
+                    edge,
+                    expected_public_probes=[
+                        ("/operator", 307, login_url),
+                        (base.LOGIN_LANDING, 200, ""),
+                        ("/operator", 307, login_url),
+                        (base.LOGIN_LANDING, landing_status, landing_location),
+                    ],
+                )
                 self.assertFalse(receipt.success)
                 self.assertEqual(marker_status, "verification_failed")
                 gate_stage = self._stage(receipt, "live_e2e_gate")
@@ -8639,10 +8624,6 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
                     ),
                     receipt.errors,
                 )
-                public_login_calls = [
-                    call for call in edge.public_web_calls if call[0] == "GET" and call[1] == base.LOGIN_LANDING
-                ]
-                self.assertEqual(len(public_login_calls), 2)
                 self._assert_deidentified_live_gate_receipt(receipt, gate_stage)
 
     def test_public_origin_307_origin_mismatch_or_bad_return_to_blocks_without_following_or_leaking(
@@ -8651,6 +8632,7 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
         from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
 
         base = self.fx.base
+        preflight_login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
         cases = (
             (
                 "direct_cloud_run_origin",
@@ -8680,7 +8662,14 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
                     gate_operator_responses=[base.response(307, location=location)],
                     gate_login_responses=[base.response(200)],
                 )
-                self._assert_no_redirect_web_probes(edge)
+                self._assert_web_probe_exchanges(
+                    edge,
+                    expected_public_probes=[
+                        ("/operator", 307, preflight_login_url),
+                        (base.LOGIN_LANDING, 200, ""),
+                        ("/operator", 307, location),
+                    ],
+                )
                 self.assertFalse(receipt.success)
                 self.assertEqual(marker_status, "verification_failed")
                 gate_stage = self._stage(receipt, "live_e2e_gate")
@@ -8694,13 +8683,73 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
                     ),
                     receipt.errors,
                 )
-                public_login_calls = [
-                    call for call in edge.public_web_calls if call[0] == "GET" and call[1] == base.LOGIN_LANDING
-                ]
-                self.assertEqual(len(public_login_calls), 1)
                 self._assert_deidentified_live_gate_receipt(
                     receipt, gate_stage, forbidden_literals=forbidden
                 )
+
+    def test_executor_scope_restores_single_layer_patches_in_lifo_and_enforces_real_no_redirect(
+        self,
+    ) -> None:
+        import urllib.request
+        from unittest.mock import patch
+
+        from product_ops.deployment import staging_lifecycle as lifecycle
+        from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
+
+        base = self.fx.base
+        orig_web_url = self.fx.base.WEB_URL
+        orig_username = self.fx.USERNAME
+        orig_urlopen = urllib.request.urlopen
+        orig_build_opener = urllib.request.build_opener
+        orig_gcloud = lifecycle._live_gcloud
+
+        # Normal exit restores every patched object.
+        edge = self._edge(self._app(), public_web_origin=STAGING_WEB_PUBLIC_ORIGIN)
+        with self._executor_scope(edge, attach_admin_web=True):
+            self.assertEqual(self.fx.base.WEB_URL, STAGING_WEB_PUBLIC_ORIGIN)
+            self.assertEqual(self.fx.USERNAME, self.outputs["staging_admin_account"]["username"])
+            self.assertIsNotNone(edge.admin_web)
+            self.assertIsNot(urllib.request.urlopen, orig_urlopen)
+            self.assertIsNot(urllib.request.build_opener, orig_build_opener)
+        self.assertEqual(self.fx.base.WEB_URL, orig_web_url)
+        self.assertEqual(self.fx.USERNAME, orig_username)
+        self.assertIs(urllib.request.urlopen, orig_urlopen)
+        self.assertIs(urllib.request.build_opener, orig_build_opener)
+        self.assertIs(lifecycle._live_gcloud, orig_gcloud)
+
+        # Exception exit restores every patched object in LIFO order too.
+        edge_err = self._edge(self._app(), public_web_origin=STAGING_WEB_PUBLIC_ORIGIN)
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            with self._executor_scope(edge_err, attach_admin_web=True):
+                self.assertEqual(self.fx.base.WEB_URL, STAGING_WEB_PUBLIC_ORIGIN)
+                raise RuntimeError("boom")
+        self.assertEqual(self.fx.base.WEB_URL, orig_web_url)
+        self.assertEqual(self.fx.USERNAME, orig_username)
+        self.assertIs(urllib.request.urlopen, orig_urlopen)
+        self.assertIs(urllib.request.build_opener, orig_build_opener)
+        self.assertIs(lifecycle._live_gcloud, orig_gcloud)
+
+        # End-to-end proof: replacing production _NoRedirect.redirect_request
+        # with urllib's default causes the real opener to follow 307 and fail.
+        no_redirect = lifecycle._live_e2e_gate()._NoRedirect
+        orig_redirect_request = no_redirect.redirect_request
+        login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
+        with patch.object(
+            no_redirect,
+            "redirect_request",
+            urllib.request.HTTPRedirectHandler.redirect_request,
+        ):
+            receipt, marker_status, _edge = self._run_verify(
+                gate_operator_responses=[base.response(307, location=login_url)],
+                gate_login_responses=[base.response(200)],
+            )
+        self.assertIs(no_redirect.redirect_request, orig_redirect_request)
+        self.assertFalse(receipt.success)
+        self.assertEqual(marker_status, "verification_failed")
+        self.assertTrue(
+            any("operator status=200 (expected redirect to /login)" in err for err in receipt.errors),
+            receipt.errors,
+        )
 
 
 class StagingRecoveryPersistenceTests(unittest.TestCase):
