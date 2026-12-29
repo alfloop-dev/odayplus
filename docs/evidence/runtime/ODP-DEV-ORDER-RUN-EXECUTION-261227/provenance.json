@@ -417,5 +417,43 @@
     "native_status_record_sha256": "1a4af3372cfc94c6882799676f6ee94ed69574069d7c855dcbf8752940a171ce"
    }
   ]
+ },
+ "step_58": {
+  "basis": "native worker status records of this card; UTC",
+  "dispatches": [
+   {
+    "actions_run": 52615324917,
+    "operation": "check",
+    "run_created_at": "2026-12-29T21:15:02Z",
+    "dispatcher": null,
+    "note": "dispatcher not traced"
+   },
+   {
+    "actions_run": 52618389699,
+    "operation": "reread",
+    "steps": "58-58",
+    "run_created_at": "2026-12-29T21:32:54Z",
+    "dispatcher": "Claude",
+    "worker_run": "claude-20261229T213031Z-b7df1210",
+    "worker_span": [
+     "2026-12-29T21:30:31Z",
+     "2026-12-29T21:42:56Z"
+    ],
+    "worker_exit_code": 0,
+    "native_status_record_sha256": "7a93d4845c1f6fab98379baa6ddad535ea992950a65c09272b313d188555934e",
+    "settlement_recorded_by": "Claude"
+   },
+   {
+    "actions_run": 52635227863,
+    "operation": "check",
+    "run_created_at": "2026-12-29T23:17:18Z",
+    "dispatcher": "Claude",
+    "worker_run": "claude-20261229T231414Z-69b58bc7",
+    "worker_span": [
+     "2026-12-29T23:14:15Z",
+     null
+    ]
+   }
+  ]
  }
 }

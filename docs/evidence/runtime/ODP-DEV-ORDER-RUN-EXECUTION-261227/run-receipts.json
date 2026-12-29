@@ -1,7 +1,7 @@
 {
  "data_label": "SIMULATED",
  "source": "GitHub Actions run logs, read 2026-12-29 (read-only)",
- "note": "Approver name omitted; see approval-record.md. next_step is null where the log does not print it.",
+ "note": "Approver name omitted; see approval-record.md. next_step is null where the log does not print it. For check 52635227863 the log itself prints next_step=null: every plan step is complete.",
  "runs": [
   {
    "actions_run": 52045087101,
@@ -1877,6 +1877,263 @@
    "result_at": "2026-12-29T21:20:33.7774887Z",
    "next_step": 58,
    "complete": "1-57",
+   "unsettled": 0,
+   "order_clocks": {
+    "orders": 34534,
+    "sha256": "de1f1a58cc6f6fef53bc542bff1c93f0173ee97548de0fa3d15f8aff0ac8b13e"
+   },
+   "unsettled_not_in_plan": [],
+   "planned_but_not_recorded": [],
+   "source_gap": {
+    "missing": 0,
+    "expected": 145,
+    "different_content": 0,
+    "source_ids": []
+   },
+   "original_runs": [
+    [
+     "4d1e4c36-fa3d-47fa-806c-c932117e5a8b",
+     "RUNNING",
+     "fd834765c6cba2ef681d07d7ab95635aed6eb1b4f870efc93490f6e754308158"
+    ],
+    [
+     "80c261e1-7dc6-49e8-b42d-6314527d5c56",
+     "RUNNING",
+     "a5ed582bc7c2f99eda533ad05e369112c943996fffa692b3c80449c83fa23764"
+    ],
+    [
+     "9903ec60-76d5-464c-a939-b1ea1b45dd3b",
+     "RECONCILIATION_FAILED",
+     "4bddd02b852177998d2bd0e6124a84df13a0fb060c37821524dac26acd16994e"
+    ],
+    [
+     "a6a6ee0e-7a60-42d8-abe3-b4311658496d",
+     "RECONCILIATION_FAILED",
+     "c82c4a75f858dc83ace6d0f6619246a027c36151ade4c0cd377cde0d35712b41"
+    ],
+    [
+     "d665b471-3585-43d1-bf11-b40ffe5d6292",
+     "FAILED",
+     "fe17c8349294e641c5ddf30ad5bcea771c48d5394b7d586d1e6523ecc32e8d43"
+    ]
+   ],
+   "settlement_approvals": [
+    {
+     "run_id": "d665b471-3585-43d1-bf11-b40ffe5d6292",
+     "completion_run_id": "941832b2-8754-425d-98bc-2020999a89bc",
+     "run_status": "FAILED",
+     "evidence": "https://github.com/alfloop-dev/odayplus/pull/2170",
+     "approved_at": "2026-12-26 03:58:05+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-26 18:37:16.234918+00:00",
+     "revoked_at": null
+    },
+    {
+     "run_id": "80c261e1-7dc6-49e8-b42d-6314527d5c56",
+     "completion_run_id": "19788bb4-ac99-4c49-8650-70684024183e",
+     "run_status": "RUNNING",
+     "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+     "approved_at": "2026-12-26 21:50:48+00:00",
+     "recorded_by": "Antigravity2",
+     "recorded_at": "2026-12-27 07:01:37.568231+00:00",
+     "revoked_at": null
+    },
+    {
+     "run_id": "9903ec60-76d5-464c-a939-b1ea1b45dd3b",
+     "completion_run_id": "dd967188-1dd4-4a14-8d63-fa9c40b1790d",
+     "run_status": "RECONCILIATION_FAILED",
+     "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+     "approved_at": "2026-12-26 21:50:48+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-27 18:37:13.748065+00:00",
+     "revoked_at": null
+    },
+    {
+     "run_id": "a6a6ee0e-7a60-42d8-abe3-b4311658496d",
+     "completion_run_id": "f485cd87-4734-4f93-be9f-a4b325cca817",
+     "run_status": "RECONCILIATION_FAILED",
+     "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+     "approved_at": "2026-12-26 21:50:48+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-27 21:59:45.365134+00:00",
+     "revoked_at": null
+    },
+    {
+     "run_id": "4d1e4c36-fa3d-47fa-806c-c932117e5a8b",
+     "completion_run_id": "783e370e-dec5-4fde-b9f8-18c4a25be981",
+     "run_status": "RUNNING",
+     "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+     "approved_at": "2026-12-26 21:50:48+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-27 22:10:23.739867+00:00",
+     "revoked_at": null
+    }
+   ]
+  },
+  {
+   "actions_run": 52618389699,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52618389699",
+   "run_job": 162826922338,
+   "gate_job": 162826292548,
+   "offline_check": "skipped",
+   "tool_commit": "ebd44ba3822505611411a8596c9b8e879d32bdc2",
+   "dev_code_commit": "1159b5cddabd20ef75854038305b0b2706fc83b8",
+   "operation": "reread",
+   "run_job_started": "2026-12-29T21:34:07Z",
+   "run_job_completed": "2026-12-29T22:59:49Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (steps 58-58 complete)",
+   "result_at": "2026-12-29T22:59:42.2168579Z",
+   "from_step": 58,
+   "to_step": 58,
+   "next_step": null,
+   "approved_at": "2026-12-26T21:50:48Z",
+   "reason": "ODP-DEV-ORDER-RUN-EXECUTION-261227 step 58 daily proofs",
+   "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+   "recorded_by": "Claude",
+   "recover_run_id": "",
+   "steps": [
+    {
+     "step": 58,
+     "kind": "daily_proof",
+     "window_start": "2026-10-13 16:00:00+00:00",
+     "window_end": "2026-12-23 16:00:00+00:00",
+     "orders_in_window": 2484,
+     "status": "SUCCEEDED",
+     "processed_count": 2487,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "judged_changed": 0,
+     "unsettled_before": 0,
+     "unsettled_after": 0,
+     "settled": [],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34534,
+      "sha256": "de1f1a58cc6f6fef53bc542bff1c93f0173ee97548de0fa3d15f8aff0ac8b13e"
+     },
+     "order_clocks_after": {
+      "orders": 34534,
+      "sha256": "de1f1a58cc6f6fef53bc542bff1c93f0173ee97548de0fa3d15f8aff0ac8b13e"
+     },
+     "original_runs_equal": true,
+     "approvals_equal": true,
+     "started_at": "2026-12-29T21:35:04.7603974Z",
+     "done_at": "2026-12-29T22:59:30.9753173Z",
+     "geographic_days": [
+      "2026-03-10",
+      "2026-12-28",
+      294
+     ],
+     "daily_runs_columns": [
+      "partition_key",
+      "run_id",
+      "status",
+      "processed_count",
+      "started_at",
+      "finished_at"
+     ],
+     "daily_runs": [
+      ["2026-10-14@Asia/Taipei", "31af4885-b453-442a-80b2-8cb8c88ce89b", "SUCCEEDED", 32, "2026-12-29T21:35:08.871463+00:00", "2026-12-29T21:36:17.511664+00:00"],
+      ["2026-10-15@Asia/Taipei", "5e752c93-5bf0-4bd7-80db-cfb90c28f0c7", "SUCCEEDED", 36, "2026-12-29T21:36:18.786137+00:00", "2026-12-29T21:37:29.573452+00:00"],
+      ["2026-10-16@Asia/Taipei", "4a187a17-2c80-4eb7-a259-6663a8242ed5", "SUCCEEDED", 40, "2026-12-29T21:37:30.825366+00:00", "2026-12-29T21:38:50.089264+00:00"],
+      ["2026-10-17@Asia/Taipei", "7fd87036-45fa-4daa-9e72-8205a16b202f", "SUCCEEDED", 33, "2026-12-29T21:38:51.366437+00:00", "2026-12-29T21:39:59.106243+00:00"],
+      ["2026-10-18@Asia/Taipei", "78a66e42-b334-4283-9345-a1e2e3fa2537", "SUCCEEDED", 40, "2026-12-29T21:40:00.353756+00:00", "2026-12-29T21:41:17.326350+00:00"],
+      ["2026-10-19@Asia/Taipei", "8a715dc0-6e94-49c2-9226-51559977aa2e", "SUCCEEDED", 44, "2026-12-29T21:41:18.599475+00:00", "2026-12-29T21:42:41.760008+00:00"],
+      ["2026-10-20@Asia/Taipei", "845bc5ed-d1c0-4adf-9248-1fd422257b02", "SUCCEEDED", 35, "2026-12-29T21:42:43.031668+00:00", "2026-12-29T21:43:52.224168+00:00"],
+      ["2026-10-21@Asia/Taipei", "ab5a81e8-c7a5-4998-94dc-01c2fb6465f4", "SUCCEEDED", 38, "2026-12-29T21:43:53.492432+00:00", "2026-12-29T21:45:08.596848+00:00"],
+      ["2026-10-22@Asia/Taipei", "52381d7c-f5b2-499f-aba3-d13f0d919329", "SUCCEEDED", 39, "2026-12-29T21:45:09.866585+00:00", "2026-12-29T21:46:26.692580+00:00"],
+      ["2026-10-23@Asia/Taipei", "94846c32-2855-4874-bd3e-2fdf4312ee09", "SUCCEEDED", 32, "2026-12-29T21:46:27.949546+00:00", "2026-12-29T21:47:34.074099+00:00"],
+      ["2026-10-24@Asia/Taipei", "094748a3-ad0f-495b-8b8c-eec57b58351b", "SUCCEEDED", 28, "2026-12-29T21:47:35.346609+00:00", "2026-12-29T21:48:34.557127+00:00"],
+      ["2026-10-25@Asia/Taipei", "e02f807c-2a40-48cf-a9f9-9be433b7a74a", "SUCCEEDED", 29, "2026-12-29T21:48:35.830600+00:00", "2026-12-29T21:49:37.024556+00:00"],
+      ["2026-10-26@Asia/Taipei", "4acff78e-de75-4a6d-b018-f5db06819f49", "SUCCEEDED", 30, "2026-12-29T21:49:38.298871+00:00", "2026-12-29T21:50:40.137135+00:00"],
+      ["2026-10-27@Asia/Taipei", "ce44754d-ee73-4848-b035-2f322cabf66d", "SUCCEEDED", 30, "2026-12-29T21:50:41.388190+00:00", "2026-12-29T21:51:44.387201+00:00"],
+      ["2026-10-28@Asia/Taipei", "d99978e3-84e9-4595-ad87-c04b3d492d7d", "SUCCEEDED", 27, "2026-12-29T21:51:45.641603+00:00", "2026-12-29T21:52:42.750017+00:00"],
+      ["2026-10-29@Asia/Taipei", "2f8bd283-cb7e-4532-b7cd-7454e5abedd5", "SUCCEEDED", 33, "2026-12-29T21:52:44.002612+00:00", "2026-12-29T21:53:51.359739+00:00"],
+      ["2026-10-30@Asia/Taipei", "4abd090d-6b06-459b-8f78-415172c5847e", "SUCCEEDED", 25, "2026-12-29T21:53:52.628448+00:00", "2026-12-29T21:54:47.344146+00:00"],
+      ["2026-10-31@Asia/Taipei", "62ea7b24-da31-4475-8461-c662eff651e9", "SUCCEEDED", 36, "2026-12-29T21:54:48.596825+00:00", "2026-12-29T21:55:59.542358+00:00"],
+      ["2026-11-01@Asia/Taipei", "54e70398-1569-4284-9c20-62a6bf237b91", "SUCCEEDED", 30, "2026-12-29T21:56:00.794891+00:00", "2026-12-29T21:57:02.881374+00:00"],
+      ["2026-11-02@Asia/Taipei", "d27cadfe-f394-4051-acd7-59a955d5dfb3", "SUCCEEDED", 32, "2026-12-29T21:57:04.156768+00:00", "2026-12-29T21:58:10.133573+00:00"],
+      ["2026-11-03@Asia/Taipei", "b189ee08-daf1-40b8-bfa4-39edafcebe03", "SUCCEEDED", 29, "2026-12-29T21:58:11.416978+00:00", "2026-12-29T21:59:12.043597+00:00"],
+      ["2026-11-04@Asia/Taipei", "e563ee6f-3912-4f30-b282-eaed36ffafc6", "SUCCEEDED", 22, "2026-12-29T21:59:13.327143+00:00", "2026-12-29T22:00:03.601633+00:00"],
+      ["2026-11-05@Asia/Taipei", "93327099-5308-4a6d-9e20-07148ab12ac0", "SUCCEEDED", 36, "2026-12-29T22:00:04.882840+00:00", "2026-12-29T22:01:16.058066+00:00"],
+      ["2026-11-06@Asia/Taipei", "07649f48-413b-4547-8b6b-8207d970539e", "SUCCEEDED", 30, "2026-12-29T22:01:17.338140+00:00", "2026-12-29T22:02:19.327403+00:00"],
+      ["2026-11-07@Asia/Taipei", "c850c8a1-fc08-4ab3-bb6b-f67084c31665", "SUCCEEDED", 29, "2026-12-29T22:02:20.601862+00:00", "2026-12-29T22:03:21.638166+00:00"],
+      ["2026-11-08@Asia/Taipei", "ad021ce0-dadf-4225-b96a-ccad5c9917f7", "SUCCEEDED", 32, "2026-12-29T22:03:22.950463+00:00", "2026-12-29T22:04:28.060494+00:00"],
+      ["2026-11-09@Asia/Taipei", "936ecd4d-6071-4d72-b2b7-3c0bb03311c6", "SUCCEEDED", 25, "2026-12-29T22:04:29.314173+00:00", "2026-12-29T22:05:23.360871+00:00"],
+      ["2026-11-10@Asia/Taipei", "e57a2bcb-f144-41b5-a9af-2b8adfe41438", "SUCCEEDED", 39, "2026-12-29T22:05:24.633973+00:00", "2026-12-29T22:06:40.217501+00:00"],
+      ["2026-11-11@Asia/Taipei", "8e047d3f-e244-4cdd-874b-3d16978fba1c", "SUCCEEDED", 30, "2026-12-29T22:06:41.471870+00:00", "2026-12-29T22:07:43.470466+00:00"],
+      ["2026-11-12@Asia/Taipei", "5d8d0296-0879-4965-b2b4-b4b81d5e723c", "SUCCEEDED", 26, "2026-12-29T22:07:44.745555+00:00", "2026-12-29T22:08:41.035495+00:00"],
+      ["2026-11-13@Asia/Taipei", "450b0aba-8441-40fe-a4c0-5116db8f06cd", "SUCCEEDED", 33, "2026-12-29T22:08:42.309200+00:00", "2026-12-29T22:09:48.578898+00:00"],
+      ["2026-11-14@Asia/Taipei", "e836ba64-6e90-4c1b-aa6d-63ae5c076051", "SUCCEEDED", 37, "2026-12-29T22:09:49.853353+00:00", "2026-12-29T22:11:02.617318+00:00"],
+      ["2026-11-15@Asia/Taipei", "a6288a93-a04d-4d1f-9e6d-d0fb613fb226", "SUCCEEDED", 40, "2026-12-29T22:11:03.890488+00:00", "2026-12-29T22:12:21.348799+00:00"],
+      ["2026-11-16@Asia/Taipei", "f622865e-b331-451d-878f-d0507d704ae4", "SUCCEEDED", 34, "2026-12-29T22:12:22.612982+00:00", "2026-12-29T22:13:30.269034+00:00"],
+      ["2026-11-17@Asia/Taipei", "e9bfc1ac-ceec-4de8-a4b5-ac0f53a9307d", "SUCCEEDED", 39, "2026-12-29T22:13:31.515069+00:00", "2026-12-29T22:14:47.020826+00:00"],
+      ["2026-11-18@Asia/Taipei", "4c4ef368-bb66-48d3-addd-c7973414d758", "SUCCEEDED", 24, "2026-12-29T22:14:48.278211+00:00", "2026-12-29T22:15:41.585857+00:00"],
+      ["2026-11-19@Asia/Taipei", "9ae8ff1e-ea30-4ed3-b1d1-4826ae9039d5", "SUCCEEDED", 36, "2026-12-29T22:15:42.842172+00:00", "2026-12-29T22:16:54.837720+00:00"],
+      ["2026-11-20@Asia/Taipei", "87556f9b-5849-4d46-ae58-a370c65e4fb9", "SUCCEEDED", 38, "2026-12-29T22:16:56.097208+00:00", "2026-12-29T22:18:10.189215+00:00"],
+      ["2026-11-21@Asia/Taipei", "b514d1a0-c0c6-473d-8084-9752367439a8", "SUCCEEDED", 40, "2026-12-29T22:18:11.440836+00:00", "2026-12-29T22:19:28.372408+00:00"],
+      ["2026-11-22@Asia/Taipei", "f2bdf123-754e-4f83-941d-9695c2ec9b54", "SUCCEEDED", 31, "2026-12-29T22:19:29.625365+00:00", "2026-12-29T22:20:33.274110+00:00"],
+      ["2026-11-23@Asia/Taipei", "b3430034-cee9-49c6-a6ad-4c89d2e7a5f5", "SUCCEEDED", 47, "2026-12-29T22:20:34.533287+00:00", "2026-12-29T22:22:03.198258+00:00"],
+      ["2026-11-24@Asia/Taipei", "58b1fd2a-3dad-42b0-843a-1e2c3cb28fde", "SUCCEEDED", 31, "2026-12-29T22:22:04.471714+00:00", "2026-12-29T22:23:07.615042+00:00"],
+      ["2026-11-25@Asia/Taipei", "3704fdd4-c276-45a3-b077-3055a535d047", "SUCCEEDED", 33, "2026-12-29T22:23:08.887773+00:00", "2026-12-29T22:24:15.719194+00:00"],
+      ["2026-11-26@Asia/Taipei", "4213fcb5-df41-43b2-afde-d5d0ff2fd68d", "SUCCEEDED", 35, "2026-12-29T22:24:16.994151+00:00", "2026-12-29T22:25:26.191472+00:00"],
+      ["2026-11-27@Asia/Taipei", "93b10d42-c615-45af-b444-9b4471f557fc", "SUCCEEDED", 35, "2026-12-29T22:25:27.463688+00:00", "2026-12-29T22:26:37.888285+00:00"],
+      ["2026-11-28@Asia/Taipei", "e045911b-95c1-4a5d-b703-937e4fca6158", "SUCCEEDED", 39, "2026-12-29T22:26:39.162235+00:00", "2026-12-29T22:27:54.575678+00:00"],
+      ["2026-11-29@Asia/Taipei", "b3045502-1537-4dc2-91e6-c4ad58f13641", "SUCCEEDED", 46, "2026-12-29T22:27:55.849809+00:00", "2026-12-29T22:29:21.791185+00:00"],
+      ["2026-11-30@Asia/Taipei", "e9777771-a766-44b3-adc4-5ff63fa4fe4e", "SUCCEEDED", 36, "2026-12-29T22:29:23.054726+00:00", "2026-12-29T22:30:35.119617+00:00"],
+      ["2026-12-01@Asia/Taipei", "5b70b0b7-eaeb-4c82-87a0-9f77a380f3af", "SUCCEEDED", 37, "2026-12-29T22:30:36.372599+00:00", "2026-12-29T22:31:49.354139+00:00"],
+      ["2026-12-02@Asia/Taipei", "6867bb15-559a-4172-bc79-2f5d6e15204b", "SUCCEEDED", 37, "2026-12-29T22:31:50.611439+00:00", "2026-12-29T22:33:04.173954+00:00"],
+      ["2026-12-03@Asia/Taipei", "6ce50ab6-eef0-4538-96e3-e04d2d22e8e1", "SUCCEEDED", 31, "2026-12-29T22:33:05.433458+00:00", "2026-12-29T22:34:08.703810+00:00"],
+      ["2026-12-04@Asia/Taipei", "851a41ee-0e3d-42e3-a6cc-d7860bb50a46", "SUCCEEDED", 37, "2026-12-29T22:34:09.983948+00:00", "2026-12-29T22:35:22.458503+00:00"],
+      ["2026-12-05@Asia/Taipei", "1336815a-fb67-4a1e-b825-042e78cb0bd7", "SUCCEEDED", 42, "2026-12-29T22:35:23.716770+00:00", "2026-12-29T22:36:44.109520+00:00"],
+      ["2026-12-06@Asia/Taipei", "871249b5-a652-49b2-8c9c-a515f328b1dc", "SUCCEEDED", 36, "2026-12-29T22:36:45.368308+00:00", "2026-12-29T22:37:57.426728+00:00"],
+      ["2026-12-07@Asia/Taipei", "3d614c3e-8238-4147-a2cf-48cd626bdb3b", "SUCCEEDED", 38, "2026-12-29T22:37:58.688150+00:00", "2026-12-29T22:39:13.221139+00:00"],
+      ["2026-12-08@Asia/Taipei", "43d770d6-52b1-49d3-a7c7-0d5d500fb587", "SUCCEEDED", 35, "2026-12-29T22:39:14.479492+00:00", "2026-12-29T22:40:23.779836+00:00"],
+      ["2026-12-09@Asia/Taipei", "e9166c6d-cd64-4b98-839a-f622104bbc21", "SUCCEEDED", 39, "2026-12-29T22:40:25.038303+00:00", "2026-12-29T22:41:41.860653+00:00"],
+      ["2026-12-10@Asia/Taipei", "774a11d3-0084-43bc-9b41-d65c56b5643a", "SUCCEEDED", 33, "2026-12-29T22:41:43.116775+00:00", "2026-12-29T22:42:49.745255+00:00"],
+      ["2026-12-11@Asia/Taipei", "5e0c8ad9-6101-4553-910d-5f89c3ff1867", "SUCCEEDED", 33, "2026-12-29T22:42:51.000692+00:00", "2026-12-29T22:43:57.200138+00:00"],
+      ["2026-12-12@Asia/Taipei", "3b76899d-1c5d-4254-8d0c-ca2ee17cd3e8", "SUCCEEDED", 40, "2026-12-29T22:43:58.455862+00:00", "2026-12-29T22:45:15.654970+00:00"],
+      ["2026-12-13@Asia/Taipei", "a1cc4d3f-0738-428e-86ae-e066cfeed158", "SUCCEEDED", 44, "2026-12-29T22:45:16.908935+00:00", "2026-12-29T22:46:41.205020+00:00"],
+      ["2026-12-14@Asia/Taipei", "31289628-0236-4666-aa1e-38d65b6e5157", "SUCCEEDED", 41, "2026-12-29T22:46:42.461265+00:00", "2026-12-29T22:48:00.845068+00:00"],
+      ["2026-12-15@Asia/Taipei", "a5fa6ba4-a1de-48a8-a010-1b2f3416d61b", "SUCCEEDED", 35, "2026-12-29T22:48:02.101380+00:00", "2026-12-29T22:49:12.635010+00:00"],
+      ["2026-12-16@Asia/Taipei", "e43db586-d2c6-4b4d-ba0c-7860684fadd9", "SUCCEEDED", 39, "2026-12-29T22:49:13.906535+00:00", "2026-12-29T22:50:29.183406+00:00"],
+      ["2026-12-17@Asia/Taipei", "cd8b2fc9-595a-4c30-bf09-1ea3bffa4524", "SUCCEEDED", 34, "2026-12-29T22:50:30.437056+00:00", "2026-12-29T22:51:38.474479+00:00"],
+      ["2026-12-18@Asia/Taipei", "e9206d42-b525-4838-bf30-233d0facb9c4", "SUCCEEDED", 32, "2026-12-29T22:51:39.725252+00:00", "2026-12-29T22:52:45.432301+00:00"],
+      ["2026-12-19@Asia/Taipei", "6679e365-7ad5-403d-a2f7-92e18678c080", "SUCCEEDED", 39, "2026-12-29T22:52:46.687310+00:00", "2026-12-29T22:54:02.984717+00:00"],
+      ["2026-12-20@Asia/Taipei", "da214d05-721e-4eac-8bbe-0640a0e8111d", "SUCCEEDED", 50, "2026-12-29T22:54:04.233950+00:00", "2026-12-29T22:55:36.217926+00:00"],
+      ["2026-12-21@Asia/Taipei", "6fd3550f-296b-445c-84b6-f4fc3939b921", "SUCCEEDED", 38, "2026-12-29T22:55:37.491722+00:00", "2026-12-29T22:56:51.059743+00:00"],
+      ["2026-12-22@Asia/Taipei", "eed1c1c3-abcb-468f-9a4f-82e08fd81b4f", "SUCCEEDED", 39, "2026-12-29T22:56:52.318396+00:00", "2026-12-29T22:58:07.258441+00:00"],
+      ["2026-12-23@Asia/Taipei", "2087d7e2-ee3a-4faa-8e94-fd9e3814dbed", "SUCCEEDED", 37, "2026-12-29T22:58:08.532173+00:00", "2026-12-29T22:59:21.256439+00:00"]
+     ]
+    }
+   ]
+  },
+  {
+   "actions_run": 52635227863,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52635227863",
+   "run_job": 162884928864,
+   "gate_job": 162883232602,
+   "offline_check": "skipped",
+   "tool_commit": "ebd44ba3822505611411a8596c9b8e879d32bdc2",
+   "dev_code_commit": "b1a6430c0ab19972d5f08d78055cb6737624e2cc",
+   "operation": "check",
+   "run_job_started": "2026-12-29T23:22:22Z",
+   "run_job_completed": "2026-12-29T23:23:37Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (read-only; source orders complete)",
+   "result_at": "2026-12-29T23:23:30.0167052Z",
+   "next_step": null,
+   "complete": "1-58",
    "unsettled": 0,
    "order_clocks": {
     "orders": 34534,

@@ -1,8 +1,8 @@
-# dev 模擬訂單重讀第 23 至 57 步：執行收據
+# dev 模擬訂單重讀第 23 至 58 步：執行收據
 
 > 資料標示：**SIMULATED**。只涉及 dev 的合成訂單。
-> 性質：2026-12-29 事後唯讀收證。只讀 GitHub Actions 日誌、git 與任務卡，沒有觸發 workflow、沒有連線 dev、沒有變更停止標籤。
-> 狀態：第 1 至 8 節寫於第 58 步派出之前。第 58 步已在 2026-12-29T21:32Z 派出，**結果尚未讀回，本卡未完成**，見第 9 節。
+> 性質：第 1 至 8 節是 2026-12-29 事後唯讀收證。只讀 GitHub Actions 日誌、git 與任務卡，沒有觸發 workflow、沒有連線 dev、沒有變更停止標籤。
+> 狀態：第 1 至 8 節寫於第 58 步派出之前，內容保留當時的狀態。**第 58 步已完成並讀回，第 1 至 58 步全部完成、未結清 0 筆**，見第 9 節。獨審與母卡回寫尚未完成。
 
 核准依據見 [approval-record.md](approval-record.md)，操作規則見[操作手冊](../ODP-DEV-ORDER-RUN-SETTLEMENT-261223/README.md)。逐步的完整欄位在 [run-receipts.json](run-receipts.json)；核准人姓名不在本次兩份檔案重複列出。
 
@@ -178,9 +178,9 @@ SECTION6 五項在 35 步都是 0：`new_unsettled_runs`、`targets_still_unsett
 
 **審查者需知**：任務卡 2026-12-27T04:54Z 的紀錄由 Codex 寫入，內容是已送出唯讀 check 52059073485；05:02Z 的讀回也由 Codex 記錄。Codex 不是本 PR 的作者，但這一筆由 Codex 自行複核時並非完全獨立。可以改看不由它記錄的兩份日誌：52046734122（未結清 70 → 69）與 52065075871（開始時 69 筆、時鐘摘要相同）。
 
-## 9. 第 58 步：派出前核對與派出紀錄
+## 9. 第 58 步：派出、結果與最終 check
 
-> 狀態：**已派出一次，結果尚未讀回。請勿重派。**
+> 狀態：**已派出一次並完成，結果已讀回。請勿重派。**
 
 **派出前的唯讀 check**：[52615324917](https://github.com/alfloop-dev/odayplus/actions/runs/52615324917/job/162818380977)，attempt 1，2026-12-29T21:20Z 讀回。任務卡由 Orchestrator 記錄這次 check；本文件沒有追查派出者。
 
@@ -215,9 +215,56 @@ SECTION6 五項在 35 步都是 0：`new_unsettled_runs`、`targets_still_unsett
 - `gate` 成功，寫入 job [162826922338](https://github.com/alfloop-dev/odayplus/actions/runs/52618389699/job/162826922338) 於 21:34:07Z 開始。
 - 預估 23:00–23:30Z 完成。這是依手冊的約 1.5 小時推估，不是實測。
 
-**接回時**
+**讀回結果**（2026-12-29T23:16Z 起，由看板 worker Claude 讀取同一個 run，沒有重派）
 
-1. 只讀回 52618389699：attempt、RESULT、SECTION6 五項、未結清與訂單時鐘。`PAUSED` 不算完成。
-2. 任何失敗、拒絕、差異不為零、新的未結清或要求 `recover_run_id`，都停止並回報使用者，不重試。
-3. `RESULT: OK (steps 58-58 complete)` 之後才跑一次唯讀 check，預期完成 1–58、未結清 0。
-4. 補上結果與日誌 SHA-256，交 Pi 獨審，再回寫 `ODP-PRODUCTION-MODEL-REGISTRY-001`。
+| 項目 | 日誌讀回值 |
+|---|---|
+| attempt、run job | 1、[162826922338](https://github.com/alfloop-dev/odayplus/actions/runs/52618389699/job/162826922338)，21:34:07Z → 22:59:49Z，成功 |
+| 載入的 dev 程式 | `1159b5cddabd20ef75854038305b0b2706fc83b8` |
+| RESULT | `RESULT: OK (steps 58-58 complete)`；沒有 `SKIP`、`PAUSED`、`FAILED` 或拒絕 |
+| SECTION6 五項差異 | 全部為 0 |
+| 未結清 | 0 → 0 |
+| 訂單時鐘 | 前後都是 34,534 筆，摘要都是 `de1f1a58cc6f6fef53bc542bff1c93f0173ee97548de0fa3d15f8aff0ac8b13e`，與派出前的 check 相同 |
+| 5 筆原 run、5 筆核准結清 | 前後逐項相同，沒有新增或撤回 |
+| 逐日 run | 71 筆，台北 2026-10-14 至 2026-12-23 各一筆、沒有缺日；都是 `SUCCEEDED`、`reconciled=true`、隔離 0、`sink_delete_drift` 0 |
+| 載入前判定 | 71 次都讀到結尾，`changed` 都是 0 |
+| 筆數 | 逐日合計 2,487；整個視窗 2,484 |
+| `next_step` | `reread` 成功時不印，見下方 check |
+
+逐日的 run id、筆數與起訖在 [run-receipts.json](run-receipts.json) 的 `daily_runs`。
+
+**筆數差 3 筆**：不是多載入訂單，時鐘前後的筆數與摘要都沒變。
+
+- 工具的視窗條件是 `createdAt` 或 `updatedAt` 任一落在視窗內。合成訂單的 `updatedAt` 比 `createdAt` 晚 2 分鐘，所以在台北 23:58 或 23:59 建立的訂單，會被相鄰兩日各讀一次；整個視窗只算一次。
+- **已驗證**：用 `ebd44ba382` 的產生器離線重算，2026-11-13 至 12-23 共 41 天的逐日筆數與日誌完全相同，其中有 2 筆跨午夜（11-19、11-27 建立）。
+- **推論**：第 3 筆應在 10-14 至 11-12 之間。這 30 天有 29 天的重算筆數與日誌不同，無法用同一方法重現，所以沒有直接證明是哪一筆。
+
+**完成後的唯讀 check**：[52635227863](https://github.com/alfloop-dev/odayplus/actions/runs/52635227863/job/162884928864)，attempt 1，2026-12-29T23:17:18Z 由看板 worker Claude 派出一次，23:23:30Z 讀回。派出前查過：沒有其他未結束的 seed 執行、停止標籤不存在、最新的重讀 run 仍是 52618389699。
+
+| 項目 | 讀回值 |
+|---|---|
+| RESULT | `RESULT: OK (read-only; source orders complete)` |
+| 完成步驟、`next_step` | 1–58、`null`（計畫沒有剩餘步驟） |
+| 未結清 | **0 筆** |
+| `unsettled_not_in_plan`、`planned_but_not_recorded` | 都是空的 |
+| 145 筆來源訂單 | 缺 0、內容不同 0 |
+| 訂單時鐘、5 筆原 run、5 筆核准結清 | 與派出前的 check 52615324917 逐項相同 |
+| 工具、dev 程式 | `ebd44ba3822505611411a8596c9b8e879d32bdc2`、`b1a6430c0ab19972d5f08d78055cb6737624e2cc` |
+
+**日誌 SHA-256**（保留在第 8 節所述的同一目錄）
+
+| 檔案 | SHA-256 |
+|---|---|
+| `52618389699.log` | `67d240b220e4cd489975a2763ac6cd31c3d02fde02c0fe061834b2624f84c2cb` |
+| `52618389699.job-162826922338.log`（單一 job 的 API 原文） | `3919d38033a999fa71eaff38a0978f88987ece97899e361e3fe15010008a12ec` |
+| `52635227863.log` | `0f24ddbc05ec4854d4e14467f7759b5e6e1fd24a952fe3d8d93d80687cd6c144` |
+
+`52618389699.log` 的步驟欄都顯示 `UNKNOWN STEP`，這是 GitHub 匯出時的標示；重新下載一次，內容逐位元相同。
+
+**限制與剩餘工作**
+
+- 0 筆是 2026-12-29T23:23Z 當時的狀態。之後的每日餵送要另外讀回。
+- 未結清 0 筆不代表模型可以訓練。合格筆數由 `ODP-PRODUCTION-MODEL-REGISTRY-001` 另行盤點。
+- 停止標籤：任務卡要求第 58 步讀回後永久刪除。標籤目前就不存在，本次沒有變更。先前每批未重建的偏差仍照 [provenance.md](provenance.md) 保留。
+- `f22b1c5aeb` 的檢查：19 項成功、10 項依條件略過；唯一失敗的是 `task-review-gate`，原因是任務卡仍在進行中，不是 CI 失敗。
+- 尚待 Pi 獨審，之後回寫 `ODP-PRODUCTION-MODEL-REGISTRY-001`。
