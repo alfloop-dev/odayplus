@@ -15,6 +15,7 @@ import release_lease_integration as bridge
 import supervisor
 from common import validate_config
 
+from delivery_toolchain.release import release_lease as native_lease
 from delivery_toolchain.release.release_lease import (
     MAX_TTL_SECONDS,
     NOT_BEFORE_SKEW_SECONDS,
@@ -187,7 +188,12 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
         "LeaseStateStore",
         lambda uri, *, require_existing: store,
     )
+    # One simulated clock: the native store stamps CAS transitions with its own
+    # "now", which must agree with the time the bridge is run at.
+    store_clock = [NOW]
+    monkeypatch.setattr(native_lease, "_utc_now", lambda: store_clock[0])
     return {
+        "store_clock": store_clock,
         "root": tmp_path,
         "manifest": manifest,
         "registry": registry,
@@ -218,6 +224,7 @@ def _set_task_status(harness: dict, task_id: str, status: str) -> None:
 
 
 def _run(harness: dict, dispatch, *, loader=None, public_loader=None, ref_resolver=None, now=NOW, clock=None) -> bool:
+    harness["store_clock"][0] = now
     return bridge.process_release_lease_issuance(
         harness["config"],
         commit_status=harness["commit"],
@@ -259,6 +266,7 @@ def default_entry(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
     monkeypatch.setattr(bridge.subprocess, "run", external_run)
 
     def run(*, now=NOW, commit=None):
+        harness["store_clock"][0] = now
         return bridge.process_release_lease_issuance(
             harness["config"], commit_status=commit or harness["commit"], now=now
         )
@@ -347,7 +355,7 @@ def _sync_prior_issuance_receipt(harness: dict, prior_lease: dict) -> dict:
     updated_receipt = bridge._receipt(
         prior_lease,
         errors=[],
-        issued_at=bridge._parse_record_timestamp(prior_lease.get("issued_at")) or NOW,
+        issued_at=bridge._parse_aware_timestamp(prior_lease.get("issued_at")) or NOW,
     )
     updated_entry: dict | None = None
     issuance = task.get(bridge.ISSUANCE_FIELD)
@@ -1223,6 +1231,7 @@ def test_two_release_requests_preserve_history_and_nonce_audit(
         approval_nonce_digest=bridge._safe_digest(old_nonce),
     )
     harness["store"].record_issued(prior_lease)
+    harness["store_clock"][0] = NOW - timedelta(hours=2)
     harness["store"].consume(prior_lease, consumed_by="test-runner")
     old_record = {
         "state": "dispatched",
@@ -2966,50 +2975,50 @@ _MULTIPLE = "multiple conflicting durable leases were found"
         ("active", [_MULTIPLE, _OTHER_ACTIVE]),
         ("active_and_single_bad_sig_owned", [_CONFLICT, _BAD_SIGNATURE, _MULTIPLE, _OTHER_ACTIVE]),
         ("active_and_single_release_id_mismatch_bad_sig_owned", [_CONFLICT, _BAD_SIGNATURE, _MULTIPLE, _OTHER_ACTIVE]),
-        ("naive_expires", [_MULTIPLE, "historical lease timestamps cannot establish expiry"]),
-        ("unencodable_field", [_MULTIPLE, "historical lease signature cannot be verified"]),
-        ("not_before_exceeded", [_MULTIPLE, _HISTORICAL_INVALID_WINDOW]),
-        ("max_ttl_exceeded_active", [_MULTIPLE, _HISTORICAL_INVALID_WINDOW]),
-        ("max_ttl_exceeded_expired", [_MULTIPLE, _HISTORICAL_INVALID_WINDOW]),
+        ("naive_expires", ["historical lease timestamps cannot establish expiry"]),
+        ("unencodable_field", ["historical lease signature cannot be verified"]),
+        ("not_before_exceeded", [_HISTORICAL_INVALID_WINDOW]),
+        ("max_ttl_exceeded_active", [_HISTORICAL_INVALID_WINDOW]),
+        ("max_ttl_exceeded_expired", [_HISTORICAL_INVALID_WINDOW]),
         # Two leases for this approval are a conflict of its own, and are named so.
         ("active_and_duplicate", [_CONFLICT, _MULTIPLE, _OTHER_ACTIVE]),
         ("unknown_state", ["durable lease state is unknown"]),
         ("noncanonical_expired_state", ["durable lease state is unknown"]),
-        ("missing_lease", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("non_object_lease_str", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("non_object_lease_list", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("non_object_lease_none", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("identity_mismatch_task_id_unsigned", [_MULTIPLE, "historical lease signature cannot be verified"]),
-        ("identity_mismatch_task_id_signed", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("identity_mismatch_lease_id_signed", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("identity_mismatch_record_lease_id", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("identity_mismatch_approval_signed", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
+        ("missing_lease", [_HISTORICAL_CORRUPTED]),
+        ("non_object_lease_str", [_HISTORICAL_CORRUPTED]),
+        ("non_object_lease_list", [_HISTORICAL_CORRUPTED]),
+        ("non_object_lease_none", [_HISTORICAL_CORRUPTED]),
+        ("identity_mismatch_task_id_unsigned", ["historical lease signature cannot be verified"]),
+        ("identity_mismatch_task_id_signed", [_HISTORICAL_CORRUPTED]),
+        ("identity_mismatch_lease_id_signed", [_HISTORICAL_CORRUPTED]),
+        ("identity_mismatch_record_lease_id", [_HISTORICAL_CORRUPTED]),
+        ("identity_mismatch_approval_signed", [_HISTORICAL_CORRUPTED]),
         ("unknown_state_missing_lease", ["durable lease state is unknown"]),
-        ("consumed_bad_signature", [_MULTIPLE, "historical lease signature cannot be verified"]),
-        ("revoked_bad_signature", [_MULTIPLE, "historical lease signature cannot be verified"]),
-        ("consumed_non_hex_signature", [_MULTIPLE, "historical lease signature cannot be verified"]),
-        ("revoked_non_hex_signature", [_MULTIPLE, "historical lease signature cannot be verified"]),
-        ("consumed_missing_key", ["lease reconciliation verification material is unavailable", _MULTIPLE]),
-        ("revoked_missing_key", ["lease reconciliation verification material is unavailable", _MULTIPLE]),
-        ("consumed_wrong_key", [_CONFLICT, "lease signature key_id does not match configured verification key", _MULTIPLE, "historical lease signature cannot be verified"]),
-        ("revoked_wrong_key", [_CONFLICT, "lease signature key_id does not match configured verification key", _MULTIPLE, "historical lease signature cannot be verified"]),
-        ("consumed_resigned_nonce_mismatch", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("revoked_resigned_nonce_mismatch", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("consumed_missing_lease", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
+        ("consumed_bad_signature", ["historical lease signature cannot be verified"]),
+        ("revoked_bad_signature", ["historical lease signature cannot be verified"]),
+        ("consumed_non_hex_signature", ["historical lease signature cannot be verified"]),
+        ("revoked_non_hex_signature", ["historical lease signature cannot be verified"]),
+        ("consumed_missing_key", ["lease reconciliation verification material is unavailable"]),
+        ("revoked_missing_key", ["lease reconciliation verification material is unavailable"]),
+        ("consumed_wrong_key", [_CONFLICT, "lease signature key_id does not match configured verification key", "historical lease signature cannot be verified"]),
+        ("revoked_wrong_key", [_CONFLICT, "lease signature key_id does not match configured verification key", "historical lease signature cannot be verified"]),
+        ("consumed_resigned_nonce_mismatch", [_HISTORICAL_CORRUPTED]),
+        ("revoked_resigned_nonce_mismatch", [_HISTORICAL_CORRUPTED]),
+        ("consumed_missing_lease", [_HISTORICAL_CORRUPTED]),
         ("missing_record", [_HISTORICAL_CORRUPTED]),
         ("missing_record_and_single_bad_sig_owned", [_CONFLICT, _BAD_SIGNATURE, _HISTORICAL_CORRUPTED]),
         ("missing_record_and_duplicate", [_CONFLICT, _MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("consumed_only_state_flipped", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("consumed_null_at", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("consumed_blank_by", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("consumed_overflow_at", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("consumed_with_revoked_fields", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("consumed_missing_issued_by", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("revoked_only_state_flipped", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("revoked_null_at", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("revoked_blank_reason", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("revoked_overflow_at", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
-        ("revoked_with_consumed_fields", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
+        ("consumed_only_state_flipped", [_HISTORICAL_CORRUPTED]),
+        ("consumed_null_at", [_HISTORICAL_CORRUPTED]),
+        ("consumed_blank_by", [_HISTORICAL_CORRUPTED]),
+        ("consumed_overflow_at", [_HISTORICAL_CORRUPTED]),
+        ("consumed_with_revoked_fields", [_HISTORICAL_CORRUPTED]),
+        ("consumed_missing_issued_by", [_HISTORICAL_CORRUPTED]),
+        ("revoked_only_state_flipped", [_HISTORICAL_CORRUPTED]),
+        ("revoked_null_at", [_HISTORICAL_CORRUPTED]),
+        ("revoked_blank_reason", [_HISTORICAL_CORRUPTED]),
+        ("revoked_overflow_at", [_HISTORICAL_CORRUPTED]),
+        ("revoked_with_consumed_fields", [_HISTORICAL_CORRUPTED]),
     ],
 )
 def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
@@ -3114,13 +3123,10 @@ def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
     assert "rel-test-only-wrong-manifest" not in json.dumps(record) + harness["activity_path"].read_text()
     assert harness["store"].get(old_lease["lease_id"]) == other
     assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
-    # Existing cleanup: this approval's undispatched lease is revoked, except
-    # beside an unknown state or missing verification material, where no record is touched.
-    leave_current_issued = (
-        expected == ["durable lease state is unknown"]
-        or condition in {"consumed_missing_key", "revoked_missing_key"}
-    )
-    assert harness["store"].get(current["lease_id"])["state"] == ("issued" if leave_current_issued else "revoked")
+    # This approval's undispatched lease is revoked only for a confirmed active
+    # conflict or its own failure. Uncertain history refuses but revokes nothing.
+    revoke_current = _MULTIPLE in expected or _CONFLICT in expected
+    assert harness["store"].get(current["lease_id"])["state"] == ("revoked" if revoke_current else "issued")
     expected_records = (
         4 if condition == "active_and_duplicate"
         else 2 if condition in {"missing_record", "missing_record_and_single_bad_sig_owned"}
@@ -3175,14 +3181,14 @@ def test_default_entry_interrupted_recovery_succeeds_with_intact_terminal_histor
 @pytest.mark.parametrize(
     "condition, expected",
     [
-        ("missing_lease", ["durable lease does not match current request", _HISTORICAL_CORRUPTED]),
-        ("non_object_lease_str", ["durable lease does not match current request", _HISTORICAL_CORRUPTED]),
-        ("identity_mismatch_task_id_signed", ["durable lease does not match current request", _HISTORICAL_CORRUPTED]),
+        ("missing_lease", ["issuing reservation has no active issued lease", _HISTORICAL_CORRUPTED]),
+        ("non_object_lease_str", ["issuing reservation has no active issued lease", _HISTORICAL_CORRUPTED]),
+        ("identity_mismatch_task_id_signed", ["issuing reservation has no active issued lease", _HISTORICAL_CORRUPTED]),
         ("missing_record", ["issuing reservation has no durable lease record", _HISTORICAL_CORRUPTED]),
-        ("consumed_bad_signature", ["durable lease does not match current request", "historical lease signature cannot be verified"]),
-        ("revoked_bad_signature", ["durable lease does not match current request", "historical lease signature cannot be verified"]),
-        ("consumed_only_state_flipped", ["durable lease does not match current request", _HISTORICAL_CORRUPTED]),
-        ("revoked_only_state_flipped", ["durable lease does not match current request", _HISTORICAL_CORRUPTED]),
+        ("consumed_bad_signature", ["issuing reservation has no active issued lease", "historical lease signature cannot be verified"]),
+        ("revoked_bad_signature", ["issuing reservation has no active issued lease", "historical lease signature cannot be verified"]),
+        ("consumed_only_state_flipped", ["issuing reservation has no active issued lease", _HISTORICAL_CORRUPTED]),
+        ("revoked_only_state_flipped", ["issuing reservation has no active issued lease", _HISTORICAL_CORRUPTED]),
     ],
 )
 def test_default_entry_recovery_without_current_lease_refuses_damaged_history(
@@ -3454,6 +3460,510 @@ def test_default_entry_fresh_current_lease_conflict(
     assert before == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
     assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
     assert default_entry["calls"] == ["secret", "dispatch"]
+
+
+_MATERIAL_UNAVAILABLE = "lease reconciliation verification material is unavailable"
+_HISTORICAL_BAD_SIGNATURE = "historical lease signature cannot be verified"
+_BINDING_MISMATCH = "current approval durable lease binding does not match the request"
+_ALREADY_USED = "current approval durable lease was already used or revoked"
+_NONCE_USED = "release approval nonce is unavailable or already used"
+_NO_ACTIVE_LEASE = "issuing reservation has no active issued lease"
+_REQUEST_MISMATCH = "durable lease does not match current request"
+
+
+def _approve(harness: dict, name: str, at: datetime, **overrides) -> dict:
+    """Install one complete Human/Ops approval; the same *name* is the same approval."""
+    request = dict(
+        harness["request"], approval_id=f"approval-{name}", nonce=f"nonce-{name}",
+        approved_at=at.isoformat(), expires_at=(at + timedelta(minutes=5)).isoformat(),
+        status="approved",
+    )
+    request.update(overrides)
+    _set_request(harness, request)
+    return request
+
+
+def _lease_for(harness: dict, request: dict, at: datetime, *, ttl: int = 300, **changes) -> dict:
+    """Persist a correctly signed durable lease for *request*, optionally rebound."""
+    lease = build_lease(
+        task_id=TASK_ID,
+        release_id=str(harness["manifest"]["release_id"]),
+        candidate_sha=request["candidate_sha"],
+        manifest_digest=request["manifest_digest"],
+        target_environment=request["target_environment"],
+        private_key=harness["private_key"],
+        ttl_seconds=ttl,
+        issued_at=at,
+        request_fingerprint=bridge.request_fingerprint(TASK_ID, request),
+        approval_id=request["approval_id"],
+        approval_nonce_digest=bridge._safe_digest(request["nonce"]),
+    )
+    if changes:
+        lease.update(changes)
+        lease["signature"] = sign_lease(lease, private_key=harness["private_key"])
+    harness["store"].record_issued(lease)
+    return lease
+
+
+def _interrupt_issuance(harness: dict, request: dict, at: datetime) -> None:
+    """Leave the reservation a Supervisor crash after signing would leave."""
+    status = _read_status(harness)
+    task = status["tasks"][1]
+    record = bridge._issuance_record(
+        state="issuing", task_id=TASK_ID, request=request,
+        fingerprint=bridge.request_fingerprint(TASK_ID, request),
+        settings=harness["config"]["release_lease_issuer"],
+        receipt=bridge._receipt(None, errors=[], issued_at=at), updated_at=at,
+    )
+    bridge._archive_replaced_issuance(task, record)
+    task[bridge.ISSUANCE_FIELD] = record
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+
+
+def _rewrite_record(harness: dict, lease_id: str, **changes) -> None:
+    record = dict(harness["store"].get(lease_id), **changes)
+    harness["store"]._path(lease_id).write_text(json.dumps(record), encoding="utf-8")
+
+
+def _store_snapshot(harness: dict) -> dict:
+    return {record["lease_id"]: record for record in copy.deepcopy(harness["store"].list_records())}
+
+
+def _assert_settled(
+    harness: dict, default_entry: dict, *, now: datetime, expected: list[str] | None,
+    calls: list[str], revoked: set[str] = frozenset(),
+) -> None:
+    """Run twice: one durable outcome, then nothing at all."""
+    durable = _store_snapshot(harness)
+    before_calls = list(default_entry["calls"])
+    assert default_entry["run"](now=now)
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert record["state"] == ("dispatched" if expected is None else "blocked")
+    if expected is not None:
+        assert record["receipt"]["errors"] == expected
+    assert default_entry["calls"] == before_calls + calls
+    after = _store_snapshot(harness)
+    assert {lease_id for lease_id, old in durable.items() if after.get(lease_id) != old} == set(revoked)
+    assert all(after[lease_id]["state"] == "revoked" for lease_id in revoked)
+    assert len(after) == len(durable) + calls.count("secret")
+    settled = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+    assert not default_entry["run"](now=now)
+    assert settled == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
+    assert _store_snapshot(harness) == after
+    assert default_entry["calls"] == before_calls + calls
+
+
+def _history_lease_ids(harness: dict) -> list[str | None]:
+    history = _read_status(harness)["tasks"][1].get(bridge.ISSUANCE_HISTORY_FIELD) or []
+    return [entry["receipt"]["lease_id"] for entry in history]
+
+
+@pytest.mark.parametrize("between", ["dispatched", "reconciliation_blocked", "preflight_blocked"])
+def test_default_entry_returning_approval_is_never_issued_again(
+    harness: dict, default_entry: dict, between: str,
+) -> None:
+    """A dispatched, B intervened, A returned: A is spent even after its lease expired."""
+    _record_other_task_lease(harness)
+    _approve(harness, "a", NOW)
+    _assert_settled(harness, default_entry, now=NOW, expected=None, calls=["secret", "dispatch"])
+    lease_a = default_entry["dispatched"][0]["lease_id"]
+    if between == "dispatched":
+        middle = NOW + timedelta(minutes=6)
+        _approve(harness, "b", middle)
+        _assert_settled(harness, default_entry, now=middle, expected=None, calls=["secret", "dispatch"])
+    elif between == "reconciliation_blocked":
+        middle = NOW + timedelta(minutes=1)
+        _approve(harness, "b", middle)
+        _assert_settled(harness, default_entry, now=middle, expected=[_OTHER_ACTIVE], calls=[])
+    else:
+        middle = NOW + timedelta(minutes=1)
+        _approve(harness, "b", middle, status="pending")
+        _assert_settled(harness, default_entry, now=middle, expected=["lease validation failed"], calls=[])
+
+    later = NOW + timedelta(minutes=20)
+    for name in ("a", "b", "a"):
+        _approve(harness, name, later)
+        _assert_settled(harness, default_entry, now=later, expected=[_NONCE_USED], calls=[])
+        assert lease_a in _history_lease_ids(harness)
+    # A genuinely different approval still continues past the finished history.
+    _approve(harness, "c", later)
+    _assert_settled(harness, default_entry, now=later, expected=None, calls=["secret", "dispatch"])
+
+
+@pytest.mark.parametrize("current_lease", [False, True])
+def test_default_entry_recovery_refuses_a_fingerprint_already_in_history(
+    harness: dict, default_entry: dict, current_lease: bool,
+) -> None:
+    """An issuing reservation for a spent approval, as an older version could leave it."""
+    request = _approve(harness, "a", NOW)
+    assert default_entry["run"]()
+    later = NOW + timedelta(minutes=6)
+    request = _approve(harness, "a", later)
+    status = _read_status(harness)
+    task = status["tasks"][1]
+    task[bridge.ISSUANCE_HISTORY_FIELD] = [task.pop(bridge.ISSUANCE_FIELD)]
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+    _interrupt_issuance(harness, request, later)
+    revoked = {_lease_for(harness, request, later)["lease_id"]} if current_lease else set()
+    _assert_settled(
+        harness, default_entry, now=later, calls=[], revoked=revoked,
+        expected=[_NONCE_USED, _CONFLICT, _ALREADY_USED] if current_lease
+        else [_NO_ACTIVE_LEASE, _CONFLICT, _ALREADY_USED],
+    )
+
+
+@pytest.mark.parametrize("archived_state, expected", [
+    ("dispatched", ["release approval nonce was used by an archived issuance"]),
+    ("blocked", ["release approval nonce was used by an archived issuance"]),
+    ("issuing", None),
+])
+def test_default_entry_archived_receipt_of_the_same_approval_is_spent(
+    harness: dict, default_entry: dict, archived_state: str, expected: list[str] | None,
+) -> None:
+    request = _approve(harness, "a", NOW)
+    archive = harness["root"] / "ai-task-archive/tasks"
+    archive.mkdir(parents=True)
+    (archive / f"{TASK_ID}.json").write_text(json.dumps({"task": {"id": TASK_ID, bridge.ISSUANCE_FIELD: {
+        "state": archived_state,
+        "request_fingerprint": bridge.request_fingerprint(TASK_ID, request),
+        "approval_nonce_digest": bridge._safe_digest(request["nonce"]),
+    }}}), encoding="utf-8")
+    _assert_settled(
+        harness, default_entry, now=NOW, expected=expected,
+        calls=["secret", "dispatch"] if expected is None else [],
+    )
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("rejections", [1, 25])
+@pytest.mark.parametrize("damage, expected", [
+    (None, None),
+    ("consumed_intact", None),
+    ("revoked_intact", None),
+    ("missing_record", [_HISTORICAL_CORRUPTED]),
+    ("missing_lease", [_HISTORICAL_CORRUPTED]),
+    ("identity_mismatch_task_id_signed", [_HISTORICAL_CORRUPTED]),
+])
+def test_default_entry_rejected_request_keeps_the_previous_receipt(
+    harness: dict, default_entry: dict, recovery: bool, rejections: int,
+    damage: str | None, expected: list[str] | None,
+) -> None:
+    """A dispatched, B refused before any lease lookup, C must still reconcile A."""
+    _record_other_task_lease(harness)
+    _approve(harness, "a", NOW)
+    assert default_entry["run"]()
+    lease_a = default_entry["dispatched"][0]
+    receipt_a = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    for index in range(rejections):
+        _approve(harness, f"b{index}", NOW, status="pending")
+        assert default_entry["run"]()
+        assert not default_entry["run"]()
+    history = _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD]
+    assert history[0] == receipt_a and len(history) == rejections
+    if damage is not None:
+        _mutate_historical_record(harness, lease_a, damage)
+    later = NOW + timedelta(minutes=6)
+    request = _approve(harness, "c", later)
+    calls = ["secret", "dispatch"]
+    if recovery:
+        _interrupt_issuance(harness, request, later)
+        _lease_for(harness, request, later)
+        calls = ["dispatch"]
+    _assert_settled(
+        harness, default_entry, now=later, expected=expected, calls=calls if expected is None else [],
+    )
+    assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD][0] == receipt_a
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("change, expected", [
+    ("consumed", None),
+    ("revoked", None),
+    ("consumed_other_issuer", [_HISTORICAL_CORRUPTED]),
+    ("consumed_resigned", [_HISTORICAL_CORRUPTED]),
+    ("rolled_back", [_HISTORICAL_CORRUPTED]),
+    ("deleted", [_HISTORICAL_CORRUPTED]),
+    ("listed_twice", [_HISTORICAL_CORRUPTED]),
+])
+def test_default_entry_listing_and_direct_read_straddle_a_transition(
+    harness: dict, default_entry: dict, monkeypatch: pytest.MonkeyPatch,
+    recovery: bool, change: str, expected: list[str] | None,
+) -> None:
+    """Two reads of one durable lease id are one lease, and only a native transition may separate them."""
+    _record_other_task_lease(harness)
+    _approve(harness, "a", NOW)
+    assert default_entry["run"]()
+    lease_a = default_entry["dispatched"][0]
+    # Still inside A's validity window: a stale issued snapshot would look active.
+    later = NOW + timedelta(minutes=1)
+    request = _approve(harness, "c", later)
+    if recovery:
+        _interrupt_issuance(harness, request, later)
+        _lease_for(harness, request, later)
+    store = harness["store"]
+    harness["store_clock"][0] = later
+    issued_a = store.get(lease_a["lease_id"])
+    if change in {"rolled_back", "listed_twice"}:
+        store.consume(lease_a, consumed_by="test-runner")
+    native_find = store.find_leases_for_task
+    fired: list[str] = []
+
+    def find_then_change(task_id):
+        listed = native_find(task_id)
+        if fired:
+            return listed
+        fired.append(change)
+        if change == "revoked":
+            store.revoke(lease_a, reason="test-revoke")
+        elif change == "rolled_back":
+            store._path(lease_a["lease_id"]).write_text(json.dumps(issued_a), encoding="utf-8")
+        elif change == "deleted":
+            store._path(lease_a["lease_id"]).unlink()
+        elif change == "listed_twice":
+            listed.append(issued_a)
+        else:
+            store.consume(lease_a, consumed_by="test-runner")
+            if change == "consumed_other_issuer":
+                _rewrite_record(harness, lease_a["lease_id"], issued_by="test-only-other-issuer")
+            elif change == "consumed_resigned":
+                resigned = dict(lease_a, nonce="3" * 32)
+                resigned["signature"] = sign_lease(resigned, private_key=harness["private_key"])
+                _rewrite_record(harness, lease_a["lease_id"], lease=resigned)
+        return listed
+
+    monkeypatch.setattr(store, "find_leases_for_task", find_then_change)
+    assert default_entry["run"](now=later)
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    if expected is None:
+        assert record["state"] == "dispatched"
+        assert len(default_entry["dispatched"]) == 2
+    else:
+        assert record["state"] == "blocked"
+        assert record["receipt"]["errors"][0] == expected[0] or change == "rolled_back"
+        assert _HISTORICAL_CORRUPTED in record["receipt"]["errors"]
+        assert len(default_entry["dispatched"]) == 1
+        # Only the rolled-back record is a verified active lease.
+        assert (_OTHER_ACTIVE in record["receipt"]["errors"]) == (change == "rolled_back")
+    settled = harness["status_path"].read_bytes(), _store_snapshot(harness)
+    assert not default_entry["run"](now=later)
+    assert settled == (harness["status_path"].read_bytes(), _store_snapshot(harness))
+
+
+@pytest.mark.parametrize("path", ["fresh", "recovery_without_lease", "recovery_with_lease"])
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("binding", [
+    {"candidate_sha": "f" * 40},
+    {"manifest_digest": "sha256:" + "f" * 64},
+    {"target_environment": "staging"},
+    {"approval_id": "test-only-other-approval"},
+    {"approval_nonce_digest": "sha256:" + "f" * 64},
+    {"request_fingerprint": "sha256:" + "f" * 64},
+])
+def test_default_entry_current_approval_binding_mismatch_is_not_another_approval(
+    harness: dict, default_entry: dict, path: str, expired: bool, binding: dict,
+) -> None:
+    """A lease signed for this approval but bound elsewhere is neither reused nor revoked."""
+    _record_other_task_lease(harness)
+    request = _approve(harness, "a", NOW)
+    mismatched_at = NOW - timedelta(hours=1) if expired else NOW
+    _lease_for(harness, request, mismatched_at, **binding)
+    expected, revoked = [_CONFLICT, _BINDING_MISMATCH], set()
+    if path != "fresh":
+        _interrupt_issuance(harness, request, NOW)
+    if path == "recovery_without_lease":
+        expected = [_NO_ACTIVE_LEASE if expired else _REQUEST_MISMATCH, *expected]
+    elif path == "recovery_with_lease":
+        own = _lease_for(harness, request, NOW)
+        if not expired:
+            expected, revoked = [_MULTIPLE, *expected], {own["lease_id"]}
+    _assert_settled(harness, default_entry, now=NOW, expected=expected, calls=[], revoked=revoked)
+    assert "test-only-" not in harness["status_path"].read_text() + harness["activity_path"].read_text()
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_default_entry_unverified_binding_mismatch_is_only_unverifiable(
+    harness: dict, default_entry: dict, recovery: bool,
+) -> None:
+    request = _approve(harness, "a", NOW)
+    lease = _lease_for(harness, request, NOW)
+    _rewrite_record(harness, lease["lease_id"], lease=dict(lease, candidate_sha="f" * 40))
+    if recovery:
+        _interrupt_issuance(harness, request, NOW)
+    _assert_settled(
+        harness, default_entry, now=NOW, calls=[],
+        expected=[*([_NO_ACTIVE_LEASE] if recovery else []), _HISTORICAL_BAD_SIGNATURE],
+    )
+
+
+@pytest.mark.parametrize("path", ["fresh", "recovery_without_lease", "recovery_with_lease"])
+@pytest.mark.parametrize("state", ["consumed", "revoked"])
+def test_default_entry_finished_lease_of_this_approval_is_spent(
+    harness: dict, default_entry: dict, path: str, state: str,
+) -> None:
+    """The durable store alone proves the approval was used, even with its receipt lost."""
+    request = _approve(harness, "a", NOW)
+    used = _lease_for(harness, request, NOW)
+    if state == "consumed":
+        harness["store"].consume(used, consumed_by="test-runner")
+    else:
+        harness["store"].revoke(used, reason="test-revoke")
+    if path != "fresh":
+        _interrupt_issuance(harness, request, NOW)
+    if path == "recovery_with_lease":
+        _lease_for(harness, request, NOW)
+    _assert_settled(
+        harness, default_entry, now=NOW, calls=[],
+        expected=[*([_NO_ACTIVE_LEASE] if path == "recovery_without_lease" else []), _CONFLICT, _ALREADY_USED],
+    )
+
+
+_SKEW = timedelta(seconds=NOT_BEFORE_SKEW_SECONDS)
+_TICK = timedelta(microseconds=1)
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("state, anchor, offset, accepted", [
+    ("consumed", "issued", -_SKEW, True),
+    ("consumed", "issued", -_SKEW - _TICK, False),
+    ("revoked", "issued", -_SKEW, True),
+    ("revoked", "issued", -_SKEW - _TICK, False),
+    ("consumed", "expires", timedelta(0), True),
+    ("consumed", "expires", _SKEW, True),
+    ("consumed", "expires", _SKEW + _TICK, False),
+    ("revoked", "expires", _SKEW + _TICK, True),
+    ("revoked", "now", timedelta(0), True),
+    ("revoked", "now", _SKEW, True),
+    ("revoked", "now", _SKEW + _TICK, False),
+    ("consumed", "now", _SKEW + _TICK, False),
+])
+def test_default_entry_terminal_transition_must_fit_the_lease_lifecycle(
+    harness: dict, default_entry: dict, recovery: bool,
+    state: str, anchor: str, offset: timedelta, accepted: bool,
+) -> None:
+    _record_other_task_lease(harness)
+    _approve(harness, "a", NOW)
+    assert default_entry["run"]()
+    lease_a = default_entry["dispatched"][0]
+    later = NOW + timedelta(minutes=10)
+    if state == "consumed":
+        harness["store"].consume(lease_a, consumed_by="test-runner")
+    else:
+        harness["store"].revoke(lease_a, reason="test-revoke")
+    base = {"issued": NOW, "expires": NOW + timedelta(minutes=5), "now": later}[anchor]
+    _rewrite_record(harness, lease_a["lease_id"], **{f"{state}_at": (base + offset).isoformat()})
+    request = _approve(harness, "c", later)
+    calls = ["secret", "dispatch"]
+    if recovery:
+        _interrupt_issuance(harness, request, later)
+        _lease_for(harness, request, later)
+        calls = ["dispatch"]
+    _assert_settled(
+        harness, default_entry, now=later,
+        expected=None if accepted else [_HISTORICAL_CORRUPTED], calls=calls if accepted else [],
+    )
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("changes", [
+    {"consumed_at": NOW.isoformat()},
+    {"revoked_reason": "test-only-reason"},
+])
+def test_default_entry_issued_record_with_transition_data_is_inconsistent(
+    harness: dict, default_entry: dict, recovery: bool, changes: dict,
+) -> None:
+    request = _approve(harness, "a", NOW)
+    lease = _lease_for(harness, request, NOW)
+    _rewrite_record(harness, lease["lease_id"], **changes)
+    if recovery:
+        _interrupt_issuance(harness, request, NOW)
+    _assert_settled(
+        harness, default_entry, now=NOW, calls=[],
+        expected=[*([_NO_ACTIVE_LEASE] if recovery else []), _HISTORICAL_CORRUPTED],
+    )
+
+
+@pytest.mark.parametrize("others, own, expected, revoke", [
+    ((), 0, ["issuing reservation has no durable lease record"], False),
+    ((), 1, None, False),
+    (("finished", "finished"), 1, None, False),
+    (("finished",), 0, [_NO_ACTIVE_LEASE], False),
+    (("active",), 0, [_REQUEST_MISMATCH, _OTHER_ACTIVE], False),
+    (("active", "active"), 0, [_MULTIPLE, _OTHER_ACTIVE], False),
+    (("active", "damaged"), 0, [_REQUEST_MISMATCH, _OTHER_ACTIVE, _HISTORICAL_BAD_SIGNATURE], False),
+    (("damaged", "damaged"), 0, [_NO_ACTIVE_LEASE, _HISTORICAL_BAD_SIGNATURE], False),
+    (("damaged",), 1, [_HISTORICAL_BAD_SIGNATURE], False),
+    (("damaged", "damaged"), 1, [_HISTORICAL_BAD_SIGNATURE], False),
+    (("active", "damaged"), 1, [_MULTIPLE, _OTHER_ACTIVE, _HISTORICAL_BAD_SIGNATURE], True),
+    (("damaged",), 2, [_CONFLICT, _MULTIPLE, _HISTORICAL_BAD_SIGNATURE], True),
+])
+def test_default_entry_recovery_counts_only_confirmed_leases(
+    harness: dict, default_entry: dict, others: tuple[str, ...], own: int,
+    expected: list[str] | None, revoke: bool,
+) -> None:
+    _record_other_task_lease(harness)
+    request = _approve(harness, "current", NOW)
+    _interrupt_issuance(harness, request, NOW)
+    # Create in one order, then name the files so enumeration follows *others*.
+    for index, kind in enumerate(others):
+        prior = dict(request, approval_id=f"approval-old-{index}", nonce=f"nonce-old-{index}")
+        lease = _lease_for(
+            harness, prior, NOW - timedelta(hours=1) if kind == "finished" else NOW,
+            lease_id=f"lease-{index:032x}",
+        )
+        if kind == "damaged":
+            lease["signature"]["value"] = "00" * 64
+            _rewrite_record(harness, lease["lease_id"], lease=lease)
+    own_ids = {_lease_for(harness, request, NOW)["lease_id"] for _ in range(own)}
+    _assert_settled(
+        harness, default_entry, now=NOW, expected=expected,
+        calls=["dispatch"] if expected is None else [], revoked=own_ids if revoke else set(),
+    )
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("malformed", [
+    "test-only-not-a-list", ["test-only-entry"], [None],
+    [{"state": "dispatched", "receipt": {}}],
+    [{"state": "issued"}],
+    [{"state": "blocked", "receipt": {"lease_id": 7}}],
+])
+def test_default_entry_unusable_history_refuses_and_is_kept(
+    harness: dict, default_entry: dict, recovery: bool, malformed: object,
+) -> None:
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD] = malformed
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+    request = _approve(harness, "a", NOW)
+    if recovery:
+        _interrupt_issuance(harness, request, NOW)
+        _lease_for(harness, request, NOW)
+    _assert_settled(harness, default_entry, now=NOW, expected=[_HISTORICAL_CORRUPTED], calls=[])
+    # A later approval archives beside the malformed evidence instead of over it.
+    _approve(harness, "b", NOW, status="pending")
+    assert default_entry["run"]()
+    history = _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD]
+    assert history[:-1] == (malformed if isinstance(malformed, list) else [malformed])
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("expires_at", [
+    (NOW + timedelta(minutes=5)).replace(tzinfo=None).isoformat(),
+    "9999-12-31T23:59:59-14:00",
+    1,
+])
+def test_default_entry_uncomparable_request_expiry_is_refused(
+    harness: dict, default_entry: dict, recovery: bool, expires_at: object,
+) -> None:
+    request = dict(_approve(harness, "a", NOW), expires_at=expires_at)
+    _set_request(harness, request)
+    revoked = set()
+    if recovery:
+        _interrupt_issuance(harness, request, NOW)
+        revoked = {_lease_for(harness, request, NOW)["lease_id"]}
+    _assert_settled(
+        harness, default_entry, now=NOW, calls=[], revoked=revoked,
+        expected=["lease validation failed", *(["release request or lease expired"] if recovery else [])],
+    )
 
 
 @pytest.mark.parametrize("message", sorted(bridge._RECONCILIATION_DIAGNOSTICS))
