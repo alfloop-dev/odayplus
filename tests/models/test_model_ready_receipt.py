@@ -529,6 +529,309 @@ def test_sitescore_load_select_and_actual_bound_parameters(
     assert all(row["label_maturity_time"] <= observed_at for row in loaded.rows)
 
 
+_PG16_COLUMN_TYPES = {
+    "opened_on": "date",
+    "feature_snapshot_time": "timestamptz",
+    "prediction_origin_time": "timestamptz",
+    "label_maturity_time": "timestamptz",
+    "source_snapshot_ids": "text[]",
+    "is_training_eligible": "boolean",
+    "prior_90d_cell_transaction_count": "bigint",
+    "prior_90d_cell_store_count": "bigint",
+    **dict.fromkeys(
+        (
+            "data_quality_score", "confidence", "latitude", "longitude", "geocode_confidence",
+            "prior_90d_cell_net_revenue", "realized_90d_net_revenue",
+        ),
+        "double precision",
+    ),
+}
+
+
+def _install_simulated_candidate_site_view(connection, rows, *, observed_at) -> None:
+    """Synthetic rows behind the contract's relation; eligibility follows the cutoff."""
+    names = SITESCORE.required_columns
+    columns = ", ".join(f"{name} {_PG16_COLUMN_TYPES.get(name, 'text')}" for name in names)
+    connection.execute(
+        "CREATE SCHEMA model_ready; "
+        "CREATE TABLE model_ready.view_contracts (relation_name text, view_version text, "
+        "contract_state text, training_enabled boolean, blocked_reason text, installer_sha256 text); "
+        f"CREATE TABLE model_ready.simulated_sites ({columns}); "
+        f"CREATE VIEW {SITESCORE.relation} AS SELECT * FROM model_ready.simulated_sites"
+    )
+    connection.execute(
+        "INSERT INTO model_ready.view_contracts VALUES (%s, %s, 'ACTIVE', TRUE, NULL, %s)",
+        (SITESCORE.relation, SITESCORE.expected_view_version, "b" * 64),
+    )
+    with connection.cursor() as cursor:
+        cursor.executemany(
+            f"INSERT INTO model_ready.simulated_sites VALUES ({', '.join(['%s'] * len(names))})",
+            [
+                [
+                    row["label_maturity_time"] <= observed_at
+                    if name == "is_training_eligible" else row[name]
+                    for name in names
+                ]
+                for row in rows
+            ],
+        )
+
+
+@pytest.mark.parametrize(
+    ("cutoff_day", "taipei_indices"),
+    [(17, range(1, 200)), (18, range(1, 201))],
+    ids=["taipei-falls-to-199", "both-200-but-different-stores"],
+)
+def test_pg16_session_time_zone_changes_the_selected_first_and_last_day(
+    intake_blank_db, cutoff_day, taipei_indices
+) -> None:
+    """The same rows, bounds and production client select other stores in another session zone.
+
+    ``opened_on`` is a DATE, so PostgreSQL resolves it to midnight in the session
+    zone before comparing it with the timestamptz bounds. Neither the inventory,
+    the v1 receipt nor ``query_sha256`` shows which zone was in force.
+    """
+    from product_ops.modeling.release import (
+        _content_snapshot_id,
+        _snapshot_payload,
+        prepare_model_rows,
+    )
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+
+    observed_at = datetime(2026, 10, cutoff_day, tzinfo=UTC)
+    bounds = DataBounds(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 20, tzinfo=UTC), 1000)
+    observed = {}
+    with intake_blank_db.connect() as connection:
+        assert connection.info.server_version // 10_000 == 16
+        _install_simulated_candidate_site_view(
+            connection, list(reversed(_simulated_sitescore_rows(205))), observed_at=observed_at
+        )
+    for zone, other in (("UTC", "Asia/Taipei"), ("Asia/Taipei", "UTC")):
+        with intake_blank_db.connect(autocommit=True) as connection:
+            connection.execute(f"ALTER DATABASE \"{intake_blank_db.dbname}\" SET timezone = '{zone}'")
+        engine = PostgresEngine(
+            intake_blank_db.url(), min_pool_size=1, max_pool_size=1, bootstrap=False, validate_schema=False
+        )
+        try:
+            source = _SharedSiteScoreSource(PostgresModelReadySource(engine), observed_at=observed_at)
+            with engine.transaction():
+                engine.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                inventory = _release(source).inventory(SITESCORE)
+                receipt = _simulated_receipt(source=source, observed_at=observed_at)
+                loaded = source.load(SITESCORE, bounds)
+                # Read on the connection and in the transaction that selected the rows.
+                assert engine.query_one("SELECT current_setting('TimeZone') AS zone") == {"zone": zone}
+            # The contract re-check opens its own session. It refuses a zone set
+            # only on the caller, but shares a database default without noticing.
+            with engine.transaction():
+                engine.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                engine.execute(f"SET LOCAL TIME ZONE '{other}'")
+                with pytest.raises(ModelReadyDataError, match="VERIFICATION_ORIGIN_MISMATCH"):
+                    source.load(SITESCORE, bounds)
+        finally:
+            engine.close()
+        prepared = [row.mapping for row in prepare_model_rows(SITESCORE, loaded)]
+        observed[zone] = (inventory, receipt, loaded, prepared)
+
+    utc_inventory, utc_receipt, utc_loaded, utc_prepared = observed["UTC"]
+    taipei_inventory, taipei_receipt, taipei_loaded, taipei_prepared = observed["Asia/Taipei"]
+
+    def selected(loaded):
+        return [row["entity_id"] for row in loaded.rows]
+
+    # Exact stores in order: UTC keeps both edge days, Taipei drops the first
+    # one and, once it is mature, takes the day the exclusive end should refuse.
+    assert selected(utc_loaded) == [f"sim-site-{i:04d}" for i in range(200)]
+    assert selected(taipei_loaded) == [f"sim-site-{i:04d}" for i in taipei_indices]
+    assert str(utc_loaded.rows[0]["opened_on"]) == "2026-01-01"
+    assert str(utc_loaded.rows[-1]["opened_on"]) == "2026-07-19"
+    assert str(taipei_loaded.rows[0]["opened_on"]) == "2026-01-02"
+    assert str(taipei_loaded.rows[-1]["opened_on"]) == f"2026-07-{cutoff_day + 2}"
+    for prepared in (utc_prepared, taipei_prepared):
+        assert all(row["label_maturity_time"] <= observed_at for row in prepared)
+    assert (len(taipei_loaded.rows) >= SITESCORE.minimum_rows) is (cutoff_day == 18)
+
+    # Every aggregate a reviewer sees is the same in both sessions.
+    assert utc_inventory == taipei_inventory
+    assert utc_inventory["labeled_row_count"] == 200 + (cutoff_day - 17)
+    assert (utc_inventory["temporal_min"], utc_inventory["temporal_max"]) == (
+        "2026-01-01", f"2026-07-{cutoff_day + 2}"
+    )
+    assert utc_receipt == taipei_receipt
+    assert utc_loaded.query_sha256 == taipei_loaded.query_sha256
+
+    # Shared stores hold equal instants, features and labels in both sessions.
+    shared = set(selected(utc_loaded)) & set(selected(taipei_loaded))
+    assert len(shared) == 199
+    utc_shared, taipei_shared = (
+        [row for row in rows if row["entity_id"].split(":")[0] in shared]
+        for rows in (utc_prepared, taipei_prepared)
+    )
+    assert utc_shared == taipei_shared
+    # The snapshot ID hashes the session's UTC offset too, so it differs even for
+    # those equal rows: IDs are comparable only between sessions of one zone.
+    assert _content_snapshot_id(_snapshot_payload(utc_shared)) != _content_snapshot_id(
+        _snapshot_payload(taipei_shared)
+    )
+    as_utc = [
+        {key: value.astimezone(UTC) if isinstance(value, datetime) else value for key, value in row.items()}
+        for row in taipei_shared
+    ]
+    assert _snapshot_payload(as_utc) == _snapshot_payload(utc_shared)
+
+
+_GATE2_LINEAGE = {
+    "dataset_snapshot_id": "sitescore-snapshot-2026-07-31-v1",
+    "artifact_lineage_id": "sitescore-artifact-sha256-v1",
+}
+_GATE2_OBSERVED_AT = datetime(2026, 12, 13, 12, tzinfo=UTC)
+_GATE2_HORIZONS = ("m6", "m12")
+
+
+def _gate2_records(count: int = 200, **changes) -> list[dict]:
+    from tests.models.test_sitescore_prediction_source import _generate_valid_prediction_records
+
+    return [
+        {**row, **changes} for row in _generate_valid_prediction_records(count, **_GATE2_LINEAGE)
+    ]
+
+
+def _gate2_report(records, monkeypatch, *, model_version: str = "candidate-site-view-v2"):
+    """Run the existing report entry points: source receipt, evaluation, Gate 2 receipt, verifier."""
+    from models.sitescore.opening_outcome import (
+        evaluate_sitescore_opening_outcome_benchmark,
+        verify_sitescore_gate2_receipt,
+    )
+    from models.sitescore.prediction_source import build_sitescore_prediction_source_receipt
+    from tests.models.test_sitescore_opening_outcome import _freeze_verifier_clock, _json_receipt
+
+    _freeze_verifier_clock(monkeypatch, _GATE2_OBSERVED_AT)
+    observed_at = _GATE2_OBSERVED_AT.isoformat().replace("+00:00", "Z")
+    lineage = {**_GATE2_LINEAGE, "model_version": model_version}
+    records = [{**row, "model_version": model_version} for row in records]
+    source = build_sitescore_prediction_source_receipt(records, **lineage, observed_at=observed_at)
+    result = evaluate_sitescore_opening_outcome_benchmark(
+        records, prediction_receipt=source, provenance="authenticated_governed_records",
+        **lineage, observed_at=observed_at,
+    )
+    receipt, card = _json_receipt(result, source)
+    errors = verify_sitescore_gate2_receipt(
+        receipt, model_card_artifact=card, dataset_manifest=records
+    ).errors
+    summary = receipt["benchmark_summary"]
+    assert (summary["is_gate2_passed"], summary["reason_code"]) == (
+        result.is_gate2_passed, result.reason_code
+    )
+    # No Gate 2 outcome, not even a pass, enables the capability.
+    assert "sitescore" in production_contracts.governed_disabled_services()
+    return result, errors
+
+
+@pytest.mark.parametrize(
+    ("model_version", "passed", "reason"),
+    [
+        ("candidate-site-view-v2", True, "GATE2_CRITERIA_MET"),
+        ("candidate-site-view-v1", False, "MISSING_GOVERNED_LINEAGE"),
+    ],
+)
+def test_gate2_refuses_a_consistent_source_of_another_model_version(
+    model_version, passed, reason, monkeypatch
+) -> None:
+    """A non-empty version is not enough: v1 verifies as a source and still fails."""
+    result, errors = _gate2_report(_gate2_records(), monkeypatch, model_version=model_version)
+    if passed:
+        assert errors == ()
+    else:
+        # The verifier refuses the v1 receipt as well, naming the expected version.
+        assert any(model_version in error and "candidate-site-view-v2" in error for error in errors)
+    assert result.prediction_source_verified is True
+    assert result.model_version == model_version
+    assert result.is_lineage_governed is passed
+    assert (result.is_gate2_passed, result.reason_code) == (passed, reason)
+    # Every numeric condition passes in both cases, so only the version decides.
+    assert result.is_labels_sufficient and result.is_coverage_passed
+    assert result.is_interval_bounds_passed and result.is_mae_passed
+
+
+@pytest.mark.parametrize(("predicted", "error"), [(0.0, 0.0), (1.0, 999.0)])
+@pytest.mark.parametrize("horizon", ["90d", *_GATE2_HORIZONS])
+def test_gate2_zero_revenue_pairs_score_zero_or_999_per_horizon(
+    horizon, predicted, error, monkeypatch
+) -> None:
+    """The denominator is the paired rows' revenue, not the whole mature population's."""
+    records = _gate2_records()
+    if horizon == "90d":
+        for row in records:
+            row.update(realized_90d_net_revenue=0.0, predicted_revenue=predicted, p50=predicted, p10=0.0, p90=2.0)
+    else:
+        for index, row in enumerate(records):
+            # 50 of 200 stores have revenue but no prediction, so they are not pairs.
+            paired = index >= 50
+            row[f"realized_{horizon}_net_revenue"] = 0.0 if paired else 1_000_000.0
+            row[f"predicted_{horizon}_revenue"] = predicted if paired else None
+    result, errors = _gate2_report(records, monkeypatch)
+    scores = {"90d": result.normalized_mae, "m6": result.m6_normalized_mae, "m12": result.m12_normalized_mae}
+    assert scores.pop(horizon) == error
+    assert all(0 < value <= 0.25 for value in scores.values())
+    assert result.is_mae_passed is (error == 0.0)
+    if horizon == "90d" and predicted == 0.0:
+        # Equal 90d values on five or more stores count as the outcome itself.
+        assert result.prediction_source_verified is False
+        assert result.reason_code == "MISSING_GOVERNED_LINEAGE"
+        assert len(errors) == 1 and "y_pred=y_true substitution" in errors[0]
+    else:
+        assert errors == ()
+        assert result.reason_code == ("GATE2_CRITERIA_MET" if error == 0.0 else "NORMALIZED_MAE_EXCEEDED")
+
+
+@pytest.mark.parametrize("horizon", _GATE2_HORIZONS)
+@pytest.mark.parametrize("case", ["unpredicted", "inaccurate", "not-yet-reached"])
+def test_gate2_horizon_pairs_and_outcome_coverage_use_different_populations(
+    horizon, case, monkeypatch
+) -> None:
+    """M6/M12 pairs and errors count every store mature for that horizon.
+
+    Outcome coverage counts strict 90d stores only. The 100 extra stores reached
+    the horizon but fail the strict 90d quality check, so they belong to the
+    first population and not to the second.
+    """
+    records = _gate2_records(300)
+    strict, extra = records[:200], records[200:]
+    predicted, realized = f"predicted_{horizon}_revenue", f"realized_{horizon}_net_revenue"
+    for row in extra:
+        row["data_quality_score"] = 0.0
+        if case == "unpredicted":
+            row[predicted] = None
+        elif case == "inaccurate":
+            row[predicted] = row[realized] * 2
+    if case == "not-yet-reached":
+        # 70 strict stores are old enough for 90d but not for this horizon.
+        age = {"m6": 120, "m12": 200}[horizon]
+        opened = (_GATE2_OBSERVED_AT.date() - timedelta(days=age)).isoformat()
+        for row in strict[:70]:
+            row.update(opened_on=opened, prediction_as_of=opened, m6_days=min(age, 180), m12_days=age)
+    result, errors = _gate2_report(records, monkeypatch)
+    assert errors == ()
+    mature = {"m6": result.m6_mature_count, "m12": result.m12_mature_count}[horizon]
+    pairs = {"m6": result.m6_prediction_coverage_ratio, "m12": result.m12_prediction_coverage_ratio}[horizon]
+    outcomes = {"m6": result.m6_coverage_ratio, "m12": result.m12_coverage_ratio}[horizon]
+    error = {"m6": result.m6_normalized_mae, "m12": result.m12_normalized_mae}[horizon]
+    assert result.mature_label_count == 200
+    assert result.is_lineage_governed and not result.is_gate2_passed
+    if case == "unpredicted":
+        assert (mature, pairs, outcomes) == (300, 200 / 300, 1.0)
+        assert error <= 0.25
+        assert result.reason_code == "PREDICTION_EVIDENCE_MISSING"
+    elif case == "inaccurate":
+        assert (mature, pairs, outcomes) == (300, 1.0, 1.0)
+        assert result.normalized_mae <= 0.25 < error
+        assert result.reason_code == "NORMALIZED_MAE_EXCEEDED"
+    else:
+        assert (mature, pairs, outcomes) == (230, 1.0, 130 / 200)
+        assert error <= 0.25
+        assert result.reason_code == "M6_M12_COVERAGE_INSUFFICIENT"
+
+
 @pytest.fixture
 def _local_learninghub_factory(tmp_path, monkeypatch, request):
     """Real MLflow, but neither inherited endpoints nor shared artifact paths.

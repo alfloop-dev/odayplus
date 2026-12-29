@@ -1,7 +1,7 @@
 # SiteScore 啟用條件核對與交接
 
 - 任務：`ODP-SITESCORE-ACTIVATION-READINESS-261227`，接手 `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001` 的 `dev-prerequisites.md` §4.5、§6.1
-- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），前負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），現任負責人 Claude2（第十八輪從 `0a1dc3e9d1a543bddd3abb76fba7fe1b98bd3bd4` 接續，見 §18），獨立審查 Codex；核對時間 2026-12-29，本輪程式基準 `1159b5cddabd`（正常 merge `06703c772`，見 §18；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15–§18）
+- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），前負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），現任負責人 Claude2（第十八輪從 `0a1dc3e9d1a543bddd3abb76fba7fe1b98bd3bd4` 接續，見 §18；第十九輪從 `67d809b0a3cf10ca09290ce315e53a65b4f58c3b` 接續，見 §19），獨立審查 Codex；核對時間 2026-12-29，本輪程式基準 `1159b5cddabd`（正常 merge `06703c772`，見 §18；第十九輪送審前 `origin/dev` 未變；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15–§18）
 - 性質：離線核對與交接。測試全用合成資料。本卡沒有登入環境、查詢資料庫、簽核、啟用模型或建立決策
 - 第二輪修正 PR #2192 的退回事項：完整模擬核准的測試（第 3 節）、讀回入口與一致性（4.1、4.2）、PG16 標記與 Gate 2 的分界（4.3）、governance 指令與 scope（4.4）
 - 第三輪修正 PR #2192 的退回事項：補齊 §4.4 `writes.decision`（`action` 與 `body.action` 相等）及 `writes.export_evidence_package` 必驗欄位（`body.contents`、`body.reason`、`body.dateFrom`、`body.dateTo`、`body.format`），將 `--output` 改為 `"$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"`，並以既有 `parse_scope`／`journey_scope` 離線驗證合成 scope
@@ -42,7 +42,7 @@
 | 需要的證據 | 現況 |
 | --- | --- |
 | PG16 `model_ready.candidate_site_view` 現行合格標記數 ≥ 200 | **缺**，現值未知，不是 0 |
-| 同一次讀數的 view 版本、安裝檔 SHA-256、資料時點及可驗來源快照身分／內容證明 | **缺**；彙總收據雜湊與 `query_sha256` 都不能替代來源內容證明（4.2） |
+| 同一次讀數的 view 版本、安裝檔 SHA-256、資料時點、**連線有效 `TimeZone`** 及可驗來源快照身分／內容證明 | **缺**；目標環境的 `TimeZone` 未知；彙總收據雜湊與 `query_sha256` 都不能替代來源內容證明（4.2） |
 | 可證明唯讀、已授權真實來源／目標環境且能一次讀出上述彙總的既有擷取入口 | **缺（待 Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` 決定）**，見 4.1 |
 | 標記是真實資料的證明 | **缺** |
 | 具名的標記主管及其核准 | **缺**。既有交接包只寫 `Human/Ops`，`evidence_owner` 為 `UNVERIFIED` |
@@ -88,8 +88,10 @@
 | 200 筆，但品質只量到 199 筆或完全未量 | 不可訓練 |
 | 200 筆，但沒有核准、未決、自己核准、版本不符、角色不符或完整模型核准 | 現行 `BoundedModelTrainingRelease.promote` 方法全由 SiteScore gate 拒絕且方法內無副作用；無效核准另沿既有 `require_approval_document` 驗證原拒絕原因。完整模型核准不等於真實標記核准 |
 | **完整模擬（單一 SiteScore 合成訓練證據）**：同一份 205 筆合成 `model_ready.candidate_site_view`（`candidate-site-view-v2`、`realized_90d_net_revenue`）配合 `observed_at = 2026-10-17T00:00:00Z` 與強制成熟度截止（`label_maturity_time <= observed_at`）及半開 SQL 區間（`bounds.start <= opened_on < bounds.end`）的 `_TemporalSiteScoreQueryClient`，流經 `PostgresModelReadySource` → `build_receipt` → `inventory` → `train(spec=SITESCORE, data_origin="simulated")` → `promote`（核准時間亦對齊 `2026-10-17T00:00:00Z`） | 驗證時點一致性與截止排除：提前一日（`2026-10-16`）僅 199 筆成熟不可訓練；於 `2026-10-17` 恰計入 200 筆成熟列（`2026-01-01..2026-07-19`）並排除 5 筆逾期未成熟列（`2026-07-20..2026-07-24`）。實證半開查詢 `[temporal_min, temporal_max)`（`[2026-01-01, 2026-07-19)`）會漏掉最後一天跌至 199 筆並遭 `train` 拒絕，較寬上界仍只載入 200 筆成熟列；改以 `[2026-01-01, 2026-07-20)`（`temporal_max + 1 day`）完成訓練與快照對齊。舊 `2026-01-01` 收據案例保留為獨立反例。另驗證 SiteScore 候選快照與來源／版本對齊（`candidate-site-view-v2`、`sitescore-realized-90d-net-revenue-v1`、`SIMULATED`，未使用 ForecastOps `prepare_candidate`／`w4_revenue`）。兩次訓練快照一致，普通模型放行核准沿既有 `require_approval_document` 通過版本／角色／獨立性解析；但兩候選各經 `promote` 的 SHADOW／CANARY／FULL／ROLLBACK **全被現行 SiteScore gate 拒絕**，8 次拒絕前後，**兩個各自獨立的儲存**均維持不變：其一是 `LearningHubService` 未注入 repository 時使用的 `InMemoryLearningHubRepository`（隨程序消失，**不是持久儲存**），核對全部 7 個 `ModelAlias`（`CHAMPION`、`CHALLENGER`、`SHADOW`、`CANARY`、`PRODUCTION`、`PREVIOUS_PRODUCTION`、`ARCHIVED`）；其二是本機 SQLite MLflow registry，讀回 `get_registered_model(name).aliases == {}` 且逐一 `_get_remote_alias` 皆為 `None`。正式 PostgreSQL 的 `DurableLearningHubRepository` **未驗**。模型卡與記憶體 GCS 物件亦不變（僅限 `BoundedModelTrainingRelease.promote` 方法層，不外推為正式 CLI 初始化／saga 復原或 `LearningHubService.request_release` API）。不把完整合成證據當已放行，也不啟用 spec 重造舊正例 |
-| 第七輪補驗實際查詢／快照 | `_TemporalSiteScoreQueryClient` 在過濾前核對收到的完整 SELECT（正式欄位、relation、資格與非空標記、`opened_on >= ? AND opened_on < ?`、排序、LIMIT）；獨立四組案例核對真正 start/end/max_rows 傳參、反序輸入排序、下界包含、上界排除、199／200 及限 7 列，保留未成熟／不合格／缺標記負例。完整 train 經測試來源固定 `as_of_time=observed_at`，核對實際快照每列截止、成熟度、features、labels、lineage，兩次訓練（`sim-1`／`sim-2`）內容及 snapshot ID 相同 |
+| 第七輪補驗實際查詢／快照（替身把 `opened_on` 固定當成 UTC 午夜，只證明 UTC 連線；其他時區見下方 PG16 列） | `_TemporalSiteScoreQueryClient` 在過濾前核對收到的完整 SELECT（正式欄位、relation、資格與非空標記、`opened_on >= ? AND opened_on < ?`、排序、LIMIT）；獨立四組案例核對真正 start/end/max_rows 傳參、反序輸入排序、下界包含、上界排除、199／200 及限 7 列，保留未成熟／不合格／缺標記負例。完整 train 經測試來源固定 `as_of_time=observed_at`，核對實際快照每列截止、成熟度、features、labels、lineage，兩次訓練（`sim-1`／`sim-2`）內容及 snapshot ID 相同 |
 | 相同來源版本、相同半開查詢區間但內容遭變動 | `PostgresModelReadySource.load` 回傳完全相同的 `query_sha256` 而 `rows` 不同，證實 `query_sha256` 只綁查詢參數、無法證明可變 view 的同一批資料內容 |
+| **PG16 連線時區**（隔離 PG16、正式 `PostgresEngine`、同一 `REPEATABLE READ READ ONLY` 交易；`[2026-01-01T00:00Z, 2026-07-20T00:00Z)`、同一批 205 列） | 資料庫預設 `UTC`：選到 `2026-01-01..2026-07-19` 共 200 筆。預設 `Asia/Taipei`：漏掉 `2026-01-01`；截止為 `2026-10-17` 時剩 199 筆，截止為 `2026-10-18` 時多收 `2026-07-20`，**仍是 200 筆但不是同一批店**。兩種時區的 inventory、v1 收據與 `query_sha256` 完全相同，看不出差異。見 4.2 |
+| **Gate 2 反例**（既有評估、收據與驗證入口；每例都有收據） | 其他條件全過、來源自身一致的 `candidate-site-view-v1` 仍因來源不符失敗；三期各自的零營收配對得 0 或 999；M6／M12 的配對與誤差、實際結果覆蓋率分別使用不同母體。見 4.3 |
 | 拿前一版的核准放行新版，或沒有回退版本 | 現行 SiteScore gate 在普通核准／回退檢查前拒絕；新版版本綁定由原核准解析反例保留，記憶體 `InMemoryLearningHubRepository` 與本機 SQLite MLflow registry 的 `production` 別名皆不存在；正式持久 repository 未驗（僅限 `promote` 方法層，見上列與 §14） |
 | 標明為合成的 200 筆收據 | 拒絕載入 |
 | 收據檔或必要欄位缺失 | v1 loader 拒絕；**整個 SiteScore 項目缺失**則先由 v1 loader 接受，再由 production registry 拒絕，測試分開核對兩層，不以包含 load＋compose 的 RuntimeError 斷言混淆 |
@@ -112,9 +114,9 @@
 | 步驟 | 負責角色 | 要求 | 完成證據 |
 | --- | --- | --- | --- |
 | 1. 指名標記主管 | 專案負責人 | 不可是標記提供者、模型訓練者或放行申請人 | 具名紀錄 |
-| 2. 讀回標記數 | 有已授權真實來源讀取權的操作人（待 Supervisor 指派） | **目前無法執行**：先由 Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` 決定已授權真實來源／目標環境與唯讀擷取路徑（4.1），並符合同一快照與重讀規則（4.2） | 同一 `REPEATABLE READ READ ONLY` 交易的收據、inventory 欄位、來源憑據、view 安裝檔 SHA-256，**以及可驗來源快照身分與內容摘要或等價證據**（4.2；缺此不得送核准） |
-| 3. 標記核准 | 步驟 1 的標記主管 | 核對真實性、90 日成熟度、來源與時點；核准須明確綁同一來源快照／內容證明、實際訓練截止、半開選取區間及 `max_rows`，缺件拒絕。Gate 2 的項目另計（4.3） | 綁定步驟 2 收據雜湊、安裝檔 SHA-256、**來源快照身分／內容證明與完整選取參數／截止**的具名獨立核准（4.2） |
-| 4. 訓練與登錄 | **待 Supervisor／專案負責人指派與授權**（既有 `ODP-PRODUCTION-MODEL-REGISTRY-001` 僅獲准訓練與登錄 `SIMULATED` Dev 候選，原卡 `dev-prerequisites.md` §4.5 `:263`） | 既有 `train`，`--data-origin` 照實填寫；分開核准的半開查詢區間 `[bounds.start, bounds.end)` 與實際資料閉區間 `[temporal_min, temporal_max]`，確認 `label_maturity_time <= observed_at`、對回步驟 2／3 核准來源與安裝檔 SHA-256，並附可驗的來源快照或內容對照，缺件即阻擋（4.2） | 模型版本、目標環境 `release_sha`、`dataset_snapshot_id`／SHA-256、來源快照內容對照、`query_sha256`、指標與模型卡 |
+| 2. 讀回標記數 | 有已授權真實來源讀取權的操作人（待 Supervisor 指派） | **目前無法執行**：先由 Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` 決定已授權真實來源／目標環境與唯讀擷取路徑（4.1），並符合同一快照與重讀規則（4.2） | 同一 `REPEATABLE READ READ ONLY` 交易的收據、inventory 欄位、來源憑據、view 安裝檔 SHA-256、**有效 `TimeZone`**，**以及可驗來源快照身分與內容摘要或等價證據**（4.2；缺此不得送核准） |
+| 3. 標記核准 | 步驟 1 的標記主管 | 核對真實性、90 日成熟度、來源與時點；核准須明確綁同一來源快照／內容證明、實際訓練截止、半開選取區間、`max_rows` 及**選取時的有效 `TimeZone`**，缺件拒絕。Gate 2 的項目另計（4.3） | 綁定步驟 2 收據雜湊、安裝檔 SHA-256、**來源快照身分／內容證明與完整選取參數／截止**的具名獨立核准（4.2） |
+| 4. 訓練與登錄 | **待 Supervisor／專案負責人指派與授權**（既有 `ODP-PRODUCTION-MODEL-REGISTRY-001` 僅獲准訓練與登錄 `SIMULATED` Dev 候選，原卡 `dev-prerequisites.md` §4.5 `:263`） | 既有 `train`，`--data-origin` 照實填寫；分開核准的半開查詢區間 `[bounds.start, bounds.end)` 與實際資料閉區間 `[temporal_min, temporal_max]`，確認 `label_maturity_time <= observed_at`、對回步驟 2／3 核准來源與安裝檔 SHA-256，**證明訓練連線的有效 `TimeZone` 與核准相同（現行 CLI 不輸出，屬缺件）**，並附可驗的來源快照或內容對照，缺件即阻擋（4.2） | 模型版本、目標環境 `release_sha`、`dataset_snapshot_id`／SHA-256、來源快照內容對照、`query_sha256`、指標與模型卡 |
 | 5. 模型放行核准 | `model-review-board` 或 `model-risk-owner`，不可是申請人；既有模型 release owner 負責實際 wiring | **`BoundedModelTrainingRelease.promote` 方法目前被 #2204 封閉，經該方法連 SHADOW 亦會拒絕；這不是正式 LearningHub API 的全入口封閉證明**。所有入口均維持操作禁令；後續仍須先補下述 SiteScore 專屬治理及 FULL／CANARY 的 durable flag owner／queue 綁定缺件，不可用 CLI 試跑確認。先由既有標記／升階 owner 完成真實標記核准與同批快照綁定，經獨審的後續變更解除 release block 後，才可依原程序以 `SHADOW` 驗證（`product_ops/modeling/README.md:204–218`）；執行環境只使用 production 別名，所以之後還要一份綁同模型版本的 `FULL` 具名核准，並附**不同且已核准的可執行回退版本**。第一版沒有先前的 `PREVIOUS_PRODUCTION` 別名，實際 `ROLLBACK` 會失敗（`modules/learninghub/application/release.py:975–1009, 1026–1034`），**首版可執行回退為放行前缺件**；標記核准機器檢核另由 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` 接回 | 核准檔、可執行回退方案與放行紀錄 |
 | 6. 解除停用 | `sitescore-platform-team`，另由獨立審查者審查 | 更新內附收據、`production_contracts.py`、`check_live_e2e_gate.py` 的 `GOVERNED_DISABLED_SERVICES` 及相關測試 | 已合併的 PR |
 | 7. 部署後驗證 | 部署負責人 | SiteScore 顯示 `available=true` 且綁定步驟 5 的版本；`governedDisabled=false`；live gate 通過 | 同一 SHA 的部署產物 |
@@ -157,8 +159,8 @@
 
 本卡不開通環境、也不實作新入口。**已授權真實來源／目標環境與唯讀擷取路徑仍待 Supervisor 與既有 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` 決定**，且任何後續採用的擷取路徑都必須保留三項不變條件：
 
-1. **同一固定快照唯讀採集**：業務列、彙總、安裝身分及 4.2 的可驗來源快照／內容證明，須在單一 `REPEATABLE READ READ ONLY` 交易採集。#2201 既有 inventory 在固定快照外另開**同來源 `READ COMMITTED READ ONLY` 契約重驗**，只驗 registry／view-tree 身分是否已被替換，不在該連線補採列或彙總；須保持來源、角色、RLS／租戶等核對及 timeout，不能為「同交易」刪掉它（詳 4.2）。不得呼叫 `apply_runtime_migration` 或寫入 DDL。
-2. **未知即拒**：無法讀取、缺來源憑據、版本不符或逾時一律標為 `unknown` 或拒絕生成，絕不可填入 `0` 充當實測。
+1. **同一固定快照唯讀採集**：業務列、彙總、安裝身分、有效 `TimeZone` 及 4.2 的可驗來源快照／內容證明，須在單一 `REPEATABLE READ READ ONLY` 交易採集。#2201 既有 inventory 在固定快照外另開**同來源 `READ COMMITTED READ ONLY` 契約重驗**，只驗 registry／view-tree 身分是否已被替換，不在該連線補採列或彙總；須保持來源、角色、RLS／租戶等核對及 timeout，不能為「同交易」刪掉它（詳 4.2）。不得呼叫 `apply_runtime_migration` 或寫入 DDL。
+2. **未知即拒**：無法讀取、缺來源憑據、時區未知或不是已核准值、版本不符或逾時一律標為 `unknown` 或拒絕生成，絕不可填入 `0` 充當實測。
 3. **合成限制**：不得把模擬資料或 `seed-dev-data` 標成真實資料；負責人 2026-12-01 的決定只允許模擬資料用於 DEV 候選。
 
 ### 4.2 同一來源與時點的核對
@@ -170,6 +172,7 @@
 | 核對項目 | 必須符合 |
 | --- | --- |
 | 資料庫與交易 | 記下 `current_database()`、`current_user` 與交易時間；`transaction_read_only` 為 `on` |
+| 連線有效時區 | 在**選取資料的同一連線、同一交易**讀 `current_setting('TimeZone')` 並保存；步驟 2、3、4 三處都必須是 `UTC`。未記錄、讀不到、不是 `UTC` 或前後不同，一律視為不符（理由見下文「連線時區」） |
 | 部署版本 | 真實來源所在目標環境之部署或安裝證據中的 `release_sha`（Dev 專用 `acceptance-prerequisite-counts.json` 不可替代 staging／production 真實來源證據）。model-ready 收據本身沒有這個欄位 |
 | view 版本 | 收據 `view_version` ＝ inventory `contract_version` ＝ `MODEL_SPECS["sitescore"].expected_view_version` |
 | view 安裝身分（非資料內容） | inventory `installer_sha256` ＝ `model_ready.view_contracts.installer_sha256` ＝ 該部署 SHA 中 `product_ops/modeling/sql/model_ready_views.sql` 的 SHA-256。現行基準 `1159b5cddabd`（自 #2230 合併後的 `236504cee6ea` 起未變）為 `aee60e2196ceb380b579ea429213ec87d0686555a337ca8e4f945d6f9b313c74`；先前基準 `b0c385360760` 至 `68d7134da1fe` 為 `b57c67786a4f28fac238820800a50145f1209b7ee0c5f401126095d33d61899f`。兩者的 `view_version` 都是 `candidate-site-view-v2`。目標環境實際安裝哪一版仍未知，必須讀回。v1 capability 無此欄，須與另存同快照安裝證據對照，不能自行補寫舊收據 |
@@ -178,9 +181,9 @@
 | 品質 | inventory `quality_measured_row_count` ≥ 200 |
 | 時點 | 收據 `observed_at` 就是上述交易時間；`temporal_min`、`temporal_max` 有值並附上 |
 | 收據完整性 | 以 `compute_receipt_sha256` 重算，與 `integrity.content_sha256` 相同；只證明彙總未被修改，不證明列內容相同 |
-| 來源快照身分與內容（步驟 2 採集） | 由既有 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227-DEV` 接回父卡，提供與上述同交易、同租戶／資料集／版本／截止綁定的可驗來源快照識別及內容摘要，或可重現同一批列的等價證據；覆蓋被選列的 features、labels、source lineage、成熟時點、排序及筆數，不得只給 relation、installer SHA、查詢 hash 或彙總筆數。真實來源授權與採集路徑仍待父卡／Supervisor 決定；DEV 工程完成不授予真實來源使用權 |
-| 選取與具名核准（步驟 3） | 核准紀錄明確指向同一來源快照身分／內容證明、彙總收據 hash、目標部署／安裝 SHA、真實性、實際訓練截止、半開 `bounds.start/end`、實際閉區間及 `max_rows`；由已指名獨立主管核准，不得核准後再補內容或換截止 |
-| 訓練對照（步驟 4／5） | 實際訓練快照之內容／逐列摘要、`dataset_snapshot_id`／SHA-256、`row_count` 與逐列 `training_as_of_time` 對回步驟 2／3 的同批來源與核准選取；封裝前後格式不同須由既有 owner 提供可驗映射，不能要求兩種不同編碼的 hash 盲目相等，也不能以 `query_sha256` 相等代替內容比對 |
+| 來源快照身分與內容（步驟 2 採集） | 由既有 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227-DEV` 接回父卡，提供與上述同交易、同租戶／資料集／版本／截止綁定的可驗來源快照識別及內容摘要，或可重現同一批列的等價證據；覆蓋被選列的 features、labels、source lineage、成熟時點、首末開店日、排序及筆數，並註明選取時的有效 `TimeZone`，不得只給 relation、installer SHA、查詢 hash 或彙總筆數。真實來源授權與採集路徑仍待父卡／Supervisor 決定；DEV 工程完成不授予真實來源使用權 |
+| 選取與具名核准（步驟 3） | 核准紀錄明確指向同一來源快照身分／內容證明、彙總收據 hash、目標部署／安裝 SHA、真實性、實際訓練截止、半開 `bounds.start/end`（含時區偏移）、有效 `TimeZone`、實際閉區間及 `max_rows`；由已指名獨立主管核准，不得核准後再補內容或換截止 |
+| 訓練對照（步驟 4／5） | 實際訓練快照之內容／逐列摘要、`dataset_snapshot_id`／SHA-256、`row_count` 與逐列 `training_as_of_time` 對回步驟 2／3 的同批來源與核准選取；訓練連線的有效 `TimeZone` 須與核准相同，否則連 `dataset_snapshot_id` 都不能直接比較；封裝前後格式不同須由既有 owner 提供可驗映射，不能要求兩種不同編碼的 hash 盲目相等，也不能以 `query_sha256` 相等代替內容比對 |
 
 **任一項缺少、不符或為 `unknown`，整份讀回作廢，步驟 3／4／5 不得繼續，SiteScore 維持停用。** 目前可驗來源快照／內容證明與具名綁定均缺；本卡不採集資料、不新增產品入口或核准格式，來源工程沿上述 DEV／父卡，核准與升階工程沿 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227-DEV`／父卡接回。 不可只換掉不符的那一項，也不可把不同快照的業務採集拼成一份；要在新的固定快照交易重讀全部採集欄位並保留上述同來源契約重驗。
 
@@ -194,6 +197,7 @@
   4. 任一欄位缺失、不符或為 `unknown`。
   5. `integrity.content_sha256` 驗證失敗，或來源憑據、快照身分／內容摘要與選取範圍無法證實（即使彙總 hash 或 `query_sha256` 一致）。
   6. 來源資料內容或成熟母體更新，或預計訓練的觀察截止／實際資料閉區間 `[temporal_min, temporal_max]` 異於已核准收據的 `observed_at`／`[temporal_min, temporal_max]`。
+  7. 任一次讀取的有效 `TimeZone` 沒有記錄、不是 `UTC`，或資料庫、角色、伺服器的時區預設改變。
 
 **訓練資料快照與選取範圍如何對回獨立主管核准的來源與時點：**
 
@@ -204,8 +208,21 @@
 接回步驟 4／5 時須分開**核准的半開查詢區間**與**實際資料閉區間**，並補齊**同一批來源內容證明**：
 
 - **半開查詢區間 vs 實際資料閉區間（`models/model_ready/storage.py:310–345, 747–759`）**：inventory 的 `temporal_min`、`temporal_max` 是合格且有標記列中**實際開店日 `opened_on` 的最小值與最大值**（閉區間 `[temporal_min, temporal_max]`），而訓練 SQL 使用半開區間 `opened_on >= bounds.start AND opened_on < bounds.end`。**不可把整個半開區間限在 `[temporal_min, temporal_max)`**——恰好 200 筆時會漏掉 `opened_on == temporal_max` 那一天，跌至 199 筆並遭 `train` 拒絕。應分開驗證：
-  1. 查詢區間滿足 `bounds.start <= temporal_min` 且 `bounds.end > temporal_max`（例如設 `bounds.end = temporal_max + 1 day` 的 `00:00Z`），確保涵蓋最後一天。
-  2. 實際載入列與快照之開店日全數落在閉區間 `[temporal_min, temporal_max]` 內，且所有列皆滿足 `label_maturity_time <= observed_at`（`product_ops/modeling/sql/model_ready_views.sql:1458`）。
+  1. **先證明本次選取連線的有效 `TimeZone` 是 `UTC`**，才可使用這個範例：`bounds.start` 取 `temporal_min` 當日 `00:00Z`，`bounds.end` 取 `temporal_max` 次日 `00:00Z`。時區未知或不是 `UTC` 時停止，不得自行換算另一組界線代替。
+  2. 逐列核對，不能只看筆數：第一筆與最後一筆的 `opened_on` 分別等於核准的首日與末日，列數、店別與排序都和核准的同批內容相同。實際載入列與快照之開店日全數落在閉區間 `[temporal_min, temporal_max]` 內，且所有列皆滿足 `label_maturity_time <= observed_at`（`product_ops/modeling/sql/model_ready_views.sql:1458`）。
+- **連線時區會改變選到的列**：`opened_on` 是 `DATE`（`model_ready_views.sql:951–959, :1402–1408`），訓練 SQL 直接拿它和帶時區的界線比較（`models/model_ready/storage.py:747–759`）。PostgreSQL 會先以**連線的 `TimeZone`** 把日期換成當地午夜，所以同一組界線在不同時區選到不同的店。
+
+  | 有效 `TimeZone` | `2026-01-01` 換算後 | 下界 `2026-01-01T00:00Z` | `2026-07-20` 換算後 | 上界 `2026-07-20T00:00Z`（不含） |
+  | --- | --- | --- | --- | --- |
+  | `UTC` | `2026-01-01T00:00Z` | 選入 | `2026-07-20T00:00Z` | 排除 |
+  | `Asia/Taipei` | `2025-12-31T16:00Z` | **漏掉** | `2026-07-19T16:00Z` | **已成熟時誤收** |
+
+  以下都以隔離 PG16 核對過，接手時要注意：
+  - **彙總看不出來**：`temporal_min`／`temporal_max` 是日期，不受時區影響；inventory、v1 收據與 `query_sha256` 在兩種時區完全相同，筆數也可能同為 200。只有逐列內容能分辨。
+  - **快照 ID 也受影響**：`dataset_snapshot_id` 雜湊的是帶時區偏移的時間文字（`product_ops/modeling/release.py:2668–2708`）。內容相同的列在 `UTC` 與 `Asia/Taipei` 連線會得到不同 ID，因此只有時區相同才能直接比對。
+  - **既有契約重驗不檢查時區**：重驗另開一條連線，核對的身分欄位沒有 `TimeZone`（`storage.py:35–46`）。若時區來自資料庫預設，兩條連線一致，不會被發現。若只在讀取交易用 `SET LOCAL TIME ZONE` 改成不同偏移，固定快照讀取會被 `MODEL_READY_CONTRACT_VERIFICATION_ORIGIN_MISMATCH` 拒絕，因為 `postmaster_start_time` 的文字也隨時區改變。所以不能只在讀取端臨時改時區，必須由來源責任卡處理兩條連線的一致性。
+  - **view 本身也用連線時區**：90 日與 91 日的視窗以 `timestamptz ± interval` 計算（`model_ready_views.sql:1030–1046, :1387–1394`），遇到夏令時間會差一小時。既有 `tests/integration/test_model_ready_geo_views.py` 的 `test_candidate_site_view_windows_share_exact_instants_across_dst` 已涵蓋。
+  - **現況**：`PostgresEngine`、inventory 與 train CLI 都沒有設定或輸出時區，實際值取決於資料庫、角色、伺服器預設或 `PGTZ`。目標環境的值**未查、未知**，所以步驟 2／3／4 維持封閉。
 - **來源與目標環境版本對齊**：訓練來源的環境／資料庫、目標環境部署／安裝證據提供的 `release_sha`（不可沿用 Dev 專用 `acceptance-prerequisite-counts.json`）、`view_version` 與 `model_ready.view_contracts.installer_sha256` 必須與步驟 2 收據及步驟 3 具名核准完全相同。
 - **可驗的來源快照或內容對照（缺件即阻擋）**：後續 `train` 會重新查詢可變的 `model_ready.candidate_site_view`，而 `query_sha256`（`models/model_ready/storage.py:793–804`）**只雜湊查詢參數**（relation、required_columns、bounds、max_rows），**不綁定實際列內容**。因此僅來源版本與邊界相符，不足以證明 `train` 讀到與步驟 2／3 核准同一批資料。必須以**步驟 2 同交易已保存、步驟 3 已具名核准的同一來源快照身分／內容證明**對照 `dataset_snapshot_id`、`dataset_snapshot_sha256`、逐列內容摘要、實際 `training_as_of_time` 與 `row_count`，而不是訓練後才補一份未核准來源。內容、選取或截止任一不符，須重讀整份來源並重新核准；缺證明時阻擋訓練／放行，不得用相同查詢 hash 補過。
 - `--data-origin` 必須照實對應已核准的資料來源類別（真實 vs `SIMULATED`）。現行 `BoundedModelTrainingRelease.promote` 方法已由 #2204 的 `production_release_enabled=false` 拒絕其所有 SiteScore release 類型（不涵蓋獨立 LearningHub API）；真正的標記核准與同批快照綁定仍待 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` 接回，不得改 spec 或直接走低層 release 繞過。
@@ -220,25 +237,32 @@
 
 **200 筆 90 日標記通過，不代表 Gate 2 通過；反之亦然。** 步驟 3 的標記核准不能當成 Gate 2 的證據。Gate 2 目前為 `FAIL_CLOSED`，以下各項都沒有驗證：
 
-下表是 `models/sitescore/opening_outcome.py`（`_evaluate_gate2_thresholds`、`is_lineage_governed`）現行判定的摘要，**每一列都必須通過**；規則以該檔為準。「90 日成熟列」指該檔自己認定的成熟標記，是下列多數比率的分母。
+下表是 `models/sitescore/opening_outcome.py`（`_evaluate_gate2_thresholds`、`is_lineage_governed`）現行判定的摘要，**每一列都必須通過**；規則以該檔為準。各列使用的母體不同，不可互換：
+
+| 母體 | 包含哪些列 | 用在哪裡 |
+| --- | --- | --- |
+| 90 日成熟列（嚴格） | 合格且有 90 日實際營收，並通過開店日數、標記成熟時點、觀察窗與品質檢查 | 成熟標記數、90 日配對與誤差、區間、P80，以及 M6／M12 **實際結果**覆蓋率的分母 |
+| M6 成熟列 | 合格且有 90 日實際營收，另有 M6 實際營收、滿 180 日、沒有標示未涵蓋。**不要求通過嚴格 90 日檢查** | 只用在 M6 **預測配對**覆蓋率與 M6 誤差 |
+| M12 成熟列 | 同上，改為 M12 與 365 日 | 只用在 M12 **預測配對**覆蓋率與 M12 誤差 |
 
 | Gate 2 要求 | 分子／分母 | 門檻 | 沒有成熟列時 | 現況 |
 | --- | --- | --- | --- | --- |
 | Gate 2 自己的成熟標記數 | 合格且有 90 日實際營收，並通過開店滿 90 日、標記成熟時點、觀察窗與品質檢查的列數 | ≥ 200 | 0 筆，不通過 | **未驗**。它比 PG16 收據的 `eligible_count` 多了檢查，不能互相代替 |
 | 90 日預測配對覆蓋率 | 有有效預測的 90 日成熟列／90 日成熟列 | ≥ 70% | 記為 0，不通過 | **未驗**；收據的配對預測為 0 |
-| M6 預測配對覆蓋率 | 有有效 M6 預測的 M6 成熟列／M6 成熟列 | ≥ 70% | M6 成熟列為 0 時，**只有本項**視為通過；筆數未知則不通過 | **未驗** |
-| M12 預測配對覆蓋率 | 有有效 M12 預測的 M12 成熟列／M12 成熟列 | ≥ 70% | 同上，改看 M12 | **未驗** |
-| M6 實際結果成熟覆蓋率 | 已有 M6 實際結果的 90 日成熟列／90 日成熟列 | ≥ 70% | **沒有例外**：M6 成熟列為 0 就是 0%，不通過 | **未驗**；現行 view 沒有 M6 營收欄位 |
-| M12 實際結果成熟覆蓋率 | 已有 M12 實際結果的 90 日成熟列／90 日成熟列 | ≥ 70% | **沒有例外**，同上 | **未驗**；現行 view 沒有 M12 營收欄位 |
+| M6 預測配對覆蓋率 | 有有效 M6 預測的 M6 成熟列／**全部 M6 成熟列**（含未通過嚴格 90 日檢查者） | ≥ 70% | M6 成熟列為 0 時，**只有本項**視為通過；筆數未知則不通過 | **未驗** |
+| M12 預測配對覆蓋率 | 有有效 M12 預測的 M12 成熟列／**全部 M12 成熟列**（同上） | ≥ 70% | 同上，改看 M12 | **未驗** |
+| M6 實際結果成熟覆蓋率 | **同時**是嚴格 90 日成熟列與 M6 成熟列的列／嚴格 90 日成熟列 | ≥ 70% | **沒有例外**：沒有符合分子的列就是 0%，不通過 | **未驗**；現行 view 沒有 M6 營收欄位 |
+| M12 實際結果成熟覆蓋率 | **同時**是嚴格 90 日成熟列與 M12 成熟列的列／嚴格 90 日成熟列 | ≥ 70% | **沒有例外**，同上 | **未驗**；現行 view 沒有 M12 營收欄位 |
 | 預測區間上下界覆蓋率 | 有有效預測，且 P10、P90 皆有效並滿足 P10 ≤ P90 的列／90 日成熟列 | ≥ 70% | 記為 0，不通過 | **未驗**；現行 view 沒有區間欄位 |
 | P80 覆蓋率 | 實際值落在 [P10, P90] 的列／90 日成熟列（不是只除以有區間的列） | ≥ 70% | 記為 0，不通過 | **未驗**，同上 |
-| 90 日標準化誤差 | 配對列的絕對誤差總和／同一批列的實際營收總和 | ≤ 0.25 | 沒有任何配對時誤差算成 0，本項會通過；標記數與覆蓋率仍會擋下 | **未驗** |
-| M6、M12 標準化誤差（各自計算） | 同上，各用自己的配對列 | 各 ≤ 0.25 | 該期成熟列為 0 時，**只有該期誤差**視為通過；筆數未知則不通過 | **未驗** |
-| 受治理的預測來源（prediction lineage） | 預測來源已驗證；有資料快照 ID、模型版本、產物來源 ID 與有效的預測收據 SHA-256；來源類別在允許清單內 | 全部符合 | 不適用 | **未驗**。90 日預測有 5 筆以上且全部等於實際值時，視為以實際值充當預測，來源不算已驗證 |
+| 90 日標準化誤差 | 配對列的絕對誤差總和／同一批配對列的實際營收總和。**實際營收總和為 0 時**：絕對誤差總和為 0 記為 0（通過），非 0 記為 999（不通過） | ≤ 0.25 | 沒有任何配對時兩個總和都是 0，誤差記為 0，本項會通過；標記數與覆蓋率仍會擋下 | **未驗** |
+| M6、M12 標準化誤差（各自計算） | 同上，包含營收總和為 0 的規則；各用自己的 M6／M12 成熟配對列，未配對列的營收不計入分母 | 各 ≤ 0.25 | 該期成熟列為 0 時，**只有該期誤差**視為通過；筆數未知則不通過 | **未驗** |
+| 受治理的預測來源（prediction lineage） | 預測來源已驗證；有資料快照 ID、產物來源 ID 與有效的預測收據 SHA-256；**`model_version` 必須等於 `candidate-site-view-v2`**（`CANONICAL_INVENTORY_VERSION`，`opening_outcome.py:26, 1095–1106`）；來源類別在允許清單內 | 全部符合；其他非空版本（例如 `candidate-site-view-v1`）即使來源驗證通過也不合格 | 不適用 | **未驗**。90 日預測有 5 筆以上且全部等於實際值時，視為以實際值充當預測，來源不算已驗證 |
 
-三點容易混淆：
+四點容易混淆：
 
-- **預測配對覆蓋率**問的是「成熟的列有沒有預測」，**實際結果成熟覆蓋率**問的是「90 日成熟的列有多少已走到 M6／M12」，兩者分開計算。
+- **預測配對覆蓋率**問的是「該期成熟的列有沒有預測」，**實際結果成熟覆蓋率**問的是「嚴格 90 日成熟的列有多少已走到 M6／M12」，分子與分母都不同。例如 200 筆嚴格成熟列之外，另有 100 筆只算 M6 成熟而沒有預測：配對覆蓋率是 200／300（66.7%，不通過），實際結果覆蓋率是 200／200（100%）。
+- **90 日營收與預測全為 0 仍不會通過 Gate 2**：誤差雖記為 0，但 5 筆以上且全部相等會被視為以實際值充當預測，來源不算已驗證。M6／M12 的誤差沒有這項檢查。
 - M6 或 M12 完全沒有成熟列時，雖然該期的預測配對與誤差視為通過，實際結果成熟覆蓋率仍是 0%，所以 **Gate 2 整體仍不通過**。
 - 收據的 `reason_code` 只顯示依序第一個未通過的項目，不能據此推論其他項目已通過。
 
@@ -400,7 +424,8 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
 | --- | --- |
 | 指名 SiteScore 標記主管（步驟 1） | 專案負責人 |
 | 決定 governance 要等真實標記，還是另行核准以模擬資料在 Dev 啟用 SiteScore。現行條件不允許後者 | 專案負責人 |
-| 決定已授權真實標記來源／目標環境與唯讀擷取路徑（4.1；Dev 僅有模擬資料且 `_emit_acceptance_prerequisite_counts` 僅限 Dev，`model_ready_install` 僅限 staging/production `full`），須保留同交易唯讀、未知即拒、合成限制、4.2 重讀條件，**步驟 2 同交易來源快照身分／內容證明 → 步驟 3 具名綁同一證據、選取與截止 → 步驟 4 實際訓練快照對照**，不得僅綁彙總／查詢 hash。**這是步驟 2 的前提**；工程由既有 DEV 子卡接回父卡，真實來源授權仍缺 | Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` |
+| 決定已授權真實標記來源／目標環境與唯讀擷取路徑（4.1；Dev 僅有模擬資料且 `_emit_acceptance_prerequisite_counts` 僅限 Dev，`model_ready_install` 僅限 staging/production `full`），須保留同交易唯讀、未知即拒、合成限制、4.2 重讀條件，**步驟 2 同交易來源快照身分／內容證明 → 步驟 3 具名綁同一證據、選取、截止與有效 `TimeZone` → 步驟 4 實際訓練快照對照**，不得僅綁彙總／查詢 hash。**這是步驟 2 的前提**；工程由既有 DEV 子卡接回父卡，真實來源授權仍缺 | Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` |
+| **決定連線時區如何固定並留證（4.2）**：訓練選取以連線時區換算 `opened_on`，現行程式既不設定也不輸出時區。擷取、契約重驗與訓練連線都要能證明為 `UTC`，並決定 SQL 比較與快照時間文字是否改為明確使用 UTC。這屬產品程式，本卡不改；若改動，`test_pg16_session_time_zone_changes_the_selected_first_and_last_day` 記錄的現況須同步更新 | Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227`（來源讀取）、既有模型 release owner（訓練 CLI） |
 | 入口確定並上線後，指派有授權的人讀回並依 4.2 核對 | Supervisor |
 | 決定並驗證首版可執行回退方案／已核准 `PREVIOUS_PRODUCTION` 別名（第 3 節、步驟 5；第一版 `FULL` 不會設定它且自指不可視為已驗） | Supervisor 與既有模型 release owner |
 | 接回 FULL／CANARY 的 `high_risk.model.publish` 治理核准與**同引擎 durable flag owner／queue** wiring（步驟 5）：現行 production CLI 未綁定，且 promote 若進入後段會在 flag 拒絕前先寫核准產物／模型卡。#2204 只封閉 promote 方法四類，**不證明 CLI 前置初始化／跨模型 saga 復原零副作用或正式 LearningHub API 已封閉**；後續也禁止 CLI／API 試跑，先由原 composition owner 修正驗收，不另設 registry 或繞過低層 | Supervisor 與既有模型 release owner |
@@ -718,7 +743,7 @@ offline uv run --frozen pytest -q tests/ops/test_assisted_listing_intake_migrati
 
 兩者都是拒絕執行，沒有寫入或連外。README 的離線命令因此統一改用 `offline`，不再各自列出要清除的變數。
 
-**問題 3：Gate 2 表不完整**：§4.3 已依 `opening_outcome.py` 重寫，分列成熟標記數、三期預測配對覆蓋率、M6／M12 實際結果成熟覆蓋率、區間、P80、三期誤差與來源條件，並寫明各項分母，以及沒有成熟列時哪些項目有例外。沒有修改報表或產品契約。
+**問題 3：Gate 2 表不完整**（當時仍漏列版本必須相等、零營收規則與各期母體差異，第十九輪補正，見 §19）：§4.3 已依 `opening_outcome.py` 重寫，分列成熟標記數、三期預測配對覆蓋率、M6／M12 實際結果成熟覆蓋率、區間、P80、三期誤差與來源條件，並寫明各項分母，以及沒有成熟列時哪些項目有例外。沒有修改報表或產品契約。
 
 **反向驗證**：移除 `PG*` 隔離時，位址、service、並存與啟動失敗四例都失敗；移除 plugin 的執行環境隔離時，五種設定都失敗。
 
@@ -727,3 +752,41 @@ offline uv run --frozen pytest -q tests/ops/test_assisted_listing_intake_migrati
 **仍未完成（外部條件）**：PG16 合格標記現值未知（門檻 200）、同批來源與資料時點證明、具名獨立標記核准、正式模型放行、首版可執行回退，以及兩租戶正式報告、決策與 governance。#2225（head `1154098b8eb2`）仍 OPEN，合併後三處 v1 斷言須重寫。本輪沒有讀取任何新的真實計數，**SiteScore 維持停用**。
 
 **驗證**：commit 後對最終 SHA 執行 §8 全部命令。收據 ID、實跑／略過數、退出碼與 CI 記於 PR 留言，不寫入本檔以免自引用 SHA。
+
+## 19. 第十九輪：連線時區、Gate 2 完整判定與測試分母（Claude2）
+
+- **接手與基準**：從第十八輪退回的 `67d809b0a3cf10ca09290ce315e53a65b4f58c3b` 接續，起始工作樹乾淨。`origin/dev` 仍是 `1159b5cddabd`，已包含在本分支，沒有需要合併的 commit。本輪只改 README 與 `tests/models/test_model_ready_receipt.py`，沒有修改產品程式、報表判定或准入規則。
+- **來源身分**：`model_ready_views.sql` 的 SHA-256 重算仍為 `aee60e2196ce…`；本文件所有「檔案:行號」引用都存在於現行檔案範圍內。
+
+**問題 1：同批資料選取沒有綁定連線時區**
+
+- **重現**：在隔離 PG16 以正式 `PostgresEngine` 和 `PostgresModelReadySource`，對同一批 205 列、同一組帶時區界線，分別用資料庫預設 `UTC` 與 `Asia/Taipei` 讀取。逐列結果列於 §3 與 4.2。
+- **修正**：4.2 的核對表、重讀條件、訓練對照，§2.2、步驟 2／3／4、4.1 與 §5 都加入有效 `TimeZone`。次日 `00:00Z` 的範例只在已證明為 `UTC` 時適用，未知或不同即停止。
+- **同類問題（退修未列）**：快照 ID 會隨時區偏移改變；既有契約重驗不檢查時區，而且會拒絕只在讀取端臨時改時區的做法。兩者都已寫入 4.2，產品端的決定交回 §5 所列責任人。
+
+**問題 2：Gate 2 判定不完整**
+
+- **修正**：4.3 補上 `model_version` 必須等於 `candidate-site-view-v2`、配對營收總和為 0 時的 0／999 規則，並分開列出嚴格 90 日、M6、M12 三種母體。
+- **測試**：沿既有的來源收據、評估、Gate 2 收據與驗證入口新增 14 例，沒有另建判定器：
+
+  | 反例 | 結果 |
+  | --- | --- |
+  | 一致的 v1 來源，數值條件全過 | `MISSING_GOVERNED_LINEAGE`；驗證器也拒絕該收據。相同資料改為 v2 則通過 |
+  | 三期各自的配對營收為 0 | 誤差 0 或 999。M6／M12 另放 50 筆有營收、無預測的列，證明未配對列不進分母 |
+  | 100 筆只算 M6／M12 成熟的列沒有預測 | 配對覆蓋率 66.7% 不通過，實際結果覆蓋率 100% |
+  | 同樣 100 筆，預測誤差很大 | 只有該期誤差不通過，90 日誤差仍合格 |
+  | 70 筆嚴格成熟列還沒走到該期 | 實際結果覆蓋率 65% 不通過，配對覆蓋率 100% |
+
+  合成資料即使通過 Gate 2，SiteScore 仍在停用清單內。
+
+**反向驗證**：只在記憶體中改動產品程式，五種改動都使對應測試失敗：取消版本相等檢查、把 999 改為 0、M6 實際結果改用 M6 成熟列計數、M12 配對改用嚴格 90 日分母、選取 SQL 改為固定以 UTC 換算日期。
+
+**問題 3：測試分母與本機／CI 差異**
+
+- 第十八輪宣告兩檔的收據 `e2f7fcf2f83eca78` 只留下退出碼 0，沒有保存 JUnit，所以 146 筆只能視為當時的送審紀錄。本輪起每條命令都另存 JUnit，並在 PR 留言列出實跑、略過、失敗與退出碼。
+- 第十八輪本機 inventory 的 15 筆失敗（收據 `b28474347c316ec1`，exit 1、1923.022 秒）保留為失敗。原因是 `tests/ops/test_assisted_listing_intake_migration.py:1667` 對 CLI 子程序設定 45 秒上限，當時 4 核主機負載約 15–19。
+- 同一 SHA 的 CI run `52541733466` 已重新下載 `product-db (2)` 的原始 JUnit 核對：Intake migration 實跑 248 筆，其中 inventory 34 筆，失敗、錯誤、略過都是 0，單筆最長 16.0 秒。這證明該 SHA 在 CI 通過，不改變本機失敗的紀錄。
+
+**仍未完成（外部條件）**：目標環境的有效 `TimeZone`、PG16 合格標記現值（門檻 200）、同批來源與資料時點證明、具名獨立標記核准、正式模型放行、首版可執行回退，以及兩租戶正式報告、決策與 governance。#2225（head `1154098b8eb2`）仍 OPEN，合併後三處 v1 斷言須重寫。本輪沒有讀取任何真實計數或目標環境設定，**SiteScore 維持停用**。
+
+**驗證**：commit 後對最終 SHA 執行 §8 全部命令。收據 ID、JUnit 計數、退出碼與 CI 記於 PR 留言，不寫入本檔以免自引用 SHA。
