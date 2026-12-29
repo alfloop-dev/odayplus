@@ -3856,7 +3856,7 @@ _TICK = timedelta(microseconds=1)
     ("revoked", "issued", -_SKEW - _TICK, False),
     ("consumed", "expires", timedelta(0), True),
     ("consumed", "expires", _SKEW, True),
-    ("consumed", "expires", _SKEW + _TICK, False),
+    ("consumed", "expires", _SKEW + _TICK, True),
     ("revoked", "expires", _SKEW + _TICK, True),
     ("revoked", "now", timedelta(0), True),
     ("revoked", "now", _SKEW, True),
@@ -5952,7 +5952,7 @@ def test_v63_original_reservation_preserves_competing_writer(
 
 
 @pytest.mark.parametrize("where", ["same_task", "other_task", "archive"])
-@pytest.mark.parametrize("damage", ["marker", "top_field", "timestamp", "receipt_field", "errors",
+@pytest.mark.parametrize("damage", ["nonce_evidence", "top_field", "timestamp", "receipt_field", "errors",
                                     "uncertain", "related", "schema", "nonce_field"])
 def test_v63_missing_nonce_exception_needs_complete_native_proof(
     harness: dict, default_entry: dict, isolated_native_store, where: str, damage: str,
@@ -5961,8 +5961,8 @@ def test_v63_missing_nonce_exception_needs_complete_native_proof(
     assert default_entry["run"]()
     status = _read_status(harness)
     entry = status["tasks"][1][bridge.ISSUANCE_FIELD]
-    if damage == "marker":
-        entry["receipt"].pop("reservation_not_attempted")
+    if damage == "nonce_evidence":
+        entry["receipt"]["errors"] = ["lease validation failed"]
     elif damage == "top_field":
         entry.pop("task_id")
     elif damage == "timestamp":

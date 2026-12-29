@@ -145,8 +145,8 @@ def _dependency_state(
     path = archive_dir / archive_task_path(dependency_id).name
     try:
         archived = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        # A missing or malformed snapshot must not satisfy a dependency.
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        # A missing, undecodable or malformed snapshot cannot satisfy a dependency.
         return None
     if not isinstance(archived, dict):
         return None
