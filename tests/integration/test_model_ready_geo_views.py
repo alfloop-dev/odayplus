@@ -7582,7 +7582,10 @@ def test_heatzone_training_view_matches_legacy_oracle_and_shares_every_scan(
                 assert str(_id(f"snapshot:hz:{tenant}:28:at")) not in snapshots
             zero = at_origin("zero")
             assert zero["is_training_eligible"] is True
-            assert zero["realized_28d_cell_net_revenue"] == 34.0 * 2 + 17.0
+            # The moved store sells here from cutoff + 6 h: only its later order on
+            # day 0, then both of its orders on days 1 and 12.
+            assert zero["realized_28d_cell_net_revenue"] == 17.0 + (13.0 + 17.0) * 2
+            assert zero["label_transaction_count"] == 5
             settled = by_key[
                 _id("tenant:0"), edges["cells"]["unopened"], edges["origin"]
             ]
