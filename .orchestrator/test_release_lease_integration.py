@@ -4633,6 +4633,56 @@ def test_default_entry_recognizes_intact_legacy_nonce_audits(
     )
 
 
+@pytest.mark.parametrize("path", _PATHS)
+def test_default_entry_replaced_reservation_cannot_erase_unknown_issuance(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, path: str,
+) -> None:
+    store, replace, _ = isolated_native_store
+    request = _approve(harness, "a", NOW)
+    known = []
+    if path == "recovery":
+        known.append(_lease_for(harness, request, NOW)["lease_id"])
+        _interrupt_issuance(harness, request, NOW)
+        resolve = bridge._resolve_public_key
+
+        def key(*args, **kwargs):
+            result = resolve(*args, **kwargs)
+            _approve(harness, "b", NOW)
+            return result
+
+        monkeypatch.setattr(bridge, "_resolve_public_key", key)
+    else:
+        persist = store.record_issued
+
+        def issue(lease, **kwargs):
+            result = persist(lease, **kwargs)
+            known.append(lease["lease_id"])
+            _approve(harness, "b", NOW)
+            return result
+
+        monkeypatch.setattr(store, "record_issued", issue)
+    assert default_entry["run"]() is (path == "fresh")
+    task = _read_status(harness)["tasks"][1]
+    assert task[bridge.REQUEST_FIELD]["approval_id"] == "approval-b"
+    assert task[bridge.ISSUANCE_FIELD]["state"] == "issuing"
+    row = store.get(known[0])
+    row["lease"] = None  # No longer discoverable through task enumeration.
+    replace(known[0], row)
+    # Disable the fault injection, not the native issuer or verification path.
+    if path == "recovery":
+        monkeypatch.setattr(bridge, "_resolve_public_key", resolve)
+    else:
+        monkeypatch.setattr(store, "record_issued", persist)
+    assert default_entry["run"]()
+    task = _read_status(harness)["tasks"][1]
+    assert task[bridge.ISSUANCE_FIELD]["state"] == "blocked"
+    assert _HISTORICAL_CORRUPTED in task[bridge.ISSUANCE_FIELD]["receipt"]["errors"]
+    assert task[bridge.ISSUANCE_HISTORY_FIELD][0]["state"] == "issuing"
+    assert not default_entry["run"]()
+    assert store.get(known[0]) == row
+    assert default_entry["calls"] == (["secret"] if path == "fresh" else [])
+
+
 @pytest.mark.parametrize("failure", ["readback", "persist_unknown"])
 def test_default_entry_failed_issuance_keeps_a_pointer_or_uncertainty(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, failure: str,
