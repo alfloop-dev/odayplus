@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -136,10 +137,14 @@ RETIRED_STATE_KEYS: frozenset[str] = frozenset(
 # read it", nor "I dropped this run" from "someone else created it".
 READ_BASE_KEY = "_read_base"
 
+#: On a worktree lease: when a poll first saw the leased branch on origin.
+REMOTE_BRANCH_OBSERVED_FIELD = "remote_branch_observed_at"
+
 
 def _remember_read_base(state: dict[str, Any], evidence: set[str]) -> None:
     state[READ_BASE_KEY] = {
         "handoff_blocks": deepcopy(state["worker_worktrees"]["handoff_blocks"]),
+        "leases": _lease_versions(state["worker_worktrees"]["leases"]),
         # The runs that had no final outcome yet when they were read.
         "open_workers": [
             run_id
@@ -1324,29 +1329,75 @@ def _merge_account_pool_runtime(
     return merged_pools
 
 
-def _merge_handoff_blocks(
-    base: dict[str, Any], disk: dict[str, Any], mem: dict[str, Any]
+def _merge_by_read_base(
+    base: dict[str, Any],
+    disk: dict[str, Any],
+    mem: dict[str, Any],
+    *,
+    changed_at: str = "sealed_at",
+    version: Callable[[Any], Any] = lambda record: record,
 ) -> dict[str, Any]:
     """Merge per card against what this writer read: only a real change counts.
 
-    A writer that did not touch a block has nothing to say about it, so its save
+    A writer that did not touch a record has nothing to say about it, so its save
     neither restores one that was replaced or cleared since nor drops a new one.
+    ``base`` holds what ``version`` returned for each record when it was read.
     """
     merged: dict[str, Any] = {}
     for task_id in {**disk, **mem}:
         read, theirs, ours = base.get(task_id), disk.get(task_id), mem.get(task_id)
-        if ours == read:
-            block = theirs
-        elif theirs == read:
-            block = ours
+        if version(ours) == read:
+            record = theirs
+        elif version(theirs) == read:
+            record = ours
         elif ours and theirs:
-            our_time, their_time = _proven_time(ours.get("sealed_at")), _proven_time(theirs.get("sealed_at"))
-            block = ours if our_time and their_time and our_time > their_time else theirs
+            our_time, their_time = _proven_time(ours.get(changed_at)), _proven_time(theirs.get(changed_at))
+            record = ours if our_time and their_time and our_time > their_time else theirs
         else:
-            # One side cleared the old block, the other sealed new work.
-            block = theirs or ours
-        if block:
-            merged[task_id] = deepcopy(block)
+            # One side cleared the old record, the other wrote a new one.
+            record = theirs or ours
+        if record:
+            merged[task_id] = deepcopy(record)
+    return merged
+
+
+def _lease_version(lease: Any) -> Any:
+    """A worktree lease without the observation a poll may add to it later."""
+    if not isinstance(lease, dict):
+        return lease
+    return {key: value for key, value in lease.items() if key != REMOTE_BRANCH_OBSERVED_FIELD}
+
+
+def _lease_versions(leases: Any) -> dict[str, Any]:
+    return {task_id: _lease_version(lease) for task_id, lease in leases.items()} if isinstance(leases, dict) else {}
+
+
+def _merge_worktree_leases(base: dict[str, Any] | None, disk: Any, mem: Any) -> dict[str, Any]:
+    """Merge worktree leases, keeping what any writer saw published under each.
+
+    That a branch was on origin stays true for its lease however old the snapshot
+    is that gets saved next. It is a fact about that one lease: another task, or a
+    later lease of the same task, does not inherit it. Without a ``base`` nobody
+    knows what this writer changed, and its own leases stand.
+    """
+    disk = {task_id: lease for task_id, lease in disk.items() if isinstance(lease, dict)} if isinstance(disk, dict) else {}
+    mem = {task_id: lease for task_id, lease in mem.items() if isinstance(lease, dict)} if isinstance(mem, dict) else {}
+    merged = _merge_by_read_base(
+        _lease_versions(disk) if base is None else base, disk, mem, changed_at="last_used_at", version=_lease_version
+    )
+    for task_id, lease in merged.items():
+        seen = [
+            other[REMOTE_BRANCH_OBSERVED_FIELD]
+            for other in (disk.get(task_id), mem.get(task_id))
+            if other
+            and other.get(REMOTE_BRANCH_OBSERVED_FIELD)
+            and all(
+                other.get(field) == lease.get(field)
+                for field in ("branch", "path", "last_queue_event_id", "last_used_at")
+            )
+        ]
+        if seen:
+            lease[REMOTE_BRANCH_OBSERVED_FIELD] = min(seen, key=str)
     return merged
 
 
@@ -1388,7 +1439,14 @@ def merge_runtime_states(
 
     read_base = in_mem_state.get(READ_BASE_KEY) or {}
     mem_blocks = merged["worker_worktrees"]["handoff_blocks"]
-    merged["worker_worktrees"]["handoff_blocks"] = _merge_handoff_blocks(
+    mem_leases = merged["worker_worktrees"]["leases"]
+    merged["worker_worktrees"]["leases"] = _merge_worktree_leases(
+        # Nor does the watchdog touch a lease; see the blocks below.
+        _lease_versions(mem_leases) if enters_safe_mode else read_base.get("leases"),
+        disk_state["worker_worktrees"]["leases"],
+        mem_leases,
+    )
+    merged["worker_worktrees"]["handoff_blocks"] = _merge_by_read_base(
         # The watchdog saves an unmarked snapshot and never touches a block.
         mem_blocks if enters_safe_mode else read_base.get("handoff_blocks") or {},
         disk_state["worker_worktrees"]["handoff_blocks"],

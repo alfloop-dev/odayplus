@@ -1573,7 +1573,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
         ):
             with self.subTest(name):
                 blocks = [{"T": block} if block else {} for block in (base, disk, mem)]
-                self.assertEqual(runtime_state._merge_handoff_blocks(*blocks).get("T"), expected)
+                self.assertEqual(runtime_state._merge_by_read_base(*blocks).get("T"), expected)
 
     # -- bounded ---------------------------------------------------------
 
@@ -1617,6 +1617,111 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
             loaded = runtime_state.load_runtime_state(self.config)
             runtime_state.save_runtime_state(self.config, loaded)
             self.assertEqual(set(self._saved()["workers"]), {"run-1", "later-39"})
+
+
+class WorktreeLeasePublicationMergeTests(unittest.TestCase):
+    """What one writer saw published under a lease outlives every older snapshot."""
+
+    SEEN = "2026-12-29T01:00:00Z"
+    LATER = "2026-12-29T02:00:00Z"
+
+    def setUp(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        root = Path(tmpdir.name)
+        self.state_path = root / "state.json"
+        self.config = {"paths": {"state_file": str(self.state_path), "event_queue": str(root / "events.jsonl")}}
+        (root / "events.jsonl").write_text("", encoding="utf-8")
+
+    @staticmethod
+    def _lease(task_id: str = "T-1", **fields) -> dict:
+        return {
+            "task_id": task_id, "branch": f"task/{task_id}", "path": f"/worktrees/{task_id}",
+            "last_queue_event_id": f"evt-{task_id}", "last_used_at": "2026-12-29T00:00:00Z",
+            "workspace_launch_head": "a" * 40, **fields,
+        }
+
+    def _seen(self, lease: dict, at: str = SEEN) -> dict:
+        return {**lease, runtime_state.REMOTE_BRANCH_OBSERVED_FIELD: at}
+
+    def _saved(self) -> dict:
+        return json.loads(self.state_path.read_text(encoding="utf-8"))["worker_worktrees"]["leases"]
+
+    def _write(self, change) -> None:
+        state = runtime_state.load_runtime_state(self.config)
+        change(state["worker_worktrees"]["leases"])
+        runtime_state.save_runtime_state(self.config, state)
+
+    def test_older_snapshots_neither_erase_nor_revive_nor_pass_on_an_observation(self) -> None:
+        old, other = self._lease(), self._lease("T-2")
+        new = self._lease(last_queue_event_id="evt-new", last_used_at="2026-12-29T03:00:00Z")
+        same_event_again = self._lease(last_used_at="2026-12-29T03:00:00Z")
+        for name, before, now in (
+            ("observed", {"T-1": old, "T-2": other}, {"T-1": self._seen(old), "T-2": other}),
+            ("observed, then leased again", {"T-1": self._seen(old)}, {"T-1": new}),
+            ("observed, then the same event ran again", {"T-1": self._seen(old)}, {"T-1": same_event_again}),
+            ("observed, then cleared", {"T-1": self._seen(old), "T-2": other}, {"T-2": other}),
+            ("leased and observed since", {"T-2": other}, {"T-1": self._seen(old), "T-2": other}),
+        ):
+            for writer in ("ordinary", "watchdog"):
+                with self.subTest(name, writer=writer):
+                    self.state_path.unlink(missing_ok=True)
+                    self._write(lambda leases, before=before: leases.update(deepcopy(before)))
+                    if writer == "ordinary":
+                        stale = runtime_state.load_runtime_state(self.config)
+                    else:
+                        stale, error = supervisor_watchdog.load_runtime_state_file(self.config)
+                        self.assertIsNone(error)
+
+                    def supervise(leases, now=now) -> None:
+                        leases.clear()
+                        leases.update(deepcopy(now))
+
+                    self._write(supervise)
+                    self.assertEqual(self._saved(), now)
+                    for _ in range(2):
+                        if writer == "ordinary":
+                            runtime_state.save_runtime_state(self.config, stale)
+                        else:
+                            supervisor_watchdog.enter_watchdog_safe_mode(
+                                self.config, stale, datetime.now(UTC), {"safe_mode_seconds": 60}, "fixture"
+                            )
+                        self.assertEqual(self._saved(), now)
+                        self.assertEqual(
+                            runtime_state.load_runtime_state(self.config)["worker_worktrees"]["leases"], now
+                        )
+
+    def test_a_writer_keeps_its_own_change_and_the_other_observation(self) -> None:
+        lease, other = self._lease(), self._lease("T-2")
+        relaunched = self._lease(workspace_launch_head="b" * 40)
+        self._write(lambda leases: leases.update({"T-1": lease, "T-2": other}))
+        state = runtime_state.load_runtime_state(self.config)
+        self._write(lambda leases: leases.update({"T-1": self._seen(lease, self.LATER)}))
+        state["worker_worktrees"]["leases"].update({"T-1": relaunched, "T-2": self._seen(other)})
+        runtime_state.save_runtime_state(self.config, state)
+        self.assertEqual(self._saved(), {"T-1": self._seen(relaunched, self.LATER), "T-2": self._seen(other)})
+        # The first observation stands, and the saving writer sees the result.
+        self._write(lambda leases: leases["T-1"].update({runtime_state.REMOTE_BRANCH_OBSERVED_FIELD: self.SEEN}))
+        runtime_state.save_runtime_state(self.config, state)
+        self.assertEqual(state["worker_worktrees"]["leases"]["T-1"], self._seen(relaunched))
+        # Its own clearing stands as well.
+        state["worker_worktrees"]["leases"].pop("T-1")
+        runtime_state.save_runtime_state(self.config, state)
+        self.assertEqual(self._saved(), {"T-2": self._seen(other)})
+
+    def test_a_writer_that_read_nothing_still_keeps_the_observation(self) -> None:
+        self._write(lambda leases: leases.update({"T-1": self._seen(self._lease()), "T-2": self._lease("T-2")}))
+        state = runtime_state.default_state()
+        state["worker_worktrees"]["leases"]["T-1"] = self._lease()
+        runtime_state.save_runtime_state(self.config, state)
+        self.assertEqual(self._saved(), {"T-1": self._seen(self._lease())})
+
+    def test_malformed_leases_do_not_stop_a_save(self) -> None:
+        for disk, mem in ((["x"], {}), ({"T-1": "x"}, {"T-1": self._lease()}), ({}, None)):
+            with self.subTest(disk=disk, mem=mem):
+                self.assertEqual(
+                    runtime_state._merge_worktree_leases(None, disk, mem), mem or {}
+                )
 
 
 class TopLevelStateKeyPersistenceTests(unittest.TestCase):

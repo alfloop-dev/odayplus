@@ -10,8 +10,10 @@ from collections.abc import Iterable
 from functools import cached_property
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import ai_status as runtime_ai_status
+import runtime_state
 import worker_workspace
 from common import (
     normalize_agent_id,
@@ -101,8 +103,6 @@ MERGE_ROUTE_MAX_ATTEMPTS = 4
 #: Reconciling costs one `gh pr view` per task with a PR, so it runs on its own
 #: cadence rather than every tick. Drift is measured in hours, not seconds.
 TASK_REALITY_RECONCILE_INTERVAL_SECONDS = 900.0
-#: On a worktree lease: when a reconcile first saw the leased branch on origin.
-REMOTE_BRANCH_OBSERVED_FIELD = "remote_branch_observed_at"
 
 #: Records the exact submitted head a conflicted-review recovery already acted
 #: on. Written by the same canonical commit that moves the status, so repeated
@@ -503,74 +503,116 @@ def _this_repository_slug() -> str | None:
     return match.group(1) if match else None
 
 
+def _branch_was_ever_published(repository: str, branch: str) -> bool | None:
+    """Whether GitHub recorded any update of this branch, or None when unreadable.
+
+    GitHub's own record outlives the branch, so it also knows a push that no poll
+    saw and whose local traces are gone: pushed and deleted between two polls.
+    """
+    from github_bus import GitHubBusError, GitHubBusOffline, run_gh
+
+    if not _is_repository_slug(repository):
+        return None
+    ref = f"refs/heads/{branch}"
+    try:
+        proc = run_gh(["api", f"repos/{repository}/activity?ref={quote(ref, safe='')}&per_page=1"])
+        updates = json.loads(proc.stdout or "")
+    except (GitHubBusError, GitHubBusOffline, ValueError):
+        return None
+    if not isinstance(updates, list) or any(
+        not isinstance(update, dict) or update.get("ref") != ref for update in updates
+    ):
+        return None
+    return bool(updates)
+
+
 @_entrypoint
-def _initial_execution_publication(
+def _initial_execution_is_unpublished(
     config: dict[str, Any],
     state: dict[str, Any],
     task: dict[str, Any],
     task_map: dict[str, dict[str, Any]],
-) -> str | None:
-    """What a card's own first execution proves about its still missing branch.
+    repository: str,
+) -> bool | None:
+    """Whether a card is still on its first execution and never pushed its branch.
 
-    ``"unpublished"``: the run its first dispatch started is still the live,
-    leased owner of exactly this branch, and nothing shows the branch was ever
-    pushed. ``"published"``: that same run, but the branch was pushed. ``None``:
-    not proven. Every fact is the one dispatch, launch and settlement already
-    record and judge by; a missing one -- a pruned event, say -- is no proof.
+    ``True``: the run its first dispatch started is still the live, leased owner
+    of exactly this branch, and nothing shows the branch was ever pushed.
+    ``None``: that same run, but GitHub's record of the branch cannot be read.
+    ``False``: not proven. Every fact is the one dispatch, launch and settlement
+    already record and judge by; a missing one -- a pruned event, say -- is no
+    proof, and neither is a run that took over an interrupted one.
     """
     task_id = str(task.get("id") or "")
     branch = str(task.get("branch") or "")
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id)
     if not task_id or not branch or not isinstance(lease, dict):
-        return None
+        return False
     runs = [
         worker
         for worker in (state.get("workers") or {}).values()
         if isinstance(worker, dict) and str(worker.get("task_id") or "") == task_id
     ]
     if len(runs) != 1 or runs[0].get("parent_run_id"):
-        return None
+        return False
     if task.get("last_reopened_at") or task.get("review_reopen_count"):
         # A reopen follows a submission; clearing its fields does not undo it.
-        return None
+        return False
     worker = runs[0]
     event_id = str(worker.get("queue_event_id") or "")
     events = [event for event in load_event_queue(config) if event_id and event.get("event_id") == event_id]
     if len(events) != 1 or lease.get("last_queue_event_id") != event_id:
-        return None
+        return False
     event = events[0]
     queued = (event.get("metadata") or {}).get("task") or {}
+    request = worker.get("request_snapshot") or {}
+    launch = request.get("metadata") or {}
     if (
         str(event.get("task_id") or "") != task_id
         or event.get("reason") != REASON_OWNED_READY
         or str(queued.get("status") or "").lower() != "todo"
         or queued.get("head")
-        or (worker.get("request_snapshot") or {}).get("reason") != REASON_OWNED_READY
+        or request.get("reason") != REASON_OWNED_READY
     ):
-        return None
+        return False
+    record = runtime_state.worker_queue_record(state, worker) or {}
     if (
         not worker_counts_as_active_capacity(config, worker)
         or not pid_is_alive(worker.get("pid"))
         or isinstance(worker.get("pending_fence"), dict)
-        or not worker.get("lease_expires_at")
-        or worker_lease_is_expired(config, worker)
-        or queue_event_holders(state, event_id) != [worker]
+        or runtime_state.queue_event_holders(state, event_id) != [worker]
         or worker_workspace._local_handoff_identity_refusal(config, worker, task, None, state)
+        or {record.get("run_id"), record.get("lease_owner")} != {worker.get("run_id")}
+        # The event's one attempt. A reset hands the same event to a new run, and
+        # the run that lost it may be gone from the history.
+        or record.get("requeued_at")
+        or record.get("attempt_count") != 1
+        or worker.get("attempt_count") != 1
     ):
-        return None
+        return False
+    now = datetime.now(UTC)
+    for holder in (worker, record):
+        expires_at = runtime_state._proven_time(holder.get("lease_expires_at"))
+        if expires_at is None or expires_at <= now:
+            return False
 
     path = str(lease.get("path") or "")
-    launch_head = lease.get(worker_workspace.WORKSPACE_LAUNCH_HEAD_FIELD)
     if (
         not path
-        or worker.get("workspace_path") != path
+        or {worker.get("workspace_path"), launch.get("workspace_path")} != {path}
         or worker.get("workspace_mode") != "isolated_worktree"
-        or {lease.get("branch"), worker.get("workspace_branch")} != {branch}
-        # Started on its base: this branch held no earlier work to publish.
-        or not launch_head
-        or launch_head != lease.get("base_sha")
+        or {lease.get("branch"), worker.get("workspace_branch"), launch.get("workspace_branch")} != {branch}
     ):
-        return None
+        return False
+    # Started on its base, by the word of both records of that start: this branch
+    # held no earlier work to publish.
+    launched_from = {
+        source.get(field)
+        for source in (lease, launch)
+        for field in (worker_workspace.WORKSPACE_LAUNCH_HEAD_FIELD, "base_sha")
+    }
+    if len(launched_from) != 1 or not all(launched_from):
+        return False
     repo_root, _source = worker_workspace.worker_task_repo_root(config, task)
     checkout = repo_root and worker_workspace._existing_worktree_for_branch(
         repo_root,
@@ -579,27 +621,31 @@ def _initial_execution_publication(
         protected_paths=worker_workspace.task_protected_paths(task),
     )
     if not checkout or checkout != Path(path).resolve():
-        return None
+        return False
 
     # A push leaves its remote-tracking ref and, with `-u`, its upstream. Both
     # can be removed later, so a poll that saw the branch says so on the lease.
+    if lease.get(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD):
+        return False
     tracked_rc, tracked = worker_workspace._git_output(
         checkout, "for-each-ref", "--format=%(refname)", f"refs/remotes/origin/{branch}"
     )
     upstream_rc, upstream = worker_workspace._git_output(
         checkout, "config", "--default", "", "--get", f"branch.{branch}.merge"
     )
-    if lease.get(REMOTE_BRANCH_OBSERVED_FIELD) or tracked or upstream == f"refs/heads/{branch}":
-        return "published"
-    if tracked_rc != 0 or upstream_rc != 0:
-        return None
-    # Last, because it asks origin: owner, reviewer, dependencies, provider
-    # policy and branch head still are what this event was queued with. This is
-    # that rule alone, not the supervisor's wrapper: the wrapper also asks
-    # whether a new run may start, which the worker's own undecided note denies.
-    if stale_dispatch_skip_message(config, event, task_map):
-        return None
-    return "unpublished"
+    if tracked_rc != 0 or upstream_rc != 0 or tracked or upstream == f"refs/heads/{branch}":
+        return False
+    # Owner, reviewer, dependencies, provider policy and branch head still are
+    # what this event was queued with, and its key says so: an event without one
+    # proves nothing. This is that rule alone, not the supervisor's wrapper: the
+    # wrapper also asks whether a new run may start, which the worker's own
+    # undecided note denies.
+    if stale_dispatch_skip_message(config, event, task_map) or not _owner_status_promotion_is_only_drift(
+        config, event, task, task_map
+    ):
+        return False
+    published = _branch_was_ever_published(repository, branch)
+    return None if published is None else not published
 
 
 def reconcile_task_reality(
@@ -691,27 +737,33 @@ def reconcile_task_reality(
         except (TypeError, ValueError):
             pr_number = 0
         branch = str(task.get("branch") or "")
-        branch_exists = branch in remote_branches
-        publication = None
-        if state is not None and not branch_exists and str(task.get("status") or "").lower() == "in_progress":
+        branch_exists: bool | None = branch in remote_branches
+        task_status = str(task.get("status") or "").lower()
+        unpublished: bool | None = False
+        if state is not None and not branch_exists and task_status == "in_progress":
             try:
-                publication = _initial_execution_publication(config, state, task, task_map)
+                unpublished = _initial_execution_is_unpublished(config, state, task, task_map, str(this_repo))
             except Exception:
-                publication = None
-            if publication == "published":
-                # Pushed after the branch list was read, or deleted since.
-                branch_exists = branch in (_remote_branch_names() or ())
+                unpublished = False
+        if branch and not branch_exists and unpublished is not True and task_status in {"in_progress", "blocked"}:
+            # A worker may push after the list, or even after the evidence above,
+            # was read. Ask again, last, before calling its branch missing. No
+            # answer is neither present nor missing; the next poll asks anew.
+            current_branches = _remote_branch_names()
+            branch_exists = None if current_branches is None else branch in current_branches
+            if branch_exists is False and unpublished is None:
+                branch_exists = None
         if state is not None and branch_exists:
             lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task.get(task_id_field))
             if isinstance(lease, dict) and lease.get("branch") == branch:
-                lease.setdefault(REMOTE_BRANCH_OBSERVED_FIELD, utc_now())
+                lease.setdefault(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, utc_now())
         # A route bound to a committed merge_group recovery cause is that
         # recovery's admission record, not a stale merge attempt; a recovery
         # the cause rule cannot resolve keeps it as evidence, fail-closed.
         reality: dict[str, Any] = {
             "pull_request": _pull_request_record(pr_number, str(this_repo)) if pr_number > 0 else None,
             "branch_exists": branch_exists,
-            "unpublished_initial_execution": publication == "unpublished",
+            "unpublished_initial_execution": unpublished is True,
             "merge_group_recovery": runtime_ai_status.merge_group_route_recovery_hold(
                 task, status.get("handoffs")
             ),
