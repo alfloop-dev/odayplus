@@ -176,6 +176,7 @@ _UNSET = object()
 
 def _native_verification(source: dict[str, str], **overrides: Any) -> dict[str, Any]:
     record: dict[str, Any] = {
+        "run_id": "5f0c1f5e-3c1b-4a55-9d0e-2f6f3f0a1101",
         "native_exit_code": 0,
         "browser_returncode": 0,
         "profile": "URL_MANUAL",
@@ -1867,6 +1868,16 @@ def test_run_cli_all_phase_authorizes_only_a_registered_product_run(
         ("empty_parser", "new_url_parser_admissions"),
         ("empty_matches", "new_url_matches"),
         ("source_mismatch", "does not match the sealed browser artifact"),
+        ("source_extra_key", "does not match the sealed browser artifact"),
+        ("missing_run_id", "missing or unexpected fields"),
+        ("blank_run_id", "run_id"),
+        ("non_string_run_id", "run_id"),
+        ("runner_failure_record", "native verification exited 1"),
+        ("failure_beside_success", "native verification failed"),
+        ("unexpected_field", "missing or unexpected fields"),
+        ("empty_row", "new_url_matches"),
+        ("foreign_row_key", "new_url_matches"),
+        ("null_row_value", "new_url_matches"),
         ("tampered_after_seal", "hash mismatch"),
     ],
 )
@@ -1881,6 +1892,19 @@ def test_uat_rejects_missing_failed_or_tampered_native_verification(
     elif case == "tampered_after_seal":
         artifact = _seal_uat(_uat_payload())
         artifact["native_verification"]["native_exit_code"] = 1
+    elif case == "missing_run_id":
+        record = _native_verification(src)
+        del record["run_id"]
+        artifact = _seal_uat(_uat_payload(), native_verification=record)
+    elif case == "runner_failure_record":
+        # The record run_product_e2e.sh writes when the SQL result is not established.
+        artifact = _seal_uat(
+            _uat_payload(),
+            native_verification={
+                "run_id": "5f0c1f5e-3c1b-4a55-9d0e-2f6f3f0a1101", "source": dict(src), "native_exit_code": 1,
+                "browser_returncode": 0, "worker_errors": [], "failure": "native verification exited 1",
+            },
+        )
     else:
         override = {
             "native_exit_nonzero": {"native_exit_code": 1},
@@ -1893,6 +1917,14 @@ def test_uat_rejects_missing_failed_or_tampered_native_verification(
             "empty_parser": {"new_url_parser_admissions": []},
             "empty_matches": {"new_url_matches": []},
             "source_mismatch": {"source": {"commit_sha": "0" * 40, "tree_sha": "1" * 40}},
+            "source_extra_key": {"source": {**src, "note": "x"}},
+            "blank_run_id": {"run_id": "  "},
+            "non_string_run_id": {"run_id": 101},
+            "failure_beside_success": {"failure": "native worker failure was recorded"},
+            "unexpected_field": {"tenant_id": "tenant-x"},
+            "empty_row": {"new_url_matches": [{}]},
+            "foreign_row_key": {"new_url_matches": [{"account": "x"}]},
+            "null_row_value": {"new_url_matches": [{"match_case_id": None}]},
         }[case]
         artifact = _seal_uat(_uat_payload(), native_verification={**_native_verification(src), **override})
 

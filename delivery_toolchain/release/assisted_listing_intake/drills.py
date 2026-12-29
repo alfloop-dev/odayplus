@@ -3005,6 +3005,24 @@ UAT_NATIVE_ADMISSION_KEYS = (
     "new_url_parser_admissions",
     "new_url_matches",
 )
+# The record run_product_e2e.sh writes for a verified run, field for field. Once
+# DEV-FIX-566894C65FA2F9DD (PR #2244) is merged, its shared
+# validate_native_verification owns these rules and replaces this check.
+UAT_NATIVE_ROW_KEYS = frozenset({"intake_id", "job_id", "parser_run_id", "match_case_id", "outcome"})
+UAT_NATIVE_RECORD_KEYS = frozenset(
+    {
+        "run_id",
+        "source",
+        "native_exit_code",
+        "browser_returncode",
+        "profile",
+        "web_mode",
+        "worker_errors",
+        "confirmed_intake_id",
+        "resolved_listing_id",
+        *UAT_NATIVE_ADMISSION_KEYS,
+    }
+)
 UAT_NON_PASSING_COUNT_KEYS = (
     "failed",
     "skipped",
@@ -3329,6 +3347,7 @@ def _inspect_uat_native_verification(
         return (
             {
                 "native_verified": False,
+                "native_run_id": None,
                 "native_exit_code": None,
                 "native_profile": None,
             },
@@ -3340,6 +3359,16 @@ def _inspect_uat_native_verification(
         )
 
     errors: list[str] = []
+    if "failure" in native:
+        errors.append(f"same-run native verification failed: {str(native['failure'])[:300]}")
+    elif set(native) != UAT_NATIVE_RECORD_KEYS:
+        errors.append(
+            "same-run native verification has missing or unexpected fields: "
+            f"{sorted(map(str, set(native) ^ UAT_NATIVE_RECORD_KEYS))}"
+        )
+    run_id = native.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip():
+        errors.append(f"same-run native verification run_id is missing or invalid: {run_id!r}")
     native_exit = native.get("native_exit_code")
     if not _is_strict_int(native_exit) or native_exit != 0:
         errors.append(f"same-run native verification exited {native_exit!r}, expected 0")
@@ -3368,8 +3397,7 @@ def _inspect_uat_native_verification(
         not isinstance(native_source, dict)
         or not isinstance(source.get("commit_sha"), str)
         or not isinstance(source.get("tree_sha"), str)
-        or native_source.get("commit_sha") != source.get("commit_sha")
-        or native_source.get("tree_sha") != source.get("tree_sha")
+        or native_source != source
     ):
         errors.append(
             "same-run native verification source/tree does not match the sealed browser artifact"
@@ -3382,13 +3410,24 @@ def _inspect_uat_native_verification(
             )
     for key in UAT_NATIVE_ADMISSION_KEYS:
         rows = native.get(key)
-        if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
+        if not isinstance(rows, list) or not rows:
             errors.append(
                 f"same-run native verification is missing non-empty persisted {key} records"
+            )
+        elif not all(
+            isinstance(row, dict)
+            and row
+            and UAT_NATIVE_ROW_KEYS.issuperset(row)
+            and all(isinstance(value, str) and value.strip() for value in row.values())
+            for row in rows
+        ):
+            errors.append(
+                f"same-run native verification {key} holds an empty or unrecognised persisted record"
             )
     return (
         {
             "native_verified": not errors,
+            "native_run_id": run_id if isinstance(run_id, str) and run_id.strip() else None,
             "native_exit_code": native_exit if _is_strict_int(native_exit) else None,
             "native_profile": profile if isinstance(profile, str) else None,
         },
@@ -3750,6 +3789,7 @@ def _evaluate_uat_artifact(
     proof: dict[str, Any] = {}
     native_summary: dict[str, Any] = {
         "native_verified": False,
+        "native_run_id": None,
         "native_exit_code": None,
         "native_profile": None,
     }
@@ -3951,6 +3991,9 @@ def validate_uat_drill_result(uat_result: Any) -> tuple[bool, list[str]]:
         errors.append("evidence.exit_code must be 0")
     if evidence.get("native_verified") is not True:
         errors.append("evidence.native_verified must be true")
+    native_run_id = evidence.get("native_run_id")
+    if not isinstance(native_run_id, str) or not native_run_id.strip():
+        errors.append("evidence.native_run_id must name the product run")
     if not _is_strict_int(evidence.get("native_exit_code")) or evidence["native_exit_code"] != 0:
         errors.append("evidence.native_exit_code must be 0")
     if evidence.get("native_profile") != UAT_NATIVE_PROFILE:
