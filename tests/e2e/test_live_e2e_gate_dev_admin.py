@@ -2167,6 +2167,8 @@ def test_v2_receipt_temporal_period_and_observed_at_contract(
         ("measurementStatus", ["NOT_QUERIED"]),
         ("blockedReason", "  "),
         ("blockedReason", 7),
+        # JSON containers are unhashable and must be refused, not looked up.
+        *((field, container) for field in NOT_QUERIED for container in ([], {})),
         ("releaseRefusal", None),
         ("releaseRefusal", ""),
     ],
@@ -2748,6 +2750,104 @@ def test_not_queried_blocked_reason_follows_storage_precedence(
     assert gate_blockers(readiness, profile) == (
         {} if accepted else {f"runtime:model_capability:{service}": "mlflow"}
     )
+
+
+NON_TEXT_REASONS = ([], {}, ["MODEL_READY_CONTRACT_BLOCKED"], {"code": "OFF"}, None, True, 0, "", " ")
+SNAPSHOTS = ["10:12:10,11", None]
+
+
+def unread_with_reason(profile: str, service: str, snapshot: str | None, reason: Any) -> dict[str, Any]:
+    """A legal unread projection, then one service's ``blockedReason`` restated."""
+    receipt = {**NOT_QUERIED, "databaseSnapshot": snapshot}
+    readiness = receipt_readiness(profile, receipt=receipt)
+    assert gate_blockers(readiness, profile) == {}
+    return set_evidence(readiness, service, receipt={**receipt, "blockedReason": reason})
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
+@pytest.mark.parametrize("snapshot", SNAPSHOTS)
+@pytest.mark.parametrize("reason", NON_TEXT_REASONS, ids=repr)
+def test_an_unread_reason_that_is_not_text_is_a_blocker_not_a_crash(
+    profile: str, service: str, snapshot: str | None, reason: Any,
+) -> None:
+    from product_ops.deployment import staging_lifecycle
+
+    readiness = unread_with_reason(profile, service, snapshot, reason)
+    expected = {f"runtime:model_capability:{service}": "mlflow"}
+    assert gate_blockers(readiness, profile) == expected
+
+    # Staging asks the same functions through its own entry.
+    refused = registry_refused()
+    checks = staging_lifecycle.staging_model_gate_checks(
+        readiness,
+        registry_status=refused.status,
+        registry_payload=refused.payload,
+        expected_profile=profile,
+    )
+    assert {check.name: check.dependency for check in checks if not check.ok} == expected
+
+
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
+@pytest.mark.parametrize("snapshot", SNAPSHOTS)
+@pytest.mark.parametrize("reason", [[], {}], ids=repr)
+def test_the_cli_reports_a_container_reason_as_an_mlflow_blocker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    service: str, snapshot: str | None, reason: Any,
+) -> None:
+    readiness = unread_with_reason("core-ops", service, snapshot, reason)
+    evaluate = gate.evaluate_gate
+
+    def offline(config: Any, **kwargs: Any) -> Any:
+        clock = base.FakeClock()
+        kwargs.update(
+            http=base.FakeHttp(api_routes(**{"anon GET /readiness": base.response(200, readiness)})),
+            web_http=base.passing_web_http(),
+            worker_driver=base.FakeWorkerDriver(),
+            correlation_id=base.CORRELATION_ID,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+        )
+        return evaluate(config, **kwargs)
+
+    monkeypatch.setattr(gate, "evaluate_gate", offline)
+    monkeypatch.setenv("ODP_OPERATOR_SMOKE_BEARER_TOKEN", "operator-token-value")
+    monkeypatch.setenv(gate.API_TRANSPORT_TOKEN_ENV, base.TRANSPORT_TOKEN)
+    monkeypatch.setenv("ODP_EXTERNAL_PROVIDER_MODE", "disabled")
+    monkeypatch.delenv("ODP_PRODUCTION_PROVIDER_IDS", raising=False)
+    output = tmp_path / "report.json"
+
+    assert gate.main([
+        "--api-url", base.API_URL, "--web-url", base.WEB_URL,
+        "--expected-sha", base.EXPECTED_SHA, "--expected-deployment", "dev",
+        "--operator-role", "ops_admin", "--release-profile", "core-ops", "--output", str(output),
+    ]) == 1
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert blockers(report) == {f"runtime:model_capability:{service}": "mlflow"}
+    assert report["blocking_dependencies"] == ["mlflow"]
+    assert f"runtime:model_capability:{service}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("model", ["forecast_revenue_interval", "dealroom_avm"])
+@pytest.mark.parametrize("aliases", ["production", {"production": "7"}, 7, True, "", {}, 0, False], ids=repr)
+def test_registry_aliases_that_are_not_a_list_block_a_bound_release(model: str, aliases: Any) -> None:
+    payload = base.models_payload()
+    assert payload["items"][0]["model_name"] == "forecast_revenue_interval"
+    if model == "forecast_revenue_interval":
+        payload["items"][0]["aliases"] = aliases
+    else:
+        payload["items"].append({**payload["items"][0], "model_name": model, "aliases": aliases})
+    api = base.disabled_routes(**{
+        "anon GET /readiness": base.response(200, bound_readiness("full")),
+        "GET /api/v1/learninghub/models": base.response(200, payload),
+    })
+    assert blockers(base.run_gate(api, cfg=base.disabled_config())[1]) == {
+        "models:registry": "mlflow",
+        # An alias nobody can read is not the one production alias a release needs.
+        **({"models:forecastops:production_alias": "mlflow"}
+           if model == "forecast_revenue_interval" else {}),
+    }
 
 
 @pytest.mark.parametrize("profile", RESTRICTED)

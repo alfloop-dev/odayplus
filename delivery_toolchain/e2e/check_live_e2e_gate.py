@@ -1475,6 +1475,9 @@ def _disablement_counts_valid(
 
     status, reason = receipt["measurementStatus"], receipt["blockedReason"]
     if status == _RECEIPT_NOT_QUERIED:
+        # The contract requires a non-empty string, and the lookups below hash it.
+        if not _is_text(reason):
+            return False
         # PostgresModelReadySource.inventory checks in order:
         # 1. view_version != expected -> MODEL_READY_CONTRACT_VERSION_MISMATCH
         #    (installerSha256 may be a digest or null)
@@ -1506,7 +1509,6 @@ def _disablement_counts_valid(
             and observed is None
             and eligible is None
             and all(receipt[field] is None for field in _RECEIPT_MEASURED_FIELDS)
-            and _is_text(reason)
             and reason_consistent
             and receipt["releaseRefusal"] == _expected_receipt_release_refusal(receipt)
         )
@@ -2077,13 +2079,24 @@ def _check_model_lineage(
 
     items = response.payload.get("items")
     items = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+    # The registry lists aliases as an array. Any other shape proves neither the
+    # presence nor the absence of an alias, so it is refused here, never iterated.
+    malformed_aliases = sum(
+        item.get("aliases") is not None and not isinstance(item["aliases"], list)
+        for item in items
+    )
     _check(
         checks,
-        bool(items),
+        bool(items) and not malformed_aliases,
         "models:registry",
-        f"versions={len(items)}",
+        f"versions={len(items)} malformedAliases={malformed_aliases}",
         "mlflow",
     )
+    production_aliased = [
+        item
+        for item in items
+        if isinstance(item.get("aliases"), list) and PRODUCTION_ALIAS in item["aliases"]
+    ]
 
     for service, model_name in sorted(REQUIRED_MODEL_BINDINGS.items()):
         if service in GOVERNED_DISABLED_SERVICES:
@@ -2093,9 +2106,8 @@ def _check_model_lineage(
             # (it would mean a fabricated alias was published).
             aliased_gd = [
                 item
-                for item in items
+                for item in production_aliased
                 if str(item.get("model_name") or "") == model_name
-                and PRODUCTION_ALIAS in [str(a) for a in (item.get("aliases") or [])]
             ]
             _check(
                 checks,
@@ -2111,9 +2123,8 @@ def _check_model_lineage(
 
         aliased = [
             item
-            for item in items
+            for item in production_aliased
             if str(item.get("model_name") or "") == model_name
-            and PRODUCTION_ALIAS in [str(alias) for alias in (item.get("aliases") or [])]
         ]
         _check(
             checks,
