@@ -1521,9 +1521,10 @@ def test_every_launch_mode_starts_cli(
         pytest.param("--import={link_url} splice.mjs {link}", None, id="preload-splice-link"),
         pytest.param("--import={link_url} plain.mjs {link}", None, id="preload-plain-link"),
         pytest.param("--import={link_url} - {link}", None, id="preload-stdin-link"),
+        # Known limit: before import.meta.main, --entry-url leaves only argv[1] to go by.
         pytest.param(
             "--no-warnings --entry-url ./splice.mjs {link}",
-            "entry_url_cli",
+            "import_meta_main",
             id="entry-url-splice-link",
         ),
         pytest.param(
