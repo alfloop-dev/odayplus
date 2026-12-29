@@ -8,6 +8,8 @@ import os
 import socket
 import subprocess
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
 from datetime import UTC, datetime, timedelta
@@ -529,6 +531,18 @@ def _local_learninghub_factory(tmp_path, monkeypatch, request):
     BOTH stores locally. Checking the actual client catches a missing override
     even if a future path stops calling the registry during training.
     """
+    with _offline_learninghub(tmp_path, monkeypatch, request.node) as build_service:
+        yield build_service
+
+
+@contextmanager
+def _offline_learninghub(tmp_path, monkeypatch, node):
+    """Body of ``_local_learninghub_factory``; ``monkeypatch`` undoes every change.
+
+    Never call ``mlflow.set_tracking_uri()`` here: when the URI changes it also
+    resets the tracer provider, trace destination and tracing config that the
+    process already had, and restoring the URI does not bring those back.
+    """
     import requests
 
     attempts = []
@@ -549,7 +563,6 @@ def _local_learninghub_factory(tmp_path, monkeypatch, request):
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://tracking.sentinel.invalid")
     monkeypatch.setenv("MLFLOW_REGISTRY_URI", "https://registry.sentinel.invalid")
 
-    import mlflow
     from mlflow.telemetry import client as telemetry_client
     from mlflow.tracking._model_registry import utils as registry_utils
     from mlflow.tracking._tracking_service import utils as tracking_utils
@@ -558,11 +571,11 @@ def _local_learninghub_factory(tmp_path, monkeypatch, request):
     assert telemetry_client._MLFLOW_TELEMETRY_CLIENT is None
 
     # monkeypatch restores globals and env without inspecting any live URI.
-    monkeypatch.setattr(tracking_utils, "_tracking_uri", "https://tracking.sentinel.invalid")
-    monkeypatch.setattr(registry_utils, "_registry_uri", "https://registry.sentinel.invalid")
     uri = f"sqlite:///{tmp_path / 'mlflow.sqlite'}"
+    monkeypatch.setattr(tracking_utils, "_tracking_uri", uri)
+    monkeypatch.setattr(registry_utils, "_registry_uri", uri)
     # Persist each case's non-sensitive isolation bindings in its JUnit receipt.
-    request.node.user_properties.extend([
+    node.user_properties.extend([
         ("pre_import_mlflow_disable_telemetry", _PRE_IMPORT_MLFLOW_DISABLE_TELEMETRY or ""),
         ("pre_import_do_not_track", _PRE_IMPORT_DO_NOT_TRACK or ""),
         ("mlflow_preloaded_before_module", str(_MLFLOW_PRELOADED_BEFORE_MODULE).lower()),
@@ -576,8 +589,6 @@ def _local_learninghub_factory(tmp_path, monkeypatch, request):
         ("offline_model_cards", str(tmp_path / "model-cards")),
         ("offline_lineage_artifacts", (tmp_path / "mlflow-artifacts").as_uri()),
     ])
-    mlflow.set_tracking_uri(uri)
-    mlflow.set_registry_uri(uri)
     # The application adapter reads tracking from env; registry may use either
     # MLflow's global setting or env. All four must name this test's SQLite.
     monkeypatch.setenv("MLFLOW_TRACKING_URI", uri)
@@ -613,7 +624,7 @@ def _local_learninghub_factory(tmp_path, monkeypatch, request):
         )
         for client in clients:
             assert client.tracking_uri == client._registry_uri == uri
-        request.node.user_properties.extend([
+        node.user_properties.extend([
             ("offline_service_count", len(clients)),
             ("offline_network_attempts", len(attempts)),
         ])
@@ -655,8 +666,11 @@ def _isolated_runtime_bindings(request, monkeypatch):
         _isolate_runtime_bindings(monkeypatch)
 
 
-def _clean_subprocess_env(case_root, *, set_flags: bool) -> tuple[dict[str, str], object, object]:
-    """Allowlisted child environment: nothing is inherited except PATH and locale."""
+def _clean_subprocess_env(case_root, *, flags: str | None) -> tuple[dict[str, str], object, object]:
+    """Allowlisted child environment: nothing is inherited except PATH and locale.
+
+    ``flags`` is the value of both telemetry flags, or None to leave them unset.
+    """
     home, xdg = case_root / "home", case_root / "xdg"
     home.mkdir(parents=True)
     xdg.mkdir(parents=True)
@@ -668,9 +682,9 @@ def _clean_subprocess_env(case_root, *, set_flags: bool) -> tuple[dict[str, str]
         "TZ": os.environ.get("TZ", "UTC"),
         "MLFLOW_DISABLE_AGENT_HINT": "1",
     }
-    if set_flags:
-        env["MLFLOW_DISABLE_TELEMETRY"] = "true"
-        env["DO_NOT_TRACK"] = "true"
+    if flags is not None:
+        env["MLFLOW_DISABLE_TELEMETRY"] = flags
+        env["DO_NOT_TRACK"] = flags
     return env, home, xdg
 
 
@@ -2676,7 +2690,7 @@ def test_assisted_intake_promotion_and_job_receipt_mounted_paths_have_no_listing
     for name, value in outer.items():
         monkeypatch.setattr(security_dependencies, name, value)
 
-    env, home, xdg = _clean_subprocess_env(tmp_path / "mount", set_flags=True)
+    env, home, xdg = _clean_subprocess_env(tmp_path / "mount", flags="true")
     env |= {
         "ODP_PERSISTENCE": "memory",
         "ODP_EXTERNAL_PROVIDER_MODE": "fixture",
@@ -2724,129 +2738,264 @@ def test_assisted_intake_promotion_and_job_receipt_mounted_paths_have_no_listing
     assert {name: getattr(security_dependencies, name) for name in names} == outer
 
 
-def test_mlflow_first_import_telemetry_isolation_in_clean_non_ci_subprocess(tmp_path) -> None:
+def _install_tracing_sentinels(mp, tmp_path):
+    """Give the process tracing state of its own; return a function reading it back."""
+    from mlflow.entities.trace_location import MlflowExperimentLocation
+    from mlflow.tracing import config as tracing_config
+    from mlflow.tracing import provider as tracing
+    from mlflow.tracing.processor.otel import OtelSpanProcessor
+    from mlflow.tracing.utils.once import Once
+    from mlflow.tracking._model_registry import utils as registry_utils
+    from mlflow.tracking._tracking_service import utils as tracking_utils
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    # MLflow retires its own processors on reset, so a live exporter is part of
+    # the state: putting the same provider object back would not revive it.
+    exporters = []
+    for owner, name, once in (
+        (tracing.provider, "_isolated_tracer_provider", "_isolated_tracer_provider_once"),
+        (trace, "_TRACER_PROVIDER", "_global_provider_init_once"),
+    ):
+        exporter = InMemorySpanExporter()
+        outer_provider = TracerProvider(shutdown_on_exit=False)
+        outer_provider.add_span_processor(OtelSpanProcessor(exporter, export_metrics=False))
+        exporters.append((exporter, outer_provider))
+        mp.setattr(owner, name, outer_provider)
+        done = Once()
+        done._done = True
+        mp.setattr(tracing.provider, once, done)
+    destinations = tracing._MLFLOW_TRACE_USER_DESTINATION
+    mp.setattr(destinations, "_global_value", MlflowExperimentLocation("outer-global"))
+    # A fresh ContextVar, so the worker's own context-local value is never touched.
+    mp.setattr(destinations, "_context_local_value", ContextVar("outer", default=None))
+    destinations._context_local_value.set(MlflowExperimentLocation("outer-context"))
+    mp.setattr(
+        tracing_config,
+        "_MLFLOW_TRACING_CONFIG",
+        tracing_config.TracingConfig(span_processors=[lambda span: None]),
+    )
+    outer_uri = f"sqlite:///{tmp_path / 'outer.sqlite'}"
+    mp.setattr(tracking_utils, "_tracking_uri", outer_uri)
+    mp.setattr(registry_utils, "_registry_uri", outer_uri)
+    mp.setenv("MLFLOW_TRACKING_URI", outer_uri)
+    mp.setenv("MLFLOW_REGISTRY_URI", outer_uri)
+
+    def tracing_state():
+        config = tracing_config.get_config()
+        return {
+            "isolated_provider": tracing.provider._isolated_tracer_provider,
+            "global_provider": trace._TRACER_PROVIDER,
+            "isolated_once": tracing.provider._isolated_tracer_provider_once._done,
+            "global_once": tracing.provider._global_provider_init_once._done,
+            "global_destination": destinations._global_value,
+            "context_destination": destinations._context_local_value.get(),
+            "config": config,
+            "span_processors": list(config.span_processors),
+            "exporters_stopped": [exporter._stopped for exporter, _ in exporters],
+        }
+
+    def uri_state():
+        return (
+            tracking_utils._tracking_uri,
+            registry_utils._registry_uri,
+            os.environ.get("MLFLOW_TRACKING_URI"),
+            os.environ.get("MLFLOW_REGISTRY_URI"),
+        )
+
+    def close():
+        for _exporter, outer_provider in exporters:
+            outer_provider.shutdown()
+
+    return tracing_state, uri_state, close
+
+
+@pytest.mark.parametrize("default_provider_mode", ["true", "false"])
+@pytest.mark.parametrize("outcome", ["success", "exception"])
+def test_offline_learninghub_preserves_outer_tracing_state(
+    outcome, default_provider_mode, tmp_path, request
+) -> None:
+    """Sentinels stand in for a worker that already configured MLflow tracing."""
+
+    class _CaseFailed(Exception):
+        pass
+
+    with pytest.MonkeyPatch.context() as worker:
+        worker.setenv("MLFLOW_USE_DEFAULT_TRACER_PROVIDER", default_provider_mode)
+        tracing_state, uri_state, close = _install_tracing_sentinels(worker, tmp_path)
+        try:
+            before, uris_before = tracing_state(), uri_state()
+            assert before["exporters_stopped"] == [False, False]
+            uri = f"sqlite:///{tmp_path / 'mlflow.sqlite'}"
+
+            def use_factory():
+                with (
+                    pytest.MonkeyPatch.context() as isolated,
+                    _offline_learninghub(tmp_path, isolated, request.node) as build_service,
+                ):
+                    # The real tracking and registry stores, not just their URIs.
+                    client = build_service().registry.client
+                    client.create_registered_model("sentinel-model")
+                    run = client.create_run(client.create_experiment("sentinel-experiment"))
+                    assert client.get_run(run.info.run_id).info.run_id == run.info.run_id
+                    assert uri_state() == (uri,) * 4
+                    assert tracing_state() == before
+                    if outcome == "exception":
+                        raise _CaseFailed
+
+            if outcome == "exception":
+                with pytest.raises(_CaseFailed):
+                    use_factory()
+            else:
+                use_factory()
+            assert tracing_state() == before
+            assert uri_state() == uris_before
+        finally:
+            close()
+    assert (tmp_path / "mlflow.sqlite").is_file()
+    assert not (tmp_path / "outer.sqlite").exists()
+
+
+# Installed through PYTHONPATH, so it is active before pytest, a plugin, or a
+# repo module can import mlflow. It records every attempt, including swallowed ones.
+_OFFLINE_SITECUSTOMIZE = """
+import os, socket
+def _deny(kind):
+    def blocked(*args, **kwargs):
+        with open(os.environ["OFFLINE_SENTINEL_LOG"], "a") as log:
+            log.write(kind + "\\n")
+        raise OSError("offline sentinel")
+    return blocked
+socket.getaddrinfo = _deny("dns")
+socket.socket.connect = _deny("connect")
+socket.socket.connect_ex = _deny("connect_ex")
+with open(os.environ["OFFLINE_SENTINEL_LOG"], "a") as log:
+    log.write("installed\\n")
+"""
+
+
+def _run_offline_child(case_root, args, *, flags, extra_env=None):
+    """Run one clean non-CI interpreter; return it with its network log and files."""
+    env, home, xdg = _clean_subprocess_env(case_root, flags=flags)
+    guard = case_root / "guard"
+    guard.mkdir()
+    (guard / "sitecustomize.py").write_text(_OFFLINE_SITECUSTOMIZE, encoding="utf-8")
+    log = case_root / "network.log"
+    env |= {"PYTHONPATH": str(guard), "OFFLINE_SENTINEL_LOG": str(log), **(extra_env or {})}
+    proc = subprocess.run(
+        [sys.executable, *args],
+        cwd=_REPO_ROOT, env=env, text=True, capture_output=True, check=False,
+    )
+    events = log.read_text(encoding="utf-8").split()
+    assert events[:1] == ["installed"]
+    attempts = [event for event in events if event != "installed"]
+    config_files = [path for root in (home, xdg) for path in root.rglob("*") if path.is_file()]
+    return proc, attempts, config_files
+
+
+def test_unprotected_mlflow_import_is_visible_to_the_offline_sentinel(tmp_path) -> None:
+    """Control: without tests.conftest, false flags do start telemetry here.
+
+    Otherwise the empty logs and directories asserted below would prove nothing.
+    """
+    probe = (
+        "import mlflow.telemetry.client as tc; client = tc.get_telemetry_client(); "
+        "assert client is not None; client.activate(); client._config_thread.join(30)"
+    )
+    proc, attempts, config_files = _run_offline_child(tmp_path / "control", ["-c", probe], flags="false")
+    assert proc.returncode == 0, proc.stderr
+    assert [path.name for path in config_files] == ["telemetry.json"]
+    assert attempts
+
+
+_TELEMETRY_FLAGS = [
+    pytest.param(None, None, id="flags-unset"),
+    pytest.param("false", None, id="flags-false"),
+    # MLflow's private switch outranks both flags, so it must not survive either.
+    pytest.param("false", {"_MLFLOW_TESTING_TELEMETRY": "true"}, id="flags-false-testing-switch"),
+]
+
+
+@pytest.mark.parametrize(("flags", "extra_env"), _TELEMETRY_FLAGS)
+@pytest.mark.parametrize("route", ["pytest-run", "pytest-plugin-collect", "direct-import"])
+def test_mlflow_first_import_telemetry_isolation_in_clean_non_ci_subprocess(
+    route, flags, extra_env, tmp_path
+) -> None:
     import xml.etree.ElementTree as ET
 
-    repo_root = _REPO_ROOT
-
-    def clean_env(name: str, *, set_flags: bool) -> tuple[dict[str, str], object, object, object]:
-        case_root = tmp_path / name
-        env, home, xdg = _clean_subprocess_env(case_root, set_flags=set_flags)
-        return env, case_root, home, xdg
-
-    # Subcase A: normal pytest declared selection in clean non-CI env WITHOUT
-    # outer telemetry flags exercises tests/conftest.py startup + real SQLite
-    # train/register.
-    env_a, root_a, home_a, xdg_a = clean_env("normal-pytest-no-outer-flags", set_flags=False)
-    junit_a = root_a / "junit.xml"
-    proc_a = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            f"--basetemp={root_a / 'basetemp'}",
-            f"--junitxml={junit_a}",
+    root = tmp_path / "child"
+    junit = root / "junit.xml"
+    pytest_args = ["-m", "pytest", "-q", "-p", "no:cacheprovider", f"--basetemp={root / 'basetemp'}"]
+    if route == "pytest-run":
+        # Normal pytest startup, then the real SQLite train/register path.
+        args = [
+            *pytest_args,
+            f"--junitxml={junit}",
             "tests/models/test_model_ready_receipt.py",
             "tests/models/test_model_ready_geo_contracts.py",
             "-k",
             "test_complete_simulated_release_evidence_leaves_sitescore_disabled",
-        ],
-        cwd=repo_root,
-        env=env_a,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert proc_a.returncode == 0, f"{proc_a.stdout}\n{proc_a.stderr}"
-    tree_a = ET.parse(junit_a).getroot()
-    cases_a = list(tree_a.iter("testcase"))
-    assert len(cases_a) == 1
-    case_a = cases_a[0]
-    assert list(case_a.iter("failure")) == []
-    assert list(case_a.iter("error")) == []
-    assert list(case_a.iter("skipped")) == []
-    props_a = {p.attrib["name"]: p.attrib["value"] for p in case_a.iter("property")}
-    assert props_a["mlflow_preloaded_before_module"] == "false"
-    assert props_a["pre_import_mlflow_disable_telemetry"] == "true"
-    assert props_a["pre_import_do_not_track"] == "true"
-    assert props_a["mlflow_telemetry_disabled"] == "true"
-    assert props_a["mlflow_telemetry_client_is_none"] == "true"
-    assert props_a["offline_network_attempts"] == "0"
-    assert props_a["offline_service_count"] == "1"
-    assert list(home_a.rglob("*")) == []
-    assert list(xdg_a.rglob("*")) == []
-
-    # Subcase B: normal pytest -p plugin collection WITHOUT outer telemetry flags.
-    env_b, root_b, home_b, xdg_b = clean_env("pytest-plugin-collect-no-flags", set_flags=False)
-    proc_b = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
+        ]
+    elif route == "pytest-plugin-collect":
+        # ``-p`` imports this module before pytest loads any conftest.
+        args = [
+            *pytest_args,
             "--collect-only",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            f"--basetemp={root_b / 'basetemp'}",
             "-p",
             "tests.models.test_model_ready_receipt",
             "tests/integration/test_model_training_release.py",
             "-k",
             "sitescore",
-        ],
-        cwd=repo_root,
-        env=env_b,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert proc_b.returncode == 0, f"{proc_b.stdout}\n{proc_b.stderr}"
-    assert list(home_b.rglob("*")) == []
-    assert list(xdg_b.rglob("*")) == []
+        ]
+    else:
+        probe = (
+            "import json, os, sys; sys.path.insert(0, sys.argv[1]); "
+            "import tests.models.test_model_ready_receipt as m; "
+            "import mlflow.telemetry.client as tc; "
+            "import mlflow.telemetry.installation_id as iid; "
+            "print(json.dumps({"
+            "'pre_disable': m._PRE_IMPORT_MLFLOW_DISABLE_TELEMETRY, "
+            "'pre_dnt': m._PRE_IMPORT_DO_NOT_TRACK, "
+            "'preloaded': m._MLFLOW_PRELOADED_BEFORE_MODULE, "
+            "'flags': [os.environ.get('MLFLOW_DISABLE_TELEMETRY'), os.environ.get('DO_NOT_TRACK')], "
+            "'disabled': tc.is_telemetry_disabled(), "
+            "'client_none': tc._MLFLOW_TELEMETRY_CLIENT is None, "
+            "'cache_none': iid._INSTALLATION_ID_CACHE is None"
+            "}))"
+        )
+        args = ["-c", probe, _REPO_ROOT]
 
-    # Subcase C1: direct module import without outer flags; shared helper in
-    # tests.conftest isolates first MLflow import.
-    probe_module = (
-        "import json, sys; sys.path.insert(0, sys.argv[1]); "
-        "import tests.models.test_model_ready_receipt as m; "
-        "import mlflow.telemetry.client as tc; "
-        "import mlflow.telemetry.installation_id as iid; "
-        "print(json.dumps({"
-        "'pre_disable': m._PRE_IMPORT_MLFLOW_DISABLE_TELEMETRY, "
-        "'pre_dnt': m._PRE_IMPORT_DO_NOT_TRACK, "
-        "'preloaded': m._MLFLOW_PRELOADED_BEFORE_MODULE, "
-        "'disabled': tc.is_telemetry_disabled(), "
-        "'client_none': tc._MLFLOW_TELEMETRY_CLIENT is None, "
-        "'cache_none': iid._INSTALLATION_ID_CACHE is None"
-        "}))"
-    )
-    env_c1, _root_c1, home_c1, xdg_c1 = clean_env("direct-import-no-flags", set_flags=False)
-    proc_c1 = subprocess.run(
-        [sys.executable, "-c", probe_module, repo_root],
-        cwd=repo_root,
-        env=env_c1,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert proc_c1.returncode == 0, proc_c1.stderr
-    data_c1 = json.loads(proc_c1.stdout.strip().splitlines()[-1])
-    assert data_c1 == {
-        "pre_disable": None,
-        "pre_dnt": None,
-        "preloaded": False,
-        "disabled": True,
-        "client_none": True,
-        "cache_none": True,
-    }
-    assert list(home_c1.rglob("*")) == []
-    assert list(xdg_c1.rglob("*")) == []
+    proc, attempts, config_files = _run_offline_child(root, args, flags=flags, extra_env=extra_env)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    assert attempts == []
+    assert config_files == []
 
-    # Subcase C2: verification_evidence.run_verification_command inherits parent flags.
-    env_c2, _root_c2, home_c2, xdg_c2 = clean_env("verification-runner", set_flags=True)
+    if route == "pytest-run":
+        cases = list(ET.parse(junit).getroot().iter("testcase"))
+        assert len(cases) == 1
+        assert [child.tag for child in cases[0] if child.tag != "properties"] == []
+        props = {p.attrib["name"]: p.attrib["value"] for p in cases[0].iter("property")}
+        assert props["mlflow_preloaded_before_module"] == "false"
+        assert props["pre_import_mlflow_disable_telemetry"] == "true"
+        assert props["pre_import_do_not_track"] == "true"
+        assert props["mlflow_telemetry_disabled"] == "true"
+        assert props["mlflow_telemetry_client_is_none"] == "true"
+        assert props["offline_network_attempts"] == "0"
+        assert props["offline_service_count"] == "1"
+    elif route == "direct-import":
+        assert json.loads(proc.stdout.strip().splitlines()[-1]) == {
+            "pre_disable": flags,
+            "pre_dnt": flags,
+            "preloaded": False,
+            "flags": ["true", "true"],
+            "disabled": True,
+            "client_none": True,
+            "cache_none": True,
+        }
+
+
+def test_verification_runner_child_inherits_telemetry_flags(tmp_path) -> None:
     runner_code = (
         "import json, os, shlex, sys; "
         "sys.path.insert(0, os.path.join(sys.argv[1], '.orchestrator')); "
@@ -2862,24 +3011,18 @@ def test_mlflow_first_import_telemetry_isolation_in_clean_non_ci_subprocess(tmp_
         "res = ve.run_verification_command(cmd, cwd=sys.argv[1], output_tail_chars=4000); "
         "print(json.dumps({'exit_code': res['exit_code'], 'tail': res['output_tail']}))"
     )
-    proc_c2 = subprocess.run(
-        [sys.executable, "-c", runner_code, repo_root],
-        cwd=repo_root,
-        env=env_c2,
-        text=True,
-        capture_output=True,
-        check=False,
+    proc, attempts, config_files = _run_offline_child(
+        tmp_path / "runner", ["-c", runner_code, _REPO_ROOT], flags="true"
     )
-    assert proc_c2.returncode == 0, proc_c2.stderr
-    outer_c2 = json.loads(proc_c2.stdout.strip().splitlines()[-1])
-    assert outer_c2["exit_code"] == 0, outer_c2
-    data_c2 = json.loads(outer_c2["tail"].strip().splitlines()[-1])
-    assert data_c2 == {
+    assert proc.returncode == 0, proc.stderr
+    outer = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert outer["exit_code"] == 0, outer
+    assert json.loads(outer["tail"].strip().splitlines()[-1]) == {
         "disable": "true",
         "dnt": "true",
         "disabled": True,
         "client_none": True,
         "cache_none": True,
     }
-    assert list(home_c2.rglob("*")) == []
-    assert list(xdg_c2.rglob("*")) == []
+    assert attempts == []
+    assert config_files == []

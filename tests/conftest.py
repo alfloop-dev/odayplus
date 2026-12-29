@@ -32,9 +32,13 @@ def disable_mlflow_telemetry_for_tests() -> None:
     first import of mlflow in a non-CI environment would otherwise initialize
     its telemetry client and write ``mlflow/telemetry.json`` under
     XDG_CONFIG_HOME/HOME.
+
+    Assigned, not ``setdefault``: an inherited ``false`` must not win. MLflow's
+    private testing switch outranks both flags, so it is dropped as well.
     """
-    os.environ.setdefault("MLFLOW_DISABLE_TELEMETRY", "true")
-    os.environ.setdefault("DO_NOT_TRACK", "true")
+    os.environ["MLFLOW_DISABLE_TELEMETRY"] = "true"
+    os.environ["DO_NOT_TRACK"] = "true"
+    os.environ.pop("_MLFLOW_TESTING_TELEMETRY", None)
 
 
 disable_mlflow_telemetry_for_tests()

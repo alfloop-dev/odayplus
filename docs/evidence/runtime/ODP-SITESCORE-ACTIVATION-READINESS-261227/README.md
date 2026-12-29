@@ -1,7 +1,7 @@
 # SiteScore 啟用條件核對與交接
 
 - 任務：`ODP-SITESCORE-ACTIVATION-READINESS-261227`，接手 `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001` 的 `dev-prerequisites.md` §4.5、§6.1
-- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），現任負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16），獨立審查 Codex；核對時間 2026-12-29，本輪程式基準 `68d7134da1fe`（正常 merge `1c95387808a785575201a676165f8589f565dbe0`；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15、§16）
+- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），現任負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），獨立審查 Codex；核對時間 2026-12-29，本輪程式基準 `68d7134da1fe`（正常 merge `1c95387808a785575201a676165f8589f565dbe0`；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15、§16）
 - 性質：離線核對與交接。測試全用合成資料。本卡沒有登入環境、查詢資料庫、簽核、啟用模型或建立決策
 - 第二輪修正 PR #2192 的退回事項：完整模擬核准的測試（第 3 節）、讀回入口與一致性（4.1、4.2）、PG16 標記與 Gate 2 的分界（4.3）、governance 指令與 scope（4.4）
 - 第三輪修正 PR #2192 的退回事項：補齊 §4.4 `writes.decision`（`action` 與 `body.action` 相等）及 `writes.export_evidence_package` 必驗欄位（`body.contents`、`body.reason`、`body.dateFrom`、`body.dateTo`、`body.format`），將 `--output` 改為 `"$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"`，並以既有 `parse_scope`／`journey_scope` 離線驗證合成 scope
@@ -452,7 +452,7 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
 
 **驗證與同版獨審交接**
 
-最後候選 commit 後執行下列命令，未有退出收據前不宣稱通過。第一條由原 `task_verification.py run` 產生送審必要收據；其餘沿同一 `verification_evidence` policy 記錄額外回歸。**第十四輪起，共用隔離入口為 `tests/conftest.py`**：延後 `assisted_listing_intake` persistence import 至 `IntakeDatabase.apply_migration`／`apply_downgrade`，並在檔案頂層首次匯入任何套件前呼叫 `disable_mlflow_telemetry_for_tests()`（以 `os.environ.setdefault` 設定 `MLFLOW_DISABLE_TELEMETRY=true` 與 `DO_NOT_TRACK=true`）；`tests/models/test_model_ready_receipt.py` 沿用同一 helper（涵蓋 `-p` plugin 與直接模組匯入），已移除被取代的重複設定，不改正式程式或環境。**這個入口只處理 MLflow telemetry，不處理資料庫、provider 或登入設定**；宣告兩檔的執行環境隔離由 `tests/models/test_model_ready_receipt.py` 負責（第十六輪起，見 §16）：同檔 autouse fixture 清除繼承的 `ODP_*`／`ODAY_*`／MLflow 端點等設定並固定記憶體 persistence，結束後還原 worker 原有的 auth／persistence 綁定；正式 `main.py` 掛載則在全新子程序執行。**仍建議在啟動 `task_verification.py run` 及每條 `uv run` 子程序之前，於外層明確設定 `MLFLOW_DISABLE_TELEMETRY=true` 與 `DO_NOT_TRACK=true` 作為縱深防禦**（`.orchestrator/verification_evidence.py:1281–1284` 傳遞父環境 `env=None` 供子程序繼承）。實跑數、略過數、退出碼、耗時、完整最終 SHA、命令及選取，由 `.orchestrator/evidence/verification-odp_sitescore_activation_readiness_261227-*.json`、該次 scratch JUnit 與 canonical 送審 note 保存，避免文件自引用 SHA。所有測試只用合成／隔離 fixture，不設 live 標誌，不存取實際環境、外部來源、憑證或受保護測試路徑。**第四條須明確載入 `-p tests.models.test_model_ready_receipt`**：沿本卡同一 `_local_learninghub_factory` 隔離原 integration 模組中名稱含 sitescore 的每案（包含參數展開與 CLI 前置登錄），不改 integration 檔或產品實作。裸 `pytest ... -k sitescore` 沒有該隔離，**不得當作可離線執行指令**；先前裸命令收據只證明當次退出，不能證明程序隔離。
+最後候選 commit 後執行下列命令，未有退出收據前不宣稱通過。第一條由原 `task_verification.py run` 產生送審必要收據；其餘沿同一 `verification_evidence` policy 記錄額外回歸。**第十四輪起，共用隔離入口為 `tests/conftest.py`**：延後 `assisted_listing_intake` persistence import 至 `IntakeDatabase.apply_migration`／`apply_downgrade`，並在檔案頂層首次匯入任何套件前呼叫 `disable_mlflow_telemetry_for_tests()`（第十七輪起**直接指定** `MLFLOW_DISABLE_TELEMETRY=true` 與 `DO_NOT_TRACK=true`，並移除會蓋過兩者的 `_MLFLOW_TESTING_TELEMETRY`；先前的 `setdefault` 會保留繼承的 `false`，見 §17）；`tests/models/test_model_ready_receipt.py` 沿用同一 helper（涵蓋 `-p` plugin 與直接模組匯入），已移除被取代的重複設定，不改正式程式或環境。**這個入口只處理 MLflow telemetry，不處理資料庫、provider 或登入設定，且只在載入 `tests/` 底下的測試時生效**（單獨執行 `modules/*/tests` 不會載入，見 §17）；宣告兩檔的執行環境隔離由 `tests/models/test_model_ready_receipt.py` 負責（第十六輪起，見 §16）：同檔 autouse fixture 清除繼承的 `ODP_*`／`ODAY_*`／MLflow 端點等設定並固定記憶體 persistence，結束後還原 worker 原有的 auth／persistence 綁定；正式 `main.py` 掛載則在全新子程序執行。**仍建議在啟動 `task_verification.py run` 及每條 `uv run` 子程序之前，於外層明確設定 `MLFLOW_DISABLE_TELEMETRY=true` 與 `DO_NOT_TRACK=true` 作為縱深防禦**（`.orchestrator/verification_evidence.py:1281–1284` 傳遞父環境 `env=None` 供子程序繼承）。實跑數、略過數、退出碼、耗時、完整最終 SHA、命令及選取，由 `.orchestrator/evidence/verification-odp_sitescore_activation_readiness_261227-*.json`、該次 scratch JUnit 與 canonical 送審 note 保存，避免文件自引用 SHA。所有測試只用合成／隔離 fixture，不設 live 標誌，不存取實際環境、外部來源、憑證或受保護測試路徑。**第四條須明確載入 `-p tests.models.test_model_ready_receipt`**：沿本卡同一 `_local_learninghub_factory` 隔離原 integration 模組中名稱含 sitescore 的每案（包含參數展開與 CLI 前置登錄），不改 integration 檔或產品實作。裸 `pytest ... -k sitescore` 沒有該隔離，**不得當作可離線執行指令**；先前裸命令收據只證明當次退出，不能證明程序隔離。
 
 ```bash
 # 宣告選取（透過 task_verification.py run 啟動前設定，子程序會繼承）
@@ -609,3 +609,40 @@ env -u INTAKE_TEST_DATABASE_URL MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true 
 **仍未完成（由其他卡或外部條件處理）**：PG16 合格標記現值未知（門檻 200）、同批來源與內容證明、具名獨立標記核准、正式模型放行、首版可執行回退，以及兩租戶正式報告、決策與 governance。來源收據契約由 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227-DEV-2` 處理，view SQL 與盤點逾時由 `DEV-FIX-088C7968E3088C4F` 處理。**SiteScore 維持停用。**
 
 **驗證**：commit 後對最終 SHA 重跑宣告兩檔、授權、governance、SiteScore release（含 `-p`）、PG16（含 `env -u`）、晉升 API contract 與 Intake migration；收據 ID、實跑／略過數及 CI 記於 PR 留言與 `.orchestrator/evidence/`，不寫入本檔以免自引用 SHA。
+
+## 17. 第十七輪：繼承 `false` 旗標與 tracing 狀態復原（Claude）
+
+- **接手與基準**：從第十六輪退回的 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，起始工作樹乾淨。`git fetch` 後 `origin/dev` 仍是 `68d7134da1fe19ac276bfa779bb952782c6ebe5d`，已包含在本分支，不需再 merge。本輪改 README、`tests/conftest.py`、`tests/models/test_model_ready_receipt.py`；沒有修改產品程式或產品預設。
+
+**問題 1：繼承的 `false` 旗標未被停用**
+
+- **修改前重現**：全新環境，暫存 `HOME`／`XDG_CONFIG_HOME`，無 CI 變數，`MLFLOW_DISABLE_TELEMETRY=false`、`DO_NOT_TRACK=false`；阻止外連的哨兵經 `PYTHONPATH` 的 `sitecustomize` 在任何匯入前安裝。
+
+  | 路徑 | 修改前 | 修改後 |
+  | --- | --- | --- |
+  | 直接匯入本檔 | telemetry 啟用、client 已建立，寫入 `mlflow/telemetry.json` | 停用、client 為空、零檔案 |
+  | 普通 `pytest` 收集 | 寫入 `mlflow/telemetry.json` | 零檔案 |
+  | `-p tests.models.test_model_ready_receipt` 收集 | 寫入 `mlflow/telemetry.json` | 零檔案 |
+
+  修改前三條路徑**沒有**記錄到外連：MLflow 3.18.0 要等第一筆紀錄啟用 client 後才取設定。所以重現到的是「已啟用並寫檔」；外連能力另由下述對照案例證明。
+- **修正**：既有的 `disable_mlflow_telemetry_for_tests()` 改為直接指定兩個旗標。**同類問題（退修未列）**：MLflow 內部的 `_MLFLOW_TESTING_TELEMETRY=true` 優先於兩個停用旗標，因此一併移除。
+- **測試**：原首次匯入案例改為「普通 pytest 實跑、plugin 收集、直接匯入」乘以「旗標缺席、兩者皆 `false`、`false` 加內部開關」，共 9 例，每例核對零外連嘗試（含被吞掉的）與零設定檔。另加一個對照案例：不經 `tests/conftest.py` 時，同一哨兵確實看到 `telemetry.json` 與外連嘗試，證明零結果不是哨兵失效。原驗證執行器繼承旗標的情境獨立成一例。
+
+**問題 2：fixture 清除外層 tracing 狀態**
+
+- **修改前重現**：先放入 provider 與目的地哨兵，再呼叫 `mlflow.set_tracking_uri()`；呼叫後兩者都被清除。URI 改變時 setter 會執行 `mlflow.tracing.provider.reset()`，還原 URI 不會還原這些狀態。
+- **修正**：`_local_learninghub_factory` 不再呼叫兩個 setter，改以 `monkeypatch` 直接把 tracking／registry 的程序設定與環境變數指向暫存 SQLite。內容移到同檔的 `_offline_learninghub`，fixture 只負責呼叫它，沒有第二套流程。
+- **盤點**：全 repo（不含受保護路徑）呼叫 `set_tracking_uri`／`set_registry_uri` 的只有這一處；產品與其他測試都以 `MlflowClient(tracking_uri=…)` 建立 client，不會觸發 reset。
+- **測試**：`test_offline_learninghub_preserves_outer_tracing_state` 共 4 例，涵蓋成功／例外，乘以 MLflow 的兩種 provider 模式。使用中與收尾後都核對：獨立與全域 provider、兩個初始化旗標、全域與 context 目的地、config 物件及 span processor、exporter 未被停止；收尾後另核對四個 URI 設定還原。實際建立 registered model、experiment、run 並讀回，證明兩端都用暫存 SQLite，外層哨兵資料庫未被建立。
+
+**反向驗證**：在 scratch 副本逐一放回舊行為，新測試都會失敗——放回 setter，4 例全失敗；放回 `setdefault`，直接匯入的兩個 `false` 案例失敗；保留內部開關，該案例失敗。
+
+**未涵蓋（交回 Supervisor）**：`modules/*/tests` 不在 `tests/` 底下，單獨執行時不會載入 `tests/conftest.py`。在相同的 `false` 環境收集 `modules/learninghub/tests`、`modules/avm/tests`、`modules/forecastops/tests`、`modules/sitescore/tests`，仍會寫入 `telemetry.json`。修正需要 repo 根層或各模組的 conftest，不在本卡 owned paths；CI 有 `CI` 變數，MLflow 會自行停用。執行這些測試時，請先在外層設定兩個旗標為 `true`。
+
+**歷次清單複核**：§2 的實證與缺件、§3 的 v1 行為、§4 的接回順序（步驟 2→3→4 的內容證明、8a 報告身分、排隊與准入分界、步驟 9 治理前置）、§5 的負責人，以及 §8 的 PG16 命令，引用的產品程式在本輪基準沒有變動，結論不變。#2225（head `1154098b8eb2`）、#2230（head `01af98579c29`）仍 OPEN；#2225 合併後，三處 v1 斷言須依 v2 重寫。
+
+**保留的失敗紀錄**：第十六輪本機收據 `c00e333e15f49922`（inventory 14 筆逾時）與 `5f053ea95e678fb2`（6 筆 setup error，本機內建 PostgreSQL 沒有 `postgis`）仍是失敗。獨立審查已核對同 SHA 的 CI：`product-db (2)` 實跑 248 筆 Intake migration，含 34 筆 inventory；`product-db (0)` 實跑 6 筆評分准入，均通過。CI 成功不改寫這兩份本機結果。
+
+**仍未完成（外部條件）**：PG16 合格標記現值未知（門檻 200）、同批來源與資料時點證明、具名獨立標記核准、正式模型放行、首版可執行回退，以及兩租戶正式報告、決策與 governance。本輪沒有讀取任何新的真實計數，**SiteScore 維持停用**。
+
+**驗證**：commit 後對最終 SHA 重跑宣告兩檔、SiteScore release、PG16 inventory、原逾時與 setup error 案例及相關回歸；收據 ID、實跑／略過數、退出碼、環境與 CI 記於 PR 留言，不寫入本檔以免自引用 SHA。
