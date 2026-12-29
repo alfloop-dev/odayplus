@@ -11,12 +11,14 @@ import contextvars
 import hashlib
 import inspect
 import json
+import math
 import os
 import subprocess
 import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -1435,23 +1437,124 @@ ROOT_REGRESSION_NODES = [
         "test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[audit]",
     )
 ]
+BASELINE_4MS_ROLLBACK_NODE = (
+    "test_baseline_4ms_rollback.py::"
+    "test_baseline_key_after_enqueue_deadline_expiry_persisted_unchanged"
+)
+TOOLING_TARGET_NODE = "tests/tooling/test_native_intake_parser_timing.py"
+NODE_REQUIRED_CALL_KINDS: dict[str, frozenset[str]] = {
+    MATRIX_NODES[0]: frozenset({"parser_admit"}),
+    MATRIX_NODES[1]: frozenset({"http"}),
+    MATRIX_NODES[2]: frozenset({"http"}),
+    BASELINE_4MS_ROLLBACK_NODE: frozenset({"parser_admit"}),
+    CONTROL_NODES[0]: frozenset(),
+    CONTROL_NODES[1]: frozenset({"parser_admit"}),
+    CONTROL_NODES[2]: frozenset({"parser_admit"}),
+    **{node: frozenset({"parser_admit"}) for node in ROOT_REGRESSION_NODES},
+}
 MATRIX_GROUP_SPECS = (
-    {"label": "tooling", "expected_calls": None, "expects_plugin_receipt": False},
-    {"label": "baseline-0ms", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
-    {"label": "candidate-0ms", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
-    {"label": "baseline-2ms", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
-    {"label": "candidate-2ms", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
-    {"label": "baseline-4ms", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
-    {"label": "candidate-4ms", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
-    {"label": "baseline-4ms-rollback", "expected_calls": 1, "expects_plugin_receipt": True},
-    {"label": "candidate-unloaded", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": False},
-    {"label": "candidate-sampler-off", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
-    {"label": "candidate-controls", "expected_calls": len(CONTROL_NODES), "expects_plugin_receipt": True},
-    {"label": "sampling-failure", "expected_calls": len(SAMPLING_FAILURE_NODES), "expects_plugin_receipt": True},
-    {"label": "root-regressions", "expected_calls": len(ROOT_REGRESSION_NODES), "expects_plugin_receipt": True},
+    {
+        "label": "tooling",
+        "variant": None,
+        "delay_ms": 0,
+        "sampler": "not_loaded",
+        "expects_plugin_receipt": False,
+        "expected_nodes": None,
+        "expected_calls": None,
+        "zero_operation_nodes": frozenset(),
+    },
+    *(
+        {
+            "label": f"{variant}-{delay}ms",
+            "variant": variant,
+            "delay_ms": delay,
+            "sampler": "live",
+            "expects_plugin_receipt": True,
+            "expected_nodes": tuple(MATRIX_NODES),
+            "expected_calls": len(MATRIX_NODES),
+            "zero_operation_nodes": frozenset(),
+        }
+        for delay in (0, 2, 4)
+        for variant in ("baseline", "candidate")
+    ),
+    {
+        "label": "baseline-4ms-rollback",
+        "variant": "baseline",
+        "delay_ms": 4,
+        "sampler": "live",
+        "expects_plugin_receipt": True,
+        "expected_nodes": (BASELINE_4MS_ROLLBACK_NODE,),
+        "expected_calls": 1,
+        "zero_operation_nodes": frozenset(),
+    },
+    {
+        "label": "candidate-unloaded",
+        "variant": "candidate",
+        "delay_ms": 0,
+        "sampler": "not_loaded",
+        "expects_plugin_receipt": False,
+        "expected_nodes": tuple(MATRIX_NODES),
+        "expected_calls": len(MATRIX_NODES),
+        "zero_operation_nodes": frozenset(),
+    },
+    {
+        "label": "candidate-sampler-off",
+        "variant": "candidate",
+        "delay_ms": 0,
+        "sampler": "off",
+        "expects_plugin_receipt": True,
+        "expected_nodes": tuple(MATRIX_NODES),
+        "expected_calls": len(MATRIX_NODES),
+        "zero_operation_nodes": frozenset(),
+    },
+    {
+        "label": "candidate-controls",
+        "variant": "candidate",
+        "delay_ms": 0,
+        "sampler": "live",
+        "expects_plugin_receipt": True,
+        "expected_nodes": tuple(CONTROL_NODES),
+        "expected_calls": len(CONTROL_NODES),
+        "zero_operation_nodes": frozenset({CONTROL_NODES[0]}),
+    },
+    {
+        "label": "sampling-failure",
+        "variant": "candidate",
+        "delay_ms": 0,
+        "sampler": "fail",
+        "expects_plugin_receipt": True,
+        "expected_nodes": tuple(SAMPLING_FAILURE_NODES),
+        "expected_calls": len(SAMPLING_FAILURE_NODES),
+        "zero_operation_nodes": frozenset(),
+    },
+    {
+        "label": "root-regressions",
+        "variant": "candidate",
+        "delay_ms": 0,
+        "sampler": "live",
+        "expects_plugin_receipt": True,
+        "expected_nodes": tuple(ROOT_REGRESSION_NODES),
+        "expected_calls": len(ROOT_REGRESSION_NODES),
+        "zero_operation_nodes": frozenset(),
+    },
 )
 SUMMARY_ORDER = [spec["label"] for spec in MATRIX_GROUP_SPECS]
 MATRIX_GROUP_BY_LABEL = {spec["label"]: spec for spec in MATRIX_GROUP_SPECS}
+
+
+def _expected_junit_classname(nodeid: str) -> str:
+    module_path = nodeid.split("::", 1)[0]
+    if module_path.endswith(".py"):
+        module_path = module_path[:-3]
+    return module_path.replace("/", ".")
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _resolve_selected_labels(labels: list[str] | tuple[str, ...] | None) -> tuple[str, list[str]]:
@@ -1460,14 +1563,25 @@ def _resolve_selected_labels(labels: list[str] | tuple[str, ...] | None) -> tupl
         return "full", list(SUMMARY_ORDER)
     unknown: list[str] = []
     seen_unknown: set[str] = set()
+    seen_valid: set[str] = set()
+    duplicates: list[str] = []
+    seen_dup: set[str] = set()
     for label in labels:
-        if label not in MATRIX_GROUP_BY_LABEL and label not in seen_unknown:
-            unknown.append(label)
-            seen_unknown.add(label)
+        if label not in MATRIX_GROUP_BY_LABEL:
+            if label not in seen_unknown:
+                unknown.append(label)
+                seen_unknown.add(label)
+        elif label in seen_valid:
+            if label not in seen_dup:
+                duplicates.append(label)
+                seen_dup.add(label)
+        else:
+            seen_valid.add(label)
     if unknown:
         raise SystemExit(f"Unknown matrix label(s): {', '.join(unknown)}")
-    label_set = set(labels)
-    selected = [label for label in SUMMARY_ORDER if label in label_set]
+    if duplicates:
+        raise SystemExit(f"Duplicate matrix label(s): {', '.join(duplicates)}")
+    selected = [label for label in SUMMARY_ORDER if label in seen_valid]
     run_scope = "full" if len(selected) == len(SUMMARY_ORDER) else "partial"
     return run_scope, selected
 
@@ -1682,28 +1796,59 @@ def _scan_forbidden_tokens(output_dir: Path) -> list[dict[str, str]]:
     return hits
 
 
+def _expected_node_refs_for_spec(spec: dict) -> dict[str, str]:
+    nodes = spec["expected_nodes"] if spec["expected_nodes"] is not None else (TOOLING_TARGET_NODE,)
+    return {hashlib.sha256(n.encode()).hexdigest(): n for n in nodes}
+
+
+def _validate_run_meta(meta: object) -> list[str]:
+    if not isinstance(meta, dict):
+        return ["meta_not_object"]
+    errors: list[str] = []
+    if meta.get("baseline_sha") != BASELINE_SHA:
+        errors.append("meta_baseline_sha_mismatch")
+    if meta.get("candidate_sha") != CANDIDATE_SHA:
+        errors.append("meta_candidate_sha_mismatch")
+    for key in ("head", "probe_sha256", "tooling_test_sha256", "rollback_harness_sha256"):
+        val = meta.get(key)
+        if not isinstance(val, str) or not val:
+            errors.append(f"meta_invalid_{key}")
+    pg_ver = meta.get("pg_server_version_num")
+    if not _is_strict_int(pg_ver) or not (160000 <= pg_ver < 170000):
+        errors.append("meta_invalid_pg_version")
+    return errors
+
+
+def _add_unique_reason(reasons: list[str], reason: str) -> None:
+    if reason not in reasons:
+        reasons.append(reason)
+
+
 def summarize_matrix_run(
     output_dir: Path,
     expected_labels: list[str] | tuple[str, ...] | None = None,
 ) -> dict:
     """Create strictly allowlisted deidentified-summary.json and audit completeness/tokens."""
     meta = json.loads((output_dir / "run-meta.json").read_text(encoding="utf-8"))
+    meta_errors = _validate_run_meta(meta)
     if expected_labels is not None:
         run_scope, selected_labels = _resolve_selected_labels(expected_labels)
     else:
-        raw_selected = meta.get("selected_labels")
+        raw_selected = meta.get("selected_labels") if isinstance(meta, dict) else None
         if raw_selected is None:
             selected_labels = list(SUMMARY_ORDER)
         else:
             if (
                 not isinstance(raw_selected, list)
                 or not raw_selected
-                or not all(isinstance(x, str) for x in raw_selected)
+                or not all(isinstance(x, str) and x for x in raw_selected)
             ):
                 raise SystemExit("Invalid selected_labels in run-meta.json")
             _, selected_labels = _resolve_selected_labels(raw_selected)
-        raw_scope = meta.get("run_scope")
+        raw_scope = meta.get("run_scope") if isinstance(meta, dict) else None
         if raw_scope == "full":
+            if raw_selected is not None and set(selected_labels) != set(SUMMARY_ORDER):
+                raise SystemExit("run_scope='full' requires all matrix labels in selected_labels")
             run_scope = "full"
             selected_labels = list(SUMMARY_ORDER)
         elif raw_scope in (None, "partial"):
@@ -1713,54 +1858,117 @@ def summarize_matrix_run(
 
     runs = []
     missing_labels: list[str] = []
+    actual_label_counts: Counter[str] = Counter()
+    identity_mismatch_labels: list[str] = []
     budget_violations = 0
     boundary_violations = 0
     sampler_stop_failures = 0
+    valid_junit_outcomes = {"passed", "failure", "setup_error", "skipped"}
+    valid_phases = {"setup", "call", "teardown"}
+    valid_phase_outcomes = {"passed", "failed", "skipped"}
+    valid_op_kinds = {"parser_admit", "http"}
 
-    for label in selected_labels:
-        spec = MATRIX_GROUP_BY_LABEL[label]
+    for declared_label in selected_labels:
+        spec = MATRIX_GROUP_BY_LABEL[declared_label]
         expected_calls = spec["expected_calls"]
+        expected_nodes = spec["expected_nodes"]
+        expected_node_refs = _expected_node_refs_for_spec(spec)
+        expected_source = (
+            BASELINE_SHA
+            if spec["variant"] == "baseline"
+            else (CANDIDATE_SHA if spec["variant"] == "candidate" else meta.get("head"))
+        )
         expects_plugin_receipt = spec["expects_plugin_receipt"]
-        exit_json = output_dir / f"{label}-exit.json"
+        zero_operation_nodes = spec["zero_operation_nodes"]
+        exit_json = output_dir / f"{declared_label}-exit.json"
         if not exit_json.exists():
-            missing_labels.append(label)
+            missing_labels.append(declared_label)
             continue
-        raw = json.loads(exit_json.read_text(encoding="utf-8"))
+
+        reasons: list[str] = []
+        identity_mismatch = False
+        try:
+            raw = json.loads(exit_json.read_text(encoding="utf-8"))
+        except Exception:
+            raw = None
+        if not isinstance(raw, dict):
+            raw = {}
+            _add_unique_reason(reasons, "malformed_exit_record")
+            identity_mismatch = True
+
+        actual_label = raw.get("label")
+        if isinstance(actual_label, str):
+            actual_label_counts[actual_label] += 1
+        if actual_label != declared_label:
+            _add_unique_reason(reasons, f"label_mismatch:{actual_label}!={declared_label}")
+            identity_mismatch = True
+        if raw.get("source") != expected_source:
+            _add_unique_reason(reasons, "source_mismatch")
+            identity_mismatch = True
+        if raw.get("head") != meta.get("head"):
+            _add_unique_reason(reasons, "head_mismatch")
+            identity_mismatch = True
+        if raw.get("probe_sha256") != meta.get("probe_sha256"):
+            _add_unique_reason(reasons, "probe_sha_mismatch")
+            identity_mismatch = True
+        if declared_label == "tooling" and raw.get("tooling_test_sha256") != meta.get("tooling_test_sha256"):
+            _add_unique_reason(reasons, "tooling_test_sha_mismatch")
+            identity_mismatch = True
+        raw_delay = raw.get("delay_ms")
+        if not _is_finite_number(raw_delay) or float(raw_delay) != float(spec["delay_ms"]):
+            _add_unique_reason(reasons, "delay_mismatch")
+            identity_mismatch = True
+        if raw.get("sampler") != spec["sampler"]:
+            _add_unique_reason(reasons, "sampler_mismatch")
+            identity_mismatch = True
+        if raw.get("node_refs") != expected_node_refs:
+            _add_unique_reason(reasons, "node_refs_mismatch")
+            identity_mismatch = True
+
+        exit_code = raw.get("exit_code")
         counts = raw.get("counts")
+        raw_cases = raw.get("cases")
+        load_before = raw.get("load_before")
+        load_after = raw.get("load_after")
         rec = {
-            "label": raw["label"],
-            "source": raw["source"],
-            "probe_sha256": raw["probe_sha256"],
+            "label": declared_label,
+            "declared_label": declared_label,
+            "actual_label": actual_label,
+            "source": raw.get("source"),
+            "head": raw.get("head"),
+            "probe_sha256": raw.get("probe_sha256"),
             "tooling_test_sha256": raw.get("tooling_test_sha256"),
-            "delay_ms": raw["delay_ms"],
-            "sampler": raw["sampler"],
-            "exit_code": raw["exit_code"],
-            "elapsed_seconds": raw["elapsed_seconds"],
+            "delay_ms": raw_delay,
+            "sampler": raw.get("sampler"),
+            "exit_code": exit_code,
+            "elapsed_seconds": raw.get("elapsed_seconds"),
             "waited_for_quiet_seconds": raw.get("waited_for_quiet_seconds", 0.0),
-            "host_cpu_busy_percent": raw["host_cpu_busy_percent"],
-            "cpu_pressure_some_percent": raw["cpu_pressure_some_percent"],
-            "load_before": [round(x, 2) for x in raw["load_before"]],
-            "load_after": [round(x, 2) for x in raw["load_after"]],
-            "counts": counts,
+            "host_cpu_busy_percent": raw.get("host_cpu_busy_percent"),
+            "cpu_pressure_some_percent": raw.get("cpu_pressure_some_percent"),
+            "load_before": [round(x, 2) for x in load_before] if isinstance(load_before, list) else None,
+            "load_after": [round(x, 2) for x in load_after] if isinstance(load_after, list) else None,
+            "counts": counts if isinstance(counts, dict) else None,
             "test_exit": {
-                "exit_code": raw["exit_code"],
+                "exit_code": exit_code,
                 "status": (
                     "passed"
-                    if raw["exit_code"] == 0
-                    else ("timeout" if raw["exit_code"] is None else "nonzero")
+                    if exit_code == 0 and not isinstance(exit_code, bool)
+                    else ("timeout" if exit_code is None else "nonzero")
                 ),
-                "passed": counts.get("passed") if counts is not None else None,
-                "failed": counts.get("failure") if counts is not None else None,
-                "setup_error": counts.get("setup_error") if counts is not None else None,
-                "skipped": counts.get("skipped") if counts is not None else None,
+                "passed": counts.get("passed") if isinstance(counts, dict) else None,
+                "failed": counts.get("failure") if isinstance(counts, dict) else None,
+                "setup_error": counts.get("setup_error") if isinstance(counts, dict) else None,
+                "skipped": counts.get("skipped") if isinstance(counts, dict) else None,
             },
             "cases": [
                 {
-                    "name": c["name"],
-                    "outcome": c["outcome"],
+                    "classname": c.get("classname"),
+                    "name": c.get("name"),
+                    "outcome": c.get("outcome"),
                     "properties": _filter_allowlisted_properties(c.get("properties") or {}),
                 }
-                for c in raw.get("cases", [])
+                for c in (raw_cases if isinstance(raw_cases, list) else [])
+                if isinstance(c, dict)
             ],
             "operations": [],
             "session": None,
@@ -1770,186 +1978,475 @@ def summarize_matrix_run(
             "sampler_errors": [],
         }
 
-        receipt_path = output_dir / f"{label}.jsonl"
-        receipt_present = receipt_path.exists()
-        if receipt_present:
-            rows = [json.loads(line) for line in receipt_path.read_text(encoding="utf-8").splitlines()]
-            rec["receipt_sha256"] = _file_sha256(receipt_path)
-            rec["session"] = next((r for r in reversed(rows) if r.get("type") == "session"), None)
-            rec["sampler_attempts"] = sum(r["sampler"]["attempts"] for r in rows if r["type"] == "test")
-            rec["sampler_stopped"] = [r["sampler"]["stopped"] for r in rows if r["type"] == "test"]
-            sampler_stop_failures += sum(not s for s in rec["sampler_stopped"])
-            rec["sampler_errors"] = [e for r in rows if r["type"] == "test" for e in r["sampler"]["errors"]]
-            node_refs = raw.get("node_refs", {})
-            for r in rows:
-                if r["type"] != "test":
+        if exit_code is None:
+            _add_unique_reason(reasons, "process_timeout")
+        elif not _is_strict_int(exit_code):
+            _add_unique_reason(reasons, "invalid_exit_code")
+        elif exit_code not in (0, 1):
+            _add_unique_reason(reasons, f"abnormal_exit_code:{exit_code}")
+
+        recomputed_counts = {"passed": 0, "failure": 0, "setup_error": 0, "skipped": 0}
+        valid_cases: list[dict] = []
+        if not isinstance(counts, dict):
+            _add_unique_reason(reasons, "missing_junit_counts")
+        if not isinstance(raw_cases, list):
+            _add_unique_reason(reasons, "missing_junit_cases")
+        else:
+            for case in raw_cases:
+                if not isinstance(case, dict) or case.get("outcome") not in valid_junit_outcomes:
+                    _add_unique_reason(reasons, "malformed_junit_case")
                     continue
-                node = node_refs.get(r["node_ref"], r["node_ref"]).split("::")[-1]
-                for op in r["operations"]:
-                    if op["phase"] != "call":
+                valid_cases.append(case)
+                recomputed_counts[case["outcome"]] += 1
+            if isinstance(counts, dict) and (
+                set(counts.keys()) != set(recomputed_counts.keys())
+                or any(
+                    not _is_strict_int(counts.get(k)) or counts.get(k) != recomputed_counts[k]
+                    for k in recomputed_counts
+                )
+            ):
+                _add_unique_reason(reasons, "junit_counts_mismatch")
+
+        junit_key_to_ref: dict[tuple[str, str], str] = {}
+        junit_outcome_by_ref: dict[str, str] = {}
+        junit_identity_clean = False
+        if expected_nodes is not None and isinstance(raw_cases, list):
+            expected_key_counts: Counter[tuple[str, str]] = Counter()
+            for nodeid in expected_nodes:
+                key = (_expected_junit_classname(nodeid), nodeid.split("::", 1)[-1])
+                expected_key_counts[key] += 1
+                junit_key_to_ref[key] = hashlib.sha256(nodeid.encode()).hexdigest()
+            missing_classname = any(
+                not isinstance(c.get("classname"), str) or not c.get("classname")
+                for c in valid_cases
+            )
+            if missing_classname:
+                _add_unique_reason(reasons, "missing_junit_classname")
+                expected_names = Counter(name for _, name in expected_key_counts)
+                actual_names = Counter(c.get("name") for c in valid_cases)
+                if any(cnt > 1 for cnt in actual_names.values()):
+                    _add_unique_reason(reasons, "junit_duplicate_nodes")
+                if set(expected_names) - set(actual_names):
+                    _add_unique_reason(reasons, "junit_missing_expected_nodes")
+                if set(actual_names) - set(expected_names):
+                    _add_unique_reason(reasons, "junit_unexpected_nodes")
+            else:
+                actual_key_counts = Counter((c["classname"], c.get("name")) for c in valid_cases)
+                if any(cnt > 1 for cnt in actual_key_counts.values()):
+                    _add_unique_reason(reasons, "junit_duplicate_nodes")
+                if set(expected_key_counts) - set(actual_key_counts):
+                    _add_unique_reason(reasons, "junit_missing_expected_nodes")
+                if set(actual_key_counts) - set(expected_key_counts):
+                    _add_unique_reason(reasons, "junit_unexpected_nodes")
+                if actual_key_counts == expected_key_counts:
+                    junit_identity_clean = True
+                    for c in valid_cases:
+                        ref = junit_key_to_ref[(c["classname"], c["name"])]
+                        junit_outcome_by_ref[ref] = c["outcome"]
+        elif declared_label == "tooling" and isinstance(raw_cases, list) and recomputed_counts["setup_error"] == 0:
+            tooling_keys = Counter((c.get("classname"), c.get("name")) for c in valid_cases)
+            if any(cnt > 1 for cnt in tooling_keys.values()):
+                _add_unique_reason(reasons, "junit_duplicate_nodes")
+
+        receipt_path = output_dir / f"{declared_label}.jsonl"
+        receipt_present = receipt_path.exists()
+        rows: list[dict] = []
+        session_rows: list[dict] = []
+        phase_rows: list[dict] = []
+        test_rows: list[dict] = []
+        recomputed_phase_counts: Counter[str] = Counter()
+        call_outcome_by_ref: dict[str, str] = {}
+        empty_operation_nodes: list[str] = []
+
+        if not expects_plugin_receipt:
+            if receipt_present:
+                _add_unique_reason(reasons, "unexpected_probe_receipt")
+        else:
+            if not receipt_present:
+                _add_unique_reason(reasons, "missing_probe_receipt")
+            else:
+                rec["receipt_sha256"] = _file_sha256(receipt_path)
+                parse_failed = False
+                for line in receipt_path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
                         continue
-                    waits: dict[str, int] = {}
-                    for q in op["queries"]:
-                        st = q["wait"]["status"]
-                        waits[st] = waits.get(st, 0) + 1
-                    budgets = []
-                    for b in op.get("budgets") or []:
-                        ext = b["monotonic_deadline_ms"] - b["initial_monotonic_deadline_ms"]
-                        bounds = [
-                            b["initial_monotonic_deadline_ms"] - b["init_end_ms"],
-                            b["initial_monotonic_deadline_ms"] - b["init_start_ms"],
-                        ]
-                        if abs(ext) > 0.001 or bounds[1] < 749.999 or bounds[0] > 750.001:
-                            budget_violations += 1
-                        budgets.append({
-                            "class": b["class"],
-                            "init_start_ms": round(b["init_start_ms"], 3),
-                            "init_end_ms": round(b["init_end_ms"], 3),
-                            "initial_monotonic_deadline_ms": round(b["initial_monotonic_deadline_ms"], 3),
-                            "monotonic_deadline_ms": round(b["monotonic_deadline_ms"], 3),
-                            "sql_deadline_shortened_ms": (
-                                round(b["sql_deadline_shortened_ms"], 3)
-                                if b["sql_deadline_shortened_ms"] is not None
-                                else None
-                            ),
-                            "root_ms_bounds": [round(bounds[0], 3), round(bounds[1], 3)],
-                            "extended_ms": round(ext, 3),
-                        })
+                    try:
+                        parsed = json.loads(line)
+                    except Exception:
+                        parse_failed = True
+                        break
+                    if not isinstance(parsed, dict):
+                        parse_failed = True
+                        break
+                    rows.append(parsed)
+                if parse_failed:
+                    _add_unique_reason(reasons, "malformed_probe_receipt")
+                for row in rows:
+                    row_type = row.get("type")
+                    if row_type == "session":
+                        session_rows.append(row)
+                    elif row_type == "phase":
+                        phase_rows.append(row)
+                    elif row_type == "test":
+                        test_rows.append(row)
+                    else:
+                        _add_unique_reason(reasons, "unknown_receipt_record_type")
+
+                if len(session_rows) == 0:
+                    _add_unique_reason(reasons, "missing_session_record")
+                elif len(session_rows) > 1:
+                    _add_unique_reason(reasons, "duplicate_session_record")
+                else:
+                    rec["session"] = session_rows[0]
+                if rows and rows[-1].get("type") != "session":
+                    _add_unique_reason(reasons, "session_not_last_record")
+
+                # Validate phase records and cross-check against session.phase_counts and JUnit.
+                valid_phase_rows: list[dict] = []
+                for prow in phase_rows:
+                    p_ref = prow.get("node_ref")
+                    p_phase = prow.get("phase")
+                    p_outcome = prow.get("outcome")
                     if (
-                        op.get("budgets")
-                        and op.get("end_ms") is not None
-                        and op.get("root_remaining_end_ms") is not None
+                        not isinstance(p_ref, str)
+                        or not p_ref
+                        or p_phase not in valid_phases
+                        or p_outcome not in valid_phase_outcomes
                     ):
-                        md = op["budgets"][0]["monotonic_deadline_ms"]
-                        if abs((op["end_ms"] + op["root_remaining_end_ms"]) - md) > 0.01:
-                            boundary_violations += 1
-                    stages = []
-                    for t in op["stages"]:
+                        _add_unique_reason(reasons, "malformed_phase_record")
+                        continue
+                    valid_phase_rows.append(prow)
+                    recomputed_phase_counts[f"{p_phase}:{p_outcome}"] += 1
+
+                if rec["session"] is not None:
+                    session_phase_counts = rec["session"].get("phase_counts")
+                    if (
+                        not isinstance(session_phase_counts, dict)
+                        or dict(recomputed_phase_counts) != session_phase_counts
+                    ):
+                        _add_unique_reason(reasons, "phase_counts_mismatch")
+
+                phase_node_refs = {r["node_ref"] for r in valid_phase_rows}
+                if phase_node_refs - set(expected_node_refs):
+                    _add_unique_reason(reasons, "unexpected_phase_nodes")
+                if set(expected_node_refs) - phase_node_refs:
+                    _add_unique_reason(reasons, "missing_phase_nodes")
+                phase_pair_counts = Counter((r["node_ref"], r["phase"]) for r in valid_phase_rows)
+                if any(cnt > 1 for cnt in phase_pair_counts.values()):
+                    _add_unique_reason(reasons, "duplicate_node_phase")
+
+                phases_by_ref: dict[str, dict[str, str]] = {}
+                for r in valid_phase_rows:
+                    phases_by_ref.setdefault(r["node_ref"], {})[r["phase"]] = r["outcome"]
+                for ref in expected_node_refs:
+                    p_map = phases_by_ref.get(ref, {})
+                    if "setup" not in p_map or "teardown" not in p_map:
+                        _add_unique_reason(reasons, "missing_node_phase")
+                    elif p_map["setup"] == "passed" and "call" not in p_map:
+                        _add_unique_reason(reasons, "missing_node_phase")
+                    if "call" in p_map:
+                        call_outcome_by_ref[ref] = p_map["call"]
+
+                if isinstance(counts, dict):
+                    if (
+                        recomputed_phase_counts.get("call:passed", 0) != counts.get("passed", 0)
+                        or recomputed_phase_counts.get("call:failed", 0) != counts.get("failure", 0)
+                        or (
+                            recomputed_phase_counts.get("setup:failed", 0)
+                            + recomputed_phase_counts.get("teardown:failed", 0)
+                        )
+                        != counts.get("setup_error", 0)
+                        or (
+                            recomputed_phase_counts.get("setup:skipped", 0)
+                            + recomputed_phase_counts.get("call:skipped", 0)
+                        )
+                        != counts.get("skipped", 0)
+                    ):
+                        _add_unique_reason(reasons, "junit_phase_counts_mismatch")
+
+                if junit_identity_clean:
+                    phase_to_junit = {"passed": "passed", "failed": "failure", "skipped": "skipped"}
+                    for ref, p_call_outcome in call_outcome_by_ref.items():
+                        if junit_outcome_by_ref.get(ref) != phase_to_junit[p_call_outcome]:
+                            _add_unique_reason(reasons, "junit_phase_outcome_mismatch")
+
+                # Validate every test record (node_ref uniqueness, settings, sampler, operations).
+                test_ref_counts: Counter[str] = Counter()
+                for r in test_rows:
+                    t_ref = r.get("node_ref")
+                    if not isinstance(t_ref, str) or not t_ref:
+                        _add_unique_reason(reasons, "malformed_test_record")
+                        continue
+                    test_ref_counts[t_ref] += 1
+
+                    settings = r.get("settings")
+                    if not isinstance(settings, dict):
+                        _add_unique_reason(reasons, "missing_receipt_settings")
+                    else:
+                        s_delay = settings.get("delay_ms")
+                        if not _is_finite_number(s_delay) or float(s_delay) != float(spec["delay_ms"]):
+                            _add_unique_reason(reasons, "receipt_delay_mismatch")
+                        if settings.get("sampler") != spec["sampler"]:
+                            _add_unique_reason(reasons, "receipt_sampler_mismatch")
+                        s_sample = settings.get("sample_ms")
+                        if not _is_finite_number(s_sample) or not (1 <= float(s_sample) <= 1000):
+                            _add_unique_reason(reasons, "receipt_sample_ms_invalid")
+
+                    sampler_obj = r.get("sampler")
+                    if not isinstance(sampler_obj, dict):
+                        _add_unique_reason(reasons, "missing_sampler_record")
+                        rec["sampler_stopped"].append(False)
+                        sampler_stop_failures += 1
+                    else:
+                        if sampler_obj.get("mode") != spec["sampler"]:
+                            _add_unique_reason(reasons, "receipt_sampler_mode_mismatch")
+                        attempts = sampler_obj.get("attempts")
+                        errors = sampler_obj.get("errors")
+                        stopped = sampler_obj.get("stopped")
+                        if not _is_strict_int(attempts) or attempts < 0 or not isinstance(errors, list):
+                            _add_unique_reason(reasons, "malformed_sampler_record")
+                        else:
+                            rec["sampler_attempts"] += attempts
+                            rec["sampler_errors"].extend(errors)
+                            if spec["sampler"] == "off" and (attempts != 0 or errors):
+                                _add_unique_reason(reasons, "sampler_off_activity")
+                        stopped_ok = stopped is True
+                        rec["sampler_stopped"].append(stopped_ok)
+                        if not stopped_ok:
+                            sampler_stop_failures += 1
+                            _add_unique_reason(reasons, "sampler_stop_failure")
+
+                    raw_ops = r.get("operations")
+                    if not isinstance(raw_ops, list):
+                        _add_unique_reason(reasons, "malformed_operation_record")
+                        continue
+                    seen_op_ids: set[int] = set()
+                    valid_ops: list[dict] = []
+                    for op in raw_ops:
+                        if not isinstance(op, dict):
+                            _add_unique_reason(reasons, "malformed_operation_record")
+                            continue
+                        op_id = op.get("id")
+                        op_parent = op.get("parent")
+                        op_phase = op.get("phase")
+                        op_kind = op.get("kind")
+                        if (
+                            not _is_strict_int(op_id)
+                            or op_id <= 0
+                            or op_id in seen_op_ids
+                            or (op_parent is not None and op_parent not in seen_op_ids)
+                            or op_phase not in valid_phases
+                            or op_kind not in valid_op_kinds
+                        ):
+                            _add_unique_reason(reasons, "malformed_operation_record")
+                            continue
+                        seen_op_ids.add(op_id)
+                        valid_ops.append(op)
+
+                    nodeid = expected_node_refs.get(t_ref)
+                    node = (nodeid or t_ref).split("::")[-1]
+                    call_ops = [op for op in valid_ops if op["phase"] == "call"]
+                    if (
+                        nodeid is not None
+                        and nodeid not in zero_operation_nodes
+                        and call_outcome_by_ref.get(t_ref) in {"passed", "failed"}
+                    ):
+                        if not call_ops:
+                            _add_unique_reason(reasons, f"empty_call_operations:{node}")
+                            empty_operation_nodes.append(nodeid)
+                        else:
+                            required_kinds = NODE_REQUIRED_CALL_KINDS.get(nodeid, frozenset())
+                            observed_kinds = {op["kind"] for op in call_ops}
+                            if required_kinds and not required_kinds.issubset(observed_kinds):
+                                _add_unique_reason(reasons, f"missing_expected_operation_kind:{node}")
+
+                    for op in call_ops:
+                        waits: dict[str, int] = {}
+                        for q in op["queries"]:
+                            st = q["wait"]["status"]
+                            waits[st] = waits.get(st, 0) + 1
+                        budgets = []
+                        for b in op.get("budgets") or []:
+                            ext = b["monotonic_deadline_ms"] - b["initial_monotonic_deadline_ms"]
+                            bounds = [
+                                b["initial_monotonic_deadline_ms"] - b["init_end_ms"],
+                                b["initial_monotonic_deadline_ms"] - b["init_start_ms"],
+                            ]
+                            if abs(ext) > 0.001 or bounds[1] < 749.999 or bounds[0] > 750.001:
+                                budget_violations += 1
+                            budgets.append({
+                                "class": b["class"],
+                                "init_start_ms": round(b["init_start_ms"], 3),
+                                "init_end_ms": round(b["init_end_ms"], 3),
+                                "initial_monotonic_deadline_ms": round(b["initial_monotonic_deadline_ms"], 3),
+                                "monotonic_deadline_ms": round(b["monotonic_deadline_ms"], 3),
+                                "sql_deadline_shortened_ms": (
+                                    round(b["sql_deadline_shortened_ms"], 3)
+                                    if b["sql_deadline_shortened_ms"] is not None
+                                    else None
+                                ),
+                                "root_ms_bounds": [round(bounds[0], 3), round(bounds[1], 3)],
+                                "extended_ms": round(ext, 3),
+                            })
                         if (
                             op.get("budgets")
-                            and t.get("end_ms") is not None
-                            and t.get("root_remaining_end_ms") is not None
+                            and op.get("end_ms") is not None
+                            and op.get("root_remaining_end_ms") is not None
                         ):
                             md = op["budgets"][0]["monotonic_deadline_ms"]
-                            if abs((t["end_ms"] + t["root_remaining_end_ms"]) - md) > 0.01:
+                            if abs((op["end_ms"] + op["root_remaining_end_ms"]) - md) > 0.01:
                                 boundary_violations += 1
-                        stages.append({
-                            "id": t["id"],
-                            "parent": t["parent"],
-                            "name": t["name"],
-                            "sql_count": t["sql_count"],
-                            "incomplete_sql_count": t["incomplete_sql_count"],
-                            "deadline_sql_count": t["deadline_sql_count"],
-                            "injected_ms": round(t["injected_ms"], 2),
-                            "execute_ms": round(t["execute_ms"], 2),
-                            "observer_ms": round(t["observer_ms"], 2),
+                        stages = []
+                        for t in op["stages"]:
+                            if (
+                                op.get("budgets")
+                                and t.get("end_ms") is not None
+                                and t.get("root_remaining_end_ms") is not None
+                            ):
+                                md = op["budgets"][0]["monotonic_deadline_ms"]
+                                if abs((t["end_ms"] + t["root_remaining_end_ms"]) - md) > 0.01:
+                                    boundary_violations += 1
+                            stages.append({
+                                "id": t["id"],
+                                "parent": t["parent"],
+                                "name": t["name"],
+                                "sql_count": t["sql_count"],
+                                "incomplete_sql_count": t["incomplete_sql_count"],
+                                "deadline_sql_count": t["deadline_sql_count"],
+                                "injected_ms": round(t["injected_ms"], 2),
+                                "execute_ms": round(t["execute_ms"], 2),
+                                "observer_ms": round(t["observer_ms"], 2),
+                                "total_ms": (
+                                    round(t["end_ms"] - t["start_ms"], 2) if t["end_ms"] is not None else None
+                                ),
+                                "root_remaining_end_ms": (
+                                    round(t["root_remaining_end_ms"], 2)
+                                    if t.get("root_remaining_end_ms") is not None
+                                    else None
+                                ),
+                                "error": t["error"],
+                            })
+                        longest = max(
+                            (
+                                {
+                                    "execute_ms": round(q["execute_ms"], 2),
+                                    "wait": q["wait"]["status"],
+                                    "lock_wait_ms": None,
+                                    "error": q["error"],
+                                }
+                                for q in op["queries"]
+                                if q["execute_ms"] is not None
+                            ),
+                            key=lambda x: x["execute_ms"],
+                            default=None,
+                        )
+                        rec["operations"].append({
+                            "node_ref": t_ref,
+                            "node": node,
+                            "operation_id": op["id"],
+                            "kind": op["kind"],
+                            "sql_count": op["sql_count"],
+                            "incomplete_sql_count": op["incomplete_sql_count"],
+                            "deadline_sql_count": op["deadline_sql_count"],
+                            "injected_ms": round(op["injected_ms"], 2),
+                            "execute_ms": round(op["execute_ms"], 2),
+                            "observer_ms": round(op["observer_ms"], 2),
                             "total_ms": (
-                                round(t["end_ms"] - t["start_ms"], 2) if t["end_ms"] is not None else None
+                                round(op["end_ms"] - op["start_ms"], 2) if op["end_ms"] is not None else None
                             ),
                             "root_remaining_end_ms": (
-                                round(t["root_remaining_end_ms"], 2)
-                                if t.get("root_remaining_end_ms") is not None
+                                round(op["root_remaining_end_ms"], 2)
+                                if op.get("root_remaining_end_ms") is not None
                                 else None
                             ),
-                            "error": t["error"],
+                            "parser_enqueue_attempted": op["parser_enqueue_attempted"],
+                            "parser_enqueue_completed": op["parser_enqueue_completed"],
+                            "error": op["error"],
+                            "wait_counts": waits,
+                            "query_errors": [q["error"] for q in op["queries"] if q["error"]],
+                            "longest_execute": longest,
+                            "budgets": budgets,
+                            "stages": stages,
                         })
-                    longest = max(
-                        (
-                            {
-                                "execute_ms": round(q["execute_ms"], 2),
-                                "wait": q["wait"]["status"],
-                                "lock_wait_ms": None,
-                                "error": q["error"],
-                            }
-                            for q in op["queries"]
-                            if q["execute_ms"] is not None
-                        ),
-                        key=lambda x: x["execute_ms"],
-                        default=None,
-                    )
-                    rec["operations"].append({
-                        "node": node,
-                        "kind": op["kind"],
-                        "sql_count": op["sql_count"],
-                        "incomplete_sql_count": op["incomplete_sql_count"],
-                        "deadline_sql_count": op["deadline_sql_count"],
-                        "injected_ms": round(op["injected_ms"], 2),
-                        "execute_ms": round(op["execute_ms"], 2),
-                        "observer_ms": round(op["observer_ms"], 2),
-                        "total_ms": (
-                            round(op["end_ms"] - op["start_ms"], 2) if op["end_ms"] is not None else None
-                        ),
-                        "root_remaining_end_ms": (
-                            round(op["root_remaining_end_ms"], 2)
-                            if op.get("root_remaining_end_ms") is not None
-                            else None
-                        ),
-                        "parser_enqueue_attempted": op["parser_enqueue_attempted"],
-                        "parser_enqueue_completed": op["parser_enqueue_completed"],
-                        "error": op["error"],
-                        "wait_counts": waits,
-                        "query_errors": [q["error"] for q in op["queries"] if q["error"]],
-                        "longest_execute": longest,
-                        "budgets": budgets,
-                        "stages": stages,
-                    })
+
+                if any(cnt > 1 for cnt in test_ref_counts.values()):
+                    _add_unique_reason(reasons, "duplicate_test_nodes")
+                if set(test_ref_counts) - set(expected_node_refs):
+                    _add_unique_reason(reasons, "unexpected_test_nodes")
+                if set(expected_node_refs) - set(test_ref_counts):
+                    _add_unique_reason(reasons, "missing_test_nodes")
 
         session_exit_matches_process = (
             rec["session"] is not None
-            and rec["session"].get("exitstatus") == raw["exit_code"]
+            and _is_strict_int(rec["session"].get("exitstatus"))
+            and rec["session"].get("exitstatus") == exit_code
         )
+        if expects_plugin_receipt and rec["session"] is not None and not session_exit_matches_process:
+            _add_unique_reason(reasons, "session_exit_mismatch")
+
         if expects_plugin_receipt and rec["session"] is not None:
-            phase_counts = rec["session"].get("phase_counts") or {}
-            effective_calls = int(phase_counts.get("call:passed", 0)) + int(phase_counts.get("call:failed", 0))
-            setup_errors = int(phase_counts.get("setup:failed", 0))
-            teardown_errors = int(phase_counts.get("teardown:failed", 0))
-            skipped = max(
-                int(phase_counts.get("setup:skipped", 0)) + int(phase_counts.get("call:skipped", 0)),
-                int((counts or {}).get("skipped", 0)),
+            effective_calls = (
+                int(recomputed_phase_counts.get("call:passed", 0))
+                + int(recomputed_phase_counts.get("call:failed", 0))
             )
-        elif counts is not None:
-            effective_calls = int(counts.get("passed", 0)) + int(counts.get("failure", 0))
-            setup_errors = int(counts.get("setup_error", 0))
+            setup_errors = int(recomputed_phase_counts.get("setup:failed", 0))
+            teardown_errors = int(recomputed_phase_counts.get("teardown:failed", 0))
+            skipped = max(
+                int(recomputed_phase_counts.get("setup:skipped", 0))
+                + int(recomputed_phase_counts.get("call:skipped", 0)),
+                int((counts or {}).get("skipped", 0)) if isinstance(counts, dict) else 0,
+            )
+        elif isinstance(counts, dict):
+            effective_calls = int(counts.get("passed", 0) or 0) + int(counts.get("failure", 0) or 0)
+            setup_errors = int(counts.get("setup_error", 0) or 0)
             teardown_errors = 0
-            skipped = int(counts.get("skipped", 0))
+            skipped = int(counts.get("skipped", 0) or 0)
         else:
             effective_calls = 0
             setup_errors = 0
             teardown_errors = 0
             skipped = 0
 
-        reasons: list[str] = []
-        if raw["exit_code"] is None:
-            reasons.append("process_timeout")
-        if counts is None:
-            reasons.append("missing_junit_counts")
-        if expects_plugin_receipt:
-            if not receipt_present:
-                reasons.append("missing_probe_receipt")
-            elif rec["session"] is None:
-                reasons.append("missing_session_record")
-            elif not session_exit_matches_process:
-                reasons.append("session_exit_mismatch")
-            if (not all(rec["sampler_stopped"])) or (not rec["sampler_stopped"] and effective_calls > 0):
-                reasons.append("sampler_stop_failure")
+        if isinstance(counts, dict) and exit_code in (0, 1):
+            has_failure = (
+                (counts.get("failure", 0) or 0) > 0
+                or (counts.get("setup_error", 0) or 0) > 0
+                or teardown_errors > 0
+            )
+            if exit_code == 0 and has_failure:
+                _add_unique_reason(reasons, "exit_code_junit_mismatch")
+            elif exit_code == 1 and not has_failure:
+                _add_unique_reason(reasons, "nonzero_exit_without_test_failure")
+
+        if expects_plugin_receipt and not rec["sampler_stopped"] and effective_calls > 0:
+            _add_unique_reason(reasons, "sampler_stop_failure")
+
+        if teardown_errors > 0:
+            _add_unique_reason(reasons, f"teardown_errors:{teardown_errors}")
+
         if expected_calls is not None:
             if effective_calls == 0 and setup_errors > 0:
-                reasons.append("all_setup_errors")
+                _add_unique_reason(reasons, "all_setup_errors")
             elif effective_calls < expected_calls:
-                reasons.append(f"partial_calls:{effective_calls}/{expected_calls}")
+                _add_unique_reason(reasons, f"partial_calls:{effective_calls}/{expected_calls}")
+            elif effective_calls > expected_calls:
+                _add_unique_reason(reasons, f"excess_calls:{effective_calls}/{expected_calls}")
             if setup_errors > 0 and "all_setup_errors" not in reasons:
-                reasons.append(f"setup_errors:{setup_errors}")
+                _add_unique_reason(reasons, f"setup_errors:{setup_errors}")
             if skipped > 0:
-                reasons.append(f"skipped_cases:{skipped}")
+                _add_unique_reason(reasons, f"skipped_cases:{skipped}")
         else:
             if effective_calls == 0 and setup_errors > 0:
-                reasons.append("all_setup_errors")
+                _add_unique_reason(reasons, "all_setup_errors")
             elif effective_calls == 0:
-                reasons.append("no_effective_calls")
+                _add_unique_reason(reasons, "no_effective_calls")
             if setup_errors > 0 and "all_setup_errors" not in reasons:
-                reasons.append(f"setup_errors:{setup_errors}")
+                _add_unique_reason(reasons, f"setup_errors:{setup_errors}")
             if skipped > 0:
-                reasons.append(f"skipped_cases:{skipped}")
+                _add_unique_reason(reasons, f"skipped_cases:{skipped}")
+
+        if identity_mismatch:
+            identity_mismatch_labels.append(declared_label)
 
         rec["sampling"] = {
             "expected_calls": expected_calls,
@@ -1961,43 +2458,72 @@ def summarize_matrix_run(
             "receipt_present": receipt_present,
             "session_exit_matches_process": session_exit_matches_process if expects_plugin_receipt else None,
             "call_operations": len(rec["operations"]),
+            "empty_operation_nodes": empty_operation_nodes,
             "complete": len(reasons) == 0,
             "reasons": reasons,
         }
         runs.append(rec)
 
-    executed_labels = [r["label"] for r in runs]
+    duplicate_labels = sorted(label for label, count in actual_label_counts.items() if count > 1)
+    if duplicate_labels:
+        dup_set = set(duplicate_labels)
+        for rec in runs:
+            actual_label = rec["actual_label"]
+            if actual_label in dup_set:
+                _add_unique_reason(rec["sampling"]["reasons"], f"duplicate_actual_label:{actual_label}")
+                rec["sampling"]["complete"] = False
+                if rec["declared_label"] not in identity_mismatch_labels:
+                    identity_mismatch_labels.append(rec["declared_label"])
+
+    executed_labels = [r["declared_label"] for r in runs]
     unselected_matrix_labels = [label for label in SUMMARY_ORDER if label not in selected_labels]
-    incomplete_labels = [r["label"] for r in runs if not r["sampling"]["complete"]]
+    incomplete_labels = [r["declared_label"] for r in runs if not r["sampling"]["complete"]]
     all_setup_error_labels = [
-        r["label"] for r in runs if "all_setup_errors" in r["sampling"]["reasons"]
+        r["declared_label"] for r in runs if "all_setup_errors" in r["sampling"]["reasons"]
     ]
     partial_call_labels = [
-        r["label"]
+        r["declared_label"]
         for r in runs
         if any(reason.startswith("partial_calls:") for reason in r["sampling"]["reasons"])
     ]
+    by_label = {r["declared_label"]: r["test_exit"]["exit_code"] for r in runs}
     test_exit_summary = {
         "all_zero": bool(runs) and all(r["test_exit"]["exit_code"] == 0 for r in runs),
-        "nonzero_labels": [r["label"] for r in runs if r["test_exit"]["exit_code"] != 0],
-        "by_label": {r["label"]: r["test_exit"]["exit_code"] for r in runs},
+        "nonzero_labels": [r["declared_label"] for r in runs if r["test_exit"]["exit_code"] != 0],
+        "by_label": by_label,
     }
     audit = {
         "budget_violations": budget_violations,
         "boundary_violations": boundary_violations,
         "sampler_stop_failures": sampler_stop_failures,
+        "meta_errors": meta_errors,
         "forbidden_hits": [],
     }
     audit_clean = (
         budget_violations == 0
         and boundary_violations == 0
         and sampler_stop_failures == 0
+        and not meta_errors
     )
-    selected_scope_complete = not missing_labels and not incomplete_labels and audit_clean
-    full_matrix_complete = run_scope == "full" and selected_scope_complete
+    selected_scope_complete = (
+        not missing_labels
+        and not incomplete_labels
+        and not duplicate_labels
+        and not identity_mismatch_labels
+        and len(runs) == len(selected_labels)
+        and len(by_label) == len(runs)
+        and audit_clean
+    )
+    full_matrix_complete = (
+        run_scope == "full"
+        and len(selected_labels) == len(SUMMARY_ORDER)
+        and len(runs) == len(SUMMARY_ORDER)
+        and len({r["actual_label"] for r in runs if isinstance(r["actual_label"], str)}) == len(SUMMARY_ORDER)
+        and selected_scope_complete
+    )
 
     summary = {
-        **meta,
+        **(meta if isinstance(meta, dict) else {}),
         "run_scope": run_scope,
         "selected_labels": selected_labels,
         "executed_labels": executed_labels,
@@ -2010,6 +2536,8 @@ def summarize_matrix_run(
             "selected_scope_complete": selected_scope_complete,
             "missing_labels": missing_labels,
             "incomplete_labels": incomplete_labels,
+            "duplicate_labels": duplicate_labels,
+            "identity_mismatch_labels": identity_mismatch_labels,
             "all_setup_error_labels": all_setup_error_labels,
             "partial_call_labels": partial_call_labels,
             "audit_clean": audit_clean,
@@ -2111,7 +2639,28 @@ def run_matrix_cli(argv: list[str] | None = None) -> int:
 
     variants = {"baseline": BASELINE_SHA, "candidate": CANDIDATE_SHA}
 
-    def execute_group(label, variant, nodes, delay=0, plugin=True, sampler="live", extra_args=()):
+    def execute_group(spec):
+        label = spec["label"]
+        variant = spec["variant"]
+        delay = spec["delay_ms"]
+        plugin = spec["expects_plugin_receipt"]
+        sampler = spec["sampler"]
+        if label == "baseline-4ms-rollback":
+            nodes = [
+                f"{archive_root / 'test_baseline_4ms_rollback.py'}::"
+                "test_baseline_key_after_enqueue_deadline_expiry_persisted_unchanged"
+            ]
+            extra_args = [
+                "-c",
+                str(archive_root / "baseline/pyproject.toml"),
+                f"--rootdir={archive_root}",
+            ]
+        elif spec["expected_nodes"] is not None:
+            nodes = list(spec["expected_nodes"])
+            extra_args = []
+        else:
+            nodes = [TOOLING_TARGET_NODE]
+            extra_args = []
         cwd = archive_root / variant if variant else repo
         xml = out / f"{label}.xml"
         jsonl = out / f"{label}.jsonl"
@@ -2166,7 +2715,7 @@ def run_matrix_cli(argv: list[str] | None = None) -> int:
             "cpu_pressure_some_percent": psi_pct,
             "load_before": load,
             "load_after": os.getloadavg(),
-            "node_refs": {hashlib.sha256(n.encode()).hexdigest(): n for n in nodes},
+            "node_refs": _expected_node_refs_for_spec(spec),
         }
         if xml.exists():
             tree = ET.parse(xml)
@@ -2181,7 +2730,12 @@ def run_matrix_cli(argv: list[str] | None = None) -> int:
                     "passed",
                 )
                 props = {p.attrib["name"]: p.attrib.get("value") for p in c.findall("./properties/property")}
-                cases.append({"name": c.attrib["name"], "outcome": outcome, "properties": props})
+                cases.append({
+                    "classname": c.attrib.get("classname"),
+                    "name": c.attrib["name"],
+                    "outcome": outcome,
+                    "properties": props,
+                })
             rec["cases"] = cases
             rec["counts"] = {
                 k: sum(c["outcome"] == k for c in cases)
@@ -2196,37 +2750,14 @@ def run_matrix_cli(argv: list[str] | None = None) -> int:
             flush=True,
         )
 
-    jobs = (
-        [("tooling", None, ["tests/tooling/test_native_intake_parser_timing.py"], {"plugin": False})]
-        + [(f"{v}-{d}ms", v, MATRIX_NODES, {"delay": d}) for d in (0, 2, 4) for v in ("baseline", "candidate")]
-        + [
-            (
-                "baseline-4ms-rollback",
-                "baseline",
-                [str(archive_root / "test_baseline_4ms_rollback.py")],
-                {
-                    "delay": 4,
-                    "extra_args": [
-                        "-c",
-                        str(archive_root / "baseline/pyproject.toml"),
-                        f"--rootdir={archive_root}",
-                    ],
-                },
-            ),
-            ("candidate-unloaded", "candidate", MATRIX_NODES, {"plugin": False}),
-            ("candidate-sampler-off", "candidate", MATRIX_NODES, {"sampler": "off"}),
-            ("candidate-controls", "candidate", CONTROL_NODES, {}),
-            ("sampling-failure", "candidate", SAMPLING_FAILURE_NODES, {"sampler": "fail"}),
-            ("root-regressions", "candidate", ROOT_REGRESSION_NODES, {}),
-        ]
-    )
     selected_set = set(selected_labels)
     aborted_for_pressure = False
-    for label, variant, nodes, kwargs in jobs:
+    for spec in MATRIX_GROUP_SPECS:
+        label = spec["label"]
         if label not in selected_set:
             continue
         try:
-            execute_group(label, variant, nodes, **kwargs)
+            execute_group(spec)
         except TimeoutError as exc:
             psi_path = Path("/proc/pressure/cpu")
             psi_line = psi_path.read_text(encoding="utf-8").splitlines()[0] if psi_path.is_file() else None
@@ -2320,10 +2851,41 @@ def _write_synthetic_meta(
     return meta
 
 
+def _make_synthetic_operation(op_id: int, kind: str, phase: str = "call", parent: int | None = None) -> dict:
+    return {
+        "id": op_id,
+        "kind": kind,
+        "phase": phase,
+        "parent": parent,
+        "start_ms": 10.0,
+        "end_ms": 20.0,
+        "root_remaining_end_ms": None,
+        "queries": [],
+        "stages": [],
+        "budgets": [],
+        "error": None,
+        "parser_enqueue_attempted": kind == "parser_admit",
+        "parser_enqueue_completed": False,
+        "sql_count": 0,
+        "incomplete_sql_count": 0,
+        "deadline_sql_count": 0,
+        "injected_ms": 0.0,
+        "execute_ms": 0.0,
+        "observer_ms": 0.0,
+    }
+
+
 def _write_synthetic_group(
     directory: Path,
     label: str,
     *,
+    actual_label: str | None = None,
+    head: str = "deadbeef",
+    source: str | None = None,
+    probe_sha256: str = "a" * 64,
+    tooling_test_sha256: str | None = None,
+    delay_ms: float | None = None,
+    sampler: str | None = None,
     exit_code: int | None = 0,
     passed: int = 0,
     failed: int = 0,
@@ -2331,30 +2893,104 @@ def _write_synthetic_group(
     skipped: int = 0,
     teardown_error: int = 0,
     sampler_stopped: list[bool] | None = None,
+    sampler_attempts: int | None = None,
+    sampler_errors: list[dict] | None = None,
+    sampler_mode: str | None = None,
+    receipt_delay_ms: float | None = None,
+    receipt_sampler: str | None = None,
+    receipt_sample_ms: float = 10.0,
     properties: dict | None = None,
     extra_jsonl_field: dict | None = None,
     write_receipt: bool | None = None,
+    write_session: bool = True,
+    extra_session: bool = False,
+    trailing_after_session: bool = False,
     session_exitstatus: int | None = None,
+    session_phase_counts: dict | None = None,
     node_ref: str | None = None,
+    nodes: list[str] | tuple[str, ...] | None = None,
+    node_refs_override: dict[str, str] | None = None,
+    cases_override: list[dict] | None = None,
+    counts_override: dict | None = None,
+    operations_by_node: dict[str, list[dict]] | None = None,
 ) -> None:
     spec = MATRIX_GROUP_BY_LABEL[label]
-    if node_ref is None:
-        node_ref = hashlib.sha256(MATRIX_NODES[0].encode()).hexdigest()
-    cases = [
-        {
-            "name": f"test_case_{idx}",
-            "outcome": "failure" if failed else "passed",
-            "properties": properties or {},
+    expected_source = (
+        BASELINE_SHA
+        if spec["variant"] == "baseline"
+        else (CANDIDATE_SHA if spec["variant"] == "candidate" else head)
+    )
+    resolved_source = expected_source if source is None else source
+    resolved_delay = spec["delay_ms"] if delay_ms is None else delay_ms
+    resolved_sampler = spec["sampler"] if sampler is None else sampler
+    resolved_tooling_sha = (
+        ("b" * 64 if label == "tooling" else None)
+        if tooling_test_sha256 is None
+        else tooling_test_sha256
+    )
+
+    total_outcomes = passed + failed + setup_error + skipped
+    if nodes is not None:
+        selected_nodes = list(nodes)
+    elif node_ref is not None and spec["expected_nodes"] is not None:
+        selected_nodes = [spec["expected_nodes"][0]] * max(1, total_outcomes)
+    elif spec["expected_nodes"] is not None:
+        selected_nodes = list(spec["expected_nodes"])
+    else:
+        count = max(1, total_outcomes)
+        selected_nodes = [f"{TOOLING_TARGET_NODE}::test_tooling_{idx}" for idx in range(count)]
+
+    if node_refs_override is not None:
+        node_refs_map = node_refs_override
+    elif node_ref is not None:
+        node_refs_map = {node_ref: selected_nodes[0]}
+    else:
+        node_refs_map = _expected_node_refs_for_spec(spec)
+
+    # Assign outcomes across selected_nodes in deterministic order.
+    outcomes: list[str] = (
+        ["passed"] * passed
+        + ["failure"] * failed
+        + ["setup_error"] * setup_error
+        + ["skipped"] * skipped
+    )
+    while len(outcomes) < len(selected_nodes):
+        outcomes.append("passed")
+
+    def _node_ref_for(nodeid: str) -> str:
+        return node_ref if node_ref is not None else hashlib.sha256(nodeid.encode()).hexdigest()
+
+    if cases_override is not None:
+        cases = cases_override
+    else:
+        cases = []
+        for idx, nodeid in enumerate(selected_nodes):
+            outcome = outcomes[idx]
+            cases.append({
+                "classname": _expected_junit_classname(nodeid),
+                "name": nodeid.split("::", 1)[-1],
+                "outcome": outcome,
+                "properties": properties or {} if idx == 0 else {},
+            })
+
+    if counts_override is not None:
+        counts = counts_override
+    else:
+        counts = {
+            "passed": passed,
+            "failure": failed,
+            "setup_error": setup_error,
+            "skipped": skipped,
         }
-        for idx in range(max(1, passed + failed + setup_error + skipped))
-    ]
+
     exit_record = {
-        "label": label,
-        "source": CANDIDATE_SHA,
-        "probe_sha256": "a" * 64,
-        "tooling_test_sha256": "b" * 64 if label == "tooling" else None,
-        "delay_ms": 0,
-        "sampler": "live" if spec["expects_plugin_receipt"] else "not_loaded",
+        "label": label if actual_label is None else actual_label,
+        "head": head,
+        "source": resolved_source,
+        "probe_sha256": probe_sha256,
+        "tooling_test_sha256": resolved_tooling_sha,
+        "delay_ms": resolved_delay,
+        "sampler": resolved_sampler,
         "exit_code": exit_code,
         "elapsed_seconds": 1.0,
         "waited_for_quiet_seconds": 0.0,
@@ -2362,52 +2998,102 @@ def _write_synthetic_group(
         "cpu_pressure_some_percent": 5.0,
         "load_before": [1.0, 1.0, 1.0],
         "load_after": [1.0, 1.0, 1.0],
-        "node_refs": {node_ref: MATRIX_NODES[0]},
-        "counts": {
-            "passed": passed,
-            "failure": failed,
-            "setup_error": setup_error,
-            "skipped": skipped,
-        },
+        "node_refs": node_refs_map,
+        "counts": counts,
         "cases": cases,
     }
     (directory / f"{label}-exit.json").write_text(json.dumps(exit_record), encoding="utf-8")
+
     should_write_receipt = spec["expects_plugin_receipt"] if write_receipt is None else write_receipt
     if not should_write_receipt:
         return
-    test_count = max(1, passed + failed + setup_error + skipped)
-    stopped_flags = sampler_stopped if sampler_stopped is not None else [True] * test_count
-    lines = []
-    for idx, stopped in enumerate(stopped_flags):
+
+    phase_lines: list[str] = []
+    test_lines: list[str] = []
+    phase_counts: Counter[str] = Counter()
+    r_delay = resolved_delay if receipt_delay_ms is None else receipt_delay_ms
+    r_sampler = resolved_sampler if receipt_sampler is None else receipt_sampler
+    r_mode = r_sampler if sampler_mode is None else sampler_mode
+    default_attempts = 0 if r_sampler == "off" else 1
+    r_attempts = default_attempts if sampler_attempts is None else sampler_attempts
+    r_errors = [] if sampler_errors is None else sampler_errors
+
+    for idx, nodeid in enumerate(selected_nodes):
+        outcome = outcomes[idx] if idx < len(outcomes) else "passed"
+        ref = _node_ref_for(nodeid)
+        if outcome == "setup_error":
+            if teardown_error > 0 and idx == len(selected_nodes) - 1:
+                phases = [("setup", "passed"), ("call", "passed"), ("teardown", "failed")]
+            else:
+                phases = [("setup", "failed"), ("teardown", "passed")]
+        elif outcome == "skipped":
+            phases = [("setup", "skipped"), ("teardown", "passed")]
+        elif outcome == "failure":
+            phases = [("setup", "passed"), ("call", "failed"), ("teardown", "passed")]
+        else:
+            phases = [("setup", "passed"), ("call", "passed"), ("teardown", "passed")]
+
+        for phase_name, phase_outcome in phases:
+            phase_counts[f"{phase_name}:{phase_outcome}"] += 1
+            phase_lines.append(
+                json.dumps({
+                    "type": "phase",
+                    "node_ref": ref,
+                    "phase": phase_name,
+                    "outcome": phase_outcome,
+                    "duration_ms": 1.0,
+                })
+            )
+
+        if operations_by_node is not None and nodeid in operations_by_node:
+            ops = operations_by_node[nodeid]
+        elif any(p == "call" for p, _ in phases) and nodeid not in spec["zero_operation_nodes"]:
+            req_kinds = sorted(NODE_REQUIRED_CALL_KINDS.get(nodeid, frozenset()))
+            ops = [
+                _make_synthetic_operation(op_idx + 1, kind, phase="call")
+                for op_idx, kind in enumerate(req_kinds)
+            ]
+        else:
+            ops = []
+
+        stopped = sampler_stopped[idx] if sampler_stopped is not None and idx < len(sampler_stopped) else True
         row = {
             "type": "test",
-            "node_ref": node_ref,
-            "operations": [],
-            "sampler": {"attempts": 1, "stopped": stopped, "errors": []},
+            "node_ref": ref,
+            "settings": {
+                "delay_ms": r_delay,
+                "sample_ms": receipt_sample_ms,
+                "sampler": r_sampler,
+            },
+            "operations": ops,
+            "sampler": {
+                "mode": r_mode,
+                "attempts": r_attempts,
+                "query_ms": 0.0,
+                "stopped": stopped,
+                "errors": list(r_errors),
+            },
         }
         if idx == 0 and extra_jsonl_field:
             row.update(extra_jsonl_field)
-        lines.append(json.dumps(row))
-    phase_counts = {
-        "call:passed": passed,
-        "call:failed": failed,
-        "setup:failed": setup_error,
-        "teardown:failed": teardown_error,
-        "setup:skipped": skipped,
-    }
-    lines.append(
-        json.dumps({
+        test_lines.append(json.dumps(row))
+
+    lines = phase_lines + test_lines
+    if write_session:
+        session_row = {
             "type": "session",
             "exitstatus": exit_code if session_exitstatus is None else session_exitstatus,
-            "phase_counts": phase_counts,
-        })
-    )
+            "phase_counts": dict(phase_counts) if session_phase_counts is None else session_phase_counts,
+        }
+        lines.append(json.dumps(session_row))
+        if extra_session:
+            lines.append(json.dumps(session_row))
+        if trailing_after_session:
+            lines.append(json.dumps({"type": "phase", "node_ref": "trailing", "phase": "teardown", "outcome": "passed"}))
     (directory / f"{label}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def test_matrix_summary_enforces_allowlist_and_forbidden_token_audit(tmp_path):
-    node = MATRIX_NODES[0]
-    node_ref = hashlib.sha256(node.encode()).hexdigest()
     _write_synthetic_meta(tmp_path, run_scope="partial", selected_labels=["candidate-controls"])
     raw_props = {
         "parser_engineering_database": '{"name": "oday_native_parser_p_123", "oid": 99}',
@@ -2433,7 +3119,6 @@ def test_matrix_summary_enforces_allowlist_and_forbidden_token_audit(tmp_path):
         skipped=0,
         sampler_stopped=[True, True, True],
         properties=raw_props,
-        node_ref=node_ref,
     )
     summary = summarize_matrix_run(tmp_path)
     assert summary["run_scope"] == "partial"
@@ -2444,6 +3129,7 @@ def test_matrix_summary_enforces_allowlist_and_forbidden_token_audit(tmp_path):
         "budget_violations": 0,
         "boundary_violations": 0,
         "sampler_stop_failures": 0,
+        "meta_errors": [],
         "forbidden_hits": [],
     }
     run_entry = summary["runs"][0]
@@ -2469,7 +3155,6 @@ def test_matrix_summary_enforces_allowlist_and_forbidden_token_audit(tmp_path):
         sampler_stopped=[True, True, True],
         properties=raw_props,
         extra_jsonl_field={"leak": "secret"},
-        node_ref=node_ref,
     )
     tainted_summary = summarize_matrix_run(tainted)
     assert tainted_summary["audit"]["forbidden_hits"] == [
@@ -2478,6 +3163,283 @@ def test_matrix_summary_enforces_allowlist_and_forbidden_token_audit(tmp_path):
     assert tainted_summary["sampling_completeness"]["audit_clean"] is False
     assert tainted_summary["sampling_completeness"]["selected_scope_complete"] is False
     assert tainted_summary["sampling_completeness"]["full_matrix_complete"] is False
+
+
+def _populate_full_synthetic_matrix(directory: Path, *, baseline_4ms_exit_code: int = 0) -> None:
+    _write_synthetic_meta(directory, run_scope="full", selected_labels=list(SUMMARY_ORDER))
+    for spec in MATRIX_GROUP_SPECS:
+        label = spec["label"]
+        expected = spec["expected_calls"] or 1
+        if label == "baseline-4ms" and baseline_4ms_exit_code != 0:
+            _write_synthetic_group(directory, label, exit_code=baseline_4ms_exit_code, passed=0, failed=expected)
+        else:
+            _write_synthetic_group(directory, label, exit_code=0, passed=expected)
+
+
+def test_matrix_summary_full_13_group_positive_case(tmp_path):
+    run_dir = tmp_path / "full-positive"
+    _populate_full_synthetic_matrix(run_dir, baseline_4ms_exit_code=1)
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(run_dir)]) == 0
+    summary = json.loads((run_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert summary["run_scope"] == "full"
+    assert len(summary["runs"]) == 13
+    assert len(summary["test_exit_summary"]["by_label"]) == 13
+    assert summary["test_exit_summary"]["nonzero_labels"] == ["baseline-4ms"]
+    assert summary["test_exit_summary"]["by_label"]["baseline-4ms"] == 1
+    assert summary["sampling_completeness"]["full_matrix_complete"] is True
+    assert summary["sampling_completeness"]["selected_scope_complete"] is True
+    assert summary["sampling_completeness"]["duplicate_labels"] == []
+    assert summary["sampling_completeness"]["identity_mismatch_labels"] == []
+    assert summary["sampling_completeness"]["missing_labels"] == []
+    assert summary["sampling_completeness"]["incomplete_labels"] == []
+    # candidate-controls legitimately has 0 call operations for CONTROL_NODES[0].
+    controls = next(r for r in summary["runs"] if r["label"] == "candidate-controls")
+    assert controls["sampling"]["complete"] is True
+    assert controls["sampling"]["call_operations"] == 2
+    assert controls["sampling"]["empty_operation_nodes"] == []
+
+
+def test_matrix_summary_rejects_mislabeled_and_duplicate_group(tmp_path):
+    run_dir = tmp_path / "mislabeled"
+    _populate_full_synthetic_matrix(run_dir)
+    exit_path = run_dir / "candidate-2ms-exit.json"
+    data = json.loads(exit_path.read_text(encoding="utf-8"))
+    assert data["label"] == "candidate-2ms"
+    data["label"] = "candidate-0ms"
+    exit_path.write_text(json.dumps(data), encoding="utf-8")
+
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(run_dir)]) == 1
+    summary = json.loads((run_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert summary["sampling_completeness"]["full_matrix_complete"] is False
+    assert summary["sampling_completeness"]["selected_scope_complete"] is False
+    assert summary["sampling_completeness"]["duplicate_labels"] == ["candidate-0ms"]
+    assert len(summary["runs"]) == 13
+    assert len(summary["test_exit_summary"]["by_label"]) == 13
+    assert "candidate-2ms" in summary["test_exit_summary"]["by_label"]
+    cand_2 = next(r for r in summary["runs"] if r["declared_label"] == "candidate-2ms")
+    assert cand_2["actual_label"] == "candidate-0ms"
+    assert cand_2["sampling"]["complete"] is False
+    assert "label_mismatch:candidate-0ms!=candidate-2ms" in cand_2["sampling"]["reasons"]
+    assert "duplicate_actual_label:candidate-0ms" in cand_2["sampling"]["reasons"]
+    cand_0 = next(r for r in summary["runs"] if r["declared_label"] == "candidate-0ms")
+    assert cand_0["sampling"]["complete"] is False
+    assert "duplicate_actual_label:candidate-0ms" in cand_0["sampling"]["reasons"]
+
+    # Duplicate labels on CLI or in run-meta.json are rejected immediately.
+    with pytest.raises(SystemExit, match="Duplicate matrix label"):
+        run_matrix_cli(["--summarize-only", "--output-dir", str(run_dir), "candidate-0ms", "candidate-0ms"])
+    dup_meta_dir = tmp_path / "dup-meta"
+    _write_synthetic_meta(dup_meta_dir, run_scope="partial", selected_labels=["candidate-0ms", "candidate-0ms"])
+    with pytest.raises(SystemExit, match="Duplicate matrix label"):
+        summarize_matrix_run(dup_meta_dir)
+
+
+def test_matrix_summary_rejects_missing_node_with_same_total_count(tmp_path):
+    # Duplicate node (omitting 3rd node) with total count still 3 on plugin-observed and unloaded groups.
+    dup_nodes = [MATRIX_NODES[0], MATRIX_NODES[1], MATRIX_NODES[1]]
+    wrong_nodes = [MATRIX_NODES[0], MATRIX_NODES[1], CONTROL_NODES[0]]
+    for label in ("candidate-0ms", "candidate-unloaded"):
+        for case_name, node_list, expected_reason in (
+            ("dup", dup_nodes, "junit_duplicate_nodes"),
+            ("wrong", wrong_nodes, "junit_unexpected_nodes"),
+        ):
+            case_dir = tmp_path / f"{label}-{case_name}"
+            _write_synthetic_meta(case_dir, run_scope="partial", selected_labels=[label])
+            _write_synthetic_group(case_dir, label, exit_code=0, passed=3, nodes=node_list)
+            assert run_matrix_cli(["--summarize-only", "--output-dir", str(case_dir)]) == 1
+            summary = json.loads((case_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+            reasons = summary["runs"][0]["sampling"]["reasons"]
+            assert expected_reason in reasons
+            assert "junit_missing_expected_nodes" in reasons
+            assert summary["sampling_completeness"]["selected_scope_complete"] is False
+
+
+def test_matrix_summary_rejects_excess_calls_and_records(tmp_path):
+    # 4/3 excess calls.
+    excess_dir = tmp_path / "excess-calls"
+    _write_synthetic_meta(excess_dir, run_scope="partial", selected_labels=["candidate-0ms"])
+    _write_synthetic_group(
+        excess_dir,
+        "candidate-0ms",
+        exit_code=0,
+        passed=4,
+        nodes=[*MATRIX_NODES, CONTROL_NODES[0]],
+    )
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(excess_dir)]) == 1
+    excess_summary = json.loads((excess_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert "excess_calls:4/3" in excess_summary["runs"][0]["sampling"]["reasons"]
+
+    # Duplicate session record.
+    dup_sess_dir = tmp_path / "dup-session"
+    _write_synthetic_meta(dup_sess_dir, run_scope="partial", selected_labels=["candidate-0ms"])
+    _write_synthetic_group(dup_sess_dir, "candidate-0ms", exit_code=0, passed=3, extra_session=True)
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(dup_sess_dir)]) == 1
+    dup_sess_summary = json.loads((dup_sess_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert "duplicate_session_record" in dup_sess_summary["runs"][0]["sampling"]["reasons"]
+
+    # Trailing record after session.
+    trail_dir = tmp_path / "trailing"
+    _write_synthetic_meta(trail_dir, run_scope="partial", selected_labels=["candidate-0ms"])
+    _write_synthetic_group(trail_dir, "candidate-0ms", exit_code=0, passed=3, trailing_after_session=True)
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(trail_dir)]) == 1
+    trail_summary = json.loads((trail_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert "session_not_last_record" in trail_summary["runs"][0]["sampling"]["reasons"]
+
+    # Unexpected plugin receipt on candidate-unloaded.
+    unexp_dir = tmp_path / "unexpected-receipt"
+    _write_synthetic_meta(unexp_dir, run_scope="partial", selected_labels=["candidate-unloaded"])
+    _write_synthetic_group(unexp_dir, "candidate-unloaded", exit_code=0, passed=3, write_receipt=True)
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(unexp_dir)]) == 1
+    unexp_summary = json.loads((unexp_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert "unexpected_probe_receipt" in unexp_summary["runs"][0]["sampling"]["reasons"]
+
+
+def test_matrix_summary_rejects_wrong_version_delay_and_probe_settings(tmp_path):
+    checks = [
+        ("wrong-source", "baseline-0ms", {"source": CANDIDATE_SHA}, "source_mismatch"),
+        ("wrong-probe-sha", "candidate-0ms", {"probe_sha256": "f" * 64}, "probe_sha_mismatch"),
+        ("wrong-delay-exit", "candidate-2ms", {"delay_ms": 0}, "delay_mismatch"),
+        ("wrong-delay-jsonl", "candidate-2ms", {"receipt_delay_ms": 4}, "receipt_delay_mismatch"),
+        ("wrong-sampler-exit", "candidate-sampler-off", {"sampler": "live"}, "sampler_mismatch"),
+        ("wrong-sampler-jsonl", "candidate-sampler-off", {"receipt_sampler": "live"}, "receipt_sampler_mismatch"),
+        ("wrong-sampler-mode", "candidate-0ms", {"sampler_mode": "off"}, "receipt_sampler_mode_mismatch"),
+        ("sampler-off-active", "candidate-sampler-off", {"sampler_attempts": 2}, "sampler_off_activity"),
+        ("wrong-tooling-head", "tooling", {"source": "cafebabe", "head": "cafebabe"}, "source_mismatch"),
+    ]
+    for name, label, overrides, expected_reason in checks:
+        d = tmp_path / name
+        _write_synthetic_meta(d, run_scope="partial", selected_labels=[label])
+        expected = MATRIX_GROUP_BY_LABEL[label]["expected_calls"] or 1
+        _write_synthetic_group(d, label, exit_code=0, passed=expected, **overrides)
+        assert run_matrix_cli(["--summarize-only", "--output-dir", str(d)]) == 1, name
+        summary = json.loads((d / "deidentified-summary.json").read_text(encoding="utf-8"))
+        assert expected_reason in summary["runs"][0]["sampling"]["reasons"], (name, summary["runs"][0]["sampling"])
+
+
+def test_matrix_summary_enforces_operation_attribution_by_group_contract(tmp_path):
+    # candidate-controls allows CONTROL_NODES[0] to have 0 call operations.
+    ok_dir = tmp_path / "controls-ok"
+    _write_synthetic_meta(ok_dir, run_scope="partial", selected_labels=["candidate-controls"])
+    _write_synthetic_group(ok_dir, "candidate-controls", exit_code=0, passed=3)
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(ok_dir)]) == 0
+
+    # Rejects _LOCK_WAIT_NODE having empty call operations.
+    empty_lock_dir = tmp_path / "controls-empty-lock"
+    _write_synthetic_meta(empty_lock_dir, run_scope="partial", selected_labels=["candidate-controls"])
+    _write_synthetic_group(
+        empty_lock_dir,
+        "candidate-controls",
+        exit_code=0,
+        passed=3,
+        operations_by_node={_LOCK_WAIT_NODE: []},
+    )
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(empty_lock_dir)]) == 1
+    empty_summary = json.loads((empty_lock_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert any(
+        r.startswith("empty_call_operations:") for r in empty_summary["runs"][0]["sampling"]["reasons"]
+    )
+
+    # Rejects _LOCK_WAIT_NODE having only setup-phase operation.
+    setup_only_dir = tmp_path / "controls-setup-only"
+    _write_synthetic_meta(setup_only_dir, run_scope="partial", selected_labels=["candidate-controls"])
+    _write_synthetic_group(
+        setup_only_dir,
+        "candidate-controls",
+        exit_code=0,
+        passed=3,
+        operations_by_node={_LOCK_WAIT_NODE: [_make_synthetic_operation(1, "parser_admit", phase="setup")]},
+    )
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(setup_only_dir)]) == 1
+    setup_summary = json.loads((setup_only_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert any(
+        r.startswith("empty_call_operations:") for r in setup_summary["runs"][0]["sampling"]["reasons"]
+    )
+
+    # Rejects baseline-2ms when key_after_enqueue records http instead of parser_admit.
+    wrong_kind_dir = tmp_path / "wrong-op-kind"
+    _write_synthetic_meta(wrong_kind_dir, run_scope="partial", selected_labels=["baseline-2ms"])
+    _write_synthetic_group(
+        wrong_kind_dir,
+        "baseline-2ms",
+        exit_code=0,
+        passed=3,
+        operations_by_node={MATRIX_NODES[0]: [_make_synthetic_operation(1, "http", phase="call")]},
+    )
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(wrong_kind_dir)]) == 1
+    wk_summary = json.loads((wrong_kind_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert any(
+        r.startswith("missing_expected_operation_kind:") for r in wk_summary["runs"][0]["sampling"]["reasons"]
+    )
+
+
+def test_matrix_summary_rejects_missing_receipt_and_contract_mismatches(tmp_path):
+    cases = [
+        ("missing-receipt", {"write_receipt": False, "exit_code": 0, "passed": 3}, "missing_probe_receipt"),
+        ("missing-session", {"write_session": False, "exit_code": 0, "passed": 3}, "missing_session_record"),
+        (
+            "phase-counts-mismatch",
+            {"exit_code": 0, "passed": 3, "session_phase_counts": {"call:passed": 2}},
+            "phase_counts_mismatch",
+        ),
+        (
+            "session-exit-mismatch",
+            {"exit_code": 0, "passed": 3, "session_exitstatus": 1},
+            "session_exit_mismatch",
+        ),
+        (
+            "exit-zero-with-failure",
+            {"exit_code": 0, "passed": 2, "failed": 1},
+            "exit_code_junit_mismatch",
+        ),
+        ("abnormal-exit-code", {"exit_code": 2, "passed": 3}, "abnormal_exit_code:2"),
+        (
+            "teardown-error",
+            {"exit_code": 1, "passed": 2, "setup_error": 1, "teardown_error": 1},
+            "teardown_errors:1",
+        ),
+    ]
+    for name, kwargs, expected_reason in cases:
+        d = tmp_path / name
+        _write_synthetic_meta(d, run_scope="partial", selected_labels=["candidate-0ms"])
+        _write_synthetic_group(d, "candidate-0ms", **kwargs)
+        assert run_matrix_cli(["--summarize-only", "--output-dir", str(d)]) == 1, name
+        summary = json.loads((d / "deidentified-summary.json").read_text(encoding="utf-8"))
+        assert expected_reason in summary["runs"][0]["sampling"]["reasons"], (name, summary["runs"][0]["sampling"])
+
+    # JUnit vs phase per-node outcome mismatch (same aggregate counts).
+    swap_dir = tmp_path / "junit-phase-swap"
+    _write_synthetic_meta(swap_dir, run_scope="partial", selected_labels=["candidate-0ms"])
+    swapped_cases = [
+        {
+            "classname": _expected_junit_classname(MATRIX_NODES[0]),
+            "name": MATRIX_NODES[0].split("::", 1)[-1],
+            "outcome": "failure",
+            "properties": {},
+        },
+        {
+            "classname": _expected_junit_classname(MATRIX_NODES[1]),
+            "name": MATRIX_NODES[1].split("::", 1)[-1],
+            "outcome": "passed",
+            "properties": {},
+        },
+        {
+            "classname": _expected_junit_classname(MATRIX_NODES[2]),
+            "name": MATRIX_NODES[2].split("::", 1)[-1],
+            "outcome": "passed",
+            "properties": {},
+        },
+    ]
+    _write_synthetic_group(
+        swap_dir,
+        "candidate-0ms",
+        exit_code=1,
+        passed=2,
+        failed=1,
+        cases_override=swapped_cases,
+    )
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(swap_dir)]) == 1
+    swap_summary = json.loads((swap_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert "junit_phase_outcome_mismatch" in swap_summary["runs"][0]["sampling"]["reasons"]
 
 
 def test_matrix_summary_detects_missing_group_in_full_run(tmp_path):
