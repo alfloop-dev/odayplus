@@ -28,11 +28,13 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -331,12 +333,21 @@ class State:
         return [run for run in self.runs if run not in self.settled]
 
 
-# The settlement view lets any later reread account for a FAILED run that read
-# and projected nothing. Every other unsuccessful run needs an approval.
+# The settlement view lets any later reread account for a FAILED run that read,
+# projected, and quarantined nothing and finished cleanly (started_at <= finished_at).
+# Every other unsuccessful run needs an approval.
+EMPTY_FAILURE_SQL = (
+    "run.status = 'FAILED' AND run.processed_count = 0 AND run.valid_loaded = 0 "
+    "AND run.quarantined_count = 0 AND run.finished_at IS NOT NULL "
+    "AND run.started_at <= run.finished_at "
+    "AND NOT EXISTS ("
+    "SELECT 1 FROM data_plane.canonical_lineage AS lineage WHERE lineage.run_id = run.run_id) "
+    "AND NOT EXISTS ("
+    "SELECT 1 FROM data_plane.quarantined_records AS quarantine WHERE quarantine.run_id = run.run_id)"
+)
 RUN_COLUMNS = (
-    "run_id::text, status, partition_key, window_start, window_end, started_at, "
-    "status <> 'SUCCEEDED' AND NOT (status = 'FAILED' AND processed_count = 0 AND NOT EXISTS ("
-    "SELECT 1 FROM data_plane.canonical_lineage AS lineage WHERE lineage.run_id = run.run_id))"
+    "run.run_id::text, run.status, run.partition_key, run.window_start, run.window_end, "
+    f"run.started_at, run.status <> 'SUCCEEDED' AND ({EMPTY_FAILURE_SQL}) IS NOT TRUE"
 )
 APPROVAL_COLUMNS = (
     "run_id::text, completion_run_id::text, run_status, reason, evidence_ref, approved_by, "
@@ -348,6 +359,12 @@ def _connect() -> Any:
     import psycopg
 
     return psycopg.connect(os.environ["ODP_DATA_POSTGRES_DSN"], connect_timeout=30)
+
+
+def order_clocks(connection: Any) -> dict[str, tuple[Any, ...]]:
+    return {row[0]: row[1:] for row in connection.execute(
+        "SELECT transaction_id::text, observation_time, ingested_at FROM core.transactions"
+    ).fetchall()}
 
 
 def read_state(connect: Callable[[], Any]) -> State:
@@ -374,9 +391,7 @@ def read_state(connect: Callable[[], Any]) -> State:
             "SELECT run_id::text, to_jsonb(run)::text FROM data_plane.ingestion_runs AS run "
             "WHERE run_id = ANY(%s::uuid[]) ORDER BY 1", list(STRANDED_RUNS),
         )}
-        clocks = {row[0]: row[1:] for row in rows(
-            "SELECT transaction_id::text, observation_time, ingested_at FROM core.transactions"
-        )}
+        clocks = order_clocks(connection)
         approvals = {row[:2]: row[2:] for row in rows(
             f"SELECT {APPROVAL_COLUMNS} FROM "  # nosec B608 -- constants
             "model_ready.order_run_settlement_approvals ORDER BY recorded_at"
@@ -678,13 +693,17 @@ def settling_writes(
     alone in its window is settled by that window. Otherwise a window one day
     longer first settles the RUNNING and FAILED rereads, and then the own window
     settles the rest. A finished first reread is not repeated.
+
+    A day proof never reads a longer window: one reread of that day lists every
+    cut-off reread of it, however they ended, and settles all of them or none.
     """
     label = f"step {step.number}" + (" recovery" if cut else "")
     targets = tuple(targets_of(step, state))
     original = targets if step.kind == "approved_settlement" else ()
     longer = end + timedelta(days=1)
     own = [*original, *(run for run in cut if state.runs[run]["window_end"] == end)]
-    if len(own) > 1 and (longer - start).days > step.max_days:
+    one_reread = len(own) == 1 or step.kind == "daily_proof"
+    if not one_reread and (longer - start).days > step.max_days:
         raise Refused(
             f"step {step.number}: a reread was cut off and RECOVER_RUN_ID cannot recover it. "
             f"Settling {', '.join(own)} now takes a {(longer - start).days}-day window and this step "
@@ -709,7 +728,7 @@ def settling_writes(
     first = [
         run for run in cut if run not in state.settled and (
             run not in own
-            or len(own) > 1 and state.runs[run]["status"] != "RECONCILIATION_FAILED"
+            or not one_reread and state.runs[run]["status"] != "RECONCILIATION_FAILED"
         )
     ]
     writes = []
@@ -773,6 +792,296 @@ def count_rows(source: Any, write: Write) -> int:
     return source.count(SourceKind.ORDERS, BackfillWindow(write.start, write.end, "count"))
 
 
+@dataclass
+class _PendingProjection:
+    """One day's judged projection, held open inside its canonical transaction."""
+
+    stack: ExitStack
+    partition_key: str
+    envelopes: tuple[Any, ...]
+    valid: tuple[str, ...]
+    new_clocks: dict[str, tuple[Any, ...]] = field(default_factory=dict)
+    offset: int = 0
+    closed: bool = False
+
+    def commit(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.stack.close()
+
+    def abort(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.stack.__exit__(RuntimeError, RuntimeError("aborted"), None)
+
+
+@contextmanager
+def judged_read(
+    connect: Callable[[], Any],
+    write: Write,
+    baseline_clocks: Mapping[str, tuple[Any, ...]],
+) -> Iterator[None]:
+    """Hold one guarded canonical transaction from judgment through raw load to commit.
+
+    Changing a stored order advances its clock, whatever the settlement decides
+    later. A rolled-back rehearsal releases its locks before the raw load and
+    the pipeline's own projection, so a concurrent writer can alter a stored
+    order in between. Instead, for every step 58 (``daily_proof``) read, the
+    call's own read is taken to its end, window runs are re-checked against the
+    settlement view's empty-failure rule (including quarantined-only FAILED
+    runs that appeared after planning or source read), and non-empty reads are
+    projected once inside a single canonical transaction that locks every
+    existing order row (FOR SHARE, strictly after the store's advisory locks).
+    Baseline identity and ``(observation_time, ingested_at)`` clocks from
+    ``state.clocks`` are verified immediately after ``FOR SHARE`` and before
+    calling ``store._upsert_transaction``: missing baseline rows, baseline
+    clock mismatches, and unexpected concurrent inserts are all refused before
+    any write, raw load, approval, or settlement. ``store._upsert_transaction``
+    returning ``True`` is accepted only when the key was absent at baseline as
+    well; if the store returns ``False`` (concurrent same-key insert) or does
+    not return a boolean insert result (e.g. older dev store without PR #2211),
+    or if any stored order row changes or any order would be quarantined, that
+    transaction is rolled back before any raw load. Otherwise the row locks,
+    advisory locks, and write locks on newly inserted keys stay held across
+    the raw load until the pipeline's final apply_batch matches the judged
+    envelopes and commits the transaction (or any abort rolls it back).
+    """
+    from apps.data_platform.config import DataPlaneConfig
+    from apps.data_platform.contracts import ProjectionBatchResult, SourceKind
+    from apps.data_platform.source import MongoSource
+    from apps.data_platform.store import PsycopgCanonicalStore
+
+    read = MongoSource.iter_envelopes
+    real_apply_batch = PsycopgCanonicalStore.apply_batch
+    owner_thread = threading.get_ident()
+    known_clocks = {str(tx_id).lower(): clock for tx_id, clock in baseline_clocks.items()}
+    pending: _PendingProjection | None = None
+
+    def project_and_lock(
+        envelopes: list[Any], window: Any, run_id: str
+    ) -> _PendingProjection | None:
+        stack = ExitStack()
+        try:
+            connection = stack.enter_context(connect())
+            stack.enter_context(connection.transaction())
+            window_needs_approval = [
+                row[0]
+                for row in connection.execute(
+                    f"SELECT run.run_id::text FROM data_plane.ingestion_runs AS run "  # nosec B608 -- constants
+                    "WHERE run.source_kind = 'orders' AND run.run_id <> %s::uuid "
+                    "AND ((run.window_start = %s AND run.window_end = %s) "
+                    "OR (run.window_start IS NULL AND run.partition_key = %s)) "
+                    f"AND run.status <> 'SUCCEEDED' AND ({EMPTY_FAILURE_SQL}) IS NOT TRUE "
+                    + (
+                        ""
+                        if write.settle
+                        else "AND NOT EXISTS ("
+                        "SELECT 1 FROM model_ready.order_run_settlements AS settled "
+                        "WHERE settled.run_id = run.run_id) "
+                    )
+                    + "ORDER BY run.started_at, run.run_id",
+                    (run_id, window.start, window.end, window.partition_key),
+                ).fetchall()
+            ]
+            unlisted = [run for run in window_needs_approval if run not in write.settle]
+            if unlisted:
+                raise Refused(
+                    f"{write.label}: unlisted runs of this day need approval, "
+                    f"nothing loaded: {unlisted}"
+                )
+            if not envelopes:
+                stack.close()
+                return None
+            partition_key = window.partition_key
+            store = PsycopgCanonicalStore(
+                DataPlaneConfig.from_env(), connection_factory=lambda: nullcontext(connection)
+            )
+            before_rows: dict[Any, tuple[Any, ...]] = {}
+            new_rows: set[Any] = set()
+            upsert = store._upsert_transaction
+
+            def locking_upsert(conn: Any, envelope: Any, projection: Any) -> bool:
+                # _guard_deleted has just acquired Level 1 (scope) and Level 2
+                # (canonical target) advisory locks; take FOR SHARE strictly after, or
+                # rely on store._upsert_transaction's ensured_transaction result when
+                # the key was initially missing.
+                tx_id = projection.transaction_id
+                if tx_id not in before_rows and tx_id not in new_rows:
+                    baseline_clock = known_clocks.get(str(tx_id).lower())
+                    row = conn.execute(
+                        "SELECT ctid::text, observation_time, ingested_at "
+                        "FROM core.transactions WHERE transaction_id = %s FOR SHARE",
+                        (tx_id,),
+                    ).fetchone()
+                    if row is None:
+                        if baseline_clock is not None:
+                            raise Refused(
+                                f"{write.label}: baseline stored order {projection.source_id!r} "
+                                "is missing before projection, nothing loaded"
+                            )
+                        inserted = upsert(conn, envelope, projection)
+                        if inserted is False:
+                            raise Refused(
+                                f"{write.label}: concurrent insert of stored order "
+                                f"{projection.source_id!r}, nothing loaded"
+                            )
+                        if inserted is not True:
+                            raise Refused(
+                                f"{write.label}: store._upsert_transaction did not return "
+                                f"an insert result for {projection.source_id!r}, nothing loaded"
+                            )
+                        new_rows.add(tx_id)
+                        return True
+                    if baseline_clock is None:
+                        raise Refused(
+                            f"{write.label}: concurrent insert of stored order "
+                            f"{projection.source_id!r}, nothing loaded"
+                        )
+                    if (row[1], row[2]) != baseline_clock:
+                        raise Refused(
+                            f"{write.label}: baseline stored order {projection.source_id!r} "
+                            "clock changed before projection, nothing loaded"
+                        )
+                    before_rows[tx_id] = (row[0], row[1], row[2])
+                return bool(upsert(conn, envelope, projection))
+
+            store._upsert_transaction = locking_upsert  # type: ignore[method-assign]
+            result = real_apply_batch(
+                store, SourceKind.ORDERS, envelopes, partition_key=partition_key
+            )
+            moved: list[Any] = []
+            if before_rows:
+                after_rows = {
+                    row[0]: (row[1], row[2], row[3])
+                    for row in connection.execute(
+                        "SELECT transaction_id, ctid::text, observation_time, ingested_at "
+                        "FROM core.transactions WHERE transaction_id = ANY(%s::uuid[])",
+                        (list(before_rows),),
+                    ).fetchall()
+                }
+                moved = [
+                    tx_id for tx_id, prior in before_rows.items()
+                    if after_rows.get(tx_id) != prior
+                ]
+            if moved:
+                names = [row[0] for row in connection.execute(
+                    "SELECT source_transaction_id FROM core.transactions "
+                    "WHERE transaction_id = ANY(%s::uuid[]) ORDER BY 1", (moved,),
+                ).fetchall()]
+                raise Refused(
+                    f"{write.label}: this read would change {len(names)} stored orders, "
+                    f"nothing loaded: {names[:5]}"
+                )
+            if result.quarantine_reason_counts:
+                # such a reread settles nothing and then blocks its own window
+                raise Refused(
+                    f"{write.label}: orders would be quarantined, nothing loaded: "
+                    f"{dict(result.quarantine_reason_counts)}"
+                )
+            if len(result.valid_snapshot_checksums) != len(envelopes):
+                raise Refused(
+                    f"{write.label}: projection did not account for every order, nothing loaded"
+                )
+            new_clocks: dict[str, tuple[Any, ...]] = {}
+            if new_rows:
+                new_clocks = {
+                    row[0].lower(): (row[1], row[2])
+                    for row in connection.execute(
+                        "SELECT transaction_id::text, observation_time, ingested_at "
+                        "FROM core.transactions WHERE transaction_id = ANY(%s::uuid[])",
+                        (list(new_rows),),
+                    ).fetchall()
+                }
+            return _PendingProjection(
+                stack=stack,
+                partition_key=partition_key,
+                envelopes=tuple(envelopes),
+                valid=result.valid_snapshot_checksums,
+                new_clocks=new_clocks,
+            )
+        except BaseException:
+            stack.__exit__(*sys.exc_info())
+            raise
+
+    def judged(
+        self: Any,
+        kind: Any,
+        window: Any,
+        *,
+        run_id: str,
+        resume_after: str | None,
+        limit: int,
+    ) -> Iterator[Any]:
+        nonlocal pending
+        if threading.get_ident() != owner_thread or kind is not SourceKind.ORDERS:
+            yield from read(
+                self, kind, window, run_id=run_id, resume_after=resume_after, limit=limit
+            )
+            return
+        limit = min(limit, BATCH_SIZE + 1)
+        with closing(
+            read(self, kind, window, run_id=run_id, resume_after=resume_after, limit=limit)
+        ) as source:
+            envelopes = list(source)
+        if len(envelopes) >= limit:
+            raise Refused(
+                f"{write.label}: the source has more than {limit - 1} orders, nothing loaded"
+            )
+        pending = project_and_lock(envelopes, window, run_id)
+        say(f"JUDGED {write.label}", orders=len(envelopes), read_to_end=True, changed=0)
+        yield from envelopes
+
+    def guarded_apply_batch(
+        self: Any,
+        source_kind: Any,
+        envelopes: Sequence[Any],
+        *,
+        partition_key: str,
+    ) -> Any:
+        nonlocal pending
+        if threading.get_ident() != owner_thread or pending is None:
+            return real_apply_batch(self, source_kind, envelopes, partition_key=partition_key)
+        size = len(envelopes)
+        expected = pending.envelopes[pending.offset : pending.offset + size]
+        actual_keys = [
+            (env.source_snapshot_id, env.content_sha256, env.run_id) for env in envelopes
+        ]
+        expected_keys = [
+            (env.source_snapshot_id, env.content_sha256, env.run_id) for env in expected
+        ]
+        if (
+            source_kind is not SourceKind.ORDERS
+            or partition_key != pending.partition_key
+            or actual_keys != expected_keys
+        ):
+            active = pending
+            pending = None
+            active.abort()
+            raise Refused(
+                f"{write.label}: pipeline batch did not match the judged envelopes; rolled back"
+            )
+        valid_slice = pending.valid[pending.offset : pending.offset + size]
+        pending.offset += size
+        if pending.offset == len(pending.envelopes):
+            active = pending
+            pending = None
+            active.commit()
+            known_clocks.update(active.new_clocks)
+        return ProjectionBatchResult(valid_slice, {})
+
+    MongoSource.iter_envelopes = judged
+    PsycopgCanonicalStore.apply_batch = guarded_apply_batch
+    try:
+        yield
+    finally:
+        MongoSource.iter_envelopes = read
+        PsycopgCanonicalStore.apply_batch = real_apply_batch
+        if pending is not None:
+            active = pending
+            pending = None
+            active.abort()
+
+
 def pause_before(estimate: float, started: float) -> str | None:
     """Between steps is the only place to stop without leaving a failed run."""
     if stop_requested():
@@ -809,7 +1118,10 @@ def reread(connect: Callable[[], Any], source: Any) -> str:
             busy = active_runs(UNGROUPED_LOADERS)
             if busy:
                 raise Refused(f"{write.label}: other jobs are active: {busy}")
-            pause = pause_before(rows * SECONDS_PER_ROW + STEP_OVERHEAD_SECONDS, started)
+            judge = step.kind == "daily_proof"
+            pause = pause_before(
+                rows * SECONDS_PER_ROW + STEP_OVERHEAD_SECONDS, started
+            )
             if pause:
                 named = recover_runs()
                 again = f"; set RECOVER_RUN_ID to {','.join(named)}" if named else ""
@@ -819,7 +1131,8 @@ def reread(connect: Callable[[], Any], source: Any) -> str:
             report(f"before {write.label}", state)
             failure = None
             try:
-                code = backfill.main(write.argv())
+                with judged_read(connect, write, state.clocks) if judge else nullcontext():
+                    code = backfill.main(write.argv())
                 failure = None if code == 0 else f"backfill exit code {code}"
             except (Exception, SystemExit) as exc:  # noqa: BLE001 -- reported below, then stops
                 failure = f"{type(exc).__name__}: {exc}"
