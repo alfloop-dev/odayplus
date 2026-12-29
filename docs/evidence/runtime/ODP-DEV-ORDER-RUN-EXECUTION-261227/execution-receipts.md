@@ -138,3 +138,37 @@ SECTION6 五項在 35 步都是 0：`new_unsettled_runs`、`targets_still_unsett
 | 57 | [52179488284](https://github.com/alfloop-dev/odayplus/actions/runs/52179488284/job/161353473242) | 一般重讀 | 2026-12-09 → 2026-12-24 | 573 | 12 → 0 | `50e76468-6884-4a11-ac7a-88cc6c7cb86e` |
 
 查核方式：開啟該步的 run job 日誌，搜尋 `step <步驟>` 可看到 `START`、前後各四項 `SECTION6`、`SECTION6 diff` 與 `DONE`；`ODP_BACKFILL_RECEIPT` 是重讀收據，`RESULT` 是該批結果。也可用 `gh run view <run> --repo alfloop-dev/odayplus --log` 取得全文。
+
+## 8. 原始日誌來源與送審交接（2026-12-29 補充）
+
+前一次獨審因 GitHub API 回應 HTTP 403 而讀不到日誌，沒有完成；那次退回不是核准，也不是內容缺陷。原始日誌與 job 資料保留在任務卡 2026-12-29T06:44Z 裁定所列的目錄，檔名為 `<run>.log` 與 `<run>.json`。原始檔不放進公開倉庫，這裡只列日誌的 SHA-256。
+
+| Actions run | 內容 | 日誌 SHA-256 |
+|---|---|---|
+| 52007763083 | check，開卡時基準 | `a357a1b77e7de6f111731925c083a793e89e74643c95c32173b789705a453b17` |
+| 52045087101 | check，第 23 步前 | `fc3e0f3386cda6a8daab2734cfdcab637d68cc918a42d66821810e31f9527f41` |
+| 52046734122 | 第 23 步 | `68742a1f27b6aa270bf8784de982d44b12df9297deb20829411fd4f59e1d03df` |
+| 52059073485 | check，第 23 步後 | `2059b3f1c1025d52ba16d9d9570fed634dac8e5e7743bcbb6075f97d5a266f46` |
+| 52065075871 | 第 24 步 | `3df388caacad04b320e9596f3f81968fe48aa743347ef2dca3c20e8d671aa78a` |
+| 52075386737 | 第 25–32 步 | `f2ed68ea50b7e65ad58aa6241a0c9b14d0fb19da51366dd49c325e2cd54a9d90` |
+| 52149214353 | 第 33 步 | `98762ce74adcf828b3199cd726a1e440db30fc836398e87bfb4f3d708a64b701` |
+| 52154429359 | 第 34–52 步 | `dadc467ed4b3ec60d9c180182734fa2feca76e9ac192892ac0a81520ae79fa0e` |
+| 52176440821 | 第 53 步 | `39b744e7d16037ac94e026ab8fc58cc398a646053d3c4112bcb7cd4fd43e2b9b` |
+| 52178005892 | 第 54 步 | `6460883b0eaecbb8b3511d3f19852d34f772a2a8fd84b9b4fde0495c386dc291` |
+| 52179488284 | 第 55–57 步 | `5fa0f342759413bfc748a345c8b3c9ca8d30dca769b229f31323dbd944c73296` |
+| 52187437923 | check，第 57 步後 | `f43f082991d4f0e5f56e91bd29ddbe1a72f6f28aefaf0780a49fcb48e1869ea9` |
+
+**作者端實測（不是獨審）**
+
+- 2026-12-29T07:00Z 從 GitHub 重新下載這 12 份日誌，與保留檔逐位元相同。
+- 從原始日誌重新解析，與 `run-receipts.json` 的 11 個 run 比對 594 項，不符 0 項。範圍包含 attempt、job、輸入、核准固定連結、RESULT、SECTION6、逐步時鐘、未結清與 check 的 `next_step`。
+- 同日 07:00Z 重查：`seed-dev-orders-reread.yml` 在 52187437923 之後沒有新的 run；停止標籤仍不存在；第 6 節的兩項第 58 步前置仍未滿足。
+
+**這些來源證明不了的事**
+
+- 日誌是工具當時印出的內容。本次沒有連線 dev，不能證明資料庫現在的狀態。
+- 第 5 節所列缺證仍然成立，包括合批的同意者、停止標籤是否曾重建，以及第 23 步與第 33 步起的實際操作者。日誌相符不會補足這些項目。
+
+**先前那一項失敗的檢查**：`98ec6adf98` 唯一失敗的是 commit status `task-review-gate`，內容為「Review rejected or reopened. Task status is in_progress」，由退回審查造成。該提交的 CI check run 沒有失敗，只有成功或依條件略過。
+
+**審查者需知**：任務卡 2026-12-27T04:54Z 的紀錄由 Codex 寫入，內容是已送出唯讀 check 52059073485；05:02Z 的讀回也由 Codex 記錄。Codex 不是本 PR 的作者，但這一筆由 Codex 自行複核時並非完全獨立。可以改看不由它記錄的兩份日誌：52046734122（未結清 70 → 69）與 52065075871（開始時 69 筆、時鐘摘要相同）。
