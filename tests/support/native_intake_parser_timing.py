@@ -14,10 +14,14 @@ are SHA256 references (map them using the separately retained command).
 
 Times use ONE monotonic origin, in milliseconds. Injection and actual execute
 intervals are separate. Stage totals are inclusive and must not be summed across
-nested stages. execute_ms includes driver/network/server time, NOT just server
-CPU. Wait sampling is not a duration estimate: sampled_no_lock means only that
-some fully contained samples saw no Lock; it never proves zero lock time. Missing,
-failed, partial-visibility and out-of-interval samples remain unknown. Query and
+nested stages. A parser_admit inside an http operation is a separate child
+operation: its SQL is not repeated in the parent's totals. Only Cursor.execute is
+wrapped, so BEGIN/COMMIT/ROLLBACK appear solely as unattributed operation time.
+execute_ms includes driver/network/server time, NOT just server CPU.
+Wait sampling is not a duration estimate: sampled_no_lock means only that some
+fully contained samples saw no Lock; it never proves zero lock time. Missing,
+failed, partial-visibility and out-of-interval samples remain unknown.
+Query and
 sampler overhead are reported; this probe perturbs timing and is not an SLO gate.
 Use sampler=off at 0ms and an unloaded run to bound that perturbation.
 

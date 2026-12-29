@@ -294,7 +294,9 @@ def test_original_root_budget_is_observed_not_replaced():
     finally:
         probe.close()
     budget = probe.receipt()["operations"][0]["budgets"][0]
-    assert 749 <= budget["initial_monotonic_deadline_ms"] - budget["init_start_ms"] <= 751
+    # Bounded by the constructor's own interval, so a preempted host cannot fail it.
+    assert (budget["init_start_ms"] + 750 <= budget["initial_monotonic_deadline_ms"] + .001
+        and budget["initial_monotonic_deadline_ms"] <= budget["init_end_ms"] + 750.001)
     assert budget["initial_monotonic_deadline_ms"] == budget["monotonic_deadline_ms"]
     assert budget["sql_deadline_shortened_ms"] == 0
     assert operation["root_remaining_end_ms"] <= 750
