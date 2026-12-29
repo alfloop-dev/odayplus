@@ -813,7 +813,7 @@ def test_cli_entry_paths_and_module_import(tmp_path: Path) -> None:
     assert set(direct_contract["viewports"]) == set(GATE.REQUIRED_VISUAL_VIEWPORTS)
     assert set(direct_contract["data_dependent_routes"]) == set(GATE.DATA_DEPENDENT_VISUAL_ROUTES)
 
-    for script, node_args, cwd in (
+    entries: list[tuple[Path | str, tuple[str, ...], Path]] = [
         (CAPTURE_SCRIPT, (), ROOT),
         (CAPTURE_SCRIPT.relative_to(ROOT), (), ROOT),
         (file_link, (), tmp_path),
@@ -828,7 +828,31 @@ def test_cli_entry_paths_and_module_import(tmp_path: Path) -> None:
         (special_link, ("--preserve-symlinks-main",), tmp_path),
         (dir_link / CAPTURE_SCRIPT.name, ("--preserve-symlinks-main",), tmp_path),
         (file_link, ("--preserve-symlinks",), tmp_path),
-    ):
+        # Preloading the script that is also the entry evaluates it only once.
+        (CAPTURE_SCRIPT, (f"--import={CAPTURE_SCRIPT.as_uri()}",), ROOT),
+        (file_link, (f"--import={file_link.as_uri()}",), tmp_path),
+    ]
+    # Node 20 has no --entry-url, so there is no such launch mode to check there.
+    entry_url_support = subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            'console.log(process.allowedNodeEnvironmentFlags.has("--entry-url")'
+            ' && typeof import.meta.main === "boolean");',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    if entry_url_support.stdout.strip() == "true":
+        entry_url = ("--no-warnings", "--entry-url")
+        entries += [
+            (CAPTURE_SCRIPT.as_uri(), entry_url, ROOT),
+            (special_link.as_uri(), entry_url, tmp_path),
+        ]
+
+    for script, node_args, cwd in entries:
         label = f"node {' '.join(node_args)} {script} (cwd={cwd})"
         missing = _run_node_capture([], script=script, node_args=node_args, cwd=cwd, env_override=env)
         assert missing.returncode == 2, f"{label}: {missing.stderr}"

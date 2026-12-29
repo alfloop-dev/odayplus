@@ -1352,7 +1352,10 @@ async function main() {
   }
 }
 
-// Exclude non-script launch modes:
+// `import.meta.main`, where Node has it, confirms an entry (including `--entry-url`,
+// whose argv[1] is a URL). It must not veto one: with `--import=<this script> <this script>`
+// the module is evaluated only once, during preload, when `import.meta.main` is false.
+// Otherwise compare real paths and exclude non-script launch modes:
 // - Worker threads (data URL, eval, or file workers) are never direct CLI entries.
 // - `node -e|-p|-pe|--eval|--print ...` puts user arguments in argv[1].
 // - `node -` (stdin) keeps literal "-" in argv[1], whereas executing a file
@@ -1364,21 +1367,21 @@ const isNonScriptExec = process.execArgv.some((arg) =>
 const entryArg = process.argv[1];
 const isDirectEntry =
   isMainThread &&
-  (typeof import.meta.main !== "boolean" || import.meta.main) &&
-  !isNonScriptExec &&
-  SCRIPT_URL.search === "" &&
-  SCRIPT_URL.hash === "" &&
-  typeof entryArg === "string" &&
-  entryArg.length > 0 &&
-  entryArg !== "-" &&
-  path.isAbsolute(entryArg) &&
-  (() => {
-    try {
-      return fs.realpathSync(entryArg) === SCRIPT_REALPATH;
-    } catch {
-      return false;
-    }
-  })();
+  (import.meta.main === true ||
+    (!isNonScriptExec &&
+      SCRIPT_URL.search === "" &&
+      SCRIPT_URL.hash === "" &&
+      typeof entryArg === "string" &&
+      entryArg.length > 0 &&
+      entryArg !== "-" &&
+      path.isAbsolute(entryArg) &&
+      (() => {
+        try {
+          return fs.realpathSync(entryArg) === SCRIPT_REALPATH;
+        } catch {
+          return false;
+        }
+      })()));
 if (isDirectEntry) {
   const code = await main();
   process.exit(code);
