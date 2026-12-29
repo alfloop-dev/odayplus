@@ -44,6 +44,31 @@ def sample(start, end, category):
     return {"start_ms": start, "end_ms": end, "category": category}
 
 
+def run_workers(targets, timeout=10):
+    """Run (fn, args) targets in threads and re-raise any worker exception."""
+    errors = []
+    err_lock = threading.Lock()
+    threads = []
+
+    def invoke(fn, args):
+        try:
+            fn(*args)
+        except BaseException as exc:
+            with err_lock:
+                errors.append(exc)
+
+    for fn, args in targets:
+        thread = threading.Thread(target=invoke, args=(fn, args))
+        threads.append(thread)
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=timeout)
+    alive = [thread.name for thread in threads if thread.is_alive()]
+    assert not alive, f"Worker threads did not finish within {timeout}s: {alive}"
+    if errors:
+        raise errors[0]
+
+
 @pytest.mark.parametrize("samples,status,known", [
     ([], "unknown", 0),
     ([sample(21, 22, "unknown")], "unknown", 0),
@@ -337,31 +362,29 @@ def test_pg16_idle_in_transaction_and_overlap_remain_unknown(intake_blank_db, mo
             actor.execute("SELECT 1").fetchone()
             with probe.observe("parser_admit"):
                 def idle_pause(*args, **kwargs):
-                    for _ in range(5):
+                    for _ in range(3):
                         probe.sample(sampler)
-                        time.sleep(0.01)
                 probe.execute(idle_pause, SimpleNamespace(connection=actor), "SELECT 1")
             actor.rollback()
 
             # Overlapping executes on the same real PG16 backend PID remain unknown.
             barrier = threading.Barrier(2)
+            sample_done = threading.Event()
 
             def overlap_worker(sample_now):
                 with probe.observe("parser_admit"):
                     def hold(*args, **kwargs):
                         barrier.wait(timeout=5)
                         if sample_now:
-                            probe.sample(sampler)
-                        time.sleep(0.02)
+                            try:
+                                probe.sample(sampler)
+                            finally:
+                                sample_done.set()
+                        else:
+                            assert sample_done.wait(timeout=5)
                     probe.execute(hold, SimpleNamespace(connection=actor), "SELECT 1")
 
-            t1 = threading.Thread(target=overlap_worker, args=(True,))
-            t2 = threading.Thread(target=overlap_worker, args=(False,))
-            t1.start()
-            t2.start()
-            t1.join(timeout=5)
-            t2.join(timeout=5)
-            assert not t1.is_alive() and not t2.is_alive()
+            run_workers([(overlap_worker, (True,)), (overlap_worker, (False,))], timeout=10)
     finally:
         probe.close()
     receipt = probe.receipt()
@@ -372,11 +395,128 @@ def test_pg16_idle_in_transaction_and_overlap_remain_unknown(intake_blank_db, mo
 
 
 @pytest.mark.requires_live_env
-def test_pg16_baseline_admission_deadline_expiry_persisted_unchanged(tmp_path):
+def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connection(
+    intake_blank_db, monkeypatch
+):
+    database = intake_blank_db
+    monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
+    with database.connect() as admin:
+        version = int(admin.execute("SHOW server_version_num").fetchone()[0])
+        assert 160000 <= version < 170000
+        admin.execute("CREATE TABLE probe_unobs (id integer PRIMARY KEY, value integer)")
+        admin.execute("INSERT INTO probe_unobs VALUES (1, 0)")
+
+    probe = TimingProbe(delay_ms=0, sample_ms=100, sampler="live")
+    probe.phase = "call"
+    probe.install()
+    try:
+        # Stop background polling so our sampling points are strictly synchronized
+        # with the confirmed server Lock state; Cursor.execute remains wrapped.
+        probe.stop.set()
+        if probe.thread:
+            probe.thread.join(timeout=5)
+            assert not probe.thread.is_alive()
+        with (
+            database.connect(autocommit=False) as blocker,
+            database.connect(autocommit=False) as actor,
+            database.connect(autocommit=True) as sampler,
+        ):
+            actor_pid = actor.info.backend_pid
+            blocker.execute("SELECT * FROM probe_unobs WHERE id=1 FOR UPDATE").fetchone()
+
+            unobs_started = threading.Event()
+            obs_result = []
+            worker_errors = []
+            err_lock = threading.Lock()
+
+            def record_worker(fn):
+                try:
+                    fn()
+                except BaseException as exc:
+                    with err_lock:
+                        worker_errors.append(exc)
+
+            def unobserved_update():
+                unobs_started.set()
+                actor.execute("UPDATE probe_unobs SET value=1 WHERE id=1")
+
+            def observed_select():
+                with probe.observe("parser_admit"):
+                    obs_result.append(actor.execute("SELECT 1").fetchone())
+
+            t_unobs = threading.Thread(target=record_worker, args=(unobserved_update,))
+            t_obs = None
+            t_unobs.start()
+            try:
+                assert unobs_started.wait(timeout=5)
+                deadline = time.monotonic() + 10
+                state_row = None
+                while time.monotonic() < deadline:
+                    state_row = sampler.execute(
+                        "SELECT state, wait_event_type FROM pg_stat_activity WHERE pid=%s",
+                        (actor_pid,),
+                    ).fetchone()
+                    if state_row == ("active", "Lock"):
+                        break
+                    time.sleep(0.01)
+                assert state_row == ("active", "Lock"), f"Server Lock not reached: {state_row}"
+
+                t_obs = threading.Thread(target=record_worker, args=(observed_select,))
+                t_obs.start()
+
+                deadline = time.monotonic() + 5
+                registered = False
+                while time.monotonic() < deadline:
+                    with probe.lock:
+                        registered = any(
+                            q is not None and q["execute_start_ms"] is not None
+                            for _, _, q in probe.pending.values()
+                        )
+                    if registered:
+                        break
+                    time.sleep(0.005)
+                assert registered, "Observed execute did not register before sampling"
+
+                probe.sample(sampler)
+                probe.sample(sampler)
+                state_after = sampler.execute(
+                    "SELECT state, wait_event_type FROM pg_stat_activity WHERE pid=%s",
+                    (actor_pid,),
+                ).fetchone()
+                assert state_after == ("active", "Lock"), f"Lock released during sample: {state_after}"
+            finally:
+                blocker.rollback()
+                t_unobs.join(timeout=10)
+                if t_obs is not None:
+                    t_obs.join(timeout=10)
+            assert not t_unobs.is_alive()
+            assert t_obs is not None and not t_obs.is_alive()
+            if worker_errors:
+                raise worker_errors[0]
+            assert obs_result == [(1,)]
+            actor.rollback()
+        with database.connect() as verifier:
+            assert verifier.execute("SELECT value FROM probe_unobs WHERE id=1").fetchone() == (0,)
+    finally:
+        probe.close()
+    receipt = probe.receipt()
+    assert receipt["sampler"]["stopped"] is True
+    assert not receipt["sampler"]["errors"]
+    assert not probe.pending
+    observed = receipt["operations"][0]["queries"][0]
+    assert observed["wait"]["status"] == "unknown"
+    assert "Lock" not in observed["wait"]["categories"]
+    assert observed["wait"]["unknown_samples"] >= 2
+    assert "unobserved_intervals" not in json.dumps(receipt)
+
+
+@pytest.mark.requires_live_env
+def test_pg16_current_checkout_6ms_deadline_expiry_persisted_unchanged(tmp_path):
+    """Current-checkout 6ms control; independent from baseline b0c38536 4ms receipt."""
     dsn = os.environ.get("INTAKE_TEST_DATABASE_URL")
     if not dsn:
         pytest.skip("INTAKE_TEST_DATABASE_URL is not set")
-    source = tmp_path / "test_baseline_expiry_rollback.py"
+    source = tmp_path / "test_current_checkout_6ms_expiry_rollback.py"
     source.write_text('''
 import pytest
 from modules.listing.application.native_intake_parser_policy import (
@@ -404,7 +544,7 @@ from tests.integration.test_native_intake_parser_admission_postgresql import (
     start_case as start_case,
 )
 
-def test_baseline_deadline_expiry_keeps_persisted_unchanged(parser_admission_case, monkeypatch):
+def test_current_checkout_6ms_deadline_expiry_keeps_persisted_unchanged(parser_admission_case, monkeypatch):
     case = parser_admission_case
     owner = case[0]
     original = persisted(case)
@@ -426,7 +566,7 @@ def test_baseline_deadline_expiry_keeps_persisted_unchanged(parser_admission_cas
         assert persisted(case) == original
     assert reached == []
 ''')
-    output = tmp_path / "baseline_expiry.jsonl"
+    output = tmp_path / "current_checkout_6ms_expiry.jsonl"
     result = subprocess.run(
         [
             sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider",
@@ -506,6 +646,7 @@ def test_late_sampler_makes_waits_unknown_and_cannot_change_receipt(stuck, late_
     probe.stop_timeout = .05 if stuck else 30
     entered, release = threading.Event(), threading.Event()
     connection = make_connection(host="127.0.0.1", port=5432, dbname="app_db", backend_pid=7)
+    late_errors = []
 
     class Sampler:
         info = make_info(host="127.0.0.1", port=5432, dbname="postgres", backend_pid=999)
@@ -521,9 +662,15 @@ def test_late_sampler_makes_waits_unknown_and_cannot_change_receipt(stuck, late_
                     raise RuntimeError("secret-late-failure")
             return SimpleNamespace(fetchall=lambda: [(7, "app_db", "active", "Lock")])
 
+    def run_late_sample():
+        try:
+            probe.sample(Sampler(late=True))
+        except BaseException as exc:
+            late_errors.append(exc)
+
     def execute(*args):
         probe.sample(Sampler(late=False))
-        probe.thread = threading.Thread(target=probe.sample, args=(Sampler(late=True),), daemon=True)
+        probe.thread = threading.Thread(target=run_late_sample, daemon=True)
         probe.thread.start()
         assert entered.wait(30)
         if not stuck:
@@ -552,6 +699,8 @@ def test_late_sampler_makes_waits_unknown_and_cannot_change_receipt(stuck, late_
         release.set()
         probe.thread.join(30)
     assert not probe.thread.is_alive()
+    if late_errors:
+        raise late_errors[0]
     probe.close()  # a later cleanup must not upgrade the sealed observation either
     assert json.dumps(receipt) == json.dumps(probe.receipt()) == before
     assert "secret" not in before
@@ -667,6 +816,7 @@ def test_concurrent_observe_and_execute_allocate_unique_ids_and_keys():
     conn_b = make_connection(backend_pid=22)
     start_barrier = threading.Barrier(2)
     exec_barrier = threading.Barrier(2)
+    sample_done = threading.Event()
 
     class Sampler:
         info = make_info(dbname="postgres", backend_pid=999)
@@ -683,17 +833,15 @@ def test_concurrent_observe_and_execute_allocate_unique_ids_and_keys():
             def perform(*args, **kwargs):
                 exec_barrier.wait(timeout=5)
                 if sample_now:
-                    probe.sample(Sampler())
-                time.sleep(0.02)
+                    try:
+                        probe.sample(Sampler())
+                    finally:
+                        sample_done.set()
+                else:
+                    assert sample_done.wait(timeout=5)
             probe.execute(perform, SimpleNamespace(connection=conn), "SELECT 1")
 
-    t1 = threading.Thread(target=worker, args=(conn_a, True))
-    t2 = threading.Thread(target=worker, args=(conn_b, False))
-    t1.start()
-    t2.start()
-    t1.join(timeout=5)
-    t2.join(timeout=5)
-    assert not t1.is_alive() and not t2.is_alive()
+    run_workers([(worker, (conn_a, True)), (worker, (conn_b, False))], timeout=10)
     assert ops_list.locked_states == [True, True]
     assert not probe.pending
     probe.close()
@@ -721,13 +869,10 @@ def test_concurrent_observe_and_execute_allocate_unique_ids_and_keys():
                 q_barrier.wait(timeout=5)
             probe2.execute(perform, SimpleNamespace(connection=conn), "SELECT 1")
 
-        s1 = threading.Thread(target=ctx1.run, args=(shared_worker, conn_a))
-        s2 = threading.Thread(target=ctx2.run, args=(shared_worker, conn_b))
-        s1.start()
-        s2.start()
-        s1.join(timeout=5)
-        s2.join(timeout=5)
-        assert not s1.is_alive() and not s2.is_alive()
+        run_workers([
+            (ctx1.run, (shared_worker, conn_a)),
+            (ctx2.run, (shared_worker, conn_b)),
+        ], timeout=10)
     assert q_list.locked_states == [True, True]
     assert not probe2.pending
     probe2.close()
@@ -787,6 +932,7 @@ def test_overlapping_executes_on_same_backend_pid_remain_unknown():
     probe.phase = "call"
     conn = make_connection(host="127.0.0.1", port=5432, dbname="app_db", backend_pid=77)
     barrier = threading.Barrier(2)
+    sample_done = threading.Event()
 
     class Sampler:
         info = make_info(host="127.0.0.1", port=5432, dbname="postgres", backend_pid=999)
@@ -799,17 +945,15 @@ def test_overlapping_executes_on_same_backend_pid_remain_unknown():
             def perform(*args, **kwargs):
                 barrier.wait(timeout=5)
                 if take_sample:
-                    probe.sample(Sampler())
-                time.sleep(0.02)
+                    try:
+                        probe.sample(Sampler())
+                    finally:
+                        sample_done.set()
+                else:
+                    assert sample_done.wait(timeout=5)
             probe.execute(perform, SimpleNamespace(connection=conn), "SELECT 1")
 
-    t1 = threading.Thread(target=run_op, args=(True,))
-    t2 = threading.Thread(target=run_op, args=(False,))
-    t1.start()
-    t2.start()
-    t1.join(timeout=5)
-    t2.join(timeout=5)
-    assert not t1.is_alive() and not t2.is_alive()
+    run_workers([(run_op, (True,)), (run_op, (False,))], timeout=10)
     probe.close()
     receipt = probe.receipt()
     assert [op["queries"][0]["wait"]["status"] for op in receipt["operations"]] == ["unknown", "unknown"]
@@ -819,30 +963,37 @@ def test_overlapping_executes_on_same_backend_pid_remain_unknown():
     probe2 = TimingProbe(sampler="live")
     probe2.phase = "call"
     second_started = threading.Event()
-    second_done = threading.Event()
+    release_second = threading.Event()
+    second_errors = []
 
     class StaggeredSampler:
         info = make_info(host="127.0.0.1", port=5432, dbname="postgres", backend_pid=999)
 
         def execute(self, statement, parameters):
             assert parameters[0] == [77]
+
             def run_second():
-                with probe2.observe("parser_admit"):
-                    def inner(*args, **kwargs):
-                        second_started.set()
-                        time.sleep(0.01)
-                    probe2.execute(inner, SimpleNamespace(connection=conn), "SELECT 2")
-                second_done.set()
+                try:
+                    with probe2.observe("parser_admit"):
+                        def inner(*args, **kwargs):
+                            second_started.set()
+                            assert release_second.wait(timeout=5)
+                        probe2.execute(inner, SimpleNamespace(connection=conn), "SELECT 2")
+                except BaseException as exc:
+                    second_errors.append(exc)
+
             thread = threading.Thread(target=run_second)
             thread.start()
             assert second_started.wait(timeout=5)
-            time.sleep(0.005)
+            release_second.set()
             thread.join(timeout=5)
+            assert not thread.is_alive()
+            if second_errors:
+                raise second_errors[0]
             return SimpleNamespace(fetchall=lambda: [(77, "app_db", "active", "Lock")])
 
     with probe2.observe("parser_admit"):
         probe2.execute(lambda *a, **k: probe2.sample(StaggeredSampler()), SimpleNamespace(connection=conn), "SELECT 1")
-    assert second_done.wait(timeout=5)
     probe2.close()
     statuses = [op["queries"][0]["wait"]["status"] for op in probe2.receipt()["operations"]]
     assert statuses == ["unknown", "unknown"]
@@ -933,3 +1084,315 @@ def test_failing_sql_cuts_off_execute_before_error_classification(monkeypatch, r
         "sqlstate": None if raise_in_sqlstate else "57014",
     }
     assert "secret" not in json.dumps(receipt)
+
+
+@pytest.mark.parametrize("unobs_conn,expect_queried", [
+    (make_connection(host="127.0.0.1", port=5432, dbname="app_db", backend_pid=77), False),
+    (make_connection(host="127.0.0.1", port=5432, dbname="other_db", backend_pid=77), False),
+    (type("UnconfirmedConn", (), {"info": SimpleNamespace(backend_pid=77)})(), False),
+    (type("NoPidConn", (), {"info": SimpleNamespace(backend_pid=None)})(), False),
+    (make_connection(host="127.0.0.1", port=5432, dbname="app_db", backend_pid=88), True),
+])
+def test_unobserved_execute_overlap_handling(unobs_conn, expect_queried):
+    probe = TimingProbe(sampler="live")
+    probe.phase = "call"
+    obs_conn = make_connection(host="127.0.0.1", port=5432, dbname="app_db", backend_pid=77)
+    barrier = threading.Barrier(2)
+    sample_done = threading.Event()
+    queried = []
+
+    class Sampler:
+        info = make_info(host="127.0.0.1", port=5432, dbname="postgres", backend_pid=999)
+
+        def execute(self, statement, parameters):
+            queried.extend(parameters[0])
+            return SimpleNamespace(fetchall=lambda: [(77, "app_db", "active", "Lock")])
+
+    def unobserved():
+        def perform(*args, **kwargs):
+            barrier.wait(timeout=5)
+            assert sample_done.wait(timeout=5)
+        probe.execute(perform, SimpleNamespace(connection=unobs_conn), "UPDATE t SET v=1")
+
+    def observed():
+        with probe.observe("parser_admit"):
+            def perform(*args, **kwargs):
+                barrier.wait(timeout=5)
+                try:
+                    probe.sample(Sampler())
+                finally:
+                    sample_done.set()
+            probe.execute(perform, SimpleNamespace(connection=obs_conn), "SELECT 1")
+
+    run_workers([(unobserved, ()), (observed, ())], timeout=10)
+    assert not probe.pending
+    probe.close()
+    receipt = probe.receipt()
+    assert (77 in queried) is expect_queried
+    expected_status = "sampled_lock" if expect_queried else "unknown"
+    assert receipt["operations"][0]["queries"][0]["wait"]["status"] == expected_status
+    assert "unobserved_intervals" not in json.dumps(receipt)
+
+
+def test_staggered_and_unfinished_unobserved_execute_stay_unknown():
+    # Case 1: Unobserved execute starts after sample() snapshots pending and before
+    # sample() finishes; receipt() must reject via peer_intervals.
+    probe = TimingProbe(sampler="live")
+    probe.phase = "call"
+    conn = make_connection(host="127.0.0.1", port=5432, dbname="app_db", backend_pid=77)
+    unobs_started = threading.Event()
+    release_unobs = threading.Event()
+    worker_errors = []
+
+    class StaggeredSampler:
+        info = make_info(host="127.0.0.1", port=5432, dbname="postgres", backend_pid=999)
+
+        def execute(self, statement, parameters):
+            assert parameters[0] == [77]
+
+            def run_unobserved():
+                try:
+                    def inner(*args, **kwargs):
+                        unobs_started.set()
+                        assert release_unobs.wait(timeout=5)
+                    probe.execute(inner, SimpleNamespace(connection=conn), "UPDATE t SET v=1")
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            thread = threading.Thread(target=run_unobserved)
+            thread.start()
+            assert unobs_started.wait(timeout=5)
+            release_unobs.set()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+            if worker_errors:
+                raise worker_errors[0]
+            return SimpleNamespace(fetchall=lambda: [(77, "app_db", "active", "Lock")])
+
+    with probe.observe("parser_admit"):
+        probe.execute(lambda *a, **k: probe.sample(StaggeredSampler()), SimpleNamespace(connection=conn), "SELECT 1")
+    probe.close()
+    assert probe.receipt()["operations"][0]["queries"][0]["wait"]["status"] == "unknown"
+
+    # Case 2: Unobserved execute still in flight (end_ms is None) when receipt() runs.
+    probe2 = TimingProbe(sampler="live")
+    probe2.phase = "call"
+    with probe2.observe("parser_admit"):
+        def take_sample(*args, **kwargs):
+            probe2.sample(SimpleNamespace(
+                info=make_info(host="127.0.0.1", port=5432, dbname="postgres", backend_pid=999),
+                execute=lambda stmt, params: SimpleNamespace(fetchall=lambda: [(77, "app_db", "active", "Lock")]),
+            ))
+        probe2.execute(take_sample, SimpleNamespace(connection=conn), "SELECT 1")
+    with probe2.lock:
+        sample_start = probe2.operations[0]["queries"][0]["execute_start_ms"]
+        probe2.unobserved_intervals.append({
+            "id": 999,
+            "source": (("127.0.0.1", 5432), "app_db"),
+            "pid": 77,
+            "start_ms": sample_start,
+            "end_ms": None,
+        })
+    probe2.close()
+    assert probe2.receipt()["operations"][0]["queries"][0]["wait"]["status"] == "unknown"
+
+
+def test_parallel_sibling_stages_do_not_cross_count_and_parent_is_inclusive(monkeypatch):
+    clock = [0.0]
+    clock_lock = threading.Lock()
+
+    def advance(seconds):
+        with clock_lock:
+            clock[0] += seconds
+            return clock[0]
+
+    def read_clock():
+        with clock_lock:
+            return clock[0]
+
+    monkeypatch.setattr("tests.support.native_intake_parser_timing.time.monotonic", read_clock)
+    probe = TimingProbe(sampler="off")
+    probe.phase = "call"
+    conn = make_connection(backend_pid=10)
+    enter_barrier = threading.Barrier(2)
+    exit_barrier = threading.Barrier(2)
+
+    a_sql_done = threading.Event()
+    b_sql_done = threading.Event()
+
+    class Stages:
+        def parent(self):
+            ctx1 = contextvars.copy_context()
+            ctx2 = contextvars.copy_context()
+            run_workers([
+                (ctx1.run, (self.sibling_a,)),
+                (ctx2.run, (self.sibling_b,)),
+            ], timeout=10)
+
+        def sibling_a(self):
+            enter_barrier.wait(timeout=5)
+            probe.execute(
+                lambda *a, **k: advance(0.010),
+                SimpleNamespace(connection=conn),
+                "WITH observed AS MATERIALIZED SELECT 1",
+            )
+            a_sql_done.set()
+            assert b_sql_done.wait(timeout=5)
+            # Simulate an interrupted/incomplete SQL inside sibling_a.
+            with pytest.raises(RuntimeError):
+                probe.execute(
+                    lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
+                    SimpleNamespace(connection=conn),
+                    "SELECT incomplete",
+                )
+            exit_barrier.wait(timeout=5)
+
+        def sibling_b(self):
+            enter_barrier.wait(timeout=5)
+            assert a_sql_done.wait(timeout=5)
+            probe.execute(
+                lambda *a, **k: advance(0.025),
+                SimpleNamespace(connection=conn),
+                "SELECT 2",
+            )
+            b_sql_done.set()
+            exit_barrier.wait(timeout=5)
+
+    probe.wrap_stage(Stages, "parent")
+    probe.wrap_stage(Stages, "sibling_a")
+    probe.wrap_stage(Stages, "sibling_b")
+    stages = Stages()
+    with probe.observe("parser_admit"):
+        probe.execute(lambda *a, **k: advance(0.005), SimpleNamespace(connection=conn), "SELECT top")
+        stages.parent()
+    # Mark sibling_a's second SQL as incomplete (end_ms=None) to verify
+    # incomplete_sql_count stays scoped to sibling_a + parent + operation.
+    with probe.lock:
+        for q in probe.operations[0]["queries"]:
+            if q["error"] is not None:
+                q["end_ms"] = None
+    probe.close()
+    op = probe.receipt()["operations"][0]
+    by_name = {s["name"]: s for s in op["stages"]}
+    s_a = by_name["Stages.sibling_a"]
+    s_b = by_name["Stages.sibling_b"]
+    s_p = by_name["Stages.parent"]
+    assert (s_a["sql_count"], s_a["incomplete_sql_count"], s_a["deadline_sql_count"]) == (1, 1, 1)
+    assert s_a["execute_ms"] == pytest.approx(10.0)
+    assert (s_b["sql_count"], s_b["incomplete_sql_count"], s_b["deadline_sql_count"]) == (1, 0, 0)
+    assert s_b["execute_ms"] == pytest.approx(25.0)
+    assert (s_p["sql_count"], s_p["incomplete_sql_count"], s_p["deadline_sql_count"]) == (2, 1, 1)
+    assert s_p["execute_ms"] == pytest.approx(35.0)
+    assert (op["sql_count"], op["incomplete_sql_count"], op["deadline_sql_count"]) == (3, 1, 1)
+    assert op["execute_ms"] == pytest.approx(40.0)
+
+
+def test_clock_boundary_consistency_across_error_classification(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr("tests.support.native_intake_parser_timing.time.monotonic", lambda: clock[0])
+    probe = TimingProbe(sampler="off")
+    probe.phase = "call"
+
+    class FakeBudget:
+        def __init__(self):
+            self._monotonic_deadline = 0.750
+            self.deadline = datetime.now(UTC)
+
+    class CrossingError(RuntimeError):
+        @property
+        def sqlstate(self):
+            clock[0] = 0.800  # crosses 750ms root deadline during error classification
+            return "57014"
+
+    class Box:
+        def failing_stage(self):
+            clock[0] = 0.700
+            raise CrossingError("secret")
+
+    probe.wrap_stage(Box, "failing_stage")
+    box = Box()
+    with pytest.raises(CrossingError), probe.observe("parser_admit") as op:
+        budget = FakeBudget()
+        op["_budgets"].append(budget)
+        probe.budget_observations[budget] = {
+            "init_start_ms": 0.0,
+            "init_end_ms": 0.0,
+            "initial_monotonic_deadline_ms": 750.0,
+            "_initial_sql_deadline": budget.deadline,
+        }
+        box.failing_stage()
+    probe.close()
+    op_receipt = probe.receipt()["operations"][0]
+    stage = op_receipt["stages"][0]
+    assert stage["end_ms"] == pytest.approx(700.0)
+    assert stage["root_remaining_end_ms"] == pytest.approx(50.0)
+    assert stage["end_ms"] + stage["root_remaining_end_ms"] == pytest.approx(750.0)
+    assert op_receipt["end_ms"] == pytest.approx(800.0)
+    assert op_receipt["root_remaining_end_ms"] == pytest.approx(-50.0)
+    assert op_receipt["end_ms"] + op_receipt["root_remaining_end_ms"] == pytest.approx(750.0)
+
+
+def test_clock_boundary_consistency_across_lock_acquisition(monkeypatch):
+    from modules.listing.application.native_intake_parser_prerequisites import (
+        NativeParserCommandBudget,
+    )
+
+    clock = [0.0]
+    monkeypatch.setattr("tests.support.native_intake_parser_timing.time.monotonic", lambda: clock[0])
+
+    class Source:
+        engine = None
+
+        def _clock(self):
+            return datetime.now(UTC)
+
+        def _admission_budget(self, deadline):
+            pass
+
+    class AdvancingLock:
+        def __init__(self, real_lock, step_s):
+            self._real = real_lock
+            self._step_s = step_s
+            self.active = False
+
+        def __enter__(self):
+            self._real.acquire()
+            if self.active:
+                clock[0] += self._step_s
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self._real.release()
+
+    probe = TimingProbe(sampler="off")
+    probe.phase = "call"
+    lock_proxy = AdvancingLock(probe.lock, step_s=0.200)
+    probe.lock = lock_proxy
+    probe.install()
+    try:
+        class Box:
+            def work(self):
+                clock[0] = 0.700
+
+        probe.wrap_stage(Box, "work")
+        box = Box()
+        with probe.observe("parser_admit"):
+            NativeParserCommandBudget(Source())
+            clock[0] = 0.600
+            lock_proxy.active = True
+            box.work()
+    finally:
+        lock_proxy.active = False
+        probe.close()
+    op_receipt = probe.receipt()["operations"][0]
+    stage = op_receipt["stages"][0]
+    assert op_receipt["budgets"][0]["initial_monotonic_deadline_ms"] == pytest.approx(750.0)
+    assert stage["start_ms"] == pytest.approx(600.0)
+    assert stage["root_remaining_start_ms"] == pytest.approx(150.0)
+    assert stage["start_ms"] + stage["root_remaining_start_ms"] == pytest.approx(750.0)
+    assert stage["end_ms"] == pytest.approx(700.0)
+    assert stage["root_remaining_end_ms"] == pytest.approx(50.0)
+    assert stage["end_ms"] + stage["root_remaining_end_ms"] == pytest.approx(750.0)
+    assert op_receipt["end_ms"] == pytest.approx(900.0)
+    assert op_receipt["root_remaining_end_ms"] == pytest.approx(-150.0)
+    assert op_receipt["end_ms"] + op_receipt["root_remaining_end_ms"] == pytest.approx(750.0)
