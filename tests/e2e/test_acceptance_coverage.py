@@ -28,6 +28,7 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     bind_scenarios,
     canonical_json_bytes,
     git_value,
+    normalize_repo_path,
     parse_playwright_payload,
     parse_pytest_payload,
     read_json,
@@ -4077,6 +4078,44 @@ def test_review_matrix_full_report_cannot_downgrade_or_change_identity(
     path.write_text(json.dumps(report), encoding="utf-8")
     assert record_playwright_main(argv) != 0
     assert validate_raw_artifact(read_json(output), "playwright", require_success=True)
+
+
+@pytest.mark.parametrize("missing_field", ["config", "spec.ok"])
+def test_full_report_missing_structure_has_exact_diagnostics(
+    tmp_path: Path, missing_field: str
+) -> None:
+    report = json.loads(_checked_in_playwright_report())
+    if missing_field == "config":
+        del report["config"]
+        expected = ["Playwright payload config is missing"]
+    else:
+        pending = list(report["suites"])
+        while pending:
+            suite = pending.pop(0)
+            pending.extend(suite.get("suites", []))
+            if suite.get("specs"):
+                spec = suite["specs"][0]
+                del spec["ok"]
+                expected = [
+                    f"{normalize_repo_path(spec['file'])}::{spec['title']}: spec ok is missing"
+                ]
+                break
+        else:
+            pytest.fail("complete reporter fixture has no specs")
+    _results, _counts_out, errors = parse_playwright_payload(report, expected_project="chromium")
+    assert errors == expected
+    exit_code, artifact = _record_over_green(tmp_path, report)
+    assert exit_code == 1
+    assert artifact["integrity_errors"] == expected
+    assert validate_raw_artifact(artifact, "playwright", require_success=False) == []
+    assert validate_raw_artifact(artifact, "playwright", require_success=True) == [
+        "raw playwright carries integrity errors"
+    ]
+    artifact["integrity_errors"] = []
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    assert validate_raw_artifact(artifact, "playwright", require_success=False) == [
+        "raw playwright integrity_errors do not exactly match parsed payload"
+    ]
 
 
 @pytest.mark.parametrize("terminal", ["bad", "1", "--output=b", "--out=b", "-1e400"])
