@@ -1281,13 +1281,11 @@ def _node_capabilities() -> dict[str, bool]:
             "import_meta_main": _probe(
                 ["--input-type=module", "-e", 'process.exit(typeof import.meta.main === "boolean" ? 0 : 1)']
             ),
-            "register_hooks": _probe(
-                [
-                    "--input-type=module",
-                    "-e",
-                    'import * as m from "node:module"; process.exit(typeof m.registerHooks === "function" ? 0 : 1)',
-                ]
+            "vm_main_context_loader": _probe(
+                ["-e", 'process.exit(require("node:vm").constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER ? 0 : 1)']
             ),
+            "permission_model": _probe(["--no-warnings", "--permission", "--allow-fs-read=*", "-e", ""])
+            or _probe(["--no-warnings", "--experimental-permission", "--allow-fs-read=*", "-e", ""]),
             "entry_url_cli": _probe(["--no-warnings", "--entry-url", "-e", ""]),
             "entry_url_env": _probe(
                 ["--no-warnings", "-e", ""],
@@ -1494,7 +1492,7 @@ def _assert_import_resumes(
             None,
             id="preload-chdir-and-preload-link",
         ),
-        pytest.param("--import=./set-argv.mjs link.mjs", "import_meta_main", id="preload-mutates-argv1"),
+        pytest.param("--import=./set-argv.mjs link.mjs", None, id="preload-mutates-argv1"),
         pytest.param("-i -e 1 {link}", None, id="interactive-eval-with-entry"),
     ],
 )
@@ -1830,7 +1828,7 @@ def round6_dirs(tmp_path: Path) -> dict[str, Any]:
         encoding="utf-8",
     )
 
-    # Minimal import.meta.main capability boundary (Node < 22.18 cannot distinguish).
+    # argv[1] and the working directory change without the capture script being imported first.
     (dir_a / "set-argv-and-chdir.mjs").write_text(
         'process.argv[1] = "/nonexistent.mjs";\n'
         f"process.chdir({json.dumps(str(dir_b))});\n",
@@ -1928,7 +1926,7 @@ def round6_dirs(tmp_path: Path) -> dict[str, Any]:
         pytest.param(
             ["--import=./set-argv-and-chdir.mjs", "./link.mjs"],
             None,
-            "import_meta_main",
+            None,
             id="non-importing-preload-mutates-argv1-and-chdir",
         ),
         pytest.param(
@@ -2029,13 +2027,13 @@ def test_round6_preload_timing_push_after_import(round6_dirs: dict[str, Any]) ->
         pytest.param(
             ["./static-mutator-caller.mjs"],
             None,
-            "import_meta_main",
+            None,
             id="sibling-static-mutator-import-bcaller",
         ),
         pytest.param(
             ["--no-warnings", "./vm-import-caller.mjs"],
             None,
-            "register_hooks",
+            "vm_main_context_loader",
             id="vm-run-in-this-context-import-isolation",
         ),
     ],
@@ -2064,6 +2062,146 @@ def test_round6_paired_import_modes(
     )
 
 
+@pytest.fixture
+def round7_dir(tmp_path: Path) -> dict[str, Any]:
+    """Links, callers and preloads for the round-7 counterexamples."""
+    link = tmp_path / "link.mjs"
+    link.symlink_to(CAPTURE_SCRIPT)
+    imported = json.dumps(link.as_uri())
+    resumed = 'console.log("caller-resumed");\n'
+    vm_import = (
+        f"await vm.runInThisContext({json.dumps(f'import({imported})')}, "
+        "{ importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });\n"
+    )
+    files = {
+        "caller.mjs": f"await import({imported});\n{resumed}",
+        "vm-first.mjs": f'import vm from "node:vm";\n{vm_import}{resumed}',
+        "vm-again.mjs": f'import vm from "node:vm";\nawait import({imported});\n{vm_import}{resumed}',
+        # The caller looks the link up by absolute path and names it in argv[1] before importing it.
+        "lookup-caller.mjs": (
+            'import { createRequire } from "node:module";\n'
+            f"process.argv[1] = createRequire(import.meta.url).resolve({json.dumps(str(link))});\n"
+            f"process.argv[1] = {json.dumps(str(link))};\n"
+            f"await import({imported});\n{resumed}"
+        ),
+        # `--require` preloads look absolute paths up before Node resolves the entry.
+        "loaded.cjs": "",
+        "unloaded.cjs": "",
+        "lookup-preload.cjs": (
+            f"require({json.dumps(str(tmp_path / 'loaded.cjs'))});\n"
+            f"require.resolve({json.dumps(str(tmp_path / 'unloaded.cjs'))});\n"
+        ),
+        "timer-preload.mjs": f"await import({imported});\nsetInterval(() => {{}}, 1000);\n",
+    }
+    for name, content in files.items():
+        (tmp_path / name).write_text(content, encoding="utf-8")
+    return {
+        "dir": tmp_path,
+        "script": str(CAPTURE_SCRIPT),
+        "link": str(link),
+        "link_url": link.as_uri(),
+        "lookup_preload": str(tmp_path / "lookup-preload.cjs"),
+    }
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("--no-async-stack-traces {script}", id="no-async-stacks-script"),
+        pytest.param("--no-async-stack-traces {link}", id="no-async-stacks-link"),
+        pytest.param("--no-async-stack-traces ./link.mjs", id="no-async-stacks-relative-link"),
+        pytest.param("--no-async-stack-traces --import={link_url} ./link.mjs", id="no-async-stacks-preload"),
+        pytest.param("--stack-trace-limit=0 --import={link_url} ./link.mjs", id="no-stacks-preload"),
+        pytest.param("--import={link_url} ./link.mjs", id="preload-same-link"),
+        pytest.param("--import=./timer-preload.mjs ./link.mjs", id="preload-importer-with-timer"),
+        pytest.param("--require={lookup_preload} ./link.mjs", id="require-absolute-preload"),
+        pytest.param(
+            "--require={lookup_preload} --import={link_url} ./link.mjs",
+            id="require-absolute-and-import-preload",
+        ),
+    ],
+)
+def test_round7_cli_modes(
+    round7_dir: dict[str, Any], command: str, record_property: pytest.RecordProperty
+) -> None:
+    """The entry is recognised without stack traces, loader hooks or an untouched argv."""
+    direct = _run_node_capture(["--print-contract"])
+    assert direct.returncode == 0, direct.stderr
+    _assert_cli_launch_pair(
+        command,
+        round7_dir,
+        round7_dir["dir"],
+        None,
+        record_property,
+        expected_stdout=direct.stdout,
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "required_capability"),
+    [
+        pytest.param("./caller.mjs", None, id="plain-caller"),
+        pytest.param("--no-async-stack-traces ./caller.mjs", None, id="no-async-stacks-caller"),
+        pytest.param("./vm-first.mjs", "vm_main_context_loader", id="vm-import"),
+        pytest.param("./vm-again.mjs", "vm_main_context_loader", id="vm-import-after-import"),
+        pytest.param(
+            "--no-async-stack-traces ./vm-again.mjs",
+            "vm_main_context_loader",
+            id="no-async-stacks-vm-import-after-import",
+        ),
+        pytest.param(
+            "--import={link_url} ./vm-again.mjs", "vm_main_context_loader", id="preload-then-vm-import"
+        ),
+        pytest.param("./lookup-caller.mjs {link}", None, id="caller-looks-link-up"),
+        pytest.param(
+            "--require={lookup_preload} ./caller.mjs {link}", None, id="require-absolute-preload-caller"
+        ),
+    ],
+)
+@pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
+def test_round7_import_modes(
+    round7_dir: dict[str, Any],
+    command: str,
+    required_capability: str | None,
+    args: tuple[str, ...],
+    record_property: pytest.RecordProperty,
+) -> None:
+    """Importing stays inert when the same URL is loaded again through the VM loader."""
+    _assert_import_resumes(
+        command,
+        round7_dir,
+        round7_dir["dir"],
+        args,
+        required_capability,
+        record_property,
+    )
+
+
+@pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
+def test_round7_import_needs_only_file_reads_under_permission_model(
+    round7_dir: dict[str, Any], args: tuple[str, ...], record_property: pytest.RecordProperty
+) -> None:
+    """With only the caller and script directories readable, a plain import needs no worker."""
+    stable = subprocess.run(
+        ["node", "--permission", "--allow-fs-read=*", "-e", ""], capture_output=True, check=False
+    )
+    flag = "--permission" if stable.returncode == 0 else "--experimental-permission"
+    _assert_import_resumes(
+        [
+            "--no-warnings",
+            flag,
+            f"--allow-fs-read={round7_dir['dir']}/*",
+            f"--allow-fs-read={CAPTURE_SCRIPT.parent}/*",
+            "./caller.mjs",
+        ],
+        round7_dir,
+        round7_dir["dir"],
+        args,
+        "permission_model",
+        record_property,
+    )
+
+
 def test_node_runtime_capability_matrix_reports_executed_vs_unsupported(
     record_property: pytest.RecordProperty,
 ) -> None:
@@ -2071,7 +2209,8 @@ def test_node_runtime_capability_matrix_reports_executed_vs_unsupported(
     caps = _node_capabilities()
     expected_keys = {
         "import_meta_main",
-        "register_hooks",
+        "vm_main_context_loader",
+        "permission_model",
         "entry_url_cli",
         "entry_url_env",
         "experimental_config_file",

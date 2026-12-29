@@ -21,11 +21,11 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import * as nodeModule from "node:module";
+import nodeModule from "node:module";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isMainThread, MessageChannel } from "node:worker_threads";
+import { isMainThread } from "node:worker_threads";
 
 const SCRIPT_URL = new URL(import.meta.url);
 const SCRIPT_REALPATH = fs.realpathSync(fileURLToPath(SCRIPT_URL));
@@ -1352,201 +1352,144 @@ async function main() {
   }
 }
 
-function isExistingFile(filePath) {
+/** Whether a CommonJS module was loaded on behalf of `--require`. */
+function isRequirePreload(module) {
+  for (let owner = module, depth = 0; owner && depth < 100; owner = owner.parent, depth += 1) {
+    if (owner.id === "internal/preload") return true;
+  }
+  return false;
+}
+
+/**
+ * The entry file Node itself resolved, or undefined when it left no record.
+ *
+ * Before any `--import` preload or ES module runs, Node resolves the entry with
+ * `Module._findPath`, which files the result in `Module._pathCache` under the
+ * absolute path followed by an empty search directory. Only `--require` preloads
+ * can precede it, so the first other absolute lookup is the entry. Later changes
+ * to argv, execArgv, NODE_OPTIONS or the working directory do not affect it.
+ */
+function nodeResolvedEntryFile() {
+  const pathCache = nodeModule._pathCache ?? {};
+  const lookups = Object.keys(pathCache)
+    .filter((key) => key.endsWith("\0") && path.isAbsolute(key.slice(0, -1)))
+    .map((key) => ({ request: key.slice(0, -1), filename: pathCache[key] }));
+  const candidates = lookups.filter(
+    ({ filename }) => !isRequirePreload(nodeModule._cache[filename]),
+  );
+  // A `--require` preload can also look up absolute paths it never loads; argv[1] settles those.
+  const usedRequire = Object.values(nodeModule._cache).some(isRequirePreload);
+  const named = usedRequire && candidates.find(({ request }) => request === process.argv[1]);
+  return (named || candidates[0])?.filename;
+}
+
+/** Entry check for modes that skip `Module._findPath`; argv[1] is then a path or, for `--entry-url`, a URL. */
+function argvNamesThisModule() {
+  const entry = process.argv[1];
+  if (!entry || entry === "-") return false;
   try {
-    return fs.statSync(filePath).isFile();
+    const url = path.isAbsolute(entry)
+      ? pathToFileURL(entry)
+      : new URL(entry, pathToFileURL(`${process.cwd()}/`));
+    if (url.href === SCRIPT_URL.href) return true;
+    const real = pathToFileURL(fs.realpathSync(fileURLToPath(url)));
+    return real.href + url.search + url.hash === SCRIPT_URL.href;
   } catch {
     return false;
   }
 }
 
-function captureStackFrames() {
-  const prevLimit = Error.stackTraceLimit;
-  const prevPrepare = Error.prepareStackTrace;
+let cliSettled = false;
+
+async function runCli() {
+  if (cliSettled) return;
+  cliSettled = true;
+  // Same code Node uses for an unsettled top-level await: a stalled run must not look successful.
+  process.exitCode ??= 13;
+  const secrets = [process.env[ENV_USERNAME] || "", process.env[ENV_PASSWORD] || ""];
   try {
-    Error.stackTraceLimit = 40;
-    Error.prepareStackTrace = (_, frames) => frames;
-    const frames = new Error().stack;
-    return Array.isArray(frames) ? frames : [];
-  } finally {
-    Error.prepareStackTrace = prevPrepare;
-    Error.stackTraceLimit = prevLimit;
-  }
-}
-
-function isRunMainEntryResolveCall() {
-  const frames = captureStackFrames();
-  const firstLoaderIdx = frames.findIndex(
-    (frame) => frame.getFileName() === "node:internal/modules/esm/loader",
-  );
-  if (firstLoaderIdx < 0) return false;
-  let idx = firstLoaderIdx;
-  while (
-    idx < frames.length &&
-    (frames[idx].getFileName() === "node:internal/modules/esm/loader" ||
-      frames[idx].getFileName() === "node:diagnostics_channel")
-  ) {
-    idx += 1;
-  }
-  return Boolean(frames[idx] && frames[idx].getFileName() === "node:internal/modules/run_main");
-}
-
-function isEvaluatedFromRunMain() {
-  return captureStackFrames().some(
-    (frame) => frame.getFileName() === "node:internal/modules/run_main",
-  );
-}
-
-function matchesLegacyEntryArgv1() {
-  if (SCRIPT_URL.search !== "" || SCRIPT_URL.hash !== "") {
-    return false;
-  }
-  const entryArg = process.argv[1];
-  if (typeof entryArg !== "string" || !entryArg || entryArg === "-") {
-    return false;
-  }
-  const candidatePath = path.isAbsolute(entryArg)
-    ? entryArg
-    : entryArg.startsWith("-")
-      ? path.resolve(entryArg)
-      : null;
-  if (!candidatePath) {
-    return false;
-  }
-  const preservedSymlinkUrl = fileURLToPath(SCRIPT_URL) !== SCRIPT_REALPATH;
-  try {
-    if (preservedSymlinkUrl) {
-      if (isExistingFile(candidatePath)) {
-        return pathToFileURL(path.resolve(candidatePath)).href === SCRIPT_URL.href;
-      }
-      const resolvedPath = requireFromScript.resolve(candidatePath);
-      return (
-        pathToFileURL(resolvedPath).href === SCRIPT_URL.href ||
-        fs.realpathSync(resolvedPath) === SCRIPT_REALPATH
-      );
-    }
-    const resolvedPath = requireFromScript.resolve(candidatePath);
-    return pathToFileURL(fs.realpathSync(resolvedPath)).href === SCRIPT_URL.href;
-  } catch {
-    return false;
+    process.exit(await main());
+  } catch (err) {
+    console.error(`capture_visual_audit: ${scrubSecrets(err?.message || String(err), secrets)}`);
+    process.exit(EXIT_CAPTURE_ERROR);
   }
 }
 
 /**
- * Whether this module is being evaluated directly as the process entry point.
- *
- * Support contract:
- * - On Node >= 22.18 (`import.meta.main` + `node:module.registerHooks`), direct
- *   entry and preload-evaluated entry are distinguished natively with zero
- *   argv/cwd/env/flag heuristics.
- * - On Node 20.x (`import.meta.main` absent), preload-evaluated entries are
- *   detected via `node:module.register`, dynamic imports are excluded via the
- *   `run_main` stack check, and direct entries fall back to `process.argv[1]`.
- *   The minimal indistinguishable boundary on Node < 22.18 is a non-importing
- *   preload or sibling static import that overwrites `process.argv[1]` before
- *   entry evaluation, which requires native `import.meta.main`.
+ * Run the CLI once Node has finished loading the entry, so that preloads complete first
+ * even when one of them already evaluated this module.
  */
-function isDirectEntry() {
-  if (!isMainThread) return false;
-  if (process._eval !== undefined && !process._forceRepl) return false;
-  if (typeof import.meta.main === "boolean") {
-    return import.meta.main;
+function runCliAfterEntryLoads() {
+  const isNodeEntryListener = (listener) => listener.name === "handleProcessExit";
+  // Node 20 keeps its own exit listener until the entry has loaded.
+  process.on("removeListener", (event, listener) => {
+    if (event === "exit" && isNodeEntryListener(listener)) void runCli();
+  });
+  // Node 22 has no such signal: wait for the event loop to drain, or a second if a
+  // preload keeps it busy.
+  process.once("beforeExit", () => void runCli());
+  if (!process.listeners("exit").some(isNodeEntryListener)) {
+    setTimeout(() => void runCli(), 1000).unref();
   }
-  return isEvaluatedFromRunMain() && matchesLegacyEntryArgv1();
 }
 
-let cliMainStarted = false;
+/** Whether Node's own entry runner, rather than an `import()`, is making this resolve call. */
+function isEntryResolveCall() {
+  const { stackTraceLimit, prepareStackTrace } = Error;
+  try {
+    Error.stackTraceLimit = 40;
+    Error.prepareStackTrace = (_, frames) => frames.map((frame) => frame.getFileName());
+    const files = new Error().stack;
+    const loader = "node:internal/modules/esm/loader";
+    const caller = files
+      .slice(files.indexOf(loader))
+      .find((file) => file !== loader && file !== "node:diagnostics_channel");
+    return files.includes(loader) && caller === "node:internal/modules/run_main";
+  } finally {
+    Object.assign(Error, { stackTraceLimit, prepareStackTrace });
+  }
+}
 
-function runMainAndExit() {
-  if (cliMainStarted) return;
-  cliMainStarted = true;
-  const secrets = [process.env[ENV_USERNAME] || "", process.env[ENV_PASSWORD] || ""];
-  return main().then(
-    (code) => process.exit(code),
-    (err) => {
-      const message = scrubSecrets(err?.message || String(err), secrets);
-      console.error(`capture_visual_audit: ${message}`);
-      process.exit(EXIT_CAPTURE_ERROR);
+/**
+ * If Node resolves its entry only now, this module was evaluated by a preload: run the CLI
+ * when the entry is this module, and never otherwise.
+ */
+function runCliIfResolvedAsEntry() {
+  const hook = nodeModule.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const resolved = nextResolve(specifier, context);
+      if (context.parentURL === undefined && isEntryResolveCall()) {
+        hook.deregister();
+        if (resolved.url === SCRIPT_URL.href) queueMicrotask(() => void runCli());
+        else cliSettled = true;
+      }
+      return resolved;
     },
-  );
+  });
 }
 
-const DEFERRED_ENTRY_HOOK_SOURCE = `
-let port;
-let targetUrl;
-let settled = false;
-export function initialize(data) {
-  port = data.port;
-  targetUrl = data.targetUrl;
-  port.unref();
-}
-export async function resolve(specifier, context, nextResolve) {
-  const res = await nextResolve(specifier, context);
-  if (!settled && context.parentURL === undefined) {
-    settled = true;
-    if (res.url === targetUrl) {
-      await new Promise((done) => {
-        port.once("message", done);
-        port.postMessage({ matched: true });
-      });
-    } else {
-      port.postMessage({ matched: false });
+/*
+ * Start the CLI only when this module is the process entry; an import leaves the caller alone.
+ *
+ * - Workers and eval/print/stdin code have no entry file.
+ * - Node >= 22.18 states the entry in `import.meta.main`. It is false for a preload that is
+ *   also the entry, because the module is evaluated once, so the entry resolution is watched.
+ * - Older versions leave a record of the entry they resolved.
+ *
+ * Known limit: before 22.18, `--experimental-default-type=module` and `--entry-url` skip that
+ * record. argv[1] is then the only evidence, so code that rewrites it, changes directory or
+ * looks this file up by absolute path before importing it cannot be told from a CLI start.
+ */
+if (isMainThread && (process._eval === undefined || process._forceRepl)) {
+  if (import.meta.main) {
+    await runCli();
+  } else {
+    if (nodeModule.registerHooks) runCliIfResolvedAsEntry();
+    if (import.meta.main === undefined) {
+      const entryFile = nodeResolvedEntryFile();
+      if (entryFile ? pathToFileURL(entryFile).href === SCRIPT_URL.href : argvNamesThisModule()) {
+        runCliAfterEntryLoads();
+      }
     }
   }
-  return res;
-}
-`;
-
-function watchDeferredMainEntry() {
-  if (!isMainThread) return;
-  if (process._eval !== undefined && !process._forceRepl) return;
-
-  if (typeof nodeModule.registerHooks === "function") {
-    const hook = nodeModule.registerHooks({
-      resolve(specifier, context, nextResolve) {
-        const resolved = nextResolve(specifier, context);
-        if (context.parentURL === undefined && isRunMainEntryResolveCall()) {
-          hook.deregister();
-          if (resolved.url === SCRIPT_URL.href) {
-            queueMicrotask(() => {
-              void runMainAndExit();
-            });
-          }
-        }
-        return resolved;
-      },
-    });
-    return;
-  }
-
-  if (typeof nodeModule.register === "function") {
-    const { port1, port2 } = new MessageChannel();
-    port1.on("message", (msg) => {
-      if (msg && msg.matched) {
-        port1.ref();
-        port1.postMessage("ack");
-        port1.close();
-        void runMainAndExit();
-      } else {
-        port1.close();
-      }
-    });
-    port1.unref();
-    nodeModule.register(
-      `data:text/javascript,${encodeURIComponent(DEFERRED_ENTRY_HOOK_SOURCE)}`,
-      {
-        parentURL: SCRIPT_URL.href,
-        data: { port: port2, targetUrl: SCRIPT_URL.href },
-        transferList: [port2],
-      },
-    );
-  }
-}
-
-if (isDirectEntry()) {
-  cliMainStarted = true;
-  const code = await main();
-  process.exit(code);
-} else {
-  watchDeferredMainEntry();
 }
