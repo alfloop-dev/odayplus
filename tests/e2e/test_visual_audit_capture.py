@@ -818,16 +818,56 @@ def test_cli_entry_paths_and_module_import(tmp_path: Path) -> None:
         assert result.returncode == 0, f"{script}: {result.stderr}"
         assert result.stdout == direct.stdout
 
-    # Importing must neither start a capture nor end the importing process.
+        # An eval-looking option after the script is a CLI argument, not an eval program.
+        refused = _run_node_capture(["-e", "0"], script=script, env_override=env)
+        assert refused.returncode == 2, f"{script}: {refused.stderr}"
+        assert refused.stderr.startswith("capture_visual_audit: ")
+        _assert_no_secrets_leaked(refused.stdout, refused.stderr)
+
+
+def test_module_import_never_starts_capture(tmp_path: Path) -> None:
+    """Importing neither captures nor ends the caller, whatever the caller's arguments are."""
+    env = os.environ | {
+        "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
+        "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
+    }
+    file_link = tmp_path / "audit link.mjs"
+    file_link.symlink_to(CAPTURE_SCRIPT)
+    dir_link = tmp_path / "e2e-link"
+    dir_link.symlink_to(CAPTURE_SCRIPT.parent, target_is_directory=True)
     importer = tmp_path / "importer.mjs"
-    for module in (CAPTURE_SCRIPT, file_link):
+
+    # argv[1] is the imported module itself: only the launch mode tells it from a CLI start.
+    esm = (
+        'import { pathToFileURL } from "node:url";\n'
+        "await import(pathToFileURL(process.argv[1]).href);\n"
+        'console.log("imported");'
+    )
+    commonjs = (
+        'import(require("node:url").pathToFileURL(process.argv[1]).href)'
+        '.then(() => console.log("imported"));'
+    )
+    for module in (CAPTURE_SCRIPT, file_link, dir_link / CAPTURE_SCRIPT.name):
         importer.write_text(
             f'import {json.dumps(module.as_uri())};\nconsole.log("imported");\n', encoding="utf-8"
         )
-        imported = _run_node_capture([], script=importer, env_override=env)
-        assert imported.returncode == 0, imported.stderr
-        assert imported.stdout == "imported\n"
-        assert imported.stderr == ""
+        for command in (
+            [str(importer)],
+            [str(importer), str(module), "--print-contract"],
+            ["--input-type=module", "-e", esm, str(module)],
+            ["--input-type=module", "--eval", esm, str(module), "--print-contract"],
+            [f"--eval={commonjs}", str(module)],
+            ["-p", f'{commonjs[:-1]}, "imported"', str(module)],
+            ["-pe", f'{commonjs[:-1]}, "imported"', str(module)],
+            ["--print", f'{commonjs[:-1]}, "imported"', str(module)],
+        ):
+            imported = subprocess.run(
+                ["node", *command], cwd=ROOT, env=env, capture_output=True, text=True, check=False
+            )
+            label = f"{module}: {command[:2]}"
+            assert imported.returncode == 0, f"{label}: {imported.stderr}"
+            assert set(imported.stdout.splitlines()) == {"imported"}, label
+            assert imported.stderr == "", label
 
 
 def test_print_contract_matches_gate_without_duplicating_route_list() -> None:

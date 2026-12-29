@@ -1347,7 +1347,10 @@ async function main() {
   }
 }
 
+// With `node -e|-p <code> <arg>` argv[1] is a user argument, not the started script.
+const isEvalProgram = process.execArgv.some((arg) => /^(?:-e|-p|-pe|--eval|--print)(?:=|$)/.test(arg));
 const isDirectEntry =
+  !isEvalProgram &&
   typeof process.argv[1] === "string" &&
   fs.existsSync(process.argv[1]) &&
   fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
