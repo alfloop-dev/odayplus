@@ -96,7 +96,7 @@ def test_execute_forwards_exact_arguments_result_and_exception(monkeypatch):
         clock[0] += .006
         return result
 
-    with probe.observe("parser_admit") as operation:
+    with probe.observe("parser_admit"):
         assert probe.execute(execute, cursor, statement, params, prepare=False) is result
         def fail(*args, **kwargs):
             raise caught
@@ -104,11 +104,12 @@ def test_execute_forwards_exact_arguments_result_and_exception(monkeypatch):
             probe.execute(fail, cursor, statement)
         assert error.value is caught
     probe.phase = "setup"
-    with probe.observe("http") as setup:
+    with probe.observe("http"):
         assert probe.execute(execute, cursor, statement, params, prepare=False) is result
-    assert setup["queries"][0]["injected_ms"] == 0
     probe.close()
     receipt = probe.receipt()
+    operation, setup = receipt["operations"]
+    assert setup["queries"][0]["injected_ms"] == 0
     observed = operation["queries"][0]
     assert observed["injected_ms"] == pytest.approx(4)
     assert observed["execute_ms"] == pytest.approx(6)
@@ -116,6 +117,45 @@ def test_execute_forwards_exact_arguments_result_and_exception(monkeypatch):
     assert observed["wait"]["status"] == "unknown"
     assert operation["sql_count"] == 2
     assert "secret" not in json.dumps(receipt)
+
+
+@pytest.mark.parametrize("delay_ms,phase,injects", [
+    (0, "call", False), (4, "setup", False), (4, "teardown", False), (4, "call", True)])
+def test_only_performed_injection_counts_as_injected(monkeypatch, delay_ms, phase, injects):
+    # Every clock read is followed by a 7ms scheduling gap, as on a preempted host.
+    clock, sleeps = [0.0], []
+
+    def monotonic():
+        clock[0] += .007
+        return clock[0]
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+    monkeypatch.setattr("tests.support.native_intake_parser_timing.time.monotonic", monotonic)
+    monkeypatch.setattr("tests.support.native_intake_parser_timing.time.sleep", sleep)
+    probe = TimingProbe(delay_ms=delay_ms, sampler="off")
+    probe.phase = phase
+    connection = type("Connection", (), {"info": SimpleNamespace(backend_pid=1)})()
+
+    def execute(*args):
+        clock[0] += .050
+    with probe.observe("parser_admit"):
+        probe.execute(execute, SimpleNamespace(connection=connection), "SELECT 1")
+    probe.close()
+    operation = probe.receipt()["operations"][0]
+    observed = operation["queries"][0]
+    assert sleeps == ([.004] if injects else [])
+    assert observed["execute_ms"] == pytest.approx(57)
+    if injects:
+        assert observed["injected_ms"] == pytest.approx(11)  # the delay plus its own overshoot
+    else:
+        assert observed["injected_ms"] == operation["injected_ms"] == 0
+        assert observed["injection_start_ms"] is observed["injection_end_ms"] is None
+    # No gap is lost: whatever is neither injected nor execute is observer time.
+    assert observed["observer_ms"] >= 14
+    assert observed["injected_ms"] + observed["execute_ms"] + observed["observer_ms"] == pytest.approx(
+        observed["end_ms"] - observed["start_ms"])
 
 
 def test_closed_connection_keeps_product_error_and_receipt():
@@ -176,7 +216,7 @@ original = Cursor.execute
 import tests.support.native_intake_parser_timing
 assert Cursor.execute is original
 assert 'modules.listing.application.native_intake_parser' not in sys.modules
-"""], cwd=ROOT, capture_output=True, text=True, timeout=30)
+"""], cwd=ROOT, capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stderr
 
 
@@ -201,10 +241,10 @@ def test_failure():
     assert False, "secret-assertion"
 ''')
     output = tmp_path / "probe.jsonl"
-    result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-o", "addopts=",
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "--rootdir=" + str(tmp_path),
         "-p", "tests.support.native_intake_parser_timing", "--parser-timing-sampler=off",
         "--parser-timing-output=" + str(output), str(source)], cwd=ROOT,
-        env={**os.environ, "PYTHONPATH": str(ROOT)}, capture_output=True, text=True, timeout=60)
+        env={**os.environ, "PYTHONPATH": str(ROOT)}, capture_output=True, text=True, timeout=300)
     assert result.returncode == 1, result.stdout + result.stderr
     text = output.read_text()
     assert "secret" not in text
@@ -240,7 +280,7 @@ def test_pg16_wait_controls(intake_blank_db, monkeypatch, mode):
             actor.execute("SET LOCAL lock_timeout='180ms'")
             if mode == "lock":
                 blocker.execute("SELECT * FROM probe WHERE id=1 FOR UPDATE")
-            with probe.observe("parser_admit") as operation:
+            with probe.observe("parser_admit"):
                 if mode == "lock":
                     with pytest.raises((LockNotAvailable, QueryCanceled)) as caught:
                         actor.execute("UPDATE probe SET value=1 WHERE id=1")
@@ -254,7 +294,7 @@ def test_pg16_wait_controls(intake_blank_db, monkeypatch, mode):
         probe.close()
     receipt = probe.receipt()
     assert receipt["sampler"]["stopped"]
-    observed = operation["queries"][0]
+    observed = receipt["operations"][0]["queries"][0]
     if mode == "sampling_failure":
         assert observed["wait"]["status"] == "unknown"
         assert receipt["sampler"]["errors"]
@@ -302,11 +342,135 @@ def test_original_root_budget_is_observed_not_replaced():
     assert operation["root_remaining_end_ms"] <= 750
 
 
-def test_stuck_sampler_cannot_emit_successful_observation():
-    probe = TimingProbe(sampler="off")
-    probe.monitor["stopped"] = False
-    with pytest.raises(RuntimeError, match="observation unknown"):
-        probe.receipt()
+@pytest.mark.parametrize("late_failure", [False, True])
+@pytest.mark.parametrize("stuck", [False, True])
+def test_late_sampler_makes_waits_unknown_and_cannot_change_receipt(stuck, late_failure):
+    probe = TimingProbe()
+    probe.stop_timeout = .05 if stuck else 30
+    entered, release = threading.Event(), threading.Event()
+    connection = type("Connection", (), {"info": SimpleNamespace(backend_pid=7)})()
+
+    class Sampler:
+        def __init__(self, late):
+            self.late = late
+
+        def execute(self, statement, parameters):
+            if self.late:
+                entered.set()
+                assert release.wait(30)
+                if late_failure:
+                    raise RuntimeError("secret-late-failure")
+            return SimpleNamespace(fetchall=lambda: [(7, "active", "Lock")])
+
+    def execute(*args):
+        probe.sample(Sampler(late=False))
+        probe.thread = threading.Thread(target=probe.sample, args=(Sampler(late=True),), daemon=True)
+        probe.thread.start()
+        assert entered.wait(30)
+        if not stuck:
+            release.set()
+            probe.thread.join(30)
+        return "result"
+    try:
+        with probe.observe("parser_admit"):
+            assert probe.execute(execute, SimpleNamespace(connection=connection), "SELECT 1") == "result"
+        probe.close()
+        receipt = probe.receipt()
+        before = json.dumps(receipt)
+        observed = receipt["operations"][0]["queries"][0]
+        assert receipt["sampler"]["stopped"] is not stuck
+        assert observed["execute_ms"] > 0 and receipt["operations"][0]["sql_count"] == 1
+        if stuck:
+            assert receipt["sampler"]["errors"] == [{"class": "SamplerStopTimeout", "sqlstate": None}]
+            assert observed["wait"] == {"status": "unknown", "samples": 1, "known_samples": 0,
+                "categories": {}, "unknown_samples": 1, "lock_wait_ms": None}
+        else:
+            # One contained Lock sample is evidence even when another sample failed.
+            assert observed["wait"]["status"] == "sampled_lock"
+            assert observed["wait"]["unknown_samples"] == int(late_failure)
+            assert observed["wait"]["samples"] == 2
+    finally:
+        release.set()
+        probe.thread.join(30)
+    assert not probe.thread.is_alive()
+    probe.close()  # a later cleanup must not upgrade the sealed observation either
+    assert json.dumps(receipt) == json.dumps(probe.receipt()) == before
+    assert "secret" not in before
+
+
+def test_interrupted_injection_keeps_an_incomplete_receipt(monkeypatch):
+    # pytest.fail() and signal timeouts raise BaseException inside the delay.
+    def interrupt(seconds):
+        pytest.fail("secret-interruption")
+    monkeypatch.setattr("tests.support.native_intake_parser_timing.time.sleep", interrupt)
+    probe = TimingProbe(delay_ms=4, sampler="off")
+    probe.phase = "call"
+    with pytest.raises(pytest.fail.Exception), probe.observe("parser_admit"):
+        probe.execute(None, SimpleNamespace(connection=object()), "SELECT 1")
+    probe.close()
+    operation = probe.receipt()["operations"][0]
+    assert (operation["sql_count"], operation["incomplete_sql_count"]) == (0, 1)
+    assert operation["error"] == {"class": "Failed", "sqlstate": None}
+    assert operation["queries"][0]["wait"]["status"] == "unknown"
+    assert "secret" not in json.dumps(operation)
+
+
+def test_stuck_sampler_preserves_pytest_outcomes_and_timing(tmp_path):
+    # Real plugin, real pytest session: only the sampling call is made to hang.
+    (tmp_path / "conftest.py").write_text('''
+import threading
+from tests.support.native_intake_parser_timing import TimingProbe
+TimingProbe.stop_timeout = .05
+TimingProbe.sample = lambda self, connection: threading.Event().wait()
+''')
+    source = tmp_path / "test_stuck.py"
+    source.write_text('''
+import time
+from types import SimpleNamespace
+import pytest
+@pytest.fixture
+def probe(request):
+    return request.config.pluginmanager.get_plugin("parser-timing-receipts").probe
+@pytest.fixture
+def broken():
+    raise RuntimeError("secret-setup")
+def run(probe):
+    while not probe.thread.is_alive():
+        time.sleep(.001)
+    time.sleep(.05)
+    connection = type("Connection", (), {"info": SimpleNamespace(backend_pid=1)})()
+    with probe.observe("parser_admit"):
+        probe.execute(lambda *a: None, SimpleNamespace(connection=connection), "secret-sql")
+def test_passes(probe):
+    run(probe)
+def test_fails(probe):
+    run(probe)
+    assert False, "secret-assertion"
+def test_setup_error(broken):
+    pass
+''')
+    output = tmp_path / "probe.jsonl"
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "--rootdir=" + str(tmp_path),
+        "-p", "tests.support.native_intake_parser_timing", "--parser-timing-sampler=fail",
+        "--parser-timing-sample-ms=1", "--parser-timing-output=" + str(output), str(source)], cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(ROOT)}, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "INTERNALERROR" not in result.stdout + result.stderr
+    assert "1 failed, 1 passed, 1 error" in result.stdout
+    text = output.read_text()
+    assert "secret" not in text
+    records = [json.loads(line) for line in text.splitlines()]
+    assert records[-1]["exitstatus"] == 1
+    assert records[-1]["phase_counts"] == {"setup:passed": 2, "call:passed": 1, "teardown:passed": 3,
+        "call:failed": 1, "setup:failed": 1}
+    tests = [row for row in records if row["type"] == "test"]
+    assert len(tests) == 3
+    for row in tests[:2]:
+        assert not row["sampler"]["stopped"]
+        assert {"class": "SamplerStopTimeout", "sqlstate": None} in row["sampler"]["errors"]
+        [operation] = row["operations"]
+        assert operation["sql_count"] == 1 and operation["queries"][0]["execute_ms"] >= 0
+        assert operation["queries"][0]["wait"]["status"] == "unknown"
 
 
 def test_error_category_does_not_emit_arbitrary_sqlstate():

@@ -20,7 +20,12 @@ wrapped, so BEGIN/COMMIT/ROLLBACK appear solely as unattributed operation time.
 execute_ms includes driver/network/server time, NOT just server CPU.
 Wait sampling is not a duration estimate: sampled_no_lock means only that some
 fully contained samples saw no Lock; it never proves zero lock time. Missing,
-failed, partial-visibility and out-of-interval samples remain unknown.
+failed, partial-visibility and out-of-interval samples remain unknown. If the
+sampler misses its stop deadline, sampler.stopped is false and EVERY wait in that
+test is unknown; SQL, stage and root-budget timing do not depend on the sampler and
+are kept. injected_ms is nonzero only for a delay really performed; any other gap
+before execute, such as host preemption, belongs to observer_ms. SQL still running
+or interrupted at the receipt has null times and counts as incomplete_sql_count.
 Query and
 sampler overhead are reported; this probe perturbs timing and is not an SLO gate.
 Use sampler=off at 0ms and an unloaded run to bound that perturbation.
@@ -54,12 +59,12 @@ def error_category(error):
         "sqlstate": state if isinstance(state, str) and re.fullmatch(r"[0-9A-Z]{5}", state) else None}
 
 
-def wait_observation(query):
+def wait_observation(query, trusted=True):
     # A sampler query is not instantaneous. Only associate its entire envelope
     # with the SAME backend's SAME execute interval, never an adjacent sleep/SQL.
-    samples = [s for s in query.pop("_samples")
-        if query["execute_start_ms"] <= s["start_ms"] <= s["end_ms"] <= query["execute_end_ms"]]
-    known = [s for s in samples if s["category"] != "unknown"]
+    samples = [s for s in query.pop("_samples") if query["execute_end_ms"] is not None
+        and query["execute_start_ms"] <= s["start_ms"] <= s["end_ms"] <= query["execute_end_ms"]]
+    known = [s for s in samples if trusted and s["category"] != "unknown"]
     counts = Counter(s["category"] for s in known)
     status = ("sampled_lock" if counts["Lock"] else
         "sampled_no_lock" if known and len(known) == len(samples) else "unknown")
@@ -70,6 +75,8 @@ def wait_observation(query):
 
 class TimingProbe:
     """Session-owned patch lifetime; ContextVars isolate concurrent operations."""
+
+    stop_timeout = 4  # seconds; a late sampler loses its observation, not the test
 
     def __init__(self, delay_ms=0, sample_ms=10, sampler="live"):
         self.delay_ms, self.sample_ms, self.sampler = delay_ms, sample_ms, sampler
@@ -83,6 +90,7 @@ class TimingProbe:
         self.pending = {}
         self.lock = threading.Lock()
         self.stop = threading.Event()
+        self.sealed = False  # guarded by lock; no sampler write is accepted after close
         self.thread = None
         self.patch = pytest.MonkeyPatch()
         self.monitor = {"mode": sampler, "attempts": 0, "query_ms": 0.0,
@@ -99,7 +107,7 @@ class TimingProbe:
     def observe(self, kind):
         parent = self.operation.get()
         operation = {"id": len(self.operations) + 1, "kind": kind, "phase": self.phase,
-            "parent": parent["id"] if parent else None, "start_ms": self.now(),
+            "parent": parent["id"] if parent else None, "start_ms": self.now(), "end_ms": None,
             "queries": [], "stages": [], "_budgets": [], "error": None,
             "parser_enqueue_attempted": False, "parser_enqueue_completed": False}
         self.operations.append(operation)
@@ -107,7 +115,7 @@ class TimingProbe:
         stage_token = self.stages.set(())
         try:
             yield operation
-        except Exception as error:
+        except BaseException as error:
             operation["error"] = error_category(error)
             raise
         finally:
@@ -138,14 +146,16 @@ class TimingProbe:
         query = {"id": len(operation["queries"]) + 1, "connection": alias,
             "stage": self.stages.get()[-1] if self.stages.get() else None,
             "category": "deadline" if "WITH observed AS MATERIALIZED" in text else "other",
-            "start_ms": started, "error": None, "_samples": []}
+            "start_ms": started, "injection_start_ms": None, "injection_end_ms": None,
+            "injected_ms": 0.0, "execute_start_ms": None, "execute_end_ms": None,
+            "execute_ms": None, "observer_ms": None, "end_ms": None, "error": None, "_samples": []}
         operation["queries"].append(query)
         key = (operation["id"], query["id"])
-        query["injection_start_ms"] = self.now()
         if self.delay_ms and operation["phase"] == "call":
+            query["injection_start_ms"] = self.now()
             time.sleep(self.delay_ms / 1000)
-        query["injection_end_ms"] = self.now()
-        query["injected_ms"] = query["injection_end_ms"] - query["injection_start_ms"]
+            query["injection_end_ms"] = self.now()
+            query["injected_ms"] = query["injection_end_ms"] - query["injection_start_ms"]
         try:
             backend = connection.info.backend_pid
         except Exception:
@@ -157,7 +167,7 @@ class TimingProbe:
         query["execute_start_ms"] = self.now()
         try:
             return perform(cursor, statement, *args, **kwargs)
-        except Exception as error:
+        except BaseException as error:
             query["error"] = error_category(error)
             raise
         finally:
@@ -165,18 +175,24 @@ class TimingProbe:
             with self.lock:
                 self.pending.pop(key, None)
             query["execute_ms"] = query["execute_end_ms"] - query["execute_start_ms"]
-            query["end_ms"] = self.now()
-            query["observer_ms"] = max(0, query["end_ms"] - started - query["injected_ms"] - query["execute_ms"])
+            ended = self.now()
+            query["observer_ms"] = max(0, ended - started - query["injected_ms"] - query["execute_ms"])
+            query["end_ms"] = ended  # last: marks a complete query for receipt()
+
+    def record_sampler_error(self, category):
+        """Caller holds lock."""
+        if not self.sealed and category not in self.monitor["errors"]:
+            self.monitor["errors"].append(category)
 
     def sample(self, connection):
         with self.lock:
             pending = list(self.pending.values())
-        if not pending:
-            return
-        start = self.now()
-        categories = {}
-        try:
+            if not pending or self.sealed:
+                return
             self.monitor["attempts"] += 1
+        start = self.now()
+        categories, failure = {}, None
+        try:
             if self.sampler == "fail":
                 raise RuntimeError("synthetic sampling failure")
             rows = connection.execute("SELECT pid,state,wait_event_type FROM pg_stat_activity "
@@ -186,12 +202,14 @@ class TimingProbe:
                 categories[pid] = (event if event in allowed else
                     "no_wait_observed" if state == "active" and event is None else "unknown")
         except Exception as error:
-            category = error_category(error)
-            if category not in self.monitor["errors"]:
-                self.monitor["errors"].append(category)
+            failure = error_category(error)
         end = self.now()
-        self.monitor["query_ms"] += end - start
         with self.lock:
+            if self.sealed:
+                return
+            if failure:
+                self.record_sampler_error(failure)
+            self.monitor["query_ms"] += end - start
             for pid, query in pending:
                 query["_samples"].append({"start_ms": start, "end_ms": end,
                     "category": categories.get(pid, "unknown")})
@@ -209,14 +227,16 @@ class TimingProbe:
                 import psycopg
                 dsn = os.environ.get("INTAKE_TEST_DATABASE_URL")
                 if not dsn:
-                    self.monitor["errors"].append({"class": "MissingSamplerDSN", "sqlstate": None})
+                    with self.lock:
+                        self.record_sampler_error({"class": "MissingSamplerDSN", "sqlstate": None})
                     return
                 with psycopg.connect(dsn, autocommit=True, connect_timeout=2,
                         options="-c statement_timeout=1000", application_name="parser-timing-sampler") as connection:
                     while not self.stop.wait(self.sample_ms / 1000):
                         self.sample(connection)
             except Exception as error:
-                self.monitor["errors"].append(error_category(error))
+                with self.lock:
+                    self.record_sampler_error(error_category(error))
 
         self.thread = threading.Thread(target=run, name="parser-timing-sampler", daemon=True)
         self.monitor["stopped"] = False
@@ -233,13 +253,13 @@ class TimingProbe:
                 return perform(*args, **kwargs)
             parents = self.stages.get()
             stage = {"id": len(operation["stages"]) + 1, "name": label,
-                "parent": parents[-1] if parents else None, "start_ms": self.now(),
+                "parent": parents[-1] if parents else None, "start_ms": self.now(), "end_ms": None,
                 "root_remaining_start_ms": self.remaining(operation), "error": None}
             operation["stages"].append(stage)
             token = self.stages.set((*parents, stage["id"]))
             try:
                 return perform(*args, **kwargs)
-            except Exception as error:
+            except BaseException as error:
                 stage["error"] = error_category(error)
                 raise
             finally:
@@ -325,27 +345,40 @@ class TimingProbe:
 
     def close(self):
         self.stop.set()
-        if self.thread:
-            self.thread.join(timeout=4)
-        self.monitor["stopped"] = self.thread is None or not self.thread.is_alive()
-        self.patch.undo()
+        try:
+            if self.thread:
+                self.thread.join(timeout=self.stop_timeout)
+        finally:
+            self.patch.undo()
+            with self.lock:
+                if not self.sealed:
+                    self.monitor["stopped"] = self.thread is None or not self.thread.is_alive()
+                    if not self.monitor["stopped"]:
+                        self.record_sampler_error({"class": "SamplerStopTimeout", "sqlstate": None})
+                    self.sealed = True
 
     def receipt(self):
-        # Never serialize while a stuck sampler could still mutate query data.
-        # Losing this receipt is preferable to claiming a successful observation.
-        if not self.monitor["stopped"]:
-            raise RuntimeError("Parser timing sampler did not stop; observation unknown")
-        for operation in self.operations:
+        # Copy under the sampler's lock; a late thread can change neither the copy
+        # nor (once sealed) its source. A stuck sampler only makes waits unknown.
+        with self.lock:
+            sampler = {**self.monitor, "errors": list(self.monitor["errors"])}
+            operations = [{**operation, "stages": [dict(s) for s in operation["stages"]],
+                "queries": [{**q, "_samples": list(q["_samples"])} for q in operation["queries"]]}
+                for operation in self.operations]
+        for operation in operations:
+            operation.pop("_budgets", None)  # present only while the operation is unfinished
             for query in operation["queries"]:
-                query["wait"] = wait_observation(query)
+                query["wait"] = wait_observation(query, trusted=sampler["stopped"])
             for stage in [operation, *operation["stages"]]:
-                queries = [q for q in operation["queries"]
-                    if stage["start_ms"] <= q["start_ms"] <= q["end_ms"] <= stage["end_ms"]]
+                end = math.inf if stage["end_ms"] is None else stage["end_ms"]
+                started = [q for q in operation["queries"] if stage["start_ms"] <= q["start_ms"] <= end]
+                queries = [q for q in started if q["end_ms"] is not None and q["end_ms"] <= end]
                 stage["sql_count"] = len(queries)
+                stage["incomplete_sql_count"] = len(started) - len(queries)
                 stage["deadline_sql_count"] = sum(q["category"] == "deadline" for q in queries)
                 for field in ("injected_ms", "execute_ms", "observer_ms"):
                     stage[field] = sum(q[field] for q in queries)
-        return {"operations": self.operations, "sampler": self.monitor}
+        return {"operations": operations, "sampler": sampler}
 
 
 def pytest_addoption(parser):
