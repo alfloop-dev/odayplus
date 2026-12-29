@@ -14,7 +14,7 @@
 | 工具分支 | `fix/seed-dev-orders-reread-daily-recovery-261227`；2026-12-29T06:41:40Z 讀回的遠端 SHA 相同 |
 | 工具基準 | `seed-dev-data-backfill` 的 `2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b`（#2170 的合併提交）。該分支最新遠端為每日餵送的 `78fa167d143d55c507f7711c69c483ee0aa27e5c`，與本次兩檔無關 |
 | 工具差異 | 只有 `.github/scripts/seed_dev_orders_reread_driver.py` 與 `tests/integration/test_seed_dev_orders_reread.py` |
-| 測試疊加的 `dev` 程式 | 第七版全套與第六版反例疊加正式 `origin/dev` `9ab491138016adf2f9955367b776864dbd9f28bb`；本文件分支已合併 `origin/dev` `979e616bbd47196a157265a62df476d5f14972f2`。兩者與 `d00527660d7ad229597396ea8b34fb2b12fb578a` 相比，PR #2211（`ODP-ORDER-CANONICAL-INSERT-RESULT-261227`，合併為 `aefb03a7db9f33cea007ed48283d32db4a1fbdd9`）的兩個檔案（`apps/data_platform/store.py`、`tests/integration/test_order_run_settlement.py`）完全相同 |
+| 測試疊加的 `dev` 程式 | 第七版全套與第六版反例疊加正式 `origin/dev` `9ab491138016adf2f9955367b776864dbd9f28bb`；本文件分支已同步併入 `origin/dev` `68d7134da1fe19ac276bfa779bb952782c6ebe5d`（前次為 `979e616bbd47196a157265a62df476d5f14972f2`）。上述三者與 `d00527660d7ad229597396ea8b34fb2b12fb578a` 相比，PR #2211（`ODP-ORDER-CANONICAL-INSERT-RESULT-261227`，合併為 `aefb03a7db9f33cea007ed48283d32db4a1fbdd9`）相關檔案（`apps/data_platform/store.py`、`product_ops/modeling/sql/model_ready_views.sql`、`tests/integration/test_order_run_settlement.py`）完全相同，零差異 |
 | 工具 PR | 未開立，由 Ops 依原流程另開；`seed-dev-data-backfill` 的 PR 不會跑 CI |
 
 本文件 PR 只有文件，不含工具程式。兩個分支不互相合併。
@@ -76,6 +76,7 @@
 | **更早反例：第四版 driver `f15ab2b4f2`**，同鍵併發新增測試（第五版送審時執行） | `test_seed_dev_orders_reread.py` | 3 | 1 | 2 | 0 |
 
 - 第六版反例（exit 1，10 項全敗，2026-12-29T06:08:13Z–06:18:56Z，390.95s）：4 項基準刪除（`projected-by-a-cut-off-run`、`loaded-earlier` × `before-the-cli`、`before-the-read`）與 4 項基準雙時鐘異動均印出 `JUDGED step 4 recovery` 並進入 `ODP_BACKFILL_RECEIPT`；2 項 `FOR SHARE` 前同鍵併發新增未先拒絕為 `concurrent insert`，而是呼叫 `upsert` 後才以 `this read would change 1 stored orders, nothing loaded`（`order_clocks_changed: 0`）拒絕。第七版 10 項全數通過（單獨驗證 599.95s 與全套 172/172 皆 exit 0）。
+- **既有正式驗證收據稽核（綁定舊文件提交 `98675f23670aa54bd310bed1c17a70e8cea9239b`，禁止移用至新文件提交）**：`0ebbb89a79041ef6`（`env OPERATION=offline python3 .github/scripts/seed_dev_orders_reread_driver.py`，exit 0，0.619s，`RESULT: OK (offline; 58 steps, 145 listed orders)`）與 `d7b1fd3287dfd766`（`env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration/test_seed_dev_orders_reread.py tests/integration/test_order_run_settlement.py`，exit 0，2603.933s，`172 passed in 2479.46s`）。本輪同步 `origin/dev` `68d7134da1fe` 與更新兩份 README 後產生的新文件提交 SHA，另依正式入口 `task_verification.py run` 補跑並綁定新收據。
 - 離線檢查 `OPERATION=offline` 通過：58 個步驟、145 筆訂單，exit 0（2026-12-29T05:54:58Z–05:55:00Z 於第七版 + `origin/dev` `9ab4911380` 疊加目錄執行）。
 - `ruff check` 兩個工具檔通過（`All checks passed!`）。
 
@@ -141,16 +142,16 @@
 不需要 Docker 或任何連線設定。在乾淨的暫存目錄執行，不要在工具分支或文件分支上混入另一邊的程式：
 
 ```bash
-git fetch origin dev 9ab491138016adf2f9955367b776864dbd9f28bb 979e616bbd47196a157265a62df476d5f14972f2 fix/seed-dev-orders-reread-daily-recovery-261227
+git fetch origin dev 68d7134da1fe19ac276bfa779bb952782c6ebe5d 9ab491138016adf2f9955367b776864dbd9f28bb 979e616bbd47196a157265a62df476d5f14972f2 fix/seed-dev-orders-reread-daily-recovery-261227
 git worktree add --detach --no-checkout /tmp/day-recovery-check 887515ea969e40ca783013206d67f0d584d56f78 && cd /tmp/day-recovery-check
 git sparse-checkout init --no-cone
 git sparse-checkout set '/*' '!**/tests/sources' '!**/tests/sources/**' '!**/test_listing_production_asset.py*' '!**/*\\*' '!**/*\\*/**'
 git checkout --detach 887515ea969e40ca783013206d67f0d584d56f78
 git diff --stat 2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b HEAD   # 只有兩個檔案
-git checkout 9ab491138016adf2f9955367b776864dbd9f28bb -- apps modules shared packages pipelines services models product_ops solver \
+git checkout 68d7134da1fe19ac276bfa779bb952782c6ebe5d -- apps modules shared packages pipelines services models product_ops solver \
   infra/vendor pyproject.toml uv.lock tests/conftest.py tests/integration/test_order_run_settlement.py \
   docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223 \
-  ':(exclude,glob)**/tests/sources/**' ':(exclude,glob)**/test_listing_production_asset.py*'   # 受保護內容不取出；9ab4911380 為含 #2211 合併的正式 origin/dev（store.py 與 d00527660d / 979e616bbd 相同）
+  ':(exclude,glob)**/tests/sources/**' ':(exclude,glob)**/test_listing_production_asset.py*'   # 受保護內容不取出；68d7134da1fe 為目前同步的 origin/dev（store.py、model_ready_views.sql 與 test_order_run_settlement.py 同 9ab4911380 / d00527660d / 979e616bbd）
 UV_PYTHON=3.12 uv sync --frozen
 OPERATION=offline python3 .github/scripts/seed_dev_orders_reread_driver.py
 env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs \
@@ -196,7 +197,7 @@ env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration
 
 ## 6. 接回第 5 節
 
-1. **PR #2211 已合併、第七版工具已對正式 `dev` 基準複驗**：PR #2211 的 `0301ce737571c0cfedce6a58dc40e6db69d67863` 已合併為 `aefb03a7db9f33cea007ed48283d32db4a1fbdd9`，包含於 `origin/dev` `d00527660d`、`9ab4911380` 與 `979e616bbd`（`store.py` 與 `test_order_run_settlement.py` 三者完全相同）。第七版工具提交 `887515ea969e40ca783013206d67f0d584d56f78`（2026-12-29T06:41:40Z 讀回遠端 SHA 相同）疊加 `9ab4911380` 後，offline、全部 172 項整合測試與 `ruff` 都通過，第六版反例 10/10 如預期失敗（第 3、9 節）。下一步交獨立審查者 Pi 檢驗兩份提交（工具 `887515ea96` 與本文件 PR #2195 的 head）。
+1. **PR #2211 已合併、第七版工具已對正式 `dev` 基準複驗**：PR #2211 的 `0301ce737571c0cfedce6a58dc40e6db69d67863` 已合併為 `aefb03a7db9f33cea007ed48283d32db4a1fbdd9`，包含於 `origin/dev` `d00527660d`、`9ab4911380`、`979e616bbd` 與目前同步的 `68d7134da1fe19ac276bfa779bb952782c6ebe5d`（`apps/data_platform/store.py`、`product_ops/modeling/sql/model_ready_views.sql` 與 `tests/integration/test_order_run_settlement.py` 完全相同，零差異）。第七版工具提交 `887515ea969e40ca783013206d67f0d584d56f78`（遠端 SHA 相同）疊加 `9ab4911380` 後，offline、全部 172 項整合測試與 `ruff` 都通過，第六版反例 10/10 如預期失敗（第 3、9 節）。本輪以新文件提交 SHA 對 `68d7134da1fe` + `887515ea96` 補齊正式 `task_verification.py` 收據後，交獨立審查者 Pi 檢驗兩份提交（工具 `887515ea96` 與本文件 PR #2195 的新 head）。
 2. **Ops 開立並合併工具 PR**。合併只觸發離線檢查，不連線。開立前再讀回一次遠端 SHA：
 
    ```bash
@@ -205,9 +206,17 @@ env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration
      --title "ODP-DEV-ORDER-DAY-RECOVERY-261227: settle a proof day with one reread" \
      --body "SIMULATED data only. Step 58: a day cut off several times is settled by one reread of that day. Uses PR #2211 store._upsert_transaction() bool result and verifies baseline identity/clocks before projection. Merging only runs the offline check. Evidence: docs/evidence/runtime/ODP-DEV-ORDER-DAY-RECOVERY-261227 on dev."
    ```
-3. **實際執行進度（已確認收據截至 2026-12-27T16:15Z，唯讀查回）**：步驟 1 至 32 已完成。[52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737)（gate `161019485710` 07:37:37Z 成功，run `161021767671` 07:39:05Z 開始、09:52:35Z 成功）印出 `RESULT: OK (steps 25-32 complete)`；步驟 25 至 32 的 SECTION6 diff 五項（`new_unsettled_runs`、`targets_still_unsettled`、`original_runs_changed`、`order_clocks_changed`、`approvals_changed`）全為 0，未結清由 68 依序降為 67、66、64、64、63、62、61、60，`order_clocks` 34,451 筆雜湊維持 `f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984`。log 沒有獨立的 `next_step` 行；依計畫下一步為步驟 33，截至 2026-12-27T16:15Z 查回時 `52075386737` 之後沒有新的 reread 執行（2026-12-29 本輪查詢 Actions workflow API 回傳 HTTP 403 rate limit，未重查後續執行；操作前請先執行 `check` 確認現況，**不要重送已完成的步驟**）。步驟 33 至 57 與工具合併獨立，各自仍需核准。
+3. **實際執行進度（依 PR #2261 `2d6d9a8c095a279baf363aeac678b9c601d1996f` 的 `execution-receipts.md` 與 `run-receipts.json`，截至 2026-12-27T23:23Z 當時）**：步驟 1 至 57 已完成，歷史里程碑與後續批次如下：
+   - 步驟 25–32：[52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737)（gate `161019485710`，run `161021767671`，2026-12-27T07:39:05Z–09:52:35Z）完成，未結清 68→60。
+   - 步驟 33：[52149214353](https://github.com/alfloop-dev/odayplus/actions/runs/52149214353) attempt 1（job `161256211264`，2026-12-27T18:02:51Z–18:37:27Z），1,363 筆，`9903ec60` 已結清，未結清 60→59。
+   - 步驟 34–52：[52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359) attempt 1（job `161272940447`，2026-12-27T18:45:05Z–21:43:34Z），19 步／5,915 筆，未結清 59→40（**批次偏離**：合併原預告 34–42 與 43–52，未記同意者與理由）。
+   - 步驟 53：[52176440821](https://github.com/alfloop-dev/odayplus/actions/runs/52176440821) attempt 1（job `161343809724`，2026-12-27T21:48:51Z–21:59:59Z），335 筆，`a6a6ee0e` 已結清，未結清 40→39。
+   - 步驟 54：[52178005892](https://github.com/alfloop-dev/odayplus/actions/runs/52178005892) attempt 1（job `161348754726`，2026-12-27T22:02:09Z–22:10:38Z），293 筆，`4d1e4c36` 已結清，未結清 39→38。
+   - 步驟 55–57：[52179488284](https://github.com/alfloop-dev/odayplus/actions/runs/52179488284) attempt 1（job `161353473242`，2026-12-27T22:14:04Z–23:19:04Z），3 步／2,216 筆，未結清 38→37→12→0。上述 25 步的 SECTION6 diff 五項全為 0。
+   - 最終唯讀 `check`：[52187437923](https://github.com/alfloop-dev/odayplus/actions/runs/52187437923) attempt 1（job `161379303196`，2026-12-27T23:22:38Z–23:23:46Z），回報 `RESULT: OK (read-only; source orders complete)`、`complete: 1-57`、`next_step=58`、**未結清 0 筆**、145 筆來源訂單 `missing=0`／`different_content=0`、`order_clocks` 34,451 筆雜湊維持 `f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984`、5 筆核准結清均在且未撤回，`unsettled_not_in_plan=[]`、`planned_but_not_recorded=[]`。
+   - **限制與未驗收項**：**禁止重送既有步驟 1 至 57**。以上為 **2026-12-27T23:23Z 當時**的唯讀讀回，之後的每日餵送尚未再以 `check` 讀回，不代表資料庫即時狀態。另卡 `ODP-DEV-ORDER-RUN-EXECUTION-261227`（#2261）所載的批次偏離（步驟 34–52 合併）、停止標籤（`seed-dev-orders-reread-stop` 不存在且無重建證據）及操作者證據仍未驗收。步驟 58 尚未執行；執行前須待 Ops 合入已獨審的工具 `887515ea96` 至 `seed-dev-data-backfill`、先執行唯讀 `check` 確認現況，並取得另行核准的原授權。本卡不執行任何訂單寫入。
 4. **步驟 58** 須在新版工具由 Ops 合併後執行（`dev` 已含 PR #2211）。目前已合併的 `a3a30d6013` 在同一天被切斷兩次時會停住；只切斷一次時可以復原，但沒有投影前的判定：既有訂單若會改變，會先改變時間，之後才停止。新版工具若搭配未含 PR #2211 的 `dev` 程式，會在寫入新訂單時因缺少回傳結果而 fail-closed 回復。
-5. **PR #2195 基底前進與 CI**：本輪已將最新 `origin/dev` `979e616bbd47196a157265a62df476d5f14972f2` 無衝突併入 `task/ODP-DEV-ORDER-DAY-RECOVERY-261227`，新 head 會重跑 CI；前一個 head `2652cea87b` 的 `task-review-gate` 狀態為 `FAILURE`（由退回狀態決定，送審後重新評估）。
+5. **PR #2195 基底前進與 CI**：本輪已將最新 `origin/dev` `68d7134da1fe19ac276bfa779bb952782c6ebe5d` 無衝突併入 `task/ODP-DEV-ORDER-DAY-RECOVERY-261227`，新 head 會重跑 CI 並綁定全新的 `task_verification.py` 正式驗證收據（不移用 `98675f23670aa54bd310bed1c17a70e8cea9239b` 的 `0ebbb89a79041ef6` 與 `d7b1fd3287dfd766`）。
 6. 每次 `reread` 都要有適用的核准。復原也是核准結清，理由要涵蓋列出的每一筆 run。
 
 ## 7. 限制
@@ -285,6 +294,9 @@ sys.exit(bool(differ))
 各程序的收據（取自 JUnit；`final` 用 `-n 4` 平行執行）：
 
 ```text
+# 歷史正式驗證收據（綁定舊文件提交 98675f23670aa54bd310bed1c17a70e8cea9239b，不移用至新 head）：
+receipt-0ebbb89a79041ef6 (head=98675f23670a, offline) exit=0 start=2026-12-29T06:44:04Z end=2026-12-29T06:44:05Z duration=0.619s RESULT: OK (offline; 58 steps, 145 listed orders)
+receipt-d7b1fd3287dfd766 (head=98675f23670a, pytest both files) exit=0 start=2026-12-29T06:44:05Z end=2026-12-29T07:27:29Z duration=2603.933s 172 passed in 2479.46s
 v7-dev-9ab4911380-full (887515ea96 + origin/dev 9ab4911380 incl. #2211 aefb03a7db) exit=0 start=2026-12-29T06:19:07Z end=2026-12-29T06:41:04Z tests=172 failures=0 skipped=0 (test_seed_dev_orders_reread=157, test_order_run_settlement=15; -n 4 --dist worksteal; 1195.92s)
 v7-dev-9ab4911380-targeted-new10 exit=0 start=2026-12-29T05:55:00Z end=2026-12-29T06:08:00Z tests=10 failures=0 skipped=0 (599.95s)
 v7-dev-9ab4911380-offline exit=0 start=2026-12-29T05:54:58Z end=2026-12-29T05:55:00Z RESULT: OK (offline; 58 steps, 145 listed orders)

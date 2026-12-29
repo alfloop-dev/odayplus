@@ -1,7 +1,7 @@
 # dev 訂單 run 結清：證據與操作手冊
 
 > 資料標示：**SIMULATED**。dev 的訂單全部是合成資料。
-> 狀態（依 Actions 紀錄唯讀查回，截至 2026-12-27T16:15Z）：145 筆來源訂單已還原，**步驟 1 至 32 已完成**（`d665b471` 與 `80c261e1` 已結清，未結清由 92 筆降為 60 筆，`order_clocks` 34,451 筆雜湊不變）。步驟 25 至 32 由 [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737) 於 2026-12-27T09:52:35Z 完成（`RESULT: OK (steps 25-32 complete)`），**不要重送**；下一步為步驟 33，尚未派出。**dev 尚未修復**：全部步驟完成並讀回合格筆數之前，不得宣稱 dev 已修復或模型可訓練。
+> 狀態（依 PR #2261 `2d6d9a8c095a279baf363aeac678b9c601d1996f` 所附 `execution-receipts.md` 與 `run-receipts.json`，截至 [check 52187437923](https://github.com/alfloop-dev/odayplus/actions/runs/52187437923) attempt 1／job `161379303196`，**2026-12-27T23:23Z 當時**）：145 筆來源訂單無缺漏（`missing=0`）或內容差異（`different_content=0`），**步驟 1 至 57 已完成**、`next_step=58`、**未結清 0 筆**（5 筆核准結清 run 均已結清且未撤回，`order_clocks` 34,451 筆雜湊維持 `f7830e0b…94984`）。**禁止重送既有步驟 1 至 57**；步驟 58 尚未執行。此為 2026-12-27T23:23Z 當時的唯讀讀回，之後的每日餵送尚未再以 `check` 讀回，不代表資料庫即時狀態；另卡 `ODP-DEV-ORDER-RUN-EXECUTION-261227`（#2261 `2d6d9a8c095a`）所載的批次偏離（步驟 34–52 合併為一批）、停止標籤（目前不存在且無重建證據）及操作者證據仍未驗收。**dev 尚未修復**：步驟 58 完成並讀回合格筆數之前，不得宣稱 dev 已修復或模型可訓練。
 > 每次實際寫入仍須由蔡尚志或 Ops 另行核准；本手冊與已完成的步驟都不構成後續步驟的核准。
 
 ## 1. 結論
@@ -11,7 +11,7 @@
 - 前置阻擋已解除：`d665b471` 寫入的訂單中有 145 筆曾從模擬來源刪除，已於 2026-12-26 還原並讀回（第 4 節），該 run 已在步驟 22 結清。
 - 每日餵送已由 #2067 改用 dev 版程式（2026-12-24 併入 `seed-dev-data-backfill`，首跑 Actions 51474367526 成功）。從 2026-12-23 這天起不再新增舊格式 run，步驟 57 的迄日不必延後。
 - 第 4、5 節的執行工具是 `seed-dev-orders-reread` workflow。**目前可執行的版本**是 `a3a30d601335d9b1b9820e7f217e4304cd52c16e`，已由 #2170 於 2026-12-26T04:00:12Z 併入 `seed-dev-data-backfill`（`2a4a388bb4`）。本機測試結果見 [local-verification.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md)；該檔與同目錄文件寫的「PR 尚未開立」是當時狀態。
-- **新版工具尚未合併**：`887515ea969e40ca783013206d67f0d584d56f78`（分支 `fix/seed-dev-orders-reread-daily-recovery-261227`）讓步驟 58 同一營業日被切斷多次也能復原，對齊 `model_ready_views.sql` 空失敗與隔離判準（含來源讀畢後重檢），在呼叫 `store._upsert_transaction(...)` 之前核對 `state.clocks` 基準身分與雙時鐘，並改用 PR #2211（`ODP-ORDER-CANONICAL-INSERT-RESULT-261227`，已合併為 `aefb03a7db9f33cea007ed48283d32db4a1fbdd9`，包含於 `origin/dev` `9ab4911380`／`979e616bbd`）的 `store._upsert_transaction(...) -> bool` 移除重複 `INSERT`。PR 由 Ops 開立；合併前，步驟 58 仍受第 5 節停止方法第 5 點的限制。證據見 [ODP-DEV-ORDER-DAY-RECOVERY-261227](../ODP-DEV-ORDER-DAY-RECOVERY-261227/README.md)。
+- **新版工具尚未合併**：`887515ea969e40ca783013206d67f0d584d56f78`（分支 `fix/seed-dev-orders-reread-daily-recovery-261227`）讓步驟 58 同一營業日被切斷多次也能復原，對齊 `model_ready_views.sql` 空失敗與隔離判準（含來源讀畢後重檢），在呼叫 `store._upsert_transaction(...)` 之前核對 `state.clocks` 基準身分與雙時鐘，並改用 PR #2211（`ODP-ORDER-CANONICAL-INSERT-RESULT-261227`，已合併為 `aefb03a7db9f33cea007ed48283d32db4a1fbdd9`，包含於 `origin/dev` `9ab4911380`／`979e616bbd`／`68d7134da1`；`store.py`、`model_ready_views.sql` 與 `test_order_run_settlement.py` 三者完全相同）的 `store._upsert_transaction(...) -> bool` 移除重複 `INSERT`。PR 由 Ops 開立；合併前，步驟 58 仍受第 5 節停止方法第 5 點的限制。證據見 [ODP-DEV-ORDER-DAY-RECOVERY-261227](../ODP-DEV-ORDER-DAY-RECOVERY-261227/README.md)。
 - 步驟 1 至 57 的重讀被切斷後，工具都用同一套流程復原（第 5 節停止方法第 4 點），包括先前無法復原的步驟 53、22、24，以及有多筆中斷的步驟。仍無法復原的情況見同節第 5 點。工具需要含 #2109（`1ac2940012`）的 `dev` 程式；載入的程式不支援時，工具在連線前就失敗。
 
 ## 2. 重新核對的事實
@@ -79,7 +79,7 @@ WHERE l.run_id = 'd665b471-3585-43d1-bf11-b40ffe5d6292' ORDER BY 1;   -- 預期 
 
 **B. 安裝本版 view**（合約版本 `2026-12-23.1`）：已安裝。2026-12-26T04:01Z 的 `check`（[51893933843](https://github.com/alfloop-dev/odayplus/actions/runs/51893933843)）因找不到核准表而拒絕，05:50Z 的 `check`（[51905280266](https://github.com/alfloop-dev/odayplus/actions/runs/51905280266)）已能讀取。重新安裝時走既有部署流程，或 `python -m product_ops.modeling.install_views install`。
 
-**執行進度**（取自各次 Actions log，唯讀查回至 2026-12-27T16:15Z，資料為 SIMULATED）。`restore` 與步驟 1 至 32 不要重做；下一步為步驟 33：
+**執行進度**（步驟 1 至 22 取自各次 Actions log；步驟 23 至 57 與最終 `check` 取自 PR #2261 `2d6d9a8c095a279baf363aeac678b9c601d1996f` 所附 `execution-receipts.md` 與 `run-receipts.json`，截至 [check 52187437923](https://github.com/alfloop-dev/odayplus/actions/runs/52187437923) attempt 1，2026-12-27T23:23Z 當時；資料為 SIMULATED）。**`restore` 與步驟 1 至 57 禁止重做**；2026-12-27T23:23Z 當時 `next_step=58`、未結清 0 筆，之後的每日餵送尚未再以 `check` 讀回，另卡 `ODP-DEV-ORDER-RUN-EXECUTION-261227` 的批次偏離、停止標籤與操作者證據仍未驗收：
 
 | 操作 | Actions | 結果 | 之後未結清 |
 |---|---|---|---:|
@@ -94,7 +94,13 @@ WHERE l.run_id = 'd665b471-3585-43d1-bf11-b40ffe5d6292' ORDER BY 1;   -- 預期 
 | `reread` 23 | [52046734122](https://github.com/alfloop-dev/odayplus/actions/runs/52046734122) | 2026-12-27T04:22Z 完成（SECTION6 diff 五項全零、`order_clocks` 雜湊不變） | 69 |
 | `check` | [52059073485](https://github.com/alfloop-dev/odayplus/actions/runs/52059073485) | 2026-12-27T04:58Z 確認 1–23 完成、`next_step` 24、來源缺 0 筆 | 69 |
 | `reread` 24 | [52065075871](https://github.com/alfloop-dev/odayplus/actions/runs/52065075871) | 2026-12-27T07:01Z 完成（job `160986883604`），`80c261e1` 已結清，SECTION6 diff 五項全零、`order_clocks` 雜湊不變 | 68 |
-| `reread` 25–32 | [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737) | 2026-12-27T07:30:42Z 派出；gate `161019485710` 07:37:37Z 成功，run `161021767671` 07:39:05Z 開始、09:52:35Z 成功；`RESULT: OK (steps 25-32 complete)`，八步 SECTION6 diff 五項全零、`order_clocks` 34,451 筆雜湊 `f7830e0b…94984` 不變，未結清依序 67、66、64、64、63、62、61、60（**不要重送**） | 60 |
+| `reread` 25–32 | [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737) | 2026-12-27T07:30:42Z 派出；gate `161019485710` 07:37:37Z 成功，run `161021767671` 07:39:05Z 開始、09:52:35Z 成功；`RESULT: OK (steps 25-32 complete)`，八步 SECTION6 diff 五項全零、`order_clocks` 34,451 筆雜湊 `f7830e0b…94984` 不變，未結清依序 67、66、64、64、63、62、61、60 | 60 |
+| `reread` 33 | [52149214353](https://github.com/alfloop-dev/odayplus/actions/runs/52149214353) | attempt 1，job `161256211264`，2026-12-27T18:02:51Z–18:37:27Z；1,363 筆，`9903ec60` 已結清，SECTION6 diff 五項全零 | 59 |
+| `reread` 34–52 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359) | attempt 1，job `161272940447`，2026-12-27T18:45:05Z–21:43:34Z；19 步、5,915 筆，SECTION6 diff 五項全零（**批次偏離**：合併原預告 34–42 與 43–52，未記同意者與理由，另卡未驗收） | 40 |
+| `reread` 53 | [52176440821](https://github.com/alfloop-dev/odayplus/actions/runs/52176440821) | attempt 1，job `161343809724`，2026-12-27T21:48:51Z–21:59:59Z；335 筆，`a6a6ee0e` 已結清，SECTION6 diff 五項全零 | 39 |
+| `reread` 54 | [52178005892](https://github.com/alfloop-dev/odayplus/actions/runs/52178005892) | attempt 1，job `161348754726`，2026-12-27T22:02:09Z–22:10:38Z；293 筆，`4d1e4c36` 已結清，SECTION6 diff 五項全零 | 38 |
+| `reread` 55–57 | [52179488284](https://github.com/alfloop-dev/odayplus/actions/runs/52179488284) | attempt 1，job `161353473242`，2026-12-27T22:14:04Z–23:19:04Z；3 步、2,216 筆，未結清依序 37、12、0，SECTION6 diff 五項全零 | 0 |
+| `check` | [52187437923](https://github.com/alfloop-dev/odayplus/actions/runs/52187437923) | attempt 1，job `161379303196`，2026-12-27T23:22:38Z–23:23:46Z；**1–57 完成、`next_step=58`、未結清 0**、145 筆來源訂單 `missing=0`／`different_content=0`、`order_clocks` 34,451 筆雜湊 `f7830e0b…94984` 不變、5 筆核准結清皆未撤回（**禁止重送 1–57**） | 0 |
 
 **執行工具**（C、D 與第 4 節共用）。以下指令使用 `seed-dev-data-backfill` 上已合併的版本，已實際手動觸發成功。合併工具只會觸發離線檢查：沒有 dev environment、沒有密鑰、不連線。設計依據見 [pr-description.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/pr-description.md)。
 
@@ -311,8 +317,8 @@ SELECT count(*) FILTER (WHERE is_training_eligible), count(*) FROM model_ready.f
 
 ## 8. 風險與未完成
 
-- **dev 已完成步驟 1 至 32**（步驟 25–32 由 `52075386737` 完成，不要重送；步驟 33 至 58 尚未執行）。5 筆核准結清 run 中，`d665b471`（步驟 22）與 `80c261e1`（步驟 24）已在 dev 重現並結清；其餘 3 筆（步驟 33、53、54）能否重現，執行時才知道。Forecast 合格筆數未讀回。
-- 新版工具 `887515ea969e40ca783013206d67f0d584d56f78` 只有離線驗證（已對含 PR #2211 的正式 `origin/dev` `9ab4911380` 疊加實測 172/172 通過，第六版反例 10/10 失敗），**尚未由 Ops 合併**，也未在 GitHub 或 dev 執行。合併前步驟 58 的限制不變，見 [ODP-DEV-ORDER-DAY-RECOVERY-261227](../ODP-DEV-ORDER-DAY-RECOVERY-261227/README.md)。
+- **2026-12-27T23:23Z 當時已完成步驟 1 至 57**（依 PR #2261 `2d6d9a8c095a279baf363aeac678b9c601d1996f` 與 [check 52187437923](https://github.com/alfloop-dev/odayplus/actions/runs/52187437923) attempt 1／job `161379303196`：`complete=1-57`、`next_step=58`、未結清 0 筆、145 筆來源訂單 `missing=0`／`different_content=0`、5 筆核准結清 run 皆已在 dev 重現並結清且未撤回；**禁止重送 1 至 57**）。步驟 58 尚未執行；2026-12-27T23:23Z 之後的每日餵送尚未再以 `check` 讀回，不代表資料庫即時狀態；Forecast 合格筆數未讀回。另卡 `ODP-DEV-ORDER-RUN-EXECUTION-261227`（#2261）所列的批次偏離（步驟 34–52 合併）、停止標籤（不存在且無重建證據）及操作者證據仍未驗收。
+- 新版工具 `887515ea969e40ca783013206d67f0d584d56f78` 只有離線驗證（已對含 PR #2211 的正式 `origin/dev` `9ab4911380`／`68d7134da1` 疊加實測，`store.py`、`model_ready_views.sql` 與 `test_order_run_settlement.py` 兩者完全相同；172/172 通過，第六版反例 10/10 失敗），**尚未由 Ops 合併**，也未在 GitHub 或 dev 執行。合併前步驟 58 的限制不變，見 [ODP-DEV-ORDER-DAY-RECOVERY-261227](../ODP-DEV-ORDER-DAY-RECOVERY-261227/README.md)。
 - 中斷後的復原只在隔離 PostgreSQL 以模擬資料驗證過：步驟 22、24、33、53、54 同形的案例與一般重讀步驟，三種中斷狀態都能結清到 0 筆；新版另外驗證了步驟 58。**dev 上沒有執行過復原。**
 - 仍無法用工具復原的情況見第 5 節停止方法第 5 點：步驟 58 同一營業日被切斷兩次（新版合併後解除），以及內容無法重現。
 - 已在 dev 實際跑過：手動觸發、以 Mongo transaction 還原，以及約 4 小時 3 分的單次 job（步驟 1 至 12）。尚未實測：concurrency 排隊與讓出、取消訊號、接近 270 分鐘上限的 job，以及 dev 資料庫負載。原始清單見 [local-verification.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md) 第 5 節。
