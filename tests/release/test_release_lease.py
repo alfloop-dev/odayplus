@@ -35,6 +35,7 @@ from delivery_toolchain.release.release_lease import (
     build_receipt,
     canonical_payload,
     generate_keypair,
+    json_values_equal,
     load_lease,
     load_private_key,
     load_public_key,
@@ -98,6 +99,29 @@ def test_a_genuine_unused_lease_verifies(keys, store) -> None:
     private_key, public_key = keys
     lease = issued(private_key, store)
     assert verify_lease(lease, public_key=public_key, state_store=store, **expectations()) == []
+
+
+@pytest.mark.parametrize("version", [True, 1.0])
+def test_signed_schema_version_keeps_its_json_type(keys, store, version) -> None:
+    lease = make_lease(keys[0])
+    lease["schema_version"] = version
+    lease["signature"] = sign_lease(lease, private_key=keys[0])
+    store.record_issued(lease)
+    assert any("schema_version" in error for error in verify_lease(
+        lease, public_key=keys[1], state_store=store, **expectations(),
+    ))
+
+
+@pytest.mark.parametrize("left,right,equal", [
+    (True, 1, False), (1.0, 1, False), (False, 0.0, False),
+    ({"nested": [1]}, {"nested": [True]}, False),
+    ({"nested": [1]}, {"nested": [1.0]}, False),
+    ({"a": 1, "b": [True, None, 1.0]}, {"b": [True, None, 1.0], "a": 1}, True),
+    (float("nan"), float("nan"), False), (float("inf"), float("inf"), False),
+])
+def test_complete_json_observation_comparison(left, right, equal) -> None:
+    assert json_values_equal(left, right) is equal
+    assert json_values_equal(right, left) is equal
 
 
 def test_lease_binds_every_required_field(keys, store) -> None:

@@ -37,6 +37,7 @@ import copy
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -205,7 +206,9 @@ def json_values_equal(left: Any, right: Any) -> bool:
         return len(left) == len(right) and all(
             json_values_equal(a, b) for a, b in zip(left, right, strict=True)
         )
-    return left == right and (left is None or type(left) in (str, bool, int, float))
+    if isinstance(left, float):
+        return math.isfinite(left) and left == right
+    return left == right and (left is None or type(left) in (str, bool, int))
 
 
 def public_key_id(public_key: Ed25519PublicKey) -> str:
@@ -1069,7 +1072,7 @@ def verify_lease(
     errors: list[str] = []
     check_time = (now or _utc_now()).astimezone(UTC)
 
-    if lease.get("schema_version") != LEASE_SCHEMA_VERSION:
+    if not json_values_equal(lease.get("schema_version"), LEASE_SCHEMA_VERSION):
         errors.append(
             f"lease.schema_version must be {LEASE_SCHEMA_VERSION}; "
             "actual value does not match"

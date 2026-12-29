@@ -4779,6 +4779,7 @@ def test_default_entry_current_record_must_match_its_signed_lease(
 # only the native document rules can tell that it was never a usable lease.
 _NATIVE_INVALID = [
     {"schema_version": 2}, {"schema_version": None}, {"schema_version": "1"},
+    {"schema_version": True}, {"schema_version": 1.0},
     {"nonce": "test-only-nonce"}, {"release_id": ""}, {"candidate_sha": "test-only-sha"},
     {"manifest_digest": "test-only-digest"}, {"target_environment": "test-only-env"},
     {"allowed_action": "TEST-ONLY"}, {"request_fingerprint": "test-only-fp"},
@@ -5841,7 +5842,7 @@ def test_v63_complete_snapshots_preserve_json_types(
 
 
 @pytest.mark.parametrize("path", _PATHS)
-@pytest.mark.parametrize("field", ["nonce_digest", "signature_digest"])
+@pytest.mark.parametrize("field", ["nonce_digest", "signature_digest", "lease_id", "schema_version", "signature_key_id"])
 @pytest.mark.parametrize("value", [None, 7, False, [], "", "not-a-digest", "missing"])
 def test_v63_native_history_requires_its_bearer_digests(
     harness: dict, default_entry: dict, isolated_native_store, path: str, field: str, value: object,
@@ -5942,3 +5943,116 @@ def test_v63_original_reservation_preserves_competing_writer(
     assert competing and _read_status(harness) == competing[0]
     assert default_entry["calls"] == []
     assert store.list_records() == before
+    if change != "request":
+        # An uncertain competing issuing record can be refused next round,
+        # never silently adopted for a dispatch.
+        default_entry["run"](commit=commit)
+        assert default_entry["calls"] == [] and store.list_records() == before
+        assert not default_entry["run"](commit=commit)
+
+
+@pytest.mark.parametrize("where", ["same_task", "other_task", "archive"])
+@pytest.mark.parametrize("damage", ["marker", "top_field", "timestamp", "receipt_field", "errors",
+                                    "uncertain", "related", "schema", "nonce_field"])
+def test_v63_missing_nonce_exception_needs_complete_native_proof(
+    harness: dict, default_entry: dict, isolated_native_store, where: str, damage: str,
+) -> None:
+    _approve(harness, "bad", NOW, nonce=None)
+    assert default_entry["run"]()
+    status = _read_status(harness)
+    entry = status["tasks"][1][bridge.ISSUANCE_FIELD]
+    if damage == "marker":
+        entry["receipt"].pop("reservation_not_attempted")
+    elif damage == "top_field":
+        entry.pop("task_id")
+    elif damage == "timestamp":
+        entry["updated_at"] = None
+    elif damage == "receipt_field":
+        entry["receipt"].pop("signature_digest")
+    elif damage == "errors":
+        entry["receipt"]["errors"] = []
+    elif damage == "uncertain":
+        entry["receipt"]["lease_state_uncertain"] = True
+    elif damage == "related":
+        entry["receipt"]["related_lease_ids"] = ["lease-" + "9" * 32]
+    elif damage == "schema":
+        entry["schema_version"] = True
+    else:
+        entry.pop("approval_nonce_digest")
+    if where != "same_task":
+        status["tasks"][1].pop(bridge.ISSUANCE_FIELD)
+        owner = {"id": "OTHER-TASK-999", bridge.ISSUANCE_FIELD: entry}
+        if where == "other_task":
+            status["tasks"].append(owner)
+        else:
+            archive = harness["root"] / "ai-task-archive/tasks"
+            archive.mkdir(parents=True)
+            (archive / "other.json").write_text(json.dumps({"task": owner}))
+    harness["status_path"].write_text(json.dumps(status))
+    _approve(harness, "good", NOW)
+    default_entry["run"]()
+    assert default_entry["calls"] == [] and harness["store"].list_records() == []
+    assert not default_entry["run"]()
+    task = _read_status(harness)["tasks"][1]
+    if where == "same_task":
+        assert task[bridge.ISSUANCE_FIELD] == entry
+    else:
+        assert task[bridge.ISSUANCE_FIELD]["receipt"]["errors"] == [_HISTORICAL_CORRUPTED]
+
+
+@pytest.mark.parametrize("state", ["consumed", "revoked", "expired"])
+def test_v63_known_finished_recovery_is_not_permanent_uncertainty(
+    harness: dict, default_entry: dict, isolated_native_store, state: str,
+) -> None:
+    store, _, _ = isolated_native_store
+    request = _approve(harness, "a", NOW)
+    lease = _lease_for(harness, request, NOW - timedelta(hours=1) if state == "expired" else NOW)
+    _interrupt_issuance(harness, request, NOW)
+    if state == "consumed":
+        store.consume(lease, consumed_by="test-runner")
+    elif state == "revoked":
+        store.revoke(lease, reason="test-runner")
+    assert default_entry["run"]()
+    assert default_entry["calls"] == []
+    receipt = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]
+    assert not receipt.get("lease_state_uncertain")
+    assert lease["lease_id"] in [receipt.get("lease_id"), *receipt.get("related_lease_ids", [])]
+    assert not default_entry["run"]()
+    later = NOW + timedelta(minutes=6)
+    _approve(harness, "b", later)
+    _assert_settled(harness, default_entry, now=later, expected=None, calls=["secret", "dispatch"])
+
+
+@pytest.mark.parametrize("path", _PATHS)
+@pytest.mark.parametrize("failure", ["bad_signature", "failed_dependency"])
+def test_v63_refusal_cannot_cleanup_a_competing_reservation(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    path: str, failure: str,
+) -> None:
+    store, replace, _ = isolated_native_store
+    request = _approve(harness, "a", NOW)
+    own = _lease_for(harness, request, NOW)
+    if path == "recovery":
+        _interrupt_issuance(harness, request, NOW)
+    if failure == "bad_signature":
+        row = store.get(own["lease_id"])
+        row["lease"]["signature"]["value"] = "00" * 64
+        replace(own["lease_id"], row)
+    else:
+        _set_task_status(harness, DEPENDENCY_ID, "in_progress")
+    before = store.list_records()
+    original = bridge._resolve_public_key
+    competing = []
+
+    def resolve(*args, **kwargs):
+        result = original(*args, **kwargs)
+        status = _read_status(harness)
+        status["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["lease_state_uncertain"] = True
+        harness["status_path"].write_text(json.dumps(status))
+        competing.append(status)
+        return result
+
+    monkeypatch.setattr(bridge, "_resolve_public_key", resolve)
+    default_entry["run"]()
+    assert competing and _read_status(harness) == competing[0]
+    assert default_entry["calls"] == [] and store.list_records() == before
