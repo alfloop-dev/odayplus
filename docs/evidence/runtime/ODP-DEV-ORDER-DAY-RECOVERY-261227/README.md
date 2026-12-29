@@ -10,11 +10,11 @@
 
 | 項目 | 值 |
 |---|---|
-| 工具提交 | `448d9e2cd8771cae7c01e960864c12343757c9fd`（第六版；第一版 `7d8177d9ced7131169ce3873398eaa8bdbe9b113`、第二版 `56a871f2133eb7b93b24ec77fe1afab87ba0253c`、第三版 `d2e77272c071e036352828c17267137dad10d82a`、第四版 `f15ab2b4f200de1f3658e02ea6e7f58119954b5a` 與第五版 `116f4115c5b19b30efc781661bea12978dd33703` 經獨審退回，見第 2 節） |
-| 工具分支 | `fix/seed-dev-orders-reread-daily-recovery-261227`；2026-12-27T08:48:39Z 讀回的遠端 SHA 相同 |
-| 工具基準 | `seed-dev-data-backfill` 的 `2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b`（#2170 的合併提交）。該分支最新為每日餵送的 `0df15c8181e447b9f90a3029dc49571185664ee7`，與本次兩檔無關 |
+| 工具提交 | `887515ea969e40ca783013206d67f0d584d56f78`（第七版；第一版 `7d8177d9ced7131169ce3873398eaa8bdbe9b113`、第二版 `56a871f2133eb7b93b24ec77fe1afab87ba0253c`、第三版 `d2e77272c071e036352828c17267137dad10d82a`、第四版 `f15ab2b4f200de1f3658e02ea6e7f58119954b5a`、第五版 `116f4115c5b19b30efc781661bea12978dd33703` 與第六版 `448d9e2cd8771cae7c01e960864c12343757c9fd` 經獨審退回，見第 2 節） |
+| 工具分支 | `fix/seed-dev-orders-reread-daily-recovery-261227`；2026-12-29T06:41:40Z 讀回的遠端 SHA 相同 |
+| 工具基準 | `seed-dev-data-backfill` 的 `2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b`（#2170 的合併提交）。該分支最新遠端為每日餵送的 `78fa167d143d55c507f7711c69c483ee0aa27e5c`，與本次兩檔無關 |
 | 工具差異 | 只有 `.github/scripts/seed_dev_orders_reread_driver.py` 與 `tests/integration/test_seed_dev_orders_reread.py` |
-| 測試疊加的 `dev` 程式 | 正式 `origin/dev` `d00527660d7ad229597396ea8b34fb2b12fb578a`。PR #2211（`ODP-ORDER-CANONICAL-INSERT-RESULT-261227`）經 Claude 核准的 `0301ce737571c0cfedce6a58dc40e6db69d67863` 已合併為 `aefb03a7db9f33cea007ed48283d32db4a1fbdd9`，包含於此基準；#2211 的兩個檔案（`apps/data_platform/store.py`、`tests/integration/test_order_run_settlement.py`）在此基準與 `0301ce7375` 完全相同 |
+| 測試疊加的 `dev` 程式 | 第七版全套與第六版反例疊加正式 `origin/dev` `9ab491138016adf2f9955367b776864dbd9f28bb`；本文件分支已合併 `origin/dev` `979e616bbd47196a157265a62df476d5f14972f2`。兩者與 `d00527660d7ad229597396ea8b34fb2b12fb578a` 相比，PR #2211（`ODP-ORDER-CANONICAL-INSERT-RESULT-261227`，合併為 `aefb03a7db9f33cea007ed48283d32db4a1fbdd9`）的兩個檔案（`apps/data_platform/store.py`、`tests/integration/test_order_run_settlement.py`）完全相同 |
 | 工具 PR | 未開立，由 Ops 依原流程另開；`seed-dev-data-backfill` 的 PR 不會跑 CI |
 
 本文件 PR 只有文件，不含工具程式。兩個分支不互相合併。
@@ -27,13 +27,19 @@
 
 - **`settling_writes`**：步驟 58 對每個需要復原的日子只規劃一次單日重讀，列出那一天所有中斷的 run，包括先前已結清的。步驟 1 至 57 的規則沒有改。
 - **對齊 `model_ready_views.sql` 的空失敗與隔離判準**（`EMPTY_FAILURE_SQL`、`RUN_COLUMNS`）：`recoverable_order_runs` 只允許 `status = 'FAILED'`、`processed_count = 0`、`valid_loaded = 0`、`quarantined_count = 0`、`finished_at IS NOT NULL`、`started_at <= finished_at`，且無 `canonical_lineage` 與 `quarantined_records` 的空失敗免核准。`RUN_COLUMNS` 改用 `IS NOT TRUE`，避免 `finished_at` 為 `NULL` 時因三值邏輯誤判為不需核准；凡僅有隔離紀錄／計數的 `FAILED` run 一律視為 `needs_approval`。
-- **判定實際要投影的那一次讀取，並共用單一 canonical transaction 與既有 store 新增結果**（`judged_read`、`_PendingProjection`、`guarded_apply_batch`）：步驟 58（`daily_proof`）的所有讀取（含一般與復原）皆進入 `judged_read`。backfill CLI 自己的那次讀取先讀到結尾，在單一 canonical transaction 內先重檢當天窗口內所有 run（排除本 run），若有未列於 `write.settle` 且不符合 `EMPTY_FAILURE_SQL` 的 run（包含來源讀畢後才出現隔離的空 `FAILED` run），立即拒絕且不載入任何 raw；非空批次再以 `store.py` 現有的 `apply_batch` 投影一次。投影前於既有 `_guard_deleted` 取得 Level 1（scope）與 Level 2（canonical target）advisory lock 之後，立即對既有 `core.transactions` 列執行 `SELECT ctid::text, observation_time, ingested_at ... FOR SHARE` 取鎖並記錄前後值；若該 `transaction_id` 尚不存在，driver **不再複製** `INSERT INTO core.transactions`，改由 PR #2211（`ODP-ORDER-CANONICAL-INSERT-RESULT-261227`）在 `store._upsert_transaction(...) -> bool` 回傳的 `ensured_transaction` 實際新增結果判斷：
-  - 回傳 `False`（尚不存在的 `transaction_id` 遭遇同鍵併發新增）或非布林單例（如 `None`，表示 `dev` 程式尚未包含 PR #2211），立即拋出 `Refused` 回復整筆交易並保留對方列、金額、雙時鐘、權屬與血緣；
-  - 回傳 `True` 時才將 `tx_id` 記錄至 `new_rows`，維持唯一鍵寫鎖橫跨 raw load 至提交。
-  - 既有訂單的 `(ctid, observation_time, ingested_at)` 有任何變動（涵蓋兩個時鐘前進與同微秒列更新）；
-  - 有訂單會被隔離（這樣的重讀無法結清，還會擋住同一天之後的復原）；
-  - 有效投影筆數不等於讀取筆數；
-  - 筆數超過單批上限。
+- **判定實際要投影的那一次讀取，並共用單一 canonical transaction、基準身分／時鐘核對與既有 store 新增結果**（`judged_read`、`_PendingProjection`、`guarded_apply_batch`）：步驟 58（`daily_proof`）的所有讀取（含一般與復原）皆進入 `judged_read(connect, write, state.clocks)`。backfill CLI 自己的那次讀取先讀到結尾，在單一 canonical transaction 內先重檢當天窗口內所有 run（排除本 run），若有未列於 `write.settle` 且不符合 `EMPTY_FAILURE_SQL` 的 run（包含來源讀畢後才出現隔離的空 `FAILED` run），立即拒絕且不載入任何 raw；非空批次再以 `store.py` 現有的 `apply_batch` 投影一次。投影前於既有 `_guard_deleted` 取得 Level 1（scope）與 Level 2（canonical target）advisory lock 之後，立即對 `core.transactions` 執行 `SELECT ctid::text, observation_time, ingested_at ... FOR SHARE` 取鎖，並於呼叫 `store._upsert_transaction(...)` 之前先對照 `state.clocks`（正規化 `str(tx_id).lower()`，並於每個分割提交後更新 `new_clocks`）進行完整的 2×2 核對：
+  - **基準有、目前 `FOR SHARE` 查無列**（基準訂單在判定前遭刪除）：立即拋出 `Refused`（`baseline stored order ... is missing before projection, nothing loaded`）回復整筆交易，不重新插入、不載入 raw、不寫核准或結清；
+  - **基準有、目前 `FOR SHARE` 有列但 `(observation_time, ingested_at)` 不符基準**：立即拋出 `Refused`（`baseline stored order ... clock changed before projection, nothing loaded`）回復整筆交易；
+  - **基準無、目前 `FOR SHARE` 卻已有列**（在 `FOR SHARE` 前遭遇同鍵併發新增並提交）：立即拋出 `Refused`（`concurrent insert of stored order ..., nothing loaded`）回復整筆交易，不呼叫 `upsert`；
+  - **基準無、目前 `FOR SHARE` 亦查無列**：才呼叫 PR #2211（`ODP-ORDER-CANONICAL-INSERT-RESULT-261227`）的 `store._upsert_transaction(...) -> bool`，不複製 `INSERT INTO core.transactions`：
+    - 回傳 `False`（同鍵併發搶寫）或非布林單例（如 `None`，表示 `dev` 程式尚未包含 PR #2211），立即拋出 `Refused` 回復整筆交易並保留對方列、金額、雙時鐘、權屬與血緣；
+    - 回傳 `True` 時才將 `tx_id` 記錄至 `new_rows`，維持唯一鍵寫鎖橫跨 raw load 至提交。
+  - **基準有、目前 `FOR SHARE` 有列且雙時鐘一致**：記錄至 `before_rows`，維持 `FOR SHARE` 列鎖橫跨 `upsert` 與 raw load，若寫入後出現：
+    - 既有訂單的 `(ctid, observation_time, ingested_at)` 有任何變動（涵蓋兩個時鐘前進與同微秒列更新）；
+    - 有訂單會被隔離（這樣的重讀無法結清，還會擋住同一天之後的復原）；
+    - 有效投影筆數不等於讀取筆數；
+    - 筆數超過單批上限；
+    則立即回復整筆交易。
 - 判定通過後，該交易與所有列鎖、advisory lock 及新增鍵的唯一鍵寫鎖保持開啟，橫跨 `raw_loader.load`，直到 pipeline 最後一次呼叫 `guarded_apply_batch` 核對批次信封（`source_snapshot_id`、`content_sha256`、`run_id`）完全相符才提交；若批次不符或 raw load 失敗，整筆待提交交易立即回復。兩個 hook 都限定在擁有交易的原執行緒，以免影響其他併發 canonical writer 走真實 `store.apply_batch` 與鎖定。
 - 只用於步驟 58（`daily_proof`）。每筆訂單只投影一次，因此時間估計維持單次投影計算。
 
@@ -47,23 +53,31 @@
 
 **第五版的缺陷（獨審退回）**：第五版 `116f4115c5` 有三項缺口：(1) driver 第 865–895 行複製了 `store.py` 的整段 `INSERT INTO core.transactions` 與 13 欄映射，未沿用共用介面；(2) `RUN_COLUMNS` 只檢查 `status = 'FAILED' AND processed_count = 0 AND NOT EXISTS (canonical_lineage)`，漏掉 `valid_loaded = 0`、`quarantined_count = 0`、`finished_at IS NOT NULL`、`started_at <= finished_at` 與 `NOT EXISTS (quarantined_records)`，使僅有隔離紀錄／計數的空 `FAILED` 在原來源訂單金額已變時仍進入載入；(3) 一般步驟 58 未進入 `judged_read`，且復原未在來源讀畢後重檢窗口 run，使來源讀畢後才出現隔離的 4 例仍印出 `JUDGED` 並載入。第六版 `448d9e2cd8` 全數修正：移除重複 SQL 並改用 PR #2211 `store._upsert_transaction(...) -> bool`（缺結果時 fail-closed 回復）、新增對齊 `model_ready_views.sql` 的 `EMPTY_FAILURE_SQL` 與 `IS NOT TRUE`、所有步驟 58 讀取皆於 `project_and_lock` 內在 raw load 前重檢窗口 run。
 
+**第六版的缺陷（獨審退回，Pi P1）**：第六版 `448d9e2cd8` 的 `reread()` 在第 1066 行讀取 `state.clocks`，但在第 1097 行呼叫 `judged_read(connect, write)` 時未傳入基準。`locking_upsert`（第 900–919 行）在 `SELECT ... FOR SHARE` 查無列時直接接受 `store._upsert_transaction(...) -> True` 並加入 `new_rows`，且只核對 `before_rows`（第 928–940 行）。因此在 `before-the-cli` 或 `before-the-read` 若有獨立 SQL 交易刪除基準訂單的 `transaction_authority` 與 `core.transactions`（保留來源／raw／lineage），第六版仍印出 `JUDGED`、執行 raw load、重新插入原 UUID 並重設雙時鐘、寫入核准並結清原 run，直到第 6 節才報 `order_clocks_changed=1`（基準訂單雙時鐘遭外部修改但未改金額／狀態／權屬時亦會放行）；若基準不存在的新訂單在 `FOR SHARE` 前遭同鍵併發新增，第六版也會先呼叫 `upsert` 才由 `after_rows != before_rows` 發現。第七版 `887515ea96` 將 `state.clocks` 傳入 `judged_read`，在呼叫 `store._upsert_transaction` 之前完成上述 2×2 基準身分與雙時鐘核對，並於每個分割提交後更新 `known_clocks`。
+
 拒絕時 CLI 已登記這次 run，因此會多一筆 `FAILED`、沒有載入任何資料的紀錄。它不需要核准，原因排除後，用同一串 `RECOVER_RUN_ID` 重跑就會一併結清。
 
 核准欄位、`RUNNING` 滿 24 小時、`store.py`、結清 view、workflow、計畫與訂單清單都沒有改。
 
 ## 3. 結果
 
-執行於 2026-12-27，各程序的收據見第 9 節。Python 3.12；每個案例各用一個獨立的臨時 PostgreSQL 資料庫（`pgserver`）、記憶體版替代 Mongo，以及真正的 backfill CLI、store 與 view。
+執行於 2026-12-27 至 2026-12-29，各程序的收據見第 9 節。Python 3.12；每個案例各用一個獨立的臨時 PostgreSQL 資料庫（`pgserver`）、記憶體版替代 Mongo，以及真正的 backfill CLI、store 與 view。
 
 | 執行 | 測試檔 | 收集 | 通過 | 失敗 | 略過 |
 |---|---|---:|---:|---:|---:|
-| **第六版 `448d9e2cd8` + 正式 `origin/dev` `d00527660d`（含 #2211 合併 `aefb03a7db`）**，全部測試 | `test_seed_dev_orders_reread.py` | 147 | 147 | 0 | 0 |
+| **第七版 `887515ea96` + 正式 `origin/dev` `9ab4911380`（含 #2211 `aefb03a7db`）**，全部測試 | `test_seed_dev_orders_reread.py` | 157 | 157 | 0 | 0 |
 | 同上 | `test_order_run_settlement.py` | 15 | 15 | 0 | 0 |
+| **反例：第六版 driver `448d9e2cd8`**，新增基準刪除／雙時鐘／`FOR SHARE` 前併發新增 10 例 | `test_seed_dev_orders_reread.py` | 10 | 0 | 10 | 0 |
+| 第六版 `448d9e2cd8` + 正式 `origin/dev` `d00527660d`（含 #2211 `aefb03a7db`），全部測試 | 兩檔合計 | 162 | 162 | 0 | 0 |
 | 第六版 `448d9e2cd8` + PR #2211 候選 `0301ce7375`（合併前），全部測試 | 兩檔合計 | 162 | 162 | 0 | 0 |
 | **相容性檢查：pre-#2211 `origin/dev` `f8d24e0a92` `store.py`** | `test_seed_dev_orders_reread.py` | 1 | 1 | 0 | 0 |
 | **反例：第五版 driver `116f4115c5`**，新增隔離判準／邊界／靜態檢查 | `test_seed_dev_orders_reread.py` | 13 | 2 | 11 | 0 |
 | **反例：`116f4115c5` + 僅補前置 `RUN_COLUMNS`**，來源讀畢後隔離 4 例 | `test_seed_dev_orders_reread.py` | 4 | 0 | 4 | 0 |
 | **更早反例：第四版 driver `f15ab2b4f2`**，同鍵併發新增測試（第五版送審時執行） | `test_seed_dev_orders_reread.py` | 3 | 1 | 2 | 0 |
+
+- 第六版反例（exit 1，10 項全敗，2026-12-29T06:08:13Z–06:18:56Z，390.95s）：4 項基準刪除（`projected-by-a-cut-off-run`、`loaded-earlier` × `before-the-cli`、`before-the-read`）與 4 項基準雙時鐘異動均印出 `JUDGED step 4 recovery` 並進入 `ODP_BACKFILL_RECEIPT`；2 項 `FOR SHARE` 前同鍵併發新增未先拒絕為 `concurrent insert`，而是呼叫 `upsert` 後才以 `this read would change 1 stored orders, nothing loaded`（`order_clocks_changed: 0`）拒絕。第七版 10 項全數通過（單獨驗證 599.95s 與全套 172/172 皆 exit 0）。
+- 離線檢查 `OPERATION=offline` 通過：58 個步驟、145 筆訂單，exit 0（2026-12-29T05:54:58Z–05:55:00Z 於第七版 + `origin/dev` `9ab4911380` 疊加目錄執行）。
+- `ruff check` 兩個工具檔通過（`All checks passed!`）。
 
 - 第五版反例（exit 1，13 項中 11 失敗、2 通過）：4 項規劃前僅有隔離的 `FAILED`、4 項來源讀畢後才出現隔離的 `FAILED`、2 項空失敗邊界（`valid_loaded=1` 與 `finished_at IS NULL`）與 1 項重複 `INSERT INTO core.transactions` 靜態檢查皆如預期失敗；2 項 `listed_run_quarantined_after_source_read` 因既有 `cut` 已帶 lineage、當時已進入 `judged_read` 而通過。
 - `116f4115c5` + 僅補前置 `RUN_COLUMNS` 反例（exit 1，4 項全敗）：4 項來源讀畢後才出現隔離的空 `FAILED` 仍通過前置檢查並印出 `JUDGED` 或直接開始載入。第六版以 `project_and_lock` 讀畢後重檢窗口 run 擋下，全部通過。
@@ -106,6 +120,9 @@
 | 未提交同鍵搶寫對方回滾後可正常完成復原；不同鍵併發新增不衝突且保留對方列與雙時鐘 | `test_an_uncommitted_concurrent_insert_that_rolls_back_allows_recovery`、`test_a_concurrent_insert_of_a_different_order_during_judgment_succeeds` |
 | 共用 `store._upsert_transaction` 缺結果或回傳非布林單例（`None`/`1`/`"yes"`）：fail-closed 拒絕且在 raw load 前回復 | `test_a_missing_upsert_insert_result_refuses_and_rolls_back_before_any_load`（3 項） |
 | 靜態守衛：driver 不得複製 `INSERT INTO core.transactions` | `test_driver_does_not_duplicate_transaction_insert_sql` |
+| 基準訂單於 `before-the-cli`／`before-the-read` 被刪除（`transaction_authority` + `core.transactions`，保留來源／raw／lineage；中斷 run 投影的訂單與更早載入的訂單各測 2 時點，且新訂單排在前面）：在呼叫 `store._upsert_transaction` 與 raw load 前拒絕（無 `JUDGED`、無重建、新訂單回復、雙時鐘/原 run/核准不變、`order_clocks_changed=1`）；還原列後可復原 | `test_a_baseline_order_deleted_before_projection_is_refused_before_any_load`（4 項） |
+| 基準訂單雙時鐘於 `before-the-cli`／`before-the-read` 被修改（未改金額／狀態／權屬；兩來源 × 兩時點）：在 `store._upsert_transaction` 與 raw load 前拒絕（無 `JUDGED`、無載入、原 run 未結清）；還原雙時鐘後可復原 | `test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load`（4 項） |
+| 基準不存在的新訂單於 `before-the-cli`／`before-the-read`（`FOR SHARE` 之前）遭獨立 SQL 交易併發新增：立即以 `concurrent insert` 在呼叫 `upsert` 與 raw load 前拒絕，保留外部列與雙時鐘，無 lineage／authority／raw／新核准；移除外部列後可正常復原 | `test_a_concurrent_sql_insert_before_for_share_is_refused_before_any_load`（2 項） |
 | 判斷後 `raw_loader.load` 失敗：開啟中的 canonical transaction 完整回復（含新插入的訂單與 lineage），僅留一筆未載入資料的 `FAILED` run | `test_a_raw_load_failure_after_judgment_rolls_back_the_pending_projection` |
 | 復原的時間估計為單次投影 | `test_a_recovery_that_pauses_between_two_proof_days_continues` |
 | 計數後新增訂單，使當天超過單批上限：載入前拒絕 | `test_a_day_that_outgrows_one_batch_after_the_count_is_refused_before_any_load` |
@@ -124,20 +141,25 @@
 不需要 Docker 或任何連線設定。在乾淨的暫存目錄執行，不要在工具分支或文件分支上混入另一邊的程式：
 
 ```bash
-git fetch origin dev d00527660d7ad229597396ea8b34fb2b12fb578a fix/seed-dev-orders-reread-daily-recovery-261227
-git worktree add --detach --no-checkout /tmp/day-recovery-check 448d9e2cd8771cae7c01e960864c12343757c9fd && cd /tmp/day-recovery-check
+git fetch origin dev 9ab491138016adf2f9955367b776864dbd9f28bb 979e616bbd47196a157265a62df476d5f14972f2 fix/seed-dev-orders-reread-daily-recovery-261227
+git worktree add --detach --no-checkout /tmp/day-recovery-check 887515ea969e40ca783013206d67f0d584d56f78 && cd /tmp/day-recovery-check
 git sparse-checkout init --no-cone
 git sparse-checkout set '/*' '!**/tests/sources' '!**/tests/sources/**' '!**/test_listing_production_asset.py*' '!**/*\\*' '!**/*\\*/**'
-git checkout --detach 448d9e2cd8771cae7c01e960864c12343757c9fd
+git checkout --detach 887515ea969e40ca783013206d67f0d584d56f78
 git diff --stat 2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b HEAD   # 只有兩個檔案
-git checkout d00527660d7ad229597396ea8b34fb2b12fb578a -- apps modules shared packages pipelines services models product_ops solver \
+git checkout 9ab491138016adf2f9955367b776864dbd9f28bb -- apps modules shared packages pipelines services models product_ops solver \
   infra/vendor pyproject.toml uv.lock tests/conftest.py tests/integration/test_order_run_settlement.py \
   docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223 \
-  ':(exclude,glob)**/tests/sources/**' ':(exclude,glob)**/test_listing_production_asset.py*'   # 受保護內容不取出；d00527660d 為含 #2211 合併的正式 origin/dev
+  ':(exclude,glob)**/tests/sources/**' ':(exclude,glob)**/test_listing_production_asset.py*'   # 受保護內容不取出；9ab4911380 為含 #2211 合併的正式 origin/dev（store.py 與 d00527660d / 979e616bbd 相同）
 UV_PYTHON=3.12 uv sync --frozen
 OPERATION=offline python3 .github/scripts/seed_dev_orders_reread_driver.py
 env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs \
   tests/integration/test_seed_dev_orders_reread.py tests/integration/test_order_run_settlement.py
+# 反例：同一份測試，換回第六版的 driver（預期 10 項全敗）
+git show 448d9e2cd8771cae7c01e960864c12343757c9fd:.github/scripts/seed_dev_orders_reread_driver.py > .github/scripts/seed_dev_orders_reread_driver.py
+env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration/test_seed_dev_orders_reread.py \
+  -k "baseline_order_deleted_before_projection or baseline_order_clock_changed_before_projection or concurrent_sql_insert_before_for_share"
+git checkout HEAD -- .github/scripts/seed_dev_orders_reread_driver.py
 # 反例：同一份測試，換回第五版的 driver（預期 13 項中 11 項失敗）
 git show 116f4115c5b19b30efc781661bea12978dd33703:.github/scripts/seed_dev_orders_reread_driver.py > .github/scripts/seed_dev_orders_reread_driver.py
 env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration/test_seed_dev_orders_reread.py \
@@ -174,24 +196,24 @@ env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration
 
 ## 6. 接回第 5 節
 
-1. **PR #2211 已合併、正式 `dev` 基準已複驗**：PR #2211 的 `0301ce737571c0cfedce6a58dc40e6db69d67863` 已合併為 `aefb03a7db9f33cea007ed48283d32db4a1fbdd9`，包含於 `origin/dev` `d00527660d7ad229597396ea8b34fb2b12fb578a`。工具提交 `448d9e2cd8771cae7c01e960864c12343757c9fd`（2026-12-27T16:09Z 再讀回遠端 SHA 相同）疊加此基準後，offline、全部 162 項整合測試與 `ruff` 都通過（第 3、9 節）。下一步交 Codex 獨審兩份提交（工具 `448d9e2cd8` 與本文件 PR #2195 的 head）。
+1. **PR #2211 已合併、第七版工具已對正式 `dev` 基準複驗**：PR #2211 的 `0301ce737571c0cfedce6a58dc40e6db69d67863` 已合併為 `aefb03a7db9f33cea007ed48283d32db4a1fbdd9`，包含於 `origin/dev` `d00527660d`、`9ab4911380` 與 `979e616bbd`（`store.py` 與 `test_order_run_settlement.py` 三者完全相同）。第七版工具提交 `887515ea969e40ca783013206d67f0d584d56f78`（2026-12-29T06:41:40Z 讀回遠端 SHA 相同）疊加 `9ab4911380` 後，offline、全部 172 項整合測試與 `ruff` 都通過，第六版反例 10/10 如預期失敗（第 3、9 節）。下一步交獨立審查者 Pi 檢驗兩份提交（工具 `887515ea96` 與本文件 PR #2195 的 head）。
 2. **Ops 開立並合併工具 PR**。合併只觸發離線檢查，不連線。開立前再讀回一次遠端 SHA：
 
    ```bash
    gh pr create --repo alfloop-dev/odayplus --draft --base seed-dev-data-backfill \
      --head fix/seed-dev-orders-reread-daily-recovery-261227 \
      --title "ODP-DEV-ORDER-DAY-RECOVERY-261227: settle a proof day with one reread" \
-     --body "SIMULATED data only. Step 58: a day cut off several times is settled by one reread of that day. Uses PR #2211 store._upsert_transaction() bool result. Merging only runs the offline check. Evidence: docs/evidence/runtime/ODP-DEV-ORDER-DAY-RECOVERY-261227 on dev."
+     --body "SIMULATED data only. Step 58: a day cut off several times is settled by one reread of that day. Uses PR #2211 store._upsert_transaction() bool result and verifies baseline identity/clocks before projection. Merging only runs the offline check. Evidence: docs/evidence/runtime/ODP-DEV-ORDER-DAY-RECOVERY-261227 on dev."
    ```
-3. **實際執行進度（截至 2026-12-27T16:15Z，唯讀查回）**：步驟 1 至 32 已完成。[52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737)（gate `161019485710` 07:37:37Z 成功，run `161021767671` 07:39:05Z 開始、09:52:35Z 成功）印出 `RESULT: OK (steps 25-32 complete)`；步驟 25 至 32 的 SECTION6 diff 五項（`new_unsettled_runs`、`targets_still_unsettled`、`original_runs_changed`、`order_clocks_changed`、`approvals_changed`）全為 0，未結清由 68 依序降為 67、66、64、64、63、62、61、60，`order_clocks` 34,451 筆雜湊維持 `f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984`。log 沒有獨立的 `next_step` 行；依計畫下一步為步驟 33，`seed-dev-data-backfill` 上 52075386737 之後沒有新的 reread 執行。**不要重送已完成的步驟**。步驟 33 至 57 與工具合併獨立，各自仍需核准。
+3. **實際執行進度（已確認收據截至 2026-12-27T16:15Z，唯讀查回）**：步驟 1 至 32 已完成。[52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737)（gate `161019485710` 07:37:37Z 成功，run `161021767671` 07:39:05Z 開始、09:52:35Z 成功）印出 `RESULT: OK (steps 25-32 complete)`；步驟 25 至 32 的 SECTION6 diff 五項（`new_unsettled_runs`、`targets_still_unsettled`、`original_runs_changed`、`order_clocks_changed`、`approvals_changed`）全為 0，未結清由 68 依序降為 67、66、64、64、63、62、61、60，`order_clocks` 34,451 筆雜湊維持 `f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984`。log 沒有獨立的 `next_step` 行；依計畫下一步為步驟 33，截至 2026-12-27T16:15Z 查回時 `52075386737` 之後沒有新的 reread 執行（2026-12-29 本輪查詢 Actions workflow API 回傳 HTTP 403 rate limit，未重查後續執行；操作前請先執行 `check` 確認現況，**不要重送已完成的步驟**）。步驟 33 至 57 與工具合併獨立，各自仍需核准。
 4. **步驟 58** 須在新版工具由 Ops 合併後執行（`dev` 已含 PR #2211）。目前已合併的 `a3a30d6013` 在同一天被切斷兩次時會停住；只切斷一次時可以復原，但沒有投影前的判定：既有訂單若會改變，會先改變時間，之後才停止。新版工具若搭配未含 PR #2211 的 `dev` 程式，會在寫入新訂單時因缺少回傳結果而 fail-closed 回復。
-5. **PR #2195 CI 稽核**：前一個 head `e9fef95b1e7340d0eb63994cd62a8330eb495936` 的 check runs 沒有任何非 `success`／`skipped` 的工作；唯一非綠是 commit status `task-review-gate`（首次 2026-12-27T08:52:54Z、最近 16:08:05Z，`Review rejected or reopened. Task status is in_progress`），由卡片狀態決定，不是測試失敗，正式送審後重新評估。更早的 `431dbb4b22` 情況相同。本次合併 `origin/dev` `d00527660d` 後的新 head 會重跑 CI。
+5. **PR #2195 基底前進與 CI**：本輪已將最新 `origin/dev` `979e616bbd47196a157265a62df476d5f14972f2` 無衝突併入 `task/ODP-DEV-ORDER-DAY-RECOVERY-261227`，新 head 會重跑 CI；前一個 head `2652cea87b` 的 `task-review-gate` 狀態為 `FAILURE`（由退回狀態決定，送審後重新評估）。
 6. 每次 `reread` 都要有適用的核准。復原也是核准結清，理由要涵蓋列出的每一筆 run。
 
 ## 7. 限制
 
 - 投影前的判定與單一受保護交易用於所有步驟 58（`daily_proof`，含一般與復原）。步驟 1 至 57 沿用原行為（每筆訂單各自提交）：既有訂單若會改變，要到寫入後才由第 6 節差異發現並停止。
-- **依賴 PR #2211**：新版工具 `448d9e2cd8` 需要 `dev` 程式包含 `ODP-ORDER-CANONICAL-INSERT-RESULT-261227`（`store._upsert_transaction(...) -> bool`）；`origin/dev` 自 `aefb03a7db` 起已包含。若載入較舊 `dev` 程式（回傳 `None`），寫入新訂單時會在 raw load 前 fail-closed 回復並拒絕。
+- **依賴 PR #2211**：新版工具 `887515ea96` 需要 `dev` 程式包含 `ODP-ORDER-CANONICAL-INSERT-RESULT-261227`（`store._upsert_transaction(...) -> bool`）；`origin/dev` 自 `aefb03a7db` 起已包含。若載入較舊 `dev` 程式（回傳 `None`），寫入新訂單時會在 raw load 前 fail-closed 回復並拒絕。
 - **新版工具尚未由 Ops 合併**：在 `seed-dev-data-backfill` 合併前，實際可執行的仍是 `a3a30d6013`，步驟 58 受操作手冊第 5 節停止方法第 5 點限制。
 - 步驟 58 的復原會在單一營業日的範圍內開啟一個 canonical transaction，從來源讀完起持有該日的 scope／canonical advisory lock、既有 `core.transactions` 列的 `FOR SHARE` 列鎖、新插入 `core.transactions(transaction_id)` 鍵的唯一鍵寫鎖，以及 `transaction_authority` 列鎖，橫跨 raw load 至提交為止；若判斷拒絕或 raw load 失敗則立即回復並釋放鎖。交易受既有的 `lock_timeout=60s` 與 `statement_timeout=600s` 限制。
 - 既有訂單若與來源的投影不同，工具只會拒絕，不會修正。要先查明原因；哪一邊才正確不由工具決定。
@@ -263,6 +285,11 @@ sys.exit(bool(differ))
 各程序的收據（取自 JUnit；`final` 用 `-n 4` 平行執行）：
 
 ```text
+v7-dev-9ab4911380-full (887515ea96 + origin/dev 9ab4911380 incl. #2211 aefb03a7db) exit=0 start=2026-12-29T06:19:07Z end=2026-12-29T06:41:04Z tests=172 failures=0 skipped=0 (test_seed_dev_orders_reread=157, test_order_run_settlement=15; -n 4 --dist worksteal; 1195.92s)
+v7-dev-9ab4911380-targeted-new10 exit=0 start=2026-12-29T05:55:00Z end=2026-12-29T06:08:00Z tests=10 failures=0 skipped=0 (599.95s)
+v7-dev-9ab4911380-offline exit=0 start=2026-12-29T05:54:58Z end=2026-12-29T05:55:00Z RESULT: OK (offline; 58 steps, 145 listed orders)
+v7-ruff exit=0 All checks passed!
+v6-counterexample (448d9e2cd8) exit=1 start=2026-12-29T06:08:13Z end=2026-12-29T06:18:56Z tests=10 failures=10 skipped=0 (390.95s)
 v6-dev-d00527660d-full (448d9e2cd8 + origin/dev d00527660d incl. #2211 aefb03a7db) exit=0 start=2026-12-27T16:10:18Z end=2026-12-27T16:23:40Z tests=162 failures=0 skipped=0 (test_seed_dev_orders_reread=147, test_order_run_settlement=15; -n 4)
 v6-dev-d00527660d-offline exit=0 RESULT: OK (offline; 58 steps, 145 listed orders)
 v6-pr2211-full (448d9e2cd8 + #2211 0301ce7375) exit=0 start=2026-12-27T08:41:26Z end=2026-12-27T08:47:52Z tests=162 failures=0 skipped=0 (test_seed_dev_orders_reread=147, test_order_run_settlement=15)
@@ -277,6 +304,40 @@ v3-final (d2e77272c0) exit=0 start=2026-12-27T02:10:18Z end=2026-12-27T02:35:50Z
 before-loaded-earlier (56a871f213) exit=1 start=2026-12-27T02:05:19Z end=2026-12-27T02:07:25Z tests=6 failures=6 skipped=0
 before-cut-off-run (56a871f213) exit=1 start=2026-12-27T02:13:32Z end=2026-12-27T02:15:15Z tests=5 failures=5 skipped=0
 ```
+
+<details><summary>反例，第六版 driver <code>448d9e2cd8</code>：10 項新增測試（10 失敗）</summary>
+
+```text
+FAILED test_seed_dev_orders_reread.py::test_a_baseline_order_deleted_before_projection_is_refused_before_any_load[loaded-earlier-before-the-cli] -- printed JUDGED step 4 recovery and entered ODP_BACKFILL_RECEIPT
+FAILED test_seed_dev_orders_reread.py::test_a_baseline_order_deleted_before_projection_is_refused_before_any_load[loaded-earlier-before-the-read] -- printed JUDGED step 4 recovery and entered ODP_BACKFILL_RECEIPT
+FAILED test_seed_dev_orders_reread.py::test_a_baseline_order_deleted_before_projection_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-cli] -- printed JUDGED step 4 recovery and entered ODP_BACKFILL_RECEIPT
+FAILED test_seed_dev_orders_reread.py::test_a_baseline_order_deleted_before_projection_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-read] -- printed JUDGED step 4 recovery and entered ODP_BACKFILL_RECEIPT
+FAILED test_seed_dev_orders_reread.py::test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load[loaded-earlier-before-the-cli] -- printed JUDGED step 4 recovery and entered ODP_BACKFILL_RECEIPT
+FAILED test_seed_dev_orders_reread.py::test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load[loaded-earlier-before-the-read] -- printed JUDGED step 4 recovery and entered ODP_BACKFILL_RECEIPT
+FAILED test_seed_dev_orders_reread.py::test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-cli] -- printed JUDGED step 4 recovery and entered ODP_BACKFILL_RECEIPT
+FAILED test_seed_dev_orders_reread.py::test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-read] -- printed JUDGED step 4 recovery and entered ODP_BACKFILL_RECEIPT
+FAILED test_seed_dev_orders_reread.py::test_a_concurrent_sql_insert_before_for_share_is_refused_before_any_load[before-the-cli] -- called upsert and failed with "this read would change 1 stored orders, nothing loaded" (order_clocks_changed: 0) instead of refusing as concurrent insert
+FAILED test_seed_dev_orders_reread.py::test_a_concurrent_sql_insert_before_for_share_is_refused_before_any_load[before-the-read] -- called upsert and failed with "this read would change 1 stored orders, nothing loaded" (order_clocks_changed: 0) instead of refusing as concurrent insert
+```
+
+</details>
+
+<details><summary>第七版 <code>887515ea96</code> + <code>origin/dev</code> <code>9ab4911380</code>：新增 10 項（其餘 162 項與第六版相同且全部通過；共 172/172 通過）</summary>
+
+```text
+PASSED test_seed_dev_orders_reread.py::test_a_baseline_order_deleted_before_projection_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-cli]
+PASSED test_seed_dev_orders_reread.py::test_a_baseline_order_deleted_before_projection_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-read]
+PASSED test_seed_dev_orders_reread.py::test_a_baseline_order_deleted_before_projection_is_refused_before_any_load[loaded-earlier-before-the-cli]
+PASSED test_seed_dev_orders_reread.py::test_a_baseline_order_deleted_before_projection_is_refused_before_any_load[loaded-earlier-before-the-read]
+PASSED test_seed_dev_orders_reread.py::test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-cli]
+PASSED test_seed_dev_orders_reread.py::test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-read]
+PASSED test_seed_dev_orders_reread.py::test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load[loaded-earlier-before-the-cli]
+PASSED test_seed_dev_orders_reread.py::test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load[loaded-earlier-before-the-read]
+PASSED test_seed_dev_orders_reread.py::test_a_concurrent_sql_insert_before_for_share_is_refused_before_any_load[before-the-cli]
+PASSED test_seed_dev_orders_reread.py::test_a_concurrent_sql_insert_before_for_share_is_refused_before_any_load[before-the-read]
+```
+
+</details>
 
 <details><summary>反例，第五版 driver <code>116f4115c5</code>：13 項新增測試（11 失敗、2 通過）</summary>
 
