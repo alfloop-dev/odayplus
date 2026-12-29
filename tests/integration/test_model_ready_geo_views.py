@@ -7374,10 +7374,10 @@ def test_candidate_site_view_empty_sets_match_legacy_oracle(intake_blank_db) -> 
         assert not populated_inv.ready
 
 
-# Stores open before every order day of the point-in-time fixture except its
-# first, so each of the three tenants has one row per later day, plus one row
-# per day in the cell the moved store of tenant "a" occupies from 2025-05-01.
-HEATZONE_POINT_IN_TIME_ROWS = 0
+# The point-in-time fixture has 181 order days and a store open before all of
+# them in the shared cell of each of three tenants. Tenant "a" then moves one
+# store on 2025-05-01 08:00, which adds a cell for the 59 days from 2025-05-02.
+HEATZONE_POINT_IN_TIME_ROWS = 3 * 181 + 59
 HEATZONE_SHARED_CTES = (
     "transaction_source",
     "transaction_segment",
