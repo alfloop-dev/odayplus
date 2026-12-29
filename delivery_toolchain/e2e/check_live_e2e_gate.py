@@ -209,6 +209,24 @@ REQUIRED_MODEL_BINDINGS: Mapping[str, str] = {
 # Must stay in sync with production_contracts.governed_disabled_services();
 # anti-drift tests in tests/e2e/test_live_e2e_gate.py enforce this.
 GOVERNED_DISABLED_SERVICES: frozenset[str] = frozenset({"avm", "heatzone", "sitescore"})
+_GOVERNED_DISABLED_RELATIONS: Mapping[str, str] = {
+    "avm": "model_ready.valuation_view",
+    "heatzone": "model_ready.heatzone_training_view",
+    "sitescore": "model_ready.candidate_site_view",
+}
+_RUNTIME_REGISTRY_UNAVAILABLE = "PRODUCTION_MODEL_REGISTRY_UNAVAILABLE"
+_ACTIVE_MODEL_RUNTIME_REFUSALS: frozenset[str] = frozenset(
+    {
+        _RUNTIME_REGISTRY_UNAVAILABLE,
+        "PRODUCTION_MODEL_RUNTIME_UNAVAILABLE",
+        "PRODUCTION_MODEL_NOT_APPROVED",
+        "PRODUCTION_MODEL_LINEAGE_INCOMPLETE",
+        "PRODUCTION_MODEL_ARTIFACT_UNAVAILABLE",
+        # Historical v1 fixture spelling retained for version 1 receipts only
+        # (e.g. tests/ops/test_ephemeral_staging_lifecycle.py).
+        "MLFLOW_TRACKING_URI_REQUIRED",
+    }
+)
 # Required evidence fields that every governed-disabled capability must expose.
 # Counts are receipt-backed observations (observedAt + inventoryVersion carry
 # the lineage); activationThreshold is the separate policy gate, never a count.
@@ -269,10 +287,11 @@ _RECEIPT_MEASUREMENT_REFUSAL_PREFIX = "MODEL_READY_MEASUREMENT_"
 _RECEIPT_OBSERVATION_UNBOUND_REFUSAL = "MODEL_READY_OBSERVATION_UNBOUND"
 _RECEIPT_QUALITY_UNMEASURED = "MODEL_READY_QUALITY_UNMEASURED"
 _RECEIPT_DIGEST = re.compile(r"[0-9a-f]{64}")
-_RECEIPT_PG_SNAPSHOT = re.compile(r"\d+:\d+:(?:\d+(?:,\d+)*)?")
-_RECEIPT_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_RECEIPT_PG_SNAPSHOT = re.compile(r"\d+:\d+:(?:\d+(?:,\d+)*)?", re.ASCII)
+_RECEIPT_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
 _RECEIPT_ISO_UTC = re.compile(
-    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)"
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)",
+    re.ASCII,
 )
 PRODUCTION_ALIAS = "production"
 
@@ -1289,13 +1308,13 @@ def _check_model_limitation(
         models.get("productionBindingsReady") is False
         and models.get("autoSeeded") is False
         and models.get("mode") != "mlflow-production"
-        and bool(str(models.get("error") or "").strip())
+        and _is_text(models.get("error"))
         and MODEL_BINDINGS_UNVERIFIED_REASON in reasons,
         "runtime:model_limitation_reported",
         (
             f"mode={models.get('mode')} ready={models.get('productionBindingsReady')} "
             f"autoSeeded={models.get('autoSeeded')} "
-            f"error={'present' if str(models.get('error') or '').strip() else '<missing>'} "
+            f"error={'present' if _is_text(models.get('error')) else '<missing>'} "
             f"blockingReasons={reasons}"
         ),
         "mlflow",
@@ -1395,7 +1414,7 @@ def _disablement_counts_valid(
     """
 
     observed, eligible = evidence.get("observedCount"), evidence.get("eligibleCount")
-    measured = _is_count(observed) and _is_count(eligible)
+    measured = _is_count(observed) and _is_count(eligible) and observed <= eligible
     if "receiptEvidence" not in evidence:
         return measured
 
@@ -1464,6 +1483,53 @@ def _disablement_counts_valid(
     )
 
 
+def _v2_receipt_refusals_for(receipt: Mapping[str, Any]) -> frozenset[str]:
+    """Return refusal codes a v2 receipt root may emit for an active service."""
+    refusals = {
+        f"{_RECEIPT_MEASUREMENT_REFUSAL_PREFIX}{_RECEIPT_NOT_QUERIED}",
+        f"{_RECEIPT_MEASUREMENT_REFUSAL_PREFIX}PARTIAL",
+    }
+    snapshot = receipt.get("databaseSnapshot")
+    if snapshot is None:
+        refusals.add(_RECEIPT_OBSERVATION_UNBOUND_REFUSAL)
+    elif _matches(_RECEIPT_PG_SNAPSHOT, snapshot):
+        refusals.add(_RECEIPT_QUALITY_UNMEASURED)
+        origin = receipt.get("sourceOrigin")
+        if isinstance(origin, str) and origin in _RECEIPT_SOURCE_ORIGINS:
+            refusals.add(f"MODEL_READY_SOURCE_{origin}")
+    return frozenset(refusals)
+
+
+def _models_error_has_exact_service_entry(
+    models_error: Any, *, service: str, reason_code: str, error_text: str
+) -> bool:
+    """Confirm ``models.error`` projects this exact single entry for ``service``."""
+    if not isinstance(models_error, str):
+        return False
+    expected = f"{service}: {reason_code}: {error_text}"
+    if models_error == expected:
+        return True
+    if models_error.startswith(f"{expected}; "):
+        remainder = models_error[len(expected) + 2 :]
+    elif models_error.endswith(f"; {expected}"):
+        remainder = models_error[: -(len(expected) + 2)]
+    else:
+        token = f"; {expected}; "
+        idx = models_error.find(token)
+        if idx == -1:
+            return False
+        remainder = models_error[:idx] + "; " + models_error[idx + len(token) :]
+    return not any(
+        segment.startswith(f"{service}: ") for segment in remainder.split("; ")
+    )
+
+
+def _models_error_mentions_service(models_error: Any, *, service: str) -> bool:
+    return isinstance(models_error, str) and any(
+        segment.startswith(f"{service}: ") for segment in models_error.split("; ")
+    )
+
+
 def _check_model_capabilities(
     models: Mapping[str, Any], *, refused_in_scope: bool, checks: list[CheckResult]
 ) -> None:
@@ -1512,12 +1578,20 @@ def _check_model_capabilities(
             reason_code = capability.get("reasonCode")
             evidence_reason = evidence.get("reasonCode")
             # production_contracts projects relation and view_version, both
-            # required strings, as relation@view_version. A relation alone
-            # cannot identify the inventory being cited. Do not pin the version:
-            # NOT_QUERIED may truthfully report a contract-version mismatch.
+            # required strings, as relation@view_version. Split only on the
+            # first "@" so a truthful NOT_QUERIED contract-version mismatch
+            # (e.g. legacy@import) retains its full view_version while the
+            # relation stays pinned to this service.
             source_contract = evidence.get("sourceContract")
-            source_parts = source_contract.split("@") if isinstance(source_contract, str) else []
-            source_valid = len(source_parts) == 2 and all(_is_text(part) for part in source_parts)
+            if isinstance(source_contract, str):
+                relation, sep, view_version = source_contract.partition("@")
+            else:
+                relation, sep, view_version = "", "", ""
+            source_valid = (
+                sep == "@"
+                and relation == _GOVERNED_DISABLED_RELATIONS[service]
+                and _is_text(view_version)
+            )
             counts_valid = _disablement_counts_valid(
                 evidence, refused_in_scope=refused_in_scope
             )
@@ -1535,6 +1609,7 @@ def _check_model_capabilities(
                 reason_code == "DATA_CONTRACT_NOT_MATURE"
                 and capability.get("governedDisabled") is True
                 and capability.get("available") is False
+                and capability.get("error") is None
                 # The evidence must describe the same fact as the capability
                 # record; a diverging reasonCode means the evidence was authored
                 # for a different (or stale) disablement decision.
@@ -1573,34 +1648,76 @@ def _check_model_capabilities(
         elif refused_in_scope:
             # A profile that claims no model readiness, with absent models: an active service is either really
             # bound, or truthfully unavailable with the runtime's reason code
-            # (the composition error is asserted once, on ``models.error``). A
-            # capability that is neither -- unavailable with no reason, or
-            # "available" with a reason -- is a manufactured state.
+            # projected identically onto ``models.error``. A capability that is
+            # neither -- unavailable with no reason, contradictory projection,
+            # or "available" with a reason/error -- is a manufactured state.
             available = capability.get("available")
             reason_code = capability.get("reasonCode")
-            # The runtime emits None on successful binding, otherwise a string
-            # code (including receipt-release refusals). No coercion: True,
-            # numbers, and empty containers are not runtime reason codes.
-            truthful = (not version_2 and available is True and reason_code is None) or (
-                available is False and _is_text(reason_code)
+            cap_error = capability.get("error")
+            models_error = models.get("error")
+            not_disabled = (
+                capability.get("governedDisabled") is False
+                and capability.get("governedDisabledEvidence") is None
             )
+            if available is True:
+                truthful = (
+                    not_disabled
+                    and not version_2
+                    and reason_code is None
+                    and cap_error is None
+                    and not _models_error_mentions_service(models_error, service=service)
+                )
+            elif available is False:
+                if version_2:
+                    non_empty = [r for r in receipts if r]
+                    v2_refusals = (
+                        frozenset.intersection(
+                            *(_v2_receipt_refusals_for(r) for r in non_empty)
+                        )
+                        if non_empty
+                        else frozenset()
+                    )
+                    if models.get("learninghubRegistryBound") is True:
+                        allowed_reasons = v2_refusals
+                    else:
+                        allowed_reasons = v2_refusals | {_RUNTIME_REGISTRY_UNAVAILABLE}
+                else:
+                    allowed_reasons = _ACTIVE_MODEL_RUNTIME_REFUSALS
+                truthful = (
+                    not_disabled
+                    and isinstance(reason_code, str)
+                    and reason_code in allowed_reasons
+                    and _is_text(cap_error)
+                    and _models_error_has_exact_service_entry(
+                        models_error,
+                        service=service,
+                        reason_code=reason_code,
+                        error_text=cap_error,
+                    )
+                )
+            else:
+                truthful = False
             _check(
                 checks,
                 truthful,
                 f"runtime:model_capability:{service}",
                 (
                     f"available={available} reasonCode={reason_code or '<missing>'} "
+                    f"error={'present' if _is_text(cap_error) else '<missing>'} "
                     "(refused-in-scope)"
                 ),
                 "mlflow",
             )
         else:
-            # Active service (ForecastOps): must be available=True with no reasonCode.
+            # Active service (ForecastOps): must be available=True with no reasonCode or error.
             _check(
                 checks,
                 not version_2
+                and capability.get("governedDisabled") is False
+                and capability.get("governedDisabledEvidence") is None
                 and capability.get("available") is True
-                and capability.get("reasonCode") is None,
+                and capability.get("reasonCode") is None
+                and capability.get("error") is None,
                 f"runtime:model_capability:{service}",
                 (
                     f"available={capability.get('available')} "
