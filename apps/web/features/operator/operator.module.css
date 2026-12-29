@@ -2861,6 +2861,23 @@
     padding: 8px 12px;
   }
 
+  .workspaceNav {
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .workspaceNavItem {
+    flex: 1 0 auto;
+    min-height: 44px;
+    padding-inline: 3px;
+    font-size: 12px;
+  }
+
+  .workspaceNavLabel {
+    gap: 2px;
+  }
+
   /*
    * Header popovers anchor to the viewport on phones: their triggers wrap to
    * arbitrary x positions, so a right-aligned fixed-width panel would leave
