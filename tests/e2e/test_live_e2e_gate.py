@@ -1967,7 +1967,7 @@ def test_unclaimed_worker_stops_at_the_shared_deadline():
         now=NOW, correlation_id=CORRELATION_ID, monotonic=clock.monotonic, sleep=clock.sleep,
     )
     assert len(timeouts) > 2
-    assert all(0 < later < earlier for earlier, later in zip(timeouts, timeouts[1:]))
+    assert all(0 < later < earlier for earlier, later in zip(timeouts, timeouts[1:], strict=False))
     assert clock.monotonic() == 8
     assert "worker:terminal_success" in blocker_names(report)
 
