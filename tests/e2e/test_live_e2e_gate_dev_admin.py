@@ -2829,25 +2829,233 @@ def test_the_cli_reports_a_container_reason_as_an_mlflow_blocker(
     assert f"runtime:model_capability:{service}" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("model", ["forecast_revenue_interval", "dealroom_avm"])
-@pytest.mark.parametrize("aliases", ["production", {"production": "7"}, 7, True, "", {}, 0, False], ids=repr)
-def test_registry_aliases_that_are_not_a_list_block_a_bound_release(model: str, aliases: Any) -> None:
+DISABLED_MODELS = tuple(
+    gate.REQUIRED_MODEL_BINDINGS[service] for service in DISABLED_SERVICES
+)
+ALL_REQUIRED_MODELS = ("forecast_revenue_interval", *DISABLED_MODELS)
+MALFORMED_ALIASES = (
+    MISSING,
+    None,
+    [None],
+    ["challenger", None],
+    ["production", None],
+    [1],
+    ["challenger", 1],
+    ["production", 1],
+    [True],
+    [False],
+    [{}],
+    [[]],
+    "production",
+    {"production": "7"},
+    7,
+    True,
+    "",
+    {},
+    0,
+    False,
+)
+
+
+def _registry_item_from_model_version(
+    model_name: str,
+    aliases: frozenset[Any] = frozenset(),
+    *,
+    stage: str = "dev",
+    version: str = "1",
+) -> dict[str, Any]:
+    from models.shared_ml.registry import ModelStage, ModelVersion
+
+    return ModelVersion(
+        model_name=model_name,
+        version=version,
+        artifact_uri=f"gs://odp-dev-artifacts/{model_name}/{version}",
+        dataset_snapshot_id=f"snapshot-{model_name}-{version}",
+        feature_schema_version="3",
+        label_version="2",
+        metrics={"rmse": 0.21},
+        stage=ModelStage(stage),
+        aliases=aliases,
+    ).to_dict()
+
+
+def _registry_payload_with_aliases(model: str, aliases: Any) -> dict[str, Any]:
     payload = base.models_payload()
     assert payload["items"][0]["model_name"] == "forecast_revenue_interval"
     if model == "forecast_revenue_interval":
-        payload["items"][0]["aliases"] = aliases
+        target = payload["items"][0]
     else:
-        payload["items"].append({**payload["items"][0], "model_name": model, "aliases": aliases})
+        target = _registry_item_from_model_version(model)
+        payload["items"].append(target)
+    if aliases is MISSING:
+        target.pop("aliases", None)
+    else:
+        target["aliases"] = deepcopy(aliases)
+    payload["count"] = len(payload["items"])
+    return payload
+
+
+def _bound_profile_blockers(
+    profile: str,
+    payload: dict[str, Any],
+) -> dict[str, str]:
     api = base.disabled_routes(**{
-        "anon GET /readiness": base.response(200, bound_readiness("full")),
+        "anon GET /readiness": base.response(200, bound_readiness(profile)),
         "GET /api/v1/learninghub/models": base.response(200, payload),
     })
-    assert blockers(base.run_gate(api, cfg=base.disabled_config())[1]) == {
+    if profile == "dev-admin":
+        return blockers(run_dev_admin(api=api)[1])
+    cfg = core_ops_config() if profile == "core-ops" else base.disabled_config()
+    return blockers(base.run_gate(api, cfg=cfg)[1])
+
+
+def test_model_version_to_dict_emits_string_alias_arrays() -> None:
+    from models.shared_ml.registry import ModelAlias
+
+    assert _registry_item_from_model_version("dealroom_avm")["aliases"] == []
+    assert _registry_item_from_model_version(
+        "dealroom_avm", frozenset({ModelAlias.CHALLENGER}),
+    )["aliases"] == ["challenger"]
+    assert _registry_item_from_model_version(
+        "forecast_revenue_interval", frozenset({ModelAlias.PRODUCTION}), stage="production",
+    )["aliases"] == ["production"]
+
+
+@pytest.mark.parametrize("profile", ["full", "dev-admin", "core-ops"])
+@pytest.mark.parametrize("aliases", [[], ["challenger"]], ids=repr)
+def test_valid_non_production_alias_arrays_pass_bound_releases(
+    profile: str, aliases: list[str],
+) -> None:
+    from product_ops.deployment import staging_lifecycle
+
+    payload = base.models_payload()
+    for model in DISABLED_MODELS:
+        item = _registry_item_from_model_version(model)
+        item["aliases"] = deepcopy(aliases)
+        payload["items"].append(item)
+    payload["count"] = len(payload["items"])
+
+    assert _bound_profile_blockers(profile, payload) == {}
+    if profile in {"full", "core-ops"}:
+        checks = staging_lifecycle.staging_model_gate_checks(
+            bound_readiness(profile),
+            registry_status=200,
+            registry_payload=payload,
+            expected_profile=profile,
+        )
+        assert {check.name: check.dependency for check in checks if not check.ok} == {}
+
+
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
+def test_explicit_production_alias_on_disabled_model_still_blocks_without_malformed_flag(
+    service: str,
+) -> None:
+    payload = _registry_payload_with_aliases(
+        gate.REQUIRED_MODEL_BINDINGS[service], ["production"],
+    )
+    assert _bound_profile_blockers("full", payload) == {
+        f"models:{service}:no_fabricated_alias": "mlflow",
+    }
+
+
+@pytest.mark.parametrize("aliases", [[], ["challenger"]], ids=repr)
+def test_forecastops_without_production_alias_still_blocks_without_malformed_flag(
+    aliases: list[str],
+) -> None:
+    payload = _registry_payload_with_aliases("forecast_revenue_interval", aliases)
+    assert _bound_profile_blockers("full", payload) == {
+        "models:forecastops:production_alias": "mlflow",
+    }
+
+
+@pytest.mark.parametrize("model", ALL_REQUIRED_MODELS)
+@pytest.mark.parametrize("aliases", MALFORMED_ALIASES, ids=repr)
+def test_registry_aliases_that_are_not_string_lists_block_a_bound_release(
+    model: str, aliases: Any,
+) -> None:
+    from product_ops.deployment import staging_lifecycle
+
+    payload = _registry_payload_with_aliases(model, aliases)
+    expected = {
         "models:registry": "mlflow",
         # An alias nobody can read is not the one production alias a release needs.
         **({"models:forecastops:production_alias": "mlflow"}
            if model == "forecast_revenue_interval" else {}),
     }
+    assert _bound_profile_blockers("full", payload) == expected
+    checks = staging_lifecycle.staging_model_gate_checks(
+        bound_readiness("full"),
+        registry_status=200,
+        registry_payload=payload,
+        expected_profile="full",
+    )
+    assert {check.name: check.dependency for check in checks if not check.ok} == expected
+
+
+@pytest.mark.parametrize("profile", ["dev-admin", "core-ops"])
+@pytest.mark.parametrize("model", ALL_REQUIRED_MODELS)
+@pytest.mark.parametrize(
+    "aliases", [MISSING, None, [None], ["challenger", None], ["production", 1]], ids=repr,
+)
+def test_malformed_registry_aliases_block_bound_restricted_profiles(
+    profile: str, model: str, aliases: Any,
+) -> None:
+    payload = _registry_payload_with_aliases(model, aliases)
+    expected = {
+        "models:registry": "mlflow",
+        **({"models:forecastops:production_alias": "mlflow"}
+           if model == "forecast_revenue_interval" else {}),
+    }
+    assert _bound_profile_blockers(profile, payload) == expected
+
+
+@pytest.mark.parametrize("model", DISABLED_MODELS)
+@pytest.mark.parametrize(
+    "aliases", [MISSING, None, [None], ["challenger", None], []], ids=repr,
+)
+def test_cli_enforces_string_array_aliases_for_full_release(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    model: str, aliases: Any,
+) -> None:
+    payload = _registry_payload_with_aliases(model, aliases)
+    evaluate = gate.evaluate_gate
+
+    def offline(config: Any, **kwargs: Any) -> Any:
+        clock = base.FakeClock()
+        kwargs.update(
+            http=base.FakeHttp(base.disabled_routes(**{
+                "anon GET /readiness": base.response(200, bound_readiness("full")),
+                "GET /api/v1/learninghub/models": base.response(200, payload),
+            })),
+            web_http=base.passing_web_http(),
+            worker_driver=base.FakeWorkerDriver(),
+            correlation_id=base.CORRELATION_ID,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+        )
+        return evaluate(config, **kwargs)
+
+    monkeypatch.setattr(gate, "evaluate_gate", offline)
+    monkeypatch.setenv("ODP_OPERATOR_SMOKE_BEARER_TOKEN", "operator-token-value")
+    monkeypatch.setenv(gate.API_TRANSPORT_TOKEN_ENV, base.TRANSPORT_TOKEN)
+    monkeypatch.setenv("ODP_EXTERNAL_PROVIDER_MODE", "disabled")
+    monkeypatch.delenv("ODP_PRODUCTION_PROVIDER_IDS", raising=False)
+    output = tmp_path / "report.json"
+
+    exit_code = gate.main([
+        "--api-url", base.API_URL, "--web-url", base.WEB_URL,
+        "--expected-sha", base.EXPECTED_SHA, "--expected-deployment", "dev",
+        "--operator-role", "ops_admin", "--release-profile", "full", "--output", str(output),
+    ])
+    report = json.loads(output.read_text(encoding="utf-8"))
+    if aliases == []:
+        assert exit_code == 0
+        assert blockers(report) == {}
+    else:
+        assert exit_code == 1
+        assert blockers(report) == {"models:registry": "mlflow"}
+        assert report["blocking_dependencies"] == ["mlflow"]
+        assert "models:registry" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("profile", RESTRICTED)

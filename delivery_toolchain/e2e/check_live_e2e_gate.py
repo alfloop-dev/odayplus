@@ -2064,6 +2064,12 @@ def _check_web_login(
     _check(checks, passed, "auth:web_operator_requires_login", detail, "auth")
 
 
+def _has_string_aliases(item: Mapping[str, Any]) -> bool:
+    """ModelVersion.to_dict always emits aliases as a list of strings."""
+    aliases = item.get("aliases")
+    return isinstance(aliases, list) and all(isinstance(alias, str) for alias in aliases)
+
+
 def _check_model_lineage(
     response: HttpResponse, *, checks: list[CheckResult]
 ) -> None:
@@ -2079,12 +2085,10 @@ def _check_model_lineage(
 
     items = response.payload.get("items")
     items = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
-    # The registry lists aliases as an array. Any other shape proves neither the
-    # presence nor the absence of an alias, so it is refused here, never iterated.
-    malformed_aliases = sum(
-        item.get("aliases") is not None and not isinstance(item["aliases"], list)
-        for item in items
-    )
+    # ModelVersion.to_dict always emits aliases as a list of strings (possibly
+    # empty). Missing, null, non-list, or non-string entries prove neither the
+    # presence nor the absence of a production alias, so they are refused here.
+    malformed_aliases = sum(not _has_string_aliases(item) for item in items)
     _check(
         checks,
         bool(items) and not malformed_aliases,
@@ -2095,7 +2099,7 @@ def _check_model_lineage(
     production_aliased = [
         item
         for item in items
-        if isinstance(item.get("aliases"), list) and PRODUCTION_ALIAS in item["aliases"]
+        if _has_string_aliases(item) and PRODUCTION_ALIAS in item["aliases"]
     ]
 
     for service, model_name in sorted(REQUIRED_MODEL_BINDINGS.items()):
