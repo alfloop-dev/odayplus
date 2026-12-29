@@ -1,4 +1,8 @@
 import { expect, request as playwrightRequest, test as playwrightTest, type Page, type Request, type Response } from "@playwright/test";
+import { randomUUID } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { CanonicalIntakeReceipt, NativeIntakeScope } from "@oday-plus/openapi-client";
 
 export type ObservedGet = {
   response: Response;
@@ -83,10 +87,6 @@ function getFailureContext(observed: ObservedGet, label: string) {
   return `${label}: GET ${parsed.pathname}${parsed.search} returned ${observed.response.status()} ` +
     `(startedAt=${observed.startedAt ?? "unknown"}, completedAt=${observed.completedAt}, elapsedMs=${observed.elapsedMs ?? "unknown"})`;
 }
-import { randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import type { CanonicalIntakeReceipt, NativeIntakeScope } from "@oday-plus/openapi-client";
 
 export type NativeBrowserInput = {
   username: string; password: string; actor_id: string; tenant_id: string; intake_id: string;
