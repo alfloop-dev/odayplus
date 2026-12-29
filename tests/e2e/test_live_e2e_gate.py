@@ -7,18 +7,21 @@ runtime dependency an operator would have to repair.
 
 from __future__ import annotations
 
+import datetime
+import hashlib
 import importlib.util
 import json
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+import uuid
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from typing import Any
+from typing import Any, NamedTuple
 from unittest.mock import patch
 
 import pytest
@@ -866,6 +869,8 @@ def build_urllib_response(request: Any, resp: Any) -> Any:
         headers[key] = value
     for name, value in (getattr(resp, "cookies", None) or {}).items():
         headers.add_header("Set-Cookie", f"{name}={value}; Path=/; HttpOnly")
+    for raw_cookie in getattr(resp, "set_cookies", None) or ():
+        headers.add_header("Set-Cookie", raw_cookie)
     raw = getattr(resp, "raw", None)
     if raw is None:
         raw = json.dumps(resp.payload).encode("utf-8") if resp.payload else b""
@@ -2111,6 +2116,9 @@ RUNBOOK_USERNAME = "synthetic.viewer"
 RUNBOOK_PASSWORD = "synthetic-password-value"
 RUNBOOK_COOKIE = "synthetic-session-value"
 RUNBOOK_COOKIE_NAME = "__Host-oday_web_session"
+RUNBOOK_VALID_SET_COOKIE = (
+    f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; Max-Age=28800; HttpOnly; Secure; SameSite=Lax"
+)
 RUNBOOK_CANARY = "unverified-body-canary"
 RUNBOOK_LOGIN = "POST /login"
 RUNBOOK_IDENTITY = "GET /api/v1/platform/release-identity"
@@ -2120,15 +2128,45 @@ RUNBOOK_ACCOUNT_ID = "synthetic-account-id"
 RUNBOOK_FULL_PREFLIGHT = [
     RUNBOOK_LOGIN, RUNBOOK_REPLAY, RUNBOOK_IDENTITY, RUNBOOK_REPLAY, RUNBOOK_LOGOUT, RUNBOOK_REPLAY,
 ]
+RUNBOOK_CAPTURE_ROUTE_ORDER = (
+    ("operator", "/operator"),
+    ("store", "/operator?ws=store"),
+    ("growth", "/operator?ws=growth"),
+    ("network-radar", "/operator?ws=network&tab=radar"),
+    ("network-listings", "/operator?ws=network&tab=listings"),
+    ("govern", "/operator?ws=govern"),
+)
+RUNBOOK_CAPTURE_VIEWPORTS = (390, 1024, 1440)
 
 
-def _runbook_reply(status: int, body: Any = None, *, cookie: bool = False) -> dict[str, Any]:
+class _RunbookRun(NamedTuple):
+    result: subprocess.CompletedProcess[str]
+    calls: list[str]
+    invocations: list[dict[str, Any]]
+    sent: list[dict[str, Any]]
+    out_dir: Path
+    run_token: str
+
+
+def _runbook_reply(
+    status: int,
+    body: Any = None,
+    *,
+    cookie: bool = False,
+    set_cookies: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """One queued Web answer; every body carries a canary that must stay unprinted."""
 
     if body is None:
         body = {"error": RUNBOOK_CANARY}
     raw = body if isinstance(body, str) else json.dumps(body)
-    return {"status": status, "raw": raw, "cookie": cookie}
+    if set_cookies is not None:
+        raw_set_cookies = list(set_cookies)
+    elif cookie:
+        raw_set_cookies = [RUNBOOK_VALID_SET_COOKIE]
+    else:
+        raw_set_cookies = []
+    return {"status": status, "raw": raw, "cookie": False, "set_cookies": raw_set_cookies}
 
 
 def _runbook_identity(**overrides: Any) -> dict[str, Any]:
@@ -2147,7 +2185,7 @@ RUNBOOK_PASSING_REPLIES: dict[str, Any] = {
     RUNBOOK_LOGOUT: _runbook_reply(200, {"ok": True, "summary": RUNBOOK_CANARY}),
     RUNBOOK_REPLAY: [_runbook_session(), _runbook_session(), _runbook_reply(401)],
 }
-RUNBOOK_TRANSPORT_ERROR = {"status": 0, "raw": "", "cookie": False}
+RUNBOOK_TRANSPORT_ERROR = {"status": 0, "raw": "", "cookie": False, "set_cookies": []}
 
 
 def _runbook_preflight_child(replies_path: str, requests_path: str) -> None:
@@ -2174,16 +2212,15 @@ def _runbook_preflight_child(replies_path: str, requests_path: str) -> None:
             reply = reply.pop(0)
         if not reply["status"]:
             raise gate.urllib.error.URLError(RUNBOOK_CANARY)
-        cookies = reply["cookie"] if isinstance(reply["cookie"], dict) else (
-            {RUNBOOK_COOKIE_NAME: f"{RUNBOOK_COOKIE}; Secure; Path=/"} if reply["cookie"] else {}
-        )
+        legacy_cookies = reply["cookie"] if isinstance(reply.get("cookie"), dict) else {}
         return build_urllib_response(
             request,
             SimpleNamespace(
                 status=reply["status"],
                 raw=reply["raw"].encode("utf-8"),
                 location="https://login.example.net/" if 300 <= reply["status"] < 400 else "",
-                cookies=cookies,
+                cookies=legacy_cookies,
+                set_cookies=reply.get("set_cookies") or (),
             ),
         )
 
@@ -2195,13 +2232,74 @@ def _runbook_preflight_child(replies_path: str, requests_path: str) -> None:
         exec(program, {"__name__": "__main__"})  # noqa: S102 - the documented program itself
 
 
+def _runbook_write_capture_fixture(
+    out_dir: Path,
+    audit_file: str,
+    *,
+    base_url: str,
+    expected_sha: str,
+    environment: str,
+    spec: dict[str, Any],
+) -> None:
+    """Emit schema-valid PNGs and raw audit JSON mirroring capture_visual_audit.mjs."""
+
+    from PIL import Image
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    slots = []
+    for route_index, (key, route) in enumerate(RUNBOOK_CAPTURE_ROUTE_ORDER):
+        for viewport_index, viewport in enumerate(RUNBOOK_CAPTURE_VIEWPORTS):
+            file_name = f"{key}_{viewport}px.png"
+            png_path = out_dir / file_name
+            Image.new(
+                "RGB", (viewport, 4), (route_index * 30 + viewport_index * 9 + 1, 180, 90)
+            ).save(png_path, format="PNG")
+            digest = hashlib.sha256(png_path.read_bytes()).hexdigest()
+            slots.append(
+                {
+                    "route_key": key,
+                    "route_path": route,
+                    "width_px": viewport,
+                    "png_width": viewport,
+                    "file_name": file_name,
+                    "sha256": digest,
+                    "final_url": f"{base_url}{route}",
+                    "scroll_width": viewport,
+                    "inner_width": viewport,
+                    "overflow_px": 0,
+                    "has_horizontal_overflow": False,
+                    "console_errors": [],
+                    "http_errors": [],
+                }
+            )
+    audit = {
+        "recorded_at_utc": "2026-12-29T18:00:00.000Z",
+        "environment": environment,
+        "base_url": base_url,
+        "expected_release_sha": expected_sha,
+        "release_identity": spec["release_identity"],
+        "business_account": {
+            "ok": True,
+            "username": "synthetic-viewer-id",
+            "roles": ["operations_manager"],
+        },
+        "bootstrap_check": {"status": 200},
+        "production_fixture_count": 0,
+        "fixture_marker_hits": [],
+        "discovered_intake_case": {"links": []},
+        "slots": slots,
+        "vdc": {"vdc_005_version_check": spec["vdc_005_version_check"]},
+    }
+    (out_dir / audit_file).write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def _runbook_command_block() -> str:
     text = VISUAL_AUDIT_RUNBOOK.read_text(encoding="utf-8")
     section = text.split("\n## 執行指令\n", 1)[1].split("\n## ", 1)[0]
     return section.split("```bash\n", 1)[1].split("\n```", 1)[0]
 
 
-def _run_runbook(
+def _run_runbook_detailed(
     tmp_path: Path,
     *,
     block: str | None = None,
@@ -2211,13 +2309,17 @@ def _run_runbook(
     capture_exit: int = 0,
     receipt_exit: int = 0,
     credentials: dict[str, str] | None = None,
-) -> tuple[subprocess.CompletedProcess[str], list[str], list[dict[str, Any]]]:
+    capture_audit_spec: dict[str, Any] | None = None,
+    run_real_receipt: bool = False,
+) -> _RunbookRun:
     """Paste the whole block into a plain Bash whose ``uv`` and ``node`` are stand-ins."""
 
+    out_dir = tmp_path / "out"
+    run_token = f"run-{uuid.uuid4().hex}"
     block = _runbook_command_block() if block is None else block
     for placeholder, value in {
         "<40碼小寫commit-sha>": expected_sha,
-        "<輸出目錄>": str(tmp_path / "out"),
+        "<輸出目錄>": str(out_dir),
     }.items():
         assert placeholder in block
         block = block.replace(placeholder, value)
@@ -2225,15 +2327,23 @@ def _run_runbook(
     assert block.count(assignment) == 1
     block = block.replace(assignment, f"export BASE_URL={shlex.quote(base_url)}")
 
-    calls, requests, replies_path = (
-        tmp_path / "calls", tmp_path / "requests", tmp_path / "replies.json"
+    calls, invocations, requests, replies_path = (
+        tmp_path / "calls",
+        tmp_path / "invocations.jsonl",
+        tmp_path / "requests",
+        tmp_path / "replies.json",
     )
+    spec_path = tmp_path / "capture_spec.json"
     calls.touch()
+    invocations.touch()
     requests.touch()
     answers = {**RUNBOOK_PASSING_REPLIES, **(replies or {})}
     if isinstance(answers[RUNBOOK_REPLAY], dict):
         answers[RUNBOOK_REPLAY] = [_runbook_session(), _runbook_session(), answers[RUNBOOK_REPLAY]]
     replies_path.write_text(json.dumps(answers), encoding="utf-8")
+    if capture_audit_spec is not None:
+        spec_path.write_text(json.dumps(capture_audit_spec), encoding="utf-8")
+    real_receipt_script = str(ROOT / "delivery_toolchain/e2e/build_visual_approval_receipt.py")
     child = (
         "import importlib.util, sys; "
         f"spec = importlib.util.spec_from_file_location('runbook_wire', {str(Path(__file__))!r}); "
@@ -2241,20 +2351,95 @@ def _run_runbook(
         "spec.loader.exec_module(module); "
         f"module._runbook_preflight_child({str(replies_path)!r}, {str(requests)!r})"
     )
+    capture_fixture_code = (
+        "import importlib.util, json, sys; from pathlib import Path; "
+        f"spec = importlib.util.spec_from_file_location('runbook_wire', {str(Path(__file__))!r}); "
+        "module = importlib.util.module_from_spec(spec); sys.modules[spec.name] = module; "
+        "spec.loader.exec_module(module); "
+        "cfg = json.loads(sys.argv[1]); "
+        "module._runbook_write_capture_fixture("
+        "Path(cfg['out_dir']), cfg['audit_file'], base_url=cfg['base_url'], "
+        "expected_sha=cfg['expected_sha'], environment=cfg['environment'], spec=cfg['spec'])"
+    )
     stand_in = f"""#!{sys.executable}
-import os, sys
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
 name, args = os.path.basename(sys.argv[0]), sys.argv[1:]
-def log(step):
+def log(step, **extra):
     with open({str(calls)!r}, "a", encoding="utf-8") as handle:
         handle.write(step + "\\n")
+    with open({str(invocations)!r}, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({{"step": step, "exe": name, "args": args, **extra}}) + "\\n")
+def flag(items, flag_name):
+    if flag_name in items:
+        idx = items.index(flag_name)
+        if idx + 1 < len(items):
+            return items[idx + 1]
+    return None
 if name == "uv" and args == ["run", "python", "-"]:
     log("preflight")
     os.execv({sys.executable!r}, [{sys.executable!r}, "-c", {child!r}])
-if name == "node" and args[0] == "delivery_toolchain/e2e/capture_visual_audit.mjs":
-    log("capture")
+if name == "node" and args[:1] == ["delivery_toolchain/e2e/capture_visual_audit.mjs"]:
+    out_dir_arg = flag(args, "--output-dir")
+    base_url_arg = flag(args, "--base-url")
+    expected_sha_arg = flag(args, "--expected-sha")
+    env_arg = flag(args, "--environment")
+    audit_file_arg = flag(args, "--audit-file") or "staging-business-visual-audit.json"
+    audit_path = str(Path(out_dir_arg) / audit_file_arg) if out_dir_arg else None
+    log("capture", output_dir=out_dir_arg, audit_path=audit_path)
+    if {capture_exit} == 0 and out_dir_arg:
+        Path(out_dir_arg).mkdir(parents=True, exist_ok=True)
+        if {capture_audit_spec is not None!r}:
+            spec = json.loads(Path({str(spec_path)!r}).read_text(encoding="utf-8"))
+            cfg = {{
+                "out_dir": out_dir_arg,
+                "audit_file": audit_file_arg,
+                "base_url": base_url_arg or "",
+                "expected_sha": expected_sha_arg or "",
+                "environment": env_arg or "",
+                "spec": spec,
+            }}
+            rc = subprocess.call([{sys.executable!r}, "-c", {capture_fixture_code!r}, json.dumps(cfg)])
+            if rc != 0:
+                sys.exit(rc)
+        else:
+            Path(audit_path).write_text(
+                json.dumps({{
+                    "run_token": {run_token!r},
+                    "base_url": base_url_arg,
+                    "expected_sha": expected_sha_arg,
+                    "environment": env_arg,
+                }}),
+                encoding="utf-8",
+            )
     sys.exit({capture_exit})
 if args[:3] == ["run", "python", "delivery_toolchain/e2e/build_visual_approval_receipt.py"]:
-    log("receipt")
+    if {run_real_receipt!r}:
+        log("receipt")
+        os.execv({sys.executable!r}, [{sys.executable!r}, {real_receipt_script!r}, *args[3:]])
+    audit_arg = flag(args[3:], "--audit")
+    output_arg = flag(args[3:], "--output")
+    audit_exists = bool(audit_arg and Path(audit_arg).is_file())
+    audit_sha = None
+    audit_payload = None
+    if audit_exists:
+        raw = Path(audit_arg).read_bytes()
+        audit_sha = hashlib.sha256(raw).hexdigest()
+        try:
+            audit_payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            audit_payload = None
+    log(
+        "receipt",
+        audit_path=audit_arg,
+        output_path=output_arg,
+        audit_exists=audit_exists,
+        audit_sha256=audit_sha,
+        audit_payload=audit_payload,
+    )
+    if {receipt_exit} == 0 and output_arg:
+        Path(output_arg).parent.mkdir(parents=True, exist_ok=True)
+        Path(output_arg).write_text(json.dumps({{"audit_sha256": audit_sha}}), encoding="utf-8")
     sys.exit({receipt_exit})
 log("unexpected")
 sys.exit(97)
@@ -2280,7 +2465,76 @@ sys.exit(97)
         check=False,
     )
     sent = [json.loads(line) for line in requests.read_text(encoding="utf-8").splitlines()]
-    return result, calls.read_text(encoding="utf-8").splitlines(), sent
+    parsed_invocations = [
+        json.loads(line) for line in invocations.read_text(encoding="utf-8").splitlines()
+    ]
+    return _RunbookRun(
+        result=result,
+        calls=calls.read_text(encoding="utf-8").splitlines(),
+        invocations=parsed_invocations,
+        sent=sent,
+        out_dir=out_dir,
+        run_token=run_token,
+    )
+
+
+def _run_runbook(
+    tmp_path: Path,
+    **kwargs: Any,
+) -> tuple[subprocess.CompletedProcess[str], list[str], list[dict[str, Any]]]:
+    run = _run_runbook_detailed(tmp_path, **kwargs)
+    return run.result, run.calls, run.sent
+
+
+def _assert_runbook_end_to_end_handoff(
+    run: _RunbookRun, *, expected_sha: str = RUNBOOK_SHA
+) -> None:
+    from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
+
+    assert run.result.returncode == 0, run.result.stderr
+    assert run.calls == ["preflight", "capture", "receipt"]
+    assert len(run.invocations) == 3
+    preflight_inv, capture_inv, receipt_inv = run.invocations
+    assert preflight_inv["exe"] == "uv"
+    assert preflight_inv["args"] == ["run", "python", "-"]
+    assert {row["origin"] for row in run.sent} == {STAGING_WEB_PUBLIC_ORIGIN}
+
+    expected_audit = run.out_dir / "staging-business-visual-audit.json"
+    expected_receipt = run.out_dir / "tier1-visual-approval-receipt.json"
+    assert capture_inv["exe"] == "node"
+    assert capture_inv["args"] == [
+        "delivery_toolchain/e2e/capture_visual_audit.mjs",
+        "--base-url",
+        STAGING_WEB_PUBLIC_ORIGIN,
+        "--expected-sha",
+        expected_sha,
+        "--output-dir",
+        str(run.out_dir),
+        "--environment",
+        "staging",
+    ]
+    assert expected_audit.is_file()
+    expected_audit_sha = hashlib.sha256(expected_audit.read_bytes()).hexdigest()
+
+    assert receipt_inv["exe"] == "uv"
+    assert receipt_inv["args"] == [
+        "run",
+        "python",
+        "delivery_toolchain/e2e/build_visual_approval_receipt.py",
+        "--audit",
+        str(expected_audit),
+        "--output",
+        str(expected_receipt),
+    ]
+    assert receipt_inv["audit_exists"] is True
+    assert receipt_inv["audit_sha256"] == expected_audit_sha
+    assert receipt_inv["audit_payload"] == {
+        "run_token": run.run_token,
+        "base_url": STAGING_WEB_PUBLIC_ORIGIN,
+        "expected_sha": expected_sha,
+        "environment": "staging",
+    }
+    assert expected_receipt.is_file()
 
 
 def _assert_runbook_output_is_deidentified(result: subprocess.CompletedProcess[str]) -> None:
@@ -2310,35 +2564,294 @@ def test_visual_audit_runbook_preserves_injected_credentials(tmp_path: Path) -> 
 
 
 def test_visual_audit_runbook_unrelated_cookie_is_not_a_session(tmp_path: Path) -> None:
-    reply = _runbook_reply(200, {"ok": True, "subject": RUNBOOK_USERNAME})
-    reply["cookie"] = {"unrelated": "synthetic-unrelated; Secure; Path=/"}
-    result, calls, _sent = _run_runbook(tmp_path, replies={RUNBOOK_LOGIN: reply})
+    reply = _runbook_reply(
+        200,
+        {"ok": True, "subject": RUNBOOK_USERNAME},
+        set_cookies=["unrelated=synthetic-unrelated; Path=/; HttpOnly; Secure; SameSite=Lax"],
+    )
+    result, calls, sent = _run_runbook(tmp_path, replies={RUNBOOK_LOGIN: reply})
     assert result.returncode == 1
     assert calls == ["preflight"]
+    assert [row["call"] for row in sent] == [RUNBOOK_LOGIN]
     _assert_runbook_output_is_deidentified(result)
 
 
 def test_visual_audit_runbook_runs_each_step_only_after_the_previous_succeeds(
     tmp_path: Path,
 ) -> None:
-    result, calls, sent = _run_runbook(tmp_path)
+    run = _run_runbook_detailed(tmp_path)
+    _assert_runbook_end_to_end_handoff(run)
 
-    assert result.returncode == 0, result.stderr
-    assert calls == ["preflight", "capture", "receipt"]
-    assert [row["call"] for row in sent] == RUNBOOK_FULL_PREFLIGHT
+    assert [row["call"] for row in run.sent] == RUNBOOK_FULL_PREFLIGHT
     from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
 
     assert RUNBOOK_ORIGIN == STAGING_WEB_PUBLIC_ORIGIN
-    assert {row["origin"] for row in sent} == {STAGING_WEB_PUBLIC_ORIGIN}
+    assert {row["origin"] for row in run.sent} == {STAGING_WEB_PUBLIC_ORIGIN}
     cookie = f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}"
-    assert [row["headers"].get("cookie") for row in sent] == [None, cookie, cookie, cookie, cookie, cookie]
-    for row in sent:
+    assert [row["headers"].get("cookie") for row in run.sent] == [
+        None, cookie, cookie, cookie, cookie, cookie,
+    ]
+    for row in run.sent:
         assert "authorization" not in row["headers"]
         assert "x-serverless-authorization" not in row["headers"]
-    assert result.stdout.strip() == (
+    assert run.result.stdout.strip() == (
         "OK: release_identity(status=200) api=match web=match session_revocation=confirmed"
     )
-    _assert_runbook_output_is_deidentified(result)
+    _assert_runbook_output_is_deidentified(run.result)
+
+
+@pytest.mark.parametrize(
+    ("target", "replacement", "stale_audit"),
+    [
+        pytest.param(
+            '--base-url "${BASE_URL}"',
+            '--base-url "https://stg-web.example.a.run.app"',
+            False,
+            id="direct-service-origin",
+        ),
+        pytest.param(
+            '--base-url "${BASE_URL}"',
+            '--base-url "https://other.example.invalid"',
+            False,
+            id="other-origin",
+        ),
+        pytest.param(
+            '--expected-sha "${EXPECTED_SHA}"',
+            f'--expected-sha "{RUNBOOK_OTHER_SHA}"',
+            False,
+            id="different-sha",
+        ),
+        pytest.param(
+            '--environment "staging"',
+            '--environment "local-synthetic"',
+            False,
+            id="wrong-env-local-synthetic",
+        ),
+        pytest.param(
+            '--environment "staging"',
+            '--environment "production"',
+            False,
+            id="wrong-env-production",
+        ),
+        pytest.param(
+            '--audit "<輸出目錄>/staging-business-visual-audit.json"',
+            '--audit "{other_audit}"',
+            False,
+            id="other-missing-audit-path",
+        ),
+        pytest.param(
+            '--audit "<輸出目錄>/staging-business-visual-audit.json"',
+            '--audit "{other_audit}"',
+            True,
+            id="other-stale-audit-path",
+        ),
+        pytest.param(
+            '--output "<輸出目錄>/tier1-visual-approval-receipt.json"',
+            '--output "{other_receipt}"',
+            False,
+            id="other-receipt-output-path",
+        ),
+    ],
+)
+def test_visual_audit_runbook_handoff_assertion_rejects_mismatched_cli_or_output(
+    tmp_path: Path,
+    target: str,
+    replacement: str,
+    stale_audit: bool,
+) -> None:
+    other_dir = tmp_path / "other"
+    other_audit = other_dir / "other-audit.json"
+    other_receipt = other_dir / "other-receipt.json"
+    if stale_audit:
+        other_dir.mkdir(parents=True, exist_ok=True)
+        other_audit.write_text(
+            json.dumps(
+                {
+                    "run_token": "stale-run-token",
+                    "base_url": RUNBOOK_ORIGIN,
+                    "expected_sha": RUNBOOK_SHA,
+                    "environment": "staging",
+                }
+            ),
+            encoding="utf-8",
+        )
+    block = _runbook_command_block()
+    assert block.count(target) == 1
+    mutated = block.replace(
+        target,
+        replacement.format(other_audit=other_audit, other_receipt=other_receipt),
+    )
+    run = _run_runbook_detailed(tmp_path, block=mutated)
+    assert run.result.returncode == 0
+    with pytest.raises(AssertionError):
+        _assert_runbook_end_to_end_handoff(run)
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected_exit", "expected_status", "expected_defect_substr", "expected_screenshot_sha"),
+    [
+        pytest.param(
+            {
+                "release_identity": {
+                    "status": 200,
+                    "body": {"release_sha": RUNBOOK_SHA, "web_release_sha": RUNBOOK_SHA},
+                },
+                "vdc_005_version_check": {
+                    "api_release_sha": RUNBOOK_SHA,
+                    "web_release_sha": RUNBOOK_SHA,
+                },
+            },
+            0,
+            "automated_approved",
+            None,
+            RUNBOOK_SHA,
+            id="matching-control",
+        ),
+        pytest.param(
+            {
+                "release_identity": {
+                    "status": 200,
+                    "body": {"release_sha": RUNBOOK_OTHER_SHA, "web_release_sha": RUNBOOK_SHA},
+                },
+                "vdc_005_version_check": {
+                    "api_release_sha": RUNBOOK_OTHER_SHA,
+                    "web_release_sha": RUNBOOK_SHA,
+                },
+            },
+            1,
+            "automated_rejected",
+            "api_release_sha differs from the audited release candidate",
+            None,
+            id="api-version-drifted",
+        ),
+        pytest.param(
+            {
+                "release_identity": {
+                    "status": 200,
+                    "body": {"release_sha": RUNBOOK_SHA, "web_release_sha": RUNBOOK_OTHER_SHA},
+                },
+                "vdc_005_version_check": {
+                    "api_release_sha": RUNBOOK_SHA,
+                    "web_release_sha": RUNBOOK_OTHER_SHA,
+                },
+            },
+            1,
+            "automated_rejected",
+            "web_release_sha differs from the audited release candidate",
+            None,
+            id="web-version-drifted",
+        ),
+        pytest.param(
+            {
+                "release_identity": {
+                    "status": 200,
+                    "body": {"release_sha": RUNBOOK_OTHER_SHA, "web_release_sha": RUNBOOK_OTHER_SHA},
+                },
+                "vdc_005_version_check": {
+                    "api_release_sha": RUNBOOK_OTHER_SHA,
+                    "web_release_sha": RUNBOOK_OTHER_SHA,
+                },
+            },
+            1,
+            "automated_rejected",
+            "api_release_sha differs from the audited release candidate",
+            RUNBOOK_OTHER_SHA,
+            id="both-versions-drifted",
+        ),
+        pytest.param(
+            {
+                "release_identity": {
+                    "status": 503,
+                    "body": {"error": {"code": "UPSTREAM_UNAVAILABLE"}},
+                },
+                "vdc_005_version_check": {
+                    "api_release_sha": None,
+                    "web_release_sha": None,
+                },
+            },
+            1,
+            "automated_rejected",
+            "api_release_sha is unobserved in the release-identity response",
+            None,
+            id="capture-readback-503-unknown",
+        ),
+        pytest.param(
+            {
+                "release_identity": {
+                    "status": 200,
+                    "body": {"release_sha": RUNBOOK_SHA},
+                },
+                "vdc_005_version_check": {
+                    "api_release_sha": RUNBOOK_SHA,
+                    "web_release_sha": None,
+                },
+            },
+            1,
+            "automated_rejected",
+            "web_release_sha is unobserved in the release-identity response",
+            None,
+            id="capture-readback-web-missing-unknown",
+        ),
+    ],
+)
+def test_visual_audit_runbook_real_receipt_builder_rejects_capture_version_drift_or_unknown(
+    tmp_path: Path,
+    spec: dict[str, Any],
+    expected_exit: int,
+    expected_status: str,
+    expected_defect_substr: str | None,
+    expected_screenshot_sha: str | None,
+) -> None:
+    from delivery_toolchain.e2e.check_product_grade_ci_gates import validate_remote_visual_approval
+    from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
+
+    run = _run_runbook_detailed(
+        tmp_path,
+        capture_audit_spec=spec,
+        run_real_receipt=True,
+    )
+    assert run.result.returncode == expected_exit
+    assert run.calls == ["preflight", "capture", "receipt"]
+    assert [row["call"] for row in run.sent] == RUNBOOK_FULL_PREFLIGHT
+    _assert_runbook_output_is_deidentified(run.result)
+
+    audit_path = run.out_dir / "staging-business-visual-audit.json"
+    receipt_path = run.out_dir / "tier1-visual-approval-receipt.json"
+    # Even when capture sees drift/unknown, it writes 18 PNGs + raw audit JSON;
+    # Step 2 is what rejects the untrustworthy bundle.
+    assert audit_path.is_file()
+    assert len(list(run.out_dir.glob("*.png"))) == 18
+    assert receipt_path.is_file()
+
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["status"] == expected_status
+    assert receipt["audit_base_url"] == STAGING_WEB_PUBLIC_ORIGIN
+    assert receipt["audit_environment"] == "staging"
+    assert receipt["inputs"]["audit"]["path"] == str(audit_path.resolve())
+    assert receipt["inputs"]["audit"]["sha256"] == hashlib.sha256(audit_path.read_bytes()).hexdigest()
+    assert all(shot["release_sha"] == expected_screenshot_sha for shot in receipt["screenshots"])
+
+    gate_errors = validate_remote_visual_approval(
+        receipt_path, expected_release_sha=RUNBOOK_SHA, tier="tier1"
+    )
+    if expected_defect_substr is None:
+        assert receipt["defects"] == []
+        assert gate_errors == []
+    else:
+        assert expected_defect_substr in receipt["defects"]
+        assert gate_errors
+        if spec["release_identity"]["status"] == 503:
+            assert receipt["api_release_sha"] is None
+            assert receipt["web_release_sha"] is None
+            assert receipt["release_identity_observation"]["api_release_sha"] == "unobserved"
+            assert receipt["release_identity_observation"]["web_release_sha"] == "unobserved"
+            assert "web_release_sha is unobserved in the release-identity response" in receipt["defects"]
+        elif spec["vdc_005_version_check"]["api_release_sha"] == RUNBOOK_OTHER_SHA and (
+            spec["vdc_005_version_check"]["web_release_sha"] == RUNBOOK_OTHER_SHA
+        ):
+            assert "web_release_sha differs from the audited release candidate" in receipt["defects"]
+        elif spec["vdc_005_version_check"]["web_release_sha"] is None:
+            assert receipt["web_release_sha"] is None
 
 
 @pytest.mark.parametrize(
@@ -2510,19 +3023,147 @@ def test_visual_audit_runbook_requires_the_same_valid_session_before_revocation(
     _assert_runbook_output_is_deidentified(result)
 
 
+@pytest.mark.parametrize(
+    ("set_cookies", "expected_prefix"),
+    [
+        # Out-of-scope Path / Domain
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/auth; HttpOnly; Secure; SameSite=Lax"], "cookie=invalid", id="path-auth"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/login; HttpOnly; Secure; SameSite=Lax"], "cookie=invalid", id="path-login"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; HttpOnly; Secure; SameSite=Lax"], "cookie=invalid", id="missing-path"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; Domain=console-staging.oday-plus.com.tw; HttpOnly; Secure; SameSite=Lax"], "cookie=invalid", id="domain-exact"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; Domain=.oday-plus.com.tw; HttpOnly; Secure; SameSite=Lax"], "cookie=invalid", id="domain-wildcard"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; Domain; HttpOnly; Secure; SameSite=Lax"], "cookie=invalid", id="domain-flag"),
+        # Missing or invalid required attributes
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; HttpOnly; SameSite=Lax"], "cookie=invalid", id="missing-secure"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; HttpOnly; Secure=false; SameSite=Lax"], "cookie=invalid", id="valued-secure"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; Secure; SameSite=Lax"], "cookie=invalid", id="missing-httponly"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; HttpOnly=false; Secure; SameSite=Lax"], "cookie=invalid", id="valued-httponly"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; HttpOnly; Secure"], "cookie=invalid", id="missing-samesite"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; HttpOnly; Secure; SameSite=None"], "cookie=invalid", id="samesite-none"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; HttpOnly; Secure; SameSite=Strict"], "cookie=invalid", id="samesite-strict"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax"], "cookie=invalid", id="empty-value"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"], "cookie=invalid", id="max-age-zero"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; Max-Age=-1; HttpOnly; Secure; SameSite=Lax"], "cookie=invalid", id="max-age-negative"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; Max-Age=abc; HttpOnly; Secure; SameSite=Lax"], "cookie=invalid", id="max-age-non-numeric"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Lax"], "cookie=invalid", id="expires-past"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; Path=/auth; HttpOnly; Secure; SameSite=Lax"], "cookie=invalid", id="duplicate-path-attr"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; HttpOnly; Secure; SameSite=Lax; SameSite=None"], "cookie=invalid", id="duplicate-samesite-attr"),
+        pytest.param([f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/; HttpOnly; Secure; Secure; SameSite=Lax"], "cookie=invalid", id="duplicate-secure-flag"),
+        pytest.param([f"__host-oday_web_session={RUNBOOK_COOKIE}; Path=/; HttpOnly; Secure; SameSite=Lax"], "login=failed", id="case-mismatch-name"),
+        # Duplicate __Host-oday_web_session headers / comma-folded duplicate
+        pytest.param([RUNBOOK_VALID_SET_COOKIE, RUNBOOK_VALID_SET_COOKIE], "cookie=duplicate", id="duplicate-identical"),
+        pytest.param(
+            [
+                RUNBOOK_VALID_SET_COOKIE,
+                f"{RUNBOOK_COOKIE_NAME}=synthetic-rotated-session; Path=/; Max-Age=28800; HttpOnly; Secure; SameSite=Lax",
+            ],
+            "cookie=duplicate",
+            id="duplicate-different-values",
+        ),
+        pytest.param(
+            [
+                RUNBOOK_VALID_SET_COOKIE,
+                f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/auth; HttpOnly; Secure; SameSite=Lax",
+            ],
+            "cookie=duplicate",
+            id="duplicate-valid-and-invalid",
+        ),
+        pytest.param(
+            [f"{RUNBOOK_VALID_SET_COOKIE}, {RUNBOOK_COOKIE_NAME}=synthetic-rotated-session; Path=/; HttpOnly; Secure; SameSite=Lax"],
+            "cookie=invalid",
+            id="comma-folded-duplicate",
+        ),
+    ],
+)
+def test_visual_audit_runbook_rejects_non_contract_or_duplicate_web_session_cookies(
+    tmp_path: Path, set_cookies: list[str], expected_prefix: str,
+) -> None:
+    login = _runbook_reply(
+        200, {"ok": True, "subject": RUNBOOK_USERNAME}, set_cookies=set_cookies
+    )
+    result, calls, sent = _run_runbook(tmp_path, replies={RUNBOOK_LOGIN: login})
+    assert result.returncode == 1
+    assert calls == ["preflight"]
+    assert [row["call"] for row in sent] == [RUNBOOK_LOGIN]
+    assert result.stdout == ""
+    assert f"STOP: {expected_prefix}(status=200) session_revocation=unconfirmed" == result.stderr.strip()
+    _assert_runbook_output_is_deidentified(result)
+
+
+@pytest.mark.parametrize(
+    ("set_cookies", "expected_prefix"),
+    [
+        pytest.param(
+            [f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; Path=/auth; HttpOnly; Secure; SameSite=Lax"],
+            "cookie=invalid",
+            id="401-with-invalid-cookie",
+        ),
+        pytest.param(
+            [RUNBOOK_VALID_SET_COOKIE, RUNBOOK_VALID_SET_COOKIE],
+            "cookie=duplicate",
+            id="401-with-duplicate-cookie",
+        ),
+    ],
+)
+def test_visual_audit_runbook_401_with_invalid_or_duplicate_cookie_is_unconfirmed(
+    tmp_path: Path, set_cookies: list[str], expected_prefix: str,
+) -> None:
+    login = _runbook_reply(401, set_cookies=set_cookies)
+    result, calls, sent = _run_runbook(tmp_path, replies={RUNBOOK_LOGIN: login})
+    assert result.returncode == 1
+    assert calls == ["preflight"]
+    assert [row["call"] for row in sent] == [RUNBOOK_LOGIN]
+    assert result.stdout == ""
+    assert result.stderr.strip() == f"STOP: {expected_prefix}(status=401) session_revocation=unconfirmed"
+    _assert_runbook_output_is_deidentified(result)
+
+
+def test_visual_audit_runbook_accepts_valid_contract_cookie_variants(tmp_path: Path) -> None:
+    future_expires = (
+        datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=8)
+    ).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    login = _runbook_reply(
+        200,
+        {"ok": True, "subject": RUNBOOK_USERNAME},
+        set_cookies=[
+            f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}; path=/; max-age=28800; expires={future_expires}; httponly; secure; samesite=lax",
+            "unrelated=synthetic-unrelated; Path=/; HttpOnly; Secure; SameSite=Lax",
+        ],
+    )
+    result, calls, sent = _run_runbook(tmp_path, replies={RUNBOOK_LOGIN: login})
+    assert result.returncode == 0, result.stderr
+    assert calls == ["preflight", "capture", "receipt"]
+    assert [row["call"] for row in sent] == RUNBOOK_FULL_PREFLIGHT
+    assert all(
+        row["headers"].get("cookie") == f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}"
+        for row in sent[1:]
+    )
+    assert result.stdout.strip() == (
+        "OK: release_identity(status=200) api=match web=match session_revocation=confirmed"
+    )
+    _assert_runbook_output_is_deidentified(result)
+
+
 @pytest.mark.parametrize("call", [RUNBOOK_IDENTITY, RUNBOOK_LOGOUT, RUNBOOK_REPLAY])
 def test_visual_audit_runbook_never_switches_cookie_during_version_or_revocation(
     tmp_path: Path, call: str,
 ) -> None:
     # The login also sets an unrelated cookie. Later answers attempt to replace or
     # delete the Web cookie; every request must still replay the original one.
-    login = _runbook_reply(200, {"ok": True, "subject": RUNBOOK_USERNAME})
-    login["cookie"] = {RUNBOOK_COOKIE_NAME: f"{RUNBOOK_COOKIE}; Secure; Path=/",
-                       "unrelated": "synthetic-unrelated; Secure; Path=/"}
-    replacement = {RUNBOOK_COOKIE_NAME: "synthetic-rotated-session; Secure; Path=/"}
+    login = _runbook_reply(
+        200,
+        {"ok": True, "subject": RUNBOOK_USERNAME},
+        set_cookies=[
+            RUNBOOK_VALID_SET_COOKIE,
+            "unrelated=synthetic-unrelated; Path=/; HttpOnly; Secure; SameSite=Lax",
+        ],
+    )
+    replacement = [
+        f"{RUNBOOK_COOKIE_NAME}=synthetic-rotated-session; Path=/; Max-Age=28800; HttpOnly; Secure; SameSite=Lax"
+    ]
     answers = json.loads(json.dumps(RUNBOOK_PASSING_REPLIES))
     target = answers[call][0] if call == RUNBOOK_REPLAY else answers[call]
-    target["cookie"] = replacement
+    target["set_cookies"] = replacement
     answers[RUNBOOK_LOGIN] = login
     result, calls, sent = _run_runbook(tmp_path, replies=answers)
     assert result.returncode == 0, result.stderr
