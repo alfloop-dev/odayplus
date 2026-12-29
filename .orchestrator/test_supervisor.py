@@ -10619,6 +10619,7 @@ class SingleSupervisorGuardTests(unittest.TestCase):
 
         with (
             mock.patch.object(common, "iter_supervisor_pids", return_value=[101, 202, 404]),
+            mock.patch.object(common, "process_started", return_value=100),
             mock.patch.object(
                 common,
                 "pid_is_supervisor_process",
