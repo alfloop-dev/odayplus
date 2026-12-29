@@ -1425,10 +1425,10 @@ function runCliAfterEntryLoads() {
   process.on("removeListener", (event, listener) => {
     if (event === "exit" && isNodeEntryListener(listener)) void runCli();
   });
-  // Node 22 has no such signal: wait for the event loop to drain, or a second if a
-  // preload keeps it busy.
+  // Later versions have no such signal: wait for the event loop to drain. Before 22.18 a
+  // direct start waits here too, so give it at most a second if a preload keeps the loop busy.
   process.once("beforeExit", () => void runCli());
-  if (!process.listeners("exit").some(isNodeEntryListener)) {
+  if (import.meta.main === undefined && !process.listeners("exit").some(isNodeEntryListener)) {
     setTimeout(() => void runCli(), 1000).unref();
   }
 }
@@ -1474,7 +1474,9 @@ function runCliIfResolvedAsEntry() {
  * - Workers and eval/print/stdin code have no entry file.
  * - Node >= 22.18 states the entry in `import.meta.main`. It is false for a preload that is
  *   also the entry, because the module is evaluated once, so the entry resolution is watched.
- * - Older versions leave a record of the entry they resolved.
+ *   A `--require` preload can import this module after that resolution; Node's record, backed
+ *   by argv[1] because `--entry-url` leaves no record, then shows it is the entry.
+ * - Older versions have only that record.
  *
  * Known limit: before 22.18, `--experimental-default-type=module` and `--entry-url` skip that
  * record. argv[1] is then the only evidence, so code that rewrites it, changes directory or
@@ -1485,11 +1487,12 @@ if (isMainThread && (process._eval === undefined || process._forceRepl)) {
     await runCli();
   } else {
     if (nodeModule.registerHooks) runCliIfResolvedAsEntry();
-    if (import.meta.main === undefined) {
-      const entryFile = nodeResolvedEntryFile();
-      if (entryFile ? pathToFileURL(entryFile).href === SCRIPT_URL.href : argvNamesThisModule()) {
-        runCliAfterEntryLoads();
-      }
-    }
+    const entryFile = nodeResolvedEntryFile();
+    const recorded = entryFile && pathToFileURL(entryFile).href === SCRIPT_URL.href;
+    const isEntry =
+      import.meta.main === false
+        ? recorded && argvNamesThisModule()
+        : (entryFile ? recorded : argvNamesThisModule());
+    if (isEntry) runCliAfterEntryLoads();
   }
 }

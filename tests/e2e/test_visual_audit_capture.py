@@ -2091,6 +2091,7 @@ def round7_dir(tmp_path: Path) -> dict[str, Any]:
             f"require({json.dumps(str(tmp_path / 'loaded.cjs'))});\n"
             f"require.resolve({json.dumps(str(tmp_path / 'unloaded.cjs'))});\n"
         ),
+        "import-preload.cjs": f"import({imported});\n",
         "timer-preload.mjs": f"await import({imported});\nsetInterval(() => {{}}, 1000);\n",
     }
     for name, content in files.items():
@@ -2119,6 +2120,8 @@ def round7_dir(tmp_path: Path) -> dict[str, Any]:
             "--require={lookup_preload} --import={link_url} ./link.mjs",
             id="require-absolute-and-import-preload",
         ),
+        # The import starts before, and finishes after, Node resolves the entry.
+        pytest.param("--require=./import-preload.cjs ./link.mjs", id="require-preload-unawaited-import"),
     ],
 )
 def test_round7_cli_modes(
@@ -2153,6 +2156,11 @@ def test_round7_cli_modes(
             "--import={link_url} ./vm-again.mjs", "vm_main_context_loader", id="preload-then-vm-import"
         ),
         pytest.param("./lookup-caller.mjs {link}", None, id="caller-looks-link-up"),
+        pytest.param(
+            "--require=./import-preload.cjs ./caller.mjs {link}",
+            None,
+            id="require-preload-unawaited-import-caller",
+        ),
         pytest.param(
             "--require={lookup_preload} ./caller.mjs {link}", None, id="require-absolute-preload-caller"
         ),
