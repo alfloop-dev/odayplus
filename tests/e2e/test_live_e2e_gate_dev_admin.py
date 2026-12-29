@@ -1951,6 +1951,7 @@ def test_v2_receipt_temporal_period_and_observed_at_contract(
     assert gate_blockers(readiness, "dev-admin") == expected
 
 
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
 @pytest.mark.parametrize("status", ["NOT_QUERIED", "COMPLETE"])
 @pytest.mark.parametrize(
     ("field", "value"),
@@ -1978,7 +1979,7 @@ def test_v2_receipt_temporal_period_and_observed_at_contract(
     ],
 )
 def test_incomplete_or_malformed_receipt_evidence_blocks(
-    field: str, value: Any, status: str
+    field: str, value: Any, status: str, service: str
 ) -> None:
     unread = status == "NOT_QUERIED"
     receipt = {**(NOT_QUERIED if unread else COMPLETE), field: value}
@@ -1989,13 +1990,13 @@ def test_incomplete_or_malformed_receipt_evidence_blocks(
             receipt=NOT_QUERIED if unread else COMPLETE,
             observed=None if unread else 3, eligible=None if unread else 5,
         ),
-        "sitescore",
+        service,
         observed=None if unread else 3,
         eligible=None if unread else 5,
         receipt=receipt,
     )
 
-    expected = {"runtime:model_capability:sitescore": "mlflow"}
+    expected = {f"runtime:model_capability:{service}": "mlflow"}
     if field in gate._RECEIPT_SHARED_FIELDS:
         expected["runtime:model_receipt_projection"] = "mlflow"
     assert gate_blockers(readiness, "dev-admin") == expected
@@ -2170,6 +2171,9 @@ def test_the_real_runtime_reports_missing_models_the_way_dev_admin_requires(
     ("receipt", "databaseSnapshot", MISSING),
     ("receipt", "rowScope", MISSING),
     ("evidence", "observedAt", "2026-07-26T15:20:00Z"),
+    ("evidence", "observedAt", MISSING),
+    ("evidence", "inventoryVersion", MISSING),
+    ("evidence", "autoSeeded", MISSING),
     ("evidence", "inventoryVersion", "another-inventory"),
     ("evidence", "autoSeeded", True),
     ("evidence", "receiptEvidence", MISSING),

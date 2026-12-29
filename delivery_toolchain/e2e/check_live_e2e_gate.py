@@ -1476,16 +1476,14 @@ def _check_model_capabilities(
         for service in sorted(GOVERNED_DISABLED_SERVICES)
     ]
     version_2 = any("receiptEvidence" in evidence for evidence in evidences)
+    receipts = [_as_dict(evidence.get("receiptEvidence")) for evidence in evidences]
     projections = [
         (
             "receiptEvidence" in evidence,
-            *(evidence.get(field) for field in _RECEIPT_SHARED_EVIDENCE_FIELDS),
-            *(
-                _as_dict(evidence.get("receiptEvidence")).get(field)
-                for field in _RECEIPT_SHARED_FIELDS
-            ),
+            *((field in evidence, evidence.get(field)) for field in _RECEIPT_SHARED_EVIDENCE_FIELDS),
+            *((field in receipt, receipt.get(field)) for field in _RECEIPT_SHARED_FIELDS),
         )
-        for evidence in evidences
+        for evidence, receipt in zip(evidences, receipts, strict=True)
     ]
     _check(
         checks,
