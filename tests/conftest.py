@@ -12,7 +12,8 @@ skips these live-environment tests):
 2. Otherwise it provisions an ephemeral cluster from the ``pgserver`` package,
    which bundles PostgreSQL 16 binaries and needs no root. ``pgcrypto`` is stubbed
    there because ``gen_random_uuid()`` is a core function in PostgreSQL 13+, which
-   is all the contract DDL actually relies on.
+   is all the contract DDL actually relies on. Inherited libpq settings (``PG*``)
+   are hidden for that cluster's lifetime; an explicit DSN in (1) keeps them.
 3. If neither is available the fixtures ``pytest.skip`` — the tests are marked
    ``requires_live_env`` and are excluded from the default CI marker expression.
 """
@@ -209,6 +210,20 @@ class IntakePgServer:
             conn.execute(f'DROP DATABASE IF EXISTS "{name}"')
 
 
+def _hide_inherited_libpq_settings(monkeypatch) -> None:
+    """Remove every inherited ``PG*`` variable while the ephemeral cluster lives.
+
+    libpq fills whatever a connection leaves out from the environment. An
+    inherited ``PGHOSTADDR``, or a ``PGSERVICE`` entry carrying ``hostaddr``,
+    therefore wins over the Unix socket passed as ``host``: ``CREATE DATABASE``
+    and the test SQL would run on that server instead. Passing an empty
+    ``hostaddr`` does not help, because libpq treats empty as unset.
+    """
+    for name in list(os.environ):
+        if name.startswith("PG"):
+            monkeypatch.delenv(name)
+
+
 @pytest.fixture(scope="session")
 def intake_pg_server():
     psycopg = pytest.importorskip(
@@ -236,30 +251,34 @@ def intake_pg_server():
 
     _install_pgcrypto_stub(pgserver)
     _install_uuid_ossp_stub(pgserver)
-    data_dir = tempfile.mkdtemp(prefix="intake-pg16-")
-    server = pgserver.get_server(data_dir)
-    host = re.search(r"host=([^&]+)", server.get_uri()).group(1)
-    admin = {"host": host, "dbname": "postgres", "user": "postgres"}
-    try:
-        yield IntakePgServer(psycopg=psycopg, admin_params=admin)
-    finally:
-        # `server.cleanup()` stops PostgreSQL but leaves the data directory it
-        # was given. Each session therefore left ~54MB behind: a live host
-        # accumulated 132 `intake-pg16-*` directories totalling 6.9G, none of
-        # which any process still referenced.
-        #
-        # Removing it is also what keeps the leak bounded when this fixture
-        # does NOT get to finish. A worker killed mid-run (supersede, lease
-        # expiry) never reaches this block at all, and its pgserver -- which
-        # calls setsid(), so no process group reaches it -- outlives the run.
-        # Twelve such servers were still up after three days, and because the
-        # worktree pruner refuses any tree a live process references, each one
-        # also pinned its worktree against reclaim. Cleaning up on the paths we
-        # DO control keeps that failure rare rather than routine.
+    # Held until the server is stopped and undone on every exit, so scratch
+    # database creation, CLI children and cleanup all see the same endpoint.
+    with pytest.MonkeyPatch.context() as env:
+        _hide_inherited_libpq_settings(env)
+        data_dir = tempfile.mkdtemp(prefix="intake-pg16-")
+        server = pgserver.get_server(data_dir)
+        host = re.search(r"host=([^&]+)", server.get_uri()).group(1)
+        admin = {"host": host, "dbname": "postgres", "user": "postgres"}
         try:
-            server.cleanup()
+            yield IntakePgServer(psycopg=psycopg, admin_params=admin)
         finally:
-            shutil.rmtree(data_dir, ignore_errors=True)
+            # `server.cleanup()` stops PostgreSQL but leaves the data directory it
+            # was given. Each session therefore left ~54MB behind: a live host
+            # accumulated 132 `intake-pg16-*` directories totalling 6.9G, none of
+            # which any process still referenced.
+            #
+            # Removing it is also what keeps the leak bounded when this fixture
+            # does NOT get to finish. A worker killed mid-run (supersede, lease
+            # expiry) never reaches this block at all, and its pgserver -- which
+            # calls setsid(), so no process group reaches it -- outlives the run.
+            # Twelve such servers were still up after three days, and because the
+            # worktree pruner refuses any tree a live process references, each one
+            # also pinned its worktree against reclaim. Cleaning up on the paths we
+            # DO control keeps that failure rare rather than routine.
+            try:
+                server.cleanup()
+            finally:
+                shutil.rmtree(data_dir, ignore_errors=True)
 
 
 @dataclass

@@ -8,11 +8,15 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 
 # Capture outer telemetry flags and disable MLflow telemetry BEFORE importing
 # modules that transitively import mlflow (e.g. LearningHubService via
@@ -63,6 +67,7 @@ from models.shared_ml.model_ready_receipt import (
     load_model_ready_receipt,
 )
 from modules.learninghub import InMemoryLearningHubRepository, LearningHubService
+from modules.learninghub.runtime import LearningHubRuntimeConfigurationError
 from modules.opsboard.application.network_review_submission import NetworkReviewSubmissionOwner
 from modules.opsboard.application.network_reviews import NetworkReviewRoleError
 from modules.opsboard.audit.application.evidence_general_factory import (
@@ -86,6 +91,8 @@ from shared.auth import (
     rbac_allows,
 )
 from shared.governance import default_model_performance_drift_policy
+from tests import conftest as root_conftest
+from tests.integration import test_model_training_release as release_regression
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 from tests.integration._operation_flag_fixtures import SITE_GO_FLAG, enable_operation_flag
 from tests.integration.test_model_training_release import FakeGcsTransport
@@ -696,11 +703,17 @@ def _offline_sitescore_release_regression(request, monkeypatch):
     factory. It runs before the test (including CLI pre-registration), not when
     the test later sets its synthetic production environment. Other modules and
     unselected release tests retain their own composition.
+
+    Inherited live-mode settings are hidden first: with ODP_REQUIRE_LIVE_DATA,
+    ODP_PRODUCT_MODE or ODP_DEPLOY_ENV set, LearningHubService refuses its
+    in-memory repository and the case never reaches the promotion gate it tests.
+    What a case sets for itself comes later and stays in force.
     """
     if (
         request.module.__name__ == "tests.integration.test_model_training_release"
         and "sitescore" in request.node.name.lower()
     ):
+        _isolate_runtime_bindings(monkeypatch)
         factory = request.getfixturevalue("_local_learninghub_factory")
         monkeypatch.setattr(request.module, "LearningHubService", factory)
 
@@ -2993,6 +3006,239 @@ def test_mlflow_first_import_telemetry_isolation_in_clean_non_ci_subprocess(
             "client_none": True,
             "cache_none": True,
         }
+
+
+_LIVE_MODE_SETTINGS = [
+    pytest.param({"ODP_REQUIRE_LIVE_DATA": "true"}, id="require-live-data"),
+    pytest.param({"ODP_PRODUCT_MODE": "production"}, id="product-mode"),
+    pytest.param({"ODP_DEPLOY_ENV": "production"}, id="deploy-production"),
+    pytest.param({"ODP_DEPLOY_ENV": "staging"}, id="deploy-staging"),
+    pytest.param(
+        {
+            "ODP_REQUIRE_LIVE_DATA": "true",
+            "ODP_PRODUCT_MODE": "production",
+            "ODP_DEPLOY_ENV": "production",
+        },
+        id="combined",
+    ),
+]
+
+
+@pytest.mark.parametrize("inherited", _LIVE_MODE_SETTINGS)
+def test_release_plugin_hides_inherited_live_mode_only_for_sitescore_cases(
+    inherited, request
+) -> None:
+    original_service = release_regression.LearningHubService
+    plugin = _offline_sitescore_release_regression.__wrapped__
+
+    def as_request(test_name):
+        return SimpleNamespace(
+            module=release_regression,
+            node=SimpleNamespace(name=test_name),
+            getfixturevalue=request.getfixturevalue,
+        )
+
+    with pytest.MonkeyPatch.context() as worker:
+        for name, value in inherited.items():
+            worker.setenv(name, value)
+        # Control: this is where the selection stopped before the isolation.
+        with pytest.raises(LearningHubRuntimeConfigurationError, match="durable repository"):
+            release_regression._promotion_application()
+
+        with pytest.MonkeyPatch.context() as unselected:
+            plugin(as_request("test_avm_promotion"), unselected)
+            assert {name: os.environ.get(name) for name in inherited} == inherited
+            assert release_regression.LearningHubService is original_service
+
+        with pytest.MonkeyPatch.context() as selected:
+            plugin(as_request("test_sitescore_promotion"), selected)
+            assert not set(inherited) & set(os.environ)
+            # The original case: it fails unless promote() itself refuses.
+            release_regression.test_sitescore_promotion_blocks_all_release_types_with_zero_side_effects(
+                "shadow", "model-review-board", "reviewer-17", None
+            )
+        assert {name: os.environ.get(name) for name in inherited} == inherited
+        assert release_regression.LearningHubService is original_service
+
+
+def test_release_plugin_selection_reaches_the_gate_under_inherited_live_mode(tmp_path) -> None:
+    """The documented ``-p`` route, including a case that sets its own production env."""
+    import xml.etree.ElementTree as ET
+
+    root = tmp_path / "child"
+    junit = root / "junit.xml"
+    proc, attempts, config_files = _run_offline_child(
+        root,
+        [
+            "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--basetemp={root / 'basetemp'}",
+            f"--junitxml={junit}", "-p", "tests.models.test_model_ready_receipt",
+            "tests/integration/test_model_training_release.py", "-k", "sitescore_promotion and shadow",
+        ],
+        flags="true",
+        extra_env=_LIVE_MODE_SETTINGS[-1].values[0],
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    assert attempts == config_files == []
+    cases = list(ET.parse(junit).getroot().iter("testcase"))
+    assert sorted(case.attrib["name"].partition("[")[0] for case in cases) == [
+        "test_sitescore_promotion_blocks_all_release_types_with_zero_side_effects",
+        "test_sitescore_promotion_blocks_all_release_types_with_zero_side_effects",
+        "test_sitescore_promotion_cli_fails_closed_with_zero_side_effects",
+    ]
+    assert [child.tag for case in cases for child in case if child.tag != "properties"] == []
+
+
+@contextmanager
+def _libpq_sentinel():
+    """A loopback port that records, then drops, every connection it receives."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    hits = []
+
+    def serve():
+        while True:
+            try:
+                peer, _address = listener.accept()
+            except OSError:
+                return
+            hits.append("connected")
+            peer.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield listener.getsockname()[1], hits
+    finally:
+        listener.shutdown(socket.SHUT_RDWR)
+        listener.close()
+        thread.join(10)
+
+
+def _inherited_pg_settings():
+    return {name: value for name, value in os.environ.items() if name.startswith("PG")}
+
+
+@pytest.mark.parametrize(
+    ("sources", "outcome"),
+    [
+        (("address",), "success"),
+        (("service",), "success"),
+        (("address", "service"), "exception"),
+    ],
+    ids=["hostaddr", "service-file", "both-with-exception"],
+)
+def test_ephemeral_pg16_ignores_inherited_libpq_endpoint(sources, outcome, tmp_path) -> None:
+    """Creation, inventory, CLI children and cleanup stay on the scratch cluster."""
+    import psycopg
+
+    from tests.integration import test_model_ready_materialization as materialization
+
+    class _CaseFailed(Exception):
+        pass
+
+    spec = MODEL_SPECS["forecastops"]
+    with _libpq_sentinel() as (port, hits), pytest.MonkeyPatch.context() as worker:
+        for name in _inherited_pg_settings():
+            worker.delenv(name)
+        worker.delenv(root_conftest._ENV_DSN, raising=False)
+        if "address" in sources:
+            worker.setenv("PGHOSTADDR", "127.0.0.1")
+            worker.setenv("PGPORT", str(port))
+        if "service" in sources:
+            service_file = tmp_path / "pg_service.conf"
+            service_file.write_text(f"[sentinel]\nhostaddr=127.0.0.1\nport={port}\n", encoding="utf-8")
+            worker.setenv("PGSERVICE", "sentinel")
+            worker.setenv("PGSERVICEFILE", str(service_file))
+        inherited = _inherited_pg_settings()
+
+        # Control: the same keywords the fixture passes do reach the sentinel.
+        with pytest.raises(psycopg.OperationalError):
+            psycopg.connect(host=str(tmp_path), dbname="postgres", user="postgres")
+        assert hits
+        hits.clear()
+
+        directories = []
+
+        def use_cluster():
+            # The registered fixture function itself, with its own teardown.
+            with contextmanager(root_conftest.intake_pg_server.__wrapped__)() as server:
+                assert _inherited_pg_settings() == {}
+                name = server.create_database()
+                database = root_conftest.IntakeDatabase(server=server, dbname=name)
+                with database.connect() as connection:
+                    directory, address = connection.execute(
+                        "SELECT current_setting('data_directory'), inet_server_addr()"
+                    ).fetchone()
+                    directories.append(Path(directory))
+                    assert address is None
+                    assert Path(directory).name.startswith("intake-pg16-")
+                    client = materialization._PsycopgClient(connection)
+                    materialization._install_inventory_relation(client, spec, sleep_seconds=0)
+                    assert PostgresModelReadySource(client).inventory(spec).total_row_count == 1
+                child = subprocess.run(
+                    [
+                        sys.executable, "-c",
+                        "import psycopg, sys; print(psycopg.connect(sys.argv[1])"
+                        ".execute('SHOW data_directory').fetchone()[0])",
+                        database.url(),
+                    ],
+                    text=True, capture_output=True, check=False,
+                )
+                assert (child.returncode, child.stdout.strip()) == (0, directory), child.stderr
+                server.drop_database(name)
+                with server.connect("postgres") as connection:
+                    remaining = connection.execute("SELECT datname FROM pg_database").fetchall()
+                assert (name,) not in remaining
+                if outcome == "exception":
+                    raise _CaseFailed
+
+        if outcome == "exception":
+            with pytest.raises(_CaseFailed):
+                use_cluster()
+        else:
+            use_cluster()
+        assert hits == []
+        assert _inherited_pg_settings() == inherited
+        assert [path.exists() for path in directories] == [False]
+
+
+def test_ephemeral_pg16_startup_failure_restores_libpq_settings(tmp_path, monkeypatch) -> None:
+    import pgserver
+
+    monkeypatch.delenv(root_conftest._ENV_DSN, raising=False)
+    monkeypatch.setenv("PGHOSTADDR", "192.0.2.1")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    inherited, seen = _inherited_pg_settings(), []
+
+    def fail_to_start(_directory):
+        seen.append(_inherited_pg_settings())
+        raise RuntimeError("synthetic start failure")
+
+    monkeypatch.setattr(pgserver, "get_server", fail_to_start)
+    with pytest.raises(RuntimeError, match="synthetic start failure"):
+        with contextmanager(root_conftest.intake_pg_server.__wrapped__)():
+            pytest.fail("the cluster must not start")
+    assert seen == [{}]
+    assert _inherited_pg_settings() == inherited
+
+
+def test_explicit_intake_dsn_still_selects_the_given_server(monkeypatch) -> None:
+    """The CI entry point: no ephemeral cluster, and its libpq settings stay."""
+    import pgserver
+    import psycopg
+
+    calls = []
+    monkeypatch.setenv(root_conftest._ENV_DSN, "postgresql://ci@ci.sentinel.invalid:6543/ci_db")
+    monkeypatch.setenv("PGAPPNAME", "ci-sentinel")
+    monkeypatch.setattr(
+        psycopg, "connect", lambda **kwargs: calls.append(kwargs) or SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(pgserver, "get_server", lambda *_args: pytest.fail("cluster started"))
+    inherited = _inherited_pg_settings()
+    expected = {"user": "ci", "host": "ci.sentinel.invalid", "port": "6543", "dbname": "ci_db"}
+    with contextmanager(root_conftest.intake_pg_server.__wrapped__)() as server:
+        assert server.admin_params == expected
+        assert _inherited_pg_settings() == inherited
+    assert calls == [{"autocommit": True, **expected}]
 
 
 def test_verification_runner_child_inherits_telemetry_flags(tmp_path) -> None:

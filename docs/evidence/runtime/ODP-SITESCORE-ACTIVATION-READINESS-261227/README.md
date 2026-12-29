@@ -1,7 +1,7 @@
 # SiteScore 啟用條件核對與交接
 
 - 任務：`ODP-SITESCORE-ACTIVATION-READINESS-261227`，接手 `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001` 的 `dev-prerequisites.md` §4.5、§6.1
-- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），現任負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），獨立審查 Codex；核對時間 2026-12-29，本輪程式基準 `236504cee6ea`（正常 merge `6430c5943c2b2e888751543ab8ad6c1623b50d71`，見 §17；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15、§16）
+- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），前負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），現任負責人 Claude2（第十八輪從 `0a1dc3e9d1a543bddd3abb76fba7fe1b98bd3bd4` 接續，見 §18），獨立審查 Codex；核對時間 2026-12-29，本輪程式基準 `1159b5cddabd`（正常 merge `06703c772`，見 §18；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15–§18）
 - 性質：離線核對與交接。測試全用合成資料。本卡沒有登入環境、查詢資料庫、簽核、啟用模型或建立決策
 - 第二輪修正 PR #2192 的退回事項：完整模擬核准的測試（第 3 節）、讀回入口與一致性（4.1、4.2）、PG16 標記與 Gate 2 的分界（4.3）、governance 指令與 scope（4.4）
 - 第三輪修正 PR #2192 的退回事項：補齊 §4.4 `writes.decision`（`action` 與 `body.action` 相等）及 `writes.export_evidence_package` 必驗欄位（`body.contents`、`body.reason`、`body.dateFrom`、`body.dateTo`、`body.format`），將 `--output` 改為 `"$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"`，並以既有 `parse_scope`／`journey_scope` 離線驗證合成 scope
@@ -172,7 +172,7 @@
 | 資料庫與交易 | 記下 `current_database()`、`current_user` 與交易時間；`transaction_read_only` 為 `on` |
 | 部署版本 | 真實來源所在目標環境之部署或安裝證據中的 `release_sha`（Dev 專用 `acceptance-prerequisite-counts.json` 不可替代 staging／production 真實來源證據）。model-ready 收據本身沒有這個欄位 |
 | view 版本 | 收據 `view_version` ＝ inventory `contract_version` ＝ `MODEL_SPECS["sitescore"].expected_view_version` |
-| view 安裝身分（非資料內容） | inventory `installer_sha256` ＝ `model_ready.view_contracts.installer_sha256` ＝ 該部署 SHA 中 `product_ops/modeling/sql/model_ready_views.sql` 的 SHA-256。現行基準 `236504cee6ea`（#2230 合併後）為 `aee60e2196ceb380b579ea429213ec87d0686555a337ca8e4f945d6f9b313c74`；先前基準 `b0c385360760` 至 `68d7134da1fe` 為 `b57c67786a4f28fac238820800a50145f1209b7ee0c5f401126095d33d61899f`。兩者的 `view_version` 都是 `candidate-site-view-v2`。目標環境實際安裝哪一版仍未知，必須讀回。v1 capability 無此欄，須與另存同快照安裝證據對照，不能自行補寫舊收據 |
+| view 安裝身分（非資料內容） | inventory `installer_sha256` ＝ `model_ready.view_contracts.installer_sha256` ＝ 該部署 SHA 中 `product_ops/modeling/sql/model_ready_views.sql` 的 SHA-256。現行基準 `1159b5cddabd`（自 #2230 合併後的 `236504cee6ea` 起未變）為 `aee60e2196ceb380b579ea429213ec87d0686555a337ca8e4f945d6f9b313c74`；先前基準 `b0c385360760` 至 `68d7134da1fe` 為 `b57c67786a4f28fac238820800a50145f1209b7ee0c5f401126095d33d61899f`。兩者的 `view_version` 都是 `candidate-site-view-v2`。目標環境實際安裝哪一版仍未知，必須讀回。v1 capability 無此欄，須與另存同快照安裝證據對照，不能自行補寫舊收據 |
 | 契約狀態 | inventory `contract_trainable` 為 `true`、`blocked_reason` 為空 |
 | 筆數 | 收據 `eligible_count` ＝ inventory `eligible_row_count`；收據 `observed_count` ＝ inventory `labeled_row_count`；兩組都 ≥ 200 |
 | 品質 | inventory `quality_measured_row_count` ≥ 200 |
@@ -220,14 +220,29 @@
 
 **200 筆 90 日標記通過，不代表 Gate 2 通過；反之亦然。** 步驟 3 的標記核准不能當成 Gate 2 的證據。Gate 2 目前為 `FAIL_CLOSED`，以下各項都沒有驗證：
 
-| Gate 2 另外要求 | 現況 |
-| --- | --- |
-| M6、M12 已實現營收與覆蓋率 ≥ 70% | **未驗**；現行 view 只有 90 日營收，沒有 M6／M12 營收欄位 |
-| 受治理的預測，並綁定模型版本、資料快照與產物來源（prediction lineage） | **未驗**；收據的配對預測為 0 |
-| 預測覆蓋率 ≥ 70% | **未驗** |
-| 預測區間上下界覆蓋率 ≥ 70%、P80 覆蓋率 ≥ 70% | **未驗**；現行 view 沒有區間欄位 |
-| 90 日、M6、M12 的標準化誤差各 ≤ 0.25，且不得以實際值充當預測 | **未驗** |
-| 資料快照 ID 與 SHA-256、成熟母體雜湊、具名證據負責人、截止時點 | **未驗** |
+下表是 `models/sitescore/opening_outcome.py`（`_evaluate_gate2_thresholds`、`is_lineage_governed`）現行判定的摘要，**每一列都必須通過**；規則以該檔為準。「90 日成熟列」指該檔自己認定的成熟標記，是下列多數比率的分母。
+
+| Gate 2 要求 | 分子／分母 | 門檻 | 沒有成熟列時 | 現況 |
+| --- | --- | --- | --- | --- |
+| Gate 2 自己的成熟標記數 | 合格且有 90 日實際營收，並通過開店滿 90 日、標記成熟時點、觀察窗與品質檢查的列數 | ≥ 200 | 0 筆，不通過 | **未驗**。它比 PG16 收據的 `eligible_count` 多了檢查，不能互相代替 |
+| 90 日預測配對覆蓋率 | 有有效預測的 90 日成熟列／90 日成熟列 | ≥ 70% | 記為 0，不通過 | **未驗**；收據的配對預測為 0 |
+| M6 預測配對覆蓋率 | 有有效 M6 預測的 M6 成熟列／M6 成熟列 | ≥ 70% | M6 成熟列為 0 時，**只有本項**視為通過；筆數未知則不通過 | **未驗** |
+| M12 預測配對覆蓋率 | 有有效 M12 預測的 M12 成熟列／M12 成熟列 | ≥ 70% | 同上，改看 M12 | **未驗** |
+| M6 實際結果成熟覆蓋率 | 已有 M6 實際結果的 90 日成熟列／90 日成熟列 | ≥ 70% | **沒有例外**：M6 成熟列為 0 就是 0%，不通過 | **未驗**；現行 view 沒有 M6 營收欄位 |
+| M12 實際結果成熟覆蓋率 | 已有 M12 實際結果的 90 日成熟列／90 日成熟列 | ≥ 70% | **沒有例外**，同上 | **未驗**；現行 view 沒有 M12 營收欄位 |
+| 預測區間上下界覆蓋率 | 有有效預測，且 P10、P90 皆有效並滿足 P10 ≤ P90 的列／90 日成熟列 | ≥ 70% | 記為 0，不通過 | **未驗**；現行 view 沒有區間欄位 |
+| P80 覆蓋率 | 實際值落在 [P10, P90] 的列／90 日成熟列（不是只除以有區間的列） | ≥ 70% | 記為 0，不通過 | **未驗**，同上 |
+| 90 日標準化誤差 | 配對列的絕對誤差總和／同一批列的實際營收總和 | ≤ 0.25 | 沒有任何配對時誤差算成 0，本項會通過；標記數與覆蓋率仍會擋下 | **未驗** |
+| M6、M12 標準化誤差（各自計算） | 同上，各用自己的配對列 | 各 ≤ 0.25 | 該期成熟列為 0 時，**只有該期誤差**視為通過；筆數未知則不通過 | **未驗** |
+| 受治理的預測來源（prediction lineage） | 預測來源已驗證；有資料快照 ID、模型版本、產物來源 ID 與有效的預測收據 SHA-256；來源類別在允許清單內 | 全部符合 | 不適用 | **未驗**。90 日預測有 5 筆以上且全部等於實際值時，視為以實際值充當預測，來源不算已驗證 |
+
+三點容易混淆：
+
+- **預測配對覆蓋率**問的是「成熟的列有沒有預測」，**實際結果成熟覆蓋率**問的是「90 日成熟的列有多少已走到 M6／M12」，兩者分開計算。
+- M6 或 M12 完全沒有成熟列時，雖然該期的預測配對與誤差視為通過，實際結果成熟覆蓋率仍是 0%，所以 **Gate 2 整體仍不通過**。
+- 收據的 `reason_code` 只顯示依序第一個未通過的項目，不能據此推論其他項目已通過。
+
+除上述數值條件外，交接包另要求資料快照 ID 與 SHA-256、成熟母體雜湊、具名證據負責人與截止時點，目前同樣**未驗**。
 
 Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不改。
 
@@ -325,16 +340,16 @@ Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不
 | `foreign_records.approval_id` | 另一租戶的待核准 ID，不可與主租戶相同；用來驗證跨租戶會被拒絕。程式不會證明它存在，須附該租戶自己的讀取結果 | 缺 |
 | `approval_ref` | 具名業務核准的紀錄編號，須明確確認涵蓋上述四個 ID（特別是主租戶同一筆可由 `POST /api/v1/operator/governance/decisions` 決定的待核准項目）與下列動作 | 缺 |
 | `actors`、`account_ids` | `primary`、`exporter`、`foreign_exporter`、`denied` 各一個不同帳號。`primary` 須具 `intervention:APPROVE`（`live_business_journeys.py:1516`）；依 `shared/auth/rbac.py:134–138, 172–179`，`operations_manager` 具備此權限，**單一 `executive` 沒有此權限** | 缺，見原卡 `dev-prerequisites.md` 4.4 |
-| `writes.decision` | `action` 為 `approve`、`return` 或 `reject`；`body.action` **必須等於 `writes.decision.action`**（`live_business_journeys.py:6191–6210`）；`body.reason` 必填且為去頭尾空白的非空字串（`return`／`reject` 至少 10 字，`:6272–6280`、`:6317–6328`）；選填 `body.actorName` 若提供，須等於 `account_ids.primary` | 待核准 |
-| `writes.export_evidence_package` | `action` 為 `export`；以下必驗欄位由 `_governance_export_body_problems` 檢查（`live_business_journeys.py:6281–6285`、`:3329–3402`）：`body.modules` 為 `["SiteScore"]`；`body.decisionId` 去頭尾空白非空且等於 `records.evidence_decision_id`；`body.expectedDecisionVersion` 為嚴格整數 ≥ 1（該決策版本）；`body.contents` 為非空不重複子集合（可選 `decision_log`／`Decision Log`、`audit`／`Audit Trail`）；`body.reason` 為去頭尾空白的非空匯出理由；`body.dateFrom`、`body.dateTo` 為合法去頭尾空白的 ISO-8601 日期（`YYYY-MM-DD`）或時間戳，且 `dateFrom <= dateTo`；`body.format` 去頭尾空白後須為 `json`（不分大小寫）。選填欄位僅限 `programLabel`（去頭尾空白非空字串）、`expectedDocumentSha256`（64 位小寫 hex）、`retentionPolicy`（僅限 `"audit-5y"`）；其他未知或授權欄位一律拒絕 | 待核准 |
+| `writes.decision` | `action` 為 `approve`、`return` 或 `reject`；`body.action` **必須等於 `writes.decision.action`**（`live_business_journeys.py:6233–6252`）；`body.reason` 必填且為去頭尾空白的非空字串（`return`／`reject` 至少 10 字，`:6314–6322`、`:6359–6370`）；選填 `body.actorName` 若提供，須等於 `account_ids.primary` | 待核准 |
+| `writes.export_evidence_package` | `action` 為 `export`；以下必驗欄位由 `_governance_export_body_problems` 檢查（`live_business_journeys.py:6323–6327`、`:3371–3444`）：`body.modules` 為 `["SiteScore"]`；`body.decisionId` 去頭尾空白非空且等於 `records.evidence_decision_id`；`body.expectedDecisionVersion` 為嚴格整數 ≥ 1（該決策版本）；`body.contents` 為非空不重複子集合（可選 `decision_log`／`Decision Log`、`audit`／`Audit Trail`）；`body.reason` 為去頭尾空白的非空匯出理由；`body.dateFrom`、`body.dateTo` 為合法去頭尾空白的 ISO-8601 日期（`YYYY-MM-DD`）或時間戳，且 `dateFrom <= dateTo`；`body.format` 去頭尾空白後須為 `json`（不分大小寫）。選填欄位僅限 `programLabel`（去頭尾空白非空字串）、`expectedDocumentSha256`（64 位小寫 hex）、`retentionPolicy`（僅限 `"audit-5y"`）；其他未知或授權欄位一律拒絕 | 待核准 |
 
-欄位名稱是 `foreign_records`。驗收程式註解與規格中的 `foreign.` 只是內部縮寫，寫進 scope 不會被讀取（`live_business_journeys.py:6156`）。
+欄位名稱是 `foreign_records`。驗收程式註解與規格中的 `foreign.` 只是內部縮寫，寫進 scope 不會被讀取（`live_business_journeys.py:6198`）。
 
 **步驟 9 啟動 runner 前必須另附的人工／受控查證**
 
 依共用清單，原卡須先以既有已授權的本租戶讀取與 owner 證據（不靠試送 POST）留存：(1) 主租戶同一 `records.approval_id` 為 pending，且其實際 owner **確實可由** `POST /api/v1/operator/governance/decisions` 決定，不是其他 canonical 模組投影；(2) 另一租戶自己的授權讀回證明 `foreign_records.approval_id` **存在且 pending**，並與主 ID 不同。`approval_ref` 必須涵蓋這兩項及兩筆 evidence decision、動作、版本／時窗。**任一缺件不得啟動 runner**，也不能以跨租戶 404 反推項目存在。runner 只對主項目檢查清單上的 pending，既不證明其 owner 可決定，也不證明 foreign pending 存在；真正治理 POST 才會拒絕 canonical-owned 項目。授權與業務資料須在啟動前重新確認，既有 owner 仍保留執行時檢查；人工收據不是取消後續信任邊界的理由。
 
-**步驟 9 runner 已實作的治理前置讀回（`read:governance_history`，`live_business_journeys.py:7980–8341`）**
+**步驟 9 runner 已實作的治理前置讀回（`read:governance_history`，`live_business_journeys.py:8022–8383`）**
 
 即使 scope 通過 `parse_scope`／`journey_scope`，執行器在開啟任何寫入（`writes_armed`）前，仍會由兩租戶的匯出人（`exporter`、`foreign_exporter`）各自執行以下唯讀前置檢查。**匯出人不可只指派單一 `auditor` 或 `compliance_officer`**：來源 owner `GeneralSiteScoreEvidencePreview._authorize`（`modules/opsboard/audit/application/evidence_general_preview.py:31–39`、`evidence_general_admission.py:48`）同時檢查 `audit:EXPORT`、`operator_console:VIEW`、`sitescore:VIEW`、模組／候選範圍及 `SUPPORTED_CLASSIFICATION`（`CONFIDENTIAL`）；**而 `GET /api/v1/audit/evidence/ledger` 之 `observer_coverage`（`evidence_general_read.py:53, 103–126`）另要求 `HIGHLY_RESTRICTED`（`covers_all_classifications=true`）才能通過步驟 9 前置檢查**；依 `shared/auth/rbac.py:127–132, 163–165, 189–197`，單一 `auditor` 缺 `sitescore:VIEW`，單一 `compliance_officer` 缺 `operator_console:VIEW` 與 `sitescore:VIEW`。請沿原卡 `dev-prerequisites.md` §4.4 既有授權辦理兩租戶匯出帳號（全租戶無範圍限制、不含 `operations_manager`／`executive`／`platform_admin`）：
 
@@ -377,7 +392,7 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
 - scope 內的 `evidence_class` 也必須是 `SIMULATED`，否則程式拒絕執行。SIMULATED 收據不能當成 LIVE 驗收。
 - 帳號密碼只放在既有的環境變數，不寫進 scope、指令或收據。
 - 零異動請求保證只適用於**已實作且在 `writes_armed` 前執行的 preflight**（scope／身分／release／讀回／grants／UI 等）拒絕。上述主項目實際 owner 與 foreign pending 存在須由原卡在**啟動 runner 前**另證；不能稱 runner 已覆蓋所有 scope 缺件。
-- `JourneyRunner._run`（`live_business_journeys.py:12028–12087`）通過上述檢查後設定 `preflight_passed=true`、`http.writes_armed=true`，接著送跨租戶／拒絕角色等 **mutation probes**（即使預期拒絕，也已送異動請求），然後才做正式 decision／export。後段失敗不代表零請求，應按原收據記錄請求與副作用並停止，不自行重試或補決策。本卡沒有執行 runner。
+- `JourneyRunner._run`（`live_business_journeys.py:12084–12143`）通過上述檢查後設定 `preflight_passed=true`、`http.writes_armed=true`，接著送跨租戶／拒絕角色等 **mutation probes**（即使預期拒絕，也已送異動請求），然後才做正式 decision／export。後段失敗不代表零請求，應按原收據記錄請求與副作用並停止，不自行重試或補決策。本卡沒有執行 runner。
 
 ## 5. 交回 Supervisor
 
@@ -452,24 +467,36 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
 
 **驗證與同版獨審交接**
 
-最後候選 commit 後執行下列命令，未有退出收據前不宣稱通過。第一條由原 `task_verification.py run` 產生送審必要收據；其餘沿同一 `verification_evidence` policy 記錄額外回歸。**第十四輪起，共用隔離入口為 `tests/conftest.py`**：延後 `assisted_listing_intake` persistence import 至 `IntakeDatabase.apply_migration`／`apply_downgrade`，並在檔案頂層首次匯入任何套件前呼叫 `disable_mlflow_telemetry_for_tests()`（第十七輪起**直接指定** `MLFLOW_DISABLE_TELEMETRY=true` 與 `DO_NOT_TRACK=true`，並移除會蓋過兩者的 `_MLFLOW_TESTING_TELEMETRY`；先前的 `setdefault` 會保留繼承的 `false`，見 §17）；`tests/models/test_model_ready_receipt.py` 沿用同一 helper（涵蓋 `-p` plugin 與直接模組匯入），已移除被取代的重複設定，不改正式程式或環境。**這個入口只處理 MLflow telemetry，不處理資料庫、provider 或登入設定，且只在載入 `tests/` 底下的測試時生效**（單獨執行 `modules/*/tests` 不會載入，見 §17）；宣告兩檔的執行環境隔離由 `tests/models/test_model_ready_receipt.py` 負責（第十六輪起，見 §16）：同檔 autouse fixture 清除繼承的 `ODP_*`／`ODAY_*`／MLflow 端點等設定並固定記憶體 persistence，結束後還原 worker 原有的 auth／persistence 綁定；正式 `main.py` 掛載則在全新子程序執行。**仍建議在啟動 `task_verification.py run` 及每條 `uv run` 子程序之前，於外層明確設定 `MLFLOW_DISABLE_TELEMETRY=true` 與 `DO_NOT_TRACK=true` 作為縱深防禦**（`.orchestrator/verification_evidence.py:1281–1284` 傳遞父環境 `env=None` 供子程序繼承）。實跑數、略過數、退出碼、耗時、完整最終 SHA、命令及選取，由 `.orchestrator/evidence/verification-odp_sitescore_activation_readiness_261227-*.json`、該次 scratch JUnit 與 canonical 送審 note 保存，避免文件自引用 SHA。所有測試只用合成／隔離 fixture，不設 live 標誌，不存取實際環境、外部來源、憑證或受保護測試路徑。**第四條須明確載入 `-p tests.models.test_model_ready_receipt`**：沿本卡同一 `_local_learninghub_factory` 隔離原 integration 模組中名稱含 sitescore 的每案（包含參數展開與 CLI 前置登錄），不改 integration 檔或產品實作。裸 `pytest ... -k sitescore` 沒有該隔離，**不得當作可離線執行指令**；先前裸命令收據只證明當次退出，不能證明程序隔離。
+最後候選 commit 後執行下列命令，未有退出收據前不宣稱通過。第一條由原 `task_verification.py run` 產生送審必要收據；其餘沿同一 `verification_evidence` policy 記錄額外回歸。**第十四輪起，共用隔離入口為 `tests/conftest.py`**：延後 `assisted_listing_intake` persistence import 至 `IntakeDatabase.apply_migration`／`apply_downgrade`，並在檔案頂層首次匯入任何套件前呼叫 `disable_mlflow_telemetry_for_tests()`（第十七輪起**直接指定** `MLFLOW_DISABLE_TELEMETRY=true` 與 `DO_NOT_TRACK=true`，並移除會蓋過兩者的 `_MLFLOW_TESTING_TELEMETRY`；先前的 `setdefault` 會保留繼承的 `false`，見 §17）；`tests/models/test_model_ready_receipt.py` 沿用同一 helper（涵蓋 `-p` plugin 與直接模組匯入），已移除被取代的重複設定，不改正式程式或環境。**這個入口只處理 MLflow telemetry，不處理資料庫、provider 或登入設定，且只在載入 `tests/` 底下的測試時生效**（單獨執行 `modules/*/tests` 不會載入，見 §17）；宣告兩檔的執行環境隔離由 `tests/models/test_model_ready_receipt.py` 負責（第十六輪起，見 §16）：同檔 autouse fixture 清除繼承的 `ODP_*`／`ODAY_*`／MLflow 端點等設定並固定記憶體 persistence，結束後還原 worker 原有的 auth／persistence 綁定；正式 `main.py` 掛載則在全新子程序執行。**仍建議在啟動 `task_verification.py run` 及每條 `uv run` 子程序之前，於外層明確設定 `MLFLOW_DISABLE_TELEMETRY=true` 與 `DO_NOT_TRACK=true` 作為縱深防禦**（`.orchestrator/verification_evidence.py:1281–1284` 傳遞父環境 `env=None` 供子程序繼承）。實跑數、略過數、退出碼、耗時、完整最終 SHA、命令及選取，由 `.orchestrator/evidence/verification-odp_sitescore_activation_readiness_261227-*.json`、該次 scratch JUnit 與 canonical 送審 note 保存，避免文件自引用 SHA。所有測試只用合成／隔離 fixture，不設 live 標誌，不存取實際環境、外部來源、憑證或受保護測試路徑。**`-k sitescore` 那一條須明確載入 `-p tests.models.test_model_ready_receipt`**：沿本卡同一 `_local_learninghub_factory` 隔離原 integration 模組中名稱含 sitescore 的每案（包含參數展開與 CLI 前置登錄），不改 integration 檔或產品實作。裸 `pytest ... -k sitescore` 沒有該隔離，**不得當作可離線執行指令**；先前裸命令收據只證明當次退出，不能證明程序隔離。
 
 ```bash
-# 宣告選取（透過 task_verification.py run 啟動前設定，子程序會繼承）
-MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true \
-  python3 delivery_toolchain/git/task_verification.py run --task-id ODP-SITESCORE-ACTIVATION-READINESS-261227
+# 以下都用 bash。offline 移除外層繼承的執行環境、資料庫與 libpq 設定，再停用 telemetry。
+offline() {
+  env $(compgen -e | grep -E '^((ODP|ODAY|GOOGLE|GCP|MLFLOW_TRACKING|MLFLOW_REGISTRY)_|PG|(DATABASE_URL|INTAKE_TEST_DATABASE_URL|APP_ENV|ENVIRONMENT|STAGE|NODE_ENV)$)' | sed 's/^/-u /') \
+    MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true "$@"
+}
 
-# 各條可重現離線 uv 命令（啟動前設定，原宣告命令字串保持不變）
-MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true uv run --frozen pytest -q tests/models/test_model_ready_receipt.py tests/models/test_model_ready_geo_contracts.py
-MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true uv run --frozen pytest -q tests/contract/test_operator_score_execution_api.py tests/contract/test_operator_network_review_submission_api.py
-MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true uv run --frozen pytest -q tests/e2e/test_live_business_journeys.py -k governance
-MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true uv run --frozen pytest -q -p tests.models.test_model_ready_receipt tests/integration/test_model_training_release.py -k sitescore
+# 宣告選取，產生送審必要收據（原宣告命令字串不變）
+offline python3 delivery_toolchain/git/task_verification.py run --task-id ODP-SITESCORE-ACTIVATION-READINESS-261227
 
-# PG16 選取：必須先清除 INTAKE_TEST_DATABASE_URL，否則 tests/conftest.py 會把它當管理端點，在該伺服器建立及刪除測試資料庫
-env -u INTAKE_TEST_DATABASE_URL MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true uv run --frozen pytest -q tests/integration/test_model_ready_materialization.py -k "inventory or fixed_snapshot or contract_reread or reinstalled_view"
+# 各條可重現離線命令
+offline uv run --frozen pytest -q tests/models/test_model_ready_receipt.py tests/models/test_model_ready_geo_contracts.py
+offline uv run --frozen pytest -q tests/contract/test_operator_score_execution_api.py tests/contract/test_operator_network_review_submission_api.py
+offline uv run --frozen pytest -q tests/contract/test_assisted_listing_promotion_api.py
+offline uv run --frozen pytest -q tests/e2e/test_live_business_journeys.py -k governance
+offline uv run --frozen pytest -q -p tests.models.test_model_ready_receipt tests/integration/test_model_training_release.py -k sitescore
+
+# PG16 選取
+offline uv run --frozen pytest -q tests/integration/test_model_ready_materialization.py -k "inventory or fixed_snapshot or contract_reread or reinstalled_view"
+offline uv run --frozen pytest -q tests/ops/test_assisted_listing_intake_migration.py
 ```
 
-**PG16 選取的界線**：清除該變數後，`intake_pg_server` 以 `pgserver` 啟動本機暫時的 PostgreSQL 16，結束時停止並刪除資料目錄；缺少依賴時會 skip，因此須核對 JUnit 的實跑數與 0 skipped，不能只看退出碼。其他用到 `intake_pg_server` 的選取（例如 `tests/ops/test_assisted_listing_intake_migration.py`）也要加同一個 `env -u`。
+**PG16 選取的界線**（第十八輪更新）：
+
+- `intake_pg_server` 沒有收到 `INTAKE_TEST_DATABASE_URL` 時，以 `pgserver` 啟動本機暫時的 PostgreSQL 16，結束時停止並刪除資料目錄。從啟動到清理完成，它會隱藏所有繼承的 `PG*` 變數，包含 `PGHOSTADDR` 與 `PGSERVICE`，之後還原；就算漏掉 `offline`，也不會連到別的伺服器。
+- 有收到 `INTAKE_TEST_DATABASE_URL` 時，該伺服器就是管理端點，會在上面建立及刪除測試資料庫。這是 CI 使用的明確入口，`PG*` 設定保持原樣；離線重現時必須清除它，`offline` 已包含。
+- `tests/ops/test_assisted_listing_intake_migration.py` 用自己的 fixture 啟動叢集，不讀 `INTAKE_TEST_DATABASE_URL`，但也**沒有**上述 `PG*` 隔離，必須經 `offline` 執行（見 §18）。
+- 缺少依賴時會 skip，因此須核對 JUnit 的實跑數與 0 skipped，不能只看退出碼。
 
 舊 SHA `6a757e1f8a36fa2ef3efb1a60cefc6df9e57af5c` 的 CI run `52068813468` 已完成 success（29 jobs SUCCESS、1 自動部署 job SKIPPED），boundary `52068813359`／tooling `52068813334` 均 success；其唯一失敗是 Commit Status `task-review-gate`（ID `62629845992`，`Review rejected or reopened. Task status is in_progress`），不是 Actions job／step 失敗。舊兩檔收據 `4115d726a04e6aab` 108 例／exit 0／571.504 秒只屬舊 SHA。新候選沿 `task_finalize.sh` 正常推送／原子送審 PR #2192，請 Codex 對精確新 SHA **一輪列齊全部問題**並核對必要同 SHA CI；queued／未完成不當成功或核准。
 
@@ -512,7 +539,7 @@ env -u INTAKE_TEST_DATABASE_URL MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true 
 - #2192 舊 SHA 的唯一失敗檢查已查明：**Commit Status `task-review-gate`，不是 Actions job**。首次失敗 ID `62668223611`，2026-12-28T01:03:56Z，描述 `Review rejected or reopened. Task status is in_progress`；01:21:36Z 的 ID `62668897298` 同因。故無 failed job／attempt／首敗 step 可列。Actions `CI` run `52198201038` attempt 1 已 success，所有執行 job success、自動部署 job skipped；boundary `52198200847`、tooling `52198200868` 均 success。作者不能將退修狀態當審查核准，也不藉重跑 Actions 消除它。
 - 核對時 #2225 仍 OPEN，head `d5e5fdb95b007cbaf32e2ff598e246924c6c18be`、未合併；§9 的 v1／v2 界線與跨版診斷繼續有效，不採用未合併來源。若新基準合入 v2，須重新整合及驗證，不能沿用本版收據。
 
-**本輪驗證計畫／送審條件**：最後候選 commit 後沿 §8 原選取執行宣告兩檔、授權、governance、SiteScore release，另保留原 PG16 選取 `env -u INTAKE_TEST_DATABASE_URL MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true uv run --frozen pytest -q tests/integration/test_model_ready_materialization.py -k "inventory or fixed_snapshot or contract_reread or reinstalled_view"`。原進程 exit code／耗時／完整 SHA／命令／選取由既有 `verification_evidence` 收據保存，JUnit 保存實跑與略過數；不以 deselected／skipped 冒充通過。smoke 僅核對 §2 既有已存部署證據，不重跑環境：本輪已從 `origin/dev` 重新讀取兩份 JSON 並重算 SHA-256，計數／smoke 摘要分別仍為 `ec2befaaf343a94cbb9235718ca1c0fc7feab0ba3a0bc66f88e03b82e0c3ca71`／`18a329de9eacd889e8e825241d1a3e485453d54ff3d1d682a2a25ce5d8d2468a`，決策 0／0、停用及七月靜態標記界線未變；不稱最新 live smoke 已跑。正式送審經 `task_finalize.sh` 正常推送 PR #2192 並原子綁新完整 SHA，請 Codex 對該 SHA 一輪列完所有缺口並核對必要 CI；未完成 CI 不當通過。
+**本輪驗證計畫／送審條件**：最後候選 commit 後沿 §8 原選取執行宣告兩檔、授權、governance、SiteScore release，另保留原 PG16 選取 `offline uv run --frozen pytest -q tests/integration/test_model_ready_materialization.py -k "inventory or fixed_snapshot or contract_reread or reinstalled_view"`（`offline` 定義見 §8；第十八輪起取代只清除單一 DSN 的舊寫法）。原進程 exit code／耗時／完整 SHA／命令／選取由既有 `verification_evidence` 收據保存，JUnit 保存實跑與略過數；不以 deselected／skipped 冒充通過。smoke 僅核對 §2 既有已存部署證據，不重跑環境：本輪已從 `origin/dev` 重新讀取兩份 JSON 並重算 SHA-256，計數／smoke 摘要分別仍為 `ec2befaaf343a94cbb9235718ca1c0fc7feab0ba3a0bc66f88e03b82e0c3ca71`／`18a329de9eacd889e8e825241d1a3e485453d54ff3d1d682a2a25ce5d8d2468a`，決策 0／0、停用及七月靜態標記界線未變；不稱最新 live smoke 已跑。正式送審經 `task_finalize.sh` 正常推送 PR #2192 並原子綁新完整 SHA，請 Codex 對該 SHA 一輪列完所有缺口並核對必要 CI；未完成 CI 不當通過。
 
 ## 12. 第十二輪：回歸隔離與交接補正（Pi）
 
@@ -584,7 +611,7 @@ env -u INTAKE_TEST_DATABASE_URL MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true 
   - 同檔其他案例改由 autouse fixture 隔離，以 `monkeypatch` 還原原綁定；已移除 `reset_bound_persistence()`。以 `-p` 載入時不影響其他模組。另有一例直接驗證隔離及還原。
   - 訓練案例沿用原 `_local_learninghub_factory` 與乾淨子程序案例，未更動其攔截與 SQLite 綁定；兩個子程序測試共用同一個乾淨環境 helper。
 
-**問題 2：PG16 命令**：§8、§11 的命令都改為 `env -u INTAKE_TEST_DATABASE_URL …`，並補上 `tests/ops` 等同類選取的說明。第十五輪收據 `8bb0f87896210e4c` 只證明該次 exit 0，沒有證明當次使用哪個端點。
+**問題 2：PG16 命令**：§8、§11 的命令都改為 `env -u INTAKE_TEST_DATABASE_URL …`，並補上 `tests/ops` 等同類選取的說明。（第十八輪更正：只清除這個變數不足以隔離 libpq，且 `tests/ops` 該檔本來就不讀它；現行命令以 §8 的 `offline` 為準。）第十五輪收據 `8bb0f87896210e4c` 只證明該次 exit 0，沒有證明當次使用哪個端點。
 
 **問題 3：評分准入時點**：8a、共用清單與 §5 已分開 `enqueue` 的來源／輸入／parent／decision context 核對，與 worker 領取後的模型讀取、綁定、重驗；補上 `purge_after` 為 `NULL`、snapshot `legal_hold` 與 intake `legal_hold` 的各自語義。
 
@@ -657,3 +684,46 @@ env -u INTAKE_TEST_DATABASE_URL MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true 
 **仍未完成（外部條件）**：PG16 合格標記現值未知（門檻 200）、同批來源與資料時點證明、具名獨立標記核准、正式模型放行、首版可執行回退，以及兩租戶正式報告、決策與 governance。本輪沒有讀取任何新的真實計數，**SiteScore 維持停用**。
 
 **驗證**：commit 後對最終 SHA 重跑宣告兩檔、SiteScore release、PG16 inventory、評分准入、授權、governance 與晉升 API contract；Intake migration 的程式與測試在合併前後相同，最終 SHA 以 CI `product-db` 為準。收據 ID、實跑／略過數、退出碼、環境與 CI 記於 PR 留言，不寫入本檔以免自引用 SHA。
+
+## 18. 第十八輪：libpq 端點、plugin 的 live-mode 設定與 Gate 2 條件（Claude2）
+
+- **接手與基準**：從第十七輪退回的 `0a1dc3e9d1a543bddd3abb76fba7fe1b98bd3bd4` 接續，起始工作樹乾淨。正常 merge `origin/dev` `1159b5cddabd`（merge `06703c772`），無衝突，未 reset 或 force push。本輪改 README、`tests/conftest.py`、`tests/models/test_model_ready_receipt.py`，沒有修改產品程式。
+- **新基準的影響**：`236504cee6ea..1159b5cddabd`（#2266，加盟主管報告稽核）沒有改 SiteScore、模型或 governance 流程，但在 `live_business_journeys.py` 插入程式。本文件對該檔第 2764 行之後的引用已逐一對回同一行內容並更新；`model_ready_views.sql` 的 SHA-256 不變。
+
+**問題 1：PG16 臨時叢集仍會採用繼承的 libpq 位址**
+
+- **修改前重現**：以只在本機 loopback 監聽、收到連線就關閉的哨兵埠，執行既有的 PG16 inventory 案例，不使用憑證，也不連外。
+
+  | 繼承設定 | 修改前 | 修改後 |
+  | --- | --- | --- |
+  | `PGHOSTADDR`（加 `PGPORT`） | fixture 的第一筆管理連線就到哨兵，案例 error | 哨兵 0 次連線，案例通過 |
+  | `PGSERVICE` 指向含 `hostaddr` 的 service 檔 | 同上 | 同上 |
+
+- **修正**：`tests/conftest.py` 的 `intake_pg_server` 只在自行啟動叢集時，移除所有 `PG*` 變數，直到叢集停止、目錄刪除後才還原；啟動失敗或中途例外也會還原。明確傳入 `INTAKE_TEST_DATABASE_URL` 的路徑不變。
+- **測試**：直接執行註冊的 fixture 函式，涵蓋位址、service 檔、兩者並存加例外三種情況。每次先證明同樣的連線參數確實會到哨兵，再核對建立資料庫、inventory、CLI 子程序、刪除資料庫及清理都在暫時叢集，哨兵 0 次連線、設定還原、目錄刪除。另有兩例：啟動失敗時還原設定，以及明確 DSN 仍採用指定伺服器且不啟動叢集。
+
+**問題 2：release plugin 受外層 live-mode 設定影響**
+
+- **修改前重現**：`ODP_REQUIRE_LIVE_DATA=true` 或 `ODP_PRODUCT_MODE=production` 時，`-p` 選取都在建立 `LearningHubService` 時就被 `requires an injected durable repository` 擋下，沒有跑到放行判定。`ODP_DEPLOY_ENV` 為 `production`／`staging` 及三者並存的情況，由新測試的對照步驟證明同樣被擋。
+- **修正**：既有的 `_offline_sitescore_release_regression` 先套用同檔的 `_isolate_runtime_bindings`，再接上離線 LearningHub。只影響名稱含 `sitescore` 的案例，案例結束後還原；案例自己設定的合成 production 環境在其後生效，因此保留。
+- **測試**：五種設定各一例，先證明未隔離時會被擋，再實跑原案例的放行拒絕，並核對未選取案例的設定與服務都不變。另以乾淨子程序走正式 `-p` 命令，在三項設定並存時執行兩個 `promote` 案例與一個 CLI 案例。
+
+**同類問題（退修未列）**：把三項 live-mode 設定與 `PGHOSTADDR` 一起注入 §8 其他命令後：
+
+| 選取 | 結果 | 處理 |
+| --- | --- | --- |
+| 地理契約、governance、PG16 inventory | 13、236、48 筆全數通過 | 不受影響 |
+| 授權 | 21 筆中 11 筆失敗：稽核儲存要求正式 GCS 設定 | 測試檔不在本卡範圍，改由 §8 的 `offline` 在外層隔離 |
+| 晉升 API contract | 收集時就 error：要求正式 PostgreSQL | 同上 |
+
+兩者都是拒絕執行，沒有寫入或連外。README 的離線命令因此統一改用 `offline`，不再各自列出要清除的變數。
+
+**問題 3：Gate 2 表不完整**：§4.3 已依 `opening_outcome.py` 重寫，分列成熟標記數、三期預測配對覆蓋率、M6／M12 實際結果成熟覆蓋率、區間、P80、三期誤差與來源條件，並寫明各項分母，以及沒有成熟列時哪些項目有例外。沒有修改報表或產品契約。
+
+**反向驗證**：移除 `PG*` 隔離時，位址、service、並存與啟動失敗四例都失敗；移除 plugin 的執行環境隔離時，五種設定都失敗。
+
+**未涵蓋（交回 Supervisor）**：`tests/ops/test_assisted_listing_intake_migration.py` 的 `migration_pg_server` 自行啟動叢集，沒有 `PG*` 隔離。修正只需在該 fixture 沿用 `tests/conftest.py` 的 `_hide_inherited_libpq_settings`，但該檔不在本卡 owned paths；在修正前，請一律經 `offline` 執行。§17 所列 `modules/*/tests` 的 telemetry 缺口也仍未處理。
+
+**仍未完成（外部條件）**：PG16 合格標記現值未知（門檻 200）、同批來源與資料時點證明、具名獨立標記核准、正式模型放行、首版可執行回退，以及兩租戶正式報告、決策與 governance。#2225（head `1154098b8eb2`）仍 OPEN，合併後三處 v1 斷言須重寫。本輪沒有讀取任何新的真實計數，**SiteScore 維持停用**。
+
+**驗證**：commit 後對最終 SHA 執行 §8 全部命令。收據 ID、實跑／略過數、退出碼與 CI 記於 PR 留言，不寫入本檔以免自引用 SHA。
