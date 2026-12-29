@@ -217,7 +217,7 @@
   | `UTC` | `2026-01-01T00:00Z` | 選入 | `2026-07-20T00:00Z` | 排除 |
   | `Asia/Taipei` | `2025-12-31T16:00Z` | **漏掉** | `2026-07-19T16:00Z` | **已成熟時誤收** |
 
-  以下都以隔離 PG16 核對過，接手時要注意：
+  接手時要注意以下各項。前三項由本卡新增的隔離 PG16 案例核對；view 視窗由所列既有測試涵蓋；最後一項只讀程式，沒有查詢環境：
   - **彙總看不出來**：`temporal_min`／`temporal_max` 是日期，不受時區影響；inventory、v1 收據與 `query_sha256` 在兩種時區完全相同，筆數也可能同為 200。只有逐列內容能分辨。
   - **快照 ID 也受影響**：`dataset_snapshot_id` 雜湊的是帶時區偏移的時間文字（`product_ops/modeling/release.py:2668–2708`）。內容相同的列在 `UTC` 與 `Asia/Taipei` 連線會得到不同 ID，因此只有時區相同才能直接比對。
   - **既有契約重驗不檢查時區**：重驗另開一條連線，核對的身分欄位沒有 `TimeZone`（`storage.py:35–46`）。若時區來自資料庫預設，兩條連線一致，不會被發現。若只在讀取交易用 `SET LOCAL TIME ZONE` 改成不同偏移，固定快照讀取會被 `MODEL_READY_CONTRACT_VERIFICATION_ORIGIN_MISMATCH` 拒絕，因為 `postmaster_start_time` 的文字也隨時區改變。所以不能只在讀取端臨時改時區，必須由來源責任卡處理兩條連線的一致性。
