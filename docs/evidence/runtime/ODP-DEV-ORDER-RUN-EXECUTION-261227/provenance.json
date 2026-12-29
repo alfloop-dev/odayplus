@@ -1,0 +1,376 @@
+{
+ "data_label": "SIMULATED",
+ "read_at": "2026-12-29",
+ "note": "Read-only provenance. record = step_index for Agy transcripts, 1-based line number for Codex/Claude transcripts. sha256 is over that one JSON line without its newline. Transcripts stay on the odayplus host and are not published.",
+ "conversations": {
+  "4e7b93a6": {
+   "id": "4e7b93a6-a38c-4639-9d3a-0f2799846a4f",
+   "kind": "board worker",
+   "actor": "Antigravity2",
+   "worker_run": "antigravity2-20261227T022808Z-7aed54ba",
+   "worker_span": [
+    "2026-12-27T02:28:08Z",
+    "2026-12-27T02:56:18Z"
+   ],
+   "file": "~/.gemini2-home/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl"
+  },
+  "9ce55436": {
+   "id": "9ce55436-1148-4c68-bc00-c3a6a2f951a3",
+   "kind": "board worker",
+   "actor": "Antigravity2",
+   "worker_run": "antigravity2-20261227T054416Z-0b21f0be",
+   "worker_span": [
+    "2026-12-27T05:44:17Z",
+    "2026-12-27T05:53:14Z"
+   ],
+   "file": "same as 4e7b93a6"
+  },
+  "e6328fe8": {
+   "id": "e6328fe8-206d-4998-bddf-b16e04691eb7",
+   "kind": "board worker",
+   "actor": "Antigravity2",
+   "worker_run": "antigravity2-20261227T072157Z-ff69bf2b",
+   "worker_span": [
+    "2026-12-27T07:21:57Z",
+    "2026-12-27T07:34:21Z"
+   ],
+   "file": "same as 4e7b93a6"
+  },
+  "91fca92a": {
+   "id": "91fca92a-c4df-4a74-8738-38bb2e2476be",
+   "kind": "interactive Agy conversation",
+   "actor": "not a board worker",
+   "file": "~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript_full.jsonl"
+  },
+  "9e06a40c": {
+   "id": "9e06a40c-19ec-4f21-9105-3b011d45493c",
+   "kind": "interactive Agy conversation",
+   "actor": "not a board worker",
+   "file": "same as 91fca92a"
+  },
+  "01a277b3": {
+   "id": "01a277b3-33b4-7e12-b71b-69c39afeaa76",
+   "kind": "interactive Codex conversation",
+   "actor": "Codex",
+   "file": "~/.codex-bjoe/sessions/2026/12/15/rollout-2026-12-15T03-16-02-<id>.jsonl"
+  },
+  "ca568428": {
+   "id": "ca568428-2c75-50f8-9cb4-2c54699f684c",
+   "kind": "interactive Claude conversation",
+   "actor": "Claude",
+   "file": "~/.claude/projects/-home-lupin-claude-remote/<id>.jsonl"
+  }
+ },
+ "dispatches": [
+  {
+   "actions_run": 52045087101,
+   "steps": null,
+   "operation": "check",
+   "run_created_at": "2026-12-27T02:34:14Z",
+   "conversation": "4e7b93a6",
+   "dispatch_call": {
+    "record": 69,
+    "at": "2026-12-27T02:34:06Z",
+    "sha256": "75e356da907aa8869b83395785b6cd57e6e287f61060c3ae8d974bf2719c6604"
+   },
+   "dispatch_output_with_run_url": {
+    "record": 71,
+    "at": "2026-12-27T02:34:10Z",
+    "sha256": "39eddd4a36606cf9c7e0da1bbcce3a950fd6fa571b4c3ddf98e421e3ddb3e866"
+   },
+   "settlement_recorded_by": null
+  },
+  {
+   "actions_run": 52046734122,
+   "steps": "23",
+   "operation": "reread",
+   "run_created_at": "2026-12-27T02:50:13Z",
+   "conversation": "4e7b93a6",
+   "dispatch_call": {
+    "record": 109,
+    "at": "2026-12-27T02:50:04Z",
+    "sha256": "0029d2ed1f5d9c7084b0f133e2d286fefd9e83e58f6010e191ad7e26bd2a2bab"
+   },
+   "dispatch_output_with_run_url": {
+    "record": 111,
+    "at": "2026-12-27T02:50:09Z",
+    "sha256": "550445dbb55f278f48aae86c03695d9e45848a6615b4d8739a90dc5fdc038b64"
+   },
+   "settlement_recorded_by": "Antigravity2"
+  },
+  {
+   "actions_run": 52059073485,
+   "steps": null,
+   "operation": "check",
+   "run_created_at": "2026-12-27T04:50:49Z",
+   "conversation": "01a277b3",
+   "dispatch_call": {
+    "record": 1786,
+    "at": "2026-12-27T04:50:38.522Z",
+    "sha256": "d50b9db82cbab6d2501c293bfbcf8ac27d313a41e0390ad934f26b6439fd53b5"
+   },
+   "dispatch_output_with_run_url": {
+    "record": 1792,
+    "at": "2026-12-27T04:50:50.308Z",
+    "sha256": "dd4b7acef84ed91f5d1c0ba2f8ee5787715c6db4b04f6e25a6c67226ed5ab727"
+   },
+   "settlement_recorded_by": null
+  },
+  {
+   "actions_run": 52065075871,
+   "steps": "24",
+   "operation": "reread",
+   "run_created_at": "2026-12-27T05:50:32Z",
+   "conversation": "9ce55436",
+   "dispatch_call": {
+    "record": 69,
+    "at": "2026-12-27T05:50:20Z",
+    "sha256": "4ae9bb7eccff49a907aec0a4e1d453e473f848f83a9df298f50377a9de94211c"
+   },
+   "dispatch_output_with_run_url": {
+    "record": 71,
+    "at": "2026-12-27T05:50:25Z",
+    "sha256": "7da10dc15fffef0deb568a356c26acdbcc0922af1131f66470a4d78d69a474dc"
+   },
+   "settlement_recorded_by": "Antigravity2"
+  },
+  {
+   "actions_run": 52075386737,
+   "steps": "25-32",
+   "operation": "reread",
+   "run_created_at": "2026-12-27T07:30:42Z",
+   "conversation": "e6328fe8",
+   "dispatch_call": {
+    "record": 68,
+    "at": "2026-12-27T07:30:21Z",
+    "sha256": "06a968f3252beea75c37197dda801ff45de223c8f78419b4e3b46652fbd762de"
+   },
+   "dispatch_output_with_run_url": {
+    "record": 69,
+    "at": "2026-12-27T07:30:33Z",
+    "sha256": "45283bea7ad6f69d5823424eb3e92c359fd306d3b9bda1a686d332dfc11bb73d"
+   },
+   "settlement_recorded_by": "Antigravity2"
+  },
+  {
+   "actions_run": 52149214353,
+   "steps": "33",
+   "operation": "reread",
+   "run_created_at": "2026-12-27T18:02:04Z",
+   "conversation": "91fca92a",
+   "dispatch_call": {
+    "record": 407,
+    "at": "2026-12-27T18:01:43Z",
+    "sha256": "a0325209ac1e54b678e2cfc994fbf633e3a8cafbe9e67b17d7d8a426d9851f92"
+   },
+   "dispatch_output_with_run_url": {
+    "record": 409,
+    "at": "2026-12-27T18:01:52Z",
+    "sha256": "2f550a982453859182e8552893cde7fcb93018dda5149235e62b2c885d2fa53c"
+   },
+   "settlement_recorded_by": "Antigravity"
+  },
+  {
+   "actions_run": 52154429359,
+   "steps": "34-52",
+   "operation": "reread",
+   "run_created_at": "2026-12-27T18:44:18Z",
+   "conversation": "9e06a40c",
+   "dispatch_call": {
+    "record": 617,
+    "at": "2026-12-27T18:43:53Z",
+    "sha256": "e5d0d14d8088b93f657b4574d78a32524637a463718ed4acfa0ab275eead0b52"
+   },
+   "dispatch_output_with_run_url": {
+    "record": 621,
+    "at": "2026-12-27T18:44:19Z",
+    "sha256": "0207d2f2616844aa13db78823aea24d94b50eef5e04bd7a567e0f6b6f98c2a6f"
+   },
+   "settlement_recorded_by": "Antigravity"
+  },
+  {
+   "actions_run": 52176440821,
+   "steps": "53",
+   "operation": "reread",
+   "run_created_at": "2026-12-27T21:47:52Z",
+   "conversation": "9e06a40c",
+   "dispatch_call": {
+    "record": 642,
+    "at": "2026-12-27T21:47:28Z",
+    "sha256": "9778ad52a79e6ad1076306cfb95da01fdc7ba63d1b8caf76371ff68e79dd18e0"
+   },
+   "dispatch_output_with_run_url": {
+    "record": 646,
+    "at": "2026-12-27T21:47:53Z",
+    "sha256": "825f46773c4c016b54f8171ff314668495a29a6c51666abf1e62f1be4d3e7254"
+   },
+   "settlement_recorded_by": "Antigravity"
+  },
+  {
+   "actions_run": 52178005892,
+   "steps": "54",
+   "operation": "reread",
+   "run_created_at": "2026-12-27T22:01:25Z",
+   "conversation": "9e06a40c",
+   "dispatch_call": {
+    "record": 653,
+    "at": "2026-12-27T22:01:02Z",
+    "sha256": "7f8352cba2b5f190b49d6b536473270bb88c59bebf82b415b0799c217e477ee5"
+   },
+   "dispatch_output_with_run_url": {
+    "record": 657,
+    "at": "2026-12-27T22:01:25Z",
+    "sha256": "02c71a441a948b9c22108d1d38190b1e94827da9174d81b2653a5f31ad796089"
+   },
+   "settlement_recorded_by": "Antigravity"
+  },
+  {
+   "actions_run": 52179488284,
+   "steps": "55-57",
+   "operation": "reread",
+   "run_created_at": "2026-12-27T22:13:26Z",
+   "conversation": "9e06a40c",
+   "dispatch_call": {
+    "record": 671,
+    "at": "2026-12-27T22:13:03Z",
+    "sha256": "d93db1def977f0dc311ce701eb222b19e6b20826b531e65801e81591d0cbe23e"
+   },
+   "dispatch_output_with_run_url": {
+    "record": 675,
+    "at": "2026-12-27T22:13:26Z",
+    "sha256": "fcaae2068387e13956b896180ef8f85445aacc9a1fa5d4b5930c09ff61a5eecb"
+   },
+   "settlement_recorded_by": "Antigravity"
+  },
+  {
+   "actions_run": 52187437923,
+   "steps": null,
+   "operation": "check",
+   "run_created_at": "2026-12-27T23:21:44Z",
+   "conversation": "9e06a40c",
+   "dispatch_call": {
+    "record": 688,
+    "at": "2026-12-27T23:21:23Z",
+    "sha256": "7545b8935fc0225de5203a3299f49d774fa22c701aa8c6c284d04e53d5ce22ca"
+   },
+   "dispatch_output_with_run_url": {
+    "record": 692,
+    "at": "2026-12-27T23:21:44Z",
+    "sha256": "4cf449f6bd22be5ee5c9fdedae41c4e1e4bce9c93ac693c1587e4467065ed148"
+   },
+   "settlement_recorded_by": null
+  }
+ ],
+ "stop_tag": {
+  "ref": "refs/tags/seed-dev-orders-reread-stop",
+  "target": "6141dc09a9b758f7840e0c635aa567a7a59ed7d6",
+  "created": {
+   "at": "2026-12-26T21:52:15Z or shortly before",
+   "conversation": "ca568428",
+   "call": {
+    "record": 611,
+    "at": "2026-12-26T21:52:10.262Z",
+    "sha256": "196e46873b19717052ed9b168f13e08161cf0f4db014637037928a8a3032c890"
+   },
+   "output": {
+    "record": 612,
+    "at": "2026-12-26T21:52:15.412Z",
+    "sha256": "079b0bd52cce42c704e83b96d77b617f48f9126c86df676d784be9e27df904cf"
+   }
+  },
+  "deleted": {
+   "at": "2026-12-27T02:34:12Z",
+   "conversation": "4e7b93a6",
+   "call": {
+    "record": 69,
+    "at": "2026-12-27T02:34:06Z",
+    "sha256": "75e356da907aa8869b83395785b6cd57e6e287f61060c3ae8d974bf2719c6604"
+   },
+   "output": {
+    "record": 71,
+    "at": "2026-12-27T02:34:10Z",
+    "sha256": "39eddd4a36606cf9c7e0da1bbcce3a950fd6fa571b4c3ddf98e421e3ddb3e866"
+   },
+   "github_activity_id": 56882441783
+  },
+  "recreated": null,
+  "present_on_2026-12-29": false
+ },
+ "batch_34_52": {
+  "plan_first_seen": {
+   "record": 524,
+   "at": "2026-12-26T13:05:39Z",
+   "sha256": "0f98f41ad1cabb0272585e7f8601818fe16fa72a8e8093c8a123933da895b5f8"
+  },
+  "plan_executed": {
+   "record": 596,
+   "at": "2026-12-27T18:02:19Z",
+   "sha256": "b398aa94ef57fa469b952e38df88343be507535504e9c668981f7520a6886f62"
+  },
+  "dispatch": {
+   "record": 617,
+   "at": "2026-12-27T18:43:53Z",
+   "sha256": "e5d0d14d8088b93f657b4574d78a32524637a463718ed4acfa0ab275eead0b52"
+  },
+  "proposal_shown_to_user_before_second_approval": {
+   "record": 586,
+   "at": "2026-12-26T21:44:49.526Z",
+   "sha256": "3c2a3a5ec80132d065e051f57ad800bce1cb653568c6c49cdc7de0a4774ec818"
+  },
+  "question": {
+   "record": 593,
+   "at": "2026-12-26T21:50:18.125Z",
+   "sha256": "b28b6520d3011c7c81bdda41f1045a4f04e3e1ab00405a288f8ed56384f2e079"
+  },
+  "reply": {
+   "record": 597,
+   "at": "2026-12-26T21:50:48.959Z",
+   "sha256": "83abf88e7f12da90c821e73c9fd85ed6ab0438b5a3965c59bf3db1a6bc65ca99"
+  },
+  "explicit_consent_to_merge_the_two_card_batches": null
+ },
+ "first_approval": {
+  "question": {
+   "record": 289,
+   "at": "2026-12-26T03:51:55Z",
+   "sha256": "63db647554a5e95960a42904b493e38ba42357dd485f991f704ee321bb3c16eb"
+  },
+  "reply": {
+   "record": 290,
+   "at": "2026-12-26T03:58:05Z",
+   "sha256": "cebf97768165166e5d47c9155c633d3818cbeee915f6b6e5b6e6cabc4bbdc62f"
+  }
+ },
+ "resume_after_app_restart": {
+  "record": 577,
+  "at": "2026-12-27T18:00:52Z",
+  "sha256": "e50447f169fd1cc321d77b6f2b1086b9734fb8f94e895ddb9c26ed1e30d44921"
+ },
+ "planned_vs_actual_rows": {
+  "basis": "START step orders equals processed_count in all 35 steps; estimated_rows in reread-plan.json is an estimate",
+  "differences": {
+   "23": [
+    3757,
+    3902
+   ],
+   "24": [
+    2986,
+    3131
+   ],
+   "52": [
+    262,
+    256
+   ],
+   "54": [
+    291,
+    293
+   ]
+  }
+ },
+ "daily_feed_52043040576": {
+  "attempt": 1,
+  "window": "2026-12-26__2026-12-27",
+  "processed_count": 44,
+  "log_sha256": "212c2b7253503b91539ac1f84e21235f9dc2dcbd27e0980144e798f4f01bfa88"
+ }
+}
