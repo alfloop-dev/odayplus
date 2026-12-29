@@ -19,14 +19,19 @@ operation: its SQL is not repeated in the parent's totals. Only Cursor.execute i
 wrapped, so BEGIN/COMMIT/ROLLBACK appear solely as unattributed operation time.
 execute_ms includes driver/network/server time, NOT just server CPU.
 Wait sampling is not a duration estimate: sampled_no_lock means only that some
-fully contained samples saw no Lock; it never proves zero lock time. Missing,
-failed, partial-visibility and out-of-interval samples remain unknown. If the
-sampler misses its stop deadline, sampler.stopped is false and EVERY wait in that
-test is unknown; SQL, stage and root-budget timing do not depend on the sampler and
-are kept. injected_ms is nonzero only for a delay really performed; any other gap
-before execute, such as host preemption, belongs to observer_ms. SQL still running
-or interrupted at the receipt has null times and counts as incomplete_sql_count.
-Query and
+fully contained samples saw an active backend on the same confirmed cluster and
+database with no Lock and no overlapping execute on that PID; it never proves
+zero lock time. Non-active states (including idle/ClientRead), ambiguous or
+overlapping executes on the same PID, cross-source or unconfirmed sources,
+missing, failed, partial-visibility and out-of-interval samples remain unknown.
+If the sampler misses its stop deadline, sampler.stopped is false and EVERY wait
+in that test is unknown; SQL, stage and root-budget timing do not depend on the
+sampler and are kept. execute_end_ms is recorded immediately when the original
+Cursor.execute returns or raises; error classification time is attributed to
+observer_ms so post-return samples cannot be absorbed. injected_ms is nonzero
+only for a delay really performed; any other gap before execute, such as host
+preemption, belongs to observer_ms. SQL still running or interrupted at the
+receipt has null times and counts as incomplete_sql_count. Query and
 sampler overhead are reported; this probe perturbs timing and is not an SLO gate.
 Use sampler=off at 0ms and an unloaded run to bound that perturbation.
 
@@ -38,6 +43,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -54,17 +60,50 @@ import pytest
 
 def error_category(error):
     """Do not stringify errors: PostgreSQL messages can contain bound data."""
-    state = getattr(error, "sqlstate", None)
+    try:
+        state = getattr(error, "sqlstate", None)
+    except Exception:
+        state = None
     return {"class": type(error).__name__,
         "sqlstate": state if isinstance(state, str) and re.fullmatch(r"[0-9A-Z]{5}", state) else None}
 
 
-def wait_observation(query, trusted=True):
+def connection_source(connection):
+    """Return ((normalized_host, port), dbname) for same-source matching, or None.
+
+    Values stay internal and are never serialized into probe receipts.
+    """
+    try:
+        info = connection.info
+        raw_host = getattr(info, "hostaddr", None) or getattr(info, "host", None)
+        port = getattr(info, "port", None)
+        dbname = getattr(info, "dbname", None)
+    except Exception:
+        return None
+    if not isinstance(raw_host, str) or not raw_host:
+        return None
+    host = os.path.realpath(raw_host) if raw_host.startswith("/") else raw_host.lower()
+    if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
+        return None
+    if not isinstance(dbname, str) or not dbname:
+        return None
+    return ((host, port), dbname)
+
+
+def wait_observation(query, trusted=True, peer_intervals=()):
     # A sampler query is not instantaneous. Only associate its entire envelope
-    # with the SAME backend's SAME execute interval, never an adjacent sleep/SQL.
-    samples = [s for s in query.pop("_samples") if query["execute_end_ms"] is not None
-        and query["execute_start_ms"] <= s["start_ms"] <= s["end_ms"] <= query["execute_end_ms"]]
-    known = [s for s in samples if trusted and s["category"] != "unknown"]
+    # with the SAME confirmed backend's UNIQUE execute interval, never an
+    # adjacent sleep/SQL or an overlapping execute on the same PID.
+    q_start = query["execute_start_ms"]
+    q_end = query["execute_end_ms"]
+    samples = [s for s in query.pop("_samples") if q_start is not None and q_end is not None
+        and q_start <= s["start_ms"] <= s["end_ms"] <= q_end]
+
+    def is_unique(sample):
+        s_start, s_end = sample["start_ms"], sample["end_ms"]
+        return not any(o_start <= s_end and s_start <= o_end for o_start, o_end in peer_intervals)
+
+    known = [s for s in samples if trusted and s["category"] != "unknown" and is_unique(s)]
     counts = Counter(s["category"] for s in known)
     status = ("sampled_lock" if counts["Lock"] else
         "sampled_no_lock" if known and len(known) == len(samples) else "unknown")
@@ -84,6 +123,8 @@ class TimingProbe:
         self.operation = ContextVar("parser_timing_operation", default=None)
         self.stages = ContextVar("parser_timing_stages", default=())
         self.phase = "setup"
+        self._operation_ids = itertools.count(1)
+        self._pending_ids = itertools.count(1)
         self.operations = []
         self.budget_observations = {}
         self.connections = {}
@@ -106,30 +147,43 @@ class TimingProbe:
     @contextmanager
     def observe(self, kind):
         parent = self.operation.get()
-        operation = {"id": len(self.operations) + 1, "kind": kind, "phase": self.phase,
-            "parent": parent["id"] if parent else None, "start_ms": self.now(), "end_ms": None,
-            "queries": [], "stages": [], "_budgets": [], "error": None,
-            "parser_enqueue_attempted": False, "parser_enqueue_completed": False}
-        self.operations.append(operation)
+        started = self.now()
+        with self.lock:
+            operation = {"id": next(self._operation_ids), "kind": kind, "phase": self.phase,
+                "parent": parent["id"] if parent else None, "start_ms": started, "end_ms": None,
+                "queries": [], "stages": [], "_budgets": [], "error": None,
+                "parser_enqueue_attempted": False, "parser_enqueue_completed": False}
+            self.operations.append(operation)
         token = self.operation.set(operation)
         stage_token = self.stages.set(())
+        end_ms = None
+        caught = None
         try:
             yield operation
+            end_ms = self.now()
         except BaseException as error:
-            operation["error"] = error_category(error)
+            end_ms = self.now()
+            caught = error
             raise
         finally:
-            operation["end_ms"] = self.now()
-            operation["root_remaining_end_ms"] = self.remaining(operation)
-            operation["budgets"] = [{"class": type(b).__name__,
-                **self.budget_observations[b],
-                "monotonic_deadline_ms": (b._monotonic_deadline - self.origin) * 1000,
-                "sql_deadline_shortened_ms": (
-                    self.budget_observations[b]["_initial_sql_deadline"] - b.deadline
-                ).total_seconds() * 1000 if hasattr(b, "deadline") else None}
-                for b in operation.pop("_budgets")]
-            for budget in operation["budgets"]:
-                budget.pop("_initial_sql_deadline")
+            if end_ms is None:
+                end_ms = self.now()
+            error_info = error_category(caught) if caught is not None else None
+            with self.lock:
+                remaining_end = self.remaining(operation)
+                budgets = [{"class": type(b).__name__,
+                    **self.budget_observations[b],
+                    "monotonic_deadline_ms": (b._monotonic_deadline - self.origin) * 1000,
+                    "sql_deadline_shortened_ms": (
+                        self.budget_observations[b]["_initial_sql_deadline"] - b.deadline
+                    ).total_seconds() * 1000 if hasattr(b, "deadline") else None}
+                    for b in operation.pop("_budgets")]
+                for budget in budgets:
+                    budget.pop("_initial_sql_deadline")
+                operation["error"] = error_info
+                operation["end_ms"] = end_ms
+                operation["root_remaining_end_ms"] = remaining_end
+                operation["budgets"] = budgets
             self.operation.reset(token)
             self.stages.reset(stage_token)
 
@@ -139,42 +193,58 @@ class TimingProbe:
             return perform(cursor, statement, *args, **kwargs)
         started = self.now()
         connection = cursor.connection
+        text = statement if isinstance(statement, str) else ""
+        stage_id = self.stages.get()[-1] if self.stages.get() else None
         with self.lock:
             # Retain the object until finalization so object IDs cannot be reused.
             alias = self.connections.setdefault(connection, len(self.connections) + 1)
-        text = statement if isinstance(statement, str) else ""
-        query = {"id": len(operation["queries"]) + 1, "connection": alias,
-            "stage": self.stages.get()[-1] if self.stages.get() else None,
-            "category": "deadline" if "WITH observed AS MATERIALIZED" in text else "other",
-            "start_ms": started, "injection_start_ms": None, "injection_end_ms": None,
-            "injected_ms": 0.0, "execute_start_ms": None, "execute_end_ms": None,
-            "execute_ms": None, "observer_ms": None, "end_ms": None, "error": None, "_samples": []}
-        operation["queries"].append(query)
-        key = (operation["id"], query["id"])
+            query_id = len(operation["queries"]) + 1
+            pending_key = next(self._pending_ids)
+            query = {"id": query_id, "connection": alias, "stage": stage_id,
+                "category": "deadline" if "WITH observed AS MATERIALIZED" in text else "other",
+                "start_ms": started, "injection_start_ms": None, "injection_end_ms": None,
+                "injected_ms": 0.0, "execute_start_ms": None, "execute_end_ms": None,
+                "execute_ms": None, "observer_ms": None, "end_ms": None, "error": None,
+                "_samples": [], "_source": None, "_backend_pid": None}
+            operation["queries"].append(query)
         if self.delay_ms and operation["phase"] == "call":
             query["injection_start_ms"] = self.now()
             time.sleep(self.delay_ms / 1000)
             query["injection_end_ms"] = self.now()
             query["injected_ms"] = query["injection_end_ms"] - query["injection_start_ms"]
         try:
-            backend = connection.info.backend_pid
+            raw_backend = connection.info.backend_pid
         except Exception:
-            backend = None  # closed: only the product's own execute may raise
+            raw_backend = None  # closed: only the product's own execute may raise
+        backend = (raw_backend if isinstance(raw_backend, int)
+            and not isinstance(raw_backend, bool) and raw_backend > 0 else None)
+        source = connection_source(connection) if backend is not None else None
         # Publish only the actual execute interval, after the injected delay.
-        if backend is not None:
-            with self.lock:
-                self.pending[key] = (backend, query)
+        with self.lock:
+            query["_backend_pid"] = backend
+            query["_source"] = source
+            if backend is not None:
+                self.pending[pending_key] = (source, backend, query)
         query["execute_start_ms"] = self.now()
+        execute_end = None
+        caught = None
         try:
-            return perform(cursor, statement, *args, **kwargs)
+            result = perform(cursor, statement, *args, **kwargs)
+            execute_end = self.now()
+            return result
         except BaseException as error:
-            query["error"] = error_category(error)
+            execute_end = self.now()
+            caught = error
             raise
         finally:
-            query["execute_end_ms"] = self.now()
+            if execute_end is None:
+                execute_end = self.now()
             with self.lock:
-                self.pending.pop(key, None)
-            query["execute_ms"] = query["execute_end_ms"] - query["execute_start_ms"]
+                query["execute_end_ms"] = execute_end
+                self.pending.pop(pending_key, None)
+            if caught is not None:
+                query["error"] = error_category(caught)
+            query["execute_ms"] = execute_end - query["execute_start_ms"]
             ended = self.now()
             query["observer_ms"] = max(0, ended - started - query["injected_ms"] - query["execute_ms"])
             query["end_ms"] = ended  # last: marks a complete query for receipt()
@@ -192,15 +262,38 @@ class TimingProbe:
             self.monitor["attempts"] += 1
         start = self.now()
         categories, failure = {}, None
+        sampler_source = None if self.sampler == "fail" else connection_source(connection)
+        sampler_cluster = sampler_source[0] if sampler_source is not None else None
+        potential_pid_counts = Counter(
+            pid for source, pid, _ in pending
+            if pid is not None and sampler_cluster is not None
+            and (source is None or source[0] == sampler_cluster)
+        )
+        target_pids = sorted({
+            pid for source, pid, _ in pending
+            if pid is not None and sampler_cluster is not None
+            and source is not None and source[0] == sampler_cluster
+            and potential_pid_counts[pid] == 1
+        })
         try:
             if self.sampler == "fail":
                 raise RuntimeError("synthetic sampling failure")
-            rows = connection.execute("SELECT pid,state,wait_event_type FROM pg_stat_activity "
-                "WHERE pid=ANY(%s)", (list({pid for pid, _ in pending}),)).fetchall()
-            allowed = {"Lock", "LWLock", "IO", "Client", "IPC", "Timeout", "Activity", "Extension", "BufferPin"}
-            for pid, state, event in rows:
-                categories[pid] = (event if event in allowed else
-                    "no_wait_observed" if state == "active" and event is None else "unknown")
+            if target_pids:
+                rows = connection.execute(
+                    "SELECT pid,datname,state,wait_event_type FROM pg_stat_activity "
+                    "WHERE pid=ANY(%s)", (target_pids,),
+                ).fetchall()
+                row_counts = Counter(pid for pid, *_ in rows)
+                allowed = {"Lock", "LWLock", "IO", "Client", "IPC", "Timeout", "Activity", "Extension", "BufferPin"}
+                for pid, datname, state, event in rows:
+                    if row_counts[pid] != 1:
+                        continue
+                    if state == "active":
+                        category = (event if event in allowed else
+                            "no_wait_observed" if event is None else "unknown")
+                    else:
+                        category = "unknown"
+                    categories[pid] = (datname, category)
         except Exception as error:
             failure = error_category(error)
         end = self.now()
@@ -210,9 +303,14 @@ class TimingProbe:
             if failure:
                 self.record_sampler_error(failure)
             self.monitor["query_ms"] += end - start
-            for pid, query in pending:
+            for source, pid, query in pending:
+                category = "unknown"
+                if (failure is None and sampler_cluster is not None and source is not None
+                        and source[0] == sampler_cluster and potential_pid_counts[pid] == 1
+                        and pid in categories and categories[pid][0] == source[1]):
+                    category = categories[pid][1]
                 query["_samples"].append({"start_ms": start, "end_ms": end,
-                    "category": categories.get(pid, "unknown")})
+                    "category": category})
 
     def start_sampler(self):
         if self.sampler == "off":
@@ -252,19 +350,31 @@ class TimingProbe:
             if operation is None:
                 return perform(*args, **kwargs)
             parents = self.stages.get()
-            stage = {"id": len(operation["stages"]) + 1, "name": label,
-                "parent": parents[-1] if parents else None, "start_ms": self.now(), "end_ms": None,
-                "root_remaining_start_ms": self.remaining(operation), "error": None}
-            operation["stages"].append(stage)
+            started = self.now()
+            with self.lock:
+                stage = {"id": len(operation["stages"]) + 1, "name": label,
+                    "parent": parents[-1] if parents else None, "start_ms": started, "end_ms": None,
+                    "root_remaining_start_ms": self.remaining(operation), "error": None}
+                operation["stages"].append(stage)
             token = self.stages.set((*parents, stage["id"]))
+            end_ms = None
+            caught = None
             try:
-                return perform(*args, **kwargs)
+                result = perform(*args, **kwargs)
+                end_ms = self.now()
+                return result
             except BaseException as error:
-                stage["error"] = error_category(error)
+                end_ms = self.now()
+                caught = error
                 raise
             finally:
-                stage["end_ms"] = self.now()
-                stage["root_remaining_end_ms"] = self.remaining(operation)
+                if end_ms is None:
+                    end_ms = self.now()
+                error_info = error_category(caught) if caught is not None else None
+                with self.lock:
+                    stage["error"] = error_info
+                    stage["end_ms"] = end_ms
+                    stage["root_remaining_end_ms"] = self.remaining(operation)
                 self.stages.reset(token)
         self.patch.setattr(cls, name, timed)
 
@@ -300,11 +410,13 @@ class TimingProbe:
             finally:
                 operation = self.operation.get()
                 if operation is not None and hasattr(budget, "_monotonic_deadline"):
-                    operation["_budgets"].append(budget)
-                    self.budget_observations[budget] = {"init_start_ms": start,
-                        "init_end_ms": self.now(),
-                        "initial_monotonic_deadline_ms": (budget._monotonic_deadline - self.origin) * 1000,
-                        "_initial_sql_deadline": getattr(budget, "deadline", None)}
+                    init_end = self.now()
+                    with self.lock:
+                        operation["_budgets"].append(budget)
+                        self.budget_observations[budget] = {"init_start_ms": start,
+                            "init_end_ms": init_end,
+                            "initial_monotonic_deadline_ms": (budget._monotonic_deadline - self.origin) * 1000,
+                            "_initial_sql_deadline": getattr(budget, "deadline", None)}
         self.patch.setattr(NativeIntakeCommandBudget, "__init__", budget_init)
 
         for cls, name in ((NativeParserAdmissionPrerequisites, "verify"),
@@ -365,10 +477,29 @@ class TimingProbe:
             operations = [{**operation, "stages": [dict(s) for s in operation["stages"]],
                 "queries": [{**q, "_samples": list(q["_samples"])} for q in operation["queries"]]}
                 for operation in self.operations]
+        indexed = []
+        for operation in operations:
+            for query in operation["queries"]:
+                if query["execute_start_ms"] is not None and query["_backend_pid"] is not None:
+                    cluster = query["_source"][0] if query["_source"] is not None else None
+                    end = math.inf if query["execute_end_ms"] is None else query["execute_end_ms"]
+                    indexed.append((id(query), cluster, query["_backend_pid"], query["execute_start_ms"], end))
         for operation in operations:
             operation.pop("_budgets", None)  # present only while the operation is unfinished
             for query in operation["queries"]:
-                query["wait"] = wait_observation(query, trusted=sampler["stopped"])
+                q_id = id(query)
+                q_source = query.pop("_source", None)
+                q_pid = query.pop("_backend_pid", None)
+                q_cluster = q_source[0] if q_source is not None else None
+                if q_pid is None:
+                    peers = ()
+                else:
+                    peers = tuple(
+                        (o_start, o_end) for o_id, o_cluster, o_pid, o_start, o_end in indexed
+                        if o_id != q_id and o_pid == q_pid
+                        and (o_cluster == q_cluster or o_cluster is None or q_cluster is None)
+                    )
+                query["wait"] = wait_observation(query, trusted=sampler["stopped"], peer_intervals=peers)
             for stage in [operation, *operation["stages"]]:
                 end = math.inf if stage["end_ms"] is None else stage["end_ms"]
                 started = [q for q in operation["queries"] if stage["start_ms"] <= q["start_ms"] <= end]
@@ -427,13 +558,16 @@ class TimingPlugin:
             self.probe = None
 
     def pytest_runtest_setup(self):
-        self.probe.phase = "setup"
+        if self.probe is not None:
+            self.probe.phase = "setup"
 
     def pytest_runtest_call(self):
-        self.probe.phase = "call"
+        if self.probe is not None:
+            self.probe.phase = "call"
 
     def pytest_runtest_teardown(self):
-        self.probe.phase = "teardown"
+        if self.probe is not None:
+            self.probe.phase = "teardown"
 
     def pytest_runtest_logreport(self, report):
         self.counts[report.when + ":" + report.outcome] += 1
