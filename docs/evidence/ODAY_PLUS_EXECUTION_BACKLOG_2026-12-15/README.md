@@ -2,7 +2,7 @@
 
 **2026-12-27（Asia/Taipei）**　[本次複查](progress-review-2026-12-27.md) · [36 張工作卡](#cards) · [六條旅程](#journeys) · [16 個來源](#sources) · [JSON 索引](work-items.json)
 
-**[執行讀回與待核准事項](execution-readback-2026-12-27.md)**　Dev 訂單已完成 1–23 步。Forecast 的 2,957 筆候選缺少信心量測，快照未建立。六條旅程與獨立主機尚未完成實機驗收。原查核快照之後的變動以[執行紀錄](verification/execution-readback-2026-12-27.json)為準。
+**[12 月 29 日執行讀回](execution-readback-2026-12-29.md)**　Dev 訂單已完成第 1–57 步，第 58 步工具已合入，待原卡交付最終證明。模擬訂單 5,742 筆已逐筆核對，2,957 筆預測候選缺信心量測。六組正式旅程及獨立主機仍未准入。[驗證摘要](verification/execution-readback-2026-12-29.json) · [12 月 27 日讀回](execution-readback-2026-12-27.md)
 
 目前先驗模擬營業資料、真實外部來源及獨立 Collector。**已合併的程式沿原入口驗收**，實際營運資料與商用品質留在 W26。原清理 [#1963](https://github.com/alfloop-dev/odayplus/pull/1963) 已合併，W27 不再派工。
 
@@ -15,10 +15,10 @@
 
 ## 1. 閱讀與派工方式
 
-- 本輪逐卡核對 [ODay Plus dev bf683659d769](https://github.com/alfloop-dev/odayplus/tree/bf683659d769fc63d1bff33f550f8a67aa63e330) 與 [Data Platform dev 52c5378c3fa4](https://github.com/alfloop-dev/oday-data-platform/tree/52c5378c3fa465fbbd5fc52a1c164675078261e9)。PR 狀態以[查核快照](verification/progress-snapshot-2026-12-27.json)為準，接手前再比對現役任務與最新提交。
+- 12 月 27 日原盤點逐卡核對 [ODay Plus dev bf683659d769](https://github.com/alfloop-dev/odayplus/tree/bf683659d769fc63d1bff33f550f8a67aa63e330) 與 [Data Platform dev 52c5378c3fa4](https://github.com/alfloop-dev/oday-data-platform/tree/52c5378c3fa465fbbd5fc52a1c164675078261e9)。PR 狀態以[查核快照](verification/progress-snapshot-2026-12-27.json)為準，接手前再比對現役任務與最新提交。
 - `canonical_task_id` 指向既有任務。關聯編號可追查前次交付或在審工作，空值先查原負責人。索引沒有自動派工、改動看板、指定人選或批准結案。
 - 檔案與測試供追查責任。共用入口由原負責人依序整合。Collector 四卡的可改範圍沿用 [DPF 任務定義](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json)，另列唯讀參考。
-- 卡片的依賴只表示整合所需輸入。先交可讀版本，再驗下游結果。每張卡的驗證命令供接手者重現，本輪執行的是[文件檢查](verification/progress-document-checks-2026-12-27.json)。
+- 卡片的依賴只表示整合所需輸入。先交可讀版本，再驗下游結果。每張卡的驗證命令供接手者重現，[原文件檢查](verification/progress-document-checks-2026-12-27.json) 的雜湊適用於[12 月 27 日提交](https://github.com/alfloop-dev/odayplus/tree/6f0021736c0d5abb6d76e67b5d2180fab3133225/docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/)。本次增補 W01、W02、W20、W21、W25、W32，其餘卡片保留原查核日期。
 
 ### 1.1 原始清理查核基準（保留歷史）
 
@@ -88,13 +88,13 @@
 
 ### W01｜統一模擬資料批次與交接分母
 
-**核對資料**　P0 ／ 資料工程 / ML 整合 ／ 2026-12-27 ／ `ODP-SIM-DATA-UNIFIED-001`
+**核對資料**　P0 ／ 資料工程 / ML 整合 ／ 2026-12-29 UTC ／ `ODP-SIM-DATA-UNIFIED-001`
 
 **關聯任務**　`ODP-SIM-COHORT-RECONCILIATION-AMENDMENT-261221`、`ODP-DEV-ORDER-RUN-EXECUTION-261227`、`ODP-DEV-ORDER-DAY-RECOVERY-261227`、`ODP-DEV-SEED-TRAIN-ORIGIN-261227`
 
-**已核對**　#2015 已沿 sim-unified-v1 補跨模組對帳，分開 10 店交易、360 店僅開店資料及每模型 3 列的隔離測試。#2194 記錄重讀核准。
+**已核對**　#2015 已沿 sim-unified-v1 補跨模組對帳，分開 10 店交易、360 店僅開店資料及每模型 3 列的隔離測試。#2194 記錄重讀核准。 作業 52187437923 確認當時 1–57 步完成，145 筆來源無缺漏及內容差異。
 
-**待辦範圍**　Dev 唯讀收據 52059073485 確認已完成第 1–23 步。原卡接續第 24 步前須再核對執行中作業、核准、停止條件及下一步。第 24–58 步尚缺同批完成收據。
+**待辦範圍**　工具 #2269 已合入 seed，離線檢查成功。#2261 原卡登錄使用者接受 33–57 步偏差及同意單獨執行第 58 步。按原看板等待 Orchestrator 處理退回事件 v47，由指派的 worker 確認沒有其他載入並先唯讀核對，再按核准範圍派出第 58 步，核對執行結果和最後唯讀收據。
 
 **既有入口與保存責任**　既有 simulated_history_readback.py → backfill.py → DataPlaneRunner → canonical / model-ready，沿原 manifest 傳遞版本。
 
@@ -128,19 +128,19 @@
 
 **入口與退役條件**　同一生成器與回填入口。W01 先交資料版本，跨模組輸出在各消費卡核對，避免相互等待。
 
-**查核與歷史依據**　[simulated_history_readback.py @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py) · [#2015](https://github.com/alfloop-dev/odayplus/pull/2015) · [#2058](https://github.com/alfloop-dev/odayplus/pull/2058) · [#2070](https://github.com/alfloop-dev/odayplus/pull/2070) · [#2194](https://github.com/alfloop-dev/odayplus/pull/2194) · [#2195](https://github.com/alfloop-dev/odayplus/pull/2195) · [#2196](https://github.com/alfloop-dev/odayplus/pull/2196) · [DPF #94](https://github.com/alfloop-dev/oday-data-platform/pull/94) · [DPF #96](https://github.com/alfloop-dev/oday-data-platform/pull/96) · [approval-record.md @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md) · [#1932](https://github.com/alfloop-dev/odayplus/pull/1932) · [#1943](https://github.com/alfloop-dev/odayplus/pull/1943) · [#1960 討論](https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611) · [#1958 討論](https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902) · [simulated_history_readback.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py) · [第 23 步](https://github.com/alfloop-dev/odayplus/actions/runs/52046734122) · [唯讀重查](https://github.com/alfloop-dev/odayplus/actions/runs/52059073485)
+**查核與歷史依據**　[simulated_history_readback.py @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py) · [#2015](https://github.com/alfloop-dev/odayplus/pull/2015) · [#2058](https://github.com/alfloop-dev/odayplus/pull/2058) · [#2070](https://github.com/alfloop-dev/odayplus/pull/2070) · [#2194](https://github.com/alfloop-dev/odayplus/pull/2194) · [#2195](https://github.com/alfloop-dev/odayplus/pull/2195) · [#2196](https://github.com/alfloop-dev/odayplus/pull/2196) · [DPF #94](https://github.com/alfloop-dev/oday-data-platform/pull/94) · [DPF #96](https://github.com/alfloop-dev/oday-data-platform/pull/96) · [approval-record.md @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md) · [#1932](https://github.com/alfloop-dev/odayplus/pull/1932) · [#1943](https://github.com/alfloop-dev/odayplus/pull/1943) · [#1960 討論](https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611) · [#1958 討論](https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902) · [simulated_history_readback.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py) · [第 23 步](https://github.com/alfloop-dev/odayplus/actions/runs/52046734122) · [唯讀重查](https://github.com/alfloop-dev/odayplus/actions/runs/52059073485) · [作業 52187437923](https://github.com/alfloop-dev/odayplus/actions/runs/52187437923) · [#2261](https://github.com/alfloop-dev/odayplus/pull/2261) · [#2269](https://github.com/alfloop-dev/odayplus/pull/2269) · [作業 52564844910](https://github.com/alfloop-dev/odayplus/actions/runs/52564844910)
 
 <a id="w02"></a>
 
 ### W02｜Forecast 四個期間的合格列與歷史更正
 
-**核對資料**　P0 ／ 資料工程 / ForecastOps ／ 2026-12-27 ／ `ODP-SIM-FORECAST-COMPLETE-001`
+**核對資料**　P0 ／ 資料工程 / ForecastOps ／ 2026-12-29 UTC ／ `ODP-SIM-FORECAST-COMPLETE-001`
 
 **關聯任務**　`ODP-SIM-COHORT-RECONCILIATION-AMENDMENT-261221`
 
-**已核對**　#1960 與 #2015 已涵蓋 4/8/12/24 週、成熟窗、合法零值與未知觀測。HistoricalCorrectionPolicy 預設排除受更正影響的起算點。 在隔離 PostGIS 的 10 店 210 日資料中，4、8、12、24 週各有 1,211、951、699、96 筆候選因缺 confidence 被快照拒絕。
+**已核對**　#1960 與 #2015 已涵蓋 4/8/12/24 週、成熟窗、合法零值與未知觀測。HistoricalCorrectionPolicy 預設排除受更正影響的起算點。 在隔離 PostGIS 的 10 店 210 日資料中，4、8、12、24 週各有 1,211、951、699、96 筆候選因缺 confidence 被快照拒絕。 #2271 經原 CLI 核對 5,742 筆訂單各一次，快照准入 0，退出 1 並保存缺值摘要。
 
-**待辦範圍**　指定批次待補可追溯的預測信心量測。分開核對歷史更正排除、各週期候選、快照實際收錄列數與重放結果。
+**待辦範圍**　待具來源、版本與量測時點的預測信心。資料完整度不能填入 confidence。再用同一批次核對各期間、快照重載、跨模組讀回和重放。
 
 **既有入口與保存責任**　model_ready_views.sql → models/model_ready/storage.py → expand_forecast_horizon_samples → 原訓練與回測。
 
@@ -176,7 +176,7 @@
 
 **入口與退役條件**　沿用同一歷史更正政策，保持實際觀測時鐘與成熟度判定。
 
-**查核與歷史依據**　[forecast_training.py @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/product_ops/modeling/forecast_training.py) · [#1960](https://github.com/alfloop-dev/odayplus/pull/1960) · [#2015](https://github.com/alfloop-dev/odayplus/pull/2015) · [#1960 討論](https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611) · [#1941](https://github.com/alfloop-dev/odayplus/pull/1941) · [#1955](https://github.com/alfloop-dev/odayplus/pull/1955) · [forecast_training.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/forecast_training.py) · [store.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/data_platform/store.py) · [信心欄位來源](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/product_ops/modeling/sql/model_ready_views.sql#L900-L901)
+**查核與歷史依據**　[forecast_training.py @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/product_ops/modeling/forecast_training.py) · [#1960](https://github.com/alfloop-dev/odayplus/pull/1960) · [#2015](https://github.com/alfloop-dev/odayplus/pull/2015) · [#1960 討論](https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611) · [#1941](https://github.com/alfloop-dev/odayplus/pull/1941) · [#1955](https://github.com/alfloop-dev/odayplus/pull/1955) · [forecast_training.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/forecast_training.py) · [store.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/data_platform/store.py) · [信心欄位來源](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/product_ops/modeling/sql/model_ready_views.sql#L900-L901) · [#2271](https://github.com/alfloop-dev/odayplus/pull/2271)
 
 <a id="w03"></a>
 
@@ -997,13 +997,13 @@
 
 ### W20｜訓練、回測、發布與回滾的分模型收據
 
-**模型驗證**　P0 ／ ML / LearningHub ／ 2026-12-27 ／ `ODP-AI-MODEL-VALIDATION-001`
+**模型驗證**　P0 ／ ML / LearningHub ／ 2026-12-29 UTC ／ `ODP-AI-MODEL-VALIDATION-001`
 
 **關聯任務**　`ODP-MODEL-QUALITY-VALIDATION-BINDING-261221`、`ODP-PRODUCTION-MODEL-REGISTRY-001`、`ODP-DEV-SEED-TRAIN-ORIGIN-261227`
 
-**已核對**　#2017 已修正品質缺值與 ValidationRun 身分綁定。#2002 允許 shadow 使用 automated-validation-gate，CANARY/FULL 仍須獨立核准。
+**已核對**　#2017 已修正品質缺值與 ValidationRun 身分綁定。#2002 允許 shadow 使用 automated-validation-gate，CANARY/FULL 仍須獨立核准。 #2230 的隔離效能測試在 180 秒上限內經 release 入口完成 SiteScore 盤點，耗時 29.07 秒。
 
-**待辦範圍**　Forecast v3 缺少可追溯的 confidence 量測，10 店實測快照拒絕 2,957 筆候選。#2196 的修補檔已進 dev，工具分支的 #2206 待審。仍缺同版 Dev 訓練、獨立留出集、各模型製品、推論與回滾收據。
+**待辦範圍**　Dev 上次盤點逾時，數量未知。沿原卡重驗。Forecast v3 仍有 2,957 筆缺 confidence。#2206 工具待審，#2271 只改善拒絕收據。仍缺同版訓練、留出集、製品、推論與回滾證據。
 
 **已合併，保留回歸**　`W20-SOURCE-QUALITY` [#2017](https://github.com/alfloop-dev/odayplus/pull/2017)、`W20-VALIDATION-IDENTITY` [#2017](https://github.com/alfloop-dev/odayplus/pull/2017)、`W20-TIER1-SHADOW-CONTRACT` [#2002](https://github.com/alfloop-dev/odayplus/pull/2002)
 
@@ -1054,19 +1054,19 @@
 
 **入口與退役條件**　品質及身分檢查沿既有寫入、發布與讀取邊界。shadow 的自動核准不延伸至 CANARY 或 FULL。
 
-**查核與歷史依據**　[backtest.py @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/models/shared_ml/backtest.py) · [#2002](https://github.com/alfloop-dev/odayplus/pull/2002) · [#2017](https://github.com/alfloop-dev/odayplus/pull/2017) · [#2064](https://github.com/alfloop-dev/odayplus/pull/2064) · [#2192](https://github.com/alfloop-dev/odayplus/pull/2192) · [#2196](https://github.com/alfloop-dev/odayplus/pull/2196) · [#1956](https://github.com/alfloop-dev/odayplus/pull/1956) · [#1940](https://github.com/alfloop-dev/odayplus/pull/1940) · [#1935](https://github.com/alfloop-dev/odayplus/pull/1935) · [#1970](https://github.com/alfloop-dev/odayplus/pull/1970) · [#1970 討論](https://github.com/alfloop-dev/odayplus/pull/1970#issuecomment-7724741878) · [#1958 討論](https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902) · [test_model_training_release.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_training_release.py#L3406) · [test_model_training_release.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_training_release.py#L4554) · [contracts.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/model_ready/contracts.py#L117) · [release.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/release.py#L1247) · [release.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py#L419) · [release.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py#L2306) · [learninghub.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/learninghub.py#L675) · [test_model_registry_artifacts.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_registry_artifacts.py#L1156) · [#1995](https://github.com/alfloop-dev/odayplus/pull/1995) · [contracts.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/models/model_ready/contracts.py#L117-L150) · [release.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/product_ops/modeling/release.py#L1247-L1255) · [release.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/modules/learninghub/application/release.py#L419-L465) · [release.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/modules/learninghub/application/release.py#L2306-L2350) · [run 50617162498](https://github.com/alfloop-dev/odayplus/actions/runs/50617162498/job/156186445525) · [run 50617366007](https://github.com/alfloop-dev/odayplus/actions/runs/50617366007/job/156187076919) · [tiered-acceptance-policy.md @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md) · [contracts.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/models/model_ready/contracts.py#L469-L530) · [量測定義](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/docs/data/MODEL_READY_FIELD_LINEAGE.md#L73) · [快照品質檢查](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/modules/learninghub/domain/dataset_snapshot.py#L462-L465) · [#2206](https://github.com/alfloop-dev/odayplus/pull/2206)
+**查核與歷史依據**　[backtest.py @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/models/shared_ml/backtest.py) · [#2002](https://github.com/alfloop-dev/odayplus/pull/2002) · [#2017](https://github.com/alfloop-dev/odayplus/pull/2017) · [#2064](https://github.com/alfloop-dev/odayplus/pull/2064) · [#2192](https://github.com/alfloop-dev/odayplus/pull/2192) · [#2196](https://github.com/alfloop-dev/odayplus/pull/2196) · [#1956](https://github.com/alfloop-dev/odayplus/pull/1956) · [#1940](https://github.com/alfloop-dev/odayplus/pull/1940) · [#1935](https://github.com/alfloop-dev/odayplus/pull/1935) · [#1970](https://github.com/alfloop-dev/odayplus/pull/1970) · [#1970 討論](https://github.com/alfloop-dev/odayplus/pull/1970#issuecomment-7724741878) · [#1958 討論](https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902) · [test_model_training_release.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_training_release.py#L3406) · [test_model_training_release.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_training_release.py#L4554) · [contracts.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/model_ready/contracts.py#L117) · [release.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/release.py#L1247) · [release.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py#L419) · [release.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py#L2306) · [learninghub.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/learninghub.py#L675) · [test_model_registry_artifacts.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_registry_artifacts.py#L1156) · [#1995](https://github.com/alfloop-dev/odayplus/pull/1995) · [contracts.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/models/model_ready/contracts.py#L117-L150) · [release.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/product_ops/modeling/release.py#L1247-L1255) · [release.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/modules/learninghub/application/release.py#L419-L465) · [release.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/modules/learninghub/application/release.py#L2306-L2350) · [run 50617162498](https://github.com/alfloop-dev/odayplus/actions/runs/50617162498/job/156186445525) · [run 50617366007](https://github.com/alfloop-dev/odayplus/actions/runs/50617366007/job/156187076919) · [tiered-acceptance-policy.md @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md) · [contracts.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/models/model_ready/contracts.py#L469-L530) · [量測定義](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/docs/data/MODEL_READY_FIELD_LINEAGE.md#L73) · [快照品質檢查](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/modules/learninghub/domain/dataset_snapshot.py#L462-L465) · [#2206](https://github.com/alfloop-dev/odayplus/pull/2206) · [作業 52189822589](https://github.com/alfloop-dev/odayplus/actions/runs/52189822589) · [#2230](https://github.com/alfloop-dev/odayplus/pull/2230) · [#2271](https://github.com/alfloop-dev/odayplus/pull/2271)
 
 <a id="w21"></a>
 
 ### W21｜依既有 runner 分別驗收六條模擬營業旅程
 
-**分組驗收**　P0 ／ QA / 產品整合 / 各流程 owner ／ 2026-12-27 ／ `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001`
+**分組驗收**　P0 ／ QA / 產品整合 / 各流程 owner ／ 2026-12-29 UTC ／ `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001`
 
 **關聯任務**　`ODP-BUSINESS-SIM-E2E-001`、`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-13`
 
-**已核對**　#1996、#1998、#1999、#2028 與 #2199 已合併。Dev run 52043670671 的 dev-admin 檢查 84/84，full_acceptance 未附收據，六組皆為 NOT_ADMITTED。
+**已核對**　#1996、#1998、#1999、#2028 與 #2199 已合併。Dev 作業 52531949718 環境檢查 83/83。兩租戶啟用受邀帳號各 10、7 個。六組正式驗收均為 NOT_ADMITTED。舊版加盟主模擬實跑 40/41，缺回報稽核。
 
-**待辦範圍**　依 #2199 的配置，17 個角色位置可由 10 個業務帳號分擔。沿用可用的主租戶營運主管時，仍須核准並完成主租戶 7 個、外租戶 2 個邀請及每組紀錄核對。兩租戶完成的 SiteScore 決策均為 0，這一項只擋 governance。
+**待辦範圍**　核對既有受邀角色與新版授權範圍。沿原 runner 重跑 #2266 修正後的加盟主流程，補其餘五組業務紀錄及同版收據。兩租戶已完成的 SiteScore 決策各 0 筆，這一項只影響治理。
 
 **已合併，保留回歸**　`W21-PRICEOPS-AUDIT-REASON` [#2028](https://github.com/alfloop-dev/odayplus/pull/2028)
 
@@ -1126,7 +1126,7 @@
 
 **入口與退役條件**　沿 #1891 母卡與 #2199 接續。SIMULATED 使用適用的 Dev 准入規則，與 LIVE、full、正式 GO 各自驗證。沒有 W32 全域先決條件。
 
-**查核與歷史依據**　[live_business_journeys.py @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/delivery_toolchain/e2e/live_business_journeys.py) · [#1891](https://github.com/alfloop-dev/odayplus/pull/1891) · [#1930](https://github.com/alfloop-dev/odayplus/pull/1930) · [#1996](https://github.com/alfloop-dev/odayplus/pull/1996) · [#1998](https://github.com/alfloop-dev/odayplus/pull/1998) · [#1999](https://github.com/alfloop-dev/odayplus/pull/1999) · [#2028](https://github.com/alfloop-dev/odayplus/pull/2028) · [#2125](https://github.com/alfloop-dev/odayplus/pull/2125) · [#2199](https://github.com/alfloop-dev/odayplus/pull/2199) · [run 52030009768](https://github.com/alfloop-dev/odayplus/actions/runs/52030009768) · [dev-prerequisites.md @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/docs/evidence/runtime/ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001/dev-prerequisites.md) · [#2166](https://github.com/alfloop-dev/odayplus/pull/2166) · [#1926](https://github.com/alfloop-dev/odayplus/pull/1926) · [#1960 討論](https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611) · [#1982](https://github.com/alfloop-dev/odayplus/pull/1982) · [invitation_provenance.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/shared/identity/invitation_provenance.py#L64) · [priceops.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/priceops.py#L1691-L1714) · [pricing.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/priceops/domain/pricing.py#L351-L361) · [live_business_journeys.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/live_business_journeys.py) · [#1985](https://github.com/alfloop-dev/odayplus/pull/1985) · [invitation_provenance.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/shared/identity/invitation_provenance.py#L130-L165) · [priceops.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/apps/api/app/routes/priceops.py#L1691-L1717) · [pricing.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/modules/priceops/domain/pricing.py#L351-L362) · [#2001](https://github.com/alfloop-dev/odayplus/pull/2001) · [live_business_journeys.py @74e7143](https://github.com/alfloop-dev/odayplus/blob/74e714383a2f8cede75c030bd84f307c09a551fb/delivery_toolchain/e2e/live_business_journeys.py) · [growthViewModel.ts @1e178ad](https://github.com/alfloop-dev/odayplus/blob/1e178ad8d36c83d65088a9a884a9b2ce0745f02a/apps/web/features/operator/growthViewModel.ts) · [tiered-acceptance-policy.md @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md) · [Dev 環境與角色計數](https://github.com/alfloop-dev/odayplus/actions/runs/52043670671)
+**查核與歷史依據**　[live_business_journeys.py @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/delivery_toolchain/e2e/live_business_journeys.py) · [#1891](https://github.com/alfloop-dev/odayplus/pull/1891) · [#1930](https://github.com/alfloop-dev/odayplus/pull/1930) · [#1996](https://github.com/alfloop-dev/odayplus/pull/1996) · [#1998](https://github.com/alfloop-dev/odayplus/pull/1998) · [#1999](https://github.com/alfloop-dev/odayplus/pull/1999) · [#2028](https://github.com/alfloop-dev/odayplus/pull/2028) · [#2125](https://github.com/alfloop-dev/odayplus/pull/2125) · [#2199](https://github.com/alfloop-dev/odayplus/pull/2199) · [run 52030009768](https://github.com/alfloop-dev/odayplus/actions/runs/52030009768) · [dev-prerequisites.md @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/docs/evidence/runtime/ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001/dev-prerequisites.md) · [#2166](https://github.com/alfloop-dev/odayplus/pull/2166) · [#1926](https://github.com/alfloop-dev/odayplus/pull/1926) · [#1960 討論](https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611) · [#1982](https://github.com/alfloop-dev/odayplus/pull/1982) · [invitation_provenance.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/shared/identity/invitation_provenance.py#L64) · [priceops.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/priceops.py#L1691-L1714) · [pricing.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/priceops/domain/pricing.py#L351-L361) · [live_business_journeys.py @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/live_business_journeys.py) · [#1985](https://github.com/alfloop-dev/odayplus/pull/1985) · [invitation_provenance.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/shared/identity/invitation_provenance.py#L130-L165) · [priceops.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/apps/api/app/routes/priceops.py#L1691-L1717) · [pricing.py @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/modules/priceops/domain/pricing.py#L351-L362) · [#2001](https://github.com/alfloop-dev/odayplus/pull/2001) · [live_business_journeys.py @74e7143](https://github.com/alfloop-dev/odayplus/blob/74e714383a2f8cede75c030bd84f307c09a551fb/delivery_toolchain/e2e/live_business_journeys.py) · [growthViewModel.ts @1e178ad](https://github.com/alfloop-dev/odayplus/blob/1e178ad8d36c83d65088a9a884a9b2ce0745f02a/apps/web/features/operator/growthViewModel.ts) · [tiered-acceptance-policy.md @ee8c9d1](https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md) · [Dev 環境與角色計數](https://github.com/alfloop-dev/odayplus/actions/runs/52043670671) · [作業 52531949718](https://github.com/alfloop-dev/odayplus/actions/runs/52531949718) · [#2266](https://github.com/alfloop-dev/odayplus/pull/2266)
 
 <a id="w22"></a>
 
@@ -1301,11 +1301,11 @@
 
 ### W25｜SSR 與 BFF 身分及租戶讀回
 
-**環境驗收**　P0 ／ Web/BFF / API 平台 ／ 2026-12-27 ／ `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001`
+**環境驗收**　P0 ／ Web/BFF / API 平台 ／ 2026-12-29 UTC ／ `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001`
 
 **關聯任務**　`ODP-NETWORK-FIND-AREAS-GEOCODER-WIRING-261221`
 
-**已核對**　#1998 修正加盟主頁的 SSR 服務身分。#2031 已在找點工作區掛載 NetworkMarketIntelligencePanel，透過 BFF 讀取市場情報。
+**已核對**　#1998 修正加盟主頁的 SSR 服務身分。#2031 已在找點工作區掛載 NetworkMarketIntelligencePanel，透過 BFF 讀取市場情報。 #2266 已隨 Dev 1159b5cdd 部署，身分與版本核對仍須保留。
 
 **待辦範圍**　仍缺同版 Dev 的兩份畫面與後端對照。加盟主頁要核對本人門市和外店拒絕，市場情報要核對涵蓋範圍、候選、比較版本和切租戶後的資料清除。
 
@@ -1357,7 +1357,7 @@
 
 **入口與退役條件**　身分取得共用。後端仍逐次檢查使用者、租戶、動作及旗標。
 
-**查核與歷史依據**　[#1891](https://github.com/alfloop-dev/odayplus/pull/1891) · [Dev 角色計數](https://github.com/alfloop-dev/odayplus/actions/runs/52043670671) · [client.ts @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/apps/web/src/lib/api/client.ts) · [#1998](https://github.com/alfloop-dev/odayplus/pull/1998) · [#2031](https://github.com/alfloop-dev/odayplus/pull/2031) · [client.ts @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/api/client.ts) · [proxy.ts @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/auth/proxy.ts) · [client.ts @1e178ad](https://github.com/alfloop-dev/odayplus/blob/1e178ad8d36c83d65088a9a884a9b2ce0745f02a/apps/web/src/lib/api/client.ts) · [client.test.ts @1e178ad](https://github.com/alfloop-dev/odayplus/blob/1e178ad8d36c83d65088a9a884a9b2ce0745f02a/apps/web/src/lib/api/__tests__/client.test.ts) · [run 50642048048](https://github.com/alfloop-dev/odayplus/actions/runs/50642048048)
+**查核與歷史依據**　[#1891](https://github.com/alfloop-dev/odayplus/pull/1891) · [Dev 角色計數](https://github.com/alfloop-dev/odayplus/actions/runs/52043670671) · [client.ts @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/apps/web/src/lib/api/client.ts) · [#1998](https://github.com/alfloop-dev/odayplus/pull/1998) · [#2031](https://github.com/alfloop-dev/odayplus/pull/2031) · [client.ts @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/api/client.ts) · [proxy.ts @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/auth/proxy.ts) · [client.ts @1e178ad](https://github.com/alfloop-dev/odayplus/blob/1e178ad8d36c83d65088a9a884a9b2ce0745f02a/apps/web/src/lib/api/client.ts) · [client.test.ts @1e178ad](https://github.com/alfloop-dev/odayplus/blob/1e178ad8d36c83d65088a9a884a9b2ce0745f02a/apps/web/src/lib/api/__tests__/client.test.ts) · [run 50642048048](https://github.com/alfloop-dev/odayplus/actions/runs/50642048048) · [作業 52531949718](https://github.com/alfloop-dev/odayplus/actions/runs/52531949718) · [#2266](https://github.com/alfloop-dev/odayplus/pull/2266)
 
 <a id="w26"></a>
 
@@ -1659,11 +1659,11 @@
 
 ### W32｜三類真實來源的跨主機發布與撤回
 
-**主機准入**　P0 ／ Data Platform / Collector publication 整合 ／ 2026-12-27 ／ `DPF-COLLECTOR-PUBLISH-001`
+**主機准入**　P0 ／ Data Platform / Collector publication 整合 ／ 2026-12-29 UTC ／ `DPF-COLLECTOR-PUBLISH-001`
 
 **關聯任務**　`DPF-EMGI-CROSS-HOST-READINESS-261227`、`ODP-EMGI-PROVIDER-ACCEPTANCE-261227`
 
-**已核對**　DPF #93 已有 CollectorPublication，#95 的 7 項實機條件均未通過，#97 僅修離線 fixture。ODay #2193 是消費端候選。 以合成停車資料驗證 32 組同機跨程序讀回，停用來源後已發布版本仍可讀，撤回後才停止提供。
+**已核對**　DPF #93 已有 CollectorPublication，#95 的 7 項實機條件均未通過，#97 僅修離線 fixture。ODay #2193 是消費端候選。 以合成停車資料驗證 32 組同機跨程序讀回，停用來源後已發布版本仍可讀，撤回後才停止提供。 以資料平台 44da8c6d 與 ODay 1159b5cdd 再驗，16 個來源關閉，16 份核准收據均空。
 
 **待辦範圍**　缺獨立主機與真實來源准入、三類端到端證據、停止及撤回讀回。相同範圍與期間的多來源組合仍受 would_drop_sources 限制。
 
@@ -1705,7 +1705,7 @@
 
 **入口與退役條件**　共用既有 publisher。收回授權不等同既有版本已撤回，逐項保留前後讀回。其他產品沿原 set_publication_status。
 
-**查核與歷史依據**　[DPF service.py @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/src/oday_data_platform/external/collector/publication/service.py) · [DPF collector-publication-readback.schema.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/contracts/emgi/collector-publication-readback.schema.json) · [#2185](https://github.com/alfloop-dev/odayplus/pull/2185) · [#2193](https://github.com/alfloop-dev/odayplus/pull/2193) · [DPF #93](https://github.com/alfloop-dev/oday-data-platform/pull/93) · [DPF #95](https://github.com/alfloop-dev/oday-data-platform/pull/95) · [DPF #97](https://github.com/alfloop-dev/oday-data-platform/pull/97) · [DPF cross-host-readiness-audit.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json) · [DPF #86](https://github.com/alfloop-dev/oday-data-platform/pull/86) · [DPF #63](https://github.com/alfloop-dev/oday-data-platform/pull/63) · [e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1](https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1) · [DPF platform-integration.json @e6a4c59](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json)
+**查核與歷史依據**　[DPF service.py @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/src/oday_data_platform/external/collector/publication/service.py) · [DPF collector-publication-readback.schema.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/contracts/emgi/collector-publication-readback.schema.json) · [#2185](https://github.com/alfloop-dev/odayplus/pull/2185) · [#2193](https://github.com/alfloop-dev/odayplus/pull/2193) · [DPF #93](https://github.com/alfloop-dev/oday-data-platform/pull/93) · [DPF #95](https://github.com/alfloop-dev/oday-data-platform/pull/95) · [DPF #97](https://github.com/alfloop-dev/oday-data-platform/pull/97) · [DPF cross-host-readiness-audit.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json) · [DPF #86](https://github.com/alfloop-dev/oday-data-platform/pull/86) · [DPF #63](https://github.com/alfloop-dev/oday-data-platform/pull/63) · [e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1](https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1) · [DPF platform-integration.json @e6a4c59](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json) · [平台准入清單 44da8c6d](https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json)
 
 <a id="w33"></a>
 
@@ -1996,7 +1996,7 @@
 | `expansion` | 兩租戶的 scenario_id、avmready 門市、rebalance_store_id、兩種 class 及 approval_ref | 核對 NetPlan 求解終態與 completedAt，再驗再平衡、方案與核准。 | 否 |
 | `governance` | 兩租戶各有待核准的 approval_id 及完成的 evidence_decision_id，另備 approval_ref | 核准與匯出依職責分開。驗本次決策、canonical export、下載與稽核。 | 是 |
 
-[Dev run 52043670671](https://github.com/alfloop-dev/odayplus/actions/runs/52043670671) 未附完整業務收據，不能據此推論各旅程執行失敗。上表是接手時的核對順序。角色與來源以當次 runner、實際邀請及 API 讀回為準。單組通過只記該組，六組同版才可交母卡。LIVE 仍須 full。
+[Dev 作業 52531949718](https://github.com/alfloop-dev/odayplus/actions/runs/52531949718) 未附完整業務收據，不能據此推論各旅程執行失敗。上表是接手時的核對順序。角色與來源以當次 runner、實際邀請及 API 讀回為準。單組通過只記該組，六組同版才可交母卡。LIVE 仍須 full。
 
 <a id="sources"></a>
 

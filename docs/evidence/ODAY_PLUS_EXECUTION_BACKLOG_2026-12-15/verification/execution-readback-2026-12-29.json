@@ -1,0 +1,928 @@
+{
+  "scope": "SIMULATED and isolated engineering checks. Deployment evidence is read-only. No new live acceptance.",
+  "dev": "1159b5cddabd20ef75854038305b0b2706fc83b8",
+  "dpf": "44da8c6d2b4aa77c1e2401b273219829afded74e",
+  "predecessor": "6f0021736c0d5abb6d76e67b5d2180fab3133225",
+  "orders": {
+    "last_read_only_run": 52187437923,
+    "job": 161379303196,
+    "observed_at": "2026-12-27T23:23:42Z",
+    "steps": 58,
+    "completed_steps_inclusive": [
+      1,
+      57
+    ],
+    "next_step": 58,
+    "unsettled": 0,
+    "source_expected": 145,
+    "missing": 0,
+    "different": 0,
+    "later_daily_jobs": [
+      52208063752,
+      52431568936
+    ],
+    "checked_after_later_jobs": false,
+    "step_58_written": false,
+    "task_pr": 2261,
+    "tool_pr": 2269,
+    "tool_commit": "887515ea969e40ca783013206d67f0d584d56f78",
+    "premerge_seed_ref": "78fa167d143d55c507f7711c69c483ee0aa27e5c",
+    "merged_tool_ref": "ebd44ba3822505611411a8596c9b8e879d32bdc2",
+    "offline_check_run": 52564844910,
+    "merge_check_live_jobs_skipped": true,
+    "offline_postgres": {
+      "tests": 30,
+      "errors": 0,
+      "skipped": 0,
+      "failures": 0,
+      "junit_sha256": "9b124977c51692daf34a7cdcdafb54bd41aebc5be35d6befb92b1b8a832692e5",
+      "test_cases": [
+        "test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day[RUNNING+RUNNING]",
+        "test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day[RUNNING+FAILED]",
+        "test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day[RUNNING+RECONCILIATION_FAILED]",
+        "test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day[FAILED+RUNNING]",
+        "test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day[FAILED+FAILED]",
+        "test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day[FAILED+RECONCILIATION_FAILED]",
+        "test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day[RECONCILIATION_FAILED+RUNNING]",
+        "test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day[RECONCILIATION_FAILED+FAILED]",
+        "test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day[RECONCILIATION_FAILED+RECONCILIATION_FAILED]",
+        "test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day[RUNNING+FAILED+RECONCILIATION_FAILED]",
+        "test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day[RECONCILIATION_FAILED+FAILED+RUNNING+RECONCILIATION_FAILED]",
+        "test_two_proof_days_cut_off_twice_take_one_reread_each",
+        "test_a_baseline_order_deleted_before_projection_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-cli]",
+        "test_a_baseline_order_deleted_before_projection_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-read]",
+        "test_a_baseline_order_deleted_before_projection_is_refused_before_any_load[loaded-earlier-before-the-cli]",
+        "test_a_baseline_order_deleted_before_projection_is_refused_before_any_load[loaded-earlier-before-the-read]",
+        "test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-cli]",
+        "test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-read]",
+        "test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load[loaded-earlier-before-the-cli]",
+        "test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load[loaded-earlier-before-the-read]",
+        "test_a_concurrent_sql_insert_before_for_share_is_refused_before_any_load[before-the-cli]",
+        "test_a_concurrent_sql_insert_before_for_share_is_refused_before_any_load[before-the-read]",
+        "test_other_jobs_the_stop_tag_and_the_time_budget_hold_steps_back",
+        "test_writes_are_refused_before_any_access_without_explicit_approval[restore]",
+        "test_writes_are_refused_before_any_access_without_explicit_approval[reread]",
+        "test_writes_are_refused_before_any_access_without_explicit_approval[gate]",
+        "test_gate_refuses_while_any_other_order_job_is_active",
+        "test_merging_registers_the_workflow_without_reaching_dev",
+        "test_reviewed_plan_uses_taipei_days_and_fits_the_limits",
+        "test_every_reviewed_step_plans_a_recovery_the_cli_accepts_or_refuses"
+      ]
+    },
+    "execution_card": "ODP-DEV-ORDER-RUN-EXECUTION-261227",
+    "authorization_recorded_at": "2026-12-29T16:39:35Z",
+    "execution_gate": "Original board worker only. Pre-check and final readback required."
+  },
+  "model": {
+    "dev_inventory_run": 52189822589,
+    "dev_inventory_job": 161386656170,
+    "dev_inventory_result": "MODEL_READY_INVENTORY_TIMEOUT",
+    "dev_sitescore_count": null,
+    "seed_tool_pr": 2206,
+    "seed_tool_commit": "a5c4aed26cd69992efb3b5dd52c942836cebeee9",
+    "workflow_overlay_tests": {
+      "tests": 29,
+      "errors": 0,
+      "skipped": 0,
+      "failures": 0,
+      "junit_sha256": "2089650fa3e003f8d0964633dad4381e46cfc34a4c16154278cb9ebccbee809f",
+      "test_cases": [
+        "test_train_passes_explicit_simulated_origin_for_all_versions_and_models[forecastops]",
+        "test_train_passes_explicit_simulated_origin_for_all_versions_and_models[avm]",
+        "test_train_passes_explicit_simulated_origin_for_all_versions_and_models[listing_property_avm]",
+        "test_train_passes_explicit_simulated_origin_for_all_versions_and_models[sitescore]",
+        "test_train_passes_explicit_simulated_origin_for_all_versions_and_models[heatzone]",
+        "test_train_passes_explicit_simulated_origin_for_all_versions_and_models[avm-liquidity]",
+        "test_train_never_guesses_real_from_environment",
+        "test_dev_parser_rejects_missing_data_origin[forecastops]",
+        "test_dev_parser_rejects_missing_data_origin[avm]",
+        "test_dev_parser_rejects_missing_data_origin[listing_property_avm]",
+        "test_dev_parser_rejects_missing_data_origin[sitescore]",
+        "test_dev_parser_rejects_missing_data_origin[heatzone]",
+        "test_dev_parser_rejects_missing_data_origin[avm-liquidity]",
+        "test_dev_parser_rejects_invalid_data_origin[synthetic]",
+        "test_dev_parser_rejects_invalid_data_origin[dev]",
+        "test_dev_parser_rejects_invalid_data_origin[]",
+        "test_dev_parser_rejects_invalid_data_origin[SIMULATED]",
+        "test_dev_parser_accepts_explicit_real_or_simulated[real]",
+        "test_dev_parser_accepts_explicit_real_or_simulated[simulated]",
+        "test_train_aborts_on_first_version_refusal_without_calling_second",
+        "test_train_aborts_on_second_version_refusal_without_printing_state",
+        "test_train_with_real_parser_exits_2_if_origin_missing",
+        "test_train_requires_model_versions",
+        "test_train_stops_when_drift_policy_not_seeded",
+        "test_inventory_action_unchanged",
+        "test_install_views_action_unchanged",
+        "test_promote_action_unchanged_and_stops_on_refusal",
+        "test_state_rejects_all_model_without_side_effects",
+        "test_unknown_action_rejected_before_mlflow_or_db"
+      ]
+    },
+    "lint_baseline_and_head": "I001 at .github/scripts/seed_dev_forecast_train_driver.py:426",
+    "geo_benchmark": {
+      "environment": "isolated PostgreSQL 16.9",
+      "benchmark": "tests/integration/benchmark_model_ready_geo_inventory.py",
+      "ceiling_ms": 180000,
+      "dataset": {
+        "num_tenants": 4,
+        "stores_per_tenant": 96,
+        "total_stores": 384,
+        "num_days": 190,
+        "txns_per_store": 100,
+        "total_txns": 38400,
+        "extra_store_lineage_per_store": 60,
+        "total_lineage_rows": 61824
+      },
+      "prior_elapsed_ms": 180215.13,
+      "prior_error": "MODEL_READY_INVENTORY_TIMEOUT",
+      "shipped_elapsed_ms": 29975.62,
+      "release_inventory_ms": 29069.14,
+      "inventory": {
+        "total_row_count": 384,
+        "eligible_row_count": 120,
+        "train_row_count": 72,
+        "validation_row_count": 24,
+        "test_row_count": 24,
+        "quality_measured_row_count": 120,
+        "blocked_reason": null
+      },
+      "test": {
+        "tests": 1,
+        "errors": 0,
+        "skipped": 0,
+        "failures": 0,
+        "junit_sha256": "9cd5f8554bea12a6d790ba587b95045c546a4178052991fd676cbca6044d9758",
+        "test_cases": [
+          "test_candidate_site_view_reproduces_180s_baseline_timeout_and_candidate_completion"
+        ]
+      },
+      "dev_recheck": false
+    },
+    "forecast_readback": {
+      "label": "SIMULATED",
+      "head_sha": "727fc667a81ef48a8d824b13b7dc9f95e519af79",
+      "worktree_clean": true,
+      "manifest_version_sha256": "a5b01e59b27abba94ad4b14770a8eb73139df9654191c105032415dbec896a55",
+      "source": {
+        "first_taipei_order_day": "2026-05-05",
+        "first_utc_order_day": "2026-05-05",
+        "last_taipei_order_day": "2026-12-02",
+        "last_utc_order_day": "2026-12-01",
+        "orders": 5742,
+        "orders_selected_by_two_taipei_windows": 12,
+        "stores": 10
+      },
+      "canonical": {
+        "every_order_landed_once": true,
+        "order_lineage_distinct_sources": 5742,
+        "order_lineage_owner_runs": 212,
+        "order_lineage_rows": 5742,
+        "stores": 10,
+        "tenants": 1,
+        "transactions": 5742
+      },
+      "views": {
+        "forecast_view_version": "forecast-training-view-v3",
+        "installed_sql_sha256": "aee60e2196ceb380b579ea429213ec87d0686555a337ca8e4f945d6f9b313c74",
+        "sql_sha256": "aee60e2196ceb380b579ea429213ec87d0686555a337ca8e4f945d6f9b313c74"
+      },
+      "dataset_snapshot": {
+        "admitted_horizon_rows": 0,
+        "candidate_rows": 2957,
+        "missing_field_counts": {
+          "confidence": 2957
+        },
+        "reason": "DATASET_QUALITY_ADMISSION_REJECTED",
+        "rows_with_missing_quality": 2957,
+        "status": "rejected"
+      },
+      "exit_failures": [
+        "DATASET_QUALITY_ADMISSION_REJECTED",
+        "DATASET_SNAPSHOT_NOT_REPRODUCED",
+        "RERUN_NOT_VERIFIED"
+      ],
+      "disposable_database_dropped": true,
+      "proves_training_or_model_quality": false,
+      "sha256": "c1c04b2d68be82f90cc8e45590de0390301af4e58366cf3f58cd225c7bf4cca0",
+      "pr": 2271,
+      "command": "python docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py --mode readback --stores 10 --order-days 210 --seed 20261111 --as-of 2026-12-02 --include-default-scenarios --verify-rerun --admin-dsn <disposable-local-PostGIS> --scratch <scratch> --out <isolated-output>",
+      "exit_code": 1,
+      "generator_commit": "181f614275c2d85a104898fd787116eee6457fc5",
+      "order_statuses": {
+        "SUCCEEDED": 213
+      },
+      "first_pass": {
+        "all_exit_zero": true,
+        "all_partitions_succeeded_and_reconciled": true,
+        "order_partition_count": 213
+      },
+      "training_contract": {
+        "daily_rows": 1544,
+        "horizon_rows": 2957,
+        "horizon_rows_by_weeks": {
+          "12": 699,
+          "24": 96,
+          "4": 1211,
+          "8": 951
+        },
+        "minimum_rows_met": true
+      },
+      "observations": {
+        "totals_by_status": {
+          "failed_or_refunded_only": 18,
+          "missing_transmission": 0,
+          "non_twd_only": 0,
+          "other_or_mixed_non_revenue": 0,
+          "outage": 0,
+          "positive_revenue": 2092,
+          "unobserved": 0,
+          "valid_zero_net_revenue": 0
+        },
+        "unknown_zero_filled_count": 0
+      },
+      "model_inventories": {
+        "avm": {
+          "relation": "model_ready.valuation_view",
+          "blocked_reason": "MATURE_REALIZED_TRANSACTION_OUTCOME_RELATION_MISSING",
+          "total_row_count": null,
+          "eligible_row_count": 0,
+          "labeled_row_count": 0,
+          "quality_measured_row_count": null
+        },
+        "forecastops": {
+          "relation": "model_ready.forecast_training_view",
+          "blocked_reason": "MODEL_READY_QUALITY_UNMEASURED",
+          "total_row_count": 2092,
+          "eligible_row_count": 1544,
+          "labeled_row_count": 1544,
+          "quality_measured_row_count": 0
+        },
+        "heatzone": {
+          "relation": "model_ready.heatzone_training_view",
+          "blocked_reason": null,
+          "total_row_count": 0,
+          "eligible_row_count": 0,
+          "labeled_row_count": 0,
+          "quality_measured_row_count": 0
+        },
+        "sitescore": {
+          "relation": "model_ready.candidate_site_view",
+          "blocked_reason": null,
+          "total_row_count": 10,
+          "eligible_row_count": 0,
+          "labeled_row_count": 0,
+          "quality_measured_row_count": 0
+        }
+      },
+      "cross_module_reconciled": false,
+      "rerun_verified": false,
+      "training_executed": false
+    },
+    "snapshot_tests": {
+      "tests": 137,
+      "errors": 0,
+      "skipped": 0,
+      "failures": 0,
+      "junit_sha256": "7c095a7dd9d382a896f18664eb179eb656c9506f038b37bf017abf6984d4c3e8",
+      "test_cases": null
+    },
+    "code_boundary_files": 1785,
+    "simulated_positive_control": {
+      "test": {
+        "tests": 1,
+        "errors": 0,
+        "skipped": 0,
+        "failures": 0,
+        "junit_sha256": "56fa641ff60f370e2689f3c5c1f22f7fb6b98a2efe0356648c0ba4c2792a0cbf",
+        "test_cases": [
+          "test_postgresql_readback_cli_cross_module_snapshot_reuse_and_rerun_idempotency"
+        ]
+      },
+      "stores": 3,
+      "order_days": 210,
+      "confidence_source": "explicit_test_fixture",
+      "proves_10_store_admission": false
+    }
+  },
+  "journeys": {
+    "deploy_run": 52531949718,
+    "artifacts": {
+      "18154273121": {
+        "sha256": "762cf3d52ee0e40cfff1b3e7479c34f0f45b5be3f0f852bd41634ff216f4c5ee",
+        "entries": {
+          "RELEASE_MANIFEST.json": "e8ac849813c4d943dc2a81244773a1a67e085797d7f9d1cab1eb5ef744236811"
+        }
+      },
+      "18152934254": {
+        "sha256": "3c1df706f6e2ea51a6fb9c4b11112de0d8597ab9c5fbbf716b8df4dc7547e0cc",
+        "entries": {
+          "deployment/live-e2e-gate.json": "5932890b748e65cfcd056d6e1619aaefe9d6712f2a1fb07bcf21c940d18fc233",
+          "deployment/cloud-run-jobs/acceptance-prerequisite-counts.json": "ee0d7d6ae07aad763a427d56ea51129af702a985e2d0afc02c9117cecb1804cf"
+        }
+      }
+    },
+    "recorded_at": "2026-12-29T14:33:52Z",
+    "binding": {
+      "release_sha": "1159b5cddabd20ef75854038305b0b2706fc83b8",
+      "manifest_digest": "sha256:94a5c99f55721e373f278c184ac658a3c5640fe41a3fd534f0521a880fa86aec",
+      "sealed_release_profile": "dev-admin",
+      "caller_release_profile": null,
+      "caller_profile_override_refused": false,
+      "full_profile_admitted": false,
+      "errors": [],
+      "simulated": true
+    },
+    "checks_passed": 83,
+    "counts_by_tenant_without_identifiers": {
+      "active_invited_accounts": [
+        10,
+        7
+      ],
+      "active_platform_admins": [
+        1,
+        6
+      ],
+      "completed_sitescore_decisions": [
+        0,
+        0
+      ]
+    },
+    "full_acceptance": {
+      "status": "NOT_ADMITTED",
+      "journeys": {
+        "expansion": "NOT_ADMITTED",
+        "franchise": "NOT_ADMITTED",
+        "governance": "NOT_ADMITTED",
+        "growth": "NOT_ADMITTED",
+        "intake": "NOT_ADMITTED",
+        "operations": "NOT_ADMITTED"
+      },
+      "receipt_provided": false
+    },
+    "franchise_before_fix": {
+      "source_sha": "cfede160fb34390d1ac344f9c1d050b8b9e48626",
+      "generated_at": "2026-12-29T04:53:33Z",
+      "evidence_class": "SIMULATED",
+      "offline_fixture": false,
+      "receipt_sha256": "6ce885502d479693e0b315a7a6c5815b397ed60a035ae3fa7065c3df2f066970",
+      "status": "FAILED",
+      "checks": 41,
+      "passed": 40,
+      "first_failure": "audit:report"
+    },
+    "pr_fixed": 2266,
+    "fresh_simulated_receipt_observed": false,
+    "ci_offline": {
+      "sha": "727fc667a81ef48a8d824b13b7dc9f95e519af79",
+      "run": 52562102264,
+      "requires_live_env_excluded": true,
+      "jobs": [
+        {
+          "name": "live-business-journeys",
+          "job": 162631836512,
+          "passed": 1775
+        },
+        {
+          "name": "live-journey-evidence-coverage",
+          "job": 162631836943,
+          "passed": 2239
+        }
+      ]
+    },
+    "local_selection": {
+      "tests": 81,
+      "errors": 0,
+      "skipped": 0,
+      "failures": 0,
+      "junit_sha256": "3b6ad52ed794a594f460aa8a5450711827742dfb163813e8d6565b354ed14b24",
+      "test_cases": null
+    },
+    "deployed_code_tests": {
+      "tests": 9,
+      "errors": 0,
+      "skipped": 0,
+      "failures": 0,
+      "junit_sha256": "c659ca50a8827e0270c847d972702b58b1aed31908ed3994d55575ddb5a946bc",
+      "test_cases": [
+        "test_franchisee_report_is_one_platform_event_after_restart",
+        "test_refused_franchisee_reports_leave_only_security_events",
+        "test_concurrent_same_key_reports_write_one_platform_event",
+        "test_report_refuses_an_audit_log_outside_its_transaction",
+        "test_postgresql_concurrent_reports_commit_one_event_and_roll_back_together",
+        "test_franchisee_acknowledgement_and_report_are_durable",
+        "test_franchisee_report_text_stays_out_of_the_tenant_wide_audit_view",
+        "test_signed_photo_report_roundtrip_descriptors_audit_and_authorized_download",
+        "test_signed_photo_report_after_write_failure_rolls_back_all_records_and_bytes"
+      ]
+    },
+    "live_scope_reissued_by_this_run": false
+  },
+  "collector": {
+    "source_audit": "docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json",
+    "audit_sha256": "628654d5656fd97e5baa11dcf87aed0c51024c884b7abd07367c2f938a43952b",
+    "task_id": "DPF-EMGI-CROSS-HOST-READINESS-261227",
+    "live_acceptance_gates": {
+      "real_acquisition_evidence_present": false,
+      "three_source_classes_live_verified": false,
+      "independent_host_admitted": false,
+      "cross_host_readback_evidence_present": false,
+      "real_screen_trace_evidence_present": false,
+      "live_stop_withdraw_verified": false,
+      "named_uat_and_go_approved": false
+    },
+    "live_evidence_status": "PENDING_AUTHORIZATION",
+    "live_acceptance_passed": false,
+    "sources_enabled": false,
+    "acquisition_states": {
+      "NOT_ACQUIRED": 14,
+      "NO_REAL_ENDPOINT": 2
+    },
+    "pending": [
+      "ADM-HOST-01",
+      "ADM-CREDS-01",
+      "ADM-OBLIGATIONS-01",
+      "ADM-STORAGE-01",
+      "ADM-SOURCES-GAP-01",
+      "ADM-NORMALIZER-01",
+      "ADM-CROSS-HOST-01",
+      "ADM-UAT-GO-01"
+    ],
+    "config_check": "scripts/verify_emgi_live_rollout.py --assert-sources-off deploy/k8s/emgi/configmap.yaml",
+    "config_result": "PASS: 16/16 sources disabled, 16 approval receipts empty.",
+    "full_rollout_check_completed": true,
+    "bridge": {
+      "dpf": "44da8c6d2b4aa77c1e2401b273219829afded74e",
+      "odayplus": "1159b5cddabd20ef75854038305b0b2706fc83b8",
+      "source": "tdx_parking synthetic fixture",
+      "cross_process": true,
+      "relocated_product_store": true,
+      "superseded_copy_stays_withdrawn": true,
+      "cross_host": false,
+      "live": false,
+      "withdrawn_per_job": 3,
+      "second_withdraw_changes": 0,
+      "all_document_bytes_preserved": true,
+      "reads": [
+        {
+          "condition": "sources_off",
+          "withdraw": "suspended",
+          "phase": "published",
+          "trace_match": true,
+          "producer": "AVAILABLE",
+          "producer_reason": null,
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "sources_off",
+          "withdraw": "suspended",
+          "phase": "revoked_before_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "sources_off",
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "sources_off",
+          "withdraw": "suspended",
+          "phase": "suspended",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "sources_off",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "sources_off",
+          "withdraw": "suspended",
+          "phase": "restored_after_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "suspended",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "sources_off",
+          "withdraw": "retracted",
+          "phase": "published",
+          "trace_match": true,
+          "producer": "AVAILABLE",
+          "producer_reason": null,
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 2,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "sources_off",
+          "withdraw": "retracted",
+          "phase": "revoked_before_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "sources_off",
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 2,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "sources_off",
+          "withdraw": "retracted",
+          "phase": "retracted",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "sources_off",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "sources_off",
+          "withdraw": "retracted",
+          "phase": "restored_after_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "retracted",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "source_disabled",
+          "withdraw": "suspended",
+          "phase": "published",
+          "trace_match": true,
+          "producer": "AVAILABLE",
+          "producer_reason": null,
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "source_disabled",
+          "withdraw": "suspended",
+          "phase": "revoked_before_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "source_disabled",
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "source_disabled",
+          "withdraw": "suspended",
+          "phase": "suspended",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "source_disabled",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "source_disabled",
+          "withdraw": "suspended",
+          "phase": "restored_after_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "suspended",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "source_disabled",
+          "withdraw": "retracted",
+          "phase": "published",
+          "trace_match": true,
+          "producer": "AVAILABLE",
+          "producer_reason": null,
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "source_disabled",
+          "withdraw": "retracted",
+          "phase": "revoked_before_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "source_disabled",
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "source_disabled",
+          "withdraw": "retracted",
+          "phase": "retracted",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "source_disabled",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "source_disabled",
+          "withdraw": "retracted",
+          "phase": "restored_after_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "retracted",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "approval_revoked",
+          "withdraw": "suspended",
+          "phase": "published",
+          "trace_match": true,
+          "producer": "AVAILABLE",
+          "producer_reason": null,
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "approval_revoked",
+          "withdraw": "suspended",
+          "phase": "revoked_before_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "approval_revoked",
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "approval_revoked",
+          "withdraw": "suspended",
+          "phase": "suspended",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "approval_revoked",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "approval_revoked",
+          "withdraw": "suspended",
+          "phase": "restored_after_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "suspended",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "approval_revoked",
+          "withdraw": "retracted",
+          "phase": "published",
+          "trace_match": true,
+          "producer": "AVAILABLE",
+          "producer_reason": null,
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "approval_revoked",
+          "withdraw": "retracted",
+          "phase": "revoked_before_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "approval_revoked",
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "approval_revoked",
+          "withdraw": "retracted",
+          "phase": "retracted",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "approval_revoked",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "approval_revoked",
+          "withdraw": "retracted",
+          "phase": "restored_after_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "retracted",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "suspended",
+          "withdraw": "suspended",
+          "phase": "published",
+          "trace_match": true,
+          "producer": "AVAILABLE",
+          "producer_reason": null,
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "suspended",
+          "withdraw": "suspended",
+          "phase": "revoked_before_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "suspended",
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "suspended",
+          "withdraw": "suspended",
+          "phase": "suspended",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "suspended",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "suspended",
+          "withdraw": "suspended",
+          "phase": "restored_after_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "suspended",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "suspended",
+          "withdraw": "retracted",
+          "phase": "published",
+          "trace_match": true,
+          "producer": "AVAILABLE",
+          "producer_reason": null,
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "suspended",
+          "withdraw": "retracted",
+          "phase": "revoked_before_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "suspended",
+          "consumer": {
+            "served": true,
+            "snapshot_match": true,
+            "digest_match": true,
+            "version": 1,
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "suspended",
+          "withdraw": "retracted",
+          "phase": "retracted",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "suspended",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        },
+        {
+          "condition": "suspended",
+          "withdraw": "retracted",
+          "phase": "restored_after_withdraw",
+          "trace_match": true,
+          "producer": "UNAVAILABLE",
+          "producer_reason": "retracted",
+          "consumer": {
+            "served": false,
+            "reason": "market_data_not_found",
+            "other_tenant_empty": true
+          }
+        }
+      ]
+    },
+    "repository_rollout": {
+      "command": "scripts/verify_emgi_live_rollout.py --check --gate",
+      "exit_code": 0,
+      "verdict": "ROLLOUT_BOUND_TO_EXACT_DIGEST",
+      "image_digest": "sha256:4f603e3acff7a35876fd59593e6725ee0b00226e546b0694eb5e80a12b097e9e",
+      "cluster_access": false
+    }
+  },
+  "task_notes_only": {
+    "ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001": "2026-12-29T16:54:23Z",
+    "ODP-PRODUCTION-MODEL-REGISTRY-001": "2026-12-29T16:45:22Z"
+  }
+}
