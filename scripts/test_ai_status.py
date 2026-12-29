@@ -9395,12 +9395,14 @@ class TaskEventPersistenceTests(unittest.TestCase):
     def task(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
         return ai_status.get_task(state if state is not None else ai_status.load_state(), self.TASK_ID)
 
-    def seed_legacy_blocker(self) -> tuple[dict[str, Any], str]:
+    def seed_legacy_blocker(
+        self,
+        message: str = "NativeParserConflict: NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+    ) -> tuple[dict[str, Any], str]:
         """Reproduce the 616B9C8B365363B0 21:26:29Z pre-event-schema shape."""
         previous = self.task()
         with mock.patch.object(ai_status, "iso_now", return_value="2026-12-27T21:26:29Z"):
-            state = self.run_command("Pi", "blocker", self.TASK_ID,
-                                     "NativeParserConflict: NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", "Orchestrator")
+            state = self.run_command("Pi", "blocker", self.TASK_ID, message, "Orchestrator")
         blocker = state["blockers"][-1]
         for field in ("event_schema_version", "event_id", "event_version"):
             blocker.pop(field)
@@ -9842,6 +9844,277 @@ class TaskEventPersistenceTests(unittest.TestCase):
                     self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
                 after = self.run_command("Orchestrator", "note", self.TASK_ID, "Ordinary note only")
                 self.assertEqual(self.task(after)["status"], "blocked")
+
+    def test_legacy_native_blocker_matches_raw_message_and_rejects_invalid_sources(self) -> None:
+        """Exact raw message bytes (leading/trailing/internal spaces, newlines) must match.
+
+        Native command_blocker keeps the message verbatim and logs
+        ``Blocked on Orchestrator: <message>``. Any whitespace drift, non-string
+        field or contradictory partial field must fail closed with zero writes.
+        """
+        raw_messages = [
+            "  原因",
+            "原因  ",
+            "  原因  ",
+            "\nline1\n  line2\n",
+            "a  b\tc",
+        ]
+        base_state = ai_status.load_state()
+        base_logs = ai_status.LOG_FILE.read_bytes()
+        for msg in raw_messages:
+            with self.subTest(raw_message=msg):
+                ai_status.save_state(copy.deepcopy(base_state))
+                ai_status.LOG_FILE.write_bytes(base_logs)
+                initial, legacy_id = self.seed_legacy_blocker(message=msg)
+                initial_logs = ai_status.load_logs()
+                self.assertEqual(initial["blockers"][-1]["message"], msg)
+                self.assertEqual(initial_logs[-1]["message"], f"Blocked on Orchestrator: {msg}")
+
+                # Differential activity rows must fail atomically with zero writes.
+                diffs: list[tuple[str, Any]] = [
+                    ("extra leading space", f"Blocked on Orchestrator:  {msg}"),
+                    ("leading space before prefix", f" Blocked on Orchestrator: {msg}"),
+                    ("non-string int", 123),
+                    ("non-string null", None),
+                ]
+                if msg.strip() != msg:
+                    diffs.insert(0, ("stripped", f"Blocked on Orchestrator: {msg.strip()}"))
+                if msg.startswith("  "):
+                    diffs.append(("minus one leading space", f"Blocked on Orchestrator: {msg[1:]}"))
+                if msg.endswith("  "):
+                    diffs.append(("minus one trailing space", f"Blocked on Orchestrator: {msg[:-1]}"))
+                if "\n" in msg:
+                    diffs.append(("crlf", f"Blocked on Orchestrator: {msg.replace(chr(10), chr(13) + chr(10))}"))
+                if "  " in msg.strip():
+                    diffs.append(("collapsed internal space", f"Blocked on Orchestrator: {msg.replace('  ', ' ')}"))
+                if "\t" in msg:
+                    diffs.append(("tab to space", f"Blocked on Orchestrator: {msg.replace(chr(9), ' ')}"))
+                for label, bad_log_msg in diffs:
+                    with self.subTest(diff=label):
+                        ai_status.save_state(copy.deepcopy(initial))
+                        logs = copy.deepcopy(initial_logs)
+                        logs[-1]["message"] = bad_log_msg
+                        ai_status.LOG_FILE.write_text(
+                            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in logs), encoding="utf-8"
+                        )
+                        board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                        with self.assertRaisesRegex(SystemExit, "original unversioned activity record"):
+                            self.run_command("Orchestrator", "note", self.TASK_ID, "Should reject diff",
+                                             f"--legacy-event-id={legacy_id}")
+                        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+                        ordinary = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
+                        self.assertEqual(self.task(ordinary)["status"], "blocked")
+                        self.assertEqual(ordinary["blockers"], initial["blockers"])
+
+                # Partial contradictory log fields and padded task_id must fail atomically.
+                for label, patch in (
+                    ("contradictory blocker_message", {"blocker_message": msg.strip() if msg != msg.strip() else msg + " "}),
+                    ("non-string blocker_message", {"blocker_message": 123}),
+                    ("contradictory waiting_for", {"waiting_for": "Pi"}),
+                    ("non-string waiting_for", {"waiting_for": 123}),
+                    ("padded task_id", {"task_id": f" {self.TASK_ID} "}),
+                    ("non-string agent", {"agent": ["Pi"]}),
+                    ("non-string ts", {"ts": 20261227}),
+                ):
+                    with self.subTest(bad_field=label):
+                        ai_status.save_state(copy.deepcopy(initial))
+                        logs = copy.deepcopy(initial_logs)
+                        logs[-1].update(patch)
+                        ai_status.LOG_FILE.write_text(
+                            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in logs), encoding="utf-8"
+                        )
+                        board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                        with self.assertRaisesRegex(SystemExit, "original unversioned activity record"):
+                            self.run_command("Orchestrator", "note", self.TASK_ID, "Should reject field",
+                                             f"--legacy-event-id={legacy_id}")
+                        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+                # Exact raw activity record settles cleanly, and replay fails atomically.
+                ai_status.save_state(copy.deepcopy(initial))
+                ai_status.LOG_FILE.write_text(
+                    "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in initial_logs), encoding="utf-8"
+                )
+                settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact raw decision",
+                                           f"--legacy-event-id={legacy_id}")
+                self.assertEqual(settled["blockers"][-1]["status"], "resolved")
+                self.assertEqual(self.task(settled)["status"], "in_progress")
+                self.assertNotIn("waiting_for", self.task(settled))
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                with self.assertRaisesRegex(SystemExit, "resolved"):
+                    self.run_command("Orchestrator", "note", self.TASK_ID, "Replay",
+                                     f"--legacy-event-id={legacy_id}")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+    def test_legacy_native_blocker_rejects_empty_and_non_string_board_fields(self) -> None:
+        initial, _ = self.seed_legacy_blocker(message="  原因")
+        initial_logs = ai_status.load_logs()
+        invalid_updates: list[tuple[str, dict[str, Any]]] = [
+            ("empty message", {"message": ""}),
+            ("spaces message", {"message": "   "}),
+            ("newline tab message", {"message": "\n\t"}),
+            ("none message", {"message": None}),
+            ("int message", {"message": 123}),
+            ("list message", {"message": ["原因"]}),
+            ("dict message", {"message": {"msg": "原因"}}),
+            ("int created_at", {"created_at": 20261227}),
+            ("int kind", {"kind": 123}),
+            ("int status", {"status": 123}),
+            ("int owner", {"owner": 123}),
+            ("int waiting_for", {"waiting_for": 123}),
+        ]
+        for label, update in invalid_updates:
+            with self.subTest(invalid=label):
+                state = copy.deepcopy(initial)
+                state["blockers"][-1].update(update)
+                ref = ai_status._legacy_native_blocker_ref(self.TASK_ID, state["blockers"][-1])
+                self.assertIsNotNone(ref)
+                ai_status.save_state(state)
+                ai_status.LOG_FILE.write_text(
+                    "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in initial_logs), encoding="utf-8"
+                )
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                with self.assertRaisesRegex(SystemExit, "Cannot decide legacy blocker"):
+                    self.run_command("Orchestrator", "note", self.TASK_ID, "Reject invalid",
+                                     f"--legacy-event-id={ref[1]}")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+    def test_legacy_native_blocker_raw_reverse_uniqueness_and_siblings(self) -> None:
+        initial, legacy_id = self.seed_legacy_blocker(message="  原因")
+        initial_logs = ai_status.load_logs()
+
+        # Ambiguous twins (same raw message or missing/empty/non-string message) must fail closed.
+        twins: dict[str, dict[str, Any]] = {
+            "same raw empty kind": {"kind": ""},
+            "same raw partial event": {"event_version": 0},
+            "same raw resolved": {"kind": "", "status": "resolved"},
+            "same raw retargeted away": {"waiting_for": "Pi", "original_waiting_for": "Orchestrator"},
+            "same raw equivalent ts": {"kind": "", "created_at": "2026-12-27T21:26:29+00:00"},
+            "missing message": {},
+            "none message": {"message": None},
+            "empty message": {"message": ""},
+            "spaces message": {"message": "   "},
+            "int message": {"message": 123},
+        }
+        for label, update in twins.items():
+            with self.subTest(twin=label):
+                state = copy.deepcopy(initial)
+                twin = copy.deepcopy(state["blockers"][-1])
+                if label == "missing message":
+                    twin.pop("message", None)
+                else:
+                    twin.update(update)
+                state["blockers"].append(twin)
+                ai_status.save_state(state)
+                ai_status.LOG_FILE.write_text(
+                    "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in initial_logs), encoding="utf-8"
+                )
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                with self.assertRaisesRegex(SystemExit, "Cannot decide legacy blocker"):
+                    self.run_command("Orchestrator", "note", self.TASK_ID, "Ambiguous twin",
+                                     f"--legacy-event-id={legacy_id}")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+        # Distinct whitespace siblings do not claim each other's source.
+        for sibling_msg in (" 原因", "原因  "):
+            with self.subTest(sibling=sibling_msg):
+                state = copy.deepcopy(initial)
+                sibling = {**copy.deepcopy(state["blockers"][-1]), "message": sibling_msg}
+                sibling_ref = ai_status._legacy_native_blocker_ref(self.TASK_ID, sibling)
+                state["blockers"].append(sibling)
+                ai_status.save_state(state)
+                ai_status.LOG_FILE.write_text(
+                    "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in initial_logs), encoding="utf-8"
+                )
+                # Sibling cannot borrow "  原因"'s activity row.
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                with self.assertRaisesRegex(SystemExit, "original unversioned activity record"):
+                    self.run_command("Orchestrator", "note", self.TASK_ID, "Wrong sibling",
+                                     f"--legacy-event-id={sibling_ref[1]}")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+                # Exact raw row settles ONLY "  原因" and keeps sibling open / task blocked.
+                settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact raw only",
+                                           f"--legacy-event-id={legacy_id}")
+                self.assertEqual([b["status"] for b in settled["blockers"]], ["resolved", "open"])
+                self.assertEqual(self.task(settled)["status"], "blocked")
+
+        # Cross-card isolation: OTHER_ID row with "  原因" does not block TASK_ID, and TASK_ID's id is refused on OTHER_ID.
+        state = copy.deepcopy(initial)
+        state["blockers"].append({**copy.deepcopy(state["blockers"][-1]), "task_id": self.OTHER_ID})
+        ai_status.save_state(state)
+        ai_status.LOG_FILE.write_text(
+            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in initial_logs), encoding="utf-8"
+        )
+        board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "Cannot decide legacy blocker"):
+            self.run_command("Orchestrator", "note", self.OTHER_ID, "Cross card",
+                             f"--legacy-event-id={legacy_id}")
+        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+        settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Own card only",
+                                   f"--legacy-event-id={legacy_id}")
+        self.assertEqual([b["status"] for b in settled["blockers"]], ["resolved", "open"])
+        self.assertEqual(self.task(settled)["status"], "in_progress")
+
+        # Duplicate raw log rows, assign round-trip, and retained pending handover / undecided note / reopen.
+        state = copy.deepcopy(initial)
+        ai_status.save_state(state)
+        dup_logs = copy.deepcopy(initial_logs) + [copy.deepcopy(initial_logs[-1])]
+        ai_status.LOG_FILE.write_text(
+            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in dup_logs), encoding="utf-8"
+        )
+        board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "original unversioned activity record"):
+            self.run_command("Orchestrator", "note", self.TASK_ID, "Duplicate raw log",
+                             f"--legacy-event-id={legacy_id}")
+        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+        # Assign round-trip (Pi -> Claude -> Pi) refuses raw legacy blocker.
+        ai_status.save_state(copy.deepcopy(initial))
+        ai_status.LOG_FILE.write_text(
+            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in initial_logs), encoding="utf-8"
+        )
+        self.run_command("Orchestrator", "assign", self.TASK_ID, "Claude", "Codex")
+        self.run_command("Orchestrator", "assign", self.TASK_ID, "Pi", "Codex")
+        board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "assignment|roles"):
+            self.run_command("Orchestrator", "note", self.TASK_ID, "After round-trip",
+                             f"--legacy-event-id={legacy_id}")
+        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+        # Settling "  原因" retains a separate pending handover, undecided note, and reopen.
+        # File the separate note & reopen before the legacy blocker and pending handover (open obligations refuse reopen).
+        clean_state = copy.deepcopy(initial)
+        clean_state["blockers"] = []
+        clean_state["handoffs"] = []
+        self.task(clean_state)["status"] = "in_progress"
+        self.task(clean_state).pop("waiting_for", None)
+        ai_status.save_state(clean_state)
+        ai_status.LOG_FILE.write_text(
+            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in initial_logs[:-1]), encoding="utf-8"
+        )
+        self.run_command("Pi", "note", self.TASK_ID, "Separate undecided note")
+        self.run_command("Codex", "reopen", self.TASK_ID, "Separate reopen")
+        _, raw_legacy_id = self.seed_legacy_blocker(message="  原因")
+        with_handover = ai_status.load_state()
+        with_handover["handoffs"].append({
+            "task_id": self.TASK_ID, "from": "Pi", "to": "Orchestrator",
+            "status": "pending", "message": "pending handover", "created_at": "2026-12-27T21:20:00Z",
+        })
+        ai_status.save_state(with_handover)
+        settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact raw decision only",
+                                   f"--legacy-event-id={raw_legacy_id}")
+        self.assertEqual(settled["blockers"][-1]["status"], "resolved")
+        self.assertEqual(self.task(settled)["status"], "blocked")
+        self.assertEqual(self.task(settled)["waiting_for"], "Orchestrator")
+        self.assertEqual(settled["handoffs"][-1]["status"], "pending")
 
     def test_legacy_native_blocker_same_message_other_time_and_unrelated_records(self) -> None:
         state, legacy_id = self.seed_legacy_blocker()

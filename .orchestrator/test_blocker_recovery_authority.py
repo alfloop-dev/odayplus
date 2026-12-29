@@ -1094,6 +1094,151 @@ def test_versioned_legacy_prefixed_blocker_settles_and_dispatches_once(board):
     launch.assert_not_called()
 
 
+@pytest.mark.parametrize("raw_message", ["  原因", "原因  ", "\nline1\n  line2\n", "a  b\tc"])
+def test_raw_legacy_blocker_whitespace_exact_dispatch_and_diff_rejected(board, raw_message):
+    config, status, path = board
+    task = status["tasks"][0]
+    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
+                review_reopen_history=[])
+    decision = native_blocker(status, path, raw_message, versioned=False)
+    log_path = path.parent / "note.jsonl"
+    rows = [json.loads(line) for line in log_path.read_text().splitlines()]
+    # Match exact historical unversioned activity record shape (no waiting_for / blocker_message).
+    rows[-1].pop("waiting_for", None)
+    rows[-1].pop("blocker_message", None)
+    assert rows[-1]["message"] == f"Blocked on Orchestrator: {raw_message}"
+    real_log_bytes = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
+    protected = {key: deepcopy(task.get(key)) for key in
+                 ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
+
+    # Differential log rows (stripped, minus one leading/trailing space, or collapsed internal whitespace)
+    # with a pending handover must never write or dispatch.
+    diff_messages: list[str] = []
+    if raw_message.strip() != raw_message:
+        diff_messages.append(f"Blocked on Orchestrator: {raw_message.strip()}")
+    if raw_message.startswith("  "):
+        diff_messages.append(f"Blocked on Orchestrator: {raw_message[1:]}")
+    if raw_message.endswith("  "):
+        diff_messages.append(f"Blocked on Orchestrator: {raw_message[:-1]}")
+    if "\n" in raw_message:
+        diff_messages.append(f"Blocked on Orchestrator: {raw_message.replace(chr(10), chr(13) + chr(10))}")
+    if "  " in raw_message.strip():
+        diff_messages.append(f"Blocked on Orchestrator: {raw_message.replace('  ', ' ')}")
+    if "\t" in raw_message:
+        diff_messages.append(f"Blocked on Orchestrator: {raw_message.replace(chr(9), ' ')}")
+    assert diff_messages
+    for bad_msg in diff_messages:
+        diff_status = deepcopy(status)
+        diff_status["handoffs"].append({
+            "task_id": task["id"], "from": "Codex", "to": "Orchestrator",
+            "status": "pending", "message": "pending handover", "created_at": "2026-12-27T21:20:00Z",
+        })
+        save(path, diff_status)
+        diff_rows = deepcopy(rows)
+        diff_rows[-1]["message"] = bad_msg
+        diff_log_bytes = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in diff_rows).encode("utf-8")
+        log_path.write_bytes(diff_log_bytes)
+        before = deepcopy(diff_status)
+        runtime = {"workers": {}, "queue": {"events": {}}}
+        with dispatch_boundary(config) as (events, audit, launch):
+            with pytest.raises(SystemExit, match="original unversioned activity record"):
+                orchestrator_note(diff_status, path, "Decision on drifted whitespace", **decision)
+            assert diff_status == before
+            assert log_path.read_bytes() == diff_log_bytes
+            orchestrator_note(diff_status, path, "Approved, resume (ordinary note only)")
+            assert diff_status["tasks"][0]["status"] == "blocked"
+            for _ in range(3):
+                dispatch(config, state=runtime)
+        latest = json.loads(path.read_text())
+        assert events == []
+        assert latest["tasks"][0]["status"] == "blocked"
+        assert latest["blockers"] == before["blockers"]
+        assert latest["handoffs"] == before["handoffs"]
+        launch.assert_not_called()
+
+    # Exact raw activity record without other obligations settles cleanly and dispatches exactly once.
+    clean_status = deepcopy(status)
+    save(path, clean_status)
+    log_path.write_bytes(real_log_bytes)
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, audit, launch):
+        orchestrator_note(clean_status, path, "Approved, resume (ordinary note only)")
+        assert clean_status["tasks"][0]["status"] == "blocked"
+        dispatch(config, state=runtime)
+        assert events == []
+        orchestrator_note(clean_status, path, "Exact raw engineering decision", **decision)
+        assert clean_status["blockers"][-1]["status"] == "resolved"
+        assert clean_status["tasks"][0]["status"] == "in_progress"
+        for _ in range(3):
+            dispatch(config, state=runtime)
+    latest = json.loads(path.read_text())["tasks"][0]
+    assert [event["task_id"] for event in events] == [task["id"]]
+    for key, value in protected.items():
+        assert latest.get(key) == value
+    launch.assert_not_called()
+
+
+def test_raw_legacy_blocker_ambiguous_twin_and_distinct_sibling_dispatch(board):
+    config, status, path = board
+    task = status["tasks"][0]
+    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
+                review_reopen_history=[])
+    decision = native_blocker(status, path, "  原因", versioned=False)
+    log_path = path.parent / "note.jsonl"
+    rows = [json.loads(line) for line in log_path.read_text().splitlines()]
+    rows[-1].pop("waiting_for", None)
+    rows[-1].pop("blocker_message", None)
+    real_log_bytes = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
+
+    # Ambiguous twins (same raw message with partial event field, or missing/non-string message) never dispatch.
+    for twin_patch in ({"event_version": 0}, {"message": None}, {"message": 123}, {"__drop__": "message"}):
+        twin_status = deepcopy(status)
+        twin = deepcopy(twin_status["blockers"][-1])
+        if twin_patch.get("__drop__") == "message":
+            twin.pop("message", None)
+        else:
+            twin.update(twin_patch)
+        twin_status["blockers"].append(twin)
+        save(path, twin_status)
+        log_path.write_bytes(real_log_bytes)
+        before = deepcopy(twin_status)
+        runtime = {"workers": {}, "queue": {"events": {}}}
+        with dispatch_boundary(config) as (events, audit, launch):
+            with pytest.raises(SystemExit, match="Cannot decide legacy blocker"):
+                orchestrator_note(twin_status, path, "Ambiguous raw twin", **decision)
+            assert twin_status == before
+            assert log_path.read_bytes() == real_log_bytes
+            for _ in range(3):
+                dispatch(config, state=runtime)
+        assert events == []
+        launch.assert_not_called()
+
+    # Distinct whitespace sibling " 原因" stays open when "  原因" settles; " 原因" cannot borrow "  原因"'s log.
+    sibling_status = deepcopy(status)
+    sibling = {**deepcopy(sibling_status["blockers"][-1]), "message": " 原因"}
+    sibling_ref = ai_status._legacy_native_blocker_ref(task["id"], sibling)
+    sibling_status["blockers"].append(sibling)
+    save(path, sibling_status)
+    log_path.write_bytes(real_log_bytes)
+    before = deepcopy(sibling_status)
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, audit, launch):
+        with pytest.raises(SystemExit, match="original unversioned activity record"):
+            orchestrator_note(sibling_status, path, "Wrong sibling", legacy_event_id=sibling_ref[1])
+        assert sibling_status == before
+        assert log_path.read_bytes() == real_log_bytes
+        orchestrator_note(sibling_status, path, "Exact raw blocker only", **decision)
+        assert [b["status"] for b in sibling_status["blockers"]] == ["resolved", "open"]
+        assert sibling_status["tasks"][0]["status"] == "blocked"
+        for _ in range(3):
+            dispatch(config, state=runtime)
+    latest = json.loads(path.read_text())
+    assert events == []
+    assert [b["status"] for b in latest["blockers"]] == ["resolved", "open"]
+    assert latest["tasks"][0]["status"] == "blocked"
+    launch.assert_not_called()
+
+
 def test_worker_note_on_recoverable_blocker_hands_over_once_and_dispatches_after_decision(board):
     config, status, path = board
     status["tasks"][0]["depends_on"] = ["UPSTREAM-001"]
