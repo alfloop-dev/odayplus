@@ -1703,10 +1703,12 @@ COMPLETE = {
     "temporalMax": "2025-06-30",
     "releaseRefusal": "MODEL_READY_SOURCE_UNKNOWN",
 }
+#: One PostgreSQL snapshot always kept its installer digest before counting, so
+#: what a measurement from it can lack is a count.
 PARTIAL = {
     **COMPLETE,
     "measurementStatus": "PARTIAL",
-    "installerSha256": None,
+    "totalRowCount": None,
     "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL",
 }
 EMPTY = {
@@ -1914,8 +1916,9 @@ def test_an_unqueried_model_never_supports_a_full_or_bound_release(
         (0, 0, EMPTY, True),
         (3, 5, COMPLETE, True),
         (3, 5, PARTIAL, True),
-        (3, 5, {**PARTIAL, "installerSha256": "b" * 64, "totalRowCount": None}, True),
-        (3, 5, {**PARTIAL, "installerSha256": "b" * 64, "qualityMeasuredRowCount": None}, True),
+        (3, 5, {**PARTIAL, "qualityMeasuredRowCount": None}, True),
+        (3, 5, {**PARTIAL, "totalRowCount": 5, "qualityMeasuredRowCount": None}, True),
+        (3, 5, {**PARTIAL, "installerSha256": None}, False),
         (
             3,
             5,
@@ -2016,7 +2019,7 @@ def test_historical_v1_rejects_observed_greater_than_eligible_and_keeps_valid_co
     ("observed", "eligible", "receipt", "accepted"),
     [
         # Legal releaseRefusal precedence across PARTIAL, COMPLETE, and NOT_QUERIED.
-        (0, 0, {**EMPTY, "measurementStatus": "PARTIAL", "installerSha256": None, "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL"}, True),
+        (0, 0, {**EMPTY, "measurementStatus": "PARTIAL", "totalRowCount": None, "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL"}, True),
         (3, 5, {**PARTIAL, "databaseSnapshot": None}, True),
         (3, 5, {**PARTIAL, "qualityMeasuredRowCount": 0, "blockedReason": "MODEL_READY_QUALITY_UNMEASURED"}, True),
         (3, 5, {**PARTIAL, "sourceOrigin": "SIMULATED"}, True),
@@ -2105,8 +2108,8 @@ def test_receipt_release_refusal_must_match_contract_precedence(
         # Zero rows cannot carry a temporal bound in COMPLETE or PARTIAL.
         ("2026-07-25T15:20:00Z", 0, 0, {**EMPTY, "temporalMin": "2025-01-01"}, False),
         ("2026-07-25T15:20:00Z", 0, 0, {**EMPTY, "temporalMax": "2025-06-30"}, False),
-        ("2026-07-25T15:20:00Z", 0, 0, {**EMPTY, "measurementStatus": "PARTIAL", "installerSha256": None, "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL", "temporalMin": "2025-01-01"}, False),
-        ("2026-07-25T15:20:00Z", 0, 0, {**EMPTY, "measurementStatus": "PARTIAL", "installerSha256": None, "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL", "temporalMax": "2025-06-30"}, False),
+        ("2026-07-25T15:20:00Z", 0, 0, {**EMPTY, "measurementStatus": "PARTIAL", "totalRowCount": None, "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL", "temporalMin": "2025-01-01"}, False),
+        ("2026-07-25T15:20:00Z", 0, 0, {**EMPTY, "measurementStatus": "PARTIAL", "totalRowCount": None, "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL", "temporalMax": "2025-06-30"}, False),
         # Invalid observedAt on v2 receipts across all statuses.
         ("not-a-date", None, None, NOT_QUERIED, False),
         ("2026-07-25", None, None, NOT_QUERIED, False),
@@ -2747,6 +2750,38 @@ def test_not_queried_blocked_reason_follows_storage_precedence(
     )
 
 
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
+@pytest.mark.parametrize(("measured", "observed", "eligible"), [(PARTIAL, 3, 5), (EMPTY, 0, 0)])
+@pytest.mark.parametrize(
+    ("snapshot", "installer", "accepted"),
+    [
+        ("10:12:10,11", "b" * 64, True),
+        # PostgreSQL answers MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING instead of counting.
+        ("10:12:10,11", None, False),
+        (None, "b" * 64, True),
+        (None, None, True),
+    ],
+)
+def test_a_postgres_measurement_requires_the_installer_digest(
+    profile: str, service: str, measured: dict[str, Any], observed: int, eligible: int,
+    snapshot: str | None, installer: str | None, accepted: bool,
+) -> None:
+    receipt = {
+        **measured,
+        "measurementStatus": "PARTIAL",
+        "totalRowCount": None,
+        "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL",
+        "databaseSnapshot": snapshot,
+    }
+    readiness = receipt_readiness(profile, receipt=receipt, observed=observed, eligible=eligible)
+    set_evidence(readiness, service, observed=observed, eligible=eligible,
+                 receipt={**receipt, "installerSha256": installer})
+    assert gate_blockers(readiness, profile) == (
+        {} if accepted else {f"runtime:model_capability:{service}": "mlflow"}
+    )
+
+
 @pytest.mark.parametrize("service", DISABLED_SERVICES)
 @pytest.mark.parametrize(
     ("installer", "reason"),
@@ -3264,7 +3299,7 @@ def test_common_receipt_fields_do_not_include_service_measurements_or_policy() -
     readiness = receipt_readiness(receipt=COMPLETE, observed=3, eligible=5)
     set_evidence(readiness, "avm", receipt=NOT_QUERIED)
     set_evidence(readiness, "heatzone", observed=0, eligible=0, receipt={
-        **EMPTY, "measurementStatus": "PARTIAL", "installerSha256": None,
+        **EMPTY, "measurementStatus": "PARTIAL", "totalRowCount": None,
         "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL",
     })
     assert gate_blockers(readiness, "dev-admin") == {}
@@ -3339,7 +3374,9 @@ def _version_2_receipt(
         state = states.get(spec.key, "COMPLETE")
         overrides: dict[str, Any] = {
             "COMPLETE": {},
-            "PARTIAL": {"installer_sha256": None},
+            # Storage refuses a missing digest before it counts, so only a
+            # source without a PostgreSQL snapshot can measure without one.
+            "PARTIAL": {"total_row_count": None} if bound else {"installer_sha256": None},
             "NOT_QUERIED": {
                 **unread,
                 "contract_trainable": False,

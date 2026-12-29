@@ -1528,6 +1528,9 @@ def _disablement_counts_valid(
             status == "PARTIAL"
             or None not in (receipt["installerSha256"], total, quality)
         )
+        # PostgresModelReadySource.inventory refuses a missing installer digest
+        # before it counts, so no count from its snapshot can lack one.
+        and (receipt["databaseSnapshot"] is None or receipt["installerSha256"] is not None)
         and _receipt_period_valid(
             period, status=status, observed=observed, observed_at=observed_at
         )
