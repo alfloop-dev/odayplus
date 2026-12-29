@@ -1201,6 +1201,8 @@ def _historical_record_identity_matches(
         "manifest_digest",
         "target_environment",
         "allowed_action",
+        "issued_at",
+        "expires_at",
         "request_fingerprint",
         "approval_id",
         "approval_nonce_digest",
@@ -1211,7 +1213,19 @@ def _historical_record_identity_matches(
     if LINEAGE_RECOVERY_FIELD in receipt:
         if stored_lease.get(LINEAGE_RECOVERY_FIELD) != receipt.get(LINEAGE_RECOVERY_FIELD):
             return False
-    for field in ("request_fingerprint", "approval_id", "approval_nonce_digest"):
+    sig = stored_lease.get("signature")
+    expected_key_id = _expected_str("signature_key_id")
+    if expected_key_id is not None and (not isinstance(sig, dict) or sig.get("key_id") != expected_key_id):
+        return False
+    expected_nonce_digest = _expected_str("nonce_digest")
+    if expected_nonce_digest is not None and _safe_digest(stored_lease.get("nonce")) != expected_nonce_digest:
+        return False
+    expected_sig_digest = _expected_str("signature_digest")
+    if expected_sig_digest is not None and (
+        not isinstance(sig, dict) or _safe_digest(sig.get("value")) != expected_sig_digest
+    ):
+        return False
+    for field in ("issued_at", "expires_at", "request_fingerprint", "approval_id", "approval_nonce_digest"):
         expected = _expected_str(field)
         if expected is not None and record.get(field) != expected:
             return False
@@ -1238,6 +1252,10 @@ def _terminal_transition_is_consistent(
         return False
     expires_at = stored_lease.get("expires_at")
     if not isinstance(expires_at, str) or not expires_at or record.get("expires_at") != expires_at:
+        return False
+    parsed_issued = _parse_record_timestamp(issued_at)
+    parsed_expires = _parse_record_timestamp(expires_at)
+    if parsed_issued is None or parsed_expires is None or parsed_expires <= parsed_issued:
         return False
     issued_by = record.get("issued_by")
     if not isinstance(issued_by, str) or not issued_by.strip():
@@ -1286,46 +1304,31 @@ def _historical_lease_conflict(
     stored_lease = record.get("lease")
     if not isinstance(stored_lease, dict):
         return _HISTORICAL_RECORD_CORRUPTED
-    if record.get("state") != STATE_ISSUED:
-        if expected_history is not None and task_id is not None:
-            expected_lease_id, history_entry = expected_history
-            if not _historical_record_identity_matches(
-                record,
-                stored_lease,
-                task_id=task_id,
-                expected_lease_id=expected_lease_id,
-                history_entry=history_entry,
-            ):
-                if public_key is not None:
-                    try:
-                        if signature_errors(stored_lease, public_key=public_key):
-                            return _HISTORICAL_SIGNATURE_UNVERIFIABLE
-                    except UnicodeEncodeError:
-                        return _HISTORICAL_SIGNATURE_UNVERIFIABLE
-                return _HISTORICAL_RECORD_CORRUPTED
-        if not _terminal_transition_is_consistent(record, stored_lease):
-            return _HISTORICAL_RECORD_CORRUPTED
-        return None
     if public_key is None:
         return _VERIFICATION_MATERIAL_UNAVAILABLE
     try:
         if signature_errors(stored_lease, public_key=public_key):
             return _HISTORICAL_SIGNATURE_UNVERIFIABLE
-        if expected_history is not None and task_id is not None:
-            expected_lease_id, history_entry = expected_history
-            if not _historical_record_identity_matches(
-                record,
-                stored_lease,
-                task_id=task_id,
-                expected_lease_id=expected_lease_id,
-                history_entry=history_entry,
-            ):
-                return _HISTORICAL_RECORD_CORRUPTED
-        # Reuse canonical validity-window rules so skew and max-TTL bounds match verify_lease.
-        window_errors = _validity_window_errors(stored_lease, now.astimezone(UTC))
     except UnicodeEncodeError:
         # Text with no UTF-8 encoding has no signed bytes to verify.
         return _HISTORICAL_SIGNATURE_UNVERIFIABLE
+    if expected_history is not None and task_id is not None:
+        expected_lease_id, history_entry = expected_history
+        if not _historical_record_identity_matches(
+            record,
+            stored_lease,
+            task_id=task_id,
+            expected_lease_id=expected_lease_id,
+            history_entry=history_entry,
+        ):
+            return _HISTORICAL_RECORD_CORRUPTED
+    if record.get("state") != STATE_ISSUED:
+        if not _terminal_transition_is_consistent(record, stored_lease):
+            return _HISTORICAL_RECORD_CORRUPTED
+        return None
+    try:
+        # Reuse canonical validity-window rules so skew and max-TTL bounds match verify_lease.
+        window_errors = _validity_window_errors(stored_lease, now.astimezone(UTC))
     except OverflowError:
         return _HISTORICAL_TIMESTAMPS_UNCERTAIN
     if not window_errors:
@@ -1612,17 +1615,17 @@ def process_release_lease_issuance(
                 active_unowned_records.append(record)
                 if conflict not in unowned_conflicts:
                     unowned_conflicts.append(conflict)
-        for hist_lease_id, _ in missing_history_entries:
-            active_unowned_records.append({"lease_id": hist_lease_id, "missing": True})
-            if _HISTORICAL_RECORD_CORRUPTED not in unowned_conflicts:
-                unowned_conflicts.append(_HISTORICAL_RECORD_CORRUPTED)
+        missing_history_conflicts = [_HISTORICAL_RECORD_CORRUPTED] if missing_history_entries else []
+        for conflict in missing_history_conflicts:
+            if conflict not in unowned_conflicts:
+                unowned_conflicts.append(conflict)
 
         lease = None
         if is_issuing_recovery:
             # P1: An existing issuing reservation with no provable exact durable lease
             # (including consumed/revoked/absent) must terminate non-dispatchably without
             # loading the key or re-signing.
-            if len(reconciled_records) == 0 and len(active_unowned_records) == 0:
+            if len(reconciled_records) == 0:
                 changed = _record_blocked(
                     config,
                     status,
@@ -1630,7 +1633,10 @@ def process_release_lease_issuance(
                     request,
                     fingerprint,
                     settings,
-                    ["issuing reservation has no durable lease record in state store; re-signing is prohibited without a new approval request"],
+                    [
+                        "issuing reservation has no durable lease record in state store; re-signing is prohibited without a new approval request",
+                        *missing_history_conflicts,
+                    ],
                     commit_status=commit_status,
                     dispatch_ref_sha=ref_sha,
                 ) or changed
@@ -1673,13 +1679,16 @@ def process_release_lease_issuance(
                     request,
                     fingerprint,
                     settings,
-                    [f"issuing reservation has no active issued lease in durable state (found states: {found_states}); re-signing is prohibited without a new approval request"],
+                    [
+                        f"issuing reservation has no active issued lease in durable state (found states: {found_states}); re-signing is prohibited without a new approval request",
+                        *missing_history_conflicts,
+                    ],
                     commit_status=commit_status,
                     dispatch_ref_sha=ref_sha,
                 ) or changed
                 continue
 
-            if len(owned_issued_records) > 1 or len(active_unowned_records) >= 1:
+            if len(owned_issued_records) > 1:
                 for r in owned_issued_records:
                     stored_lease = r.get("lease")
                     if _has_exact_lease_ownership(stored_lease, task_id, request):
@@ -1695,7 +1704,7 @@ def process_release_lease_issuance(
                     fingerprint,
                     settings,
                     [
-                        *([_CURRENT_LEASE_CONFLICT] if len(owned_issued_records) > 1 else []),
+                        _CURRENT_LEASE_CONFLICT,
                         "multiple conflicting unconsumed leases in durable state",
                         *unowned_conflicts,
                     ],
@@ -1736,6 +1745,12 @@ def process_release_lease_issuance(
                 continue
 
             if public_key is None:
+                combined_errors = [_VERIFICATION_MATERIAL_UNAVAILABLE]
+                if len(active_unowned_records) >= 1:
+                    combined_errors.append("multiple conflicting unconsumed leases in durable state")
+                for conflict in unowned_conflicts:
+                    if conflict not in combined_errors:
+                        combined_errors.append(conflict)
                 changed = _record_blocked(
                     config,
                     status,
@@ -1743,7 +1758,7 @@ def process_release_lease_issuance(
                     request,
                     fingerprint,
                     settings,
-                    [_VERIFICATION_MATERIAL_UNAVAILABLE],
+                    combined_errors,
                     commit_status=commit_status,
                     dispatch_ref_sha=ref_sha,
                 ) or changed
@@ -1760,7 +1775,34 @@ def process_release_lease_issuance(
                 manifest=manifest,
             )
 
+            if len(active_unowned_records) >= 1:
+                combined_errors = (
+                    [_CURRENT_LEASE_CONFLICT, *verify_errs] if verify_errs else []
+                ) + ["multiple conflicting unconsumed leases in durable state"]
+                for conflict in unowned_conflicts:
+                    if conflict not in combined_errors:
+                        combined_errors.append(conflict)
+                try:
+                    state_store.revoke(stored_lease, reason="multiple conflicting unconsumed leases in durable state")
+                except Exception:
+                    pass
+                changed = _record_blocked(
+                    config,
+                    status,
+                    task,
+                    request,
+                    fingerprint,
+                    settings,
+                    combined_errors,
+                    commit_status=commit_status,
+                    dispatch_ref_sha=ref_sha,
+                ) or changed
+                continue
+
             combined_errors = errors + ([_CURRENT_LEASE_CONFLICT] if verify_errs else []) + verify_errs
+            for conflict in missing_history_conflicts:
+                if conflict not in combined_errors:
+                    combined_errors.append(conflict)
             # A lapsed request is not a conflict of the lease issued for it.
             req_exp_time = parse_iso_timestamp(request.get("expires_at") or "")
             if req_exp_time is None or req_exp_time <= current_time():
@@ -1800,7 +1842,7 @@ def process_release_lease_issuance(
                 ) or changed
                 continue
 
-            if active_unowned_records or owned_issued_records:
+            if unowned_conflicts or owned_issued_records:
                 reconciliation_errors: list[str] = []
                 if len(owned_issued_records) > 1:
                     reconciliation_errors.append(_CURRENT_LEASE_CONFLICT)
@@ -1820,22 +1862,23 @@ def process_release_lease_issuance(
                     )
                     if verify_errs:
                         reconciliation_errors.extend([_CURRENT_LEASE_CONFLICT, *verify_errs])
-                    elif not active_unowned_records:
+                    elif not unowned_conflicts:
                         lease = stored_lease
                 for conflict in unowned_conflicts:
                     if conflict not in reconciliation_errors:
                         reconciliation_errors.append(conflict)
                 if lease is None:
-                    for r in owned_issued_records:
-                        stored_lease = r.get("lease")
-                        if _has_exact_lease_ownership(stored_lease, task_id, request):
-                            try:
-                                state_store.revoke(
-                                    stored_lease,
-                                    reason="existing unconsumed lease failed reconciliation on fresh issuance",
-                                )
-                            except Exception:
-                                pass
+                    if not unowned_conflicts:
+                        for r in owned_issued_records:
+                            stored_lease = r.get("lease")
+                            if _has_exact_lease_ownership(stored_lease, task_id, request):
+                                try:
+                                    state_store.revoke(
+                                        stored_lease,
+                                        reason="existing unconsumed lease failed reconciliation on fresh issuance",
+                                    )
+                                except Exception:
+                                    pass
                     changed = _record_blocked(
                         config,
                         status,
