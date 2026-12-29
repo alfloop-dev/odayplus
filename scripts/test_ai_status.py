@@ -10785,6 +10785,8 @@ class TaskEventPersistenceTests(unittest.TestCase):
                "message": words, "to_reviewer": "Codex"}
         assign = {"ts": late, "agent": "Orchestrator", "type": "assign", "task_id": self.TASK_ID,
                   "message": f"Assigned {self.TASK_ID} to Pi with reviewer Codex"}
+        handed_back = {**assign, "ts": early, "message": f"Assigned {self.TASK_ID} to Pi with reviewer Claude"}
+        logged = {**row, "assignment_event": event}
         other = {**event, "event_id": "change-2"}
         at_same, at_late = {**event, "at": same}, {**event, "at": late}
         # events on the card, its last change, its handoff; rows before and after the source; refusal, if any
@@ -10792,6 +10794,11 @@ class TaskEventPersistenceTests(unittest.TestCase):
             ("dated before", event, event, event, [], [], ""),
             ("dated before, logged after", event, event, event, [], [{**row, "ts": late, "assignment_event": event}], ""),
             ("then assigned the same pair", event, event, event, [], [assign], ""),
+            # Committed in one second with an assignment of the other reviewer: who held the review
+            # at the blocker is unknown, which only matters if somebody was assigned after it.
+            ("order with an assignment unknown", event, event, event, [handed_back, logged], [], ""),
+            ("order with an assignment unknown, assigned later", event, event, event, [handed_back, logged], [assign],
+             "roles changed after"),
             ("dated after", at_late, at_late, at_late, [], [], "roles changed after"),
             ("same second", at_same, at_same, at_same, [], [], "not proven unchanged"),
             ("same second, own record ahead", at_same, at_same, at_same, [{**row, "assignment_event": at_same}], [], ""),
