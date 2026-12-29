@@ -2472,8 +2472,11 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         # The branch list is older than the push; the second read decides.
         board = self.read_board()
         blocker = {"task_id": task_id, "status": "open", "owner": "Codex", "waiting_for": "Human/Ops", "message": "x"}
-        for name, reread, before, blockers, after in (
+        for name, reread, before, blockers, after, *status in (
             ("lookup failed", None, note, [], note),
+            ("lookup failed, blocked card", None, note, [blocker], note, "blocked"),
+            ("confirmed present, blocked card", {branch}, note, [blocker], note, "blocked"),
+            ("confirmed absent, blocked card", set(), note, [blocker], warning, "blocked"),
             ("lookup failed, open blocker", None, note, [blocker], note),
             ("lookup failed, old warning", None, warning, [], warning),
             ("confirmed present", {branch}, note, [], note),
@@ -2484,7 +2487,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             with self.subTest(name):
                 case_state = copy.deepcopy(untouched)
                 case_board = copy.deepcopy(board)
-                next(t for t in case_board["tasks"] if t["id"] == task_id)["next"] = before
+                record = next(t for t in case_board["tasks"] if t["id"] == task_id)
+                record.update(next=before, status=status[0] if status else "in_progress")
                 case_board["blockers"] = blockers
                 self.write_board(case_board)
                 with mock.patch.object(

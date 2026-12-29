@@ -658,7 +658,8 @@ def reconcile_task_reality(
     `gh` or remote never looks like drift.
 
     ``state`` is this poll's runtime state. Without it no running execution can
-    be verified, and a started task whose branch is missing is always reported.
+    be verified, and a started task whose branch is missing is always reported
+    from the one branch list read at the start.
     """
     import task_reality
 
@@ -740,12 +741,13 @@ def reconcile_task_reality(
         branch_exists: bool | None = branch in remote_branches
         task_status = str(task.get("status") or "").lower()
         unpublished: bool | None = False
-        if state is not None and not branch_exists and task_status == "in_progress":
+        may_be_pushing = state is not None and bool(branch) and task_status in {"in_progress", "blocked"}
+        if may_be_pushing and not branch_exists and task_status == "in_progress":
             try:
                 unpublished = _initial_execution_is_unpublished(config, state, task, task_map, str(this_repo))
             except Exception:
                 unpublished = False
-        if branch and not branch_exists and unpublished is not True and task_status in {"in_progress", "blocked"}:
+        if may_be_pushing and not branch_exists and unpublished is not True:
             # A worker may push after the list, or even after the evidence above,
             # was read. Ask again, last, before calling its branch missing. No
             # answer is neither present nor missing; the next poll asks anew.
