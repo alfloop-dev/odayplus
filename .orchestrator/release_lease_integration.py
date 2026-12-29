@@ -1221,8 +1221,8 @@ def _has_exact_lease_ownership(
 def _history_receipts(task: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], bool]:
     """Return receipts by durable lease id, and whether any entry is unusable.
 
-    Only a reservation or a refusal may lack a lease id. Any other entry says a
-    lease existed, so failing to name it is lost evidence rather than absence.
+    Only a reservation or a refusal may name no lease, and its receipt says so
+    explicitly. Anything else that names none is lost evidence, not absence.
     """
     by_lease_id: dict[str, list[dict[str, Any]]] = {}
     history = _issuance_history(task)
@@ -1233,8 +1233,8 @@ def _history_receipts(task: dict[str, Any]) -> tuple[dict[str, list[dict[str, An
         if isinstance(lease_id, str) and lease_id:
             by_lease_id.setdefault(lease_id, []).append(entry)
         elif (
-            not isinstance(entry, dict)
-            or lease_id is not None
+            not isinstance(receipt, dict)
+            or receipt.get("lease_id", "") is not None
             or entry.get("state") not in ("issuing", "blocked")
         ):
             malformed = True

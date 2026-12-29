@@ -4061,6 +4061,9 @@ def test_default_entry_one_current_lease_seen_twice_is_not_a_duplicate(
     [{"state": "dispatched", "receipt": {}}],
     [{"state": "issued"}],
     [{"state": "blocked", "receipt": {"lease_id": 7}}],
+    [{"state": "blocked"}],
+    [{"state": "issuing", "receipt": None}],
+    [{"state": "blocked", "receipt": {}}],
 ])
 def test_default_entry_unusable_history_refuses_and_is_kept(
     harness: dict, default_entry: dict, recovery: bool, malformed: object,
