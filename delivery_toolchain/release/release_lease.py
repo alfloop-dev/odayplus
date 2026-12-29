@@ -469,11 +469,14 @@ class _GCSLeaseStateStore:
     def consume(self, lease: dict[str, Any], *, consumed_by: str) -> dict[str, Any]:
         return self._transition(lease, STATE_CONSUMED, "consumed_by", consumed_by)
 
-    def revoke(self, lease: dict[str, Any], *, reason: str) -> dict[str, Any]:
-        return self._transition(lease, STATE_REVOKED, "revoked_reason", reason)
+    def revoke(
+        self, lease: dict[str, Any], *, reason: str, expected_record: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return self._transition(lease, STATE_REVOKED, "revoked_reason", reason, expected_record=expected_record)
 
     def _transition(
-        self, lease: dict[str, Any], to_state: str, actor_field: str, actor: str
+        self, lease: dict[str, Any], to_state: str, actor_field: str, actor: str,
+        *, expected_record: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         lease_id = lease.get("lease_id")
         if not isinstance(lease_id, str):
@@ -482,6 +485,8 @@ class _GCSLeaseStateStore:
         if result is None:
             raise LeaseStateError(f"lease {lease_id} is not present in the durable state store")
         record, generation = result
+        if expected_record is not None and record != expected_record:
+            raise LeaseStateError("lease record changed since reconciliation; refusing transition")
         if record.get("state") != STATE_ISSUED:
             raise LeaseStateError(
                 f"lease {lease_id} is {record.get('state')!r}, not {STATE_ISSUED!r}; "
@@ -705,17 +710,24 @@ class LeaseStateStore:
             actor=consumed_by,
         )
 
-    def revoke(self, lease: dict[str, Any], *, reason: str) -> dict[str, Any]:
-        """CAS `issued` -> `revoked`. A revoked lease can never be consumed."""
+    def revoke(
+        self, lease: dict[str, Any], *, reason: str, expected_record: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """CAS `issued` -> `revoked`, optionally bound to a complete observed record.
+
+        Compare inside the file lock or against the GCS generation being written,
+        not in a separate get before the transition's own read.
+        """
 
         if self._remote is not None:
-            return self._remote.revoke(lease, reason=reason)
+            return self._remote.revoke(lease, reason=reason, expected_record=expected_record)
 
         return self._transition(
             lease,
             to_state=STATE_REVOKED,
             actor_field="revoked_reason",
             actor=reason,
+            expected_record=expected_record,
         )
 
     def _transition(
@@ -725,6 +737,7 @@ class LeaseStateStore:
         to_state: str,
         actor_field: str,
         actor: str,
+        expected_record: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         lease_id = lease.get("lease_id")
         if not isinstance(lease_id, str):
@@ -743,6 +756,8 @@ class LeaseStateStore:
                 if not isinstance(record, dict):
                     raise LeaseStateError(f"lease state record {path} is malformed")
 
+                if expected_record is not None and record != expected_record:
+                    raise LeaseStateError("lease record changed since reconciliation; refusing transition")
                 current = record.get("state")
                 if current != STATE_ISSUED:
                     raise LeaseStateError(
