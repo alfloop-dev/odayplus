@@ -75,10 +75,12 @@ export ODP_SCORE_BROWSER_WEB_URL="http://127.0.0.1:${ODP_SCORE_BROWSER_WEB_PORT:
 export ODP_SCORE_BROWSER_CONTROL_KEY="synthetic-browser-control-20261013-local-only"
 DIAGNOSTICS_DIR="${ODP_E2E_DIAGNOSTICS_DIR:-.odp_data/e2e-diagnostics}"
 NATIVE_WORKER_FAILURE_FILE="${DIAGNOSTICS_DIR}/native-worker-failure.json"
+NATIVE_VERIFICATION_FILE="${DIAGNOSTICS_DIR}/native-verification.json"
 COMPOSE=(docker compose -p "$PROJECT" -f infra/docker/docker-compose.e2e.yml)
 PLAYWRIGHT_PAYLOAD="$(mktemp "${TMPDIR:-/tmp}/odp-playwright-payload.XXXXXX.json")"
 ODP_E2E_PLAYWRIGHT_EXIT_FILE="$(mktemp "${TMPDIR:-/tmp}/odp-playwright-exit.XXXXXX")"
 export ODP_E2E_PLAYWRIGHT_EXIT_FILE
+NATIVE_VERIFICATION_RESULT="$(mktemp "${TMPDIR:-/tmp}/odp-native-verification.XXXXXX")"
 PLAYWRIGHT_ARTIFACT="docs/evidence/e2e/raw_playwright_results.json"
 COMPOSE_STARTED=0
 DIAGNOSTICS_CAPTURED=0
@@ -111,7 +113,7 @@ cleanup() {
   # before disposable volumes and containers disappear. Never replace the
   # original test/startup exit status with a diagnostics/teardown error.
   capture_diagnostics
-  rm -f "$PLAYWRIGHT_PAYLOAD" "$ODP_E2E_PLAYWRIGHT_EXIT_FILE" || true
+  rm -f "$PLAYWRIGHT_PAYLOAD" "$ODP_E2E_PLAYWRIGHT_EXIT_FILE" "$NATIVE_VERIFICATION_RESULT" || true
   if [[ "$COMPOSE_STARTED" == "1" && "${ODP_E2E_KEEP_STACK:-0}" != "1" ]]; then
     "${COMPOSE[@]}" down --remove-orphans --volumes || true
   fi
@@ -120,6 +122,10 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$DIAGNOSTICS_DIR"
+# An earlier run's native outcome must not survive any exit of this one.
+rm -f "$NATIVE_WORKER_FAILURE_FILE" "$NATIVE_VERIFICATION_FILE"
+ODP_E2E_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+export ODP_E2E_RUN_ID
 
 TESTED_SOURCE_SHA="$(git rev-parse HEAD)"
 TESTED_TREE_SHA="$(git rev-parse HEAD^{tree})"
@@ -204,7 +210,6 @@ PLAYWRIGHT_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # The existing URL_MANUAL fixture owns the native context until this ONE full
 # Playwright phase and its independent SQL verification have both finished.
 # Do not redirect the POC/retained-PG consumers to that native origin.
-rm -f "$NATIVE_WORKER_FAILURE_FILE"
 if ODP_API_BASE_URL="http://127.0.0.1:${API_PORT}" \
   ODP_API_PORT="$API_PORT" \
   OPSBOARD_PORT="$WEB_PORT" \
@@ -212,6 +217,7 @@ if ODP_API_BASE_URL="http://127.0.0.1:${API_PORT}" \
   ODP_OPERATOR_PRODUCT_GATE=1 \
   ODP_NATIVE_BROWSER_PRODUCT_PHASE=1 \
   ODP_NATIVE_WORKER_FAILURE_FILE="$NATIVE_WORKER_FAILURE_FILE" \
+  ODP_NATIVE_VERIFICATION_RESULT_FILE="$NATIVE_VERIFICATION_RESULT" \
   PLAYWRIGHT_JSON_OUTPUT_NAME="$PLAYWRIGHT_PAYLOAD" \
   "${PYTHON_COMMAND[@]}" -m pytest -q \
     tests/integration/test_native_matching_case_command_postgresql.py::test_native_browser_password_session_and_registered_worker_read_real_persisted_result \
@@ -233,7 +239,79 @@ else
 fi
 PLAYWRIGHT_ENDED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-if python3 delivery_toolchain/e2e/record_playwright_results.py \
+# Bind the reconciled SQL result to this run and to the native pytest exit. A
+# passing browser never fills in for it: without a same-run result the record
+# carries the exits and worker errors only, and this runner fails.
+if python3 - "$NATIVE_VERIFICATION_RESULT" "$NATIVE_WORKER_FAILURE_FILE" "$NATIVE_VERIFICATION_FILE" \
+  "$native_status" "$playwright_status" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+result_path, failure_path, output_path = map(Path, sys.argv[1:4])
+native_exit, playwright_exit = map(int, sys.argv[4:6])
+identity = {
+    "run_id": os.environ["ODP_E2E_RUN_ID"],
+    "source": {
+        "commit_sha": os.environ["ODP_E2E_TESTED_SOURCE_SHA"],
+        "tree_sha": os.environ["ODP_E2E_TESTED_TREE_SHA"],
+    },
+}
+evidence_keys = {
+    "profile", "web_mode", "browser_returncode", "worker_errors", "confirmed_intake_id", "resolved_listing_id",
+    "new_url_manual_admissions", "pure_manual_admissions", "new_url_parser_admissions", "new_url_matches",
+}
+
+
+def load(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+result, failure = load(result_path), load(failure_path)
+problem = None
+if native_exit != 0:
+    problem = f"native verification exited {native_exit}"
+elif failure_path.exists():
+    problem = "native worker failure was recorded"
+elif result is None:
+    problem = "native verification supplied no readable result"
+elif any(result.get(key) != value for key, value in identity.items()):
+    problem = "native verification result belongs to another run or source"
+elif set(result) != evidence_keys | set(identity):
+    problem = "native verification result has missing or unexpected fields"
+elif result["browser_returncode"] != playwright_exit or playwright_exit != 0:
+    problem = "native verification and Playwright exits disagree"
+elif result["worker_errors"] != [] or not all(result[key] for key in evidence_keys - {"browser_returncode", "worker_errors"}):
+    problem = "native verification result is incomplete"
+
+if problem is None:
+    record = {**result, "native_exit_code": native_exit}
+else:
+    first = (failure or {}).get("first_failure") or {}
+    kept = {key: first[key] for key in ("kind", "stage", "error_class", "error_code", "occurred_at") if key in first}
+    record = {**identity, "native_exit_code": native_exit, "browser_returncode": playwright_exit,
+              "worker_errors": [kept] if kept else [], "failure": problem}
+temporary = output_path.with_name(output_path.name + ".tmp")
+temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+temporary.replace(output_path)
+if problem is not None:
+    raise SystemExit("Native verification not established: " + problem)
+PY
+then
+  native_handoff_status=0
+else
+  native_handoff_status=$?
+fi
+
+# The recorder is the only writer of the sealed artifact, so this runner only
+# passes the record's path. Sealing it belongs to DEV-FIX-566894C65FA2F9DD.
+if ODP_E2E_NATIVE_VERIFICATION_FILE="$NATIVE_VERIFICATION_FILE" \
+  python3 delivery_toolchain/e2e/record_playwright_results.py \
   --payload "$PLAYWRIGHT_PAYLOAD" \
   --output "$PLAYWRIGHT_ARTIFACT" \
   --source-sha "$TESTED_SOURCE_SHA" \
@@ -266,11 +344,12 @@ fi
 capture_diagnostics
 
 printf "Product E2E diagnostics written to %s\n" "$DIAGNOSTICS_DIR"
-printf "Runner status: native=%s playwright=%s recorder=%s pytest=%s receipt=%s\n" \
-  "$native_status" "$playwright_status" "$playwright_record_status" "$pytest_status" "$receipt_status"
+printf "Runner status: native=%s native_handoff=%s playwright=%s recorder=%s pytest=%s receipt=%s\n" \
+  "$native_status" "$native_handoff_status" "$playwright_status" "$playwright_record_status" "$pytest_status" "$receipt_status"
 
 for status in \
   "$native_status" \
+  "$native_handoff_status" \
   "$playwright_status" \
   "$playwright_record_status" \
   "$pytest_status" \

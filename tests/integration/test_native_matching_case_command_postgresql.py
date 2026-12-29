@@ -1938,7 +1938,7 @@ def test_pure_manual_same_uuid_flows_through_parser_matcher_human_confirmation_a
 
 
 @pytest.mark.parametrize("matching_case", ["NEW"], indirect=True)
-@pytest.mark.parametrize("failure_mode", ["worker_exception", "job_failure"])
+@pytest.mark.parametrize("failure_mode", ["worker_exception", "job_failure", "browser_passed_without_sql"])
 def test_native_browser_worker_failure_terminates_browser_promptly(
         matching_case, canonical_graph, case_api, monkeypatch, tmp_path, failure_mode):
     import os
@@ -1971,12 +1971,17 @@ def test_native_browser_worker_failure_terminates_browser_promptly(
         "max_attempts": 3, "deadline_seconds": 120, "backoff_seconds": [1, 2]}))
     failure_file = tmp_path / "native-worker-failure.json"
     monkeypatch.setenv("ODP_NATIVE_WORKER_FAILURE_FILE", str(failure_file))
+    result_file = tmp_path / "native-result.json"
+    monkeypatch.setenv("ODP_NATIVE_VERIFICATION_RESULT_FILE", str(result_file))
+    for name in ("ODP_E2E_RUN_ID", "ODP_E2E_TESTED_SOURCE_SHA", "ODP_E2E_TESTED_TREE_SHA"):
+        monkeypatch.setenv(name, "synthetic-" + name.lower())
+    browser_program = "pass" if failure_mode == "browser_passed_without_sql" else "import time; time.sleep(120)"
 
     original_popen = subprocess.Popen
 
     def sleeping_browser_popen(command, *args, **kwargs):
         if isinstance(command, list) and command and command[0] == "node" and "@playwright/test/cli.js" in " ".join(command):
-            return original_popen([sys.executable, "-c", "import time; time.sleep(120)"], *args, **kwargs)
+            return original_popen([sys.executable, "-c", browser_program], *args, **kwargs)
         return original_popen(command, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", sleeping_browser_popen)
@@ -1988,7 +1993,7 @@ def test_native_browser_worker_failure_terminates_browser_promptly(
             raise RuntimeError("Synthetic worker boom " + os.environ["ODP_IDENTITY_TOKEN_SIGNING_KEY"])
 
         monkeypatch.setattr(ODayWorker, "run_once", raising_run_once)
-    else:
+    elif failure_mode == "job_failure":
         with database.connect() as connection:
             connection.execute(
                 "INSERT INTO odp_runtime.durable_jobs "
@@ -2009,10 +2014,15 @@ def test_native_browser_worker_failure_terminates_browser_promptly(
         monkeypatch.setattr(ODayWorker, "run_once", lambda self: True)
 
     started = time.monotonic()
-    with pytest.raises(AssertionError) as exc_info:
+    with pytest.raises((AssertionError, FileNotFoundError)) as exc_info:
         run_native_identity_browser(database, ids, parsed, proposed, tmp_path / "native-browser", monkeypatch,
             worm_sink_uri=canonical_graph[0].audit_sink.delivery.sink.sink_id,
             independent_reviewer=independent_reviewer)
+    # Neither a stopped worker nor a browser exit of 0 yields a native result.
+    assert not result_file.exists()
+    if failure_mode == "browser_passed_without_sql":
+        assert not failure_file.exists()
+        return
     elapsed = time.monotonic() - started
     assert elapsed < 45.0, f"Browser wait did not fail fast on {failure_mode}: {elapsed:.2f}s"
     assert failure_file.is_file()

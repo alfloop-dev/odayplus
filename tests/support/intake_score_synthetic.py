@@ -143,6 +143,45 @@ def _wait_for_browser_or_worker_failure(
         worker_failed.wait(wait_slice)
 
 
+NATIVE_VERIFICATION_ADMISSION_KEYS = (
+    "new_url_manual_admissions", "pure_manual_admissions", "new_url_parser_admissions", "new_url_matches")
+_NATIVE_VERIFICATION_ROW_KEYS = ("intake_id", "job_id", "parser_run_id", "match_case_id", "outcome")
+
+
+def write_native_verification_result(evidence, *, profile, destination, environ=os.environ):
+    """Hand the reconciled SQL result back to the product run that asked for it.
+
+    Only called after persisted reconciliation. The pytest exit is not known
+    here, so the runner adds it; this record alone never claims native success.
+    Row identifiers are copied by allow-list: no account, tenant, key or input.
+    """
+    import json
+    from pathlib import Path
+
+    record = {
+        "run_id": environ["ODP_E2E_RUN_ID"],
+        "source": {"commit_sha": environ["ODP_E2E_TESTED_SOURCE_SHA"], "tree_sha": environ["ODP_E2E_TESTED_TREE_SHA"]},
+        "profile": profile,
+        "web_mode": evidence["web_mode"],
+        "browser_returncode": evidence["browser_returncode"],
+        "worker_errors": list(evidence["worker_errors"]),
+        "confirmed_intake_id": evidence["confirmed_intake_id"],
+        "resolved_listing_id": evidence["resolved_listing_id"],
+        **{name: [{key: str(row[key]) for key in _NATIVE_VERIFICATION_ROW_KEYS if row.get(key) is not None}
+                  for row in evidence[name]] for name in NATIVE_VERIFICATION_ADMISSION_KEYS},
+    }
+    missing = [key for key, value in record.items() if key != "worker_errors" and value in (None, "", [])]
+    missing += [name for name in NATIVE_VERIFICATION_ADMISSION_KEYS if not all(record[name])]
+    assert not missing, f"Native verification is incomplete: {missing}"
+    assert all(record["source"].values()), "Native verification has no tested source"
+    assert record["worker_errors"] == [], "Native worker errors cannot be handed over as verified"
+    destination = Path(destination)
+    temporary = destination.with_name(destination.name + ".tmp")
+    temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    temporary.replace(destination)
+
+
 def run_native_identity_browser(database, ids, parsed, match_case, private_dir, monkeypatch, *, worm_sink_uri,
         manager_region_id=None, independent_reviewer=None, append_receipt_probe=True, url_manual_capture=None,
         url_manual_parser_registry=None, url_manual_parser_release=None,
@@ -1260,7 +1299,13 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
                     (ids["tenant"], parsed["intake_id"])).fetchone()[0] == 1
                 assert connection.execute("SELECT count(*) FROM audit.audit_events WHERE tenant_id=%s "
                     "AND action='match.manual_context_added.v1'", (ids["tenant"],)).fetchone()[0] == 1
-        return {"scope": SCOPE, "web_mode": "production", "api_auth": "actual-local-JWT-SQL-identity",
+        # The worker kept running during reconciliation. Stop it here so that a
+        # late exit or failed job is part of this result, not lost in cleanup.
+        stop.set()
+        worker_thread.join(timeout=10)
+        assert not worker_thread.is_alive(), "Owned browser worker did not stop"
+        assert not worker_failures, json.dumps(worker_failures[0], sort_keys=True)
+        evidence = {"scope": SCOPE, "web_mode": "production", "api_auth": "actual-local-JWT-SQL-identity",
             "service_identity_transport": "isolated-loopback-metadata-emulator", "cloud_run_iam_verified": False,
             "metadata_requests": dict(metadata_counts),
             "browser_returncode": browser.returncode, "active_real_sessions": sessions,
@@ -1278,6 +1323,10 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
             "fresh_url_submissions": [{"intake_id": entry["receipt"]["intake_id"], "processing_state": "SUBMITTED",
                 "key": entry["key"]} for entry in fresh_commands],
             "private_artifacts": str(private_dir)}
+        if destination := os.environ.get("ODP_NATIVE_VERIFICATION_RESULT_FILE"):
+            write_native_verification_result(evidence, destination=destination,
+                profile="URL_MANUAL" if url_manual_capture is not None else None)
+        return evidence
     except BaseException:
         if worker_failures:
             write_worker_failure_report()
