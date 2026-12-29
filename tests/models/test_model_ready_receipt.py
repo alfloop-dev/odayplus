@@ -26,6 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from apps.api.app.routes.sitescore import create_sitescore_router
+from apps.api.oday_api.security import dependencies as security_dependencies
 from apps.api.oday_api.security.dependencies import operator_permission_decision
 from delivery_toolchain.e2e.live_business_journeys import (
     EVIDENCE_SIMULATED,
@@ -59,7 +60,7 @@ from models.shared_ml.model_ready_receipt import (
     compute_receipt_sha256,
     load_model_ready_receipt,
 )
-from modules.learninghub import LearningHubService
+from modules.learninghub import InMemoryLearningHubRepository, LearningHubService
 from modules.opsboard.application.network_review_submission import NetworkReviewSubmissionOwner
 from modules.opsboard.application.network_reviews import NetworkReviewRoleError
 from modules.opsboard.audit.application.evidence_general_factory import (
@@ -623,6 +624,56 @@ def _local_learninghub(_local_learninghub_factory):
     return _local_learninghub_factory()
 
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Everything the API composition reads to pick a deployment, store, provider or
+# identity source. Tool-only settings (telemetry flags, PATH, CI) are untouched.
+_RUNTIME_ENV_PREFIXES = ("ODP_", "ODAY_", "GOOGLE_", "GCP_", "MLFLOW_TRACKING_", "MLFLOW_REGISTRY_")
+_RUNTIME_ENV_NAMES = ("DATABASE_URL", "APP_ENV", "ENVIRONMENT", "STAGE", "NODE_ENV")
+
+
+def _isolate_runtime_bindings(monkeypatch) -> None:
+    """Hide inherited runtime settings and the process-wide auth binding.
+
+    ``default_boundary()`` calls ``build_persistence()`` whenever nothing is
+    bound, even without any auth input, so an inherited ODP_PERSISTENCE reaches
+    a shared store from a plain router test. monkeypatch puts back whatever the
+    worker had bound; ``reset_bound_persistence()`` would discard it.
+    """
+    for name in list(os.environ):
+        if name.startswith(_RUNTIME_ENV_PREFIXES) or name in _RUNTIME_ENV_NAMES:
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("ODP_PERSISTENCE", "memory")
+    monkeypatch.setattr(security_dependencies, "_bound_persistence", None)
+    monkeypatch.setattr(security_dependencies, "_bound_audit_log", None)
+    monkeypatch.setattr(security_dependencies, "_default_boundary", security_dependencies._UNSET)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_runtime_bindings(request, monkeypatch):
+    # This file is also loaded with ``-p``; leave other modules' tests alone.
+    if request.module.__name__ == __name__:
+        _isolate_runtime_bindings(monkeypatch)
+
+
+def _clean_subprocess_env(case_root, *, set_flags: bool) -> tuple[dict[str, str], object, object]:
+    """Allowlisted child environment: nothing is inherited except PATH and locale."""
+    home, xdg = case_root / "home", case_root / "xdg"
+    home.mkdir(parents=True)
+    xdg.mkdir(parents=True)
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(xdg),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "TZ": os.environ.get("TZ", "UTC"),
+        "MLFLOW_DISABLE_AGENT_HINT": "1",
+    }
+    if set_flags:
+        env["MLFLOW_DISABLE_TELEMETRY"] = "true"
+        env["DO_NOT_TRACK"] = "true"
+    return env, home, xdg
+
+
 @pytest.fixture(autouse=True)
 def _offline_sitescore_release_regression(request, monkeypatch):
     """Explicit ``-p tests.models.test_model_ready_receipt`` regression support.
@@ -803,6 +854,10 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
 
     assert SITESCORE.production_release_enabled is False
     mlflow_client = service.registry.client
+    # Two separate stores: the service's in-memory repository (lost with this
+    # process) and the SQLite MLflow registry. Neither is the production
+    # PostgreSQL repository, so nothing here proves durable alias state.
+    assert type(repository) is InMemoryLearningHubRepository
     before_repo_aliases = {alias: repository.get_alias(name, alias) for alias in ModelAlias}
     before_mlflow_aliases = dict(mlflow_client.get_registered_model(name).aliases)
     assert all(val is None for val in before_repo_aliases.values())
@@ -861,7 +916,7 @@ def test_missing_receipt_or_sitescore_evidence_fails_closed(tmp_path, monkeypatc
         with pytest.raises(ModelReadyReceiptError, match=message):
             _load(receipt, tmp_path)
 
-    # Historical v1 accepts missing services at load, then the registry refuses.
+    # The current v1 loader accepts missing services, then the registry refuses.
     # Keep the stages separate: ModelReadyReceiptError is also a RuntimeError.
     receipt = _simulated_receipt()
     assert receipt["schema_version"] == 1
@@ -885,7 +940,7 @@ def test_receipt_generation_refuses_unidentified_sitescore_source(overrides, mes
 
 
 def test_v1_other_view_version_is_recorded_as_found_with_unread_zero_counts() -> None:
-    """Historical v1 records unread counts as zero, not an actual observation."""
+    """The current v1 writer records unread counts as zero, not an actual observation."""
 
     class _OtherVersionClient:
         def query_one(self, sql, params=()):
@@ -907,7 +962,7 @@ def test_v1_other_view_version_is_recorded_as_found_with_unread_zero_counts() ->
 
 
 def test_inventory_distinguishes_installations_but_v1_receipt_omits_digest() -> None:
-    """Current inventory exposes each installed SQL digest; historical v1 does not.
+    """Current inventory exposes each installed SQL digest; the current v1 receipt does not.
 
     Neither a SQL digest nor the aggregate fields prove selected row contents.
     All synthetic rows are mature at this fixture's fixed observation cutoff.
@@ -2516,83 +2571,167 @@ def test_governance_step9_canonical_pending_projection_and_primary_rbac(tmp_path
         harness.close()
 
 
-def test_assisted_intake_promotion_and_job_receipt_mounted_paths_have_no_listings_prefix() -> None:
-    from apps.api.oday_api.main import create_app
-    from apps.api.oday_api.security.dependencies import reset_bound_persistence
-    from tests.intake_workflow_fixture import SyntheticIntakeWorkflowPolicy
+def test_runtime_isolation_hides_inherited_store_and_restores_outer_binding(tmp_path) -> None:
+    """Sentinels stand in for a worker that already has a store and auth bound."""
+    outer = {"_bound_persistence": object(), "_bound_audit_log": object(), "_default_boundary": object()}
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    with pytest.MonkeyPatch.context() as worker:
+        for name, value in outer.items():
+            worker.setattr(security_dependencies, name, value)
+        worker.setenv("ODP_PERSISTENCE", "durable")
+        worker.setenv("ODP_DB_PATH", str(shared / "store.sqlite"))
+        worker.setenv("ODP_AUTH_ISSUER", "https://issuer.sentinel.invalid")
+        with pytest.MonkeyPatch.context() as isolated:
+            _isolate_runtime_bindings(isolated)
+            # Builds a bundle from the environment; no auth input means no boundary.
+            assert security_dependencies.default_boundary() is None
+            assert "ODP_DB_PATH" not in os.environ
+        assert os.environ["ODP_PERSISTENCE"] == "durable"
+        assert {name: getattr(security_dependencies, name) for name in outer} == outer
+    assert list(shared.iterdir()) == []
 
+
+# Runs in a clean interpreter: main.py builds an app at import time, so guards
+# and settings must exist before that import, which no in-process fixture can
+# guarantee once another test in the worker has imported it.
+_MOUNT_PROBE = """
+import json, socket, sys
+sys.path.insert(0, sys.argv[1])
+attempts = []
+def deny(kind):
+    def blocked(*args, **kwargs):
+        attempts.append(kind)
+        raise AssertionError("API composition must stay offline")
+    return blocked
+socket.getaddrinfo = deny("dns")
+socket.socket.connect = deny("connect")
+socket.socket.connect_ex = deny("connect_ex")
+for call in (lambda: socket.create_connection(("guard.sentinel.invalid", 443)),
+             lambda: socket.socket().connect(("127.0.0.1", 9))):
     try:
-        app = create_app(assisted_intake_workflow_policy=SyntheticIntakeWorkflowPolicy())
-        # FastAPI 0.138 wraps included routers in _IncludedRouter, so inspect the
-        # generated OpenAPI schema (the exact versioned /api/v1 contract surface).
-        paths = app.openapi()["paths"]
-        mounted = {
-            (method.upper(), path)
-            for path, item in paths.items()
-            for method in item
-            if method.lower() in {"get", "post", "put", "patch", "delete"}
-        }
-        expected = {
-            ("POST", "/api/v1/intakes/{intake_id}/promotion-requests"),
-            ("GET", "/api/v1/intakes/{intake_id}/promotion-decision"),
-            ("GET", "/api/v1/promotion-decisions/{promotion_decision_id}"),
-            ("POST", "/api/v1/promotion-decisions/{promotion_decision_id}/actions/review"),
-            ("GET", "/api/v1/jobs/{job_id}/receipt"),
-        }
-        wrong = {
-            (method, path.replace("/api/v1/", "/api/v1/listings/", 1))
-            for method, path in expected
-        }
-        assert expected <= mounted
-        assert wrong.isdisjoint(mounted)
+        call()
+    except AssertionError:
+        pass
+guard_self_check, attempts[:] = list(attempts), []
 
-        sample_id = "00000000-0000-4000-8000-000000000001"
-        with TestClient(app) as client:
-            assert (
-                client.post(f"/api/v1/listings/intakes/{sample_id}/promotion-requests").status_code
-                == 404
-            )
-            assert (
-                client.get(f"/api/v1/listings/intakes/{sample_id}/promotion-decision").status_code
-                == 404
-            )
-            assert (
-                client.get(f"/api/v1/listings/promotion-decisions/{sample_id}").status_code
-                == 404
-            )
-            assert (
-                client.post(
-                    f"/api/v1/listings/promotion-decisions/{sample_id}/actions/review"
-                ).status_code
-                == 404
-            )
-            assert client.get(f"/api/v1/listings/jobs/{sample_id}/receipt").status_code == 404
-    finally:
-        reset_bound_persistence()
+from shared.infrastructure import persistence
+built = []
+real_build = persistence.build_persistence
+def recording_build(*args, **kwargs):
+    bundle = real_build(*args, **kwargs)
+    built.append(bundle)
+    return bundle
+persistence.build_persistence = recording_build
+
+preloaded = "apps.api.oday_api.main" in sys.modules
+from apps.api.oday_api import main
+from apps.api.oday_api.security import dependencies
+from fastapi.testclient import TestClient
+from tests.intake_workflow_fixture import SyntheticIntakeWorkflowPolicy
+import mlflow.telemetry.client as telemetry
+
+import_app = main.app
+app = main.create_app(assisted_intake_workflow_policy=SyntheticIntakeWorkflowPolicy())
+sample = "00000000-0000-4000-8000-000000000001"
+wrong = [("POST", f"/api/v1/listings/intakes/{sample}/promotion-requests"),
+         ("GET", f"/api/v1/listings/intakes/{sample}/promotion-decision"),
+         ("GET", f"/api/v1/listings/promotion-decisions/{sample}"),
+         ("POST", f"/api/v1/listings/promotion-decisions/{sample}/actions/review"),
+         ("GET", f"/api/v1/listings/jobs/{sample}/receipt")]
+with TestClient(app) as client:
+    wrong_status = [client.request(method, path).status_code for method, path in wrong]
+print("MOUNT_PROBE " + json.dumps({
+    "main_preloaded": preloaded,
+    "guard_self_check": guard_self_check,
+    "network_attempts": attempts,
+    "bundles": [[b.mode, b.engine is None] for b in built],
+    "apps_use_bundles": [import_app.state.persistence is built[0], app.state.persistence is built[-1]],
+    "bound_is_last": dependencies._bound_persistence is built[-1],
+    "provider_modes": [import_app.state.provider_mode, app.state.provider_mode],
+    "require_live_data": [import_app.state.require_live_data, app.state.require_live_data],
+    "telemetry_off": telemetry.is_telemetry_disabled() and telemetry._MLFLOW_TELEMETRY_CLIENT is None,
+    "wrong_status": wrong_status,
+    # FastAPI 0.138 wraps included routers, so read the generated OpenAPI schema.
+    "mounted": sorted([method.upper(), path] for path, item in app.openapi()["paths"].items()
+                      for method in item if method in {"get", "post", "put", "patch", "delete"}),
+}))
+"""
+
+
+def test_assisted_intake_promotion_and_job_receipt_mounted_paths_have_no_listings_prefix(
+    tmp_path, monkeypatch
+) -> None:
+    # The worker "inherits" a shared store, remote MLflow and live auth; the
+    # child must see none of them. Its cwd is private to expose relative writes.
+    shared, work = tmp_path / "shared", tmp_path / "work"
+    shared.mkdir()
+    work.mkdir()
+    monkeypatch.setenv("ODP_PERSISTENCE", "durable")
+    monkeypatch.setenv("ODP_DB_PATH", str(shared / "store.sqlite"))
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://tracking.sentinel.invalid")
+    monkeypatch.setenv("ODP_AUTH_ISSUER", "https://issuer.sentinel.invalid")
+    names = ("_bound_persistence", "_bound_audit_log", "_default_boundary")
+    outer = {name: object() for name in names}
+    for name, value in outer.items():
+        monkeypatch.setattr(security_dependencies, name, value)
+
+    env, home, xdg = _clean_subprocess_env(tmp_path / "mount", set_flags=True)
+    env |= {
+        "ODP_PERSISTENCE": "memory",
+        "ODP_EXTERNAL_PROVIDER_MODE": "fixture",
+        "MLFLOW_TRACKING_URI": f"sqlite:///{work / 'mlflow.sqlite'}",
+        "MLFLOW_REGISTRY_URI": f"sqlite:///{work / 'mlflow.sqlite'}",
+        "TMPDIR": str(work),
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", _MOUNT_PROBE, _REPO_ROOT],
+        cwd=work, env=env, text=True, capture_output=True, check=False,
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    result = json.loads(
+        next(line for line in proc.stdout.splitlines() if line.startswith("MOUNT_PROBE "))
+        .removeprefix("MOUNT_PROBE ")
+    )
+    assert result["main_preloaded"] is False
+    assert result["guard_self_check"] == ["dns", "connect"]
+    assert result["network_attempts"] == []
+    # One build while importing main, one for the explicit create_app().
+    assert result["bundles"] == [["memory", True], ["memory", True]]
+    assert result["apps_use_bundles"] == [True, True]
+    assert result["bound_is_last"] is True
+    assert result["provider_modes"] == ["fixture", "fixture"]
+    assert result["require_live_data"] == [False, False]
+    assert result["telemetry_off"] is True
+
+    expected = {
+        ("POST", "/api/v1/intakes/{intake_id}/promotion-requests"),
+        ("GET", "/api/v1/intakes/{intake_id}/promotion-decision"),
+        ("GET", "/api/v1/promotion-decisions/{promotion_decision_id}"),
+        ("POST", "/api/v1/promotion-decisions/{promotion_decision_id}/actions/review"),
+        ("GET", "/api/v1/jobs/{job_id}/receipt"),
+    }
+    wrong = {
+        (method, path.replace("/api/v1/", "/api/v1/listings/", 1)) for method, path in expected
+    }
+    mounted = {tuple(item) for item in result["mounted"]}
+    assert expected <= mounted
+    assert wrong.isdisjoint(mounted)
+    assert result["wrong_status"] == [404] * 5
+
+    assert list(shared.iterdir()) == []
+    assert list(home.rglob("*")) == list(xdg.rglob("*")) == []
+    assert {name: getattr(security_dependencies, name) for name in names} == outer
 
 
 def test_mlflow_first_import_telemetry_isolation_in_clean_non_ci_subprocess(tmp_path) -> None:
     import xml.etree.ElementTree as ET
 
-    repo_root = str(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    repo_root = _REPO_ROOT
 
     def clean_env(name: str, *, set_flags: bool) -> tuple[dict[str, str], object, object, object]:
         case_root = tmp_path / name
-        home = case_root / "home"
-        xdg = case_root / "xdg"
-        home.mkdir(parents=True)
-        xdg.mkdir(parents=True)
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "HOME": str(home),
-            "XDG_CONFIG_HOME": str(xdg),
-            "LANG": os.environ.get("LANG", "C.UTF-8"),
-            "TZ": os.environ.get("TZ", "UTC"),
-            "MLFLOW_DISABLE_AGENT_HINT": "1",
-        }
-        if set_flags:
-            env["MLFLOW_DISABLE_TELEMETRY"] = "true"
-            env["DO_NOT_TRACK"] = "true"
+        env, home, xdg = _clean_subprocess_env(case_root, set_flags=set_flags)
         return env, case_root, home, xdg
 
     # Subcase A: normal pytest declared selection in clean non-CI env WITHOUT
