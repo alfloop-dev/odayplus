@@ -76,9 +76,10 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    - while any required §12 approval is pending or live staging runtime
      evidence is unrecorded, they come out **BLOCKED** — a production unit
      executing today would itself be a release failure;
-   - once a unit's gates genuinely pass it is marked **CLEARED for live
-     execution** (`transition_allowed: true`) — the harness never executes
-     a production unit on a surrogate;
+   - once a unit's gates pass on protected `dev` and its entry row has landed there
+     (§2.8), it is marked **CLEARED for live execution**
+     (`transition_allowed: true`) — the harness never executes a production unit on
+     a surrogate. `ready_for_entry: true` means only that row is missing;
    - a production unit counts as **passed** only via a human-recorded live
      result in `live_runtime_evidence.yaml → canary_units`; a recorded
      live failure halts the ladder and fails the drill.
@@ -129,7 +130,8 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      fi
      export INTAKE_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5438/odp_score_browser_ci
 
-     # Exit 0 needs all six statuses on its "Runner status" line to be 0.
+     # Exit 0 needs every status on its "Runner status" line, cleanup included,
+     # and the receipt check after it to be 0.
      delivery_toolchain/e2e/run_product_e2e.sh
      uv run --frozen --python 3.12 python \
        delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
@@ -145,33 +147,48 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    | File | Written | Says |
    |---|---|---|
    | `raw_playwright_results.json` | after the browser stage | browser results and the same-run native record |
-   | `raw_pytest_results.json` | after the Python stage | the Python acceptance results |
-   | `PRODUCT_E2E_EXECUTION_RECEIPT.json` | last | digests, source, tree and commands of both files, and `runner_completion`: run id, runner start and the exit code of `native`, `native_handoff`, `playwright`, `recorder` and `pytest` |
+   | `raw_pytest_results.json` | after the Python stage | the Python acceptance results, sealed with the run id |
+   | `PRODUCT_E2E_EXECUTION_RECEIPT.json` | after the stages ended and the stack was removed | digests, source, tree and commands of both files, and `runner_completion`: run id, start, `environment`, the exit code of `native`, `native_handoff`, `playwright`, `recorder` and `pytest`, `runner_exit_code` and `cleanup_exit_code` |
 
-   The runner deletes the receipt when it starts and writes it as its last step.
-   A run that failed later or was interrupted therefore has either no receipt or a
-   failed one, and its green browser file is refused. So is a mix of files from
-   two runs. Because the receipt is a tracked file, `git status` shows it as
-   deleted after such a run; `git checkout -- docs/evidence/e2e` restores the
-   committed (older, refused) copies. A receipt rebuilt by hand with
-   `generate_product_e2e_receipt.py` has no `runner_completion` and is refused too.
+   `run_product_e2e.sh` supervises: it starts itself again with `--stages`, waits
+   until that process has really ended, stops whatever it left behind, removes the
+   stack, and only then writes the receipt. `generated_at` is therefore the end of
+   the whole packet. The Python stage writes to a private file first and only its own
+   output gets the run id, so an older file is never relabelled.
+
+   | How the run ended | Receipt |
+   |---|---|
+   | everything exited 0, stack removed | passed |
+   | a stage or the cleanup failed | failed; the command exits with the first failure |
+   | startup failed, the stages were killed, or `INT`/`TERM`/`HUP` arrived, even just after the receipt was written | none |
+   | `ODP_E2E_KEEP_STACK=1` | none; keep the stack only for debugging |
+
+   Only a `SIGKILL` of the supervisor in the moment between writing the receipt and
+   its own exit cannot withdraw it; everything the receipt states is finished by then.
+   An earlier receipt is deleted at the start. Because it is a tracked file,
+   `git status` shows it as deleted after a run without a receipt;
+   `git checkout -- docs/evidence/e2e` restores the committed (older, refused)
+   copies. A mix of files from two runs is refused, and so is a receipt rebuilt by
+   hand with `generate_product_e2e_receipt.py`, which has no `runner_completion`.
 
    This produces drill evidence. `run_product_e2e.sh` always starts its own
-   compose stack, local PostGIS and a loopback metadata emulator, so its result
-   is **not** the governed staging run that §4 asks for and must not be
-   registered as one. For the governed run, all of these must exist first:
+   compose stack, local PostGIS and a loopback metadata emulator, and its receipt
+   says `environment: isolated_stack`. It is **not** the governed staging run that §4
+   asks for, and cutover refuses it as one even if its digest is registered. For the governed run, all of these must exist first:
 
    - staging deployed from the commit under release, with GCS, Cloud Tasks and
      Pub/Sub live, and its migration reconciliation accepted;
    - staging accounts for the operator, manager and reviewer roles, issued by
      the staging owner (never copied into this repository);
    - the product packet run against that staging environment and sealed by
-     `record_playwright_results.py` with its same-run native record. **No
+     `record_playwright_results.py` with its same-run native record, by a
+     supervising runner whose receipt says `environment: live_staging`. **No
      maintained command does this today**; the only caller of the recorder is
      `run_product_e2e.sh`. This stays an open release condition;
-   - a governed `gs://` or `https://` object holding `raw_playwright_results.json`
-     byte for byte, that the release identity can read, and a release authority to
-     record its URI and digest (§4). Keep the other two files of the packet with it.
+   - a governed `gs://` or `https://` object holding
+     `PRODUCT_E2E_EXECUTION_RECEIPT.json` byte for byte, that the release identity
+     can read, and a release authority to record its URI and digest (§4). The receipt
+     holds the digests of the other two files; keep them with it.
 
    With those in place, check the sealed artifact, have the record approved,
    then run the whole gate in one process. The second command needs network
@@ -182,7 +199,8 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    uv run --frozen --python 3.12 python \
      delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
      --uat-report <packet directory>/raw_playwright_results.json --output-dir <new directory>
-   # Release authority registers evidence.artifact_sha256 through a task PR (§4).
+   # Release authority registers evidence.runner_receipt.receipt_sha256 (the sha256sum
+   # of PRODUCT_E2E_EXECUTION_RECEIPT.json) through a task PR (§4).
    # After that PR has merged into dev, update this checkout to it:
    git fetch origin && git merge --ff-only origin/dev
    uv run --frozen --python 3.12 python \
@@ -216,8 +234,9 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    `delivery_toolchain/e2e/product_e2e_receipt.py` and fails closed when:
    - the report is missing, unreadable, not UTF-8, malformed or not sealed;
    - in product mode, the pytest file or the receipt beside the report is missing
-     or malformed, the receipt does not match both files, a stage did not exit 0,
-     the run ids differ, or the times are not in runner order;
+     or malformed, the receipt does not match both files, a stage, the runner or its
+     cleanup did not exit 0, the run ids of the browser record, the Python file and the
+     receipt differ, or a time is out of runner order or in the future;
    - the runner exited nonzero or reported a top-level error;
    - the sealed artifact lacks same-run `native_verification` proving
      `native_exit_code == 0`, `browser_returncode == 0`, `profile == "URL_MANUAL"`,
@@ -233,9 +252,12 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      and are refused. Every row must name its case: `intake_id` and `job_id` in
      both manual groups, also `parser_run_id` in parser rows, and `intake_id`,
      `match_case_id` and `outcome` in match rows. `outcome` must be `NEW`, the only
-     result the producer accepts, and no two rows may share a `job_id`.
-     URL, parser and match rows must carry `confirmed_intake_id`; the no-URL rows
-     must share one other `intake_id`. A group may hold one or several rows;
+     result the producer accepts, and no two rows may share a `job_id`, a
+     `parser_run_id` or a `match_case_id`. Another row may repeat a parser run or
+     match case only as a reference to one of those rows. URL, parser and match rows
+     must carry `confirmed_intake_id`; the no-URL rows must share one other
+     `intake_id`. Admission and parser groups may hold several rows; there is exactly
+     one match row, because `identity.match_cases` is unique per Intake;
    - the tested commit is not this checkout. Later commits are accepted only
      in the E2E evidence files, `live_runtime_evidence.yaml`,
      `release_authority.yaml` and this release's completion evidence directory;
@@ -269,9 +291,11 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    checks a cached `uat.json` when `--phase cutover` reads it back, with the same
    window, attempt, command, native and runner-completion rules, and reads it with
    the strict decoder: a repeated key or a non-finite number is refused. Every
-   verdict a run is about to give is replaced before it starts, so a failure, an
-   unreadable input, config drift or a crash never leaves an earlier green
-   one. The receipt lists `listed_required_cases`, `executed_required_cases` and
+   verdict a run is about to give is replaced before it starts, the summary and
+   `cutover.json` first, so a failure, an unreadable input, config drift or a crash
+   never leaves an earlier green one. If any of them cannot be replaced, no phase
+   runs: the command exits 2, prints a refused verdict and names the files that are
+   still from an earlier run. Do not use those files. The receipt lists `listed_required_cases`, `executed_required_cases` and
    `passed_required_cases` separately against `denominator`.
 8. **cutover** — governed cutover gate. Evaluates the §12 register, flag
    manifest, and live-evidence register loaded at start, and re-validates a
@@ -292,29 +316,47 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      `dev` makes the UAT stale even if this checkout has not been updated;
    - `live_staging_e2e_gcs_cloud_tasks_pubsub.evidence_ref` must be exactly one
      object and its digest, `gs://<bucket>/<object>#sha256:<digest>` or
-     `https://<host>/<object>#sha256:<digest>`. The object is read back
-     (`gcloud storage cat` for `gs://`); its embedded seal, the digest of its
-     content and the registered digest must be the same.
+     `https://<host>/<object>#sha256:<digest>`. The digest is the one of the whole
+     completion receipt this run reconciled with both raw files, so another Python
+     file, another receipt or another packet beside the report is refused;
+   - the object is read back last (`gcloud storage cat` for `gs://`) and must hold
+     exactly those bytes. Nothing is read while the approved source is missing,
+     unreadable or different, or while any claim contradicts another.
 
    If the remote or the object cannot be read, cutover stays blocked.
 
    Recorded live claims must also agree with each other and with
    `canary_plan.yaml`. No time may be in the future, and:
-   - UAT `ended_at` <= its target `completed_at`, and every target
-     `completed_at` <= `recorded_at`;
-   - unit 3 completes after `recorded_at`; each later unit completes after the
-     previous unit, which must have a recorded pass;
-   - the approvals a unit's entry gates name were in force before it finished
-     (units 3, 4 and 7). `release_authority.yaml` keeps one current row per owner,
-     so the harness reads the versions of that file on protected `dev`
-     (`git log --first-parent`) and uses the last one merged before the unit's
-     `completed_at`. An approval written, or back-dated, afterwards does not count.
-     The register has no start time, so an approval merged while a unit was already
-     running cannot be told apart; merge it before starting the unit.
+   - the end of the whole UAT packet (`generated_at` of its receipt, not the end of
+     the browser stage) <= its target `completed_at`, and every target `completed_at`
+     <= `recorded_at`;
+   - every production unit, unit 3 included, has been **entered** on protected `dev`
+     before it started. The entry is one row in `live_runtime_evidence.yaml`:
+
+     ```yaml
+     canary_entries:
+       - unit: 3
+         admitted_by: "<release authority>"
+         evidence_ref: "<canary.json that said ready_for_entry>"
+     ```
+
+     The row has no time field. The entry time is the time of the merge that brought
+     it into `dev` (`git log --first-parent`), which nobody can write or back-date.
+     The records in that merge must already meet the unit's gates: the approvals it
+     names, `recorded: true` with `recorded_at`, a recorded pass of the previous unit
+     and, where the plan asks for it, an intact error budget. The unit has to finish
+     after its entry landed, and no version merged before it finished may withdraw an
+     approval, the live record or the previous pass.
+
+   So one task PR per step: approvals and live evidence, then the entry of unit 3;
+   run unit 3; then its result together with the entry of unit 4; and so on. Local
+   edits and open PRs never clear a unit. An entry merged too early stays invalid:
+   remove the row, merge, and enter the unit again once its gates hold.
 
    A contradiction blocks every production unit in `canary.json`: none is cleared
    and the ladder is not complete. If the branch history cannot be read (no
-   network, shallow clone), the recorded units stay blocked, exit 0.
+   network, shallow clone), every production unit stays blocked, exit 0. A gate or
+   entry that has simply not landed yet is pending, exit 0.
 
    Do not move `recorded_at` when appending canary results: it is the time the
    live staging evidence was attested, which unit 3 has to follow.
@@ -334,8 +376,8 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      a flag is enabled too early, or a drill (including UAT) failed.
 
    The release authority approves twice: before unit 3, as the plan requires,
-   and again after unit 7. Merge the first approval into `dev` before unit 3
-   starts; after unit 7 update the same row and merge it again. Until `approved_at`
+   and again after unit 7. Merge the first approval into `dev` before the entry of
+   unit 3, or with it; after unit 7 update the same row and merge it again. Until `approved_at`
    is at or after the last governed result, the final approval counts as pending.
 
 Exit codes: `0` all executed phases passed (including cutover *correctly
@@ -367,8 +409,8 @@ as production-ready; the readiness phase proves each rejection at runtime.
 2. Edit `infra/assisted-listing-intake/release_authority.yaml`: set the
    row's `status: approved` and fill `approver`, `approved_at` (UTC ISO),
    `evidence_ref` (link to the exact evidence file/commit).
-3. Commit via a task PR and merge it before the unit it is for: the merge time on
-   `dev` is what proves that the approval was in force (§2.8). Automation must
+3. Commit via a task PR and merge it before the entry row of the unit it is for: the
+   records on `dev` at that merge are what the unit was started on (§2.8). Automation must
    never flip a row; the harness treats an approved row without those fields as
    drift and blocks.
 4. Re-run `--phase all`. Cutover unblocks only when **all** rows are approved,
@@ -388,15 +430,16 @@ CLI override. To record it:
 2. Set each target `status: completed` with `completed_at` (UTC ISO) and a
    per-target `evidence_ref`. The `live_staging_e2e_gcs_cloud_tasks_pubsub`
    reference must be the object and digest of the accepted product UAT
-   artifact (`uat.json → evidence.artifact_sha256`), written exactly as
-   `gs://<bucket>/<object>#sha256:<digest>` (or `https://`). The harness reads the
-   object back, but it cannot tell an isolated run from a governed staging run,
-   so this human record makes that decision;
-   an isolated run must not be registered. Then set `recorded: true` with
+   completion receipt (`uat.json → evidence.runner_receipt.receipt_sha256`), written
+   exactly as `gs://<bucket>/<object>#sha256:<digest>` (or `https://`). `completed_at`
+   may not be earlier than that receipt's `generated_at`. The harness reads the object
+   back and refuses a receipt that names an isolated stack, but a receipt only states
+   its environment: the release authority confirms that it really was staging. Then set `recorded: true` with
    `recorded_by`, `recorded_at`, `evidence_ref`, and the
    `error_budget_intact` attestation.
-3. As live canary units 3–7 complete, append their results under
-   `canary_units` (`unit`, `passed`, `completed_at`, `evidence_ref`).
+3. Before each live canary unit starts, merge its `canary_entries` row (§2.8). As
+   units 3–7 complete, append their results under `canary_units` (`unit`, `passed`,
+   `completed_at`, `evidence_ref`).
    The harness accepts a production unit as passed **only** from this
    record — never from a surrogate execution.
 4. Commit via a task PR and re-run `--phase canary` after each unit result.
@@ -920,3 +963,59 @@ migration reconciliation, production shadow and canary, rollback observation,
 the named cutover approval, and removal of the operator path. No flag,
 governance register, deployment or data was changed. None of this is formal UAT,
 migration acceptance or cutover authorization.
+
+### DEV-14 Round-8 record (2026-12-30)
+
+Tested code: `4c015282564dbf6e539cdb0486ac89cfcd1d1483`, on
+`origin/dev` `5f5d562471`. The later commit in this round changes this runbook only.
+
+All seven findings of the fifth review are answered. "Before" was reproduced through
+the public commands in a separate clone of the reviewed commit (`a3b2d188f3`), for
+finding 6 through the shared validator, and for finding 2 by reading the script. Test and function names in
+older records above that no longer exist were replaced in this round.
+
+| Finding | Before | Now | Regression |
+|---|---|---|---|
+| 1. governed object covers one file | replacing the local Python file and rebuilding the receipt still authorized cutover | the registered digest and the governed object are the whole completion receipt; `environment: isolated_stack` is never accepted as live | `isolated`, `swapped_pytest`, `rebuilt_packet`, `browser_digest`, `other_digest` in `test_run_cli_all_phase_authorizes_only_a_registered_product_run`; `object_differs` in `test_run_cli_all_separates_contradictory_claims_from_pending_gates` |
+| 2. runner vouched for its own exit | receipt written before the exit, cleanup failure hidden by `\|\| true`, shared pytest file | a supervisor observes the real exit and the cleanup, then writes; one run id on browser record, Python file and receipt | `test_runner_records_how_the_stages_and_the_cleanup_really_ended`, `test_runner_that_is_stopped_leaves_no_receipt_and_no_stack`, `test_runner_that_keeps_its_stack_claims_no_completion`, `test_pytest_stage_seals_only_what_it_ran_itself`, `test_python_results_of_another_execution_do_not_complete_a_run` |
+| 3. end of the packet | registration between browser end and packet end, and future times, accepted | raw report and cached `uat.json` share one end, the receipt's `generated_at`, and one upper bound, now | `target_before_packet_end` in `test_run_cli_all_separates_contradictory_claims_from_pending_gates`; `receipt_from_the_future`, `pytest_ends_in_the_future` in `test_run_cli_uat_needs_the_receipt_of_a_runner_that_finished`; `future_end`, `future_pytest` in `test_run_cli_cutover_overwrites_green_receipt_on_a_bad_cached_uat` |
+| 4. entry of the first and later units | a local, unmerged approval cleared unit 3; start time unknown | an entry row counts from its merge into `dev`, and that version must already meet the gates | `test_run_cli_canary_clears_the_first_unit_only_from_the_protected_branch`, `test_run_cli_all_needs_every_unit_entered_on_gates_the_branch_already_met` |
+| 5. object read too early | object read although the source had drifted | zero reads when the source is missing, different or unverifiable, or a claim contradicts another | `test_cutover_binds_the_data_it_used_to_the_approved_source` and the read counter in the three `all` tests above |
+| 6. native identities | repeated `parser_run_id` and `match_case_id` accepted | refused in the shared `validate_native_verification`, as are two match cases of one Intake and references to rows that do not exist; several different parser rows still pass | `test_native_rows_that_claim_the_same_parser_run_are_refused`, `test_native_record_with_a_second_match_of_one_intake_is_refused`, `test_native_rows_may_refer_to_one_identity_but_not_contradict_it` |
+| 7. first write fails | an old authorized `cutover.json` and total report stayed | the final verdicts are withdrawn first, files are replaced whole; if one cannot be replaced no phase runs, exit 2, and the stale files are named | `test_run_cli_all_that_cannot_write_leaves_no_verdict_that_counts` |
+
+**Regression** (`uv run --frozen --python 3.12 python -m pytest -q`, one BLAS/OMP
+thread, original limits, host load about 12 to 14):
+
+| Files | Result | Duration |
+|---|---|---|
+| `test_assisted_listing_intake_release.py` (589, `-n 3`) | 589 passed, 0 failed, 0 skipped, exit 0 | 586 s |
+| `test_acceptance_coverage.py` (501) | 501 passed, 0 failed, 0 skipped, exit 0 | 338 s |
+| `test_product_e2e_bootstrap_contract.py` (46), `test_ci_product_e2e_evidence.py` (59) | 105 passed, 0 failed, 0 skipped, exit 0 | 231 s |
+
+The runbook was still being edited during that run, so the cases that execute its
+§2.7 block were run again on the final text: exit 0.
+
+`run_product_e2e.sh` was tested here with stand-ins for Docker, Playwright and
+pytest only. Its first real run with the supervisor is the
+`product-e2e-acceptance` job of this round's CI; the result is recorded on PR #2242.
+
+**CI of the reviewed commit.** Run 52794226712, attempt 1, on `a3b2d188f3`:
+only `product-db (1)` failed, and with it the summary job `product`: 1 failed,
+1231 passed in 1336 s. The case is
+`test_native_workflow_actions_use_live_sql_registry_directory_and_approver`; the
+next-day pause returned 503 `INTAKE_WORKFLOW_POLICY_UNAVAILABLE` at 17:47 UTC,
+which is 01:47 on 2026-12-31 in Taipei. The fixture calendar evaluated for that
+moment refuses with "Registry calendar coverage is unavailable" and accepts 15:59
+UTC, so the cause is its last day, 2026-12-31. The fix is PR #2292, outside this
+task. Until it is merged and synced here, this job stays red.
+
+Limits: `canary_entries` is read by this harness only; the loader in
+`intake_release_governance.py` ignores the row. No maintained command produces a
+`live_staging` receipt yet (§2.7), so cutover cannot be authorized today.
+
+Still open, and owned by the parent task: a governed staging run, migration
+reconciliation, production shadow and canary, rollback observation, the named
+cutover approval, and removal of the operator path. No flag, governance register,
+deployment or data was changed. None of this is formal UAT, migration acceptance or
+cutover authorization.
