@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -30,10 +32,35 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
 )
 
 
+def _write_whole(path: Path, value: dict[str, Any]) -> None:
+    """Publish a complete file or none, so an interrupted write is never read back."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def run_pytest_stage(run_id: str, root: Path = ROOT) -> int:
+    """Run the Python stage into a private file and seal it with this run's id.
+
+    Only output this very call produced gets the id. A file already in ``root`` is
+    never read, so an earlier run's result cannot be relabelled as this one.
+    """
+    from delivery_toolchain.e2e.run_python_e2e_tests import run_python_tests
+
+    with tempfile.TemporaryDirectory(prefix="odp-pytest-stage-") as scratch:
+        private = Path(scratch) / Path(RAW_PYTEST_PATH).name
+        exit_code = run_python_tests(output_path=private)
+        artifact = read_json(private)
+    artifact["run_id"] = run_id
+    _write_whole(root / RAW_PYTEST_PATH, seal_normalized(artifact, "normalized_artifact_sha256"))
+    return exit_code
+
+
 def generate_receipt(
     root: Path = ROOT, *, runner_completion: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Build the receipt; only the runner itself can supply ``runner_completion``."""
+    """Build the receipt; only the runner's supervisor can supply ``runner_completion``."""
     paths = {
         "playwright": root / RAW_PLAYWRIGHT_PATH,
         "pytest": root / RAW_PYTEST_PATH,
@@ -113,15 +140,13 @@ def generate_receipt(
     }
     seal_normalized(receipt, "normalized_receipt_sha256")
     output_path = root / RECEIPT_PATH
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        json.dumps(receipt, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    # Publishing is the last step: a closed output must fail before it, not after.
     print(
-        f"Receipt written to {output_path} "
-        f"(status={receipt['status']}, errors={len(validation_errors)})"
+        f"Writing receipt to {output_path} "
+        f"(status={receipt['status']}, errors={len(validation_errors)})",
+        flush=True,
     )
+    _write_whole(output_path, receipt)
     return receipt
 
 
@@ -132,16 +157,29 @@ def _stage(value: str) -> tuple[str, int]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-id", help="ODP_E2E_RUN_ID of the runner calling this as its last step")
+    parser.add_argument("--run-id", help="ODP_E2E_RUN_ID of the runner calling this")
+    parser.add_argument(
+        "--pytest-stage", action="store_true", help="run the Python stage for --run-id and stop"
+    )
     parser.add_argument("--started-at", help="UTC start of that runner")
+    parser.add_argument("--environment", help="what the runner tested: its own stack or live staging")
+    parser.add_argument("--runner-exit", type=int, help="observed exit of the process that ran the stages")
+    parser.add_argument("--cleanup-exit", type=int, help="exit of the teardown that followed it")
     parser.add_argument("--stage", action="append", type=_stage, default=[], metavar="NAME=EXIT_CODE")
     args = parser.parse_args(argv)
+    if args.pytest_stage:
+        if not args.run_id:
+            parser.error("--pytest-stage needs --run-id")
+        return run_pytest_stage(args.run_id)
     completion = None
     if args.run_id is not None or args.started_at is not None or args.stage:
         completion = {
             "run_id": args.run_id,
             "started_at": args.started_at,
+            "environment": args.environment,
             "stage_exit_codes": dict(args.stage),
+            "runner_exit_code": args.runner_exit,
+            "cleanup_exit_code": args.cleanup_exit,
         }
     return int(generate_receipt(runner_completion=completion)["exit_code"])
 

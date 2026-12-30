@@ -88,8 +88,16 @@ NATIVE_VERIFICATION_FAILURE_KEYS = frozenset(
         "failure",
     }
 )
-# Stages run_product_e2e.sh must finish before it writes the receipt, its last step.
+# The one group whose rows own each identity. Another group may only refer to it.
+NATIVE_VERIFICATION_IDENTITY_OWNERS = {
+    "parser_run_id": "new_url_parser_admissions",
+    "match_case_id": "new_url_matches",
+}
+# Stages run_product_e2e.sh must finish before its supervisor writes the receipt.
 PRODUCT_RUNNER_STAGES = ("native", "native_handoff", "playwright", "recorder", "pytest")
+# run_product_e2e.sh always starts its own disposable stack and says so.
+PRODUCT_ENVIRONMENT_ISOLATED = "isolated_stack"
+PRODUCT_ENVIRONMENT_LIVE = "live_staging"
 
 
 @dataclass(frozen=True)
@@ -1220,7 +1228,9 @@ def validate_native_verification(
     if not isinstance(worker_errors, list) or worker_errors != []:
         errors.append("native_verification worker_errors must be empty for a passing run")
     confirmed_intake_id = native.get("confirmed_intake_id")
-    job_rows: dict[str, str] = {}
+    # (field, value) -> the first row that holds it.
+    first_rows: dict[tuple[str, str], str] = {}
+    references: list[tuple[str, str, str]] = []
     for key, required in NATIVE_VERIFICATION_REQUIRED_ROW_KEYS.items():
         rows = native.get(key)
         if not isinstance(rows, list) or not rows:
@@ -1249,12 +1259,18 @@ def validate_native_verification(
                     f"native_verification {key}[{index}] outcome is {row['outcome']!r}, "
                     f"expected {NATIVE_VERIFICATION_REQUIRED_OUTCOME!r}"
                 )
-            if "job_id" in row:
-                # Every admission queues its own job, so no two rows can share one.
-                first_row = job_rows.setdefault(row["job_id"], f"{key}[{index}]")
+            # Every admission queues its own job, every parser row is its own run and
+            # every match row its own case, so no two rows can share one.
+            for field in ("job_id", *NATIVE_VERIFICATION_IDENTITY_OWNERS):
+                if field not in row:
+                    continue
+                if NATIVE_VERIFICATION_IDENTITY_OWNERS.get(field, key) != key:
+                    references.append((f"{key}[{index}]", field, row[field]))
+                    continue
+                first_row = first_rows.setdefault((field, row[field]), f"{key}[{index}]")
                 if first_row != f"{key}[{index}]":
                     errors.append(
-                        f"native_verification {key}[{index}] job_id is already used by {first_row}"
+                        f"native_verification {key}[{index}] {field} is already used by {first_row}"
                     )
             if "intake_id" not in row:
                 continue
@@ -1271,6 +1287,14 @@ def validate_native_verification(
                 )
         if key == "pure_manual_admissions" and len(intake_ids) > 1:
             errors.append(f"native_verification {key} rows belong to more than one intake_id")
+        # identity.match_cases holds one row per Intake: a second one contradicts the first.
+        if key == "new_url_matches" and len(rows) > 1:
+            errors.append(f"native_verification {key} holds {len(rows)} match cases for one intake_id")
+    errors.extend(
+        f"native_verification {label} {field} is not in {NATIVE_VERIFICATION_IDENTITY_OWNERS[field]}"
+        for label, field, value in references
+        if (field, value) not in first_rows
+    )
     return errors
 
 
@@ -2333,27 +2357,37 @@ def reconcile_receipt(
 def validate_runner_completion(
     receipt: dict[str, Any], artifacts: dict[str, dict[str, Any]]
 ) -> list[str]:
-    """Prove one ``run_product_e2e.sh`` process finished every stage of this packet.
+    """Prove one ``run_product_e2e.sh`` execution produced this packet and ended well.
 
-    The browser artifact is written before the Python stage, so it cannot say how
-    its own runner ended. The receipt is the runner's last step and does.
+    The process that ran the stages cannot say how it ended. Its supervisor can: it
+    waits for that process, removes the stack, and only then writes the receipt, so
+    ``generated_at`` is when the whole packet was finished.
     """
     label = "receipt runner_completion"
     completion = receipt.get("runner_completion")
     if not isinstance(completion, dict) or set(completion) != {
         "run_id",
         "started_at",
+        "environment",
         "stage_exit_codes",
+        "runner_exit_code",
+        "cleanup_exit_code",
     }:
         return [f"{label} is missing or malformed: the product runner did not finish"]
     errors: list[str] = []
     native = artifacts["playwright"].get("native_verification")
-    native_run_id = native.get("run_id") if isinstance(native, dict) else None
     run_id = completion["run_id"]
-    if not _is_non_empty_str(run_id) or run_id != native_run_id:
-        errors.append(
-            f"{label} run_id {run_id!r} is not the native_verification run_id {native_run_id!r}"
-        )
+    for owner, observed in (
+        ("native_verification", native.get("run_id") if isinstance(native, dict) else None),
+        ("pytest artifact", artifacts["pytest"].get("run_id")),
+    ):
+        if not _is_non_empty_str(run_id) or run_id != observed:
+            errors.append(f"{label} run_id {run_id!r} is not the {owner} run_id {observed!r}")
+    if completion["environment"] not in (PRODUCT_ENVIRONMENT_ISOLATED, PRODUCT_ENVIRONMENT_LIVE):
+        errors.append(f"{label} environment is not recognised: {completion['environment']!r}")
+    for field in ("runner_exit_code", "cleanup_exit_code"):
+        if not _is_strict_int(completion[field]) or completion[field] != 0:
+            errors.append(f"{label} {field} is {completion[field]!r}, expected 0")
     codes = completion["stage_exit_codes"]
     if not isinstance(codes, dict) or set(codes) != set(PRODUCT_RUNNER_STAGES):
         errors.append(f"{label} must hold exactly the stages {', '.join(PRODUCT_RUNNER_STAGES)}")
@@ -2370,11 +2404,14 @@ def validate_runner_completion(
         moments += [(f"{runner} {field}", run.get(field)) for field in ("started_at", "ended_at")]
     moments.append(("receipt generated_at", receipt.get("generated_at")))
     previous: tuple[str, datetime] | None = None
+    now = datetime.now(UTC)
     for name, value in moments:
         moment = _strict_utc_timestamp(value)
         if moment is None:
             errors.append(f"{label} {name} must be a strict UTC timestamp, got {value!r}")
             continue
+        if moment > now:
+            errors.append(f"{label} {name} is in the future: {value!r}")
         if previous is not None and moment < previous[1]:
             errors.append(f"{label} {name} precedes {previous[0]}: artifacts of different runs")
         previous = (name, moment)

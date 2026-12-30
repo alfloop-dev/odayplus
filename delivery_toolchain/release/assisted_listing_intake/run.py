@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from datetime import UTC, datetime
@@ -68,10 +69,13 @@ def _now() -> str:
 
 
 def _write(output_dir: Path, name: str, payload: dict[str, Any]) -> None:
+    """Replace one report as a whole; a failed write leaves the previous file."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / f"{name}.json").write_text(
+    temporary = output_dir / f".{name}.json.tmp"
+    temporary.write_text(
         json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
     )
+    os.replace(temporary, output_dir / f"{name}.json")
 
 
 def _refused(phase: str, reason: str) -> dict[str, Any]:
@@ -80,6 +84,21 @@ def _refused(phase: str, reason: str) -> dict[str, Any]:
     if phase in ("cutover", "release-drill-report"):
         result.update(cutover_blocked=True, cutover_authorized=False, blocked_reasons=[reason])
     return result
+
+
+def _refuse_all(output_dir: Path, names: tuple[str, ...], reason: str) -> list[str]:
+    """Replace every earlier verdict, the ones that can authorize first.
+
+    Each file is tried even if another one failed. What is returned still holds
+    whatever an earlier run left there and is not a verdict of this run.
+    """
+    stale: list[str] = []
+    for name in reversed(names):
+        try:
+            _write(output_dir, name, _refused(name, reason))
+        except OSError as exc:
+            stale.append(f"{name}.json ({type(exc).__name__})")
+    return stale
 
 
 def _load_existing(output_dir: Path, name: str) -> dict[str, Any] | None:
@@ -124,17 +143,17 @@ def run_cutover_gate(
     phase_results: dict[str, dict[str, Any]],
     *,
     fresh_phase_names: set[str] | None = None,
-    approval_history: dict[str, Any] | None = None,
+    governance_history: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from delivery_toolchain.release.assisted_listing_intake.drills import (
         _extract_not_executed_targets,
+        canary_entry_state,
         check_governance_source,
         check_governed_uat_object,
-        entry_approval_errors,
         final_approval_errors,
         governance_location_errors,
         live_register_errors,
-        read_approval_history,
+        read_governance_history,
         uat_authorization_errors,
         validate_shadow_drill_result,
         validate_uat_drill_result,
@@ -164,22 +183,31 @@ def run_cutover_gate(
     # are drift. They fail the phase; a gate that is only pending does not.
     contradictions = [*live_register_errors(config, live, authority), *uat_unauthorized]
     unverified = governance_location_errors(config)
-    if live["recorded"] and live["canary_units"]:
-        entry = entry_approval_errors(
-            config, live, approval_history or read_approval_history(config)
+    if live["recorded"]:
+        entries = canary_entry_state(
+            config, live, governance_history or read_governance_history(config)
         )
-        contradictions += [error for errors in entry["drift"].values() for error in errors]
+        contradictions += [error for errors in entries["drift"].values() for error in errors]
         if not unverified:
-            unverified = [error for errors in entry["unverified"].values() for error in errors]
+            unverified = [
+                error
+                for unit, errors in entries["unverified"].items()
+                if unit in live["canary_units"]
+                for error in errors
+            ]
     governance_source: dict[str, Any] | None = None
     if live["recorded"] and authority["all_approved"] and uat_valid and not unverified:
         # Every approval is claimed, so prove the data used is the approved data.
         governance_source = check_governance_source(
             config, {key: uat_result["evidence"][key] for key in ("commit_sha", "tree_sha")}
         )
-        governed_object = check_governed_uat_object(live)
-        unverified = [*governance_source["unverified"], *governed_object["unverified"]]
-        contradictions += [*governance_source["drift"], *governed_object["drift"]]
+        unverified = governance_source["unverified"]
+        contradictions += governance_source["drift"]
+        # Only a register proven to be the approved one may name what is read next.
+        if not contradictions and not unverified:
+            governed_object = check_governed_uat_object(live)
+            unverified = governed_object["unverified"]
+            contradictions += governed_object["drift"]
     contradictions = list(dict.fromkeys(contradictions))
 
     drill_gates = {
@@ -361,15 +389,17 @@ def main(argv: list[str] | None = None) -> int:
     verdicts = (*phases, "release-drill-report") if args.phase == "all" else phases
     # Replace every verdict this run is about to give, so that whatever stops it,
     # no earlier green one is left behind.
-    for name in verdicts:
-        _write(output_dir, name, _refused(name, "this run stopped before it reached a verdict"))
+    if stale := _refuse_all(output_dir, verdicts, "this run stopped before it reached a verdict"):
+        reason = f"this run gave no verdict: {output_dir} still holds earlier files {stale}"
+        print(f"OUTPUT NOT WRITABLE (fail closed): {reason}", file=sys.stderr)
+        print(json.dumps(_refused("release-drill-report", reason), indent=2, sort_keys=True))
+        return 2
 
     try:
         config = load_release_config(args.infra_dir)
     except (OSError, ValueError) as exc:  # drift, or a file that cannot be read or decoded
         print(f"RELEASE CONFIG DRIFT (fail closed): {exc}", file=sys.stderr)
-        for name in verdicts:
-            _write(output_dir, name, _refused(name, f"release config drift: {exc}"))
+        _refuse_all(output_dir, verdicts, f"release config drift: {exc}")
         return 2
 
     scratch_ctx = None
@@ -383,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     from delivery_toolchain.release.assisted_listing_intake import drills
 
     results: dict[str, dict[str, Any]] = {}
-    approval_history: dict[str, Any] | None = None
+    governance_history: dict[str, Any] | None = None
     exit_code = 0
     try:
         for phase in phases:
@@ -425,8 +455,8 @@ def main(argv: list[str] | None = None) -> int:
                 migration = results.get("migration") or _load_existing(output_dir, "migration") or {}
                 killswitch = results.get("killswitch") or _load_existing(output_dir, "killswitch") or {}
                 live_now = check_live_runtime_evidence(config)
-                if live_now["canary_units"]:
-                    approval_history = drills.read_approval_history(config)
+                if live_now["recorded"]:
+                    governance_history = drills.read_governance_history(config)
                 results["canary"] = drills.run_write_canary(
                     config,
                     work_dir / "canary",
@@ -435,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
                     killswitch_result=killswitch,
                     authority_report=check_release_authority(config),
                     live_evidence_report=live_now,
-                    approval_history=approval_history,
+                    governance_history=governance_history,
                 )
                 _write(output_dir, "canary", results["canary"])
             elif phase == "uat":
@@ -452,7 +482,7 @@ def main(argv: list[str] | None = None) -> int:
                     output_dir,
                     prior,
                     fresh_phase_names=set(results),
-                    approval_history=approval_history,
+                    governance_history=governance_history,
                 )
     finally:
         if scratch_ctx is not None:

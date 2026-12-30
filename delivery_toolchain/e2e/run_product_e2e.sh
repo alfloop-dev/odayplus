@@ -49,9 +49,16 @@ if [[ "${1:-}" == "--native-playwright-phase" ]]; then
   printf '%s\n' "$phase_status" >"$ODP_E2E_PLAYWRIGHT_EXIT_FILE"
   exit "$phase_status"
 fi
-if [[ "$#" -ne 0 ]]; then
+# Without arguments this script supervises one execution: it starts itself again
+# with --stages, waits for that process to end, removes the stack and only then
+# writes the receipt. The process that ran the stages cannot vouch for its own exit.
+if [[ "$#" -ne 0 && "$*" != "--stages" ]]; then
   printf 'Unknown product E2E runner argument\n' >&2
   exit 2
+fi
+if [[ "${1:-}" == "--stages" ]]; then
+  : "${ODP_E2E_RUN_DIR:?Private directory of the supervising runner required}"
+  : "${ODP_E2E_RUN_ID:?Execution id of the supervising runner required}"
 fi
 
 if [[ -f .env.e2e ]]; then
@@ -77,14 +84,8 @@ DIAGNOSTICS_DIR="${ODP_E2E_DIAGNOSTICS_DIR:-.odp_data/e2e-diagnostics}"
 NATIVE_WORKER_FAILURE_FILE="${DIAGNOSTICS_DIR}/native-worker-failure.json"
 NATIVE_VERIFICATION_FILE="${DIAGNOSTICS_DIR}/native-verification.json"
 COMPOSE=(docker compose -p "$PROJECT" -f infra/docker/docker-compose.e2e.yml)
-PLAYWRIGHT_PAYLOAD="$(mktemp "${TMPDIR:-/tmp}/odp-playwright-payload.XXXXXX.json")"
-ODP_E2E_PLAYWRIGHT_EXIT_FILE="$(mktemp "${TMPDIR:-/tmp}/odp-playwright-exit.XXXXXX")"
-export ODP_E2E_PLAYWRIGHT_EXIT_FILE
-NATIVE_VERIFICATION_RESULT="$(mktemp "${TMPDIR:-/tmp}/odp-native-verification.XXXXXX")"
 PLAYWRIGHT_ARTIFACT="docs/evidence/e2e/raw_playwright_results.json"
 PRODUCT_RECEIPT="docs/evidence/e2e/PRODUCT_E2E_EXECUTION_RECEIPT.json"
-COMPOSE_STARTED=0
-DIAGNOSTICS_CAPTURED=0
 export PATH="/home/lupin/.local/bin:$PATH"
 
 if command -v uv >/dev/null 2>&1; then
@@ -95,40 +96,122 @@ else
   PYTHON_COMMAND=(python3)
 fi
 
+supervise() {
+  local stopped="" stages_pid="" publishing=0
+  local runner_exit=0 cleanup_exit=0 receipt_exit=0
+  local -a stage_args=()
+  local stage_text=""
 
+  ODP_E2E_RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/odp-product-e2e.XXXXXX")"
+  ODP_E2E_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  export ODP_E2E_RUN_DIR ODP_E2E_RUN_ID
+  local started_at
+  started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  mkdir -p "$DIAGNOSTICS_DIR"
+  # An earlier run's native outcome or completion receipt must not survive any
+  # exit of this one: the receipt is what proves that a runner finished.
+  rm -f "$NATIVE_WORKER_FAILURE_FILE" "$NATIVE_VERIFICATION_FILE" "$PRODUCT_RECEIPT"
 
-capture_diagnostics() {
-  if [[ "$COMPOSE_STARTED" == "1" && "$DIAGNOSTICS_CAPTURED" != "1" ]]; then
-    mkdir -p "$DIAGNOSTICS_DIR" || true
+  # A stopped execution has no receipt, even if it is stopped after writing it.
+  on_stop() {
+    stopped="$1"
+    if [[ "$publishing" == "1" ]]; then
+      rm -f "$PRODUCT_RECEIPT"
+      exit "$stopped"
+    fi
+    if [[ -n "$stages_pid" ]]; then
+      kill -INT -- "-$stages_pid" 2>/dev/null || true
+    fi
+  }
+  trap 'on_stop 130' INT
+  trap 'on_stop 143' TERM
+  trap 'on_stop 129' HUP
+
+  # Job control gives the stages their own process group, so stopping them also
+  # stops the browser and pytest below them and lets those clean up.
+  set -m
+  bash "$ROOT_DIR/delivery_toolchain/e2e/run_product_e2e.sh" --stages </dev/null &
+  stages_pid=$!
+  set +m
+  wait "$stages_pid" || runner_exit=$?
+  # A trapped signal ends that wait early; the stages may still be stopping.
+  while kill -0 "$stages_pid" 2>/dev/null; do
+    wait "$stages_pid" || runner_exit=$?
+  done
+  # Whatever the stages left behind must not write into the evidence any more.
+  kill -TERM -- "-$stages_pid" 2>/dev/null || true
+  stages_pid=""
+
+  if [[ -e "$ODP_E2E_RUN_DIR/compose-started" ]]; then
+    # Startup, fixture seeding and readiness failures must retain their logs
+    # before disposable volumes and containers disappear.
     "${COMPOSE[@]}" ps >"${DIAGNOSTICS_DIR}/compose-ps.txt" 2>&1 || true
     "${COMPOSE[@]}" logs --no-color --tail=200 >"${DIAGNOSTICS_DIR}/compose-tail.log" 2>&1 || true
     "${COMPOSE[@]}" logs --no-color --tail=200 score-postgres >"${DIAGNOSTICS_DIR}/score-postgres-tail.log" 2>&1 || true
-    DIAGNOSTICS_CAPTURED=1
+    if [[ "${ODP_E2E_KEEP_STACK:-0}" == "1" ]]; then
+      cleanup_exit="kept"
+    else
+      "${COMPOSE[@]}" down --remove-orphans --volumes || cleanup_exit=$?
+    fi
   fi
+  if [[ -s "$ODP_E2E_RUN_DIR/stages" ]]; then
+    while IFS= read -r line; do
+      stage_args+=(--stage "$line")
+      stage_text+=" $line"
+    done <"$ODP_E2E_RUN_DIR/stages"
+  fi
+  if ! rm -rf "$ODP_E2E_RUN_DIR" && [[ "$cleanup_exit" == "0" ]]; then
+    cleanup_exit=1
+  fi
+
+  printf "Product E2E diagnostics written to %s\n" "$DIAGNOSTICS_DIR"
+  printf "Runner status:%s runner=%s cleanup=%s\n" "$stage_text" "$runner_exit" "$cleanup_exit"
+
+  # The original test or startup exit always wins over a teardown error.
+  if [[ -n "$stopped" ]]; then
+    printf 'Stopped by a signal: no completion receipt\n' >&2
+    exit "$stopped"
+  fi
+  if [[ "${#stage_args[@]}" -ne 10 ]]; then  # five stages, two arguments each
+    printf 'The stages did not all run: no completion receipt\n' >&2
+    exit "$((runner_exit ? runner_exit : 1))"
+  fi
+  if [[ "$cleanup_exit" == "kept" ]]; then
+    printf 'ODP_E2E_KEEP_STACK=1 left the stack running: no completion receipt\n' >&2
+    exit "$runner_exit"
+  fi
+
+  publishing=1
+  "${PYTHON_COMMAND[@]}" delivery_toolchain/e2e/generate_product_e2e_receipt.py \
+    --run-id "$ODP_E2E_RUN_ID" \
+    --started-at "$started_at" \
+    --environment isolated_stack \
+    --runner-exit "$runner_exit" \
+    --cleanup-exit "$cleanup_exit" \
+    "${stage_args[@]}" || receipt_exit=$?
+  for status in "$runner_exit" "$cleanup_exit" "$receipt_exit"; do
+    if [[ "$status" -ne 0 ]]; then
+      exit "$status"
+    fi
+  done
+  exit 0
 }
 
-cleanup() {
-  local runner_exit=$?
-  trap - EXIT
-  # Startup, fixture seeding and readiness failures must retain their logs
-  # before disposable volumes and containers disappear. Never replace the
-  # original test/startup exit status with a diagnostics/teardown error.
-  capture_diagnostics
-  rm -f "$PLAYWRIGHT_PAYLOAD" "$ODP_E2E_PLAYWRIGHT_EXIT_FILE" "$NATIVE_VERIFICATION_RESULT" || true
-  if [[ "$COMPOSE_STARTED" == "1" && "${ODP_E2E_KEEP_STACK:-0}" != "1" ]]; then
-    "${COMPOSE[@]}" down --remove-orphans --volumes || true
-  fi
-  exit "$runner_exit"
-}
-trap cleanup EXIT
+if [[ "${1:-}" != "--stages" ]]; then
+  supervise
+fi
 
-mkdir -p "$DIAGNOSTICS_DIR"
-# An earlier run's native outcome or completion receipt must not survive any exit
-# of this one: the receipt is what proves that a runner finished.
-rm -f "$NATIVE_WORKER_FAILURE_FILE" "$NATIVE_VERIFICATION_FILE" "$PRODUCT_RECEIPT"
-RUNNER_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-ODP_E2E_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
-export ODP_E2E_RUN_ID
+# From here on: the stages of one execution, run by the supervisor above.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+PLAYWRIGHT_PAYLOAD="$ODP_E2E_RUN_DIR/playwright-payload.json"
+export ODP_E2E_PLAYWRIGHT_EXIT_FILE="$ODP_E2E_RUN_DIR/playwright-exit"
+NATIVE_VERIFICATION_RESULT="$ODP_E2E_RUN_DIR/native-verification"
+: >"$PLAYWRIGHT_PAYLOAD"
+
+stage_ended() {
+  printf '%s=%s\n' "$1" "$2" >>"$ODP_E2E_RUN_DIR/stages"
+}
 
 TESTED_SOURCE_SHA="$(git rev-parse HEAD)"
 TESTED_TREE_SHA="$(git rev-parse HEAD^{tree})"
@@ -173,7 +256,7 @@ Path(sys.argv[1]).write_text(json.dumps({
 }, indent=2) + "\n", encoding="utf-8")
 PY
 
-COMPOSE_STARTED=1
+: >"$ODP_E2E_RUN_DIR/compose-started"
 "${COMPOSE[@]}" down --remove-orphans --volumes
 "${COMPOSE[@]}" up -d --build
 
@@ -229,6 +312,7 @@ if ODP_API_BASE_URL="http://127.0.0.1:${API_PORT}" \
 else
   native_status=$?
 fi
+stage_ended native "$native_status"
 if [[ -s "$NATIVE_WORKER_FAILURE_FILE" ]]; then
   printf 'Native synthetic worker failure recorded at %s\n' "$NATIVE_WORKER_FAILURE_FILE" >&2
 fi
@@ -310,6 +394,8 @@ then
 else
   native_handoff_status=$?
 fi
+stage_ended native_handoff "$native_handoff_status"
+stage_ended playwright "$playwright_status"
 
 # The recorder is the only writer of the sealed artifact, so this runner only
 # passes the record's path. Sealing it belongs to DEV-FIX-566894C65FA2F9DD.
@@ -331,41 +417,23 @@ if ODP_E2E_NATIVE_VERIFICATION_FILE="$NATIVE_VERIFICATION_FILE" \
 else
   playwright_record_status=$?
 fi
+stage_ended recorder "$playwright_record_status"
 
-if "${PYTHON_COMMAND[@]}" delivery_toolchain/e2e/run_python_e2e_tests.py; then
+# Runs run_python_e2e_tests.py into a private file and seals it with this run's id.
+if "${PYTHON_COMMAND[@]}" delivery_toolchain/e2e/generate_product_e2e_receipt.py \
+  --pytest-stage --run-id "$ODP_E2E_RUN_ID"; then
   pytest_status=0
 else
   pytest_status=$?
 fi
-
-capture_diagnostics
-
-# Last step: the receipt binds both artifacts to this run and to how every stage
-# above ended. If anything stops the runner earlier, no receipt exists.
-if "${PYTHON_COMMAND[@]}" delivery_toolchain/e2e/generate_product_e2e_receipt.py \
-  --run-id "$ODP_E2E_RUN_ID" \
-  --started-at "$RUNNER_STARTED_AT" \
-  --stage "native=$native_status" \
-  --stage "native_handoff=$native_handoff_status" \
-  --stage "playwright=$playwright_status" \
-  --stage "recorder=$playwright_record_status" \
-  --stage "pytest=$pytest_status"; then
-  receipt_status=0
-else
-  receipt_status=$?
-fi
-
-printf "Product E2E diagnostics written to %s\n" "$DIAGNOSTICS_DIR"
-printf "Runner status: native=%s native_handoff=%s playwright=%s recorder=%s pytest=%s receipt=%s\n" \
-  "$native_status" "$native_handoff_status" "$playwright_status" "$playwright_record_status" "$pytest_status" "$receipt_status"
+stage_ended pytest "$pytest_status"
 
 for status in \
   "$native_status" \
   "$native_handoff_status" \
   "$playwright_status" \
   "$playwright_record_status" \
-  "$pytest_status" \
-  "$receipt_status"; do
+  "$pytest_status"; do
   if [[ "$status" -ne 0 ]]; then
     exit "$status"
   fi

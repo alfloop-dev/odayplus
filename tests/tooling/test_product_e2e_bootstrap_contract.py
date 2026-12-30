@@ -31,7 +31,10 @@ from delivery_toolchain.e2e.check_chromium_prerequisites import (
     check_chromium_prerequisites,
     main,
 )
-from delivery_toolchain.e2e.product_e2e_receipt import PRODUCT_RUNNER_STAGES
+from delivery_toolchain.e2e.product_e2e_receipt import (
+    PRODUCT_ENVIRONMENT_ISOLATED,
+    PRODUCT_RUNNER_STAGES,
+)
 from tests.support.intake_score_synthetic import (
     _wait_for_browser_or_worker_failure,
     write_native_verification_result,
@@ -110,7 +113,8 @@ def test_prerequisites_fail_closed_on_missing_host_dependencies() -> None:
 
 
 def test_runner_executes_preflight_before_services_and_receipts() -> None:
-    runner_content = RUNNER_SCRIPT.read_text(encoding="utf-8")
+    # The supervisor comes first in the file; what matters is the order of the stages.
+    _, runner_content = RUNNER_SCRIPT.read_text(encoding="utf-8").split("# From here on: the stages", 1)
 
     preflight_pos = runner_content.find("check_chromium_prerequisites.py")
     assert preflight_pos != -1, "check_chromium_prerequisites.py not called in run_product_e2e.sh"
@@ -403,19 +407,25 @@ from pathlib import Path
 Path(os.environ["RECORDER_SAW"]).write_text(Path(os.environ["ODP_E2E_NATIVE_VERIFICATION_FILE"]).read_text())
 sys.exit(json.loads(Path(os.environ["PLAN_FILE"]).read_text())["recorder"])
 """
-_PYTEST_STAND_IN = """
-import json, os, signal, sys
-from pathlib import Path
-code = json.loads(Path(os.environ["PLAN_FILE"]).read_text())["pytest"]
-if code == "interrupted":
-    os.kill(int(os.environ["ODP_RUNNER_PID"]), signal.SIGTERM)
-    sys.exit(0)
-sys.exit(code)
-"""
+# Stands in for both calls: the Python stage, and the receipt the supervisor writes.
 _GENERATOR_STAND_IN = """
-import json, sys
+import json, os, signal, sys, time
 from pathlib import Path
+plan = json.loads(Path(os.environ["PLAN_FILE"]).read_text())
+pid = int(os.environ["ODP_CALLER_PID"])
+if "--pytest-stage" in sys.argv:
+    Path(os.environ["PYTEST_SAW"]).write_text(sys.argv[sys.argv.index("--run-id") + 1])
+    if plan["pytest"] == "stages killed":
+        os.kill(pid, signal.SIGKILL)
+        time.sleep(30)
+    if plan["pytest"] == "runner stopped":
+        os.kill(int(os.environ["ODP_CALLER_PARENT"]), signal.SIGTERM)
+        time.sleep(30)
+    sys.exit(plan["pytest"])
 Path("docs/evidence/e2e/PRODUCT_E2E_EXECUTION_RECEIPT.json").write_text(json.dumps(sys.argv[1:]))
+if plan["receipt"] == "runner stopped":
+    os.kill(pid, signal.SIGTERM)
+sys.exit(plan["receipt"] if isinstance(plan["receipt"], int) else 0)
 """
 
 
@@ -427,7 +437,6 @@ def run_original_runner(tmp_path: Path):
     shutil.copy2(RUNNER_SCRIPT, scripts / "run_product_e2e.sh")
     for name in ("seed_product_e2e_data", "check_chromium_prerequisites"):
         (scripts / f"{name}.py").write_text("")
-    (scripts / "run_python_e2e_tests.py").write_text(_PYTEST_STAND_IN)
     (scripts / "generate_product_e2e_receipt.py").write_text(_GENERATOR_STAND_IN)
     # The checked-in receipt of an earlier green run.
     receipt = checkout / "docs" / "evidence" / "e2e" / "PRODUCT_E2E_EXECUTION_RECEIPT.json"
@@ -456,17 +465,21 @@ def run_original_runner(tmp_path: Path):
     (diagnostics / "native-verification.json").write_text(json.dumps(stale))
     (diagnostics / "native-worker-failure.json").write_text('{"first_failure": {"kind": "stale"}}')
 
-    def run(*, native=0, playwright=0, recorder=0, pytest=0, result=None, worker_failure=None, docker=0):
+    def run(*, native=0, playwright=0, recorder=0, pytest=0, receipt=0, result=None, worker_failure=None,
+            docker=0, down=0, keep="0"):
         (tmp_path / "plan.json").write_text(json.dumps({"native": native, "playwright": playwright, "recorder": recorder,
-            "pytest": pytest, "result": result, "worker_failure": worker_failure}))
+            "pytest": pytest, "receipt": receipt, "result": result, "worker_failure": worker_failure}))
         saw = tmp_path / "recorder-saw.json"
         completed = subprocess.run(["bash", str(scripts / "run_product_e2e.sh")], cwd=checkout, capture_output=True, text=True,
             timeout=60, env={
                 "PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path),
-                "BASH_FUNC_docker%%": '() { [[ " $* " != *" up "* ]] || return "$DOCKER_UP"; }',
+                "BASH_FUNC_docker%%": '() { echo "$*" >>"$DOCKER_CALLS"; case " $* " in *" up "*) return "$DOCKER_UP";; '
+                    '*" down "*) [[ ! -e "$PYTEST_SAW" ]] || return "$DOCKER_DOWN";; esac; }',
                 "BASH_FUNC_npx%%": "() { echo 'Version 1.61.1'; }",
-                "BASH_FUNC_uv%%": '() { export ODP_RUNNER_PID=$$; if [[ "$4" == -m ]]; then python3 "$NATIVE_STAND_IN"; else python3 "${@:4}"; fi; }',
-                "DOCKER_UP": str(docker), "NATIVE_STAND_IN": str(tmp_path / "native.py"),
+                "BASH_FUNC_uv%%": '() { export ODP_CALLER_PID=$$ ODP_CALLER_PARENT=$PPID; if [[ "$4" == -m ]]; then python3 "$NATIVE_STAND_IN"; else python3 "${@:4}"; fi; }',
+                "DOCKER_UP": str(docker), "DOCKER_DOWN": str(down), "DOCKER_CALLS": str(tmp_path / "docker-calls"),
+                "PYTEST_SAW": str(tmp_path / "pytest-saw"), "ODP_E2E_KEEP_STACK": keep,
+                "NATIVE_STAND_IN": str(tmp_path / "native.py"),
                 "PLAN_FILE": str(tmp_path / "plan.json"), "RECORDER_SAW": str(saw),
                 "INTAKE_TEST_DATABASE_URL": "postgresql://unused.invalid/none",
                 "ODP_E2E_DIAGNOSTICS_DIR": str(diagnostics),
@@ -530,30 +543,60 @@ def test_runner_startup_failure_leaves_no_earlier_native_outcome(run_original_ru
     assert not (handoff.parent / "native-worker-failure.json").exists()
 
 
+def _evidence(handoff: Path) -> Path:
+    return handoff.parents[1] / "checkout" / "docs" / "evidence" / "e2e"
+
+
 def _recorded_completion(handoff: Path) -> dict:
-    receipt = handoff.parents[1] / "checkout" / "docs" / "evidence" / "e2e" / "PRODUCT_E2E_EXECUTION_RECEIPT.json"
-    arguments = json.loads(receipt.read_text())
-    assert arguments[::2] == ["--run-id", "--started-at", *["--stage"] * len(PRODUCT_RUNNER_STAGES)]
-    return {"run_id": arguments[1], "started_at": arguments[3],
-        "stages": dict(value.split("=") for value in arguments[5::2])}
+    arguments = json.loads((_evidence(handoff) / "PRODUCT_E2E_EXECUTION_RECEIPT.json").read_text())
+    assert arguments[::2] == ["--run-id", "--started-at", "--environment", "--runner-exit", "--cleanup-exit",
+        *["--stage"] * len(PRODUCT_RUNNER_STAGES)]
+    return {**dict(zip(arguments[:10:2], arguments[1:10:2], strict=True)),
+        "stages": dict(value.split("=") for value in arguments[11::2])}
 
 
-@pytest.mark.parametrize("failed", [{}, {"pytest": 5}, {"recorder": 3}, {"native": 1}, {"playwright": 1}])
-def test_runner_writes_the_receipt_last_with_every_stage_exit(run_original_runner, tmp_path: Path, failed) -> None:
+@pytest.mark.parametrize("failed", [{}, {"pytest": 5}, {"recorder": 3}, {"native": 1}, {"playwright": 1}, {"down": 9},
+    {"pytest": 5, "down": 9}])
+def test_runner_records_how_the_stages_and_the_cleanup_really_ended(run_original_runner, tmp_path: Path, failed) -> None:
     before = datetime.now(UTC).replace(microsecond=0)
     completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"), **failed)
-    assert (completed.returncode == 0) is (not failed), completed.stderr
     completion = _recorded_completion(handoff)
-    assert completion["run_id"] == json.loads(handoff.read_text())["run_id"]
-    assert before <= datetime.fromisoformat(completion["started_at"]) <= datetime.now(UTC)
-    handed_over = "1" if failed.keys() & {"native", "playwright"} else "0"
-    assert completion["stages"] == {**dict.fromkeys(PRODUCT_RUNNER_STAGES, "0"), "native_handoff": handed_over,
-        **{stage: str(code) for stage, code in failed.items()}}
+    # One id for the browser record, the Python stage and the receipt.
+    run_id = json.loads(handoff.read_text())["run_id"]
+    assert completion["--run-id"] == run_id == (tmp_path / "pytest-saw").read_text()
+    assert before <= datetime.fromisoformat(completion["--started-at"]) <= datetime.now(UTC)
+    assert completion["--environment"] == PRODUCT_ENVIRONMENT_ISOLATED
+    stages = {stage: str(code) for stage, code in failed.items() if stage != "down"}
+    handed_over = "1" if stages.keys() & {"native", "playwright"} else "0"
+    assert completion["stages"] == {**dict.fromkeys(PRODUCT_RUNNER_STAGES, "0"), "native_handoff": handed_over, **stages}
+    runner_exit = next((code for code in completion["stages"].values() if code != "0"), "0")
+    assert completion["--runner-exit"] == runner_exit
+    assert completion["--cleanup-exit"] == str(failed.get("down", 0))
+    # The first failure is the exit of the whole command; a teardown error alone also fails it.
+    assert completed.returncode == (int(runner_exit) or failed.get("down", 0)), completed.stderr
+    assert (tmp_path / "docker-calls").read_text().splitlines()[-1].endswith("down --remove-orphans --volumes")
+    assert not list(tmp_path.glob("odp-product-e2e.*"))
 
 
-@pytest.mark.parametrize("stopped", [{"docker": 7}, {"pytest": "interrupted"}])
-def test_runner_that_stops_early_leaves_no_receipt(run_original_runner, tmp_path: Path, stopped) -> None:
+@pytest.mark.parametrize(("stopped", "code"), [
+    ({"docker": 7}, 7),                      # startup failed
+    ({"pytest": "stages killed"}, 137),      # the process running the stages disappeared
+    ({"pytest": "runner stopped"}, 143),     # stopped during a stage
+    ({"receipt": "runner stopped"}, 143),    # stopped after the receipt was written
+])
+def test_runner_that_is_stopped_leaves_no_receipt_and_no_stack(run_original_runner, tmp_path: Path, stopped, code) -> None:
+    started = time.monotonic()
     completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"), **stopped)
-    assert completed.returncode != 0
-    evidence = handoff.parents[1] / "checkout" / "docs" / "evidence" / "e2e"
-    assert evidence.is_dir() and not (evidence / "PRODUCT_E2E_EXECUTION_RECEIPT.json").exists()
+    assert completed.returncode == code, completed.stderr
+    assert time.monotonic() - started < 25  # the interrupted stage was stopped, not waited for
+    assert _evidence(handoff).is_dir()
+    assert not (_evidence(handoff) / "PRODUCT_E2E_EXECUTION_RECEIPT.json").exists()
+    assert (tmp_path / "docker-calls").read_text().splitlines()[-1].endswith("down --remove-orphans --volumes")
+
+
+def test_runner_that_keeps_its_stack_claims_no_completion(run_original_runner, tmp_path: Path) -> None:
+    completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"), keep="1")
+    assert completed.returncode == 0, completed.stderr
+    assert "no completion receipt" in completed.stderr
+    assert not (_evidence(handoff) / "PRODUCT_E2E_EXECUTION_RECEIPT.json").exists()
+    assert sum(" down " in call for call in (tmp_path / "docker-calls").read_text().splitlines()) == 1

@@ -12,13 +12,15 @@ from typing import Any
 
 import pytest
 
-from delivery_toolchain.e2e.generate_product_e2e_receipt import generate_receipt
+from delivery_toolchain.e2e.generate_product_e2e_receipt import generate_receipt, run_pytest_stage
+from delivery_toolchain.e2e.generate_product_e2e_receipt import main as generate_receipt_main
 from delivery_toolchain.e2e.product_e2e_receipt import (
     CANONICAL_SPEC_INVENTORY,
     DELETED_SPEC_REFERENCES,
     E2E_SCENARIOS,
     EVIDENCE_COMMIT_ALLOWLIST,
     EXPECTED_PLAYWRIGHT_TEST_COUNT,
+    PRODUCT_ENVIRONMENT_ISOLATED,
     PRODUCT_RUNNER_STAGES,
     PYTEST_NODE_IDS,
     RAW_PLAYWRIGHT_PATH,
@@ -30,6 +32,7 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     canonical_json_bytes,
     git_value,
     normalize_repo_path,
+    normalized_hash,
     parse_playwright_payload,
     parse_pytest_payload,
     read_json,
@@ -3428,16 +3431,21 @@ def test_validate_raw_artifact_rejects_wrong_native_profile_or_web_mode(
 
 
 def _multi_row_native_verification(run_id: str, source: dict[str, str]) -> dict[str, Any]:
-    """The product run admits several jobs per case; no category is one row by contract."""
+    """One Intake may have several jobs and parser runs, but only one match case.
+
+    ``intake.parser_runs`` is unique per snapshot and release and
+    ``identity.match_cases`` per Intake (``001_baseline.sql``).
+    """
     native = _valid_native_verification(run_id=run_id, source=source)
-    for group, identity in (
-        ("new_url_manual_admissions", "job_id"),
-        ("pure_manual_admissions", "job_id"),
-        ("new_url_parser_admissions", "job_id"),
-        ("new_url_matches", "match_case_id"),
+    for group, identities in (
+        ("new_url_manual_admissions", ("job_id",)),
+        ("pure_manual_admissions", ("job_id",)),
+        ("new_url_parser_admissions", ("job_id", "parser_run_id")),
     ):
         first = native[group][0]
-        native[group] = [first, *({**first, identity: f"{first[identity]}-{n}"} for n in (2, 3))]
+        native[group] = [
+            first, *({**first, **{key: f"{first[key]}-{n}" for key in identities}} for n in (2, 3))
+        ]
     return native
 
 
@@ -3634,6 +3642,44 @@ def test_native_rows_that_claim_the_same_job_are_refused(
     native = _multi_row_native_verification(run_id="run-jobs", source=source)
     native[other][position]["job_id"] = native[group][0]["job_id"]
     _assert_native_refused(tmp_path, native, source, "job_id is already used by")
+
+
+@pytest.mark.parametrize("position", [1, -1])
+def test_native_rows_that_claim_the_same_parser_run_are_refused(tmp_path: Path, position: int) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    native = _multi_row_native_verification(run_id="run-parser", source=source)
+    rows = native["new_url_parser_admissions"]
+    rows[position]["parser_run_id"] = rows[0]["parser_run_id"]
+    _assert_native_refused(tmp_path, native, source, "parser_run_id is already used by new_url_parser_admissions[0]")
+
+
+@pytest.mark.parametrize("change,expected", [
+    ({}, "match_case_id is already used by new_url_matches[0]"),
+    ({"match_case_id": "case-other"}, "new_url_matches holds 2 match cases for one intake_id"),
+])
+def test_native_record_with_a_second_match_of_one_intake_is_refused(
+    tmp_path: Path, change: dict[str, str], expected: str
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    native = _multi_row_native_verification(run_id="run-match", source=source)
+    native["new_url_matches"].append({**native["new_url_matches"][0], **change})
+    _assert_native_refused(tmp_path, native, source, expected)
+
+
+@pytest.mark.parametrize("group,field,owner", [
+    ("new_url_manual_admissions", "parser_run_id", "new_url_parser_admissions"),
+    ("new_url_matches", "parser_run_id", "new_url_parser_admissions"),
+    ("new_url_parser_admissions", "match_case_id", "new_url_matches"),
+])
+def test_native_rows_may_refer_to_one_identity_but_not_contradict_it(
+    tmp_path: Path, group: str, field: str, owner: str
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    native = _multi_row_native_verification(run_id="run-refer", source=source)
+    native[group][0][field] = native[owner][0][field]
+    assert _seal_and_revalidate_native(tmp_path, native, source)[2] == {True: [], False: []}
+    native[group][0][field] = "another"
+    _assert_native_refused(tmp_path, native, source, f"{group}[0] {field} is not in {owner}")
 
 
 @pytest.mark.parametrize("confirmed", ["intake-2", "intake-3"])
@@ -4738,7 +4784,10 @@ def _packet_of_one_runner(path: Path) -> tuple[Path, dict[str, Any]]:
     return repo, {
         "run_id": "run-1",
         "started_at": "2026-07-31T00:00:00Z",
+        "environment": PRODUCT_ENVIRONMENT_ISOLATED,
         "stage_exit_codes": dict.fromkeys(PRODUCT_RUNNER_STAGES, 0),
+        "runner_exit_code": 0,
+        "cleanup_exit_code": 0,
     }
 
 
@@ -4747,6 +4796,7 @@ def test_receipt_records_that_its_own_runner_finished(tmp_path: Path) -> None:
     # Both artifacts of the synthetic packet hold the same minute; a real runner
     # starts the Python stage after the browser stage ended.
     pytest_artifact = json.loads((repo / RAW_PYTEST_PATH).read_text(encoding="utf-8"))
+    pytest_artifact["run_id"] = "run-1"
     pytest_artifact["run"].update(
         started_at="2026-07-31T00:01:00Z", ended_at="2026-07-31T00:02:00Z"
     )
@@ -4761,6 +4811,11 @@ def test_receipt_records_that_its_own_runner_finished(tmp_path: Path) -> None:
         ("other run", {"run_id": "run-0"}, "is not the native_verification run_id"),
         ("late start", {"started_at": "2026-07-31T00:00:30Z"}, "precedes runner start"),
         ("no start", {"started_at": None}, "must be a strict UTC timestamp"),
+        ("no environment", {"environment": None}, "environment is not recognised"),
+        *(
+            (f"{field} {code!r}", {field: code}, f"{field} is {code!r}, expected 0")
+            for field in ("runner_exit_code", "cleanup_exit_code") for code in (1, 143, None, False)
+        ),
         ("lost stage", {"stage_exit_codes": {"playwright": 0}}, "must hold exactly the stages"),
         *(
             (f"{stage} {code!r}", {"stage_exit_codes": {**completion["stage_exit_codes"], stage: code}},
@@ -4783,3 +4838,68 @@ def test_receipt_of_mixed_artifacts_is_not_one_finished_run(tmp_path: Path) -> N
     receipt = generate_receipt(repo, runner_completion=completion)
     assert receipt["status"] == "failed"
     assert any("artifacts of different runs" in error for error in receipt["validation_errors"])
+
+
+@pytest.mark.parametrize("run_id,expected", [("run-0", "'run-0'"), (None, "None")])
+def test_python_results_of_another_execution_do_not_complete_a_run(
+    tmp_path: Path, run_id: str | None, expected: str
+) -> None:
+    repo, completion = _packet_of_one_runner(tmp_path)
+    artifact = json.loads((repo / RAW_PYTEST_PATH).read_text(encoding="utf-8"))
+    # Its times fit the browser stage; only the execution id tells it apart.
+    artifact["run"].update(started_at="2026-07-31T00:01:00Z", ended_at="2026-07-31T00:02:00Z")
+    if run_id is not None:
+        artifact["run_id"] = run_id
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    _write_packet_artifact(repo, "pytest", artifact)
+    receipt = generate_receipt(repo, runner_completion=completion)
+    assert receipt["status"] == "failed"
+    assert receipt["validation_errors"] == [
+        f"receipt runner_completion run_id 'run-1' is not the pytest artifact run_id {expected}"
+    ]
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_pytest_stage_seals_only_what_it_ran_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int
+) -> None:
+    earlier = b'{"run_id": "earlier", "marker": "earlier green result"}'
+    published = tmp_path / RAW_PYTEST_PATH
+    published.parent.mkdir(parents=True)
+    published.write_bytes(earlier)
+
+    def stage(*, output_path: Path) -> int:
+        assert output_path != published and published.read_bytes() == earlier
+        output_path.write_text(json.dumps({"runner": "pytest", "marker": "this run"}), encoding="utf-8")
+        return exit_code
+
+    monkeypatch.setattr("delivery_toolchain.e2e.run_python_e2e_tests.run_python_tests", stage)
+    assert run_pytest_stage("run-7", tmp_path) == exit_code
+    artifact = json.loads(published.read_text(encoding="utf-8"))
+    assert (artifact["run_id"], artifact["marker"]) == ("run-7", "this run")
+    assert artifact["normalized_artifact_sha256"] == normalized_hash(artifact, "normalized_artifact_sha256")
+    assert [path.name for path in published.parent.iterdir()] == [published.name]
+
+    # A stage that produced nothing leaves the earlier file with its own id.
+    published.write_bytes(earlier)
+    monkeypatch.setattr("delivery_toolchain.e2e.run_python_e2e_tests.run_python_tests", lambda *, output_path: 0)
+    with pytest.raises(FileNotFoundError):
+        run_pytest_stage("run-8", tmp_path)
+    assert published.read_bytes() == earlier
+
+
+def test_receipt_command_line_records_the_supervisors_observations(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+    monkeypatch.setattr(
+        "delivery_toolchain.e2e.generate_product_e2e_receipt.generate_receipt",
+        lambda *, runner_completion: seen.append(runner_completion) or {"exit_code": 0},
+    )
+    stages = [part for stage in PRODUCT_RUNNER_STAGES for part in ("--stage", f"{stage}=0")]
+    assert generate_receipt_main(
+        ["--run-id", "run-1", "--started-at", "2026-07-31T00:00:00Z", "--environment", "isolated_stack",
+         "--runner-exit", "0", "--cleanup-exit", "9", *stages]
+    ) == 0
+    assert seen == [{
+        "run_id": "run-1", "started_at": "2026-07-31T00:00:00Z", "environment": PRODUCT_ENVIRONMENT_ISOLATED,
+        "stage_exit_codes": dict.fromkeys(PRODUCT_RUNNER_STAGES, 0), "runner_exit_code": 0, "cleanup_exit_code": 9,
+    }]

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import hashlib
 import io
 import json
@@ -25,14 +26,17 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 import yaml
 
-from delivery_toolchain.e2e.generate_product_e2e_receipt import generate_receipt
+from delivery_toolchain.e2e import generate_product_e2e_receipt as receipt_generator
 from delivery_toolchain.e2e.product_e2e_receipt import (
     CANONICAL_SPEC_INVENTORY,
     E2E_SCENARIOS,
+    PRODUCT_ENVIRONMENT_ISOLATED,
+    PRODUCT_ENVIRONMENT_LIVE,
     PRODUCT_RUNNER_STAGES,
     PYTEST_NODE_IDS,
     RAW_PLAYWRIGHT_PATH,
@@ -280,17 +284,24 @@ def _write_json(path: Path, value: Any) -> Path:
 
 
 def _completion(artifact: dict, **changes: Any) -> dict[str, Any]:
-    """What run_product_e2e.sh hands the receipt generator when every stage passed."""
+    """What a supervising runner hands the receipt generator after a clean run.
+
+    ``run_product_e2e.sh`` itself always says ``isolated_stack``; the governed
+    staging run these release tests need has no maintained command yet.
+    """
     native = artifact.get("native_verification")
     return {
         "run_id": native.get("run_id") if isinstance(native, dict) else None,
         "started_at": "2026-12-28T09:59:50Z",
+        "environment": PRODUCT_ENVIRONMENT_LIVE,
         "stage_exit_codes": dict.fromkeys(PRODUCT_RUNNER_STAGES, 0),
+        "runner_exit_code": 0,
+        "cleanup_exit_code": 0,
         **changes,
     }
 
 
-def _pytest_artifact(source: dict, *, started_at: str, ended_at: str) -> dict:
+def _pytest_artifact(source: dict, *, run_id: Any, started_at: str, ended_at: str) -> dict:
     payload = {
         "requested_node_ids": list(PYTEST_NODE_IDS),
         "phase_reports": {
@@ -303,7 +314,7 @@ def _pytest_artifact(source: dict, *, started_at: str, ended_at: str) -> dict:
     results, counts, errors = parse_pytest_payload(payload, expected_source=source)
     return seal_normalized(
         {
-            "schema_version": SCHEMA_VERSION, "runner": "pytest", "source": source,
+            "schema_version": SCHEMA_VERSION, "runner": "pytest", "source": source, "run_id": run_id,
             "run": {
                 "command": "python -m pytest -q", "version": "pytest 9.1.1; python 3.12.14", "exit_code": 0,
                 "started_at": started_at, "ended_at": ended_at, "environment": {"platform": "linux"},
@@ -324,6 +335,8 @@ def _packet(
     artifact: Any,
     *,
     completion: Any = _UNSET,
+    pytest_run_id: Any = _UNSET,
+    generated: str = "2026-12-28T10:31:00Z",
     pytest_started: str = "2026-12-28T10:30:00.500000Z",
     pytest_ended: str = "2026-12-28T10:30:20Z",
 ) -> Path:
@@ -333,22 +346,34 @@ def _packet(
         return report
     root = _PACKET_ROOT[0]
     completion = _completion(artifact) if completion is _UNSET else completion
-    key = (str(root), sha256_bytes(report.read_bytes()), json.dumps(completion), pytest_started, pytest_ended)
+    if pytest_run_id is _UNSET:
+        pytest_run_id = (completion or _completion(artifact))["run_id"]
+    key = (str(root), sha256_bytes(report.read_bytes()), json.dumps(completion), pytest_run_id, generated,
+           pytest_started, pytest_ended)
     if key not in _PACKETS:
         try:
             shutil.copy(report, _mkparent(root / RAW_PLAYWRIGHT_PATH))
             _write_json(
                 root / RAW_PYTEST_PATH,
-                _pytest_artifact(artifact["source"], started_at=pytest_started, ended_at=pytest_ended),
+                _pytest_artifact(
+                    artifact["source"], run_id=pytest_run_id, started_at=pytest_started, ended_at=pytest_ended
+                ),
             )
-            with contextlib.redirect_stdout(io.StringIO()):
-                generate_receipt(root, runner_completion=completion)
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                mock.patch.object(receipt_generator, "iso_now", return_value=generated),
+            ):
+                receipt_generator.generate_receipt(root, runner_completion=completion)
             _PACKETS[key] = {name: (root / name).read_bytes() for name in (RAW_PYTEST_PATH, RECEIPT_PATH)}
         finally:
             shutil.rmtree(root / "docs")
     for name, raw in _PACKETS[key].items():
         report.with_name(Path(name).name).write_bytes(raw)
     return report
+
+
+def _receipt_of(report: Path) -> bytes:
+    return report.with_name(Path(RECEIPT_PATH).name).read_bytes()
 
 
 def _mkparent(path: Path) -> Path:
@@ -384,8 +409,11 @@ class _GovernedRepo:
         self.root, self.remote = root, remote
         self.infra = root / "infra" / "assisted-listing-intake"
         self.objects: dict[str, bytes] = {}
+        self.reads: list[str] = []
+        self.receipt: bytes | None = None
 
     def read_object(self, uri: str) -> bytes:
+        self.reads.append(uri)
         if uri not in self.objects:
             raise FileNotFoundError(uri)
         return self.objects[uri]
@@ -396,19 +424,42 @@ class _GovernedRepo:
         change(value)
         path.write_text(yaml.safe_dump(value))
 
-    def sign_entry(self, approved_at: str = "2026-12-28T11:20:00Z", landed_at: str = "2026-12-28T11:25:00Z") -> None:
+    def sign_entry(self) -> None:
         """Merge every §12 approval before unit 3 starts."""
-        _approve_all_authority(self.infra, final=approved_at, entry=approved_at)
-        self.commit(landed_at)
+        _approve_all_authority(self.infra, final="2026-12-28T11:20:00Z")
+        self.commit("2026-12-28T11:25:00Z")
         self.approve()
 
-    def record(self, artifact: dict | None) -> None:
-        """What the release authority would write once the whole ladder has passed."""
-        if check_release_authority(load_release_config(self.infra))["pending_owners"]:
-            self.sign_entry()
-        _live_ladder(self.infra, artifact)
-        if artifact is not None:
-            self.objects[_UAT_OBJECT] = json.dumps(artifact).encode()
+    def record(self, receipt: bytes | None, **changed: tuple[str, Any] | None) -> None:
+        """The whole governed ladder, one merge per step, in the order of the merge times.
+
+        ``changed`` replaces a step, adds one, or removes it with None. The last
+        result and the final approval stay uncommitted for the caller.
+        """
+        self.receipt = receipt
+        steps: dict[str, Any] = {
+            "approvals": ("2026-12-28T11:25:00Z", lambda repo: _approve_all_authority(
+                repo.infra, final="2026-12-28T11:20:00Z")),
+            "evidence": ("2026-12-28T11:26:00Z", lambda repo: _record_live_evidence(repo.infra, receipt=repo.receipt)),
+            "entry3": ("2026-12-28T11:30:00Z", _open_unit(3)),
+            **{
+                name: step
+                for unit in (3, 4, 5, 6)
+                for name, step in (
+                    (f"result{unit}", (f"2026-12-28T11:{30 + unit}:10Z", _add_result(unit))),
+                    (f"entry{unit + 1}", (f"2026-12-28T11:{30 + unit}:30Z", _open_unit(unit + 1))),
+                )
+            },
+            **changed,
+        }
+        for at, step in sorted((step for step in steps.values() if step is not None), key=lambda item: item[0]):
+            step(self)
+            if _git(self.root, "status", "--porcelain"):
+                self.commit(at)
+        _add_result(7)(self)
+        _set_approval("Release authority", approved_at="2026-12-28T12:00:00Z")(self)
+        if receipt is not None:
+            self.objects[_UAT_OBJECT] = receipt
 
     def commit(self, at: str = "2026-12-28T12:05:00Z") -> None:
         _git(self.root, "commit", "-qam", "record governed release evidence", at=at)
@@ -461,6 +512,12 @@ def uat_source(tmp_path_factory):
 @pytest.fixture(scope="module")
 def uat_artifact(uat_source) -> dict:
     return _seal_uat(_uat_payload())
+
+
+@pytest.fixture(scope="module")
+def uat_receipt(uat_artifact, tmp_path_factory) -> bytes:
+    """The completion receipt of ``uat_artifact``'s packet, byte for byte."""
+    return _receipt_of(_packet(tmp_path_factory.mktemp("receipt") / "report.json", uat_artifact))
 
 
 @pytest.fixture(scope="module")
@@ -2022,19 +2079,13 @@ def test_validate_uat_drill_result_rechecks_each_attempt(passing_uat: dict, fiel
     assert drills.validate_uat_drill_result(candidate)[0] is False
 
 
-def _live_ladder(infra: Path, artifact: dict | None) -> None:
-    _approve_all_authority(infra)
-    _record_live_evidence(
-        infra, canary_units=[_live_unit(u) for u in (3, 4, 5, 6, 7)], uat_artifact=artifact
-    )
-
-
 def test_run_cli_cutover_rejects_bad_cached_uat_receipts(
-    infra_copy: Path, passing_shadow: dict, passing_uat: dict, uat_artifact: dict, tmp_path: Path, capsys
+    infra_copy: Path, passing_shadow: dict, passing_uat: dict, uat_receipt: bytes, tmp_path: Path, capsys
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake import run as release_run
 
-    _live_ladder(infra_copy, uat_artifact)
+    _approve_all_authority(infra_copy)
+    _record_live_evidence(infra_copy, canary_units=[_live_unit(u) for u in (3, 4, 5, 6, 7)], receipt=uat_receipt)
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     for name in ("readiness", "migration", "killswitch", "restore", "canary"):
@@ -2068,7 +2119,7 @@ def test_run_cli_cutover_rejects_bad_cached_uat_receipts(
         assert bool(saved["uat_validation_errors"]) is not valid, label
 
 
-@pytest.mark.parametrize("case", ["pending", "unbound", "other_digest", "standalone", "skipped", "bare", "bound"])
+@pytest.mark.parametrize("case", ["pending", "unbound", "other_digest", "browser_digest", "isolated", "swapped_pytest", "rebuilt_packet", "standalone", "skipped", "bare", "bound"])
 def test_run_cli_all_phase_authorizes_only_a_registered_product_run(
     governed: _GovernedRepo, uat_artifact: dict, tmp_path: Path, capsys, case: str
 ) -> None:
@@ -2084,27 +2135,43 @@ def test_run_cli_all_phase_authorizes_only_a_registered_product_run(
         report = _seal_uat(payload)
     elif case == "bare":
         report = _uat_payload()
+    completion = _completion(uat_artifact, environment=PRODUCT_ENVIRONMENT_ISOLATED) if case == "isolated" else _UNSET
+    path = _packet(tmp_path / "report.json", report, completion=completion)
     if case != "pending":
-        governed.record(
-            {"unbound": None, "other_digest": {"normalized_artifact_sha256": "0" * 64}, "bare": uat_artifact}.get(
-                case, report
-            )
-        )
+        registered = {
+            "unbound": None,
+            "other_digest": b"another receipt",
+            # The browser file alone was enough before; it says nothing about the rest of the run.
+            "browser_digest": path.read_bytes(),
+            "bare": b"another receipt",
+        }
+        governed.record(registered[case] if case in registered else _receipt_of(path))
         governed.commit()
         governed.approve()
+    if case in ("swapped_pytest", "rebuilt_packet"):
+        # Green files of the same run, source and browser result, but not the registered packet.
+        kept = _receipt_of(path)
+        _packet(path, report, pytest_ended="2026-12-28T10:30:25Z")
+        if case == "swapped_pytest":
+            path.with_name(Path(RECEIPT_PATH).name).write_bytes(kept)
     out_dir = tmp_path / "out"
-    rc = _cli("all", out_dir, "--uat-report", str(_packet(tmp_path / "report.json", report)))
+    rc = _cli("all", out_dir, "--uat-report", str(path))
     summary = json.loads(capsys.readouterr().out)
     cutover = json.loads((out_dir / "cutover.json").read_text(encoding="utf-8"))
-    assert summary["phase_status"]["uat"] is (case not in ("skipped", "bare"))
+    assert summary["phase_status"]["uat"] is (case not in ("skipped", "bare", "swapped_pytest"))
     assert summary["cutover_authorized"] is (case == "bound")
     assert summary["cutover_blocked"] is (case != "bound")
     # Pending gates are a correct block. A register that claims the live run is
     # complete while this evidence says otherwise is drift.
     assert rc == (0 if case in ("pending", "bound") else 1)
     assert cutover["production_flags_disabled"] is True
-    if case in ("unbound", "other_digest"):
+    assert governed.reads == ([_UAT_OBJECT] if case == "bound" else [])
+    if case in ("unbound", "other_digest", "browser_digest", "rebuilt_packet"):
         assert "not recorded in the governed register" in str(cutover["evidence_contradictions"])
+    elif case == "swapped_pytest":
+        assert "receipt pytest artifact hash mismatch" in str(cutover["uat_validation_errors"])
+    elif case == "isolated":
+        assert "produced on 'isolated_stack'" in str(cutover["evidence_contradictions"])
     elif case == "standalone":
         assert "full product packet" in str(cutover["evidence_contradictions"])
     elif case == "bound":
@@ -2230,9 +2297,15 @@ def _one_row_each(record: dict) -> None:
 
 
 def _many_rows_each(record: dict) -> None:
-    for group, own_id in (("new_url_parser_admissions", "job_id"), ("new_url_matches", "match_case_id")):
-        first = record[group][0]
-        record[group] = [first, *({**first, own_id: f"{first[own_id]}-{index}"} for index in (2, 3))]
+    """Several parser runs of one Intake are allowed; it still has only one match case."""
+    first = record["new_url_parser_admissions"][0]
+    record["new_url_parser_admissions"] = [
+        first, *({**first, **{key: f"{first[key]}-{index}" for key in ("job_id", "parser_run_id")}} for index in (2, 3))
+    ]
+
+
+def _repeat_row(record: dict, group: str, **changes: str) -> None:
+    record[group].append({**record[group][0], **changes})
 
 
 def _whole_group_of(record: dict, group: str, intake_id: str) -> None:
@@ -2307,6 +2380,16 @@ def test_run_cli_uat_accepts_one_or_many_native_rows_per_case(tmp_path: Path, ua
             )
             for target in ("pure_manual_admissions", "new_url_parser_admissions", "new_url_manual_admissions")
         ),
+        pytest.param(lambda r: _repeat_row(r, "new_url_parser_admissions", job_id="another-job"),
+                     "[1] parser_run_id is already used by new_url_parser_admissions[0]", id="parser-run-twice"),
+        pytest.param(lambda r: _repeat_row(r, "new_url_matches"),
+                     "[1] match_case_id is already used by new_url_matches[0]", id="match-case-twice"),
+        pytest.param(lambda r: _repeat_row(r, "new_url_matches", match_case_id="another-case"),
+                     "holds 2 match cases for one intake_id", id="two-match-cases-of-one-intake"),
+        pytest.param(lambda r: r["new_url_matches"][0].update(parser_run_id="another-run"),
+                     "new_url_matches[0] parser_run_id is not in new_url_parser_admissions", id="match-of-another-run"),
+        pytest.param(lambda r: r["new_url_parser_admissions"][0].update(match_case_id="another-case"),
+                     "new_url_parser_admissions[0] match_case_id is not in new_url_matches", id="run-of-another-case"),
     ],
 )
 def test_run_cli_uat_refuses_native_rows_without_one_case_identity(
@@ -2402,20 +2485,30 @@ def _set_target_time(value: str):
     )
 
 
-def _reseal(repo: _GovernedRepo, seal: str | None) -> None:
-    """The registered content with a missing or different embedded seal."""
-    artifact = json.loads(repo.objects[_UAT_OBJECT])
-    del artifact["normalized_artifact_sha256"]
-    repo.objects[_UAT_OBJECT] = json.dumps(
-        {**artifact, **({} if seal is None else {"normalized_artifact_sha256": seal})}
-    ).encode()
-
-
 def _drop_units(*numbers: int):
     return lambda repo: repo.edit(
         "live_runtime_evidence.yaml",
         lambda r: r.__setitem__("canary_units", [u for u in r["canary_units"] if u["unit"] not in numbers]),
     )
+
+
+def _ladder_stands_at(*results: int, entered: int):
+    """Nothing wrong: units up to ``entered`` were opened and only ``results`` are in."""
+    def edit(record: dict) -> None:
+        record["canary_units"] = [u for u in record["canary_units"] if u["unit"] in results]
+        record["canary_entries"] = [u for u in record["canary_entries"] if u["unit"] <= entered]
+    return lambda repo: repo.edit("live_runtime_evidence.yaml", edit)
+
+
+def _open_unit(number: int):
+    """The entry row a task PR merges when the unit may start."""
+    def edit(record: dict) -> None:
+        record.setdefault("canary_entries", []).append(_entry_row(number))
+    return lambda repo: repo.edit("live_runtime_evidence.yaml", edit)
+
+
+def _add_result(number: int):
+    return lambda repo: repo.edit("live_runtime_evidence.yaml", lambda r: r["canary_units"].append(_live_unit(number)))
 
 
 def _set_approval(owner: str, **fields: Any):
@@ -2428,7 +2521,9 @@ def _set_approval(owner: str, **fields: Any):
     "case,change,expected,drift",
     [
         # Approved records whose content is wrong.
-        ("target_before_uat", _set_target_time("2026-12-28T10:29:00Z"), "at or after uat ended_at", True),
+        ("target_before_uat", _set_target_time("2026-12-28T10:29:00Z"), "at or after the whole packet finished", True),
+        # The browser stage ended at 10:30:00; the packet, cleanup included, at 10:31:00.
+        ("target_before_packet_end", _set_target_time("2026-12-28T10:30:59Z"), "at or after the whole packet finished", True),
         ("recorded_before_target", _set_live("recorded_at", "2026-12-28T10:59:00Z"), "recorded_at precedes", True),
         ("future_record", _set_live("recorded_at", "9999-12-31T23:59:59Z"), "in the future", True),
         ("calendar_edge", _set_live("recorded_at", "0001-01-01T00:00:00+14:00"), "timezone-aware", True),
@@ -2441,31 +2536,31 @@ def _set_approval(owner: str, **fields: Any):
         ("detached_digest", _set_uat_ref(lambda uri, digest: f"{uri} {digest}"), "governed external URI", True),
         ("two_objects", _set_uat_ref(lambda uri, digest: f"gs://b-1/x.json,{uri}#{digest}"), "cannot be read", False),
         ("object_missing", _set_uat_ref(lambda uri, digest: f"{uri}.old#{digest}"), "cannot be read", False),
-        ("object_differs", lambda repo: repo.objects.__setitem__(_UAT_OBJECT, b'{"payload": {}}'), "does not hold", True),
+        ("object_differs", lambda repo: repo.objects.__setitem__(_UAT_OBJECT, repo.objects[_UAT_OBJECT] + b" "), "does not hold", True),
         ("object_not_json", lambda repo: repo.objects.__setitem__(_UAT_OBJECT, b"<html>login</html>"), "does not hold", True),
         # canary_plan order.
-        ("unit3_before_record", _set_live("completed_at", "2026-12-28T11:14:00Z", 3), "unit 3 completed_at must be after", True),
-        ("unit3_with_record", _set_live("completed_at", "2026-12-28T11:15:00Z", 3), "unit 3 completed_at must be after", True),
-        ("unit5_with_unit4", _set_live("completed_at", "2026-12-28T11:34:00Z", 5), "unit 5 completed_at must be after", True),
+        ("unit3_before_record", _set_live("completed_at", "2026-12-28T11:14:00Z", 3), "not after its entry landed at 2026-12-28T11:30:00", True),
+        ("unit3_with_entry", _set_live("completed_at", "2026-12-28T11:30:00Z", 3), "not after its entry landed at 2026-12-28T11:30:00", True),
+        ("unit5_with_unit4", _set_live("completed_at", "2026-12-28T11:34:00Z", 5), "not after its entry landed at 2026-12-28T11:34:30", True),
         ("unit7_future", _set_live("completed_at", "2199-01-01T00:00:00Z", 7), "in the future", True),
-        ("unit4_skipped", _drop_units(4), "unit 4 has no recorded pass", True),
-        ("object_without_seal", lambda repo: _reseal(repo, None), "carries seal None", True),
-        ("object_with_other_seal", lambda repo: _reseal(repo, "0" * 64), "carries seal '000", True),
+        ("unit4_skipped", _drop_units(4), "unit 5 is recorded without a recorded pass of unit 4", True),
+        ("entry_row_malformed", lambda repo: repo.edit("live_runtime_evidence.yaml", lambda r: r["canary_entries"].append({"unit": 3})),
+         "must name one production unit once", True),
         ("unit3_unapproved", _set_approval("Security", status="pending"), "recorded without §12 approval", True),
         # Pending: nothing recorded is wrong, the ladder or the last approval is not done.
-        ("units_6_7_open", _drop_units(6, 7), "canary register incomplete", False),
-        ("privacy_open", lambda repo: (_drop_units(4, 5, 6, 7)(repo), _set_approval("Privacy", status="pending")(repo)),
+        ("units_6_7_open", _ladder_stands_at(3, 4, 5, entered=6), "canary register incomplete", False),
+        ("privacy_open", lambda repo: (_ladder_stands_at(3, entered=3)(repo), _set_approval("Privacy", status="pending")(repo)),
          "approvals pending", False),
         ("final_approval_open", _set_approval("Release authority", approved_at="2026-12-28T11:20:00Z"),
          "'Release authority' approved_at", False),
     ],
 )
 def test_run_cli_all_separates_contradictory_claims_from_pending_gates(
-    governed: _GovernedRepo, uat_artifact: dict, tmp_path: Path, capsys,
+    governed: _GovernedRepo, uat_artifact: dict, uat_receipt: bytes, tmp_path: Path, capsys,
     case: str, change: Any, expected: str, drift: bool,
 ) -> None:
     """Every production flag stays off here; that must not turn a contradiction green."""
-    governed.record(uat_artifact)
+    governed.record(uat_receipt)
     change(governed)
     if _git(governed.root, "status", "--porcelain"):
         governed.commit()
@@ -2482,6 +2577,9 @@ def test_run_cli_all_separates_contradictory_claims_from_pending_gates(
     assert rc == (1 if drift else 0), (summary["failed_phases"], cutover["blocked_reasons"])
     assert summary["phase_status"]["uat"] is True
     assert cutover["production_flags_disabled"] is True
+    # The registered object is read only when everything that names it holds.
+    assert bool(governed.reads) is (case in {
+        "two_objects", "object_missing", "object_differs", "object_not_json", "units_6_7_open", "final_approval_open"})
 
 
 @pytest.mark.parametrize(
@@ -2502,14 +2600,14 @@ def test_run_cli_all_separates_contradictory_claims_from_pending_gates(
     ],
 )
 def test_cutover_binds_the_data_it_used_to_the_approved_source(
-    governed: _GovernedRepo, uat_artifact: dict, passing_shadow: dict, passing_uat: dict,
+    governed: _GovernedRepo, uat_receipt: bytes, passing_shadow: dict, passing_uat: dict,
     tmp_path: Path, monkeypatch, case: str, expected: str | None, drift: bool,
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
     governed.sign_entry()
     pending = {path.name: path.read_bytes() for path in governed.infra.iterdir()}
-    governed.record(uat_artifact)
+    governed.record(uat_receipt)
     recorded = {path.name: path.read_bytes() for path in governed.infra.iterdir()}
     if case != "uncommitted":
         governed.commit()
@@ -2554,7 +2652,7 @@ def test_cutover_binds_the_data_it_used_to_the_approved_source(
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
-        approval_history=_history(cfg),
+        governance_history=_history(cfg),
     )
     result = run_cutover_gate(cfg, tmp_path / "out", prior, fresh_phase_names=set(prior))
     assert result["cutover_authorized"] is (expected is None), result["blocked_reasons"]
@@ -2562,6 +2660,8 @@ def test_cutover_binds_the_data_it_used_to_the_approved_source(
     assert result["passed"] is not drift, result["blocked_reasons"]
     if expected is not None:
         assert expected in str(result["evidence_contradictions" if drift else "governance_source_errors"])
+        # An unproven register never gets to name an object to read.
+        assert governed.reads == []
         # The source check is the only thing left that refuses this run.
         assert len(result["blocked_reasons"]) == len(
             result["evidence_contradictions"] + result["governance_source_errors"]
@@ -2579,62 +2679,80 @@ def test_governed_object_reader_uses_the_release_identity(tmp_path: Path, monkey
         drills._read_governed_object("gs://bucket-1/other.json")
 
 
-def _entry_after_the_fact(repo: _GovernedRepo) -> None:
-    """Every approval is dated, and merged, after unit 7."""
-    repo.sign_entry("2026-12-28T12:00:00Z", "2026-12-28T12:01:00Z")
+def _sign_all(repo: _GovernedRepo) -> None:
+    _approve_all_authority(repo.infra, final="2026-12-28T11:20:00Z")
 
 
-def _entry_back_dated(repo: _GovernedRepo) -> None:
-    """Dated before unit 3, but merged after it finished."""
-    repo.sign_entry("2026-12-28T11:20:00Z", "2026-12-28T11:50:00Z")
+def _merge_branch(repo: _GovernedRepo, at: str, committed: str, change: Any) -> None:
+    """A task branch committed at one time and merged, as GitHub does it, at another."""
+    main = _git(repo.root, "symbolic-ref", "--short", "HEAD")
+    _git(repo.root, "checkout", "-qb", "task-branch")
+    change(repo)
+    repo.commit(committed)
+    _git(repo.root, "checkout", "-q", main)
+    _git(repo.root, "merge", "-q", "--no-ff", "-m", "merge task PR", "task-branch", at=at)
 
 
-def _entry_withdrawn(repo: _GovernedRepo) -> None:
-    repo.sign_entry()
-    _set_approval("Security", status="pending")(repo)
-    repo.commit("2026-12-28T11:30:00Z")
-    _set_approval("Security", status="approved")(repo)
-    repo.commit("2026-12-28T11:50:00Z")
+def _merged_approvals(landed_at: str):
+    """Signed and committed at 11:20-11:21; only the merge says when they came into force."""
+    return (landed_at, lambda repo: _merge_branch(repo, landed_at, "2026-12-28T11:21:00Z", _sign_all))
 
 
-def _privacy_landed(at: str):
-    """Unit 3 does not need Privacy; unit 4, finished at 11:34:00, needs every owner."""
-    def sign(repo: _GovernedRepo) -> None:
-        _approve_all_authority(repo.infra, final="2026-12-28T11:20:00Z")
-        _set_approval("Privacy", status="pending")(repo)
-        repo.commit("2026-12-28T11:25:00Z")
-        _set_approval("Privacy", status="approved")(repo)
-        repo.commit(at)
-    return sign
+def _only_privacy(status: str):
+    return _set_approval("Privacy", status=status)
 
 
 @pytest.mark.parametrize(
-    "case,sign,after,expected,outcome",
+    "case,steps,after,expected,outcome",
     [
-        ("entry_and_final", _GovernedRepo.sign_entry, None, None, "authorized"),
-        ("after_the_fact", _entry_after_the_fact, None, "canary unit 3 finished at", "contradiction"),
-        ("back_dated", _entry_back_dated, None, "canary unit 3 finished at", "contradiction"),
-        ("withdrawn_during_unit_3", _entry_withdrawn, None, "in force on refs/heads/dev: ['Security']", "contradiction"),
-        ("privacy_before_unit_4", _privacy_landed("2026-12-28T11:33:30Z"), None, None, "authorized"),
-        ("privacy_after_unit_4", _privacy_landed("2026-12-28T11:34:30Z"), None, "canary unit 4 finished at", "contradiction"),
-        ("history_unavailable", _GovernedRepo.sign_entry, lambda repo: shutil.rmtree(repo.remote),
-         "entry approvals cannot be verified", "blocked"),
-        ("shallow_checkout", _GovernedRepo.sign_entry,
+        ("each_unit_entered_on_met_gates", {}, None, None, "authorized"),
+        ("approvals_merged_in_time", {"approvals": _merged_approvals("2026-12-28T11:25:00Z")}, None, None, "authorized"),
+        # Unit 3 was entered at 11:30 and finished at 11:33:00.
+        ("approvals_merged_during_unit_3", {"approvals": _merged_approvals("2026-12-28T11:31:00Z")}, None,
+         "canary unit 3 was entered at 2026-12-28T11:30:00+00:00 without §12 approval", "contradiction"),
+        ("approvals_merged_after_unit_7", {"approvals": _merged_approvals("2026-12-28T12:01:00Z")}, None,
+         "canary unit 3 was entered at", "contradiction"),
+        ("evidence_merged_during_unit_3", {
+            "evidence": ("2026-12-28T11:31:00Z", lambda repo: _record_live_evidence(repo.infra, receipt=repo.receipt))}, None,
+         "without recorded live staging evidence in force", "contradiction"),
+        ("approval_withdrawn_during_unit_3", {
+            "withdraw": ("2026-12-28T11:31:00Z", _set_approval("Security", status="pending")),
+            "restore": ("2026-12-28T11:32:00Z", _set_approval("Security", status="approved"))}, None,
+         "withdrew §12 approval: ['Security']", "contradiction"),
+        # Unit 3 does not need Privacy; unit 4, entered at 11:33:30, needs every owner.
+        ("privacy_before_unit_4", {
+            "approvals": ("2026-12-28T11:25:00Z", lambda repo: (_sign_all(repo), _only_privacy("pending")(repo))),
+            "privacy": ("2026-12-28T11:33:20Z", _only_privacy("approved"))}, None, None, "authorized"),
+        ("privacy_during_unit_4", {
+            "approvals": ("2026-12-28T11:25:00Z", lambda repo: (_sign_all(repo), _only_privacy("pending")(repo))),
+            "privacy": ("2026-12-28T11:33:40Z", _only_privacy("approved"))}, None,
+         "canary unit 4 was entered at 2026-12-28T11:33:30+00:00 without §12 approval: ['Privacy']", "contradiction"),
+        # A later unit is entered before the branch holds its predecessor's pass.
+        ("unit_5_entered_before_unit_4_result", {"entry5": ("2026-12-28T11:34:05Z", _open_unit(5))}, None,
+         "canary unit 5 was entered at 2026-12-28T11:34:05+00:00 without a recorded pass of unit 4", "contradiction"),
+        ("result_and_next_entry_in_one_merge", {"result4": None, "entry5": (
+            "2026-12-28T11:34:30Z", lambda repo: (_add_result(4)(repo), _open_unit(5)(repo)))}, None, None, "authorized"),
+        ("budget_spent_before_unit_6", {
+            "spent": ("2026-12-28T11:35:20Z", lambda repo: repo.edit("live_runtime_evidence.yaml", lambda r: r.update(error_budget_intact=False))),
+            "again": ("2026-12-28T11:36:20Z", lambda repo: repo.edit("live_runtime_evidence.yaml", lambda r: r.update(error_budget_intact=True)))},
+         None, "canary unit 6 was entered at 2026-12-28T11:35:30+00:00 without an intact error budget", "contradiction"),
+        ("history_unavailable", {}, lambda repo: shutil.rmtree(repo.remote), "entry cannot be verified", "blocked"),
+        ("shallow_checkout", {},
          lambda repo: (repo.root / ".git/shallow").write_text(_git(repo.root, "rev-list", "--max-parents=0", "HEAD") + "\n"),
          "this checkout is shallow", "blocked"),
         # The protected branch moved on while this checkout stayed at the approved commit.
-        ("remote_product_change", _GovernedRepo.sign_entry, lambda repo: repo.advance_remote("product.txt"),
+        ("remote_product_change", {}, lambda repo: repo.advance_remote("product.txt"),
          "holds later product changes: ['product.txt']", "source"),
-        ("remote_release_record", _GovernedRepo.sign_entry,
-         lambda repo: repo.advance_remote(f"{_EVIDENCE_BASE}/uat.json"), None, "authorized"),
+        ("record_changed_but_not_merged", {}, lambda repo: (_set_approval("QA", approver="someone-else")(repo), repo.commit()),
+         "release_authority.yaml used by this run differs from the approved source", "source"),
+        ("remote_release_record", {}, lambda repo: repo.advance_remote(f"{_EVIDENCE_BASE}/uat.json"), None, "authorized"),
     ],
 )
-def test_run_cli_all_needs_approvals_in_force_and_a_source_the_branch_still_ships(
-    governed: _GovernedRepo, uat_artifact: dict, tmp_path: Path, capsys,
-    case: str, sign: Any, after: Any, expected: str | None, outcome: str,
+def test_run_cli_all_needs_every_unit_entered_on_gates_the_branch_already_met(
+    governed: _GovernedRepo, uat_artifact: dict, uat_receipt: bytes, tmp_path: Path, capsys,
+    case: str, steps: dict, after: Any, expected: str | None, outcome: str,
 ) -> None:
-    sign(governed)
-    governed.record(uat_artifact)
+    governed.record(uat_receipt, **steps)
     governed.commit()
     governed.approve()
     if after is not None:
@@ -2646,6 +2764,7 @@ def test_run_cli_all_needs_approvals_in_force_and_a_source_the_branch_still_ship
     assert summary["phase_status"]["uat"] is True
     assert summary["cutover_authorized"] is (outcome == "authorized"), cutover["blocked_reasons"]
     assert rc == (0 if outcome in ("authorized", "blocked") else 1), cutover["blocked_reasons"]
+    assert governed.reads == ([_UAT_OBJECT] if outcome == "authorized" else [])
     if expected is not None:
         assert expected in str(cutover["blocked_reasons"]), cutover["blocked_reasons"]
         assert (expected in str(cutover["evidence_contradictions"])) is (outcome != "blocked")
@@ -2654,11 +2773,57 @@ def test_run_cli_all_needs_approvals_in_force_and_a_source_the_branch_still_ship
         # Neither a complete ladder nor any unit that could be released.
         assert canary["production_ladder_complete"] is False
         assert cutover["production_canary"]["ladder_complete"] is False
-        assert not any(unit.get("transition_allowed") for unit in production if unit["unit"] >= 4)
-        if outcome == "contradiction":
-            assert not any(unit.get("transition_allowed") for unit in production)
+        assert not any(unit.get("transition_allowed") for unit in production)
     else:
         assert canary["production_ladder_complete"] is True
+
+
+_LATER_STEPS = dict.fromkeys([*(f"result{unit}" for unit in (3, 4, 5, 6)), *(f"entry{unit}" for unit in (4, 5, 6, 7))])
+
+
+@pytest.mark.parametrize(
+    "case,steps,local,cleared,ready,expected",
+    [
+        # Nothing has run yet: may unit 3 start?
+        ("entry_landed", {}, None, True, False, None),
+        ("no_entry_yet", {"entry3": None}, None, False, True, "canary_entries row for unit 3 landed on refs/heads/dev"),
+        ("entry_only_local", {"entry3": None}, _open_unit(3), False, True, "canary_entries row for unit 3 landed"),
+        ("approvals_only_local", {"approvals": None}, _sign_all, False, False, "live_register_consistent"),
+        ("evidence_only_local", {"evidence": None, "entry3": None},
+         lambda repo: (_record_live_evidence(repo.infra), _open_unit(3)(repo)), False, True, "canary_entries row for unit 3 landed"),
+        ("entered_before_approvals", {"approvals": ("2026-12-28T11:31:00Z", _sign_all)}, None, False, False,
+         "live_register_consistent"),
+        ("branch_unreadable", {}, lambda repo: shutil.rmtree(repo.remote), False, False, "entry cannot be verified"),
+    ],
+)
+def test_run_cli_canary_clears_the_first_unit_only_from_the_protected_branch(
+    governed: _GovernedRepo, passing_shadow: dict, uat_receipt: bytes, tmp_path: Path, capsys,
+    case: str, steps: dict, local: Any, cleared: bool, ready: bool, expected: str | None,
+) -> None:
+    out_dir = tmp_path / "out"
+    _write_json(out_dir / "shadow.json", passing_shadow)
+    _write_json(out_dir / "migration.json", {"blocking_findings": 0})
+    _write_json(out_dir / "killswitch.json", {"kill_switch_verified": True})
+    governed.record(uat_receipt, **{**_LATER_STEPS, **steps})
+    _git(governed.root, "checkout", "-q", "--", ".")  # no unit has a result yet
+    governed.approve()
+    if local is not None:
+        local(governed)
+    rc = _cli("canary", out_dir)
+    capsys.readouterr()
+    canary = json.loads((out_dir / "canary.json").read_text(encoding="utf-8"))
+    unit3, *later = [unit for unit in canary["units"] if unit["environment"] == "production"]
+    assert unit3.get("transition_allowed", False) is cleared, unit3
+    assert unit3.get("ready_for_entry", False) is ready, unit3
+    assert not any(unit.get("transition_allowed") for unit in later)
+    if cleared:
+        assert unit3["awaiting_live_execution"] is True
+        assert unit3["entered"]["landed_at"] == "2026-12-28T11:30:00+00:00"
+        assert unit3["entered"]["commit"] == _git(governed.root, "rev-parse", "HEAD")
+    else:
+        assert expected in str(unit3["unmet_entry_gates"])
+    # Waiting is a correct block; an entry merged on unmet gates is a contradiction.
+    assert rc == (1 if expected == "live_register_consistent" else 0), canary["live_register_errors"]
 
 
 @pytest.mark.parametrize("contradiction", ["future_unit", "unit4_skipped"])
@@ -2679,7 +2844,7 @@ def test_canary_clears_nothing_while_the_register_contradicts_itself(
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
-        approval_history=_history(cfg),
+        governance_history=_history(cfg),
     )
     assert result["passed"] is False and result["production_ladder_complete"] is False
     production = [unit for unit in result["units"] if unit["environment"] == "production"]
@@ -2698,6 +2863,12 @@ def _restage(**codes: int):
     return lambda report, artifact: _packet(
         report, artifact, completion=_completion(artifact, stage_exit_codes={**dict.fromkeys(PRODUCT_RUNNER_STAGES, 0), **codes})
     )
+
+
+def _other_packet(**changes: Any):
+    """A packet of the same browser file whose rest differs in one point."""
+    completion = {key: changes.pop(key) for key in ("runner_exit_code", "cleanup_exit_code", "environment") if key in changes}
+    return lambda report, artifact: _packet(report, artifact, completion=_completion(artifact, **completion), **changes)
 
 
 def _swap_browser_artifact(report: Path, artifact: dict) -> None:
@@ -2736,6 +2907,17 @@ def _entry(receipt: dict, runner: str) -> dict:
         ("older_receipt", _swap_browser_artifact, "receipt playwright artifact hash mismatch"),
         ("other_run", lambda report, artifact: _packet(report, artifact, completion=_completion(artifact, run_id=_OTHER_RUN)),
          "is not the native_verification run_id"),
+        # Every stage was green; the execution around them was not.
+        ("stopped_after_stages", _other_packet(runner_exit_code=143), "runner_exit_code is 143, expected 0"),
+        ("cleanup_failed", _other_packet(cleanup_exit_code=9), "cleanup_exit_code is 9, expected 0"),
+        ("cleanup_unknown", _other_packet(cleanup_exit_code=None), "cleanup_exit_code is None, expected 0"),
+        ("environment_unknown", _other_packet(environment="staging?"), "environment is not recognised"),
+        # The Python results of another execution, inside the same time window.
+        ("pytest_of_another_run", _other_packet(pytest_run_id=_OTHER_RUN), "is not the pytest artifact run_id"),
+        ("pytest_without_run", _other_packet(pytest_run_id=None), "is not the pytest artifact run_id None"),
+        ("pytest_ends_in_the_future", _other_packet(pytest_ended="2199-01-01T00:00:00Z", generated="2199-01-01T00:00:01Z"),
+         "pytest ended_at is in the future"),
+        ("receipt_from_the_future", _other_packet(generated="2199-01-01T00:00:00Z"), "generated_at is in the future"),
         ("older_pytest", lambda report, artifact: _packet(
             report, artifact, pytest_started="2026-12-28T08:00:00Z", pytest_ended="2026-12-28T08:01:00Z"),
          "pytest started_at precedes playwright ended_at"),
@@ -2750,7 +2932,7 @@ def _entry(receipt: dict, runner: str) -> dict:
 def test_run_cli_uat_needs_the_receipt_of_a_runner_that_finished(
     uat_artifact: dict, passing_uat: dict, tmp_path: Path, capsys, phase: str, case: str, change: Any, expected: str | None
 ) -> None:
-    if phase == "all" and case not in ("complete", "interrupted_before_receipt", "pytest_stage_failed", "older_receipt"):
+    if phase == "all" and case not in ("complete", "interrupted_before_receipt", "pytest_stage_failed", "older_receipt", "cleanup_failed", "pytest_of_another_run"):
         phase = "cutover"  # the receipt this report leads to is then read back from the cache
     report = _packet(tmp_path / "report.json", uat_artifact)
     change(report, json.loads(report.read_text(encoding="utf-8")))
@@ -2872,6 +3054,65 @@ def test_run_cli_replaces_old_verdicts_even_when_the_run_stops_early(
         assert "production_ready" not in saved
 
 
+@pytest.mark.parametrize("case", ["first_output_blocked", "closed_directory", "first_result_not_written"])
+def test_run_cli_all_that_cannot_write_leaves_no_verdict_that_counts(
+    tmp_path: Path, monkeypatch, capsys, case: str
+) -> None:
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+
+    out_dir = tmp_path / "out"
+    old = {"passed": True, "cutover_authorized": True, "production_ready": True}
+    for name in ("cutover", "release-drill-report"):
+        _write_json(out_dir / f"{name}.json", old)
+    first = out_dir / "readiness.json"
+    if case == "first_output_blocked":
+        first.mkdir()
+    elif case == "closed_directory":
+        out_dir.chmod(0o500)
+    else:
+        write = release_run._write
+
+        def full_disk(directory: Path, name: str, payload: dict) -> None:
+            if name == "readiness" and "release_authority" in payload:
+                raise OSError(28, "No space left on device")
+            write(directory, name, payload)
+
+        monkeypatch.setattr(release_run, "_write", full_disk)
+    if case != "first_result_not_written":
+        monkeypatch.setattr(release_run, "run_readiness", lambda *_args: pytest.fail("a phase ran"))
+    try:
+        with pytest.raises(OSError) if case == "first_result_not_written" else contextlib.nullcontext():
+            assert _cli("all", out_dir) == 2
+    finally:
+        out_dir.chmod(0o700)
+    printed = capsys.readouterr()
+    saved = {name: json.loads((out_dir / f"{name}.json").read_text()) for name in ("cutover", "release-drill-report")}
+    if case == "closed_directory":
+        # Nothing could be replaced, so the run itself has to disown what is there.
+        assert saved["cutover"] == old
+        assert all(name in printed.err for name in ("cutover.json", "release-drill-report.json"))
+    else:
+        assert all(row["passed"] is row["cutover_authorized"] is False for row in saved.values()), saved
+    if case != "first_result_not_written":
+        verdict = json.loads(printed.out)
+        assert verdict["passed"] is verdict["cutover_authorized"] is False and "earlier files" in verdict["error"]
+
+    # Once the directory works again the same command gives a verdict of its own.
+    monkeypatch.undo()
+    if first.is_dir():
+        first.rmdir()
+    assert _cli("cutover", out_dir) == 1
+    capsys.readouterr()
+    again = json.loads((out_dir / "cutover.json").read_text())
+    assert again["cutover_authorized"] is False and "checked_at" in again
+
+
+def _put(node: dict, path: tuple[str, ...], value: Any) -> None:
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+
+
 def _attempt(**fields: Any):
     return lambda receipt: receipt["case_results"][0]["attempts"][0].update(fields)
 
@@ -2902,6 +3143,16 @@ def _attempt(**fields: Any):
             "command", f"npx playwright test tests/e2e/{_UAT_SPEC_FILE} --workers=1 --retries=0 --project=chromium --reporter=json")),
         ("runner_stage_failed", lambda d: d["evidence"]["runner_receipt"]["runner_completion"]["stage_exit_codes"].update(pytest=1)),
         ("runner_receipt_missing", lambda d: d["evidence"].pop("runner_receipt")),
+        *(
+            (f"runner_receipt_{label}", lambda d, path=path, value=value: _put(d["evidence"]["runner_receipt"], path, value))
+            for label, path, value in (
+                ("exit", ("runner_completion", "runner_exit_code"), 143),
+                ("cleanup", ("runner_completion", "cleanup_exit_code"), 9),
+                ("pytest_run_id", ("pytest_run_id",), "00000000-0000-0000-0000-00000000ffff"),
+                ("future_pytest", ("pytest_run", "ended_at"), "2199-01-01T00:00:00Z"),
+                ("future_end", ("generated_at",), "2199-01-01T00:00:00Z"),
+            )
+        ),
     ],
 )
 def test_run_cli_cutover_overwrites_green_receipt_on_a_bad_cached_uat(
@@ -3144,7 +3395,7 @@ def test_uat_denominator_excludes_wrong_path_and_conflicts(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 _EVIDENCE_BASE = "docs/evidence/completion/ODP-INTAKE-RELEASE-001"
-_UAT_OBJECT = "gs://odp-release-evidence/intake-v1/live/raw_playwright_results.json"
+_UAT_OBJECT = "gs://odp-release-evidence/intake-v1/live/PRODUCT_E2E_EXECUTION_RECEIPT.json"
 
 
 def _approve_all_authority(
@@ -3165,7 +3416,7 @@ def _approve_all_authority(
 
 
 def _record_live_evidence(
-    infra: Path, *, canary_units=None, error_budget: bool = True, uat_artifact: dict | None = None
+    infra: Path, *, canary_units=None, error_budget: bool = True, receipt: bytes | None = None
 ) -> None:
     """Simulate the human release authority recording live runtime evidence."""
     path = infra / "live_runtime_evidence.yaml"
@@ -3179,19 +3430,39 @@ def _record_live_evidence(
         target["status"] = "completed"
         target["completed_at"] = "2026-12-28T11:00:00Z"
         target["evidence_ref"] = f"gs://odp-release-evidence/intake-v1/live/{target['target']}.json"
-        if uat_artifact and target["target"] == "live_staging_e2e_gcs_cloud_tasks_pubsub":
-            target["evidence_ref"] = f"{_UAT_OBJECT}#sha256:{uat_artifact['normalized_artifact_sha256']}"
+        if receipt and target["target"] == "live_staging_e2e_gcs_cloud_tasks_pubsub":
+            target["evidence_ref"] = f"{_UAT_OBJECT}#sha256:{sha256_bytes(receipt)}"
     record["canary_units"] = canary_units or []
     path.write_text(yaml.safe_dump(record))
 
 
-def _history(cfg: Any) -> dict[str, Any]:
-    """The approvals of ``cfg`` as they stood on the approved branch before unit 3."""
-    gates = [
-        {**gate, "approved_at": "2026-12-28T11:20:00Z"} for gate in check_release_authority(cfg)["gates"]
-    ]
-    landed_at = datetime(2026, 12, 28, 11, 25, tzinfo=UTC)
-    return {"commit": "c" * 40, "unverified": [], "versions": [{"commit": "c" * 40, "landed_at": landed_at, "gates": gates}]}
+def _entry_row(unit: int) -> dict:
+    return {
+        "unit": unit,
+        "admitted_by": "release-authority@example.com",
+        "evidence_ref": f"gs://odp-release-evidence/intake-v1/live/canary-entry-{unit}.json",
+    }
+
+
+def _history(cfg: Any, *, opened: bool = True) -> dict[str, Any]:
+    """The branch history of a ladder that reached the results in ``cfg`` one merge at a time."""
+    authority = copy.deepcopy(cfg.release_authority)
+    for gate in authority["gates"]:
+        gate["approved_at"] = "2026-12-28T11:20:00Z"
+    results = sorted(cfg.live_evidence.get("canary_units") or [], key=lambda row: row["unit"])
+    versions = []
+    for index in range(len(results) + 1):
+        if index == 5 or (index and not results[index - 1]["passed"]):
+            break  # nothing is opened after unit 7 or after a failed unit
+        live = {
+            **copy.deepcopy(cfg.live_evidence),
+            "canary_units": copy.deepcopy(results[:index]),
+            "canary_entries": [_entry_row(unit) for unit in range(3, 4 + index)] if opened else [],
+        }
+        landed_at = datetime(2026, 12, 28, 11, 32 + index, 30, tzinfo=UTC)
+        config = dataclasses.replace(cfg, release_authority=authority, live_evidence=live)
+        versions.insert(0, {"commit": f"{index}" * 40, "landed_at": landed_at, "config": config})
+    return {"commit": versions[0]["commit"], "unverified": [], "versions": versions}
 
 
 def _live_unit(unit: int, passed: bool = True) -> dict:
@@ -3324,7 +3595,7 @@ def test_canary_blocked_with_approvals_but_no_live_evidence(
         killswitch_result={"kill_switch_verified": True},
         authority_report=authority,
         live_evidence_report=check_live_runtime_evidence(cfg),
-        approval_history=_history(cfg),
+        governance_history=_history(cfg),
     )
     unit3 = next(u for u in result["units"] if u["unit"] == 3)
     assert unit3["blocked"] is True
@@ -3346,7 +3617,7 @@ def test_canary_blocked_with_live_evidence_but_pending_approvals(
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
-        approval_history=_history(cfg),
+        governance_history=_history(cfg, opened=False),
     )
     unit3 = next(u for u in result["units"] if u["unit"] == 3)
     assert unit3["blocked"] is True
@@ -3370,7 +3641,7 @@ def test_canary_unit3_cleared_when_exact_gates_pass(
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
-        approval_history=_history(cfg),
+        governance_history=_history(cfg),
     )
     unit3 = next(u for u in result["units"] if u["unit"] == 3)
     assert unit3["blocked"] is False
@@ -3399,7 +3670,7 @@ def test_canary_full_ladder_transitions_on_recorded_live_results(
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
-        approval_history=_history(cfg),
+        governance_history=_history(cfg),
     )
     production = [u for u in result["units"] if u["environment"] == "production"]
     assert all(u["live_result_recorded"] for u in production)
@@ -3428,7 +3699,7 @@ def test_canary_recorded_live_failure_fails_ladder(
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
-        approval_history=_history(cfg),
+        governance_history=_history(cfg),
     )
     unit4 = next(u for u in result["units"] if u["unit"] == 4)
     assert unit4["live_result_recorded"] is True
@@ -3457,12 +3728,12 @@ def test_cutover_blocked_without_live_evidence_even_when_approved(
 
 
 def test_cutover_authorized_when_approvals_and_live_evidence_recorded(
-    governed: _GovernedRepo, passing_shadow: dict, passing_uat: dict, uat_artifact: dict, tmp_path: Path
+    governed: _GovernedRepo, passing_shadow: dict, passing_uat: dict, uat_receipt: bytes, tmp_path: Path
 ) -> None:
     """Cutover unblocks only after approved records, valid chronology and the full live ladder."""
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
-    governed.record(uat_artifact)
+    governed.record(uat_receipt)
     governed.commit()
     governed.approve()
     cfg = load_release_config(governed.infra)
@@ -3475,7 +3746,7 @@ def test_cutover_authorized_when_approvals_and_live_evidence_recorded(
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
-        approval_history=_history(cfg),
+        governance_history=_history(cfg),
     )
     result = run_cutover_gate(cfg, tmp_path, prior, fresh_phase_names=set(prior))
     assert result["cutover_blocked"] is False
@@ -3520,12 +3791,12 @@ def test_cutover_rejects_forged_cached_canary_summary(
 
 
 def test_cutover_blocks_until_all_live_canary_results_are_recorded(
-    infra_copy: Path, passing_shadow: dict, passing_uat: dict, uat_artifact: dict, tmp_path: Path
+    infra_copy: Path, passing_shadow: dict, passing_uat: dict, uat_receipt: bytes, tmp_path: Path
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
     _approve_all_authority(infra_copy)
-    _record_live_evidence(infra_copy, uat_artifact=uat_artifact)
+    _record_live_evidence(infra_copy, receipt=uat_receipt)
     cfg = load_release_config(infra_copy)
     canary = drills.run_write_canary(
         cfg,
@@ -3535,7 +3806,7 @@ def test_cutover_blocks_until_all_live_canary_results_are_recorded(
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
-        approval_history=_history(cfg),
+        governance_history=_history(cfg),
     )
     prior = _prior_passing(passing_shadow, passing_uat)
     forged_canary = dict(canary)
@@ -3566,7 +3837,7 @@ def test_cutover_rejects_stale_canary_evidence(
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(original_cfg),
         live_evidence_report=check_live_runtime_evidence(original_cfg),
-        approval_history=_history(original_cfg),
+        governance_history=_history(original_cfg),
     )
 
     evidence_path = infra_copy / "live_runtime_evidence.yaml"
@@ -3604,7 +3875,7 @@ def test_cutover_blocks_when_live_error_budget_is_exhausted(
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
-        approval_history=_history(cfg),
+        governance_history=_history(cfg),
     )
     prior = _prior_passing(passing_shadow, passing_uat)
     forged_canary = dict(canary)
