@@ -7936,7 +7936,7 @@ def test_geo_view_inventory_timeout_fails_closed_without_zeroing_counts(
                 "stats_sql_error",
             ]
             assert run["phase_events"][1]["sqlstate"] == "57014"
-            assert run["timeout_settings"] == ["25"]
+            assert run["timeout_settings"] == ["25", "0", "25"]
 
         # A stricter caller limit wins over the 180000 ms ceiling and still refuses.
         connection.execute("SET statement_timeout = '40ms'")
@@ -7946,4 +7946,4 @@ def test_geo_view_inventory_timeout_fails_closed_without_zeroing_counts(
         assert "no counts are known" in str(run["error"])
         assert run["phase_events"][-1]["phase"] == "stats_sql_error"
         assert run["phase_events"][-1]["sqlstate"] == "57014"
-        assert run["timeout_settings"] == ["40"]
+        assert run["timeout_settings"] == ["40", "40", "40"]
