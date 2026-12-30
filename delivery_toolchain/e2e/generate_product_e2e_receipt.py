@@ -16,8 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from delivery_toolchain.e2e.product_e2e_receipt import (
-    PRODUCT_ENVIRONMENT_ISOLATED,
-    PRODUCT_ENVIRONMENT_LIVE,
+    PRODUCT_ENVIRONMENT,
     RAW_PLAYWRIGHT_PATH,
     RAW_PYTEST_PATH,
     RECEIPT_PATH,
@@ -51,19 +50,12 @@ def _write_whole(path: Path, value: dict[str, Any]) -> None:
         raise
 
 
-def run_pytest_stage(
-    run_id: str,
-    root: Path = ROOT,
-    *,
-    environment: str = PRODUCT_ENVIRONMENT_ISOLATED,
-) -> int:
+def run_pytest_stage(run_id: str, output_path: Path) -> int:
     """Run the Python stage into a private file and seal it with this run's id.
 
-    Only output this very call produced gets the id. A file already in ``root`` is
-    never read, so an earlier run's result cannot be relabelled as this one.
+    Only output this very call produced gets the id. An earlier file at
+    ``output_path`` is never read, so its result cannot be relabelled as this one.
     """
-    if environment not in (PRODUCT_ENVIRONMENT_ISOLATED, PRODUCT_ENVIRONMENT_LIVE):
-        raise ValueError(f"unrecognised pytest stage environment: {environment!r}")
     from delivery_toolchain.e2e.run_python_e2e_tests import run_python_tests
 
     with tempfile.TemporaryDirectory(prefix="odp-pytest-stage-") as scratch:
@@ -73,15 +65,22 @@ def run_pytest_stage(
         if not isinstance(artifact, dict):
             raise ValueError(f"{private} must contain a JSON object")
     artifact["run_id"] = run_id
-    artifact["environment"] = environment
-    _write_whole(root / RAW_PYTEST_PATH, seal_normalized(artifact, "normalized_artifact_sha256"))
+    artifact["environment"] = PRODUCT_ENVIRONMENT
+    _write_whole(output_path, seal_normalized(artifact, "normalized_artifact_sha256"))
     return exit_code
 
 
 def generate_receipt(
-    root: Path = ROOT, *, runner_completion: dict[str, Any] | None = None
+    root: Path = ROOT,
+    *,
+    runner_completion: dict[str, Any] | None = None,
+    output_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Build the receipt; only the runner's supervisor can supply ``runner_completion``."""
+    """Build the receipt of the two raw artifacts in ``root``.
+
+    Only the runner's supervisor supplies ``runner_completion``. It also names its
+    own ``output_path``, and publishes the file itself once this process has ended.
+    """
     paths = {
         "playwright": root / RAW_PLAYWRIGHT_PATH,
         "pytest": root / RAW_PYTEST_PATH,
@@ -162,7 +161,7 @@ def generate_receipt(
         "status": "passed" if not validation_errors else "failed",
     }
     seal_normalized(receipt, "normalized_receipt_sha256")
-    output_path = root / RECEIPT_PATH
+    output_path = output_path or root / RECEIPT_PATH
     # Publishing is the last step: a closed output must fail before it, not after.
     print(
         f"Writing receipt to {output_path} "
@@ -181,33 +180,33 @@ def _stage(value: str) -> tuple[str, int]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", help="ODP_E2E_RUN_ID of the runner calling this")
+    parser.add_argument("--output", type=Path, help="private file of that runner to write")
     parser.add_argument(
         "--pytest-stage", action="store_true", help="run the Python stage for --run-id and stop"
     )
     parser.add_argument("--started-at", help="UTC start of that runner")
-    parser.add_argument("--environment", help="what the runner tested: its own stack or live staging")
     parser.add_argument("--runner-exit", type=int, help="observed exit of the process that ran the stages")
     parser.add_argument("--cleanup-exit", type=int, help="exit of the teardown that followed it")
     parser.add_argument("--stage", action="append", type=_stage, default=[], metavar="NAME=EXIT_CODE")
     args = parser.parse_args(argv)
+    of_runner = args.pytest_stage or args.started_at is not None or bool(args.stage)
+    if (of_runner or args.run_id or args.output) and not (args.run_id and args.output):
+        parser.error("a runner must give both --run-id and its private --output")
     if args.pytest_stage:
-        if not args.run_id:
-            parser.error("--pytest-stage needs --run-id")
-        env = args.environment or PRODUCT_ENVIRONMENT_ISOLATED
-        if env not in (PRODUCT_ENVIRONMENT_ISOLATED, PRODUCT_ENVIRONMENT_LIVE):
-            parser.error(f"unrecognised --environment: {env!r}")
-        return run_pytest_stage(args.run_id, environment=env)
+        return run_pytest_stage(args.run_id, args.output)
     completion = None
-    if args.run_id is not None or args.started_at is not None or args.stage:
+    if args.run_id is not None:
         completion = {
             "run_id": args.run_id,
             "started_at": args.started_at,
-            "environment": args.environment,
+            "environment": PRODUCT_ENVIRONMENT,
             "stage_exit_codes": dict(args.stage),
             "runner_exit_code": args.runner_exit,
             "cleanup_exit_code": args.cleanup_exit,
         }
-    return int(generate_receipt(runner_completion=completion)["exit_code"])
+    return int(
+        generate_receipt(runner_completion=completion, output_path=args.output)["exit_code"]
+    )
 
 
 if __name__ == "__main__":

@@ -60,6 +60,14 @@ NATIVE_VERIFICATION_REQUIRED_ROW_KEYS = {
     "new_url_parser_admissions": ("intake_id", "job_id", "parser_run_id"),
     "new_url_matches": ("intake_id", "match_case_id", "outcome"),
 }
+# A passing URL_MANUAL run finishes start, identity, source policy and assisted
+# entry once for each of its two Intakes, then one parser run and one match.
+NATIVE_VERIFICATION_ROW_COUNTS = {
+    "new_url_manual_admissions": 4,
+    "pure_manual_admissions": 4,
+    "new_url_parser_admissions": 1,
+    "new_url_matches": 1,
+}
 NATIVE_VERIFICATION_ROW_KEYS = frozenset(
     {"intake_id", "job_id", "parser_run_id", "match_case_id", "outcome"}
 )
@@ -96,9 +104,9 @@ NATIVE_VERIFICATION_IDENTITY_OWNERS = {
 }
 # Stages run_product_e2e.sh must finish before its supervisor writes the receipt.
 PRODUCT_RUNNER_STAGES = ("native", "native_handoff", "playwright", "recorder", "pytest")
-# run_product_e2e.sh always starts its own disposable stack and says so.
-PRODUCT_ENVIRONMENT_ISOLATED = "isolated_stack"
-PRODUCT_ENVIRONMENT_LIVE = "live_staging"
+# The only runner starts its own disposable stack. This says what it did; a packet
+# that claims anything else was not made by it and is refused.
+PRODUCT_ENVIRONMENT = "isolated_stack"
 
 
 @dataclass(frozen=True)
@@ -1208,9 +1216,10 @@ def validate_native_verification(
         errors.append("native_verification run_id must be a non-empty string")
     elif expected_run_id is not None and run_id != expected_run_id:
         errors.append("native_verification run_id does not match ODP_E2E_RUN_ID")
-    if native.get("environment") not in (PRODUCT_ENVIRONMENT_ISOLATED, PRODUCT_ENVIRONMENT_LIVE):
+    if native.get("environment") != PRODUCT_ENVIRONMENT:
         errors.append(
-            f"native_verification environment is not recognised: {native.get('environment')!r}"
+            f"native_verification environment is {native.get('environment')!r}, "
+            f"expected {PRODUCT_ENVIRONMENT!r}"
         )
     native_exit = native.get("native_exit_code")
     if not _is_strict_int(native_exit) or native_exit != 0:
@@ -1241,6 +1250,11 @@ def validate_native_verification(
         if not isinstance(rows, list) or not rows:
             errors.append(f"native_verification {key} must be a non-empty list")
             continue
+        if len(rows) != NATIVE_VERIFICATION_ROW_COUNTS[key]:
+            errors.append(
+                f"native_verification {key} holds {len(rows)} rows, "
+                f"a complete run has {NATIVE_VERIFICATION_ROW_COUNTS[key]}"
+            )
         intake_ids: set[str] = set()
         for index, row in enumerate(rows):
             if (
@@ -1294,9 +1308,6 @@ def validate_native_verification(
                 )
         if key == "pure_manual_admissions" and len(intake_ids) > 1:
             errors.append(f"native_verification {key} rows belong to more than one intake_id")
-        # identity.match_cases holds one row per Intake: a second one contradicts the first.
-        if key == "new_url_matches" and len(rows) > 1:
-            errors.append(f"native_verification {key} holds {len(rows)} match cases for one intake_id")
     for label, field, value, intake_id in references:
         owner = first_rows.get((field, value))
         if owner is None:
@@ -1483,6 +1494,42 @@ def parse_playwright_payload(
     if counts["total_tests"] == 0:
         errors.append("Playwright payload has zero tests")
     return results, counts, errors
+
+
+def list_product_playwright_cases(root: Path) -> frozenset[str]:
+    """Ids of every case the product run selects, asked of Playwright in ``root``.
+
+    This is the listing the acceptance inventory counts; here each case keeps its
+    own id, so one case cannot stand in for another. Raises ``ValueError`` when the
+    checkout cannot give the complete selection.
+    """
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("PLAYWRIGHT_JSON_OUTPUT")
+    }
+    env["ODP_OPERATOR_PRODUCT_GATE"] = "1"
+    command = [
+        "npx", "--no-install", "playwright", "test", *CANONICAL_SPEC_INVENTORY,
+        "--list", "--project=chromium", "--reporter=json",
+    ]
+    try:
+        proc = subprocess.run(
+            command, cwd=root, env=env, check=True, capture_output=True, timeout=120
+        )
+        results, counts, errors = parse_playwright_payload(
+            decode_strict_json_bytes(proc.stdout), expected_project="chromium"
+        )
+    except (OSError, subprocess.SubprocessError, RecursionError) as exc:
+        raise ValueError(f"Playwright --list failed ({type(exc).__name__})") from exc
+    duplicates = [error for error in errors if "duplicate normalized" in error]
+    if duplicates or (counts["total_specs"], counts["total_tests"]) != (
+        EXPECTED_CANONICAL_SPEC_COUNT,
+        EXPECTED_PLAYWRIGHT_TEST_COUNT,
+    ):
+        raise ValueError(
+            f"Playwright --list gave {counts['total_tests']} tests in {counts['total_specs']} files, "
+            f"expected {EXPECTED_PLAYWRIGHT_TEST_COUNT} in {EXPECTED_CANONICAL_SPEC_COUNT}"
+        )
+    return frozenset(result["test_id"] for result in results)
 
 
 def _empty_counts() -> dict[str, int]:
@@ -1942,13 +1989,7 @@ def verify_evidence_relationship(
     source: dict[str, Any],
     *,
     allow_worktree_evidence: bool,
-    evidence_head: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Compare the tested source with the checkout, or with ``evidence_head``.
-
-    An explicit ``evidence_head``, such as a protected branch tip, has no working
-    tree of its own, so only the commits up to it are compared.
-    """
     errors: list[str] = []
     if not isinstance(source, dict):
         return {}, ["tested source SHA/tree is malformed"]
@@ -1963,11 +2004,7 @@ def verify_evidence_relationship(
         return {}, ["tested source SHA/tree is malformed"]
     try:
         recorded_tree = _commit_field(root, "%T", source_sha)
-        head_sha = (
-            git_value(root, "rev-parse", "HEAD")
-            if evidence_head is None
-            else _commit_field(root, "%H", evidence_head)
-        )
+        head_sha = git_value(root, "rev-parse", "HEAD")
     except subprocess.CalledProcessError as exc:
         return {}, [f"tested source commit cannot be resolved: {exc}"]
     if recorded_tree != source_tree:
@@ -1997,7 +2034,7 @@ def verify_evidence_relationship(
                     "intervening commits touch non-evidence paths: " + ", ".join(disallowed)
                 )
     try:
-        worktree_paths = _status_paths(root) if evidence_head is None else []
+        worktree_paths = _status_paths(root)
     except subprocess.CalledProcessError as exc:
         return {}, [f"working tree status cannot be resolved: {exc}"]
     if worktree_paths:
@@ -2395,18 +2432,13 @@ def validate_runner_completion(
     ):
         if not _is_non_empty_str(run_id) or run_id != observed:
             errors.append(f"{label} run_id {run_id!r} is not the {owner} run_id {observed!r}")
-    environment = completion["environment"]
-    if environment not in (PRODUCT_ENVIRONMENT_ISOLATED, PRODUCT_ENVIRONMENT_LIVE):
-        errors.append(f"{label} environment is not recognised: {environment!r}")
-    else:
-        for owner, observed in (
-            ("native_verification", native.get("environment") if isinstance(native, dict) else None),
-            ("pytest artifact", artifacts["pytest"].get("environment")),
-        ):
-            if environment != observed:
-                errors.append(
-                    f"{label} environment {environment!r} is not the {owner} environment {observed!r}"
-                )
+    for owner, observed in (
+        (label, completion["environment"]),
+        ("native_verification", native.get("environment") if isinstance(native, dict) else None),
+        ("pytest artifact", artifacts["pytest"].get("environment")),
+    ):
+        if observed != PRODUCT_ENVIRONMENT:
+            errors.append(f"{owner} environment is {observed!r}, expected {PRODUCT_ENVIRONMENT!r}")
     for field in ("runner_exit_code", "cleanup_exit_code"):
         if not _is_strict_int(completion[field]) or completion[field] != 0:
             errors.append(f"{label} {field} is {completion[field]!r}, expected 0")

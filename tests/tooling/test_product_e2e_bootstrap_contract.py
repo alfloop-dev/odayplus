@@ -32,7 +32,7 @@ from delivery_toolchain.e2e.check_chromium_prerequisites import (
     main,
 )
 from delivery_toolchain.e2e.product_e2e_receipt import (
-    PRODUCT_ENVIRONMENT_ISOLATED,
+    PRODUCT_ENVIRONMENT,
     PRODUCT_RUNNER_STAGES,
 )
 from tests.support.intake_score_synthetic import (
@@ -404,6 +404,7 @@ sys.exit(plan["native"])
 _RECORDER_STAND_IN = """
 import json, os, sys
 from pathlib import Path
+Path(sys.argv[sys.argv.index("--output") + 1]).write_text("browser results of this run")
 Path(os.environ["RECORDER_SAW"]).write_text(Path(os.environ["ODP_E2E_NATIVE_VERIFICATION_FILE"]).read_text())
 sys.exit(json.loads(Path(os.environ["PLAN_FILE"]).read_text())["recorder"])
 """
@@ -413,11 +414,14 @@ import json, os, signal, sys, time
 from pathlib import Path
 plan = json.loads(Path(os.environ["PLAN_FILE"]).read_text())
 pid = int(os.environ["ODP_CALLER_PID"])
+output = Path(sys.argv[sys.argv.index("--output") + 1])
 if "--pytest-stage" in sys.argv:
-    env_arg = sys.argv[sys.argv.index("--environment") + 1] if "--environment" in sys.argv else ""
-    Path(os.environ["PYTEST_SAW"]).write_text(
-        f"{sys.argv[sys.argv.index('--run-id') + 1]}|{env_arg}"
-    )
+    Path(os.environ["PYTEST_SAW"]).write_text(sys.argv[sys.argv.index("--run-id") + 1])
+    output.write_text("python results of this run")
+    if plan["pytest"] == "wait":
+        while not Path(os.environ["PLAN_FILE"]).with_name("go-on").exists():
+            time.sleep(0.05)
+        sys.exit(0)
     if plan["pytest"] == "stages killed":
         os.kill(pid, signal.SIGKILL)
         time.sleep(30)
@@ -425,9 +429,11 @@ if "--pytest-stage" in sys.argv:
         os.kill(int(os.environ["ODP_CALLER_PARENT"]), signal.SIGTERM)
         time.sleep(30)
     sys.exit(plan["pytest"])
-Path("docs/evidence/e2e/PRODUCT_E2E_EXECUTION_RECEIPT.json").write_text(json.dumps(sys.argv[1:]))
+output.write_text(json.dumps(sys.argv[1:]))
 if plan["receipt"] == "runner stopped":
     os.kill(pid, signal.SIGTERM)
+if plan["receipt"] == "writer killed":
+    os.kill(os.getpid(), signal.SIGKILL)
 sys.exit(plan["receipt"] if isinstance(plan["receipt"], int) else 0)
 """
 
@@ -505,7 +511,7 @@ def test_runner_hands_same_run_native_result_to_the_recorder(run_original_runner
     record = json.loads(handoff.read_text())
     assert json.loads(saw.read_text()) == record
     assert record["source"] == head and record["run_id"] != "@run"
-    assert record["environment"] == PRODUCT_ENVIRONMENT_ISOLATED
+    assert record["environment"] == PRODUCT_ENVIRONMENT
     assert record["native_exit_code"] == 0 and "failure" not in record
     assert {key: record[key] for key in result if key not in {"run_id", "source"}} == {
         key: result[key] for key in result if key not in {"run_id", "source"}}
@@ -551,9 +557,12 @@ def _evidence(handoff: Path) -> Path:
     return handoff.parents[1] / "checkout" / "docs" / "evidence" / "e2e"
 
 
-def _recorded_completion(handoff: Path) -> dict:
-    arguments = json.loads((_evidence(handoff) / "PRODUCT_E2E_EXECUTION_RECEIPT.json").read_text())
-    assert arguments[::2] == ["--run-id", "--started-at", "--environment", "--runner-exit", "--cleanup-exit",
+def _recorded_completion(handoff: Path, *, published: bool) -> dict:
+    """The arguments of the receipt writer; a refused receipt is only kept as a diagnosis."""
+    receipt, refused = _evidence(handoff) / "PRODUCT_E2E_EXECUTION_RECEIPT.json", handoff.with_name("refused-receipt.json")
+    assert (receipt.exists(), refused.exists()) == (published, not published)
+    arguments = json.loads((receipt if published else refused).read_text())
+    assert arguments[::2] == ["--run-id", "--output", "--started-at", "--runner-exit", "--cleanup-exit",
         *["--stage"] * len(PRODUCT_RUNNER_STAGES)]
     return {**dict(zip(arguments[:10:2], arguments[1:10:2], strict=True)),
         "stages": dict(value.split("=") for value in arguments[11::2])}
@@ -564,13 +573,17 @@ def _recorded_completion(handoff: Path) -> dict:
 def test_runner_records_how_the_stages_and_the_cleanup_really_ended(run_original_runner, tmp_path: Path, failed) -> None:
     before = datetime.now(UTC).replace(microsecond=0)
     completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"), **failed)
-    completion = _recorded_completion(handoff)
+    completion = _recorded_completion(handoff, published=not failed)
     # One id for the browser record, the Python stage and the receipt.
     run_id = json.loads(handoff.read_text())["run_id"]
     assert completion["--run-id"] == run_id
-    assert (tmp_path / "pytest-saw").read_text() == f"{run_id}|{PRODUCT_ENVIRONMENT_ISOLATED}"
+    assert (tmp_path / "pytest-saw").read_text() == run_id
     assert before <= datetime.fromisoformat(completion["--started-at"]) <= datetime.now(UTC)
-    assert completion["--environment"] == PRODUCT_ENVIRONMENT_ISOLATED
+    # The writer got a private file. The raw results are in place either way: they
+    # are what a failed run leaves to look at.
+    assert ".odp_data/product-e2e-packet." in completion["--output"]
+    assert (_evidence(handoff) / "raw_playwright_results.json").read_text() == "browser results of this run"
+    assert (_evidence(handoff) / "raw_pytest_results.json").read_text() == "python results of this run"
     stages = {stage: str(code) for stage, code in failed.items() if stage != "down"}
     handed_over = "1" if stages.keys() & {"native", "playwright"} else "0"
     assert completion["stages"] == {**dict.fromkeys(PRODUCT_RUNNER_STAGES, "0"), "native_handoff": handed_over, **stages}
@@ -581,6 +594,7 @@ def test_runner_records_how_the_stages_and_the_cleanup_really_ended(run_original
     assert completed.returncode == (int(runner_exit) or failed.get("down", 0)), completed.stderr
     assert (tmp_path / "docker-calls").read_text().splitlines()[-1].endswith("down --remove-orphans --volumes")
     assert not list(tmp_path.glob("odp-product-e2e.*"))
+    assert not list((tmp_path / "checkout" / ".odp_data").iterdir())
 
 
 @pytest.mark.parametrize(("stopped", "code"), [
@@ -588,6 +602,8 @@ def test_runner_records_how_the_stages_and_the_cleanup_really_ended(run_original
     ({"pytest": "stages killed"}, 137),      # the process running the stages disappeared
     ({"pytest": "runner stopped"}, 143),     # stopped during a stage
     ({"receipt": "runner stopped"}, 143),    # stopped after the receipt was written
+    ({"receipt": "writer killed"}, 137),     # the writer disappeared after writing it
+    ({"receipt": 1}, 1),                     # the writer refused the packet
 ])
 def test_runner_that_is_stopped_leaves_no_receipt_and_no_stack(run_original_runner, tmp_path: Path, stopped, code) -> None:
     started = time.monotonic()
@@ -597,6 +613,35 @@ def test_runner_that_is_stopped_leaves_no_receipt_and_no_stack(run_original_runn
     assert _evidence(handoff).is_dir()
     assert not (_evidence(handoff) / "PRODUCT_E2E_EXECUTION_RECEIPT.json").exists()
     assert (tmp_path / "docker-calls").read_text().splitlines()[-1].endswith("down --remove-orphans --volumes")
+
+
+def test_runner_that_overlaps_another_changes_nothing(run_original_runner, tmp_path: Path) -> None:
+    """B must neither remove what A will publish nor survive as the owner of A's packet."""
+    result = _write_result(tmp_path / "result.json")
+    finished: list = []
+    first = threading.Thread(target=lambda: finished.append(run_original_runner(result=result, pytest="wait")))
+    first.start()
+    while not (tmp_path / "pytest-saw").exists():
+        assert first.is_alive()
+        time.sleep(0.05)
+    calls = (tmp_path / "docker-calls").read_text()
+    receipt = tmp_path / "checkout/docs/evidence/e2e/PRODUCT_E2E_EXECUTION_RECEIPT.json"
+    assert not receipt.exists()
+    plan = (tmp_path / "plan.json").read_bytes()
+    second, handoff, _, _ = run_original_runner(result=result, docker=7)
+    (tmp_path / "plan.json").write_bytes(plan)
+    assert second.returncode == 75 and "Another product E2E run still owns" in second.stderr
+    assert (tmp_path / "docker-calls").read_text() == calls and handoff.exists()
+    (tmp_path / "go-on").touch()
+    first.join(timeout=40)
+    completed, handoff, _, _ = finished[0]
+    assert completed.returncode == 0, completed.stderr
+    run_id = json.loads(handoff.read_text())["run_id"]
+    assert _recorded_completion(handoff, published=True)["--run-id"] == run_id
+
+    # The lock went with the process. A next run that fails early takes A's receipt away.
+    third = run_original_runner(result=result, docker=7)[0]
+    assert third.returncode == 7 and not receipt.exists()
 
 
 def test_runner_that_keeps_its_stack_claims_no_completion(run_original_runner, tmp_path: Path) -> None:

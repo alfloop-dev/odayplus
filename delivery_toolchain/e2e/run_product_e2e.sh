@@ -51,18 +51,28 @@ if [[ "${1:-}" == "--native-playwright-phase" ]]; then
 fi
 # Without arguments this script supervises one execution: it starts itself again
 # with --stages, waits for that process to end, removes the stack and only then
-# writes the receipt. The process that ran the stages cannot vouch for its own exit.
+# publishes the receipt. The process that ran the stages cannot vouch for its own exit.
 if [[ "$#" -ne 0 && "$*" != "--stages" ]]; then
   printf 'Unknown product E2E runner argument\n' >&2
   exit 2
 fi
 if [[ "${1:-}" == "--stages" ]]; then
   : "${ODP_E2E_RUN_DIR:?Private directory of the supervising runner required}"
+  : "${ODP_E2E_PACKET_DIR:?Private output of the supervising runner required}"
   : "${ODP_E2E_RUN_ID:?Execution id of the supervising runner required}"
 fi
 
-PRODUCT_RECEIPT="docs/evidence/e2e/PRODUCT_E2E_EXECUTION_RECEIPT.json"
+EVIDENCE_DIR="docs/evidence/e2e"
+PRODUCT_RECEIPT="$EVIDENCE_DIR/PRODUCT_E2E_EXECUTION_RECEIPT.json"
 if [[ "${1:-}" != "--stages" ]]; then
+  # One execution owns the shared evidence directory from here until its last
+  # process has ended; the stages inherit the lock. A second one changes nothing.
+  mkdir -p "$EVIDENCE_DIR"
+  exec {evidence_lock}<"$EVIDENCE_DIR"
+  if ! flock --nonblock "$evidence_lock"; then
+    printf 'Another product E2E run still owns %s: nothing was started or changed\n' "$EVIDENCE_DIR" >&2
+    exit 75
+  fi
   # Invalidate any earlier completion receipt before sourcing env, creating temp
   # dirs, generating a UUID, or touching the diagnostics path.
   rm -f "$PRODUCT_RECEIPT"
@@ -91,7 +101,6 @@ DIAGNOSTICS_DIR="${ODP_E2E_DIAGNOSTICS_DIR:-.odp_data/e2e-diagnostics}"
 NATIVE_WORKER_FAILURE_FILE="${DIAGNOSTICS_DIR}/native-worker-failure.json"
 NATIVE_VERIFICATION_FILE="${DIAGNOSTICS_DIR}/native-verification.json"
 COMPOSE=(docker compose -p "$PROJECT" -f infra/docker/docker-compose.e2e.yml)
-PLAYWRIGHT_ARTIFACT="docs/evidence/e2e/raw_playwright_results.json"
 export PATH="/home/lupin/.local/bin:$PATH"
 
 if command -v uv >/dev/null 2>&1; then
@@ -102,32 +111,42 @@ else
   PYTHON_COMMAND=(python3)
 fi
 
+# Whatever ends a run that did not succeed as a whole, it leaves no receipt.
+discard_run() {
+  local status=$?
+  trap - EXIT
+  if [[ "$status" -ne 0 ]]; then
+    rm -f "$PRODUCT_RECEIPT"
+  fi
+  rm -rf "${ODP_E2E_PACKET_DIR:-}"
+  exit "$status"
+}
+
 supervise() {
   local stopped="" stages_pid="" publishing=0
   local runner_exit=0 cleanup_exit=0 receipt_exit=0
   local -a stage_args=()
-  local stage_text=""
+  local stage_text="" raw refused_receipt="$DIAGNOSTICS_DIR/refused-receipt.json"
 
-  rm -f "$PRODUCT_RECEIPT"
-  if [[ -d "$DIAGNOSTICS_DIR" ]]; then
-    rm -f "$NATIVE_WORKER_FAILURE_FILE" "$NATIVE_VERIFICATION_FILE"
-  fi
+  ODP_E2E_PACKET_DIR=""
+  trap discard_run EXIT
   mkdir -p "$DIAGNOSTICS_DIR"
-  # An earlier run's native outcome or completion receipt must not survive any
-  # exit of this one: the receipt is what proves that a runner finished.
-  rm -f "$NATIVE_WORKER_FAILURE_FILE" "$NATIVE_VERIFICATION_FILE" "$PRODUCT_RECEIPT"
+  # An earlier run's native outcome must not survive any exit of this one.
+  rm -f "$NATIVE_WORKER_FAILURE_FILE" "$NATIVE_VERIFICATION_FILE" "$refused_receipt"
 
   ODP_E2E_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
   local started_at
   started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   ODP_E2E_RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/odp-product-e2e.XXXXXX")"
-  export ODP_E2E_RUN_DIR ODP_E2E_RUN_ID
+  # Same filesystem as the evidence, so that moving a file there is atomic.
+  mkdir -p "$ROOT_DIR/.odp_data"
+  ODP_E2E_PACKET_DIR="$(mktemp -d "$ROOT_DIR/.odp_data/product-e2e-packet.XXXXXX")"
+  export ODP_E2E_RUN_DIR ODP_E2E_PACKET_DIR ODP_E2E_RUN_ID
 
-  # A stopped execution has no receipt, even if it is stopped after writing it.
+  # A stopped execution has no receipt, even if it is stopped after publishing it.
   on_stop() {
     stopped="$1"
     if [[ "$publishing" == "1" ]]; then
-      rm -f "$PRODUCT_RECEIPT"
       exit "$stopped"
     fi
     if [[ -n "$stages_pid" ]]; then
@@ -175,6 +194,14 @@ supervise() {
     cleanup_exit=1
   fi
 
+  # The raw results of a failed run are its diagnosis. Without a receipt they
+  # prove nothing: only the receipt says that the whole run succeeded.
+  for raw in raw_playwright_results.json raw_pytest_results.json; do
+    if [[ -e "$ODP_E2E_PACKET_DIR/$raw" ]]; then
+      mv -f "$ODP_E2E_PACKET_DIR/$raw" "$EVIDENCE_DIR/$raw"
+    fi
+  done
+
   printf "Product E2E diagnostics written to %s\n" "$DIAGNOSTICS_DIR"
   printf "Runner status:%s runner=%s cleanup=%s\n" "$stage_text" "$runner_exit" "$cleanup_exit"
 
@@ -195,16 +222,21 @@ supervise() {
   publishing=1
   "${PYTHON_COMMAND[@]}" delivery_toolchain/e2e/generate_product_e2e_receipt.py \
     --run-id "$ODP_E2E_RUN_ID" \
+    --output "$ODP_E2E_PACKET_DIR/receipt.json" \
     --started-at "$started_at" \
-    --environment isolated_stack \
     --runner-exit "$runner_exit" \
     --cleanup-exit "$cleanup_exit" \
     "${stage_args[@]}" || receipt_exit=$?
   for status in "$runner_exit" "$cleanup_exit" "$receipt_exit"; do
     if [[ "$status" -ne 0 ]]; then
+      if [[ -e "$ODP_E2E_PACKET_DIR/receipt.json" ]]; then
+        mv -f "$ODP_E2E_PACKET_DIR/receipt.json" "$refused_receipt"
+      fi
       exit "$status"
     fi
   done
+  # The last step, and one rename: before it there is no receipt at all.
+  mv -f "$ODP_E2E_PACKET_DIR/receipt.json" "$PRODUCT_RECEIPT"
   exit 0
 }
 
@@ -424,7 +456,7 @@ stage_ended playwright "$playwright_status"
 if ODP_E2E_NATIVE_VERIFICATION_FILE="$NATIVE_VERIFICATION_FILE" \
   python3 delivery_toolchain/e2e/record_playwright_results.py \
   --payload "$PLAYWRIGHT_PAYLOAD" \
-  --output "$PLAYWRIGHT_ARTIFACT" \
+  --output "$ODP_E2E_PACKET_DIR/raw_playwright_results.json" \
   --source-sha "$TESTED_SOURCE_SHA" \
   --tree-sha "$TESTED_TREE_SHA" \
   --command "$PLAYWRIGHT_COMMAND_TEXT" \
@@ -443,7 +475,7 @@ stage_ended recorder "$playwright_record_status"
 
 # Runs run_python_e2e_tests.py into a private file and seals it with this run's id.
 if "${PYTHON_COMMAND[@]}" delivery_toolchain/e2e/generate_product_e2e_receipt.py \
-  --pytest-stage --run-id "$ODP_E2E_RUN_ID" --environment isolated_stack; then
+  --pytest-stage --run-id "$ODP_E2E_RUN_ID" --output "$ODP_E2E_PACKET_DIR/raw_pytest_results.json"; then
   pytest_status=0
 else
   pytest_status=$?
