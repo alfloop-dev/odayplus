@@ -8,12 +8,19 @@ has neither a database driver nor a Postgres binary, collects cleanly and simply
 skips these live-environment tests):
 
 1. If ``INTAKE_TEST_DATABASE_URL`` points at a reachable PostgreSQL 16 the suite
-   creates a throwaway database inside that server.
+   creates a throwaway database inside that server. Inherited libpq settings
+   (``PG*``, such as ``PGHOSTADDR`` or ``PGSERVICE``) are kept on this branch,
+   so libpq fills any parameter the DSN leaves unpinned.
 2. Otherwise it provisions an ephemeral cluster from the ``pgserver`` package,
    which bundles PostgreSQL 16 binaries and needs no root. ``pgcrypto`` is stubbed
    there because ``gen_random_uuid()`` is a core function in PostgreSQL 13+, which
-   is all the contract DDL actually relies on.
-3. If neither is available the fixtures ``pytest.skip`` — the tests are marked
+   is all the contract DDL actually relies on. Inherited ``INTAKE_TEST_DATABASE_URL``
+   and libpq settings (``PG*``) are hidden for that cluster's lifetime and
+   restored on normal or abnormal exit.
+3. Offline tests that must never touch an inherited DSN even under bare pytest
+   use ``isolated_intake_pg_server`` / ``isolated_intake_blank_db``, which skip
+   step (1) and always share the ephemeral cluster lifecycle from (2).
+4. If neither is available the fixtures ``pytest.skip`` — the tests are marked
    ``requires_live_env`` and are excluded from the default CI marker expression.
 """
 
@@ -22,11 +29,29 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-import pytest
 
-from shared.infrastructure.persistence import assisted_listing_intake as intake_migration
+def disable_mlflow_telemetry_for_tests() -> None:
+    """Disable MLflow telemetry before any test code imports mlflow.
+
+    During pytest collection PYTEST_CURRENT_TEST is not yet set, so an eager
+    first import of mlflow in a non-CI environment would otherwise initialize
+    its telemetry client and write ``mlflow/telemetry.json`` under
+    XDG_CONFIG_HOME/HOME.
+
+    Assigned, not ``setdefault``: an inherited ``false`` must not win. MLflow's
+    private testing switch outranks both flags, so it is dropped as well.
+    """
+    os.environ["MLFLOW_DISABLE_TELEMETRY"] = "true"
+    os.environ["DO_NOT_TRACK"] = "true"
+    os.environ.pop("_MLFLOW_TESTING_TELEMETRY", None)
+
+
+disable_mlflow_telemetry_for_tests()
+
+import pytest
 
 _ENV_DSN = "INTAKE_TEST_DATABASE_URL"
 
@@ -192,6 +217,76 @@ class IntakePgServer:
             conn.execute(f'DROP DATABASE IF EXISTS "{name}"')
 
 
+def _hide_inherited_libpq_settings(monkeypatch) -> None:
+    """Remove every inherited ``PG*`` variable while the ephemeral cluster lives.
+
+    libpq fills whatever a connection leaves out from the environment. An
+    inherited ``PGHOSTADDR``, or a ``PGSERVICE`` entry carrying ``hostaddr``,
+    therefore wins over the Unix socket passed as ``host``: ``CREATE DATABASE``
+    and the test SQL would run on that server instead. Passing an empty
+    ``hostaddr`` does not help, because libpq treats empty as unset.
+    """
+    for name in list(os.environ):
+        if name.startswith("PG"):
+            monkeypatch.delenv(name)
+
+
+@contextmanager
+def _ephemeral_intake_pg_server(psycopg):
+    """Run an isolated bundled PostgreSQL 16 cluster, hiding inherited DSN and ``PG*`` env."""
+    pgserver = pytest.importorskip(
+        "pgserver",
+        reason="No INTAKE_TEST_DATABASE_URL and pgserver (bundled PostgreSQL 16) unavailable",
+    )
+    import re
+    import shutil
+    import tempfile
+
+    _install_pgcrypto_stub(pgserver)
+    _install_uuid_ossp_stub(pgserver)
+    # Held until the server is stopped and undone on every exit, so scratch
+    # database creation, CLI children and cleanup all see the same endpoint.
+    with pytest.MonkeyPatch.context() as env:
+        _hide_inherited_libpq_settings(env)
+        env.delenv(_ENV_DSN, raising=False)
+        data_dir = tempfile.mkdtemp(prefix="intake-pg16-")
+        server = None
+        try:
+            server = pgserver.get_server(data_dir)
+            host = re.search(r"host=([^&]+)", server.get_uri()).group(1)
+            admin = {"host": host, "dbname": "postgres", "user": "postgres"}
+            yield IntakePgServer(psycopg=psycopg, admin_params=admin)
+        finally:
+            # `server.cleanup()` stops PostgreSQL but leaves the data directory it
+            # was given. Each session therefore left ~54MB behind: a live host
+            # accumulated 132 `intake-pg16-*` directories totalling 6.9G, none of
+            # which any process still referenced.
+            #
+            # Removing it is also what keeps the leak bounded when this fixture
+            # does NOT get to finish. A worker killed mid-run (supersede, lease
+            # expiry) never reaches this block at all, and its pgserver -- which
+            # calls setsid(), so no process group reaches it -- outlives the run.
+            # Twelve such servers were still up after three days, and because the
+            # worktree pruner refuses any tree a live process references, each one
+            # also pinned its worktree against reclaim. Cleaning up on the paths we
+            # DO control keeps that failure rare rather than routine.
+            try:
+                if server is not None:
+                    server.cleanup()
+            finally:
+                shutil.rmtree(data_dir, ignore_errors=True)
+
+
+@contextmanager
+def _scratch_intake_database(server: IntakePgServer):
+    """Create and drop one throwaway database on ``server``."""
+    name = server.create_database()
+    try:
+        yield IntakeDatabase(server=server, dbname=name)
+    finally:
+        server.drop_database(name)
+
+
 @pytest.fixture(scope="session")
 def intake_pg_server():
     psycopg = pytest.importorskip(
@@ -209,40 +304,18 @@ def intake_pg_server():
         yield IntakePgServer(psycopg=psycopg, admin_params=admin)
         return
 
-    pgserver = pytest.importorskip(
-        "pgserver",
-        reason="No INTAKE_TEST_DATABASE_URL and pgserver (bundled PostgreSQL 16) unavailable",
-    )
-    import re
-    import shutil
-    import tempfile
+    with _ephemeral_intake_pg_server(psycopg) as server:
+        yield server
 
-    _install_pgcrypto_stub(pgserver)
-    _install_uuid_ossp_stub(pgserver)
-    data_dir = tempfile.mkdtemp(prefix="intake-pg16-")
-    server = pgserver.get_server(data_dir)
-    host = re.search(r"host=([^&]+)", server.get_uri()).group(1)
-    admin = {"host": host, "dbname": "postgres", "user": "postgres"}
-    try:
-        yield IntakePgServer(psycopg=psycopg, admin_params=admin)
-    finally:
-        # `server.cleanup()` stops PostgreSQL but leaves the data directory it
-        # was given. Each session therefore left ~54MB behind: a live host
-        # accumulated 132 `intake-pg16-*` directories totalling 6.9G, none of
-        # which any process still referenced.
-        #
-        # Removing it is also what keeps the leak bounded when this fixture
-        # does NOT get to finish. A worker killed mid-run (supersede, lease
-        # expiry) never reaches this block at all, and its pgserver -- which
-        # calls setsid(), so no process group reaches it -- outlives the run.
-        # Twelve such servers were still up after three days, and because the
-        # worktree pruner refuses any tree a live process references, each one
-        # also pinned its worktree against reclaim. Cleaning up on the paths we
-        # DO control keeps that failure rare rather than routine.
-        try:
-            server.cleanup()
-        finally:
-            shutil.rmtree(data_dir, ignore_errors=True)
+
+@pytest.fixture(scope="module")
+def isolated_intake_pg_server():
+    """Module-scoped ephemeral PG16 cluster that never reads ``INTAKE_TEST_DATABASE_URL``."""
+    psycopg = pytest.importorskip(
+        "psycopg", reason="Assisted intake schema tests need the psycopg driver"
+    )
+    with _ephemeral_intake_pg_server(psycopg) as server:
+        yield server
 
 
 @dataclass
@@ -283,11 +356,19 @@ class IntakeDatabase:
         return f"{scheme}://{credentials}@{netloc}/{self.dbname}"
 
     def apply_migration(self) -> None:
+        from shared.infrastructure.persistence import (
+            assisted_listing_intake as intake_migration,
+        )
+
         with self.connect(autocommit=True) as conn:
             for _name, sql in intake_migration.upgrade_statements():
                 conn.execute(sql)
 
     def apply_downgrade(self) -> None:
+        from shared.infrastructure.persistence import (
+            assisted_listing_intake as intake_migration,
+        )
+
         with self.connect(autocommit=True) as conn:
             conn.execute(intake_migration.downgrade_sql())
 
@@ -295,11 +376,15 @@ class IntakeDatabase:
 @pytest.fixture
 def intake_blank_db(intake_pg_server) -> IntakeDatabase:
     """A fresh empty PostgreSQL 16 database with no intake schema applied."""
-    name = intake_pg_server.create_database()
-    try:
-        yield IntakeDatabase(server=intake_pg_server, dbname=name)
-    finally:
-        intake_pg_server.drop_database(name)
+    with _scratch_intake_database(intake_pg_server) as db:
+        yield db
+
+
+@pytest.fixture
+def isolated_intake_blank_db(isolated_intake_pg_server) -> IntakeDatabase:
+    """A fresh empty PostgreSQL 16 database on an explicitly isolated ephemeral cluster."""
+    with _scratch_intake_database(isolated_intake_pg_server) as db:
+        yield db
 
 
 @pytest.fixture
