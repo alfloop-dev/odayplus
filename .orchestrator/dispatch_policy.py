@@ -756,7 +756,9 @@ def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) ->
     agent_id = normalize_agent_id(str(event.get("target_agent") or ""))
     agent = (config.get("agents", {}) or {}).get(agent_id)
     if not isinstance(agent, dict):
-        return f"agent {agent_id or '(none)'} is not configured any more."
+        # Every writer of the queue records the provider of the agent it queued for. An event
+        # without one never said who that was, so it cannot show that the agent has gone.
+        return f"agent {agent_id or '(none)'} is not configured any more." if event.get("provider") else None
     name = str(event.get("target_display_name") or agent.get("display_name") or agent.get("name") or agent_id)
     current_id, problem = resolve_policy_actor_id(config, name)
     if problem or current_id != agent_id:
