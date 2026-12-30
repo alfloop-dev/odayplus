@@ -361,9 +361,9 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
     await expect(detailPrimary).toBeDisabled();
     // The denial note renders only for a selected, still-mergeable duplicate, so
     // it also proves the detail pane is showing L-2029.
-    await expect(page.getByTestId("listing-detail-merge-denied")).toContainText(
-      "你的角色不可標記重複",
-    );
+    const mergeDenied = page.getByTestId("listing-detail-merge-denied");
+    await expect(mergeDenied).toBeVisible();
+    await expect(mergeDenied).toContainText("你的角色不可標記重複");
 
     // And activating it offers nothing and writes nothing.
     await expectNoMergeWritten();
