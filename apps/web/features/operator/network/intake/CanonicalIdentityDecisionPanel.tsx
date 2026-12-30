@@ -9,7 +9,7 @@ import {
 import styles from "./intake.module.css";
 import { useCanonicalIntakeCommand } from "./useCanonicalIntakeCommand";
 import { CanonicalMatchCaseCreation } from "./CanonicalMatchCaseCreation";
-import { INTAKE_LINEAGE_GROUPS, hasLowLineageConfidence, intakeLineageGroup } from "./intakeTypes";
+import { INTAKE_LINEAGE_GROUPS, hasLowLineageConfidence, intakeLineageGroup, supportsAssistedEntry } from "./intakeTypes";
 
 type Load<T> = { status: "loading" } | { status: "ready"; value: T } | { status: "error"; error: unknown };
 type Kind = CanonicalListingProposal["decision_type"];
@@ -31,7 +31,7 @@ export function CanonicalIdentityDecisionPanel({ context, selected, intake, busy
   const canProposeGraph = !caseChanged && ids.length === 0 && selected.status === "PENDING_REVIEW"
     && ["POSSIBLE_MATCH", "QUARANTINED"].includes(selected.outcome);
   const canContinue = ids.length > 0 && selected.status === "EXECUTED" && selected.outcome === "POSSIBLE_MATCH"
-    && intake.intake_method === "URL" && intake.processing_state === "NEEDS_REVIEW";
+    && supportsAssistedEntry(intake.intake_method) && intake.processing_state === "NEEDS_REVIEW";
   return <section aria-label="正式案件決策" className={styles.sectionBox}>
     {canPropose ? <button className={styles.secondaryButton} disabled={busy} type="button" onClick={() => setSelection("planning")}>檢視確認資料</button> : null}
     {canContinue ? <><p>圖譜決策已執行，收件仍待確認。伺服器將核對執行憑證及目前權限，再提供原始補錄欄位與最新候選。</p>

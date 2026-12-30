@@ -929,10 +929,10 @@ function acknowledgeGraph() {
 }
 
 describe("canonical confirmation and independent review in the existing picker", () => {
-  it("continues an unresolved URL Intake through the existing planning and confirmation command after graph execution", async () => {
+  it.each(["URL", "MANUAL"] as const)("continues an unresolved %s Intake through the existing planning and confirmation command after graph execution", async (method) => {
     const { context, selected, parent, planning } = nativeContext("POSSIBLE_MATCH",
       () => json({ ...nativeReceipt(), decision_id: id(79), match_case_version: 3 }, 201), undefined, true);
-    parent.intake_method = "URL"; selected.status = "EXECUTED";
+    parent.intake_method = method; selected.status = "EXECUTED";
     planning.properties[0].version = 8; planning.source_identity_edges[0].edge_version = 3;
     render(<CanonicalIntakeCasePicker context={context} />); open(); await screen.findByRole("button", { name: new RegExp(id(1)) }); await select(1);
     fireEvent.click(await screen.findByRole("button", { name: "繼續確認原收件" }));
@@ -947,9 +947,9 @@ describe("canonical confirmation and independent review in the existing picker",
       expected_intake_version: 3, expected_property_versions: { [id(41)]: 8 }, expected_edge_versions: { [id(81)]: 3 } } });
   });
 
-  it("shows an unproven graph continuation as a read failure and sends no confirmation", async () => {
+  it.each(["URL", "MANUAL"] as const)("refuses an unproven %s graph continuation and sends no confirmation", async (method) => {
     const { context, selected, parent } = nativeContext("POSSIBLE_MATCH", undefined, undefined, true);
-    parent.intake_method = "URL"; selected.status = "EXECUTED";
+    parent.intake_method = method; selected.status = "EXECUTED";
     const original = context.fetchImpl;
     context.fetchImpl = vi.fn((input, init) => String(input).includes("/identity-context?")
       ? Promise.resolve(json({ detail: "IDENTITY_GRAPH_CONTINUATION_PROOF_REQUIRED" }, 409)) : original(input, init));
@@ -960,9 +960,12 @@ describe("canonical confirmation and independent review in the existing picker",
     expect(posts(context)).toHaveLength(0);
   });
 
-  it("does not offer continuation for an Intake already READY", async () => {
+  it.each([
+    ["URL", "READY"], ["MANUAL", "READY"], ["CSV", "NEEDS_REVIEW"],
+    ["APPROVED_FEED", "NEEDS_REVIEW"], ["OPERATOR_SNAPSHOT", "NEEDS_REVIEW"],
+  ] as const)("does not offer continuation for %s in %s", async (method, state) => {
     const { context, selected, parent } = nativeContext("POSSIBLE_MATCH", undefined, undefined, true);
-    parent.intake_method = "URL"; parent.processing_state = "READY"; selected.status = "EXECUTED";
+    parent.intake_method = method; parent.processing_state = state; selected.status = "EXECUTED";
     render(<CanonicalIntakeCasePicker context={context} />); open(); await screen.findByRole("button", { name: new RegExp(id(1)) }); await select(1);
     await screen.findByRole("button", { name: `檢視決策 ${id(71)}` });
     expect(screen.queryByRole("button", { name: "繼續確認原收件" })).not.toBeInTheDocument();
