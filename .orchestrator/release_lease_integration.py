@@ -2157,9 +2157,10 @@ def _classify_approval_leases(
     """Classify the same evidence at initial, pre-sign and final admission boundaries."""
     result = _LeaseReconciliation(
         snapshots, uncertain, public_key=public_key,
-        release_binding_available=(isinstance(manifest, dict)
-                                   and manifest.get("candidate_sha") == request.get("candidate_sha")
-                                   and manifest.get("manifest_digest") == request.get("manifest_digest")),
+        # _read_release_inputs yields an object ONLY after complete native
+        # validation for the candidate. A valid new manifest digest is a known
+        # admission change, unlike missing or unverifiable release evidence.
+        release_binding_available=isinstance(manifest, dict),
     )
     if any(row.get("state") not in LEASE_STATES for row in snapshots):
         result.unowned_errors.append(_UNKNOWN_LEASE_STATE)
