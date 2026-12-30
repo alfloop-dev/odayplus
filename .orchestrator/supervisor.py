@@ -4797,11 +4797,7 @@ def consume_human_continuation_approvals(
             and str(handoff.get("task_id") or "").strip() == task_id
             and str(handoff.get("status") or "").strip().lower()
             not in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}
-            and (
-                is_human_gate_agent(str(handoff.get("to") or ""))
-                or runtime_ai_status.canonical_agent_name(handoff.get("to"))
-                in runtime_ai_status.NON_WORKER_ACTORS
-            )
+            and runtime_ai_status._is_non_worker_actor(handoff.get("to"))
         ]
         has_static_gate = bool(
             runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
@@ -4998,13 +4994,7 @@ def blocked_task_auto_recovery_eligible(
     known_workers = {item.casefold() for item in known_agent_display_names(config)}
     waiting_for = str(task.get("waiting_for") or "").strip()
     if waiting_for:
-        canonical_wait = runtime_ai_status.canonical_agent_name(waiting_for)
-        if (
-            is_human_gate_agent(waiting_for)
-            or waiting_for in runtime_ai_status.NON_WORKER_ACTORS
-            or canonical_wait in runtime_ai_status.NON_WORKER_ACTORS
-            or waiting_for.casefold() not in known_workers
-        ):
+        if runtime_ai_status._is_non_worker_actor(waiting_for) or waiting_for.casefold() not in known_workers:
             return False
     for handoff in status_snapshot.get("handoffs") or []:
         if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
@@ -5014,11 +5004,7 @@ def blocked_task_auto_recovery_eligible(
             runtime_ai_status.HANDOFF_SUPERSEDED,
         }:
             continue
-        target = str(handoff.get("to") or "").strip()
-        if (
-            is_human_gate_agent(target)
-            or runtime_ai_status.canonical_agent_name(target) in runtime_ai_status.NON_WORKER_ACTORS
-        ):
+        if runtime_ai_status._is_non_worker_actor(handoff.get("to")):
             return False
     declared_dependencies = [
         str(dep).strip() for dep in (task.get("depends_on") or []) if str(dep).strip()

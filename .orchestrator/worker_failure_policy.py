@@ -3371,7 +3371,7 @@ def persist_task_reassignment(
     if (
         new_waiting_for
         and new_waiting_for != task.get("waiting_for")
-        and task.get("waiting_for") in runtime_ai_status.NON_WORKER_ACTORS
+        and runtime_ai_status._is_non_worker_actor(task.get("waiting_for"))
         and any(
             blocker.get("task_id") == task_id
             and blocker.get("status") == "open"
@@ -3663,12 +3663,7 @@ def blocker_auto_recovery_authorized(
     waiting_for = str(blocker.get("waiting_for") or "").strip()
     if not waiting_for:
         return False
-    canonical_wait = runtime_ai_status.canonical_agent_name(waiting_for)
-    if (
-        is_human_gate_agent(waiting_for)
-        or waiting_for in runtime_ai_status.NON_WORKER_ACTORS
-        or canonical_wait in runtime_ai_status.NON_WORKER_ACTORS
-    ):
+    if runtime_ai_status._is_non_worker_actor(waiting_for):
         return False
     workers = (
         known_worker_names
@@ -3703,12 +3698,7 @@ def _blocker_is_active_obligation(
     waiting_for = str(blocker.get("waiting_for") or "").strip()
     if not waiting_for:
         return True
-    canonical_wait = runtime_ai_status.canonical_agent_name(waiting_for)
-    if (
-        is_human_gate_agent(waiting_for)
-        or waiting_for in runtime_ai_status.NON_WORKER_ACTORS
-        or canonical_wait in runtime_ai_status.NON_WORKER_ACTORS
-    ):
+    if runtime_ai_status._is_non_worker_actor(waiting_for):
         return True
     workers = (
         known_worker_names
@@ -3776,11 +3766,7 @@ def _task_active_board_obligations(
             and runtime_ai_status.canonical_agent_name(handoff.get("to")) == "Orchestrator"
             and runtime_ai_status._record_matches_task_event_ref(handoff, ignore_orchestrator_event_ref)
         )
-        and (
-            is_human_gate_agent(str(handoff.get("to") or ""))
-            or runtime_ai_status.canonical_agent_name(handoff.get("to"))
-            in runtime_ai_status.NON_WORKER_ACTORS
-        )
+        and runtime_ai_status._is_non_worker_actor(handoff.get("to"))
         for handoff in (board.get("handoffs") or [])
         if isinstance(handoff, dict)
     )

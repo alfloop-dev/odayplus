@@ -1608,7 +1608,7 @@ def _activity_log_rotate_threshold(config: dict[str, Any]) -> int:
 RETIRED_LOG_NAME_RE = re.compile(
     r"(?P<archive>.+)\.(?P<at>\d+)\.(?P<new>\d+)\.(?P<old>\d+)\.(?P<start>\d+)\.(?P<kept>\d+)\.(?:raw|held)")
 LATE_ARCHIVE_PREFIX = "late-"
-OWN_ARCHIVE_NAME_RE = re.compile(r"-\d{19}(?:\.jsonl)?\.gz$")  # Ends with `at`; older releases stop at the minute or second.
+OWN_ARCHIVE_NAME_RE = re.compile(r"-\d{19}(?:-held)?(?:\.jsonl)?\.gz$")  # Ends with `at`; older releases stop at the minute or second.
 OLDER_ROTATION_POLLS = 600  # Of 50 ms: gzip of a full log takes well under a second.
 
 
