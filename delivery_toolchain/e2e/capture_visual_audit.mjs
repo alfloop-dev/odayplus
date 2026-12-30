@@ -24,11 +24,10 @@ import fs from "node:fs";
 import nodeModule from "node:module";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { isMainThread } from "node:worker_threads";
 
-const SCRIPT_URL = new URL(import.meta.url);
-const SCRIPT_REALPATH = fs.realpathSync(fileURLToPath(SCRIPT_URL));
+const SCRIPT_REALPATH = fs.realpathSync(fileURLToPath(import.meta.url));
 const SCRIPT_DIR = path.dirname(SCRIPT_REALPATH);
 const GATE_SCRIPT_PATH = path.resolve(SCRIPT_DIR, "check_product_grade_ci_gates.py");
 const requireFromScript = nodeModule.createRequire(SCRIPT_REALPATH);
@@ -1353,239 +1352,48 @@ async function main() {
 }
 
 /**
- * Whether Node was told to run this file, from the record its ES module loader keeps of every
- * resolution: only the entry (or a VM import) is resolved without a parent. `null` means Node has
- * not come to the entry yet, `undefined` that this Node version does not show the record.
+ * Whether Node was started with this file as its script, through a link or not.
  *
- * The loader reads `context.conditions` only for something it has not resolved before, so a getter
- * that throws answers the question without resolving, loading or running anything.
+ * `process.argv[1]` alone does not say so: eval, stdin and Worker programs put a user argument
+ * there, and an importing program may rewrite it. The command line in Node's report never changes,
+ * and `process.execArgv` is how many of its tokens Node itself read as options.
  */
-function isEntryByLoaderRecord() {
-  if (typeof nodeModule.registerHooks !== "function") return undefined;
-  const base = pathToFileURL(path.join(process.cwd(), path.sep));
-  const candidates = new Set([SCRIPT_URL.href]);
-  for (const file of Object.values(nodeModule._pathCache ?? {})) {
-    if (path.isAbsolute(file)) candidates.add(pathToFileURL(file).href);
-  }
-  // `--entry-url` takes a URL and leaves nothing in `_pathCache`.
-  for (const token of launchTokens()) {
-    if (URL.canParse(token, base)) candidates.add(new URL(token, base).href);
-  }
+function isScriptOfThisProcess() {
+  if (!isMainThread || (process._eval !== undefined && !process._forceRepl)) return false;
+  const { argv, execArgv } = process;
+  const launch = process.report.getReport().header.commandLine.slice(1);
+  const argumentsFit = (i) => launch.slice(i + 1).every((arg, n) => arg === argv[n + 2]);
+  // After "--" a script name may start with "-".
+  const canBeScript = (token, i) => launch[i - 1] === "--" || !token.startsWith("-");
 
-  let answer;
-  const hook = nodeModule.registerHooks({
-    resolve(_specifier, context, nextResolve) {
-      context.parentURL = undefined;
-      const { conditions } = context;
-      const recorded = (url) => {
-        Object.defineProperty(context, "conditions", {
-          configurable: true,
-          get() {
-            throw new Error("not resolved before");
-          },
-        });
-        try {
-          return nextResolve(url).url;
-        } catch {
-          return undefined;
-        } finally {
-          Object.defineProperty(context, "conditions", {
-            configurable: true,
-            writable: true,
-            value: conditions,
-          });
-        }
-      };
-      // The record counts only if it tells a new URL from the same URL once resolved.
-      const control = `${SCRIPT_URL.href}#${crypto.randomUUID()}`;
-      const unseen = recorded(control) === undefined;
-      nextResolve(control);
-      if (unseen && recorded(control) !== undefined) {
-        const resolved = [...candidates].map(recorded).filter((url) => url !== undefined);
-        // Next to another entry, this file was imported through a VM.
-        answer = resolved.length > 0 ? resolved.every((url) => url === SCRIPT_URL.href) : null;
-      }
-      return { url: SCRIPT_URL.href, shortCircuit: true };
-    },
-  });
+  let index = execArgv.length + (launch[execArgv.length] === "--" ? 1 : 0);
+  let optionsFit = execArgv.every((option, i) => option === launch[i]);
+  // Nothing after the options, or "-": the program comes from stdin.
+  if (optionsFit && (index >= launch.length || launch[index] === "-")) return false;
+  optionsFit &&= canBeScript(launch[index], index);
+  // A preload rewrote execArgv: go by the script arguments instead.
+  if (!optionsFit) index = launch.findIndex((token, i) => canBeScript(token, i) && argumentsFit(i));
+  if (index < 0) return false;
+
+  let file = launch[index];
+  if (!path.isAbsolute(file)) {
+    // Node keeps the path it resolved in the start directory in argv[1]. The current directory
+    // may be another one by now, so nothing else can stand in for a rewritten argv[1].
+    const tail = path.normalize(file).replace(/^(\.\.\/)+/, "");
+    const written = argv[1] === file ? path.resolve(file) : argv[1];
+    if (!argumentsFit(index) || !written?.endsWith(path.sep + tail)) return false;
+    file = written;
+  }
   try {
-    import.meta.resolve(SCRIPT_URL.href);
-  } finally {
-    hook.deregister();
+    if (fs.realpathSync(requireFromScript.resolve(file)) !== SCRIPT_REALPATH) return false;
+  } catch {
+    return false;
   }
-  return answer;
+  // By the arguments alone, an importer that dropped itself from argv looks like a link launch.
+  return optionsFit || argv[1] === SCRIPT_REALPATH || Boolean(import.meta.main);
 }
 
-function launchTokens() {
-  return process.report.getReport().header.commandLine.slice(1);
-}
-
-/** Node's own parent of the `--require` preloads, or undefined when there is none to be found. */
-function findPreloadParent() {
-  for (const module of Object.values(nodeModule._cache)) {
-    for (let owner = module, depth = 0; owner && depth < 100; owner = owner.parent, depth += 1) {
-      if (owner.id === "internal/preload") return owner;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Files Node may have looked `token` up as if it is the entry; more than one if the records fit two.
- *
- * Node runs `Module._findPath` for the entry before any `--import` preload or ES module, and
- * keeps the result in `Module._pathCache` under the absolute path plus `\0`. Without `--require`
- * the first such record is the entry's, whatever the working directory is by now. With it, the
- * parent of the preloads keeps the `node_modules` lookup paths of the directory Node was started
- * in, which a directory itself named `node_modules` shares with its parent.
- */
-function lookedUpFiles(token) {
-  const pathCache = nodeModule._pathCache ?? {};
-  if (process._preload_modules?.length) {
-    const cwd = process.cwd();
-    const paths = findPreloadParent()?.paths ?? nodeModule._nodeModulePaths(cwd);
-    const parent = paths.length > 0 ? path.dirname(paths[0]) : cwd;
-    const files = [cwd, parent, path.join(parent, "node_modules")]
-      .filter((dir) => nodeModule._nodeModulePaths(dir).join("\0") === paths.join("\0"))
-      .map((dir) => pathCache[`${path.resolve(dir, token)}\0`]);
-    return [...new Set(files.filter(Boolean))];
-  }
-  const first = Object.keys(pathCache).find(
-    (key) => key.endsWith("\0") && path.isAbsolute(key.slice(0, -1)),
-  );
-  return first?.endsWith(`${path.resolve(path.sep, token)}\0`) ? [pathCache[first]] : [];
-}
-
-/**
- * Every place in Node's launch command line where its options can end. A token after an option
- * without `=` is either that option's value or the entry; an empty one is a value like any other.
- */
-function possibleEntryIndexes(launch) {
-  const indexes = [];
-  for (let i = 0; i < launch.length; i += 1) {
-    if (launch[i] === "--") return [...indexes, i + 1];
-    if (launch[i] === "-" || !launch[i].startsWith("-")) return [...indexes, i];
-    const mayTakeNext = !launch[i].includes("=") && i + 1 < launch.length;
-    if (mayTakeNext && !launch[i + 1].startsWith("-")) indexes.push((i += 1));
-  }
-  return [...indexes, launch.length];
-}
-
-/**
- * The entry token of Node's launch command line, or undefined for a launch without one.
- *
- * `process.execArgv` holds the options before the entry word for word, so it says where they end.
- * A preload may have rewritten it. It then matches none of the possible places, and the tokens
- * Node resolved, or else the script arguments still in `process.argv`, settle which one it was.
- */
-function launchEntryToken() {
-  const launch = launchTokens();
-  const indexes = possibleEntryIndexes(launch);
-  const execArgv = process.execArgv ?? [];
-  const endsOptions = (index) => {
-    const options = launch.slice(0, launch[index - 1] === "--" ? index - 1 : index);
-    return (
-      options.length === execArgv.length && options.every((option, i) => option === execArgv[i])
-    );
-  };
-  const startsArguments = (index) =>
-    process.argv.length > launch.length - index &&
-    launch.slice(index + 1).every((arg, i) => arg === process.argv[i + 2]);
-  let index = indexes.find(endsOptions);
-  if (index === undefined) {
-    const resolved = indexes.filter((i) => i < launch.length && lookedUpFiles(launch[i]).length > 0);
-    const left = resolved.length > 0 ? resolved : indexes;
-    index = left.length === 1 ? left[0] : left.find(startsArguments);
-  }
-  return launch[index] === "-" ? undefined : launch[index];
-}
-
-/** URLs of the files Node may have been told to run, from how it was launched. */
-function launchedUrls() {
-  const token = launchEntryToken();
-  if (!token) return [];
-  const files = lookedUpFiles(token);
-  if (files.length === 0 && !Object.keys(nodeModule._pathCache ?? {}).some(path.isAbsolute)) {
-    // `--experimental-default-type=module` skips the lookup.
-    try {
-      files.push(fs.realpathSync(path.resolve(token)));
-    } catch {
-      // Not a file.
-    }
-  }
-  return files.map((file) => pathToFileURL(file).href);
-}
-
-/**
- * Whether the ES module loader holds the module at `url`. It returns or refuses a module it has
- * before it parses the text given here, which is no module, so nothing is loaded or run.
- */
-function isLoaded(url) {
-  const file = fileURLToPath(url);
-  try {
-    new nodeModule(file)._compile("not a module", file, "module");
-    return true;
-  } catch (err) {
-    return err.name !== "SyntaxError";
-  }
-}
-
-let cliStarted = false;
-
-async function runCli() {
-  if (cliStarted) return;
-  cliStarted = true;
-  // Same code Node uses for an unsettled top-level await: a stalled run must not look successful.
-  process.exitCode ??= 13;
-  const secrets = [process.env[ENV_USERNAME] || "", process.env[ENV_PASSWORD] || ""];
-  try {
-    process.exit(await main());
-  } catch (err) {
-    console.error(`capture_visual_audit: ${scrubSecrets(err?.message || String(err), secrets)}`);
-    process.exit(EXIT_CAPTURE_ERROR);
-  }
-}
-
-/** A preload imported this file: run the CLI if Node resolves it as the entry later on. */
-function runCliWhenResolvedAsEntry() {
-  const hook = nodeModule.registerHooks({
-    resolve(specifier, context, nextResolve) {
-      const resolved = nextResolve(specifier, context);
-      if (context.parentURL === undefined) {
-        hook.deregister();
-        if (resolved.url === SCRIPT_URL.href) queueMicrotask(() => void runCli());
-      }
-      return resolved;
-    },
-  });
-}
-
-/**
- * For a Node version without the loader record. Node 20 listens for `exit` with
- * `handleProcessExit` until the entry has loaded, which is after every preload. If the launch fits
- * two files, the entry is by then the loaded one. A version without that listener starts at once.
- */
-async function runCliByLaunchRecord() {
-  const urls = launchedUrls();
-  if (!urls.includes(SCRIPT_URL.href)) return;
-  const others = urls.filter((url) => url !== SCRIPT_URL.href);
-  if (!process.listeners("exit").some(({ name }) => name === "handleProcessExit")) {
-    if (others.length === 0) await runCli();
-    return;
-  }
-  const onRemove = (event, listener) => {
-    if (event !== "exit" || listener.name !== "handleProcessExit") return;
-    process.off("removeListener", onRemove);
-    if (others.length === 0 || (isLoaded(SCRIPT_URL) && !others.some(isLoaded))) void runCli();
-  };
-  process.on("removeListener", onRemove);
-}
-
-// Which file Node was told to run comes from Node's own records. Neither `process.argv[1]`, which
-// a preload can change, nor `import.meta.main`, which a VM import also sets, says so.
-if (isMainThread && (process._eval === undefined || process._forceRepl)) {
-  const isEntry = isEntryByLoaderRecord();
-  if (isEntry) await runCli();
-  else if (isEntry === null) runCliWhenResolvedAsEntry();
-  else if (isEntry === undefined) await runCliByLaunchRecord();
+if (isScriptOfThisProcess()) {
+  const code = await main();
+  process.exit(code);
 }
