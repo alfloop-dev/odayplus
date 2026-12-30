@@ -84,7 +84,7 @@ def bridge_database(intake_blank_db, monkeypatch):
     with db.connect() as conn:
         _seed_identities(conn)
         _insert_policy(conn, replace(policy, parameters=parameters))
-        _insert_policy(conn, _calendar_row())
+        _insert_policy(conn, _calendar_row(at=AT))
         _insert_policy(conn, _audit_retention_row())
 
     class Clock(datetime):

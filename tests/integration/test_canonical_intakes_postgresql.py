@@ -1516,6 +1516,7 @@ def _native_completion_env(db, tmp_path, monkeypatch, *, completion_requirements
     )
     from tests.intake_workflow_fixture import seed_synthetic_intake_read_flag
     from tests.integration.test_intake_registry_calendar_postgresql import (
+        _database_now,
         _insert_policy,
         _seed_identities,
     )
@@ -1573,7 +1574,7 @@ def _native_completion_env(db, tmp_path, monkeypatch, *, completion_requirements
         )
         conn.execute("INSERT INTO identity.account_scopes(account_id) VALUES (%s)", (reviewer2,))
         _insert_policy(conn, replace(row, parameters=parameters))
-        _insert_policy(conn, _calendar_row())
+        _insert_policy(conn, _calendar_row(at=_database_now(conn)))
         _insert_policy(conn, _audit_retention_row())
         conn.execute(
             "INSERT INTO intake.source_registry (source_id,display_name,canonicalization_rule_version,"
