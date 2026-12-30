@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+import common
 import pytest
 import runtime_state
 import supervisor
@@ -197,8 +198,29 @@ class LoadRuntimeStateTests(unittest.TestCase):
         with mock.patch.object(runtime_state.time, "monotonic", side_effect=advancing_clock):
             with self.assertRaises(TimeoutError):
                 runtime_state.load_event_queue(self.config, deadline=101.0)
-        # Sanity: with generous deadline, all valid rows load.
-        self.assertEqual(len(runtime_state.load_event_queue(self.config, deadline=real_monotonic() + 5.0)), 500)
+        # Sanity: with generous deadline, all valid rows load and match unbounded read.
+        bounded_rows = runtime_state.load_event_queue(self.config, deadline=real_monotonic() + 5.0)
+        unbounded_rows = runtime_state.load_event_queue(self.config)
+        self.assertEqual(len(bounded_rows), 500)
+        self.assertEqual(bounded_rows, unbounded_rows)
+
+        # Parity across common.append_jsonl writer, blank/whitespace lines, and corrupt lines.
+        writer_path = self.root / "event-queue.jsonl"
+        writer_path.write_text("", encoding="utf-8")
+        common.append_jsonl(writer_path, {"event_id": "evt-1", "message": "alpha"})
+        with writer_path.open("a", encoding="utf-8") as fh:
+            fh.write("\n   \n")
+        common.append_jsonl(writer_path, {"event_id": "evt-2", "message": "beta"})
+        self.assertEqual(
+            runtime_state.load_event_queue(self.config, deadline=real_monotonic() + 5.0),
+            runtime_state.load_event_queue(self.config),
+        )
+        with writer_path.open("a", encoding="utf-8") as fh:
+            fh.write("{corrupt\n")
+        with self.assertRaises(TimeoutError):
+            runtime_state.load_event_queue(self.config, deadline=real_monotonic() + 0.15)
+        with self.assertRaises(json.JSONDecodeError):
+            runtime_state.load_event_queue(self.config)
 
     def test_task_reality_pr_cursor_revision_prevents_stale_writer_rollback(self) -> None:
         (self.root / "event-queue.jsonl").write_text("", encoding="utf-8")

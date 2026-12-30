@@ -6458,60 +6458,82 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
     def test_two_clone_delete_with_stale_tracking_ref_distinguished_from_post_list3_push(self) -> None:
         note_a = "Card A working towards first push"
+        note_b = "Card B working towards first push"
         ctx_a = self.launch_first_dispatch_before_first_push("T-CLONE-A", progress_note=note_a)
-        task_a, branch_a, wt_a, state = (
-            ctx_a["task_id"],
-            ctx_a["branch"],
-            ctx_a["worktree_path"],
-            ctx_a["state"],
+        ctx_b = self.launch_first_dispatch_before_first_push(
+            "T-CLONE-B", progress_note=note_b, state=copy.deepcopy(ctx_a["state"])
+        )
+        task_a, branch_a, wt_a = ctx_a["task_id"], ctx_a["branch"], ctx_a["worktree_path"]
+        task_b, branch_b, wt_b, state = (
+            ctx_b["task_id"],
+            ctx_b["branch"],
+            ctx_b["worktree_path"],
+            ctx_b["state"],
         )
         warning_a = self._exact_missing_branch_warning(task_a)
-        task_b = "T-CLONE-B"
-        self._seed_tasks(self._make_task(task_b, status="in_progress", branch=f"task/{task_b}"))
+        warning_b = self._exact_missing_branch_warning(task_b)
+        # Third plain missing-branch card (no initial lease) triggers List 3 while
+        # both A and B hold real, valid initial-execution leases.
+        task_c = "T-CLONE-C"
+        self._seed_tasks(self._make_task(task_c, status="in_progress", branch=f"task/{task_c}"))
+        warning_c = self._exact_missing_branch_warning(task_c)
         board_text = self.status_path.read_text(encoding="utf-8")
         real_lists = dispatch_engine._remote_branch_names
         real_activity = dispatch_engine._branch_activity
         clone_b = self.tmp_path / "clone-b-checker"
         self._git("clone", self.origin_path, clone_b, cwd=self.tmp_path)
         # Distinct symlink URI so even Git 2.56+'s uniquely-matching-URL push
-        # tracking update does not create refs/remotes/origin/<branch_a>.
+        # tracking update does not create refs/remotes/origin/<branch>.
         origin_alias = self.tmp_path / "origin-url-push.git"
         origin_alias.symlink_to(self.origin_path)
 
-        def tracking_ref_in_wt() -> str:
+        def tracking_ref_in_wt(wt: Path, branch: str) -> str:
             return self._git(
                 "for-each-ref",
                 "--format=%(refname)",
-                f"refs/remotes/origin/{branch_a}",
-                cwd=wt_a,
+                f"refs/remotes/origin/{branch}",
+                cwd=wt,
             )
 
-        def reset_branch_a() -> None:
-            if branch_a in self._remote_heads():
-                self._git("push", "origin", f":refs/heads/{branch_a}", cwd=clone_b)
-            subprocess.run(
-                ["git", "update-ref", "-d", f"refs/remotes/origin/{branch_a}"],
-                cwd=wt_a,
-                env=self._isolated_git_env(),
-                check=False,
-                capture_output=True,
-            )
-            for key in (f"branch.{branch_a}.remote", f"branch.{branch_a}.merge"):
+        def reset_branches() -> None:
+            heads = self._remote_heads()
+            for wt, branch in ((wt_a, branch_a), (wt_b, branch_b)):
+                if branch in heads:
+                    self._git("push", "origin", f":refs/heads/{branch}", cwd=clone_b)
                 subprocess.run(
-                    ["git", "config", "--unset-all", key],
-                    cwd=wt_a,
+                    ["git", "update-ref", "-d", f"refs/remotes/origin/{branch}"],
+                    cwd=wt,
                     env=self._isolated_git_env(),
                     check=False,
                     capture_output=True,
                 )
-            self.assertEqual(tracking_ref_in_wt(), "")
+                for key in (f"branch.{branch}.remote", f"branch.{branch}.merge"):
+                    subprocess.run(
+                        ["git", "config", "--unset-all", key],
+                        cwd=wt,
+                        env=self._isolated_git_env(),
+                        check=False,
+                        capture_output=True,
+                    )
+                self.assertEqual(tracking_ref_in_wt(wt, branch), "")
             self.origin_activity_path.unlink(missing_ok=True)
             self.status_path.write_text(board_text, encoding="utf-8")
             self.activity = "complete"
 
+        def read_hook_events(ref: str) -> list[tuple[str, str, str]]:
+            if not self.origin_activity_path.exists():
+                return []
+            events = []
+            for line in self.origin_activity_path.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[2] == ref:
+                    events.append((parts[0], parts[1], parts[3]))
+            return events
+
         # Case A: push from A after History 1, delete from clone_b BEFORE List 3,
-        # keep stale refs/remotes/origin/<branch_a> in A -> warning + observed recorded.
-        reset_branch_a()
+        # keep stale refs/remotes/origin/<branch_a> in A -> warning + observed recorded;
+        # B stays unpublished and keeps native note.
+        reset_branches()
         st_del = copy.deepcopy(state)
         lists_seen = [0]
 
@@ -6525,9 +6547,13 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         with mock.patch.object(dispatch_engine, "_remote_branch_names", side_effect=lists_del):
             self._reality_round(st_del)
         self.assertEqual(lists_seen[0], 3)
-        self.assertEqual(tracking_ref_in_wt(), f"refs/remotes/origin/{branch_a}")
+        self.assertEqual(tracking_ref_in_wt(wt_a, branch_a), f"refs/remotes/origin/{branch_a}")
+        self.assertEqual(tracking_ref_in_wt(wt_b, branch_b), "")
         self.assertEqual(self.task_record(task_a)["next"], warning_a)
+        self.assertEqual(self.task_record(task_b)["next"], note_b)
+        self.assertEqual(self.task_record(task_c)["next"], warning_c)
         self.assertIn(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, st_del["worker_worktrees"]["leases"][task_a])
+        self.assertNotIn(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, st_del["worker_worktrees"]["leases"][task_b])
 
         # Case A2: pre-List-3 create+delete with delayed deletion event so recent_after
         # only reports branch_creation. Neither an earlier timestamp (rejected without
@@ -6538,10 +6564,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("same second as List 3", 0, 4),
         ):
             with self.subTest(delayed_delete=label):
-                reset_branch_a()
+                reset_branches()
                 st_delay = copy.deepcopy(state)
                 lists_seen = [0]
-                act_seen = [0]
+                repo_act_seen = [0]
 
                 def lists_delay(*args: Any, _lists_seen: list[int] = lists_seen):
                     _lists_seen[0] += 1
@@ -6554,12 +6580,13 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     repository: str,
                     deadline: float,
                     branch: str = "",
-                    _act_seen: list[int] = act_seen,
+                    _repo_act_seen: list[int] = repo_act_seen,
                     _shift_seconds: int = shift_seconds,
                 ):
-                    _act_seen[0] += 1
+                    if not branch:
+                        _repo_act_seen[0] += 1
                     updates = real_activity(repository, deadline, branch)
-                    if not branch and _act_seen[0] == 3 and updates is not None:
+                    if not branch and _repo_act_seen[0] == 2 and updates is not None:
                         filtered = []
                         for update in updates:
                             if (
@@ -6589,71 +6616,198 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 ):
                     self._reality_round(st_delay)
                 self.assertEqual(lists_seen[0], expected_lists)
-                self.assertEqual(tracking_ref_in_wt(), f"refs/remotes/origin/{branch_a}")
+                self.assertEqual(tracking_ref_in_wt(wt_a, branch_a), f"refs/remotes/origin/{branch_a}")
                 self.assertEqual(self.task_record(task_a)["next"], warning_a)
+                self.assertEqual(self.task_record(task_b)["next"], note_b)
                 self.assertIn(
                     runtime_state.REMOTE_BRANCH_OBSERVED_FIELD,
                     st_delay["worker_worktrees"]["leases"][task_a],
                 )
+                self.assertNotIn(
+                    runtime_state.REMOTE_BRANCH_OBSERVED_FIELD,
+                    st_delay["worker_worktrees"]["leases"][task_b],
+                )
 
-        # Case B: push from A AFTER List 3 and BEFORE recent_after via distinct URL
-        # (leaves NO refs/remotes/origin/<branch_a> before OR after push) -> preserves
-        # native note and records observed; subsequent delete warns on next round.
-        reset_branch_a()
-        st_push_url = copy.deepcopy(state)
-        act_seen = [0]
-
-        def activity_after_list3_url(repository: str, deadline: float, branch: str = ""):
-            act_seen[0] += 1
-            if not branch and act_seen[0] == 3:
-                self.assertEqual(tracking_ref_in_wt(), "")
-                self._git("push", origin_alias.as_uri(), f"HEAD:refs/heads/{branch_a}", cwd=wt_a)
-                self.assertEqual(tracking_ref_in_wt(), "")
-            return real_activity(repository, deadline, branch)
-
-        with mock.patch.object(dispatch_engine, "_branch_activity", side_effect=activity_after_list3_url):
-            self._reality_round(st_push_url)
-        self.assertEqual(act_seen[0], 3)
-        self.assertIn(branch_a, self._remote_heads())
-        self.assertEqual(tracking_ref_in_wt(), "")
-        self.assertEqual(self.task_record(task_a)["next"], note_a)
-        self.assertIn(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, st_push_url["worker_worktrees"]["leases"][task_a])
-        # Next round after clone_b deletes must warn.
-        self._git("push", "origin", f":refs/heads/{branch_a}", cwd=clone_b)
-        self._reality_round(st_push_url)
-        self.assertEqual(self.task_record(task_a)["next"], warning_a)
-
-        # Case C: push from A AFTER List 3 and BEFORE recent_after with narrow fetch
-        # refspec (+refs/heads/dev:refs/remotes/origin/dev, leaving NO tracking ref
-        # for branch_a before OR after push) -> preserves native note and records observed.
-        reset_branch_a()
+        # Case B & C: push from A AFTER List 3 and BEFORE History 2 via distinct URL
+        # or narrow fetch refspec (leaves NO refs/remotes/origin/<branch_a> before OR
+        # after push) -> preserves native note and records observed; subsequent delete
+        # warns on next round. B remains unpublished and keeps native note.
         orig_fetch_refspec = self._git("config", "--get", "remote.origin.fetch")
-        self._git("config", "remote.origin.fetch", "+refs/heads/dev:refs/remotes/origin/dev")
-        try:
-            st_push_narrow = copy.deepcopy(state)
-            act_seen = [0]
+        for push_mode in ("isolated_url", "narrow_refspec"):
+            with self.subTest(post_list3_push=push_mode):
+                reset_branches()
+                if push_mode == "narrow_refspec":
+                    self._git("config", "remote.origin.fetch", "+refs/heads/dev:refs/remotes/origin/dev")
+                try:
+                    st_push = copy.deepcopy(state)
+                    repo_act_seen = [0]
+                    target_remote = origin_alias.as_uri() if push_mode == "isolated_url" else "origin"
 
-            def activity_after_list3_narrow(repository: str, deadline: float, branch: str = ""):
-                act_seen[0] += 1
-                if not branch and act_seen[0] == 3:
-                    self.assertEqual(tracking_ref_in_wt(), "")
-                    self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=wt_a)
-                    self.assertEqual(tracking_ref_in_wt(), "")
-                return real_activity(repository, deadline, branch)
+                    def activity_after_list3(
+                        repository: str,
+                        deadline: float,
+                        branch: str = "",
+                        _repo_act_seen: list[int] = repo_act_seen,
+                        _target_remote: str = target_remote,
+                    ):
+                        if not branch:
+                            _repo_act_seen[0] += 1
+                            if _repo_act_seen[0] == 2:
+                                self.assertEqual(tracking_ref_in_wt(wt_a, branch_a), "")
+                                self._git("push", _target_remote, f"HEAD:refs/heads/{branch_a}", cwd=wt_a)
+                                self.assertEqual(tracking_ref_in_wt(wt_a, branch_a), "")
+                        return real_activity(repository, deadline, branch)
 
-            with mock.patch.object(dispatch_engine, "_branch_activity", side_effect=activity_after_list3_narrow):
-                self._reality_round(st_push_narrow)
-            self.assertEqual(act_seen[0], 3)
-            self.assertIn(branch_a, self._remote_heads())
-            self.assertEqual(tracking_ref_in_wt(), "")
-            self.assertEqual(self.task_record(task_a)["next"], note_a)
-            self.assertIn(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, st_push_narrow["worker_worktrees"]["leases"][task_a])
-            self._git("push", "origin", f":refs/heads/{branch_a}", cwd=clone_b)
-            self._reality_round(st_push_narrow)
-            self.assertEqual(self.task_record(task_a)["next"], warning_a)
-        finally:
-            self._git("config", "remote.origin.fetch", orig_fetch_refspec)
+                    with mock.patch.object(dispatch_engine, "_branch_activity", side_effect=activity_after_list3):
+                        self._reality_round(st_push)
+                    self.assertEqual(repo_act_seen[0], 3)
+                    self.assertIn(branch_a, self._remote_heads())
+                    self.assertEqual(tracking_ref_in_wt(wt_a, branch_a), "")
+                    self.assertEqual(self.task_record(task_a)["next"], note_a)
+                    self.assertEqual(self.task_record(task_b)["next"], note_b)
+                    self.assertIn(
+                        runtime_state.REMOTE_BRANCH_OBSERVED_FIELD,
+                        st_push["worker_worktrees"]["leases"][task_a],
+                    )
+                    self.assertNotIn(
+                        runtime_state.REMOTE_BRANCH_OBSERVED_FIELD,
+                        st_push["worker_worktrees"]["leases"][task_b],
+                    )
+                    self._git("push", "origin", f":refs/heads/{branch_a}", cwd=clone_b)
+                    self._reality_round(st_push)
+                    self.assertEqual(self.task_record(task_a)["next"], warning_a)
+                    self.assertEqual(self.task_record(task_b)["next"], note_b)
+                finally:
+                    if push_mode == "narrow_refspec":
+                        self._git("config", "remote.origin.fetch", orig_fetch_refspec)
 
+        # Case D: Dual active initial leases interleaving across List 3, History 2,
+        # and List 4. Parameterized over isolated URL and narrow fetch refspec.
+        for push_mode in ("isolated_url", "narrow_refspec"):
+            with self.subTest(dual_lease_list4=push_mode):
+                if push_mode == "narrow_refspec":
+                    self._git("config", "remote.origin.fetch", "+refs/heads/dev:refs/remotes/origin/dev")
+                try:
+                    target_remote = origin_alias.as_uri() if push_mode == "isolated_url" else "origin"
+
+                    # D1: B pushes after List 3 (before History 2) with NO tracking ref,
+                    # triggering List 4. AFTER History 2 and BEFORE List 4 samples refs,
+                    # A pushes with NO tracking ref and clone_b deletes A. History 2's
+                    # unpublished verdict for A must NOT survive List 4's negative result.
+                    reset_branches()
+                    st_d1 = copy.deepcopy(state)
+                    lists_seen = [0]
+                    repo_act_seen = [0]
+
+                    def activity_d1(
+                        repository: str,
+                        deadline: float,
+                        branch: str = "",
+                        _repo_act_seen: list[int] = repo_act_seen,
+                        _target_remote: str = target_remote,
+                    ):
+                        if not branch:
+                            _repo_act_seen[0] += 1
+                            if _repo_act_seen[0] == 2:
+                                self.assertEqual(tracking_ref_in_wt(wt_b, branch_b), "")
+                                self._git("push", _target_remote, f"HEAD:refs/heads/{branch_b}", cwd=wt_b)
+                                self.assertEqual(tracking_ref_in_wt(wt_b, branch_b), "")
+                        return real_activity(repository, deadline, branch)
+
+                    def lists_d1(
+                        *args: Any,
+                        _lists_seen: list[int] = lists_seen,
+                        _repo_act_seen: list[int] = repo_act_seen,
+                        _target_remote: str = target_remote,
+                    ):
+                        _lists_seen[0] += 1
+                        if _lists_seen[0] == 4:
+                            self.assertEqual(_repo_act_seen[0], 2)
+                            self.assertEqual(tracking_ref_in_wt(wt_a, branch_a), "")
+                            self._git("push", _target_remote, f"HEAD:refs/heads/{branch_a}", cwd=wt_a)
+                            self.assertEqual(tracking_ref_in_wt(wt_a, branch_a), "")
+                            self._git("push", "origin", f":refs/heads/{branch_a}", cwd=clone_b)
+                        return real_lists(*args)
+
+                    with (
+                        mock.patch.object(dispatch_engine, "_remote_branch_names", side_effect=lists_d1),
+                        mock.patch.object(dispatch_engine, "_branch_activity", side_effect=activity_d1),
+                    ):
+                        self._reality_round(st_d1)
+                    self.assertEqual(lists_seen[0], 4)
+                    self.assertEqual(repo_act_seen[0], 3)
+                    self.assertEqual(tracking_ref_in_wt(wt_a, branch_a), "")
+                    self.assertEqual(tracking_ref_in_wt(wt_b, branch_b), "")
+                    self.assertEqual(len(read_hook_events(f"refs/heads/{branch_a}")), 2)
+                    self.assertEqual(len(read_hook_events(f"refs/heads/{branch_b}")), 1)
+                    self.assertEqual(self.task_record(task_a)["next"], warning_a)
+                    self.assertEqual(self.task_record(task_b)["next"], note_b)
+                    self.assertEqual(self.task_record(task_c)["next"], warning_c)
+                    self.assertIn(
+                        runtime_state.REMOTE_BRANCH_OBSERVED_FIELD,
+                        st_d1["worker_worktrees"]["leases"][task_a],
+                    )
+                    self.assertIn(
+                        runtime_state.REMOTE_BRANCH_OBSERVED_FIELD,
+                        st_d1["worker_worktrees"]["leases"][task_b],
+                    )
+
+                    # D2: Healthy A control — A never pushes while B triggers List 4.
+                    # A preserves native note (no observed stamp), B preserves native
+                    # note (with observed stamp), C warns.
+                    reset_branches()
+                    st_d2 = copy.deepcopy(state)
+                    lists_seen = [0]
+                    repo_act_seen = [0]
+
+                    def activity_d2(
+                        repository: str,
+                        deadline: float,
+                        branch: str = "",
+                        _repo_act_seen: list[int] = repo_act_seen,
+                        _target_remote: str = target_remote,
+                    ):
+                        if not branch:
+                            _repo_act_seen[0] += 1
+                            if _repo_act_seen[0] == 2:
+                                self.assertEqual(tracking_ref_in_wt(wt_b, branch_b), "")
+                                self._git("push", _target_remote, f"HEAD:refs/heads/{branch_b}", cwd=wt_b)
+                                self.assertEqual(tracking_ref_in_wt(wt_b, branch_b), "")
+                        return real_activity(repository, deadline, branch)
+
+                    def lists_d2(*args: Any, _lists_seen: list[int] = lists_seen):
+                        _lists_seen[0] += 1
+                        return real_lists(*args)
+
+                    with (
+                        mock.patch.object(dispatch_engine, "_remote_branch_names", side_effect=lists_d2),
+                        mock.patch.object(dispatch_engine, "_branch_activity", side_effect=activity_d2),
+                    ):
+                        self._reality_round(st_d2)
+                    self.assertEqual(lists_seen[0], 4)
+                    self.assertEqual(repo_act_seen[0], 3)
+                    self.assertEqual(self.task_record(task_a)["next"], note_a)
+                    self.assertEqual(self.task_record(task_b)["next"], note_b)
+                    self.assertEqual(self.task_record(task_c)["next"], warning_c)
+                    self.assertNotIn(
+                        runtime_state.REMOTE_BRANCH_OBSERVED_FIELD,
+                        st_d2["worker_worktrees"]["leases"][task_a],
+                    )
+                    self.assertIn(
+                        runtime_state.REMOTE_BRANCH_OBSERVED_FIELD,
+                        st_d2["worker_worktrees"]["leases"][task_b],
+                    )
+
+                    # D3: Subsequent delete of delivered B warns B on next round.
+                    self._git("push", "origin", f":refs/heads/{branch_b}", cwd=clone_b)
+                    self._reality_round(st_d2)
+                    self.assertEqual(self.task_record(task_b)["next"], warning_b)
+                    self.assertEqual(self.task_record(task_a)["next"], note_a)
+                finally:
+                    if push_mode == "narrow_refspec":
+                        self._git("config", "remote.origin.fetch", orig_fetch_refspec)
+
+        self._terminate_tracked_worker(ctx_b["pid"], ctx_b["child_pid"], timeout=5.0)
         self._terminate_tracked_worker(ctx_a["pid"], ctx_a["child_pid"], timeout=5.0)
         self._assert_no_checkout_leakage()
 
@@ -6786,6 +6940,138 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
         run_tail_mutation("worker lease expired", lambda st: st["workers"][run_id].update(lease_expires_at=past))
         run_tail_mutation("queue lease expired", lambda st: st["queue"]["events"][event_id].update(lease_expires_at=past))
+
+        # Real branch switch, detach, bidirectional gitdir tampering, and
+        # worktreeConfig drift DURING the final origin URL read must all deny
+        # exemption — even when a local tracking ref is present (local_published
+        # must NOT be adopted).
+        switch_branch = "task/T-TAIL-SWITCH"
+        head_sha = self._git("rev-parse", "HEAD", cwd=wt_path)
+        orig_admin_gitdir = (admin_dir / "gitdir").read_text(encoding="utf-8")
+        self._git("config", "extensions.worktreeConfig", "true")
+        for label, with_tracking, mutate_fn, restore_fn in (
+            (
+                "branch switch",
+                False,
+                lambda _st: self._git("checkout", "-B", switch_branch, cwd=wt_path),
+                lambda: (
+                    self._git("checkout", branch, cwd=wt_path),
+                    subprocess.run(
+                        ["git", "branch", "-D", switch_branch],
+                        cwd=wt_path,
+                        env=self._isolated_git_env(),
+                        check=False,
+                        capture_output=True,
+                    ),
+                ),
+            ),
+            (
+                "branch switch with local tracking",
+                True,
+                lambda _st: self._git("checkout", "-B", switch_branch, cwd=wt_path),
+                lambda: (
+                    self._git("checkout", branch, cwd=wt_path),
+                    subprocess.run(
+                        ["git", "branch", "-D", switch_branch],
+                        cwd=wt_path,
+                        env=self._isolated_git_env(),
+                        check=False,
+                        capture_output=True,
+                    ),
+                ),
+            ),
+            (
+                "detach",
+                False,
+                lambda _st: self._git("checkout", "--detach", cwd=wt_path),
+                lambda: self._git("checkout", branch, cwd=wt_path),
+            ),
+            (
+                "detach with local tracking",
+                True,
+                lambda _st: self._git("checkout", "--detach", cwd=wt_path),
+                lambda: self._git("checkout", branch, cwd=wt_path),
+            ),
+            (
+                "admin gitdir drift with same inodes",
+                False,
+                lambda _st: (admin_dir / "gitdir").write_text(
+                    str(self.tmp_path / "other-checkout" / ".git") + "\n", encoding="utf-8"
+                ),
+                lambda: (admin_dir / "gitdir").write_text(orig_admin_gitdir, encoding="utf-8"),
+            ),
+            (
+                "tail worktreeConfig pushurl drift",
+                False,
+                lambda _st: self._git(
+                    "config", "--worktree", "remote.origin.pushurl", str(other_origin), cwd=wt_path
+                ),
+                lambda: subprocess.run(
+                    ["git", "config", "--worktree", "--unset-all", "remote.origin.pushurl"],
+                    cwd=wt_path,
+                    env=self._isolated_git_env(),
+                    check=False,
+                    capture_output=True,
+                ),
+            ),
+            (
+                "tail worktreeConfig pushurl drift with local tracking",
+                True,
+                lambda _st: self._git(
+                    "config", "--worktree", "remote.origin.pushurl", str(other_origin), cwd=wt_path
+                ),
+                lambda: subprocess.run(
+                    ["git", "config", "--worktree", "--unset-all", "remote.origin.pushurl"],
+                    cwd=wt_path,
+                    env=self._isolated_git_env(),
+                    check=False,
+                    capture_output=True,
+                ),
+            ),
+        ):
+            with self.subTest(tail_mutation=label):
+                self.status_path.write_text(board_text, encoding="utf-8")
+                st = copy.deepcopy(state)
+                wt_reads = [0]
+
+                def origin_then_tail_mutate(
+                    place: Path,
+                    _wt_reads: list[int] = wt_reads,
+                    _mutate_fn=mutate_fn,
+                    _with_tracking: bool = with_tracking,
+                    _st: dict[str, Any] = st,
+                    **kw: Any,
+                ):
+                    res = real_origin_urls(place, **kw)
+                    if Path(place).resolve() == wt_path.resolve():
+                        _wt_reads[0] += 1
+                        if _wt_reads[0] == 2:
+                            if _with_tracking:
+                                self._git(
+                                    "update-ref",
+                                    f"refs/remotes/origin/{branch}",
+                                    head_sha,
+                                    cwd=wt_path,
+                                )
+                            _mutate_fn(_st)
+                    return res
+
+                try:
+                    with mock.patch.object(
+                        dispatch_engine, "_origin_remote_urls", side_effect=origin_then_tail_mutate
+                    ):
+                        self._reality_round(st)
+                    self.assertGreaterEqual(wt_reads[0], 2)
+                    self.assertEqual(self.task_record(task_id)["next"], warning)
+                finally:
+                    restore_fn()
+                    subprocess.run(
+                        ["git", "update-ref", "-d", f"refs/remotes/origin/{branch}"],
+                        cwd=wt_path,
+                        env=self._isolated_git_env(),
+                        check=False,
+                        capture_output=True,
+                    )
 
         def recreate_same_path(_st: dict[str, Any]) -> None:
             shutil.move(str(wt_path), str(moved_away))
@@ -7276,6 +7562,163 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
         self._terminate_tracked_worker(ctx["pid"], ctx["child_pid"], timeout=5.0)
         self._assert_no_checkout_leakage()
+
+    def test_partial_recheck_timeout_preserves_independent_open_pr_branch_repair_and_denies_unproven_exemption(
+        self,
+    ) -> None:
+        note_b = "Card B working towards first push"
+        note_u = "Card U stays unpublished"
+        ctx_b = self.launch_first_dispatch_before_first_push("T-PARTIAL-B", progress_note=note_b)
+        ctx_u = self.launch_first_dispatch_before_first_push(
+            "T-PARTIAL-U", progress_note=note_u, state=copy.deepcopy(ctx_b["state"])
+        )
+        task_b, branch_b, wt_b = ctx_b["task_id"], ctx_b["branch"], ctx_b["worktree_path"]
+        task_u, state = ctx_u["task_id"], ctx_u["state"]
+        warning_b = self._exact_missing_branch_warning(task_b)
+        review_id = "T-PARTIAL-A-REVIEW"
+        in_prog_id = "T-PARTIAL-A2-IP"
+        old_review_branch = "task/T-PARTIAL-OLD"
+        new_review_branch = "task/T-PARTIAL-NEW"
+        old_ip_branch = "task/T-PARTIAL-IP-OLD"
+        new_ip_branch = "task/T-PARTIAL-IP-NEW"
+        self._seed_tasks(
+            self._make_task(
+                review_id,
+                status="review",
+                branch=old_review_branch,
+                pr_number=77,
+                next="Awaiting review",
+            ),
+            self._make_task(
+                in_prog_id,
+                status="in_progress",
+                branch=old_ip_branch,
+                pr_number=78,
+                next="Has open PR on new branch",
+            ),
+        )
+        board_text = self.status_path.read_text(encoding="utf-8")
+        real_lists = dispatch_engine._remote_branch_names
+        real_activity = dispatch_engine._branch_activity
+        real_reconcile_tasks = task_reality.reconcile_tasks
+        clone_b = self.tmp_path / "partial-timeout-clone"
+        self._git("clone", self.origin_path, clone_b, cwd=self.tmp_path)
+
+        def pr_stub(pr_number: int, _repo: str):
+            if pr_number == 77:
+                return {"number": 77, "state": "OPEN", "merged": False, "headRefName": new_review_branch}
+            if pr_number == 78:
+                return {"number": 78, "state": "OPEN", "merged": False, "headRefName": new_ip_branch}
+            return None
+
+        def run_with_probe_spy(st: dict[str, Any]) -> dict[str, dict[str, Any]]:
+            captured: dict[str, dict[str, Any]] = {}
+
+            def spy_reconcile_tasks(tasks, *, probe):
+                def wrapped_probe(task):
+                    res = probe(task)
+                    captured[str(task["id"])] = res
+                    return res
+
+                return real_reconcile_tasks(tasks, probe=wrapped_probe)
+
+            with (
+                mock.patch.object(dispatch_engine, "_pull_request_record", side_effect=pr_stub),
+                mock.patch.object(task_reality, "reconcile_tasks", side_effect=spy_reconcile_tasks),
+            ):
+                self._reality_round(st)
+            return captured
+
+        try:
+            # 1. List 2 timeout: review card A still repairs branch from healthy OPEN PR;
+            # B gets no unpublished exemption and branch_exists=None.
+            with self.subTest(timeout_stage="list2"):
+                self.status_path.write_text(board_text, encoding="utf-8")
+                self.activity = "complete"
+                st = copy.deepcopy(state)
+                with mock.patch.object(
+                    dispatch_engine, "_remote_branch_names", side_effect=[{"dev"}, None]
+                ) as lists_mock:
+                    captured = run_with_probe_spy(st)
+                self.assertEqual(lists_mock.call_count, 2)
+                self.assertEqual(self.task_record(review_id)["branch"], new_review_branch)
+                self.assertIs(captured[task_b]["unpublished_initial_execution"], False)
+                self.assertIsNone(captured[task_b]["branch_exists"])
+                self.assertEqual(self.task_record(task_b)["next"], note_b)
+
+            # 2. List 3 timeout: BOTH review card A AND delivered/PR in_progress card A2
+            # still repair branch from their healthy OPEN PRs; B gets no exemption.
+            with self.subTest(timeout_stage="list3"):
+                self.status_path.write_text(board_text, encoding="utf-8")
+                self.activity = "unreadable"
+                st = copy.deepcopy(state)
+                with mock.patch.object(
+                    dispatch_engine, "_remote_branch_names", side_effect=[{"dev"}, {"dev"}, None]
+                ) as lists_mock:
+                    captured = run_with_probe_spy(st)
+                self.assertEqual(lists_mock.call_count, 3)
+                self.assertEqual(self.task_record(review_id)["branch"], new_review_branch)
+                self.assertEqual(self.task_record(in_prog_id)["branch"], new_ip_branch)
+                self.assertIs(captured[task_b]["unpublished_initial_execution"], False)
+                self.assertIsNone(captured[task_b]["branch_exists"])
+                self.assertEqual(self.task_record(task_b)["next"], note_b)
+
+            # 3. List 4 timeout: B had a same-second pre-List-3 create+delete (delayed
+            # delete event hides deletion) triggering List 4 which times out; A and A2
+            # still repair from healthy OPEN PRs, B lacks proof and is NOT exempted
+            # (warns), while U stays unpublished and preserves its native note.
+            with self.subTest(timeout_stage="list4"):
+                self.status_path.write_text(board_text, encoding="utf-8")
+                self.origin_activity_path.unlink(missing_ok=True)
+                self.activity = "complete"
+                st = copy.deepcopy(state)
+                lists_seen = [0]
+                repo_act_seen = [0]
+
+                def lists_4_timeout(*args: Any):
+                    lists_seen[0] += 1
+                    if lists_seen[0] == 3:
+                        self._git("push", "origin", f"HEAD:refs/heads/{branch_b}", cwd=wt_b)
+                        self._git("push", "origin", f":refs/heads/{branch_b}", cwd=clone_b)
+                    if lists_seen[0] == 4:
+                        return None
+                    return real_lists(*args)
+
+                def activity_hide_del(repository: str, deadline: float, branch: str = ""):
+                    if not branch:
+                        repo_act_seen[0] += 1
+                    updates = real_activity(repository, deadline, branch)
+                    if not branch and repo_act_seen[0] == 2 and updates is not None:
+                        return [
+                            u
+                            for u in updates
+                            if not (
+                                u.get("ref") == f"refs/heads/{branch_b}"
+                                and u.get("activity_type") == "branch_deletion"
+                            )
+                        ]
+                    return updates
+
+                with (
+                    mock.patch.object(dispatch_engine, "_remote_branch_names", side_effect=lists_4_timeout),
+                    mock.patch.object(dispatch_engine, "_branch_activity", side_effect=activity_hide_del),
+                ):
+                    captured = run_with_probe_spy(st)
+                self.assertEqual(lists_seen[0], 4)
+                self.assertEqual(self.task_record(review_id)["branch"], new_review_branch)
+                self.assertEqual(self.task_record(in_prog_id)["branch"], new_ip_branch)
+                self.assertIs(captured[task_b]["unpublished_initial_execution"], False)
+                self.assertIs(captured[task_b]["branch_exists"], False)
+                self.assertEqual(self.task_record(task_b)["next"], warning_b)
+                self.assertEqual(self.task_record(task_u)["next"], note_u)
+                self.assertIn(
+                    runtime_state.REMOTE_BRANCH_OBSERVED_FIELD,
+                    st["worker_worktrees"]["leases"][task_b],
+                )
+        finally:
+            self._terminate_tracked_worker(ctx_u["pid"], ctx_u["child_pid"], timeout=5.0)
+            self._terminate_tracked_worker(ctx_b["pid"], ctx_b["child_pid"], timeout=5.0)
+            self._assert_no_checkout_leakage()
 
     def test_live_pid_same_path_worktree_recreation_refuses_first_push_exemption(self) -> None:
         note = "Original checkout before replacement"

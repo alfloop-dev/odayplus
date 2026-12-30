@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import threading
 import time
 from collections.abc import Iterable
@@ -1088,6 +1089,25 @@ def _load_event_queue_bounded(
 
 
 @_entrypoint
+def _origin_config_stat_signature(
+    common_dir: Path, admin_dir: Path
+) -> tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None] | None:
+    """Stat signature for ``config`` and ``config.worktree``, or None on unexpected error."""
+    sig: list[tuple[int, int, int, int] | None] = []
+    for cfg_path in (common_dir / "config", admin_dir / "config.worktree"):
+        try:
+            st = cfg_path.lstat()
+        except FileNotFoundError:
+            sig.append(None)
+            continue
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        sig.append((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size))
+    return (sig[0], sig[1])
+
+
 def _inspect_initial_execution(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -1350,25 +1370,19 @@ def _inspect_initial_execution(
     # can be removed later, so a poll that saw the branch says so on the lease.
     if lease.get(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD):
         return None, False
-    local_published = _local_origin_publication_trace(
-        checkout, branch, env=no_net_env, deadline=deadline
+    # Run potentially blocking canonical origin verification (including
+    # worktreeConfig) on this exact checkout BEFORE reading local_published or
+    # symbolic HEAD, so a push to another repository or a tail drift can never
+    # let a stale proof or local_published mask a missing branch.
+    check_origin = origin_root is not None and expected_repo_slug is not None
+    config_sig = (
+        _origin_config_stat_signature(common_dir, proof.registration.admin)
+        if check_origin
+        else None
     )
-    if local_published is None:
-        return None, False
-    head_rc, head_ref = worker_workspace._git_output(
-        checkout,
-        "symbolic-ref",
-        "--quiet",
-        "HEAD",
-        env=no_net_env,
-        timeout=worker_workspace._remaining_timeout(deadline),
-    )
-    if head_rc != 0 or head_ref != f"refs/heads/{branch}":
-        return None, False
-    # Re-verify canonical origin fetch/push URLs (including worktreeConfig) on
-    # this exact checkout BEFORE trusting either local_published or unpublished
-    # proof, so a push to another repository can never mask a missing branch.
-    if origin_root is not None and expected_repo_slug is not None:
+    if check_origin:
+        if config_sig is None:
+            return None, False
         recheck_cache = dict(verified_place_cache or {})
         recheck_cache.pop((checkout, protected_paths), None)
         if (
@@ -1384,12 +1398,73 @@ def _inspect_initial_execution(
             != expected_repo_slug.strip()
         ):
             return None, False
+    local_published = _local_origin_publication_trace(
+        checkout, branch, env=no_net_env, deadline=deadline
+    )
+    if local_published is None:
+        return None, False
+    head_rc, head_ref = worker_workspace._git_output(
+        checkout,
+        "symbolic-ref",
+        "--quiet",
+        "HEAD",
+        env=no_net_env,
+        timeout=worker_workspace._remaining_timeout(deadline),
+    )
+    if (
+        head_rc != 0
+        or head_ref != f"refs/heads/{branch}"
+        or worker_workspace._git_output(
+            checkout,
+            "merge-base",
+            "--is-ancestor",
+            launch_head,
+            "HEAD",
+            env=no_net_env,
+            timeout=worker_workspace._remaining_timeout(deadline),
+        )[0]
+        != 0
+    ):
+        return None, False
+    if check_origin:
+        config_sig_after = _origin_config_stat_signature(common_dir, proof.registration.admin)
+        if config_sig_after is None:
+            return None, False
+        if config_sig_after != config_sig:
+            recheck_cache = dict(verified_place_cache or {})
+            recheck_cache.pop((checkout, protected_paths), None)
+            if (
+                _verified_github_history_repository(
+                    origin_root,
+                    binding,
+                    expected_repo_slug,
+                    checkout_path=checkout,
+                    protected_paths=protected_paths,
+                    deadline=deadline,
+                    verified_place_cache=recheck_cache,
+                )
+                != expected_repo_slug.strip()
+            ):
+                return None, False
+            config_sig = _origin_config_stat_signature(common_dir, proof.registration.admin)
+            if config_sig is None:
+                return None, False
+            head_rc, head_ref = worker_workspace._git_output(
+                checkout,
+                "symbolic-ref",
+                "--quiet",
+                "HEAD",
+                env=no_net_env,
+                timeout=worker_workspace._remaining_timeout(deadline),
+            )
+            if head_rc != 0 or head_ref != f"refs/heads/{branch}":
+                return None, False
     # After ALL potentially blocking checkout, origin, worktree, and Git reads
     # complete, re-verify deadline, dispatch identity (owner, reviewer, deps,
-    # provider policy, branch head, and only owner status promotion), filesystem
-    # checkout/admin registration handles (no subprocesses), liveness, dual
-    # leases, allocation, branch, and delivery before returning either
-    # local_published or proof.
+    # provider policy, branch head, and only owner status promotion),
+    # bidirectional checkout/admin registration links and HEAD (no subprocesses),
+    # origin config signature, liveness, dual leases, allocation, branch, and
+    # delivery before returning either local_published or proof.
     if deadline is not None and time.monotonic() >= deadline:
         return None, False
     observed = {**task, _OBSERVED_BRANCH_HEAD: None}
@@ -1398,18 +1473,15 @@ def _inspect_initial_execution(
         config, event, observed, observed_map
     ):
         return None, False
-    try:
-        if (
-            raw_lease_path.is_symlink()
-            or raw_lease_path.resolve() != checkout
-            or checkout.lstat().st_ino != proof.registration.checkout_inode
-        ):
-            return None, False
-    except (OSError, RuntimeError, ValueError):
+    if not worker_workspace._verify_proven_registration_binding(
+        proof.registration,
+        raw_lease_path,
+        expected_branch=branch,
+        protected_paths=protected_paths,
+    ):
         return None, False
-    with worker_workspace._registration_handle(proof.registration) as reg_handle:
-        if reg_handle is None:
-            return None, False
+    if check_origin and _origin_config_stat_signature(common_dir, proof.registration.admin) != config_sig:
+        return None, False
     if not _is_live_leased_initial_holder(
         config,
         state,
@@ -1479,8 +1551,9 @@ def reconcile_task_reality(
     list_end = started + budget * 0.66
     history_end = started + budget * 0.80
     recheck_list_end = started + budget * 0.88
-    post_history_end = started + budget * 0.93
-    confirm_list_end = started + budget * 0.97
+    post_history_end = started + budget * 0.92
+    confirm_list_end = started + budget * 0.95
+    post_confirm_history_end = started + budget * 0.98
     overall_deadline = started + budget
 
     from common import ROOT as _root
@@ -1694,17 +1767,62 @@ def reconcile_task_reality(
         else {}
     )
     observed_on_remote: set[str] = set(remote_branches)
-    latest_branches: set[str] | None = remote_branches
+    latest_complete_branches: set[str] = remote_branches
+    may_be_pushing_ids: set[str] = {str(task[task_id_field]) for task in may_be_pushing}
+    recheck_timed_out_ids: set[str] = set()
+    any_later_list_timed_out = False
+    list2_succeeded = not may_be_pushing
     if may_be_pushing:
-        latest_branches = _remote_branch_names(list_end - time.monotonic())
-        if latest_branches is not None:
-            observed_on_remote.update(latest_branches)
+        list2_branches = _remote_branch_names(list_end - time.monotonic())
+        if list2_branches is not None:
+            list2_succeeded = True
+            latest_complete_branches = list2_branches
+            observed_on_remote.update(list2_branches)
+        else:
+            any_later_list_timed_out = True
+            recheck_timed_out_ids.update(may_be_pushing_ids)
     ever_published: dict[str, bool | None] = {}
     unpublished: set[str] = set()
-    post_list3_history_candidates: set[str] = set()
+    post_list_history_candidates: set[str] = set()
     verified_history_tasks: set[str] = set()
     verified_place_cache: dict[tuple[Path, tuple[str, ...]], bool] = {}
-    if latest_branches is not None and first_executions:
+
+    def _reconfirm_unpublished_after_list(
+        candidates: list[dict[str, Any]],
+        *,
+        list_started_at: datetime,
+        list_finished_at: datetime,
+        history_deadline: float,
+        allow_confirm_list: bool,
+    ) -> dict[str, datetime]:
+        recent_after = _branch_activity(str(this_repo), history_deadline)
+        if recent_after is None:
+            return {}
+        after_refs = {
+            update["ref"]
+            for update in recent_after
+            if isinstance(update.get("ref"), str)
+        }
+        list_floor = list_started_at.replace(microsecond=0)
+        live_after_list: dict[str, datetime] = {}
+        for task in candidates:
+            task_id = str(task[task_id_field])
+            branch = str(task["branch"])
+            target_ref = f"refs/heads/{branch}"
+            since = first_executions[task_id][1]
+            if target_ref in after_refs:
+                ever_published[branch] = True
+                newest_ts = _latest_live_branch_activity_time(recent_after, target_ref)
+                if allow_confirm_list:
+                    if newest_ts is not None and newest_ts >= list_floor:
+                        live_after_list[task_id] = newest_ts
+                elif newest_ts is not None and newest_ts > list_finished_at:
+                    post_list_history_candidates.add(task_id)
+            elif _history_covers_since(recent_after, since):
+                unpublished.add(task_id)
+        return live_after_list
+
+    if list2_succeeded and first_executions:
         # Read history only for live first executions still absent from the
         # second branch list whose local roots and leased checkout origin URLs
         # are positively bound to the same GitHub repository; a branch already
@@ -1753,7 +1871,7 @@ def reconcile_task_reality(
                 == first_executions[str(task[task_id_field])]
             }
             if any(
-                task_id not in unpublished and branch not in latest_branches
+                task_id not in unpublished and branch not in latest_complete_branches
                 for task_id, branch in branches.items()
             ):
                 # A third branch list invalidates earlier "unpublished" verdicts:
@@ -1763,11 +1881,14 @@ def reconcile_task_reality(
                 pre_list3_unpublished = unpublished
                 unpublished = set()
                 list3_started_at = datetime.now(UTC)
-                latest_branches = _remote_branch_names(recheck_list_end - time.monotonic())
+                list3_branches = _remote_branch_names(recheck_list_end - time.monotonic())
                 list3_finished_at = datetime.now(UTC)
-                list3_floor = list3_started_at.replace(microsecond=0)
-                if latest_branches is not None:
-                    observed_on_remote.update(latest_branches)
+                if list3_branches is None:
+                    any_later_list_timed_out = True
+                    recheck_timed_out_ids.update(first_executions.keys())
+                else:
+                    latest_complete_branches = list3_branches
+                    observed_on_remote.update(list3_branches)
                     candidates_to_reconfirm = [
                         task
                         for task in may_be_pushing
@@ -1776,57 +1897,72 @@ def reconcile_task_reality(
                         and str(task["branch"]) not in observed_on_remote
                     ]
                     if candidates_to_reconfirm:
-                        recent_after = _branch_activity(str(this_repo), post_history_end)
-                        if recent_after is not None:
-                            after_refs = {
-                                update["ref"]
-                                for update in recent_after
-                                if isinstance(update.get("ref"), str)
-                            }
-                            live_after_list3: dict[str, datetime] = {}
-                            for task in candidates_to_reconfirm:
-                                task_id = str(task[task_id_field])
-                                branch = str(task["branch"])
-                                target_ref = f"refs/heads/{branch}"
-                                since = first_executions[task_id][1]
-                                if target_ref in after_refs:
-                                    ever_published[branch] = True
-                                    newest_ts = _latest_live_branch_activity_time(
-                                        recent_after,
-                                        target_ref,
+                        live_after_list3 = _reconfirm_unpublished_after_list(
+                            candidates_to_reconfirm,
+                            list_started_at=list3_started_at,
+                            list_finished_at=list3_finished_at,
+                            history_deadline=post_history_end,
+                            allow_confirm_list=True,
+                        )
+                        if live_after_list3:
+                            # Activity timestamps have 1-second resolution and
+                            # deletion events can lag creation. Re-read refs
+                            # once inside our shared deadline to distinguish a
+                            # real post-List-3 push from a pre-List-3
+                            # create+delete, then re-confirm any still-absent
+                            # unpublished verdicts against List 4's window so a
+                            # card cannot reuse an older unpublished proof.
+                            list4_started_at = datetime.now(UTC)
+                            confirmed_branches = _remote_branch_names(
+                                confirm_list_end - time.monotonic()
+                            )
+                            list4_finished_at = datetime.now(UTC)
+                            if confirmed_branches is not None:
+                                latest_complete_branches = confirmed_branches
+                                observed_on_remote.update(confirmed_branches)
+                                pre_list4_unpublished = [
+                                    task
+                                    for task in may_be_pushing
+                                    if str(task[task_id_field]) in unpublished
+                                    and str(task[task_id_field]) in verified_history_tasks
+                                    and str(task["branch"]) not in observed_on_remote
+                                ]
+                                unpublished = set()
+                                if pre_list4_unpublished:
+                                    _reconfirm_unpublished_after_list(
+                                        pre_list4_unpublished,
+                                        list_started_at=list4_started_at,
+                                        list_finished_at=list4_finished_at,
+                                        history_deadline=post_confirm_history_end,
+                                        allow_confirm_list=False,
                                     )
-                                    if newest_ts is not None and newest_ts >= list3_floor:
-                                        live_after_list3[task_id] = newest_ts
-                                elif _history_covers_since(recent_after, since):
-                                    unpublished.add(task_id)
-                            if live_after_list3:
-                                # Activity timestamps have 1-second resolution and
-                                # deletion events can lag creation. Re-read refs
-                                # once inside our shared deadline to distinguish a
-                                # real post-List-3 push from a pre-List-3
-                                # create+delete; only if that read fails do we
-                                # fall back to events strictly after List 3 ended.
-                                confirmed_branches = _remote_branch_names(
-                                    confirm_list_end - time.monotonic()
-                                )
-                                if confirmed_branches is not None:
-                                    latest_branches = confirmed_branches
-                                    observed_on_remote.update(confirmed_branches)
-                                else:
-                                    for task_id, newest_ts in live_after_list3.items():
-                                        if newest_ts > list3_finished_at:
-                                            post_list3_history_candidates.add(task_id)
+                            else:
+                                any_later_list_timed_out = True
+                                for task_id, newest_ts in live_after_list3.items():
+                                    if newest_ts > list3_finished_at:
+                                        post_list_history_candidates.add(task_id)
 
     def probe(task: dict[str, Any]) -> dict[str, Any]:
         task_id = str(task[task_id_field])
         branch = str(task.get("branch") or "")
-        # Every card in this round uses the latest trusted complete branch list.
-        branch_exists: bool | None = None if latest_branches is None else (branch in latest_branches)
+        # Every card uses the latest trusted complete branch list; a recheck
+        # timeout only withdraws conclusions that depended on that recheck,
+        # never erasing deterministic repairs on independent cards.
+        if task_id in recheck_timed_out_ids:
+            branch_exists: bool | None = None
+        elif branch in observed_on_remote and any_later_list_timed_out:
+            branch_exists = None
+        else:
+            branch_exists = branch in latest_complete_branches
         # Reading all that took time, in which the run may have ended, lost its
         # lease, or pushed: what excuses a missing branch has to hold now, and
         # a newly detected local push trace must not overwrite next from a stale list.
         still_unpublished = False
-        if task_id in unpublished and latest_branches is not None and branch not in observed_on_remote:
+        if (
+            task_id in unpublished
+            and task_id not in recheck_timed_out_ids
+            and branch not in observed_on_remote
+        ):
             final_proof, local_published = None, False
             with contextlib.suppress(Exception):
                 if (
@@ -1853,14 +1989,14 @@ def reconcile_task_reality(
             elif local_published:
                 branch_exists = None
         elif (
-            task_id in post_list3_history_candidates
-            and latest_branches is not None
+            task_id in post_list_history_candidates
+            and task_id not in recheck_timed_out_ids
             and branch not in observed_on_remote
         ):
-            # Verified activity after History 1 reports a live creation/push
-            # for this branch (even with no tracking ref, e.g. push by URL or
-            # narrow fetch refspec); treat presence as unknown instead of
-            # overwriting native progress from the pre-push List 3.
+            # Verified activity after the latest confirmed branch list reports a
+            # live creation/push for this branch (even with no tracking ref, e.g.
+            # push by URL or narrow fetch refspec); treat presence as unknown
+            # instead of overwriting native progress from the earlier list.
             branch_exists = None
         seen_on_origin = branch in observed_on_remote
         seen_in_history = task_id in verified_history_tasks and ever_published.get(branch) is True

@@ -962,6 +962,50 @@ def _registration_handle(registration: _Registration) -> Iterator[int | None]:
         os.close(handle)
 
 
+def _verify_proven_registration_binding(
+    registration: _Registration,
+    raw_checkout_path: Path,
+    *,
+    expected_branch: str | None = None,
+    protected_paths: tuple[str, ...] = (),
+) -> bool:
+    """Re-verify bidirectional checkout/admin links and HEAD without running subprocesses."""
+    try:
+        if raw_checkout_path.is_symlink() or raw_checkout_path.resolve() != registration.checkout:
+            return False
+        checkout_fd = os.open(registration.checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if os.fstat(checkout_fd).st_ino != registration.checkout_inode:
+                return False
+            link = registration.checkout / ".git"
+            if (
+                not stat.S_ISREG(link.lstat().st_mode)
+                or not is_safe_context_destination(registration.checkout, ".git")
+                or protected_git_source(link, protected_paths)
+            ):
+                return False
+            link_content = read_plain_git_file(".git", dir_fd=checkout_fd)
+        finally:
+            os.close(checkout_fd)
+        if git_link_target(registration.checkout, link_content).resolve() != registration.admin.resolve():
+            return False
+        with _registration_handle(registration) as reg_handle:
+            if reg_handle is None:
+                return False
+            back = git_registration_target(
+                registration.admin, read_plain_git_file("gitdir", dir_fd=reg_handle)
+            )
+            if back.name != ".git" or back.parent.resolve() != registration.checkout:
+                return False
+            if expected_branch is not None:
+                head_value = read_plain_git_file("HEAD", dir_fd=reg_handle).decode("utf-8").strip()
+                if head_value not in {f"ref: refs/heads/{expected_branch}", "ref: refs/heads/.invalid"}:
+                    return False
+        return True
+    except (OSError, RuntimeError, UnicodeDecodeError, ValueError):
+        return False
+
+
 def _lock_reason(handle: int) -> str | None:
     """The lock reason in the registration directory ``handle``; None when unlocked."""
     try:
