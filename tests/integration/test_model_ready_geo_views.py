@@ -5917,6 +5917,478 @@ FROM materialized
 """
 
 
+def _legacy_heatzone_training_view_oracle_sql(
+    view_name: str = "model_ready.heatzone_training_view_legacy_oracle",
+) -> str:
+    """Pre-change origin/dev (1159b5cd) heatzone_training_view SQL as a test-only oracle."""
+    return f"""
+CREATE OR REPLACE VIEW {view_name} AS
+WITH authoritative_order_days AS (
+    SELECT tenant.tenant_id, day.partition_date, day.run_ids
+    FROM model_ready.geographic_order_utc_days AS day
+    CROSS JOIN (
+        SELECT DISTINCT tenant_id
+        FROM core.stores
+    ) AS tenant
+),
+store_source AS (
+    SELECT
+        store.tenant_id,
+        store.store_id,
+        store.opened_on,
+        identity_source.source_snapshot_ids,
+        identity_source.identity_relation_count,
+        identity_source.lineage_complete
+    FROM core.stores AS store
+    LEFT JOIN LATERAL (
+        SELECT
+            array_agg(
+                DISTINCT lineage.source_snapshot_id::text
+                ORDER BY lineage.source_snapshot_id::text
+            ) AS source_snapshot_ids,
+            count(DISTINCT lineage.canonical_table) AS identity_relation_count,
+            (
+                count(DISTINCT lineage.canonical_table) = 1
+                AND bool_and(
+                    ingestion.status = 'SUCCEEDED'
+                    AND ingestion.finished_at IS NOT NULL
+                )
+            ) AS lineage_complete
+        FROM data_plane.canonical_lineage AS lineage
+        INNER JOIN data_plane.ingestion_runs AS ingestion
+            ON ingestion.run_id = lineage.run_id
+        WHERE lineage.tenant_id = store.tenant_id
+          AND lineage.canonical_table = 'core.stores'
+          AND lineage.canonical_id = store.store_id
+    ) AS identity_source ON TRUE
+    WHERE store.opened_on IS NOT NULL
+),
+transaction_source AS (
+    SELECT
+        store.tenant_id,
+        txn.transaction_id,
+        txn.store_id,
+        txn.event_time,
+        txn.observation_time,
+        txn.ingested_at,
+        txn.net_amount,
+        geography.h3_res_9 AS h3_index,
+        source.source_snapshot_ids,
+        source.lineage_complete,
+        -- Point-in-time availability is source time (when the order happened
+        -- and was observed at the source, under the as-of store geography),
+        -- never platform ingestion/projection time, so backfilled history is
+        -- admitted exactly like history loaded as it happened.
+        greatest(
+            txn.event_time,
+            txn.observation_time,
+            geography.valid_from
+        ) AS source_available_at
+    FROM core.transactions AS txn
+    INNER JOIN core.stores AS store
+        ON store.store_id = txn.store_id
+    INNER JOIN data_plane.transaction_authority AS authority
+        ON authority.transaction_id = txn.transaction_id
+       AND authority.source_kind = 'orders'
+    INNER JOIN LATERAL (
+        SELECT
+            place.source_snapshot_id,
+            place.run_id,
+            place.h3_res_9,
+            place.valid_from
+        FROM data_plane.place_geography AS place
+        WHERE place.tenant_id = store.tenant_id
+          AND place.store_id = store.store_id
+          AND place.valid_from <= txn.event_time
+        ORDER BY place.valid_from DESC, place.observed_at DESC
+        LIMIT 1
+    ) AS geography ON TRUE
+    INNER JOIN data_plane.ingestion_runs AS geography_run
+        ON geography_run.run_id = geography.run_id
+    LEFT JOIN LATERAL (
+        SELECT
+            array_append(
+                array_agg(
+                    DISTINCT lineage.source_snapshot_id::text
+                    ORDER BY lineage.source_snapshot_id::text
+                ),
+                geography.source_snapshot_id::text
+            ) AS source_snapshot_ids,
+            (
+                count(DISTINCT lineage.canonical_table) = 2
+                AND bool_and(
+                    (
+                        (ingestion.status = 'SUCCEEDED'
+                         AND ingestion.finished_at IS NOT NULL)
+                        -- Orders projected by a run that never succeeded count
+                        -- only once the shared settlement relation admits it.
+                        OR (ingestion.source_kind = 'orders'
+                            AND ingestion.status <> 'SUCCEEDED'
+                            AND ingestion.run_id IN (
+                                SELECT run_id FROM model_ready.order_run_settlements
+                            ))
+                    )
+                    AND (
+                        lineage.canonical_table <> 'core.transactions'
+                        OR (
+                            lineage.projected_at >= txn.observation_time
+                            AND txn.observation_time >= txn.event_time
+                            AND txn.ingested_at >= txn.observation_time
+                        )
+                    )
+                )
+                AND geography_run.status = 'SUCCEEDED'
+                AND geography_run.finished_at IS NOT NULL
+            ) AS lineage_complete
+        FROM data_plane.canonical_lineage AS lineage
+        INNER JOIN data_plane.ingestion_runs AS ingestion
+            ON ingestion.run_id = lineage.run_id
+        WHERE lineage.tenant_id = store.tenant_id
+          AND (
+                (
+                    lineage.canonical_table = 'core.transactions'
+                    AND lineage.canonical_id = txn.transaction_id
+                )
+                OR
+                (
+                    lineage.canonical_table = 'core.stores'
+                    AND lineage.canonical_id = store.store_id
+                )
+          )
+    ) AS source ON TRUE
+    WHERE txn.transaction_status = 'succeeded'
+      AND txn.currency = 'TWD'
+      AND geography.h3_res_9 IS NOT NULL
+),
+transaction_snapshot_source AS (
+    SELECT
+        source_txn.tenant_id,
+        source_txn.transaction_id,
+        source_txn.store_id,
+        source_txn.event_time,
+        source_txn.h3_index,
+        snapshot_id
+    FROM transaction_source AS source_txn
+    CROSS JOIN LATERAL unnest(
+        coalesce(source_txn.source_snapshot_ids, ARRAY[]::text[])
+    ) AS snapshot_id
+),
+cell_origin AS (
+    SELECT
+        store_source.tenant_id,
+        geography.h3_res_9 AS h3_index,
+        day.partition_date AS origin_date,
+        day.partition_date::timestamp AT TIME ZONE 'UTC'
+            AS feature_cutoff_time,
+        min(geography.city) AS admin_city,
+        min(geography.district) AS admin_district,
+        avg(geography.latitude)::double precision AS cell_latitude,
+        avg(geography.longitude)::double precision AS cell_longitude,
+        avg(geography.geocode_confidence)::double precision
+            AS average_geocode_confidence,
+        count(DISTINCT store_source.store_id)::integer
+            AS prior_opened_store_count,
+        bool_and(
+            store_source.identity_relation_count = 1
+            AND store_source.lineage_complete
+            AND geography_run.status = 'SUCCEEDED'
+            AND geography_run.finished_at IS NOT NULL
+            AND geography.valid_from <
+                day.partition_date::timestamp AT TIME ZONE 'UTC'
+        ) AS identity_lineage_complete,
+        -- Each opened store's identity exists at the source from its as-of
+        -- place geography valid_from (the source place createdAt).
+        max(geography.valid_from) AS identity_available_at,
+        array_agg(
+            DISTINCT snapshot_id
+            ORDER BY snapshot_id
+        ) AS identity_snapshot_ids
+    FROM authoritative_order_days AS day
+    INNER JOIN store_source
+        ON store_source.tenant_id = day.tenant_id
+       AND store_source.opened_on < day.partition_date
+    INNER JOIN LATERAL (
+        SELECT
+            place.source_snapshot_id,
+            place.run_id,
+            place.h3_res_9,
+            place.city,
+            place.district,
+            place.latitude,
+            place.longitude,
+            place.geocode_confidence,
+            place.valid_from
+        FROM data_plane.place_geography AS place
+        WHERE place.tenant_id = store_source.tenant_id
+          AND place.store_id = store_source.store_id
+          AND place.valid_from <=
+                day.partition_date::timestamp AT TIME ZONE 'UTC'
+        ORDER BY place.valid_from DESC, place.observed_at DESC
+        LIMIT 1
+    ) AS geography ON TRUE
+    INNER JOIN data_plane.ingestion_runs AS geography_run
+        ON geography_run.run_id = geography.run_id
+    CROSS JOIN LATERAL unnest(
+        array_append(
+            coalesce(store_source.source_snapshot_ids, ARRAY[]::text[]),
+            geography.source_snapshot_id::text
+        )
+    ) AS snapshot_id
+    WHERE geography.h3_res_9 IS NOT NULL
+    GROUP BY
+        store_source.tenant_id,
+        geography.h3_res_9,
+        day.partition_date
+),
+evaluated AS (
+    SELECT
+        origin.*,
+        prior.prior_28d_cell_net_revenue,
+        prior.prior_90d_cell_net_revenue,
+        prior.prior_28d_transaction_count,
+        prior.prior_90d_transaction_count,
+        prior.prior_90d_transaction_days,
+        prior_snapshots.source_snapshot_ids AS prior_snapshot_ids,
+        prior.lineage_complete AS prior_lineage_complete,
+        prior.source_available_at AS prior_available_at,
+        label.realized_28d_cell_net_revenue,
+        label.label_transaction_count,
+        label_snapshots.source_snapshot_ids AS label_snapshot_ids,
+        label.lineage_complete AS label_lineage_complete,
+        label.source_available_at AS label_available_at,
+        prior_coverage.covered_days AS prior_covered_days,
+        prior_coverage.run_ids AS prior_run_ids,
+        prior_coverage.source_available_at AS prior_run_available_at,
+        label_coverage.covered_days AS label_covered_days,
+        label_coverage.run_ids AS label_run_ids,
+        label_coverage.source_available_at AS label_run_available_at
+    FROM cell_origin AS origin
+    LEFT JOIN LATERAL (
+        SELECT
+            coalesce(
+                sum(source_txn.net_amount)
+                FILTER (
+                    WHERE source_txn.event_time >=
+                        origin.feature_cutoff_time - interval '29 days'
+                ),
+                0
+            )::double precision AS prior_28d_cell_net_revenue,
+            coalesce(sum(source_txn.net_amount), 0)::double precision
+                AS prior_90d_cell_net_revenue,
+            count(*)
+                FILTER (
+                    WHERE source_txn.event_time >=
+                        origin.feature_cutoff_time - interval '29 days'
+                )::bigint AS prior_28d_transaction_count,
+            count(*)::bigint AS prior_90d_transaction_count,
+            count(
+                DISTINCT (source_txn.event_time AT TIME ZONE 'UTC')::date
+            )::integer AS prior_90d_transaction_days,
+            (
+                count(*) > 0
+                AND bool_and(
+                    source_txn.lineage_complete
+                    AND source_txn.source_available_at <
+                        origin.feature_cutoff_time
+                )
+            ) AS lineage_complete,
+            max(source_txn.source_available_at) AS source_available_at
+        FROM transaction_source AS source_txn
+        -- Shift the 90-day (and nested 28-day) prior windows to end at
+        -- cutoff - 1d so every prior day's closed_order_segments EOF can finish
+        -- strictly before feature_cutoff_time.
+        WHERE source_txn.tenant_id = origin.tenant_id
+          AND source_txn.h3_index = origin.h3_index
+          AND source_txn.event_time >=
+                origin.feature_cutoff_time - interval '91 days'
+          AND source_txn.event_time <
+                origin.feature_cutoff_time - interval '1 day'
+    ) AS prior ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT
+            array_agg(DISTINCT snapshot_id ORDER BY snapshot_id)
+                AS source_snapshot_ids
+        FROM transaction_snapshot_source AS snapshot
+        WHERE snapshot.tenant_id = origin.tenant_id
+          AND snapshot.h3_index = origin.h3_index
+          AND snapshot.event_time >=
+                origin.feature_cutoff_time - interval '91 days'
+          AND snapshot.event_time <
+                origin.feature_cutoff_time - interval '1 day'
+    ) AS prior_snapshots ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT
+            coalesce(sum(source_txn.net_amount), 0)::double precision
+                AS realized_28d_cell_net_revenue,
+            count(*)::bigint AS label_transaction_count,
+            (
+                count(*) = 0
+                OR bool_and(source_txn.lineage_complete)
+            ) AS lineage_complete,
+            max(source_txn.source_available_at) AS source_available_at
+        FROM transaction_source AS source_txn
+        WHERE source_txn.tenant_id = origin.tenant_id
+          AND source_txn.h3_index = origin.h3_index
+          AND source_txn.event_time >= origin.feature_cutoff_time
+          AND source_txn.event_time <
+                origin.feature_cutoff_time + interval '28 days'
+    ) AS label ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT
+            array_agg(DISTINCT snapshot_id ORDER BY snapshot_id)
+                AS source_snapshot_ids
+        FROM transaction_snapshot_source AS snapshot
+        WHERE snapshot.tenant_id = origin.tenant_id
+          AND snapshot.h3_index = origin.h3_index
+          AND snapshot.event_time >= origin.feature_cutoff_time
+          AND snapshot.event_time <
+                origin.feature_cutoff_time + interval '28 days'
+    ) AS label_snapshots ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT
+            count(DISTINCT day.partition_date)::integer AS covered_days,
+            array_agg(DISTINCT run_id ORDER BY run_id) AS run_ids,
+            -- A UTC order day is available at the source once it closes.
+            max((day.partition_date + 1)::timestamp AT TIME ZONE 'UTC')
+                AS source_available_at
+        FROM authoritative_order_days AS day
+        LEFT JOIN LATERAL unnest(day.run_ids) AS run_id ON TRUE
+        WHERE day.tenant_id = origin.tenant_id
+          AND day.partition_date >= origin.origin_date - 91
+          AND day.partition_date < origin.origin_date - 1
+    ) AS prior_coverage ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT
+            count(DISTINCT day.partition_date)::integer AS covered_days,
+            array_agg(DISTINCT run_id ORDER BY run_id) AS run_ids,
+            max((day.partition_date + 1)::timestamp AT TIME ZONE 'UTC')
+                AS source_available_at
+        FROM authoritative_order_days AS day
+        LEFT JOIN LATERAL unnest(day.run_ids) AS run_id ON TRUE
+        WHERE day.tenant_id = origin.tenant_id
+          AND day.partition_date >= origin.origin_date
+          AND day.partition_date < origin.origin_date + 28
+    ) AS label_coverage ON TRUE
+),
+materialized AS (
+    SELECT
+        evaluated.*,
+        greatest(
+            identity_available_at,
+            prior_available_at,
+            prior_run_available_at
+        ) AS feature_snapshot_time,
+        greatest(
+            feature_cutoff_time + interval '28 days',
+            label_available_at,
+            label_run_available_at
+        ) AS label_maturity_time,
+        provenance.source_snapshot_ids
+    FROM evaluated
+    LEFT JOIN LATERAL (
+        SELECT array_agg(DISTINCT snapshot_id ORDER BY snapshot_id)
+            AS source_snapshot_ids
+        FROM (
+            SELECT unnest(
+                coalesce(evaluated.identity_snapshot_ids, ARRAY[]::text[])
+            ) AS snapshot_id
+            UNION ALL
+            SELECT unnest(
+                coalesce(evaluated.prior_snapshot_ids, ARRAY[]::text[])
+            ) AS snapshot_id
+            UNION ALL
+            SELECT unnest(
+                coalesce(evaluated.label_snapshot_ids, ARRAY[]::text[])
+            ) AS snapshot_id
+        ) AS snapshots
+    ) AS provenance ON TRUE
+)
+SELECT
+    'heatzone_training_view'::text AS view_name,
+    'heatzone-training-view-v2'::text AS view_version,
+    concat(tenant_id::text, ':', h3_index, ':', origin_date::text) AS entity_id,
+    tenant_id,
+    h3_index,
+    9::integer AS h3_resolution,
+    origin_date,
+    feature_cutoff_time,
+    feature_snapshot_time,
+    feature_cutoff_time AS prediction_origin_time,
+    label_maturity_time,
+    identity_available_at AS feature_identity_available_at,
+    prior_available_at AS feature_transaction_available_at,
+    prior_run_available_at AS feature_partition_available_at,
+    28::integer AS label_horizon_days,
+    realized_28d_cell_net_revenue,
+    label_transaction_count,
+    cell_latitude,
+    cell_longitude,
+    average_geocode_confidence,
+    prior_opened_store_count,
+    prior_28d_cell_net_revenue,
+    prior_90d_cell_net_revenue,
+    prior_28d_transaction_count,
+    prior_90d_transaction_count,
+    prior_90d_transaction_days,
+    admin_city,
+    admin_district,
+    prior_run_ids AS feature_run_ids,
+    label_run_ids,
+    source_snapshot_ids,
+    CASE
+        WHEN identity_lineage_complete
+         AND prior_lineage_complete
+         AND label_lineage_complete
+         AND prior_covered_days = 90
+         AND label_covered_days = 28
+            THEN 1.0
+        ELSE 0.0
+    END::double precision AS data_quality_score,
+    CASE
+        WHEN average_geocode_confidence IS NOT NULL THEN least(average_geocode_confidence, 1.0)::double precision
+        ELSE NULL
+    END AS confidence,
+    (
+        h3_index IS NOT NULL
+        AND cell_latitude IS NOT NULL
+        AND cell_longitude IS NOT NULL
+        AND identity_lineage_complete
+        AND identity_available_at < feature_cutoff_time
+        AND prior_covered_days = 90
+        AND prior_lineage_complete
+        AND prior_available_at < feature_cutoff_time
+        AND prior_run_available_at < feature_cutoff_time
+        AND feature_snapshot_time < feature_cutoff_time
+        AND prior_90d_transaction_count > 0
+        AND label_covered_days = 28
+        AND label_lineage_complete
+        AND label_maturity_time <= CURRENT_TIMESTAMP
+        AND cardinality(source_snapshot_ids) > 0
+    ) AS is_training_eligible,
+    FALSE AS is_scoring_eligible,
+    CASE
+        WHEN h3_index IS NULL OR cell_latitude IS NULL OR cell_longitude IS NULL
+            THEN 'GEO_IDENTITY_MISSING'
+        WHEN NOT identity_lineage_complete
+          OR identity_available_at >= feature_cutoff_time
+            THEN 'IDENTITY_LINEAGE_NOT_POINT_IN_TIME'
+        WHEN prior_covered_days <> 90 THEN 'PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE'
+        WHEN NOT prior_lineage_complete
+          OR prior_available_at >= feature_cutoff_time
+          OR prior_run_available_at >= feature_cutoff_time
+          OR feature_snapshot_time >= feature_cutoff_time
+            THEN 'PRIOR_FEATURE_LINEAGE_NOT_POINT_IN_TIME'
+        WHEN prior_90d_transaction_count = 0 THEN 'PRIOR_CELL_HISTORY_MISSING'
+        WHEN label_covered_days <> 28 THEN 'LABEL_28D_PARTITION_COVERAGE_INCOMPLETE'
+        WHEN NOT label_lineage_complete THEN 'LABEL_LINEAGE_INCOMPLETE'
+        WHEN label_maturity_time > CURRENT_TIMESTAMP THEN 'LABEL_NOT_MATURE'
+        WHEN cardinality(source_snapshot_ids) = 0 THEN 'SOURCE_LINEAGE_MISSING'
+        ELSE NULL
+    END AS exclusion_reason
+FROM materialized
+"""
+
+
 def _install_sitescore_indexes(connection) -> None:
     """Apply production indexes relevant to candidate_site_view."""
     connection.execute(
@@ -6020,17 +6492,25 @@ def _fixed_clock(connection):
         assert connection.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0] == clock
 
 
-def _install_legacy_candidate_site_view(client) -> str:
-    """Put the b0c38536 view behind the official relation name and registry row."""
-    legacy_sql = _legacy_candidate_site_view_oracle_sql("model_ready.candidate_site_view")
+def _install_legacy_view(client, relation: str, legacy_sql: str) -> str:
+    """Put a pre-change view behind the official relation name and registry row."""
     legacy_sha = hashlib.sha256(legacy_sql.encode("utf-8")).hexdigest()
     client.execute(legacy_sql)
     client.execute(
-        "UPDATE model_ready.view_contracts SET installer_sha256 = ? "
-        "WHERE relation_name = 'model_ready.candidate_site_view'",
-        (legacy_sha,),
+        "UPDATE model_ready.view_contracts SET installer_sha256 = ? WHERE relation_name = ?",
+        (legacy_sha, relation),
     )
     return legacy_sha
+
+
+def _install_legacy_candidate_site_view(client) -> str:
+    relation = "model_ready.candidate_site_view"
+    return _install_legacy_view(client, relation, _legacy_candidate_site_view_oracle_sql(relation))
+
+
+def _install_legacy_heatzone_training_view(client) -> str:
+    relation = "model_ready.heatzone_training_view"
+    return _install_legacy_view(client, relation, _legacy_heatzone_training_view_oracle_sql(relation))
 
 
 def _run_instrumented_inventory(
@@ -6145,8 +6625,10 @@ def _seed_sitescore_benchmark_dataset(
     extra_store_lineage_per_store: int,
     include_edge_cases: bool,
     candidate_open_offset: int = 110,
+    cells_per_tenant: int = 16,
+    txn_day_stride: int = 1,
 ) -> dict[str, Any]:
-    """Seed an isolated multi-tenant, multi-day, high-duplicate-lineage SiteScore dataset."""
+    """Seed an isolated multi-tenant, multi-day, high-duplicate-lineage geo dataset."""
     place_run = _id("run:place:bench")
     total_stores = num_tenants * stores_per_tenant
     connection.execute(
@@ -6265,7 +6747,7 @@ def _seed_sitescore_benchmark_dataset(
                 # Realistic H3 res-9 spread (~5 stores per cell) so the 180s
                 # baseline timeout reproduces full-table LATERAL rescans
                 # without cramming 40 stores into a single hexagon.
-                h3 = f"89263064c{(s % 16):02x}ffff"
+                h3 = f"89263064c{(s % cells_per_tenant):02x}ffff"
 
             if include_edge_cases and t == 0 and s == 0:
                 opened = None
@@ -6354,7 +6836,7 @@ def _seed_sitescore_benchmark_dataset(
                 continue
 
             for k in range(txns_per_store):
-                d_off = k % num_days
+                d_off = (k * txn_day_stride) % num_days
                 day = start_day + timedelta(days=d_off)
                 if include_edge_cases and t == 0 and s == 1 and day < candidate_open:
                     day = candidate_open + timedelta(days=k % 60)
@@ -6435,6 +6917,8 @@ def _seed_sitescore_benchmark_dataset(
         "total_stores": total_stores,
         "num_days": num_days,
         "txns_per_store": txns_per_store,
+        "cells_per_tenant": cells_per_tenant,
+        "txn_day_stride": txn_day_stride,
         "total_txns": len(txn_rows),
         "extra_store_lineage_per_store": extra_store_lineage_per_store,
         "total_lineage_rows": len(lin_rows),
@@ -6890,11 +7374,517 @@ def test_candidate_site_view_empty_sets_match_legacy_oracle(intake_blank_db) -> 
         assert not populated_inv.ready
 
 
-def test_candidate_site_view_inventory_timeout_fails_closed_without_zeroing_counts(
-    intake_blank_db,
+# The point-in-time fixture has 181 order days and a store open before all of
+# them in the shared cell of each of three tenants. Tenant "a" then moves one
+# store on 2025-05-01 08:00, which adds a cell for the 59 days from 2025-05-02.
+HEATZONE_POINT_IN_TIME_ROWS = 3 * 181 + 59
+HEATZONE_SHARED_CTES = (
+    "transaction_source",
+    "transaction_segment",
+    "cell_segment_sales",
+    "cell_segment_snapshots",
+    "cell_segment_stores",
+    "opened_store_day",
+    "cell_origin",
+    "cell_facts",
+)
+
+
+def _seed_heatzone_edge_cases(connection, *, start_day: date, num_days: int) -> dict[str, Any]:
+    """Cells whose rows differ if a window, weight, tenant or proof is mishandled.
+
+    ``origin`` is a fully covered origin day. Its two tenants share every cell.
+    """
+    origin = start_day + timedelta(days=91)
+    cutoff = _at(origin, 0)
+    cells = {name: f"89263064e{index:02x}ffff" for index, name in enumerate(
+        ("bounds", "zero", "moved", "unopened", "late", "unproven", "nowhere")
+    )}
+    daily_runs = {
+        start_day + timedelta(days=offset): _id(
+            f"run:order:{(start_day + timedelta(days=offset)).isoformat()}"
+        )
+        for offset in range(num_days)
+    }
+    tick = timedelta(microseconds=1)
+    for scale, tenant in ((1, "0"), (1000, "1")):
+        def sell(store_id, name, event_time, amount, tenant=tenant, scale=scale):
+            return _insert_transaction(
+                connection,
+                tenant_id=_id(f"tenant:{tenant}"),
+                store_id=store_id,
+                name=f"hz:{tenant}:{name}",
+                event_time=event_time,
+                amount=amount * scale,
+                daily_runs=daily_runs,
+            )
+
+        def open_store(name, cell, opened_on, tenant=tenant):
+            return _insert_store(
+                connection, tenant=tenant, store=f"hz-{name}", opened_on=opened_on,
+                h3_index=cells[cell],
+            )[1]
+
+        early = start_day - timedelta(days=30)
+        # Both sides of every half-open bound, a refund and a zero amount.
+        bounds = open_store("bounds", "bounds", early)
+        for number, days in enumerate((-91, -29, -1, 0, 28)):
+            instant = cutoff + timedelta(days=days)
+            for side, event_time in (("before", instant - tick), ("at", instant)):
+                if event_time >= _at(start_day, 0):
+                    sell(bounds, f"{days}:{side}", event_time, 2 ** number + 0.25)
+        sell(bounds, "refund", cutoff - timedelta(days=40), -3.5)
+        sell(bounds, "free", cutoff + timedelta(days=3), 0.0)
+        # One snapshot projected two orders; it must be listed once.
+        for number in range(2):
+            order = sell(bounds, f"twin:{number}", cutoff - timedelta(days=10, hours=number), 7.0)
+            _insert_lineage(
+                connection, name=f"hz:{tenant}:twin", run_id=daily_runs[origin - timedelta(days=10)],
+                tenant_id=_id(f"tenant:{tenant}"), table="core.transactions", entity_id=order,
+                projected_at=cutoff,
+            )
+        # Prior sales and no later sale: the label is a legitimate zero.
+        sell(open_store("zero", "zero", early), "zero", cutoff - timedelta(days=5), 11.0)
+        # Unequal store lineage weighs the cell average; one store then moves away.
+        moved = open_store("moved", "moved", early)
+        neighbour = open_store("neighbour", "moved", origin - timedelta(days=3))
+        for number in range(3):
+            _insert_lineage(
+                connection, name=f"hz:{tenant}:moved:{number}",
+                run_id=_id(f"run:identity:{tenant}:hz-moved"), tenant_id=_id(f"tenant:{tenant}"),
+                table="core.stores", entity_id=moved, projected_at=_at(date(2024, 1, 2), number),
+            )
+        connection.execute(
+            "UPDATE data_plane.place_geography SET latitude = 25.0123457, longitude = 121.5000001, "
+            "geocode_confidence = 0.3333, city = 'Keelung' WHERE store_id = %s",
+            (neighbour,),
+        )
+        _insert_geography(
+            connection, tenant_id=_id(f"tenant:{tenant}"), store_id=moved, name=f"hz:{tenant}:move",
+            run_id=_id(f"run:identity:{tenant}:hz-moved"), h3_index=cells["zero"],
+            valid_from=cutoff + timedelta(hours=6), observed_at=cutoff + timedelta(hours=7),
+        )
+        for days in (-20, -2, 0, 1, 12):
+            sell(moved, f"moved:{days}", cutoff + timedelta(days=days, hours=5, minutes=59), 13.0)
+            sell(moved, f"moved:{days}:later", cutoff + timedelta(days=days, hours=6), 17.0)
+        # A store that never opened still sells in, and lends lineage to, the cell.
+        open_store("opened-peer", "unopened", early)
+        sell(open_store("unopened", "unopened", None), "unopened", cutoff - timedelta(days=7), 19.0)
+        # Observed at the source only after the cutoff.
+        late = sell(open_store("late", "late", early), "late", cutoff - timedelta(days=4), 23.0)
+        connection.execute(
+            "UPDATE core.transactions SET observation_time = %s, ingested_at = %s "
+            "WHERE transaction_id = %s",
+            (cutoff + timedelta(hours=1), cutoff + timedelta(hours=2), late),
+        )
+        # Its store lineage is gone, so neither identity nor sales are proven.
+        unproven = open_store("unproven", "unproven", early)
+        sell(unproven, "unproven", cutoff - timedelta(days=6), 29.0)
+        connection.execute(
+            "DELETE FROM data_plane.canonical_lineage "
+            "WHERE canonical_table = 'core.stores' AND canonical_id = %s",
+            (unproven,),
+        )
+        # A cell without coordinates keeps its own exclusion reason.
+        nowhere = open_store("nowhere", "nowhere", early)
+        connection.execute(
+            "UPDATE data_plane.place_geography SET latitude = NULL, longitude = NULL, "
+            "geocode_confidence = NULL WHERE store_id = %s",
+            (nowhere,),
+        )
+    connection.execute("ANALYZE")
+    return {"origin": origin, "cells": cells}
+
+
+def test_heatzone_training_view_matches_legacy_oracle_and_shares_every_scan(
+    intake_blank_db, record_property
+) -> None:
+    spec = MODEL_SPECS["heatzone"]
+    start_day, num_days = date(2025, 1, 1), 150
+    missing_day = start_day + timedelta(days=125)
+
+    with intake_blank_db.connect() as connection:
+        settings = _pin_pg16_benchmark_settings(connection)
+        _install_minimal_authoritative_schema(connection)
+        _install_sitescore_indexes(connection)
+        client = _PsycopgInstallationClient(connection)
+        shipped_sha = ModelReadyViewInstaller(client).install()["sql_sha256"]
+        connection.execute(_legacy_heatzone_training_view_oracle_sql())
+        dataset = _seed_sitescore_benchmark_dataset(
+            connection,
+            start_day=start_day,
+            num_days=num_days,
+            num_tenants=2,
+            stores_per_tenant=12,
+            txns_per_store=40,
+            extra_store_lineage_per_store=4,
+            include_edge_cases=False,
+            candidate_open_offset=95,
+            cells_per_tenant=4,
+            txn_day_stride=7,
+        )
+        edges = _seed_heatzone_edge_cases(connection, start_day=start_day, num_days=num_days)
+        # Its orders stay; only the proof that the day was read completely goes.
+        connection.execute(
+            "UPDATE data_plane.ingestion_runs SET partition_complete = FALSE WHERE run_id = %s",
+            (_id(f"run:order:{missing_day.isoformat()}"),),
+        )
+
+        with _fixed_clock(connection) as fixed_clock:
+            shipped_rows = client.query(
+                "SELECT * FROM model_ready.heatzone_training_view ORDER BY entity_id"
+            )
+            legacy_rows = client.query(
+                "SELECT * FROM model_ready.heatzone_training_view_legacy_oracle ORDER BY entity_id"
+            )
+            assert shipped_rows
+            assert shipped_rows == legacy_rows
+            by_key = {
+                (row["tenant_id"], row["h3_index"], row["origin_date"]): row for row in shipped_rows
+            }
+            assert len(by_key) == len(shipped_rows)
+            assert missing_day not in {row["origin_date"] for row in shipped_rows}
+            assert {row["exclusion_reason"] for row in shipped_rows} >= {
+                None,
+                "GEO_IDENTITY_MISSING",
+                "IDENTITY_LINEAGE_NOT_POINT_IN_TIME",
+                "PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE",
+                "PRIOR_FEATURE_LINEAGE_NOT_POINT_IN_TIME",
+                "LABEL_28D_PARTITION_COVERAGE_INCOMPLETE",
+            }
+
+            def at_origin(cell: str, tenant: str = "0") -> dict[str, Any]:
+                return by_key[_id(f"tenant:{tenant}"), edges["cells"][cell], edges["origin"]]
+
+            for tenant, scale in (("0", 1), ("1", 1000)):
+                bounds = at_origin("bounds", tenant)
+                assert bounds["is_training_eligible"] is True
+                # at -91 | before/at -29 | before -1, plus the refund and the twins.
+                assert bounds["prior_90d_cell_net_revenue"] == pytest.approx(
+                    (1.25 + 2.25 * 2 + 4.25 - 3.5 + 14.0) * scale
+                )
+                assert bounds["prior_90d_transaction_count"] == 7
+                assert bounds["prior_28d_cell_net_revenue"] == pytest.approx(
+                    (2.25 + 4.25 + 14.0) * scale
+                )
+                assert bounds["prior_28d_transaction_count"] == 4
+                # at 0 | before +28, plus the free order.
+                assert bounds["realized_28d_cell_net_revenue"] == pytest.approx(
+                    (8.25 + 16.25) * scale
+                )
+                assert bounds["label_transaction_count"] == 3
+                snapshots = bounds["source_snapshot_ids"]
+                assert len(snapshots) == len(set(snapshots))
+                assert str(_id(f"snapshot:hz:{tenant}:twin")) in snapshots
+                assert str(_id(f"snapshot:hz:{tenant}:-91:at")) in snapshots
+                # Sold in the one-day gap between the prior and label windows.
+                assert str(_id(f"snapshot:hz:{tenant}:-1:at")) not in snapshots
+                assert str(_id(f"snapshot:hz:{tenant}:28:at")) not in snapshots
+            zero = at_origin("zero")
+            assert zero["is_training_eligible"] is True
+            # The moved store sells here from cutoff + 6 h: only its later order on
+            # day 0, then both of its orders on days 1 and 12.
+            assert zero["realized_28d_cell_net_revenue"] == 17.0 + (13.0 + 17.0) * 2
+            assert zero["label_transaction_count"] == 5
+            settled = by_key[
+                _id("tenant:0"), edges["cells"]["unopened"], edges["origin"]
+            ]
+            assert settled["is_training_eligible"] is True
+            assert settled["realized_28d_cell_net_revenue"] == 0.0
+            assert settled["label_transaction_count"] == 0
+            assert str(_id("snapshot:0:hz-unopened:core.stores")) in settled["source_snapshot_ids"]
+            assert at_origin("late")["exclusion_reason"] == "PRIOR_FEATURE_LINEAGE_NOT_POINT_IN_TIME"
+            assert at_origin("unproven")["exclusion_reason"] == "IDENTITY_LINEAGE_NOT_POINT_IN_TIME"
+            nowhere = at_origin("nowhere")
+            assert nowhere["exclusion_reason"] == "GEO_IDENTITY_MISSING"
+            assert nowhere["confidence"] is None
+
+            runs: dict[str, dict[str, Any]] = {}
+            for version in ("legacy", "shipped"):
+                if version == "legacy":
+                    digest = _install_legacy_heatzone_training_view(client)
+                else:
+                    assert ModelReadyViewInstaller(client).install()["sql_sha256"] == shipped_sha
+                    digest = shipped_sha
+                assert _pin_pg16_benchmark_settings(connection) == settings
+                run = _run_instrumented_inventory(client, spec)
+                release_run = _run_instrumented_inventory(client, spec, via_release=True)
+                assert run["error"] is None and release_run["error"] is None
+                assert run["timeout_settings"][0] == str(INVENTORY_STATEMENT_TIMEOUT_MS)
+                assert [event["phase"] for event in run["phase_events"]] == [
+                    "read_contract",
+                    "stats_sql",
+                    "read_contract",
+                ]
+                inventory = run["result"].to_dict()
+                assert inventory["installer_sha256"] == digest
+                assert {key: release_run["result"][key] for key in inventory} == inventory
+                stats_sql, params = run["captured_stats"][0]
+                explained = client.query_one(
+                    "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + stats_sql, params
+                )["QUERY PLAN"][0]
+                runs[version] = {
+                    "inventory": inventory,
+                    "total_inventory_ms": run["total_inventory_ms"],
+                    "plan": _summarize_explain_plan(explained),
+                    "explain": explained,
+                }
+
+        legacy, shipped = runs["legacy"], runs["shipped"]
+        assert {**legacy["inventory"], "installer_sha256": shipped_sha} == shipped["inventory"]
+        assert shipped["inventory"]["total_row_count"] == len(shipped_rows)
+        assert shipped["inventory"]["eligible_row_count"] == sum(
+            row["is_training_eligible"] for row in shipped_rows
+        )
+
+        # The old plan rescans per cell-day; the new one reads each set once per use.
+        assert legacy["plan"]["transaction_source_total_scans"] > len(shipped_rows)
+        assert legacy["plan"]["order_day_coverage_total_scans"] > len(shipped_rows)
+        _assert_heatzone_sets_are_shared(shipped["explain"])
+        record_property(
+            "heatzone_inventory_benchmark",
+            json.dumps(
+                {
+                    "settings": settings,
+                    "fixed_clock": fixed_clock.isoformat(),
+                    "dataset": dataset,
+                    **runs,
+                }
+            ),
+        )
+
+
+def _assert_heatzone_sets_are_shared(explained: dict[str, Any]) -> None:
+    """No shared set is rescanned per cell-day and no set of cell-days is looped over."""
+    scans = _summarize_explain_plan(explained)["cte_scans"]
+    assert "transaction_snapshot_source" not in scans
+    for name in HEATZONE_SHARED_CTES:
+        assert set(scans[name]["loops"]) == {1}, name
+    full_joins = [
+        node["Node Type"]
+        for node in _walk_plan(explained["Plan"])
+        if node.get("Join Type") == "Full"
+    ]
+    assert len(full_joins) == 2
+    assert set(full_joins) <= {"Hash Join", "Merge Join"}
+
+
+HEATZONE_DST_CASES = (
+    ("UTC", date(2025, 3, 10)),
+    ("America/New_York", date(2025, 3, 10)),
+    ("America/New_York", date(2025, 11, 3)),
+    ("Australia/Lord_Howe", date(2025, 4, 7)),
+    ("Australia/Lord_Howe", date(2025, 10, 6)),
+)
+
+
+@pytest.mark.parametrize(("zone_name", "origin_day"), HEATZONE_DST_CASES)
+def test_heatzone_training_view_windows_share_exact_instants_across_dst(
+    intake_blank_db, zone_name, origin_day
+) -> None:
+    """Every origin's amounts, counts and snapshots use the session zone's instants."""
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+
+    zone = ZoneInfo(zone_name)
+
+    def windows(day: date) -> dict[str, datetime]:
+        cutoff = _at(day, 0).astimezone(zone)
+        # Aware arithmetic keeps the wall clock, exactly like timestamptz + days.
+        return {
+            name: (cutoff + timedelta(days=days)).astimezone(UTC)
+            for name, days in (
+                ("prior_90d", -91), ("prior_28d", -29), ("prior_end", -1), ("label", 0), ("label_end", 28)
+            )
+        }
+
+    first_day = origin_day - timedelta(days=95)
+    days = [first_day + timedelta(days=offset) for offset in range(127)]
+    tick, half_hour = timedelta(microseconds=1), timedelta(minutes=30)
+    with intake_blank_db.connect() as connection:
+        connection.execute(f"ALTER DATABASE \"{intake_blank_db.dbname}\" SET timezone = '{zone_name}'")
+        _install_minimal_authoritative_schema(connection)
+        _install_sitescore_indexes(connection)
+        daily_runs = {
+            day: _insert_run(
+                connection,
+                name=f"orders:{day.isoformat()}",
+                source_kind="orders",
+                partition_key=day.isoformat(),
+                finished_at=_at(day + timedelta(days=1), 1),
+            )
+            for day in days
+        }
+        # (event time, amount, snapshot) per tenant; both tenants share one cell.
+        sales: dict[str, list[tuple[datetime, int, str]]] = {}
+        for tenant in ("dst-a", "dst-b"):
+            tenant_id, store_id, _ = _insert_store(
+                connection, tenant=tenant, store="only", opened_on=date(2024, 6, 1)
+            )
+            instants = set()
+            for name, instant in windows(origin_day).items():
+                offset = {"prior_90d": -91, "prior_28d": -29, "prior_end": -1, "label": 0, "label_end": 28}
+                midnight = _at(origin_day + timedelta(days=offset[name]), 0)
+                instants |= {instant - tick, instant, instant + tick}
+                instants |= {instant - half_hour, instant + half_hour}
+                instants |= {midnight - half_hour, midnight + half_hour}
+            for number, event_time in enumerate(sorted(instants), start=1):
+                amount = number * (1 if tenant == "dst-a" else 1000)
+                _insert_transaction(
+                    connection,
+                    tenant_id=tenant_id,
+                    store_id=store_id,
+                    name=f"{tenant}:{number}",
+                    event_time=event_time,
+                    amount=amount,
+                    daily_runs=daily_runs,
+                )
+                sales.setdefault(str(tenant_id), []).append(
+                    (event_time, amount, str(_id(f"snapshot:{tenant}:{number}")))
+                )
+        connection.execute("ANALYZE")
+
+    engine = PostgresEngine(
+        intake_blank_db.url(), min_pool_size=1, max_pool_size=1, bootstrap=False, validate_schema=False
+    )
+    try:
+        assert engine.query_one("SELECT current_setting('timezone') AS zone") == {"zone": zone_name}
+        ModelReadyViewInstaller(engine).install()
+        spec = MODEL_SPECS["heatzone"]
+        observed = {}
+        with engine.transaction():
+            for version in ("shipped", "legacy"):
+                if version == "legacy":
+                    _install_legacy_heatzone_training_view(engine)
+                observed[version] = (
+                    engine.query(
+                        "SELECT * FROM model_ready.heatzone_training_view ORDER BY entity_id"
+                    ),
+                    PostgresModelReadySource(engine).inventory(spec).to_dict(),
+                )
+    finally:
+        engine.close()
+
+    shipped_rows, shipped_inventory = observed["shipped"]
+    legacy_rows, legacy_inventory = observed["legacy"]
+    assert len(shipped_rows) == 2 * len(days)
+    for row in shipped_rows:
+        bound = windows(date.fromisoformat(str(row["origin_date"])))
+        events = sales[str(row["tenant_id"])]
+
+        def between(start: str, end: str, bound=bound, events=events):
+            return [event for event in events if bound[start] <= event[0] < bound[end]]
+
+        prior, recent, label = (
+            between("prior_90d", "prior_end"),
+            between("prior_28d", "prior_end"),
+            between("label", "label_end"),
+        )
+        assert (
+            row["prior_90d_cell_net_revenue"],
+            row["prior_90d_transaction_count"],
+            row["prior_90d_transaction_days"],
+            row["prior_28d_cell_net_revenue"],
+            row["prior_28d_transaction_count"],
+            row["realized_28d_cell_net_revenue"],
+            row["label_transaction_count"],
+        ) == (
+            sum(event[1] for event in prior),
+            len(prior),
+            len({event[0].date() for event in prior}),
+            sum(event[1] for event in recent),
+            len(recent),
+            sum(event[1] for event in label),
+            len(label),
+        ), row["entity_id"]
+        listed = json.loads(row["source_snapshot_ids"])
+        assert len(listed) == len(set(listed)) == 2 + len(prior) + len(label)
+        assert {event[2] for event in prior + label} <= set(listed)
+    assert shipped_rows == legacy_rows
+    assert shipped_inventory.pop("installer_sha256") != legacy_inventory.pop("installer_sha256")
+    assert shipped_inventory == legacy_inventory
+    assert shipped_inventory["eligible_row_count"] > 0
+
+
+def test_heatzone_training_view_empty_sets_match_legacy_oracle(intake_blank_db) -> None:
+    spec = MODEL_SPECS["heatzone"]
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        _install_sitescore_indexes(connection)
+        client = _PsycopgInstallationClient(connection)
+        ModelReadyViewInstaller(client).install()
+        connection.execute(_legacy_heatzone_training_view_oracle_sql())
+        source = PostgresModelReadySource(client)
+
+        def both() -> list[dict[str, Any]]:
+            shipped, legacy = (
+                client.query(f"SELECT * FROM model_ready.{view} ORDER BY entity_id")
+                for view in ("heatzone_training_view", "heatzone_training_view_legacy_oracle")
+            )
+            assert shipped == legacy
+            return shipped
+
+        def counts() -> tuple[int | None, ...]:
+            inventory = source.inventory(spec)
+            assert not inventory.ready
+            return (
+                inventory.total_row_count,
+                inventory.eligible_row_count,
+                inventory.ineligible_row_count,
+                inventory.unknown_eligibility_row_count,
+            )
+
+        # Nothing at all, then stores without a single proven order day.
+        assert both() == []
+        assert counts() == (0, 0, 0, 0)
+        tenant_id, store_id, _ = _insert_store(
+            connection, tenant="empty", store="open", opened_on=date(2025, 1, 1)
+        )
+        _insert_store(connection, tenant="empty", store="unopened", opened_on=None)
+        assert both() == []
+        assert counts() == (0, 0, 0, 0)
+
+        # Proven days without orders are rows with measured zeros, not missing rows.
+        daily_runs = {
+            day: _insert_run(
+                connection,
+                name=f"orders:{day.isoformat()}",
+                source_kind="orders",
+                partition_key=day.isoformat(),
+                finished_at=_at(day + timedelta(days=1), 1),
+            )
+            for day in (date(2025, 4, 1), date(2025, 4, 2))
+        }
+        rows = both()
+        assert len(rows) == 2
+        for row in rows:
+            assert row["realized_28d_cell_net_revenue"] == 0.0
+            assert row["label_transaction_count"] == row["prior_90d_transaction_count"] == 0
+            assert row["feature_transaction_available_at"] is None
+            assert row["exclusion_reason"] == "PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE"
+        assert counts()[:2] == (2, 0)
+
+        # A single order whose windows cover nothing else.
+        _insert_transaction(
+            connection,
+            tenant_id=tenant_id,
+            store_id=store_id,
+            name="empty-only",
+            event_time=_at(date(2025, 4, 1), 0),
+            amount=5.0,
+            daily_runs=daily_runs,
+        )
+        assert [row["realized_28d_cell_net_revenue"] for row in both()] == [5.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    ("model_key", "expected_rows"), (("sitescore", 6), ("heatzone", HEATZONE_POINT_IN_TIME_ROWS))
+)
+def test_geo_view_inventory_timeout_fails_closed_without_zeroing_counts(
+    intake_blank_db, model_key, expected_rows
 ) -> None:
     assert INVENTORY_STATEMENT_TIMEOUT_MS == 180_000
-    spec = MODEL_SPECS["sitescore"]
+    spec = MODEL_SPECS[model_key]
+    view = spec.relation.removeprefix("model_ready.")
     with intake_blank_db.connect() as connection:
         _install_minimal_authoritative_schema(connection)
         client = _PsycopgInstallationClient(connection)
@@ -6904,13 +7894,13 @@ def test_candidate_site_view_inventory_timeout_fails_closed_without_zeroing_coun
 
         # Confirm the view and official inventory are non-empty before injecting cancellation.
         row_count = connection.execute(
-            "SELECT count(*) FROM model_ready.candidate_site_view"
+            f"SELECT count(*) FROM {spec.relation}"
         ).fetchone()[0]
-        assert row_count == 6
+        assert row_count == expected_rows
         normal_source = PostgresModelReadySource(client)
         assert normal_source.inventory_timeout_ms == INVENTORY_STATEMENT_TIMEOUT_MS == 180_000
         baseline_inv = normal_source.inventory(spec)
-        assert baseline_inv.total_row_count == 6
+        assert baseline_inv.total_row_count == expected_rows
         assert baseline_inv.eligible_row_count > 0
 
         # Replace the view body with a row-dependent sleep under the same column contract
@@ -6919,14 +7909,15 @@ def test_candidate_site_view_inventory_timeout_fails_closed_without_zeroing_coun
             row["column_name"]
             for row in client.query(
                 "SELECT column_name FROM information_schema.columns "
-                "WHERE table_schema = 'model_ready' AND table_name = 'candidate_site_view' "
-                "ORDER BY ordinal_position"
+                "WHERE table_schema = 'model_ready' AND table_name = ? "
+                "ORDER BY ordinal_position",
+                (view,),
             )
         ]
-        connection.execute("ALTER VIEW model_ready.candidate_site_view RENAME TO candidate_site_view_real")
+        connection.execute(f"ALTER VIEW {spec.relation} RENAME TO {view}_real")
         connection.execute(
-            f"CREATE VIEW model_ready.candidate_site_view AS "
-            f"SELECT {', '.join(cols)} FROM model_ready.candidate_site_view_real "
+            f"CREATE VIEW {spec.relation} AS "
+            f"SELECT {', '.join(cols)} FROM {spec.relation}_real "
             f"WHERE CASE WHEN entity_id IS NOT NULL THEN pg_sleep(0.25) IS NOT NULL ELSE FALSE END"
         )
         # Re-read contract after rename/create so cancellation happens strictly inside stats SQL.
