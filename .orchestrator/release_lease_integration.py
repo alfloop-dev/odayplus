@@ -1506,23 +1506,26 @@ def _revalidate_reserved_admission(
     # Confirm that their last external read did not invalidate the evidence
     # used above. A changing observation is not permission to dispatch, clean
     # up, or rebase an original. Leave the pinned receipt for the next cycle.
+    originals_changed = False
     if reconciliation is not None:
         try:
-            final_snapshots, final_records, final_uncertain = _reconciled_durable_records(state_store, task_id, task)
+            _, final_records, final_uncertain = _reconciled_durable_records(state_store, task_id, task)
+            # Compare the settled originals, not the raw listing/direct-read
+            # multiset or receipts enriched by our checkpoint. A native
+            # transition between those first two reads is already reconciled;
+            # an initial contradiction must remain a refusal, never a retry
+            # that could adopt the competing row as next cycle's original.
+            originals_changed = not (
+                json_values_equal(
+                    {row["lease_id"]: row for row, _ in final_records},
+                    {row["lease_id"]: row for row, _ in records},
+                )
+                and final_uncertain == history_uncertain
+            )
         except Exception:
-            return None
-        if not (
-            json_values_equal(
-                sorted(final_snapshots, key=lambda row: _stable_digest(row, ensure_ascii=True)),
-                sorted(snapshots, key=lambda row: _stable_digest(row, ensure_ascii=True)),
-            )
-            and json_values_equal(
-                {row["lease_id"]: [row, receipts] for row, receipts in final_records},
-                {row["lease_id"]: [row, receipts] for row, receipts in records},
-            )
-            and final_uncertain == history_uncertain
-        ):
-            return None
+            originals_changed = True
+        if originals_changed and not history_uncertain:
+            errors.append(_HISTORICAL_RECORD_CORRUPTED)
     final_registry, final_manifest, final_input_errors = _read_release_inputs(root, str(request.get("candidate_sha") or ""))
     final_reserved = _status_still_reserved(
         config, task_id=task_id, fingerprint=fingerprint, expected_state=expected_state,
@@ -1554,7 +1557,7 @@ def _revalidate_reserved_admission(
         precondition_failed=precondition_failed, is_issuing_recovery=is_issuing_recovery,
         expected_record=durable_record,
     ) if (
-        reconciliation is not None and not durable_errors and not history_uncertain
+        reconciliation is not None and not durable_errors and not originals_changed
         and not uncertain_eligibility and not (nonce_errors and not nonce_rejected)
     ) else []
     return status, task, request, ref_sha, errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation, precondition_failed
