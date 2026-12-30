@@ -735,6 +735,9 @@ def _is_full_playwright_report(payload: dict[str, Any]) -> bool:
     markers. Treat any reporter-specific structure as full, rather than letting
     deleting four optional identifiers switch off integrity checks.
     """
+    stats = payload.get("stats")
+    if isinstance(stats, dict) and {"startTime", "duration"} & stats.keys():
+        return True
     config = payload.get("config")
     if isinstance(config, dict):
         if set(config) - {"projects"}:
@@ -774,7 +777,15 @@ def _is_full_playwright_report(payload: dict[str, Any]) -> bool:
                 attempts = test.get("results", [])
                 if isinstance(attempts, list) and any(
                     isinstance(attempt, dict)
-                    and {"workerIndex", "parallelIndex", "stdout", "stderr", "annotations"} & attempt.keys()
+                    and {
+                        "workerIndex",
+                        "parallelIndex",
+                        "stdout",
+                        "stderr",
+                        "annotations",
+                        "startTime",
+                    }
+                    & attempt.keys()
                     for attempt in attempts
                 ):
                     return True
@@ -1038,12 +1049,28 @@ def _playwright_project_errors(
     return errors
 
 
+def _is_valid_utf8_str(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _is_non_empty_str(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip())
+    return _is_valid_utf8_str(value) and bool(value.strip())
 
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def sanitize_native_diagnostic_text(value: str, *, max_length: int = 300) -> str:
+    """Collapse whitespace and replace lone surrogates with U+FFFD for UTF-8 sealing."""
+    safe = "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in value)
+    return " ".join(safe.split())[:max_length]
 
 
 def sanitize_native_worker_errors(raw: Any) -> list[dict[str, str]]:
@@ -1054,11 +1081,15 @@ def sanitize_native_worker_errors(raw: Any) -> list[dict[str, str]]:
     for item in raw:
         if not isinstance(item, dict):
             continue
-        kept = {
-            key: " ".join(value.split())[:200]
-            for key, value in item.items()
-            if key in NATIVE_WORKER_ERROR_KEYS and _is_non_empty_str(value)
-        }
+        kept: dict[str, str] = {}
+        for key, value in item.items():
+            if key not in NATIVE_WORKER_ERROR_KEYS:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                continue
+            cleaned = sanitize_native_diagnostic_text(value, max_length=200)
+            if cleaned:
+                kept[key] = cleaned
         if kept:
             sanitized.append(kept)
     return sanitized

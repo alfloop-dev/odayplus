@@ -26,7 +26,12 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     validate_raw_artifact,
     validate_receipt_packet,
 )
-from delivery_toolchain.e2e.record_playwright_results import build_artifact
+from delivery_toolchain.e2e.record_playwright_results import (
+    build_artifact,
+)
+from delivery_toolchain.e2e.record_playwright_results import (
+    main as record_playwright_main,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
@@ -675,3 +680,121 @@ def test_collector_cli_exit_code_and_manifest_on_invalid_input(
         RAW_PLAYWRIGHT_PATH in err and "duplicate JSON key 'errors'" in err
         for err in manifest["validation_errors"]
     )
+
+
+@pytest.mark.parametrize("expect_complete", [False, True])
+def test_collector_rejects_stripped_full_report_with_native_stats_and_missing_errors(
+    tmp_path: Path, monkeypatch, expect_complete: bool
+) -> None:
+    repo, source = _init_same_source_packet_repo(tmp_path)
+    pw_path = repo / RAW_PLAYWRIGHT_PATH
+    raw = json.loads(pw_path.read_text(encoding="utf-8"))
+    raw["payload"]["stats"]["startTime"] = "2026-10-15T13:12:38.582Z"
+    raw["payload"].pop("errors", None)
+    raw["payload_sha256"] = sha256_bytes(canonical_json_bytes(raw["payload"]))
+    # Intentionally resealed with empty integrity_errors to prove collector catches it.
+    raw["integrity_errors"] = []
+    seal_normalized(raw, "normalized_artifact_sha256")
+    pw_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+    output = tmp_path / "archive"
+    manifest = collector.collect_evidence(repo, output, expect_complete=expect_complete)
+    assert json.loads((output / "collection.json").read_text(encoding="utf-8")) == manifest
+    assert any(
+        "integrity_errors do not exactly match parsed payload" in err
+        for err in manifest["validation_errors"]
+    )
+
+    cli_output = tmp_path / "cli-archive"
+    argv = ["collect_ci_product_e2e_evidence.py", "--output", str(cli_output)]
+    if expect_complete:
+        argv.append("--expect-complete")
+    monkeypatch.setattr(collector, "ROOT", repo)
+    monkeypatch.setattr(collector.sys, "argv", argv)
+    assert collector.main() == (1 if expect_complete else 0)
+    assert json.loads((cli_output / "collection.json").read_text(encoding="utf-8"))[
+        "validation_errors"
+    ] == manifest["validation_errors"]
+
+
+@pytest.mark.parametrize("expect_complete", [False, True])
+def test_collector_retains_sanitized_native_handoff_failure_receipt(
+    tmp_path: Path, monkeypatch, expect_complete: bool
+) -> None:
+    repo, source = _init_same_source_packet_repo(tmp_path)
+    pw_path = repo / RAW_PLAYWRIGHT_PATH
+    pw_payload = json.loads(pw_path.read_text(encoding="utf-8"))["payload"]
+    payload_file = tmp_path / "payload.json"
+    native_file = tmp_path / "native.json"
+    payload_file.write_text(json.dumps(pw_payload), encoding="utf-8")
+    native_file.write_text(
+        json.dumps(
+            {
+                "run_id": "run-surrogate",
+                "source": source,
+                "native_exit_code": 1,
+                "browser_returncode": 0,
+                "worker_errors": [
+                    {
+                        "kind": "worker_exception",
+                        "stage": "stage-\ud800",
+                        "detail": "private-secret",
+                    }
+                ],
+                "failure": "native-\ud800-failure",
+            },
+            ensure_ascii=True,
+        ),
+        encoding="utf-8",
+    )
+    rc = record_playwright_main(
+        [
+            "--payload",
+            str(payload_file),
+            "--output",
+            str(pw_path),
+            "--source-sha",
+            source["commit_sha"],
+            "--tree-sha",
+            source["tree_sha"],
+            "--command",
+            "playwright test",
+            "--version",
+            "1.61.1",
+            "--started-at",
+            "2026-10-11T00:00:00Z",
+            "--ended-at",
+            "2026-10-11T00:00:01Z",
+            "--exit-code",
+            "0",
+            "--project",
+            "chromium",
+        ],
+        environ={
+            "ODP_E2E_RUN_ID": "run-surrogate",
+            "ODP_E2E_NATIVE_VERIFICATION_FILE": str(native_file),
+        },
+    )
+    assert rc == 1
+    before = pw_path.read_bytes()
+
+    output = tmp_path / "archive"
+    manifest = collector.collect_evidence(repo, output, expect_complete=expect_complete)
+    assert json.loads((output / "collection.json").read_text(encoding="utf-8")) == manifest
+    assert (output / pw_path.name).read_bytes() == before
+    assert b"private-secret" not in before
+    if expect_complete:
+        assert any(
+            "native_verification failed" in err for err in manifest["validation_errors"]
+        )
+    else:
+        entry = next(f for f in manifest["files"] if f["path"] == RAW_PLAYWRIGHT_PATH)
+        assert entry["validation_errors"] == []
+
+    cli_output = tmp_path / "cli-archive"
+    argv = ["collect_ci_product_e2e_evidence.py", "--output", str(cli_output)]
+    if expect_complete:
+        argv.append("--expect-complete")
+    monkeypatch.setattr(collector, "ROOT", repo)
+    monkeypatch.setattr(collector.sys, "argv", argv)
+    assert collector.main() == (1 if expect_complete else 0)

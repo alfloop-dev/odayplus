@@ -22,6 +22,7 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     canonical_json_bytes,
     decode_strict_json_bytes,
     parse_playwright_payload,
+    sanitize_native_diagnostic_text,
     sanitize_native_worker_errors,
     seal_normalized,
     sha256_bytes,
@@ -138,16 +139,79 @@ def _looks_like_option_token(token: str) -> bool:
     )
 
 
-def _normalized_output_key(raw_path: str) -> str:
-    # Resolve symlinks before '..': lexical normalization aliases link/../a to
-    # ./a even when the OS will actually open physical/a.
-    return str(Path(raw_path).resolve())
+def _normalized_output_key(raw_path: str) -> tuple[object, ...]:
+    """Identify a destination by its strictly resolved parent dir and literal leaf.
+
+    Matches the directory-entry semantics of ``_remove_stale_output`` (unlink)
+    and writing: terminal symlinks stay distinct from their targets, and ``..``
+    after an unresolvable/nonexistent parent is never collapsed lexically.
+    """
+    if "\x00" in raw_path:
+        return ("raw", raw_path)
+    seps = "/" if os.sep == "/" else f"/{os.sep}"
+    has_trailing_sep = len(raw_path) > 0 and raw_path[-1] in seps
+    stripped = raw_path.rstrip(seps)
+    if not stripped:
+        try:
+            return ("root", str(Path(raw_path).resolve(strict=True)))
+        except (OSError, RuntimeError, ValueError):
+            return ("raw", raw_path)
+    is_abs = os.path.isabs(stripped)
+    anchor = Path(stripped).anchor if is_abs else ""
+    rest = stripped[len(anchor) :] if anchor else stripped
+    split_pattern = r"/+" if os.sep == "/" else r"[\\/]+"
+    raw_parts = [part for part in re.split(split_pattern, rest) if part]
+    if not raw_parts:
+        try:
+            return ("root", str(Path(anchor or raw_path).resolve(strict=True)))
+        except (OSError, RuntimeError, ValueError):
+            return ("raw", raw_path)
+    if has_trailing_sep:
+        return ("dir", anchor, tuple(raw_parts))
+
+    leaf = raw_parts[-1]
+    parent_parts = raw_parts[:-1]
+    if leaf in {".", ".."}:
+        try:
+            return ("dir_resolved", str(Path(stripped).resolve(strict=True)))
+        except (OSError, RuntimeError, ValueError):
+            return ("dir_unresolved", anchor, tuple(raw_parts))
+
+    try:
+        current = (
+            Path(anchor).resolve(strict=True)
+            if is_abs
+            else Path.cwd().resolve(strict=True)
+        )
+    except (OSError, RuntimeError, ValueError):
+        return ("raw", raw_path)
+
+    unresolved: list[str] = []
+    strict_active = True
+    for part in parent_parts:
+        if strict_active:
+            if part == ".":
+                continue
+            try:
+                resolved = (current / part).resolve(strict=True)
+            except (OSError, RuntimeError, ValueError):
+                strict_active = False
+                unresolved.append(part)
+                continue
+            if resolved.is_dir():
+                current = resolved
+            else:
+                strict_active = False
+                unresolved.append(part)
+        elif part != ".":
+            unresolved.append(part)
+    return ("entry", str(current), tuple(unresolved), leaf)
 
 
 def _parse_cli_argv(raw_argv: Sequence[str]) -> _ParsedCLI:
     """Parse CLI arguments once so execution and failure cleanup agree on ``--output``."""
     values: dict[str, str] = {}
-    output_specs: list[tuple[str, str]] = []
+    output_specs: list[tuple[str, tuple[object, ...]]] = []
     output_ambiguous = False
     errors: list[str] = []
     help_requested = False
@@ -312,6 +376,12 @@ def _load_native_verification(
 
     expected_source = {"commit_sha": source_sha, "tree_sha": tree_sha}
     raw_run_id = env.get("ODP_E2E_RUN_ID", "").strip()
+    try:
+        raw_run_id.encode("utf-8")
+        run_id_utf8_ok = True
+    except UnicodeEncodeError:
+        run_id_utf8_ok = False
+    safe_run_id = raw_run_id if (raw_run_id and run_id_utf8_ok) else None
 
     def make_failure(
         reason: str,
@@ -320,16 +390,23 @@ def _load_native_verification(
         worker_errors: list[dict[str, str]] | None = None,
     ) -> dict[str, object]:
         return {
-            "run_id": raw_run_id or None,
+            "run_id": safe_run_id,
             "source": expected_source,
             "native_exit_code": native_exit,
             "browser_returncode": playwright_exit_code,
             "worker_errors": worker_errors or [],
-            "failure": " ".join(reason.split())[:300],
+            "failure": (
+                sanitize_native_diagnostic_text(reason, max_length=300)
+                or "native verification failed"
+            ),
         }
 
     if not raw_run_id:
         return make_failure("ODP_E2E_RUN_ID is missing or empty")
+    if not run_id_utf8_ok:
+        return make_failure(
+            "ODP_E2E_RUN_ID contains invalid UTF-8 surrogate characters"
+        )
     raw_path = env.get("ODP_E2E_NATIVE_VERIFICATION_FILE", "").strip()
     if not raw_path:
         return make_failure("ODP_E2E_NATIVE_VERIFICATION_FILE is missing or empty")

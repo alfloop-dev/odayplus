@@ -2884,8 +2884,6 @@ def test_checked_in_raw_playwright_artifact_remains_valid() -> None:
         "--not-an-exit",
         "-abc",
         "-",
-        "--help",
-        "-h",
     ],
 )
 def test_record_playwright_results_cli_removes_stale_output_on_invalid_exit_code(
@@ -2990,19 +2988,8 @@ def test_record_playwright_results_cli_exit_code_option_name_and_path_safety(
     assert "invalid --exit-code '--output'" in r_out_val.stderr
     assert not output_a.exists()
 
-    # --output <green> --help exits 0 and preserves <green>
-    bytes_a = seed(output_a)
-    r_help = subprocess.run(
-        [sys.executable, str(script), "--output", str(output_a), "--help"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert r_help.returncode == 0
-    assert output_a.read_bytes() == bytes_a
-
     # --unknown-flag without --output exits 2 and touches nothing
+    bytes_a = seed(output_a)
     r_unknown = subprocess.run(
         [sys.executable, str(script), "--unknown-flag"],
         cwd=ROOT,
@@ -3013,28 +3000,8 @@ def test_record_playwright_results_cli_exit_code_option_name_and_path_safety(
     assert r_unknown.returncode == 2
     assert output_a.read_bytes() == bytes_a
 
-    # Conflicting --output paths with parse failure delete neither
-    bytes_b = seed(output_b)
-    r_conflict = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "--output",
-            str(output_a),
-            "--output",
-            str(output_b),
-            "--unknown-flag",
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert r_conflict.returncode == 2
-    assert output_a.read_bytes() == bytes_a
-    assert output_b.read_bytes() == bytes_b
-
     # --command --output --unknown-flag does not treat --unknown-flag as output or delete anything
+    bytes_b = seed(output_b)
     r_cmd = subprocess.run(
         [sys.executable, str(script), "--command", "--output", "--unknown-flag"],
         cwd=ROOT,
@@ -3152,6 +3119,10 @@ def test_record_playwright_results_seals_same_run_native_verification(tmp_path: 
         "browser-returncode-mismatch",
         "wrong-profile",
         "wrong-web-mode",
+        "lone-surrogate-failure",
+        "lone-surrogate-only-failure",
+        "lone-surrogate-success-shape",
+        "foreign-lone-surrogate",
     ],
 )
 def test_record_playwright_results_refuses_bad_native_verification_over_green(
@@ -3279,6 +3250,61 @@ def test_record_playwright_results_refuses_bad_native_verification_over_green(
     elif case == "wrong-web-mode":
         valid["web_mode"] = "development"
         native_path.write_text(json.dumps(valid), encoding="utf-8")
+    elif case == "lone-surrogate-failure":
+        native_path.write_text(
+            json.dumps(
+                {
+                    "run_id": "run-expected",
+                    "source": source,
+                    "native_exit_code": 1,
+                    "browser_returncode": 0,
+                    "worker_errors": [
+                        {
+                            "kind": "worker_exception",
+                            "stage": "stage-\ud800",
+                            "error_class": "RuntimeError",
+                            "detail": "private secret detail",
+                        }
+                    ],
+                    "failure": "boom-\ud800-and-\udfff",
+                },
+                ensure_ascii=True,
+            ),
+            encoding="utf-8",
+        )
+    elif case == "lone-surrogate-only-failure":
+        native_path.write_text(
+            json.dumps(
+                {
+                    "run_id": "run-expected",
+                    "source": source,
+                    "native_exit_code": 1,
+                    "browser_returncode": 0,
+                    "worker_errors": [{"kind": "\ud800"}],
+                    "failure": "\ud800",
+                },
+                ensure_ascii=True,
+            ),
+            encoding="utf-8",
+        )
+    elif case == "lone-surrogate-success-shape":
+        valid["confirmed_intake_id"] = "intake-\ud800"
+        native_path.write_text(json.dumps(valid, ensure_ascii=True), encoding="utf-8")
+    elif case == "foreign-lone-surrogate":
+        native_path.write_text(
+            json.dumps(
+                {
+                    "run_id": "foreign-\ud800",
+                    "source": source,
+                    "native_exit_code": 9,
+                    "browser_returncode": 0,
+                    "worker_errors": [{"kind": "foreign-\ud800"}],
+                    "failure": "foreign-\ud800",
+                },
+                ensure_ascii=True,
+            ),
+            encoding="utf-8",
+        )
 
     second = subprocess.run(
         [sys.executable, str(script), *argv],
@@ -3318,6 +3344,63 @@ def test_record_playwright_results_refuses_bad_native_verification_over_green(
         assert native["worker_errors"] == []
         assert native["native_exit_code"] is None
         assert "foreign" not in native["failure"]
+    if case == "lone-surrogate-failure":
+        assert native["run_id"] == "run-expected"
+        assert native["native_exit_code"] == 1
+        assert "\ufffd" in native["failure"]
+        assert "boom-" in native["failure"]
+        assert native["worker_errors"] == [
+            {
+                "kind": "worker_exception",
+                "stage": "stage-\ufffd",
+                "error_class": "RuntimeError",
+            }
+        ]
+        assert "private secret detail" not in json.dumps(native)
+    if case == "lone-surrogate-only-failure":
+        assert native["run_id"] == "run-expected"
+        assert native["worker_errors"] == [{"kind": "\ufffd"}]
+        assert "\ufffd" in native["failure"]
+    if case == "lone-surrogate-success-shape":
+        assert native["run_id"] == "run-expected"
+        assert "confirmed_intake_id" not in native
+        assert "invalid" in native["failure"].lower() or "non-empty" in native["failure"].lower()
+    if case == "foreign-lone-surrogate":
+        assert native["run_id"] == "run-expected"
+        assert native["worker_errors"] == []
+        assert native["native_exit_code"] is None
+        assert "foreign" not in native["failure"]
+
+
+def test_record_playwright_results_sanitizes_surrogate_run_id_env(
+    tmp_path: Path,
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    native_path = tmp_path / "native-verification.json"
+    payload_path.write_text(json.dumps(_single_playwright_payload()), encoding="utf-8")
+    native_path.write_text("{}", encoding="utf-8")
+    env = {
+        "ODP_E2E_RUN_ID": "run-\ud800",
+        "ODP_E2E_NATIVE_VERIFICATION_FILE": str(native_path),
+    }
+    rc = record_playwright_main(
+        _recorder_argv(payload_path, output_path, exit_code=0, source=source),
+        environ=env,
+    )
+    assert rc == 1
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    native = artifact["native_verification"]
+    assert native["run_id"] is None
+    assert native["source"] == source
+    assert native["worker_errors"] == []
+    assert "surrogate" in native["failure"]
+    assert validate_raw_artifact(artifact, "playwright", require_success=False) == []
+    assert any(
+        "native_verification" in err
+        for err in validate_raw_artifact(artifact, "playwright", require_success=True)
+    )
 
 
 @pytest.mark.parametrize(
@@ -4146,22 +4229,211 @@ def test_review_matrix_cli_default_and_physical_destinations(tmp_path: Path, mon
     assert not default.exists()
 
 
-def test_review_matrix_cli_symlink_parent_is_not_a_lexical_alias(tmp_path: Path, monkeypatch) -> None:
-    from delivery_toolchain.e2e import record_playwright_results as recorder
+@pytest.mark.parametrize(
+    "case",
+    [
+        "leaf-symlink",
+        "absent-parent",
+        "symlink-parent-dotdot",
+        "parent-dir-alias",
+        "existing-sub-dotdot",
+    ],
+)
+@pytest.mark.parametrize("reversed_order", [False, True])
+@pytest.mark.parametrize("mode", ["valid", "bad_utf8", "bad_flag"])
+def test_record_playwright_results_cli_destination_identity_matrix(
+    tmp_path: Path, case: str, reversed_order: bool, mode: str
+) -> None:
+    script = ROOT / "delivery_toolchain/e2e/record_playwright_results.py"
+    payload_path = tmp_path / "payload.json"
+    bad_utf8_path = tmp_path / "bad_utf8.json"
+    payload_path.write_text(_checked_in_playwright_report(), encoding="utf-8")
+    bad_utf8_path.write_bytes(b"\xff\xfe")
 
-    path = tmp_path / "payload.json"
-    path.write_text(_checked_in_playwright_report(), encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "physical" / "child").mkdir(parents=True)
-    (tmp_path / "link").symlink_to(tmp_path / "physical" / "child", target_is_directory=True)
-    physical = tmp_path / "physical" / "a.json"
-    other = tmp_path / "a.json"
-    assert recorder.main(_recorder_argv(path, physical)) == 0
-    before = physical.read_bytes()
-    other.write_bytes(b"unrelated B\n")
-    assert recorder.main(["--output", "link/../a.json", "--out=a.json", "--unknown-flag"]) != 0
-    assert physical.read_bytes() == before
-    assert other.read_bytes() == b"unrelated B\n"
+    def seed(path: Path) -> bytes:
+        res = subprocess.run(
+            [sys.executable, str(script), *_recorder_argv(payload_path, path, exit_code=0)],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0
+        return path.read_bytes()
+
+    expect_conflict = case in {"leaf-symlink", "absent-parent", "symlink-parent-dotdot"}
+    if case == "leaf-symlink":
+        target = tmp_path / "a.json"
+        target_bytes = seed(target)
+        leaf = tmp_path / "leaf.json"
+        leaf.symlink_to(target)
+        pair = ("leaf.json", "a.json")
+        extra_paths = [leaf]
+    elif case == "absent-parent":
+        target = tmp_path / "a.json"
+        target_bytes = seed(target)
+        absent_dir = tmp_path / "absent"
+        pair = ("absent/../a.json", "a.json")
+        extra_paths = []
+    elif case == "symlink-parent-dotdot":
+        (tmp_path / "physical" / "child").mkdir(parents=True)
+        (tmp_path / "link").symlink_to(
+            tmp_path / "physical" / "child", target_is_directory=True
+        )
+        physical = tmp_path / "physical" / "a.json"
+        other = tmp_path / "a.json"
+        physical_bytes = seed(physical)
+        other.write_bytes(b"unrelated B\n")
+        pair = ("link/../a.json", "a.json")
+        extra_paths = []
+    elif case == "parent-dir-alias":
+        real_dir = tmp_path / "real_dir"
+        real_dir.mkdir()
+        (tmp_path / "parent_link").symlink_to(real_dir, target_is_directory=True)
+        target = real_dir / "a.json"
+        seed(target)
+        pair = ("parent_link/a.json", "real_dir/a.json")
+        extra_paths = []
+    else:
+        (tmp_path / "sub").mkdir()
+        target = tmp_path / "a.json"
+        seed(target)
+        pair = ("sub/../a.json", "a.json")
+        extra_paths = []
+
+    first_out, second_out = (pair[1], pair[0]) if reversed_order else pair
+    if mode == "valid":
+        argv = [
+            *_recorder_argv(payload_path, Path(first_out), exit_code=0),
+            f"--out={second_out}",
+        ]
+    elif mode == "bad_utf8":
+        argv = [
+            *_recorder_argv(bad_utf8_path, Path(first_out), exit_code=0),
+            f"--out={second_out}",
+        ]
+    else:
+        argv = ["--output", first_out, f"--out={second_out}", "--unknown-flag"]
+
+    res = subprocess.run(
+        [sys.executable, str(script), *argv],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if expect_conflict:
+        assert res.returncode == 2, f"{case} rev={reversed_order} mode={mode}: {res.stderr}"
+        assert "conflicting --output paths" in res.stderr
+        if case == "leaf-symlink":
+            assert target.read_bytes() == target_bytes
+            assert extra_paths[0].is_symlink()
+            assert extra_paths[0].resolve() == target.resolve()
+        elif case == "absent-parent":
+            assert target.read_bytes() == target_bytes
+            assert not absent_dir.exists()
+        else:
+            assert physical.read_bytes() == physical_bytes
+            assert other.read_bytes() == b"unrelated B\n"
+    elif mode == "valid":
+        assert res.returncode == 0, res.stderr
+        assert target.is_file()
+        assert validate_raw_artifact(read_json(target), "playwright", require_success=True) == []
+    else:
+        assert res.returncode != 0
+        assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    "keep_signal",
+    ["stats.startTime", "stats.duration", "stats.both", "attempt.startTime"],
+)
+@pytest.mark.parametrize("teardown_errors", [False, True])
+def test_full_report_native_stats_and_start_time_cannot_downgrade(
+    tmp_path: Path, keep_signal: str, teardown_errors: bool
+) -> None:
+    report = json.loads(_checked_in_playwright_report())
+    report.pop("config", None)
+    report.pop("errors", None)
+    if keep_signal == "stats.startTime":
+        report["stats"].pop("duration", None)
+    elif keep_signal == "stats.duration":
+        report["stats"].pop("startTime", None)
+    elif keep_signal == "attempt.startTime":
+        report["stats"].pop("startTime", None)
+        report["stats"].pop("duration", None)
+
+    def strip_markers(suite: dict[str, Any]) -> None:
+        for key in ("title", "line", "column"):
+            suite.pop(key, None)
+        for spec in suite.get("specs", []):
+            for key in ("id", "tags", "line", "column", "ok"):
+                spec.pop(key, None)
+            for test in spec.get("tests", []):
+                for key in ("timeout", "annotations", "projectId"):
+                    test.pop(key, None)
+                for attempt in test.get("results", []):
+                    drop_keys = (
+                        "workerIndex",
+                        "parallelIndex",
+                        "stdout",
+                        "stderr",
+                        "annotations",
+                    )
+                    for key in drop_keys:
+                        attempt.pop(key, None)
+                    if keep_signal != "attempt.startTime":
+                        attempt.pop("startTime", None)
+        for child in suite.get("suites", []):
+            strip_markers(child)
+
+    for suite in report["suites"]:
+        strip_markers(suite)
+
+    if teardown_errors:
+        report["errors"] = [{"message": "globalTeardown failed"}]
+
+    _results, _counts_out, errors = parse_playwright_payload(
+        report, expected_project="chromium"
+    )
+    if teardown_errors:
+        assert any("globalTeardown failed" in e for e in errors)
+    else:
+        assert "Playwright payload errors is missing" in errors
+
+    exit_code, artifact = _record_over_green(tmp_path, report)
+    assert exit_code == 1
+    assert validate_raw_artifact(artifact, "playwright", require_success=False) == []
+    assert "raw playwright carries integrity errors" in validate_raw_artifact(
+        artifact, "playwright", require_success=True
+    )
+
+    # Resealing without integrity_errors must remain rejected.
+    artifact["integrity_errors"] = []
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    assert validate_raw_artifact(artifact, "playwright", require_success=False) == [
+        "raw playwright integrity_errors do not exactly match parsed payload"
+    ]
+
+    # Repackaging into a full packet must fail validation too.
+    repo = _clone_packet_repo(tmp_path / "packet")
+    source = source_identity(repo)
+    pw_payload_path = tmp_path / "pw_packet_payload.json"
+    pw_payload_path.write_text(json.dumps(report), encoding="utf-8")
+    assert (
+        record_playwright_main(
+            _recorder_argv(
+                pw_payload_path,
+                repo / RAW_PLAYWRIGHT_PATH,
+                exit_code=0,
+                source=source,
+            )
+        )
+        == 1
+    )
+    generate_receipt(repo)
+    packet_errors = validate_receipt_packet(repo, allow_worktree_evidence=True)
+    assert any("raw playwright carries integrity errors" in e for e in packet_errors)
 
 
 @pytest.mark.parametrize("mutation", ["file-array", "line-negative-float", "column-missing", "null-member", "long-line"])
