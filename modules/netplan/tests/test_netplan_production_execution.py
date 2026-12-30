@@ -31,6 +31,7 @@ from modules.netplan import (
     load_lease_dataset,
 )
 from modules.netplan.domain.planning import (
+    OptionDomainContractError,
     ScenarioSolveRecord,
     apply_lease_admissibility_to_options,
 )
@@ -5344,23 +5345,29 @@ def _solved_before_domain_rules(options) -> tuple[NetPlanScenario, ScenarioSolve
     return _multiperiod_scenario(options, constraints), solve
 
 
+# One consistent domain per rule added after scenarios had been persisted.
+_REFUSED_BY_LATER_RULES = {
+    "padded": {" store-a ": (_keep(" store-a "),)},
+    "blank": {" ": (_keep(" "),)},
+    "destination": {"store-a": (_keep("store-a", destination_site_id=" site-1 "),)},
+    "blank-period": {"store-a": (_keep("store-a", "  "),)},
+    "delimiter": {"store-a": (_keep("store-a", "2026Q4@x"),)},
+    "mixed-blank": {"store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b"),)},
+    "mixed-opaque": {
+        "store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b", "wave-1"),)
+    },
+    "alias": {
+        "store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b", "2026-Q4"),)
+    },
+    "overlap": {
+        "store-a": (_keep("store-a", "2026Q4"),),
+        "store-b": (_keep("store-b", "2026-11-01..2027-01-31"),),
+    },
+}
+
+
 @pytest.mark.parametrize(
-    "options",
-    [
-        {" store-a ": (_keep(" store-a "),)},
-        {" ": (_keep(" "),)},
-        {"store-a": (_keep("store-a", destination_site_id=" site-1 "),)},
-        {"store-a": (_keep("store-a", "  "),)},
-        {"store-a": (_keep("store-a", "2026Q4@x"),)},
-        {"store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b"),)},
-        {"store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b", "wave-1"),)},
-        {"store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b", "2026-Q4"),)},
-        {"store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b", "2026-11-01..2027-01-31"),)},
-    ],
-    ids=[
-        "padded", "blank", "destination", "blank-period", "delimiter",
-        "mixed-blank", "mixed-opaque", "alias", "overlap",
-    ],
+    "options", _REFUSED_BY_LATER_RULES.values(), ids=_REFUSED_BY_LATER_RULES.keys()
 )
 def test_solve_is_stale_when_later_domain_rules_refuse_its_stored_options(options) -> None:
     scenario, solve = _solved_before_domain_rules(options)
@@ -5386,3 +5393,69 @@ def test_staleness_does_not_hide_an_inconsistent_stored_domain(options, message)
     scenario, solve = _solved_before_domain_rules(options)
     with pytest.raises(ValueError, match=message):
         solve.is_stale(scenario)
+
+
+def _in_every_order(options):
+    """The same domain with its entities, its options, or both reversed."""
+    for reverse_entities in (False, True):
+        for reverse_options in (False, True):
+            yield {
+                entity: options[entity][::-1] if reverse_options else options[entity]
+                for entity in sorted(options, reverse=reverse_entities)
+            }
+
+
+def _assert_corrupt_not_stale(options, message) -> None:
+    for ordered in _in_every_order(options):
+        scenario, solve = _solved_before_domain_rules(ordered)
+        for check, args in (
+            (solve.is_stale, (scenario,)),
+            (optimizer._validate_option_domain, (ordered,)),
+        ):
+            with pytest.raises(ValueError, match=message) as refused:
+                check(*args)
+            assert not isinstance(refused.value, OptionDomainContractError)
+
+
+@pytest.mark.parametrize("rule", _REFUSED_BY_LATER_RULES)
+def test_a_later_rule_never_hides_an_inconsistent_stored_domain(rule) -> None:
+    options = _REFUSED_BY_LATER_RULES[rule]
+    stray = _keep("store-z")
+    # The defect sits in the entity that breaks the later rule, or in a clean
+    # entity checked before or after it.
+    for entity, (kept,) in options.items():
+        _assert_corrupt_not_stale({**options, entity: (kept, stray)}, "does not match domain")
+        _assert_corrupt_not_stale({**options, entity: (kept, kept)}, "duplicate")
+    for entity in ("", "zz"):
+        clean = replace(kept, entity_id=entity, destination_site_id=None)
+        _assert_corrupt_not_stale({**options, entity: (clean, stray)}, "does not match domain")
+        _assert_corrupt_not_stale({**options, entity: (clean, clean)}, "duplicate")
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({" a ": (_keep(" a ", "2026Q4"), _keep(" a ", "2027Q1"))}, "whitespace"),
+        ({"a": (_keep("a"), _keep("a", "2026Q4"))}, "mixed blank"),
+        ({"a": (_keep("a", "2026Q4"), _keep("a", "2026-Q4"))}, "aliases"),
+        ({"a": (_keep("a", "2026Q4"), _keep("a", "wave-1"))}, "mixed calendar"),
+        ({"a": (_keep("a", "2026Q4@x"), _keep("a", "2027Q1"))}, "reserved delimiter"),
+        ({" a ": (_keep(" a "),), "b": (_keep("b"), _keep("b", "2026Q4"))}, "whitespace"),
+    ],
+    ids=["padded", "mixed-blank", "alias", "mixed-opaque", "delimiter", "other-entity"],
+)
+def test_an_action_repeated_across_periods_was_never_an_earlier_contract(options, message) -> None:
+    # Before the period rules an entity had one option per action, whatever its
+    # period: no release accepted these, so they are corrupt rather than old.
+    _assert_corrupt_not_stale(options, message)
+
+
+def test_an_action_repeated_across_valid_periods_still_solves_and_replays() -> None:
+    options = {"a": (_keep("a", "2026Q4"), _keep("a", "2027Q1"))}
+    constraints = NetPlanConstraints(max_budget=80_000.0)
+    digest = compute_solver_problem_hash(options, constraints, 100_000.0)
+    _, solve = _solved_before_domain_rules({"store-a": (_keep("store-a"),)})
+    scenario = _multiperiod_scenario(options, constraints)
+    solve = replace(solve, alternative_limit=3, problem_hash=digest)
+    assert solve.is_stale(scenario) is False
+    assert solve.is_stale(replace(scenario, constraints=replace(constraints, max_budget=1.0)))

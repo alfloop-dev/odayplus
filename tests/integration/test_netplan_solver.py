@@ -2424,15 +2424,15 @@ def _hash_as_584986037(scenario) -> str:
     )
 
 
-def test_solved_history_with_ids_current_rules_refuse_reads_back_as_stale(native_owner) -> None:  # noqa: F811
+def _register_recorded_ids(owner) -> None:
     padded = f" {OWNED_STORE} "
     trailing = f"{OWNED_STORE} "
-    registered = native_owner.stores.get_store(OWNED_STORE)
+    registered = owner.stores.get_store(OWNED_STORE)
     for store_id in (padded, trailing):
-        native_owner.stores.save_store(replace(registered, store_id=store_id))
+        owner.stores.save_store(replace(registered, store_id=store_id))
     # Explicit store grants are trimmed, so only a tenant-wide actor reaches a
     # store registered under a padded id.
-    native_owner.mappings["creator"]["scope"]["store_ids"] = []
+    owner.mappings["creator"]["scope"]["store_ids"] = []
     listing = {
         "id": "listing-9",
         "tenantId": OWNER_TENANT,
@@ -2440,10 +2440,13 @@ def test_solved_history_with_ids_current_rules_refuse_reads_back_as_stale(native
         "regionId": "north",
     }
     site = {"id": " site-9 ", "listingId": "listing-9", "tenantId": OWNER_TENANT}
-    native_owner.listing_state.save(
+    owner.listing_state.save(
         OWNER_TENANT, {"listings": [listing], "candidates": [site]}
     )
 
+
+def test_solved_history_with_ids_current_rules_refuse_reads_back_as_stale(native_owner) -> None:  # noqa: F811
+    _register_recorded_ids(native_owner)
     repository = native_owner.netplan(OWNER_TENANT)
     solves = {}
     for scenario_id in _RECORDED_SOLVES:
@@ -2537,3 +2540,73 @@ def test_solved_history_with_ids_current_rules_refuse_reads_back_as_stale(native
         hidden = client.get(f"{path}/{scenario_id}", headers=owner_headers("finance"))
         assert hidden.status_code == 404, hidden.text
     assert client.get(f"{path}/unknown", headers=owner_headers()).status_code == 404
+
+
+def test_corrupt_solved_history_is_refused_even_when_its_ids_are_also_old(native_owner) -> None:  # noqa: F811
+    _register_recorded_ids(native_owner)
+    repository = native_owner.netplan(OWNER_TENANT)
+
+    def stray(entity, options):
+        # The trimmed twin of a padded key, or another store altogether.
+        inner = entity.strip() if entity != entity.strip() else "store-elsewhere"
+        return (replace(options[0], entity_id=inner), *options[1:])
+
+    def repeated(entity, options):
+        return (*options, options[0])
+
+    corrupt = {}
+    for source_id in ("old-padded-store", "old-padded-site", "old-distinct-ids"):
+        scenario, solve = _recorded_solve(source_id)
+        repository.save_scenario(scenario)
+        repository.save_solve(solve)
+        for index, entity in enumerate(scenario.options_by_entity):
+            for defect, message in ((stray, "does not match domain"), (repeated, "duplicate")):
+                domain = {
+                    **scenario.options_by_entity,
+                    entity: defect(entity, scenario.options_by_entity[entity]),
+                }
+                for order in (1, -1):
+                    scenario_id = f"{source_id}-{index}-{defect.__name__}-{order}"
+                    corrupt[scenario_id] = message
+                    repository.save_scenario(
+                        replace(
+                            scenario,
+                            scenario_id=scenario_id,
+                            options_by_entity={
+                                key: domain[key][::order] for key in list(domain)[::order]
+                            },
+                        )
+                    )
+                    repository.save_solve(replace(solve, scenario_id=scenario_id))
+    assert len(corrupt) == 20
+
+    path = "/api/v1/netplan/scenarios"
+    client = native_owner.client
+    # The list never asks for staleness: it shows every row under its stored ids.
+    listed = client.get(path, headers=owner_headers())
+    assert listed.status_code == 200, listed.text
+    items = {item["scenario_id"]: item for item in listed.json()["items"]}
+    assert len(items) == len(corrupt) + 3
+
+    for scenario_id, message in corrupt.items():
+        stored = repository.get_scenario(scenario_id)
+        assert list(items[scenario_id]["options_by_entity"]) == list(stored.options_by_entity)
+        with pytest.raises(ValueError, match=message):
+            repository.get_solve(scenario_id).is_stale(stored)
+        detail = client.get(f"{path}/{scenario_id}", headers=owner_headers())
+        assert detail.status_code == 500, (scenario_id, detail.text)
+        for action in ("submit", "solve"):
+            refused = client.post(
+                f"{path}/{scenario_id}/{action}",
+                headers=owner_headers(key=f"{action}-{scenario_id}"),
+                json={"reason": f"{action} corrupt history"},
+            )
+            assert refused.status_code == 422, refused.text
+            assert message in refused.json()["detail"]
+        assert repository.get_scenario(scenario_id) == stored
+
+    # The rows they were derived from are old, not corrupt, and stay readable.
+    for scenario_id in ("old-padded-store", "old-padded-site", "old-distinct-ids"):
+        detail = client.get(f"{path}/{scenario_id}", headers=owner_headers())
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["solve"]["is_stale"] is True

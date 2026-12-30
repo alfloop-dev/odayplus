@@ -3196,7 +3196,66 @@ def compute_solver_problem_hash(
 def _validate_option_domain(
     options_by_entity: dict[str, tuple[ActionOption, ...]],
 ) -> None:
-    """Reject action-only identities, whitespace ambiguity, or inconsistent period_key declarations."""
+    """Reject action-only identities, whitespace ambiguity, or inconsistent period_key declarations.
+
+    Every entity's identity is checked before any rule that postdates persisted
+    scenarios, so ``OptionDomainContractError`` always means "consistent, but
+    under an earlier contract" and never stands in for a corrupt domain.
+    """
+    repeats_action = _validate_option_identities(options_by_entity)
+    try:
+        _validate_current_domain_rules(options_by_entity)
+    except OptionDomainContractError as exc:
+        if repeats_action:
+            # The contract before these rules allowed one option per action,
+            # whatever its period or lease, so it refused this domain too.
+            raise ValueError(str(exc)) from exc
+        raise
+
+
+def _validate_option_identities(
+    options_by_entity: dict[str, tuple[ActionOption, ...]],
+) -> bool:
+    """Reject mismatched or duplicate options; report whether an entity repeats an action."""
+    repeats_action = False
+    for entity_id, options in options_by_entity.items():
+        seen_by_action: defaultdict[tuple[str, NetworkAction], list[str | None]] = defaultdict(list)
+        for option in options:
+            if option.entity_id != entity_id:
+                raise ValueError(
+                    f"option entity_id {option.entity_id!r} does not match domain {entity_id!r}"
+                )
+            period = _normalized_period_key(option.period_key)
+            lease_source = (
+                _lease_source_site_id(option)
+                if option.lease_admissibility is not None
+                else None
+            )
+            prior_sources = seen_by_action[(period, option.action)]
+            if prior_sources and (
+                lease_source is None
+                or any(src is None for src in prior_sources)
+                or lease_source in prior_sources
+            ):
+                if not period:
+                    raise ValueError(
+                        "duplicate (entity_id, action) option identity: "
+                        f"({entity_id!r}, {option.action.value!r})"
+                    )
+                raise ValueError(
+                    "duplicate (entity_id, period_key, action) option identity: "
+                    f"({entity_id!r}, {period!r}, {option.action.value!r})"
+                )
+            prior_sources.append(lease_source)
+        if len({option.action for option in options}) < len(options):
+            repeats_action = True
+    return repeats_action
+
+
+def _validate_current_domain_rules(
+    options_by_entity: dict[str, tuple[ActionOption, ...]],
+) -> None:
+    """Apply the id and period rules added after scenarios had been persisted."""
     has_blank_period = False
     has_non_blank_period = False
     interval_keys: dict[tuple[Any, Any], str] = {}
@@ -3215,12 +3274,7 @@ def _validate_option_domain(
             raise OptionDomainContractError(
                 f"entity_id keys {prior_entity!r} and {entity_id!r} collide after normalization"
             )
-        seen_by_action: defaultdict[tuple[str, NetworkAction], list[str | None]] = defaultdict(list)
         for option in options:
-            if option.entity_id != entity_id:
-                raise ValueError(
-                    f"option entity_id {option.entity_id!r} does not match domain {entity_id!r}"
-                )
             if (
                 option.destination_site_id is not None
                 and option.destination_site_id != option.destination_site_id.strip()
@@ -3249,28 +3303,6 @@ def _validate_option_domain(
                         )
             else:
                 has_blank_period = True
-            identity = (period, option.action)
-            lease_source = (
-                _lease_source_site_id(option)
-                if option.lease_admissibility is not None
-                else None
-            )
-            prior_sources = seen_by_action[identity]
-            if prior_sources and (
-                lease_source is None
-                or any(src is None for src in prior_sources)
-                or lease_source in prior_sources
-            ):
-                if not period:
-                    raise ValueError(
-                        "duplicate (entity_id, action) option identity: "
-                        f"({entity_id!r}, {option.action.value!r})"
-                    )
-                raise ValueError(
-                    "duplicate (entity_id, period_key, action) option identity: "
-                    f"({entity_id!r}, {period!r}, {option.action.value!r})"
-                )
-            prior_sources.append(lease_source)
     if has_blank_period and has_non_blank_period:
         raise OptionDomainContractError(
             "mixed blank and non-blank period_key values in scenario options; declare period_key consistently"
