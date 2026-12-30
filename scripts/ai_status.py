@@ -4487,7 +4487,7 @@ def maybe_rotate_activity_log(path: Path | None = None) -> Path | None:
 def append_log(entry: dict[str, Any]) -> None:
     """Rotate if needed, then append one JSONL record via the shared append boundary."""
     maybe_rotate_activity_log()
-    orchestrator_common.append_jsonl(LOG_FILE, entry)
+    orchestrator_common.append_jsonl(LOG_FILE, entry, keep_copy=True)
 
 
 def ensure_agent(name: str) -> dict[str, Any]:
@@ -8783,7 +8783,17 @@ def settle_transition_worker_handoffs(
     exact-candidate return to a participating owner. Unrelated third-party
     worker handoffs stay pending unless the caller is archiving via ``supersede``
     after the obligation guard has already rejected every non-worker obligation.
+
+    The Supervisor's transitions trim the id, and a card whose id has blanks around
+    it is another card. The transition has just dated its own card, so that says which
+    one this is; if it does not, nobody's handoff is settled.
     """
+    named = [item for item in _dict_entries(state.get("tasks")) if str(item.get("id") or "").strip() == task_id.strip()]
+    if len(named) > 1 or (named and named[0]["id"] != task_id):
+        changed = [item for item in named if timestamp and item.get("last_update") == timestamp]
+        if len(changed) != 1:
+            return
+        task_id = changed[0]["id"]
     all_participants = {canonical_agent_name(raw) for raw in participants} - {""}
     canonical_participants = {name for name in all_participants if not _is_non_worker_actor(name)}
     task = get_task(state, task_id)

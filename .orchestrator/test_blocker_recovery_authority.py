@@ -25,6 +25,7 @@ import common
 import dispatch_engine
 import dispatch_policy
 import supervisor
+import watch_events
 import worker_failure_policy
 from adapters.base import DeliveryResult
 
@@ -2703,7 +2704,8 @@ def test_cards_whose_ids_differ_by_blanks_are_decided_and_handed_over_apart(boar
     """Decision, brief, handover, reload and dispatch keep the id as written; neither card gets anything of the other."""
     config, status, path = board
     seed_assigned_card(config, status, path)
-    rows = [{**deepcopy(status["tasks"][0]), "id": each, "title": f"card <{each}>"} for each in (card, other)]
+    rows = [{**deepcopy(status["tasks"][0]), "id": each, "title": f"card <{each}>", "branch": branch}
+            for each, branch in ((card, "task/one"), (other, "task/two"))]
     status["tasks"] = sorted(rows, key=lambda row: (row["id"] != row["id"].strip()) != blank_first)
     index = [row["id"] for row in status["tasks"]].index(other)
     save(path, status)
@@ -2767,7 +2769,8 @@ def test_the_request_has_the_candidate_and_the_rule_of_its_own_card(board, monke
     with named_fleet(board, monkeypatch, owner="healthy", spare="healthy") as (events, adapter, tick, _runtime):
         task = status["tasks"][0]
         task["status"] = "in_progress"
-        rows = [{**deepcopy(task), "id": card}, {**deepcopy(task), "id": other, "non_dispatchable": True}]
+        rows = [{**deepcopy(task), "id": card, "branch": "task/one"},
+                {**deepcopy(task), "id": other, "branch": "task/two", "non_dispatchable": True}]
         status["tasks"] = rows[::-1] if other_first else rows
         save(path, status)
         on_card(status, path, card, ai_status.command_note, "Which way?", actor="AlphaWriter")
@@ -2790,6 +2793,71 @@ def test_the_request_has_the_candidate_and_the_rule_of_its_own_card(board, monke
     assert (request.task_id, described["id"], described["head"]) == (card, card, heads[card])
     assert request.agent_id == ("spare" if named else "writer")
     assert len(events) == 1
+
+
+def recorded_branch(task, branch):
+    task.pop("branch", None)
+    return {**task, **({"branch": branch} if branch else {})}
+
+
+@pytest.mark.parametrize("other_first", [True, False])
+@pytest.mark.parametrize("blank,plain,started", [  # The branch that each of the two cards records.
+    ("task/AUTHORITY-001-clean", "task/AUTHORITY-001", ["plain", "blank"]), ("task/AUTHORITY-001-clean", None, ["plain", "blank"]),
+    (None, "task/AUTHORITY-001", ["plain"]), (None, None, ["plain"]), (None, "task/elsewhere", ["plain"]),
+    ("task/AUTHORITY-001", None, ["plain"]), ("task/same", "task/same", ["plain"]), ("task/bad name", None, ["plain"]),
+])
+def test_a_card_whose_id_has_blanks_is_worked_on_only_in_a_branch_of_its_own(
+    board, monkeypatch, blank, plain, started, other_first,
+):
+    """Git and a worktree cannot be named by the blanks, so without a branch the id would name the other card's."""
+    config, status, path = board
+    cards = {"blank": " AUTHORITY-001 ", "plain": "AUTHORITY-001"}
+    with named_fleet(board, monkeypatch, owner="healthy") as (events, adapter, tick, runtime):
+        config["account_pools"]["owner"]["max_concurrent"] = 2
+        task = {**status["tasks"][0], "status": "in_progress"}
+        rows = [recorded_branch({**task, "id": cards["blank"]}, blank),
+                recorded_branch({**task, "id": cards["plain"], "owner": "TwinWriter"}, plain)]
+        status["tasks"] = rows[::-1] if other_first else rows
+        save(path, status)
+        for _ in range(3):
+            tick("writer", "twin")
+    assert {request.task_id for request in adapter.requests} == {cards[name] for name in started}
+    assert len(adapter.requests) == len(events) == len(started)
+    if "blank" not in started:  # Nor does it answer for the other card anywhere else.
+        assert next(row for row in json.loads(path.read_text())["tasks"] if row["id"] == cards["blank"]) == rows[0]
+
+
+@pytest.mark.parametrize("other_first", [True, False])
+@pytest.mark.parametrize("moved,submitted,gate", [
+    (None, "task/AUTHORITY-001-clean", None),  # Complete: the other card has no part in it.
+    (None, None, None), (None, "task/AUTHORITY-001", None), ("blank", None, "human"), ("plain", "task/AUTHORITY-001-clean", None),
+])
+def test_repairing_the_review_of_one_card_settles_no_handoff_of_its_twin(board, moved, submitted, gate, other_first):
+    """`status_transition` settles by the trimmed id. Exact pull request, base, commit and branch are the card's own."""
+    config, status, path = board
+    submission = {"pr_number": 7, "base_branch": "dev", "remote_sha": "a" * 40, "source_head": "a" * 40}
+    task = {**status["tasks"][0], "status": "review", "waiting_for": None, "last_update": "2026-12-27T20:00:00Z"}
+    blank = recorded_branch({**task, "id": " AUTHORITY-001 "}, submitted)
+    blank["review_submission"] = {**submission, "branch": submitted or "task/AUTHORITY-001"}
+    plain = recorded_branch({**task, "id": "AUTHORITY-001"}, "task/AUTHORITY-001")
+    if moved != "plain":
+        plain["review_submission"] = {**submission, "branch": "task/AUTHORITY-001"}
+    if gate:
+        blank["human_required_roles"] = ["Ops"]
+    status["tasks"] = [plain, blank] if other_first else [blank, plain]
+    status["handoffs"] = [
+        {"task_id": row["id"], "from": "Codex", "to": "Claude", "status": "pending", "message": "Review",
+         "created_at": "2026-12-27T20:00:00Z"} for row in (blank, plain)]
+    save(path, status)
+    before = {row["id"]: deepcopy(row) for row in status["tasks"]}
+    with clock("2026-12-27T21:26:29Z"), mock.patch.object(supervisor, "sync_status_pipeline", return_value=True):
+        for _ in range(3):
+            supervisor.repair_unsubmitted_review_tasks(config, json.loads(path.read_text()))
+    latest = json.loads(path.read_text())
+    ids = {"blank": blank["id"], "plain": plain["id"]}
+    changed = {row["id"] for row in latest["tasks"] if row != before[row["id"]]}
+    assert changed == ({ids[moved]} if moved else set())
+    assert {row["task_id"] for row in latest["handoffs"] if row["status"] != "pending"} == changed
 
 
 def reassign_reviewer(config, path, reviewer, at):
@@ -3425,7 +3493,7 @@ REMAPPED = {
 
 
 @pytest.mark.parametrize("change", [*REMAPPED, None])
-@pytest.mark.parametrize("handoff", ["null", "missing"])
+@pytest.mark.parametrize("handoff", ["null", "missing", "missing with the candidate"])
 @pytest.mark.parametrize("missing", [
     (), ("account_pool",), ("provider",), ("provider", "account_pool"), ("logical_agent_id", "provider"),
     ("logical_agent_id", "account_pool", "adapter"),  # As the release before this record queued it.
@@ -3445,8 +3513,10 @@ def test_wake_up_queued_before_its_name_was_remapped_starts_nobody(board, monkey
         # As a damaged queue or an earlier release leaves it; reading the queue does not check.
         assert set(missing) <= set(queued)
         assert queued["metadata"]["handoff"] is None
-        if handoff == "missing":
+        if handoff != "null":
             del queued["metadata"]["handoff"]
+        if handoff == "missing with the candidate":  # Its key, its reason and its id still say who queued it.
+            del queued["metadata"]["task"]["head"]
         Path(config["paths"]["event_queue"]).write_text(json.dumps({k: v for k, v in queued.items() if k not in missing}) + "\n")
         board_before, agents = path.read_bytes(), deepcopy(config["agents"])
         for agent_id, fields in REMAPPED.get(change, {}).items():
@@ -3505,6 +3575,90 @@ def test_a_slot_runs_the_agent_the_wake_up_was_queued_for(board, monkeypatch, dr
     assert started == ([] if drifted in {*SLOT_DRIFT, *METADATA_DRIFT, *QUEUED_DRIFT} else [("writer_slot", "writer", "codex")])
     recorded = [(worker["logical_agent_id"], worker["account_pool"], worker["provider"]) for worker in runtime["workers"].values()]
     assert recorded == [("writer", "owner", "codex")] * len(started)
+
+
+@pytest.mark.parametrize("agent_adapter,slot_adapter,mode,mode_later,starts", [
+    (None, None, "codex", "codex", "codex"), (None, None, "codex", "claude", None), (None, None, None, "codex", None),
+    (None, None, "codex", None, None), ("codex", None, "codex", "codex", "codex"), (None, "codex", "codex", "codex", "codex"),
+    ("codex", "codex", None, None, "codex"), ("codex", "codex", None, "codex", "codex"), ("codex", "codex", "codex", None, "codex"),
+    ("codex", None, None, None, None), (None, "codex", None, None, None), ("codex", "claude", "codex", "codex", None),
+    ("codex", "claude", None, None, None), (None, None, None, None, "file_inbox"),
+])
+@pytest.mark.parametrize("slot_provider", ["codex", "codex2"])
+def test_a_wake_up_starts_only_in_the_mode_that_really_delivers_it(
+    board, monkeypatch, agent_adapter, slot_adapter, mode, mode_later, starts, slot_provider,
+):
+    """A provider's mode outranks what a record calls its adapter, and a record that calls it nothing says nothing."""
+    config, status, path = board
+    with named_fleet(board, monkeypatch, owner="healthy", spare="healthy") as (_events, adapter, tick, runtime):
+        def configure(delivery_mode):
+            declared = {"delivery_mode": delivery_mode} if delivery_mode else {}
+            config["providers"].update(codex=dict(declared), codex2=dict(declared))
+
+        config["agents"]["writer_slot"] = {
+            "id": "writer_slot", "display_name": "writer_slot", "provider": slot_provider, "account_pool": "owner",
+            "dispatch_slot_for": "writer"}
+        for agent_id, own in (("writer", agent_adapter), ("writer_slot", slot_adapter)):
+            config["agents"][agent_id].pop("adapter", None)
+            config["agents"][agent_id].update({"adapter": own} if own else {})
+        configure(mode)
+        decided_wait(status, path)
+        tick("writer", consume=False)
+        for queued in supervisor.load_event_queue(config):
+            assert queued["adapter"] == (mode or agent_adapter or "file_inbox")
+        configure(mode_later)
+        for _ in range(3):
+            supervisor.process_queue(config, runtime, {}, agent_ids_override=["writer"])
+    assert [(request.agent_id, request.delivery_mode) for request in adapter.requests] == (
+        [("writer_slot", starts)] if starts else [])
+
+
+@pytest.mark.parametrize("role", ["reviewer", "addressee", "owner"])
+@pytest.mark.parametrize("change", [None, "id in another spelling", "name moved to another agent", "name shared by two agents"])
+def test_a_watcher_wake_up_for_a_display_name_starts_that_agent_once(board, monkeypatch, role, change):
+    """The watcher marks a wake as seen when it queues it, so refusing a true one would lose it for good."""
+    config, status, path = board
+    config["schema"] = json.loads((THIS_DIR / "config.example.json").read_text())["schema"]
+    config["events"] = {"enqueue_runtime_events": True, "review_statuses": ["review"], "status_targets": {"in_progress": "owner"}}
+    with named_fleet(board, monkeypatch, owner="healthy", spare="healthy") as (_events, adapter, _tick, runtime):
+        task = status["tasks"][0]
+        task.update(status="in_progress" if role == "owner" else "review", owner="AlphaWriter" if role == "owner" else "Claude")
+        if role != "owner":
+            task.update(reviewer="AlphaWriter", review_submission={
+                "submitted_by": "Claude", "source_authors": ["Claude"], "source_base": "b" * 40, "source_head": "a" * 40,
+                "remote_sha": "a" * 40, "branch": "task/AUTHORITY-001", "pr_number": 1, "base_branch": "dev"})
+        if role == "addressee":
+            config["events"]["review_statuses"] = ["elsewhere"]
+            status["handoffs"] = [{"task_id": "AUTHORITY-001", "from": "Claude", "to": "AlphaWriter", "status": "pending",
+                                   "message": "Please review", "created_at": "2026-12-27T21:00:00Z"}]
+        if change == "id in another spelling":
+            config["agents"]["writer"]["id"] = "Writer"
+        save(path, status)
+        watch = {}
+        for scan in range(3):
+            watch_events.run_scan(config, watch, replay=scan == 0)
+        (queued,) = supervisor.load_event_queue(config)
+        assert (queued["target_agent"], queued["target_display_name"], queued["adapter"]) == ("writer", "AlphaWriter", "codex")
+        config["agents"]["writer"].update(REMAPPED.get(change, {}).get("writer", {}))
+        config["agents"]["spare"].update(REMAPPED.get(change, {}).get("spare", {}))
+        with (
+            mock.patch.object(dispatch_policy, "immutable_review_source_authors", return_value=(("Claude",), None)),
+            mock.patch.object(supervisor, "review_source_block_reason", return_value=None),
+            mock.patch.object(ai_status, "resolve_task_sha", return_value="a" * 40),
+            mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+        ):
+            for worker in ("writer", "spare", "writer"):
+                supervisor.process_queue(config, runtime, {}, agent_ids_override=[worker])
+    record = runtime["queue"]["events"][queued["event_id"]]
+    if change in REMAPPED:
+        assert (adapter.requests, record["skip_reason"]) == ([], "stale_dispatch_event")
+        return
+    assert len(adapter.requests) == 1, record
+    (request,) = adapter.requests
+    assert (request.agent_id.casefold(), request.task_id, request.metadata["target_display_name"]) == (
+        "writer", "AUTHORITY-001", "AlphaWriter"), record
+    if role == "addressee":  # And what it was queued for travels with it.
+        assert request.metadata["handoff"] == status["handoffs"][0]
 
 
 @pytest.mark.parametrize("named,registered,named_later,registered_later,starts", [

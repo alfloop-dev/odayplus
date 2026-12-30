@@ -30,8 +30,7 @@ from common import (
     utc_now,
     write_activity_log,
 )
-from dispatch_policy import launch_identity, resolve_policy_actor_id
-from provider_runtime import provider_config
+from dispatch_policy import launch_delivery_mode, launch_identity, resolve_policy_actor_id
 from runtime_state import enqueue_event, load_runtime_state, save_runtime_state
 from task_archive import DEFAULT_RECENT_LIMIT, recent_terminal_summaries
 
@@ -77,6 +76,12 @@ def is_role_notification(config: dict[str, Any], reason: str) -> bool:
     return lowered == HANDOFF_REASON or lowered in {f"status:{value}" for value in review_statuses(config)}
 
 
+def _is_for(config: dict[str, Any], event: dict[str, Any], name: Any) -> bool:
+    """Whether a wake went to the agent that the board calls `name`, by the resolver that queued it."""
+    agent_id, problem = resolve_policy_actor_id(config, str(name or ""))
+    return not problem and bool(agent_id) and agent_id == normalize_agent_id(str(event.get("target_agent") or ""))
+
+
 def stale_role_notification_reason(
     config: dict[str, Any],
     event: dict[str, Any],
@@ -97,9 +102,9 @@ def stale_role_notification_reason(
             return "event carries no original handoff."
         if handoff_key(handoff) not in pending_handoff_keys:
             return "the handoff it was queued for is no longer pending."
-        if str(handoff.get("task_id") or "") != str(event.get("task_id") or "") or normalize_agent_id(
-            str(handoff.get("to") or "")
-        ) != normalize_agent_id(str(event.get("target_agent") or "")):
+        if str(handoff.get("task_id") or "") != str(event.get("task_id") or "") or not _is_for(
+            config, event, handoff.get("to")
+        ):
             return "event does not address its original handoff."
         return None
     task_id = str(event.get("task_id") or "")
@@ -111,7 +116,7 @@ def stale_role_notification_reason(
     )
     if current is None or current["reason"].lower() != reason:
         return f"task is no longer in {reason.removeprefix('status:')}."
-    if normalize_agent_id(current["target_agent"]) != normalize_agent_id(str(event.get("target_agent") or "")):
+    if not _is_for(config, event, current["target_agent"]):
         return f"the reviewer is now {current['target_agent']}."
     return None
 
@@ -457,15 +462,15 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
     agent = agent_config_for(config, agent_id)
     context_files = event.get("context_files") or execution_context_files(config, event.get("task_id"))
     event["context_files"] = context_files
-    message = render_wakeup_message(config, event, agent["id"])
+    message = render_wakeup_message(config, event, agent_id)
     task = event.get("task") or {}
     queue_payload = {
         "event_key": event.get("key"),
         "task_id": event.get("task_id"),
-        "target_agent": agent["id"],
-        "target_display_name": display_name_for(config, agent["id"]),
+        "target_agent": agent_id,
+        "target_display_name": display_name_for(config, agent_id),
         # Who it is for and what that runs on: the launch compares all of it.
-        **launch_identity(config, agent["id"]),
+        **launch_identity(config, agent_id),
         "reason": event.get("reason"),
         "message": message,
         "context_files": context_files,
@@ -481,10 +486,8 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
         {
             "type": "wake_queued",
             "task_id": event.get("task_id"),
-            "target_agent": display_name_for(config, agent["id"]),
-            "delivery_mode": provider_config(
-                config, agent.get("provider", agent["id"])
-            ).get("delivery_mode", agent.get("adapter", "file_inbox")),
+            "target_agent": display_name_for(config, agent_id),
+            "delivery_mode": launch_delivery_mode(config, agent.get("provider", agent_id), agent),
             "message": f"Wake-up queued for supervisor: {event.get('reason')}",
             "queue_event_id": queue_payload["event_id"],
         },

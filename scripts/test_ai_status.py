@@ -14742,7 +14742,8 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                 self.common.write_activity_log(self.config(1), {"type": "note", "message": "supervisor"})
                 ai_status.append_log({"type": "note", "message": "cli"})
                 self.assertEqual(self.live(), [entry["message"] for entry in self.OLD] + ["supervisor", "cli"])
-                self.assertEqual([path for path in self.root.rglob("*") if path.is_file()], [self.log_path])
+                own_copy = self.common._append_copy_path(self.log_path, self.log_path.stat().st_ino)
+                self.assertEqual({path for path in self.root.rglob("*") if path.is_file()}, {self.log_path, own_copy})
 
     def test_cli_killed_at_any_step_loses_and_repeats_nothing(self) -> None:
         self.assert_killed_rotation_is_finished("0", "supervisor")
@@ -14940,6 +14941,100 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                             archived = [entry["message"] for entry in self.archived()]
                             copies = 1 if retained and "same" in archived else 0  # Kept in the log as well as archived.
                             self.assertEqual(live.count("same") + archived.count("same") - copies, 1 + new_log)
+
+    def test_append_that_returned_outlives_a_truncation_by_an_older_cli(self) -> None:
+        """The older CLI stops after its read, or after its gzip. Appends return. Then it puts back what it had read."""
+        for entry, keep, stopped, between in itertools.product(
+            ("cli", "supervisor"), (0, 2, 1000), ("after its read", "after its gzip"),
+            ((), ("0",), ("2",), ("supervisor",), ("appends to the empty log",)),
+        ):
+            with self.subTest(entry=entry, keep=keep, stopped=stopped, between=between):
+                self.seed_ended(with_ids=True)
+
+                def append(message: str, _entry: str = entry) -> None:
+                    if _entry == "supervisor":
+                        self.supervisor_append(message)
+                    else:
+                        with mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9):
+                            ai_status.append_log({"type": "note", "message": message})
+
+                archive, truncate = self.older_cli_rotation(keep)
+                archive()
+                (archived,) = self.root.rglob("*T0100Z.gz")
+                gzipped = archived.read_bytes()
+                if stopped == "after its read":
+                    archived.unlink()
+                for message in ("same", "same", "first"):
+                    append(message)
+                for rotator in between:
+                    if rotator == "appends to the empty log":
+                        self.log_path.write_bytes(b"")  # It has truncated the log and not written yet.
+                    else:
+                        self.rotate(rotator)
+                    append("second")
+                archived.write_bytes(gzipped)
+                truncate()
+                written = ["same", "same", "first", *(["second"] if between else [])]
+                kept = [e["message"] for e in self.OLD][-keep:] if keep else []
+                # What a rotation archived is stored; only the records that nobody has stored come back.
+                rotated = between and between != ("appends to the empty log",)
+                readable = [*kept, *(["second"] if rotated else written)]
+                for added in ([], ["third"]):
+                    for message in added:
+                        append(message)
+                    for _ in range(2):
+                        self.assertCountEqual(self.live(), [*readable, *added])
+                        self.assertCountEqual(self.read_history(), [*readable, *added])
+                        self.settle("supervisor")
+                later = self.rotations("supervisor", "0")
+                self.assert_archived_once(*written, "third")
+                self.assert_everything_kept(*written, "third", *later)
+                self.assertEqual(list(self.common._append_copies(self.log_path)), [], "copies go with their log")
+
+    def test_an_append_id_is_one_record_only_if_all_of_it_is_the_same(self) -> None:
+        """A copy counts once, equal text without that id counts each time, and nothing else hides behind an id."""
+        first = {"type": "note", "message": "A", "count": 1, "append_id": "a" * 32}
+        text = json.dumps(first)
+        reordered = json.dumps(dict(reversed(first.items())))
+        cases = {
+            "copy": ([text, " " + text], 1), "copy in another order of fields": ([text, reordered], 1),
+            "independent records": ([text, text.replace("a" * 32, "b" * 32), json.dumps({"type": "note", "message": "A"})], 3),
+            "other content": ([text, text.replace('"A"', '"B"')], None), "other type": ([text, text.replace("1,", "true,")], None),
+            "other content in another order of fields": ([text, reordered.replace('"A"', '"B"')], None),
+            "damaged": ([text, text.replace('"A"', '"A')], None), "damaged first": ([text.replace('"A"', '"A'), text], None),
+            "glued": ([text, '{"message": "A"}\r' + text], None), "glued to itself": ([text, text + "\r" + text], None),
+        }
+        for (case, (rows, count)), place in itertools.product(cases.items(), (
+            "one log", "late", "a rewritten log", "a kept record",
+        )):
+            with self.subTest(case=case, place=place), self.log_path.open("ab", buffering=0) as writer:
+                self.seed()
+                write = self.log_path.write_text
+                if place == "one log":
+                    write("\n".join(rows) + "\n", encoding="utf-8", newline="")
+                else:
+                    write(rows[0] + "\n", encoding="utf-8", newline="")
+                    if case == "damaged first":
+                        write(rows[1] + "\n", encoding="utf-8", newline="")
+                        rows = rows[::-1]
+                    self.rotate("1" if place == "a kept record" else "0")
+                    if place == "a kept record":  # The next log starts with a copy; somebody wrote it anew.
+                        write("\n".join(rows[1:]) + "\n", encoding="utf-8", newline="")
+                    else:
+                        if place == "a rewritten log":
+                            writer.truncate(0)
+                        writer.write(("\n".join(rows[1:]) + "\n").encode())
+                raw = [path.read_bytes() for path in (self.log_path, *self.raw_logs())]
+                for _ in range(2):
+                    if count is None:
+                        for read in (self.live, self.read_history):
+                            with self.assertRaises(ValueError):
+                                read()
+                    else:
+                        self.assertEqual(self.read_history(), ["A"] * count)
+                    self.settle("supervisor")
+                if count is None:  # And what was refused is still there, byte for byte.
+                    self.assertEqual([path.read_bytes() for path in (self.log_path, *self.raw_logs())], raw)
 
     def stored_ids(self) -> list[str]:
         """The `append_id` of every stored record, wherever it is, each file read by its physical lines."""

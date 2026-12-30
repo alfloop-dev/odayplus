@@ -140,6 +140,7 @@ from dispatch_policy import (
     provider_dispatch_group_id,
     ready_dispatch_settings,
     queued_target_block_reason,
+    launch_delivery_mode,
     launch_identity,
     slot_block_reason,
     _registered_actor_pool,
@@ -2066,9 +2067,7 @@ def build_request(
     return DeliveryRequest(
         agent_id=agent["id"],
         provider=logical_provider,
-        delivery_mode=provider_config(
-            config, logical_provider
-        ).get("delivery_mode", agent.get("adapter", "file_inbox")),
+        delivery_mode=launch_delivery_mode(config, logical_provider, agent),
         message=event["message"],
         task_id=event.get("task_id"),
         reason=event.get("reason"),
@@ -3823,7 +3822,7 @@ def review_submission_is_complete(config: dict[str, Any], task: dict[str, Any]) 
         pr_number = int(submission.get("pr_number") or 0)
     except (TypeError, ValueError):
         pr_number = 0
-    task_ref = task_id.lower().replace("_", "-")
+    task_ref = task_id.strip().lower().replace("_", "-")  # No Git name has the blanks that a card's id can have.
     branch_ref = expected_branch.strip("/").lower().replace("_", "-")
     # A task may need a distinct, auditable replacement branch (for example
     # ``task/<task-id>-clean``) while an older PR ref remains published. Accept

@@ -33,6 +33,8 @@ from dispatch_policy import (
     normalized_status_set,
     resolve_policy_actor_id,
     role_provider_block_reason,
+    task_branch_name,
+    task_explicit_branch,
 )
 from dispatch_policy import DEFAULT_FROZEN_CLOSEOUT_STATUSES, task_closeout_is_frozen, task_review_source_identity
 from dispatch_policy import review_source_block_reason
@@ -2571,6 +2573,31 @@ def _task_has_active_non_worker_waiting_for(
     return True
 
 
+def _card_has_no_branch_of_its_own(
+    config: dict[str, Any], task: dict[str, Any], *, status: dict[str, Any] | None = None,
+) -> bool:
+    """Whether nothing says which branch belongs to a card whose id has blanks around it.
+
+    Git has no such name, so what is derived from the id is the branch, and with it the
+    worktree and the candidate, of the card without the blanks. Such a card needs a branch
+    recorded on it that no other card uses, and in review the submission of that branch;
+    until somebody records one, nobody works on it and no transition is made for it.
+    """
+    task_id = str(task.get("id") or "")
+    if task_id == task_id.strip():
+        return False
+    branch = task_explicit_branch(task)
+    if branch is None or (
+        str(task.get("status") or "").strip().lower() == "review"
+        and not _supervisor_module().review_submission_is_complete(config, task)
+    ):
+        return True
+    board = _board_snapshot_for_task_gates(config, task=task, status=status)
+    others = board.get("tasks") if isinstance(board, dict) else None
+    return not isinstance(others, list) or any(
+        isinstance(other, dict) and other.get("id") != task_id and task_branch_name(other) == branch for other in others)
+
+
 @_entrypoint
 def task_has_unresolved_decision_obligation(
     config: dict[str, Any],
@@ -2596,6 +2623,8 @@ def task_has_unresolved_decision_obligation(
     ):
         return True
     if task.get("human_continuation_approval") is not None:
+        return True
+    if _card_has_no_branch_of_its_own(config, task, status=status):
         return True
     if _task_has_active_non_worker_waiting_for(
         config,

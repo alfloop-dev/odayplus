@@ -779,13 +779,37 @@ def agent_account_pool_id(config: dict[str, Any], agent_id: str | None) -> str:
 
 def launch_identity(config: dict[str, Any], agent_id: str) -> dict[str, str]:
     """Who a request built for this logical agent runs as, by the resolvers that build it and account for it."""
+    agent_id = normalize_agent_id(agent_id)  # Whichever spelling the record or the board has.
     agent = (config.get("agents", {}) or {}).get(agent_id) or {}
+    provider = provider_key(config, default=str(agent.get("provider") or agent_id), agent_id=agent_id)
     return {
         "logical_agent_id": normalize_agent_id(str(agent.get("id", agent_id) or "")),
-        "provider": provider_key(config, default=str(agent.get("provider") or agent_id), agent_id=agent_id),
+        "provider": provider,
         "account_pool": agent_account_pool_id(config, agent_id),
-        "adapter": normalize_agent_id(str(agent.get("adapter") or "")),
+        "adapter": normalize_agent_id(launch_delivery_mode(config, provider, agent)),
     }
+
+
+def launch_delivery_mode(config: dict[str, Any], provider: str, slot: dict[str, Any]) -> str:
+    """The adapter that a request for this provider is delivered by, from the record of the slot that runs it."""
+    return provider_config(config, provider).get("delivery_mode", slot.get("adapter", "file_inbox"))
+
+
+def _is_native_wake_up(event: dict[str, Any]) -> bool:
+    """Whether the dispatcher or the watcher queued this, and so every field that a launch is checked with.
+
+    Any one trace of them says so, because a damaged event lacks some. The key and the reason
+    are theirs alone. The envelope that a run's own retry is checked with has no id, and one
+    with neither a provider nor a time of queueing never went through the queue.
+    """
+    metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    if "event_id" not in event:
+        return False
+    if "handoff" in metadata or "head" in (metadata.get("task") or {}):
+        return True
+    return ("provider" in event or "created_at" in event) and (
+        str(event.get("event_key") or "").startswith("dispatcher:")
+        or str(event.get("reason") or "").startswith("status:") or event.get("reason") == "handoff_pending")
 
 
 def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) -> str | None:
@@ -809,9 +833,7 @@ def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) ->
         current_id, problem = resolve_policy_actor_id(config, shown)
         if problem or current_id != agent_id:
             return f"{shown or '(no name)'} no longer names agent {agent_id} ({problem or f'now {current_id}'})."
-    # Only that queue writes a handoff, or a card with the candidate that its dispatcher looked up for it.
-    # The envelope that a run's own retry is checked with has no id.
-    native = "event_id" in event and ("handoff" in metadata or "head" in (metadata.get("task") or {}))
+    native = _is_native_wake_up(event)
     for field, current in launch_identity(config, agent_id).items():
         if field not in event and not native:
             continue
@@ -826,18 +848,21 @@ def slot_block_reason(config: dict[str, Any], agent_id: str, slot_id: str) -> st
     """Why a worker of `agent_id` cannot be started from the record of `slot_id`, or None.
 
     The request takes its provider from the logical agent, and the process, the
-    adapter and the account pool from the slot. A shared slot may name another
-    provider, but not another pool or another adapter.
+    account pool and, if the provider has none, the adapter from the slot. A shared
+    slot may name another provider, but not another pool or another adapter.
     """
     slot = (config.get("agents", {}) or {}).get(slot_id) or {}
     wanted, found = launch_identity(config, agent_id), launch_identity(config, slot_id)
     if found["logical_agent_id"] != slot_id:
         return f"the record of {slot_id} would run as {found['logical_agent_id'] or '(none)'}."
+    own_mode = provider_config_entry(config, str(slot.get("provider") or slot_id))[1].get("delivery_mode")
+    if not own_mode and not slot.get("adapter"):  # It says nothing of its own, so what the request does with it counts.
+        found["adapter"] = normalize_agent_id(launch_delivery_mode(config, wanted["provider"], slot))
     for field in ("account_pool", "adapter"):
         if wanted[field] != found[field]:
             return f"slot {slot_id} has the {field} {found[field] or '(none)'}, and {agent_id} has {wanted[field] or '(none)'}."
     # A provider that declares no delivery mode is run by the slot's own adapter.
-    if provider_config_entry(config, str(slot.get("provider") or slot_id))[1].get("delivery_mode"):
+    if own_mode:
         conflict = agent_provider_identity_conflict(config, slot_id)
         if conflict:
             return f"{slot_id} is contradictory: {conflict}."
