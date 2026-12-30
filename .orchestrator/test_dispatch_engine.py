@@ -6543,17 +6543,23 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 lists_seen = [0]
                 act_seen = [0]
 
-                def lists_delay(*args: Any):
-                    lists_seen[0] += 1
-                    if lists_seen[0] == 3:
+                def lists_delay(*args: Any, _lists_seen: list[int] = lists_seen):
+                    _lists_seen[0] += 1
+                    if _lists_seen[0] == 3:
                         self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=wt_a)
                         self._git("push", "origin", f":refs/heads/{branch_a}", cwd=clone_b)
                     return real_lists(*args)
 
-                def activity_delayed(repository: str, deadline: float, branch: str = ""):
-                    act_seen[0] += 1
+                def activity_delayed(
+                    repository: str,
+                    deadline: float,
+                    branch: str = "",
+                    _act_seen: list[int] = act_seen,
+                    _shift_seconds: int = shift_seconds,
+                ):
+                    _act_seen[0] += 1
                     updates = real_activity(repository, deadline, branch)
-                    if not branch and act_seen[0] == 3 and updates is not None:
+                    if not branch and _act_seen[0] == 3 and updates is not None:
                         filtered = []
                         for update in updates:
                             if (
@@ -6562,7 +6568,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                             ):
                                 continue
                             if (
-                                shift_seconds
+                                _shift_seconds
                                 and update.get("ref") == f"refs/heads/{branch_a}"
                                 and update.get("activity_type") == "branch_creation"
                             ):
@@ -6570,7 +6576,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                                 update = {
                                     **update,
                                     "timestamp": common.isoformat_utc(
-                                        ts + timedelta(seconds=shift_seconds)
+                                        ts + timedelta(seconds=_shift_seconds)
                                     ),
                                 }
                             filtered.append(update)
@@ -6687,12 +6693,18 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 st = copy.deepcopy(state)
                 act_calls = [0]
 
-                def drift_after_history1(repository: str, deadline: float, b: str = ""):
-                    act_calls[0] += 1
+                def drift_after_history1(
+                    repository: str,
+                    deadline: float,
+                    b: str = "",
+                    _act_calls: list[int] = act_calls,
+                    _cfg_key: str = cfg_key,
+                ):
+                    _act_calls[0] += 1
                     res = real_activity(repository, deadline, b)
-                    if not b and act_calls[0] == 2:
-                        self._git("config", "--worktree", cfg_key, str(other_origin), cwd=wt_path)
-                        if cfg_key == "remote.origin.pushurl":
+                    if not b and _act_calls[0] == 2:
+                        self._git("config", "--worktree", _cfg_key, str(other_origin), cwd=wt_path)
+                        if _cfg_key == "remote.origin.pushurl":
                             self._git("push", "origin", f"HEAD:refs/heads/{branch}", cwd=wt_path)
                         else:
                             # remote.origin.url is multi-valued across config and config.worktree,
@@ -6703,9 +6715,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                             self._git("update-ref", f"refs/remotes/origin/{branch}", head_sha, cwd=wt_path)
                     return res
 
-                def mapped_urls(place: Path, **kw: Any):
+                def mapped_urls(place: Path, _act_calls: list[int] = act_calls, **kw: Any):
                     resolved = Path(place).resolve()
-                    if act_calls[0] >= 2 and resolved == wt_path.resolve():
+                    if _act_calls[0] >= 2 and resolved == wt_path.resolve():
                         return self.real_origin_remote_urls(place, **kw)
                     return real_origin_urls(place, **kw)
 
