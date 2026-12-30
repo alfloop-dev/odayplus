@@ -1625,6 +1625,8 @@ _BAD_INPUTS = {
     "null": b"null",
     "null_payload": b'{"payload": null}',
     "deep": b"[" * 200_000,
+    "duplicate_key": b'{"payload": {}, "payload": {}}',
+    "not_finite": b'{"payload": NaN}',
 }
 
 
@@ -1744,15 +1746,31 @@ def test_direct_run_cli_uat_phase_from_another_directory(tmp_path: Path) -> None
         ("counts.passed", 129), ("counts.skipped", False), ("target_spec_counts.total_tests", 7),
         ("stats.expected", 1), ("evidence.exit_code", 1), ("evidence.exit_code", False),
         ("evidence.artifact_sha256", None), ("evidence.commit_sha", "HEAD"), ("evidence", None),
+        ("evidence.native_verification", None), ("evidence.native_verification", []),
+        ("evidence.tree_sha", "0" * 40),
+        ("evidence.native_verification.native_exit_code", 1),
+        ("evidence.native_verification.native_exit_code", False),
+        ("evidence.native_verification.browser_returncode", 2),
+        ("evidence.native_verification.run_id", " "),
+        ("evidence.native_verification.source", {"commit_sha": "0" * 40, "tree_sha": "1" * 40}),
+        ("evidence.native_verification.new_url_matches", []),
+        ("evidence.native_verification.failure", "native verification exited 1"),
     ],
 )
 def test_validate_uat_drill_result_rejects_tampered_receipts(passing_uat: dict, field: str, value: Any) -> None:
     candidate = copy.deepcopy(passing_uat)
-    parent, _, key = field.rpartition(".")
-    (candidate[parent] if parent else candidate)[key] = value
+    *parents, key = field.split(".")
+    node = candidate
+    for parent in parents:
+        node = node[parent]
+    node[key] = value
     ok, errors = drills.validate_uat_drill_result(candidate)
     assert ok is False
     assert errors
+    if "native_verification" in field:
+        # The same record must not authorize either, even when read on its own.
+        assert "native_verification" in str(errors)
+        assert "native_verification" in str(drills.uat_authorization_errors(candidate, {}))
 
 
 @pytest.mark.parametrize("field,value", [("retry", 1), ("status", "failed"), ("duration_ms", None), ("started_at", "")])
@@ -1781,6 +1799,8 @@ def test_run_cli_cutover_rejects_bad_cached_uat_receipts(
         _write_json(out_dir / f"{name}.json", {"passed": True})
     _write_json(out_dir / "shadow.json", passing_shadow)
     historical = json.loads((REPO_ROOT / _EVIDENCE_BASE / "uat.json").read_text(encoding="utf-8"))
+    native_failed = copy.deepcopy(passing_uat)
+    native_failed["evidence"]["native_verification"]["native_exit_code"] = 1
     for label, raw, valid in (
         ("missing", None, False),
         ("malformed", b"{bad-json", False),
@@ -1788,6 +1808,7 @@ def test_run_cli_cutover_rejects_bad_cached_uat_receipts(
         ("list", b"[]", False),
         ("stub", b'{"passed": true}', False),
         ("historical", json.dumps(historical).encode(), False),
+        ("native_failed", json.dumps(native_failed).encode(), False),
         ("valid", json.dumps(passing_uat).encode(), True),
     ):
         (out_dir / "uat.json").unlink(missing_ok=True)
@@ -1858,7 +1879,7 @@ def test_run_cli_all_phase_authorizes_only_a_registered_product_run(
     "case,expected",
     [
         ("missing_native", "missing same-run native_verification"),
-        ("native_exit_nonzero", "exited 1"),
+        ("native_exit_nonzero", "native_exit_code is 1, expected 0"),
         ("browser_rc_nonzero", "browser_returncode"),
         ("wrong_profile", "profile"),
         ("wrong_web_mode", "web_mode"),
@@ -1867,13 +1888,14 @@ def test_run_cli_all_phase_authorizes_only_a_registered_product_run(
         ("empty_pure_manual", "pure_manual_admissions"),
         ("empty_parser", "new_url_parser_admissions"),
         ("empty_matches", "new_url_matches"),
-        ("source_mismatch", "does not match the sealed browser artifact"),
-        ("source_extra_key", "does not match the sealed browser artifact"),
+        ("source_mismatch", "does not match recorded source"),
+        ("source_extra_key", "does not match recorded source"),
+        ("browser_rc_differs", "does not match recorded exit_code=0"),
         ("missing_run_id", "missing or unexpected fields"),
         ("blank_run_id", "run_id"),
         ("non_string_run_id", "run_id"),
         ("runner_failure_record", "native verification exited 1"),
-        ("failure_beside_success", "native verification failed"),
+        ("failure_beside_success", "native_verification failed: native worker failure was recorded"),
         ("unexpected_field", "missing or unexpected fields"),
         ("empty_row", "new_url_matches"),
         ("foreign_row_key", "new_url_matches"),
@@ -1909,6 +1931,7 @@ def test_uat_rejects_missing_failed_or_tampered_native_verification(
         override = {
             "native_exit_nonzero": {"native_exit_code": 1},
             "browser_rc_nonzero": {"browser_returncode": 1},
+            "browser_rc_differs": {"browser_returncode": 2},
             "wrong_profile": {"profile": "UNSCOPED"},
             "wrong_web_mode": {"web_mode": "poc"},
             "worker_errors": {"worker_errors": ["NATIVE_PARSER_ROOT_DEADLINE_EXPIRED"]},
@@ -2075,6 +2098,122 @@ def test_run_cli_cutover_overwrites_green_receipt_on_nested_unhashable_types(
     assert saved["uat_validation_errors"], label
 
 
+_RUNNER_CHAIN = {
+    # case: (handoff, recorder, diagnosis kept in uat.json)
+    "same_run": (0, 0, None),
+    "native_exit_nonzero": (1, 1, "native verification exited 1"),
+    "worker_failure": (1, 1, "native worker failure was recorded"),
+    "no_result": (1, 1, "supplied no readable result"),
+    "other_run_id": (0, 1, "run_id does not match ODP_E2E_RUN_ID"),
+    "other_source": (0, 1, "source/tree does not match recorded source"),
+    "dropped_rows": (0, 1, "new_url_matches must be a non-empty list"),
+    "browser_failed": (1, 1, "native verification and Playwright exits disagree"),
+    "standalone_recorder": (0, 0, "missing same-run native_verification"),
+}
+
+
+@pytest.mark.parametrize("case", list(_RUNNER_CHAIN))
+def test_product_runner_record_decides_uat_cache_and_cutover(
+    uat_source: Path, passing_shadow: dict, tmp_path: Path, capsys, monkeypatch, case: str
+) -> None:
+    """One record: real writer, run_product_e2e.sh handoff, recorder, UAT CLI, cached cutover CLI."""
+    from delivery_toolchain.e2e import record_playwright_results
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+    from tests.support.intake_score_synthetic import (
+        NATIVE_VERIFICATION_ADMISSION_KEYS,
+        write_native_verification_result,
+    )
+
+    handoff_rc, recorder_rc, diagnosis = _RUNNER_CHAIN[case]
+    runner = (REPO_ROOT / "delivery_toolchain/e2e/run_product_e2e.sh").read_text(encoding="utf-8")
+    handoff = runner.split('"$native_status" "$playwright_status" <<\'PY\'\n', 1)[1].split("\nPY\n", 1)[0]
+    source = source_identity(uat_source)
+    env = {
+        **os.environ,
+        "ODP_E2E_RUN_ID": "5f0c1f5e-3c1b-4a55-9d0e-2f6f3f0a1101",
+        "ODP_E2E_TESTED_SOURCE_SHA": source["commit_sha"],
+        "ODP_E2E_TESTED_TREE_SHA": source["tree_sha"],
+    }
+    result, failure, native = (tmp_path / f"{name}.json" for name in ("result", "failure", "native"))
+    if case != "no_result":
+        evidence = {
+            key: value for key, value in _native_verification(source).items()
+            if key not in ("run_id", "source", "native_exit_code", "profile")
+        }
+        for key in NATIVE_VERIFICATION_ADMISSION_KEYS:
+            evidence[key] = [{**row, "account": "must-not-leak"} for row in evidence[key]]
+        write_native_verification_result(evidence, profile="URL_MANUAL", destination=result, environ=env)
+    if case == "worker_failure":
+        _write_json(failure, {"first_failure": {"kind": "worker", "stage": "match", "account": "must-not-leak"}})
+    browser_exit = 1 if case == "browser_failed" else 0
+    native_exit = 1 if case == "native_exit_nonzero" else 0
+    handed = subprocess.run(
+        [sys.executable, "-c", handoff, str(result), str(failure), str(native), str(native_exit), str(browser_exit)],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert handed.returncode == handoff_rc, handed.stderr
+    record = json.loads(native.read_text(encoding="utf-8"))
+    if case == "other_source":
+        record["source"]["tree_sha"] = "0" * 40
+    elif case == "dropped_rows":
+        record["new_url_matches"] = []
+    _write_json(native, record)
+
+    recorder_env = {**env, "ODP_E2E_NATIVE_VERIFICATION_FILE": str(native)}
+    if case == "other_run_id":
+        recorder_env["ODP_E2E_RUN_ID"] = "00000000-0000-0000-0000-00000000ffff"
+    elif case == "standalone_recorder":
+        del recorder_env["ODP_E2E_RUN_ID"], recorder_env["ODP_E2E_NATIVE_VERIFICATION_FILE"]
+    payload = _uat_payload()  # every browser case is green in every row of this table
+    report = tmp_path / "raw_playwright_results.json"
+    assert record_playwright_results.main(
+        ["--payload", str(_write_json(tmp_path / "payload.json", payload)), "--output", str(report),
+         "--source-sha", source["commit_sha"], "--tree-sha", source["tree_sha"],
+         "--command", shlex.join(["npx", "playwright", *payload["config"]["argv"][2:]]),
+         "--version", "Version 1.61.1", "--started-at", "2026-12-28T10:00:00Z",
+         "--ended-at", "2026-12-28T10:30:00Z", "--exit-code", str(browser_exit),
+         "--project", "chromium", "--workers", "1", "--retries", "0"],
+        environ=recorder_env,
+    ) == recorder_rc
+
+    out_dir = tmp_path / "out"
+    for name in ("readiness", "migration", "killswitch", "restore", "canary"):
+        _write_json(out_dir / f"{name}.json", {"passed": True})
+    _write_json(out_dir / "shadow.json", passing_shadow)
+    repo_infra = uat_source / "infra" / "assisted-listing-intake"
+    monkeypatch.setattr(
+        release_run, "load_release_config", lambda infra_dir=None: load_release_config(infra_dir or repo_infra)
+    )
+    capsys.readouterr()
+    common = ["--output-dir", str(out_dir), "--work-dir", str(tmp_path / "work")]
+    uat_rc = release_run.main(["--phase", "uat", "--uat-report", str(report), *common])
+    summary = json.loads(capsys.readouterr().out)
+    saved = json.loads((out_dir / "uat.json").read_text(encoding="utf-8"))
+    cutover_rc = release_run.main(["--phase", "cutover", *common])
+    capsys.readouterr()
+    cutover = json.loads((out_dir / "cutover.json").read_text(encoding="utf-8"))
+
+    valid = diagnosis is None
+    assert uat_rc == cutover_rc == (0 if valid else 1), saved["validation_errors"]
+    assert summary["phase_status"]["uat"] is saved["passed"] is cutover["drill_gates"]["uat"] is valid
+    assert cutover["cutover_authorized"] is False
+    assert (saved["denominator"], len(saved["passed_required_cases"])) == (8, 8)
+    assert "must-not-leak" not in report.read_text(encoding="utf-8")
+    kept = saved["evidence"]["native_verification"]
+    if valid:
+        assert kept == record and kept["run_id"] == env["ODP_E2E_RUN_ID"]
+        return
+    assert diagnosis in saved["error"], saved["error"]
+    assert diagnosis in str(cutover["uat_validation_errors"])
+    if case == "standalone_recorder":
+        assert kept is None
+    else:
+        assert diagnosis in kept["failure"]
+        assert kept["native_exit_code"] == (native_exit if case != "other_run_id" and case != "other_source" else None)
+    if case == "worker_failure":
+        assert kept["worker_errors"] == [{"kind": "worker", "stage": "match"}]
+
+
 def test_run_cli_uat_rejects_standalone_with_extra_canonical_sibling(tmp_path: Path, capsys) -> None:
     from delivery_toolchain.release.assisted_listing_intake import run as release_run
 
@@ -2117,7 +2256,7 @@ def test_run_cli_uat_rejects_standalone_with_extra_canonical_sibling(tmp_path: P
         (_first("errors", [{"message": "attempt error on pass"}]), "attempt error on pass"),
         (_first("errors", "not-a-list"), "errors must be a list"),
         (_first("error", {"message": "singular error"}), "singular error"),
-        (lambda p: _uat_suite(p)["specs"][0]["tests"][0]["results"][0].pop("errors"), "missing errors list"),
+        (lambda p: _uat_suite(p)["specs"][0]["tests"][0]["results"][0].pop("errors"), "attempt 0 errors is missing"),
         (lambda p: p["stats"].__setitem__("startTime", "2026-12-28T09:59:59.000Z"), "stats window"),
         (lambda p: p["stats"].__setitem__("duration", 2_000_000.0), "stats window"),
         (_first("startTime", "2026-12-28T10:00:01.000Z"), "stats window"),

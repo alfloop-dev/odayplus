@@ -36,9 +36,12 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     RAW_PLAYWRIGHT_PATH,
     SHA_RE,
     _counts_from_results,
+    _format_playwright_error,
     _strict_utc_timestamp,
+    decode_strict_json_bytes,
     normalize_test_id,
     parse_playwright_payload,
+    validate_native_verification,
     validate_raw_artifact,
     verify_evidence_relationship,
 )
@@ -2998,31 +3001,6 @@ UAT_RELEASE_RECORD_PREFIX = "docs/evidence/completion/ODP-INTAKE-RELEASE-001/"
 UAT_SOURCE_ROOT = REPO_ROOT
 UAT_EXECUTED_ATTEMPT_STATUSES = frozenset({"passed", "failed", "timedOut", "interrupted"})
 UAT_GOVERNED_EVIDENCE_PREFIXES = ("gs://", "https://")
-UAT_NATIVE_PROFILE = "URL_MANUAL"
-UAT_NATIVE_ADMISSION_KEYS = (
-    "new_url_manual_admissions",
-    "pure_manual_admissions",
-    "new_url_parser_admissions",
-    "new_url_matches",
-)
-# The record run_product_e2e.sh writes for a verified run, field for field. Once
-# DEV-FIX-566894C65FA2F9DD (PR #2244) is merged, its shared
-# validate_native_verification owns these rules and replaces this check.
-UAT_NATIVE_ROW_KEYS = frozenset({"intake_id", "job_id", "parser_run_id", "match_case_id", "outcome"})
-UAT_NATIVE_RECORD_KEYS = frozenset(
-    {
-        "run_id",
-        "source",
-        "native_exit_code",
-        "browser_returncode",
-        "profile",
-        "web_mode",
-        "worker_errors",
-        "confirmed_intake_id",
-        "resolved_listing_id",
-        *UAT_NATIVE_ADMISSION_KEYS,
-    }
-)
 UAT_NON_PASSING_COUNT_KEYS = (
     "failed",
     "skipped",
@@ -3083,18 +3061,6 @@ def _parse_aware_utc_timestamp(value: Any) -> datetime | None:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None
     return parsed.astimezone(UTC)
-
-
-def _format_attempt_error(item: Any) -> str:
-    if isinstance(item, dict):
-        for key in ("message", "value"):
-            val = item.get(key)
-            if isinstance(val, str) and val.strip():
-                return " ".join(val.split())[:300]
-        return repr(item)[:300]
-    if isinstance(item, str) and item.strip():
-        return " ".join(item.split())[:300]
-    return repr(item)[:300]
 
 
 def _inspect_uat_config(
@@ -3200,7 +3166,11 @@ def _inspect_uat_config(
 
 
 def _inspect_uat_suites(payload: dict[str, Any], root_dir: str) -> dict[str, Any]:
-    """Single-pass validation of file identity, project, spec.ok, duplicates, and attempt errors."""
+    """Check file identity and attribute each rejected row to its case.
+
+    ``parse_playwright_payload`` owns the report rules. This pass only adds the
+    canonical path rule and says which cases may count as listed, executed or passed.
+    """
 
     errors: list[str] = []
     not_ok: set[str] = set()
@@ -3254,10 +3224,8 @@ def _inspect_uat_suites(payload: dict[str, Any], root_dir: str) -> dict[str, Any
                     duplicate_ids.add(test_id)
                 valid_target_listed.add(test_id)
                 valid_target_unexpected.add(test_id)
-            if spec.get("ok") is not True:
-                errors.append(f"{test_id or '<unnamed>'}: spec.ok must be true, got {spec.get('ok')!r}")
-                if test_id:
-                    not_ok.add(test_id)
+            if spec.get("ok") is not True and test_id:
+                not_ok.add(test_id)
             tests = spec.get("tests")
             if not isinstance(tests, list) or not tests:
                 if not spec_conflict and test_id.startswith(f"{DEFAULT_UAT_SPEC}::"):
@@ -3275,10 +3243,10 @@ def _inspect_uat_suites(payload: dict[str, Any], root_dir: str) -> dict[str, Any
                     if test_id in seen_raw_ids:
                         duplicate_ids.add(test_id)
                     seen_raw_ids.add(test_id)
-                if test.get("projectName") != UAT_PROJECT or test.get("projectId") != UAT_PROJECT:
-                    errors.append(f"{test_id or '<unnamed>'}: did not run in project {UAT_PROJECT!r}")
-                    if test_id:
-                        bad_project_ids.add(test_id)
+                if test_id and (
+                    test.get("projectName") != UAT_PROJECT or test.get("projectId") != UAT_PROJECT
+                ):
+                    bad_project_ids.add(test_id)
                 attempts = test.get("results")
                 if not isinstance(attempts, list):
                     continue
@@ -3293,25 +3261,19 @@ def _inspect_uat_suites(payload: dict[str, Any], root_dir: str) -> dict[str, Any
                         and status in UAT_EXECUTED_ATTEMPT_STATUSES
                     ):
                         valid_target_executed.add(test_id)
+                    # The shared parser rejects malformed or contradictory attempts but
+                    # keeps no error text; retain it here as the failure diagnosis.
                     reasons: list[str] = []
-                    if "errors" not in attempt:
-                        reasons.append(f"attempt {attempt_idx} is missing errors list")
-                    else:
-                        attempt_errors = attempt.get("errors")
-                        if not isinstance(attempt_errors, list):
-                            reasons.append(
-                                f"attempt {attempt_idx} errors must be a list, "
-                                f"got {type(attempt_errors).__name__}"
-                            )
-                        elif attempt_errors:
-                            formatted = ", ".join(
-                                _format_attempt_error(item) for item in attempt_errors
-                            )
-                            reasons.append(f"attempt {attempt_idx} reported errors: {formatted}")
-                    if "error" in attempt and attempt.get("error") is not None:
+                    attempt_errors = attempt.get("errors")
+                    if isinstance(attempt_errors, list) and attempt_errors:
+                        formatted = ", ".join(
+                            _format_playwright_error(item) for item in attempt_errors
+                        )
+                        reasons.append(f"attempt {attempt_idx} reported errors: {formatted}")
+                    if attempt.get("error") is not None:
                         reasons.append(
                             f"attempt {attempt_idx} reported error: "
-                            f"{_format_attempt_error(attempt.get('error'))}"
+                            f"{_format_playwright_error(attempt.get('error'))}"
                         )
                     if reasons:
                         label = test_id or "<unnamed>"
@@ -3337,101 +3299,24 @@ def _inspect_uat_suites(payload: dict[str, Any], root_dir: str) -> dict[str, Any
     }
 
 
-def _inspect_uat_native_verification(
-    artifact: dict[str, Any], source: dict[str, Any]
-) -> tuple[dict[str, Any], list[str]]:
-    """Require same-run native terminal status and persisted SQL readback evidence."""
+def _uat_native_errors(evidence: dict[str, Any]) -> list[str]:
+    """Check the retained native record with the validator the recorder itself uses.
 
-    native = artifact.get("native_verification")
-    if not isinstance(native, dict):
-        return (
-            {
-                "native_verified": False,
-                "native_run_id": None,
-                "native_exit_code": None,
-                "native_profile": None,
-            },
-            [
-                "sealed artifact is missing same-run native_verification proving native_status == 0 "
-                "and persisted URL/manual/no-URL SQL readback (run_product_e2e.sh records "
-                "playwright_status separately from native_status)"
-            ],
-        )
+    The recorder has already compared ``run_id`` with ``ODP_E2E_RUN_ID``; the
+    sealed artifact holds no second copy of that id to compare it with.
+    """
 
-    errors: list[str] = []
-    if "failure" in native:
-        errors.append(f"same-run native verification failed: {str(native['failure'])[:300]}")
-    elif set(native) != UAT_NATIVE_RECORD_KEYS:
-        errors.append(
-            "same-run native verification has missing or unexpected fields: "
-            f"{sorted(map(str, set(native) ^ UAT_NATIVE_RECORD_KEYS))}"
-        )
-    run_id = native.get("run_id")
-    if not isinstance(run_id, str) or not run_id.strip():
-        errors.append(f"same-run native verification run_id is missing or invalid: {run_id!r}")
-    native_exit = native.get("native_exit_code")
-    if not _is_strict_int(native_exit) or native_exit != 0:
-        errors.append(f"same-run native verification exited {native_exit!r}, expected 0")
-    browser_rc = native.get("browser_returncode")
-    if not _is_strict_int(browser_rc) or browser_rc != 0:
-        errors.append(
-            f"same-run native verification browser_returncode is {browser_rc!r}, expected 0"
-        )
-    profile = native.get("profile")
-    if profile != UAT_NATIVE_PROFILE:
-        errors.append(
-            f"same-run native verification profile is {profile!r}, expected {UAT_NATIVE_PROFILE!r}"
-        )
-    if native.get("web_mode") != "production":
-        errors.append(
-            f"same-run native verification web_mode is {native.get('web_mode')!r}, "
-            "expected 'production'"
-        )
-    worker_errors = native.get("worker_errors")
-    if not isinstance(worker_errors, list) or worker_errors != []:
-        errors.append(
-            f"same-run native verification recorded worker_errors: {str(worker_errors)[:300]}"
-        )
-    native_source = native.get("source")
-    if (
-        not isinstance(native_source, dict)
-        or not isinstance(source.get("commit_sha"), str)
-        or not isinstance(source.get("tree_sha"), str)
-        or native_source != source
-    ):
-        errors.append(
-            "same-run native verification source/tree does not match the sealed browser artifact"
-        )
-    for key in ("confirmed_intake_id", "resolved_listing_id"):
-        val = native.get(key)
-        if not isinstance(val, str) or not val.strip():
-            errors.append(
-                f"same-run native verification is missing persisted {key}"
-            )
-    for key in UAT_NATIVE_ADMISSION_KEYS:
-        rows = native.get(key)
-        if not isinstance(rows, list) or not rows:
-            errors.append(
-                f"same-run native verification is missing non-empty persisted {key} records"
-            )
-        elif not all(
-            isinstance(row, dict)
-            and row
-            and UAT_NATIVE_ROW_KEYS.issuperset(row)
-            and all(isinstance(value, str) and value.strip() for value in row.values())
-            for row in rows
-        ):
-            errors.append(
-                f"same-run native verification {key} holds an empty or unrecognised persisted record"
-            )
-    return (
-        {
-            "native_verified": not errors,
-            "native_run_id": run_id if isinstance(run_id, str) and run_id.strip() else None,
-            "native_exit_code": native_exit if _is_strict_int(native_exit) else None,
-            "native_profile": profile if isinstance(profile, str) else None,
-        },
-        errors,
+    native = evidence.get("native_verification")
+    if native is None:
+        return [
+            "sealed artifact is missing same-run native_verification: the browser exit alone "
+            "does not prove the persisted URL/manual/no-URL SQL readback"
+        ]
+    exit_code = evidence.get("exit_code")
+    return validate_native_verification(
+        native,
+        expected_source={key: evidence.get(key) for key in ("commit_sha", "tree_sha")},
+        expected_browser_returncode=exit_code if _is_strict_int(exit_code) else None,
     )
 
 
@@ -3767,7 +3652,7 @@ def run_uat(
             f"and pass --uat-report {RAW_PLAYWRIGHT_PATH}"
         )
     try:
-        artifact = json.loads(Path(report_path).read_bytes().decode("utf-8"))
+        artifact = decode_strict_json_bytes(Path(report_path).read_bytes())
     except (OSError, ValueError, RecursionError) as exc:
         return fail(f"malformed Playwright artifact: {exc}")
     if not isinstance(artifact, dict):
@@ -3787,11 +3672,15 @@ def _evaluate_uat_artifact(
     source = artifact.get("source") if sealed and isinstance(artifact.get("source"), dict) else {}
     errors: list[str] = []
     proof: dict[str, Any] = {}
-    native_summary: dict[str, Any] = {
-        "native_verified": False,
-        "native_run_id": None,
-        "native_exit_code": None,
-        "native_profile": None,
+    evidence: dict[str, Any] = {
+        "artifact_sha256": artifact.get("normalized_artifact_sha256") if sealed else None,
+        "commit_sha": source.get("commit_sha"),
+        "tree_sha": source.get("tree_sha"),
+        "exit_code": run.get("exit_code"),
+        "command": run.get("command"),
+        "started_at": run.get("started_at"),
+        "ended_at": run.get("ended_at"),
+        "native_verification": artifact.get("native_verification") if sealed else None,
     }
     if sealed:
         errors.extend(validate_raw_artifact(artifact, "playwright"))
@@ -3800,14 +3689,16 @@ def _evaluate_uat_artifact(
         environment = run.get("environment")
         if environment != {"project": UAT_PROJECT, "workers": "1", "retries": "0"}:
             errors.append(f"run.environment does not match the UAT runner: {environment!r}")
-        native_summary, native_errors = _inspect_uat_native_verification(artifact, source)
-        errors.extend(native_errors)
+        if evidence["native_verification"] is None:
+            errors.extend(_uat_native_errors(evidence))
     else:
         errors.append(
             f"report is not a sealed runner artifact from {UAT_ARTIFACT_OWNER}: "
             "process exit and tested source are unknown"
         )
-    results, counts, parser_errors = parse_playwright_payload(payload)
+    results, counts, parser_errors = parse_playwright_payload(
+        payload, expected_project=UAT_PROJECT
+    )
     errors.extend(parser_errors)
     payload = payload if isinstance(payload, dict) else {}
     stats = payload.get("stats")
@@ -3915,17 +3806,7 @@ def _evaluate_uat_artifact(
         stats=payload.get("stats"),
         non_passing=non_passing,
         suite_info=suite_info,
-        evidence={
-            "artifact_sha256": artifact.get("normalized_artifact_sha256") if sealed else None,
-            "commit_sha": source.get("commit_sha"),
-            "tree_sha": source.get("tree_sha"),
-            "relation": proof.get("relation"),
-            "exit_code": run.get("exit_code"),
-            "command": run.get("command"),
-            "started_at": run.get("started_at"),
-            "ended_at": run.get("ended_at"),
-            **native_summary,
-        },
+        evidence={**evidence, "relation": proof.get("relation")},
     )
     if receipt["missing_cases"]:
         errors.append(f"missing required UAT cases: {receipt['missing_cases']}")
@@ -3989,15 +3870,7 @@ def validate_uat_drill_result(uat_result: Any) -> tuple[bool, list[str]]:
             errors.append(f"evidence.{key} is invalid")
     if not _is_strict_int(evidence.get("exit_code")) or evidence["exit_code"] != 0:
         errors.append("evidence.exit_code must be 0")
-    if evidence.get("native_verified") is not True:
-        errors.append("evidence.native_verified must be true")
-    native_run_id = evidence.get("native_run_id")
-    if not isinstance(native_run_id, str) or not native_run_id.strip():
-        errors.append("evidence.native_run_id must name the product run")
-    if not _is_strict_int(evidence.get("native_exit_code")) or evidence["native_exit_code"] != 0:
-        errors.append("evidence.native_exit_code must be 0")
-    if evidence.get("native_profile") != UAT_NATIVE_PROFILE:
-        errors.append(f"evidence.native_profile must be {UAT_NATIVE_PROFILE!r}")
+    errors.extend(f"evidence {error}" for error in _uat_native_errors(evidence))
     ev_started = _strict_utc_timestamp(evidence.get("started_at"))
     ev_ended = _strict_utc_timestamp(evidence.get("ended_at"))
     if ev_started is None:
@@ -4080,12 +3953,7 @@ def uat_authorization_errors(
         )
     evidence = uat.get("evidence")
     evidence = evidence if isinstance(evidence, dict) else {}
-    if evidence.get("native_verified") is not True or (
-        not _is_strict_int(evidence.get("native_exit_code")) or evidence["native_exit_code"] != 0
-    ):
-        errors.append(
-            "uat evidence lacks verified same-run native_status == 0 and persisted SQL readback"
-        )
+    errors.extend(f"uat evidence {error}" for error in _uat_native_errors(evidence))
     digest = evidence.get("artifact_sha256")
     digest_str = digest if isinstance(digest, str) else None
     target = (live.get("targets") or {}).get(UAT_REGISTER_TARGET) or {}
