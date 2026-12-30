@@ -1889,11 +1889,17 @@ def _may_share_legacy_blocker_source(task_id: str, row: dict[str, Any], blocker:
     )
 
 
+def _is_non_worker_actor(name: Any) -> bool:
+    """Whether what this actor owes a task is a person's or the coordinator's to give, never a worker's."""
+    from dispatch_policy import is_human_gate_agent
+
+    canonical = canonical_agent_name(name)
+    return canonical in NON_WORKER_ACTORS or is_human_gate_agent(canonical)
+
+
 def _legacy_worker_role_error(
     raw: Any, role: str, registered: set[str],
 ) -> tuple[str, str | None]:
-    from dispatch_policy import is_human_gate_agent
-
     if not isinstance(raw, str) or not raw.strip():
         return "", f"task lacks a valid {role}"
     canonical = active_agent_name(raw)
@@ -1905,7 +1911,7 @@ def _legacy_worker_role_error(
     is_slot, _, _ = resolve_dispatch_slot_info(canonical)
     if is_slot:
         return canonical, f"task {role} {canonical!r} is a dispatch slot, not an assignable worker"
-    if canonical in NON_WORKER_ACTORS or is_human_gate_agent(canonical) or is_human_gate_agent(raw):
+    if _is_non_worker_actor(canonical):
         return canonical, f"task {role} {canonical!r} is not a worker actor"
     if canonical not in registered:
         return canonical, f"task {role} {canonical!r} is not a registered worker"
@@ -2116,8 +2122,8 @@ def _legacy_blocker_role_change(
     """Why the current roles are not proven to be those of the blocker record, or None.
 
     Two writers move roles. `assign` logs before it commits the board, and
-    `_legacy_source_gap` has established that everything logged since the
-    blocker is here, so every later `assign` is too. The scheduler commits the board
+    nothing logged since the blocker has been archived, so every later
+    `assign` is here. The scheduler commits the board
     first and logs afterwards, so its record can be missing or can follow a
     blocker it preceded. What orders its changes is the event that
     `record_assignment_event` wrote with the roles: strictly before the blocker
@@ -2299,7 +2305,7 @@ def _assignment_note_is_accounted_for(
     if sent:
         return all(
             # The scheduler gives a role to a worker; what it sends here asks for a decision.
-            canonical_agent_name(item.get("to")) in NON_WORKER_ACTORS
+            _is_non_worker_actor(item.get("to"))
             or ((sent_iv := _parse_utc_time_interval(item.get("created_at"))) is not None and sent_iv.strictly_before(created_iv))
             for item in sent
         )
@@ -2312,32 +2318,6 @@ def _assignment_note_is_accounted_for(
         )
         for entry in entries
     )
-
-
-def _legacy_source_gap(
-    history: orchestrator_common.JsonlHistory, files: list[list[dict[str, Any]]], source: _LogPosition,
-    created: _UtcTimeInterval, is_source: Callable[[dict[str, Any]], bool],
-) -> str | None:
-    """Why records from the blocker's second or later may be missing from the readable log, or None."""
-    if source.file:
-        late = history.late[source.file - 1]
-        if not late.followed:
-            return "its record reached a rotated log late and later records have been rotated away since"
-        try:
-            rotated = _parse_log_lines(late.rotated, strict=True)
-        except ValueError as exc:
-            return f"the rotated part of its file is unreadable ({exc})"
-        return "its record is in the rotated part of its file too" if any(map(is_source, rotated)) else None
-    if history.late_archived_at is not None and history.late_archived_at >= created.start:
-        return "records that reached a rotated log late were archived after it"
-    # Rotation drops the oldest records only. What stands before the source and is
-    # older than its second shows that none of that second or later was dropped.
-    if history.rotated_at is not None and history.rotated_at >= created.start and not any(
-        (at := _parse_utc_time_interval(row.get("ts"))) is not None and at.strictly_before(created)
-        for row in files[0][:source.line]
-    ):
-        return "the log was rotated since that second and keeps nothing from before it"
-    return None
 
 
 def _verify_legacy_native_blocker_source(
@@ -2450,11 +2430,19 @@ def _verify_legacy_native_blocker_source(
 
     try:
         history = orchestrator_common.read_jsonl_history(LOG_FILE)
-        files = [_parse_log_lines(lines, strict=True) for lines in (history.live, *(late.lines for late in history.late))]
+        files = [_parse_log_lines(lines, strict=True) for lines in history.files]
     except FileNotFoundError as exc:
         raise SystemExit(f"Cannot decide legacy blocker for {task_id}: canonical activity log is missing.") from exc
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Cannot decide legacy blocker for {task_id}: canonical activity log: {exc}") from exc
+    # What was archived since could hold a second source or a role change, and nothing in the
+    # rows that are left tells: `ts` is taken before the wait for the log, so it orders nothing.
+    # The second of tolerance is for the clock of the file system, which runs behind.
+    if history.archived_at is not None and history.archived_at >= blocker_created_iv.start - timedelta(seconds=1):
+        raise SystemExit(
+            f"Cannot decide legacy blocker for {task_id}: activity records were archived since it was filed "
+            f"(at {history.archived_at.isoformat()}); missing/rotated source evidence is not authority"
+        )
     positions = [
         _LogPosition(file, line)
         for file, rows in enumerate(files)
@@ -2482,11 +2470,6 @@ def _verify_legacy_native_blocker_source(
             f"Cannot decide legacy blocker for {task_id}: expected exactly one original unversioned "
             "activity record matching task, owner, created_at and full blocker message; "
             "missing/rotated, duplicate or versioned source evidence is not authority"
-        )
-    gap = _legacy_source_gap(history, files, positions[source_indices[0]], blocker_created_iv, is_source)
-    if gap:
-        raise SystemExit(
-            f"Cannot decide legacy blocker for {task_id}: {gap}; missing/rotated source evidence is not authority"
         )
     role_change = _legacy_blocker_role_change(
         state, task, task_entries, positions, source_indices[0], blocker_created_at, blocker_created_iv,
@@ -2782,8 +2765,7 @@ def _waiting_for_is_non_worker(waiting_for: str) -> bool:
     canonical_wait = canonical_agent_name(waiting_for)
     known_names = set(KNOWN_AGENTS) | registered_agent_names()
     return (
-        canonical_wait in NON_WORKER_ACTORS
-        or waiting_for.casefold() in {"human/ops", "human", "ops"}
+        _is_non_worker_actor(waiting_for)
         or canonical_wait not in known_names
     )
 
@@ -2867,8 +2849,7 @@ def waiting_for_is_historical_resolved_pointer(
                 acting_reviewer=ignore_designated_review_handoff_for,
             ):
                 continue
-        target = canonical_agent_name(handoff.get("to"))
-        if target in NON_WORKER_ACTORS:
+        if _is_non_worker_actor(handoff.get("to")):
             return False
     return True
 
@@ -3076,9 +3057,8 @@ def task_unresolved_board_obligation_reason(
                     acting_reviewer=ignore_designated_review_handoff_for,
                 ):
                     continue
-            target = canonical_agent_name(handoff.get("to"))
-            if target in NON_WORKER_ACTORS:
-                return f"pending handoff to {target}"
+            if _is_non_worker_actor(handoff.get("to")):
+                return f"pending handoff to {canonical_agent_name(handoff.get('to'))}"
     waiting_for = str(task.get("waiting_for") or "").strip()
     if waiting_for and _waiting_for_is_non_worker(waiting_for):
         if not waiting_for_is_historical_resolved_pointer(
@@ -3693,7 +3673,7 @@ def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
 def _parse_log_lines(raw_lines: list[str], *, strict: bool) -> list[dict[str, Any]]:
     logs: list[dict[str, Any]] = []
     for line_no, raw_line in enumerate(raw_lines, start=1):
-        line = raw_line.strip(" \t")
+        line = orchestrator_common.strip_jsonl_line(raw_line)
         if not line:
             continue
         try:
@@ -6352,10 +6332,10 @@ def role_provider_assignment_block_reason(
     reject an operator writing `Human/Ops` onto a gate, because a human has no
     provider identity at all and therefore fails closed.
     """
-    from dispatch_policy import is_human_gate_agent, role_provider_block_reason
+    from dispatch_policy import role_provider_block_reason
 
     canonical = canonical_agent_name(agent_name)
-    if canonical in NON_WORKER_ACTORS or is_human_gate_agent(canonical) or is_human_gate_agent(agent_name):
+    if _is_non_worker_actor(canonical):
         return None
     if isinstance(task, dict) and (
         str(task.get("task_class") or "").strip().lower() == "human_gate"
@@ -6388,7 +6368,6 @@ def review_independence_block_reason(owner: str | None, reviewer: str | None) ->
     """
     from dispatch_policy import (
         agent_account_pool_id,
-        is_human_gate_agent,
         resolve_policy_actor_id,
         review_is_independent,
     )
@@ -6397,12 +6376,7 @@ def review_independence_block_reason(owner: str | None, reviewer: str | None) ->
     reviewer_name = canonical_agent_name(reviewer)
     if not owner_name or not reviewer_name:
         return None
-    if (
-        owner_name in NON_WORKER_ACTORS
-        or reviewer_name in NON_WORKER_ACTORS
-        or is_human_gate_agent(owner_name)
-        or is_human_gate_agent(reviewer_name)
-    ):
+    if _is_non_worker_actor(owner_name) or _is_non_worker_actor(reviewer_name):
         return None
     config = merged_orchestrator_config()
     owner_id, owner_problem = resolve_policy_actor_id(config, owner_name)
@@ -6695,7 +6669,7 @@ def ensure_review_finalize_handoff(
             and handoff.get("to") == owner
             and handoff.get("status") not in {"done", HANDOFF_SUPERSEDED}
             and (
-                owner not in NON_WORKER_ACTORS
+                not _is_non_worker_actor(owner)
                 or _handoff_is_review_finalize_handoff(task, handoff)
             )
         ),
@@ -8750,7 +8724,7 @@ def settle_transition_worker_handoffs(
     after the obligation guard has already rejected every non-worker obligation.
     """
     all_participants = {canonical_agent_name(raw) for raw in participants} - {""}
-    canonical_participants = all_participants - NON_WORKER_ACTORS
+    canonical_participants = {name for name in all_participants if not _is_non_worker_actor(name)}
     task = get_task(state, task_id)
     resolved_at = timestamp or iso_now()
     for handoff in state.get("handoffs", []) or []:
@@ -8771,8 +8745,6 @@ def settle_transition_worker_handoffs(
         if _is_preserved_non_worker_handoff(handoff):
             continue
         target = canonical_agent_name(handoff.get("to"))
-        if target in NON_WORKER_ACTORS:
-            continue
         if not target:
             if not include_untargeted:
                 continue
@@ -9043,7 +9015,7 @@ def _is_preserved_non_worker_handoff(handoff: Any) -> bool:
         return False
     if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
         return False
-    return canonical_agent_name(handoff.get("to")) in NON_WORKER_ACTORS
+    return _is_non_worker_actor(handoff.get("to"))
 
 
 def _normalize_review_approved_handoffs(
@@ -9064,7 +9036,7 @@ def _normalize_review_approved_handoffs(
     for handoff in pending:
         if (
             str(handoff.get("status") or "").strip().lower() == HANDOFF_SUPERSEDED
-            and canonical_agent_name(handoff.get("to")) in NON_WORKER_ACTORS
+            and _is_non_worker_actor(handoff.get("to"))
         ):
             continue
         if handoff not in owner_handoffs and handoff not in preserved_non_worker:
@@ -11739,7 +11711,7 @@ def _settle_orchestrator_decision_wait(
         and str(handoff.get("task_id") or "").strip() == task_id
         and str(handoff.get("status") or "").strip().lower()
         not in {"done", HANDOFF_SUPERSEDED}
-        and canonical_agent_name(handoff.get("to")) in NON_WORKER_ACTORS
+        and _is_non_worker_actor(handoff.get("to"))
         and handoff not in designated_review_handoffs
     ]
     remaining_orch_handoff = any(
@@ -11882,7 +11854,7 @@ def command_verify_automated(state: dict[str, Any], args: list[str]) -> None:
             "Usage: verify_automated <task-id> <tier:tier0|tier1> <evidence_ref> <summary...>"
         )
     actor = current_actor_validated()
-    if actor in NON_WORKER_ACTORS:
+    if _is_non_worker_actor(actor):
         raise SystemExit(
             f"{actor} cannot record automated verification; use a worker actor identity"
         )
@@ -11953,7 +11925,7 @@ def command_invalidate_verification(state: dict[str, Any], args: list[str]) -> N
         raise SystemExit(f"Unknown task: {task_id}")
     owner = canonical_agent_name(task.get("owner"))
     reviewer = canonical_agent_name(task.get("reviewer"))
-    if actor in NON_WORKER_ACTORS or actor not in {owner, reviewer}:
+    if _is_non_worker_actor(actor) or actor not in {owner, reviewer}:
         raise SystemExit(f"Only a worker assigned as owner or reviewer can invalidate verification for {task_id}")
 
     record = task.get("automated_verification")
@@ -13011,7 +12983,7 @@ def command_retarget_blocker(state: dict[str, Any], args: list[str]) -> None:
     Allowed when the current waiting_for is not a usable actor reference (a
     repair), or when the caller owns the blocker (a normal reassignment). This
     keeps the command from becoming a way to silently reassign someone else's
-    valid blocker. A wait on Human/Ops, Orchestrator or CodexCoordinator is
+    valid blocker. A wait on a human role, Orchestrator or CodexCoordinator is
     that actor's decision, so only that actor hands it over: whoever filed the
     blocker can ask for coordination with another `blocker`, never by moving
     the wait to someone who may settle it. `--index N` selects a single blocker
@@ -13046,7 +13018,7 @@ def command_retarget_blocker(state: dict[str, Any], args: list[str]) -> None:
             continue
         holder = "Human/Ops" if previous.strip().casefold() in {"human", "ops"} else canonical_agent_name(previous)
         repairable = actor_reference_problem(holder) is not None
-        if not repairable and actor != (holder if holder in NON_WORKER_ACTORS else blocker.get("owner")):
+        if not repairable and actor != (holder if _is_non_worker_actor(holder) else blocker.get("owner")):
             # Already a real agent and not ours to reassign — leave it untouched.
             continue
         if not any(field in blocker for field in _BLOCKER_RETARGET_MARKERS):

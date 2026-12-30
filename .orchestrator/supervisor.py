@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -82,6 +83,7 @@ from common import (
     relpath,
     resolve_path,
     runtime_selection_refusal,
+    strip_jsonl_line,
     RUNTIME_SELECTION_ENV_VAR,
     selected_shared_files,
     shell_quote,
@@ -4087,7 +4089,7 @@ def _recoverable_mismatched_management_waiting_for(
         return None
     task_entries: list[dict[str, Any]] = []
     for raw_line in raw_lines:
-        stripped = raw_line.strip(" \t")
+        stripped = strip_jsonl_line(raw_line)
         if not stripped:
             continue
         try:
@@ -5046,6 +5048,11 @@ def blocked_task_auto_recovery_eligible(
     return True
 
 
+#: The runtime state of the dispatch pass in progress. The pass hands it to the assignment
+#: audit only, and the mainline repair that follows has to judge availability by the same one.
+_DISPATCH_STATE: ContextVar[dict[str, Any] | None] = ContextVar("dispatch_state", default=None)
+
+
 def normalize_mainline_task_assignment(
     config: dict[str, Any],
     task: dict[str, Any],
@@ -5121,7 +5128,15 @@ def normalize_mainline_task_assignment(
         if is_human_gate_agent(owner) or source.pins_owner(owner):
             return False
         owner_candidates = get_agent_reassignment_candidates(config, owner, role="owner", task=task)
-        replacement_owner = first_viable_agent(config, owner_candidates, exclude={owner, reviewer}, task=task, role="owner")
+        replacement_owner = first_viable_agent(
+            config,
+            owner_candidates,
+            exclude={owner, reviewer},
+            state=_DISPATCH_STATE.get(),
+            task=task,
+            role="owner",
+            exclude_pools={_registered_actor_pool(config, reviewer)} if reviewer and not is_human_gate_agent(reviewer) else set(),
+        )
         if not replacement_owner or is_human_gate_agent(replacement_owner):
             return False
         new_owner = replacement_owner
@@ -5141,6 +5156,7 @@ def normalize_mainline_task_assignment(
             config,
             reviewer_candidates,
             exclude={new_owner} | set(source.agents),
+            state=_DISPATCH_STATE.get(),
             task=task,
             role="reviewer",
             exclude_pools={_registered_actor_pool(config, new_owner)} | author_pool_exclusions,
@@ -5152,6 +5168,13 @@ def normalize_mainline_task_assignment(
             changed_fields.append(f"reviewer {reviewer or '(unset)'} -> {new_reviewer}")
 
     if new_owner == owner and new_reviewer == reviewer and not reopen_blocked:
+        return False
+    if (
+        changed_fields
+        and not is_human_gate_agent(new_owner)
+        and not is_human_gate_agent(new_reviewer)
+        and not review_is_independent(config, new_owner, new_reviewer)
+    ):
         return False
 
     blocked_agents = [
@@ -6212,13 +6235,17 @@ def dispatch_ready_tasks(
     agent_ids_override: list[str] | None = None,
     max_dispatches_override: int | None = None,
 ) -> bool:
-    return dispatch_ops.dispatch_ready_tasks(
-        config,
-        state,
-        provider_report=provider_report,
-        agent_ids_override=agent_ids_override,
-        max_dispatches_override=max_dispatches_override,
-    )
+    pass_state = _DISPATCH_STATE.set(state)
+    try:
+        return dispatch_ops.dispatch_ready_tasks(
+            config,
+            state,
+            provider_report=provider_report,
+            agent_ids_override=agent_ids_override,
+            max_dispatches_override=max_dispatches_override,
+        )
+    finally:
+        _DISPATCH_STATE.reset(pass_state)
 
 
 def run_once(

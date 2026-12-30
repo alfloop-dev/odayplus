@@ -14526,7 +14526,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         """Rotation as the release without a log lock does it."""
         moved = self.log_path.with_suffix(".jsonl.rotating")
         os.replace(self.log_path, moved)
-        archive = self.root / ".orchestrator" / "logs" / "activity-log-archive" / "old.jsonl.gz"
+        archive = self.root / ".orchestrator" / "logs" / "activity-log-archive" / "ai-activity-log-20261230T010000Z.jsonl.gz"
         archive.parent.mkdir(parents=True, exist_ok=True)
         archive.write_bytes(gzip.compress(moved.read_bytes()))
         moved.unlink()
@@ -14643,7 +14643,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                 # What the writer never finished is stored verbatim, and the gap in the evidence is known.
                 (archive,) = self.root.rglob("*.gz")
                 self.assertTrue(gzip.decompress(archive.read_bytes()).endswith(b'{"type": "note", "mess'))
-                self.assertIsNotNone(self.common.read_jsonl_history(self.log_path).late_archived_at)
+                self.assertIsNotNone(self.common.read_jsonl_history(self.log_path).archived_at)
 
     def test_unproven_writer_state_keeps_the_raw_log(self) -> None:
         self.seed()
@@ -14759,7 +14759,10 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                     if restart == "retry":
                         self.settle(other)
                         stored = [entry["message"] for entry in self.archived() if entry["message"] == "same"]
-                        late = [line for item in self.common.read_jsonl_history(self.log_path).late for line in item.lines]
+                        late = [
+                            line for retired in self.common._retired_logs(self.log_path)
+                            for line in retired.path.read_bytes()[retired.start:].splitlines() if line.strip()
+                        ]
                         # A late record is read where it is stored, so it is in both lists.
                         self.assertEqual(self.live().count("same") + len(stored) - len(late), 2)
                     messages = ["same", "pending", *self.rotations("supervisor", "0")]
@@ -14818,50 +14821,133 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                 self.assertEqual((stored[0], b"".join(stored)), (original, everything))
                 self.assert_archived_once("glued")
 
-    def older_cli_rotates(self) -> None:
-        """Rotation as the CLI without a log lock does it: archive, then truncate the same file."""
-        archive = self.root / "archive" / "logs" / "ai-activity-log.jsonl-old.gz"
-        archive.parent.mkdir(parents=True, exist_ok=True)
-        archive.write_bytes(gzip.compress(self.log_path.read_bytes()))
-        self.log_path.write_bytes(b"")
+    def older_cli_rotation(self, keep: int = 0) -> tuple[Any, Any]:
+        """The two halves of a rotation by the CLI without a log lock: archive what it read, then truncate the same file."""
+        read: list[bytes] = []
 
-    def test_append_that_an_older_rotation_overtakes_is_readable_or_fails(self) -> None:
-        """The older release rotates after the append checked that it holds the log, and before it writes."""
-        entries = {
-            "cli": lambda: ai_status.append_log({"type": "note", "message": "mine"}),
-            "supervisor": lambda: self.supervisor_append("mine"),
+        def archive() -> None:
+            read.append(self.log_path.read_bytes())
+            target = self.root / "archive" / "logs" / "ai-activity-log.jsonl-2026-12-30T0100Z.gz"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(gzip.compress(read[0]))
+
+        def truncate() -> None:
+            self.log_path.write_bytes(b"".join(read[0].splitlines(keepends=True)[-keep:]) if keep else b"")
+
+        return archive, truncate
+
+    def older_rotations(self) -> dict[str, tuple[Any, Any]]:
+        return {
+            "older supervisor": (lambda: None, self.old_supervisor_rotates),
+            "older cli": self.older_cli_rotation(),
+            "older cli that keeps records": self.older_cli_rotation(2),
         }
+
+    def test_append_that_an_older_rotation_overtakes_is_stored_once(self) -> None:
+        """The older release starts and ends its rotation at any two points around the write."""
+        entries = {
+            "cli": lambda: ai_status.append_log({"type": "note", "message": "same"}),
+            "supervisor": lambda: self.supervisor_append("same"),
+        }
+        # Checks of the log's name: 1 is the one after taking the lock, 2 the one after the write.
+        points = [(1, 1), (1, 2), (2, 2)]
         for entry, append in entries.items():
-            for older in (self.old_supervisor_rotates, self.older_cli_rotates):
-                for new_log in (True, False):
-                    with self.subTest(entry=entry, older=older.__name__, new_log=new_log):
-                        self.seed()
-                        real, cuts = self.common._has_name, []
+            for older in self.older_rotations():
+                for starts, ends in points:
+                    for new_log in (True, False):
+                        with self.subTest(entry=entry, older=older, starts=starts, ends=ends, new_log=new_log):
+                            self.seed()
+                            with self.log_path.open("ab") as log:
+                                log.write(b"\n")  # An older append to a kept line without LF would join the two.
+                            begin, end = self.older_rotations()[older]
+                            real, checks = self.common._has_name, []
 
-                        def overtaken(
-                            path: Path, file: Any, _real: Any = real, _cuts: list[int] = cuts, _older: Any = older,
-                            _new: bool = new_log,
-                        ) -> bool:
-                            held = _real(path, file)
-                            if not _cuts:
-                                _cuts.append(1)
-                                _older()
-                                if _new:
-                                    self.old_supervisor_appends("new log")
-                            return held
+                            def overtaken(
+                                path: Path, file: Any, _real: Any = real, _checks: list[int] = checks,
+                                _steps: Any = ((starts, begin), (ends, end)), _ends: int = ends, _new: bool = new_log,
+                            ) -> bool:
+                                _checks.append(1)
+                                # The first check has already answered when the log changes; the second has not.
+                                held = _real(path, file) if len(_checks) == 1 else None
+                                for at, step in _steps:
+                                    if at == len(_checks):
+                                        step()
+                                if _new and _ends == len(_checks):
+                                    self.old_supervisor_appends("same")  # An independent record with the same bytes.
+                                return _real(path, file) if held is None else held
 
-                        with (
-                            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9),
-                            mock.patch.object(self.common, "_has_name", overtaken),
-                        ):
-                            append()
-                        self.assertEqual(self.live(), [*(["new log"] if new_log else []), "mine"])
-                        self.seed()
-                        with (
-                            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9),
-                            mock.patch.object(os, "fstat", side_effect=OSError("cannot prove it")), self.assertRaises(OSError),
-                        ):
-                            append()
+                            with (
+                                mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9),
+                                mock.patch.object(self.common, "_has_name", overtaken),
+                            ):
+                                append()
+                            retained = 2 if "keeps" in older else 0
+                            live = self.live() if self.log_path.exists() else []
+                            archived = [entry["message"] for entry in self.archived()]
+                            copies = 1 if retained and "same" in archived else 0  # Kept in the log as well as archived.
+                            self.assertEqual(live.count("same") + archived.count("same") - copies, 1 + new_log)
+
+    def test_append_waits_until_an_older_supervisor_has_archived_the_log_it_took(self) -> None:
+        self.seed()
+        moved, real = self.log_path.with_suffix(".jsonl.rotating"), self.common._has_name
+        archive = self.root / ".orchestrator" / "logs" / "activity-log-archive" / "ai-activity-log-20261230T010000Z.jsonl.gz"
+        archive.parent.mkdir(parents=True)
+        checks, waits = [], []
+
+        def take(path: Path, file: Any) -> bool:
+            checks.append(1)
+            if len(checks) == 2:
+                os.replace(self.log_path, moved)
+            return real(path, file)
+
+        def finish(_seconds: float) -> None:
+            waits.append(1)
+            archive.write_bytes(gzip.compress(moved.read_bytes()))
+            moved.unlink()
+
+        with mock.patch.object(self.common, "_has_name", take), mock.patch.object(self.common.time, "sleep", finish):
+            self.supervisor_append("mine")
+        self.assertEqual((waits, self.log_path.exists()), ([1], False))
+        self.assertEqual([entry["message"] for entry in self.archived()].count("mine"), 1)
+
+    def test_append_that_cannot_prove_its_record_is_stored_fails(self) -> None:
+        self.seed()
+        moved, real, checks = self.log_path.with_suffix(".jsonl.rotating"), self.common._has_name, []
+
+        def take(path: Path, file: Any) -> bool:
+            checks.append(1)
+            if len(checks) == 2:
+                os.replace(self.log_path, moved)  # Its process ends here.
+            return real(path, file)
+
+        with (
+            mock.patch.object(self.common, "_has_name", take), mock.patch.object(self.common.time, "sleep"),
+            self.assertRaisesRegex(OSError, "older release"),
+        ):
+            self.supervisor_append("mine")
+        self.assertFalse(self.log_path.exists())
+        with mock.patch.object(os, "fstat", side_effect=OSError("cannot prove it")), self.assertRaises(OSError):
+            self.supervisor_append("mine")
+
+    def test_whitespace_before_an_unterminated_record_does_not_make_it_partial(self) -> None:
+        """Strict readers accept it, so a rotation may not leave it to be joined by the next late record."""
+        for rotator, other in (("1", "supervisor"), ("supervisor", "1")):
+            for blank in (" ", "\t", " \t ", ""):
+                with self.subTest(rotator=rotator, blank=blank):
+                    self.seed()
+                    with self.log_path.open("a", encoding="utf-8") as writer:
+                        writer.write("\n" + blank + json.dumps({"type": "note", "message": "A\u2028"}, ensure_ascii=False))
+                        writer.flush()
+                        self.assertEqual(self.live()[-1], "A\u2028")
+                        self.rotate(rotator)
+                        self.late(writer, "B")
+                    kept = ["A\u2028"] if rotator == "1" else []
+                    self.assertEqual(self.live(), [*kept, "B"])
+                    self.settle(other)
+                    self.assertEqual(self.live(), [*kept, "B"])
+                    added = self.rotations("0")
+                    self.assert_archived_once("B")
+                    self.assert_everything_kept("A\u2028", "B", *added)
 
     def test_many_writers_and_rotations_lose_and_join_nothing(self) -> None:
         self.seed()

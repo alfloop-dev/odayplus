@@ -756,7 +756,7 @@ def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) ->
     agent_id = normalize_agent_id(str(event.get("target_agent") or ""))
     agent = (config.get("agents", {}) or {}).get(agent_id)
     if not isinstance(agent, dict):
-        return None  # Nobody to start; the checks of the role say so.
+        return f"agent {agent_id or '(none)'} is not configured any more."
     name = str(event.get("target_display_name") or agent.get("display_name") or agent.get("name") or agent_id)
     current_id, problem = resolve_policy_actor_id(config, name)
     if problem or current_id != agent_id:

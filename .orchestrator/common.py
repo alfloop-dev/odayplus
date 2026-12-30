@@ -257,51 +257,50 @@ def split_jsonl_lines(raw_text: str) -> list[str]:
     return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
-class LateRecords(NamedTuple):
-    """What a rotated-out log received after its rotation. Nothing orders it against the live log."""
-
-    lines: list[str]
-    rotated: list[str]  # The records of the same file that left the log with the rotation.
-    followed: bool  # Everything logged since the rotation is still readable: no later one took any.
+def strip_jsonl_line(line: str) -> str:
+    """What a strict reader parses of one physical line: blanks around a record are no damage."""
+    return line.strip(" \t")
 
 
 class JsonlHistory(NamedTuple):
-    """Every readable record, by the file that holds it, and when records were last taken away."""
+    """Every record that is still in a log file, once, by the file that holds it; the live log is the first.
 
-    live: list[str]
-    late: list[LateRecords]
-    rotated_at: datetime | None
-    late_archived_at: datetime | None
+    Records are in the order written inside one file and in no provable order across files.
+    """
+
+    files: list[list[str]]
+    archived_at: datetime | None  # When records last went into an archive, where nobody reads them back.
+
+
+def _read_log_files(path: Path) -> tuple[int, bytes, list[tuple[_RetiredLog, bytes]]]:
+    """The live log, after its inode, and the rotated-out files that are not archived yet."""
+    with _rotation_lock(path, fcntl.LOCK_SH), locked_jsonl(path, "rb") as handle:
+        retired_logs = [(retired, retired.path.read_bytes()) for retired in _retired_logs(path)]
+        return os.fstat(handle.fileno()).st_ino, handle.read(), retired_logs
 
 
 def read_jsonl_history(path: Path) -> JsonlHistory:
-    with _rotation_lock(path, fcntl.LOCK_SH), locked_jsonl(path, "rb") as handle:
-        live = split_jsonl_lines(handle.read().decode("utf-8"))
-        retired_logs = _retired_logs(path)
-        taken = {retired.archive: retired.at for retired in retired_logs}
-        with suppress(FileNotFoundError):  # An older Supervisor is archiving it right now.
-            taken["rotating"] = path.with_suffix(path.suffix + ".rotating").stat().st_ctime_ns
-        for directory in {*_archive_dirs(path), ROOT / ACTIVITY_LOG_ARCHIVE_SUBDIR}:
-            for archive in directory.glob("*.gz"):
-                if archive.name.removeprefix(LATE_ARCHIVE_PREFIX).startswith(path.stem):
-                    taken.setdefault(archive.name, archive.stat().st_mtime_ns)
-        late = []
-        for retired in retired_logs:
-            data = retired.path.read_bytes()
-            if data[retired.start:].strip():
-                late.append(LateRecords(
-                    split_jsonl_lines(data[retired.start:].decode("utf-8")),
-                    split_jsonl_lines(data[:retired.start].decode("utf-8")),
-                    all(at < retired.at for name, at in taken.items() if name != retired.archive),
-                ))
+    live_inode, live, retired_logs = _read_log_files(path)
+    # Taken after the read, so an archive that is only being made counts as one too many, never too few.
+    pending = {retired.archive for retired, _data in retired_logs}
+    archived_at = [
+        version[-1] for archive, version in _archives(path).items()
+        if archive.name.removeprefix(LATE_ARCHIVE_PREFIX) not in pending
+    ]
+    with suppress(FileNotFoundError):  # An older Supervisor is archiving it right now.
+        archived_at.append(_older_rotation_path(path).stat().st_ctime_ns)
 
-    def latest(times: list[int]) -> datetime | None:
-        return datetime.fromtimestamp(max(times) / 1e9, UTC) if times else None
+    copies = {}  # A rotation starts the next log with copies of the last records of this one.
+    for retired, data in retired_logs:
+        if retired.kept:
+            rotated = data[:retired.start]
+            copies[retired.replaced_by] = (rotated if rotated.endswith(b"\n") else rotated + b"\n")[-retired.kept:]
 
-    return JsonlHistory(
-        live, late, latest(list(taken.values())),
-        latest([at for name, at in taken.items() if name.startswith(LATE_ARCHIVE_PREFIX)]),
-    )
+    files = []
+    for inode, start, data in ((live_inode, len(live), live), *((old.inode, old.start, data) for old, data in retired_logs)):
+        parts = data[:start].removeprefix(copies.get(inode, b"")), data[start:]
+        files.append([line for part in parts for line in split_jsonl_lines(part.decode("utf-8"))])
+    return JsonlHistory(files, datetime.fromtimestamp(max(archived_at) / 1e9, UTC) if archived_at else None)
 
 
 def read_jsonl_lines(path: Path) -> list[str]:
@@ -309,8 +308,11 @@ def read_jsonl_lines(path: Path) -> list[str]:
 
     Within one file the lines are in the order written; `read_jsonl_history` says where one ends.
     """
-    history = read_jsonl_history(path)
-    return [*history.live, *(line for late in history.late for line in late.lines)]
+    _inode, live, retired_logs = _read_log_files(path)
+    return [
+        line for data in (live, *(data[retired.start:] for retired, data in retired_logs))
+        for line in split_jsonl_lines(data.decode("utf-8"))
+    ]
 
 
 def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
@@ -321,14 +323,16 @@ def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
     Existing bytes are never rewritten: a damaged last line stays damaged
     and strict reads continue to refuse it.
 
-    Returns only once the record is in a file that readers look at. A release
-    without this lock can move the log away between the check of its name and
-    the write, and drop the file with the record in it.
+    Returns only once the record is in the log or in an archive of it. A
+    release without this lock can truncate the log or move it away around the
+    write, so what counts is where the bytes are afterwards, and the record is
+    written again only if they are nowhere.
     """
     ensure_parent(path)
     record = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     while True:
         with locked_jsonl(path, "a+b") as handle:
+            archives = _archives(path)
             end_line = b""
             if handle.seek(0, os.SEEK_END):
                 handle.seek(-1, os.SEEK_END)
@@ -336,13 +340,43 @@ def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
             # Append mode writes at EOF regardless of the read position.
             handle.write(end_line + record)
             handle.flush()
+            start = os.lseek(handle.fileno(), 0, os.SEEK_CUR) - len(record)
             written = os.fstat(handle.fileno())
-            if _has_name(path, written):
+            if _has_name(path, written) and os.pread(handle.fileno(), len(record), start) == record:
+                return
+            if _older_release_archived(path, written, archives, start, record):
                 return
         # After the log's own lock: rotations take the two in the opposite order.
         with _rotation_lock(path, fcntl.LOCK_SH):
             if any(_has_name(retired.path, written) for retired in _retired_logs(path)):
                 return
+
+
+def _older_release_archived(
+    path: Path, written: os.stat_result, known: dict[Path, tuple[int, ...]], start: int, record: bytes,
+) -> bool:
+    """Whether an older release that took the log during an append copied the new record into its archive.
+
+    An archive is a copy of the file from its first byte, so the record is at the offset where it
+    was written. An archive that already existed before the write was read before it as well, and
+    one of this release holds another file: its rotations wait for the lock that the append has.
+    """
+    for _ in range(OLDER_ROTATION_POLLS):
+        if not _has_name(_older_rotation_path(path), written):
+            break
+        time.sleep(0.05)  # Moved away and being archived; what that copies is not decided yet.
+    else:
+        raise OSError(errno.ETIMEDOUT, "an older release took the log and has not archived it", str(path))
+    for archive, version in _archives(path).items():
+        if known.get(archive) != version and not OWN_ARCHIVE_NAME_RE.search(archive.name):
+            try:
+                with gzip.open(archive, "rb") as stored:
+                    stored.seek(start)
+                    if stored.read(len(record)) == record:
+                        return True
+            except EOFError as exc:
+                raise OSError(errno.EIO, "the archive of an older release is incomplete", str(archive)) from exc
+    return False
 
 
 def deep_merge(base: Any, overlay: Any) -> Any:
@@ -1568,19 +1602,24 @@ def _activity_log_rotate_threshold(config: dict[str, Any]) -> int:
 # - inode `old` is here: the log that was rotated. Bytes from `start` on arrived late;
 # - any other inode: a log that an older release started in between, all of it late.
 # `at` is when it happened, by the clock of the file system, and part of `archive`.
+# `new` starts with `kept` bytes that are copies of the last records before `start`.
 # `.held` is a second name for the old log, taken first. It counts only if an older
 # release moved the log away in between, and is then the only name that file has.
 RETIRED_LOG_NAME_RE = re.compile(
-    r"(?P<archive>.+)\.(?P<at>\d+)\.(?P<new>\d+)\.(?P<old>\d+)\.(?P<start>\d+)\.(?:raw|held)")
+    r"(?P<archive>.+)\.(?P<at>\d+)\.(?P<new>\d+)\.(?P<old>\d+)\.(?P<start>\d+)\.(?P<kept>\d+)\.(?:raw|held)")
 LATE_ARCHIVE_PREFIX = "late-"
+OWN_ARCHIVE_NAME_RE = re.compile(r"-\d{19}(?:\.jsonl)?\.gz$")  # Ends with `at`; older releases stop at the minute or second.
+OLDER_ROTATION_POLLS = 600  # Of 50 ms: gzip of a full log takes well under a second.
 
 
 class _RetiredLog(NamedTuple):
     path: Path
+    inode: int
     archive: str
     at: int
     replaced_by: int
     start: int
+    kept: int
 
 
 def _retired_log_dir(log_path: Path) -> Path:
@@ -1591,6 +1630,23 @@ def _retired_log_dir(log_path: Path) -> Path:
 def _archive_dirs(log_path: Path) -> tuple[Path, Path]:
     """Where the CLI and where the Supervisor stores archives."""
     return log_path.parent / "archive" / "logs", log_path.parent / ACTIVITY_LOG_ARCHIVE_SUBDIR
+
+
+def _archives(log_path: Path) -> dict[Path, tuple[int, ...]]:
+    """Every archive of the log by any release, and which version of the file it is."""
+    found = {}
+    for directory in {*_archive_dirs(log_path), ROOT / ACTIVITY_LOG_ARCHIVE_SUBDIR}:
+        for path in directory.glob("*.gz"):
+            if path.name.removeprefix(LATE_ARCHIVE_PREFIX).startswith(log_path.stem):
+                with suppress(FileNotFoundError):
+                    held = path.stat()
+                    found[path] = (held.st_ino, held.st_size, held.st_mtime_ns)
+    return found
+
+
+def _older_rotation_path(log_path: Path) -> Path:
+    """Where the Supervisor of an older release keeps the log it moved away until it is archived."""
+    return log_path.with_suffix(log_path.suffix + ".rotating")
 
 
 @contextmanager
@@ -1618,7 +1674,8 @@ def _retired_logs(log_path: Path) -> list[_RetiredLog]:
             start = int(match["start"])
             rotated = held.st_ino == int(match["old"]) and start <= held.st_size
             found.append(_RetiredLog(
-                path, match["archive"], int(match["at"]), int(match["new"]), start if rotated else 0))
+                path, held.st_ino, match["archive"], int(match["at"]), int(match["new"]),
+                start if rotated else 0, int(match["kept"]) if rotated else 0))
     return sorted(found, key=lambda retired: retired.at)
 
 
@@ -1722,7 +1779,7 @@ def _rotate_locked_log(log_path: Path, old_handle: BinaryIO, stem: str, suffix: 
     if not data.endswith(b"\n"):
         last_line = data.rfind(b"\n") + 1
         try:
-            json.JSONDecoder().raw_decode(data[last_line:].decode("utf-8"))
+            json.JSONDecoder().raw_decode(strip_jsonl_line(data[last_line:].decode("utf-8")))
         except ValueError:
             start = last_line  # Its writer may still be at it, so the whole line counts as late.
     # Cut only at physical LF boundaries; never splitlines() (bare CR / Unicode separators).
@@ -1744,7 +1801,7 @@ def _rotate_locked_log(log_path: Path, old_handle: BinaryIO, stem: str, suffix: 
         for directory in _archive_dirs(log_path) for name in (archive, LATE_ARCHIVE_PREFIX + archive)
     ):
         at += 1
-    name = f"{at}.{new.st_ino}.{old.st_ino}.{start}"
+    name = f"{at}.{new.st_ino}.{old.st_ino}.{start}.{len(retained)}"
     retired_path = Path(raw_temp).rename(retired_dir / f"{archive}.{name}.raw")
     held_path = retired_dir / f"{stem}-{at}-held{suffix}.{name}.held"
     os.link(log_path, held_path)
