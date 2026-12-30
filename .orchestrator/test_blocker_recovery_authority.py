@@ -123,7 +123,6 @@ def dispatch_boundary(config, *, mock_churn=True, real_availability=False):
     patched_supervisor = [
         "repair_open_task_metadata",
         "repair_unsubmitted_review_tasks",
-        "normalize_task_assignment_integrity",
     ]
     if mock_churn:
         patched_supervisor.append("reassign_tasks_after_review_churn")
@@ -469,6 +468,7 @@ def test_released_scheduler_owned_gate_still_recovers_and_enqueues(board, scenar
     task = status["tasks"][0]
     task["next"] = "stale provider/worktree failure; retry dispatch"
     should_recover = scenario in {"dependency", "references"}
+    task["waiting_for"] = "Claude"
     if scenario == "routing":
         status["blockers"] = [hard_blocker(message="provider quota/worktree failure")]
     elif scenario == "reassigned":
@@ -533,8 +533,9 @@ def test_task_must_match_the_authorizing_snapshot(board):
 def test_snapshot_dependency_truth_overrides_optimistic_task_map(board):
     config, status, path = board
     task = status["tasks"][0]
-    task.update(depends_on=["UPSTREAM-001"], next="stale provider")
-    upstream = {"id": "UPSTREAM-001", "status": "blocked", "depends_on": []}
+    task.update(depends_on=["UPSTREAM-001"], next="stale provider", waiting_for="Claude")
+    upstream = {"id": "UPSTREAM-001", "status": "blocked", "depends_on": [], "priority": "P1",
+                "owner": "Codex", "reviewer": "Claude", "waiting_for": "Codex"}
     status["tasks"].append(upstream)
     optimistic = {task["id"]: task, upstream["id"]: {**upstream, "status": "done"}}
     assert not supervisor.blocked_task_auto_recovery_eligible(config, task, optimistic, status_snapshot=status)
@@ -1567,6 +1568,16 @@ def test_refused_legacy_source_never_dispatches(board, case):
     match = refused_source(config, status, path, case)
     save(path, status)
     assert_refused_without_change(status, path, decision, match)
+    if case.startswith("reviewer is"):
+        # The audit replaces a reviewer that cannot review. That is not an answer to the wait.
+        blockers, handoffs = deepcopy(status["blockers"]), deepcopy(status["handoffs"])
+        with dispatch_boundary(config) as (events, _audit, _launch):
+            dispatch(config)
+        status = json.loads(path.read_text())
+        task = status["tasks"][0]
+        assert (events, task["reviewer"], task["status"], task["waiting_for"]) == ([], "Claude", "blocked", "Orchestrator")
+        assert (status["blockers"], status["handoffs"][:len(handoffs)]) == (blockers, handoffs)
+        assert_refused_without_change(status, path, decision, "roles changed after")
     assert_never_dispatches(config, path)
     blockers, handoffs = deepcopy(status["blockers"]), deepcopy(status["handoffs"])
     orchestrator_note(status, path, "Approved, resume (ordinary note only)")
@@ -2293,10 +2304,9 @@ def activity_evidence(path):
 
 
 def rotate_past_late_records(config, path):
-    """Two rotations of a log in use: the first still keeps late records readable, the second archives them."""
-    for rotator in ("supervisor", "cli_0"):
-        common.append_jsonl(activity_log_path(path), {"type": "note", "message": "later"})
-        rotate_activity_log(config, path, rotator)
+    """The next rotation of a log in use archives what reached the one before it late."""
+    common.append_jsonl(activity_log_path(path), {"type": "note", "message": "later"})
+    rotate_activity_log(config, path, "supervisor")
 
 
 @pytest.mark.parametrize("rotator", ROTATORS)
@@ -2418,10 +2428,92 @@ def test_role_change_logged_late_to_a_rotated_log_keeps_the_wait(board, rotator,
         assert_never_dispatches(config, path)
 
 
+def native_assign(status, path, reviewer, at):
+    with (clock(at), mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
+          mock.patch.object(ai_status, "LOG_FILE", activity_log_path(path))):
+        ai_status.command_assign(status, ["AUTHORITY-001", "Codex", reviewer])
+    save(path, status)
+
+
+def seed_late_wait(config, status, path, rotator, *, also_in=None):
+    """The wait's record reaches the log through a file opened before a rotation; optionally a second one exists."""
+    log_path = activity_log_path(path)
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    *earlier, wait = log_path.read_bytes().splitlines(keepends=True)
+    log_path.write_bytes(b"".join(earlier) + (wait if also_in == "rotated part" else b""))
+    with log_path.open("ab") as opened_before:
+        rotate_activity_log(config, path, rotator)
+        opened_before.write(wait)
+    if also_in == "live log":
+        with log_path.open("ab") as older_release:
+            older_release.write(wait)
+    return decision
+
+
+@pytest.mark.parametrize("rotated_since", [False, True])
+@pytest.mark.parametrize("rotator", ROTATORS)
+@pytest.mark.parametrize("change", [
+    "reviewer moved in the same second", "reviewer moved and back later", "also in live log", "also in rotated part", None,
+])
+def test_late_wait_is_decided_only_while_everything_after_it_is_readable(board, change, rotator, rotated_since):
+    """Two files say nothing about each other's order, and a further rotation takes away what came after the wait."""
+    config, status, path = board
+    config["agents"]["antigravity"] = {
+        "id": "antigravity", "display_name": "Antigravity", "provider": "codex", "account_pool": "third"}
+    decision = seed_late_wait(
+        config, status, path, rotator, also_in=change.removeprefix("also in ") if change and "also" in change else None)
+    if change == "reviewer moved in the same second":
+        native_assign(status, path, "Antigravity", "2026-12-27T21:26:29Z")
+    elif change == "reviewer moved and back later":
+        native_assign(status, path, "Antigravity", "2026-12-27T21:27:00Z")
+        native_assign(status, path, "Claude", "2026-12-27T21:28:00Z")
+    if rotated_since:
+        common.append_jsonl(activity_log_path(path), OTHER_CARD)
+        rotate_activity_log(config, path, "supervisor")
+    if change is None and not rotated_since:
+        assert_settles_and_dispatches_once(config, path, decision)
+    else:
+        assert_refused_without_change(status, path, decision, "Cannot decide legacy blocker")
+        assert_never_dispatches(config, path)
+
+
+@pytest.mark.parametrize("reaches_back", [True, False])
+def test_retained_wait_needs_a_log_that_reaches_back_before_it(board, reaches_back):
+    """With nothing older left ahead of it, a second record of the wait may have been rotated away."""
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    assert [row["type"] for row in rotate_to_last_record(activity_log_path(path), reaches_back=reaches_back)] == ["blocker"]
+    if reaches_back:
+        assert_settles_and_dispatches_once(config, path, decision)
+    else:
+        assert_refused_without_change(status, path, decision, "keeps nothing from before it")
+        assert_never_dispatches(config, path)
+
+
+def test_role_change_archived_with_late_records_keeps_the_wait(board):
+    """Late records that are archived by now could have moved a role; the wait that is still in the log cannot tell."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    seed_assigned_card(config, status, path)
+    with log_path.open("ab") as opened_before:
+        rotate_activity_log(config, path, "cli_2")
+        with clock("2026-12-27T21:26:29Z"):
+            decision = native_blocker(status, path, "Engineering wait", versioned=False)
+        opened_before.write(json.dumps({**OTHER_CARD, "message": "late"}).encode() + b"\n")
+    rotate_activity_log(config, path, "cli_2")
+    assert [row["type"] for row in activity_evidence(path)[0]] == ["assign", "blocker"]
+    assert_refused_without_change(status, path, decision, "late were archived after it")
+    assert_never_dispatches(config, path)
+
+
 @pytest.mark.parametrize("duplicated", [False, True])
 @pytest.mark.parametrize("rotator", ROTATORS)
-def test_wait_logged_after_an_older_supervisor_cut_into_a_rotation_is_decided_once(board, rotator, duplicated):
-    """The wait reaches the log that an older Supervisor started inside this rotation; a second record of it does not pass."""
+def test_wait_logged_after_an_older_supervisor_cut_into_a_rotation_stays_undecided(board, rotator, duplicated):
+    """Every record is kept, but what the older Supervisor archived in between is no longer readable evidence."""
     config, status, path = board
     log_path = activity_log_path(path)
     seed_assigned_card(config, status, path)
@@ -2432,9 +2524,12 @@ def test_wait_logged_after_an_older_supervisor_cut_into_a_rotation_is_decided_on
     exchange = common._exchange_names
 
     def cut_in(*names):
-        os.replace(log_path, path.parent / "old.rotating")
-        (path.parent / "old.gz").write_bytes(gzip.compress((path.parent / "old.rotating").read_bytes()))
-        (path.parent / "old.rotating").unlink()
+        moved = path.parent / "ai-activity-log.jsonl.rotating"
+        archive = path.parent / common.ACTIVITY_LOG_ARCHIVE_SUBDIR / "ai-activity-log-20261227T212629Z.jsonl.gz"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(log_path, moved)
+        archive.write_bytes(gzip.compress(moved.read_bytes()))
+        moved.unlink()
         with log_path.open("ab") as older_release:
             older_release.write(wait)
         exchange(*names)
@@ -2444,11 +2539,8 @@ def test_wait_logged_after_an_older_supervisor_cut_into_a_rotation_is_decided_on
         if duplicated:
             opened_before.write(wait)
     assert activity_evidence(path)[0].count(json.loads(wait)) == 1 + duplicated
-    if duplicated:
-        assert_refused_without_change(status, path, decision, "exactly one original")
-        assert_never_dispatches(config, path)
-    else:
-        assert_settles_and_dispatches_once(config, path, decision)
+    assert_refused_without_change(status, path, decision, "exactly one original" if duplicated else "rotated away since")
+    assert_never_dispatches(config, path)
 
 
 class RecordingAdapter:
@@ -2465,29 +2557,31 @@ class RecordingAdapter:
         )
 
 
-@pytest.mark.parametrize("pool_state", ["paused", "exhausted"])
-def test_display_name_owner_is_queued_and_consumed_once_by_its_own_agent(board, monkeypatch, pool_state):
-    """Agent `writer` shown as `AlphaWriter`: queue, pool, provider and the limited worker all use `writer`."""
+@contextmanager
+def named_fleet(board, monkeypatch, **pools):
+    """Agents whose ids and names differ; only the workspace, launch guard and provider process are stand-ins.
+
+    Yields the queued events, the adapter and one Supervisor tick for each of the given workers.
+    """
     config, status, path = board
-    config["agents"]["writer"] = {
-        "id": "writer", "display_name": "AlphaWriter", "provider": "codex", "account_pool": "owner", "adapter": "codex",
-    }
+    for agent_id, name, pool in (("writer", "AlphaWriter", "owner"), ("twin", "TwinWriter", "owner"), ("spare", "BetaWriter", "spare")):
+        config["agents"][agent_id] = {
+            "id": agent_id, "display_name": name, "provider": "codex", "account_pool": pool, "adapter": "codex"}
     config["paths"]["state_file"] = str(path.parent / "state.json")
-    config["account_pools"] = {"owner": {"state": pool_state, "max_concurrent": 1}}
+    config["account_pools"] = {name: {"state": state, "max_concurrent": 1} for name, state in pools.items()}
     cfg_path = path.with_name("config.json")
     cfg_path.write_text(json.dumps(config), encoding="utf-8")
     monkeypatch.setenv("ORCH_CONFIG_PATH", str(cfg_path))
     monkeypatch.setenv("PANTHEON_CONFIG_PATH", str(cfg_path))
     ai_status.clear_ai_status_caches()
-    status["tasks"][0].update(owner="AlphaWriter", waiting_for=None)
-    with clock("2026-12-27T21:26:29Z"):
-        decision = native_blocker(status, path, "Display name wait", versioned=False, actor="AlphaWriter")
-    runtime = {"workers": {}, "queue": {"events": {}}}
-    adapter = RecordingAdapter()
+    status["tasks"][0].update(owner="AlphaWriter", waiting_for=None, priority="P1", branch="task/AUTHORITY-001")
+    runtime, adapter = {"workers": {}, "queue": {"events": {}}}, RecordingAdapter()
 
-    def tick():
-        dispatch(config, agent_id="writer", state=runtime)
-        supervisor.process_queue(config, runtime, {}, agent_ids_override=["writer"])
+    def tick(*workers, consume=True):
+        for worker in workers:
+            dispatch(config, agent_id=worker, state=runtime)
+            if consume:
+                supervisor.process_queue(config, runtime, {}, agent_ids_override=[worker])
 
     with (
         dispatch_boundary(config, real_availability=True) as (events, _audit, launch),
@@ -2496,26 +2590,91 @@ def test_display_name_owner_is_queued_and_consumed_once_by_its_own_agent(board, 
         mock.patch.object(supervisor, "build_adapter", return_value=adapter),
     ):
         launch.side_effect = START_WORKER
-        orchestrator_note(status, path, "Exact decision", **decision)
+        yield events, adapter, tick, runtime
+
+
+def decided_wait(status, path):
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Display name wait", versioned=False, actor="AlphaWriter")
+    orchestrator_note(status, path, "Exact decision", **decision)
+
+
+@pytest.mark.parametrize("pool_state", ["paused", "exhausted"])
+def test_display_name_owner_is_queued_and_consumed_once_by_its_own_agent(board, monkeypatch, pool_state):
+    """Agent `writer` shown as `AlphaWriter`: queue, pool, provider and the limited worker all use `writer`."""
+    config, status, path = board
+    with named_fleet(board, monkeypatch, owner=pool_state, spare="paused") as (events, adapter, tick, runtime):
+        decided_wait(status, path)
         for _ in range(3):
-            tick()
+            tick("writer")
         assert (events, adapter.requests) == ([], []), "an unavailable pool takes nothing over"
         config["account_pools"]["owner"]["state"] = "healthy"
-        dispatch(config, agent_id="writer", state=runtime)
+        tick("writer", consume=False)
         (queued,) = supervisor.load_event_queue(config)
-        assert (queued["target_agent"], queued["target_display_name"], queued["provider"]) == (
-            "writer", "AlphaWriter", "codex")
+        assert {key: queued[key] for key in ("target_agent", "target_display_name", "provider", "account_pool")} == {
+            "target_agent": "writer", "target_display_name": "AlphaWriter", "provider": "codex", "account_pool": "owner"}
         assert supervisor.queued_quota_group_counts(config, runtime) == {"owner": 1}
         supervisor.process_queue(config, runtime, {}, agent_ids_override=["codex"])
         assert adapter.requests == [], "another worker leaves it alone"
         for _ in range(3):
-            tick()
+            tick("writer")
     (request,) = adapter.requests
     assert (request.agent_id, request.provider, request.task_id) == ("writer", "codex", "AUTHORITY-001")
     assert "AI_NAME=AlphaWriter" in request.message
     (worker,) = runtime["workers"].values()
     assert (worker["agent_id"], worker["account_pool"], worker["status"]) == ("writer", "owner", "running")
     assert len(events) == 1
+
+
+@pytest.mark.parametrize("pool_state", ["paused", "exhausted"])
+def test_real_audit_moves_a_display_name_owner_off_its_unavailable_pool_once(board, monkeypatch, pool_state):
+    """The assignment audit asks for the pool of `writer`, skips the twin in the same pool, and one successor starts."""
+    config, status, path = board
+    config["worker_reassignment"] = {
+        "enabled": True, "owner_fallbacks": {"AlphaWriter": ["AlphaWriter", "TwinWriter", "BetaWriter"]}}
+    with named_fleet(board, monkeypatch, owner=pool_state, spare="healthy") as (events, adapter, tick, _runtime):
+        decided_wait(status, path)
+        for _ in range(4):
+            tick("writer", "twin", "spare")
+    latest = json.loads(path.read_text())
+    task = latest["tasks"][0]
+    assert (task["owner"], task["reviewer"], task["branch"]) == ("BetaWriter", "Claude", "task/AUTHORITY-001")
+    assert latest["blockers"][0]["status"] == "resolved"
+    assert [(request.agent_id, request.task_id) for request in adapter.requests] == [("spare", "AUTHORITY-001")]
+    assert len(events) == 1
+
+
+REMAPPED = {
+    "name moved to another agent": {"writer": {"display_name": "Renamed"}, "spare": {"display_name": "AlphaWriter"}},
+    "name shared by two agents": {"spare": {"display_name": "AlphaWriter"}},
+    "account pool changed": {"writer": {"account_pool": "spare"}},
+    "provider changed": {"writer": {"provider": "claude", "adapter": "claude"}},
+}
+
+
+@pytest.mark.parametrize("change", REMAPPED)
+def test_wake_up_queued_before_its_name_was_remapped_starts_nobody(board, monkeypatch, change):
+    """The card still says `AlphaWriter`, so only the launch gate can see that this is somebody else now."""
+    config, status, path = board
+    with named_fleet(board, monkeypatch, owner="healthy", spare="healthy") as (events, adapter, tick, runtime):
+        decided_wait(status, path)
+        # An ordinary card in progress: no wait, decision or notification is involved in this wake-up.
+        status["tasks"][0]["status"] = "in_progress"
+        save(path, status)
+        tick("writer", consume=False)
+        (queued,) = supervisor.load_event_queue(config)
+        assert (queued["reason"], queued["target_agent"]) == ("owned_in_progress_dispatch", "writer")
+        board_before, agents = path.read_bytes(), deepcopy(config["agents"])
+        for agent_id, fields in REMAPPED[change].items():
+            config["agents"][agent_id].update(fields)
+        for worker in ("writer", "spare", "writer"):
+            supervisor.process_queue(config, runtime, {}, agent_ids_override=[worker])
+        assert (adapter.requests, runtime["workers"], path.read_bytes()) == ([], {}, board_before)
+        assert runtime["queue"]["events"][queued["event_id"]]["skip_reason"] == "stale_dispatch_event"
+        config["agents"] = agents
+        for _ in range(4):
+            tick("writer", "spare")
+    assert [(request.agent_id, request.provider) for request in adapter.requests] == [("writer", "codex")]
 
 
 def test_ambiguous_display_name_is_never_queued(board):
