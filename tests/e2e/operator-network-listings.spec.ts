@@ -276,27 +276,7 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
     await expect(page.getByTestId("listing-merge-dialog")).toBeHidden();
 
     // The durable state never moved: no merge, no audit event, no reason.
-    const api = await apiContext();
-    const snapshot = await api.get("/api/v1/operator/network-listings");
-    const body = await snapshot.json();
-    const source = body.listings.find(
-      (item: { id: string }) => item.id === "L-2029",
-    );
-    const target = body.listings.find(
-      (item: { id: string }) => item.id === "L-2025",
-    );
-    expect(source.mergedIntoId).toBeFalsy();
-    expect(source.mergeReason).toBeFalsy();
-    // L-2029 is SEEDED as a duplicate candidate, so its status proves nothing.
-    // The merge's actual effect is moving source evidence onto the target and
-    // writing an audit event — neither may have happened.
-    expect(target.sourceEvidence).not.toContain("EV-L-2029-RAW-591");
-    expect(
-      body.auditEvents.filter(
-        (event: { action: string }) => event.action === "listing.merge",
-      ),
-    ).toHaveLength(0);
-    await api.dispose();
+    await expectNoMergeWritten();
   });
 
   test("a merged listing retires both merge entry points", async ({ page }) => {
@@ -330,25 +310,17 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
       0,
     );
 
-    // Forcing the click past the disabled state still writes nothing.
-    await detailPrimary.click({ force: true });
+    // Activating the disabled button still offers and writes nothing.
+    await activateDisabledButton(detailPrimary);
     await expect(page.getByTestId("listing-merge-dialog")).toHaveCount(0);
 
     // Exactly one merge landed, and it kept the first reason.
-    const api = await apiContext();
-    const body = await (
-      await api.get("/api/v1/operator/network-listings")
-    ).json();
-    const mergeEvents = body.auditEvents.filter(
-      (event: { action: string }) => event.action === "listing.merge",
-    );
+    const { source, target, mergeEvents } = await readMergeState();
     expect(mergeEvents).toHaveLength(1);
     expect(mergeEvents[0].metadata.reason).toBe(OPERATOR_REASON);
-    const source = body.listings.find(
-      (item: { id: string }) => item.id === "L-2029",
-    );
+    expect(source.mergedIntoId).toBe("L-2025");
     expect(source.mergeReason).toBe(OPERATOR_REASON);
-    await api.dispose();
+    expect(target.sourceEvidence).toContain("EV-L-2029-RAW-591");
   });
 
   test("a role without listing:UPDATE is offered no merge entry point at all", async ({
@@ -356,6 +328,15 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
   }) => {
     // The R7 audit persona can enter Network and holds listing:VIEW while
     // lacking listing:UPDATE. Both merge entry points must stay unavailable.
+    const mergePosts: string[] = [];
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        /\/network-listings\/listings\/[^/]+\/merge$/.test(new URL(request.url()).pathname)
+      ) {
+        mergePosts.push(request.url());
+      }
+    });
     await page.setExtraHTTPHeaders({ "x-subject-id": "operator-pm-audit", "x-roles": "auditor", "x-operator-role": "pm-audit", "x-tenant-id": "tenant-a" });
     await page.addInitScript(() => {
       window.sessionStorage.setItem("oday.operator.role", "pm-audit");
@@ -378,11 +359,18 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
     const detailPrimary = page.getByTestId("listing-detail-primary");
     await expect(detailPrimary).not.toContainText("標記重複（保留目標物件）");
     await expect(detailPrimary).toBeDisabled();
-    await expect(page.getByTestId("listing-detail-merge-denied")).toBeVisible();
+    // The denial note renders only for a selected, still-mergeable duplicate, so
+    // it also proves the detail pane is showing L-2029.
+    const mergeDenied = page.getByTestId("listing-detail-merge-denied");
+    await expect(mergeDenied).toBeVisible();
+    await expect(mergeDenied).toContainText("你的角色不可標記重複");
 
-    // And clicking it writes nothing.
-    await detailPrimary.click({ force: true });
+    // And activating it offers nothing and writes nothing.
+    await expectNoMergeWritten();
+    await activateDisabledButton(detailPrimary);
     await expect(page.getByTestId("listing-merge-dialog")).toHaveCount(0);
+    await expectNoMergeWritten();
+    expect(mergePosts).toEqual([]);
   });
 
   test("the merge dialog is keyboard operable and restores focus", async ({
@@ -815,6 +803,66 @@ async function apiContext() {
     baseURL: API_BASE_URL,
     extraHTTPHeaders: NETWORK_HEADERS,
   });
+}
+
+/**
+ * Attempt to activate a natively disabled button through its own click().
+ *
+ * A forced pointer click still needs an in-viewport coordinate. The detail pane
+ * resizes when the listing history finishes loading, which can move the button
+ * after the scroll and fail the click before anything was attempted. This keeps
+ * the attempt without depending on layout. The disabled state is read in the
+ * same turn as the click and is never altered.
+ */
+async function activateDisabledButton(button: import("@playwright/test").Locator) {
+  await expect(button).toBeVisible();
+  const attempt = await button.evaluate(async (element) => {
+    const native = element instanceof HTMLButtonElement;
+    const disabled = native && element.disabled;
+    if (disabled) element.click();
+    // Let any state change caused by the attempt render before callers assert.
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+    return { native, disabled };
+  });
+  expect(attempt).toEqual({ native: true, disabled: true });
+  await expect(button).toBeDisabled();
+}
+
+/** Durable L-2029 → L-2025 merge state, read back as the manager identity. */
+async function readMergeState() {
+  const api = await apiContext();
+  try {
+    const snapshot = await api.get("/api/v1/operator/network-listings");
+    expect(snapshot.status()).toBe(200);
+    const body = await snapshot.json();
+    const source = body.listings.find(
+      (item: { id: string }) => item.id === "L-2029",
+    );
+    const target = body.listings.find(
+      (item: { id: string }) => item.id === "L-2025",
+    );
+    expect(source, "source listing L-2029").toBeTruthy();
+    expect(target, "target listing L-2025").toBeTruthy();
+    const mergeEvents = body.auditEvents.filter(
+      (event: { action: string }) => event.action === "listing.merge",
+    );
+    return { source, target, mergeEvents };
+  } finally {
+    await api.dispose();
+  }
+}
+
+async function expectNoMergeWritten() {
+  const { source, target, mergeEvents } = await readMergeState();
+  expect(source.mergedIntoId).toBeFalsy();
+  expect(source.mergeReason).toBeFalsy();
+  // L-2029 is SEEDED as a duplicate candidate, so its status proves nothing.
+  // The merge's actual effect is moving source evidence onto the target and
+  // writing an audit event — neither may have happened.
+  expect(target.sourceEvidence).not.toContain("EV-L-2029-RAW-591");
+  expect(mergeEvents).toHaveLength(0);
 }
 
 async function canvasHasVisiblePixels(
