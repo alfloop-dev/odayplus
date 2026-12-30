@@ -2694,7 +2694,9 @@ class DriverTests(unittest.TestCase):
         self.assertTrue(changed1)
         self.assertNotIn(501, queried_rounds[0])
         self.assertEqual(queried_rounds[0][0], 601)
-        self.assertEqual(state.get("task_reality_pr_cursor"), "T-HEALTHY-PR-B")
+        self.assertEqual(state.get("task_reality", {}).get("pr_cursor"), "T-HEALTHY-PR-B")
+        first_cursor_rev = state["task_reality"]["pr_cursor_revision"]
+        self.assertGreaterEqual(first_cursor_rev, 1)
         self.assertIn("does not exist on the remote", active_pr_a["next"])
         self.assertIn("its PR status could not be verified", active_pr_a["next"])
         self.assertNotIn("no open PR names a replacement", active_pr_a["next"])
@@ -2722,6 +2724,7 @@ class DriverTests(unittest.TestCase):
 
         self.assertTrue(changed2)
         self.assertEqual(queried_rounds[1][0], 602)
+        self.assertGreater(state["task_reality"]["pr_cursor_revision"], first_cursor_rev)
         self.assertIn("closed without merging", active_pr_b["next"])
 
         # Direct task_reality_findings check for omitted pull_request (_UNSET).

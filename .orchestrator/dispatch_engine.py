@@ -626,30 +626,28 @@ def _is_full_nonzero_git_oid(value: Any) -> bool:
     )
 
 
-def _latest_branch_activity_is_live(
+def _latest_live_branch_activity_time(
     updates: list[dict[str, Any]],
     ref: str,
-    *,
-    not_before: datetime | None = None,
-) -> bool:
-    """Return True only when the newest recorded activity for ``ref`` proves a live push."""
+) -> datetime | None:
+    """Return the newest activity timestamp for ``ref`` only if it proves a live push."""
     matching: list[tuple[datetime, int, dict[str, Any]]] = []
     for index, update in enumerate(updates):
         if update.get("ref") != ref:
             continue
         ts = runtime_state._proven_time(update.get("timestamp"))
         if ts is None:
-            return False
+            return None
         matching.append((ts, -index, update))
     if not matching:
-        return False
+        return None
     newest_ts, _neg_index, newest = max(matching, key=lambda item: (item[0], item[1]))
-    if not_before is not None and newest_ts < not_before:
-        return False
     activity_type = str(newest.get("activity_type") or "").strip().lower()
-    return activity_type in _LIVE_BRANCH_ACTIVITY_TYPES and _is_full_nonzero_git_oid(
+    if activity_type in _LIVE_BRANCH_ACTIVITY_TYPES and _is_full_nonzero_git_oid(
         newest.get("after")
-    )
+    ):
+        return newest_ts
+    return None
 
 
 def _github_api_host() -> str | None:
@@ -903,19 +901,10 @@ def _history_covers_since(
     return reaches < since if len(updates) >= page_limit else reaches <= since
 
 
-def _activity_latest_time(updates: list[dict[str, Any]]) -> datetime | None:
-    if not updates:
-        return None
-    times = [runtime_state._proven_time(update.get("timestamp")) for update in updates]
-    return max(times) if None not in times else None
-
-
 def _branches_ever_published(
     repository: str,
     queued_at: dict[str, datetime],
     deadline: float,
-    *,
-    recent_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, bool | None]:
     """Whether each branch was ever on origin, by GitHub's record; None is unproven.
 
@@ -931,8 +920,6 @@ def _branches_ever_published(
     updates_of = {branch: _branch_activity(repository, each_deadline, branch) for branch in queued_at}
     recent = _branch_activity(repository, deadline)
     recent_list = recent if isinstance(recent, list) else []
-    if recent_out is not None and recent is not None:
-        recent_out.extend(recent_list)
     recent_refs = {update["ref"] for update in recent_list if isinstance(update.get("ref"), str)}
     published: dict[str, bool | None] = {}
     for branch, since in queued_at.items():
@@ -958,8 +945,22 @@ def _is_live_leased_initial_holder(
     event_id: str,
     expected_run_id: str,
     expected_allocation_id: str,
+    *,
+    expected_branch: str | None = None,
+    expected_path: str | None = None,
+    expected_registration: dict[str, Any] | None = None,
 ) -> bool:
     """Freshly confirm the single run, live PID, dual leases, and lease generation."""
+    import task_reality
+
+    if (
+        str(task.get("status") or "").lower() != "in_progress"
+        or task_reality.task_has_delivery_evidence(task)
+        or task.get("last_reopened_at")
+        or task.get("review_reopen_count")
+        or (expected_branch is not None and str(task.get("branch") or "") != expected_branch)
+    ):
+        return False
     runs = [
         worker
         for worker in (state.get("workers") or {}).values()
@@ -968,6 +969,8 @@ def _is_live_leased_initial_holder(
     if len(runs) != 1 or runs[0].get("run_id") != expected_run_id or runs[0].get("parent_run_id"):
         return False
     worker = runs[0]
+    if worker.get("queue_event_id") != event_id:
+        return False
     record = runtime_state.worker_queue_record(state, worker) or {}
     if (
         not worker_counts_as_active_capacity(config, worker)
@@ -991,8 +994,27 @@ def _is_live_leased_initial_holder(
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id)
     if (
         not isinstance(lease, dict)
+        or lease.get("last_queue_event_id") != event_id
         or lease.get(runtime_state.LEASE_ALLOCATION_ID_FIELD) != expected_allocation_id
         or lease.get(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD)
+        or (
+            expected_branch is not None
+            and (
+                lease.get("branch") != expected_branch
+                or worker.get("workspace_branch") != expected_branch
+            )
+        )
+        or (
+            expected_path is not None
+            and (
+                str(lease.get("path") or "") != expected_path
+                or str(worker.get("workspace_path") or "") != expected_path
+            )
+        )
+        or (
+            expected_registration is not None
+            and lease.get(runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD) != expected_registration
+        )
     ):
         return False
     return True
@@ -1061,11 +1083,6 @@ def _load_event_queue_bounded(
         return None
     try:
         return load_event_queue(config, deadline=deadline)
-    except TypeError:
-        try:
-            return load_event_queue(config)
-        except Exception:
-            return None
     except Exception:
         return None
 
@@ -1081,6 +1098,9 @@ def _inspect_initial_execution(
     queue_events: list[dict[str, Any]] | None = None,
     deadline: float | None = None,
     detect_local_publication: bool = False,
+    origin_root: Path | None = None,
+    expected_repo_slug: str | None = None,
+    verified_place_cache: dict[tuple[Path, tuple[str, ...]], bool] | None = None,
     repo_pass_cache: dict[tuple[Path, tuple[str, ...]], tuple[Path, list[dict[str, str]]] | None] | None = None,
 ) -> tuple[tuple[str, datetime, str, Path] | None, bool]:
     """Return ``(proof, local_published)`` for a card's first execution.
@@ -1088,12 +1108,16 @@ def _inspect_initial_execution(
     ``proof`` is ``(run_id, event_created_at, allocation_id, checkout)`` when
     every first-execution requirement holds with no local push trace.
     ``local_published`` is ``True`` only when the verified checkout for the
-    exact same event/lease/branch shows a local remote-tracking ref or matching
-    upstream push trace, so callers never overwrite ``next`` from an older list.
+    exact same event/lease/branch (and canonical origin when provided) shows a
+    local remote-tracking ref or matching upstream push trace, so callers never
+    overwrite ``next`` from an older list.
     """
+    import task_reality
     from multi_repo_registry import canonical_repository_id_for_root
 
     if deadline is not None and time.monotonic() >= deadline:
+        return None, False
+    if task_reality.task_has_delivery_evidence(task):
         return None, False
     task_id = str(task.get("id") or "")
     branch = str(task.get("branch") or "")
@@ -1166,7 +1190,7 @@ def _inspect_initial_execution(
     live_before = _is_live_leased_initial_holder(
         config, state, task, task_id, event_id, run_id, allocation_id
     )
-    if not live_before and not detect_local_publication:
+    if not live_before:
         return None, False
     record = runtime_state.worker_queue_record(state, worker) or {}
     now = datetime.now(UTC)
@@ -1341,25 +1365,66 @@ def _inspect_initial_execution(
     )
     if head_rc != 0 or head_ref != f"refs/heads/{branch}":
         return None, False
-    # Owner, reviewer, dependencies, provider policy and branch head still are
-    # what this event was queued with, and its key says so: an event without one
-    # proves nothing. This is that rule alone, not the supervisor's wrapper: the
-    # wrapper also asks whether a new run may start, which the worker's own
-    # undecided note denies.
+    # Re-verify canonical origin fetch/push URLs (including worktreeConfig) on
+    # this exact checkout BEFORE trusting either local_published or unpublished
+    # proof, so a push to another repository can never mask a missing branch.
+    if origin_root is not None and expected_repo_slug is not None:
+        recheck_cache = dict(verified_place_cache or {})
+        recheck_cache.pop((checkout, protected_paths), None)
+        if (
+            _verified_github_history_repository(
+                origin_root,
+                binding,
+                expected_repo_slug,
+                checkout_path=checkout,
+                protected_paths=protected_paths,
+                deadline=deadline,
+                verified_place_cache=recheck_cache,
+            )
+            != expected_repo_slug.strip()
+        ):
+            return None, False
+    # After ALL potentially blocking checkout, origin, worktree, and Git reads
+    # complete, re-verify deadline, dispatch identity (owner, reviewer, deps,
+    # provider policy, branch head, and only owner status promotion), filesystem
+    # checkout/admin registration handles (no subprocesses), liveness, dual
+    # leases, allocation, branch, and delivery before returning either
+    # local_published or proof.
+    if deadline is not None and time.monotonic() >= deadline:
+        return None, False
     observed = {**task, _OBSERVED_BRANCH_HEAD: None}
     observed_map = {**task_map, task_id: observed}
     if stale_dispatch_skip_message(config, event, observed_map) or not _owner_status_promotion_is_only_drift(
         config, event, observed, observed_map
     ):
         return None, False
+    try:
+        if (
+            raw_lease_path.is_symlink()
+            or raw_lease_path.resolve() != checkout
+            or checkout.lstat().st_ino != proof.registration.checkout_inode
+        ):
+            return None, False
+    except (OSError, RuntimeError, ValueError):
+        return None, False
+    with worker_workspace._registration_handle(proof.registration) as reg_handle:
+        if reg_handle is None:
+            return None, False
+    if not _is_live_leased_initial_holder(
+        config,
+        state,
+        task,
+        task_id,
+        event_id,
+        run_id,
+        allocation_id,
+        expected_branch=branch,
+        expected_path=path,
+        expected_registration=expected_reg,
+    ):
+        return None, False
     if local_published:
         return None, True
-    if not live_before:
-        return None, False
-    # Re-check liveness, dual leases, and lease generation right before granting
-    # the exemption so a failure during the final local Git reads cannot pass.
-    if not _is_live_leased_initial_holder(config, state, task, task_id, event_id, run_id, allocation_id):
-        return None, False
     return (run_id, event_created_at, allocation_id, checkout), False
 
 
@@ -1413,8 +1478,9 @@ def reconcile_task_reality(
     local_end = started + budget * 0.54
     list_end = started + budget * 0.66
     history_end = started + budget * 0.80
-    recheck_list_end = started + budget * 0.90
-    post_history_end = started + budget * 0.95
+    recheck_list_end = started + budget * 0.88
+    post_history_end = started + budget * 0.93
+    confirm_list_end = started + budget * 0.97
     overall_deadline = started + budget
 
     from common import ROOT as _root
@@ -1522,8 +1588,13 @@ def reconcile_task_reality(
         else:
             pr_tasks.append((task_id, pr_number))
     if pr_tasks:
+        task_reality_state = state.get("task_reality") if state is not None else None
         cursor_id = (
-            str(state.get("task_reality_pr_cursor") or "").strip()
+            str(
+                (task_reality_state.get("pr_cursor") if isinstance(task_reality_state, dict) else None)
+                or state.get("task_reality_pr_cursor")
+                or ""
+            ).strip()
             if state is not None
             else _TASK_REALITY_PR_CURSOR.get(wanted, "")
         )
@@ -1554,7 +1625,15 @@ def reconcile_task_reality(
                     pull_requests[task_id] = record
         next_cursor_id = first_starved_id or first_timed_out_after_id or ordered_pr_tasks[0][0]
         if state is not None:
-            state["task_reality_pr_cursor"] = next_cursor_id
+            tr = state.get("task_reality")
+            if not isinstance(tr, dict):
+                tr = {}
+                state["task_reality"] = tr
+            prev_rev = runtime_state._nonnegative_cursor_revision(tr.get("pr_cursor_revision", 0))
+            tr["pr_cursor"] = next_cursor_id
+            tr["pr_cursor_revision"] = prev_rev + 1
+            tr["pr_cursor_updated_at"] = utc_now()
+            state.pop("task_reality_pr_cursor", None)
         else:
             _TASK_REALITY_PR_CURSOR[wanted] = next_cursor_id
 
@@ -1570,7 +1649,12 @@ def reconcile_task_reality(
         and str(task["branch"]) not in remote_branches
         and str(task.get("status") or "").lower() in {"in_progress", "blocked"}
     ]
-    queue_events = _load_event_queue_bounded(config, deadline=local_end) if may_be_pushing else None
+    needs_initial_queue = any(
+        str(task.get("status") or "").lower() == "in_progress"
+        and not task_reality.task_has_delivery_evidence(task)
+        for task in may_be_pushing
+    )
+    queue_events = _load_event_queue_bounded(config, deadline=local_end) if needs_initial_queue else None
 
     local_pass_cache: dict[tuple[Path, tuple[str, ...]], tuple[Path, list[dict[str, str]]] | None] = {}
     history_pass_cache: dict[tuple[Path, tuple[str, ...]], tuple[Path, list[dict[str, str]]] | None] = {}
@@ -1583,7 +1667,10 @@ def reconcile_task_reality(
         pass_cache: dict[tuple[Path, tuple[str, ...]], tuple[Path, list[dict[str, str]]] | None] | None = None,
     ) -> tuple[str, datetime, str, Path] | None:
         with contextlib.suppress(Exception):
-            if str(task["status"]).lower() == "in_progress":
+            if (
+                str(task["status"]).lower() == "in_progress"
+                and not task_reality.task_has_delivery_evidence(task)
+            ):
                 proof, _local_published = _inspect_initial_execution(
                     config,
                     state,
@@ -1651,14 +1738,11 @@ def reconcile_task_reality(
             if existing is None or queued_at < existing:
                 queued_at_by_branch[branch] = queued_at
         if queued_at_by_branch:
-            history1_recent: list[dict[str, Any]] = []
             ever_published = _branches_ever_published(
                 str(this_repo),
                 queued_at_by_branch,
                 history_end,
-                recent_out=history1_recent,
             )
-            history1_latest = _activity_latest_time(history1_recent)
             unpublished = {
                 str(task[task_id_field])
                 for task in may_be_pushing
@@ -1674,10 +1758,14 @@ def reconcile_task_reality(
             ):
                 # A third branch list invalidates earlier "unpublished" verdicts:
                 # a card may have pushed without -u and deleted between history
-                # and this list, so re-confirm via one repo-wide activity read.
+                # and this list, so re-confirm via one repo-wide activity read
+                # anchored to List 3's actual start/finish window.
                 pre_list3_unpublished = unpublished
                 unpublished = set()
+                list3_started_at = datetime.now(UTC)
                 latest_branches = _remote_branch_names(recheck_list_end - time.monotonic())
+                list3_finished_at = datetime.now(UTC)
+                list3_floor = list3_started_at.replace(microsecond=0)
                 if latest_branches is not None:
                     observed_on_remote.update(latest_branches)
                     candidates_to_reconfirm = [
@@ -1695,6 +1783,7 @@ def reconcile_task_reality(
                                 for update in recent_after
                                 if isinstance(update.get("ref"), str)
                             }
+                            live_after_list3: dict[str, datetime] = {}
                             for task in candidates_to_reconfirm:
                                 task_id = str(task[task_id_field])
                                 branch = str(task["branch"])
@@ -1702,14 +1791,31 @@ def reconcile_task_reality(
                                 since = first_executions[task_id][1]
                                 if target_ref in after_refs:
                                     ever_published[branch] = True
-                                    if _latest_branch_activity_is_live(
+                                    newest_ts = _latest_live_branch_activity_time(
                                         recent_after,
                                         target_ref,
-                                        not_before=history1_latest,
-                                    ):
-                                        post_list3_history_candidates.add(task_id)
+                                    )
+                                    if newest_ts is not None and newest_ts >= list3_floor:
+                                        live_after_list3[task_id] = newest_ts
                                 elif _history_covers_since(recent_after, since):
                                     unpublished.add(task_id)
+                            if live_after_list3:
+                                # Activity timestamps have 1-second resolution and
+                                # deletion events can lag creation. Re-read refs
+                                # once inside our shared deadline to distinguish a
+                                # real post-List-3 push from a pre-List-3
+                                # create+delete; only if that read fails do we
+                                # fall back to events strictly after List 3 ended.
+                                confirmed_branches = _remote_branch_names(
+                                    confirm_list_end - time.monotonic()
+                                )
+                                if confirmed_branches is not None:
+                                    latest_branches = confirmed_branches
+                                    observed_on_remote.update(confirmed_branches)
+                                else:
+                                    for task_id, newest_ts in live_after_list3.items():
+                                        if newest_ts > list3_finished_at:
+                                            post_list3_history_candidates.add(task_id)
 
     def probe(task: dict[str, Any]) -> dict[str, Any]:
         task_id = str(task[task_id_field])
@@ -1723,7 +1829,10 @@ def reconcile_task_reality(
         if task_id in unpublished and latest_branches is not None and branch not in observed_on_remote:
             final_proof, local_published = None, False
             with contextlib.suppress(Exception):
-                if str(task["status"]).lower() == "in_progress":
+                if (
+                    str(task["status"]).lower() == "in_progress"
+                    and not task_reality.task_has_delivery_evidence(task)
+                ):
                     final_proof, local_published = _inspect_initial_execution(
                         config,
                         state,
@@ -1733,27 +1842,14 @@ def reconcile_task_reality(
                         queue_events=queue_events,
                         deadline=overall_deadline,
                         detect_local_publication=True,
+                        origin_root=_root,
+                        expected_repo_slug=str(this_repo),
+                        verified_place_cache=verified_place_cache,
                         repo_pass_cache=probe_pass_cache,
                     )
             if final_proof == first_executions[task_id]:
-                protected_paths = worker_workspace.task_protected_paths(task)
-                recheck_cache = dict(verified_place_cache)
-                recheck_cache.pop((final_proof[3], protected_paths), None)
-                checkout_ok = (
-                    _verified_github_history_repository(
-                        _root,
-                        task_bindings.get(task_id),
-                        str(this_repo),
-                        checkout_path=final_proof[3],
-                        protected_paths=protected_paths,
-                        deadline=overall_deadline,
-                        verified_place_cache=recheck_cache,
-                    )
-                    == str(this_repo).strip()
-                )
-                if checkout_ok:
-                    still_unpublished = True
-                    branch_exists = False
+                still_unpublished = True
+                branch_exists = False
             elif local_published:
                 branch_exists = None
         elif (

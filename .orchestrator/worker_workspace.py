@@ -505,38 +505,10 @@ def _worktree_matches_repo_common_dir(
     deadline: float | None = None,
     env: dict[str, str] | None = None,
 ) -> bool:
-    if deadline is None and env is None:
-        return shares_git_common_dir(repo_root, path, protected_paths=protected_paths)
     if deadline is not None and time.monotonic() >= deadline:
         return False
-    try:
-        repo_root = Path(repo_root)
-        path = Path(path).resolve()
-        with _bounded_git_metadata(deadline=deadline, env=env):
-            for place in (repo_root, path):
-                if deadline is not None and time.monotonic() >= deadline:
-                    return False
-                if git_metadata_source_refusal(place, protected_paths=protected_paths):
-                    return False
-
-        def _git_path(cwd: Path, *args: str) -> Path | None:
-            if not cwd.exists():
-                return None
-            rc, out = _git_output(cwd, *args, env=env, timeout=_remaining_timeout(deadline))
-            if rc != 0 or not out:
-                return None
-            reported = out.splitlines()[0]
-            candidate = Path(reported)
-            return (candidate if candidate.is_absolute() else cwd / candidate).resolve()
-
-        expected = _git_path(repo_root, "rev-parse", "--git-common-dir")
-        if expected is None:
-            return False
-        if _git_path(path, "rev-parse", "--show-toplevel") != path:
-            return False
-        return _git_path(path, "rev-parse", "--git-common-dir") == expected
-    except (OSError, RuntimeError, TypeError, ValueError):
-        return False
+    with _bounded_git_metadata(deadline=deadline, env=env):
+        return shares_git_common_dir(repo_root, path, protected_paths=protected_paths)
 
 
 @_entrypoint
@@ -859,21 +831,23 @@ def _common_dir(
     timeout: float | None = None,
 ) -> Path | None:
     """This repository's resolved Git common directory, asked of the registry checkout itself."""
-    effective_timeout = timeout
-    if deadline is not None:
-        remaining = _remaining_timeout(deadline)
-        if remaining is not None:
-            effective_timeout = remaining if effective_timeout is None else min(effective_timeout, remaining)
-    returncode, output = _git_output(
-        repo_root,
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-        env=env,
-        timeout=effective_timeout,
-    )
+    effective_deadline = deadline
+    if timeout is not None:
+        if timeout <= 0:
+            return None
+        timeout_deadline = time.monotonic() + timeout
+        effective_deadline = (
+            timeout_deadline
+            if effective_deadline is None
+            else min(effective_deadline, timeout_deadline)
+        )
+    if effective_deadline is not None and time.monotonic() >= effective_deadline:
+        return None
     try:
-        return Path(output).resolve() if returncode == 0 and output else None
+        with _bounded_git_metadata(deadline=effective_deadline, env=env):
+            return worktree_cleanliness._git_metadata_path(
+                Path(repo_root), "rev-parse", "--path-format=absolute", "--git-common-dir"
+            )
     except (OSError, RuntimeError, ValueError):
         return None
 

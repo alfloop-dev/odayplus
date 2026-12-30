@@ -1291,6 +1291,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 if len(parts) < 3:
                     continue
                 old_sha, new_sha, ref = parts[0], parts[1], parts[2]
+                event_ts = parts[3] if len(parts) >= 4 else now
                 if new_sha == zero_oid:
                     activity_type = "branch_deletion"
                 elif old_sha == zero_oid:
@@ -1303,7 +1304,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         "before": old_sha,
                         "after": new_sha,
                         "activity_type": activity_type,
-                        "timestamp": now,
+                        "timestamp": event_ts,
                     }
                 )
             updates.append(
@@ -1601,7 +1602,14 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.origin_activity_path = self.origin_path / "activity.log"
         hook = self.origin_path / "hooks" / "post-receive"
         hook.parent.mkdir(exist_ok=True)
-        hook.write_text('#!/bin/sh\ncat >> "$GIT_DIR/activity.log"\n', encoding="utf-8")
+        hook.write_text(
+            '#!/bin/sh\n'
+            'ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"\n'
+            'while read -r old new ref; do\n'
+            '  printf \'%s %s %s %s\\n\' "$old" "$new" "$ref" "$ts" >> "$GIT_DIR/activity.log"\n'
+            'done\n',
+            encoding="utf-8",
+        )
         hook.chmod(0o755)
         self._git("init", "-b", "dev")
         self._git("config", "user.email", "synthetic@example.invalid")
@@ -6322,26 +6330,39 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         ctrl_runs = [run for run in after["workers"].values() if run.get("task_id") == control_id]
         self.assertEqual([run["status"] for run in ctrl_runs], ["running"])
         self.assertGreaterEqual(runtime_state._proven_time(after["supervisor"]["last_heartbeat_at"]), started_at)
-        self.assertTrue(after.get("task_reality_pr_cursor"))
+        self.assertTrue(after["task_reality"]["pr_cursor"])
+        self.assertGreaterEqual(after["task_reality"]["pr_cursor_revision"], 1)
 
-        # Round 2: simulate the cursor landing on healthy PRs (or advancing past
-        # each slow PR in turn) and confirm healthy PR 651 is reached and flagged
-        # as closed without merging while control card is not re-dispatched.
-        after_r2 = after
-        for _ in range(len(active_pr_ids) + 2):
+        # Round 2+: formal load/save interleaved with a stale second writer that
+        # loaded BEFORE reconcile and saves AFTER supervisor saves, proving the
+        # revisioned task_reality PR cursor never rolls back on disk and healthy
+        # PR 651 is reached while independent missing-branch alerts remain.
+        current_rev = after["task_reality"]["pr_cursor_revision"]
+        for _ in range(len(active_pr_ids) + 3):
             if "closed without merging" in self.task_record(healthy_closed_id)["next"]:
                 break
-            r_state = copy.deepcopy(after_r2)
-            r_state.pop("task_reality_reconciled_at", None)
+            stale_writer = runtime_state.load_runtime_state(self.config)
+            sup_state = runtime_state.load_runtime_state(self.config)
+            sup_state.pop("task_reality_reconciled_at", None)
             with (
                 mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 10.0),
                 mock.patch.object(dispatch_engine, "_pull_request_record", self.real_pull_request_record),
                 mock.patch.object(github_bus, "run_gh_process", side_effect=mixed_pr_gh),
                 mock.patch.object(github_bus, "resolve_gh_binary", return_value=str(hang_gh)),
             ):
-                dispatch_engine.reconcile_task_reality(self.config, self.read_board(), r_state)
-            after_r2 = r_state
+                dispatch_engine.reconcile_task_reality(self.config, self.read_board(), sup_state)
+            runtime_state.save_runtime_state(self.config, sup_state)
+            expected_rev = sup_state["task_reality"]["pr_cursor_revision"]
+            expected_cursor = sup_state["task_reality"]["pr_cursor"]
+            self.assertGreater(expected_rev, current_rev)
+            runtime_state.save_runtime_state(self.config, stale_writer)
+            reloaded = runtime_state.load_runtime_state(self.config)
+            self.assertEqual(reloaded["task_reality"]["pr_cursor_revision"], expected_rev)
+            self.assertEqual(reloaded["task_reality"]["pr_cursor"], expected_cursor)
+            current_rev = expected_rev
         self.assertIn("closed without merging", self.task_record(healthy_closed_id)["next"])
+        self.assertIn("does not exist on the remote", self.task_record(healthy_missing_id)["next"])
+        self.assertIn("does not exist on the remote", self.task_record(missing_non_pr_id)["next"])
         self.assertEqual(self.task_record(live_id)["next"], note)
         self.assertEqual(
             [run["run_id"] for run in after["workers"].values() if run.get("task_id") == control_id],
@@ -6438,7 +6459,12 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
     def test_two_clone_delete_with_stale_tracking_ref_distinguished_from_post_list3_push(self) -> None:
         note_a = "Card A working towards first push"
         ctx_a = self.launch_first_dispatch_before_first_push("T-CLONE-A", progress_note=note_a)
-        task_a, branch_a, state = ctx_a["task_id"], ctx_a["branch"], ctx_a["state"]
+        task_a, branch_a, wt_a, state = (
+            ctx_a["task_id"],
+            ctx_a["branch"],
+            ctx_a["worktree_path"],
+            ctx_a["state"],
+        )
         warning_a = self._exact_missing_branch_warning(task_a)
         task_b = "T-CLONE-B"
         self._seed_tasks(self._make_task(task_b, status="in_progress", branch=f"task/{task_b}"))
@@ -6447,11 +6473,38 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         real_activity = dispatch_engine._branch_activity
         clone_b = self.tmp_path / "clone-b-checker"
         self._git("clone", self.origin_path, clone_b, cwd=self.tmp_path)
+        # Distinct symlink URI so even Git 2.56+'s uniquely-matching-URL push
+        # tracking update does not create refs/remotes/origin/<branch_a>.
+        origin_alias = self.tmp_path / "origin-url-push.git"
+        origin_alias.symlink_to(self.origin_path)
+
+        def tracking_ref_in_wt() -> str:
+            return self._git(
+                "for-each-ref",
+                "--format=%(refname)",
+                f"refs/remotes/origin/{branch_a}",
+                cwd=wt_a,
+            )
 
         def reset_branch_a() -> None:
             if branch_a in self._remote_heads():
                 self._git("push", "origin", f":refs/heads/{branch_a}", cwd=clone_b)
-            self._git("update-ref", "-d", f"refs/remotes/origin/{branch_a}")
+            subprocess.run(
+                ["git", "update-ref", "-d", f"refs/remotes/origin/{branch_a}"],
+                cwd=wt_a,
+                env=self._isolated_git_env(),
+                check=False,
+                capture_output=True,
+            )
+            for key in (f"branch.{branch_a}.remote", f"branch.{branch_a}.merge"):
+                subprocess.run(
+                    ["git", "config", "--unset-all", key],
+                    cwd=wt_a,
+                    env=self._isolated_git_env(),
+                    check=False,
+                    capture_output=True,
+                )
+            self.assertEqual(tracking_ref_in_wt(), "")
             self.origin_activity_path.unlink(missing_ok=True)
             self.status_path.write_text(board_text, encoding="utf-8")
             self.activity = "complete"
@@ -6465,22 +6518,80 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         def lists_del(*args: Any):
             lists_seen[0] += 1
             if lists_seen[0] == 3:
-                self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=ctx_a["worktree_path"])
+                self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=wt_a)
                 self._git("push", "origin", f":refs/heads/{branch_a}", cwd=clone_b)
             return real_lists(*args)
 
         with mock.patch.object(dispatch_engine, "_remote_branch_names", side_effect=lists_del):
             self._reality_round(st_del)
         self.assertEqual(lists_seen[0], 3)
-        self.assertEqual(
-            self._git("for-each-ref", "--format=%(refname)", f"refs/remotes/origin/{branch_a}", cwd=ctx_a["worktree_path"]),
-            f"refs/remotes/origin/{branch_a}",
-        )
+        self.assertEqual(tracking_ref_in_wt(), f"refs/remotes/origin/{branch_a}")
         self.assertEqual(self.task_record(task_a)["next"], warning_a)
         self.assertIn(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, st_del["worker_worktrees"]["leases"][task_a])
 
-        # Case B: push from A AFTER List 3 and BEFORE recent_after via origin URL
-        # (leaves NO refs/remotes/origin/<branch_a>) -> live activity preserves
+        # Case A2: pre-List-3 create+delete with delayed deletion event so recent_after
+        # only reports branch_creation. Neither an earlier timestamp (rejected without
+        # List 4) nor a same-second timestamp (resolved by bounded confirm ls-remote)
+        # may mask the missing branch.
+        for label, shift_seconds, expected_lists in (
+            ("earlier than List 3", -5, 3),
+            ("same second as List 3", 0, 4),
+        ):
+            with self.subTest(delayed_delete=label):
+                reset_branch_a()
+                st_delay = copy.deepcopy(state)
+                lists_seen = [0]
+                act_seen = [0]
+
+                def lists_delay(*args: Any):
+                    lists_seen[0] += 1
+                    if lists_seen[0] == 3:
+                        self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=wt_a)
+                        self._git("push", "origin", f":refs/heads/{branch_a}", cwd=clone_b)
+                    return real_lists(*args)
+
+                def activity_delayed(repository: str, deadline: float, branch: str = ""):
+                    act_seen[0] += 1
+                    updates = real_activity(repository, deadline, branch)
+                    if not branch and act_seen[0] == 3 and updates is not None:
+                        filtered = []
+                        for update in updates:
+                            if (
+                                update.get("ref") == f"refs/heads/{branch_a}"
+                                and update.get("activity_type") == "branch_deletion"
+                            ):
+                                continue
+                            if (
+                                shift_seconds
+                                and update.get("ref") == f"refs/heads/{branch_a}"
+                                and update.get("activity_type") == "branch_creation"
+                            ):
+                                ts = runtime_state._proven_time(update.get("timestamp"))
+                                update = {
+                                    **update,
+                                    "timestamp": common.isoformat_utc(
+                                        ts + timedelta(seconds=shift_seconds)
+                                    ),
+                                }
+                            filtered.append(update)
+                        return filtered
+                    return updates
+
+                with (
+                    mock.patch.object(dispatch_engine, "_remote_branch_names", side_effect=lists_delay),
+                    mock.patch.object(dispatch_engine, "_branch_activity", side_effect=activity_delayed),
+                ):
+                    self._reality_round(st_delay)
+                self.assertEqual(lists_seen[0], expected_lists)
+                self.assertEqual(tracking_ref_in_wt(), f"refs/remotes/origin/{branch_a}")
+                self.assertEqual(self.task_record(task_a)["next"], warning_a)
+                self.assertIn(
+                    runtime_state.REMOTE_BRANCH_OBSERVED_FIELD,
+                    st_delay["worker_worktrees"]["leases"][task_a],
+                )
+
+        # Case B: push from A AFTER List 3 and BEFORE recent_after via distinct URL
+        # (leaves NO refs/remotes/origin/<branch_a> before OR after push) -> preserves
         # native note and records observed; subsequent delete warns on next round.
         reset_branch_a()
         st_push_url = copy.deepcopy(state)
@@ -6489,17 +6600,16 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         def activity_after_list3_url(repository: str, deadline: float, branch: str = ""):
             act_seen[0] += 1
             if not branch and act_seen[0] == 3:
-                self._git("push", str(self.origin_path), f"HEAD:refs/heads/{branch_a}", cwd=ctx_a["worktree_path"])
+                self.assertEqual(tracking_ref_in_wt(), "")
+                self._git("push", origin_alias.as_uri(), f"HEAD:refs/heads/{branch_a}", cwd=wt_a)
+                self.assertEqual(tracking_ref_in_wt(), "")
             return real_activity(repository, deadline, branch)
 
         with mock.patch.object(dispatch_engine, "_branch_activity", side_effect=activity_after_list3_url):
             self._reality_round(st_push_url)
         self.assertEqual(act_seen[0], 3)
         self.assertIn(branch_a, self._remote_heads())
-        self.assertEqual(
-            self._git("for-each-ref", "--format=%(refname)", f"refs/remotes/origin/{branch_a}", cwd=ctx_a["worktree_path"]),
-            "",
-        )
+        self.assertEqual(tracking_ref_in_wt(), "")
         self.assertEqual(self.task_record(task_a)["next"], note_a)
         self.assertIn(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, st_push_url["worker_worktrees"]["leases"][task_a])
         # Next round after clone_b deletes must warn.
@@ -6509,7 +6619,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
         # Case C: push from A AFTER List 3 and BEFORE recent_after with narrow fetch
         # refspec (+refs/heads/dev:refs/remotes/origin/dev, leaving NO tracking ref
-        # for branch_a) -> live activity preserves native note and records observed.
+        # for branch_a before OR after push) -> preserves native note and records observed.
         reset_branch_a()
         orig_fetch_refspec = self._git("config", "--get", "remote.origin.fetch")
         self._git("config", "remote.origin.fetch", "+refs/heads/dev:refs/remotes/origin/dev")
@@ -6520,23 +6630,300 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             def activity_after_list3_narrow(repository: str, deadline: float, branch: str = ""):
                 act_seen[0] += 1
                 if not branch and act_seen[0] == 3:
-                    self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=ctx_a["worktree_path"])
+                    self.assertEqual(tracking_ref_in_wt(), "")
+                    self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=wt_a)
+                    self.assertEqual(tracking_ref_in_wt(), "")
                 return real_activity(repository, deadline, branch)
 
             with mock.patch.object(dispatch_engine, "_branch_activity", side_effect=activity_after_list3_narrow):
                 self._reality_round(st_push_narrow)
             self.assertEqual(act_seen[0], 3)
             self.assertIn(branch_a, self._remote_heads())
-            self.assertEqual(
-                self._git("for-each-ref", "--format=%(refname)", f"refs/remotes/origin/{branch_a}", cwd=ctx_a["worktree_path"]),
-                "",
-            )
+            self.assertEqual(tracking_ref_in_wt(), "")
             self.assertEqual(self.task_record(task_a)["next"], note_a)
             self.assertIn(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, st_push_narrow["worker_worktrees"]["leases"][task_a])
+            self._git("push", "origin", f":refs/heads/{branch_a}", cwd=clone_b)
+            self._reality_round(st_push_narrow)
+            self.assertEqual(self.task_record(task_a)["next"], warning_a)
         finally:
             self._git("config", "remote.origin.fetch", orig_fetch_refspec)
 
         self._terminate_tracked_worker(ctx_a["pid"], ctx_a["child_pid"], timeout=5.0)
+        self._assert_no_checkout_leakage()
+
+    def test_tail_origin_read_rechecks_lease_pid_worktree_and_blocks_foreign_push_mask(self) -> None:
+        note = "Working before tail origin recheck"
+        ctx = self.launch_first_dispatch_before_first_push("T-TAIL-RECHECK", progress_note=note)
+        task_id, branch, wt_path, run_id, event_id, state = (
+            ctx["task_id"],
+            ctx["branch"],
+            ctx["worktree_path"],
+            ctx["run_id"],
+            ctx["event_id"],
+            ctx["state"],
+        )
+        base_sha = state["worker_worktrees"]["leases"][task_id]["base_sha"]
+        warning = self._exact_missing_branch_warning(task_id)
+        board_text = self.status_path.read_text(encoding="utf-8")
+        real_origin_urls = dispatch_engine._origin_remote_urls
+        real_activity = dispatch_engine._branch_activity
+
+        # 1. Foreign worktreeConfig drift AFTER History 1: pushing branch to another
+        # bare repo creates refs/remotes/origin/<branch> locally while canonical
+        # origin still lacks it; reconcile must NOT mask the missing branch.
+        other_origin = self.tmp_path / "foreign-tail-origin.git"
+        self._git("init", "--bare", other_origin, cwd=self.tmp_path)
+        self._git("config", "extensions.worktreeConfig", "true")
+        for cfg_key in ("remote.origin.pushurl", "remote.origin.url"):
+            with self.subTest(worktree_config_drift=cfg_key):
+                self.status_path.write_text(board_text, encoding="utf-8")
+                subprocess.run(
+                    ["git", "update-ref", "-d", f"refs/remotes/origin/{branch}"],
+                    cwd=wt_path,
+                    env=self._isolated_git_env(),
+                    check=False,
+                    capture_output=True,
+                )
+                st = copy.deepcopy(state)
+                act_calls = [0]
+
+                def drift_after_history1(repository: str, deadline: float, b: str = ""):
+                    act_calls[0] += 1
+                    res = real_activity(repository, deadline, b)
+                    if not b and act_calls[0] == 2:
+                        self._git("config", "--worktree", cfg_key, str(other_origin), cwd=wt_path)
+                        if cfg_key == "remote.origin.pushurl":
+                            self._git("push", "origin", f"HEAD:refs/heads/{branch}", cwd=wt_path)
+                        else:
+                            # remote.origin.url is multi-valued across config and config.worktree,
+                            # so pushing `origin` would also push to the canonical URL; push to
+                            # other_origin and record the forged tracking ref without touching origin.
+                            self._git("push", str(other_origin), f"HEAD:refs/heads/{branch}", cwd=wt_path)
+                            head_sha = self._git("rev-parse", "HEAD", cwd=wt_path)
+                            self._git("update-ref", f"refs/remotes/origin/{branch}", head_sha, cwd=wt_path)
+                    return res
+
+                def mapped_urls(place: Path, **kw: Any):
+                    resolved = Path(place).resolve()
+                    if act_calls[0] >= 2 and resolved == wt_path.resolve():
+                        return self.real_origin_remote_urls(place, **kw)
+                    return real_origin_urls(place, **kw)
+
+                try:
+                    with (
+                        mock.patch.object(dispatch_engine, "_branch_activity", side_effect=drift_after_history1),
+                        mock.patch.object(dispatch_engine, "_origin_remote_urls", side_effect=mapped_urls),
+                    ):
+                        self._reality_round(st)
+                    self.assertNotIn(branch, self._remote_heads())
+                    self.assertEqual(
+                        self._git("for-each-ref", "--format=%(refname)", f"refs/remotes/origin/{branch}", cwd=wt_path),
+                        f"refs/remotes/origin/{branch}",
+                    )
+                    self.assertEqual(self.task_record(task_id)["next"], warning)
+                finally:
+                    subprocess.run(
+                        ["git", "config", "--worktree", "--unset-all", cfg_key],
+                        cwd=wt_path,
+                        env=self._isolated_git_env(),
+                        check=False,
+                        capture_output=True,
+                    )
+        subprocess.run(
+            ["git", "update-ref", "-d", f"refs/remotes/origin/{branch}"],
+            cwd=wt_path,
+            env=self._isolated_git_env(),
+            check=False,
+            capture_output=True,
+        )
+
+        # 2. Positive control: valid canonical origin still preserves native note.
+        self.status_path.write_text(board_text, encoding="utf-8")
+        self._reality_round(copy.deepcopy(state))
+        self.assertEqual(self.task_record(task_id)["next"], note)
+
+        # 3. Tail lease expiry, real same-path worktree recreation, and real PID
+        # termination occurring DURING the final origin URL read all deny exemption.
+        moved_away = self.tmp_path / "moved-tail-wt"
+        moved_admin = self.tmp_path / "moved-tail-admin"
+        admin_dir = Path(
+            state["worker_worktrees"]["leases"][task_id][
+                runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD
+            ]["admin"]
+        )
+        past = "2020-01-01T00:00:00Z"
+
+        def run_tail_mutation(label: str, mutate) -> None:
+            with self.subTest(tail_mutation=label):
+                self.status_path.write_text(board_text, encoding="utf-8")
+                st = copy.deepcopy(state)
+                wt_reads = [0]
+
+                def origin_then_mutate(place: Path, **kw: Any):
+                    res = real_origin_urls(place, **kw)
+                    if Path(place).resolve() == wt_path.resolve():
+                        wt_reads[0] += 1
+                        if wt_reads[0] == 2:
+                            mutate(st)
+                    return res
+
+                with mock.patch.object(dispatch_engine, "_origin_remote_urls", side_effect=origin_then_mutate):
+                    self._reality_round(st)
+                self.assertGreaterEqual(wt_reads[0], 2)
+                self.assertEqual(self.task_record(task_id)["next"], warning)
+
+        run_tail_mutation("worker lease expired", lambda st: st["workers"][run_id].update(lease_expires_at=past))
+        run_tail_mutation("queue lease expired", lambda st: st["queue"]["events"][event_id].update(lease_expires_at=past))
+
+        def recreate_same_path(_st: dict[str, Any]) -> None:
+            shutil.move(str(wt_path), str(moved_away))
+            shutil.move(str(admin_dir), str(moved_admin))
+            self._git("worktree", "add", "-B", branch, str(wt_path), base_sha)
+
+        try:
+            run_tail_mutation("same-path worktree replaced", recreate_same_path)
+        finally:
+            self._terminate_tracked_worker(ctx["pid"], ctx["child_pid"], timeout=5.0)
+            shutil.rmtree(moved_away, ignore_errors=True)
+            shutil.rmtree(moved_admin, ignore_errors=True)
+
+        # Fresh live run for real PID termination during final origin URL read
+        # (isolated from the replaced checkout above).
+        ctx_pid = self.launch_first_dispatch_before_first_push("T-TAIL-PID", progress_note=note)
+        pid_task_id, pid_wt, pid_state = (
+            ctx_pid["task_id"],
+            ctx_pid["worktree_path"],
+            ctx_pid["state"],
+        )
+        pid_warning = self._exact_missing_branch_warning(pid_task_id)
+        pid_wt_reads = [0]
+
+        def origin_then_exit(place: Path, **kw: Any):
+            res = real_origin_urls(place, **kw)
+            if Path(place).resolve() == pid_wt.resolve():
+                pid_wt_reads[0] += 1
+                if pid_wt_reads[0] == 2:
+                    self._terminate_tracked_worker(ctx_pid["pid"], ctx_pid["child_pid"], timeout=5.0)
+            return res
+
+        with self.subTest(tail_mutation="worker PID exited"):
+            with mock.patch.object(dispatch_engine, "_origin_remote_urls", side_effect=origin_then_exit):
+                self._reality_round(copy.deepcopy(pid_state))
+            self.assertGreaterEqual(pid_wt_reads[0], 2)
+            self.assertEqual(self.task_record(pid_task_id)["next"], pid_warning)
+        self._assert_no_checkout_leakage()
+
+    def test_large_queue_and_delivered_in_progress_short_circuit_and_trailing_space_worktree(self) -> None:
+        note = "Large queue & delivery short-circuit card"
+        ctx = self.launch_first_dispatch_before_first_push("T-F4-LIVE", progress_note=note)
+        live_id = ctx["task_id"]
+        delivered_id = "T-F4-DELIVERED"
+        control_id = "T-F4-CTRL"
+        self._seed_tasks(
+            self._make_task(
+                delivered_id,
+                status="in_progress",
+                branch=f"task/{delivered_id}",
+                review_submission={
+                    "source_base": "a" * 40,
+                    "source_head": "b" * 40,
+                    "source_authors": ["Codex"],
+                    "submitted_by": "Codex",
+                },
+                next="Delivered card awaiting rework",
+            ),
+            self._make_task(control_id, status="todo"),
+        )
+        # Clear author cache so any accidental call into dispatch_policy hits our guard.
+        dispatch_policy._IMMUTABLE_SOURCE_AUTHORS.clear()
+
+        # 1. Trailing-space worktree path succeeds under bounded shares_git_common_dir
+        # and still returns False when deadline has already expired.
+        space_wt = self.tmp_path / "wt-trailing-space "
+        self._git("worktree", "add", "--detach", str(space_wt), "dev")
+        try:
+            self.assertTrue(
+                worker_workspace._worktree_matches_repo_common_dir(
+                    self.repo_root,
+                    space_wt,
+                    deadline=time.monotonic() + 5.0,
+                    env=worker_workspace.NO_NETWORK_GIT_ENV,
+                )
+            )
+            self.assertFalse(
+                worker_workspace._worktree_matches_repo_common_dir(
+                    self.repo_root,
+                    space_wt,
+                    deadline=time.monotonic() - 0.1,
+                    env=worker_workspace.NO_NETWORK_GIT_ENV,
+                )
+            )
+        finally:
+            self._git("worktree", "remove", "--force", str(space_wt))
+
+        # 2. Delivered in_progress card never triggers immutable_review_source_authors
+        # and large valid event-queue.jsonl hitting local_end cleanly fails closed while
+        # process_queue and heartbeat still advance for the control card.
+        saved_queue_text = self.event_queue_path.read_text(encoding="utf-8")
+        filler = json.dumps({"event_id": "evt-filler", "reason": "noop", "payload": "z" * 120}) + "\n"
+        self.event_queue_path.write_text(saved_queue_text + filler * 400, encoding="utf-8")
+        state = copy.deepcopy(ctx["state"])
+        state.pop("task_reality_reconciled_at", None)
+        runtime_state.save_runtime_state(self.config, state)
+        real_load_queue = runtime_state.load_event_queue
+
+        def slow_bounded_queue(config: dict[str, Any], *, deadline: float | None = None):
+            # Force immediate timeout on streaming parse without unbounded fallback.
+            if deadline is not None:
+                raise TimeoutError("simulated large queue deadline")
+            return real_load_queue(config)
+
+        # Verify _load_event_queue_bounded never falls back to unbounded read on TypeError.
+        unbounded_calls = [0]
+
+        def type_error_queue(config: dict[str, Any], *args: Any, **kwargs: Any):
+            if "deadline" in kwargs:
+                raise TypeError("unexpected keyword")
+            unbounded_calls[0] += 1
+            return []
+
+        with mock.patch.object(supervisor, "load_event_queue", side_effect=type_error_queue):
+            self.assertIsNone(
+                dispatch_engine._load_event_queue_bounded(self.config, deadline=time.monotonic() + 5.0)
+            )
+        self.assertEqual(unbounded_calls[0], 0)
+
+        delivered_next_after_reconcile: list[str] = []
+        real_reconcile = dispatch_engine.reconcile_task_reality
+
+        def spy_reconcile(*args: Any, **kwargs: Any) -> bool:
+            try:
+                return real_reconcile(*args, **kwargs)
+            finally:
+                delivered_next_after_reconcile.append(self.task_record(delivered_id)["next"])
+
+        started_at = datetime.now(UTC).replace(microsecond=0)
+        with (
+            mock.patch.object(dispatch_engine, "reconcile_task_reality", side_effect=spy_reconcile),
+            mock.patch.object(
+                dispatch_policy,
+                "immutable_review_source_authors",
+                side_effect=AssertionError("must short-circuit delivered card before author git"),
+            ) as author_spy,
+            mock.patch.object(supervisor, "load_event_queue", side_effect=slow_bounded_queue),
+        ):
+            after, _capture, _reconciled = self._run_supervisor_boot_cycle()
+        self.assertEqual(author_spy.call_count, 0)
+        self.assertEqual(self.task_record(live_id)["next"], self._exact_missing_branch_warning(live_id))
+        self.assertEqual(
+            delivered_next_after_reconcile,
+            [self._exact_missing_branch_warning(delivered_id)],
+        )
+        ctrl_runs = [run for run in after["workers"].values() if run.get("task_id") == control_id]
+        self.assertEqual([run["status"] for run in ctrl_runs], ["running"])
+        self.assertGreaterEqual(runtime_state._proven_time(after["supervisor"]["last_heartbeat_at"]), started_at)
+        self._wait_for_worker_ready(ctrl_runs[0], timeout=30.0)
+        self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
 
     def test_local_publication_evidence_requires_exact_ref_and_origin_remote_merge_pair(self) -> None:

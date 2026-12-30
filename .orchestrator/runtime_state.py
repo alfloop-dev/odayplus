@@ -50,6 +50,11 @@ def default_state() -> dict[str, Any]:
             "dispatch_cursor_revision": 0,
             "dispatch_cursor_updated_at": None,
         },
+        "task_reality": {
+            "pr_cursor": None,
+            "pr_cursor_revision": 0,
+            "pr_cursor_updated_at": None,
+        },
         "queue": {
             "events": {},
         },
@@ -223,6 +228,29 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     else:
         cursor_updated_at = None
     ready_dispatcher["dispatch_cursor_updated_at"] = cursor_updated_at
+    legacy_pr_cursor = state.pop("task_reality_pr_cursor", None)
+    task_reality_state = state.get("task_reality")
+    if not isinstance(task_reality_state, dict):
+        task_reality_state = {}
+        state["task_reality"] = task_reality_state
+    raw_pr_cursor = task_reality_state.get("pr_cursor")
+    if not (isinstance(raw_pr_cursor, str) and raw_pr_cursor.strip()):
+        raw_pr_cursor = legacy_pr_cursor
+    task_reality_state["pr_cursor"] = (
+        raw_pr_cursor.strip() if isinstance(raw_pr_cursor, str) and raw_pr_cursor.strip() else None
+    )
+    task_reality_state["pr_cursor_revision"] = _nonnegative_cursor_revision(
+        task_reality_state.get("pr_cursor_revision", 0)
+    )
+    pr_cursor_updated_at = task_reality_state.get("pr_cursor_updated_at")
+    if isinstance(pr_cursor_updated_at, str) and pr_cursor_updated_at:
+        try:
+            datetime.fromisoformat(pr_cursor_updated_at.replace("Z", "+00:00"))
+        except ValueError:
+            pr_cursor_updated_at = None
+    else:
+        pr_cursor_updated_at = None
+    task_reality_state["pr_cursor_updated_at"] = pr_cursor_updated_at
     state.setdefault("queue", {})
     state["queue"].setdefault("events", {})
     state.setdefault("workers", {})
@@ -1434,6 +1462,26 @@ def _merge_worktree_leases(base: dict[str, Any] | None, disk: Any, mem: Any) -> 
 SAFE_MODE_FIELDS = ("safe_mode_until", "safe_mode_reason", "safe_mode_started_at", "safe_mode_start_id")
 
 
+def _merge_revisioned_section(
+    disk_state: dict[str, Any],
+    merged: dict[str, Any],
+    section_key: str,
+    revision_key: str,
+) -> None:
+    """Keep the durable section unless the in-memory copy carries a strictly newer revision."""
+    disk_section = disk_state.get(section_key)
+    mem_section = merged.get(section_key)
+    if isinstance(disk_section, dict):
+        disk_revision = _nonnegative_cursor_revision(disk_section.get(revision_key, 0))
+        mem_revision = (
+            _nonnegative_cursor_revision(mem_section.get(revision_key, 0))
+            if isinstance(mem_section, dict)
+            else 0
+        )
+        if not isinstance(mem_section, dict) or disk_revision >= mem_revision:
+            merged[section_key] = deepcopy(disk_section)
+
+
 def merge_runtime_states(
     disk_state: dict[str, Any], in_mem_state: dict[str, Any], *, enters_safe_mode: bool = False,
 ) -> dict[str, Any]:
@@ -1442,24 +1490,11 @@ def merge_runtime_states(
     disk_state = migrate_state(disk_state)
     merged = migrate_state(in_mem_state)
 
-    # The singleton loop owns the round-robin cursor. A monotonic revision,
-    # advanced atomically with that cursor, prevents an older snapshot from
-    # rolling scheduling fairness backward. The timestamp is informational.
-    disk_dispatcher = disk_state.get("ready_dispatcher")
-    mem_dispatcher = merged.get("ready_dispatcher")
-    if isinstance(disk_dispatcher, dict):
-        disk_revision = _nonnegative_cursor_revision(
-            disk_dispatcher.get("dispatch_cursor_revision", 0)
-        )
-        mem_revision = (
-            _nonnegative_cursor_revision(
-                mem_dispatcher.get("dispatch_cursor_revision", 0)
-            )
-            if isinstance(mem_dispatcher, dict)
-            else 0
-        )
-        if not isinstance(mem_dispatcher, dict) or disk_revision >= mem_revision:
-            merged["ready_dispatcher"] = deepcopy(disk_dispatcher)
+    # The singleton loop owns the round-robin cursor and task-reality PR
+    # rotation cursor. Monotonic revisions prevent older snapshots from rolling
+    # scheduling or PR-probe fairness backward. Timestamps are informational.
+    _merge_revisioned_section(disk_state, merged, "ready_dispatcher", "dispatch_cursor_revision")
+    _merge_revisioned_section(disk_state, merged, "task_reality", "pr_cursor_revision")
 
     # Only the watchdog enters safe mode or takes it back. Everyone else saves
     # what they read earlier, which may be neither: a safe mode withdrawn since
@@ -1543,6 +1578,8 @@ def merge_runtime_states(
             (merged.get("provider_guardrails") or {}).get("cleared_pauses"),
         )
 
+    if "task_reality" in merged:
+        in_mem_state["task_reality"] = merged["task_reality"]
     if "workers" in merged:
         in_mem_state["workers"] = merged["workers"]
     if "queue" in merged:
@@ -1620,18 +1657,33 @@ def load_event_queue(config: dict[str, Any], *, deadline: float | None = None) -
     path = config_path(config, "event_queue")
     if deadline is None:
         return load_jsonl(path)
+    # NOTE: `.orchestrator/common.py` is currently held by #2248. Once released,
+    # move `deadline: float | None = None` streaming into `common.load_jsonl` so
+    # this delegates in one line instead of maintaining a bounded copy here.
     if time.monotonic() >= deadline:
         raise TimeoutError("event queue read deadline exceeded")
-    if not path.exists():
-        return []
     last_error: json.JSONDecodeError | None = None
     for attempt in range(10):
         rows: list[dict[str, Any]] = []
         try:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("event queue read deadline exceeded")
+            try:
+                handle = path.open("r", encoding="utf-8")
+            except FileNotFoundError:
+                return []
+            with handle:
+                for raw_line in handle:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("event queue read deadline exceeded")
+                    line = raw_line.strip()
+                    if not line:
+                        continue
                     rows.append(json.loads(line))
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("event queue read deadline exceeded")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("event queue read deadline exceeded")
             return rows
         except json.JSONDecodeError as exc:
             last_error = exc

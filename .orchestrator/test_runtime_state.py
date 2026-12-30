@@ -181,6 +181,88 @@ class LoadRuntimeStateTests(unittest.TestCase):
             runtime_state.load_event_queue(self.config, deadline=started_expired - 0.01)
         self.assertLess(time.monotonic() - started_expired, 0.2)
 
+    def test_load_event_queue_streams_large_valid_jsonl_under_deadline(self) -> None:
+        queue_path = self.root / "event-queue.jsonl"
+        row = json.dumps({"event_id": "evt-big", "payload": "x" * 200}) + "\n"
+        queue_path.write_text(row * 500, encoding="utf-8")
+        # Force deadline expiry mid-stream while parsing valid rows; must raise
+        # TimeoutError instead of returning partial rows.
+        ticks = [0]
+        real_monotonic = time.monotonic
+
+        def advancing_clock() -> float:
+            ticks[0] += 1
+            return 100.0 + (0.01 if ticks[0] < 10 else 10.0)
+
+        with mock.patch.object(runtime_state.time, "monotonic", side_effect=advancing_clock):
+            with self.assertRaises(TimeoutError):
+                runtime_state.load_event_queue(self.config, deadline=101.0)
+        # Sanity: with generous deadline, all valid rows load.
+        self.assertEqual(len(runtime_state.load_event_queue(self.config, deadline=real_monotonic() + 5.0)), 500)
+
+    def test_task_reality_pr_cursor_revision_prevents_stale_writer_rollback(self) -> None:
+        (self.root / "event-queue.jsonl").write_text("", encoding="utf-8")
+        # Legacy top-level key migrates cleanly into structured section.
+        migrated = runtime_state.migrate_state({"task_reality_pr_cursor": "T-LEGACY-PR"})
+        self.assertNotIn("task_reality_pr_cursor", migrated)
+        self.assertEqual(migrated["task_reality"]["pr_cursor"], "T-LEGACY-PR")
+        self.assertEqual(migrated["task_reality"]["pr_cursor_revision"], 0)
+
+        # Equal revision prefers durable disk snapshot; malformed revision cannot pin cursor.
+        disk_state = runtime_state.default_state()
+        disk_state["task_reality"] = {
+            "pr_cursor": "T-DISK",
+            "pr_cursor_revision": 4,
+            "pr_cursor_updated_at": "2026-12-30T10:00:00Z",
+        }
+        stale_mem = runtime_state.default_state()
+        stale_mem["task_reality"] = {
+            "pr_cursor": "T-STALE",
+            "pr_cursor_revision": 4,
+            "pr_cursor_updated_at": "2099-12-31T23:59:59Z",
+        }
+        merged_eq = runtime_state.merge_runtime_states(disk_state, stale_mem)
+        self.assertEqual(merged_eq["task_reality"]["pr_cursor"], "T-DISK")
+        self.assertEqual(merged_eq["task_reality"]["pr_cursor_revision"], 4)
+
+        bad_disk = runtime_state.default_state()
+        bad_disk["task_reality"] = {
+            "pr_cursor": "T-BAD",
+            "pr_cursor_revision": "oops",
+            "pr_cursor_updated_at": "2099-12-31T23:59:59Z",
+        }
+        valid_mem = runtime_state.default_state()
+        valid_mem["task_reality"] = {
+            "pr_cursor": "T-GOOD",
+            "pr_cursor_revision": 1,
+            "pr_cursor_updated_at": "2026-12-30T10:00:01Z",
+        }
+        merged_bad = runtime_state.merge_runtime_states(bad_disk, valid_mem)
+        self.assertEqual(merged_bad["task_reality"]["pr_cursor"], "T-GOOD")
+        self.assertEqual(merged_bad["task_reality"]["pr_cursor_revision"], 1)
+
+        # Cross-writer save_runtime_state: stale writer loaded before cursor advance
+        # cannot roll back disk state when saving afterwards.
+        initial = runtime_state.default_state()
+        initial["task_reality"] = {
+            "pr_cursor": "T-SLOW-1",
+            "pr_cursor_revision": 1,
+            "pr_cursor_updated_at": "2026-12-30T10:00:00Z",
+        }
+        runtime_state.save_runtime_state(self.config, initial)
+        stale_writer = runtime_state.load_runtime_state(self.config)
+        advancer = runtime_state.load_runtime_state(self.config)
+        advancer["task_reality"] = {
+            "pr_cursor": "T-HEALTHY-2",
+            "pr_cursor_revision": 2,
+            "pr_cursor_updated_at": "2026-12-30T10:00:05Z",
+        }
+        runtime_state.save_runtime_state(self.config, advancer)
+        runtime_state.save_runtime_state(self.config, stale_writer)
+        reloaded = runtime_state.load_runtime_state(self.config)
+        self.assertEqual(reloaded["task_reality"]["pr_cursor"], "T-HEALTHY-2")
+        self.assertEqual(reloaded["task_reality"]["pr_cursor_revision"], 2)
+
     def test_load_runtime_state_preserves_watchdog_safe_mode(self) -> None:
         self._write_json(
             self.root / "state.json",
