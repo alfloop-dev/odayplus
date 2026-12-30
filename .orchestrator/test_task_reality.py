@@ -2682,6 +2682,8 @@ class DriverTests(unittest.TestCase):
         ), mock.patch.object(
             sv, "write_activity_log"
         ), mock.patch.object(
+            sv, "commit_canonical_task_transition"
+        ), mock.patch.object(
             self.dispatch_engine, "write_activity_log", create=True
         ), mock.patch.object(
             self.dispatch_engine, "commit_canonical_task_transition"
@@ -2708,6 +2710,8 @@ class DriverTests(unittest.TestCase):
             self.dispatch_engine, "_pull_request_record", side_effect=fake_pr
         ), mock.patch.object(
             sv, "write_activity_log"
+        ), mock.patch.object(
+            sv, "commit_canonical_task_transition"
         ), mock.patch.object(
             self.dispatch_engine, "write_activity_log", create=True
         ), mock.patch.object(
