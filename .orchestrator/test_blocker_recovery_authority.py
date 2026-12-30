@@ -2296,10 +2296,15 @@ def rotate_activity_log(config, path, rotator, *, limit=1):
             ai_status.maybe_rotate_activity_log(log_path)
 
 
+def record(line):
+    """One stored line as every reader gets it."""
+    return common.parse_jsonl_line(line.decode("utf-8").removesuffix("\n"))
+
+
 def activity_evidence(path):
     """(live, archived, not yet archived) records, each read strictly."""
     def rows(raw):
-        return [json.loads(line) for line in common.split_jsonl_lines(raw.decode("utf-8")) if line.strip()]
+        return [record(line) for line in raw.split(b"\n") if line.strip()]
 
     with mock.patch.object(ai_status, "LOG_FILE", activity_log_path(path)):
         live = ai_status.load_logs(strict=True)
@@ -2388,7 +2393,7 @@ def test_wait_logged_late_or_during_a_failed_archive_is_decided_and_dispatched_o
         if failure:
             rotate_activity_log(config, path, rotator, limit=10**9)
             assert not list(path.parent.rglob("*.gz"))
-            assert activity_evidence(path)[2] == [json.loads(line) for line in (*earlier, wait)]
+            assert activity_evidence(path)[2] == [record(line) for line in (*earlier, wait)]
         ordinary_note(status, path, "Still waiting")
         assert status["tasks"][0]["status"] == "blocked" and status["blockers"][0]["status"] == "open"
         assert_never_dispatches(config, path)
@@ -2401,11 +2406,11 @@ def test_wait_logged_late_or_during_a_failed_archive_is_decided_and_dispatched_o
 
     rotate_activity_log(config, path, rotator, limit=10**9)
     live, archived, raw = activity_evidence(path)
-    assert (archived, raw) == ([], [json.loads(line) for line in (*earlier, wait)])
-    assert live.count(json.loads(wait)) == 1
+    assert (archived, raw) == ([], [record(line) for line in (*earlier, wait)])
+    assert live.count(record(wait)) == 1
     rotate_past_late_records(config, path)
     _live, archived, raw = activity_evidence(path)
-    assert (archived.count(json.loads(wait)), raw) == (1, [])
+    assert (archived.count(record(wait)), raw) == (1, [])
 
 
 @pytest.mark.parametrize("writer_open", [True, False])
@@ -2502,8 +2507,8 @@ def test_wait_retained_by_a_later_rotation_stays_undecided(board, rows):
     log_path.write_bytes(b"".join([*earlier, *({"wait": wait, "other": other}[row] for row in rows)]))
     rotate_activity_log(config, path, "cli_2")
     live, archived, _raw = activity_evidence(path)
-    assert live == [json.loads(other), json.loads(wait)]
-    assert archived.count(json.loads(wait)) == rows.count("wait")
+    assert live == [record(other), record(wait)]
+    assert archived.count(record(wait)) == rows.count("wait")
     assert_refused_without_change(status, path, decision, "archived since")
     assert_never_dispatches(config, path)
 
@@ -2529,7 +2534,7 @@ def test_late_wait_after_two_rotations_stays_undecided(board, rotator, in_betwee
     with log_path.open("ab") as opened_before:
         rotate_activity_log(config, path, rotator)
         opened_before.write(wait)
-    assert activity_evidence(path)[0].count(json.loads(wait)) == 1
+    assert activity_evidence(path)[0].count(record(wait)) == 1
     assert_refused_without_change(status, path, decision, "archived since")
     assert_never_dispatches(config, path)
 
@@ -2672,7 +2677,7 @@ def test_wait_logged_after_an_older_supervisor_cut_into_a_rotation_stays_undecid
         rotate_activity_log(config, path, rotator)
         if duplicated:
             opened_before.write(wait)
-    assert activity_evidence(path)[0].count(json.loads(wait)) == 1 + duplicated
+    assert activity_evidence(path)[0].count(record(wait)) == 1 + duplicated
     assert_refused_without_change(status, path, decision, "archived since")
     assert_never_dispatches(config, path)
 
