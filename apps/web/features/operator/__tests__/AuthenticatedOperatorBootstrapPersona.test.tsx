@@ -1470,6 +1470,49 @@ describe("authenticated bootstrap session recheck retry", () => {
     expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
   });
 
+  /** The session answered 503, then its body stream broke. */
+  const interruptedSession503 = () => {
+    const response = json({ detail: "session 503" }, 503);
+    response.json = () => Promise.reject(new TypeError("network error"));
+    return response;
+  };
+
+  it.each(authModes)("checks the account again in %s after retrying an interrupted 503 session body", async (_modeLabel, productionMode, productMode) => {
+    stubAuthMode(productionMode, productMode);
+    let sessionProbes = 0;
+    const state = mount({
+      sessionRead: (actor) => {
+        sessionProbes += 1;
+        if (sessionProbes !== 2) return validSessionResponse(actor);
+        state.setAccount(B);
+        return interruptedSession503();
+      },
+    });
+    await screen.findByText("Account B current row");
+    await waitFor(() => expect(document.querySelector('[data-data-status="ready"]')).toBeVisible());
+    expect(screen.queryByText("Account A current row")).not.toBeInTheDocument();
+    // The interrupted load, its retry that finds B, then B's own load.
+    expect(bootstrapCalls(state.fetch)).toHaveLength(3);
+  });
+
+  it.each(authModes)("exhausts retries and fails closed in %s when every session recheck body breaks after 503", async (_modeLabel, productionMode, productMode) => {
+    stubAuthMode(productionMode, productMode);
+    let sessionProbes = 0;
+    const state = mount({
+      sessionRead: (actor) => {
+        sessionProbes += 1;
+        return sessionProbes >= 2 ? interruptedSession503() : validSessionResponse(actor);
+      },
+    });
+    await waitFor(() => {
+      const gate = screen.getByTestId("operator-data-unavailable");
+      expect(gate).toHaveAttribute("data-status", "error");
+      expect(gate).toHaveAttribute("data-failure-kind", "server");
+    });
+    expect(bootstrapCalls(state.fetch)).toHaveLength(delays.length + 1);
+    expect(screen.queryByText("Account A current row")).not.toBeInTheDocument();
+  });
+
   it.each(authModes)(
     "exhausts retries and fails closed with network error in %s on persistent TypeError during session recheck",
     async (_modeLabel, productionMode, productMode) => {
@@ -1493,6 +1536,98 @@ describe("authenticated bootstrap session recheck retry", () => {
       expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
     },
   );
+});
+
+// One GET /auth/session differs from the others: every status crossed with how
+// its body read ends. Signed-in loads check the session four times (before and
+// after the bootstrap response, after its body, after admission), anonymous
+// loads five (also after the fixture import); a signed-in fifth check is the
+// mounted Task read.
+describe("session check status and body matrix", () => {
+  const modes = ["production", "signed-in POC", "anonymous POC"] as const;
+  const statuses = [200, 401, 403, 404, 503] as const;
+  const bodies = ["complete", "TypeError", "timeout"] as const;
+  type Case = { mode: (typeof modes)[number]; probe: number; status: (typeof statuses)[number]; body: (typeof bodies)[number] };
+  type Outcome = { status: string | null; kind: string | null; row: string | null; bootstraps: number; sessionReads?: number };
+  const cases: Case[] = modes.flatMap((mode) => [1, 2, 3, 4, 5].flatMap((probe) =>
+    statuses.flatMap((status) => bodies.map((body) => ({ mode, probe, status, body })))));
+
+  function expectedOutcome({ mode, probe, status, body }: Case): Outcome {
+    const anonymous = mode === "anonymous POC";
+    const noSession = status === 401 || status === 404;
+    const insideAttempt = anonymous ? probe === 3 || probe === 4 : probe === 2 || probe === 3;
+    const ready = (bootstraps: number, sessionReads?: number): Outcome =>
+      ({ status: "ready", kind: null, row: "Account A current row", bootstraps, sessionReads });
+    const refused = (kind: string, sessionReads = probe): Outcome =>
+      ({ status: "error", kind, row: null, bootstraps: probe <= (anonymous ? 2 : 1) ? 0 : 1, sessionReads });
+    const kind = { 200: body === "TypeError" ? "network" : insideAttempt ? "timeout" : "unknown",
+      401: "unauthenticated", 403: "forbidden", 404: "unknown", 503: "server" }[status];
+
+    if (anonymous) {
+      if (noSession) return { status: "fixture", kind: null, row: "Explicit fixture current row", bootstraps: 1, sessionReads: 5 };
+      // A real session appeared, so the next 401 is an expiry, not anonymity.
+      if (status === 200 && body === "complete") {
+        return { ...refused("unauthenticated", probe + 1), bootstraps: probe === 2 ? 0 : 1 };
+      }
+      return refused(kind);
+    }
+    // A mounted read that cannot confirm its account reloads the whole shell.
+    if (probe === 5) return ready(status === 200 && body === "complete" ? 1 : 2);
+    if (status === 200 && body === "complete") return ready(1, 4);
+    // POC starts anonymous, then the second check finds the account.
+    if (mode === "signed-in POC" && probe === 1 && noSession) return ready(1, 6);
+    // Only an interrupted body is retried, and the retry checks all over again.
+    if (body !== "complete" && !noSession && insideAttempt) return ready(2, probe + 3);
+    return refused(kind);
+  }
+
+  it.each(cases)("$mode, session check $probe: $status with $body body", async (testCase) => {
+    const { mode, probe, status, body } = testCase;
+    const anonymous = mode === "anonymous POC";
+    if (mode !== "production") {
+      vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false"); vi.stubEnv("NEXT_PUBLIC_ODP_PRODUCT_MODE", "poc");
+    }
+    if (body === "timeout") vi.spyOn(AbortSignal, "timeout").mockImplementation(() =>
+      AbortSignal.abort(new DOMException("signal timed out", "TimeoutError")));
+    const fixture = envelope("ops-lead", "Explicit fixture"); fixture.meta.source = "fixture";
+    const validSession = (actor: string) => json({ subject: actor, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+    let sessionReads = 0;
+    const state = mount({
+      ...(anonymous ? { role: "ops-lead" as const, firstBootstrap: json(fixture) } : {}),
+      tasks: () => json({ items: [] }),
+      sessionRead: (actor) => {
+        sessionReads += 1;
+        if (sessionReads !== probe) return anonymous ? json({ detail: "anonymous" }, 401) : validSession(actor);
+        const response = status === 200 ? validSession(actor) : json({ detail: `session ${status}` }, status);
+        if (body !== "complete") response.json = () => Promise.reject(body === "TypeError"
+          ? new TypeError("network error") : new DOMException("The operation was aborted.", "AbortError"));
+        return response;
+      },
+    });
+    if (!anonymous && probe === 5) {
+      await screen.findByText("Account A current row");
+      expect(sessionReads).toBe(4);
+      fireEvent.click(screen.getByTestId("operator-task-center-button"));
+    }
+    const verify = () => {
+      const gate = screen.queryByTestId("operator-data-unavailable");
+      const expected = expectedOutcome(testCase);
+      expect({
+        status: (gate ?? document.querySelector("[data-data-status]"))?.getAttribute(gate ? "data-status" : "data-data-status") ?? null,
+        kind: gate?.getAttribute("data-failure-kind") ?? null,
+        row: ["Account A current row", "Explicit fixture current row"].find((row) => screen.queryByText(row)) ?? null,
+        bootstraps: bootstrapCalls(state.fetch).length,
+        sessionReads: expected.sessionReads === undefined ? undefined : sessionReads,
+      }).toEqual(expected);
+      expect(sessionReads).toBeGreaterThanOrEqual(probe);
+      if (expected.status !== "fixture") expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
+      expect(document.body).not.toHaveTextContent("林承翰");
+    };
+    await waitFor(verify);
+    // Nothing further follows: no late retry, reload or fallback.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    verify();
+  });
 });
 
 

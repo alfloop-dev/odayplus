@@ -323,18 +323,26 @@ function newCorrelationId(scope: string): string {
   return `corr-${scope}-${random}`;
 }
 
+/**
+ * These status lines alone say that no session exists, so an unreadable body
+ * cannot change the answer. Any other status is judged after its body is read.
+ */
+function isExplicitNoSession(status: number): boolean {
+  return status === 401 || status === 404;
+}
+
 function canKeepAnonymousFixtureSession(
   expectedSubject: string | null,
   fixturesAllowed: boolean,
   hasObservedSession200: boolean,
   currentAccount: string | null,
-  status: number | undefined,
+  status: number,
 ): boolean {
   return expectedSubject === null
     && fixturesAllowed
     && !hasObservedSession200
     && currentAccount === null
-    && (status === 401 || status === 404);
+    && isExplicitNoSession(status);
 }
 
 function dataModeBannerCopy(
@@ -686,11 +694,11 @@ export function OperatorConsole({
       response = await fetch("/auth/session", { cache: "no-store", headers: { accept: "application/json" },
         signal: AbortSignal.timeout(operatorBootstrapTimeoutMs) });
       if (!current()) return false;
-      if (response.status === 200) {
-        bootstrapHasAuthenticatedSession.current = true;
+      if (response.status === 200) bootstrapHasAuthenticatedSession.current = true;
+      if (!isExplicitNoSession(response.status)) {
         const session: unknown = await response.json();
         if (!current()) return false;
-        if (hasCanonicalScoreSession(session)) actual = session.subject;
+        if (response.status === 200 && hasCanonicalScoreSession(session)) actual = session.subject;
         if (expected !== null && actual === expected) return true;
       } else if (canKeepAnonymousFixtureSession(
         expected,
@@ -799,23 +807,26 @@ export function OperatorConsole({
           if (response.status === 200) {
             session200Observed = true; bootstrapHasAuthenticatedSession.current = true;
             setBootstrapAuthMode("authenticated"); setShellDataStatus("loading"); clearAuthenticatedRows();
+          }
+          if (!isExplicitNoSession(response.status)) {
             const session: unknown = await response.json();
             if (!current()) throw accountChanged;
-            if (hasCanonicalScoreSession(session)) return session.subject;
-            throw Object.assign(new Error("Operator session is missing, expired or invalid"), { httpStatus: 401 });
-          }
-          if (canKeepAnonymousFixtureSession(
+            if (response.status === 200 && hasCanonicalScoreSession(session)) return session.subject;
+          } else if (canKeepAnonymousFixtureSession(
             null,
             fixturesAllowed,
             bootstrapHasAuthenticatedSession.current || session200Observed,
             bootstrapAccount.current,
             response.status,
           )) return null;
-          throw Object.assign(new Error("Operator session is missing, expired or invalid"), { httpStatus: response.status });
+          throw Object.assign(new Error("Operator session is missing, expired or invalid"), { httpStatus: response.status === 200 ? 401 : response.status });
         } catch (error) {
           if (error === accountChanged || !current()) throw accountChanged;
+          // An interrupted body keeps its own error, which decides the retry,
+          // and the refusal status received before it. A 200 is no refusal.
           const httpStatus = typeof (error as { httpStatus?: unknown })?.httpStatus === "number"
-            ? (error as { httpStatus: number }).httpStatus : undefined;
+            ? (error as { httpStatus: number }).httpStatus
+            : response !== null && response.status !== 200 ? response.status : undefined;
           throw new SessionCheckFailure(error, httpStatus);
         }
       }
