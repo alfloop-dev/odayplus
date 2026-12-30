@@ -299,6 +299,7 @@ _RECEIPT_SHARED_EVIDENCE_FIELDS = ("observedAt", "inventoryVersion", "autoSeeded
 _RECEIPT_SOURCE_ORIGINS = ("UNKNOWN", "SIMULATED")
 _RECEIPT_ROW_SCOPE = "ENTIRE_VIEW_VERSION"
 _RECEIPT_NOT_QUERIED = "NOT_QUERIED"
+_RECEIPT_MEASURED_STATUSES = ("PARTIAL", "COMPLETE")
 _RECEIPT_MEASUREMENT_REFUSAL_PREFIX = "MODEL_READY_MEASUREMENT_"
 _RECEIPT_OBSERVATION_UNBOUND_REFUSAL = "MODEL_READY_OBSERVATION_UNBOUND"
 _RECEIPT_QUALITY_UNMEASURED = "MODEL_READY_QUALITY_UNMEASURED"
@@ -1372,6 +1373,30 @@ def _matches(pattern: re.Pattern[str], value: Any) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+def _diagnostic_value(
+    source: Mapping[str, Any], field: str, accepts: Callable[[Any], bool]
+) -> str:
+    """Name one field in a check detail without repeating a value nobody validated.
+
+    Details reach the report, the console and the staging failure text, so a
+    refused value is only ever described by one of the fixed words.
+    """
+    if field not in source:
+        return "missing"
+    value = source[field]
+    if value is None:
+        return "null"
+    return str(value) if accepts(value) else "invalid"
+
+
+def _is_measurement_status(value: Any) -> bool:
+    return value == _RECEIPT_NOT_QUERIED or value in _RECEIPT_MEASURED_STATUSES
+
+
+def _is_flag(value: Any) -> bool:
+    return isinstance(value, bool)
+
+
 def _receipt_instant(value: Any) -> datetime | None:
     """Parse a UTC date (midnight) or an ISO-8601 timestamp with explicit offset."""
     if not isinstance(value, str):
@@ -1493,7 +1518,7 @@ def _disablement_counts_valid(
             and receipt["releaseRefusal"] == _expected_receipt_release_refusal(receipt)
         )
 
-    if status not in ("PARTIAL", "COMPLETE") or not measured:
+    if status not in _RECEIPT_MEASURED_STATUSES or not measured:
         return False
     total, quality = receipt["totalRowCount"], receipt["qualityMeasuredRowCount"]
     source_digest = receipt["sourceSnapshotSha256"]
@@ -1655,8 +1680,10 @@ def _check_model_capabilities(
         or ("learninghubRegistryBound" not in models and not version_2),
         "runtime:model_registry_binding",
         (
-            f"learninghubRegistryBound={models.get('learninghubRegistryBound', '<missing>')!r} "
-            f"productionBindingsReady={models.get('productionBindingsReady')}"
+            "learninghubRegistryBound="
+            f"{_diagnostic_value(models, 'learninghubRegistryBound', _is_flag)} "
+            "productionBindingsReady="
+            f"{_diagnostic_value(models, 'productionBindingsReady', _is_flag)}"
         ),
         "mlflow",
     )
@@ -1721,6 +1748,11 @@ def _check_model_capabilities(
                 and text_fields_valid
             )
 
+            measurement_status = _diagnostic_value(
+                _as_dict(evidence.get("receiptEvidence")),
+                "measurementStatus",
+                _is_measurement_status,
+            )
             _check(
                 checks,
                 evidence_complete,
@@ -1731,10 +1763,9 @@ def _check_model_capabilities(
                     f"evidenceReasonCode={evidence_reason or '<missing>'} "
                     f"evidenceComplete={evidence_complete} "
                     f"evidenceAutoSeeded={evidence.get('autoSeeded')} "
-                    f"observedCount={evidence.get('observedCount', '<missing>')} "
-                    f"eligibleCount={evidence.get('eligibleCount', '<missing>')} "
-                    "measurementStatus="
-                    f"{_as_dict(evidence.get('receiptEvidence')).get('measurementStatus') or 'none'} "
+                    f"observedCount={_diagnostic_value(evidence, 'observedCount', _is_count)} "
+                    f"eligibleCount={_diagnostic_value(evidence, 'eligibleCount', _is_count)} "
+                    f"measurementStatus={measurement_status} "
                     f"countsValid={counts_valid} refusedInScope={refused_in_scope} "
                     f"inventoryVersion={evidence.get('inventoryVersion') or '<missing>'} "
                     f"observedAt={evidence.get('observedAt') or '<missing>'}"

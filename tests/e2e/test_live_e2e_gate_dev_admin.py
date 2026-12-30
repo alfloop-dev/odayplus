@@ -1814,15 +1814,19 @@ def bound_readiness(profile: str) -> dict[str, Any]:
 
 
 def gate_blockers(readiness: dict[str, Any], profile: str) -> dict[str, str]:
+    return blockers(gate_run(readiness, profile)[1])
+
+
+def gate_run(readiness: dict[str, Any], profile: str) -> tuple[list[Any], dict[str, Any]]:
     """Run the whole gate; only a missing-model scope reads a refusing registry."""
     if readiness["details"]["models"]["productionBindingsReady"] is True:
         api = base.disabled_routes(**{"anon GET /readiness": base.response(200, readiness)})
     else:
         api = api_routes(**{"anon GET /readiness": base.response(200, readiness)})
     if profile == "dev-admin":
-        return blockers(run_dev_admin(api=api)[1])
+        return run_dev_admin(api=api)[:2]
     cfg = core_ops_config() if profile == "core-ops" else base.disabled_config()
-    return blockers(base.run_gate(api, cfg=cfg)[1])
+    return base.run_gate(api, cfg=cfg)
 
 
 @pytest.mark.parametrize("profile", ["dev-admin", "core-ops"])
@@ -3979,6 +3983,129 @@ def test_common_receipt_fields_do_not_include_service_measurements_or_policy() -
         "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL",
     })
     assert gate_blockers(readiness, "dev-admin") == {}
+
+
+#: A value no fixture contains. Wherever it shows up, a refused value was repeated.
+MARKER = "UNVALIDATED-RECEIPT-VALUE-7f3a"
+MARKED_VALUES = [
+    pytest.param({MARKER: MARKER}, id="object"),
+    pytest.param([MARKER, {"nested": MARKER}], id="array"),
+    pytest.param(MARKER, id="string"),
+]
+RECEIPT_DIAGNOSTIC_FIELDS = ["observedCount", "eligibleCount", "measurementStatus"]
+
+
+def _set_receipt_field(readiness: dict[str, Any], service: str, field: str, value: Any) -> None:
+    capability = readiness["details"]["models"]["capabilities"][service]
+    evidence = capability["governedDisabledEvidence"]
+    target = evidence["receiptEvidence"] if field == "measurementStatus" else evidence
+    if value is MISSING:
+        del target[field]
+    else:
+        target[field] = deepcopy(value)
+
+
+def _capability_diagnosis(checks: list[Any], service: str) -> dict[str, str]:
+    [detail] = [c.detail for c in checks if c.name == f"runtime:model_capability:{service}"]
+    return dict(part.split("=", 1) for part in detail.split())
+
+
+@pytest.mark.parametrize(("profile", "bound"), [
+    ("dev-admin", False), ("core-ops", False), ("full", False),
+    ("dev-admin", True), ("core-ops", True), ("full", True),
+])
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
+@pytest.mark.parametrize("receipt,observed,eligible", [
+    pytest.param(NOT_QUERIED, None, None, id="not-queried"),
+    pytest.param(COMPLETE, 3, 5, id="complete"),
+])
+@pytest.mark.parametrize("field", RECEIPT_DIAGNOSTIC_FIELDS)
+@pytest.mark.parametrize("value", MARKED_VALUES)
+def test_a_refused_receipt_value_is_never_repeated_in_any_output(
+    profile: str, bound: bool, service: str, receipt: Any, observed: Any, eligible: Any,
+    field: str, value: Any,
+) -> None:
+    from product_ops.deployment.staging_lifecycle import staging_model_gate_checks
+
+    readiness = receipt_readiness(profile, bound=bound, receipt=receipt,
+                                  observed=observed, eligible=eligible)
+    _set_receipt_field(readiness, service, field, value)
+    checks, report = gate_run(readiness, profile)
+    registry = (200, base.models_payload()) if bound else (503, registry_refused().payload)
+    staging = staging_model_gate_checks(
+        readiness, registry_status=registry[0], registry_payload=registry[1],
+        expected_profile=profile,
+    )
+
+    name = f"runtime:model_capability:{service}"
+    assert report["ok"] is False
+    assert blockers(report)[name] == "mlflow"
+    assert name in {check.name for check in staging if not check.ok}
+    for produced in (checks, staging):
+        assert _capability_diagnosis(produced, service)[field] == "invalid"
+        assert MARKER not in repr(produced)
+    # Compared as text, so a marker used as a key or inside a list counts too.
+    assert MARKER not in json.dumps(report["checks"])
+    assert MARKER not in json.dumps(report["blockers"])
+    assert MARKER not in json.dumps(report, default=repr)
+
+
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
+@pytest.mark.parametrize("field", RECEIPT_DIAGNOSTIC_FIELDS)
+@pytest.mark.parametrize("value,label", [
+    pytest.param(MISSING, "missing", id="missing"), pytest.param(None, "null", id="null"),
+    (True, "invalid"), (False, "invalid"), (-1, "invalid"), (3.0, "invalid"),
+    ("", "invalid"), ("3", "invalid"), ("null", "invalid"), ("complete", "invalid"),
+    ([], "invalid"), ({}, "invalid"),
+])
+def test_a_refused_receipt_value_is_named_by_a_fixed_word(
+    service: str, field: str, value: Any, label: str,
+) -> None:
+    readiness = receipt_readiness(receipt=COMPLETE, observed=3, eligible=5)
+    _set_receipt_field(readiness, service, field, value)
+    checks, report = gate_run(readiness, "dev-admin")
+    assert blockers(report) == {f"runtime:model_capability:{service}": "mlflow"}
+    expected = {"observedCount": "3", "eligibleCount": "5", "measurementStatus": "COMPLETE"}
+    diagnosis = _capability_diagnosis(checks, service)
+    assert {key: diagnosis[key] for key in expected} == {**expected, field: label}
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("receipt,observed,eligible,labels", [
+    pytest.param(NOT_QUERIED, None, None, ("null", "null", "NOT_QUERIED"), id="not-queried"),
+    pytest.param(PARTIAL, 3, 5, ("3", "5", "PARTIAL"), id="partial"),
+    pytest.param(COMPLETE, 3, 5, ("3", "5", "COMPLETE"), id="complete"),
+    pytest.param(EMPTY, 0, 0, ("0", "0", "COMPLETE"), id="measured-zero"),
+    pytest.param(MISSING, 0, 0, ("0", "0", "missing"), id="v1-zero"),
+    pytest.param(MISSING, 3, 5, ("3", "5", "missing"), id="v1-measured"),
+])
+def test_accepted_receipt_values_stay_readable(
+    profile: str, receipt: Any, observed: Any, eligible: Any, labels: tuple[str, ...],
+) -> None:
+    checks, report = gate_run(
+        receipt_readiness(profile, receipt=receipt, observed=observed, eligible=eligible), profile
+    )
+    assert blockers(report) == {}
+    for service in DISABLED_SERVICES:
+        diagnosis = _capability_diagnosis(checks, service)
+        assert tuple(diagnosis[field] for field in RECEIPT_DIAGNOSTIC_FIELDS) == labels
+
+
+@pytest.mark.parametrize(("profile", "bound"), [
+    ("dev-admin", False), ("core-ops", False), ("dev-admin", True), ("full", True),
+])
+@pytest.mark.parametrize("value", MARKED_VALUES)
+def test_a_refused_registry_flag_is_never_repeated_in_any_output(
+    profile: str, bound: bool, value: Any,
+) -> None:
+    readiness = bound_readiness(profile) if bound else missing_model_readiness(profile)
+    readiness["details"]["models"]["learninghubRegistryBound"] = deepcopy(value)
+    checks, report = gate_run(readiness, profile)
+    assert "runtime:model_registry_binding" in blockers(report)
+    [detail] = [c.detail for c in checks if c.name == "runtime:model_registry_binding"]
+    assert detail == f"learninghubRegistryBound=invalid productionBindingsReady={bound}"
+    assert MARKER not in repr(checks)
+    assert MARKER not in json.dumps(report, default=repr)
 
 
 def _runtime_emits_version_2() -> bool:

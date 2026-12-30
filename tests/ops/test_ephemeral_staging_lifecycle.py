@@ -4919,6 +4919,34 @@ class EphemeralStagingVerificationAndHoldTests(unittest.TestCase):
                 self._readiness(), "core-ops", (0, {}), registry_error="URLError"
             )
 
+    def test_live_smoke_stage_never_repeats_a_refused_receipt_value(self) -> None:
+        marker = "UNVALIDATED-RECEIPT-VALUE-7f3a"
+        cases = [("core-ops", False), ("core-ops", True), ("full", True)]
+        for profile, ready in cases:
+            for service in ("avm", "heatzone", "sitescore"):
+                for field in ("observedCount", "eligibleCount", "measurementStatus"):
+                    for value in ({marker: marker}, [marker], marker):
+                        with self.subTest(
+                            profile=profile, ready=ready, service=service, field=field,
+                            kind=type(value).__name__,
+                        ):
+                            readiness = self._readiness(profile, ready=ready)
+                            capability = readiness["details"]["models"]["capabilities"][service]
+                            evidence = capability["governedDisabledEvidence"]
+                            if field == "measurementStatus":
+                                evidence["receiptEvidence"] = {field: value}
+                            else:
+                                evidence[field] = value
+                            with self.assertRaises(RuntimeError) as refused:
+                                self._smoke_with_readiness(
+                                    readiness, profile, self._registry() if ready else None
+                                )
+                            message = str(refused.exception)
+                            self.assertIn("staging model gate failed: ", message)
+                            self.assertIn(f"runtime:model_capability:{service}: ", message)
+                            self.assertIn(f"{field}=invalid ", message)
+                            self.assertNotIn(marker, message)
+
     def test_live_verify_requires_the_admitted_release_profile(self) -> None:
         from product_ops.deployment.staging_lifecycle import verify_ephemeral_staging
 
