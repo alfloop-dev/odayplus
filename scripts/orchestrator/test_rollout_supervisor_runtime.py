@@ -2614,6 +2614,8 @@ class SlowFirstLoopTests(SwitchOrderHarness):
         super().setUp()
         self.write_config(max_restarts_per_window=100, max_restarts_per_hour=100)
         self.waited: dict[Path, float] = {}
+        self.clock_offset: float = 0.0
+        self._simulated_now: Callable[[], datetime] | None = None
         self.spawn_supervisor(self.previous)
 
     def orders(self, runtime: Path) -> Path:
@@ -2663,6 +2665,9 @@ class SlowFirstLoopTests(SwitchOrderHarness):
             })
             began, elapsed = datetime.now(UTC), 0.0
 
+            def simulated_now() -> datetime:
+                return began + timedelta(seconds=elapsed + self.clock_offset)
+
             def sleep(seconds: float) -> None:
                 nonlocal elapsed
                 following = min((mark for mark in marks if mark > elapsed), default=elapsed)
@@ -2670,13 +2675,17 @@ class SlowFirstLoopTests(SwitchOrderHarness):
                 while plan and plan[0][0] <= elapsed:
                     plan.pop(0)[1]()
 
-            with mock.patch.object(rollout, "time", SimpleNamespace(monotonic=lambda: 5000.0 + elapsed, sleep=sleep)), \
-                 mock.patch.object(
-                     rollout, "datetime", SimpleNamespace(now=lambda zone: began + timedelta(seconds=elapsed)),
-                 ), \
-                 mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS", USUAL_DEADLINE), \
-                 mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_POLL_SECONDS", 1.0):
-                result = real_wait(context, runtime, *args)
+            self._simulated_now = simulated_now
+            try:
+                with mock.patch.object(rollout, "time", SimpleNamespace(monotonic=lambda: 5000.0 + elapsed, sleep=sleep)), \
+                     mock.patch.object(
+                         rollout, "datetime", SimpleNamespace(now=lambda zone: simulated_now()),
+                     ), \
+                     mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS", USUAL_DEADLINE), \
+                     mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_POLL_SECONDS", 1.0):
+                    result = real_wait(context, runtime, *args)
+            finally:
+                self._simulated_now = None
             self.waited[runtime] = elapsed
             return result
 
@@ -2721,6 +2730,8 @@ class SlowFirstLoopTests(SwitchOrderHarness):
         self.stop_everything()
         self.stdout = io.StringIO()
         self.waited.clear()
+        self.clock_offset = 0.0
+        self._simulated_now = None
         for runtime in (self.previous, self.target):
             self.orders(runtime).unlink(missing_ok=True)
         self.install_runtime(self.previous, starts=str(self.starts))
@@ -2776,7 +2787,9 @@ class SlowFirstLoopTests(SwitchOrderHarness):
 
     def recover(self) -> None:
         """All is as it should be again, and the first loop is done."""
-        now = rollout.common.utc_now()
+        now = rollout.supervisor_watchdog.isoformat_utc(
+            self._simulated_now() if self._simulated_now is not None else datetime.now(UTC)
+        )
         self.order(self.target, flock=fcntl.LOCK_EX | fcntl.LOCK_NB, record={
             "loaded_code_sha": SHA, "loaded_config_digest": rollout.config_digest(self.config_file),
             "lifecycle": "running", "last_heartbeat_at": now, "last_loop_error": None,
@@ -2808,9 +2821,13 @@ class SlowFirstLoopTests(SwitchOrderHarness):
     def test_first_loop_that_failed_or_went_quiet_ends_the_longer_wait(self) -> None:
         long_ago = rollout.supervisor_watchdog.isoformat_utc(datetime.now(UTC) - timedelta(seconds=1000))
         failed = {"last_loop_error": "RuntimeError: injected", "last_loop_finished_at": long_ago}
+
+        def go_quiet() -> None:
+            self.clock_offset = 1000.0
+
         self.assert_ends_the_longer_wait(
-            ("heartbeat", 300, {"record": {"last_heartbeat_at": long_ago}}, "stale_heartbeat"),
-            ("heartbeat", 320, {"record": {"last_heartbeat_at": long_ago}}, "stale_heartbeat"),
+            ("heartbeat", 300, go_quiet, "stale_heartbeat"),
+            ("heartbeat", 320, go_quiet, "stale_heartbeat"),
             ("failed", 320, {"record": {**failed, "lifecycle": "degraded"}}, "last_loop_error=RuntimeError: injected"),
             ("next loop after it", 290, {"record": failed}, "last_loop_error=RuntimeError: injected"),
             ("stopping", 320, {"record": {"lifecycle": "stopping"}}, "lifecycle=stopping"),

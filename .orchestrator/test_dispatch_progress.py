@@ -831,6 +831,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         )
         for label, change in cases:
             with self.subTest(label=label):
+                self.state_path.unlink(missing_ok=True)
                 owner_state = self._seed_running_state(heartbeat=self.h0)
                 pulses = []
                 real_lock = sv.runtime_state_transaction_lock
@@ -907,3 +908,364 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         self.assertIn("run-race", after["workers"])
         self.assertEqual(after["queue"]["events"]["evt-race"]["status"], "started")
         self.assertEqual(pulses, [self.h1, self.h2])
+
+    def _run_once_context(self, stack, *, fake_utc_now, fake_monotonic, logged_lines, stage_side_effects=None, watch=False):
+        stack.enter_context(patch.object(sv, "_BOOT_RECONCILED", True))
+        stack.enter_context(patch.object(sv, "utc_now", side_effect=fake_utc_now))
+        stack.enter_context(patch.object(sv.time, "monotonic", side_effect=fake_monotonic))
+        stack.enter_context(patch.object(sv, "write_supervisor_pid"))
+        stack.enter_context(patch.object(sv, "load_discussion_planning_state", return_value={}))
+        stack.enter_context(patch.object(sv, "loaded_runtime_provenance", return_value={}))
+        stack.enter_context(patch.object(sv, "compute_mode_occupancy", return_value={}))
+        stack.enter_context(patch.object(sv, "continue_or_skip_empty"))
+        stack.enter_context(patch.object(sv, "expire_provider_dispatch_pauses", return_value=False))
+        stack.enter_context(patch.object(sv, "prune_stale_approvals", return_value=False))
+        stack.enter_context(patch.object(sv, "load_provider_report", return_value={}))
+        stack.enter_context(patch.object(sv, "auto_materialize_discussion_planning", return_value=False))
+        stack.enter_context(patch.object(sv, "check_control_plane", return_value=False))
+        stack.enter_context(patch.object(sv, "consume_human_continuation_approvals", return_value=False))
+        stack.enter_context(
+            patch.object(sv.release_lease_integration, "process_release_lease_issuance", return_value=False)
+        )
+        stack.enter_context(patch.object(sv, "reconcile_queue_records", return_value=False))
+        stack.enter_context(patch.object(sv, "prune_event_queue", return_value=False))
+        stack.enter_context(patch.object(sv, "check_branch_drift", return_value=False))
+        stack.enter_context(patch.object(sv, "trim_worker_history"))
+        stack.enter_context(patch.object(sv, "trim_seen_events"))
+        stack.enter_context(patch.object(sv, "prune_orphan_worktrees", return_value=False))
+        stack.enter_context(patch.object(sv, "maintain_worker_scratch", return_value=False))
+        stack.enter_context(patch.object(sv, "maybe_auto_commit_archive", return_value=False))
+        stack.enter_context(patch.object(sv, "refresh_dashboard_runtime_artifacts"))
+        stack.enter_context(patch.object(sv, "safe_load_approval_state", return_value={}))
+        stack.enter_context(
+            patch.object(sv, "console_log", side_effect=lambda msg, **_kw: logged_lines.append(msg))
+        )
+        if watch:
+            stack.enter_context(patch.object(sv, "enqueue_runtime_events_enabled", return_value=True))
+            stack.enter_context(patch.object(sv, "run_scan", return_value=False))
+        side_effects = stage_side_effects or {}
+        for name in (
+            "sync_coordination_files",
+            "poll_workers",
+            "reconcile_capacity_controller",
+            "dispatch_ready_tasks",
+            "process_queue",
+            "sync_github_bus",
+            "check_branch_drift",
+        ):
+            if name in side_effects:
+                stack.enter_context(patch.object(sv, name, side_effect=side_effects[name]))
+            elif name != "check_branch_drift":
+                stack.enter_context(patch.object(sv, name, return_value=False))
+
+    def test_run_once_start_lock_wait_t0_t200_t401_warns_and_preserves_timestamps(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [200.0]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_monotonic():
+            return 1000.0 + clock[0]
+
+        self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        disk = json.loads(self.state_path.read_text())
+        disk["supervisor"]["last_loop_started_at"] = "2025-12-31T23:55:00Z"
+        self.state_path.write_text(json.dumps(disk))
+
+        real_lock = runtime_state.runtime_state_transaction_lock
+        delayed_once = [False]
+        observed_stale = {}
+        logged_lines = []
+
+        @contextmanager
+        def delayed_start_lock(lock_path):
+            if not delayed_once[0] and clock[0] == 200.0:
+                delayed_once[0] = True
+                clock[0] = 401.0
+                with real_lock(lock_path):
+                    snap = json.loads(self.state_path.read_text())
+                    now_iso = fake_utc_now()
+                    observed_stale["disk_hb"] = snap["supervisor"]["last_heartbeat_at"]
+                    observed_stale["age"] = sv.heartbeat_lag_seconds(
+                        snap["supervisor"]["last_heartbeat_at"], now_iso
+                    )
+                    observed_stale["health"] = supervisor_watchdog.evaluate_supervisor_health(
+                        snap,
+                        self.pid,
+                        True,
+                        datetime.fromisoformat(now_iso.replace("Z", "+00:00")),
+                        {"heartbeat_stale_seconds": 360.0},
+                    )
+                    yield
+                return
+            with real_lock(lock_path):
+                yield
+
+        def advance_nine_seconds(*_args, **_kwargs):
+            clock[0] = 410.0
+            return False
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(runtime_state, "runtime_state_transaction_lock", side_effect=delayed_start_lock)
+            )
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=logged_lines,
+                stage_side_effects={"sync_coordination_files": advance_nine_seconds},
+            )
+            sv.run_once(self.config, watch=False, once=True)
+
+        self.assertTrue(delayed_once[0])
+        self.assertEqual(observed_stale["disk_hb"], "2026-01-01T00:00:00Z")
+        self.assertEqual(observed_stale["age"], 401.0)
+        self.assertFalse(observed_stale["health"]["healthy"])
+        self.assertEqual(observed_stale["health"]["reason"], "stale_heartbeat")
+        warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(warnings), 1, logged_lines)
+        self.assertIn("401.0s > 240.0s", warnings[0])
+        final_sup = json.loads(self.state_path.read_text())["supervisor"]
+        self.assertEqual(final_sup["last_loop_started_at"], "2026-01-01T00:03:20Z")
+        self.assertEqual(final_sup["last_loop_finished_at"], "2026-01-01T00:06:50Z")
+        self.assertEqual(final_sup["last_successful_loop_at"], "2026-01-01T00:06:50Z")
+        self.assertEqual(final_sup["last_loop_duration_ms"], 210000)
+        self.assertEqual(final_sup["last_heartbeat_at"], "2026-01-01T00:06:50Z")
+
+    def test_run_once_end_lock_wait_t0_t200_t401_warns_preserves_duration_and_chains_next_loop(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [0.0]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_monotonic():
+            return 1000.0 + clock[0]
+
+        self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        real_lock = runtime_state.runtime_state_transaction_lock
+        delayed_once = [False]
+        observed_stale = {}
+        logged_lines = []
+
+        @contextmanager
+        def delayed_end_lock(lock_path):
+            if not delayed_once[0] and clock[0] == 200.0:
+                delayed_once[0] = True
+                clock[0] = 401.0
+                with real_lock(lock_path):
+                    snap = json.loads(self.state_path.read_text())
+                    now_iso = fake_utc_now()
+                    observed_stale["disk_hb"] = snap["supervisor"]["last_heartbeat_at"]
+                    observed_stale["age"] = sv.heartbeat_lag_seconds(
+                        snap["supervisor"]["last_heartbeat_at"], now_iso
+                    )
+                    observed_stale["health"] = supervisor_watchdog.evaluate_supervisor_health(
+                        snap,
+                        self.pid,
+                        True,
+                        datetime.fromisoformat(now_iso.replace("Z", "+00:00")),
+                        {"heartbeat_stale_seconds": 360.0},
+                    )
+                    yield
+                return
+            with real_lock(lock_path):
+                yield
+
+        def advance_post_checkpoint(*_args, **_kwargs):
+            clock[0] = 200.0
+            return False
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(runtime_state, "runtime_state_transaction_lock", side_effect=delayed_end_lock)
+            )
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=logged_lines,
+                stage_side_effects={"check_branch_drift": advance_post_checkpoint},
+            )
+            sv.run_once(self.config, watch=False, once=True)
+
+        self.assertTrue(delayed_once[0])
+        self.assertEqual(observed_stale["disk_hb"], "2026-01-01T00:00:00Z")
+        self.assertEqual(observed_stale["age"], 401.0)
+        self.assertFalse(observed_stale["health"]["healthy"])
+        self.assertEqual(observed_stale["health"]["reason"], "stale_heartbeat")
+        warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(warnings), 1, logged_lines)
+        self.assertIn("401.0s > 240.0s", warnings[0])
+        final_sup = json.loads(self.state_path.read_text())["supervisor"]
+        self.assertEqual(final_sup["last_loop_started_at"], "2026-01-01T00:00:00Z")
+        self.assertEqual(final_sup["last_loop_finished_at"], "2026-01-01T00:03:20Z")
+        self.assertEqual(final_sup["last_successful_loop_at"], "2026-01-01T00:03:20Z")
+        self.assertEqual(final_sup["last_loop_duration_ms"], 200000)
+        self.assertEqual(final_sup["last_heartbeat_at"], "2026-01-01T00:06:41Z")
+
+        # Next loop immediately starting at t=401 sees 0.0s lag and no warning.
+        next_logged = []
+        with ExitStack() as stack:
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=next_logged,
+            )
+            sv.run_once(self.config, watch=False, once=True)
+        self.assertTrue(any("lag=0.0s" in line for line in next_logged), next_logged)
+        self.assertFalse(
+            any("WARNING heartbeat lag exceeded threshold" in line for line in next_logged),
+            next_logged,
+        )
+
+    def test_run_once_start_lock_wait_with_watch_run_scan_keeps_published_heartbeat_for_checkpoint(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [200.0]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_monotonic():
+            return 1000.0 + clock[0]
+
+        self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        disk = json.loads(self.state_path.read_text())
+        disk["supervisor"]["last_loop_started_at"] = "2025-12-31T23:55:00Z"
+        self.state_path.write_text(json.dumps(disk))
+
+        real_lock = runtime_state.runtime_state_transaction_lock
+        delayed_once = [False]
+        checkpoint_heartbeats = []
+        logged_lines = []
+
+        @contextmanager
+        def delayed_start_lock(lock_path):
+            if not delayed_once[0] and clock[0] == 200.0:
+                delayed_once[0] = True
+                clock[0] = 401.0
+            with real_lock(lock_path):
+                yield
+
+        def advance_sync(*_args, **_kwargs):
+            clock[0] = 471.0
+            return False
+
+        def record_after_sync(*_args, **_kwargs):
+            snap = json.loads(self.state_path.read_text())
+            checkpoint_heartbeats.append(snap["supervisor"]["last_heartbeat_at"])
+            return False
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(runtime_state, "runtime_state_transaction_lock", side_effect=delayed_start_lock)
+            )
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=logged_lines,
+                watch=True,
+                stage_side_effects={
+                    "sync_coordination_files": advance_sync,
+                    "poll_workers": record_after_sync,
+                },
+            )
+            sv.run_once(self.config, watch=True, once=True)
+
+        self.assertTrue(delayed_once[0])
+        self.assertEqual(checkpoint_heartbeats, ["2026-01-01T00:07:51Z"])
+        warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(warnings), 1, logged_lines)
+        self.assertIn("401.0s > 240.0s", warnings[0])
+
+    def test_run_once_degraded_end_lock_wait_publishes_in_lock_heartbeat(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [0.0]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_monotonic():
+            return 1000.0 + clock[0]
+
+        self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        real_lock = runtime_state.runtime_state_transaction_lock
+        delayed_once = [False]
+        logged_lines = []
+
+        @contextmanager
+        def delayed_end_lock(lock_path):
+            if not delayed_once[0] and clock[0] == 200.0:
+                delayed_once[0] = True
+                clock[0] = 401.0
+            with real_lock(lock_path):
+                yield
+
+        def fail_post_checkpoint(*_args, **_kwargs):
+            clock[0] = 200.0
+            raise RuntimeError("boom")
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(runtime_state, "runtime_state_transaction_lock", side_effect=delayed_end_lock)
+            )
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=logged_lines,
+                stage_side_effects={"check_branch_drift": fail_post_checkpoint},
+            )
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                sv.run_once(self.config, watch=False, once=True)
+
+        self.assertTrue(delayed_once[0])
+        final_sup = json.loads(self.state_path.read_text())["supervisor"]
+        self.assertEqual(final_sup["lifecycle"], "degraded")
+        self.assertEqual(final_sup["last_loop_finished_at"], "2026-01-01T00:03:20Z")
+        self.assertEqual(final_sup["last_loop_duration_ms"], 200000)
+        self.assertEqual(final_sup["last_heartbeat_at"], "2026-01-01T00:06:41Z")
+        self.assertEqual(final_sup["last_successful_loop_at"], self.prior_ok)
+
+    def test_save_supervisor_heartbeat_state_does_not_overwrite_stopping_or_new_pid(self):
+        cases = (
+            ("stopping", {"lifecycle": "stopping", "last_heartbeat_at": self.h1}),
+            ("new_pid", {"pid": self.pid + 1000, "started_at": self.h1, "last_heartbeat_at": self.h1}),
+        )
+        for label, change in cases:
+            with self.subTest(label=label):
+                self.state_path.unlink(missing_ok=True)
+                owner_state = self._seed_running_state(heartbeat=self.h0)
+                real_lock = runtime_state.runtime_state_transaction_lock
+                raced_snapshot = {}
+
+                @contextmanager
+                def racing_lock(
+                    lock_path,
+                    _real_lock=real_lock,
+                    _change=change,
+                    _raced_snapshot=raced_snapshot,
+                ):
+                    with _real_lock(lock_path):
+                        disk = json.loads(self.state_path.read_text())
+                        disk["supervisor"].update(_change)
+                        self.state_path.write_text(json.dumps(disk))
+                        _raced_snapshot["supervisor"] = disk["supervisor"]
+                        yield
+
+                with (
+                    patch.object(sv, "utc_now", return_value=self.h2),
+                    patch.object(runtime_state, "runtime_state_transaction_lock", side_effect=racing_lock),
+                ):
+                    published = sv._save_supervisor_heartbeat_state(self.config, owner_state)
+
+                after_sup = json.loads(self.state_path.read_text())["supervisor"]
+                self.assertEqual(after_sup["last_heartbeat_at"], self.h1)
+                self.assertEqual(after_sup["lifecycle"], change.get("lifecycle", "running"))
+                self.assertEqual(after_sup["pid"], change.get("pid", self.pid))
+                self.assertEqual(published, self.h1)
+                self.assertNotIn(runtime_state.PUBLISH_HEARTBEAT_CLOCK_KEY, owner_state)

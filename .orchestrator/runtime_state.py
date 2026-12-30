@@ -135,6 +135,7 @@ RETIRED_STATE_KEYS: frozenset[str] = frozenset(
 # Without it a merge cannot tell "I changed this" from "this changed since I
 # read it", nor "I dropped this run" from "someone else created it".
 READ_BASE_KEY = "_read_base"
+PUBLISH_HEARTBEAT_CLOCK_KEY = "_publish_heartbeat_clock"
 
 
 def _remember_read_base(state: dict[str, Any], evidence: set[str]) -> None:
@@ -175,7 +176,13 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     # times over 23h without a single alarm (2026-08-07 -> 2026-08-08).
     # Retiring a key is now a deliberate edit to RETIRED_STATE_KEYS, not the
     # default outcome of forgetting one.
-    state.update({k: v for k, v in raw.items() if k not in RETIRED_STATE_KEYS and k != READ_BASE_KEY})
+    state.update(
+        {
+            k: v
+            for k, v in raw.items()
+            if k not in RETIRED_STATE_KEYS and k not in (READ_BASE_KEY, PUBLISH_HEARTBEAT_CLOCK_KEY)
+        }
+    )
     state.setdefault("tasks", {})
     recent_terminal_tasks = state.get("recent_terminal_tasks")
     state["recent_terminal_tasks"] = recent_terminal_tasks if isinstance(recent_terminal_tasks, list) else []
@@ -1582,8 +1589,18 @@ def runtime_state_transaction_lock(state_path: Path):
 
 def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_safe_mode: bool = False) -> None:
     path = config_path(config, "state_file")
+    publish_clock = state.pop(PUBLISH_HEARTBEAT_CLOCK_KEY, None)
+    intended_sup = state.get("supervisor") if isinstance(state.get("supervisor"), dict) else {}
+    intended_pid = intended_sup.get("pid")
+    intended_lifecycle = intended_sup.get("lifecycle")
+    intended_loop_started_at = intended_sup.get("last_loop_started_at")
     with runtime_state_transaction_lock(path):
         disk_state = load_json(path, default={})
+        disk_sup_before = (
+            disk_state.get("supervisor")
+            if isinstance(disk_state, dict) and isinstance(disk_state.get("supervisor"), dict)
+            else {}
+        )
         if disk_state and isinstance(disk_state, dict):
             merged = merge_runtime_states(disk_state, state, enters_safe_mode=enters_safe_mode)
         else:
@@ -1619,6 +1636,23 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
         )
 
         persisted = migrate_state(merged)
+        if callable(publish_clock) and not enters_safe_mode:
+            persisted_sup = persisted.get("supervisor")
+            if (
+                isinstance(persisted_sup, dict)
+                and intended_pid == os.getpid()
+                and persisted_sup.get("pid") == os.getpid()
+                and persisted_sup.get("lifecycle") == intended_lifecycle
+                and persisted_sup.get("last_loop_started_at") == intended_loop_started_at
+            ):
+                published_at = str(publish_clock())
+                if disk_sup_before.get("pid") == os.getpid():
+                    disk_hb_raw = disk_sup_before.get("last_heartbeat_at")
+                    disk_hb = _proven_time(disk_hb_raw)
+                    published_dt = _proven_time(published_at)
+                    if disk_hb is not None and (published_dt is None or disk_hb > published_dt):
+                        published_at = str(disk_hb_raw)
+                persisted_sup["last_heartbeat_at"] = published_at
         write_json(path, persisted)
 
     # Keep the caller's live view aligned with concurrent data incorporated

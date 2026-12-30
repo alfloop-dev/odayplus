@@ -564,6 +564,7 @@ from provider_runtime import (
 from rebase_helper import continue_or_skip_empty
 from runtime_state import (
     ACTIVE_WORKER_STATUSES,
+    PUBLISH_HEARTBEAT_CLOCK_KEY,
     active_worker_statuses,
     compact_worker_history,
     enqueue_event,
@@ -750,7 +751,7 @@ def clear_supervisor_pid(config: dict[str, Any]) -> None:
             supervisor_state["pid"] = os.getpid()
             supervisor_state["lifecycle"] = "stopping"
             supervisor_state["last_heartbeat_at"] = utc_now()
-            save_runtime_state(config, state)
+            _save_supervisor_heartbeat_state(config, state)
         except Exception:
             pass
         path.unlink(missing_ok=True)
@@ -1345,7 +1346,7 @@ def bootstrap_supervisor_runtime_state(config: dict[str, Any], *, lifecycle: str
         heartbeat_at=heartbeat_at,
         lifecycle=lifecycle,
     )
-    save_runtime_state(config, state)
+    _save_supervisor_heartbeat_state(config, state)
     return state
 
 
@@ -6206,6 +6207,17 @@ def peak_heartbeat_gap(stamps: list[str | None]) -> float | None:
     return max((gap for gap in gaps if gap is not None), default=None)
 
 
+def _save_supervisor_heartbeat_state(config: dict[str, Any], state: dict[str, Any]) -> str | None:
+    """Persist state through the native transaction and stamp last_heartbeat_at inside the lock."""
+    state[PUBLISH_HEARTBEAT_CLOCK_KEY] = utc_now
+    try:
+        save_runtime_state(config, state)
+    finally:
+        state.pop(PUBLISH_HEARTBEAT_CLOCK_KEY, None)
+    published = (state.get("supervisor") or {}).get("last_heartbeat_at")
+    return published if isinstance(published, str) and published else None
+
+
 def checkpoint_dispatch_progress(
     config: dict[str, Any], state: dict[str, Any], loop_pulses: list[str]
 ) -> None:
@@ -6249,7 +6261,7 @@ def run_once(
     write_supervisor_pid(config)
     loop_started_at = utc_now()
     state = load_runtime_state(config)
-    loop_pulses = [loop_started_at]
+    loop_pulses: list[str] = []
     previous_heartbeat = state.get("supervisor", {}).get("last_heartbeat_at")
     planning_state = load_discussion_planning_state()
     stamp_supervisor_runtime_state(
@@ -6260,7 +6272,15 @@ def run_once(
         lifecycle="running",
         loop_started_at=loop_started_at,
     )
-    save_runtime_state(config, state)
+    start_heartbeat_at = _save_supervisor_heartbeat_state(config, state)
+    published_sup = state.get("supervisor") or {}
+    if (
+        start_heartbeat_at
+        and published_sup.get("pid") == os.getpid()
+        and published_sup.get("lifecycle") == "running"
+        and published_sup.get("last_loop_started_at") == loop_started_at
+    ):
+        loop_pulses.append(start_heartbeat_at)
     changed = False
     # Scoped to this invocation only.  It deliberately is not runtime state.
     worker_base_cache: dict = {}
@@ -6297,7 +6317,9 @@ def run_once(
                 config,
                 state,
                 planning_state=planning_state,
-                heartbeat_at=loop_started_at,
+                heartbeat_at=state.get("supervisor", {}).get("last_heartbeat_at")
+                or start_heartbeat_at
+                or loop_started_at,
                 lifecycle="running",
                 loop_started_at=loop_started_at,
             )
@@ -6380,7 +6402,7 @@ def run_once(
             loop_finished_at=loop_finished_at,
             loop_error=None,
         )
-        save_runtime_state(config, state)
+        _save_supervisor_heartbeat_state(config, state)
         refresh_dashboard_runtime_artifacts(config)
         log_runtime_summary(
             state,
@@ -6407,7 +6429,7 @@ def run_once(
             loop_finished_at=loop_finished_at,
             loop_error=f"{type(exc).__name__}: {exc}",
         )
-        save_runtime_state(config, state)
+        _save_supervisor_heartbeat_state(config, state)
         refresh_dashboard_runtime_artifacts(config)
         raise
 
