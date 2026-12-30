@@ -2829,6 +2829,11 @@ def test_the_cli_reports_a_container_reason_as_an_mlflow_blocker(
     assert f"runtime:model_capability:{service}" in capsys.readouterr().out
 
 
+def _case_id(value: Any) -> str:
+    """The repr of MISSING holds its address, which differs in every process."""
+    return "missing" if value is MISSING else repr(value)
+
+
 DISABLED_MODELS = tuple(
     gate.REQUIRED_MODEL_BINDINGS[service] for service in DISABLED_SERVICES
 )
@@ -2922,7 +2927,7 @@ def test_model_version_to_dict_emits_string_alias_arrays() -> None:
 
 
 @pytest.mark.parametrize("profile", ["full", "dev-admin", "core-ops"])
-@pytest.mark.parametrize("aliases", [[], ["challenger"]], ids=repr)
+@pytest.mark.parametrize("aliases", [[], ["challenger"]], ids=_case_id)
 def test_valid_non_production_alias_arrays_pass_bound_releases(
     profile: str, aliases: list[str],
 ) -> None:
@@ -2958,7 +2963,7 @@ def test_explicit_production_alias_on_disabled_model_still_blocks_without_malfor
     }
 
 
-@pytest.mark.parametrize("aliases", [[], ["challenger"]], ids=repr)
+@pytest.mark.parametrize("aliases", [[], ["challenger"]], ids=_case_id)
 def test_forecastops_without_production_alias_still_blocks_without_malformed_flag(
     aliases: list[str],
 ) -> None:
@@ -2969,7 +2974,7 @@ def test_forecastops_without_production_alias_still_blocks_without_malformed_fla
 
 
 @pytest.mark.parametrize("model", ALL_REQUIRED_MODELS)
-@pytest.mark.parametrize("aliases", MALFORMED_ALIASES, ids=repr)
+@pytest.mark.parametrize("aliases", MALFORMED_ALIASES, ids=_case_id)
 def test_registry_aliases_that_are_not_string_lists_block_a_bound_release(
     model: str, aliases: Any,
 ) -> None:
@@ -2995,7 +3000,7 @@ def test_registry_aliases_that_are_not_string_lists_block_a_bound_release(
 @pytest.mark.parametrize("profile", ["dev-admin", "core-ops"])
 @pytest.mark.parametrize("model", ALL_REQUIRED_MODELS)
 @pytest.mark.parametrize(
-    "aliases", [MISSING, None, [None], ["challenger", None], ["production", 1]], ids=repr,
+    "aliases", [MISSING, None, [None], ["challenger", None], ["production", 1]], ids=_case_id,
 )
 def test_malformed_registry_aliases_block_bound_restricted_profiles(
     profile: str, model: str, aliases: Any,
@@ -3058,7 +3063,7 @@ def test_a_version_that_hides_its_model_blocks_a_bound_release(
 
 
 @pytest.mark.parametrize("profile", ["full", "dev-admin", "core-ops"])
-@pytest.mark.parametrize("count", [MISSING, None, 0, 2, -1, True, 1.0, "1", [1], {}], ids=repr)
+@pytest.mark.parametrize("count", [MISSING, None, 0, 2, -1, True, 1.0, "1", [1], {}], ids=_case_id)
 def test_a_registry_count_that_differs_from_its_versions_blocks_a_bound_release(
     profile: str, count: Any,
 ) -> None:
@@ -3075,7 +3080,7 @@ def test_a_registry_count_that_differs_from_its_versions_blocks_a_bound_release(
 
 @pytest.mark.parametrize("model", DISABLED_MODELS)
 @pytest.mark.parametrize(
-    "aliases", [MISSING, None, [None], ["challenger", None], []], ids=repr,
+    "aliases", [MISSING, None, [None], ["challenger", None], []], ids=_case_id,
 )
 def test_cli_enforces_string_array_aliases_for_full_release(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
