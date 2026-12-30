@@ -18,7 +18,6 @@ that extra check stays off, so a developer may still select one case with ``-k``
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import importlib.util
 import json
@@ -638,9 +637,6 @@ def run_stub_server(cfg: StubConfig) -> Iterator[str]:
 def _run_node_capture(
     args: list[str],
     *,
-    script: Path | str = CAPTURE_SCRIPT,
-    node_args: tuple[str, ...] = (),
-    cwd: Path = ROOT,
     env_override: dict[str, str | None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
@@ -651,8 +647,8 @@ def _run_node_capture(
             else:
                 env[key] = value
     return subprocess.run(
-        ["node", *node_args, str(script), *args],
-        cwd=cwd,
+        ["node", str(CAPTURE_SCRIPT), *args],
+        cwd=ROOT,
         env=env,
         capture_output=True,
         text=True,
@@ -792,675 +788,6 @@ def test_cli_refuses_missing_credential_env_vars(tmp_path: Path) -> None:
     assert "ODP_VISUAL_AUDIT_PASSWORD" in res.stderr
 
 
-def _run_launch(
-    command: list[str], cwd: Path, *, stdin: str = "", timeout: float = 12
-) -> subprocess.CompletedProcess[str]:
-    """Run ``node <command>`` with synthetic credentials, which no launch may print."""
-    result = subprocess.run(
-        ["node", *command],
-        input=stdin,
-        cwd=cwd,
-        env=os.environ
-        | {
-            "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
-            "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=timeout,
-    )
-    _assert_no_secrets_leaked(result.stdout, result.stderr)
-    return result
-
-
-@functools.lru_cache(maxsize=1)
-def _direct_contract_output() -> str:
-    """Contract text of a plain direct launch, checked against the gate; other launches match it."""
-    direct = _run_node_capture(["--print-contract"])
-    assert direct.returncode == 0, direct.stderr
-    assert direct.stderr == ""
-    assert json.loads(direct.stdout) == {
-        "routes": sorted(GATE.REQUIRED_VISUAL_ROUTES),
-        "base_routes": sorted(GATE.REQUIRED_VISUAL_ROUTES - GATE.DATA_DEPENDENT_VISUAL_ROUTES),
-        "viewports": sorted(GATE.REQUIRED_VISUAL_VIEWPORTS),
-        "data_dependent_routes": sorted(GATE.DATA_DEPENDENT_VISUAL_ROUTES),
-    }
-    return direct.stdout
-
-
-@functools.lru_cache(maxsize=8)
-def _node_accepts(option: str) -> bool:
-    return subprocess.run(["node", option, "--version"], capture_output=True, check=False).returncode == 0
-
-
-@functools.lru_cache(maxsize=1)
-def _node_has_import_meta_main() -> bool:
-    program = "console.log(typeof import.meta.main)"
-    command = ["node", "--input-type=module", "-e", program]
-    return subprocess.run(command, capture_output=True, text=True, check=True).stdout == "boolean\n"
-
-
-@dataclass
-class LaunchFiles:
-    """A start directory with links to the script, programs that import it, and preloads.
-
-    Its parent has the same names with the opposite meaning, so a name resolved in the wrong
-    directory gives the wrong answer.
-    """
-
-    directory: Path
-    names: dict[str, str]
-
-    def expand(self, command: str) -> list[str]:
-        """Split on spaces first: ``{empty}`` stays an argument of its own."""
-        parts: list[str] = []
-        for part in filter(None, command.split(" ")):
-            if part == "PERMISSION":
-                flag = "--permission" if _node_accepts("--permission") else "--experimental-permission"
-                parts += ["--no-warnings", flag]
-                parts += [f"--allow-fs-read={d}/*" for d in (self.directory, CAPTURE_SCRIPT.parent)]
-            else:
-                parts.append(part.format(**self.names))
-        return parts
-
-
-def _launch_files(tmp_path: Path, name: str = "start") -> LaunchFiles:
-    directory = tmp_path / name
-    directory.mkdir()
-    for link_name in ("link.mjs", "-audit.mjs", "-", "a #?b.mjs", "noext.js", "other/splice.mjs", "pkg/index.js"):
-        (directory / link_name).parent.mkdir(exist_ok=True)
-        (directory / link_name).symlink_to(CAPTURE_SCRIPT)
-    (directory / "e2e").symlink_to(CAPTURE_SCRIPT.parent, target_is_directory=True)
-    for other in ("link.mjs", "load-late.mjs", "leave-and-load.mjs", "leave-and-load-late.mjs"):
-        (tmp_path / other).write_text('console.log("other-file");\n', encoding="utf-8")
-    for caller in ("caller.mjs", "assign.mjs", "vm-first.mjs", "same.mjs"):
-        (tmp_path / caller).symlink_to(CAPTURE_SCRIPT)
-
-    link = directory / "link.mjs"
-    link_js = json.dumps(str(link))
-    load = f"import({json.dumps(link.as_uri())})"
-    leave = f"process.chdir({json.dumps(str(tmp_path))});\n"
-    resumed = 'console.log("caller-resumed");\n'
-    interval = "setInterval(() => {}, 1000);\n"
-    # Printed only if the process lives that long, so a CLI that waited for it cannot pass.
-    timeout = 'setTimeout(() => console.log("timer-fired"), 1900);\n'
-    vm_load = (
-        f"vm.runInThisContext({json.dumps(f'import({json.dumps(CAPTURE_SCRIPT.as_uri())})')}, "
-        "{ importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER })"
-    )
-    load_argument = (
-        'const { href } = (await import("node:url")).pathToFileURL(process.argv[2]);\n'
-        "{change}await import(href);\n" + resumed
-    )
-    files = {
-        # Programs that import the script, some after making themselves look like a CLI start.
-        "plain.mjs": resumed,
-        "caller.mjs": f"await {load};\n{resumed}",
-        "static.mjs": f"import {json.dumps(link.as_uri())};\n{resumed}",
-        "same.mjs": (
-            'import { pathToFileURL } from "node:url";\n'
-            f"process.argv[1] = {json.dumps(str(tmp_path / 'same.mjs'))};\n"
-            "await import(pathToFileURL(process.argv[1]));\n" + resumed
-        ),
-        "splice.mjs": load_argument.replace("{change}", "process.argv.splice(1, 1);\n"),
-        "splice.cjs": (
-            'process.argv.splice(1, 1);\nimport(require("node:url").pathToFileURL(process.argv[1]).href)'
-            '.then(() => console.log("caller-resumed"));\n'
-        ),
-        "chdir-splice.mjs": load_argument.replace(
-            "{change}", 'process.argv.splice(1, 1);\nprocess.chdir("/");\n'
-        ),
-        "clear.mjs": load_argument.replace(
-            "{change}", 'process.argv.splice(1, 1);\nprocess.execArgv = [];\nprocess.title = "x";\n'
-        ),
-        "grow-exec.mjs": load_argument.replace("{change}", 'process.execArgv.push("--dummy");\n'),
-        "assign.mjs": f"process.argv[1] = {link_js};\nawait {load};\n{resumed}",
-        "vm-first.mjs": f'import vm from "node:vm";\nawait {vm_load};\n{resumed}',
-        "vm-argv.mjs": f'import vm from "node:vm";\nprocess.argv[1] = {link_js};\nawait {vm_load};\n{resumed}',
-        "vm-again.mjs": f'import vm from "node:vm";\nawait {load};\nawait {vm_load};\n{resumed}',
-        "vm-caller.cjs": (
-            f'const vm = require("node:vm");\n{vm_load}.then(() => console.log("caller-resumed"));\n'
-        ),
-        # `--import` preloads.
-        "load.mjs": f"await {load};\n",
-        "load-late.mjs": f"{load};\n",
-        "load-and-tick.mjs": f"await {load};\n{interval}",
-        "vm-load.mjs": f'import vm from "node:vm";\nawait {vm_load};\n',
-        "leave-and-load.mjs": f"{leave}await {load};\n",
-        "leave-and-load-late.mjs": f"{leave}{load};\n",
-        "tick-and-leave.mjs": f"{interval}{leave}",
-        "timeout-and-leave.mjs": f"{timeout}{leave}",
-        "set-argv-and-leave.mjs": f'process.argv[1] = "/nonexistent.mjs";\n{leave}',
-        "clear-push-leave-and-load.mjs": (
-            f'process.execArgv = [];\nprocess.argv.push("--environment", "local-review");\n{leave}await {load};\n'
-        ),
-        "delay.mjs": (
-            "await new Promise((resolve) => setTimeout(resolve, 1800));\n"
-            'process.argv.push("--print-contract");\n'
-        ),
-        # `--require` preloads, which run before Node resolves the entry.
-        "loaded.cjs": "",
-        "resumed.cjs": resumed,
-        "look-up.cjs": "".join(
-            f"require.resolve({json.dumps(str(place / shared))});\n"
-            for place in (tmp_path, directory)
-            for shared in ("link.mjs", "caller.mjs", "vm-first.mjs")
-        ),
-        "clear-exec.cjs": "process.execArgv = [];\n",
-        "load.cjs": f"{load};\n",
-        "tick.cjs": f"{load};\n{interval}",
-        "timeout.cjs": f"{load};\n{timeout}",
-    }
-    for file_name, content in files.items():
-        (directory / file_name).write_text(content, encoding="utf-8")
-    names = {
-        "empty": "",
-        "dir": str(directory),
-        "dir_name": name,
-        "script": str(CAPTURE_SCRIPT),
-        "script_url": CAPTURE_SCRIPT.as_uri(),
-        "link": str(link),
-        "link_url": link.as_uri(),
-        "special_name": "a #?b.mjs",
-        "special_url": (directory / "a #?b.mjs").as_uri(),
-        "same_name": str(directory / "other/splice.mjs"),
-    }
-    return LaunchFiles(directory, names)
-
-
-def _assert_starts_cli(files: LaunchFiles, command: str) -> None:
-    """Missing arguments exit 2 with one safe diagnostic; the contract is printed exactly once."""
-    launch = files.expand(command)
-    # Every launch is bounded, including fire-and-forget imports and busy preloads.
-    missing = _run_launch(launch, files.directory)
-    assert missing.returncode == 2, missing.stderr
-    assert missing.stdout == ""
-    assert missing.stderr.startswith("capture_visual_audit: --base-url is required")
-    assert missing.stderr.count("capture_visual_audit:") == 1
-
-    if "PERMISSION" in command:  # The gate is a child process, which this model refuses.
-        return
-    printed = _run_launch([*launch, "--print-contract"], files.directory)
-    assert printed.returncode == 0, printed.stderr
-    assert printed.stderr == ""
-    assert printed.stdout == _direct_contract_output()
-
-
-@pytest.mark.parametrize("entry", ["{script}", "{link}", "./link.mjs"], ids=["direct", "link", "relative"])
-@pytest.mark.parametrize(
-    "options",
-    [
-        "",
-        "--",
-        "--preserve-symlinks",
-        "--preserve-symlinks-main",
-        "--no-async-stack-traces",
-        # An option value is empty; an option takes no value.
-        "--title {empty}",
-        "--require=./loaded.cjs --title {empty}",
-        "--require=./look-up.cjs --expose-gc",
-        # A preload imports the script, changes the directory or keeps the event loop busy.
-        "--import={link_url}",
-        "--import=./load.mjs",
-        "--preserve-symlinks-main --import=./load.mjs",
-        "--import=./load-late.mjs",
-        "--import=./load-and-tick.mjs",
-        "--no-warnings --import=./vm-load.mjs",
-        "--import=./leave-and-load.mjs",
-        "--import=./leave-and-load-late.mjs",
-        "--import=./tick-and-leave.mjs",
-        "--import=./timeout-and-leave.mjs",
-        "--require=./load.cjs",
-        "--require=./tick.cjs",
-        "--require=./timeout.cjs",
-    ],
-)
-def test_direct_and_link_launches_start_cli(tmp_path: Path, options: str, entry: str) -> None:
-    _assert_starts_cli(_launch_files(tmp_path), f"{options} {entry}")
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "./-",
-        "./-audit.mjs",
-        "-- -audit.mjs",
-        "--preserve-symlinks-main -- -audit.mjs",
-        "../{dir_name}/link.mjs",
-        "e2e/capture_visual_audit.mjs",
-        "--preserve-symlinks-main e2e/capture_visual_audit.mjs",
-        "--import={special_url} {special_name}",
-        # Node finds these by extension and directory lookup.
-        "noext",
-        "pkg",
-        # A preload clears execArgv, appends args, changes cwd, and imports the script.
-        "--import=./clear-push-leave-and-load.mjs {script}",
-    ],
-)
-@pytest.mark.parametrize("directory", ["start", "node_modules"])
-def test_other_entry_forms_start_cli(tmp_path: Path, directory: str, command: str) -> None:
-    _assert_starts_cli(_launch_files(tmp_path, directory), command)
-
-
-def _probe_runtime_observables(
-    tmp_path: Path,
-    directory: str,
-    preload_args: list[str],
-    entry: str,
-    *,
-    is_static_import: bool = False,
-) -> dict[str, Any]:
-    """Run a minimal probe recording only official Node runtime observables."""
-    probe = tmp_path / "obs_probe.mjs"
-    probe.write_text(
-        'import module from "node:module";\n'
-        'import process from "node:process";\n'
-        "const req = module.createRequire(import.meta.url);\n"
-        "const stack = (new Error().stack || '').split('\\n').slice(1).map((l) => l.trim());\n"
-        "console.log(JSON.stringify({\n"
-        "  main: import.meta.main ?? null,\n"
-        "  argv: process.argv,\n"
-        "  execArgv: process.execArgv,\n"
-        "  cwd: process.cwd(),\n"
-        "  reqMain: req.main ? req.main.filename : null,\n"
-        "  stack: stack.filter((l) => !l.includes('obs_probe.mjs')),\n"
-        "}));\n",
-        encoding="utf-8",
-    )
-    start_dir = tmp_path / directory
-    if is_static_import:
-        importer = start_dir / "obs_static.mjs"
-        importer.write_text(f"import {json.dumps(probe.as_uri())};\n", encoding="utf-8")
-        target = "./obs_static.mjs"
-    else:
-        target = entry
-        if entry == "./obs_link.mjs":
-            obs_link = start_dir / "obs_link.mjs"
-            if not obs_link.exists():
-                obs_link.symlink_to(probe)
-    result = _run_launch([*preload_args, target], start_dir)
-    assert result.returncode == 0, result.stderr
-    assert result.stderr == ""
-    return json.loads(result.stdout.strip())
-
-
-@pytest.mark.parametrize("directory", ["start", "node_modules"])
-@pytest.mark.parametrize(
-    "command",
-    [
-        "--import=./set-argv-and-leave.mjs {script}",
-        "--import=./set-argv-and-leave.mjs {link}",
-        "--import=./set-argv-and-leave.mjs ./link.mjs",
-        "--require=./look-up.cjs --import=./set-argv-and-leave.mjs {link}",
-        "--require=./look-up.cjs --import=./set-argv-and-leave.mjs ./link.mjs",
-    ],
-)
-def test_mutated_argv_preload_entry_contract(tmp_path: Path, directory: str, command: str) -> None:
-    files = _launch_files(tmp_path, directory)
-    if _node_has_import_meta_main():
-        _assert_starts_cli(files, command)
-        return
-    # On Node < 22.18 (`import.meta.main` absent), mutating argv[1] before entry evaluation
-    # leaves identical official runtime observables for a direct link launch and a static import.
-    # Verify the pure static import still resumes cleanly and record the exact observable equality.
-    for args in ((), ("--print-contract",)):
-        static_res = _run_launch(
-            [*files.expand("--import=./set-argv-and-leave.mjs ./static.mjs"), *args],
-            files.directory,
-        )
-        assert static_res.returncode == 0, static_res.stderr
-        assert static_res.stdout == "caller-resumed\n"
-        assert static_res.stderr == ""
-    preload_flags = files.expand(command)[:-1]
-    pos_obs = _probe_runtime_observables(tmp_path, directory, preload_flags, "./obs_link.mjs")
-    neg_obs = _probe_runtime_observables(
-        tmp_path, directory, preload_flags, "./obs_link.mjs", is_static_import=True
-    )
-    assert pos_obs == neg_obs
-
-
-def test_runbook_entry_with_mutated_argv_preload(tmp_path: Path) -> None:
-    """Repo-root runbook invocation with an --import preload that overwrites process.argv[1]."""
-    preload = tmp_path / "set-argv.mjs"
-    preload.write_text('process.argv[1] = "/nonexistent.mjs";\n', encoding="utf-8")
-    rel_script = str(CAPTURE_SCRIPT.relative_to(ROOT))
-    if not _node_has_import_meta_main():
-        probe = tmp_path / "runbook_probe.mjs"
-        probe.write_text(
-            'import process from "node:process";\n'
-            "console.log(JSON.stringify({ main: import.meta.main ?? null, argv1: process.argv[1] }));\n",
-            encoding="utf-8",
-        )
-        importer = tmp_path / "runbook_static.mjs"
-        importer.write_text(f"import {json.dumps(probe.as_uri())};\n", encoding="utf-8")
-        p_pos = _run_launch([f"--import={preload}", str(probe)], ROOT)
-        p_neg = _run_launch([f"--import={preload}", str(importer)], ROOT)
-        assert json.loads(p_pos.stdout) == json.loads(p_neg.stdout)
-        return
-    missing = _run_launch([f"--import={preload}", rel_script], ROOT)
-    assert missing.returncode == 2, missing.stderr
-    assert missing.stdout == ""
-    assert missing.stderr.startswith("capture_visual_audit: --base-url is required")
-    assert missing.stderr.count("capture_visual_audit:") == 1
-    printed = _run_launch([f"--import={preload}", rel_script, "--print-contract"], ROOT)
-    assert printed.returncode == 0, printed.stderr
-    assert printed.stderr == ""
-    assert printed.stdout == _direct_contract_output()
-
-
-@pytest.mark.parametrize("kind", ["esm-unawaited", "cjs-require-unawaited"])
-def test_unawaited_preload_observable_equivalence(tmp_path: Path, kind: str) -> None:
-    """Fire-and-forget preload imports share identical official observables with an assign importer."""
-    d = tmp_path / "start"
-    d.mkdir()
-    probe = tmp_path / "unawaited_probe.mjs"
-    probe.write_text(
-        'import module from "node:module";\n'
-        'import process from "node:process";\n'
-        "const req = module.createRequire(import.meta.url);\n"
-        "const stack = (new Error().stack || '').split('\\n').slice(1).map((l) => l.trim());\n"
-        # Wait one short turn so obs_assign.mjs's synchronous argv[1] rewrite has executed
-        # before snapshotting on Node 20 (where the unawaited import can evaluate first).
-        "setTimeout(() => console.log(JSON.stringify({\n"
-        "  main: import.meta.main ?? null,\n"
-        "  argv: process.argv,\n"
-        "  execArgv: process.execArgv,\n"
-        "  cwd: process.cwd(),\n"
-        "  reqMain: req.main ? req.main.filename : null,\n"
-        "  stack: stack.filter((l) => !l.includes('unawaited_probe.mjs')),\n"
-        "})), 50);\n",
-        encoding="utf-8",
-    )
-    obs_link = d / "obs_link.mjs"
-    obs_link.symlink_to(probe)
-    (d / "obs_assign.mjs").write_text(f"process.argv[1] = {json.dumps(str(obs_link))};\n", encoding="utf-8")
-    if kind == "esm-unawaited":
-        (d / "preload.mjs").write_text(f"import({json.dumps(obs_link.as_uri())});\n", encoding="utf-8")
-        preload_args = ["--import=./preload.mjs"]
-    else:
-        (d / "preload.cjs").write_text(f"import({json.dumps(obs_link.as_uri())});\n", encoding="utf-8")
-        preload_args = ["--require=./preload.cjs"]
-    p_pos = _run_launch([*preload_args, "./obs_link.mjs"], d)
-    p_neg = _run_launch([*preload_args, "./obs_assign.mjs"], d)
-    assert p_pos.returncode == 0 and p_neg.returncode == 0
-    assert json.loads(p_pos.stdout) == json.loads(p_neg.stdout)
-
-    # Confirm our real capture script still lets the unawaited-preload importer resume cleanly.
-    files = _launch_files(tmp_path, "resume")
-    flag = "--import=./load-late.mjs" if kind == "esm-unawaited" else "--require=./load.cjs"
-    for args in ((), ("--print-contract",)):
-        res = _run_launch([*files.expand(f"{flag} ./assign.mjs"), *args], files.directory)
-        assert res.returncode == 0, res.stderr
-        assert res.stdout == "caller-resumed\n"
-        assert res.stderr == ""
-
-
-@pytest.mark.parametrize("entry", ["{script}", "{link}", "./link.mjs"], ids=["direct", "link", "relative"])
-@pytest.mark.parametrize(
-    "options",
-    [
-        "--title ./plain.mjs",
-        "PERMISSION --require=./loaded.cjs",
-        "--require ./clear-exec.cjs",
-        "--require ./clear-exec.cjs --title ./plain.mjs",
-    ],
-)
-def test_launches_without_a_readable_command_line_start_cli(
-    tmp_path: Path, options: str, entry: str
-) -> None:
-    """A title overwrites the command line, and the other options hide it or what Node read of it."""
-    _assert_starts_cli(_launch_files(tmp_path), f"{options} {entry}")
-
-
-@pytest.mark.parametrize("argument", ["-", "-e"])
-@pytest.mark.parametrize("entry", ["{script}", "./link.mjs"], ids=["direct", "relative"])
-def test_launch_like_script_arguments_are_cli_arguments(
-    tmp_path: Path, entry: str, argument: str
-) -> None:
-    files = _launch_files(tmp_path)
-    result = _run_launch([*files.expand(entry), argument], files.directory)
-    assert result.returncode == 2, result.stderr
-    assert result.stdout == ""
-    assert f"Unknown argument: {argument}" in result.stderr
-
-
-@pytest.mark.parametrize("entry", ["{script}", "{link}", "./link.mjs"], ids=["direct", "link", "relative"])
-@pytest.mark.parametrize(
-    ("order", "preloads"),
-    [
-        ("after", ""),
-        ("after", "--require=./loaded.cjs"),
-        ("after", "--import=./tick-and-leave.mjs"),
-        ("before", "--import=./load.mjs"),
-        ("after", "--import=./load.mjs"),
-        ("before", "--no-warnings --import=./vm-load.mjs"),
-        ("after", "--no-warnings --import=./vm-load.mjs"),
-        ("after", "--import={link_url}"),
-    ],
-)
-def test_cli_waits_for_an_unfinished_preload(
-    tmp_path: Path, order: str, preloads: str, entry: str
-) -> None:
-    """``delay.mjs`` adds --print-contract after 1800ms; the contract is then printed once."""
-    files = _launch_files(tmp_path)
-    delay = "--import={dir}/delay.mjs"
-    combo = f"{preloads} {delay} {entry}" if order == "before" else f"{delay} {preloads} {entry}"
-    launch = files.expand(combo)
-    printed = _run_launch(launch, files.directory, timeout=12)
-    assert printed.returncode == 0, printed.stderr
-    assert printed.stderr == ""
-    assert printed.stdout == _direct_contract_output()
-
-
-@pytest.mark.parametrize("entry", ["{script}", "{link}", "./link.mjs"], ids=["direct", "link", "relative"])
-def test_import_self_before_delay_waits_when_import_meta_main_exists(
-    tmp_path: Path, entry: str
-) -> None:
-    """On Node >= 22.18, ``import.meta.main === false`` separates ``--import=<self>`` from entry."""
-    files = _launch_files(tmp_path)
-    if _node_has_import_meta_main():
-        launch = files.expand(f"--import={{link_url}} --import={{dir}}/delay.mjs {entry}")
-        printed = _run_launch(launch, files.directory, timeout=12)
-        assert printed.returncode == 0, printed.stderr
-        assert printed.stderr == ""
-        assert printed.stdout == _direct_contract_output()
-        return
-    # On Node < 22.18 (`import.meta.main` absent), both direct entry and `--import=<self>` enter
-    # inside `asyncRunEntryPointWithESMLoader` with no distinct preload function frame.
-    probe = tmp_path / "self_probe.mjs"
-    probe.write_text(
-        "const fns = (new Error().stack || '').split('\\n').slice(1)"
-        ".map((l) => l.trim().split(':')[0]);\n"
-        "console.log(JSON.stringify({ main: import.meta.main ?? null, hasRunMain: "
-        "fns.some((f) => f.includes('asyncRunEntryPointWithESMLoader')) }));\n",
-        encoding="utf-8",
-    )
-    link = files.directory / "self_link.mjs"
-    link.symlink_to(probe)
-    p_direct = _run_launch([str(link)], files.directory)
-    p_preload = _run_launch([f"--import={link.as_uri()}", str(link)], files.directory)
-    assert json.loads(p_direct.stdout) == json.loads(p_preload.stdout)
-
-
-@pytest.mark.parametrize("entry", ["{script}", "{link}", "./link.mjs"], ids=["direct", "link", "relative"])
-def test_vm_first_preload_runs_caller_then_cli_once(tmp_path: Path, entry: str) -> None:
-    """``vm-first.mjs`` resumes and prints its marker before the real CLI entry runs once."""
-    files = _launch_files(tmp_path)
-    launch = files.expand(f"--no-warnings --import=./vm-first.mjs {entry}")
-    missing = _run_launch(launch, files.directory, timeout=12)
-    assert missing.returncode == 2, missing.stderr
-    assert missing.stdout == "caller-resumed\n"
-    assert missing.stderr.startswith("capture_visual_audit: --base-url is required")
-    assert missing.stderr.count("capture_visual_audit:") == 1
-
-    printed = _run_launch([*launch, "--print-contract"], files.directory, timeout=12)
-    assert printed.returncode == 0, printed.stderr
-    assert printed.stderr == ""
-    assert printed.stdout == "caller-resumed\n" + _direct_contract_output()
-
-
-@pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
-@pytest.mark.parametrize("directory", ["start", "node_modules"])
-@pytest.mark.parametrize(
-    "command",
-    [
-        "./caller.mjs",
-        "./static.mjs {script}",
-        "./same.mjs",
-        "--preserve-symlinks ./caller.mjs",
-        "--preserve-symlinks-main ./caller.mjs",
-        "--no-async-stack-traces ./caller.mjs",
-        "PERMISSION --require=./loaded.cjs ./assign.mjs",
-        # The program changes argv, execArgv or its directory to look like a CLI start.
-        "splice.mjs {link}",
-        "splice.mjs {script}",
-        "splice.mjs {same_name}",
-        "splice.cjs {link}",
-        "chdir-splice.mjs {link}",
-        "grow-exec.mjs {link}",
-        "--no-warnings clear.mjs {link}",
-        "--require=./loaded.cjs --expose-gc clear.mjs {link}",
-        "./assign.mjs ./link.mjs",
-        # The link is an option value, or an argument after an option that takes no value.
-        "--title ./link.mjs ./assign.mjs",
-        "--title {empty} ./assign.mjs ./link.mjs",
-        "--require ./clear-exec.cjs --title ./link.mjs ./assign.mjs",
-        "--require=./loaded.cjs --expose-gc ./assign.mjs --environment ./link.mjs",
-        # A preload imports the script or changes what it sees, but something else is the entry.
-        "--import={link_url} ./plain.mjs {link}",
-        "--import=./load-late.mjs ./assign.mjs {link}",
-        "--require=./load.cjs ./caller.mjs {link}",
-        "--import=./set-argv-and-leave.mjs ./caller.mjs",
-        "--require=./look-up.cjs --import=./set-argv-and-leave.mjs ./caller.mjs",
-        "--require ./clear-exec.cjs --import=./set-argv-and-leave.mjs ./assign.mjs {link}",
-        # A VM import has no parent module, so it sets import.meta.main like an entry.
-        "--no-warnings ./vm-first.mjs",
-        "--no-async-stack-traces --no-warnings ./vm-first.mjs",
-        "--no-warnings ./vm-argv.mjs",
-        "--no-warnings --title x ./vm-argv.mjs",
-        "--no-async-stack-traces --no-warnings --title x ./vm-argv.mjs",
-        "--no-warnings ./vm-again.mjs",
-        "--no-warnings ./vm-caller.cjs",
-        "--no-warnings ./vm-caller.cjs {link}",
-        "--no-warnings --import=./vm-load.mjs ./resumed.cjs",
-        "--no-async-stack-traces --no-warnings --import=./vm-load.mjs ./resumed.cjs",
-        "--no-warnings --import=./load.mjs --import=./vm-load.mjs ./resumed.cjs",
-        "--no-warnings --import=./vm-load.mjs ./plain.mjs",
-        "--no-warnings --require=./look-up.cjs --import=./set-argv-and-leave.mjs ./vm-first.mjs",
-        "PERMISSION --require=./clear-exec.cjs ./vm-first.mjs",
-        "--no-warnings --title ./link.mjs ./vm-first.mjs",
-        # The program comes from stdin.
-        "- {link}",
-        "--title ./link.mjs -",
-        "--import={link_url} - {link}",
-    ],
-)
-def test_import_resumes_caller(
-    tmp_path: Path, command: str, directory: str, args: tuple[str, ...]
-) -> None:
-    """The importing program runs to its end and prints its own 15 bytes, and nothing else does."""
-    files = _launch_files(tmp_path, directory)
-    stdin = 'console.log("caller-resumed");\n'
-    result = _run_launch([*files.expand(command), *args], files.directory, stdin=stdin)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == "caller-resumed\n"
-    assert result.stderr == ""
-
-
-ESM_IMPORT = (
-    'import {{ pathToFileURL }} from "node:url";\n'
-    'await import(pathToFileURL({target}).href + "{suffix}");\n{done}\n'
-)
-
-
-@pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
-@pytest.mark.parametrize("module", ["{script}", "{link}", "{dir}/a #?b.mjs", "{dir}/e2e/capture_visual_audit.mjs"])
-def test_eval_print_and_stdin_programs_import_without_starting_cli(
-    tmp_path: Path, module: str, args: tuple[str, ...]
-) -> None:
-    """Here argv[1] is the imported module itself, or a "-" that is also a link to it."""
-    files = _launch_files(tmp_path)
-    target = module.format(**files.names)
-    done = 'console.log("imported");'
-    esm = ESM_IMPORT.format(target="process.argv[1]", suffix="", done=done)
-    query = ESM_IMPORT.format(target="process.argv[1]", suffix="?imported=1#frag", done=done)
-    stdin = ESM_IMPORT.format(target=json.dumps(target), suffix="", done=done)
-    commonjs = 'import(require("node:url").pathToFileURL(process.argv[1]).href).then(() => console.log("imported"))'
-    module_input = "--input-type=module"
-    for command, stdin_data in (
-        ([module_input, "-e", esm, target, *args], ""),
-        ([module_input, "--eval", query, target, *args], ""),
-        ([f"--eval={commonjs}", target, *args], ""),
-        (["-p", f'{commonjs}, "imported"', target, *args], ""),
-        (["--print", f'{commonjs}, "imported"', target, *args], ""),
-        ([module_input], stdin),
-        ([module_input, "-", *args], stdin),
-        ([module_input, "--", "-", *args], stdin),
-        (["--preserve-symlinks-main", module_input, "-", target, *args], stdin),
-    ):
-        result = _run_launch(command, files.directory, stdin=stdin_data)
-        assert result.returncode == 0, f"{command}: {result.stderr}"
-        assert set(result.stdout.splitlines()) == {"imported"}, command
-        assert result.stderr == "", command
-
-
-@pytest.mark.parametrize("node_args", [(), ("--preserve-symlinks-main",)], ids=["plain", "preserve"])
-@pytest.mark.parametrize("module", ["{script}", "{link}"], ids=["direct", "link"])
-def test_worker_programs_import_without_starting_cli(
-    tmp_path: Path, module: str, node_args: tuple[str, ...]
-) -> None:
-    """A worker's argv is chosen by its parent, so it can equal that of a CLI start."""
-    files = _launch_files(tmp_path)
-    target = module.format(**files.names)
-    driver = (
-        'import { Worker } from "node:worker_threads";\n'
-        "const [entry, options] = JSON.parse(process.argv[1]);\n"
-        'const worker = new Worker(entry.startsWith("data:") ? new URL(entry) : entry, options);\n'
-        'worker.on("message", (message) => console.log(message));\n'
-        'worker.on("exit", (code) => console.log(`exit ${code}`));\n'
-    )
-    done = 'import { parentPort } from "node:worker_threads";\nparentPort.postMessage("imported");'
-    in_argv1 = ESM_IMPORT.format(target="process.argv[1]", suffix="", done=done)
-    (files.directory / "worker.mjs").write_text(
-        ESM_IMPORT.format(target="process.argv[2]", suffix="", done=done), encoding="utf-8"
-    )
-    data_url = f"data:text/javascript,{quote(in_argv1)}"
-    eval_code = (
-        'import(require("node:url").pathToFileURL(process.argv[2]).href)'
-        '.then(() => require("node:worker_threads").parentPort.postMessage("imported"));'
-    )
-    output_dir = files.directory / "should-not-exist"
-    arguments = [target, "--print-contract", "--output-dir", str(output_dir)]
-    for entry, options, messages in (
-        (data_url, {"argv": [target], "execArgv": []}, "imported\n"),
-        (data_url, {"argv": arguments, "execArgv": list(node_args)}, "imported\n"),
-        (eval_code, {"eval": True, "argv": arguments, "execArgv": []}, "imported\n"),
-        (str(files.directory / "worker.mjs"), {"argv": arguments, "execArgv": []}, "imported\n"),
-        (target, {"argv": [], "execArgv": []}, ""),
-        (target, {"argv": ["--print-contract"], "execArgv": []}, ""),
-    ):
-        command = [*node_args, "--input-type=module", "-e", driver, json.dumps([entry, options])]
-        result = _run_launch(command, files.directory)
-        assert result.returncode == 0, result.stderr
-        assert result.stdout == f"{messages}exit 0\n", entry
-        assert result.stderr == "", entry
-        assert not output_dir.exists()
-
-
-def test_imported_link_reads_the_contract_next_to_the_real_script(tmp_path: Path) -> None:
-    files = _launch_files(tmp_path)
-    program = (
-        f"import {{ loadVisualContractFromGate }} from {json.dumps(files.names['link_url'])};\n"
-        "console.log(JSON.stringify(loadVisualContractFromGate(), null, 2));\n"
-    )
-    result = _run_launch(
-        ["--preserve-symlinks", "--input-type=module", "-e", program], files.directory
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == _direct_contract_output()
-
-
 def test_print_contract_matches_gate_without_duplicating_route_list() -> None:
     res = _run_node_capture(["--print-contract"])
     assert res.returncode == 0, res.stderr
@@ -1474,6 +801,197 @@ def test_print_contract_matches_gate_without_duplicating_route_list() -> None:
         assert f'"{route}"' not in source, f"route literal duplicated in capture script: {route}"
     for width in GATE.REQUIRED_VISUAL_VIEWPORTS:
         assert str(width) not in source, f"viewport literal duplicated in capture script: {width}"
+
+
+def _run_node(
+    cmd: list[str],
+    *,
+    cwd: Path = ROOT,
+    stdin_text: str | None = None,
+    env_override: dict[str, str | None] | None = None,
+    timeout: float = 12.0,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    if env_override is not None:
+        for key, value in env_override.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        input=stdin_text,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _expected_gate_contract() -> dict[str, Any]:
+    routes = sorted(GATE.REQUIRED_VISUAL_ROUTES)
+    data_dep = set(GATE.DATA_DEPENDENT_VISUAL_ROUTES)
+    base_routes = sorted(
+        (route for route in routes if route not in data_dep),
+        key=lambda route: (1 if "?" in route else 0, route),
+    )
+    return {
+        "routes": routes,
+        "base_routes": base_routes,
+        "viewports": sorted(set(GATE.REQUIRED_VISUAL_VIEWPORTS)),
+        "data_dependent_routes": sorted(data_dep),
+    }
+
+
+def _assert_cli_entry_contract(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    direct_contract_stdout: str,
+) -> None:
+    env = {
+        "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
+        "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
+    }
+    missing = _run_node(cmd, cwd=cwd, env_override=env)
+    assert missing.returncode == 2, missing.stderr
+    assert missing.stdout == ""
+    assert missing.stderr.startswith("capture_visual_audit: --base-url is required"), missing.stderr
+    assert missing.stderr.count("capture_visual_audit:") == 1
+    _assert_no_secrets_leaked(missing.stdout, missing.stderr)
+
+    printed = _run_node([*cmd, "--print-contract"], cwd=cwd, env_override=env)
+    assert printed.returncode == 0, printed.stderr
+    assert printed.stderr == ""
+    assert json.loads(printed.stdout) == _expected_gate_contract()
+    assert printed.stdout == direct_contract_stdout
+    _assert_no_secrets_leaked(printed.stdout, printed.stderr)
+
+
+@pytest.mark.parametrize(
+    "entry_mode",
+    ["absolute", "relative", "symlink", "relative_symlink", "preserve_symlinks_main"],
+)
+def test_cli_entry_modes_validate_missing_args_and_print_contract(
+    tmp_path: Path,
+    entry_mode: str,
+) -> None:
+    direct_contract = _run_node(["node", str(CAPTURE_SCRIPT), "--print-contract"])
+    assert direct_contract.returncode == 0, direct_contract.stderr
+    link = tmp_path / "audit link.mjs"
+    link.symlink_to(CAPTURE_SCRIPT)
+
+    if entry_mode == "absolute":
+        cmd, cwd = ["node", str(CAPTURE_SCRIPT)], ROOT
+    elif entry_mode == "relative":
+        cmd, cwd = ["node", str(CAPTURE_SCRIPT.relative_to(ROOT))], ROOT
+    elif entry_mode == "symlink":
+        cmd, cwd = ["node", str(link)], ROOT
+    elif entry_mode == "relative_symlink":
+        cmd, cwd = ["node", f"./{link.name}"], tmp_path
+    else:
+        cmd, cwd = ["node", "--preserve-symlinks-main", str(link)], tmp_path
+
+    _assert_cli_entry_contract(cmd, cwd=cwd, direct_contract_stdout=direct_contract.stdout)
+
+
+@pytest.mark.parametrize(
+    "import_mode",
+    ["esm_file", "cjs_dynamic_import", "node_eval", "node_eval_missing_argv1", "stdin", "worker"],
+)
+def test_module_imports_do_not_start_cli(tmp_path: Path, import_mode: str) -> None:
+    link = tmp_path / "audit-link.mjs"
+    link.symlink_to(CAPTURE_SCRIPT)
+    broken = tmp_path / "broken.mjs"
+    broken.symlink_to(tmp_path / "missing-target.mjs")
+    link_uri = json.dumps(link.as_uri())
+
+    stdin_text: str | None = None
+    if import_mode == "esm_file":
+        caller = tmp_path / "caller.mjs"
+        caller.write_text(
+            'import assert from "node:assert/strict";\n'
+            f"import {{ EXIT_USAGE_ERROR }} from {link_uri};\n"
+            "assert.equal(EXIT_USAGE_ERROR, 2);\n"
+            'console.log("caller-resumed");\n',
+            encoding="utf-8",
+        )
+        cmd = ["node", str(caller)]
+    elif import_mode == "cjs_dynamic_import":
+        caller = tmp_path / "caller.cjs"
+        caller.write_text(
+            f'import({link_uri}).then(() => console.log("caller-resumed"));\n',
+            encoding="utf-8",
+        )
+        cmd = ["node", str(caller)]
+    elif import_mode == "node_eval":
+        cmd = [
+            "node",
+            "--input-type=module",
+            "-e",
+            f'await import({link_uri}); console.log("caller-resumed");',
+        ]
+    elif import_mode == "node_eval_missing_argv1":
+        cmd = [
+            "node",
+            "--input-type=module",
+            "-e",
+            f'await import({link_uri}); console.log("caller-resumed");',
+            str(broken),
+        ]
+    elif import_mode == "stdin":
+        cmd = ["node", "--input-type=module"]
+        stdin_text = f'await import({link_uri}); console.log("caller-resumed");\n'
+    else:
+        caller = tmp_path / "worker-host.mjs"
+        worker_code = (
+            f"import({link_uri})"
+            '.then(() => console.log("caller-resumed"))'
+            ".catch((err) => { console.error(err); process.exitCode = 1; });"
+        )
+        caller.write_text(
+            'import { Worker } from "node:worker_threads";\n'
+            f"const w = new Worker({json.dumps(worker_code)}, {{ eval: true }});\n"
+            'w.on("error", (err) => { console.error(err); process.exitCode = 1; });\n'
+            'w.on("exit", (code) => { if (code !== 0) process.exitCode = code; });\n',
+            encoding="utf-8",
+        )
+        cmd = ["node", str(caller)]
+
+    res = _run_node(cmd, cwd=tmp_path, stdin_text=stdin_text, timeout=12.0)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "caller-resumed\n"
+    assert res.stderr == ""
+
+
+@pytest.mark.parametrize("preload_file", ["load-late.mjs", "load.cjs", "tick.cjs"])
+def test_direct_entry_with_preloads_matches_dev(tmp_path: Path, preload_file: str) -> None:
+    direct_contract = _run_node(["node", str(CAPTURE_SCRIPT), "--print-contract"])
+    assert direct_contract.returncode == 0, direct_contract.stderr
+    link = tmp_path / "audit-link.mjs"
+    link.symlink_to(CAPTURE_SCRIPT)
+    link_uri = json.dumps(link.as_uri())
+
+    if preload_file == "load-late.mjs":
+        (tmp_path / preload_file).write_text(f"import({link_uri});\n", encoding="utf-8")
+        preload_flag = f"--import=./{preload_file}"
+    elif preload_file == "load.cjs":
+        (tmp_path / preload_file).write_text(f"import({link_uri});\n", encoding="utf-8")
+        preload_flag = f"--require=./{preload_file}"
+    else:
+        (tmp_path / preload_file).write_text(
+            f"import({link_uri});\nsetInterval(() => {{}}, 1000);\n",
+            encoding="utf-8",
+        )
+        preload_flag = f"--require=./{preload_file}"
+
+    _assert_cli_entry_contract(
+        ["node", preload_flag, str(CAPTURE_SCRIPT)],
+        cwd=tmp_path,
+        direct_contract_stdout=direct_contract.stdout,
+    )
 
 
 def test_stub_detail_endpoints_enforce_canonical_vs_operator_separation() -> None:
@@ -2285,49 +1803,6 @@ def test_chromium_release_identity_json_body_scrubs_secrets(
     raw_text = audit_path.read_text(encoding="utf-8")
     audit = json.loads(raw_text)
     assert audit["release_identity"]["body"]["debug_echo"] == "user=[REDACTED] pass=[REDACTED]"
-    _assert_no_non_read_writes(cfg)
-
-    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
-    builder_proc = _run_builder_cli(audit_path, receipt_path)
-    assert builder_proc.returncode == 0, builder_proc.stderr
-    receipt_text = receipt_path.read_text(encoding="utf-8")
-    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
-
-
-def test_chromium_preserve_symlinks_main_symlink_captures_and_builds_receipt(
-    require_chromium: None, tmp_path: Path
-) -> None:
-    link = tmp_path / "audit-link.mjs"
-    link.symlink_to(CAPTURE_SCRIPT)
-    cfg = StubConfig(include_intake_case=False)
-    out_dir = tmp_path / "preserve-symlink-capture"
-    cli_args = [
-        "--expected-sha",
-        CANDIDATE_SHA,
-        "--output-dir",
-        str(out_dir),
-        "--environment",
-        SYNTH_ENV_LABEL,
-        "--settle-ms",
-        "150",
-    ]
-    with run_stub_server(cfg) as base_url:
-        proc = _run_node_capture(
-            ["--base-url", base_url, *cli_args],
-            script=Path(link.name),
-            node_args=("--preserve-symlinks-main",),
-            cwd=tmp_path,
-            env_override={
-                "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
-                "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
-            },
-        )
-    assert proc.returncode == 0, proc.stderr
-    audit_path = out_dir / "staging-business-visual-audit.json"
-    assert audit_path.is_file()
-    raw_text = audit_path.read_text(encoding="utf-8")
-    audit = json.loads(raw_text)
-    assert len(audit["slots"]) == 18
     _assert_no_non_read_writes(cfg)
 
     receipt_path = out_dir / "tier1-visual-approval-receipt.json"

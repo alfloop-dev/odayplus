@@ -21,17 +21,13 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import nodeModule from "node:module";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isMainThread } from "node:worker_threads";
 
-const SCRIPT_URL = new URL(import.meta.url);
-const SCRIPT_REALPATH = fs.realpathSync(fileURLToPath(SCRIPT_URL));
+const SCRIPT_REALPATH = fs.realpathSync(fileURLToPath(import.meta.url));
 const SCRIPT_DIR = path.dirname(SCRIPT_REALPATH);
 const GATE_SCRIPT_PATH = path.resolve(SCRIPT_DIR, "check_product_grade_ci_gates.py");
-const requireFromScript = nodeModule.createRequire(SCRIPT_REALPATH);
 
 export const EXIT_OK = 0;
 export const EXIT_USAGE_ERROR = 2;
@@ -765,7 +761,7 @@ async function discoverIntakeCasesFromApis(
 async function runCapture(opts, username, password) {
   const secrets = [username, password];
   const contract = loadVisualContractFromGate();
-  const { chromium } = requireFromScript("@playwright/test");
+  const { chromium } = await import("@playwright/test");
 
   const browser = await chromium.launch({ headless: true });
   const createdPngs = [];
@@ -1352,187 +1348,22 @@ async function main() {
   }
 }
 
-const DEFERRED_ENTRY_HOOK_SOURCE = `
-let port;
-let targetUrl;
-let settled = false;
-export function initialize(data) {
-  port = data.port;
-  targetUrl = data.targetUrl;
-  port.unref();
-}
-export async function resolve(specifier, context, nextResolve) {
-  const res = await nextResolve(specifier, context);
-  if (!settled && context.parentURL === undefined) {
-    settled = true;
-    if (res.url === targetUrl) {
-      await new Promise((done) => {
-        port.once("message", done);
-        port.postMessage({ matched: true });
-      });
-    } else {
-      port.postMessage({ matched: false });
-    }
+function matchesScriptRealpath(entryPath) {
+  if (typeof entryPath !== "string" || entryPath.length === 0) {
+    return false;
   }
-  return res;
-}
-`;
-
-function canUseRuntimeEntryHooks() {
-  return (
-    isMainThread &&
-    (process._eval === undefined || process._forceRepl) &&
-    !requireFromScript.main
-  );
-}
-
-function hasRunMainFrame(stack) {
-  return typeof stack === "string" && stack.includes("node:internal/modules/run_main:");
-}
-
-function isEvaluatedAtRunMain(stack) {
-  const lines = String(stack || "")
-    .split("\n")
-    .slice(1);
-  const hasAsyncFrames = lines.some((line) => line.includes("at async "));
-  return !hasAsyncFrames || lines.some((line) => hasRunMainFrame(line));
-}
-
-function isExistingFile(filePath) {
   try {
-    return fs.statSync(filePath).isFile();
+    return fs.realpathSync(entryPath) === SCRIPT_REALPATH;
   } catch {
     return false;
   }
 }
 
-/**
- * Legacy entry-identity check for Node versions without `import.meta.main`.
- * Respects `--preserve-symlinks-main` by comparing the exact module URL when
- * the evaluated file path differs from its realpath.
- */
-function matchesLegacyEntryArgv1() {
-  const argv1 = process.argv[1];
-  if (typeof argv1 !== "string" || argv1.length === 0) return false;
-  const candidatePath = path.resolve(argv1);
-  const preservedSymlinkUrl = fileURLToPath(SCRIPT_URL) !== SCRIPT_REALPATH;
-  try {
-    if (preservedSymlinkUrl) {
-      if (isExistingFile(candidatePath)) {
-        return pathToFileURL(candidatePath).href === SCRIPT_URL.href;
-      }
-      const resolvedPath = requireFromScript.resolve(candidatePath);
-      return (
-        pathToFileURL(resolvedPath).href === SCRIPT_URL.href ||
-        fs.realpathSync(resolvedPath) === SCRIPT_REALPATH
-      );
-    }
-    const resolvedPath = requireFromScript.resolve(candidatePath);
-    return fs.realpathSync(resolvedPath) === SCRIPT_REALPATH;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Whether this module is being evaluated directly as the process entry point.
- *
- * Entry identity and execution timing are kept separate:
- * - On Node >= 22.18, `import.meta.main` identifies non-preload entries, and
- *   the `run_main` frame check excludes VM default-loader imports (which also
- *   set `import.meta.main = true`).
- * - On Node 20.x (no `import.meta.main`), `run_main` excludes dynamic/VM
- *   imports and `matchesLegacyEntryArgv1()` checks the entry path.
- * - Preload-evaluated entries are deferred in `watchDeferredMainEntry()` until
- *   Node resolves the process entry after all preloads complete.
- */
-function isImmediateDirectEntry() {
-  if (!canUseRuntimeEntryHooks()) return false;
-  const stack = new Error().stack || "";
-  if (typeof import.meta.main === "boolean") {
-    return import.meta.main === true && isEvaluatedAtRunMain(stack);
-  }
-  return isEvaluatedAtRunMain(stack) && matchesLegacyEntryArgv1();
-}
-
-let cliStarted = false;
-
-async function runCli() {
-  if (cliStarted) return;
-  cliStarted = true;
-  process.exitCode ??= 13;
-  const secrets = [process.env[ENV_USERNAME] || "", process.env[ENV_PASSWORD] || ""];
-  try {
-    const code = await main();
-    process.exit(code);
-  } catch (err) {
-    const message = scrubSecrets(err?.message || String(err), secrets);
-    console.error(`capture_visual_audit: ${message}`);
-    process.exit(EXIT_CAPTURE_ERROR);
-  }
-}
-
-/**
- * Wait until Node resolves the real entry point after preloads finish.
- * Only called when `isImmediateDirectEntry()` returned false.
- */
-function watchDeferredMainEntry() {
-  if (!canUseRuntimeEntryHooks()) return;
-
-  if (typeof nodeModule.registerHooks === "function") {
-    const hook = nodeModule.registerHooks({
-      resolve(specifier, context, nextResolve) {
-        const resolved = nextResolve(specifier, context);
-        if (context.parentURL === undefined && hasRunMainFrame(new Error().stack || "")) {
-          hook.deregister();
-          if (resolved.url === SCRIPT_URL.href) {
-            queueMicrotask(() => {
-              void runCli();
-            });
-          }
-        }
-        return resolved;
-      },
-    });
-    return;
-  }
-
-  if (
-    typeof nodeModule.register === "function" &&
-    matchesLegacyEntryArgv1() &&
-    !(process.permission && !process.permission.has("worker"))
-  ) {
-    const { port1, port2 } = new MessageChannel();
-    port1.on("message", (msg) => {
-      if (msg && msg.matched) {
-        port1.ref();
-        port1.postMessage("ack");
-        port1.close();
-        void runCli();
-      } else {
-        port1.close();
-      }
-    });
-    port1.unref();
-    try {
-      nodeModule.register(
-        `data:text/javascript,${encodeURIComponent(DEFERRED_ENTRY_HOOK_SOURCE)}`,
-        {
-          parentURL: SCRIPT_URL.href,
-          data: { port: port2, targetUrl: SCRIPT_URL.href },
-          transferList: [port2],
-        },
-      );
-    } catch {
-      port1.close();
-    }
-  }
-}
-
-if (isImmediateDirectEntry()) {
-  cliStarted = true;
+const isDirectEntry =
+  typeof process.argv[1] === "string" &&
+  (import.meta.url === pathToFileURL(process.argv[1]).href ||
+    matchesScriptRealpath(process.argv[1]));
+if (isDirectEntry) {
   const code = await main();
   process.exit(code);
-} else {
-  watchDeferredMainEntry();
 }
