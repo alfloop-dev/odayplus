@@ -4212,6 +4212,167 @@ def test_web_image_carries_release_and_live_binding_metadata() -> None:
         assert token in dockerfile
 
 
+_PUBLIC_MAP_BUILD_VARS = (
+    "NEXT_PUBLIC_ODP_MAP_TILE_URL",
+    "NEXT_PUBLIC_ODP_GEOCODER_URL",
+    "NEXT_PUBLIC_ODP_MAP_ATTRIBUTION",
+    "NEXT_PUBLIC_ODP_MAP_TERMS_URL",
+)
+
+
+def test_web_dockerfile_wires_public_map_build_args_without_defaults() -> None:
+    dockerfile = (ROOT / "infra/docker/web.Dockerfile").read_text(encoding="utf-8")
+    builder_stage, runner_stage = dockerfile.split("FROM node:22-slim AS runner", 1)
+    build_cmd_pos = builder_stage.index("RUN npm run build --workspace=@oday-plus/web")
+    before_build = builder_stage[:build_cmd_pos]
+
+    for name in _PUBLIC_MAP_BUILD_VARS:
+        assert f"\nARG {name}\n" in before_build
+        assert f"\nARG {name}=" not in dockerfile
+        assert f'{name}="${{{name}}}"' in before_build
+        assert f"\nARG {name}\n" in runner_stage
+        assert f'{name}="${{{name}}}"' in runner_stage
+
+
+@pytest.mark.parametrize(
+    ("map_env", "expected_values"),
+    [
+        (
+            {
+                "NEXT_PUBLIC_ODP_MAP_TILE_URL": "https://tiles.example.invalid/{z}/{x}/{y}.png",
+                "NEXT_PUBLIC_ODP_GEOCODER_URL": "https://geocoder.example.invalid/search",
+                "NEXT_PUBLIC_ODP_MAP_ATTRIBUTION": "Synthetic Map Attribution (Test)",
+                "NEXT_PUBLIC_ODP_MAP_TERMS_URL": "https://tiles.example.invalid/terms",
+            },
+            {
+                "NEXT_PUBLIC_ODP_MAP_TILE_URL": "https://tiles.example.invalid/{z}/{x}/{y}.png",
+                "NEXT_PUBLIC_ODP_GEOCODER_URL": "https://geocoder.example.invalid/search",
+                "NEXT_PUBLIC_ODP_MAP_ATTRIBUTION": "Synthetic Map Attribution (Test)",
+                "NEXT_PUBLIC_ODP_MAP_TERMS_URL": "https://tiles.example.invalid/terms",
+            },
+        ),
+        (
+            {},
+            {name: "" for name in _PUBLIC_MAP_BUILD_VARS},
+        ),
+    ],
+)
+@pytest.mark.parametrize("reuse_mode", ["build", "deploy_by_digest", "skip_build"])
+def test_deploy_script_build_publish_sign_passes_public_map_args_only_to_web(
+    tmp_path: Path,
+    map_env: dict[str, str],
+    expected_values: dict[str, str],
+    reuse_mode: str,
+) -> None:
+    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    core_block = script[script.index("build_publish_sign() {") : script.index("API_SECRET_BINDINGS=")]
+    web_start = script.index('build_publish_sign "Web"')
+    web_block = script[web_start : script.index('echo "Deploying immutable Web candidate', web_start)]
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_file = tmp_path / "calls.jsonl"
+    digest = "sha256:" + "a" * 64
+    fake_python = sys.executable
+
+    for tool, body in (
+        (
+            "gcloud",
+            f"#!{fake_python}\nimport sys\nif sys.argv[1:5] == ['artifacts','docker','images','describe']:\n    print('{digest}')\n    sys.exit(0)\nsys.exit(2)\n",
+        ),
+        (
+            "docker",
+            f"#!{fake_python}\nimport json, os, sys\nopen(os.environ['CALLS'],'a').write(json.dumps({{'tool':'docker','args':sys.argv[1:]}})+'\\n')\n",
+        ),
+        (
+            "cosign",
+            f"#!{fake_python}\nimport json, os, sys\nopen(os.environ['CALLS'],'a').write(json.dumps({{'tool':'cosign','args':sys.argv[1:]}})+'\\n')\n",
+        ),
+    ):
+        path = bin_dir / tool
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+
+    sign_helper = tmp_path / "delivery_toolchain/security/sign_images.sh"
+    sign_helper.parent.mkdir(parents=True)
+    sign_helper.write_text(
+        f"#!{fake_python}\nimport json, os, sys\nopen(os.environ['CALLS'],'a').write(json.dumps({{'tool':'sign_images.sh','args':sys.argv[1:]}})+'\\n')\n",
+        encoding="utf-8",
+    )
+    sign_helper.chmod(0o755)
+
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "CALLS": str(calls_file),
+        "ODAY_RELEASE_SHA": "b" * 40,
+        "API_URL": "https://api.example.invalid",
+        "ODP_REQUIRE_LIVE_DATA": "true",
+        "ODP_DATA_BINDING_MODE": "live",
+        "ODP_PRODUCT_MODE": "production",
+        "ODP_DEPLOY_BY_DIGEST": "true" if reuse_mode == "deploy_by_digest" else "false",
+        "ODP_SKIP_BUILD": "true" if reuse_mode == "skip_build" else "false",
+        "API_IMAGE": f"r/api@{digest}" if reuse_mode == "deploy_by_digest" else "r/api:tag",
+        "WORKER_IMAGE": f"r/worker@{digest}" if reuse_mode == "deploy_by_digest" else "r/worker:tag",
+        "SCHEDULER_IMAGE": f"r/scheduler@{digest}" if reuse_mode == "deploy_by_digest" else "r/scheduler:tag",
+        "WEB_IMAGE": f"r/web@{digest}" if reuse_mode == "deploy_by_digest" else "r/web:tag",
+        **map_env,
+    }
+
+    proc = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            'source "$1"; eval "$2"; eval "$3"',
+            "map-build-args-test",
+            str(ROOT / "product_ops/deployment/cloud_run_release_traffic.sh"),
+            core_block,
+            web_block,
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    calls = (
+        [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if calls_file.exists()
+        else []
+    )
+    docker_builds = [c["args"] for c in calls if c["tool"] == "docker" and c["args"][:1] == ["build"]]
+    cosign_signs = [c["args"] for c in calls if c["tool"] == "cosign" and c["args"][:1] == ["sign"]]
+    sign_verifies = [c["args"] for c in calls if c["tool"] == "sign_images.sh" and c["args"][:1] == ["verify"]]
+
+    if reuse_mode == "build":
+        assert len(docker_builds) == 4
+        assert len(cosign_signs) == 4
+        assert len(sign_verifies) == 4
+        for args in docker_builds:
+            dockerfile = args[args.index("-f") + 1]
+            build_args = [args[i + 1] for i, token in enumerate(args) if token == "--build-arg"]
+            if dockerfile == "infra/docker/web.Dockerfile":
+                for name, expected_val in expected_values.items():
+                    assert f"{name}={expected_val}" in build_args
+            else:
+                assert not any(
+                    item.startswith(tuple(f"{name}=" for name in _PUBLIC_MAP_BUILD_VARS))
+                    for item in build_args
+                )
+    elif reuse_mode == "skip_build":
+        assert docker_builds == []
+        assert cosign_signs == []
+        assert len(sign_verifies) == 4
+    else:
+        assert docker_builds == []
+        assert cosign_signs == []
+        assert sign_verifies == []
+
+
 def test_worker_and_scheduler_images_use_bounded_job_entrypoint() -> None:
     worker = (ROOT / "infra/docker/worker.Dockerfile").read_text(encoding="utf-8")
     scheduler = (ROOT / "infra/docker/scheduler.Dockerfile").read_text(encoding="utf-8")

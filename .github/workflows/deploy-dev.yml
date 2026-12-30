@@ -469,6 +469,13 @@ jobs:
       # one non-secret runtime fact the sources-off handoff records, so it is
       # still resolved here from the `<environment>-build` twin.
       ODP_CLOUD_RUN_VPC_EGRESS: ${{ vars.ODP_CLOUD_RUN_VPC_EGRESS }}
+      # Public Next.js map/geocoder build-time config from `<environment>-build`.
+      # Unset values stay empty (no fallback or hardcoded provider) so the Web
+      # bundle preserves its existing fail-closed refusal until configured.
+      NEXT_PUBLIC_ODP_MAP_TILE_URL: ${{ vars.NEXT_PUBLIC_ODP_MAP_TILE_URL }}
+      NEXT_PUBLIC_ODP_GEOCODER_URL: ${{ vars.NEXT_PUBLIC_ODP_GEOCODER_URL }}
+      NEXT_PUBLIC_ODP_MAP_ATTRIBUTION: ${{ vars.NEXT_PUBLIC_ODP_MAP_ATTRIBUTION }}
+      NEXT_PUBLIC_ODP_MAP_TERMS_URL: ${{ vars.NEXT_PUBLIC_ODP_MAP_TERMS_URL }}
       ODAY_RELEASE_SHA: ${{ inputs.release_sha }}
       IMAGE_TAG: release-${{ inputs.release_sha }}
       # `generate_sbom.py` writes here by default; it is the CycloneDX document
@@ -838,6 +845,7 @@ jobs:
               local name="$1"
               local tagged="$2"
               local dockerfile="$3"
+              shift 3
               echo "Building immutable ${name} image..."
               # A single-platform manifest, not an OCI index: Cloud Run records
               # the platform manifest digest on revisions and executions, so an
@@ -848,6 +856,7 @@ jobs:
                 --provenance=false \
                 --label "org.opencontainers.image.revision=${ODAY_RELEASE_SHA}" \
                 --label "com.oday-plus.data-binding=live" \
+                "$@" \
                 -t "${tagged}" \
                 -f "${dockerfile}" \
                 .
@@ -867,7 +876,11 @@ jobs:
             build_publish_sign_attest api "${API_TAGGED}" infra/docker/api.Dockerfile
             build_publish_sign_attest worker "${WORKER_TAGGED}" infra/docker/worker.Dockerfile
             build_publish_sign_attest scheduler "${SCHEDULER_TAGGED}" infra/docker/scheduler.Dockerfile
-            build_publish_sign_attest web "${WEB_TAGGED}" infra/docker/web.Dockerfile
+            build_publish_sign_attest web "${WEB_TAGGED}" infra/docker/web.Dockerfile \
+              --build-arg "NEXT_PUBLIC_ODP_MAP_TILE_URL=${NEXT_PUBLIC_ODP_MAP_TILE_URL:-}" \
+              --build-arg "NEXT_PUBLIC_ODP_GEOCODER_URL=${NEXT_PUBLIC_ODP_GEOCODER_URL:-}" \
+              --build-arg "NEXT_PUBLIC_ODP_MAP_ATTRIBUTION=${NEXT_PUBLIC_ODP_MAP_ATTRIBUTION:-}" \
+              --build-arg "NEXT_PUBLIC_ODP_MAP_TERMS_URL=${NEXT_PUBLIC_ODP_MAP_TERMS_URL:-}"
           else
             # A lost step output expands to empty, which is not "no tags exist".
             echo "Error: release image tag lookup handed over neither an absent nor a complete tag set; refusing to build." >&2
