@@ -853,8 +853,11 @@ export function OperatorConsole({
           // Chromium before 154 rejects a body read cut off by this timeout
           // with AbortError instead of TimeoutError; report the signal's own
           // timeout reason so the failure is classified (and retried) as one.
-          if (error instanceof Error && error.name === "AbortError" && signal.aborted) {
-            throw signal.reason instanceof Error ? signal.reason : error;
+          // A session recheck carries that same cause inside its own wrapper.
+          const cause = error instanceof SessionCheckFailure ? error.reason : error;
+          if (cause instanceof Error && cause.name === "AbortError" && signal.aborted && signal.reason instanceof Error) {
+            throw error instanceof SessionCheckFailure
+              ? new SessionCheckFailure(signal.reason, error.httpStatus) : signal.reason;
           }
           throw error;
         }

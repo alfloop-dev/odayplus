@@ -1384,6 +1384,92 @@ describe("authenticated bootstrap session recheck retry", () => {
     },
   );
 
+  /** Attempt signals that have already timed out, as after a 20s body stall. */
+  const stubTimedOutAttemptSignals = () => vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+    const controller = new AbortController();
+    controller.abort(new DOMException("signal timed out", "TimeoutError"));
+    return controller.signal;
+  });
+  /** The session answered 200, then its body read was cut off with AbortError. */
+  const interruptedSession200 = (actor: string) => {
+    const response = validSessionResponse(actor);
+    response.json = () => Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+    return response;
+  };
+  const interruptedBodyCases = authModes.flatMap(([modeLabel, productionMode, productMode]) =>
+    ([2, 3] as const).map((probeIndex) => ({ modeLabel, productionMode, productMode, probeIndex })),
+  );
+
+  it.each(interruptedBodyCases)(
+    "retries and recovers in $modeLabel when the timeout aborts the body of session probe $probeIndex (Chromium < 154)",
+    async ({ productionMode, productMode, probeIndex }) => {
+      stubAuthMode(productionMode, productMode);
+      stubTimedOutAttemptSignals();
+      let sessionProbes = 0;
+      const state = mount({
+        sessionRead: (actor) => {
+          sessionProbes += 1;
+          return sessionProbes === probeIndex ? interruptedSession200(actor) : validSessionResponse(actor);
+        },
+      });
+      await screen.findByText("Account A current row");
+      await waitFor(() => expect(document.querySelector('[data-data-status="ready"]')).toBeVisible());
+      expect(screen.queryByTestId("operator-data-unavailable")).not.toBeInTheDocument();
+      expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
+      expect(bootstrapCalls(state.fetch)).toHaveLength(2);
+    },
+  );
+
+  it.each(interruptedBodyCases)(
+    "does not retry in $modeLabel when the body of session probe $probeIndex aborts before the timeout",
+    async ({ productionMode, productMode, probeIndex }) => {
+      stubAuthMode(productionMode, productMode);
+      let sessionProbes = 0;
+      const state = mount({
+        sessionRead: (actor) => {
+          sessionProbes += 1;
+          return sessionProbes === probeIndex ? interruptedSession200(actor) : validSessionResponse(actor);
+        },
+      });
+      await waitFor(() => {
+        const gate = screen.getByTestId("operator-data-unavailable");
+        expect(gate).toHaveAttribute("data-status", "error");
+        expect(gate).toHaveAttribute("data-failure-kind", "unknown");
+      });
+      expect(bootstrapCalls(state.fetch)).toHaveLength(1);
+      expect(sessionProbes).toBe(probeIndex);
+      expect(screen.queryByText("Account A current row")).not.toBeInTheDocument();
+      expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
+    },
+  );
+
+  // Anonymous load order: probes 1-2 precede the first bootstrap request.
+  it.each([3, 4])("does not retry in anonymous POC when the timeout aborts session probe %i", async (probeIndex) => {
+    stubAuthMode("false", "poc");
+    stubTimedOutAttemptSignals();
+    const fixture = envelope("ops-lead", "Explicit fixture"); fixture.meta.source = "fixture";
+    let sessionProbes = 0;
+    const state = mount({
+      role: "ops-lead",
+      firstBootstrap: json(fixture),
+      sessionRead: () => {
+        sessionProbes += 1;
+        return sessionProbes === probeIndex
+          ? Promise.reject(new DOMException("The operation was aborted.", "AbortError"))
+          : json({ detail: "anonymous" }, 401);
+      },
+    });
+    await waitFor(() => {
+      const gate = screen.getByTestId("operator-data-unavailable");
+      expect(gate).toHaveAttribute("data-status", "error");
+      expect(gate).toHaveAttribute("data-failure-kind", "timeout");
+    });
+    expect(bootstrapCalls(state.fetch)).toHaveLength(1);
+    expect(sessionProbes).toBe(probeIndex);
+    expect(screen.queryByText("Explicit fixture current row")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
+  });
+
   it.each(authModes)(
     "exhausts retries and fails closed with network error in %s on persistent TypeError during session recheck",
     async (_modeLabel, productionMode, productMode) => {
