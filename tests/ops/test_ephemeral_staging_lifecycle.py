@@ -11,6 +11,7 @@ import unittest
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -5187,6 +5188,36 @@ def _staging_web_origin(fx: Any, outputs: Mapping[str, Any]) -> Any:
         yield
 
 
+def _staging_cloud_run_description(
+    outputs: Mapping[str, Any], *, bootstrap_expires_at: datetime | None = None
+) -> Any:
+    """A ``_live_cloud_run_description`` double serving release images and bootstrap expiry."""
+
+    from product_ops.deployment import staging_lifecycle as lifecycle
+
+    def describe(kind: str, name: str, **_kwargs: Any) -> dict[str, Any]:
+        image = outputs[
+            "staging_api_image" if "api" in name
+            else "staging_web_image" if "web" in name
+            else "staging_worker_image"
+        ]
+        container_spec: dict[str, Any] = {"image": image}
+        if name == outputs["staging_admin_bootstrap_job_name"]:
+            container_spec["env"] = [
+                {
+                    "name": "ODP_IDENTITY_BOOTSTRAP_EXPIRES_AT",
+                    "value": lifecycle.format_timestamp(
+                        bootstrap_expires_at if bootstrap_expires_at is not None
+                        else datetime.now(UTC) + timedelta(hours=24)
+                    ),
+                }
+            ]
+        container = {"containers": [container_spec], "vpcAccess": {"egress": "ALL_TRAFFIC"}}
+        return {"spec": {"template": container}, "template": {"template": container}}
+
+    return describe
+
+
 class StagingLiveE2EGateTests(unittest.TestCase):
     """ODP-CORE-OPS-STAGING-LIVE-GATE-001: staging verify runs the complete gate."""
 
@@ -6328,8 +6359,43 @@ class StagingLiveE2EGateTests(unittest.TestCase):
         )
 
 
+_WEB_CREDENTIAL_HEADERS = frozenset({
+    "authorization",
+    "cookie",
+    "x-operator-role",
+    "x-serverless-authorization",
+    "x-subject-id",
+    "x-tenant-id",
+})
+
+
+@dataclass(frozen=True)
+class _PublicWebCall:
+    """One request on the governed public Web origin; header names only, no values."""
+
+    stage: str
+    password_journey: bool
+    method: str
+    path: str
+    credential_headers: tuple[str, ...]
+    status: int
+    location: str = ""
+
+    def __str__(self) -> str:
+        return (
+            f"stage={self.stage} {self.method} {self.path} "
+            f"credential_headers={list(self.credential_headers)}"
+        )
+
+
 class _StagingReleaseEdge:
     """One release's private Cloud Run edge plus the API auth boundary.
+
+    Delegates HTTP(S) wire interception to the live gate fixture's shared
+    ``UrllibWireTransport`` and ``build_urllib_response`` so Python's real
+    ``OpenerDirector``, ``HTTPErrorProcessor``, and the gate's production
+    redirect handlers (``_NoRedirect``, ``_SameOriginRedirect``) process every
+    3xx/4xx/5xx response and ``urllib.request.urlopen`` is always intercepted.
 
     Mirrors what Terraform configures for the release: Cloud Run admits a
     caller only on an ID token for the service URL, read from
@@ -6342,12 +6408,78 @@ class _StagingReleaseEdge:
 
     PUBLIC_PATHS = frozenset({"/readiness", "/platform/health", "/platform/version"})
 
-    def __init__(self, app: Any, *, api_origin: str, web_origin: str, trusted_audience: str) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        base: Any,
+        api_origin: str,
+        web_origin: str,
+        trusted_audience: str,
+        public_web_origin: str = "",
+        admin_web: Any = None,
+        direct_web_routes: Mapping[str, Any] | None = None,
+        public_web_queues: Mapping[str, Sequence[Any]] | None = None,
+    ) -> None:
         self.app = app
+        self._base = base
         self.api_origin = api_origin.rstrip("/")
         self.web_origin = web_origin.rstrip("/")
         self.trusted_audience = trusted_audience
+        self.public_web_origin = public_web_origin.rstrip("/")
+        self.admin_web = admin_web
+        self.direct_web_routes = dict(direct_web_routes) if direct_web_routes is not None else None
+        self.public_web_queues = {
+            path: list(responses) for path, responses in (public_web_queues or {}).items()
+        }
+        self.wire = base.UrllibWireTransport(self._send)
+        self.current_stage: str = ""
+        # True only while the gate's real ``_check_dev_admin_session`` runs.
+        self.in_password_journey = False
+        self.password_journey_runs = 0
         self.protected_reads: list[tuple[str, str, str]] = []
+        self.direct_web_calls: list[tuple[str, bool, int, str]] = []
+        self.public_web_calls: list[_PublicWebCall] = []
+        self.unexpected_origin_calls: list[tuple[str, str]] = []
+
+    @contextmanager
+    def track_password_journey(self, gate: Any) -> Any:
+        """Mark the requests sent by the gate's real password journey, and only those.
+
+        The interval is the execution of ``_check_dev_admin_session`` itself, so
+        a request with a journey-looking path sent from anywhere else still
+        counts as a public login probe.
+        """
+
+        from unittest.mock import patch
+
+        real = gate._check_dev_admin_session
+
+        def tracked(**kwargs: Any) -> Any:
+            self.password_journey_runs += 1
+            self.in_password_journey = True
+            try:
+                return real(**kwargs)
+            finally:
+                self.in_password_journey = False
+
+        with patch.object(gate, "_check_dev_admin_session", tracked):
+            yield
+
+    def _record_public(
+        self, method: str, path: str, headers: Mapping[str, str], status: int, location: str = ""
+    ) -> None:
+        self.public_web_calls.append(
+            _PublicWebCall(
+                stage=self.current_stage,
+                password_journey=self.in_password_journey,
+                method=method,
+                path=path,
+                credential_headers=tuple(sorted(_WEB_CREDENTIAL_HEADERS & set(headers))),
+                status=status,
+                location=location,
+            )
+        )
 
     @staticmethod
     def token(audience: str) -> str:
@@ -6358,31 +6490,97 @@ class _StagingReleaseEdge:
         token = header.removeprefix("Bearer ")
         return token.removeprefix("id-token-aud:") if token.startswith("id-token-aud:") else ""
 
-    def open(self, request: Any, timeout: float = 0.0) -> Any:
-        import email.message
-        import io
-        import urllib.error
+    def _send(self, request: Any) -> Any:
         import urllib.parse
 
         parts = urllib.parse.urlsplit(request.full_url)
         origin = f"{parts.scheme}://{parts.netloc}"
         path = parts.path + (f"?{parts.query}" if parts.query else "")
         headers = {key.lower(): value for key, value in request.header_items()}
+        method = request.get_method().upper()
         transport = headers.get("x-serverless-authorization") or headers.get("authorization", "")
         application = headers.get("authorization", "")
+
+        if self.public_web_origin and origin == self.public_web_origin:
+            # Every request is recorded with its credential header names, never
+            # refused here: an exception inside a stage would be swallowed as a
+            # generic stage failure instead of naming the offending request.
+            if method == "GET" and path in self.public_web_queues:
+                queue = self.public_web_queues[path]
+                resp = queue.pop(0) if len(queue) > 1 else queue[0]
+                self._record_public(method, path, headers, resp.status, resp.location)
+                return self._base.build_urllib_response(request, resp)
+
+            body: Any = None
+            if request.data:
+                content_type = headers.get("content-type", "").split(";", 1)[0]
+                if content_type == "application/x-www-form-urlencoded":
+                    body = dict(
+                        urllib.parse.parse_qsl(request.data.decode("utf-8"), keep_blank_values=True)
+                    )
+                else:
+                    body = json.loads(request.data.decode("utf-8"))
+            resp = self.admin_web.request(
+                method,
+                path,
+                authenticated=False,
+                body=body,
+                headers=headers,
+                follow_redirects=False,
+            )
+            self._record_public(method, path, headers, resp.status, resp.location)
+            return self._base.build_urllib_response(request, resp)
+
+        if origin == self.web_origin and self.direct_web_routes is not None:
+            has_valid_transport = self._audience(headers.get("x-serverless-authorization", "")) == self.web_origin
+            if not has_valid_transport:
+                resp = type(
+                    "_R",
+                    (),
+                    {
+                        "status": 403,
+                        "payload": {"error": "cloud run invoker denied"},
+                        "location": "",
+                        "headers": {},
+                        "cookies": {},
+                    },
+                )()
+            elif path in self.direct_web_routes:
+                resp = self.direct_web_routes[path]
+            else:
+                raise AssertionError(f"unexpected direct web request: {method} {path}")
+            self.direct_web_calls.append(
+                (path, has_valid_transport, resp.status, getattr(resp, "location", "") or "")
+            )
+            return self._base.build_urllib_response(request, resp)
+
+        if origin not in {self.api_origin, self.web_origin}:
+            self.unexpected_origin_calls.append((method, request.full_url))
+            resp = type(
+                "_R",
+                (),
+                {
+                    "status": 403,
+                    "payload": {"error": "cloud run invoker denied"},
+                    "location": "",
+                    "headers": {},
+                    "cookies": {},
+                },
+            )()
+            return self._base.build_urllib_response(request, resp)
 
         status: int
         payload: Mapping[str, Any]
         location = ""
-        if origin not in {self.api_origin, self.web_origin} or self._audience(transport) != origin:
+        if self._audience(transport) != origin:
             status, payload = 403, {"error": "cloud run invoker denied"}
         elif origin == self.web_origin:
             status, payload = 200, {"status": "ok"}
         elif parts.path in self.PUBLIC_PATHS:
-            response = self.app.request(request.get_method(), path, authenticated=False)
+            response = self.app.request(method, path, authenticated=False)
             status, payload = response.status, response.payload
         elif not application:
-            response = self.app.request(request.get_method(), path, authenticated=False)
+            response = self.app.request(method, path, authenticated=False)
             status, payload, location = response.status, response.payload, response.location
         else:
             self.protected_reads.append(
@@ -6392,36 +6590,33 @@ class _StagingReleaseEdge:
                 status, payload = 401, {"detail": "audience_mismatch"}
             else:
                 body = json.loads(request.data.decode("utf-8")) if request.data else None
-                response = self.app.request(request.get_method(), path, authenticated=True, body=body)
+                response = self.app.request(method, path, authenticated=True, body=body)
                 status, payload, location = response.status, response.payload, response.location
 
-        message = email.message.Message()
-        if location:
-            message["location"] = location
-        raw = json.dumps(payload).encode("utf-8")
-        if status >= 400:
-            raise urllib.error.HTTPError(request.full_url, status, "error", message, io.BytesIO(raw))
-
-        class _Response(io.BytesIO):
-            def __init__(self) -> None:
-                super().__init__(raw)
-                self.status = status
-                self.headers = message
-
-        return _Response()
+        resp = type(
+            "_R",
+            (),
+            {
+                "status": status,
+                "payload": payload,
+                "location": location,
+                "headers": {},
+                "cookies": {},
+            },
+        )()
+        return self._base.build_urllib_response(request, resp)
 
 
-class StagingSmokeAudienceIntegrationTests(unittest.TestCase):
-    """Review P2: both the smoke stage and the live gate read protected API
-    paths, so both must send the release smoke bearer with the API transport
-    token apart, end to end through ``verify_ephemeral_staging``."""
+class _StagingLifecycleVerifyMixin:
+    """Shared staging lifecycle harness for ``verify_ephemeral_staging`` integration tests."""
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.fx = _load_gate_fixtures()
-
-    def setUp(self) -> None:
-        StagingLiveE2EGateTests.setUp(self)
+    fx: Any
+    outputs: dict[str, Any]
+    release_id: str
+    candidate_sha: str
+    manifest_digest: str
+    project_id: str
+    now: datetime
 
     def _app(self, profile: str = "core-ops", **overrides: Any) -> Any:
         base = self.fx.base
@@ -6436,18 +6631,30 @@ class StagingSmokeAudienceIntegrationTests(unittest.TestCase):
             **overrides,
         }))
 
-    def _edge(self, app: Any, *, trusted_audience: str = "") -> _StagingReleaseEdge:
+    def _edge(self, app: Any, *, trusted_audience: str = "", **edge_kwargs: Any) -> _StagingReleaseEdge:
         from product_ops.deployment.staging_lifecycle import staging_smoke_token_audience
 
         return _StagingReleaseEdge(
             app,
+            base=self.fx.base,
             api_origin=self.outputs["staging_api_uri"],
             web_origin=self.outputs["staging_web_uri"],
             trusted_audience=trusted_audience or staging_smoke_token_audience(self.release_id),
+            **edge_kwargs,
         )
 
-    def _executor(self, edge: _StagingReleaseEdge) -> Any:
-        """The real live executor; only gcloud and the network are doubles."""
+    @contextmanager
+    def _executor_scope(
+        self,
+        edge: _StagingReleaseEdge,
+        *,
+        cloud: _FakeStagingLoadBalancer | None = None,
+        patch_web_helpers: bool = True,
+        attach_admin_web: bool = False,
+        fresh_admin: bool = True,
+        bootstrap_expires_at: datetime | None = None,
+    ) -> Any:
+        """Per-execution LIFO scope owning one Web-origin, lifecycle, and urllib patch layer."""
 
         from contextlib import ExitStack
         from unittest.mock import patch
@@ -6455,93 +6662,130 @@ class StagingSmokeAudienceIntegrationTests(unittest.TestCase):
         from product_ops.deployment import staging_lifecycle as lifecycle
 
         outputs = self.outputs
+        describe = _staging_cloud_run_description(outputs, bootstrap_expires_at=bootstrap_expires_at)
+        gcloud_non_compute = _staging_gcloud(outputs, self.fx)
 
-        def describe(kind: str, name: str, **_kwargs: Any) -> dict[str, Any]:
-            image = outputs[
-                "staging_api_image" if "api" in name
-                else "staging_web_image" if "web" in name
-                else "staging_worker_image"
+        def gcloud(argv: Sequence[str], **kwargs: Any) -> str:
+            if cloud is not None and argv[0] == "compute":
+                return cloud(argv, **kwargs)
+            return gcloud_non_compute(argv, **kwargs)
+
+        with ExitStack() as stack:
+            stack.enter_context(_staging_web_origin(self.fx, outputs))
+            if attach_admin_web and edge.admin_web is None:
+                edge.admin_web = self.fx.AdminWeb(self.fx.web_routes(), is_fresh=fresh_admin)
+            patches: list[tuple[str, dict[str, Any]]] = [
+                ("_live_gcloud", {"side_effect": gcloud}),
+                ("_live_cloud_run_description", {"side_effect": describe}),
+                ("_live_identity_token", {"side_effect": lambda *, audience, **kw: edge.token(audience)}),
+                ("_live_gate_worker_driver", {"return_value": self.fx.base.FakeWorkerDriver(ok=True)}),
+                ("_live_gate_correlation_id", {"return_value": self.fx.base.CORRELATION_ID}),
+                ("STAGING_LIVE_E2E_POLL_INTERVAL_SECONDS", {"new": 0.001}),
             ]
-            container_spec: dict[str, Any] = {"image": image}
-            if name == outputs["staging_admin_bootstrap_job_name"]:
-                container_spec["env"] = [
-                    {
-                        "name": "ODP_IDENTITY_BOOTSTRAP_EXPIRES_AT",
-                        "value": lifecycle.format_timestamp(datetime.now(UTC) + timedelta(hours=24)),
-                    }
-                ]
-            container = {"containers": [container_spec], "vpcAccess": {"egress": "ALL_TRAFFIC"}}
-            return {"spec": {"template": container}, "template": {"template": container}}
+            if cloud is not None:
+                patches.extend([
+                    ("_live_resolved_addresses", {"return_value": [cloud.ADDRESS]}),
+                    ("STAGING_WEB_CUSTOM_DOMAIN_POLL_SECONDS", {"new": 0.0}),
+                    ("STAGING_WEB_CUSTOM_DOMAIN_DEADLINE_SECONDS", {"new": 0.0}),
+                ])
+            if patch_web_helpers:
+                real_clients = lifecycle._live_gate_clients
 
-        real_clients = lifecycle._live_gate_clients
+                def clients(config: Any, **kwargs: Any) -> Any:
+                    # The API client is the gate's real urllib client; only the Web
+                    # origin (the browser redirect check and the password journey)
+                    # keeps the gate's own double.
+                    api, _web = real_clients(config, **kwargs)
+                    return api, self.fx.AdminWeb(self.fx.web_routes(), is_fresh=True)
 
-        def clients(config: Any, **kwargs: Any) -> Any:
-            # The API client is the gate's real urllib client; only the Web
-            # origin (the browser redirect check and the password journey)
-            # keeps the gate's own double.
-            api, _web = real_clients(config, **kwargs)
-            return api, self.fx.AdminWeb(self.fx.web_routes(), is_fresh=True)
+                patches.extend([
+                    ("_live_gate_clients", {"side_effect": clients}),
+                    # Web is judged by the gate's own redirect rule, as in `clients`.
+                    ("_live_web_operator_requires_login", {"return_value": (True, "")}),
+                ])
+            for target, kwargs in patches:
+                stack.enter_context(patch.object(lifecycle, target, **kwargs))
+            stack.enter_context(edge.track_password_journey(lifecycle._live_e2e_gate()))
+            stack.enter_context(edge.wire.patch_urllib())
+            yield lifecycle.make_live_rehearsal_executor(
+                outputs,
+                project_id=self.project_id,
+                region=cloud.REGION if cloud is not None else "asia-east1",
+                operator_identity=outputs["staging_runtime_service_account"],
+            )
 
-        class _Opener:
-            def open(self, request: Any, timeout: float = 0.0) -> Any:
-                return edge.open(request, timeout)
-
-        stack = ExitStack()
-        stack.enter_context(_staging_web_origin(self.fx, outputs))
-        for target, kwargs in (
-            ("_live_gcloud", {"side_effect": _staging_gcloud(outputs, self.fx)}),
-            ("_live_cloud_run_description", {"side_effect": describe}),
-            ("_live_identity_token", {"side_effect": lambda *, audience, **kw: edge.token(audience)}),
-            ("_live_gate_clients", {"side_effect": clients}),
-            # Web is judged by the gate's own redirect rule, as in `clients`.
-            ("_live_web_operator_requires_login", {"return_value": (True, "")}),
-            ("_live_gate_worker_driver", {"return_value": self.fx.base.FakeWorkerDriver()}),
-            ("_live_gate_correlation_id", {"return_value": self.fx.base.CORRELATION_ID}),
-            ("STAGING_LIVE_E2E_POLL_INTERVAL_SECONDS", {"new": 0.001}),
-        ):
-            stack.enter_context(patch.object(lifecycle, target, **kwargs))
-        stack.enter_context(patch("urllib.request.urlopen", side_effect=edge.open))
-        stack.enter_context(patch("urllib.request.build_opener", return_value=_Opener()))
-        self.addCleanup(stack.close)
-        return lifecycle.make_live_rehearsal_executor(
-            outputs,
-            project_id=self.project_id,
-            region="asia-east1",
-            operator_identity=outputs["staging_runtime_service_account"],
-        )
-
-    def _verify(self, edge: _StagingReleaseEdge, profile: str = "core-ops") -> Any:
-        """Live verify with the smoke stage and the live gate both real."""
+    def _verify(
+        self,
+        edge: _StagingReleaseEdge,
+        profile: str = "core-ops",
+        *,
+        real_stages: Sequence[str] = ("api_web_authenticated_smoke", "live_e2e_gate"),
+        cloud: _FakeStagingLoadBalancer | None = None,
+        patch_web_helpers: bool = True,
+        attach_admin_web: bool = False,
+        fresh_admin: bool = True,
+        bootstrap_expires_at: datetime | None = None,
+        status_sink: dict[str, str] | None = None,
+    ) -> Any:
+        """Live verify with the selected stages running their real code paths."""
 
         from product_ops.deployment import staging_lifecycle as lifecycle
 
-        live = self._executor(edge)
-        real_stages = {"api_web_authenticated_smoke", "live_e2e_gate"}
+        real_stage_set = set(real_stages)
+        with self._executor_scope(
+            edge,
+            cloud=cloud,
+            patch_web_helpers=patch_web_helpers,
+            attach_admin_web=attach_admin_web,
+            fresh_admin=fresh_admin,
+            bootstrap_expires_at=bootstrap_expires_at,
+        ) as live:
+            def executor(stage: str, context: Mapping[str, Any]) -> Mapping[str, Any]:
+                if stage not in real_stage_set:
+                    return {"success": True}
+                edge.current_stage = stage
+                try:
+                    return live(stage, context)
+                finally:
+                    edge.current_stage = ""
 
-        def executor(stage: str, context: Mapping[str, Any]) -> Mapping[str, Any]:
-            return live(stage, context) if stage in real_stages else {"success": True}
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            state_dir = Path(tmpdir)
-            EphemeralStagingVerificationAndHoldTests._seed_live_state(self, state_dir)
-            marker_path = lifecycle._lifecycle_state_path(self.release_id, state_dir)
-            seeded = json.loads(marker_path.read_text(encoding="utf-8"))
-            marker_path.write_text(json.dumps({**seeded, "outputs": self.outputs}), encoding="utf-8")
-            return lifecycle.verify_ephemeral_staging(
-                release_id=self.release_id,
-                candidate_sha=self.candidate_sha,
-                manifest_digest=self.manifest_digest,
-                project_id=self.project_id,
-                state_dir=state_dir,
-                operator_identity=self.outputs["staging_runtime_service_account"],
-                lifecycle_outputs=self.outputs,
-                stage_executor=executor,
-                now=self.now,
-                release_profile=profile,
-            )
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state_dir = Path(tmpdir)
+                EphemeralStagingVerificationAndHoldTests._seed_live_state(self, state_dir)  # type: ignore[arg-type]
+                marker_path = lifecycle._lifecycle_state_path(self.release_id, state_dir)
+                seeded = json.loads(marker_path.read_text(encoding="utf-8"))
+                marker_path.write_text(json.dumps({**seeded, "outputs": self.outputs}), encoding="utf-8")
+                receipt = lifecycle.verify_ephemeral_staging(
+                    release_id=self.release_id,
+                    candidate_sha=self.candidate_sha,
+                    manifest_digest=self.manifest_digest,
+                    project_id=self.project_id,
+                    state_dir=state_dir,
+                    operator_identity=self.outputs["staging_runtime_service_account"],
+                    lifecycle_outputs=self.outputs,
+                    stage_executor=executor,
+                    now=self.now,
+                    release_profile=profile,
+                )
+                if status_sink is not None:
+                    status_sink["status"] = json.loads(marker_path.read_text(encoding="utf-8"))["status"]
+                return receipt
 
     def _stage(self, receipt: Any, name: str) -> Mapping[str, Any]:
         return next(row for row in receipt.resources if row["stage"] == name)
+
+
+class StagingSmokeAudienceIntegrationTests(unittest.TestCase, _StagingLifecycleVerifyMixin):
+    """Review P2: both the smoke stage and the live gate read protected API
+    paths, so both must send the release smoke bearer with the API transport
+    token apart, end to end through ``verify_ephemeral_staging``."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fx = _load_gate_fixtures()
+
+    def setUp(self) -> None:
+        StagingLiveE2EGateTests.setUp(self)
 
     def test_both_stages_read_protected_paths_as_the_smoke_principal(self) -> None:
         from product_ops.deployment.staging_lifecycle import staging_smoke_token_audience
@@ -6572,7 +6816,8 @@ class StagingSmokeAudienceIntegrationTests(unittest.TestCase):
             "GET /api/v1/learninghub/models": base.response(status, models),
         }))
 
-        result = self._executor(edge)("api_web_authenticated_smoke", {"release_profile": "full"})
+        with self._executor_scope(edge) as live:
+            result = live("api_web_authenticated_smoke", {"release_profile": "full"})
 
         self.assertTrue(result["success"])
         self.assertIn("models:registry", result["release_profile"]["model_checks"])
@@ -6605,9 +6850,7 @@ class StagingSmokeAudienceIntegrationTests(unittest.TestCase):
         }))
         api = self.outputs["staging_api_uri"]
         url = api + "/api/v1/learninghub/models"
-        from unittest.mock import patch
-
-        with patch("urllib.request.urlopen", side_effect=edge.open):
+        with edge.wire.patch_urllib():
             refused = _live_http_get(url, edge.token(api))
             served = _live_http_get(
                 url,
@@ -8115,6 +8358,626 @@ class StagingWebCustomDomainStageTests(unittest.TestCase):
         gate = next(row for row in receipt.resources if row["stage"] == "live_e2e_gate")
         self.assertFalse(gate["success"])
         self.assertIn("before signing in", gate["details"])
+
+
+class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecycleVerifyMixin):
+    """DEV-FIX-EE3D05FD80DCDF99: isolate direct 307 + public preflight pass vs formal gate failure."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fx = _load_gate_fixtures()
+
+    def setUp(self) -> None:
+        StagingLiveE2EGateTests.setUp(self)
+
+    def _run_verify(
+        self,
+        *,
+        gate_operator_responses: Sequence[Any],
+        gate_login_responses: Sequence[Any] = (),
+        formal_gate_mutation: Any = None,
+        fresh_admin: bool = True,
+        bootstrap_expires_at: datetime | None = None,
+    ) -> tuple[Any, str, _StagingReleaseEdge]:
+        import urllib.request
+        from unittest.mock import patch
+
+        from product_ops.deployment import staging_lifecycle as lifecycle
+
+        base = self.fx.base
+        outputs = self.outputs
+        public_origin = lifecycle.STAGING_WEB_PUBLIC_ORIGIN
+        direct_web_origin = outputs["staging_web_uri"].rstrip("/")
+        app = self._app()
+        cloud = _FakeStagingLoadBalancer(
+            neg_services={outputs["staging_web_network_endpoint_group"]: outputs["staging_web_service_name"]}
+        )
+        preflight_operator = base.response(307, location=f"{public_origin}{base.LOGIN_LANDING}")
+        preflight_login = base.response(200)
+        direct_web_routes = {
+            "/operator": base.response(307, location=f"{direct_web_origin}{base.LOGIN_LANDING}"),
+            base.LOGIN_LANDING: base.response(200, {"status": "ok"}),
+        }
+        public_web_queues: dict[str, list[Any]] = {
+            "/operator": [preflight_operator, *gate_operator_responses],
+            base.LOGIN_LANDING: [preflight_login, *gate_login_responses],
+            "/login": [base.response(200)],
+        }
+
+        edge = self._edge(
+            app,
+            public_web_origin=public_origin,
+            direct_web_routes=direct_web_routes,
+            public_web_queues=public_web_queues,
+        )
+        orig_web_url = self.fx.base.WEB_URL
+        orig_username = self.fx.USERNAME
+        orig_urlopen = urllib.request.urlopen
+        orig_build_opener = urllib.request.build_opener
+        orig_opener = urllib.request._opener
+        orig_gcloud = lifecycle._live_gcloud
+        status_sink: dict[str, str] = {}
+        gate = lifecycle._live_e2e_gate()
+        real_check_web_login = gate._check_web_login
+        real_password_journey = gate._check_dev_admin_session
+
+        def check_web_login(*, http: Any, web_url: str, checks: Any) -> None:
+            # The direct-service smoke and the public preflight share this very
+            # function, so a mutation is applied in the formal gate stage only.
+            if formal_gate_mutation is None or edge.current_stage != "live_e2e_gate":
+                real_check_web_login(http=http, web_url=web_url, checks=checks)
+            else:
+                formal_gate_mutation(real_check_web_login, http=http, web_url=web_url, checks=checks)
+
+        try:
+            with patch.object(gate, "_check_web_login", check_web_login):
+                receipt = self._verify(
+                    edge,
+                    real_stages=("api_web_authenticated_smoke", "web_custom_domain", "live_e2e_gate"),
+                    cloud=cloud,
+                    patch_web_helpers=False,
+                    attach_admin_web=True,
+                    fresh_admin=fresh_admin,
+                    bootstrap_expires_at=bootstrap_expires_at,
+                    status_sink=status_sink,
+                )
+        finally:
+            self.assertEqual(self.fx.base.WEB_URL, orig_web_url)
+            self.assertEqual(self.fx.USERNAME, orig_username)
+            self.assertIs(urllib.request.urlopen, orig_urlopen)
+            self.assertIs(urllib.request.build_opener, orig_build_opener)
+            self.assertIs(urllib.request._opener, orig_opener)
+            self.assertIs(lifecycle._live_gcloud, orig_gcloud)
+            self.assertIs(gate._check_web_login, real_check_web_login)
+            self.assertIs(gate._check_dev_admin_session, real_password_journey)
+        return receipt, status_sink["status"], edge
+
+    def _assert_web_probe_exchanges(
+        self,
+        edge: _StagingReleaseEdge,
+        *,
+        expected_public_probes: Sequence[tuple[str, str, str, int, str]],
+    ) -> None:
+        base = self.fx.base
+        direct_origin = self.outputs["staging_web_uri"].rstrip("/")
+
+        self.assertEqual(edge.unexpected_origin_calls, [])
+        self.assertEqual(
+            edge.direct_web_calls,
+            [
+                ("/operator", True, 307, f"{direct_origin}{base.LOGIN_LANDING}"),
+                (base.LOGIN_LANDING, True, 200, ""),
+            ],
+        )
+        # Everything the gate's real password journey did not send is a public
+        # login probe, whatever its path and whether or not it carries Cookie.
+        probes = [call for call in edge.public_web_calls if not call.password_journey]
+        for call in probes:
+            self.assertEqual(call.credential_headers, (), f"public login probe sent credentials: {call}")
+        for call in probes[len(expected_public_probes):]:
+            self.fail(f"unexpected extra public login probe: {call}")
+        self.assertEqual(
+            [(call.stage, call.method, call.path, call.status, call.location) for call in probes],
+            list(expected_public_probes),
+        )
+        journey = [call for call in edge.public_web_calls if call.password_journey]
+        self.assertEqual(edge.password_journey_runs, 1)
+        self.assertTrue(journey)
+        self.assertEqual({call.stage for call in journey}, {"live_e2e_gate"})
+        # Probes first, then the journey as one unbroken run.
+        self.assertEqual([*probes, *journey], edge.public_web_calls)
+        for call in journey:
+            self.assertFalse(
+                {"authorization", "x-serverless-authorization"} & set(call.credential_headers),
+                f"password journey sent an API credential: {call}",
+            )
+
+    def _assert_deidentified_live_gate_receipt(
+        self,
+        receipt: Any,
+        gate_stage: Mapping[str, Any],
+        *,
+        forbidden_literals: Sequence[str] = (),
+        bootstrap_execution: str = "succeeded",
+    ) -> None:
+        self.assertEqual(set(gate_stage["proof"].keys()), {"status", "admin_bootstrap", "live_e2e_gate"})
+        self.assertEqual(
+            gate_stage["proof"]["admin_bootstrap"],
+            {
+                "job": self.outputs["staging_admin_bootstrap_job_name"],
+                "execution": bootstrap_execution,
+            },
+        )
+        proof = gate_stage["proof"]["live_e2e_gate"]
+        self.assertEqual(
+            set(proof.keys()),
+            {
+                "ok",
+                "release_profile",
+                "checks",
+                "blocking_dependencies",
+                "full_acceptance_status",
+                "secret_values_redacted",
+            },
+        )
+        self.assertTrue(proof["secret_values_redacted"])
+        self.assertEqual(
+            set(proof["release_profile"].keys()),
+            {"name", "model_readiness_claimed", "full_product_acceptance_claimed"},
+        )
+        for check in proof["checks"]:
+            self.assertEqual(set(check.keys()), {"name", "ok"})
+        self.assertTrue(receipt.metadata["secret_values_redacted"])
+        serialized = json.dumps(receipt.to_dict())
+        for secret in (
+            "id-token-aud:",
+            self.fx.PASSWORD,
+            self.fx.INITIAL_PASSWORD,
+            self.fx.SESSION_VALUE,
+            self.fx.FRESH_SESSION_VALUE,
+            self.fx.ADMIN_ACCOUNT_ID,
+            self.outputs["staging_admin_account"]["username"],
+            *forbidden_literals,
+        ):
+            self.assertNotIn(secret, serialized)
+
+    def test_direct_307_and_public_preflight_pass_but_formal_gate_502_fails_and_blocks_verified(self) -> None:
+        from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
+
+        base = self.fx.base
+        preflight_login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
+        receipt, marker_status, edge = self._run_verify(
+            gate_operator_responses=[
+                base.response(502),
+                base.response(307, location=preflight_login_url),
+            ],
+            gate_login_responses=[base.response(200)],
+        )
+
+        self.assertEqual(self._stage(receipt, "api_web_authenticated_smoke")["status"], "passed")
+        self._assert_web_probe_exchanges(
+            edge,
+            expected_public_probes=[
+                ("web_custom_domain", "GET", "/operator", 307, preflight_login_url),
+                ("web_custom_domain", "GET", base.LOGIN_LANDING, 200, ""),
+                ("live_e2e_gate", "GET", "/operator", 502, ""),
+            ],
+        )
+        domain_stage = self._stage(receipt, "web_custom_domain")
+        self.assertEqual(domain_stage["status"], "passed")
+        self.assertEqual(domain_stage["proof"]["custom_domain"]["host"], "console-staging.oday-plus.com.tw")
+
+        gate_stage = self._stage(receipt, "live_e2e_gate")
+        self.assertFalse(gate_stage["success"])
+        self.assertEqual(gate_stage["status"], "failed")
+        proof = gate_stage["proof"]["live_e2e_gate"]
+        self.assertFalse(proof["ok"])
+        self.assertIn({"name": "auth:web_operator_requires_login", "ok": False}, proof["checks"])
+        self.assertIn("auth", proof["blocking_dependencies"])
+        self.assertEqual(proof["full_acceptance_status"], "NOT_ADMITTED")
+        self.assertFalse(proof["release_profile"]["full_product_acceptance_claimed"])
+
+        self.assertFalse(receipt.success)
+        self.assertTrue(receipt.remediation_required)
+        self.assertEqual(marker_status, "verification_failed")
+        self.assertNotEqual(marker_status, "verified")
+        self.assertTrue(
+            any("operator status=502 (expected redirect to /login)" in err for err in receipt.errors),
+            receipt.errors,
+        )
+        self._assert_deidentified_live_gate_receipt(receipt, gate_stage)
+
+    def test_public_origin_307_same_origin_login_200_passes_and_verifies_release(self) -> None:
+        from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
+
+        base = self.fx.base
+        login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
+        receipt, marker_status, edge = self._run_verify(
+            gate_operator_responses=[base.response(307, location=login_url)],
+            gate_login_responses=[base.response(200)],
+        )
+
+        self.assertTrue(receipt.success, receipt.errors)
+        self.assertFalse(receipt.remediation_required)
+        self.assertEqual(marker_status, "verified")
+        self._assert_web_probe_exchanges(
+            edge,
+            expected_public_probes=[
+                ("web_custom_domain", "GET", "/operator", 307, login_url),
+                ("web_custom_domain", "GET", base.LOGIN_LANDING, 200, ""),
+                ("live_e2e_gate", "GET", "/operator", 307, login_url),
+                ("live_e2e_gate", "GET", base.LOGIN_LANDING, 200, ""),
+            ],
+        )
+        journey_calls = {
+            (call.method, call.path) for call in edge.public_web_calls if call.password_journey
+        }
+        for expected_journey_call in (
+            ("POST", "/login"),
+            ("GET", "/auth/session"),
+            ("GET", "/operator?view=admin"),
+            ("POST", "/auth/logout"),
+        ):
+            self.assertIn(expected_journey_call, journey_calls)
+        for stage_name in ("api_web_authenticated_smoke", "web_custom_domain", "live_e2e_gate"):
+            self.assertEqual(self._stage(receipt, stage_name)["status"], "passed")
+        gate_stage = self._stage(receipt, "live_e2e_gate")
+        proof = gate_stage["proof"]["live_e2e_gate"]
+        self.assertTrue(proof["ok"])
+        self.assertEqual(proof["blocking_dependencies"], [])
+        self.assertIn({"name": "auth:web_operator_requires_login", "ok": True}, proof["checks"])
+        self._assert_deidentified_live_gate_receipt(receipt, gate_stage)
+
+    def test_actual_receipt_bootstrap_window_and_account_redaction(self) -> None:
+        from unittest.mock import patch
+
+        from product_ops.deployment import staging_lifecycle as lifecycle
+
+        expiry = self.now + timedelta(hours=72)
+        login_url = f"{lifecycle.STAGING_WEB_PUBLIC_ORIGIN}{self.fx.base.LOGIN_LANDING}"
+        for offset, execution in (
+            (-1, "succeeded"),
+            (0, "skipped_bootstrap_window_expired"),
+            (1, "skipped_bootstrap_window_expired"),
+        ):
+            with self.subTest(seconds_after_expiry=offset):
+                gate_now = expiry + timedelta(seconds=offset)
+
+                class _FrozenDatetime(datetime):
+                    instant = gate_now
+
+                    @classmethod
+                    def now(cls, tz: Any = None) -> datetime:
+                        return cls.instant if tz is None else cls.instant.astimezone(tz)
+
+                with patch.object(lifecycle, "datetime", _FrozenDatetime):
+                    receipt, marker_status, edge = self._run_verify(
+                        gate_operator_responses=[self.fx.base.response(307, location=login_url)],
+                        gate_login_responses=[self.fx.base.response(200)],
+                        fresh_admin=offset < 0,
+                        bootstrap_expires_at=expiry,
+                    )
+                self.assertTrue(receipt.success, receipt.errors)
+                self.assertEqual(marker_status, "verified")
+                self._assert_web_probe_exchanges(
+                    edge,
+                    expected_public_probes=[
+                        ("web_custom_domain", "GET", "/operator", 307, login_url),
+                        ("web_custom_domain", "GET", self.fx.base.LOGIN_LANDING, 200, ""),
+                        ("live_e2e_gate", "GET", "/operator", 307, login_url),
+                        ("live_e2e_gate", "GET", self.fx.base.LOGIN_LANDING, 200, ""),
+                    ],
+                )
+                self._assert_deidentified_live_gate_receipt(
+                    receipt,
+                    self._stage(receipt, "live_e2e_gate"),
+                    bootstrap_execution=execution,
+                )
+
+    def test_public_origin_307_valid_redirect_but_failed_login_landing_blocks_verified(self) -> None:
+        from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
+
+        base = self.fx.base
+        login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
+        cases = (
+            ("502", 502, [base.response(502)], ""),
+            ("503", 503, [base.response(503)], ""),
+            (
+                "307_loop",
+                307,
+                [base.response(307, location=login_url), base.response(200)],
+                login_url,
+            ),
+            (
+                "307_to_login",
+                307,
+                [base.response(307, location=f"{STAGING_WEB_PUBLIC_ORIGIN}/login")],
+                f"{STAGING_WEB_PUBLIC_ORIGIN}/login",
+            ),
+        )
+        for label, landing_status, gate_login_responses, landing_location in cases:
+            with self.subTest(case=label):
+                receipt, marker_status, edge = self._run_verify(
+                    gate_operator_responses=[base.response(307, location=login_url)],
+                    gate_login_responses=gate_login_responses,
+                )
+                self._assert_web_probe_exchanges(
+                    edge,
+                    expected_public_probes=[
+                        ("web_custom_domain", "GET", "/operator", 307, login_url),
+                        ("web_custom_domain", "GET", base.LOGIN_LANDING, 200, ""),
+                        ("live_e2e_gate", "GET", "/operator", 307, login_url),
+                        ("live_e2e_gate", "GET", base.LOGIN_LANDING, landing_status, landing_location),
+                    ],
+                )
+                self.assertFalse(receipt.success)
+                self.assertEqual(marker_status, "verification_failed")
+                gate_stage = self._stage(receipt, "live_e2e_gate")
+                proof = gate_stage["proof"]["live_e2e_gate"]
+                self.assertIn({"name": "auth:web_operator_requires_login", "ok": False}, proof["checks"])
+                self.assertIn("auth", proof["blocking_dependencies"])
+                self.assertTrue(
+                    any(
+                        f"operator status=307 login=status={landing_status} (expected 200)" in err
+                        for err in receipt.errors
+                    ),
+                    receipt.errors,
+                )
+                self._assert_deidentified_live_gate_receipt(receipt, gate_stage)
+
+    def test_public_origin_307_origin_mismatch_or_bad_return_to_blocks_without_following_or_leaking(
+        self,
+    ) -> None:
+        from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
+
+        base = self.fx.base
+        preflight_login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
+        cases = (
+            (
+                "direct_cloud_run_origin",
+                f"{self.outputs['staging_web_uri']}/login?returnTo=%2Foperator&leak=direct-secret",
+                "cross_origin",
+            ),
+            (
+                "external_origin",
+                "https://external.example.net/login?returnTo=%2Foperator&leak=ext-secret",
+                "cross_origin",
+            ),
+            (
+                "wrong_returnTo",
+                f"{STAGING_WEB_PUBLIC_ORIGIN}/login?returnTo=%2Fadmin&leak=rt-secret",
+                "wrong_returnTo",
+            ),
+            (
+                "wrong_login_path",
+                f"{STAGING_WEB_PUBLIC_ORIGIN}/signin?returnTo=%2Foperator&leak=path-secret",
+                "wrong_login_path",
+            ),
+        )
+        forbidden = ("direct-secret", "ext-secret", "rt-secret", "path-secret", "external.example.net")
+        for label, location, expected_reason in cases:
+            with self.subTest(case=label):
+                receipt, marker_status, edge = self._run_verify(
+                    gate_operator_responses=[base.response(307, location=location)],
+                    gate_login_responses=[base.response(200)],
+                )
+                self._assert_web_probe_exchanges(
+                    edge,
+                    expected_public_probes=[
+                        ("web_custom_domain", "GET", "/operator", 307, preflight_login_url),
+                        ("web_custom_domain", "GET", base.LOGIN_LANDING, 200, ""),
+                        ("live_e2e_gate", "GET", "/operator", 307, location),
+                    ],
+                )
+                self.assertFalse(receipt.success)
+                self.assertEqual(marker_status, "verification_failed")
+                gate_stage = self._stage(receipt, "live_e2e_gate")
+                proof = gate_stage["proof"]["live_e2e_gate"]
+                self.assertIn({"name": "auth:web_operator_requires_login", "ok": False}, proof["checks"])
+                self.assertIn("auth", proof["blocking_dependencies"])
+                self.assertTrue(
+                    any(
+                        f"operator status=307 redirect={expected_reason}" in err
+                        for err in receipt.errors
+                    ),
+                    receipt.errors,
+                )
+                self._assert_deidentified_live_gate_receipt(
+                    receipt, gate_stage, forbidden_literals=forbidden
+                )
+
+    def test_executor_scope_restores_single_layer_patches_in_lifo_and_enforces_real_no_redirect(
+        self,
+    ) -> None:
+        import urllib.request
+        from unittest.mock import patch
+
+        from product_ops.deployment import staging_lifecycle as lifecycle
+        from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
+
+        base = self.fx.base
+        orig_web_url = self.fx.base.WEB_URL
+        orig_username = self.fx.USERNAME
+        orig_urlopen = urllib.request.urlopen
+        orig_build_opener = urllib.request.build_opener
+        orig_gcloud = lifecycle._live_gcloud
+
+        class _SentinelOpener:
+            def open(self, *_args: Any, **_kwargs: Any) -> Any:
+                raise AssertionError("cached global _opener must never be called")
+
+        login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
+        for opener_mode, sentinel in (("populated", _SentinelOpener()), ("empty", None)):
+            with self.subTest(opener_mode=opener_mode):
+                with patch.object(urllib.request, "_opener", sentinel):
+                    # Normal exit restores every patched object and preserves _opener identity.
+                    edge = self._edge(
+                        self._app(),
+                        public_web_origin=STAGING_WEB_PUBLIC_ORIGIN,
+                        public_web_queues={
+                            "/operator": [base.response(307, location=login_url)],
+                            base.LOGIN_LANDING: [base.response(200)],
+                        },
+                    )
+                    with self._executor_scope(edge, attach_admin_web=True):
+                        self.assertEqual(self.fx.base.WEB_URL, STAGING_WEB_PUBLIC_ORIGIN)
+                        self.assertEqual(self.fx.USERNAME, self.outputs["staging_admin_account"]["username"])
+                        self.assertIsNotNone(edge.admin_web)
+                        self.assertIsNot(urllib.request.urlopen, orig_urlopen)
+                        self.assertIsNot(urllib.request.build_opener, orig_build_opener)
+                        with urllib.request.urlopen(f"{STAGING_WEB_PUBLIC_ORIGIN}/operator", timeout=1.0) as resp:
+                            self.assertEqual(resp.status, 200)
+                        self.assertIs(urllib.request._opener, sentinel)
+                    self.assertEqual(self.fx.base.WEB_URL, orig_web_url)
+                    self.assertEqual(self.fx.USERNAME, orig_username)
+                    self.assertIs(urllib.request.urlopen, orig_urlopen)
+                    self.assertIs(urllib.request.build_opener, orig_build_opener)
+                    self.assertIs(urllib.request._opener, sentinel)
+                    self.assertIs(lifecycle._live_gcloud, orig_gcloud)
+
+                    # Exception exit restores every patched object in LIFO order too.
+                    edge_err = self._edge(
+                        self._app(),
+                        public_web_origin=STAGING_WEB_PUBLIC_ORIGIN,
+                        public_web_queues={
+                            "/operator": [base.response(307, location=login_url)],
+                            base.LOGIN_LANDING: [base.response(200)],
+                        },
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "boom"):
+                        with self._executor_scope(edge_err, attach_admin_web=True):
+                            self.assertEqual(self.fx.base.WEB_URL, STAGING_WEB_PUBLIC_ORIGIN)
+                            with urllib.request.urlopen(f"{STAGING_WEB_PUBLIC_ORIGIN}/operator", timeout=1.0) as resp:
+                                self.assertEqual(resp.status, 200)
+                            self.assertIs(urllib.request._opener, sentinel)
+                            raise RuntimeError("boom")
+                    self.assertEqual(self.fx.base.WEB_URL, orig_web_url)
+                    self.assertEqual(self.fx.USERNAME, orig_username)
+                    self.assertIs(urllib.request.urlopen, orig_urlopen)
+                    self.assertIs(urllib.request.build_opener, orig_build_opener)
+                    self.assertIs(urllib.request._opener, sentinel)
+                    self.assertIs(lifecycle._live_gcloud, orig_gcloud)
+
+        # End-to-end proof: replacing production _NoRedirect.redirect_request
+        # with urllib's default causes the real opener to follow 307 and fail.
+        no_redirect = lifecycle._live_e2e_gate()._NoRedirect
+        orig_redirect_request = no_redirect.redirect_request
+        with patch.object(
+            no_redirect,
+            "redirect_request",
+            urllib.request.HTTPRedirectHandler.redirect_request,
+        ):
+            receipt, marker_status, _edge = self._run_verify(
+                gate_operator_responses=[base.response(307, location=login_url)],
+                gate_login_responses=[base.response(200)],
+            )
+        self.assertIs(no_redirect.redirect_request, orig_redirect_request)
+        self.assertFalse(receipt.success)
+        self.assertEqual(marker_status, "verification_failed")
+        self.assertTrue(
+            any("operator status=200 (expected redirect to /login)" in err for err in receipt.errors),
+            receipt.errors,
+        )
+
+    def test_formal_gate_only_probe_mutations_are_named_by_stage_method_path_and_header(self) -> None:
+        from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
+
+        base = self.fx.base
+        login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
+        preflight_probes = [
+            ("web_custom_domain", "GET", "/operator", 307, login_url),
+            ("web_custom_domain", "GET", base.LOGIN_LANDING, 200, ""),
+        ]
+        expected = [
+            *preflight_probes,
+            ("live_e2e_gate", "GET", "/operator", 307, login_url),
+            ("live_e2e_gate", "GET", base.LOGIN_LANDING, 200, ""),
+        ]
+
+        def extra_request(path: str, headers: Mapping[str, str]) -> Any:
+            def mutate(real: Any, *, http: Any, **kwargs: Any) -> None:
+                real(http=http, **kwargs)
+                http.request(
+                    "GET", path, authenticated=False, headers=headers, follow_redirects=False
+                )
+
+            return mutate
+
+        def credentials_on_original_probes(extra: Mapping[str, Any]) -> Any:
+            class _Credentialed:
+                def __init__(self, http: Any) -> None:
+                    self._http = http
+
+                def request(self, method: str, path: str, **kwargs: Any) -> Any:
+                    return self._http.request(method, path, **{**kwargs, **extra})
+
+            def mutate(real: Any, *, http: Any, **kwargs: Any) -> None:
+                real(http=_Credentialed(http), **kwargs)
+
+            return mutate
+
+        cookie = {"cookie": f"{self.fx.SESSION_COOKIE}={self.fx.SESSION_VALUE}"}
+        credentialed = "public login probe sent credentials: stage=live_e2e_gate GET "
+        unexpected = "unexpected extra public login probe: stage=live_e2e_gate GET "
+        cases = (
+            (
+                "extra_session_read_with_cookie",
+                extra_request("/auth/session", cookie),
+                f"{credentialed}/auth/session credential_headers=['cookie']",
+            ),
+            (
+                "extra_anonymous_session_read",
+                extra_request("/auth/session", {}),
+                f"{unexpected}/auth/session credential_headers=[]",
+            ),
+            (
+                "extra_anonymous_operator",
+                extra_request("/operator", {}),
+                f"{unexpected}/operator credential_headers=[]",
+            ),
+            (
+                "extra_operator_with_cookie",
+                extra_request("/operator", cookie),
+                f"{credentialed}/operator credential_headers=['cookie']",
+            ),
+            (
+                "original_probe_with_cookie",
+                credentials_on_original_probes({"headers": cookie}),
+                f"{credentialed}/operator credential_headers=['cookie']",
+            ),
+            (
+                "original_probe_with_app_identity",
+                credentials_on_original_probes({"authenticated": True}),
+                f"{credentialed}/operator credential_headers=['authorization', 'x-operator-role'",
+            ),
+            (
+                "original_probe_with_transport_identity",
+                credentials_on_original_probes(
+                    {"headers": {"x-serverless-authorization": "Bearer probe-leak"}}
+                ),
+                f"{credentialed}/operator credential_headers=['x-serverless-authorization']",
+            ),
+        )
+        for label, mutation, message in cases:
+            with self.subTest(case=label):
+                receipt, _status, edge = self._run_verify(
+                    gate_operator_responses=[base.response(307, location=login_url)],
+                    gate_login_responses=[base.response(200)],
+                    formal_gate_mutation=mutation,
+                )
+                # Both earlier stages passed untouched; only the formal gate moved.
+                for stage in ("api_web_authenticated_smoke", "web_custom_domain"):
+                    self.assertEqual(self._stage(receipt, stage)["status"], "passed")
+                before_gate = [c for c in edge.public_web_calls if c.stage != "live_e2e_gate"]
+                self.assertEqual(
+                    [(c.stage, c.method, c.path, c.status, c.location) for c in before_gate],
+                    preflight_probes,
+                )
+                self.assertEqual({c.credential_headers for c in before_gate}, {()})
+                with self.assertRaises(AssertionError) as caught:
+                    self._assert_web_probe_exchanges(edge, expected_public_probes=expected)
+                self.assertIn(message, str(caught.exception))
+                self.assertNotIn(self.fx.SESSION_VALUE, str(caught.exception))
 
 
 class StagingRecoveryPersistenceTests(unittest.TestCase):
