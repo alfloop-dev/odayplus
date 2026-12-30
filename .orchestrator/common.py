@@ -200,9 +200,9 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         try:
             for line in split_jsonl_lines(path.read_text(encoding="utf-8")):
-                line = line.strip()
-                if line:
-                    rows.append(json.loads(line))
+                row = parse_jsonl_line(line)
+                if row is not BLANK_JSONL_LINE:
+                    rows.append(row)
             return rows
         except json.JSONDecodeError as exc:
             last_error = exc
@@ -257,9 +257,18 @@ def split_jsonl_lines(raw_text: str) -> list[str]:
     return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
-def strip_jsonl_line(line: str) -> str:
-    """What a strict reader parses of one physical line: blanks around a record are no damage."""
-    return line.strip(" \t")
+BLANK_JSONL_LINE = object()
+
+
+def parse_jsonl_line(line: str) -> Any:
+    """The one JSON value that a physical line consists of, or `BLANK_JSONL_LINE`.
+
+    Every reader and the rotation ask here whether a line is a whole record.
+    JSON's own blanks around it are no damage; anything else beside it, such as
+    a second record after a bare CR, raises `json.JSONDecodeError`.
+    """
+    line = line.strip(" \t\r")
+    return json.loads(line) if line else BLANK_JSONL_LINE
 
 
 class JsonlHistory(NamedTuple):
@@ -315,6 +324,9 @@ def read_jsonl_lines(path: Path) -> list[str]:
     ]
 
 
+APPEND_ID_FIELD = "append_id"
+
+
 def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
     """Append one JSONL record, first ending a last line that has no LF.
 
@@ -325,11 +337,12 @@ def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
 
     Returns only once the record is in the log or in an archive of it. A
     release without this lock can truncate the log or move it away around the
-    write, so what counts is where the bytes are afterwards, and the record is
-    written again only if they are nowhere.
+    write, and another writer can then store an equal payload in the same
+    place. So each record carries an `append_id` of its own: only the bytes with
+    that id are this record, and it is written again only if they are nowhere.
     """
     ensure_parent(path)
-    record = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    record = (json.dumps({**payload, APPEND_ID_FIELD: uuid.uuid4().hex}, ensure_ascii=False) + "\n").encode("utf-8")
     while True:
         with locked_jsonl(path, "a+b") as handle:
             archives = _archives(path)
@@ -344,7 +357,7 @@ def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
             written = os.fstat(handle.fileno())
             if _has_name(path, written) and os.pread(handle.fileno(), len(record), start) == record:
                 return
-            if _older_release_archived(path, written, archives, start, record):
+            if _older_release_archived(path, written, archives, record):
                 return
         # After the log's own lock: rotations take the two in the opposite order.
         with _rotation_lock(path, fcntl.LOCK_SH):
@@ -353,13 +366,12 @@ def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _older_release_archived(
-    path: Path, written: os.stat_result, known: dict[Path, tuple[int, ...]], start: int, record: bytes,
+    path: Path, written: os.stat_result, known: dict[Path, tuple[int, ...]], record: bytes,
 ) -> bool:
     """Whether an older release that took the log during an append copied the new record into its archive.
 
-    An archive is a copy of the file from its first byte, so the record is at the offset where it
-    was written. An archive that already existed before the write was read before it as well, and
-    one of this release holds another file: its rotations wait for the lock that the append has.
+    An archive that already existed before the write was read before it as well, and one of
+    this release holds another file: its rotations wait for the lock that the append has.
     """
     for _ in range(OLDER_ROTATION_POLLS):
         if not _has_name(_older_rotation_path(path), written):
@@ -370,10 +382,8 @@ def _older_release_archived(
     for archive, version in _archives(path).items():
         if known.get(archive) != version and not OWN_ARCHIVE_NAME_RE.search(archive.name):
             try:
-                with gzip.open(archive, "rb") as stored:
-                    stored.seek(start)
-                    if stored.read(len(record)) == record:
-                        return True
+                if record in gzip.decompress(archive.read_bytes()):
+                    return True
             except EOFError as exc:
                 raise OSError(errno.EIO, "the archive of an older release is incomplete", str(archive)) from exc
     return False
@@ -1779,8 +1789,10 @@ def _rotate_locked_log(log_path: Path, old_handle: BinaryIO, stem: str, suffix: 
     if not data.endswith(b"\n"):
         last_line = data.rfind(b"\n") + 1
         try:
-            json.JSONDecoder().raw_decode(strip_jsonl_line(data[last_line:].decode("utf-8")))
+            whole = isinstance(parse_jsonl_line(data[last_line:].decode("utf-8")), dict)
         except ValueError:
+            whole = False
+        if not whole:
             start = last_line  # Its writer may still be at it, so the whole line counts as late.
     # Cut only at physical LF boundaries; never splitlines() (bare CR / Unicode separators).
     retained = b"".join(io.BytesIO(data[:start]).readlines()[-keep_lines:]) if keep_lines > 0 else b""

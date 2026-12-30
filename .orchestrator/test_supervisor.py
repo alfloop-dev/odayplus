@@ -29567,6 +29567,12 @@ class ProcessQueueAgentOverrideTests(unittest.TestCase):
         self.config = load_test_config()
 
     def test_process_queue_with_agent_override_only_processes_matching_agent_queue_events(self) -> None:
+        for name in ("Codex6", "Antigravity6"):
+            provider = name.lower().rstrip("6")
+            self.config["agents"][name.lower()] = {
+                "id": name.lower(), "display_name": name, "provider": provider, "adapter": provider,
+                "account_pool": name.lower(),
+            }
         events = [
             {
                 "event_id": "evt-codex6-1",

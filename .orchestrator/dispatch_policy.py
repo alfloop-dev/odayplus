@@ -229,7 +229,12 @@ def resolve_policy_actor_id(config: dict[str, Any], name: str | None) -> tuple[s
     matches = _agent_ids_named(config, literal)
     if len(matches) > 1:
         return "", f"actor name {literal!r} matches more than one configured agent"
-    return next(iter(matches), normalize_agent_id(literal)), None
+    agent_id = next(iter(matches), normalize_agent_id(literal))
+    # A request is built from the record, so a record with another id starts that other agent.
+    recorded_id = normalize_agent_id(str(((config.get("agents", {}) or {}).get(agent_id) or {}).get("id") or agent_id))
+    if recorded_id != agent_id:
+        return "", f"agent {agent_id} is configured under the id of {recorded_id}"
+    return agent_id, None
 
 
 def _registered_actor_id(config: dict[str, Any], name: str, *, source_author: bool = False) -> str:
@@ -756,9 +761,11 @@ def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) ->
     agent_id = normalize_agent_id(str(event.get("target_agent") or ""))
     agent = (config.get("agents", {}) or {}).get(agent_id)
     if not isinstance(agent, dict):
-        # Every writer of the queue records the provider of the agent it queued for. An event
-        # without one never said who that was, so it cannot show that the agent has gone.
-        return f"agent {agent_id or '(none)'} is not configured any more." if event.get("provider") else None
+        return f"agent {agent_id or '(none)'} is not configured."
+    metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    logical_id = normalize_agent_id(str(metadata.get("logical_agent_id") or agent_id))
+    if logical_id != agent_id:
+        return f"the wake-up for agent {agent_id} would run as {logical_id}."
     name = str(event.get("target_display_name") or agent.get("display_name") or agent.get("name") or agent_id)
     current_id, problem = resolve_policy_actor_id(config, name)
     if problem or current_id != agent_id:

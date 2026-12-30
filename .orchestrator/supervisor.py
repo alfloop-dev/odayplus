@@ -79,11 +79,12 @@ from common import (
     PROVIDER_CLI_FAMILY,
     provider_launcher_missing_cli,
     PROVIDER_LAUNCHER_MISSING_PATTERN,
+    BLANK_JSONL_LINE,
+    parse_jsonl_line,
     read_jsonl_lines,
     relpath,
     resolve_path,
     runtime_selection_refusal,
-    strip_jsonl_line,
     RUNTIME_SELECTION_ENV_VAR,
     selected_shared_files,
     shell_quote,
@@ -118,6 +119,7 @@ from coordination_file_watcher import sync_coordination_files
 # without importing the supervisor. They stay bound in this module's namespace,
 # which is the one every existing caller -- and every test patch point -- uses.
 from dispatch_policy import (
+    ReviewSourceIdentity,
     DISPATCH_STATUS_ACTIONS,
     REASON_HELPER_CLAIM,
     REASON_OWNED_FINALIZE,
@@ -2026,6 +2028,8 @@ def select_dispatch_agent_id(
     for slot_id in slot_ids:
         if slot_id in active_slots:
             continue
+        if normalize_agent_id(str(agent_config_for(config, slot_id)["id"])) != slot_id:
+            continue  # The request is built from this record and would run as another agent.
         if agent_auto_dispatch_block_reason(config, state, slot_id, provider_report):
             continue
         return slot_id
@@ -4089,13 +4093,12 @@ def _recoverable_mismatched_management_waiting_for(
         return None
     task_entries: list[dict[str, Any]] = []
     for raw_line in raw_lines:
-        stripped = strip_jsonl_line(raw_line)
-        if not stripped:
-            continue
         try:
-            entry = json.loads(stripped)
+            entry = parse_jsonl_line(raw_line)
         except (ValueError, TypeError):
             return None
+        if entry is BLANK_JSONL_LINE:
+            continue
         if not isinstance(entry, dict):
             return None
         if entry.get("task_id") == task_id:
@@ -4356,6 +4359,54 @@ def repair_unsubmitted_review_tasks(
     return status_transition.repair_unsubmitted_review_tasks(config, status, state)
 
 
+#: The runtime state and the provider report of the dispatch pass in progress. The pass calls
+#: both assignment repairs without the report, and the second one without the state as well.
+_DISPATCH_PASS: ContextVar[tuple[dict[str, Any] | None, dict[str, Any] | None]] = ContextVar(
+    "dispatch_pass", default=(None, None))
+
+
+def _replacement_actor(
+    config: dict[str, Any],
+    task: dict[str, Any],
+    source: ReviewSourceIdentity,
+    *,
+    role: str,
+    owner: str,
+    reviewer: str,
+    status: dict[str, Any],
+    state: dict[str, Any] | None = None,
+) -> str | None:
+    """Who may take over `role`, for both assignment repairs of a dispatch pass.
+
+    The candidates are those of the role that is being replaced, and an empty
+    list is the operator's answer. They are judged by what the pass itself knows
+    about availability, or a repair would store an actor that the same pass then
+    refuses to wake. A reviewer also shares no pool with the submitted work:
+    a finalizer that merged a base into another account's commits is not their
+    author, and an owner moved by an earlier pass is not either.
+    """
+    pass_state, provider_report = _DISPATCH_PASS.get()
+    leaving, staying = (owner, reviewer) if role == ROLE_OWNER else (reviewer, owner)
+    exclude, exclude_pools = {leaving, staying}, set()
+    if role == ROLE_REVIEWER:
+        exclude |= set(source.agents)
+        exclude_pools |= set(source.pools)
+    if staying and not is_human_gate_agent(staying):
+        exclude_pools.add(_registered_actor_pool(config, staying))
+    return first_viable_agent(
+        config,
+        get_agent_reassignment_candidates(config, leaving or staying, role=role, task=task),
+        exclude=exclude,
+        state=pass_state if state is None else state,
+        task=task,
+        provider_report=provider_report,
+        status=status,
+        role=role,
+        assignment_only=True,
+        exclude_pools=exclude_pools,
+    )
+
+
 def normalize_task_assignment_integrity(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -4445,7 +4496,6 @@ def normalize_task_assignment_integrity(
     # hands. Independently of the pin, the reviewer search excludes every pool
     # of the submitted work: each source author, the submitter and the owner.
     source = task_review_source_identity(config, task)
-    author_pool_exclusions = set(source.pools)
     author_is_pinned = source.pins_owner(owner)
 
     if (
@@ -4453,18 +4503,8 @@ def normalize_task_assignment_integrity(
         and not is_human_gate_agent(owner)
         and not author_is_pinned
     ):
-        owner_candidates = get_agent_reassignment_candidates(config, owner, role="owner", task=task)
-        replacement = first_viable_agent(
-            config,
-            owner_candidates,
-            exclude={owner, reviewer},
-            state=state,
-            task=task,
-            status=status,
-            role="owner",
-            assignment_only=True,
-            exclude_pools={_registered_actor_pool(config, reviewer)} if reviewer and not is_human_gate_agent(reviewer) else set(),
-        )
+        replacement = _replacement_actor(
+            config, task, source, role=ROLE_OWNER, owner=owner, reviewer=reviewer, status=status, state=state)
         if replacement:
             new_owner = replacement
             changes.append(f"owner {owner} -> {new_owner}")
@@ -4484,23 +4524,8 @@ def normalize_task_assignment_integrity(
         "reviewer_shares_source_account_pool" in assignment_issues
     )
     if reviewer_needs_replacement and not is_human_gate_agent(reviewer) and not source.error:
-        reviewer_candidates = get_agent_reassignment_candidates(config, reviewer or owner, role="reviewer", task=task)
-        replacement = first_viable_agent(
-            config,
-            reviewer_candidates,
-            exclude={new_owner, reviewer} | set(source.agents),
-            state=state,
-            task=task,
-            status=status,
-            role="reviewer",
-            assignment_only=True,
-            # Every pool of the submitted work is excluded alongside the
-            # current owner's. A finalizer that merged a base into another
-            # account's commits is not their author, and an owner moved by an
-            # earlier pass is not either; dropping any of those pools hands the
-            # review back to an account that wrote part of the branch.
-            exclude_pools={_registered_actor_pool(config, new_owner)} | author_pool_exclusions,
-        )
+        replacement = _replacement_actor(
+            config, task, source, role=ROLE_REVIEWER, owner=new_owner, reviewer=reviewer, status=status, state=state)
         if replacement:
             new_reviewer = replacement
             changes.append(f"reviewer {reviewer} -> {new_reviewer}")
@@ -4536,10 +4561,7 @@ def normalize_task_assignment_integrity(
             isinstance(item, dict)
             and item.get("task_id") == task_id
             and str(item.get("status") or "").strip().lower() != "done"
-            and (
-                is_human_gate_agent(item.get("to"))
-                or _canonical_management_wait_actor(item.get("to")) is not None
-            )
+            and runtime_ai_status._handoff_needs_independent_decision(item)
             for item in (status.get("handoffs", []) or [])
         )
         replacement_waiting_for = new_owner if not has_protected_wait else None
@@ -4790,14 +4812,14 @@ def consume_human_continuation_approvals(
             and str(blocker.get("task_id") or "").strip() == task_id
             and str(blocker.get("status") or "").strip().lower() != "resolved"
         ]
-        remaining_non_worker_handoffs = [
+        remaining_independent_handoffs = [
             handoff
             for handoff in (status.get("handoffs") or [])
             if isinstance(handoff, dict)
             and str(handoff.get("task_id") or "").strip() == task_id
             and str(handoff.get("status") or "").strip().lower()
             not in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}
-            and runtime_ai_status._is_non_worker_actor(handoff.get("to"))
+            and runtime_ai_status._handoff_needs_independent_decision(handoff)
         ]
         has_static_gate = bool(
             runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
@@ -4831,7 +4853,7 @@ def consume_human_continuation_approvals(
         existing_decision_event = task.get("review_churn_decision_event")
         if (
             remaining_open_blockers
-            or remaining_non_worker_handoffs
+            or remaining_independent_handoffs
             or has_static_gate
             or has_remaining_undecided
         ):
@@ -4840,8 +4862,8 @@ def consume_human_continuation_approvals(
                 task["waiting_for"] = str(remaining_open_blockers[-1]["waiting_for"]).strip()
                 if isinstance(existing_decision_event, dict) and existing_decision_event.get("wait_retained_for_undecided"):
                     existing_decision_event["wait_retained_for_undecided"] = False
-            elif remaining_non_worker_handoffs and str(remaining_non_worker_handoffs[-1].get("to") or "").strip():
-                task["waiting_for"] = str(remaining_non_worker_handoffs[-1]["to"]).strip()
+            elif remaining_independent_handoffs and str(remaining_independent_handoffs[-1].get("to") or "").strip():
+                task["waiting_for"] = str(remaining_independent_handoffs[-1]["to"]).strip()
                 if isinstance(existing_decision_event, dict) and existing_decision_event.get("wait_retained_for_undecided"):
                     existing_decision_event["wait_retained_for_undecided"] = False
             elif has_static_gate:
@@ -4866,7 +4888,7 @@ def consume_human_continuation_approvals(
             elif (
                 has_remaining_undecided
                 and not remaining_open_blockers
-                and not remaining_non_worker_handoffs
+                and not remaining_independent_handoffs
                 and not has_static_gate
             ):
                 task["next"] = (
@@ -4963,7 +4985,7 @@ def blocked_task_auto_recovery_eligible(
     No blocker or task prose heuristic may authorize releasing a block. Only a
     versioned canonical board snapshot with nonempty, resolver-satisfied
     ``depends_on``, zero native event-bound or non-dependency blockers, zero
-    active non-worker handoffs, and no static or human/external gate qualifies.
+    active independent handoffs, and no static or human/external gate qualifies.
     """
     if not isinstance(status_snapshot, dict) or not status_snapshot.get(STATUS_WRITE_REVISION_FIELD):
         return False
@@ -5004,7 +5026,7 @@ def blocked_task_auto_recovery_eligible(
             runtime_ai_status.HANDOFF_SUPERSEDED,
         }:
             continue
-        if runtime_ai_status._is_non_worker_actor(handoff.get("to")):
+        if runtime_ai_status._handoff_needs_independent_decision(handoff):
             return False
     declared_dependencies = [
         str(dep).strip() for dep in (task.get("depends_on") or []) if str(dep).strip()
@@ -5032,11 +5054,6 @@ def blocked_task_auto_recovery_eligible(
         ):
             return False
     return True
-
-
-#: The runtime state of the dispatch pass in progress. The pass hands it to the assignment
-#: audit only, and the mainline repair that follows has to judge availability by the same one.
-_DISPATCH_STATE: ContextVar[dict[str, Any] | None] = ContextVar("dispatch_state", default=None)
 
 
 def normalize_mainline_task_assignment(
@@ -5108,21 +5125,12 @@ def normalize_mainline_task_assignment(
     # same rule applies: the finalizer is preserved, and every pool of the
     # submitted work stays out of the reviewer search.
     source = task_review_source_identity(config, task)
-    author_pool_exclusions = set(source.pools)
 
     if owner and not owner_allowed:
         if is_human_gate_agent(owner) or source.pins_owner(owner):
             return False
-        owner_candidates = get_agent_reassignment_candidates(config, owner, role="owner", task=task)
-        replacement_owner = first_viable_agent(
-            config,
-            owner_candidates,
-            exclude={owner, reviewer},
-            state=_DISPATCH_STATE.get(),
-            task=task,
-            role="owner",
-            exclude_pools={_registered_actor_pool(config, reviewer)} if reviewer and not is_human_gate_agent(reviewer) else set(),
-        )
+        replacement_owner = _replacement_actor(
+            config, task, source, role=ROLE_OWNER, owner=owner, reviewer=reviewer, status=status_snapshot)
         if not replacement_owner or is_human_gate_agent(replacement_owner):
             return False
         new_owner = replacement_owner
@@ -5131,27 +5139,12 @@ def normalize_mainline_task_assignment(
     if not reviewer or not reviewer_allowed or reviewer == new_owner:
         if (reviewer and is_human_gate_agent(reviewer)) or source.error:
             return False
-        reviewer_candidates: list[str] = []
-        if reviewer:
-            reviewer_candidates.append(reviewer)
-            reviewer_candidates.extend(get_agent_reassignment_candidates(config, reviewer, role="reviewer", task=task))
-        if owner:
-            reviewer_candidates.extend(get_agent_reassignment_candidates(config, owner, role="reviewer", task=task))
-            reviewer_candidates.extend(get_agent_reassignment_candidates(config, owner, role="owner", task=task))
-        replacement_reviewer = first_viable_agent(
-            config,
-            reviewer_candidates,
-            exclude={new_owner} | set(source.agents),
-            state=_DISPATCH_STATE.get(),
-            task=task,
-            role="reviewer",
-            exclude_pools={_registered_actor_pool(config, new_owner)} | author_pool_exclusions,
-        )
+        replacement_reviewer = _replacement_actor(
+            config, task, source, role=ROLE_REVIEWER, owner=new_owner, reviewer=reviewer, status=status_snapshot)
         if not replacement_reviewer or is_human_gate_agent(replacement_reviewer):
             return False
         new_reviewer = replacement_reviewer
-        if replacement_reviewer != reviewer:
-            changed_fields.append(f"reviewer {reviewer or '(unset)'} -> {new_reviewer}")
+        changed_fields.append(f"reviewer {reviewer or '(unset)'} -> {new_reviewer}")
 
     if new_owner == owner and new_reviewer == reviewer and not reopen_blocked:
         return False
@@ -6221,7 +6214,7 @@ def dispatch_ready_tasks(
     agent_ids_override: list[str] | None = None,
     max_dispatches_override: int | None = None,
 ) -> bool:
-    pass_state = _DISPATCH_STATE.set(state)
+    dispatch_pass = _DISPATCH_PASS.set((state, provider_report))
     try:
         return dispatch_ops.dispatch_ready_tasks(
             config,
@@ -6231,7 +6224,7 @@ def dispatch_ready_tasks(
             max_dispatches_override=max_dispatches_override,
         )
     finally:
-        _DISPATCH_STATE.reset(pass_state)
+        _DISPATCH_PASS.reset(dispatch_pass)
 
 
 def run_once(

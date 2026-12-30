@@ -3755,7 +3755,7 @@ def _task_active_board_obligations(
         if ignore_designated_review_handoff_for
         else []
     )
-    has_pending_non_worker_handoff = any(
+    has_pending_independent_handoff = any(
         str(handoff.get("task_id") or "").strip() == task_id
         and handoff not in designated_review_handoffs
         and not runtime_ai_status._handoff_is_review_finalize_handoff(task, handoff)
@@ -3764,13 +3764,14 @@ def _task_active_board_obligations(
         and not (
             ignore_orchestrator_event_ref is not None
             and runtime_ai_status.canonical_agent_name(handoff.get("to")) == "Orchestrator"
+            and not runtime_ai_status.task_unresolved_human_or_independent_gate_reason(handoff)
             and runtime_ai_status._record_matches_task_event_ref(handoff, ignore_orchestrator_event_ref)
         )
-        and runtime_ai_status._is_non_worker_actor(handoff.get("to"))
+        and runtime_ai_status._handoff_needs_independent_decision(handoff)
         for handoff in (board.get("handoffs") or [])
         if isinstance(handoff, dict)
     )
-    return has_open_blocker, has_pending_non_worker_handoff
+    return has_open_blocker, has_pending_independent_handoff
 
 
 def _nonnegative_int(value: Any) -> int:

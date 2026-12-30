@@ -1819,9 +1819,10 @@ def _legacy_native_blocker_ref(task_id: str, blocker: dict[str, Any]) -> tuple[s
     """Name an unversioned native blocker using the existing full identity rule.
 
     This is an identity, not authority. The note binding parser must prove its
-    unique original activity record before accepting a decision for it.
+    unique original activity record before accepting a decision for it. The card
+    id is part of that identity as it is written: `T` and ` T ` are two cards.
     """
-    if str(blocker.get("task_id") or "").strip() != task_id or any(
+    if blocker.get("task_id") != task_id or any(
         field in blocker for field in ("event_schema_version", "event_id", "event_version", "legacy_event_id")
     ):
         return None  # Never downgrade partial/malformed versioned evidence.
@@ -1895,6 +1896,15 @@ def _is_non_worker_actor(name: Any) -> bool:
 
     canonical = canonical_agent_name(name)
     return canonical in NON_WORKER_ACTORS or is_human_gate_agent(canonical)
+
+
+def _handoff_needs_independent_decision(handoff: dict[str, Any]) -> bool:
+    """Whether a handoff is not its addressee's to settle by working on the card.
+
+    It is addressed to a person or the coordinator, or it carries a gate of its
+    own, which binds whoever it is addressed to.
+    """
+    return _is_non_worker_actor(handoff.get("to")) or task_unresolved_human_or_independent_gate_reason(handoff) is not None
 
 
 def _legacy_worker_role_error(
@@ -2329,7 +2339,7 @@ def _verify_legacy_native_blocker_source(
     duplicate board/log rows fail closed. Human and independent waits retain
     their existing authorized entry points.
     """
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     matches = [b for b in _dict_entries(state.get("blockers"))
                if _legacy_native_blocker_ref(task_id, b) == ref]
     error = None
@@ -2377,6 +2387,7 @@ def _verify_legacy_native_blocker_source(
                     None
                     if owner_error or reviewer_error or task_reviewer == task_owner
                     else review_independence_block_reason(task_owner, task_reviewer)
+                    or review_source_independence_block_reason(task, task_reviewer)
                 )
                 policy_reason = None if owner_error or reviewer_error else next(
                     (
@@ -2849,7 +2860,7 @@ def waiting_for_is_historical_resolved_pointer(
                 acting_reviewer=ignore_designated_review_handoff_for,
             ):
                 continue
-        if _is_non_worker_actor(handoff.get("to")):
+        if _handoff_needs_independent_decision(handoff):
             return False
     return True
 
@@ -3057,7 +3068,7 @@ def task_unresolved_board_obligation_reason(
                     acting_reviewer=ignore_designated_review_handoff_for,
                 ):
                     continue
-            if _is_non_worker_actor(handoff.get("to")):
+            if _handoff_needs_independent_decision(handoff):
                 return f"pending handoff to {canonical_agent_name(handoff.get('to'))}"
     waiting_for = str(task.get("waiting_for") or "").strip()
     if waiting_for and _waiting_for_is_non_worker(waiting_for):
@@ -3673,11 +3684,8 @@ def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
 def _parse_log_lines(raw_lines: list[str], *, strict: bool) -> list[dict[str, Any]]:
     logs: list[dict[str, Any]] = []
     for line_no, raw_line in enumerate(raw_lines, start=1):
-        line = orchestrator_common.strip_jsonl_line(raw_line)
-        if not line:
-            continue
         try:
-            parsed = json.loads(line)
+            parsed = orchestrator_common.parse_jsonl_line(raw_line)
         except json.JSONDecodeError as exc:
             if strict:
                 raise ValueError(
@@ -3687,6 +3695,8 @@ def _parse_log_lines(raw_lines: list[str], *, strict: bool) -> list[dict[str, An
                 f"Warning: skipping malformed ai-activity-log.jsonl line {line_no}: {exc}",
                 file=sys.stderr,
             )
+            continue
+        if parsed is orchestrator_common.BLANK_JSONL_LINE:
             continue
         if strict and not isinstance(parsed, dict):
             raise ValueError(
@@ -6669,7 +6679,7 @@ def ensure_review_finalize_handoff(
             and handoff.get("to") == owner
             and handoff.get("status") not in {"done", HANDOFF_SUPERSEDED}
             and (
-                not _is_non_worker_actor(owner)
+                not _handoff_needs_independent_decision(handoff)
                 or _handoff_is_review_finalize_handoff(task, handoff)
             )
         ),
@@ -8742,7 +8752,7 @@ def settle_transition_worker_handoffs(
         ):
             handoff.update(status="done", resolved_at=resolved_at)
             continue
-        if _is_preserved_non_worker_handoff(handoff):
+        if _is_preserved_independent_handoff(handoff):
             continue
         target = canonical_agent_name(handoff.get("to"))
         if not target:
@@ -9010,12 +9020,12 @@ def merge_group_recovery_publication_pending(task: dict[str, Any], handoffs: Any
     )
 
 
-def _is_preserved_non_worker_handoff(handoff: Any) -> bool:
+def _is_preserved_independent_handoff(handoff: Any) -> bool:
     if not isinstance(handoff, dict):
         return False
     if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
         return False
-    return _is_non_worker_actor(handoff.get("to"))
+    return _handoff_needs_independent_decision(handoff)
 
 
 def _normalize_review_approved_handoffs(
@@ -9029,17 +9039,18 @@ def _normalize_review_approved_handoffs(
         for handoff in pending
         if canonical_agent_name(handoff.get("to")) == owner
         and str(handoff.get("status") or "").strip().lower() != HANDOFF_SUPERSEDED
+        and task_unresolved_human_or_independent_gate_reason(handoff) is None
     ]
-    preserved_non_worker = [
-        handoff for handoff in pending if _is_preserved_non_worker_handoff(handoff)
+    preserved_independent = [
+        handoff for handoff in pending if _is_preserved_independent_handoff(handoff)
     ]
     for handoff in pending:
         if (
             str(handoff.get("status") or "").strip().lower() == HANDOFF_SUPERSEDED
-            and _is_non_worker_actor(handoff.get("to"))
+            and _handoff_needs_independent_decision(handoff)
         ):
             continue
-        if handoff not in owner_handoffs and handoff not in preserved_non_worker:
+        if handoff not in owner_handoffs and handoff not in preserved_independent:
             handoff["status"] = "done"
             handoff["resolved_at"] = iso_now()
     if not owner_handoffs:
@@ -9096,7 +9107,7 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
                 for handoff in pending:
                     if str(handoff.get("status") or "").strip().lower() == HANDOFF_SUPERSEDED:
                         continue
-                    if _is_preserved_non_worker_handoff(handoff):
+                    if _is_preserved_independent_handoff(handoff):
                         continue
                     target = canonical_agent_name(handoff.get("to"))
                     if target and target not in participants:
@@ -9128,7 +9139,7 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
             handoff
             for handoff in pending
             if str(handoff.get("status") or "").strip().lower() != HANDOFF_SUPERSEDED
-            and not _is_preserved_non_worker_handoff(handoff)
+            and not _is_preserved_independent_handoff(handoff)
             and (
                 participants is None
                 or not canonical_agent_name(handoff.get("to"))
@@ -9879,16 +9890,15 @@ def _validate_assign_optional_pin_removal(
             f"event queue is unreadable: {exc}"
         ) from exc
     for line_no, raw_line in enumerate(eq_lines, start=1):
-        line = raw_line.strip(" \t")
-        if not line:
-            continue
         try:
-            event = json.loads(line)
+            event = orchestrator_common.parse_jsonl_line(raw_line)
         except json.JSONDecodeError as exc:
             raise SystemExit(
                 f"Cannot clear frozen_evidence_base_sha on {task_id}: "
                 f"malformed JSON in event-queue.jsonl line {line_no}: {exc}"
             ) from exc
+        if event is orchestrator_common.BLANK_JSONL_LINE:
+            continue
         if not isinstance(event, dict):
             raise SystemExit(
                 f"Cannot clear frozen_evidence_base_sha on {task_id}: "
@@ -10717,8 +10727,8 @@ def retire_superseded_assignment_handoffs(
             "to": handoff.get("to"),
             "created_at": handoff.get("created_at"),
         }
-        gap = None
-        if source in {"", FORMER_REVIEW_HANDOFF_SOURCE} and not (recorded and held):
+        gap = task_unresolved_human_or_independent_gate_reason(handoff)  # Not settled by moving a role.
+        if gap is None and source in {"", FORMER_REVIEW_HANDOFF_SOURCE} and not (recorded and held):
             gap = former_review_gap(handoff)
             if gap is not None and not source and not handoff.get("reason"):
                 gap = f"no recorded role transfer sent it, and {gap}"
@@ -11661,6 +11671,7 @@ def _settle_orchestrator_decision_wait(
             and str(handoff.get("status") or "").strip().lower()
             not in {"done", HANDOFF_SUPERSEDED}
             and canonical_agent_name(handoff.get("to")) == "Orchestrator"
+            and not task_unresolved_human_or_independent_gate_reason(handoff)
             and _record_matches_task_event_ref(handoff, decision_ref)
         ]
         if not (matching_blockers or matching_handoffs or (
@@ -11704,19 +11715,19 @@ def _settle_orchestrator_decision_wait(
     designated_review_handoffs = _designated_reviewer_submission_handoffs(
         task, state, acting_reviewer=canonical_agent_name(task.get("reviewer"))
     )
-    remaining_non_worker_handoffs = [
+    remaining_independent_handoffs = [
         handoff
         for handoff in (state.get("handoffs") or [])
         if isinstance(handoff, dict)
         and str(handoff.get("task_id") or "").strip() == task_id
         and str(handoff.get("status") or "").strip().lower()
         not in {"done", HANDOFF_SUPERSEDED}
-        and _is_non_worker_actor(handoff.get("to"))
+        and _handoff_needs_independent_decision(handoff)
         and handoff not in designated_review_handoffs
     ]
     remaining_orch_handoff = any(
         canonical_agent_name(handoff.get("to")) == "Orchestrator"
-        for handoff in remaining_non_worker_handoffs
+        for handoff in remaining_independent_handoffs
     )
     if already_settled and (remaining_orch_blocker or remaining_orch_handoff):
         return False
@@ -11740,8 +11751,8 @@ def _settle_orchestrator_decision_wait(
                 decision_event["wait_released_by_event_version"] = event["event_version"]
             if remaining_open_blockers and str(remaining_open_blockers[-1].get("waiting_for") or "").strip():
                 task["waiting_for"] = str(remaining_open_blockers[-1]["waiting_for"]).strip()
-            elif remaining_non_worker_handoffs and str(remaining_non_worker_handoffs[-1].get("to") or "").strip():
-                task["waiting_for"] = str(remaining_non_worker_handoffs[-1]["to"]).strip()
+            elif remaining_independent_handoffs and str(remaining_independent_handoffs[-1].get("to") or "").strip():
+                task["waiting_for"] = str(remaining_independent_handoffs[-1]["to"]).strip()
             else:
                 task.pop("waiting_for", None)
     elif not already_settled:
@@ -11750,7 +11761,7 @@ def _settle_orchestrator_decision_wait(
     if str(task.get("status") or "").strip().lower() == "blocked" and was_waiting_orch:
         if (
             not remaining_open_blockers
-            and not remaining_non_worker_handoffs
+            and not remaining_independent_handoffs
             and not has_static_gate
             and not has_continuation
             and not has_other_undecided
@@ -12226,9 +12237,9 @@ def declared_owned_scope_admission_error(task: dict[str, Any], repository_root: 
 def review_source_independence_block_reason(
     task: dict[str, Any],
     reviewer: str | None,
-    head: str,
+    head: str | None = None,
 ) -> str | None:
-    """Judge a reviewer signature on `head` by the one `dispatch_policy` rule.
+    """Judge a reviewer of the submitted work, or its signature on `head`, by the one `dispatch_policy` rule.
 
     That rule re-reads the submitted range's authors from Git rather than from
     the board's record, exactly as every dispatch path does, so the approval

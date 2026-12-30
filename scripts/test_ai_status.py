@@ -10211,6 +10211,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
                     ("contradictory waiting_for", {"waiting_for": "Pi"}),
                     ("non-string waiting_for", {"waiting_for": 123}),
                     ("padded task_id", {"task_id": f" {self.TASK_ID} "}),
+                    ("padded task_id on the board", {}),
                     ("non-string agent", {"agent": ["Pi"]}),
                     ("non-string ts", {"ts": 20261227}),
                 ):
@@ -10218,11 +10219,15 @@ class TaskEventPersistenceTests(unittest.TestCase):
                         ai_status.save_state(copy.deepcopy(initial))
                         logs = copy.deepcopy(initial_logs)
                         logs[-1].update(patch)
+                        if not patch:
+                            misplaced = copy.deepcopy(initial)
+                            misplaced["blockers"][-1]["task_id"] = f" {self.TASK_ID} "
+                            ai_status.save_state(misplaced)
                         ai_status.LOG_FILE.write_text(
                             "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in logs), encoding="utf-8"
                         )
                         board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
-                        with self.assertRaisesRegex(SystemExit, "original unversioned activity record"):
+                        with self.assertRaisesRegex(SystemExit, "original unversioned activity record|exactly one unversioned"):
                             self.run_command("Orchestrator", "note", self.TASK_ID, "Should reject field",
                                              f"--legacy-event-id={legacy_id}")
                         self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
@@ -14826,7 +14831,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         read: list[bytes] = []
 
         def archive() -> None:
-            read.append(self.log_path.read_bytes())
+            read[:] = [self.log_path.read_bytes()]
             target = self.root / "archive" / "logs" / "ai-activity-log.jsonl-2026-12-30T0100Z.gz"
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(gzip.compress(read[0]))
@@ -14837,21 +14842,30 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         return archive, truncate
 
     def older_rotations(self) -> dict[str, tuple[Any, Any]]:
+        archive, truncate = self.older_cli_rotation(1000)
         return {
             "older supervisor": (lambda: None, self.old_supervisor_rotates),
             "older cli": self.older_cli_rotation(),
             "older cli that keeps records": self.older_cli_rotation(2),
+            # Every old record is kept, so the next one lands on the same offset as before.
+            "older cli that keeps everything": (archive, truncate),
+            "older cli that died and keeps everything": (archive, lambda: (archive(), truncate())),
         }
 
     def test_append_that_an_older_rotation_overtakes_is_stored_once(self) -> None:
         """The older release starts and ends its rotation at any two points around the write."""
+        at = "2026-12-30T01:00:00Z"
         entries = {
-            "cli": lambda: ai_status.append_log({"type": "note", "message": "same"}),
-            "supervisor": lambda: self.supervisor_append("same"),
+            "cli": (lambda: ai_status.append_log({"type": "note", "message": "same"}), {"type": "note", "message": "same"}),
+            "supervisor": (
+                lambda: self.supervisor_append("same"),
+                {"ts": at, "agent": "Orchestrator", "type": "wake_queued", "message": "same"},
+            ),
         }
         # Checks of the log's name: 1 is the one after taking the lock, 2 the one after the write.
         points = [(1, 1), (1, 2), (2, 2)]
-        for entry, append in entries.items():
+        for entry, (append, payload) in entries.items():
+            twin = (json.dumps(payload) + "\n").encode()
             for older in self.older_rotations():
                 for starts, ends in points:
                     for new_log in (True, False):
@@ -14864,7 +14878,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
 
                             def overtaken(
                                 path: Path, file: Any, _real: Any = real, _checks: list[int] = checks,
-                                _steps: Any = ((starts, begin), (ends, end)), _ends: int = ends, _new: bool = new_log,
+                                _steps: Any = ((starts, begin), (ends, end)), _ends: int = ends, _new: bool = new_log, _twin: bytes = twin,
                             ) -> bool:
                                 _checks.append(1)
                                 # The first check has already answered when the log changes; the second has not.
@@ -14873,12 +14887,14 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                                     if at == len(_checks):
                                         step()
                                 if _new and _ends == len(_checks):
-                                    self.old_supervisor_appends("same")  # An independent record with the same bytes.
+                                    with self.log_path.open("ab") as older_writer:
+                                        older_writer.write(_twin)  # An independent record of the same payload.
                                 return _real(path, file) if held is None else held
 
                             with (
                                 mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9),
                                 mock.patch.object(self.common, "_has_name", overtaken),
+                                mock.patch.object(self.common, "utc_now", return_value=at),
                             ):
                                 append()
                             retained = 2 if "keeps" in older else 0
@@ -14932,7 +14948,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
     def test_whitespace_before_an_unterminated_record_does_not_make_it_partial(self) -> None:
         """Strict readers accept it, so a rotation may not leave it to be joined by the next late record."""
         for rotator, other in (("1", "supervisor"), ("supervisor", "1")):
-            for blank in (" ", "\t", " \t ", ""):
+            for blank in (" ", "\t", " \t ", "\r", " \r\t", ""):
                 with self.subTest(rotator=rotator, blank=blank):
                     self.seed()
                     with self.log_path.open("a", encoding="utf-8") as writer:
@@ -14948,6 +14964,20 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                     added = self.rotations("0")
                     self.assert_archived_once("B")
                     self.assert_everything_kept("A\u2028", "B", *added)
+
+    def test_two_records_glued_by_a_bare_carriage_return_stay_refused_by_a_rotation(self) -> None:
+        """Only the whole last line being one record makes it complete, for the rotation as for a strict read."""
+        glued = "\r".join(json.dumps({"type": "note", "message": name}) for name in "AB")
+        for rotator in ("1", "supervisor"):
+            with self.subTest(rotator=rotator):
+                self.seed()
+                with self.log_path.open("a", encoding="utf-8") as writer:
+                    writer.write("\n" + glued)
+                with self.assertRaisesRegex(ValueError, "Extra data"):
+                    self.live()
+                self.rotate(rotator)
+                with self.assertRaisesRegex(ValueError, "Extra data"):
+                    self.live()
 
     def test_many_writers_and_rotations_lose_and_join_nothing(self) -> None:
         self.seed()
