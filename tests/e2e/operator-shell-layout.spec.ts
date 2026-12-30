@@ -3046,7 +3046,6 @@ test.describe("Network Find Areas Package 10 layout", () => {
 
   test("390px stacks lens, map and zone detail inside the viewport", async ({ page }, testInfo) => {
     test.setTimeout(120_000);
-    await page.addInitScript(installGanttToggleWatch);
     await openFindAreas(page, 390);
     const g = await page.evaluate(() => {
       const rect = (selector: string) => document.querySelector<HTMLElement>(selector)!.getBoundingClientRect();
@@ -3088,6 +3087,9 @@ test.describe("Network Find Areas Package 10 layout", () => {
       const rebalanceRead = tab === "rebalance" ? page.waitForResponse((response) =>
         response.request().method() === "GET"
         && new URL(response.url()).pathname === "/api/v1/operator/network-rebalance") : null;
+      // Observe only the tab with the chart: its frame callback must not add
+      // work to the map and comparison pages before it.
+      if (tab === "rebalance") await page.addInitScript(installGanttToggleWatch);
       await page.goto(`/operator?ws=network&tab=${tab}`);
       await expect(page.getByTestId(panelId)).toBeVisible({ timeout: 30_000 });
       await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
