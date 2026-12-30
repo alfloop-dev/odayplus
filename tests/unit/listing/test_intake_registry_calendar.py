@@ -7,11 +7,25 @@ from uuid import UUID
 
 import pytest
 
+from modules.listing.application.assignment_sla import (
+    AssignmentSlaService,
+    InMemoryAssignmentRepository,
+    InMemorySlaRepository,
+)
 from modules.listing.application.intake_registry_calendar import (
     RegistryBusinessCalendar,
 )
 from modules.listing.application.intake_workflow_bootstrap import IntakeWorkflowUnavailable
-from modules.listing.domain.intake_states import SlaPauseInterval
+from modules.listing.domain.intake_states import (
+    Actor,
+    DenialCode,
+    DomainValidationError,
+    PrincipalRole,
+    SlaInstanceAggregate,
+    SlaPauseInterval,
+    SlaState,
+    TransitionContext,
+)
 from shared.auth import Role, Scope
 from tests.intake_registry_fixture import (
     APPROVER,
@@ -150,6 +164,7 @@ def test_calendar_exhaustion_does_not_guess_a_deadline():
 
 
 def test_fixed_date_row_keeps_its_original_coverage_and_holiday():
+    assert AT == datetime(2026, 10, 9, 8, 30, tzinfo=UTC)
     parameters = _calendar_row(at=AT).parameters
     assert parameters["coverage_from"] == "2026-01-01"
     assert parameters["coverage_through"] == "2026-12-31"
@@ -190,17 +205,24 @@ def test_sla_crosses_the_year_only_with_coverage_for_the_tested_time(
 
 
 @pytest.mark.parametrize(
-    "instant,local_day",
+    "instant,first,last",
     [
-        ("2026-12-31T15:59:59+00:00", date(2026, 12, 31)),
-        ("2026-12-31T16:00:00+00:00", date(2027, 1, 1)),
+        ("2026-12-31T15:59:59+00:00", date(2026, 1, 1), date(2027, 1, 14)),
+        ("2026-12-31T16:00:00+00:00", date(2026, 12, 18), date(2027, 12, 31)),
     ],
 )
-def test_extended_coverage_follows_the_taipei_day_and_stays_bounded(instant, local_day):
+def test_coverage_follows_the_taipei_day_and_is_bounded_at_both_ends(instant, first, last):
     at, scope = datetime.fromisoformat(instant), {"tenant_id": TENANT}
     row = _calendar_row(at=at)
-    last = local_day + CALENDAR_HORIZON
+    assert row.parameters["coverage_from"] == first.isoformat()
     assert row.parameters["coverage_through"] == last.isoformat()
+    # The 2026 holiday is kept only while the row still covers its date.
+    assert row.parameters["date_overrides"] == ({"2026-10-12": []} if first.month == 1 else {})
+    parsed = RegistryBusinessCalendar.from_policy(row)
+    opening = datetime.fromisoformat(f"{first}T00:00+08:00")
+    parsed.add_working_duration(opening, timedelta(minutes=1))
+    with pytest.raises(IntakeWorkflowUnavailable):
+        parsed.add_working_duration(opening - timedelta(microseconds=1), timedelta(minutes=1))
     provider, _, _ = _provider(calendar=row)
     schedule = provider.resolve_initial(scope, at).schedule
     calendar = provider.calendar_for(scope)
@@ -214,13 +236,68 @@ def test_extended_coverage_follows_the_taipei_day_and_stays_bounded(instant, loc
         provider.resolve_initial(scope, first_uncovered)
 
 
-def test_default_row_covers_a_workflow_started_now():
-    now, scope = datetime.now(UTC), {"tenant_id": TENANT}
-    provider, _, _ = _provider(calendar=_calendar_row())
-    schedule = provider.resolve_initial(scope, now).schedule
+# A row that always starts on 2026-01-01 passes the parser's 3660-day limit when
+# 14 more days are needed after Taipei 2035-12-26 (Wed).
+@pytest.mark.parametrize(
+    "submitted,due_at,first,last,fits_fixed_start",
+    [
+        ("2035-12-26T09:00+08:00", "2035-12-26T11:00+08:00", "2035-01-01", "2036-01-09", True),
+        ("2035-12-26T23:59:59+08:00", "2035-12-27T11:00+08:00", "2035-01-01", "2036-01-09", True),
+        ("2035-12-27T00:00+08:00", "2035-12-27T11:00+08:00", "2035-01-01", "2036-01-10", False),
+        ("2035-12-28T16:00+08:00", "2035-12-31T10:00+08:00", "2035-01-01", "2036-01-11", False),
+        ("2036-01-01T09:00+08:00", "2036-01-01T11:00+08:00", "2035-12-18", "2036-12-31", False),
+        ("2060-06-15T16:00+08:00", "2060-06-16T10:00+08:00", "2060-01-01", "2060-12-31", False),
+    ],
+)
+def test_far_dates_stay_within_the_parser_span(submitted, due_at, first, last, fits_fixed_start):
+    at, scope = datetime.fromisoformat(submitted), {"tenant_id": TENANT}
+    row = _calendar_row(at=at)
+    assert row.parameters["coverage_from"] == first
+    assert row.parameters["coverage_through"] == last
+    provider, _, _ = _provider(calendar=row)
+    schedule = provider.resolve_initial(scope, at).schedule
+    assert schedule.due_at == datetime.fromisoformat(due_at)
     assert provider.calendar_for(scope).permits_pause(
-        schedule, "Synthetic approved hold", now + timedelta(days=1)
+        schedule, "Synthetic approved hold", at + timedelta(days=1)
     )
+    fixed_start = replace(row, parameters={
+        **row.parameters, "coverage_from": "2026-01-01",
+        "coverage_through": (date.fromisoformat(submitted[:10]) + CALENDAR_HORIZON).isoformat(),
+    })
+    provider, _, _ = _provider(calendar=fixed_start)
+    if fits_fixed_start:
+        assert provider.resolve_initial(scope, at).schedule.due_at == schedule.due_at
+    else:
+        with pytest.raises(IntakeWorkflowUnavailable):
+            provider.resolve_initial(scope, at)
+
+
+@pytest.mark.parametrize("offset", [timedelta(hours=-1), timedelta()])
+def test_covered_resume_time_that_is_not_in_the_future_is_denied(offset):
+    at, scope = datetime.fromisoformat("2027-01-01T16:00+08:00"), {"tenant_id": TENANT}
+    provider, _, _ = _provider(calendar=_calendar_row(at=at))
+    schedule, calendar = provider.resolve_initial(scope, at).schedule, provider.calendar_for(scope)
+    # Coverage and the pause reason are fine; only the resume time is invalid.
+    assert calendar.permits_pause(schedule, "Synthetic approved hold", at + offset)
+    repository = InMemorySlaRepository()
+    repository.save_sla(SlaInstanceAggregate(
+        id="synthetic-sla", tenant_id=TENANT, status=SlaState.ON_TRACK, version=1,
+        due_at=schedule.due_at, schedule=schedule,
+    ))
+    service = AssignmentSlaService(InMemoryAssignmentRepository(), repository, calendar=calendar)
+    context = TransitionContext(
+        actor=Actor(MANAGER, PrincipalRole.EXPANSION_MANAGER, TENANT), version_before=1,
+        correlation_id="synthetic", reason="Synthetic approved hold", current_time=at,
+    )
+    with pytest.raises(DomainValidationError) as refusal:
+        service.pause_sla("synthetic-sla", "Synthetic approved hold", at + offset, context)
+    assert refusal.value.code is DenialCode.WORKFLOW_STATE_DENIED
+    assert repository.get_sla("synthetic-sla").status is SlaState.ON_TRACK
+
+
+def test_calendar_row_refuses_an_instant_without_a_timezone():
+    with pytest.raises(ValueError):
+        _calendar_row(at=datetime(2026, 12, 31, 9))
 
 
 def test_explicit_open_weekend_override_is_honored():

@@ -23,7 +23,7 @@ AT = datetime(2026, 10, 9, 8, 30, tzinfo=UTC)  # Synthetic Friday 16:30 Taipei.
 CALENDAR_ID = f"synthetic-calendar-v1:{TENANT}"
 POLICY_ID = f"synthetic-intake-v1:{TENANT}"
 CALENDAR_TIMEZONE = "Asia/Taipei"
-CALENDAR_BASE_LAST_DATE = date(2026, 12, 31)
+CALENDAR_HOLIDAY = date(2026, 10, 12)
 # Spans a weekend plus the synthetic SLA and a next-day pause; deliberately finite.
 CALENDAR_HORIZON = timedelta(days=14)
 
@@ -58,15 +58,21 @@ def _row(label, kind, parameters):
     )
 
 
-def _calendar_row(*, at=None):
-    """Synthetic calendar whose bounded coverage reaches the time under test.
+def _calendar_row(*, at):
+    """Synthetic calendar for the Taipei year of ``at``, bounded at both ends.
 
-    ``at`` is the instant the workflow runs at. Fixed-date cases pass ``AT`` and
-    get the original 2026 row whatever today is. Without it the row follows the
-    current time, because native SQL workflows read the real database clock.
+    ``at`` is the instant the workflow runs at: ``AT`` for fixed-date cases,
+    which gives the original 2026 row, or the database clock when native SQL
+    reads that. Near a year boundary the year is widened to ``CALENDAR_HORIZON``
+    either side of the day, so the span never approaches the parser's limit.
     """
-    local_day = (at or datetime.now(UTC)).astimezone(ZoneInfo(CALENDAR_TIMEZONE)).date()
-    last_date = max(CALENDAR_BASE_LAST_DATE, local_day + CALENDAR_HORIZON)
+    if at.utcoffset() is None:
+        raise ValueError("The synthetic calendar needs a timezone-aware instant")
+    local_day = at.astimezone(ZoneInfo(CALENDAR_TIMEZONE)).date()
+    first_date = min(date(local_day.year, 1, 1), local_day - CALENDAR_HORIZON)
+    last_date = max(date(local_day.year, 12, 31), local_day + CALENDAR_HORIZON)
+    # The parser refuses an override outside coverage.
+    holidays = [CALENDAR_HOLIDAY] if first_date <= CALENDAR_HOLIDAY <= last_date else []
     return _row(
         "synthetic-calendar-v1",
         CALENDAR_POLICY_KIND,
@@ -74,13 +80,13 @@ def _calendar_row(*, at=None):
             "schema_version": 1,
             "duration_basis": "UTC_ELAPSED",
             "timezone": CALENDAR_TIMEZONE,
-            "coverage_from": "2026-01-01",
+            "coverage_from": first_date.isoformat(),
             "coverage_through": last_date.isoformat(),
             "weekly_windows": {
                 str(day): [["09:00", "12:00"], ["13:00", "17:00"]] if day <= 5 else []
                 for day in range(1, 8)
             },
-            "date_overrides": {"2026-10-12": []},
+            "date_overrides": {day.isoformat(): [] for day in holidays},
             "ambiguous_time": "REJECT",
             "nonexistent_time": "REJECT",
         },

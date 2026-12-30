@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -28,7 +28,6 @@ from shared.infrastructure.persistence.factory import build_persistence
 from tests.intake_registry_fixture import (
     APPROVER,
     AT,
-    CALENDAR_HORIZON,
     MANAGER,
     OWNER,
     TENANT,
@@ -159,7 +158,8 @@ def test_native_submission_uses_the_existing_sql_workflow_policy_and_current_app
     with db.connect() as conn:
         _seed_identities(conn)
         _insert_policy(conn, _workflow_row())
-        _insert_policy(conn, _calendar_row(at=_database_now(conn)))
+        calendar = _calendar_row(at=_database_now(conn))
+        _insert_policy(conn, calendar)
         _insert_policy(conn, _audit_retention_row())
     bundle = _bundle(db, monkeypatch)
     try:
@@ -180,7 +180,7 @@ def test_native_submission_uses_the_existing_sql_workflow_policy_and_current_app
             assert selected.status_code == 200, selected.text
             workflow = selected.json()["workflow"]
             assert workflow["policy_version"] == _workflow_row().policy_version_id
-            assert workflow["calendar_version"] == _calendar_row().policy_version_id
+            assert workflow["calendar_version"] == calendar.policy_version_id
             assert workflow["queue_key"] == _workflow_row().parameters["queue_key"]
             assert workflow["owner_subject_id"] is None
             bundle.assisted_intake_store.refresh(TENANT)
@@ -1003,8 +1003,9 @@ def test_native_workflow_actions_use_live_sql_registry_directory_and_approver(in
         bundle.engine.close()
 
 
-# Taipei: 2026-12-30 Wed, 12-31 Thu, 2027-01-01 Fri, 01-04 Mon. Each case pauses
-# on submission, resumes one working hour later and moves the deadline by it.
+# Taipei: 2026-12-30 Wed, 12-31 Thu, 2027-01-01 Fri, 01-04 Mon. Each case assigns
+# and pauses on submission, then resumes one working hour later, which moves the
+# approved deadline by that hour.
 @pytest.mark.parametrize(
     "submitted,closed,due_at,resumed,resumed_due_at,refusal_2026",
     [
@@ -1024,7 +1025,7 @@ def test_native_workflow_actions_use_live_sql_registry_directory_and_approver(in
 def test_native_sla_crosses_the_year_and_refuses_uncovered_dates(
     intake_blank_db, monkeypatch, submitted, closed, due_at, resumed, resumed_due_at, refusal_2026
 ):
-    """Native create/pause/resume at a chosen database time, against the SQL registry."""
+    """Native create/assign/pause/resume at a chosen database time, against the SQL registry."""
     from apps.api.app.routes import canonical_intakes
     from apps.api.oday_api.security import dependencies
     from shared.audit import InMemoryAuditLog
@@ -1070,8 +1071,9 @@ def test_native_sla_crosses_the_year_and_refuses_uncovered_dates(
         with db.connect() as conn:
             return [conn.execute(f"SELECT row_to_json(t) FROM {table} t ORDER BY row_to_json(t)::text").fetchall()
                     for table in ("intake.intakes", "workflow.assignments", "workflow.sla_instances",
-                                  "workflow.sla_transitions", "workflow.sla_pause_intervals",
-                                  "audit.audit_events", "workflow.outbox_events")]
+                                  "workflow.assignment_transitions", "workflow.sla_transitions",
+                                  "workflow.sla_pause_intervals", "audit.audit_events",
+                                  "workflow.outbox_events", "workflow.idempotency_records")]
 
     monkeypatch.setattr(bundle.engine, "query_one", query_at_clock)
     try:
@@ -1094,21 +1096,32 @@ def test_native_sla_crosses_the_year_and_refuses_uncovered_dates(
                     json={"reason": "Synthetic approved hold", "expected_resume_at": expected.isoformat()},
                     headers={"Idempotency-Key": "synthetic-year-pause-" + key, "If-Match": f'W/"{workflow["sla_version"]}"'})
 
-            def refused(command, *args):
+            def assign(created, workflow, key):
+                iid = created.json()["intake_id"]
+                return client.put(f"/api/v1/intakes/{iid}/assignment",
+                    json={"owner_subject_id": OWNER, "owner_role": "expansion-staff",
+                          "due_at": workflow["due_at"], "reason": "Synthetic cross-year assignment"},
+                    headers={"Idempotency-Key": "synthetic-year-assign-" + key, "If-Match": 'W/"1"'})
+
+            def refused(expected, command, *args):
                 before = snapshot()
                 response = command(*args)
-                assert response.status_code == 503, response.text
+                assert (response.status_code, response.json()["detail"]) == expected, response.text
                 assert snapshot() == before
+
+            uncovered = (503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
+            # The pause route's published code for the domain's WORKFLOW_STATE_DENIED.
+            invalid = (409, "SLA_PAUSE_DENIED")
 
             # The unextended 2026 calendar reproduces the reported 503.
             set_clock(submitted_at)
             next_day = submitted_at + timedelta(days=1)
             if refusal_2026 == "create":
-                refused(create, "2026-row")
+                refused(uncovered, create, "2026-row")
             else:
                 held = current(create("2026-row"))
                 if refusal_2026 == "pause":
-                    refused(pause, held, "2026-row", next_day)
+                    refused(uncovered, pause, held, "2026-row", next_day)
                 else:
                     assert pause(held, "2026-row", next_day).status_code == 200
             with db.connect() as conn:
@@ -1120,10 +1133,20 @@ def test_native_sla_crosses_the_year_and_refuses_uncovered_dates(
             held = current(created)
             assert held["calendar_version"] == calendar.policy_version_id
             assert datetime.fromisoformat(held["due_at"]) == datetime.fromisoformat(due_at)
+            assigned = assign(created, held, "covered")
+            assert assigned.status_code == 200, assigned.text
+            assert assigned.json()["status"] == "ASSIGNED"
+            assert datetime.fromisoformat(assigned.json()["due_at"]) == datetime.fromisoformat(due_at)
+            held = current(created)
+            assert held["owner_subject_id"] == OWNER
+            assert datetime.fromisoformat(held["due_at"]) == datetime.fromisoformat(due_at)
+            # A covered resume time that is not in the future is still invalid.
+            for key, expected in (("expired", submitted_at - timedelta(hours=1)), ("immediate", submitted_at)):
+                refused(invalid, pause, held, key, expected)
             # Coverage stays finite: the day after it is refused, without a write.
-            last_day = submitted_at + CALENDAR_HORIZON
-            assert last_day.date().isoformat() == calendar.parameters["coverage_through"]
-            refused(pause, held, "uncovered", last_day + timedelta(days=1))
+            last_date = date.fromisoformat(calendar.parameters["coverage_through"])
+            first_uncovered = datetime.fromisoformat(f"{last_date + timedelta(days=1)}T00:00+08:00")
+            refused(uncovered, pause, held, "uncovered", first_uncovered)
             paused = pause(held, "covered", next_day)
             assert paused.status_code == 200, paused.text
             set_clock(datetime.fromisoformat(resumed))
@@ -1132,7 +1155,12 @@ def test_native_sla_crosses_the_year_and_refuses_uncovered_dates(
                 headers={"Idempotency-Key": "synthetic-year-resume", "If-Match": f'W/"{paused.json()["version"]}"'})
             assert result.status_code == 200, result.text
             assert datetime.fromisoformat(result.json()["due_at"]) == datetime.fromisoformat(resumed_due_at)
-            set_clock(last_day + timedelta(days=1))
-            refused(create, "uncovered")
+            with db.connect() as conn:
+                stored = conn.execute("SELECT a.due_at,s.due_at,a.owner_subject_id::text FROM workflow.assignments a "
+                    "JOIN workflow.sla_instances s USING (tenant_id,assignment_id) WHERE a.assignment_id=%s",
+                    (held["assignment_id"],)).fetchone()
+            assert stored == (datetime.fromisoformat(resumed_due_at),) * 2 + (OWNER,)
+            set_clock(first_uncovered)
+            refused(uncovered, create, "uncovered")
     finally:
         bundle.engine.close()
