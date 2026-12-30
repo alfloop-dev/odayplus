@@ -1381,6 +1381,14 @@ def _revalidate_reserved_admission(
     if latest is None:
         return None
     status, task, request = latest
+    # Archive enumeration is external I/O, just like the ref/store reads.
+    # Scan it before obtaining the final live authorization, manifest and
+    # originals. The SAME nonce rule checks the latest board/archive below;
+    # the final stability check refuses changes during that last external read.
+    archive_nonce_errors, archive_nonce_rejected = _nonce_reuse_errors(
+        {}, task_id, fingerprint, _safe_digest(request.get("nonce")),
+        archive_dir=archive_dir, config=config,
+    )
     # Release inputs can change independently of canonical task status. A rejected
     # receipt CAS may coincide with a gate or build update while the request
     # fingerprint and reservation remain unchanged. Never reuse invocation-time
@@ -1478,6 +1486,8 @@ def _revalidate_reserved_admission(
         status, task_id, fingerprint, _safe_digest(request.get("nonce")),
         archive_dir=archive_dir, config=config,
     )
+    nonce_errors = [*archive_nonce_errors, *nonce_errors]
+    nonce_rejected = archive_nonce_rejected or nonce_rejected
     errors.extend(nonce_errors)
     uncertain_eligibility: list[str] = []
     eligibility_errors = issuance_errors(
@@ -1492,6 +1502,41 @@ def _revalidate_reserved_admission(
         root=root,
         uncertain_errors=uncertain_eligibility,
     )
+    # Native dependency checks can themselves read an archived prerequisite.
+    # Confirm that their last external read did not invalidate the evidence
+    # used above. A changing observation is not permission to dispatch, clean
+    # up, or rebase an original. Leave the pinned receipt for the next cycle.
+    if reconciliation is not None:
+        try:
+            final_snapshots, final_records, final_uncertain = _reconciled_durable_records(state_store, task_id, task)
+        except Exception:
+            return None
+        if not (
+            json_values_equal(
+                sorted(final_snapshots, key=lambda row: _stable_digest(row, ensure_ascii=True)),
+                sorted(snapshots, key=lambda row: _stable_digest(row, ensure_ascii=True)),
+            )
+            and json_values_equal(
+                {row["lease_id"]: [row, receipts] for row, receipts in final_records},
+                {row["lease_id"]: [row, receipts] for row, receipts in records},
+            )
+            and final_uncertain == history_uncertain
+        ):
+            return None
+    final_registry, final_manifest, final_input_errors = _read_release_inputs(root, str(request.get("candidate_sha") or ""))
+    final_reserved = _status_still_reserved(
+        config, task_id=task_id, fingerprint=fingerprint, expected_state=expected_state,
+        expected_issuance=expected_issuance, expected_request=expected_request,
+        expected_history=expected_history,
+    )
+    if final_reserved is None or not (
+        json_values_equal(final_reserved[0], status)
+        and json_values_equal(final_registry, registry)
+        and json_values_equal(final_manifest, manifest)
+        and final_input_errors == input_errors
+    ):
+        return None
+    status, task, request = final_reserved
     errors.extend(eligibility_errors)
     precondition_failed = precondition_failed or (
         not nonce_errors and len(eligibility_errors) > len(uncertain_eligibility)
@@ -1508,7 +1553,10 @@ def _revalidate_reserved_admission(
     cleanup_records = reconciliation.cleanup_candidates(
         precondition_failed=precondition_failed, is_issuing_recovery=is_issuing_recovery,
         expected_record=durable_record,
-    ) if reconciliation is not None and not durable_errors else []
+    ) if (
+        reconciliation is not None and not durable_errors and not history_uncertain
+        and not uncertain_eligibility and not (nonce_errors and not nonce_rejected)
+    ) else []
     return status, task, request, ref_sha, errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation, precondition_failed
 
 
@@ -2438,7 +2486,7 @@ def process_release_lease_issuance(
         )
         if admission is None:
             continue
-        status, task, request, ref_sha, errors, registry, manifest, cleanup_records, known_lease_ids, reconciliation, precondition_failed = admission
+        status, task, request, ref_sha, errors, registry, manifest, cleanup_records, known_lease_ids, reconciliation, _ = admission
         if reconciliation is None:
             changed = _record_blocked(
                 config, status, task, request, fingerprint, settings, errors,
@@ -2531,9 +2579,7 @@ def process_release_lease_issuance(
                 continue
 
             if verified_owned and len(verified_owned) + active_unowned_count > 1:
-                for owned_record in reconciliation.cleanup_candidates(
-                    precondition_failed=precondition_failed, is_issuing_recovery=True,
-                ):
+                for owned_record in cleanup_records:
                     _revoke_unused_lease(state_store, owned_record, reason="multiple conflicting unconsumed leases in durable state")
                 changed = _record_blocked(
                     config,
@@ -2558,10 +2604,7 @@ def process_release_lease_issuance(
             if precondition_errors or owned_errors or unowned_conflicts:
                 # Uncertainty about another record refuses dispatch, but it is
                 # not a reason to revoke this approval's own verified lease.
-                for owned_record in reconciliation.cleanup_candidates(
-                    precondition_failed=precondition_failed or req_exp_time is None or req_exp_time <= current_time(),
-                    is_issuing_recovery=True,
-                ):
+                for owned_record in cleanup_records:
                     _revoke_unused_lease(state_store, owned_record, reason="orphan lease expired, failed verification, or preconditions failed")
                 changed = _record_blocked(
                     config,
@@ -2602,9 +2645,7 @@ def process_release_lease_issuance(
             if owned_records and public_key is None:
                 owned_errors.append(_VERIFICATION_MATERIAL_UNAVAILABLE)
             if owned_errors or unowned_conflicts:
-                for owned_record in reconciliation.cleanup_candidates(
-                    precondition_failed=precondition_failed, is_issuing_recovery=False,
-                ):
+                for owned_record in cleanup_records:
                     _revoke_unused_lease(state_store, owned_record, reason="existing unconsumed lease failed reconciliation on fresh issuance")
                 changed = _record_blocked(
                     config,
@@ -2965,12 +3006,22 @@ def process_release_lease_issuance(
                 _write_activity(
                     config, "release_lease_expired_before_dispatch", task_id=task_id, record=expired_record
                 )
-            if reconciliation is not None:
-                for cleanup_record in reconciliation.cleanup_candidates(
-                    precondition_failed=True, is_issuing_recovery=is_issuing_recovery,
-                    expected_record=durable_record,
-                ):
-                    _revoke_unused_lease(state_store, cleanup_record, reason="lease or request expired after receipt commit before dispatch")
+                # Synchronization can change authorization, dependencies,
+                # release inputs or the original. A successful terminal CAS is
+                # not itself cleanup authority; a rejected CAS grants none.
+                expired_admission = _revalidate_reserved_admission(
+                    config, task_id=task_id, fingerprint=fingerprint, settings=settings,
+                    root=root, archive_dir=archive_dir, ref_resolver=ref_resolver,
+                    current_time=current_time, commit_status=commit_status,
+                    expected_state="expired_before_dispatch",
+                    expected_issuance=deepcopy(expired_record), expected_request=expected_request,
+                    state_store=state_store, durable_record=durable_record,
+                    public_key=public_key or lease_public_key,
+                    is_issuing_recovery=is_issuing_recovery,
+                )
+                if expired_admission is not None:
+                    for cleanup_record in expired_admission[7]:
+                        _revoke_unused_lease(state_store, cleanup_record, reason="lease or request expired after receipt commit before dispatch")
             continue
 
         if post_errors:

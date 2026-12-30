@@ -631,9 +631,9 @@ def test_final_durable_read_reconciles_history_without_speculative_cleanup(
 @pytest.mark.parametrize("path, boundary, change", [
     (path, boundary, change)
     for path in _PATHS
-    for boundary in ("archive_final", "expired_submission", "expired_cas")
+    for boundary in ("archive_final", "archive_last", "native_dependency", "expired_submission", "expired_cas")
     for change in ("dependency", "manifest", "original", "authorization", "none")
-] + [("recovery", "archive_initial", "dependency")])
+] + [("recovery", boundary, "dependency") for boundary in ("archive_initial", "archive_initial_last")])
 def test_archive_and_expired_submission_cannot_authorize_stale_actions(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
     path: str, boundary: str, change: str,
@@ -648,13 +648,35 @@ def test_archive_and_expired_submission_cannot_authorize_stale_actions(
     archive.mkdir(parents=True)
     snapshot = archive / "UNRELATED-DONE.json"
     snapshot.write_text(json.dumps({"task": {"id": "UNRELATED-DONE", "status": "done"}}))
-    if boundary == "archive_initial":
+    if boundary.startswith("archive_initial"):
         status = _read_status(harness)
         status["tasks"][0]["status"] = "in_progress"
         harness["status_path"].write_text(json.dumps(status))
+    dependency_snapshot, checking_dependency = None, []
+    if boundary == "native_dependency":
+        import release_lease as issuer
+        from task_archive import archive_task_path
+
+        archived_id = "ARCHIVED-PREREQUISITE"
+        dependency_snapshot = archive / archive_task_path(archived_id).name
+        dependency_snapshot.write_text(json.dumps({"task": {"id": archived_id, "status": "done"}}))
+        status = _read_status(harness)
+        status["tasks"][1]["depends_on"].append(archived_id)
+        harness["status_path"].write_text(json.dumps(status))
+        read_dependency = issuer._archived_dependency_state
+
+        def observe_dependency(*args, **kwargs):
+            # Observe the native read, never replace its validation result.
+            checking_dependency.append(True)
+            try:
+                return read_dependency(*args, **kwargs)
+            finally:
+                checking_dependency.pop()
+
+        monkeypatch.setattr(issuer, "_archived_dependency_state", observe_dependency)
     manifest_path = harness["root"] / "docs/evidence/gates/RELEASE_MANIFEST.json"
     read_text, commit = Path.read_text, harness["commit"]
-    clock, fired, originals, changed_rows = [NOW], [], [], []
+    clock, fired, originals, changed_rows, scans = [NOW], [], [], [], {}
     revoked = _count_revocations(harness, monkeypatch)
 
     def mutate():
@@ -678,9 +700,17 @@ def test_archive_and_expired_submission_cannot_authorize_stale_actions(
 
     def archive_read(file, *args, **kwargs):
         result = read_text(file, *args, **kwargs)
-        if file == snapshot and not fired:
+        if not fired and file in (snapshot, dependency_snapshot):
             state = _read_status(harness)["tasks"][1].get(bridge.ISSUANCE_FIELD, {}).get("state")
-            if (boundary == "archive_initial" and state == "issuing") or (boundary == "archive_final" and state == "issued"):
+            if file == snapshot:
+                scans[state] = scans.get(state, 0) + 1
+            if (
+                (boundary == "archive_initial" and state == "issuing")
+                or (boundary == "archive_initial_last" and state == "issuing" and scans.get(state) == 2)
+                or (boundary == "archive_final" and state == "issued")
+                or (boundary == "archive_last" and state == "issued" and scans.get(state) == 2)
+                or (boundary == "native_dependency" and checking_dependency and state == "issued")
+            ):
                 mutate()
         return result
 
@@ -692,8 +722,10 @@ def test_archive_and_expired_submission_cannot_authorize_stale_actions(
             # return value; it must never authorize cleanup of the old result.
             latest = _read_status(harness)
             latest["tasks"][1]["concurrent_note"] = "preserve competing revision"
-            harness["status_path"].write_text(json.dumps(latest))
+            assert commit(config, latest)
         landed = commit(config, status)
+        if state == "expired_before_dispatch" and boundary == "expired_cas":
+            assert not landed
         if landed and state == "issued" and boundary.startswith("expired_"):
             clock[0] = NOW + timedelta(seconds=61)
             harness["store_clock"][0] = clock[0]
@@ -702,9 +734,9 @@ def test_archive_and_expired_submission_cannot_authorize_stale_actions(
         return landed
 
     monkeypatch.setattr(Path, "read_text", archive_read)
-    assert default_entry["run"](commit=submit, clock=lambda: clock[0])
+    default_entry["run"](commit=submit, clock=lambda: clock[0])
     assert fired
-    valid_dispatch = boundary == "archive_final" and change == "none"
+    valid_dispatch = boundary in ("archive_final", "archive_last", "native_dependency") and change == "none"
     valid_cleanup = boundary == "expired_submission" and change == "none"
     assert default_entry["calls"] == (["secret"] if path == "fresh" else []) + (["dispatch"] if valid_dispatch else [])
     assert revoked == ([originals[0]["lease_id"]] if valid_cleanup else [])
@@ -715,6 +747,13 @@ def test_archive_and_expired_submission_cannot_authorize_stale_actions(
     default_entry["run"](commit=submit, clock=lambda: clock[0])
     assert settled == (store.list_records(), list(default_entry["calls"]))
     assert revoked == ([originals[0]["lease_id"]] if valid_cleanup else [])
+    status = _read_status(harness)
+    if boundary == "expired_cas":
+        assert status["tasks"][1]["concurrent_note"] == "preserve competing revision"
+        assert status["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issued"
+    terminal = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+    assert not default_entry["run"](commit=submit, clock=lambda: clock[0])
+    assert terminal == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
     # Once evidence is restored, only a distinct legal approval may continue.
     # An altered original remains unprovable even under a new approval.
     status = _read_status(harness)
