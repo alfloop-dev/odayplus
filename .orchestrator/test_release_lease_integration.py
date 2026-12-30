@@ -1351,8 +1351,10 @@ def test_terminal_publication_preserves_external_issuance_after_refresh(
             raise bridge.RuntimeReleaseDispatchError("fixture dispatch outcome unknown")
 
     assert _run(harness, dispatch)
-    dispatch_expected = external_change == "history_only"
-    assert dispatch_attempts == ([True] if dispatch_expected else [])
+    # A null legacy pointer with no refusal/stage evidence is an unknown
+    # issuance, not proof that the concurrent history never wrote a lease.
+    dispatch_expected = False
+    assert dispatch_attempts == []
     assert expected_task is not None
     snapshot = _read_status(harness)
     task = next((t for t in snapshot["tasks"] if t["id"] == TASK_ID), None)
@@ -1362,8 +1364,10 @@ def test_terminal_publication_preserves_external_issuance_after_refresh(
         assert task[bridge.ISSUANCE_HISTORY_FIELD] == expected_task[bridge.ISSUANCE_HISTORY_FIELD]
         assert task["external_writer_marker"] == "must-survive"
         assert task[bridge.REQUEST_FIELD] == expected_task[bridge.REQUEST_FIELD]
-        if dispatch_expected:
-            assert task[bridge.ISSUANCE_FIELD]["state"] == ("dispatch_unknown" if dispatch_fails else "dispatched")
+        if external_change == "history_only":
+            assert task[bridge.ISSUANCE_FIELD]["state"] == "blocked"
+            assert bridge._HISTORICAL_RECORD_CORRUPTED in task[bridge.ISSUANCE_FIELD]["receipt"]["errors"]
+            assert harness["store"].list_records()[0]["state"] == "issued"
         else:
             assert task[bridge.ISSUANCE_FIELD] == expected_task[bridge.ISSUANCE_FIELD]
     activity = harness["activity_path"].read_text()

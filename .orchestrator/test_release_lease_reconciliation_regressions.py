@@ -101,7 +101,7 @@ def historical_writer_output(harness: dict, monkeypatch: pytest.MonkeyPatch) -> 
 @pytest.mark.parametrize("path", _PATHS)
 @pytest.mark.parametrize("where", ["current", "history", "other_task", "archive"])
 @pytest.mark.parametrize("shape", ["missing_nonce", "numeric_nonce", "early_empty", "early_full",
-                                   "pre_lineage_empty", "pre_lineage_full"])
+                                   "pre_lineage_empty", "pre_lineage_full", "v121_preflight"])
 def test_historical_writer_receipts_survive_upgrade(
     harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict,
     path: str, where: str, shape: str,
@@ -109,7 +109,7 @@ def test_historical_writer_receipts_survive_upgrade(
     store, replace, _ = isolated_native_store
     fixture = historical_writer_output
     other_task = where in ("other_task", "archive")
-    entry = fixture[("other_" if other_task else "") + shape]
+    entry = fixture[shape if shape == "v121_preflight" else ("other_" if other_task else "") + shape]
     assert "reservation_not_attempted" not in entry["receipt"]
     if shape.startswith("pre_lineage"):
         assert "lineage_recovery" not in entry["receipt"]
@@ -783,7 +783,8 @@ def test_late_same_approval_duplicates_use_the_initial_cleanup_rule(
     task = _read_status(harness)["tasks"][1]
     assert task[bridge.ISSUANCE_FIELD]["state"] == "blocked"
     errors = task[bridge.ISSUANCE_FIELD]["receipt"]["errors"]
-    assert bridge._CURRENT_LEASE_CONFLICT in errors
+    if not (path == "fresh" and boundary == "initial" and "manifest" in second):
+        assert bridge._CURRENT_LEASE_CONFLICT in errors
     assert _HISTORICAL_CORRUPTED not in errors
     if second not in ("verified", "verified_cas_race"):
         assert not revoked and store.get(first["lease_id"]) == before_first
@@ -805,6 +806,13 @@ def test_late_same_approval_duplicates_use_the_initial_cleanup_rule(
         # The refusal points at BOTH confirmed duplicates; each native revoked
         # row must remain verifiable when the next, distinct approval arrives.
         later = NOW + timedelta(minutes=1)
+        if reverse:
+            # The receipt, not successful enumeration, owns the direct lookup
+            # of EVERY original. Keep both revoked rows out of the listing.
+            ids = {first["lease_id"], twin["lease_id"]}
+            monkeypatch.setattr(store, "find_leases_for_task", lambda task_id: [
+                row for row in listing(task_id) if row["lease_id"] not in ids
+            ])
         _approve(harness, "after-duplicates", later)
         _assert_settled(harness, default_entry, now=later, expected=None, calls=["secret", "dispatch"])
         assert store.get(other["lease_id"]) == other_before

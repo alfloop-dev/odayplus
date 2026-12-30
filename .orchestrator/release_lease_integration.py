@@ -1577,7 +1577,7 @@ def _history_receipts(
         not_attempted = entry.get("state") == "blocked" and not receipt.get("lease_state_uncertain") and (
             receipt.get("reservation_not_attempted") is True
             or entry.get("approval_nonce_digest", "missing") is None
-            or errors == ["Secret Manager signing key is unavailable"]
+            or errors in (["Secret Manager signing key is unavailable"], [_OTHER_APPROVAL_ACTIVE])
             or (
                 # dev pre-reservation validation: ref lookup has not occurred.
                 # Pre-ref writers did not sanitize CAS failures, so the complete
@@ -1733,7 +1733,9 @@ def _reconciled_durable_records(
             # Resolve only the exact original, never a terminal OTHER approval.
             # Several confirmed duplicates are several originals, not ambiguity.
             pointer = dict(entry, receipt=dict(receipt, lease_id=lease_id))
-            if all(k in lease and k in entry and json_values_equal(lease[k], entry[k]) for k in _APPROVAL_FIELDS) and (
+            if all(k in lease and k in entry and json_values_equal(lease[k], entry[k]) for k in (
+                "task_id", "candidate_sha", "manifest_digest", "target_environment", *_APPROVAL_FIELDS,
+            )) and (
                 _historical_record_identity_matches(record, lease, task_id=task_id,
                     expected_lease_id=lease_id, history_entry=pointer)
             ):
@@ -2433,7 +2435,7 @@ def process_release_lease_issuance(
                     request,
                     fingerprint,
                     settings,
-                    errors,
+                    errors + ([_MANIFEST_UNAVAILABLE] if owned_records and manifest is None else []),
                     lease_ids=known_lease_ids,
                     **reservation_context,
                     commit_status=commit_status,
