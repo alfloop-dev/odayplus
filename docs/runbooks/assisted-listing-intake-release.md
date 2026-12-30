@@ -280,7 +280,7 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    `cutover.json` first, so a failure, an unreadable input, config drift or a crash
    never leaves an earlier green one. If any of them cannot be replaced, no phase
    runs: the command exits 2, prints a refused verdict and names the files that are
-   still from an earlier run. Do not use those files. 
+   still from an earlier run. Do not use those files.
 
    `uat.json` keeps three things apart. `case_counts` counts expected cases only, for
    the whole `packet` (130) and for the `intake_spec` (8), in the columns `expected`,
