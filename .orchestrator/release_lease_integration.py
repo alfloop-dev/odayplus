@@ -1858,9 +1858,7 @@ def _reconciled_durable_records(
     receipt = current.get("receipt", {}) if isinstance(current, dict) else {}
     if isinstance(receipt, dict):
         for original in receipt.get("owned_lease_receipts", []):
-            lease_id = original["lease_id"]
-            history_receipts.setdefault(lease_id, []).append(dict(current, state="blocked", receipt=original))
-            listed.setdefault(lease_id, [])
+            listed.setdefault(original["lease_id"], [])
         if receipt.get("lease_state_uncertain") is True:
             uncertain = True
         for lease_id in [receipt.get("lease_id"), *receipt.get("related_lease_ids", [])]:
@@ -1884,7 +1882,21 @@ def _reconciled_durable_records(
         if latest is None or len(rows) > 1 or not all(_is_same_or_transitioned(row, latest) for row in rows):
             uncertain = True
         else:
-            reconciled.append((latest, list(history_receipts.get(lease_id, []))))
+            receipts = list(history_receipts.get(lease_id, []))
+            # A current checkpoint permits recovery only while its first
+            # original still matches. It is not a spent historical issuance.
+            # On mismatch feed the pointer to the native historical classifier,
+            # which refuses safely and cannot treat A' as an owned CAS baseline.
+            for original in receipt.get("owned_lease_receipts", []):
+                if original["lease_id"] != lease_id:
+                    continue
+                pointer = dict(current, state="blocked", receipt=original)
+                if not _historical_record_identity_matches(
+                    latest, latest.get("lease") if isinstance(latest.get("lease"), dict) else {},
+                    task_id=task_id, expected_lease_id=lease_id, history_entry=pointer,
+                ):
+                    receipts.append(pointer)
+            reconciled.append((latest, receipts))
     for entry in unresolved:
         receipt = entry["receipt"]
         matches = []
@@ -2238,11 +2250,8 @@ def _classify_approval_leases(
         result.unowned_errors.append(_UNKNOWN_LEASE_STATE)
     for record, history_entries in records:
         if (
-            _is_unused_record(record)
+            not history_entries and _is_unused_record(record)
             and _has_exact_lease_ownership(record["lease"], task_id, request)
-            and all(entry.get("request_fingerprint") == fingerprint and _historical_record_identity_matches(
-                record, record["lease"], task_id=task_id, expected_lease_id=record["lease_id"], history_entry=entry,
-            ) for entry in history_entries)
         ):
             result.owned.append(record)
             if public_key is not None:

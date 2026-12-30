@@ -1194,14 +1194,15 @@ def test_first_write_snapshot_cannot_be_rebased_onto_the_first_read(
     store, replace, _ = isolated_native_store
     other = _lease_for(harness, dict(harness["request"], approval_id="other", nonce="other"), NOW - timedelta(hours=1))
     before_other = store.get(other["lease_id"])
-    issued, competing = store.record_issued, []
+    issued, competing, originals = store.record_issued, [], []
 
     def record_issued(*args, **kwargs):
         original = issued(*args, **kwargs)
+        originals.append(copy.deepcopy(original))
         row = dict(original, issued_by="competing-writer")
         replace(row["lease_id"], row)
         competing.append(copy.deepcopy(row))
-        if dependency_failed:
+        if dependency_failed and refusal_cas != "two_unrelated_updates":
             status = _read_status(harness)
             status["tasks"][0]["status"] = "in_progress"
             harness["status_path"].write_text(json.dumps(status))
@@ -1214,7 +1215,7 @@ def test_first_write_snapshot_cannot_be_rebased_onto_the_first_read(
         limit = 2 if refusal_cas == "two_unrelated_updates" else 1
         if refusal_cas != "normal" and len(rejected) < limit and status["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "blocked":
             latest = _read_status(harness)
-            latest["tasks"][1]["concurrent_note"] = "retain this update"
+            latest["tasks"][1]["concurrent_note"] = f"retain this update {len(rejected) + 1}"
             if refusal_cas == "replaced_reservation":
                 latest["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["lease_state_uncertain"] = True
             assert harness["commit"](config, latest)
@@ -1228,6 +1229,14 @@ def test_first_write_snapshot_cannot_be_rebased_onto_the_first_read(
     task = _read_status(harness)["tasks"][1]
     if refusal_cas == "two_unrelated_updates":
         assert len(rejected) == 2 and task[bridge.ISSUANCE_FIELD]["state"] == "issuing"
+        receipt = task[bridge.ISSUANCE_FIELD]["receipt"]
+        assert len(receipt["owned_lease_receipts"]) == 1
+        assert receipt["owned_lease_receipts"][0]["durable_record_digest"] == bridge._stable_digest(
+            bridge._immutable_record(originals[0]), ensure_ascii=True,
+        )
+        status = _read_status(harness)
+        status["tasks"][0]["status"] = "in_progress" if dependency_failed else "done"
+        assert harness["commit"](harness["config"], status)
         assert default_entry["run"]()
         task = _read_status(harness)["tasks"][1]
     if refusal_cas == "replaced_reservation":
@@ -1236,7 +1245,7 @@ def test_first_write_snapshot_cannot_be_rebased_onto_the_first_read(
     else:
         assert task[bridge.ISSUANCE_FIELD]["state"] == "blocked"
     if rejected:
-        assert task["concurrent_note"] == "retain this update"
+        assert task["concurrent_note"] == f"retain this update {len(rejected)}"
     evidence = harness["status_path"].read_bytes(), store.list_records()
     assert not default_entry["run"]()
     assert (harness["status_path"].read_bytes(), store.list_records()) == evidence
@@ -1250,6 +1259,128 @@ def test_first_write_snapshot_cannot_be_rebased_onto_the_first_read(
         _assert_settled(harness, default_entry, now=later, expected=[_HISTORICAL_CORRUPTED], calls=[])
         assert not revoked and store.get(competing[0]["lease_id"]) == competing[0]
         assert store.get(other["lease_id"]) == before_other
+
+
+@pytest.mark.parametrize("boundary", ["terminal", "expired_submission", "blocked_submission_race"])
+@pytest.mark.parametrize("changed_original", [False, True])
+def test_every_confirmed_original_survives_terminal_and_publication_paths(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    boundary: str, changed_original: bool,
+) -> None:
+    store, replace, _ = isolated_native_store
+    request = _approve(harness, "a", NOW, expires_at=(NOW + timedelta(seconds=60)).isoformat())
+    first = _lease_for(harness, request, NOW)
+    other = _lease_for(harness, dict(request, approval_id="other", nonce="other"), NOW - timedelta(hours=1))
+    other_before = store.get(other["lease_id"])
+    originals = [store.get(first["lease_id"])]
+    clock, introduced, raced = [NOW], [], []
+    if boundary == "terminal":
+        store.revoke(first, reason="test terminal original", expected_record=originals[0])
+    twin = dict(first, lease_id="lease-" + "b" * 32)
+    twin["signature"] = native_lease.sign_lease(twin, private_key=harness["private_key"])
+    revoked = _count_revocations(harness, monkeypatch)
+
+    def commit(config, status):
+        issuance = status["tasks"][1][bridge.ISSUANCE_FIELD]
+        landed = harness["commit"](config, status) if issuance["state"] != "blocked" else None
+        if issuance["state"] == "issued" and not introduced:
+            introduced.append(True)
+            originals.append(copy.deepcopy(store.record_issued(twin)))
+            if boundary == "expired_submission":
+                clock[0] = NOW + timedelta(seconds=61)
+                harness["store_clock"][0] = clock[0]
+        if issuance["state"] == "blocked":
+            if boundary == "blocked_submission_race" and not raced:
+                latest = _read_status(harness)
+                latest["tasks"][1]["concurrent_note"] = "retain after duplicate cleanup"
+                assert harness["commit"](config, latest)
+                raced.append(True)
+            landed = harness["commit"](config, status)
+        return landed
+
+    assert default_entry["run"](commit=commit, clock=lambda: clock[0])
+    task = _read_status(harness)["tasks"][1]
+    state = task[bridge.ISSUANCE_FIELD]["state"]
+    assert state == {"terminal": "blocked", "expired_submission": "expired_before_dispatch",
+                     "blocked_submission_race": "issued"}[boundary]
+    receipt = task[bridge.ISSUANCE_FIELD]["receipt"]
+    pointers = {row["lease_id"]: row for row in receipt["owned_lease_receipts"]}
+    assert set(pointers) == {row["lease_id"] for row in originals}
+    for original in originals:
+        assert pointers[original["lease_id"]]["durable_record_digest"] == bridge._stable_digest(
+            bridge._immutable_record(original), ensure_ascii=True,
+        )
+    assert len(revoked) == (0 if boundary == "terminal" else 2)
+    assert default_entry["calls"] == [] and store.get(other["lease_id"]) == other_before
+    if raced:
+        assert task["concurrent_note"] == "retain after duplicate cleanup"
+    settled = harness["status_path"].read_bytes(), store.list_records(), list(revoked)
+    assert not default_entry["run"](clock=lambda: clock[0])
+    assert (harness["status_path"].read_bytes(), store.list_records(), list(revoked)) == settled
+    if changed_original:
+        last = originals[-1]
+        row = store.get(last["lease_id"])
+        row["issued_by"] = "rebound-after-terminal"
+        replace(row["lease_id"], row)
+    later = NOW + timedelta(minutes=6)
+    _approve(harness, "after-terminal-originals", later)
+    _assert_settled(harness, default_entry, now=later,
+                    expected=[_HISTORICAL_CORRUPTED] if changed_original else None,
+                    calls=[] if changed_original else ["secret", "dispatch"])
+    assert len(revoked) == (0 if boundary == "terminal" else 2)
+    assert store.get(other["lease_id"]) == other_before
+
+
+@pytest.mark.parametrize("checkpoint_cas", ["unrelated_update", "replaced_request"])
+def test_prewrite_checkpoint_refusal_never_attempts_native_persistence(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    checkpoint_cas: str,
+) -> None:
+    store, _, _ = isolated_native_store
+    original_records = store.list_records()
+    rejected, writes = [], []
+    native_write = store.record_issued
+
+    def commit(config, status):
+        record = status["tasks"][1][bridge.ISSUANCE_FIELD]
+        if record["state"] == "issuing" and record["receipt"].get("owned_lease_receipts"):
+            latest = _read_status(harness)
+            latest["tasks"][1]["concurrent_note"] = "retain checkpoint competitor"
+            if checkpoint_cas == "replaced_request":
+                latest["tasks"][1][bridge.REQUEST_FIELD]["approval_id"] = "competing-approval"
+            assert harness["commit"](config, latest)
+            rejected.append(copy.deepcopy(latest))
+        return harness["commit"](config, status)
+
+    def record_issued(lease, **kwargs):
+        before_write = kwargs["before_write"]
+        def checkpoint(row):
+            accepted = before_write(row)
+            assert accepted is False
+            assert store.get(row["lease_id"]) is None
+            writes.append(False)
+            return accepted
+        return native_write(lease, **dict(kwargs, before_write=checkpoint))
+
+    monkeypatch.setattr(store, "record_issued", record_issued)
+    revoked = _count_revocations(harness, monkeypatch)
+    assert default_entry["run"](commit=commit)
+    assert writes == [False] and len(rejected) == 1
+    assert store.list_records() == original_records and not revoked
+    assert default_entry["calls"] == ["secret"]
+    task = _read_status(harness)["tasks"][1]
+    assert task["concurrent_note"] == "retain checkpoint competitor"
+    if checkpoint_cas == "replaced_request":
+        assert _read_status(harness) == rejected[0]
+    else:
+        assert task[bridge.ISSUANCE_FIELD]["state"] == "blocked"
+        assert task[bridge.ISSUANCE_FIELD]["receipt"]["issuance_not_attempted"] is True
+        before = harness["status_path"].read_bytes()
+        assert not default_entry["run"]()
+        assert harness["status_path"].read_bytes() == before
+        monkeypatch.setattr(store, "record_issued", native_write)
+        _approve(harness, "after-no-write", NOW)
+        _assert_settled(harness, default_entry, now=NOW, expected=None, calls=["secret", "dispatch"])
 
 
 @pytest.mark.parametrize("where", ["board", "archive_task", "archive_terminal"])

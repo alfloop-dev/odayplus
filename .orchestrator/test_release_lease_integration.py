@@ -2183,9 +2183,10 @@ def test_no_duplicate_sign_or_dispatch_on_recovery(harness: dict) -> None:
 
     def flaky_commit(config, candidate):
         nonlocal attempt
-        attempt += 1
-        if attempt == 2:  # attempt 1 is 'issuing' reservation, attempt 2 is 'issued'
-            return False
+        if candidate["tasks"][1].get(bridge.ISSUANCE_FIELD, {}).get("state") == "issued":
+            attempt += 1
+            if attempt == 1:
+                return False
         harness["status_path"].write_text(json.dumps(candidate), encoding="utf-8")
         return True
 
@@ -2935,6 +2936,7 @@ def test_default_entry_interrupted_issuance_recovery(
                 v for k in ("issued_at", "expires_at")
                 if isinstance((v := damaged.get(k)), str) and v != lease.get(k)
             ]
+    before_recovery = harness["store"].get(lease["lease_id"])
     assert run()
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
@@ -2944,11 +2946,23 @@ def test_default_entry_interrupted_issuance_recovery(
         assert default_entry["calls"] == ["secret", "dispatch"]
     else:
         assert record["state"] == "blocked"
-        assert record["receipt"]["errors"] == expected
+        if condition in {"missing_key", "duplicate"}:
+            assert record["receipt"]["errors"] == expected
+        else:
+            # The real first cycle now checkpointed A before persistence.
+            # Damage between cycles is A', not a new cleanup baseline. Native
+            # malformed-recovery tests with old empty reservations remain below.
+            reason = (bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE if condition in {
+                "bad_signature", "non_hex_signature_value", "non_string_signature_value",
+                "non_object_signature", "missing_signature", "unencodable_field", "release_id_mismatch_bad_signature",
+            } else _HISTORICAL_CORRUPTED)
+            assert record["receipt"]["errors"] == ["issuing reservation has no active issued lease", reason]
         assert "lease validation failed" not in record["receipt"]["errors"]
         assert default_entry["calls"] == ["secret"]
-        if condition not in {"missing_key", "unencodable_field"}:
+        if condition == "duplicate":
             assert harness["store"].get(lease["lease_id"])["state"] == "revoked"
+        else:
+            assert harness["store"].get(lease["lease_id"]) == before_recovery
         public_output = json.dumps(record) + harness["activity_path"].read_text()
         assert "test-only-" not in public_output
         assert "rel-test-only-wrong-manifest" not in public_output
@@ -3127,17 +3141,31 @@ def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
             _sync_prior_issuance_receipt(harness, other["lease"])
         harness["store"]._path(old_lease["lease_id"]).write_text(json.dumps(other), encoding="utf-8")
 
+    current_before = harness["store"].get(current["lease_id"])
     assert run(now=later)
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
-    assert record["receipt"]["errors"] == expected
+    changed_original = condition in {
+        "active_and_single_bad_sig_owned", "active_and_single_release_id_mismatch_bad_sig_owned",
+        "missing_record_and_single_bad_sig_owned",
+    }
+    if changed_original:
+        active = condition.startswith("active_")
+        assert set(record["receipt"]["errors"]) == {
+            "durable lease does not match current request" if active else _NO_ACTIVE_LEASE,
+            bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE,
+            _OTHER_ACTIVE if active else _HISTORICAL_CORRUPTED,
+        }
+        assert harness["store"].get(current["lease_id"]) == current_before
+    else:
+        assert record["receipt"]["errors"] == expected
     assert "test-only-" not in json.dumps(record) + harness["activity_path"].read_text()
     assert "rel-test-only-wrong-manifest" not in json.dumps(record) + harness["activity_path"].read_text()
     assert harness["store"].get(old_lease["lease_id"]) == other
     assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
     # This approval's undispatched lease is revoked only for a confirmed active
     # conflict or its own failure. Uncertain history refuses but revokes nothing.
-    revoke_current = _MULTIPLE in expected or _CONFLICT in expected
+    revoke_current = not changed_original and (_MULTIPLE in expected or _CONFLICT in expected)
     assert harness["store"].get(current["lease_id"])["state"] == ("revoked" if revoke_current else "issued")
     expected_records = (
         4 if condition == "active_and_duplicate"
@@ -4317,7 +4345,7 @@ def test_default_entry_lease_is_read_again_before_dispatch(
     # The final history pass uses the native verifier too, retaining its safe
     # signature classification rather than collapsing it into a generic fault.
     if change in {"bad_signature", "missing_signature"}:
-        expected.append(_BAD_SIGNATURE if change == "bad_signature" else _BAD_SIGNATURE_FORMAT)
+        expected.append(bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE)
     assert record["receipt"]["errors"] == expected
     lease_id, twin = changed[0]
     assert record["receipt"]["lease_id"] == lease_id

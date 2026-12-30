@@ -476,7 +476,7 @@ class _GCSLeaseStateStore:
             "lease": lease,
         }
         payload = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
-        if before_write is not None and not before_write(record):
+        if before_write is not None and not before_write(copy.deepcopy(record)):
             raise LeaseIssuanceError(["lease issuance reservation was not committed"])
         try:
             self._blob(lease["lease_id"]).upload_from_string(
@@ -716,7 +716,7 @@ class LeaseStateStore:
             "lease": lease,
         }
         payload = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
-        if before_write is not None and not before_write(record):
+        if before_write is not None and not before_write(copy.deepcopy(record)):
             raise LeaseIssuanceError(["lease issuance reservation was not committed"])
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
