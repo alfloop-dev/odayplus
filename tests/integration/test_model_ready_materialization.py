@@ -3948,6 +3948,79 @@ def test_readback_cli_reports_unmeasured_quality_without_admitting_snapshot(
 
 
 @pytest.mark.requires_live_env
+def test_readback_cli_never_reports_a_rejected_replay_as_idempotent(
+    intake_pg_server, tmp_path, monkeypatch
+) -> None:
+    """The first pass is admitted with a confidence fixture; the replay has none."""
+    import psycopg
+
+    from product_ops.modeling import release as modeling_release
+
+    with intake_pg_server.connect(intake_pg_server.admin_params["dbname"]) as connection:
+        if not connection.execute(
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'postgis'"
+        ).fetchone():
+            pytest.skip("Readback CLI canonical migrations require PostGIS")
+    readback = _load_readback()
+    real_backfill = readback.backfill.main
+    real_prepare = modeling_release.prepare_model_rows
+    replayed: list[bool] = []
+
+    def track_replay(argv: list[str]) -> int:
+        if "--no-resume" in argv:
+            replayed.append(True)
+        return real_backfill(argv)
+
+    def prepare_measured_until_replay(spec, loaded):
+        prepared = real_prepare(spec, loaded)
+        if replayed:
+            return prepared
+        return tuple(replace(row, mapping={**row.mapping, "confidence": 0.8}) for row in prepared)
+
+    monkeypatch.setattr(readback.backfill, "main", track_replay)
+    monkeypatch.setattr(modeling_release, "prepare_model_rows", prepare_measured_until_replay)
+    out = tmp_path / "rejected-replay.json"
+    scratch = tmp_path / "scratch"
+    result = readback.main([
+        "--admin-dsn", psycopg.conninfo.make_conninfo(**intake_pg_server.admin_params),
+        "--stores", "2", "--order-days", "120", "--verify-rerun",
+        "--scratch", str(scratch), "--out", str(out),
+    ])
+
+    assert result == 1
+    assert replayed
+    receipt = json.loads(out.read_text())
+    assert receipt["dataset_snapshot"]["status"] == "materialized"
+    assert receipt["cross_module_reconciliation"]["forecast"]["dataset_snapshot_id"] == (
+        receipt["dataset_snapshot"]["dataset_snapshot_id"]
+    )
+    rows = receipt["training_contract"]["horizon_rows"]
+    rerun = receipt["rerun_idempotency"]
+    assert rerun["rejected_snapshot"] == {
+        "status": "rejected",
+        "reason": "DATASET_QUALITY_ADMISSION_REJECTED",
+        "candidate_rows": rows,
+        "rows_with_missing_quality": rows,
+        "missing_field_counts": {"confidence": rows},
+        "admitted_horizon_rows": 0,
+    }
+    assert rerun["idempotent"] is False
+    # The replayed orders still match; only the refused snapshot breaks idempotency.
+    assert rerun["checks"]["canonical_counts"] is True
+    assert rerun["checks"]["same_source_batch_checksums"] is True
+    assert {
+        "dataset_snapshot_id",
+        "snapshot_reloads_match",
+        "cross_module_reconciliation_sha256",
+        "cross_module_forecast_snapshot_id_matches_persisted",
+    } <= set(rerun["failed_checks"])
+    [failure] = receipt["exit_failures"]
+    assert failure.startswith("RERUN_NOT_IDEMPOTENT:")
+    assert receipt["disposable_database_dropped"] is True
+    assert not list(scratch.glob("snapshot_*.sqlite3"))
+
+
+@pytest.mark.requires_live_env
 def test_readback_cli_full_replay_on_isolated_postgresql(
     intake_pg_server, tmp_path, monkeypatch
 ) -> None:
