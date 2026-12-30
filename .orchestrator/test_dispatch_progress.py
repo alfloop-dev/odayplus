@@ -2,12 +2,15 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import runtime_state
 import supervisor as sv
+import supervisor_watchdog
+import watch_events
 
 
 class DispatchProgressTest(unittest.TestCase):
@@ -251,6 +254,13 @@ class DispatchProgressTest(unittest.TestCase):
 
         self.assertGreaterEqual(len(published), 6, observations)
         self.assertLessEqual(sv.peak_heartbeat_gap(published), 171.0)
+        for label, now_iso, disk_hb, _disk_last_ok in observations:
+            now_dt = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
+            disk_state = {"supervisor": {"last_heartbeat_at": disk_hb, "lifecycle": "running"}}
+            health = supervisor_watchdog.evaluate_supervisor_health(
+                disk_state, os.getpid(), True, now_dt, {"heartbeat_stale_seconds": 360.0}
+            )
+            self.assertTrue(health["healthy"], (label, now_iso, disk_hb, health))
         self.assertEqual(sup["last_loop_duration_ms"], 681000)
         self.assertEqual(sup["last_successful_loop_at"], sup["last_loop_finished_at"])
         self.assertEqual(sup["last_stage_timings_ms"]["scan_coordination_and_poll"], 291000)
@@ -272,6 +282,13 @@ class DispatchProgressTest(unittest.TestCase):
             stall_snapshot["stale_seconds"] = sv.heartbeat_lag_seconds(
                 disk_sup.get("last_heartbeat_at"), now_iso
             )
+            stall_snapshot["health"] = supervisor_watchdog.evaluate_supervisor_health(
+                {"supervisor": disk_sup},
+                os.getpid(),
+                True,
+                datetime.fromisoformat(now_iso.replace("Z", "+00:00")),
+                {"heartbeat_stale_seconds": 360.0},
+            )
 
         final_state, _observations, logged_lines, _prior_successful = self._run_once_replay(
             stage_durations={
@@ -288,9 +305,605 @@ class DispatchProgressTest(unittest.TestCase):
         self.assertEqual(stall_snapshot["disk_hb"], "2026-01-01T00:02:00Z")
         self.assertEqual(stall_snapshot["stale_seconds"], 420.0)
         self.assertGreater(stall_snapshot["stale_seconds"], 360.0)
+        self.assertFalse(stall_snapshot["health"]["healthy"])
+        self.assertEqual(stall_snapshot["health"]["reason"], "stale_heartbeat")
         warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
         self.assertEqual(len(warnings), 1, logged_lines)
         self.assertIn("420.0s > 240.0s", warnings[0])
         self.assertEqual(sup["last_loop_duration_ms"], 681000)
         self.assertEqual(sup["slowest_stage"], "scan_coordination_and_poll")
         self.assertEqual(sup["slowest_stage_duration_ms"], 420000)
+
+
+class DispatchProgressRaceAndMergeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp_dir = Path(tmp.name)
+        self.state_path = self.tmp_dir / "state.json"
+        self.queue_path = self.tmp_dir / "event-queue.jsonl"
+        self.status_path = self.tmp_dir / "ai-status.json"
+        self.approval_path = self.tmp_dir / "approvals.json"
+        self.queue_path.write_text("", encoding="utf-8")
+        self.status_path.write_text(json.dumps({"tasks": []}), encoding="utf-8")
+        self.approval_path.write_text(json.dumps({"pending": []}), encoding="utf-8")
+        self.config = {
+            "paths": {
+                "state_file": str(self.state_path),
+                "event_queue": str(self.queue_path),
+                "approval_queue": str(self.approval_path),
+                "status_file": str(self.status_path),
+            },
+            "supervisor": {
+                "poll_interval_seconds": 180.0,
+                "heartbeat_warn_after_seconds": 240.0,
+            },
+            "watcher": {
+                "enqueue_runtime_events": True,
+            },
+        }
+        self.pid = os.getpid()
+        self.loop_start = "2026-01-01T00:00:00Z"
+        self.prior_ok = "2025-12-31T23:55:00Z"
+        self.h0 = "2026-01-01T00:00:00Z"
+        self.h1 = "2026-01-01T00:02:00Z"
+        self.h2 = "2026-01-01T00:04:00Z"
+
+    def _seed_running_state(self, *, heartbeat=None, workers=None, queue_events=None, dispatch_pauses=None):
+        state = runtime_state.default_state()
+        state["supervisor"].update(
+            {
+                "pid": self.pid,
+                "started_at": "2025-12-31T23:50:00Z",
+                "lifecycle": "running",
+                "last_loop_started_at": self.loop_start,
+                "last_heartbeat_at": heartbeat or self.h0,
+                "last_successful_loop_at": self.prior_ok,
+            }
+        )
+        if workers:
+            state["workers"] = workers
+        if queue_events:
+            state["queue"]["events"] = queue_events
+        if dispatch_pauses:
+            state["provider_guardrails"]["dispatch_pauses"] = dispatch_pauses
+        runtime_state.save_runtime_state(self.config, state)
+        return state
+
+    def test_stale_clear_provider_pause_does_not_roll_back_heartbeat_h1(self):
+        self.queue_path.write_text(
+            json.dumps({"event_id": "evt-live", "task_id": "TASK-1"}) + "\n", encoding="utf-8"
+        )
+        self._seed_running_state(
+            heartbeat=self.h0,
+            dispatch_pauses={
+                "codex": {
+                    "provider": "codex",
+                    "paused_at": "2025-12-31T23:59:00Z",
+                    "summary": "rate limit",
+                    "reason": "rate limit",
+                }
+            },
+        )
+        # Auxiliary writer (--clear-provider-pause) reads H0 before H1 is published.
+        stale_cli_state = runtime_state.load_runtime_state(self.config)
+        # Main supervisor reads H0 and publishes H1.
+        owner_state = runtime_state.load_runtime_state(self.config)
+        pulses = []
+        with patch.object(sv, "utc_now", return_value=self.h1):
+            sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
+        self.assertEqual(pulses, [self.h1])
+        self.assertEqual(json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"], self.h1)
+
+        # Auxiliary writer clears the pause and also brings a concurrent worker + queue update.
+        stale_cli_state["workers"]["run-cli"] = {
+            "run_id": "run-cli",
+            "status": "running",
+            "queue_event_id": "evt-live",
+        }
+        stale_cli_state["queue"]["events"]["evt-live"] = {
+            "event_id": "evt-live",
+            "status": "started",
+            "run_id": "run-cli",
+        }
+        with patch.object(sv, "write_activity_log"), patch.object(sv, "utc_now", return_value=self.h1):
+            cleared = sv.clear_provider_dispatch_pause(self.config, stale_cli_state, "codex")
+        self.assertTrue(cleared)
+        runtime_state.save_runtime_state(self.config, stale_cli_state)
+
+        after_stale_save = json.loads(self.state_path.read_text())
+        self.assertEqual(after_stale_save["supervisor"]["last_heartbeat_at"], self.h1)
+        self.assertEqual(after_stale_save["supervisor"]["last_successful_loop_at"], self.prior_ok)
+        self.assertNotIn("codex", after_stale_save["provider_guardrails"]["dispatch_pauses"])
+        self.assertIn("run-cli", after_stale_save["workers"])
+        self.assertEqual(after_stale_save["queue"]["events"]["evt-live"]["status"], "started")
+
+        # Next checkpoint must publish H2 cleanly.
+        with patch.object(sv, "utc_now", return_value=self.h2):
+            sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
+        after_h2 = json.loads(self.state_path.read_text())
+        self.assertEqual(after_h2["supervisor"]["last_heartbeat_at"], self.h2)
+        self.assertEqual(after_h2["supervisor"]["last_successful_loop_at"], self.prior_ok)
+        self.assertEqual(pulses, [self.h1, self.h2])
+        self.assertIn("run-cli", after_h2["workers"])
+        self.assertEqual(after_h2["queue"]["events"]["evt-live"]["status"], "started")
+
+    def test_stale_watch_events_scan_does_not_roll_back_heartbeat_h1(self):
+        self.queue_path.write_text(
+            json.dumps({"event_id": "evt-watch", "task_id": "TASK-2"}) + "\n", encoding="utf-8"
+        )
+        self._seed_running_state(heartbeat=self.h0)
+        stale_watcher_state = runtime_state.load_runtime_state(self.config)
+        owner_state = runtime_state.load_runtime_state(self.config)
+        pulses = []
+        with patch.object(sv, "utc_now", return_value=self.h1):
+            sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
+        self.assertEqual(pulses, [self.h1])
+
+        stale_watcher_state["workers"]["run-watch"] = {
+            "run_id": "run-watch",
+            "status": "running",
+            "queue_event_id": "evt-watch",
+        }
+        stale_watcher_state["queue"]["events"]["evt-watch"] = {
+            "event_id": "evt-watch",
+            "status": "started",
+            "run_id": "run-watch",
+        }
+        snapshot = {
+            "tasks": {"TASK-2": {"status": "ready"}},
+            "recent_terminal_tasks": [],
+            "pending_handoff_keys": [],
+        }
+        with (
+            patch.object(watch_events, "enqueue_runtime_events_enabled", return_value=True),
+            patch.object(watch_events, "load_status", return_value={"tasks": []}),
+            patch.object(watch_events, "build_snapshot", return_value=snapshot),
+            patch.object(watch_events, "compute_events", return_value=[]),
+            patch.object(watch_events, "utc_now", return_value=self.h1),
+        ):
+            watch_events.run_scan(self.config, stale_watcher_state, replay=False)
+
+        after_scan = json.loads(self.state_path.read_text())
+        self.assertEqual(after_scan["supervisor"]["last_heartbeat_at"], self.h1)
+        self.assertEqual(after_scan["supervisor"]["last_successful_loop_at"], self.prior_ok)
+        self.assertIn("run-watch", after_scan["workers"])
+        self.assertEqual(after_scan["queue"]["events"]["evt-watch"]["status"], "started")
+
+        with patch.object(sv, "utc_now", return_value=self.h2):
+            sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
+        after_h2 = json.loads(self.state_path.read_text())
+        self.assertEqual(after_h2["supervisor"]["last_heartbeat_at"], self.h2)
+        self.assertEqual(after_h2["supervisor"]["last_successful_loop_at"], self.prior_ok)
+        self.assertEqual(pulses, [self.h1, self.h2])
+
+    def test_checkpoint_lock_wait_uses_in_lock_publish_timestamp(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [200.0]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        owner_state = self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        pulses = ["2026-01-01T00:00:00Z"]
+        observed_before_write = {}
+        real_lock = sv.runtime_state_transaction_lock
+
+        @contextmanager
+        def delayed_lock(lock_path):
+            # Substage finished at t=200, but lock is not acquired until t=401.
+            clock[0] = 401.0
+            with real_lock(lock_path):
+                disk = json.loads(self.state_path.read_text())
+                disk_hb = disk["supervisor"]["last_heartbeat_at"]
+                now_iso = fake_utc_now()
+                observed_before_write["disk_hb"] = disk_hb
+                observed_before_write["now"] = now_iso
+                observed_before_write["age"] = sv.heartbeat_lag_seconds(disk_hb, now_iso)
+                observed_before_write["health"] = supervisor_watchdog.evaluate_supervisor_health(
+                    disk,
+                    self.pid,
+                    True,
+                    datetime.fromisoformat(now_iso.replace("Z", "+00:00")),
+                    {"heartbeat_stale_seconds": 360.0},
+                )
+                yield
+
+        with (
+            patch.object(sv, "utc_now", side_effect=fake_utc_now),
+            patch.object(sv, "runtime_state_transaction_lock", side_effect=delayed_lock),
+        ):
+            sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
+
+        self.assertEqual(observed_before_write["disk_hb"], "2026-01-01T00:00:00Z")
+        self.assertEqual(observed_before_write["age"], 401.0)
+        self.assertFalse(observed_before_write["health"]["healthy"])
+        self.assertEqual(observed_before_write["health"]["reason"], "stale_heartbeat")
+        expected_ts = "2026-01-01T00:06:41Z"
+        after = json.loads(self.state_path.read_text())
+        self.assertEqual(after["supervisor"]["last_heartbeat_at"], expected_ts)
+        self.assertEqual(owner_state["supervisor"]["last_heartbeat_at"], expected_ts)
+        self.assertEqual(pulses, ["2026-01-01T00:00:00Z", expected_ts])
+        self.assertEqual(sv.peak_heartbeat_gap(pulses), 401.0)
+
+    def test_run_once_lock_wait_t0_t200_t401_warns_and_preserves_duration(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [0.0]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_monotonic():
+            return 1000.0 + clock[0]
+
+        self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        real_lock = sv.runtime_state_transaction_lock
+        delayed_once = [False]
+        observed_stale = {}
+        logged_lines = []
+
+        @contextmanager
+        def delayed_lock(lock_path):
+            if not delayed_once[0] and clock[0] == 200.0:
+                delayed_once[0] = True
+                clock[0] = 401.0
+                with real_lock(lock_path):
+                    disk = json.loads(self.state_path.read_text())
+                    now_iso = fake_utc_now()
+                    observed_stale["age"] = sv.heartbeat_lag_seconds(
+                        disk["supervisor"]["last_heartbeat_at"], now_iso
+                    )
+                    observed_stale["health"] = supervisor_watchdog.evaluate_supervisor_health(
+                        disk,
+                        self.pid,
+                        True,
+                        datetime.fromisoformat(now_iso.replace("Z", "+00:00")),
+                        {"heartbeat_stale_seconds": 360.0},
+                    )
+                    yield
+                return
+            with real_lock(lock_path):
+                yield
+
+        def advance_sync(*_args, **_kwargs):
+            clock[0] = 200.0
+            return False
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sv, "_BOOT_RECONCILED", True))
+            stack.enter_context(patch.object(sv, "utc_now", side_effect=fake_utc_now))
+            stack.enter_context(patch.object(sv.time, "monotonic", side_effect=fake_monotonic))
+            stack.enter_context(patch.object(sv, "runtime_state_transaction_lock", side_effect=delayed_lock))
+            stack.enter_context(patch.object(sv, "write_supervisor_pid"))
+            stack.enter_context(patch.object(sv, "load_discussion_planning_state", return_value={}))
+            stack.enter_context(patch.object(sv, "loaded_runtime_provenance", return_value={}))
+            stack.enter_context(patch.object(sv, "compute_mode_occupancy", return_value={}))
+            stack.enter_context(patch.object(sv, "continue_or_skip_empty"))
+            stack.enter_context(patch.object(sv, "expire_provider_dispatch_pauses", return_value=False))
+            stack.enter_context(patch.object(sv, "prune_stale_approvals", return_value=False))
+            stack.enter_context(patch.object(sv, "load_provider_report", return_value={}))
+            stack.enter_context(patch.object(sv, "auto_materialize_discussion_planning", return_value=False))
+            stack.enter_context(patch.object(sv, "check_control_plane", return_value=False))
+            stack.enter_context(patch.object(sv, "consume_human_continuation_approvals", return_value=False))
+            stack.enter_context(
+                patch.object(sv.release_lease_integration, "process_release_lease_issuance", return_value=False)
+            )
+            stack.enter_context(patch.object(sv, "reconcile_queue_records", return_value=False))
+            stack.enter_context(patch.object(sv, "prune_event_queue", return_value=False))
+            stack.enter_context(patch.object(sv, "check_branch_drift", return_value=False))
+            stack.enter_context(patch.object(sv, "trim_worker_history"))
+            stack.enter_context(patch.object(sv, "trim_seen_events"))
+            stack.enter_context(patch.object(sv, "prune_orphan_worktrees", return_value=False))
+            stack.enter_context(patch.object(sv, "maintain_worker_scratch", return_value=False))
+            stack.enter_context(patch.object(sv, "maybe_auto_commit_archive", return_value=False))
+            stack.enter_context(patch.object(sv, "refresh_dashboard_runtime_artifacts"))
+            stack.enter_context(patch.object(sv, "safe_load_approval_state", return_value={}))
+            stack.enter_context(
+                patch.object(sv, "console_log", side_effect=lambda msg, **_kw: logged_lines.append(msg))
+            )
+            stack.enter_context(patch.object(sv, "sync_coordination_files", side_effect=advance_sync))
+            for noop in (
+                "poll_workers",
+                "reconcile_capacity_controller",
+                "dispatch_ready_tasks",
+                "process_queue",
+                "sync_github_bus",
+            ):
+                stack.enter_context(patch.object(sv, noop, return_value=False))
+            sv.run_once(self.config, watch=False, once=True)
+
+        self.assertTrue(delayed_once[0])
+        self.assertEqual(observed_stale["age"], 401.0)
+        self.assertFalse(observed_stale["health"]["healthy"])
+        self.assertEqual(observed_stale["health"]["reason"], "stale_heartbeat")
+        warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(warnings), 1, logged_lines)
+        self.assertIn("401.0s > 240.0s", warnings[0])
+        final_state = json.loads(self.state_path.read_text())
+        self.assertEqual(final_state["supervisor"]["last_loop_duration_ms"], 401000)
+        self.assertEqual(final_state["supervisor"]["last_heartbeat_at"], "2026-01-01T00:06:41Z")
+
+    def test_merge_supervisor_same_pid_same_loop_running_monotonic_unmarked(self):
+        disk = runtime_state.default_state()
+        disk["supervisor"].update(
+            {
+                "pid": 100,
+                "lifecycle": "running",
+                "last_loop_started_at": self.loop_start,
+                "last_heartbeat_at": self.h1,
+                "last_successful_loop_at": self.prior_ok,
+            }
+        )
+        mem = runtime_state.default_state()
+        mem["supervisor"].update(
+            {
+                "pid": 100,
+                "lifecycle": "running",
+                "last_loop_started_at": self.loop_start,
+                "last_heartbeat_at": self.h0,
+                "last_successful_loop_at": self.prior_ok,
+                "mode_status": "active",
+            }
+        )
+        merged = runtime_state.merge_runtime_states(disk, mem)
+        self.assertEqual(merged["supervisor"]["last_heartbeat_at"], self.h1)
+        self.assertEqual(merged["supervisor"]["last_successful_loop_at"], self.prior_ok)
+        self.assertEqual(merged["supervisor"]["mode_status"], "active")
+
+    def test_merge_supervisor_does_not_revive_stopping(self):
+        self._seed_running_state(heartbeat=self.h0)
+        stale_aux = runtime_state.load_runtime_state(self.config)
+        stale_modified = runtime_state.default_state()
+        stale_modified["supervisor"].update(
+            {
+                "pid": self.pid,
+                "started_at": "2025-12-31T23:50:00Z",
+                "lifecycle": "running",
+                "last_loop_started_at": self.loop_start,
+                "last_heartbeat_at": self.h2,
+                "last_successful_loop_at": self.prior_ok,
+            }
+        )
+        stopper = runtime_state.load_runtime_state(self.config)
+        stopper["supervisor"]["lifecycle"] = "stopping"
+        stopper["supervisor"]["last_heartbeat_at"] = self.h1
+        runtime_state.save_runtime_state(self.config, stopper)
+
+        # Unchanged auxiliary writer cannot revive stopping.
+        runtime_state.save_runtime_state(self.config, stale_aux)
+        saved = json.loads(self.state_path.read_text())
+        self.assertEqual(saved["supervisor"]["lifecycle"], "stopping")
+        self.assertEqual(saved["supervisor"]["last_heartbeat_at"], self.h1)
+
+        # Unmarked stale running snapshot cannot revive stopping.
+        runtime_state.save_runtime_state(self.config, stale_modified)
+        saved = json.loads(self.state_path.read_text())
+        self.assertEqual(saved["supervisor"]["lifecycle"], "stopping")
+        self.assertEqual(saved["supervisor"]["last_heartbeat_at"], self.h1)
+
+    def test_merge_supervisor_different_pid_stale_vs_takeover(self):
+        disk = runtime_state.default_state()
+        disk["supervisor"].update(
+            {
+                "pid": 200,
+                "started_at": "2026-01-01T00:05:00Z",
+                "lifecycle": "running",
+                "last_loop_started_at": "2026-01-01T00:05:00Z",
+                "last_heartbeat_at": "2026-01-01T00:06:00Z",
+                "last_successful_loop_at": "2026-01-01T00:05:30Z",
+            }
+        )
+        # Old owner without READ_BASE_KEY cannot overwrite new owner.
+        stale_unmarked = runtime_state.default_state()
+        stale_unmarked["supervisor"].update(
+            {
+                "pid": 100,
+                "started_at": "2026-01-01T00:00:00Z",
+                "lifecycle": "running",
+                "last_loop_started_at": "2026-01-01T00:01:00Z",
+                "last_heartbeat_at": "2026-01-01T00:09:00Z",
+                "last_successful_loop_at": "2026-01-01T00:00:30Z",
+            }
+        )
+        merged = runtime_state.merge_runtime_states(disk, stale_unmarked)
+        self.assertEqual(merged["supervisor"]["pid"], 200)
+        self.assertEqual(merged["supervisor"]["started_at"], "2026-01-01T00:05:00Z")
+        self.assertEqual(merged["supervisor"]["last_heartbeat_at"], "2026-01-01T00:06:00Z")
+        self.assertEqual(merged["supervisor"]["last_successful_loop_at"], "2026-01-01T00:05:30Z")
+
+        # Old owner with READ_BASE_KEY that also modified supervisor fields cannot overwrite new owner.
+        stale_marked = runtime_state.default_state()
+        stale_marked["supervisor"].update(stale_unmarked["supervisor"])
+        stale_marked[runtime_state.READ_BASE_KEY] = {
+            "supervisor": {**stale_unmarked["supervisor"], "last_heartbeat_at": "2026-01-01T00:01:00Z"},
+            "handoff_blocks": {},
+            "open_workers": [],
+        }
+        merged_marked = runtime_state.merge_runtime_states(disk, stale_marked)
+        self.assertEqual(merged_marked["supervisor"]["pid"], 200)
+        self.assertEqual(merged_marked["supervisor"]["last_successful_loop_at"], "2026-01-01T00:05:30Z")
+
+        # Legitimate takeover (read disk PID 200, changed to PID 300) must succeed.
+        takeover = runtime_state.default_state()
+        takeover[runtime_state.READ_BASE_KEY] = {
+            "supervisor": dict(disk["supervisor"]),
+            "handoff_blocks": {},
+            "open_workers": [],
+        }
+        takeover["supervisor"].update(
+            {
+                "pid": 300,
+                "started_at": "2026-01-01T00:10:00Z",
+                "lifecycle": "starting",
+                "last_loop_started_at": None,
+                "last_heartbeat_at": "2026-01-01T00:10:00Z",
+                "last_successful_loop_at": None,
+            }
+        )
+        merged_takeover = runtime_state.merge_runtime_states(disk, takeover)
+        self.assertEqual(merged_takeover["supervisor"]["pid"], 300)
+        self.assertEqual(merged_takeover["supervisor"]["lifecycle"], "starting")
+
+    def test_merge_supervisor_different_loop_stale_vs_advance(self):
+        disk = runtime_state.default_state()
+        disk["supervisor"].update(
+            {
+                "pid": 100,
+                "started_at": "2025-12-31T23:50:00Z",
+                "lifecycle": "running",
+                "last_loop_started_at": "2026-01-01T00:10:00Z",
+                "last_heartbeat_at": "2026-01-01T00:11:00Z",
+                "last_successful_loop_at": "2026-01-01T00:09:50Z",
+            }
+        )
+        stale_old_loop = runtime_state.default_state()
+        stale_old_loop["supervisor"].update(
+            {
+                "pid": 100,
+                "started_at": "2025-12-31T23:50:00Z",
+                "lifecycle": "running",
+                "last_loop_started_at": "2026-01-01T00:00:00Z",
+                "last_heartbeat_at": "2026-01-01T00:12:00Z",
+                "last_successful_loop_at": "2025-12-31T23:55:00Z",
+            }
+        )
+        merged = runtime_state.merge_runtime_states(disk, stale_old_loop)
+        self.assertEqual(merged["supervisor"]["last_loop_started_at"], "2026-01-01T00:10:00Z")
+        self.assertEqual(merged["supervisor"]["last_heartbeat_at"], "2026-01-01T00:11:00Z")
+        self.assertEqual(merged["supervisor"]["last_successful_loop_at"], "2026-01-01T00:09:50Z")
+
+        # Legitimate advance from L2 to L3 succeeds.
+        advance = runtime_state.default_state()
+        advance[runtime_state.READ_BASE_KEY] = {
+            "supervisor": dict(disk["supervisor"]),
+            "handoff_blocks": {},
+            "open_workers": [],
+        }
+        advance["supervisor"].update(
+            {
+                "pid": 100,
+                "started_at": "2025-12-31T23:50:00Z",
+                "lifecycle": "running",
+                "last_loop_started_at": "2026-01-01T00:15:00Z",
+                "last_heartbeat_at": "2026-01-01T00:15:00Z",
+                "last_successful_loop_at": "2026-01-01T00:14:50Z",
+            }
+        )
+        merged_adv = runtime_state.merge_runtime_states(disk, advance)
+        self.assertEqual(merged_adv["supervisor"]["last_loop_started_at"], "2026-01-01T00:15:00Z")
+        self.assertEqual(merged_adv["supervisor"]["last_successful_loop_at"], "2026-01-01T00:14:50Z")
+
+    def test_merge_supervisor_completed_same_loop_preserves_success_timestamp(self):
+        disk = runtime_state.default_state()
+        disk["supervisor"].update(
+            {
+                "pid": 100,
+                "lifecycle": "running",
+                "last_loop_started_at": "2026-01-01T00:00:00Z",
+                "last_loop_finished_at": "2026-01-01T00:05:00Z",
+                "last_heartbeat_at": "2026-01-01T00:05:00Z",
+                "last_successful_loop_at": "2026-01-01T00:05:00Z",
+                "last_loop_duration_ms": 300000,
+            }
+        )
+        stale_mid_loop = runtime_state.default_state()
+        stale_mid_loop["supervisor"].update(
+            {
+                "pid": 100,
+                "lifecycle": "running",
+                "last_loop_started_at": "2026-01-01T00:00:00Z",
+                "last_loop_finished_at": None,
+                "last_heartbeat_at": "2026-01-01T00:03:00Z",
+                "last_successful_loop_at": "2025-12-31T23:55:00Z",
+            }
+        )
+        merged = runtime_state.merge_runtime_states(disk, stale_mid_loop)
+        self.assertEqual(merged["supervisor"]["last_successful_loop_at"], "2026-01-01T00:05:00Z")
+        self.assertEqual(merged["supervisor"]["last_loop_finished_at"], "2026-01-01T00:05:00Z")
+        self.assertEqual(merged["supervisor"]["last_heartbeat_at"], "2026-01-01T00:05:00Z")
+
+    def test_checkpoint_in_lock_races_abort_without_mutating_owner_or_disk(self):
+        cases = (
+            ("stopping", {"lifecycle": "stopping"}),
+            ("new_pid", {"pid": self.pid + 1000}),
+            ("new_loop", {"last_loop_started_at": "2026-01-01T00:01:30Z"}),
+            ("newer_heartbeat", {"last_heartbeat_at": "2026-01-01T00:03:00Z"}),
+        )
+        for label, change in cases:
+            with self.subTest(label=label):
+                owner_state = self._seed_running_state(heartbeat=self.h0)
+                pulses = []
+                real_lock = sv.runtime_state_transaction_lock
+                raced_state = {}
+
+                @contextmanager
+                def racing_lock(
+                    lock_path,
+                    _real_lock=real_lock,
+                    _change=change,
+                    _raced_state=raced_state,
+                ):
+                    with _real_lock(lock_path):
+                        disk = json.loads(self.state_path.read_text())
+                        disk["supervisor"].update(_change)
+                        self.state_path.write_text(json.dumps(disk))
+                        _raced_state["snapshot"] = disk
+                        yield
+
+                with (
+                    patch.object(sv, "utc_now", return_value=self.h1),
+                    patch.object(sv, "runtime_state_transaction_lock", side_effect=racing_lock),
+                ):
+                    sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
+
+                self.assertEqual(json.loads(self.state_path.read_text()), raced_state["snapshot"])
+                self.assertEqual(owner_state["supervisor"]["last_heartbeat_at"], self.h0)
+                self.assertEqual(pulses, [])
+
+    def test_checkpoint_in_lock_race_with_stale_save_preserves_h1_then_publishes_h2(self):
+        self.queue_path.write_text(
+            json.dumps({"event_id": "evt-race", "task_id": "TASK-RACE"}) + "\n", encoding="utf-8"
+        )
+        self._seed_running_state(heartbeat=self.h0)
+        stale_writer = runtime_state.load_runtime_state(self.config)
+        owner_state = runtime_state.load_runtime_state(self.config)
+        pulses = []
+        with patch.object(sv, "utc_now", return_value=self.h1):
+            sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
+        self.assertEqual(pulses, [self.h1])
+
+        stale_writer["workers"]["run-race"] = {
+            "run_id": "run-race",
+            "status": "running",
+            "queue_event_id": "evt-race",
+        }
+        stale_writer["queue"]["events"]["evt-race"] = {
+            "event_id": "evt-race",
+            "status": "started",
+            "run_id": "run-race",
+        }
+        real_lock = sv.runtime_state_transaction_lock
+        injected = [False]
+
+        @contextmanager
+        def racing_lock(lock_path):
+            if not injected[0]:
+                injected[0] = True
+                # Concurrent stale writer finishes its save right before checkpoint acquires lock.
+                runtime_state.save_runtime_state(self.config, stale_writer)
+            with real_lock(lock_path):
+                yield
+
+        with (
+            patch.object(sv, "utc_now", return_value=self.h2),
+            patch.object(sv, "runtime_state_transaction_lock", side_effect=racing_lock),
+        ):
+            sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
+
+        after = json.loads(self.state_path.read_text())
+        self.assertTrue(injected[0])
+        self.assertEqual(after["supervisor"]["last_heartbeat_at"], self.h2)
+        self.assertEqual(after["supervisor"]["last_successful_loop_at"], self.prior_ok)
+        self.assertIn("run-race", after["workers"])
+        self.assertEqual(after["queue"]["events"]["evt-race"]["status"], "started")
+        self.assertEqual(pulses, [self.h1, self.h2])

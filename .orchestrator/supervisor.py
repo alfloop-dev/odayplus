@@ -6211,8 +6211,7 @@ def checkpoint_dispatch_progress(
 ) -> None:
     """Publish only completed, synchronous progress. Never flush in-flight worker changes."""
     owner = state["supervisor"]
-    now = utc_now()
-    if (heartbeat_lag_seconds(owner.get("last_heartbeat_at"), now) or 0) < 60:
+    if (heartbeat_lag_seconds(owner.get("last_heartbeat_at"), utc_now()) or 0) < 60:
         return
     path = config_path(config, "state_file")
     with runtime_state_transaction_lock(path):
@@ -6222,15 +6221,19 @@ def checkpoint_dispatch_progress(
             persisted.get("pid") != os.getpid()
             or owner.get("pid") != os.getpid()
             or persisted.get("lifecycle") != "running"
+            or owner.get("lifecycle") != "running"
             or not owner.get("last_loop_started_at")
             or persisted.get("last_loop_started_at") != owner["last_loop_started_at"]
             or persisted.get("last_heartbeat_at") != owner.get("last_heartbeat_at")
         ):
             return
-        persisted["last_heartbeat_at"] = now
+        published_at = utc_now()
+        if (heartbeat_lag_seconds(persisted.get("last_heartbeat_at"), published_at) or 0) < 60:
+            return
+        persisted["last_heartbeat_at"] = published_at
         write_json(path, snapshot)
-        owner["last_heartbeat_at"] = now
-        loop_pulses.append(now)
+        owner["last_heartbeat_at"] = published_at
+        loop_pulses.append(published_at)
 
 
 def run_once(

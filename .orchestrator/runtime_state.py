@@ -139,6 +139,7 @@ READ_BASE_KEY = "_read_base"
 
 def _remember_read_base(state: dict[str, Any], evidence: set[str]) -> None:
     state[READ_BASE_KEY] = {
+        "supervisor": deepcopy(state["supervisor"]),
         "handoff_blocks": deepcopy(state["worker_worktrees"]["handoff_blocks"]),
         # The runs that had no final outcome yet when they were read.
         "open_workers": [
@@ -1353,6 +1354,95 @@ def _merge_handoff_blocks(
 SAFE_MODE_FIELDS = ("safe_mode_until", "safe_mode_reason", "safe_mode_started_at", "safe_mode_start_id")
 
 
+def _merge_supervisor_state(
+    base_sup: dict[str, Any] | None,
+    disk_sup: dict[str, Any],
+    mem_sup: dict[str, Any],
+    *,
+    enters_safe_mode: bool = False,
+) -> dict[str, Any]:
+    """Merge supervisor lifecycle and heartbeat fields without regressing progress or ownership."""
+    if enters_safe_mode:
+        # The watchdog never owns supervisor fields and saves an unmarked snapshot.
+        return deepcopy(disk_sup)
+    if isinstance(base_sup, dict) and mem_sup == base_sup:
+        # Auxiliary writers (watcher, --clear-provider-pause) did not touch supervisor.
+        return deepcopy(disk_sup)
+
+    disk_pid = disk_sup.get("pid")
+    mem_pid = mem_sup.get("pid")
+    disk_hb = _proven_time(disk_sup.get("last_heartbeat_at"))
+    mem_hb = _proven_time(mem_sup.get("last_heartbeat_at"))
+    disk_loop_raw = disk_sup.get("last_loop_started_at")
+    mem_loop_raw = mem_sup.get("last_loop_started_at")
+
+    if disk_pid is not None and mem_pid != disk_pid:
+        if mem_pid is None:
+            return deepcopy(disk_sup)
+        if isinstance(base_sup, dict):
+            if base_sup.get("pid") != disk_pid and mem_pid == base_sup.get("pid"):
+                return deepcopy(disk_sup)
+            if base_sup.get("pid") == disk_pid:
+                return deepcopy(mem_sup)
+        disk_started = _proven_time(disk_sup.get("started_at"))
+        mem_started = _proven_time(mem_sup.get("started_at"))
+        if disk_started is not None and mem_started is not None:
+            if disk_started > mem_started:
+                return deepcopy(disk_sup)
+            if mem_started > disk_started:
+                return deepcopy(mem_sup)
+        if disk_hb is not None and (mem_hb is None or disk_hb > mem_hb):
+            return deepcopy(disk_sup)
+        return deepcopy(mem_sup)
+
+    if disk_pid is not None and mem_pid == disk_pid and disk_loop_raw != mem_loop_raw:
+        if str(mem_sup.get("lifecycle") or "") == "stopping":
+            merged_sup = deepcopy(mem_sup)
+            if disk_hb is not None and (mem_hb is None or disk_hb > mem_hb):
+                merged_sup["last_heartbeat_at"] = disk_sup["last_heartbeat_at"]
+            return merged_sup
+        if (
+            isinstance(base_sup, dict)
+            and base_sup.get("last_loop_started_at") != disk_loop_raw
+            and mem_loop_raw == base_sup.get("last_loop_started_at")
+        ):
+            return deepcopy(disk_sup)
+        disk_loop = _proven_time(disk_loop_raw)
+        mem_loop = _proven_time(mem_loop_raw)
+        if disk_loop is not None and mem_loop is not None and disk_loop > mem_loop:
+            return deepcopy(disk_sup)
+        if disk_loop is not None and mem_loop is None and str(mem_sup.get("lifecycle") or "") != "starting":
+            return deepcopy(disk_sup)
+        return deepcopy(mem_sup)
+
+    if disk_pid is not None and mem_pid == disk_pid and bool(disk_loop_raw) and disk_loop_raw == mem_loop_raw:
+        disk_lifecycle = str(disk_sup.get("lifecycle") or "")
+        mem_lifecycle = str(mem_sup.get("lifecycle") or "")
+        if disk_lifecycle in {"stopping", "degraded"} and mem_lifecycle == "running":
+            return deepcopy(disk_sup)
+        if mem_lifecycle == "stopping":
+            merged_sup = deepcopy(mem_sup)
+            if disk_hb is not None and (mem_hb is None or disk_hb > mem_hb):
+                merged_sup["last_heartbeat_at"] = disk_sup["last_heartbeat_at"]
+            return merged_sup
+        if disk_lifecycle == "running" and mem_lifecycle == "running":
+            disk_finished = _proven_time(disk_sup.get("last_loop_finished_at"))
+            mem_finished = _proven_time(mem_sup.get("last_loop_finished_at"))
+            loop_start = _proven_time(disk_loop_raw)
+            if (
+                disk_finished is not None
+                and (loop_start is None or disk_finished >= loop_start)
+                and (mem_finished is None or disk_finished > mem_finished)
+            ):
+                return deepcopy(disk_sup)
+            merged_sup = deepcopy(mem_sup)
+            if disk_hb is not None and (mem_hb is None or disk_hb > mem_hb):
+                merged_sup["last_heartbeat_at"] = disk_sup["last_heartbeat_at"]
+            return merged_sup
+
+    return deepcopy(mem_sup)
+
+
 def merge_runtime_states(
     disk_state: dict[str, Any], in_mem_state: dict[str, Any], *, enters_safe_mode: bool = False,
 ) -> dict[str, Any]:
@@ -1387,6 +1477,14 @@ def merge_runtime_states(
         merged["watchdog"].update({name: disk_state["watchdog"].get(name) for name in SAFE_MODE_FIELDS})
 
     read_base = in_mem_state.get(READ_BASE_KEY) or {}
+    raw_base_sup = read_base.get("supervisor")
+    base_sup = migrate_state({"supervisor": raw_base_sup})["supervisor"] if isinstance(raw_base_sup, dict) else None
+    merged["supervisor"] = _merge_supervisor_state(
+        base_sup,
+        disk_state["supervisor"],
+        merged["supervisor"],
+        enters_safe_mode=enters_safe_mode,
+    )
     mem_blocks = merged["worker_worktrees"]["handoff_blocks"]
     merged["worker_worktrees"]["handoff_blocks"] = _merge_handoff_blocks(
         # The watchdog saves an unmarked snapshot and never touches a block.
@@ -1455,6 +1553,8 @@ def merge_runtime_states(
             (merged.get("provider_guardrails") or {}).get("cleared_pauses"),
         )
 
+    if "supervisor" in merged:
+        in_mem_state["supervisor"] = merged["supervisor"]
     if "workers" in merged:
         in_mem_state["workers"] = merged["workers"]
     if "queue" in merged:
