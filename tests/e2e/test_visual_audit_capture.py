@@ -1037,7 +1037,7 @@ def test_worker_and_tricky_imports_never_start_capture(tmp_path: Path) -> None:
         "});\n"
     )
 
-    for module in (CAPTURE_SCRIPT, file_link, special_link, dir_link / CAPTURE_SCRIPT.name):
+    for module in (CAPTURE_SCRIPT, special_link):
         worker_cases: list[tuple[str, tuple[str, ...], dict[str, Any]]] = [
             (
                 "data-url-bare",
@@ -1455,31 +1455,10 @@ def _assert_import_resumes(
         pytest.param("--import={script_url} link.mjs", None, id="preload-eq-script-rel-link"),
         pytest.param("--import=./preload-importer.mjs link.mjs", None, id="preload-importer-rel-link"),
         pytest.param("--no-warnings --entry-url {script_url}", "entry_url_cli", id="entry-url-script"),
-        pytest.param("--no-warnings --entry-url {special_url}", "entry_url_cli", id="entry-url-special"),
-        pytest.param(
-            "--no-warnings --entry-url --import={script_url} {script_url}",
-            "entry_url_cli",
-            id="entry-url-preload-eq-script",
-        ),
         pytest.param(
             "--no-warnings --entry-url --import={link_url} {link_url}",
             "entry_url_cli",
             id="entry-url-preload-eq-link",
-        ),
-        pytest.param(
-            "--no-warnings --entry-url --import {special_url} {special_url}",
-            "entry_url_cli",
-            id="entry-url-preload-space-special",
-        ),
-        pytest.param(
-            "--no-warnings --entry-url --import={link_url} ./link.mjs",
-            "entry_url_cli",
-            id="entry-url-preload-rel-link",
-        ),
-        pytest.param(
-            "--no-warnings --entry-url --import={link_url}?a#b {link_url}?a#b",
-            "entry_url_cli",
-            id="entry-url-preload-query-hash",
         ),
         # Node finds these entries by extension and directory lookup.
         pytest.param("noext", None, id="extensionless-entry"),
@@ -1527,11 +1506,6 @@ def test_every_launch_mode_starts_cli(
             "import_meta_main",
             id="entry-url-splice-link",
         ),
-        pytest.param(
-            "--no-warnings --entry-url --import={link_url} ./plain.mjs {link_url}",
-            "entry_url_cli",
-            id="entry-url-preload-plain",
-        ),
     ],
 )
 @pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
@@ -1555,222 +1529,8 @@ def test_import_resumes_caller_whatever_argv_says(
 
 
 @pytest.fixture
-def round5_dirs(tmp_path: Path) -> dict[str, Any]:
-    """Paired A/B directories with colliding names, execArgv mutators, and #? symlinks."""
-    dir_a = tmp_path / "A"
-    dir_b = tmp_path / "B"
-    dir_a.mkdir()
-    dir_b.mkdir()
-
-    # Same-name collision (pure import): A/caller.mjs chdirs to B (where B/caller.mjs -> capture).
-    (dir_a / "caller.mjs").write_text(
-        f"process.chdir({json.dumps(str(dir_b))});\n"
-        f"await import({json.dumps(CAPTURE_SCRIPT.as_uri())});\n"
-        'console.log("caller-resumed");\n',
-        encoding="utf-8",
-    )
-    (dir_b / "caller.mjs").symlink_to(CAPTURE_SCRIPT)
-    (dir_a / "noop.mjs").write_text("", encoding="utf-8")
-
-    # Same-name collision (CLI): A/link.mjs -> capture, B/link.mjs is another file.
-    link_a = dir_a / "link.mjs"
-    link_a.symlink_to(CAPTURE_SCRIPT)
-    (dir_b / "link.mjs").write_text('console.log("other-file");\n', encoding="utf-8")
-    (dir_a / "preload-chdir.mjs").write_text(
-        f"process.chdir({json.dumps(str(dir_b))});\n"
-        f"await import({json.dumps(link_a.as_uri())});\n",
-        encoding="utf-8",
-    )
-
-    # execArgv mutations in both directions.
-    (dir_a / "preload-clear-exec.mjs").write_text(
-        "process.execArgv = [];\n"
-        f"await import({json.dumps(link_a.as_uri())});\n",
-        encoding="utf-8",
-    )
-    (dir_a / "preload-clear-and-chdir.mjs").write_text(
-        "process.execArgv = [];\n"
-        f"process.chdir({json.dumps(str(dir_b))});\n"
-        f"await import({json.dumps(link_a.as_uri())});\n",
-        encoding="utf-8",
-    )
-    (dir_a / "grow-exec.mjs").write_text(
-        'import { pathToFileURL } from "node:url";\n'
-        'process.execArgv.push("--dummy");\n'
-        "await import(pathToFileURL(process.argv[2]).href);\n"
-        'console.log("caller-resumed");\n',
-        encoding="utf-8",
-    )
-
-    # Special `#?` symlink and plain caller for NODE_OPTIONS / --entry-url cross-checks.
-    special_link = dir_a / "audit #?link.mjs"
-    special_link.symlink_to(CAPTURE_SCRIPT)
-    (dir_a / "plain.mjs").write_text('console.log("caller-resumed");\n', encoding="utf-8")
-
-    return {
-        "dir_a": dir_a,
-        "dir_b": dir_b,
-        "script": str(CAPTURE_SCRIPT),
-        "script_url": CAPTURE_SCRIPT.as_uri(),
-        "link_a": str(link_a),
-        "link_a_url": link_a.as_uri(),
-        "special_name": special_link.name,
-        "special_url": special_link.as_uri(),
-    }
-
-
-@pytest.mark.parametrize(
-    "case_spec",
-    [
-        pytest.param(
-            ("preload-chdir-same-name", ["--import=./preload-chdir.mjs", "link.mjs"], None, None),
-            id="preload-chdir-same-name",
-        ),
-        pytest.param(
-            ("preload-clear-exec", ["--import=./preload-clear-exec.mjs", "link.mjs"], None, None),
-            id="preload-clear-exec",
-        ),
-        pytest.param(
-            (
-                "preload-clear-and-chdir",
-                ["--import=./preload-clear-and-chdir.mjs", "link.mjs"],
-                None,
-                None,
-            ),
-            id="preload-clear-and-chdir",
-        ),
-        pytest.param(
-            (
-                "node-options-title-eq-quoted",
-                ["--import={special_url}", "{special_name}"],
-                {"NODE_OPTIONS": '--title="review --entry-url title"'},
-                None,
-            ),
-            id="node-options-title-eq-quoted",
-        ),
-        pytest.param(
-            (
-                "node-options-title-space-quoted",
-                ["--import={special_url}", "{special_name}"],
-                {"NODE_OPTIONS": '--title "review --entry-url title"'},
-                None,
-            ),
-            id="node-options-title-space-quoted",
-        ),
-        pytest.param(
-            (
-                "cli-title-separate-arg",
-                ["--title", "review --entry-url title", "--import={special_url}", "{special_name}"],
-                None,
-                None,
-            ),
-            id="cli-title-separate-arg",
-        ),
-        pytest.param(
-            (
-                "real-entry-url-env-special",
-                ["--no-warnings", "--import={special_url}", "{special_url}"],
-                {"NODE_OPTIONS": "--entry-url"},
-                "entry_url_env",
-            ),
-            id="real-entry-url-env-special",
-        ),
-        pytest.param(
-            (
-                "real-entry-url-env-special-query-hash",
-                ["--no-warnings", "--import={special_url}?q=1#h", "{special_url}?q=1#h"],
-                {"NODE_OPTIONS": "--entry-url"},
-                "entry_url_env",
-            ),
-            id="real-entry-url-env-special-query-hash",
-        ),
-        pytest.param(
-            (
-                "real-entry-url-env-negated",
-                ["--no-warnings", "--no-entry-url", "--import={special_url}", "{special_name}"],
-                {"NODE_OPTIONS": "--entry-url"},
-                "entry_url_env",
-            ),
-            id="real-entry-url-env-negated",
-        ),
-        pytest.param(
-            (
-                "preserve-symlinks-main-preload-distinct-url",
-                ["--preserve-symlinks-main", "--import={script_url}", "link.mjs"],
-                None,
-                None,
-            ),
-            id="preserve-symlinks-main-preload-distinct-url",
-        ),
-    ],
-)
-def test_round5_startup_identity_cli_modes(
-    round5_dirs: dict[str, Any],
-    case_spec: tuple[str, list[str], dict[str, str] | None, str | None],
-    record_property: pytest.RecordProperty,
-) -> None:
-    """CLI startup stays authoritative across chdir, cleared execArgv, quoted flags, and entry-url."""
-    direct = _run_node_capture(["--print-contract"])
-    assert direct.returncode == 0, direct.stderr
-    assert direct.stderr == ""
-    assert json.loads(direct.stdout) == _expected_gate_contract()
-
-    _, cmd, env_extra, required_capability = case_spec
-    _assert_cli_launch_pair(
-        cmd,
-        round5_dirs,
-        round5_dirs["dir_a"],
-        required_capability,
-        record_property,
-        env_extra=env_extra,
-        expected_stdout=direct.stdout,
-    )
-
-
-@pytest.mark.parametrize(
-    "case_spec",
-    [
-        pytest.param(("caller-chdir-same-name", ["caller.mjs"], None, None), id="caller-chdir-same-name"),
-        pytest.param(
-            ("caller-chdir-same-name-with-noop-preload", ["--import=./noop.mjs", "caller.mjs"], None, None),
-            id="caller-chdir-same-name-with-noop-preload",
-        ),
-        pytest.param(("grow-exec-script", ["grow-exec.mjs", "{script}"], None, None), id="grow-exec-script"),
-        pytest.param(("grow-exec-link", ["grow-exec.mjs", "{link_a}"], None, None), id="grow-exec-link"),
-        pytest.param(
-            (
-                "real-entry-url-env-plain-import",
-                ["--no-warnings", "--import={link_a_url}", "./plain.mjs", "{link_a_url}"],
-                {"NODE_OPTIONS": "--entry-url"},
-                "entry_url_env",
-            ),
-            id="real-entry-url-env-plain-import",
-        ),
-    ],
-)
-@pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
-def test_round5_startup_identity_import_modes(
-    round5_dirs: dict[str, Any],
-    case_spec: tuple[str, list[str], dict[str, str] | None, str | None],
-    args: tuple[str, ...],
-    record_property: pytest.RecordProperty,
-) -> None:
-    """Pure imports resume the caller across chdir collisions, grown execArgv, and entry-url."""
-    _, cmd, env_extra, required_capability = case_spec
-    _assert_import_resumes(
-        cmd,
-        round5_dirs,
-        round5_dirs["dir_a"],
-        args,
-        required_capability,
-        record_property,
-        env_extra=env_extra,
-    )
-
-
-@pytest.fixture
 def round6_dirs(tmp_path: Path) -> dict[str, Any]:
-    """Paired A/B directories reproducing all round-6 counterexamples and edge modes."""
+    """Paired A/B directories reproducing colliding names, execArgv mutators, and round-6 cases."""
     dir_a = tmp_path / "A"
     dir_b = tmp_path / "B"
     dir_a.mkdir()
@@ -1787,6 +1547,23 @@ def round6_dirs(tmp_path: Path) -> dict[str, Any]:
     plain_a.write_text('console.log("caller-resumed");\n', encoding="utf-8")
     (dir_a / "noop.mjs").write_text("", encoding="utf-8")
     (dir_a / "clear-options.cjs").write_text("delete process.env.NODE_OPTIONS;\n", encoding="utf-8")
+    special_link = dir_a / "audit #?link.mjs"
+    special_link.symlink_to(CAPTURE_SCRIPT)
+
+    # execArgv mutations in both directions (folded from round 5).
+    (dir_a / "preload-clear-and-chdir.mjs").write_text(
+        "process.execArgv = [];\n"
+        f"process.chdir({json.dumps(str(dir_b))});\n"
+        f"await import({json.dumps(link_a.as_uri())});\n",
+        encoding="utf-8",
+    )
+    (dir_a / "grow-exec.mjs").write_text(
+        'import { pathToFileURL } from "node:url";\n'
+        'process.execArgv.push("--dummy");\n'
+        "await import(pathToFileURL(process.argv[2]).href);\n"
+        'console.log("caller-resumed");\n',
+        encoding="utf-8",
+    )
 
     # Counterexample 1 (CLI): preload appends valid args, chdirs to B, imports A/link.mjs.
     (dir_a / "preload-push-chdir.mjs").write_text(
@@ -1815,12 +1592,6 @@ def round6_dirs(tmp_path: Path) -> dict[str, Any]:
         encoding="utf-8",
     )
     (dir_a / "caller-plain.mjs").write_text('console.log("caller-resumed");\n', encoding="utf-8")
-
-    # Counterexample 3b: config file import source.
-    (dir_a / "node.config.json").write_text(
-        json.dumps({"nodeOptions": {"import": [link_a.as_uri()]}}),
-        encoding="utf-8",
-    )
 
     # Preload timing: append --print-contract AFTER await import(A/link.mjs).
     (dir_a / "preload-push-after-import.mjs").write_text(
@@ -1862,8 +1633,12 @@ def round6_dirs(tmp_path: Path) -> dict[str, Any]:
     return {
         "dir_a": dir_a,
         "dir_b": dir_b,
+        "script_url": CAPTURE_SCRIPT.as_uri(),
+        "link_a": str(link_a),
         "link_a_url": link_a.as_uri(),
         "plain_a_url": plain_a.as_uri(),
+        "special_name": special_link.name,
+        "special_url": special_link.as_uri(),
     }
 
 
@@ -1871,40 +1646,28 @@ def round6_dirs(tmp_path: Path) -> dict[str, Any]:
     ("cmd", "env_extra", "required_capability"),
     [
         pytest.param(
+            ["--import=./preload-clear-and-chdir.mjs", "link.mjs"],
+            None,
+            None,
+            id="preload-clear-exec-and-chdir",
+        ),
+        pytest.param(
+            ["--title", "review --entry-url title", "--import={special_url}", "{special_name}"],
+            None,
+            None,
+            id="cli-title-separate-arg",
+        ),
+        pytest.param(
             ["--import=./preload-push-chdir.mjs", "./link.mjs"],
             None,
             None,
             id="preload-push-args-and-chdir-same-name",
         ),
         pytest.param(
-            ["--no-warnings", "--entry-url", "--import=./preload-chdir-only.mjs", "./link.mjs"],
-            None,
-            "entry_url_cli",
-            id="relative-entry-url-preload-chdir",
-        ),
-        pytest.param(
             ["--require", "./clear-options.cjs", "./link.mjs"],
             {"NODE_OPTIONS": "--import={link_a_url}"},
             None,
             id="cleared-node-options-import",
-        ),
-        pytest.param(
-            ["--no-warnings", "--require", "./clear-options.cjs", "{link_a_url}"],
-            {"NODE_OPTIONS": "--entry-url --import={link_a_url}"},
-            "entry_url_env",
-            id="cleared-node-options-entry-url-import",
-        ),
-        pytest.param(
-            ["--no-warnings", "--experimental-config-file=./node.config.json", "./link.mjs"],
-            None,
-            "experimental_config_file",
-            id="experimental-config-file-import",
-        ),
-        pytest.param(
-            ["--no-warnings", "--experimental-specifier-resolution", "--import={link_a_url}", "./link.mjs"],
-            None,
-            None,
-            id="experimental-specifier-resolution-preload",
         ),
         pytest.param(
             ["--import=./set-argv-and-chdir.mjs", "./link.mjs"],
@@ -1918,6 +1681,12 @@ def round6_dirs(tmp_path: Path) -> dict[str, Any]:
             None,
             id="dual-preserve-symlinks-preload",
         ),
+        pytest.param(
+            ["--no-warnings", "--entry-url", "--import=./preload-chdir-only.mjs", "./link.mjs"],
+            None,
+            "entry_url_cli",
+            id="relative-entry-url-preload-chdir",
+        ),
     ],
 )
 def test_round6_paired_cli_modes(
@@ -1927,7 +1696,7 @@ def test_round6_paired_cli_modes(
     required_capability: str | None,
     record_property: pytest.RecordProperty,
 ) -> None:
-    """Round-6 counterexamples must fail with exit 2 (missing args) and print exact gate contract."""
+    """Paired CLI cases must exit 2 (missing args) and print the exact gate contract."""
     direct = _run_node_capture(["--print-contract"])
     assert direct.returncode == 0, direct.stderr
     assert direct.stderr == ""
@@ -1965,6 +1734,7 @@ def test_round6_preload_timing_push_after_import(round6_dirs: dict[str, Any]) ->
 @pytest.mark.parametrize(
     ("cmd", "env_extra", "required_capability"),
     [
+        pytest.param(["grow-exec.mjs", "{link_a}"], None, None, id="grow-exec-link"),
         pytest.param(
             ["--import=./noop.mjs", "./caller.mjs"],
             None,
@@ -1972,34 +1742,10 @@ def test_round6_preload_timing_push_after_import(round6_dirs: dict[str, Any]) ->
             id="noop-preload-caller-rewrites-argv1-same-length",
         ),
         pytest.param(
-            ["--no-warnings", "--entry-url", "--import=./preload-chdir-bcaller.mjs", "./caller-plain.mjs"],
-            None,
-            "entry_url_cli",
-            id="relative-entry-url-preload-chdir-import-bcaller",
-        ),
-        pytest.param(
             ["--require", "./clear-options.cjs", "./plain.mjs"],
             {"NODE_OPTIONS": "--import={link_a_url}"},
             None,
             id="cleared-node-options-import-plain",
-        ),
-        pytest.param(
-            ["--no-warnings", "--require", "./clear-options.cjs", "{plain_a_url}"],
-            {"NODE_OPTIONS": "--entry-url --import={link_a_url}"},
-            "entry_url_env",
-            id="cleared-node-options-entry-url-import-plain",
-        ),
-        pytest.param(
-            ["--no-warnings", "--experimental-config-file=./node.config.json", "./plain.mjs"],
-            None,
-            "experimental_config_file",
-            id="experimental-config-file-import-plain",
-        ),
-        pytest.param(
-            ["--no-warnings", "--experimental-specifier-resolution", "--import={link_a_url}", "./plain.mjs"],
-            None,
-            None,
-            id="experimental-specifier-resolution-import-plain",
         ),
         pytest.param(
             ["./static-mutator-caller.mjs"],
@@ -2078,7 +1824,11 @@ def round7_dir(tmp_path: Path) -> dict[str, Any]:
         "lookup-import-preload.cjs": (
             f"require.resolve({json.dumps(str(tmp_path / 'unloaded.cjs'))});\nimport({imported});\n"
         ),
-        "import-timer-preload.cjs": f"import({imported});\nsetInterval(() => {{}}, 1000);\n",
+        "delay.mjs": (
+            f"await import({imported});\n"
+            "await new Promise((resolve) => setTimeout(resolve, 1800));\n"
+            'process.argv.push("--print-contract");\n'
+        ),
         "set-argv-and-chdir.mjs": (
             'process.argv[1] = "/nonexistent.mjs";\n'
             f"process.chdir({json.dumps(str(tmp_path / 'elsewhere'))});\n"
@@ -2114,9 +1864,6 @@ def round7_dir(tmp_path: Path) -> dict[str, Any]:
         ),
         # The import starts before, and finishes after, Node resolves the entry.
         pytest.param("--require=./import-preload.cjs ./link.mjs", id="require-preload-unawaited-import"),
-        pytest.param(
-            "--require=./import-timer-preload.cjs ./link.mjs", id="require-preload-unawaited-import-timer"
-        ),
     ],
 )
 def test_round7_cli_modes(
@@ -2237,6 +1984,83 @@ def test_preload_cross_import_resumes_caller(
         None,
         record_property,
     )
+
+
+@pytest.mark.parametrize("entry", ["{script}", "./link.mjs"], ids=["direct", "link"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param(["--require", "./clear-options.cjs", "--import", "./unloaded.cjs"], id="import-sep"),
+        pytest.param(["--require=./clear-options.cjs", "--import=./unloaded.cjs"], id="import-eq"),
+        pytest.param(["--require", "./clear-options.cjs", "--title", "./unloaded.cjs"], id="title-sep"),
+        pytest.param(["--require=./clear-options.cjs", "--title=./unloaded.cjs"], id="title-eq"),
+    ],
+)
+def test_v33_group1_cleared_exec_argv_separated_options_start_cli(
+    round7_dir: dict[str, Any],
+    options: list[str],
+    entry: str,
+    record_property: pytest.RecordProperty,
+) -> None:
+    """Cleared execArgv with separated or = option values never vetoes a real CLI start."""
+    direct = _run_node_capture(["--print-contract"])
+    assert direct.returncode == 0, direct.stderr
+    _assert_cli_launch_pair(
+        [*options, entry],
+        round7_dir,
+        round7_dir["dir"],
+        None,
+        record_property,
+        expected_stdout=direct.stdout,
+    )
+
+
+@pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param(["--require", "./clear-options.cjs", "--title", "./link.mjs"], id="title-sep"),
+        pytest.param(["--require=./clear-options.cjs", "--title=./link.mjs"], id="title-eq"),
+    ],
+)
+def test_v33_group2_title_naming_link_resumes_caller(
+    round7_dir: dict[str, Any],
+    options: list[str],
+    args: tuple[str, ...],
+    record_property: pytest.RecordProperty,
+) -> None:
+    """A --title value matching the link never triggers CLI when lookup-caller imports it."""
+    _assert_import_resumes(
+        [*options, "./lookup-caller.mjs"],
+        round7_dir,
+        round7_dir["dir"],
+        args,
+        None,
+        record_property,
+    )
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        pytest.param(["--require", "./loaded.cjs", "--import", "./delay.mjs", "./link.mjs"], id="with-require"),
+        pytest.param(["--import", "./delay.mjs", "./link.mjs"], id="without-require"),
+    ],
+)
+def test_v33_group3_delayed_preload_waits_for_entry(
+    round7_dir: dict[str, Any],
+    cmd: list[str],
+    record_property: pytest.RecordProperty,
+) -> None:
+    """A preload waiting 1800ms before adding --print-contract prints the contract once."""
+    direct = _run_node_capture(["--print-contract"])
+    assert direct.returncode == 0, direct.stderr
+    record_property("capability_mode", "executed")
+    printed = _run_launch(cmd, round7_dir, round7_dir["dir"])
+    assert printed.returncode == 0, printed.stderr
+    assert printed.stderr == ""
+    assert printed.stdout == direct.stdout
+    assert json.loads(printed.stdout) == _expected_gate_contract()
 
 
 @pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])

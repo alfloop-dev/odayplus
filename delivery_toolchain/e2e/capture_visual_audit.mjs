@@ -1364,36 +1364,84 @@ function findPreloadParent() {
   return Object.values(nodeModule._cache).map(preloadParent).find(Boolean);
 }
 
+function firstPathCacheEntry(pathCache) {
+  return pathCache[
+    Object.keys(pathCache).find((key) => key.endsWith("\0") && path.isAbsolute(key.slice(0, -1)))
+  ];
+}
+
+function resolveCachedEntry(pathCache, startDir, token) {
+  if (!token) return undefined;
+  const filename = pathCache[`${path.resolve(startDir, token)}\0`];
+  return filename && !preloadParent(nodeModule._cache[filename]) ? filename : undefined;
+}
+
+function isKnownBooleanNodeFlag(flag) {
+  return (
+    flag.includes("=") ||
+    flag.startsWith("--no-") ||
+    (flag.startsWith("--") && process.allowedNodeEnvironmentFlags.has(`--no-${flag.slice(2)}`))
+  );
+}
+
+/**
+ * Locate the script token in Node's immutable launch command line without relying on mutable
+ * `process.execArgv` or per-flag exception lists. A bare option flag consumes the next token as
+ * its value only when that token is not itself a flag and a later token still names a cached
+ * non-preload entry.
+ */
+function findLaunchEntryToken(launch, pathCache, startDir) {
+  const hasLaterCachedEntry = (fromIndex) => {
+    for (let j = fromIndex; j < launch.length; j += 1) {
+      if (launch[j] === "--") {
+        return resolveCachedEntry(pathCache, startDir, launch[j + 1]) !== undefined;
+      }
+      if (!launch[j].startsWith("-") && resolveCachedEntry(pathCache, startDir, launch[j])) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  let i = 0;
+  while (i < launch.length) {
+    const arg = launch[i];
+    if (arg === "--") return launch[i + 1];
+    if (!arg.startsWith("-") || arg === "-") return arg;
+    if (
+      !isKnownBooleanNodeFlag(arg) &&
+      i + 1 < launch.length &&
+      !launch[i + 1].startsWith("-") &&
+      hasLaterCachedEntry(i + 2)
+    ) {
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return undefined;
+}
+
 /**
  * The entry file Node itself resolved, or undefined when it left no record.
  *
- * Node resolves the entry with `Module._findPath`, which files the result in
- * `Module._pathCache` under the absolute path followed by an empty search directory. It does
- * so before any `--import` preload or ES module runs, so without `--require` the first such
- * record is the entry. A `--require` preload can look files up earlier. The entry is then the
- * one Node was launched with: the original command line and the directory Node started in,
- * which it keeps for those preloads, name it. Later changes to argv, NODE_OPTIONS or the
- * working directory affect neither.
+ * Without `--require`, Node runs `Module._findPath` for the entry before any `--import` or ES
+ * module executes, so the first absolute `\0` record in `Module._pathCache` is the entry.
+ * With `--require`, preloads can look up files and mutate `process.argv` / `process.execArgv` /
+ * cwd before the entry runs; Node's immutable launch command line and preload start directory
+ * identify the entry token directly.
  */
-function nodeResolvedEntryFile() {
+function nodeResolvedEntryFile(preload) {
   const pathCache = nodeModule._pathCache ?? {};
-  const preload = findPreloadParent();
-  if (!preload) {
-    return pathCache[
-      Object.keys(pathCache).find((key) => key.endsWith("\0") && path.isAbsolute(key.slice(0, -1)))
-    ];
-  }
+  if (!preload) return firstPathCacheEntry(pathCache);
   if (!preload.paths?.length) return undefined;
   const startDir = path.dirname(preload.paths[0]);
   const launch = process.report.getReport().header.commandLine.slice(1);
-  const optionsEnd = launch.findIndex((arg, index) => arg !== process.execArgv?.[index]);
-  return launch
-    .slice(optionsEnd)
-    .map((arg) => pathCache[`${path.resolve(startDir, arg)}\0`])
-    .find((filename) => filename && !preloadParent(nodeModule._cache[filename]));
+  const token = findLaunchEntryToken(launch, pathCache, startDir);
+  return resolveCachedEntry(pathCache, startDir, token);
 }
 
-/** Entry check for modes that skip `Module._findPath`; argv[1] is then a path or, for `--entry-url`, a URL. */
+/** Entry check for modes that skip `Module._findPath`; argv[1] is then a path or URL. */
 function argvNamesThisModule() {
   const entry = process.argv[1];
   if (!entry || entry === "-") return false;
@@ -1426,29 +1474,22 @@ async function runCli() {
 }
 
 /**
- * Run the CLI once Node has finished loading the entry, so that preloads complete first
- * even when one of them already evaluated this module.
+ * Node < 22.18 compatibility path: run the CLI once Node finishes loading the entry module
+ * (signaled by removal of Node 20's `handleProcessExit` listener, or `beforeExit`).
  */
 function runCliAfterEntryLoads() {
   const isNodeEntryListener = (listener) => listener.name === "handleProcessExit";
-  // Node 20 keeps its own exit listener until the entry has loaded.
-  process.on("removeListener", (event, listener) => {
-    if (event === "exit" && isNodeEntryListener(listener)) void runCli();
-  });
-  // Later versions have no such signal: wait for the event loop to drain, but at most a second
-  // if a preload keeps it busy. Before 22.18 a direct start waits here too. After that only an
-  // import begun by a `--require` preload does; its entry may have been resolved already.
-  process.once("beforeExit", () => void runCli());
-  const waitsHere = import.meta.main === undefined || findPreloadParent() !== undefined;
-  if (waitsHere && !process.listeners("exit").some(isNodeEntryListener)) {
-    setTimeout(() => void runCli(), 1000).unref();
+  if (process.listeners("exit").some(isNodeEntryListener)) {
+    process.on("removeListener", (event, listener) => {
+      if (event === "exit" && isNodeEntryListener(listener)) void runCli();
+    });
   }
+  process.once("beforeExit", () => void runCli());
 }
 
 /**
- * If Node resolves its entry only now, this module was evaluated by a preload: run the CLI
- * when the entry is this module. Without a record, the first resolution that has no parent is
- * the entry, and any other result means the CLI must not run.
+ * Node >= 22.18 preload path: wait for Node's own entry resolution (`parentURL === undefined`)
+ * and run the CLI once iff it resolves to this module.
  */
 function runCliWhenResolvedAsEntry(recorded) {
   const hook = nodeModule.registerHooks({
@@ -1465,30 +1506,35 @@ function runCliWhenResolvedAsEntry(recorded) {
   });
 }
 
-/*
- * Start the CLI only when this module is the process entry; an import leaves the caller alone.
- *
- * - Workers and eval/print/stdin code have no entry file.
- * - `import.meta.main` (Node >= 22.18) really means "imported without a parent URL", which
- *   `vm` code using the default loader also does, so an entry record naming another file rules
- *   it out. `--entry-url` leaves no record of its own; argv[1] is then a URL naming this module.
- * - It is false for a preload that is also the entry, because the module is evaluated once. The
- *   record decides; the entry resolution, when still to come, says when to start.
- * - Older versions have only the record.
- *
- * Known limits: `--entry-url`, and `--experimental-default-type=module` before 22.18, leave no
- * record. Without `import.meta.main`, argv[1] is then the only evidence.
- */
 if (isMainThread && (process._eval === undefined || process._forceRepl)) {
-  const entryFile = nodeResolvedEntryFile();
-  const unrecorded = entryFile === undefined;
-  const recorded = !unrecorded && pathToFileURL(entryFile).href === SCRIPT_URL.href;
-  if (import.meta.main) {
-    const namedByUrl = !path.isAbsolute(process.argv[1] ?? "") && argvNamesThisModule();
-    if (recorded || unrecorded || namedByUrl) await runCli();
-  } else if (recorded || unrecorded) {
-    if (nodeModule.registerHooks) runCliWhenResolvedAsEntry(recorded);
-    const namedByArgv = import.meta.main === undefined && argvNamesThisModule();
-    if (recorded || namedByArgv) runCliAfterEntryLoads();
+  const preload = findPreloadParent();
+  if (import.meta.main === true) {
+    // Native `import.meta.main` is authoritative; never let `--require` options or cache
+    // lookups veto a real entry. Without `--require`, an unpolluted non-main entry record
+    // (e.g. a caller invoking `vm.runInThisContext` dynamic import) still excludes non-entries.
+    const firstEntry = preload ? undefined : firstPathCacheEntry(nodeModule._pathCache ?? {});
+    const otherRecordedEntry =
+      firstEntry !== undefined &&
+      pathToFileURL(firstEntry).href !== SCRIPT_URL.href &&
+      !(!path.isAbsolute(process.argv[1] ?? "") && argvNamesThisModule());
+    if (!otherRecordedEntry) await runCli();
+  } else if (import.meta.main === false) {
+    const entryFile = nodeResolvedEntryFile(preload);
+    const unrecorded = entryFile === undefined;
+    const recorded = !unrecorded && pathToFileURL(entryFile).href === SCRIPT_URL.href;
+    if (recorded || unrecorded) {
+      if (nodeModule.registerHooks) runCliWhenResolvedAsEntry(recorded);
+      // An unawaited `import()` begun in `--require` can settle after `runMain` has already
+      // resolved the entry, so `registerHooks` will not fire; `beforeExit` runs once without
+      // cutting off active `--import` preload timers.
+      if (recorded && preload) process.once("beforeExit", () => void runCli());
+    }
+  } else {
+    const entryFile = nodeResolvedEntryFile(preload);
+    const unrecorded = entryFile === undefined;
+    const recorded = !unrecorded && pathToFileURL(entryFile).href === SCRIPT_URL.href;
+    if (recorded || (unrecorded && argvNamesThisModule())) {
+      runCliAfterEntryLoads();
+    }
   }
 }
