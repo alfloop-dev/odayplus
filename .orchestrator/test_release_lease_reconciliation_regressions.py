@@ -207,8 +207,7 @@ def test_upgrade_keeps_native_unknown_issuance_even_when_listing_is_empty(
 ) -> None:
     store, replace, _ = isolated_native_store
     if listing == "only_other_expired":
-        fixture = json.loads((Path(__file__).resolve().parents[1] /
-                              "tests/release/fixtures/historical_issuance_recovery_v1.json").read_text())
+        fixture = historical_writer_output["recovery_history"]
         old = fixture["dev_missing_active"]
         other = fixture["listed_other"]
         replace(other["lease_id"], other)
@@ -606,8 +605,7 @@ def test_complete_pre_reservation_refusals_and_old_interruptions(
     monkeypatch: pytest.MonkeyPatch, path: str, where: str, shape: str,
 ) -> None:
     store, _, _ = isolated_native_store
-    fixture = json.loads((Path(__file__).resolve().parents[1] /
-                          "tests/release/fixtures/historical_issuance_recovery_v1.json").read_text())
+    fixture = historical_writer_output["recovery_history"]
     valid_request = copy.deepcopy(harness["request"])
     if shape.startswith("current_"):
         _approve(harness, "invalid", NOW, nonce=None if "None" in shape else 7, expires_at=(NOW - timedelta(seconds=1)).isoformat(),
@@ -762,8 +760,7 @@ def test_legacy_null_recovery_pointer_requires_its_own_verified_lifecycle(
     monkeypatch: pytest.MonkeyPatch, path: str, state: str,
 ) -> None:
     store, replace, _ = isolated_native_store
-    fixture = json.loads((Path(__file__).resolve().parents[1] /
-                          "tests/release/fixtures/historical_issuance_recovery_v1.json").read_text())
+    fixture = historical_writer_output["recovery_history"]
     old = fixture["dev_missing_active"]
     # That old recovery writer emitted this same null-pointer receipt for
     # terminal records too. It contains no modern uncertainty annotation.
@@ -806,8 +803,7 @@ def test_complete_native_reservations_cannot_replay_the_same_approval(
 ) -> None:
     store, _, _ = isolated_native_store
     if generation == "early":
-        fixture = json.loads((Path(__file__).resolve().parents[1] /
-                              "tests/release/fixtures/historical_issuance_recovery_v1.json").read_text())
+        fixture = historical_writer_output["recovery_history"]
         entry = fixture["early_issuing"]
     else:
         _interrupt_issuance(harness, harness["request"], NOW)
