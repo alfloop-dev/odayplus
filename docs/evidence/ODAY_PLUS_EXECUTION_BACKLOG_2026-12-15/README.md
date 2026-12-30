@@ -4,6 +4,8 @@
 
 **[12 月 29 日執行讀回](execution-readback-2026-12-29.md)**　Dev 訂單已完成第 1–57 步，第 58 步工具已合入，待原卡交付最終證明。模擬訂單 5,742 筆已逐筆核對，2,957 筆預測候選缺信心量測。六組正式旅程及獨立主機仍未准入。[驗證摘要](verification/execution-readback-2026-12-29.json) · [12 月 27 日讀回](execution-readback-2026-12-27.md)
 
+**12 月 30 日工作卡修訂**　W04、W06、W08、W32 補齊 Google Places 的單筆驗證准入與原文拒收條件。W11 指定採用座標後的候選讀回入口。
+
 目前先驗模擬營業資料、真實外部來源及獨立 Collector。**已合併的程式沿原入口驗收**，實際營運資料與商用品質留在 W26。原清理 [#1963](https://github.com/alfloop-dev/odayplus/pull/1963) 已合併，W27 不再派工。
 
 | 可先進行 | 仍須補證 |
@@ -18,7 +20,7 @@
 - 12 月 27 日原盤點逐卡核對 [ODay Plus dev bf683659d769](https://github.com/alfloop-dev/odayplus/tree/bf683659d769fc63d1bff33f550f8a67aa63e330) 與 [Data Platform dev 52c5378c3fa4](https://github.com/alfloop-dev/oday-data-platform/tree/52c5378c3fa465fbbd5fc52a1c164675078261e9)。PR 狀態以[查核快照](verification/progress-snapshot-2026-12-27.json)為準，接手前再比對現役任務與最新提交。
 - `canonical_task_id` 指向既有任務。關聯編號可追查前次交付或在審工作，空值先查原負責人。索引沒有自動派工、改動看板、指定人選或批准結案。
 - 檔案與測試供追查責任。共用入口由原負責人依序整合。Collector 四卡的可改範圍沿用 [DPF 任務定義](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json)，另列唯讀參考。
-- 卡片的依賴只表示整合所需輸入。先交可讀版本，再驗下游結果。每張卡的驗證命令供接手者重現，[原文件檢查](verification/progress-document-checks-2026-12-27.json) 的雜湊適用於[12 月 27 日提交](https://github.com/alfloop-dev/odayplus/tree/6f0021736c0d5abb6d76e67b5d2180fab3133225/docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/)。本次增補 W01、W02、W20、W21、W25、W32，其餘卡片保留原查核日期。
+- 卡片的依賴只表示整合所需輸入。先交可讀版本，再驗下游結果。每張卡的驗證命令供接手者重現，[原文件檢查](verification/progress-document-checks-2026-12-27.json) 的雜湊適用於[12 月 27 日提交](https://github.com/alfloop-dev/odayplus/tree/6f0021736c0d5abb6d76e67b5d2180fab3133225/docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/)。12 月 29 日增補 W01、W02、W20、W21、W25、W32 的執行證據。各卡標示最近查核日期。
 
 ### 1.1 原始清理查核基準（保留歷史）
 
@@ -240,7 +242,7 @@
 
 ### W04｜獨立 Collector 執行與停用驗收
 
-**主機准入**　P0 ／ Data Platform / Collector runtime ／ 2026-12-27 ／ `DPF-COLLECTOR-RUNTIME-001`
+**主機准入**　P0 ／ Data Platform / Collector runtime ／ 2026-12-30 UTC ／ `DPF-COLLECTOR-RUNTIME-001`
 
 **關聯任務**　`DPF-COLLECTOR-DISPATCH-AUTHORIZATION-261221`
 
@@ -270,7 +272,7 @@
 
 **可驗收的完成條件**
 
-- 同 job 重送不重抓。有效重試須逐次通過授權與限額，停用、過期、撤銷或超限後不再發新請求。合法 HTTP／瀏覽器工作保留來源、時間、摘要。
+- 同 job 重送不重抓。有效重試須逐次通過授權與限額，停用、過期、撤銷或超限後不再發新請求。合法 HTTP／瀏覽器工作保留來源、時間、摘要。通用 runner 遇 Google Places 時在請求前拒絕。單筆驗證的審閱與准入依 W08 來源子卡。
 - 實際主機/映像/程式版本與工作收據可讀，和本機模擬測試分開；部署前置的缺項逐項指出。
 - 主機只執行 job，不持產品 DB/retention writer 權限、不直接回寫產品。
 
@@ -282,7 +284,7 @@
 
 **入口與退役條件**　EMGI 唯一排程與來源控制。主機只執行工作，沒有產品寫入權限。
 
-**查核與歷史依據**　[DPF runner.py @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/src/oday_data_platform/external/collector/runtime/runner.py) · [DPF collector-policy-job.schema.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/contracts/emgi/collector-policy-job.schema.json) · [DPF #87](https://github.com/alfloop-dev/oday-data-platform/pull/87) · [DPF #90](https://github.com/alfloop-dev/oday-data-platform/pull/90) · [DPF #95](https://github.com/alfloop-dev/oday-data-platform/pull/95) · [DPF cross-host-readiness-audit.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json) · [DPF #86](https://github.com/alfloop-dev/oday-data-platform/pull/86) · [DPF manifest.json @e6a4c59](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/manifest.json) · [e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1](https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1) · [DPF platform-integration.json @e6a4c59](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json)
+**查核與歷史依據**　[DPF runner.py @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/src/oday_data_platform/external/collector/runtime/runner.py) · [DPF collector-policy-job.schema.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/contracts/emgi/collector-policy-job.schema.json) · [DPF #87](https://github.com/alfloop-dev/oday-data-platform/pull/87) · [DPF #90](https://github.com/alfloop-dev/oday-data-platform/pull/90) · [DPF #95](https://github.com/alfloop-dev/oday-data-platform/pull/95) · [DPF cross-host-readiness-audit.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json) · [DPF #86](https://github.com/alfloop-dev/oday-data-platform/pull/86) · [DPF manifest.json @e6a4c59](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/manifest.json) · [e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1](https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1) · [DPF platform-integration.json @e6a4c59](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json) · [通用 runner 的來源限制](https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/src/oday_data_platform/external/collector/runtime/runner.py#L142-L165)
 
 <a id="w05"></a>
 
@@ -332,7 +334,7 @@
 
 ### W06｜平台接收、來源驗證與保存證據
 
-**主機准入**　P0 ／ Data Platform / Intake ／ 2026-12-27 ／ `DPF-COLLECTOR-INTAKE-001`
+**主機准入**　P0 ／ Data Platform / Intake ／ 2026-12-30 UTC ／ `DPF-COLLECTOR-INTAKE-001`
 
 **已核對**　DPF #92 已合併 CollectorIntake 的 pull、accept、read 與受信驗證。
 
@@ -362,7 +364,7 @@
 
 - 另一個 process 在重啟後讀到同一 retained result；相同 replay 不重抓、不重建 canonical。
 - 缺頁、壞包、過期、授權撤銷等無法進已發布產品；intake 本身零 provider 請求。
-- source → raw → canonical → retention 全部數量、hash、scope、時間可追溯。
+- 允許保存原文的來源，核對 source → raw → canonical → retention 的數量、摘要、範圍與時間。通用 intake 遇 Google Places 必須拒收，確認留存與隔離均無原文。
 - 即使摘要正確，未授權的來源簽章或工作綁定也不得進入正規化、留存或發布。
 
 **依賴**　[W05](#w05)
@@ -373,7 +375,7 @@
 
 **入口與退役條件**　平台不回頭抓取。原 retained import 只供重用，拒絕的禁存內容不進隔離區。
 
-**查核與歷史依據**　[DPF service.py @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/src/oday_data_platform/external/collector/intake/service.py) · [DPF collector-validated-intake.schema.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/contracts/emgi/collector-validated-intake.schema.json) · [DPF #92](https://github.com/alfloop-dev/oday-data-platform/pull/92) · [DPF #95](https://github.com/alfloop-dev/oday-data-platform/pull/95) · [DPF #86](https://github.com/alfloop-dev/oday-data-platform/pull/86) · [e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1](https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1) · [DPF platform-integration.json @e6a4c59](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json)
+**查核與歷史依據**　[DPF service.py @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/src/oday_data_platform/external/collector/intake/service.py) · [DPF collector-validated-intake.schema.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/contracts/emgi/collector-validated-intake.schema.json) · [DPF #92](https://github.com/alfloop-dev/oday-data-platform/pull/92) · [DPF #95](https://github.com/alfloop-dev/oday-data-platform/pull/95) · [DPF #86](https://github.com/alfloop-dev/oday-data-platform/pull/86) · [e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1](https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1) · [DPF platform-integration.json @e6a4c59](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json) · [Places intake 拒收驗證](https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/tests/collector/test_intake.py#L772)
 
 <a id="w07"></a>
 
@@ -424,7 +426,7 @@
 
 ### W08｜16 個來源的准入、真實採集與缺口
 
-**來源准入**　P0 ／ 各 DPF-SRC 原 owner；來源政策/排程 owner 整合 ／ 2026-12-27 ／ `DPF-EXTERNAL-SOURCES-REAL-ACQUISITION-261221`
+**來源准入**　P0 ／ 各 DPF-SRC 原 owner；來源政策/排程 owner 整合 ／ 2026-12-30 UTC ／ `DPF-EXTERNAL-SOURCES-REAL-ACQUISITION-261221`
 
 **已核對**　DPF #89、#95 已合併逐來源盤點。16 項設定均停用，14 項 NOT_ACQUIRED，2 項 NO_REAL_ENDPOINT。觀測筆數皆未知。
 
@@ -442,7 +444,7 @@
 **接續步驟**
 
 1. 沿 #1418 原准入範圍逐項對照端點、更新方式、配額、費用、出處、保存限制與實際主機准入。
-2. 依逐來源子卡補正規化或受限處理。按實收、缺頁、隔離、撤銷及未觀測分列，每一類獨立取證交 W32。
+2. 依逐來源子卡補正規化或受限處理。按實收、缺頁、隔離、撤銷及未觀測分列，每一類獨立取證交 W32。Google Places 子卡須讀回 no-raw 路徑的程式 SHA 與獨立審閱收據。
 
 逐項工作、狀態及對應測試見[第 7 節](#sources)。
 
@@ -460,7 +462,7 @@
 
 **入口與退役條件**　保留 16 個原任務與單一 EMGI 排程。不能用離線測試、其他來源的核准或歷史探測推定可上線。
 
-**查核與歷史依據**　[DPF #89](https://github.com/alfloop-dev/oday-data-platform/pull/89) · [DPF #95](https://github.com/alfloop-dev/oday-data-platform/pull/95) · [DPF cross-host-readiness-audit.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json) · [議題 #1418](https://github.com/alfloop-dev/odayplus/issues/1418) · [DPF #86](https://github.com/alfloop-dev/oday-data-platform/pull/86)
+**查核與歷史依據**　[DPF #89](https://github.com/alfloop-dev/oday-data-platform/pull/89) · [DPF #95](https://github.com/alfloop-dev/oday-data-platform/pull/95) · [DPF cross-host-readiness-audit.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json) · [議題 #1418](https://github.com/alfloop-dev/odayplus/issues/1418) · [DPF #86](https://github.com/alfloop-dev/oday-data-platform/pull/86) · [Places 單筆路徑審閱條件](https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/docs/design/emgi/v0.4.1/tasks/manifest.json#L141) · [原 verifier PR #82](https://github.com/alfloop-dev/oday-data-platform/pull/82) · [0448211 的審閱狀態](https://api.github.com/repos/alfloop-dev/oday-data-platform/commits/0448211c1df8b88dfbe784b92fee2770f888fc5c/status)
 
 <a id="w09"></a>
 
@@ -552,7 +554,7 @@
 
 ### W11｜地址搜尋、採用座標與保存讀回
 
-**環境驗收**　P0 ／ 展店前端 / 產品後端 / EMGI ／ 2026-12-27 ／ `ODP-NETWORK-FIND-AREAS-GEOCODER-WIRING-261221`
+**環境驗收**　P0 ／ 展店前端 / 產品後端 / EMGI ／ 2026-12-30 UTC ／ `ODP-NETWORK-FIND-AREAS-GEOCODER-WIRING-261221`
 
 **關聯任務**　`ODP-EMGI-PROVIDER-ACCEPTANCE-261227`
 
@@ -581,7 +583,7 @@
 **接續步驟**
 
 1. 核對 approved_geocode_provider 接回既有地理服務與來源准入。搜尋結果與選取操作分別記錄，無有效來源時拒絕保存。
-2. 沿原 API 讀回 candidate、座標、來源版本與收據。驗重試、刷新、重新登入及跨租戶拒絕。
+2. 在指定熱區新增候選或更新既有候選時，記下採用回應的 candidate.id、candidate.listingId 與 geocodeReceipt。刷新或重新登入後，以同租戶 GET /api/v1/operator/network-listings，在 candidates 中按 id 找回同一筆，核對 listingId、經緯度、精度及 geocodeProvenance.providerRequestId。同鍵重送須讀回同一候選，其他租戶查無該筆。
 
 **可驗收的完成條件**
 
@@ -599,7 +601,7 @@
 
 **入口與退役條件**　座標與來源由 NetworkListingService 保存。AreaPlanningDraftOwner 僅維護候選 ID 等規劃狀態。與 W33 共用 #2031。
 
-**查核與歷史依據**　[FindAreasPanel.tsx @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/apps/web/features/operator/network/FindAreasPanel.tsx) · [#2031](https://github.com/alfloop-dev/odayplus/pull/2031) · [#2185](https://github.com/alfloop-dev/odayplus/pull/2185) · [#2193](https://github.com/alfloop-dev/odayplus/pull/2193) · [議題 #1418](https://github.com/alfloop-dev/odayplus/issues/1418) · [FindAreasPanel.tsx @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/FindAreasPanel.tsx) · [geocoderClient.ts @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/geocoder/geocoderClient.ts)
+**查核與歷史依據**　[FindAreasPanel.tsx @bf68365](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/apps/web/features/operator/network/FindAreasPanel.tsx) · [#2031](https://github.com/alfloop-dev/odayplus/pull/2031) · [#2185](https://github.com/alfloop-dev/odayplus/pull/2185) · [#2193](https://github.com/alfloop-dev/odayplus/pull/2193) · [議題 #1418](https://github.com/alfloop-dev/odayplus/issues/1418) · [FindAreasPanel.tsx @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/FindAreasPanel.tsx) · [geocoderClient.ts @72da41a](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/geocoder/geocoderClient.ts) · [採用後重啟讀回測試](https://github.com/alfloop-dev/odayplus/blob/2d40837611dc09a366caf184c8a9777f9396f167/tests/unit/test_network_listing_geocode_adoption.py#L868-L960)
 
 <a id="w12"></a>
 
@@ -1659,7 +1661,7 @@
 
 ### W32｜三類真實來源的跨主機發布與撤回
 
-**主機准入**　P0 ／ Data Platform / Collector publication 整合 ／ 2026-12-29 UTC ／ `DPF-COLLECTOR-PUBLISH-001`
+**主機准入**　P0 ／ Data Platform / Collector publication 整合 ／ 2026-12-30 UTC ／ `DPF-COLLECTOR-PUBLISH-001`
 
 **關聯任務**　`DPF-EMGI-CROSS-HOST-READINESS-261227`、`ODP-EMGI-PROVIDER-ACCEPTANCE-261227`
 
@@ -1691,7 +1693,7 @@
 
 **可驗收的完成條件**
 
-- 產品畫面/讀回可反查exact source/job/bytes/retention/publication，真外部資料證據完整。
+- 各選一個已准入且允許留存的政府 API、開放資料集及核准 HTTP／瀏覽器來源，從產品讀回追到 source、job、獲准留存的 bytes、retention 與 publication。Google Places 的通用發布驗拒收與無原文落地，單筆驗證依 W08 只核對 place ID 與結論。
 - 未達前置的來源逐項列缺件；本機fixture、歷史probe或GKEdaemon不能替代獨立主機驗收。
 - 沒有第二個publisher、registry或Collector回寫產品DB；必要跨repocompatibility檢查通過。
 - 三類各附一條獨立主機真實軌跡，逐一驗拒絕與撤回。同期間多來源須保留各來源時間與 lineage。
@@ -1705,7 +1707,7 @@
 
 **入口與退役條件**　共用既有 publisher。收回授權不等同既有版本已撤回，逐項保留前後讀回。其他產品沿原 set_publication_status。
 
-**查核與歷史依據**　[DPF service.py @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/src/oday_data_platform/external/collector/publication/service.py) · [DPF collector-publication-readback.schema.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/contracts/emgi/collector-publication-readback.schema.json) · [#2185](https://github.com/alfloop-dev/odayplus/pull/2185) · [#2193](https://github.com/alfloop-dev/odayplus/pull/2193) · [DPF #93](https://github.com/alfloop-dev/oday-data-platform/pull/93) · [DPF #95](https://github.com/alfloop-dev/oday-data-platform/pull/95) · [DPF #97](https://github.com/alfloop-dev/oday-data-platform/pull/97) · [DPF cross-host-readiness-audit.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json) · [DPF #86](https://github.com/alfloop-dev/oday-data-platform/pull/86) · [DPF #63](https://github.com/alfloop-dev/oday-data-platform/pull/63) · [e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1](https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1) · [DPF platform-integration.json @e6a4c59](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json) · [平台准入清單 44da8c6d](https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json)
+**查核與歷史依據**　[DPF service.py @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/src/oday_data_platform/external/collector/publication/service.py) · [DPF collector-publication-readback.schema.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/contracts/emgi/collector-publication-readback.schema.json) · [#2185](https://github.com/alfloop-dev/odayplus/pull/2185) · [#2193](https://github.com/alfloop-dev/odayplus/pull/2193) · [DPF #93](https://github.com/alfloop-dev/oday-data-platform/pull/93) · [DPF #95](https://github.com/alfloop-dev/oday-data-platform/pull/95) · [DPF #97](https://github.com/alfloop-dev/oday-data-platform/pull/97) · [DPF cross-host-readiness-audit.json @52c5378](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json) · [DPF #86](https://github.com/alfloop-dev/oday-data-platform/pull/86) · [DPF #63](https://github.com/alfloop-dev/oday-data-platform/pull/63) · [e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1](https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1) · [DPF platform-integration.json @e6a4c59](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json) · [平台准入清單 44da8c6d](https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json) · [Places 發布拒收驗證](https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/tests/collector/test_publication.py#L520-L542)
 
 <a id="w33"></a>
 
@@ -2018,12 +2020,12 @@
 | `FOURSQUARE`<br>`DPF-SRC-POI-001` | `SCHEDULED` | 未接正規化 | 只接核准Apache-2.0開放資料集及NOTICE，不替換成付費Places API；固定release去重讀回 [測試](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/tests/sources/test_poi_sources.py) |
 | `BRAND_STORE_LOCATOR`<br>`DPF-SRC-POI-001` | `SCHEDULED` | 未接正規化 | 預設 bucket 無可用端點。核准具名品牌官網與允許的存取方式，按每週頻率驗 parser、停止與範圍。 [測試](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/tests/sources/test_poi_sources.py) |
 | `TGOS`<br>`DPF-SRC-TGOS-001` | `ON_DEMAND` | 未接正規化 | 僅新增或變更地址觸發，核對精度、來源及地址版本。相同地址不輪詢、不批次刷新。 [測試](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/tests/sources/test_tgos.py) |
-| `GOOGLE_PLACES`<br>`DPF-SRC-POI-001` | `ON_DEMAND` | 拒收原文 | 維持原文拒收。另有單筆核准及預算才驗候選，只保留 place ID 與結論。禁止原始回應進 log、bundle、cache、隔離及留存。 [測試](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/tests/sources/test_poi_sources.py) |
+| `GOOGLE_PLACES`<br>`DPF-SRC-POI-001` | `ON_DEMAND` | 拒收原文 | 單筆 verifier 的獨立審閱見 DPF #82（0448211c1df8，Codex2 通過 task-review-gate）。主機准入時核對實際接線與審閱範圍。單一候選核准且預算有效才執行，只留 place ID 與結論。原文禁入 log、bundle、cache、隔離與留存。 [測試](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/tests/sources/test_poi_sources.py) |
 | `LISTINGS`<br>`DPF-SRC-LISTING-001` | `EVENT_DRIVEN` | 未接正規化 | 現用預設FNP國產署標租、591僅在調查表；把核准商用店面channel及分頁/new/updated/removed規則接原pipeline；缺頁不當零物件 [測試](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/tests/sources/test_listing_sources.py) |
 | `MOBILITY`<br>`DPF-SRC-MOBILITY-001` | `EVENT_DRIVEN` | 未接正規化 | 區分TRTC站點分時進出、synthetic OD、街道人流估計；記空間/時間粒度及observed/estimated；專有電信資料不假設已取得 [測試](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/tests/sources/test_mobility_sources.py) |
 | `SURVEY`<br>`DPF-SRC-SURVEY-001` | `EVENT_DRIVEN` | 未接正規化 | 既有 asset 已改讀 read_published_surveys。核對正式提交、審核版本與已發布資料，拒絕未審紀錄並補事件讀回。 [測試](https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/tests/sources/test_survey_ingestion.py) |
 
-每項沿 W04、W06 核對真實來源、期間、地區、數量、授權、額度、保存及撤回。實際更新方式以表中排程、單次需求或事件為準。Google Places 只適用單筆核准、預算及無原文落地驗證。逐來源機器欄位及測試檔見 [JSON](work-items.json)。
+每項沿 W04、W06 核對真實來源、期間、地區、數量、授權、額度、保存及撤回。實際更新方式以表中排程、單次需求或事件為準。Google Places 的准入、審閱證據與允許保存的欄位見上表。逐來源機器欄位及測試檔見 [JSON](work-items.json)。
 
 ## 8. 交付與結案要求
 

@@ -318,7 +318,7 @@
         "分別驗重送、限額內重試、超限、過期、停用、撤銷。輸出只交 W05 封裝。"
       ],
       "acceptance_criteria": [
-        "同 job 重送不重抓。有效重試須逐次通過授權與限額，停用、過期、撤銷或超限後不再發新請求。合法 HTTP／瀏覽器工作保留來源、時間、摘要。",
+        "同 job 重送不重抓。有效重試須逐次通過授權與限額，停用、過期、撤銷或超限後不再發新請求。合法 HTTP／瀏覽器工作保留來源、時間、摘要。通用 runner 遇 Google Places 時在請求前拒絕。單筆驗證的審閱與准入依 W08 來源子卡。",
         "實際主機/映像/程式版本與工作收據可讀，和本機模擬測試分開；部署前置的缺項逐項指出。",
         "主機只執行 job，不持產品 DB/retention writer 權限、不直接回寫產品。"
       ],
@@ -336,7 +336,8 @@
         "https://github.com/alfloop-dev/oday-data-platform/pull/86",
         "https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/manifest.json",
         "https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1",
-        "https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json"
+        "https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json",
+        "https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/src/oday_data_platform/external/collector/runtime/runner.py#L142-L165"
       ],
       "consolidation_and_retirement": "EMGI 唯一排程與來源控制。主機只執行工作，沒有產品寫入權限。",
       "required_handoff": [
@@ -345,13 +346,13 @@
         "適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據",
         "剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態"
       ],
-      "last_review_date": "2026-12-27",
+      "last_review_date": "2026-12-30",
       "evidence_level": {
         "code": "已在 dev 核對入口與測試",
         "runtime": "待獨立主機接通已核准的 EMGI 控制端、實際 HTTP／瀏覽器執行環境及逐工作出站條件。",
         "model_quality": "未評估商用準確率"
       },
-      "status_note": "依固定版本盤點，不改任務登記或層級。",
+      "status_note": "12 月 30 日核對驗收條件與程式入口。執行狀態沿用原日期的收據。",
       "reused_entrypoints_read_only": [
         {
           "path": "src/oday_data_platform/external/acquisition/kernel.py",
@@ -456,7 +457,7 @@
       "acceptance_criteria": [
         "另一個 process 在重啟後讀到同一 retained result；相同 replay 不重抓、不重建 canonical。",
         "缺頁、壞包、過期、授權撤銷等無法進已發布產品；intake 本身零 provider 請求。",
-        "source → raw → canonical → retention 全部數量、hash、scope、時間可追溯。",
+        "允許保存原文的來源，核對 source → raw → canonical → retention 的數量、摘要、範圍與時間。通用 intake 遇 Google Places 必須拒收，確認留存與隔離均無原文。",
         "即使摘要正確，未授權的來源簽章或工作綁定也不得進入正規化、留存或發布。"
       ],
       "depends_on": [
@@ -472,7 +473,8 @@
         "https://github.com/alfloop-dev/oday-data-platform/pull/95",
         "https://github.com/alfloop-dev/oday-data-platform/pull/86",
         "https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1",
-        "https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json"
+        "https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json",
+        "https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/tests/collector/test_intake.py#L772"
       ],
       "consolidation_and_retirement": "平台不回頭抓取。原 retained import 只供重用，拒絕的禁存內容不進隔離區。",
       "required_handoff": [
@@ -481,13 +483,13 @@
         "適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據",
         "剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態"
       ],
-      "last_review_date": "2026-12-27",
+      "last_review_date": "2026-12-30",
       "evidence_level": {
         "code": "已在 dev 核對入口與測試",
         "runtime": "待受管儲存、跨程序重啟及真實分頁的留存、隔離與重放收據。",
         "model_quality": "未評估商用準確率"
       },
-      "status_note": "依固定版本盤點，不改任務登記或層級。",
+      "status_note": "12 月 30 日核對驗收條件與程式入口。執行狀態沿用原日期的收據。",
       "reused_entrypoints_read_only": [
         {
           "path": "src/oday_data_platform/external/acquisition/retained_import.py",
@@ -593,7 +595,7 @@
       "current_gap": "12 項尚未接上 normalizer。CWA、TDX、RIS 各有局部限制，Google Places 原文禁存。逐項缺件見第 7 節。",
       "implementation_steps": [
         "沿 #1418 原准入範圍逐項對照端點、更新方式、配額、費用、出處、保存限制與實際主機准入。",
-        "依逐來源子卡補正規化或受限處理。按實收、缺頁、隔離、撤銷及未觀測分列，每一類獨立取證交 W32。"
+        "依逐來源子卡補正規化或受限處理。按實收、缺頁、隔離、撤銷及未觀測分列，每一類獨立取證交 W32。Google Places 子卡須讀回 no-raw 路徑的程式 SHA 與獨立審閱收據。"
       ],
       "acceptance_criteria": [
         "16 個來源各有明確已完成/剩餘項與證據，而非一個總 enabled=true；各表與原 task IDs 一致。",
@@ -612,7 +614,10 @@
         "https://github.com/alfloop-dev/oday-data-platform/pull/95",
         "https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json",
         "https://github.com/alfloop-dev/odayplus/issues/1418",
-        "https://github.com/alfloop-dev/oday-data-platform/pull/86"
+        "https://github.com/alfloop-dev/oday-data-platform/pull/86",
+        "https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/docs/design/emgi/v0.4.1/tasks/manifest.json#L141",
+        "https://github.com/alfloop-dev/oday-data-platform/pull/82",
+        "https://api.github.com/repos/alfloop-dev/oday-data-platform/commits/0448211c1df8b88dfbe784b92fee2770f888fc5c/status"
       ],
       "consolidation_and_retirement": "保留 16 個原任務與單一 EMGI 排程。不能用離線測試、其他來源的核准或歷史探測推定可上線。",
       "required_handoff": [
@@ -872,13 +877,13 @@
         {
           "source": "GOOGLE_PLACES",
           "canonical_task_id": "DPF-SRC-POI-001",
-          "work": "維持原文拒收。另有單筆核准及預算才驗候選，只保留 place ID 與結論。禁止原始回應進 log、bundle、cache、隔離及留存。",
+          "work": "單筆 verifier 的獨立審閱見 DPF #82（0448211c1df8，Codex2 通過 task-review-gate）。主機准入時核對實際接線與審閱範圍。單一候選核准且預算有效才執行，只留 place ID 與結論。原文禁入 log、bundle、cache、隔離與留存。",
           "verification_file": "tests/sources/test_poi_sources.py",
           "depends_on": [
             "W04",
             "W06"
           ],
-          "acceptance": "驗無原文落地、僅限核准單一候選、預算及停用均生效。禁止走通用 raw 流程。",
+          "acceptance": "以 DPF #82 的審閱收據核對 verifier 版本。實際接線若超出該次審閱，須有對應版本的獨立審閱收據才能啟用。驗單筆核准、預算與停止條件。通用 intake 與 publication 驗拒收。",
           "source_id": "google_places_verifier",
           "source_class": "candidate_verifier_no_raw",
           "update_mode": "ON_DEMAND",
@@ -887,7 +892,7 @@
           "observed_record_count": null,
           "collector_normalizer_status": "refused_source_restriction_no_raw",
           "collector_normalizer_lanes": [],
-          "last_review_date": "2026-12-27"
+          "last_review_date": "2026-12-30"
         },
         {
           "source": "LISTINGS",
@@ -950,13 +955,13 @@
           "last_review_date": "2026-12-27"
         }
       ],
-      "last_review_date": "2026-12-27",
+      "last_review_date": "2026-12-30",
       "evidence_level": {
         "code": "已在 dev 核對入口與測試",
         "runtime": "12 項尚未接上 normalizer。CWA、TDX、RIS 各有局部限制，Google Places 原文禁存。逐項缺件見第 7 節。",
         "model_quality": "未評估商用準確率"
       },
-      "status_note": "依固定版本盤點，不改任務登記或層級。",
+      "status_note": "12 月 30 日核對驗收條件與程式入口。執行狀態沿用原日期的收據。",
       "follow_up": "來源准入"
     },
     {
@@ -1098,7 +1103,7 @@
       "current_gap": "待以獲准的地址變更核對真實 provider、候選保存及重新登入後的來源與座標。",
       "implementation_steps": [
         "核對 approved_geocode_provider 接回既有地理服務與來源准入。搜尋結果與選取操作分別記錄，無有效來源時拒絕保存。",
-        "沿原 API 讀回 candidate、座標、來源版本與收據。驗重試、刷新、重新登入及跨租戶拒絕。"
+        "在指定熱區新增候選或更新既有候選時，記下採用回應的 candidate.id、candidate.listingId 與 geocodeReceipt。刷新或重新登入後，以同租戶 GET /api/v1/operator/network-listings，在 candidates 中按 id 找回同一筆，核對 listingId、經緯度、精度及 geocodeProvenance.providerRequestId。同鍵重送須讀回同一候選，其他租戶查無該筆。"
       ],
       "acceptance_criteria": [
         "搜尋地址→採用→保存→刷新→重新登入可讀回同一座標與來源；不只顯示成功 toast。",
@@ -1118,7 +1123,8 @@
         "https://github.com/alfloop-dev/odayplus/pull/2193",
         "https://github.com/alfloop-dev/odayplus/issues/1418",
         "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/FindAreasPanel.tsx",
-        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/geocoder/geocoderClient.ts"
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/geocoder/geocoderClient.ts",
+        "https://github.com/alfloop-dev/odayplus/blob/2d40837611dc09a366caf184c8a9777f9396f167/tests/unit/test_network_listing_geocode_adoption.py#L868-L960"
       ],
       "consolidation_and_retirement": "座標與來源由 NetworkListingService 保存。AreaPlanningDraftOwner 僅維護候選 ID 等規劃狀態。與 W33 共用 #2031。",
       "required_handoff": [
@@ -1127,13 +1133,13 @@
         "適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據",
         "剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態"
       ],
-      "last_review_date": "2026-12-27",
+      "last_review_date": "2026-12-30",
       "evidence_level": {
         "code": "已在 dev 核對入口與測試",
         "runtime": "待以獲准的地址變更核對真實 provider、候選保存及重新登入後的來源與座標。",
         "model_quality": "未評估商用準確率"
       },
-      "status_note": "依固定版本盤點，不改任務登記或層級。",
+      "status_note": "12 月 30 日核對驗收條件與程式入口。執行狀態沿用原日期的收據。",
       "related_task_ids": [
         "ODP-EMGI-PROVIDER-ACCEPTANCE-261227"
       ],
@@ -3064,7 +3070,7 @@
         "分別驗停用後不再抓取、撤銷授權後不再發布、既有 ledger 版本撤回後 ODay 不再展示。"
       ],
       "acceptance_criteria": [
-        "產品畫面/讀回可反查exact source/job/bytes/retention/publication，真外部資料證據完整。",
+        "各選一個已准入且允許留存的政府 API、開放資料集及核准 HTTP／瀏覽器來源，從產品讀回追到 source、job、獲准留存的 bytes、retention 與 publication。Google Places 的通用發布驗拒收與無原文落地，單筆驗證依 W08 只核對 place ID 與結論。",
         "未達前置的來源逐項列缺件；本機fixture、歷史probe或GKEdaemon不能替代獨立主機驗收。",
         "沒有第二個publisher、registry或Collector回寫產品DB；必要跨repocompatibility檢查通過。",
         "三類各附一條獨立主機真實軌跡，逐一驗拒絕與撤回。同期間多來源須保留各來源時間與 lineage。"
@@ -3092,7 +3098,8 @@
         "https://github.com/alfloop-dev/oday-data-platform/pull/63",
         "https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1",
         "https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json",
-        "https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json"
+        "https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json",
+        "https://github.com/alfloop-dev/oday-data-platform/blob/44da8c6d2b4aa77c1e2401b273219829afded74e/tests/collector/test_publication.py#L520-L542"
       ],
       "consolidation_and_retirement": "共用既有 publisher。收回授權不等同既有版本已撤回，逐項保留前後讀回。其他產品沿原 set_publication_status。",
       "required_handoff": [
@@ -3101,13 +3108,13 @@
         "適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據",
         "剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態"
       ],
-      "last_review_date": "2026-12-29",
+      "last_review_date": "2026-12-30",
       "evidence_level": {
         "code": "已在 dev 核對入口與測試",
         "runtime": "缺獨立主機與真實來源准入、三類端到端證據、停止及撤回讀回。相同範圍與期間的多來源組合仍受 would_drop_sources 限制。",
         "model_quality": "未評估商用準確率"
       },
-      "status_note": "按 12 月 29 日 UTC 執行證據增補，原盤點與歷史收據分開保存。",
+      "status_note": "12 月 30 日核對驗收條件與程式入口。執行狀態沿用原日期的收據。",
       "reused_entrypoints_read_only": [
         {
           "path": "src/oday_data_platform/external/policy/publication.py",
