@@ -769,7 +769,7 @@ class LeaseStateStore:
         if not path.exists():
             raise LeaseStateError(f"lease {lease_id} is not present in the durable state store")
 
-        with open(path, "r+", encoding="utf-8") as handle:
+        with open(path, "r+b") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
                 try:
@@ -796,9 +796,16 @@ class LeaseStateStore:
                 record["state"] = to_state
                 record[f"{to_state}_at"] = _utc_now().isoformat()
                 record[actor_field] = actor
+                # Validate the COMPLETE record (signature and transition data
+                # included) before touching the original bytes. canonical_bytes
+                # deliberately excludes the signature and cannot prove this.
+                try:
+                    payload = (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+                except (TypeError, ValueError, UnicodeEncodeError) as exc:
+                    raise LeaseStateError("lease record cannot be serialized as UTF-8") from exc
                 handle.seek(0)
                 handle.truncate()
-                handle.write(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+                handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
             finally:

@@ -1277,7 +1277,7 @@ def test_two_release_requests_preserve_history_and_nonce_audit(
     assert second_live.get(bridge.ISSUANCE_FIELD, {}).get("state") == "dispatched"
 
     # Nonce reuse of the old nonce must be rejected
-    reuse_errors = bridge._nonce_reuse_errors(
+    reuse_errors, nonce_rejected = bridge._nonce_reuse_errors(
         snapshot,
         "ODP-RELEASE-DEPLOY-003",
         "different-fingerprint",
@@ -1286,6 +1286,7 @@ def test_two_release_requests_preserve_history_and_nonce_audit(
         config=harness["config"],
     )
     assert reuse_errors == ["release_lease_request nonce was already used by a different issuance"]
+    assert nonce_rejected is True
 
 
 @pytest.mark.parametrize("callback_kind", ["legacy", "current"])

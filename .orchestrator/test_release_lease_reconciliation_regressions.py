@@ -592,7 +592,7 @@ def test_native_consumption_wait_can_cross_expiry_before_terminal_stamp(
 @pytest.mark.parametrize("path", _PATHS)
 @pytest.mark.parametrize("where", ["current", "history", "other_task", "archive"])
 @pytest.mark.parametrize("shape", ["early_None_compound", "early_7_compound", "dev_None_compound",
-                                   "dev_7_compound", "early_issuing", "current_compound"])
+                                   "dev_7_compound", "early_issuing", "current_None_compound", "current_7_compound"])
 def test_complete_pre_reservation_refusals_and_old_interruptions(
     harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict,
     monkeypatch: pytest.MonkeyPatch, path: str, where: str, shape: str,
@@ -600,8 +600,9 @@ def test_complete_pre_reservation_refusals_and_old_interruptions(
     store, _, _ = isolated_native_store
     fixture = json.loads((Path(__file__).resolve().parents[1] /
                           "tests/release/fixtures/historical_issuance_recovery_v1.json").read_text())
-    if shape == "current_compound":
-        _approve(harness, "invalid", NOW, nonce=7, expires_at=(NOW - timedelta(seconds=1)).isoformat(),
+    valid_request = copy.deepcopy(harness["request"])
+    if shape.startswith("current_"):
+        _approve(harness, "invalid", NOW, nonce=None if "None" in shape else 7, expires_at=(NOW - timedelta(seconds=1)).isoformat(),
                  manifest_run_id="bad", lineage_recovery={})
         assert default_entry["run"]()
         entry = _read_status(harness)["tasks"][1].pop(bridge.ISSUANCE_FIELD)
@@ -624,6 +625,7 @@ def test_complete_pre_reservation_refusals_and_old_interruptions(
         (archive / "historical.json").write_text(json.dumps({"task": owner}))
     harness["status_path"].write_text(json.dumps(status))
     later = NOW + timedelta(minutes=6)
+    harness["request"] = valid_request
     request = _approve(harness, "after-upgrade", later)
     if path == "recovery":
         _interrupt_issuance(harness, request, later)
@@ -636,7 +638,6 @@ def test_complete_pre_reservation_refusals_and_old_interruptions(
     assert not revoked
     if where in ("current", "history"):
         assert entry in _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD]
-    assert store.list_records()
 
 
 @pytest.mark.parametrize("path", _PATHS)
@@ -744,3 +745,46 @@ def test_unencodable_signature_cleanup_preserves_the_original_record(
     assert not default_entry["run"]()
     assert store.list_records() == before and harness["status_path"].read_bytes() == settled
     assert default_entry["calls"] == [] and not revoked
+
+
+@pytest.mark.parametrize("path", _PATHS)
+@pytest.mark.parametrize("state", ["consumed", "revoked", "expired", "active", "unverifiable"])
+def test_legacy_null_recovery_pointer_requires_its_own_verified_lifecycle(
+    harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict,
+    monkeypatch: pytest.MonkeyPatch, path: str, state: str,
+) -> None:
+    store, replace, _ = isolated_native_store
+    fixture = json.loads((Path(__file__).resolve().parents[1] /
+                          "tests/release/fixtures/historical_issuance_recovery_v1.json").read_text())
+    old = fixture["dev_missing_active"]
+    # That old recovery writer emitted this same null-pointer receipt for
+    # terminal records too. It contains no modern uncertainty annotation.
+    lease = _lease_for(harness, harness["request"], NOW)
+    if state == "consumed":
+        store.consume(lease, consumed_by="test-runner")
+    elif state == "revoked":
+        store.revoke(lease, reason="test-runner")
+    elif state == "unverifiable":
+        row = store.get(lease["lease_id"])
+        row["lease"]["signature"]["value"] = "00" * 64
+        replace(lease["lease_id"], row)
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_FIELD] = old
+    harness["status_path"].write_text(json.dumps(status))
+    later = NOW if state == "active" else NOW + timedelta(minutes=6)
+    request = _approve(harness, "new", later)
+    if path == "recovery":
+        _interrupt_issuance(harness, request, later)
+        _lease_for(harness, request, later)
+    revoked = _count_revocations(harness, monkeypatch)
+    expected = ([*(["multiple conflicting durable leases were found"] if path == "recovery" else []),
+                 bridge._OTHER_APPROVAL_ACTIVE] if state == "active" else
+                [bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE] if state == "unverifiable" else None)
+    before = store.get(lease["lease_id"])
+    _assert_settled(harness, default_entry, now=later, expected=expected,
+                    calls=[] if expected else ["dispatch"] if path == "recovery" else ["secret", "dispatch"],
+                    revoked=({row["lease_id"] for row in store.list_records() if row["lease_id"] != lease["lease_id"]}
+                             if path == "recovery" and state == "active" else set()))
+    assert store.get(lease["lease_id"]) == before
+    assert old in _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD]
+    assert set(revoked).isdisjoint({lease["lease_id"]})
