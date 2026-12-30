@@ -4589,12 +4589,28 @@ class EphemeralStagingVerificationAndHoldTests(unittest.TestCase):
                     staging_release_profile_errors(self._readiness(), expected_profile=expected)
                 )
 
+    @classmethod
+    def _bound_registry_readiness(cls, profile: str = "core-ops") -> dict[str, Any]:
+        """A bound registry whose ForecastOps production alias is not yet verified."""
+        payload = cls._readiness(profile)
+        models = payload["details"]["models"]
+        error = "forecast_revenue_interval: configured MLflow registry has no production alias"
+        models["learninghubRegistryBound"] = True
+        models["error"] = f"forecastops: PRODUCTION_MODEL_REGISTRY_UNAVAILABLE: {error}"
+        models["capabilities"]["forecastops"].update(
+            {
+                "available": False,
+                "reasonCode": "PRODUCTION_MODEL_REGISTRY_UNAVAILABLE",
+                "error": error,
+            }
+        )
+        return payload
+
     def test_staging_model_gate_accepts_truthful_runtimes(self) -> None:
         # core-ops without models: limitation reported, registry really refuses.
         self.assertEqual(self._model_failures(self._readiness(), self.REGISTRY_REFUSED), {})
         # The gate's bound-registry exception: an empty listing is honest.
-        bound = self._readiness()
-        bound["details"]["models"]["learninghubRegistryBound"] = True
+        bound = self._bound_registry_readiness()
         self.assertEqual(self._model_failures(bound, (200, {"items": [], "count": 0})), {})
         # Claimed bindings (core-ops or full) pass only with the full assertions.
         self.assertEqual(self._model_failures(self._readiness(ready=True), self._registry()), {})
@@ -4685,8 +4701,13 @@ class EphemeralStagingVerificationAndHoldTests(unittest.TestCase):
                 mutate(payload["details"])
                 self.assertIn(check, self._model_failures(payload, self.REGISTRY_REFUSED))
 
-        bound = self._readiness()
-        bound["details"]["models"]["learninghubRegistryBound"] = True
+        bound = self._bound_registry_readiness()
+        contradictory = self._readiness()
+        contradictory["details"]["models"]["learninghubRegistryBound"] = True
+        self.assertIn(
+            "runtime:model_capability:forecastops",
+            self._model_failures(contradictory, (200, {"items": [], "count": 0})),
+        )
         registry_cases: list[tuple[str, dict[str, Any], tuple[int, dict[str, Any]], str]] = [
             # Reports missing models while the registry serves a non-empty listing.
             ("served-versions", self._readiness(), self._registry(), "models:registry_refused"),
@@ -4897,6 +4918,34 @@ class EphemeralStagingVerificationAndHoldTests(unittest.TestCase):
             self._smoke_with_readiness(
                 self._readiness(), "core-ops", (0, {}), registry_error="URLError"
             )
+
+    def test_live_smoke_stage_never_repeats_a_refused_receipt_value(self) -> None:
+        marker = "UNVALIDATED-RECEIPT-VALUE-7f3a"
+        cases = [("core-ops", False), ("core-ops", True), ("full", True)]
+        for profile, ready in cases:
+            for service in ("avm", "heatzone", "sitescore"):
+                for field in ("observedCount", "eligibleCount", "measurementStatus"):
+                    for value in ({marker: marker}, [marker], marker):
+                        with self.subTest(
+                            profile=profile, ready=ready, service=service, field=field,
+                            kind=type(value).__name__,
+                        ):
+                            readiness = self._readiness(profile, ready=ready)
+                            capability = readiness["details"]["models"]["capabilities"][service]
+                            evidence = capability["governedDisabledEvidence"]
+                            if field == "measurementStatus":
+                                evidence["receiptEvidence"] = {field: value}
+                            else:
+                                evidence[field] = value
+                            with self.assertRaises(RuntimeError) as refused:
+                                self._smoke_with_readiness(
+                                    readiness, profile, self._registry() if ready else None
+                                )
+                            message = str(refused.exception)
+                            self.assertIn("staging model gate failed: ", message)
+                            self.assertIn(f"runtime:model_capability:{service}: ", message)
+                            self.assertIn(f"{field}=invalid ", message)
+                            self.assertNotIn(marker, message)
 
     def test_live_verify_requires_the_admitted_release_profile(self) -> None:
         from product_ops.deployment.staging_lifecycle import verify_ephemeral_staging
