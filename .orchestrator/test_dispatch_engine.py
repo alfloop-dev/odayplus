@@ -6732,6 +6732,35 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 block_state, task, "owned_ready_dispatch", task_map
             )
         )
+
+        # 5. build_dispatch_event preserves absent "branch" vs explicit None/empty vs real branch change.
+        task_no_branch = {k: v for k, v in task.items() if k != "branch"}
+        evt_absent = dispatch_engine.build_dispatch_event(
+            task_no_branch, task["owner"], "owned_ready_dispatch", {task_id: task_no_branch}
+        )
+        self.assertNotIn("branch", evt_absent["task"])
+        self.assertEqual(
+            dispatch_engine._queued_event_branch_drifted({"metadata": {"task": evt_absent["task"]}}, task),
+            (False, None, None),
+        )
+        for explicit_empty in (None, ""):
+            task_explicit_empty = {**task, "branch": explicit_empty}
+            evt_empty = dispatch_engine.build_dispatch_event(
+                task_explicit_empty, task["owner"], "owned_ready_dispatch", {task_id: task_explicit_empty}
+            )
+            self.assertIn("branch", evt_empty["task"])
+            self.assertIsNone(evt_empty["task"]["branch"])
+            self.assertEqual(
+                dispatch_engine._queued_event_branch_drifted({"metadata": {"task": evt_empty["task"]}}, task),
+                (True, None, branch),
+            )
+        evt_real = dispatch_engine.build_dispatch_event(
+            {**task, "branch": "task/OTHER"}, task["owner"], "owned_ready_dispatch", task_map
+        )
+        self.assertEqual(
+            dispatch_engine._queued_event_branch_drifted({"metadata": {"task": evt_real["task"]}}, task),
+            (True, "task/OTHER", branch),
+        )
         self._assert_no_checkout_leakage()
 
     def test_same_name_different_origin_refuses_first_push_exemption_and_accepts_github_origin(self) -> None:

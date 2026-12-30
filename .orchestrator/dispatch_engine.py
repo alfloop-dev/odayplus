@@ -4854,12 +4854,13 @@ def build_dispatch_event(task: dict[str, Any], target_agent: str, reason: str, t
         "review_reopen_count": _nonneg(task.get("review_reopen_count")),
         "review_churn_reassigned_at_count": _nonneg(task.get("review_churn_reassigned_at_count")),
         "next": " ".join(str(task.get("next") or "").split()),
-        "branch": str(task.get("branch") or "").strip() or None,
         "head": head,
         "pr_url": str(task.get("pr_url") or task.get("pr") or "").strip() or None,
         "artifacts": list(task.get("artifacts", []) or []),
         "last_update": task.get("last_update"),
     }
+    if "branch" in task:
+        task_payload["branch"] = str(task.get("branch") or "").strip() or None
     for key in (
         "auto_generated",
         "helper_parent",
