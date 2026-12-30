@@ -152,6 +152,7 @@ export function HeatZoneMap({
     !boundaryConfig.geocoderFault;
   const productionMapReady = liveProviderConfigured && dataSource === "api" && !runtimeError;
   const liveTiles = Boolean(boundaryConfig.tileUrl) && !boundaryConfig.tileUrl.startsWith("mock://") && !boundaryConfig.tileFault;
+  const safeTermsUrl = safeExternalHttpUrl(boundaryConfig.termsUrl);
 
   const lensScoreById = useMemo(
     () => (lensScores ? new Map(lensScores.map((entry) => [entry.id, entry] as const)) : null),
@@ -416,6 +417,15 @@ export function HeatZoneMap({
   };
 
   const handleCanvasClick = (event: MouseEvent<HTMLDivElement>) => {
+    const targetElement =
+      event.target instanceof Element
+        ? event.target
+        : event.target instanceof Node
+          ? event.target.parentElement
+          : null;
+    if (targetElement?.closest('a, button, [data-testid="heat-zone-map-status"]')) {
+      return;
+    }
     const map = mapRef.current;
     if (!map) return;
     const rect = event.currentTarget.getBoundingClientRect();
@@ -485,7 +495,7 @@ export function HeatZoneMap({
         <span>Tiles: {boundaryConfig.tileUrl ? "configured" : "local fallback"}</span>
         <span>Geocoder: {boundaryConfig.geocoderUrl ? "configured" : "local fallback"}</span>
         <span>Attribution: {boundaryConfig.attribution}</span>
-        {boundaryConfig.termsUrl ? <a href={boundaryConfig.termsUrl}>Terms</a> : <span>Terms: local fixture</span>}
+        {safeTermsUrl ? <a href={safeTermsUrl}>Terms</a> : <span>Terms: local fixture</span>}
       </div>
       {missingGeometryCount > 0 ? (
         <div className={styles.boundaryAlert} data-testid="map-geometry-unavailable" role="status">
@@ -561,9 +571,33 @@ export function HeatZoneMap({
           data-testid="heat-zone-map-status"
           data-tile-source={liveTiles ? "live" : "local-style"}
         >
-          {caption
-            ? `${caption} · ${liveTiles ? `底圖 ${boundaryConfig.attribution || "已設定圖磚"}` : "示意底圖（離線）· 座標為 POC 示意"}`
-            : `資料 ${freshness.status} · 快照 ${freshness.sourceSnapshotId || "未知"} · 模型 ${freshness.modelVersion || "未知"}`}
+          {caption ? (
+            liveTiles ? (
+              <>
+                {`${caption} · `}
+                <span data-testid="heat-zone-map-attribution">
+                  {`底圖 ${boundaryConfig.attribution || "已設定圖磚"}`}
+                </span>
+              </>
+            ) : (
+              `${caption} · 示意底圖（離線）· 座標為 POC 示意`
+            )
+          ) : (
+            `資料 ${freshness.status} · 快照 ${freshness.sourceSnapshotId || "未知"} · 模型 ${freshness.modelVersion || "未知"}`
+          )}
+          {liveTiles && safeTermsUrl ? (
+            <>
+              {" · "}
+              <a
+                data-testid="heat-zone-map-terms-link"
+                href={safeTermsUrl}
+                rel="noopener noreferrer"
+                target="_blank"
+              >
+                圖磚條款
+              </a>
+            </>
+          ) : null}
           {candidates.some((candidate) => candidate.coordinates === null) ? (
             <span data-testid="map-unlocated-candidates" role="status">
               <br />{candidates.filter((candidate) => candidate.coordinates === null).length} 個候選點尚無已驗證座標，未顯示地圖標記；可在候選點清單查看。
@@ -583,12 +617,23 @@ export function HeatZoneMap({
   );
 }
 
+function safeExternalHttpUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? trimmed : "";
+  } catch {
+    return "";
+  }
+}
+
 function readMapBoundaryConfig(productionMode: boolean): MapBoundaryConfig {
   if (typeof window === "undefined") {
     return {
       tileUrl: process.env.NEXT_PUBLIC_ODP_MAP_TILE_URL ?? "",
       geocoderUrl: process.env.NEXT_PUBLIC_ODP_GEOCODER_URL ?? "",
-      attribution: process.env.NEXT_PUBLIC_ODP_MAP_ATTRIBUTION ?? (productionMode ? "" : "ODay Plus local fixture"),
+      attribution: process.env.NEXT_PUBLIC_ODP_MAP_ATTRIBUTION || (productionMode ? "" : "ODay Plus local fixture"),
       termsUrl: process.env.NEXT_PUBLIC_ODP_MAP_TERMS_URL ?? "",
       tileFault: false,
       geocoderFault: false,
@@ -613,7 +658,7 @@ function readMapBoundaryConfig(productionMode: boolean): MapBoundaryConfig {
   return {
     tileUrl: query.get("mapTileUrl") ?? process.env.NEXT_PUBLIC_ODP_MAP_TILE_URL ?? "",
     geocoderUrl: query.get("geocoderUrl") ?? process.env.NEXT_PUBLIC_ODP_GEOCODER_URL ?? "",
-    attribution: query.get("mapAttribution") ?? process.env.NEXT_PUBLIC_ODP_MAP_ATTRIBUTION ?? "ODay Plus local fixture",
+    attribution: query.get("mapAttribution") ?? (process.env.NEXT_PUBLIC_ODP_MAP_ATTRIBUTION || "ODay Plus local fixture"),
     termsUrl: query.get("mapTermsUrl") ?? process.env.NEXT_PUBLIC_ODP_MAP_TERMS_URL ?? "",
     tileFault: query.get("mapFault") === "tile",
     geocoderFault: query.get("geocoderFault") === "1",
