@@ -179,6 +179,13 @@ class RetryableBootstrapStatus extends Error {
   }
 }
 
+class SessionCheckFailure extends Error {
+  constructor(readonly reason: unknown, readonly httpStatus?: number) {
+    super(reason instanceof Error ? reason.message : String(reason ?? "Operator session check failed"));
+    this.name = "SessionCheckFailure";
+  }
+}
+
 /**
  * Transport failures worth one more attempt: a timeout or network error while
  * fetching *or* while streaming the body (the BFF streams the upstream body,
@@ -764,6 +771,8 @@ export function OperatorConsole({
       if (!fixturesAllowed || bootstrapAuthMode === "authenticated") {
         setShellDataStatus("loading");
         clearAuthenticatedRows();
+      } else if (bootstrapAuthMode === "unknown") {
+        setShellDataStatus("loading");
       }
       setShellLoadFailure(null);
       setShellWarmingUp(false);
@@ -780,6 +789,7 @@ export function OperatorConsole({
         });
       };
       let session200Observed = false;
+      let anonymousSessionConfirmed = false;
       async function sessionSubject(): Promise<string | null> {
         let response: Response | null = null;
         try {
@@ -804,7 +814,9 @@ export function OperatorConsole({
           throw Object.assign(new Error("Operator session is missing, expired or invalid"), { httpStatus: response.status });
         } catch (error) {
           if (error === accountChanged || !current()) throw accountChanged;
-          throw error;
+          const httpStatus = typeof (error as { httpStatus?: unknown })?.httpStatus === "number"
+            ? (error as { httpStatus: number }).httpStatus : undefined;
+          throw new SessionCheckFailure(error, httpStatus);
         }
       }
       async function pinAccount(expected: string | null) {
@@ -875,6 +887,7 @@ export function OperatorConsole({
             setShellDataStatus((status) => status === "loading" ? "fixture" : status);
           }
           setBootstrapAuthMode("fixture");
+          anonymousSessionConfirmed = true;
         }
         headers = { ...operatorSecurityHeaders(activeRoleId), "X-Correlation-Id": correlationId };
         const roleIntent = bootstrapRoleIntent.current;
@@ -911,7 +924,7 @@ export function OperatorConsole({
             window.location.assign(PASSWORD_CHANGE_PATH);
             return;
           }
-          if (fixturesAllowed && subject === null) {
+          if (anonymousSessionConfirmed && fixturesAllowed && subject === null) {
             setShellDataStatus("fixture");
             return;
           }
@@ -971,9 +984,29 @@ export function OperatorConsole({
       } catch (err) {
         if (err === accountChanged || !current()) return;
         console.error("Error loading operator shell envelope:", err);
-        if (fixturesAllowed && !bootstrapHasAuthenticatedSession.current && !session200Observed && subject === null && bootstrapAccount.current === null) {
+        if (err instanceof SessionCheckFailure) {
+          setBootstrapAuthMode(
+            bootstrapHasAuthenticatedSession.current || session200Observed ? "authenticated" : "unknown",
+          );
+          clearAuthenticatedRows();
+          failWith(err.reason, err.httpStatus);
+          return;
+        }
+        if (
+          anonymousSessionConfirmed
+          && fixturesAllowed
+          && !bootstrapHasAuthenticatedSession.current
+          && !session200Observed
+          && subject === null
+          && bootstrapAccount.current === null
+        ) {
+          setShellWarmingUp(false);
           setShellDataStatus("fixture");
         } else {
+          setBootstrapAuthMode(
+            bootstrapHasAuthenticatedSession.current || session200Observed ? "authenticated" : "unknown",
+          );
+          clearAuthenticatedRows();
           failWith(err, typeof (err as { httpStatus?: unknown })?.httpStatus === "number"
             ? (err as { httpStatus: number }).httpStatus : undefined);
         }

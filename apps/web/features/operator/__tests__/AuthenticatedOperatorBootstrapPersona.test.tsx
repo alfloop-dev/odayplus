@@ -1130,6 +1130,118 @@ describe("owned reads from explicit no-session POC", () => {
     expect(screen.queryByText("Account A current row")).not.toBeInTheDocument();
   });
 
+  const sessionCheckFailures = [
+    ["AbortError", () => Promise.reject(new DOMException("The operation was aborted.", "AbortError")), "unknown"],
+    ["TimeoutError", () => Promise.reject(new DOMException("signal timed out", "TimeoutError")), "timeout"],
+    ["TypeError", () => Promise.reject(new TypeError("Failed to fetch")), "network"],
+    ["403", () => json({ detail: "session 403" }, 403), "forbidden"],
+    ["503", () => json({ detail: "session 503" }, 503), "server"],
+  ] as const;
+
+  const initialSessionFailureCases = [1, 2].flatMap((probeIndex) =>
+    sessionCheckFailures.map(([label, failSession, expectedKind]) => [probeIndex, label, failSession, expectedKind] as const),
+  );
+
+  it.each(initialSessionFailureCases)(
+    "fails closed in anonymous POC when initial session probe %i observes %s",
+    async (probeIndex, _label, failSession, expectedKind) => {
+      vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false"); vi.stubEnv("NEXT_PUBLIC_ODP_PRODUCT_MODE", "poc");
+      const fixture = envelope("ops-lead", "Explicit fixture"); fixture.meta.source = "fixture";
+      let sessionProbes = 0;
+      const state = mount({
+        role: "ops-lead",
+        firstBootstrap: json(fixture),
+        sessionRead: () => {
+          sessionProbes += 1;
+          return sessionProbes === probeIndex ? failSession() : unauthenticated401();
+        },
+      });
+      await waitFor(() => {
+        const gate = screen.getByTestId("operator-data-unavailable");
+        expect(gate).toHaveAttribute("data-status", "error");
+        expect(gate).toHaveAttribute("data-failure-kind", expectedKind);
+      });
+      const gate = screen.getByTestId("operator-data-unavailable");
+      expect(gate).not.toHaveTextContent("OPERATOR_SEED_DATA_BLOCKED");
+      expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
+      expect(document.querySelector('[data-data-status="ready"]')).not.toBeInTheDocument();
+      expect(screen.queryByText("Local fixture mode")).not.toBeInTheDocument();
+      expect(screen.queryByText(/林承翰/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/全品牌・12 門市/)).not.toBeInTheDocument();
+      expect(screen.queryByText("Explicit fixture current row")).not.toBeInTheDocument();
+      expect(bootstrapCalls(state.fetch)).toHaveLength(0);
+      expect(sessionProbes).toBe(probeIndex);
+    },
+  );
+
+  it.each(sessionCheckFailures)(
+    "fails closed in anonymous POC when 4th session probe after bootstrap JSON read observes %s",
+    async (_label, failSession, expectedKind) => {
+      vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false"); vi.stubEnv("NEXT_PUBLIC_ODP_PRODUCT_MODE", "poc");
+      const fixture = envelope("ops-lead", "Explicit fixture"); fixture.meta.source = "fixture";
+      const bootstrapResponse = json(fixture);
+      const readJson = bootstrapResponse.json.bind(bootstrapResponse);
+      let bootstrapBodyRead = false;
+      bootstrapResponse.json = async () => {
+        const parsed: unknown = await readJson();
+        bootstrapBodyRead = true;
+        return parsed;
+      };
+      let sessionProbes = 0;
+      const state = mount({
+        role: "ops-lead",
+        firstBootstrap: bootstrapResponse,
+        sessionRead: () => {
+          sessionProbes += 1;
+          return sessionProbes === 4 ? failSession() : unauthenticated401();
+        },
+      });
+      await waitFor(() => {
+        const gate = screen.getByTestId("operator-data-unavailable");
+        expect(gate).toHaveAttribute("data-status", "error");
+        expect(gate).toHaveAttribute("data-failure-kind", expectedKind);
+      });
+      const gate = screen.getByTestId("operator-data-unavailable");
+      expect(bootstrapBodyRead).toBe(true);
+      expect(gate).not.toHaveTextContent("OPERATOR_SEED_DATA_BLOCKED");
+      expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
+      expect(document.querySelector('[data-data-status="ready"]')).not.toBeInTheDocument();
+      expect(screen.queryByText("Local fixture mode")).not.toBeInTheDocument();
+      expect(screen.queryByText("Explicit fixture current row")).not.toBeInTheDocument();
+      expect(screen.queryByText(/林承翰/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/全品牌・12 門市/)).not.toBeInTheDocument();
+      expect(bootstrapCalls(state.fetch)).toHaveLength(1);
+      expect(sessionProbes).toBe(4);
+    },
+  );
+
+  it.each([
+    [401, "network"],
+    [404, "network"],
+    [401, "503"],
+    [404, "503"],
+  ] as const)(
+    "keeps anonymous POC fixture compatibility when session is explicit %i and only bootstrap fails with %s",
+    async (sessionStatus, bootstrapFailure) => {
+      vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false"); vi.stubEnv("NEXT_PUBLIC_ODP_PRODUCT_MODE", "poc");
+      operatorBootstrapRetryPolicy.delaysMs = [];
+      const state = mount({
+        role: "ops-lead",
+        sessionRead: () => json({ detail: "anonymous" }, sessionStatus),
+        firstBootstrap: bootstrapFailure === "network"
+          ? Promise.reject(new TypeError("Failed to fetch"))
+          : json({ detail: "bootstrap unavailable" }, 503),
+      });
+      await waitFor(() => {
+        expect(bootstrapCalls(state.fetch).length).toBeGreaterThanOrEqual(1);
+        expect(document.querySelector('[data-data-status="fixture"]')).toBeVisible();
+      });
+      expect(screen.queryByTestId("operator-data-unavailable")).not.toBeInTheDocument();
+      expect(document.querySelector('[data-data-status="ready"]')).not.toBeInTheDocument();
+      expect(screen.getByText("Local fixture mode")).toBeVisible();
+    },
+  );
+
   it.each(["HTTP", "JSON"])("null first-bootstrap %s cannot apply after genuine B becomes current", async (boundary) => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false"); vi.stubEnv("NEXT_PUBLIC_ODP_PRODUCT_MODE", "poc");
     const pending = deferred<Response>(); const body = deferred<unknown>(); const reading = deferred<boolean>();
