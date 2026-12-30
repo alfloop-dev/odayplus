@@ -5,10 +5,13 @@ the totals DEV reported when that SQL still timed out (RECEIPT_CASES).
 
 The file name keeps this out of every ordinary run: `python_files = ["test_*.py"]`
 means pytest only collects it when the path is given explicitly. Run it alone,
-against a PostgreSQL 16 server nothing else uses:
+against a PostgreSQL 16 server nothing else uses, from a clean checkout of the
+commit to measure, and keep the JUnit file: timings, plans and the commit are its
+properties, and nothing else records them.
 
     INTAKE_TEST_DATABASE_URL=<dedicated PG16> uv run pytest \\
-        tests/integration/benchmark_model_ready_geo_inventory.py
+        tests/integration/benchmark_model_ready_geo_inventory.py \\
+        -o junit_family=xunit1 --junitxml=<receipt>.xml; echo "exit=$?"
 
 It measures wall clock, so it fails under parallel workers or on a server with
 other clients instead of reporting a number they distorted.
@@ -44,7 +47,10 @@ from tests.integration.test_model_ready_geo_views import (
     _run_instrumented_inventory,
     _seed_sitescore_benchmark_dataset,
     _summarize_explain_plan,
+    _walk_plan,
 )
+
+REPOSITORY = Path(__file__).parents[2]
 
 
 def _require_no_other_clients(connection) -> None:
@@ -78,6 +84,51 @@ def exclusive_pg16_db(request):
     # A client that joined during the run would have distorted the timings.
     with database.connect() as connection:
         _require_no_other_clients(connection)
+
+
+@pytest.fixture(autouse=True)
+def candidate_commit(record_property) -> None:
+    """Name the measured commit, and any uncommitted change to it, in the receipt."""
+    for name, command in (
+        ("candidate_sha", ("rev-parse", "HEAD")),
+        ("candidate_uncommitted", ("status", "--porcelain", "--untracked-files=no")),
+    ):
+        shown = subprocess.run(
+            ["git", *command], cwd=REPOSITORY, capture_output=True, text=True, check=True
+        )
+        record_property(name, shown.stdout.strip())
+
+
+def _assert_cancelled_at_ceiling(run: dict) -> None:
+    """The one accepted failure: PostgreSQL cancelled the statistics at the official limit.
+
+    Cancelled means unknown: no counts at all, never zeros.
+    """
+    assert run["result"] is None
+    assert isinstance(run["error"], ModelReadyDataError), repr(run["error"])
+    message = str(run["error"])
+    assert "MODEL_READY_INVENTORY_TIMEOUT" in message
+    assert "ceiling 180000 ms" in message
+    assert "no counts are known" in message
+    assert run["inventory_timeout_ms"] == INVENTORY_STATEMENT_TIMEOUT_MS == 180_000
+    assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in run["timeout_settings"]
+    assert [e["phase"] for e in run["phase_events"]] == ["read_contract", "stats_sql_error"]
+    assert run["phase_events"][0]["elapsed_ms"] < 5_000
+    assert run["phase_events"][1]["sqlstate"] == "57014"
+    assert run["phase_events"][1]["elapsed_ms"] >= 175_000
+
+
+def _assert_completed_within_ceiling(run: dict) -> None:
+    assert run["error"] is None, repr(run["error"])
+    assert run["result"] is not None
+    assert run["inventory_timeout_ms"] == INVENTORY_STATEMENT_TIMEOUT_MS == 180_000
+    assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in run["timeout_settings"]
+    assert [e["phase"] for e in run["phase_events"]] == [
+        "read_contract",
+        "stats_sql",
+        "read_contract",
+    ]
+    assert run["total_inventory_ms"] < INVENTORY_STATEMENT_TIMEOUT_MS
 
 
 # SiteScore: about five stores per cell and heavy repeated store lineage.
@@ -159,21 +210,8 @@ def test_geo_view_reproduces_180s_baseline_timeout_and_candidate_completion(
                     }
                 ),
             )
-            assert legacy_run["result"] is None
-            assert isinstance(legacy_run["error"], ModelReadyDataError)
+            _assert_cancelled_at_ceiling(legacy_run)
             legacy_message = str(legacy_run["error"])
-            assert "MODEL_READY_INVENTORY_TIMEOUT" in legacy_message
-            assert "ceiling 180000 ms" in legacy_message
-            assert "no counts are known" in legacy_message
-            assert legacy_run["inventory_timeout_ms"] == INVENTORY_STATEMENT_TIMEOUT_MS == 180_000
-            assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in legacy_run["timeout_settings"]
-            assert [e["phase"] for e in legacy_run["phase_events"]] == [
-                "read_contract",
-                "stats_sql_error",
-            ]
-            assert legacy_run["phase_events"][0]["elapsed_ms"] < 5_000
-            assert legacy_run["phase_events"][1]["sqlstate"] == "57014"
-            assert legacy_run["phase_events"][1]["elapsed_ms"] >= 175_000
 
             legacy_sql, legacy_params = legacy_run["captured_stats"][0]
             legacy_explained = client.query_one(
@@ -188,25 +226,17 @@ def test_geo_view_reproduces_180s_baseline_timeout_and_candidate_completion(
             ModelReadyViewInstaller(client).install()
             assert _pin_pg16_benchmark_settings(connection) == settings
             shipped_run = _run_instrumented_inventory(client, spec)
-            assert shipped_run["error"] is None
+            _assert_completed_within_ceiling(shipped_run)
             shipped_inventory = shipped_run["result"]
-            assert shipped_inventory is not None
             assert shipped_inventory.installer_sha256 == shipped_sha
             assert shipped_inventory.ready is True
             assert shipped_inventory.total_row_count == scenario["rows"]
             assert shipped_inventory.eligible_row_count > 0
             assert shipped_inventory.labeled_row_count == shipped_inventory.eligible_row_count
             assert shipped_inventory.tenant_count == num_tenants
-            assert shipped_run["total_inventory_ms"] < INVENTORY_STATEMENT_TIMEOUT_MS
-            assert [e["phase"] for e in shipped_run["phase_events"]] == [
-                "read_contract",
-                "stats_sql",
-                "read_contract",
-            ]
-            assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in shipped_run["timeout_settings"]
 
             shipped_release_run = _run_instrumented_inventory(client, spec, via_release=True)
-            assert shipped_release_run["error"] is None
+            _assert_completed_within_ceiling(shipped_release_run)
             for key, value in shipped_inventory.to_dict().items():
                 assert shipped_release_run["result"][key] == value
 
@@ -257,7 +287,6 @@ def test_geo_view_reproduces_180s_baseline_timeout_and_candidate_completion(
 # The SQL of #2277, whose heatzone inventory DEV cancelled at 180000 ms.
 POST_2277_COMMIT = "05c50890f2ff70d6566306ab547f7087a24e2614"
 POST_2277_SHA256 = "6e44fe588df390419475d953b2b8f69e3a40fb807896432cbba84c19a18bacc1"
-REPOSITORY = Path(__file__).parents[2]
 RUN_EVIDENCE = REPOSITORY / "docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223"
 
 # Totals read back from DEV with that SQL installed (workflow run 52709064728).
@@ -515,6 +544,82 @@ def _view_digest(connection) -> tuple:
     ).fetchone()
 
 
+def _assert_expected_outcome(case: str, version: str, run: dict) -> None:
+    """Only #2277's SQL in a `baseline_cancels` case may fail, and only by that cancellation."""
+    if version == "post_2277" and RECEIPT_CASES[case].get("baseline_cancels"):
+        _assert_cancelled_at_ceiling(run)
+    else:
+        _assert_completed_within_ceiling(run)
+
+
+def _segment_measurements(explained: dict) -> dict[str, dict]:
+    """Rows, loops, sorts and temporary I/O of the view's four heavy steps.
+
+    PostgreSQL inlines cell_measures and cell_snapshots into cell_facts, where they
+    are the aggregates over the cell-segment sales and snapshots. Block counts and
+    times include a step's inputs. A plan without ANALYZE has only the estimates.
+    """
+    def subplan(name: str) -> dict:
+        (node,) = (
+            node for node in _walk_plan(explained["Plan"])
+            if node.get("Subplan Name") == f"CTE {name}"
+        )
+        return node
+
+    def aggregate_over(name: str) -> dict:
+        (node,) = (
+            node for node in _walk_plan(subplan("cell_facts"))
+            if node["Node Type"] == "Aggregate"
+            and any(source.get("CTE Name") == name for source in _walk_plan(node))
+        )
+        return node
+
+    def measured(node: dict, *names: str) -> dict:
+        return {name.lower().replace(" ", "_"): node.get(name) for name in names}
+
+    return {
+        segment: {
+            **measured(
+                node, "Node Type", "Plan Rows", "Actual Rows", "Actual Loops",
+                "Actual Total Time", "Shared Hit Blocks", "Shared Read Blocks",
+                "Temp Read Blocks", "Temp Written Blocks",
+            ),
+            "sorts": [
+                measured(
+                    sort, "Sort Key", "Actual Rows", "Actual Loops", "Sort Method",
+                    "Sort Space Used", "Sort Space Type", "Temp Read Blocks",
+                    "Temp Written Blocks",
+                )
+                for sort in _walk_plan(node) if sort["Node Type"] == "Sort"
+            ],
+        }
+        for segment, node in (
+            ("transaction_segment", subplan("transaction_segment")),
+            ("cell_measures", aggregate_over("cell_segment_sales")),
+            ("cell_snapshots", aggregate_over("cell_segment_snapshots")),
+            ("cell_facts", subplan("cell_facts")),
+        )
+    }
+
+
+def _install_receipt_case(connection, case: str) -> tuple[_PsycopgInstallationClient, dict]:
+    scenario = {k: v for k, v in RECEIPT_CASES[case].items() if k != "baseline_cancels"}
+    settings = _pin_pg16_benchmark_settings(connection)
+    _install_minimal_authoritative_schema(connection)
+    _install_sitescore_indexes(connection)
+    client = _PsycopgInstallationClient(connection)
+    ModelReadyViewInstaller(client).install()
+    dataset = _seed_receipt_totals(connection, **scenario)
+    counts = ModelReadyViewInstaller(client).preflight().prerequisite_counts
+    assert {name: counts[name] for name in RECEIPT_TOTALS} == RECEIPT_TOTALS
+    return client, {
+        "case": case,
+        "assumed_distribution": RECEIPT_CASES[case],
+        "settings": settings,
+        "dataset": dataset,
+    }
+
+
 @pytest.mark.performance
 @pytest.mark.parametrize("case", tuple(RECEIPT_CASES))
 def test_heatzone_inventory_with_receipt_totals_against_post_2277_sql(
@@ -522,64 +627,90 @@ def test_heatzone_inventory_with_receipt_totals_against_post_2277_sql(
 ) -> None:
     """#2277's own SQL against the shipped SQL: same rows, same data, official inventory."""
     spec = MODEL_SPECS["heatzone"]
-    scenario = dict(RECEIPT_CASES[case])
-    baseline_cancels = scenario.pop("baseline_cancels", False)
-    evidence: dict = {"case": case, "assumed_distribution": RECEIPT_CASES[case]}
+    baseline_cancels = RECEIPT_CASES[case].get("baseline_cancels", False)
+    evidence: dict = {}
     with exclusive_pg16_db.connect() as connection:
-        evidence["settings"] = _pin_pg16_benchmark_settings(connection)
-        _install_minimal_authoritative_schema(connection)
-        _install_sitescore_indexes(connection)
-        client = _PsycopgInstallationClient(connection)
-        ModelReadyViewInstaller(client).install()
-        evidence["dataset"] = _seed_receipt_totals(connection, **scenario)
-        counts = ModelReadyViewInstaller(client).preflight().prerequisite_counts
-        assert {name: counts[name] for name in RECEIPT_TOTALS} == RECEIPT_TOTALS
+        client, setup = _install_receipt_case(connection, case)
+        record_property(f"heatzone_receipt_{case}", json.dumps(setup))
 
         with _fixed_clock(connection):
             for version, path in (("post_2277", post_2277_sql), ("shipped", None)):
                 installer = ModelReadyViewInstaller(client, **({"sql_path": path} if path else {}))
                 digest = installer.install()["sql_sha256"]
                 assert (digest == POST_2277_SHA256) == (version == "post_2277")
+                assert _pin_pg16_benchmark_settings(connection) == setup["settings"]
                 run = _run_instrumented_inventory(client, spec, via_release=True)
-                stats_sql, params = run["captured_stats"][0]
+                # Record before asserting: an unexpected outcome must leave its evidence.
+                record_property(
+                    f"heatzone_receipt_{case}_{version}_run",
+                    json.dumps({
+                        "installer_sha256": digest,
+                        "inventory_timeout_ms": run["inventory_timeout_ms"],
+                        "timeout_settings": run["timeout_settings"],
+                        "phase_events": run["phase_events"],
+                        "total_inventory_ms": run["total_inventory_ms"],
+                        "error": repr(run["error"]) if run["error"] else None,
+                        "inventory": run["result"],
+                    }),
+                )
+                _assert_expected_outcome(case, version, run)
+
                 cancelled = run["error"] is not None
+                stats_sql, params = run["captured_stats"][0]
                 explain = "FORMAT JSON" if cancelled else "ANALYZE, BUFFERS, FORMAT JSON"
                 explained = client.query_one(f"EXPLAIN ({explain}) {stats_sql}", params)[
                     "QUERY PLAN"
                 ][0]
                 evidence[version] = {
-                    "installer_sha256": digest,
-                    "phase_events": run["phase_events"],
-                    "total_inventory_ms": run["total_inventory_ms"],
-                    "error": str(run["error"]) if cancelled else None,
                     "inventory": run["result"],
                     "plan": _summarize_explain_plan(explained),
+                    "segments": _segment_measurements(explained),
                     "explain": explained,
-                    "row_digest": None if cancelled or baseline_cancels
+                    # Rows are compared only where both versions can return them.
+                    "row_digest": None if baseline_cancels
                     else [str(value) for value in _view_digest(connection)],
                 }
-                record_property(f"heatzone_receipt_{case}_{version}", json.dumps(evidence[version]))
-        record_property(
-            f"heatzone_receipt_{case}",
-            json.dumps({key: evidence[key] for key in
-                        ("case", "assumed_distribution", "settings", "dataset")}),
-        )
+                record_property(
+                    f"heatzone_receipt_{case}_{version}_plan", json.dumps(evidence[version])
+                )
+                if not cancelled:
+                    assert run["result"]["installer_sha256"] == digest
+                    for name, segment in evidence[version]["segments"].items():
+                        assert segment["actual_loops"] == 1, name
+                        assert segment["actual_rows"] > 0, name
 
     baseline, shipped = evidence["post_2277"], evidence["shipped"]
-    assert shipped["error"] is None
-    assert shipped["total_inventory_ms"] < INVENTORY_STATEMENT_TIMEOUT_MS
-    assert shipped["inventory"]["installer_sha256"] == shipped["installer_sha256"]
     assert shipped["inventory"]["eligible_row_count"] > 0 or case == "days_60"
     _assert_heatzone_sets_are_shared(shipped["explain"])
     scans = shipped["plan"]["cte_scans"]["reread"]["total_scans"]
-    assert scans <= 10 * evidence["dataset"]["order_runs"]
-    if baseline_cancels:
-        # Cancelled means unknown: no counts at all, never zeros.
-        assert baseline["inventory"] is None
-        assert "MODEL_READY_INVENTORY_TIMEOUT" in baseline["error"]
-        assert "no counts are known" in baseline["error"]
-    elif baseline["error"] is None:
+    assert scans <= 10 * setup["dataset"]["order_runs"]
+    if not baseline_cancels:
         assert baseline["plan"]["cte_scans"]["reread"]["total_scans"] > 10 * scans
         assert baseline["row_digest"] == shipped["row_digest"]
+        assert int(shipped["row_digest"][0]) == shipped["inventory"]["total_row_count"]
         ignored = {"installer_sha256": None}
         assert baseline["inventory"] | ignored == shipped["inventory"] | ignored
+
+
+@pytest.mark.performance
+@pytest.mark.parametrize(
+    ("setting", "sqlstate"),
+    (("temp_file_limit = '64kB'", "53400"), ("statement_timeout = '500ms'", "57014")),
+    ids=("not-a-timeout", "cancelled-early"),
+)
+def test_no_receipt_case_accepts_an_unexpected_inventory_error(
+    exclusive_pg16_db, post_2277_sql, setting, sqlstate
+) -> None:
+    """A real error must fail every case, including the one whose baseline is cancelled."""
+    with exclusive_pg16_db.connect() as connection:
+        client, _ = _install_receipt_case(connection, "days_60")
+        ModelReadyViewInstaller(client, sql_path=post_2277_sql).install()
+        connection.execute(f"SET {setting}")
+        run = _run_instrumented_inventory(client, MODEL_SPECS["heatzone"], via_release=True)
+    assert run["result"] is None
+    assert run["phase_events"][-1]["phase"] == "stats_sql_error"
+    assert run["phase_events"][-1]["sqlstate"] == sqlstate
+    for case in RECEIPT_CASES:
+        for version in ("post_2277", "shipped"):
+            with pytest.raises(AssertionError):
+                _assert_expected_outcome(case, version, run)
