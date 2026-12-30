@@ -2121,11 +2121,13 @@ class _RolesSeen(NamedTuple):
     at: _UtcTimeInterval
     logged: _LogPosition | None  # Where the activity log holds it, if it was appended there.
     roles: dict[str, str | None]
+    saved: bool = False  # The board itself has this record.
 
 
 def _legacy_blocker_role_change(
     state: dict[str, Any], task: dict[str, Any], entries: list[dict[str, Any]], positions: list[_LogPosition],
     blocker_idx: int, created_at: datetime, created_iv: _UtcTimeInterval, current: dict[str, str],
+    archived_at: datetime | None,
 ) -> str | None:
     """Why the current roles are not proven to be those of the blocker record, or None.
 
@@ -2142,7 +2144,9 @@ def _legacy_blocker_role_change(
     is here, and its event says which roles it found on the board. If all later
     changes found and left the current roles, those are the roles of the blocker
     record; what was logged before it can only contradict that. A later `assign`
-    without an event does not say what it replaced.
+    of an earlier release has no event and does not say what it replaced. Then
+    the board has to hold the last change before the blocker, made after
+    everything that was archived at `archived_at`.
     """
     task_id = str(task.get("id") or "")
     changed = "task assignment or roles changed after the original blocker record"
@@ -2189,7 +2193,7 @@ def _legacy_blocker_role_change(
             return conflicting
     on_board = set(events)
 
-    proven_wait_repairs = 0
+    proven_wait_repairs, reassigned = 0, False
     for idx, entry in enumerate(entries):
         if idx == blocker_idx:
             continue
@@ -2199,7 +2203,7 @@ def _legacy_blocker_role_change(
             if (
                 entry_type not in event_log_types
                 or entry.get("task_id") != task_id
-                or canonical_agent_name(entry.get("agent")) != "Orchestrator"
+                or (entry_type != "assign" and canonical_agent_name(entry.get("agent")) != "Orchestrator")
                 or not isinstance(entry.get("message"), str)
                 or not register(event)
                 or _assignment_note_digest(entry["message"]) != event["message_sha256"]
@@ -2224,12 +2228,19 @@ def _legacy_blocker_role_change(
         if entry_type == "assign":
             message = str(entry.get("message") or "").strip()
             named = re.match(rf"Assigned {re.escape(task_id)} to (\S+) with reviewer (\S+)(?: |$)", message)
-            if not before:
-                return changed
-            seen.append(_RolesSeen(entry_iv or created_iv, positions[idx], (
+            pair: dict[str, str | None] = (
                 {"owner": active_agent_name(named[1]), "reviewer": active_agent_name(named[2])}
                 if named else {"owner": message, "reviewer": message}
-            )))
+            )
+            if before:
+                seen.append(_RolesSeen(entry_iv or created_iv, positions[idx], pair))
+            elif (
+                entry_iv is None or entry_iv.strictly_before(created_iv) or pair != current
+                or canonical_agent_name(entry.get("agent")) != "Orchestrator"
+            ):
+                return changed
+            else:
+                reassigned = True
             continue
         if not before:
             if (
@@ -2254,18 +2265,22 @@ def _legacy_blocker_role_change(
         logged = positions[logged_at[event_id]] if event_id in logged_at else None
         logged_first = logged is not None and logged.written_before(source)
         roles: dict[str, str | None] = {role: active_agent_name(event[f"to_{role}"]) for role in current}
-        assigned = logged is not None and entries[logged_at[event_id]].get("type") == "assign"
+        row = entries[logged_at[event_id]] if logged is not None else {}
+        assigned = row.get("type") == "assign"
         if at_iv.strictly_after(created_iv):
-            if _assignment_event_moves_role(event) or roles != current:
+            if (
+                _assignment_event_moves_role(event) or roles != current
+                or (assigned and canonical_agent_name(row.get("agent")) != "Orchestrator")
+            ):
                 return changed
             continue  # Somebody wrote to the card later and found the roles it still has.
         if (
-            (at_iv.strictly_before(created_iv) and (event_id in on_board or logged_first))
+            (at_iv.strictly_before(created_iv) and (event_id in on_board or logged_first or assigned))
             or (at_iv.overlaps(created_iv) and logged_first)
         ):
             # An `assign` that the board does not have was not saved, moved nothing or was followed by another change.
             if event_id in on_board or not assigned:
-                seen.append(_RolesSeen(at_iv, logged, roles))
+                seen.append(_RolesSeen(at_iv, logged, roles, event_id in on_board))
         elif _assignment_event_moves_role(event) or roles != current:
             return unproven
 
@@ -2287,6 +2302,12 @@ def _legacy_blocker_role_change(
     last = max(seen, key=lambda item: (item.at.start, item.at.end, item.logged or (-1, -1)), default=None)
     if last and any(name is not None and name != current[role] for role, name in last.roles.items()):
         return "task roles no longer match the assignment active at the original blocker record"
+    if reassigned and not (
+        last and last.saved
+        and all(item.roles == last.roles or last.at.strictly_after(item.at) for item in seen)
+        and (archived_at is None or last.at.start > archived_at + _FILE_CLOCK_TOLERANCE)
+    ):
+        return changed
     for handoff in handoffs:
         # A handoff that an `assign` settled says who had its role until then and who got it instead.
         superseded = handoff.get("superseded_by_assignment")
@@ -2493,7 +2514,7 @@ def _verify_legacy_native_blocker_source(
         )
     role_change = _legacy_blocker_role_change(
         state, task, task_entries, positions, source_indices[0], blocker_created_at, blocker_created_iv,
-        {"owner": task_owner, "reviewer": task_reviewer},
+        {"owner": task_owner, "reviewer": task_reviewer}, history.archived_at,
     )
     if role_change:
         raise SystemExit(f"Cannot decide legacy blocker for {task_id}: {role_change}")

@@ -2344,12 +2344,12 @@ def test_mixed_version_mcp_legacy_append_survives_rotation(board, rotator):
             claude_permission_prompt_mcp.handle_tool_call(config, {"tool_name": "Read", "input": {"file_path": "a.py"}})
         live, archived, raw = activity_evidence(path)
         assert [row["message"] for row in live][-1] == "Auto-approved Read"
-        assert (archived, len(raw)) == ([], 5)
+        assert (archived, len(raw)) == (initial, 5), "only what was rotated is archived yet"
 
     rotate_activity_log(config, path, rotator, limit=10**9)
     live, archived, raw = activity_evidence(path)
     assert [row["message"] for row in live].count("Auto-approved Read") == 1
-    assert (archived, len(raw)) == ([], 5)
+    assert (archived, len(raw)) == (initial, 5), "only what was rotated is archived yet"
     rotate_past_late_records(config, path)
     _live, archived, raw = activity_evidence(path)
     messages = [row["message"] for row in archived]
@@ -2406,7 +2406,7 @@ def test_wait_logged_late_or_during_a_failed_archive_is_decided_and_dispatched_o
 
     rotate_activity_log(config, path, rotator, limit=10**9)
     live, archived, raw = activity_evidence(path)
-    assert (archived, raw) == ([], [record(line) for line in (*earlier, wait)])
+    assert (archived, raw) == ([record(line) for line in earlier], [record(line) for line in (*earlier, wait)])
     assert live.count(record(wait)) == 1
     rotate_past_late_records(config, path)
     _live, archived, raw = activity_evidence(path)

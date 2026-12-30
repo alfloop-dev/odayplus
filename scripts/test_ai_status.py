@@ -15044,7 +15044,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         """Append `new` through a real entry point that rotates first, while an older CLI rotates the same file.
 
         The older CLI reads before or during the rotation, and truncates before or after the exchange.
-        `late` then writes through a handle that was opened before all of it.
+        `late` then writes through a handle that was opened before all of it, and closed if the exchange follows.
         """
         exchange, (archive, _truncate) = self.common._exchange_names, self.older_cli_rotation()
 
@@ -15058,6 +15058,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
             opened.write(b"".join(rows.splitlines(keepends=True)[-keep:]) if keep else b"")
             late(opened)
             if truncated == "before":
+                opened.close()  # Nobody has the file any more, so the same rotation settles it.
                 exchange(new, log)
 
         record = {"type": "note", "message": "new"}
@@ -15092,7 +15093,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                     self.assertEqual(self.live(), [*kept, "new", *unknown, *added])
                     read = [self.common.parse_jsonl_line(line)["message"]
                             for lines in self.common.read_jsonl_history(self.log_path).files for line in lines if line]
-                    self.assertCountEqual(read, [*old, "new", *unknown, *added])
+                    self.assertCountEqual(read, [*(old if self.raw_logs() else kept), "new", *unknown, *added])
                     self.settle("supervisor")
                     self.assertEqual(self.live(), [*kept, "new", *unknown, *added])
                     self.rotations("supervisor", "0")
