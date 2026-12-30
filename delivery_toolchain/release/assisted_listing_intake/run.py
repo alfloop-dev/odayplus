@@ -128,7 +128,11 @@ def run_cutover_gate(
 ) -> dict[str, Any]:
     from delivery_toolchain.release.assisted_listing_intake.drills import (
         _extract_not_executed_targets,
-        governed_infra_errors,
+        check_governance_source,
+        check_governed_uat_object,
+        final_approval_errors,
+        governance_location_errors,
+        live_register_errors,
         uat_authorization_errors,
         validate_shadow_drill_result,
         validate_uat_drill_result,
@@ -140,17 +144,35 @@ def run_cutover_gate(
     authority = check_release_authority(config)
     flags = check_feature_flags(config)
     live = check_live_runtime_evidence(config)
-    governance_source_errors = governed_infra_errors(config)
+    fresh_phases = fresh_phase_names or set()
 
     shadow_result = phase_results.get("shadow")
     shadow_valid, shadow_errors = validate_shadow_drill_result(shadow_result, config)
     uat_result = phase_results.get("uat")
-    uat_valid, uat_errors = validate_uat_drill_result(uat_result)
+    if "uat" in fresh_phases:
+        # run_uat checked this receipt when it built it in this process.
+        uat_valid = uat_result["passed"] is True
+        uat_errors = list(uat_result["validation_errors"])
+    else:
+        uat_valid, uat_errors = validate_uat_drill_result(uat_result)
     uat_unauthorized = (
-        uat_authorization_errors(uat_result, live, config=config, authority=authority)
-        if uat_valid
-        else []
+        uat_authorization_errors(uat_result, live) if live["recorded"] and uat_valid else []
     )
+    # Recorded claims that contradict each other, the canary plan or the UAT run
+    # are drift. They fail the phase; a gate that is only pending does not.
+    contradictions = [*live_register_errors(config, live, authority), *uat_unauthorized]
+    unverified = governance_location_errors(config)
+    governance_source: dict[str, Any] | None = None
+    if live["recorded"] and authority["all_approved"] and uat_valid and not unverified:
+        # Every approval is claimed, so prove the data used is the approved data.
+        governance_source = check_governance_source(
+            config, uat_result["evidence"]["commit_sha"]
+        )
+        governed_object = check_governed_uat_object(live)
+        unverified = [*governance_source["unverified"], *governed_object["unverified"]]
+        contradictions += [*governance_source["drift"], *governed_object["drift"]]
+    contradictions = list(dict.fromkeys(contradictions))
+
     drill_gates = {
         name: (
             shadow_valid
@@ -176,7 +198,6 @@ def run_cutover_gate(
         "canary",
         "uat",
     }
-    fresh_phases = fresh_phase_names or set()
     missing_fresh_phases = sorted(required_fresh_phases - fresh_phases)
     canary = phase_results.get("canary") or {}
     canary_drill_complete = canary.get("production_ladder_complete") is True
@@ -216,29 +237,17 @@ def run_cutover_gate(
             "the current live_runtime_evidence.yaml register"
         )
     if live["recorded"]:
-        blocked_reasons.extend(uat_unauthorized)
-    if governance_source_errors:
-        blocked_reasons.extend(governance_source_errors)
-    blocked_reasons = list(dict.fromkeys(blocked_reasons))
+        blocked_reasons.extend(final_approval_errors(live, authority))
+    blocked_reasons.extend([*contradictions, *unverified])
     if missing_fresh_phases:
         blocked_reasons.append(
             "cutover authorization requires fresh in-process drill results; "
             f"rerun --phase all (missing fresh phases: {missing_fresh_phases})"
         )
     # Flags may only be enabled (via dual approval) once every §12 row is
-    # approved and live evidence exists; earlier than that is drift.
-    release_prerequisites_incomplete = (
-        bool(authority["pending_owners"])
-        or not live["recorded"]
-        or not production_ladder_complete
-        or not canary_evidence_current
-        or bool(missing_fresh_phases)
-        or bool(uat_unauthorized)
-        or bool(governance_source_errors)
-    )
-    premature_flags = (
-        flags["enabled_production_flags"] if release_prerequisites_incomplete else []
-    )
+    # approved and live evidence exists; earlier than that is drift. Every
+    # reason collected so far is such an unmet prerequisite.
+    premature_flags = flags["enabled_production_flags"] if blocked_reasons else []
     if premature_flags:
         blocked_reasons.append(f"production flags enabled prematurely: {premature_flags}")
     if not shadow_valid:
@@ -257,7 +266,8 @@ def run_cutover_gate(
     # every drill green while gates are pending; (b) AUTHORIZED when every
     # §12 row is approved, live runtime evidence is recorded, and every
     # drill is green. Drift (a premature flag, an "approved" row without
-    # evidence, a failed drill) fails the phase in either state.
+    # evidence, contradictory live claims, a failed drill) fails the phase in
+    # either state.
     result = {
         "phase": "cutover",
         "checked_at": _now(),
@@ -269,7 +279,9 @@ def run_cutover_gate(
         "shadow_validation_errors": shadow_errors,
         "uat_validation_errors": uat_errors,
         "uat_authorization_errors": uat_unauthorized,
-        "governance_source_errors": governance_source_errors,
+        "evidence_contradictions": contradictions,
+        "governance_source": governance_source,
+        "governance_source_errors": unverified,
         "not_executed_targets": shadow_not_executed,
         "fresh_phase_evidence": {
             "required": sorted(required_fresh_phases),
@@ -300,7 +312,7 @@ def run_cutover_gate(
         },
         "production_flags_disabled": not flags["enabled_production_flags"],
         "rule": config.release_authority.get("cutover_rule"),
-        "passed": not premature_flags and not failed_drills,
+        "passed": not premature_flags and not failed_drills and not contradictions,
     }
     _write(output_dir, "cutover", result)
     return result
@@ -406,16 +418,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _write(output_dir, "canary", results["canary"])
             elif phase == "uat":
-                uat_result = drills.run_uat(work_dir / "uat", report_path=args.uat_report)
-                uat_ok, uat_errors = drills.validate_uat_drill_result(uat_result)
-                if not uat_ok and uat_result.get("passed") is True:
-                    merged = list(
-                        dict.fromkeys([*(uat_result.get("validation_errors") or []), *uat_errors])
-                    )
-                    uat_result["validation_errors"] = merged
-                    uat_result["error"] = "; ".join(merged)
-                    uat_result["passed"] = False
-                results["uat"] = uat_result
+                results["uat"] = drills.run_uat(work_dir / "uat", report_path=args.uat_report)
                 _write(output_dir, "uat", results["uat"])
             elif phase == "cutover":
                 prior = {
@@ -438,8 +441,6 @@ def main(argv: list[str] | None = None) -> int:
     for name, result in results.items():
         if name == "shadow":
             phase_status[name] = drills.validate_shadow_drill_result(result, config)[0]
-        elif name == "uat":
-            phase_status[name] = drills.validate_uat_drill_result(result)[0]
         else:
             phase_status[name] = bool(result.get("passed"))
     failed = [name for name, ok in phase_status.items() if not ok]

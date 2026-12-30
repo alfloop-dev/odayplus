@@ -29,6 +29,9 @@ python3 delivery_toolchain/release/assisted_listing_intake/run.py --phase all \
   --uat-report docs/evidence/e2e/raw_playwright_results.json
 ```
 
+Pass only a report whose runner has just succeeded on this commit (see **uat**
+below). The copy committed at that path is from an older commit and is refused.
+
 Phases run in this fixed order; each emits `<phase>.json` evidence:
 
 1. **readiness** — proves at runtime that: every production flag is off and
@@ -112,13 +115,25 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    export INTAKE_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5438/odp_score_browser_ci
 
    # Exit 0 needs all six statuses on its "Runner status" line to be 0.
-   delivery_toolchain/e2e/run_product_e2e.sh
-   uv run --frozen --python 3.12 python \
-     delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
-     --uat-report docs/evidence/e2e/raw_playwright_results.json \
-     --output-dir docs/evidence/completion/ODP-INTAKE-RELEASE-001
+   if delivery_toolchain/e2e/run_product_e2e.sh; then
+     uv run --frozen --python 3.12 python \
+       delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
+       --uat-report docs/evidence/e2e/raw_playwright_results.json \
+       --output-dir docs/evidence/completion/ODP-INTAKE-RELEASE-001
+     uat_status=$?
+   else
+     echo "Product runner failed: do not use raw_playwright_results.json" >&2
+     uat_status=1
+   fi
    docker rm -f intake-uat-postgis
+   (exit "$uat_status")
    ```
+
+   Keep the `if`. The runner can stop before it reaches the recorder (tracked
+   edits, missing Chromium, compose or seed failure), and then
+   `raw_playwright_results.json` is still the packet of an earlier run, possibly
+   a green one of the same commit. Never pass that file to `--phase uat` or
+   `--phase all` after a failed or interrupted run.
 
    This produces drill evidence. `run_product_e2e.sh` always starts its own
    compose stack, local PostGIS and a loopback metadata emulator, so its result
@@ -133,11 +148,13 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      `record_playwright_results.py` with its same-run native record. **No
      maintained command does this today**; the only caller of the recorder is
      `run_product_e2e.sh`. This stays an open release condition;
-   - a governed `gs://` or `https://` location for the artifact, and a release
-     authority to record its digest (§4).
+   - a governed `gs://` or `https://` object holding the artifact that the
+     release identity can read, and a release authority to record its URI and
+     digest (§4).
 
-   With those in place, check the sealed artifact on the committed governance
-   files, then run the whole gate in one process:
+   With those in place, check the sealed artifact, have the record approved,
+   then run the whole gate in one process. The second command needs network
+   access to `github.com` and read access to the governed object:
 
    ```bash
    git fetch origin && git status --short   # clean, on the release commit
@@ -145,6 +162,8 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
      --uat-report <governed raw_playwright_results.json> --output-dir <new directory>
    # Release authority registers evidence.artifact_sha256 through a task PR (§4).
+   # After that PR has merged into dev, update this checkout to it:
+   git fetch origin && git merge --ff-only origin/dev
    uv run --frozen --python 3.12 python \
      delivery_toolchain/release/assisted_listing_intake/run.py --phase all \
      --uat-report <same file> --output-dir <new directory>
@@ -187,7 +206,10 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      `uat.json` keeps the whole record as `evidence.native_verification`,
      including the failure text, native exit and worker errors of a refused
      run. Artifacts sealed before PR #2244 (`2d40837611`) hold no such record
-     and are refused;
+     and are refused. **Open gap:** that shared function does not yet refuse a
+     row without its case identity (`intake_id`, `job_id`, `parser_run_id`,
+     `match_case_id`, `outcome`) or rows of different cases. Until it does,
+     compare those ids by hand before registering a digest;
    - the tested commit is not this checkout. Later commits are accepted only
      in the E2E evidence files, `live_runtime_evidence.yaml`,
      `release_authority.yaml` and this release's completion evidence directory;
@@ -197,60 +219,79 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      contradicts `workers=1`, `actualWorkers=1`, `retries=0`, `repeatEach=1`,
      `grep={}`, `tags=[]`, matching `version`, or `project=chromium`;
    - `rootDir`, `testDir`, the config file, a suite file and a spec file do not
-     agree on one canonical path (conflicting or wrong-path rows are excluded
-     from `listed_required_cases`, `executed_required_cases`, and
-     `passed_required_cases`);
+     agree on one canonical path. A reporter path is read once: absolute paths
+     under the recorded `rootDir`, all others relative to it, so
+     `tests/e2e/<spec>` below `rootDir` is a different file. Rows with a wrong
+     or conflicting path count as neither listed, executed nor passed;
    - a required case is missing, undeclared, duplicated, skipped, retried,
-     flaky, timed out, interrupted, failed, an expected failure, has zero
-     project results (counted as listed, not executed), has an unknown attempt
-     status (counted as listed, not executed), or reports per-attempt errors;
-   - `stats.startTime`/`stats.duration` or an attempt window falls outside the
-     recorded runner window, or `stats` contradict the results.
+     flaky, timed out, interrupted, failed, an expected failure, or reports
+     per-attempt errors. A case that is duplicated, has no result or not exactly
+     one `chromium` entry, or has an unknown attempt status counts as listed,
+     not executed;
+   - `stats.startTime`/`stats.duration` or an attempt falls outside the
+     recorded runner window, that window ends in the future, a time or duration
+     cannot be represented, or `stats` contradict the results;
+   - an attempt did not run on `parallelIndex` 0, or two attempts overlap by
+     more than the reporter's 1 ms precision (one worker runs one at a time).
 
-   `validate_uat_drill_result` runs before writing `uat.json` and again inside
-   cutover, and applies `validate_native_verification` to the kept record each
-   time, so `uat.json`, summary status, `uat_validation_errors`, and exit
-   code agree on every failure and overwrite any prior green receipt. The
-   receipt lists `listed_required_cases`, `executed_required_cases`, and
-   `passed_required_cases` separately against `denominator`.
-8. **cutover** — governed cutover gate. Recomputes the §12 register, flag
-   manifest, and live-evidence register, and re-validates both `shadow.json`
-   (`validate_shadow_drill_result`) and `uat.json`
-   (`validate_uat_drill_result`, guarding against nested non-string/unhashable
-   values such as `test_id` arrays/objects so a corrupt cache never aborts
-   before overwriting `cutover.json` with that run's diagnosis). Also enforces
-   the governance trust boundary:
-   - all five governance YAML files under `infra/assisted-listing-intake/` must
-     be committed in `HEAD` with a clean git status for that directory;
-   - `--infra-dir` is for isolated tests/diagnostics only and never authorizes
-     cutover;
-   - `live_staging_e2e_gcs_cloud_tasks_pubsub.evidence_ref` must use a governed
-     external URI (`gs://` or `https://`) naming `sha256:<digest>` of the
-     accepted product UAT artifact;
-   - timestamps must be chronologically valid and timezone-aware:
-     `target.completed_at >= uat.ended_at`,
-     `live.recorded_at >= max(completed targets, uat.ended_at)`,
-     `canary_units[*].completed_at >= target.completed_at`, and
-     `Release authority.approved_at >= latest governed evidence timestamp`.
+   The sealed payload is parsed once, by `validate_raw_artifact`; the phase uses
+   the projection that function has just compared with the payload. A receipt
+   built in this process is not checked again. `validate_uat_drill_result`
+   checks a cached `uat.json` when `--phase cutover` reads it back, with the same
+   window, attempt and native rules. Every failure exits nonzero and overwrites
+   the previous receipt. The receipt lists `listed_required_cases`,
+   `executed_required_cases`, and `passed_required_cases` separately against
+   `denominator`.
+8. **cutover** — governed cutover gate. Evaluates the §12 register, flag
+   manifest, and live-evidence register loaded at start, and re-validates a
+   cached `shadow.json` or `uat.json`. A corrupt cache never stops it from
+   overwriting `cutover.json` with that run's diagnosis.
 
-   Two valid passing states:
-   - **BLOCKED** (today's expected state): any §12 row pending or live
-     runtime evidence unrecorded, with every production flag off and every
-     drill (including valid UAT) green;
-   - **AUTHORIZED** (`cutover_authorized: true`): every §12 row approved in
-     committed canonical governance files, live staging runtime evidence
-     recorded with valid chronology and governed URI, the product UAT artifact
-     (including same-run native verification) named in that register (§4),
-     production canary units 3–7 each backed by a current passing live result,
-     and every drill (including valid UAT) green.
-     The cutover gate compares the canary evidence digest with the current
-     register and requires all prior phases from the same `--phase all`
-     process. A stale or fabricated cached JSON report cannot authorize
-     release, and without valid UAT cutover cannot be authorized even when all
-     §12 approvals and live evidence are recorded. `--phase cutover` alone is
-     diagnostic and remains blocked.
-   Any prematurely enabled flag, drifted approval/evidence row, or failed
-   drill (including invalid UAT) fails this phase in either state.
+   When every §12 row is approved and live evidence is recorded, it also proves
+   that the data it used is the approved data (`governance_source` in
+   `cutover.json` keeps the commit and the five file digests):
+   - the approved source is the current tip of protected `dev` on
+     `github.com/alfloop-dev/odayplus`, read with `git ls-remote`. A local
+     commit, an uncommitted edit or `--infra-dir` never authorizes;
+   - the five governance files are parsed from that commit by the same loader
+     and compared with the data this process loaded, and with the files on disk,
+     so swapping a file before or after loading is refused;
+   - the tested UAT commit must be part of that `dev` history;
+   - `live_staging_e2e_gcs_cloud_tasks_pubsub.evidence_ref` must be exactly one
+     object and its digest, `gs://<bucket>/<object>#sha256:<digest>` or
+     `https://<host>/<object>#sha256:<digest>`. The object is read back
+     (`gcloud storage cat` for `gs://`) and must hold that sealed artifact.
+
+   If the remote or the object cannot be read, cutover stays blocked.
+
+   Recorded live claims must also agree with each other and with
+   `canary_plan.yaml`. No time may be in the future, and:
+   - UAT `ended_at` <= its target `completed_at`, and every target
+     `completed_at` <= `recorded_at`;
+   - unit 3 completes after `recorded_at`; each later unit completes after the
+     previous unit, which must have a recorded pass;
+   - the approvals a unit's entry gates name are in place.
+
+   Do not move `recorded_at` when appending canary results: it is the time the
+   live staging evidence was attested, which unit 3 has to follow.
+
+   Three outcomes:
+   - **BLOCKED**, exit 0 (today's expected state): a gate is still pending — a
+     §12 row, live evidence, a canary unit, the final release-authority approval,
+     or a source that could not be read — with every production flag off and
+     every drill (including valid UAT) green;
+   - **AUTHORIZED** (`cutover_authorized: true`), exit 0: every check above
+     holds, the product UAT artifact is the registered one, units 3–7 each have a
+     current passing live result, and all prior phases ran in the same
+     `--phase all` process. A cached report cannot authorize, so `--phase cutover`
+     alone is diagnostic and remains blocked;
+   - **failed**, exit 1, even when all flags are off: recorded claims contradict
+     each other, the UAT run or the approved source (`evidence_contradictions`),
+     a flag is enabled too early, or a drill (including UAT) failed.
+
+   The release authority approves twice: before unit 3, as the plan requires,
+   and again after unit 7. Until `approved_at` is at or after the last governed
+   result, the final approval counts as pending.
 
 Exit codes: `0` all executed phases passed (including cutover *correctly
 blocked*), `1` a phase failed, `2` governance-config drift (fail closed).
@@ -299,10 +340,11 @@ CLI override. To record it:
    regional failover) and collect their evidence artifacts.
 2. Set each target `status: completed` with `completed_at` (UTC ISO) and a
    per-target `evidence_ref`. The `live_staging_e2e_gcs_cloud_tasks_pubsub`
-   reference must also contain `sha256:<digest>` of the accepted product UAT
-   artifact (`uat.json → evidence.artifact_sha256`), for example
-   `gs://bucket/run.json#sha256:<digest>`. The harness cannot tell an isolated
-   run from a governed staging run, so this human record makes that decision;
+   reference must be the object and digest of the accepted product UAT
+   artifact (`uat.json → evidence.artifact_sha256`), written exactly as
+   `gs://<bucket>/<object>#sha256:<digest>` (or `https://`). The harness reads the
+   object back, but it cannot tell an isolated run from a governed staging run,
+   so this human record makes that decision;
    an isolated run must not be registered. Then set `recorded: true` with
    `recorded_by`, `recorded_at`, `evidence_ref`, and the
    `error_budget_intact` attestation.
@@ -324,9 +366,18 @@ canary unit without its own evidence, or a live claim while
 
 Flags are high-risk: `FeatureFlagRegistry.enable` requires ≥ 2 recorded
 approvers, and the manifest loader rejects `enabled: true` without them.
-Follow the canary ladder order — `shadow` → `write` (per tenant/source
-unit) → `events` → `promotion` — never enable out of order, and re-run the
-harness after each unit.
+
+**Only `assisted_intake_v1_read` can be enabled today.** The runtime registry
+(`DurableFeatureFlagRegistry` in
+`shared/infrastructure/persistence/feature_flags.py`) refuses `enable` for every
+other Intake flag with `INTAKE_FLAG_CONSUMER_NOT_INTEGRATED`, because no product
+code reads them yet. The `shadow`, `write`, `events` and `promotion` steps below
+are the planned order, not commands that work now; each needs its consumer wired
+and accepted first. Do not work around the refusal.
+
+Planned canary ladder order: `shadow` → `write` (per tenant/source unit) →
+`events` → `promotion`. Never enable out of order, and re-run the harness after
+each unit.
 
 ## 6. Kill switch / rollback (production incident)
 
@@ -683,3 +734,45 @@ not verify this head.
 Still open, and not claimed here: a governed staging run (§2.7), migration
 reconciliation, production shadow and canary, cutover approval, and removal of
 the operator path. No flag, governance register, deployment or data was changed.
+
+### DEV-14 Round-5 record (2026-12-30)
+
+Starts from `bc355ad70dac15940f6fbc2c66a07db6faacc0dd` with `origin/dev`
+`05c50890f2ff70d6566306ab547f7087a24e2614` merged. Where it differs, this record
+replaces the earlier ones; `drills.governed_infra_errors` named in Round 2 is
+gone. The counterexamples were first reproduced on the starting commit.
+
+| Fourth-review finding | Before | Now | Regression |
+|---|---|---|---|
+| 1. extra `tests/e2e/` level in a suite path | exit 0, 8 of 8 passed | exit 1, 0 listed | `test_uat_rejects_same_name_and_conflicting_files`, `test_uat_accepts_both_reporter_path_forms_from_any_checkout` |
+| 2. unreviewed governance data | a local commit authorized | bound to the `dev` tip, the loaded data, the disk and the registered object | `test_cutover_binds_the_data_it_used_to_the_approved_source`, `test_run_cli_all_separates_contradictory_claims_from_pending_gates` |
+| 3. native rows without one case identity | accepted | **still accepted, open** | `test_run_cli_uat_refuses_native_rows_without_one_case_identity` (13 strict expected failures) |
+| 4. overlapping attempts, wrong project | exit 0; wrong project counted as executed | exit 1; not executed | `test_uat_single_worker_attempts_may_touch_but_not_overlap`, `test_uat_separates_listed_executed_and_passed_cases` |
+| 5. huge duration, calendar edge, cached attempt outside the window | uncaught `OverflowError`; cached attempt accepted | exit 1, old `cutover.json` replaced | `test_run_cli_cutover_overwrites_green_receipt_on_a_bad_cached_uat` |
+| 6. contradictory canary claims with all flags off | exit 0 | exit 1; pending gates stay exit 0 | `test_run_cli_all_separates_contradictory_claims_from_pending_gates` |
+| 7. runner failure followed by an old report | UAT step still ran | UAT step skipped | `test_runbook_uat_block_only_consumes_the_report_of_a_runner_that_passed` |
+| 8. repeated parsing and checks | payload parsed twice, receipt checked four times | one parse, no second check in the same process | `test_uat_requires_a_successful_sealed_run_of_the_current_source` |
+
+**Finding 3 is not fixed.** `validate_native_verification` in
+`delivery_toolchain/e2e/product_e2e_receipt.py` owns the native rules and is
+outside this task's files. It accepts any non-empty subset of row keys and
+compares no ids across rows. A real CI record holds `intake_id` and `job_id` in
+both manual groups, plus `parser_run_id` in the parser row and `match_case_id`
+and `outcome` in the match row; the URL, parser, match and confirmed ids name one
+case, the no-URL rows another. When the shared function refuses the 13 altered
+records, those tests start to pass, strict mode reports it, and the marker must
+be removed.
+
+**Real packets**, formal `--phase uat`, then a cached `--phase cutover`, in a
+clone at each tested commit:
+
+| CI run / tested commit | Packet | UAT |
+|---|---|---|
+| 52681795965 / `25f58522d3` | 130 of 130 passed, 0 skipped, native 0 | exit 0, 8 of 8 |
+| 52675446755 / `2d40837611` | 130 of 130 passed, 0 skipped, native 0 | exit 0, 8 of 8 |
+| 52676367995 / `cb61e77b51` | 110 passed, 1 failed, 19 skipped, native 1 | exit 1 |
+| 52662290084 / `cf389411aa` | 130 of 130 passed, no native record | exit 1 |
+
+The smallest gap between two attempts in the first packet is 3 ms, so the 1 ms
+overlap limit does not reject a real run. These are isolated CI runs. None of
+this is formal UAT, migration acceptance or cutover authorization.

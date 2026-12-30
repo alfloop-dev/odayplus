@@ -17,15 +17,19 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import shlex
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import time
+import urllib.request
 import uuid
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -40,6 +44,7 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     _strict_utc_timestamp,
     decode_strict_json_bytes,
     normalize_test_id,
+    normalized_hash,
     parse_playwright_payload,
     validate_native_verification,
     validate_raw_artifact,
@@ -49,6 +54,8 @@ from modules.listing.application.intake_release_governance import (
     EXPECTED_FLAG_KEYS,
     REPO_ROOT,
     ReleaseConfig,
+    ReleaseConfigError,
+    load_release_config,
 )
 from modules.listing.domain.intake_states import (
     IntakeAggregate,
@@ -110,11 +117,12 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def _is_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:  # an integer beyond the float range
+        return False
 
 
 def _expected_shadow_duplicate_pairs(volume: int) -> int:
@@ -2689,6 +2697,92 @@ def run_restore_drill(workdir: Path, *, killswitch_result: dict[str, Any], migra
 # Write canary ladder
 # ---------------------------------------------------------------------------
 
+def _named_gate_owners(gate: str) -> list[str]:
+    """Owners named by a ``release_authority_approved: [...]`` entry gate."""
+    return [owner.strip() for owner in gate.split(":", 1)[1].strip(" []").split(",")]
+
+
+def live_register_errors(
+    config: ReleaseConfig, live: dict[str, Any], authority: dict[str, Any]
+) -> list[str]:
+    """Contradictions between recorded live claims and the order canary_plan sets.
+
+    A gate that is simply not reached yet is not an error here: it stays a
+    pending, correctly blocked state.
+    """
+
+    now = datetime.now(UTC)
+    errors: list[str] = []
+
+    def moment(label: str, value: Any) -> datetime | None:
+        parsed = _parse_aware_utc_timestamp(value)
+        if parsed is None:
+            errors.append(f"{label} must be a timezone-aware timestamp, got {value!r}")
+        elif parsed > now:
+            errors.append(f"{label} ({value!r}) is in the future")
+        return parsed
+
+    for gate in authority.get("gates") or []:
+        approved_at = _parse_aware_utc_timestamp(gate.get("approved_at"))
+        if gate.get("status") == "approved" and approved_at is not None and approved_at > now:
+            errors.append(f"§12 {gate.get('owner')!r} approved_at is in the future")
+    if not live.get("recorded"):
+        return errors
+
+    recorded_at = moment("live_runtime_evidence.recorded_at", live.get("recorded_at"))
+    for name, target in (live.get("targets") or {}).items():
+        if target.get("status") != "completed":
+            continue
+        completed_at = moment(f"{name}.completed_at", target.get("completed_at"))
+        if completed_at is not None and recorded_at is not None and recorded_at < completed_at:
+            errors.append(f"live_runtime_evidence.recorded_at precedes {name}.completed_at")
+
+    results = live.get("canary_units") or {}
+    completed = {
+        number: moment(f"canary unit {number} completed_at", result.get("completed_at"))
+        for number, result in sorted(results.items())
+    }
+    pending_owners = set(authority.get("pending_owners") or [])
+    production = {
+        unit["unit"]
+        for unit in config.canary_plan["write_canary_units"]
+        if unit["environment"] == "production"
+    }
+    for unit in config.canary_plan["write_canary_units"]:
+        number = unit["unit"]
+        if number not in results:
+            continue
+        for gate in unit.get("entry_gates", []):
+            previous_unit = re.fullmatch(r"unit_(\d+)_passed", gate)
+            if gate == "live_staging_evidence_recorded":
+                earlier, label = recorded_at, "live_runtime_evidence.recorded_at"
+            elif previous_unit and int(previous_unit[1]) in production:
+                previous = int(previous_unit[1])
+                if (results.get(previous) or {}).get("passed") is not True:
+                    errors.append(
+                        f"canary unit {number} is recorded but unit {previous} has no recorded pass"
+                    )
+                    continue
+                earlier, label = completed[previous], f"unit {previous} completed_at"
+            else:
+                if gate.startswith("release_authority_approved"):
+                    missing = pending_owners.intersection(_named_gate_owners(gate))
+                elif gate == "release_authority_all_approved":
+                    missing = pending_owners
+                else:
+                    missing = set()
+                if missing:
+                    errors.append(
+                        f"canary unit {number} is recorded without §12 approval: {sorted(missing)}"
+                    )
+                continue
+            # A unit starts only after its predecessor, so it cannot end with it.
+            finished = completed[number]
+            if finished is not None and earlier is not None and finished <= earlier:
+                errors.append(f"canary unit {number} completed_at must be after {label}")
+    return list(dict.fromkeys(errors))
+
+
 def run_write_canary(
     config: ReleaseConfig,
     workdir: Path,
@@ -2749,8 +2843,7 @@ def run_write_canary(
         for gate in entry_gates:
             if isinstance(gate, str) and gate.startswith("release_authority_approved"):
                 pending = set(authority_report.get("pending_owners", []))
-                needed = [o.strip() for o in gate.split(":", 1)[1].strip(" []").split(",")]
-                missing = [o for o in needed if o in pending]
+                missing = [o for o in _named_gate_owners(gate) if o in pending]
                 if missing:
                     unmet.append(f"release_authority_approved missing: {missing}")
             elif not gate_facts.get(gate, False):
@@ -2897,6 +2990,7 @@ def run_write_canary(
         if not unit_passed:
             ladder_halted = True
 
+    register_errors = live_register_errors(config, live, authority_report)
     executed_units = [u for u in units_report if u.get("executed")]
     production_units = [u for u in units_report if u["environment"] == "production"]
     # Honesty invariants: no production unit ever executes on a surrogate;
@@ -2923,6 +3017,7 @@ def run_write_canary(
         and all(u["passed"] for u in executed_units)
         and production_consistent
         and not live_failures
+        and not register_errors
     )
     return {
         "drill": "write_canary_ladder",
@@ -2935,6 +3030,7 @@ def run_write_canary(
         "live_evidence_recorded": live_recorded,
         "live_evidence_digest": live.get("evidence_digest"),
         "live_unit_failures": live_failures,
+        "live_register_errors": register_errors,
         "production_ladder_complete": production_ladder_complete,
         "promotion_gate": {
             "flag": config.canary_plan["promotion_gate"]["flag"],
@@ -2990,17 +3086,29 @@ UAT_RELEASE_RECORD_PATHS = frozenset(
         "infra/assisted-listing-intake/release_authority.yaml",
     }
 )
-UAT_GOVERNED_YAML_FILES = (
-    "feature_flags.yaml",
-    "release_authority.yaml",
-    "canary_plan.yaml",
-    "rollback_triggers.yaml",
-    "live_runtime_evidence.yaml",
-)
+# Governed file -> the ReleaseConfig field the loader fills from it.
+UAT_GOVERNED_FILES = {
+    "feature_flags.yaml": "feature_flags",
+    "release_authority.yaml": "release_authority",
+    "canary_plan.yaml": "canary_plan",
+    "rollback_triggers.yaml": "rollback_triggers",
+    "live_runtime_evidence.yaml": "live_evidence",
+}
+# Governance records are approved by merging a task PR into this protected
+# branch, so its current remote tip is the only approved source.
+UAT_APPROVED_REMOTE = "https://github.com/alfloop-dev/odayplus.git"
+UAT_APPROVED_REF = "refs/heads/dev"
 UAT_RELEASE_RECORD_PREFIX = "docs/evidence/completion/ODP-INTAKE-RELEASE-001/"
 UAT_SOURCE_ROOT = REPO_ROOT
 UAT_EXECUTED_ATTEMPT_STATUSES = frozenset({"passed", "failed", "timedOut", "interrupted"})
-UAT_GOVERNED_EVIDENCE_PREFIXES = ("gs://", "https://")
+# One object, named together with its digest: scheme, host, object path, fragment.
+UAT_GOVERNED_OBJECT_RE = re.compile(
+    r"((?:gs://[a-z0-9][a-z0-9._-]+|https://[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?)"
+    r"/[^\s#?]*[^\s#?/])#sha256:([0-9a-f]{64})"
+)
+# The runner records whole seconds; Playwright records whole milliseconds.
+UAT_RUNNER_PRECISION = timedelta(seconds=1)
+UAT_REPORTER_PRECISION = timedelta(milliseconds=1)
 UAT_NON_PASSING_COUNT_KEYS = (
     "failed",
     "skipped",
@@ -3036,6 +3144,13 @@ def _clean_path(value: Any) -> str:
     return value.replace("\\", "/").strip() if isinstance(value, str) else ""
 
 
+def _as_utc(value: datetime) -> datetime | None:
+    try:
+        return value.astimezone(UTC)
+    except OverflowError:  # a literal at the edge of the calendar
+        return None
+
+
 def _parse_aware_utc_timestamp(value: Any) -> datetime | None:
     """Parse a timezone-aware datetime or ISO-8601 timestamp into UTC.
 
@@ -3046,7 +3161,7 @@ def _parse_aware_utc_timestamp(value: Any) -> datetime | None:
     if isinstance(value, datetime):
         if value.tzinfo is None or value.utcoffset() is None:
             return None
-        return value.astimezone(UTC)
+        return _as_utc(value)
     if isinstance(value, date) or not isinstance(value, str):
         return None
     raw = value.strip()
@@ -3060,7 +3175,7 @@ def _parse_aware_utc_timestamp(value: Any) -> datetime | None:
         return None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None
-    return parsed.astimezone(UTC)
+    return _as_utc(parsed)
 
 
 def _inspect_uat_config(
@@ -3168,34 +3283,28 @@ def _inspect_uat_config(
 def _inspect_uat_suites(payload: dict[str, Any], root_dir: str) -> dict[str, Any]:
     """Check file identity and attribute each rejected row to its case.
 
-    ``parse_playwright_payload`` owns the report rules. This pass only adds the
-    canonical path rule and says which cases may count as listed, executed or passed.
+    ``parse_playwright_payload`` owns the report rules. This pass adds the
+    canonical path and single-worker rules, keeps attempt errors as diagnosis,
+    and says which target cases may count as listed or executed. Rows are keyed
+    by the id the shared parser gives them.
     """
 
     errors: list[str] = []
-    not_ok: set[str] = set()
-    attempt_error_reasons: dict[str, list[str]] = {}
-    valid_target_listed: set[str] = set()
-    valid_target_zero_tests: set[str] = set()
-    valid_target_executed: set[str] = set()
-    valid_target_unexpected: set[str] = set()
-    seen_raw_ids: set[str] = set()
-    duplicate_ids: set[str] = set()
-    conflicting_ids: set[str] = set()
-    bad_project_ids: set[str] = set()
+    reasons: dict[str, list[str]] = {}
+    conflicting: set[str] = set()
+    listed: Counter[str] = Counter()
+    executed: set[str] = set()
 
     def resolve(node: dict[str, Any], inherited: str, label: str) -> tuple[str, bool]:
+        """Resolve one reporter path once: absolute under rootDir, else relative to it."""
         raw = node.get("file")
         if raw is None:
-            return inherited, not bool(inherited)
-        if not isinstance(raw, str):
-            errors.append(f"{label} file {raw!r} is not a canonical spec under the reporter root")
-            return inherited, True
-        path = _clean_path(raw)
-        if root_dir and path.startswith(f"{root_dir}/"):
-            path = path[len(root_dir) + 1 :]
-        path = path.removeprefix("./").removeprefix("tests/e2e/")
-        resolved = f"tests/e2e/{path}"
+            return inherited, not inherited
+        relative = raw if isinstance(raw, str) else ""
+        if _UAT_ABSOLUTE_RE.match(relative):
+            under_root = bool(root_dir) and relative.startswith(f"{root_dir}/")
+            relative = relative[len(root_dir) + 1 :] if under_root else ""
+        resolved = f"tests/e2e/{relative}"
         if resolved not in CANONICAL_SPEC_INVENTORY:
             errors.append(f"{label} file {raw!r} is not a canonical spec under the reporter root")
             return resolved, True
@@ -3204,98 +3313,82 @@ def _inspect_uat_suites(payload: dict[str, Any], root_dir: str) -> dict[str, Any
             return resolved, True
         return resolved, False
 
-    def walk(suite: Any, inherited: str, parent_conflict: bool) -> None:
+    def walk(suite: Any, inherited: str, inherited_raw: Any, parent_conflict: bool) -> None:
         if not isinstance(suite, dict):
             return
         suite_file, suite_bad = resolve(suite, inherited, "suite")
+        suite_raw = suite.get("file") or inherited_raw
         suite_conflict = parent_conflict or suite_bad
         for spec in suite.get("specs") if isinstance(suite.get("specs"), list) else []:
             if not isinstance(spec, dict):
                 continue
-            raw_title = spec.get("title")
-            title = " ".join(raw_title.split()) if isinstance(raw_title, str) else ""
-            spec_file, spec_bad = resolve(spec, suite_file, "spec")
-            spec_conflict = suite_conflict or spec_bad
-            test_id = f"{spec_file}::{title}" if spec_file and title else ""
-            if spec_conflict and test_id:
-                conflicting_ids.add(test_id)
-            if not spec_conflict and test_id.startswith(f"{DEFAULT_UAT_SPEC}::"):
-                if test_id in valid_target_listed:
-                    duplicate_ids.add(test_id)
-                valid_target_listed.add(test_id)
-                valid_target_unexpected.add(test_id)
-            if spec.get("ok") is not True and test_id:
-                not_ok.add(test_id)
+            _, spec_bad = resolve(spec, suite_file, "spec")
+            raw_file, title = spec.get("file") or suite_raw, spec.get("title")
+            try:
+                test_id = normalize_test_id(raw_file, title if isinstance(title, str) else "")
+            except (AttributeError, ValueError):
+                continue  # the shared parser reports a row it cannot name
+            row: list[str] = []
+            if suite_conflict or spec_bad:
+                conflicting.add(test_id)
+                row.append("suite/spec path invalid or contradicts parent suite")
+            else:
+                listed[test_id] += 1
+                if listed[test_id] > 1:
+                    row.append("duplicate normalized test id")
+            if spec.get("ok") is not True:
+                row.append("spec.ok is not true")
             tests = spec.get("tests")
-            if not isinstance(tests, list) or not tests:
-                if not spec_conflict and test_id.startswith(f"{DEFAULT_UAT_SPEC}::"):
-                    valid_target_zero_tests.add(test_id)
-                continue
-            if len(tests) != 1 and test_id:
-                errors.append(f"{test_id}: expected exactly 1 project test entry, got {len(tests)}")
-                bad_project_ids.add(test_id)
+            tests = tests if isinstance(tests, list) else []
+            if not tests:
+                row.append("spec has zero project results")
+            elif len(tests) != 1 or any(
+                not isinstance(test, dict)
+                or test.get("projectName") != UAT_PROJECT
+                or test.get("projectId") != UAT_PROJECT
+                for test in tests
+            ):
+                row.append(f"expected exactly 1 {UAT_PROJECT!r} project entry")
+            attributable = not row or row == ["spec.ok is not true"]
             for test in tests:
-                if not isinstance(test, dict):
-                    if test_id:
-                        bad_project_ids.add(test_id)
-                    continue
-                if test_id:
-                    if test_id in seen_raw_ids:
-                        duplicate_ids.add(test_id)
-                    seen_raw_ids.add(test_id)
-                if test_id and (
-                    test.get("projectName") != UAT_PROJECT or test.get("projectId") != UAT_PROJECT
-                ):
-                    bad_project_ids.add(test_id)
-                attempts = test.get("results")
-                if not isinstance(attempts, list):
-                    continue
-                for attempt_idx, attempt in enumerate(attempts):
+                attempts = test.get("results") if isinstance(test, dict) else None
+                for index, attempt in enumerate(attempts if isinstance(attempts, list) else []):
                     if not isinstance(attempt, dict):
                         continue
                     status = attempt.get("status")
-                    if (
-                        not spec_conflict
-                        and test_id.startswith(f"{DEFAULT_UAT_SPEC}::")
-                        and isinstance(status, str)
-                        and status in UAT_EXECUTED_ATTEMPT_STATUSES
-                    ):
-                        valid_target_executed.add(test_id)
-                    # The shared parser rejects malformed or contradictory attempts but
-                    # keeps no error text; retain it here as the failure diagnosis.
-                    reasons: list[str] = []
+                    if isinstance(status, str) and status in UAT_EXECUTED_ATTEMPT_STATUSES:
+                        if attributable:
+                            executed.add(test_id)
+                        worker = (attempt.get("workerIndex"), attempt.get("parallelIndex"))
+                        if not all(map(_is_strict_int, worker)) or worker[0] < 0 or worker[1] != 0:
+                            row.append(
+                                f"attempt {index} did not run on the single worker: "
+                                f"workerIndex={worker[0]!r}, parallelIndex={worker[1]!r}"
+                            )
+                    # The shared parser rejects these attempts but keeps no error text.
                     attempt_errors = attempt.get("errors")
                     if isinstance(attempt_errors, list) and attempt_errors:
-                        formatted = ", ".join(
-                            _format_playwright_error(item) for item in attempt_errors
-                        )
-                        reasons.append(f"attempt {attempt_idx} reported errors: {formatted}")
+                        formatted = ", ".join(map(_format_playwright_error, attempt_errors))
+                        row.append(f"attempt {index} reported errors: {formatted}")
                     if attempt.get("error") is not None:
-                        reasons.append(
-                            f"attempt {attempt_idx} reported error: "
+                        row.append(
+                            f"attempt {index} reported error: "
                             f"{_format_playwright_error(attempt.get('error'))}"
                         )
-                    if reasons:
-                        label = test_id or "<unnamed>"
-                        errors.extend(f"{label}: {reason}" for reason in reasons)
-                        if test_id:
-                            attempt_error_reasons.setdefault(test_id, []).extend(reasons)
+            if row:
+                reasons.setdefault(test_id, []).extend(row)
         for child in suite.get("suites") if isinstance(suite.get("suites"), list) else []:
-            walk(child, suite_file, suite_conflict)
+            walk(child, suite_file, suite_raw, suite_conflict)
 
     for suite in payload.get("suites") if isinstance(payload.get("suites"), list) else []:
-        walk(suite, "", False)
+        walk(suite, "", None, False)
     return {
         "errors": errors,
-        "not_ok": not_ok,
-        "attempt_error_reasons": attempt_error_reasons,
-        "valid_target_listed": valid_target_listed,
-        "valid_target_zero_tests": valid_target_zero_tests,
-        "valid_target_executed": valid_target_executed,
-        "valid_target_unexpected": valid_target_unexpected,
-        "duplicate_ids": duplicate_ids,
-        "conflicting_ids": conflicting_ids,
-        "bad_project_ids": bad_project_ids,
+        "reasons": reasons,
+        "conflicting": conflicting,
+        "listed": {case for case in listed if case.startswith(f"{DEFAULT_UAT_SPEC}::")},
+        # A repeated case has no single run that could count for it.
+        "executed": {case for case in executed if listed[case] == 1},
     }
 
 
@@ -3320,73 +3413,131 @@ def _uat_native_errors(evidence: dict[str, Any]) -> list[str]:
     )
 
 
-def governed_infra_errors(config: ReleaseConfig) -> list[str]:
-    """Ensure governance records come from committed canonical infra/assisted-listing-intake."""
+def _git_bytes(*args: str) -> bytes:
+    return subprocess.run(
+        ["git", *args],
+        cwd=UAT_SOURCE_ROOT,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        check=True,
+        capture_output=True,
+        timeout=60,
+    ).stdout
 
-    errors: list[str] = []
-    canonical_infra = (UAT_SOURCE_ROOT / "infra" / "assisted-listing-intake").resolve()
+
+def governance_location_errors(config: ReleaseConfig) -> list[str]:
+    """Only the checkout's own governance directory may ever authorize cutover."""
+
+    if config.infra_dir.resolve() == (UAT_SOURCE_ROOT / "infra/assisted-listing-intake").resolve():
+        return []
+    return [
+        "alternate --infra-dir cannot authorize cutover; governed records must come from "
+        "the canonical infra/assisted-listing-intake directory"
+    ]
+
+
+def check_governance_source(config: ReleaseConfig, tested_commit: Any) -> dict[str, Any]:
+    """Compare the governance data this run used with the approved source.
+
+    The remote tip of the protected branch is read once and parsed by the same
+    loader, then compared with the parsed data in ``config``, not with whatever
+    is on disk or in ``HEAD`` later. ``unverified`` means the source could not
+    be read; ``drift`` means it was read and disagrees. Neither may authorize.
+    """
+
+    report: dict[str, Any] = {
+        "repository": UAT_APPROVED_REMOTE,
+        "ref": UAT_APPROVED_REF,
+        "commit": None,
+        "file_sha256": {},
+        "unverified": governance_location_errors(config),
+        "drift": [],
+    }
     try:
-        actual_infra = config.infra_dir.resolve()
-    except OSError as exc:
-        return [f"cannot resolve governance infra directory {config.infra_dir}: {exc}"]
-    if actual_infra != canonical_infra:
-        return [
-            "alternate --infra-dir cannot authorize cutover; governed records must come from "
-            "the canonical committed infra/assisted-listing-intake directory"
-        ]
-    try:
-        status = subprocess.run(
-            [
-                "git",
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "--",
-                "infra/assisted-listing-intake",
-            ],
-            cwd=UAT_SOURCE_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
+        effective = _git_bytes("ls-remote", "--get-url", UAT_APPROVED_REMOTE).decode().strip()
+        if effective != UAT_APPROVED_REMOTE:
+            report["unverified"].append("git configuration redirects the approved repository URL")
+            return report
+        tip = _git_bytes("ls-remote", "--exit-code", UAT_APPROVED_REMOTE, UAT_APPROVED_REF)
+        commit = tip.decode().split()[0]
+        approved = {
+            name: _git_bytes("show", f"{commit}:infra/assisted-listing-intake/{name}")
+            for name in UAT_GOVERNED_FILES
+        }
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, IndexError) as exc:
+        report["unverified"].append(
+            f"approved governance source {UAT_APPROVED_REF} is unavailable "
+            f"({type(exc).__name__}); run 'git fetch origin' with network access and retry"
         )
-    except OSError as exc:
-        return [f"cannot inspect git status for infra/assisted-listing-intake: {exc}"]
-    if status.returncode != 0:
-        return [
-            f"cannot inspect git status for infra/assisted-listing-intake: {status.stderr.strip()}"
-        ]
-    if status.stdout.strip():
-        dirty = [line.strip() for line in status.stdout.splitlines() if line.strip()]
-        errors.append(
-            f"uncommitted governance files in infra/assisted-listing-intake cannot authorize cutover: {dirty}"
-        )
-    for name in UAT_GOVERNED_YAML_FILES:
-        rel_path = f"infra/assisted-listing-intake/{name}"
-        disk_path = actual_infra / name
-        if not disk_path.is_file():
-            errors.append(f"governed file missing on disk: {rel_path}")
-            continue
+        return report
+    report["commit"] = commit
+    report["file_sha256"] = {
+        name: hashlib.sha256(raw).hexdigest() for name, raw in approved.items()
+    }
+    with tempfile.TemporaryDirectory(prefix="intake-approved-governance-") as scratch:
+        for name, raw in approved.items():
+            (Path(scratch) / name).write_bytes(raw)
         try:
-            committed = subprocess.run(
-                ["git", "show", f"HEAD:{rel_path}"],
-                cwd=UAT_SOURCE_ROOT,
-                capture_output=True,
-                check=False,
+            approved_config = load_release_config(Path(scratch))
+        except ReleaseConfigError as exc:
+            report["drift"].append(
+                f"approved governance source is invalid: {str(exc).replace(scratch, commit)}"
             )
-        except OSError as exc:
-            errors.append(f"cannot read committed {rel_path} from HEAD: {exc}")
-            continue
-        if committed.returncode != 0:
-            errors.append(f"governed file is not committed in HEAD: {rel_path}")
-            continue
+            return report
+    for name, field in UAT_GOVERNED_FILES.items():
+        if getattr(config, field) != getattr(approved_config, field):
+            report["drift"].append(
+                f"{name} used by this run differs from the approved source {commit}"
+            )
         try:
-            if disk_path.read_bytes() != committed.stdout:
-                errors.append(
-                    f"governed file differs from committed HEAD: {rel_path}"
-                )
-        except OSError as exc:
-            errors.append(f"cannot read governed file {rel_path}: {exc}")
-    return errors
+            on_disk = (config.infra_dir / name).read_bytes()
+        except OSError:
+            on_disk = None
+        if on_disk != approved[name]:
+            report["drift"].append(f"{name} on disk differs from the approved source {commit}")
+    try:
+        _git_bytes("merge-base", "--is-ancestor", str(tested_commit), commit)
+    except subprocess.CalledProcessError:
+        report["drift"].append(
+            f"uat tested commit {tested_commit} is not part of the approved source {commit}"
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        report["unverified"].append(f"cannot place the uat tested commit: {type(exc).__name__}")
+    return report
+
+
+def _read_governed_object(uri: str) -> bytes:
+    if uri.startswith("gs://"):
+        return subprocess.run(
+            ["gcloud", "storage", "cat", uri], check=True, capture_output=True, timeout=120
+        ).stdout
+    with urllib.request.urlopen(uri, timeout=60) as response:
+        return response.read()
+
+
+def check_governed_uat_object(live: dict[str, Any]) -> dict[str, list[str]]:
+    """Read the registered object and prove its digest is the one registered with it."""
+
+    report: dict[str, list[str]] = {"unverified": [], "drift": []}
+    match = UAT_GOVERNED_OBJECT_RE.fullmatch(_uat_evidence_ref(live))
+    if match is None:
+        return report  # uat_authorization_errors already refuses the reference
+    uri, digest = match.groups()
+    try:
+        raw = _read_governed_object(uri)
+    except (OSError, ValueError, HTTPException, subprocess.SubprocessError) as exc:
+        report["unverified"].append(
+            f"governed UAT object {uri} cannot be read ({type(exc).__name__})"
+        )
+        return report
+    try:
+        actual = normalized_hash(decode_strict_json_bytes(raw), "normalized_artifact_sha256")
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        actual = None
+    if actual != digest:
+        report["drift"].append(
+            f"governed UAT object {uri} does not hold the registered artifact sha256:{digest}"
+        )
+    return report
 
 
 def _uat_source_errors(source: Any) -> tuple[dict[str, Any], list[str]]:
@@ -3441,65 +3592,110 @@ def _uat_source_errors(source: Any) -> tuple[dict[str, Any], list[str]]:
     return proof, remaining
 
 
-def _uat_result_failure_reasons(
-    result: dict[str, Any],
-    not_ok: set[str],
-    run_window: tuple[datetime | None, datetime | None] = (None, None),
-    stats_window: tuple[datetime | None, datetime | None] = (None, None),
-) -> list[str]:
-    reasons: list[str] = []
-    test_id = result.get("test_id")
-    if not isinstance(test_id, str) or not test_id.strip():
-        reasons.append(f"test_id must be a non-empty string, got {test_id!r}")
-        test_id_str = None
-    else:
-        test_id_str = test_id
-    if result.get("status") != "passed":
-        reasons.append(f"terminal status is {result.get('status')!r}, expected 'passed'")
-    if result.get("expected_status") != "passed":
-        reasons.append(f"expected_status is {result.get('expected_status')!r}, expected 'passed'")
-    if result.get("project") != UAT_PROJECT:
-        reasons.append(f"project is {result.get('project')!r}, expected {UAT_PROJECT!r}")
-    if test_id_str is not None and test_id_str in not_ok:
-        reasons.append("spec.ok is not true")
-    attempts = result.get("attempts")
-    if not isinstance(attempts, list) or len(attempts) != 1 or not isinstance(attempts[0], dict):
-        count = len(attempts) if isinstance(attempts, list) else type(attempts).__name__
-        return [*reasons, f"expected exactly 1 runner attempt, got {count}"]
-    attempt = attempts[0]
-    attempt_status = attempt.get("status")
-    if not isinstance(attempt_status, str) or attempt_status != "passed":
-        reasons.append(f"attempt status is {attempt_status!r}, expected 'passed'")
-    if not _is_strict_int(attempt.get("retry")) or attempt["retry"] != 0:
-        reasons.append(f"attempt retry must be strict int 0, got {attempt.get('retry')!r}")
-    duration = attempt.get("duration_ms")
-    started = _strict_utc_timestamp(attempt.get("started_at"))
-    if not _is_finite_number(duration) or duration < 0:
-        reasons.append(f"attempt duration is invalid: {duration!r}")
-    elif started is None:
-        reasons.append(f"attempt startTime is invalid: {attempt.get('started_at')!r}")
-    else:
-        finished = started + timedelta(milliseconds=duration)
-        if run_window[0] is not None and run_window[1] is not None:
-            # The runner records whole seconds, so its end may be up to 1 s early.
-            latest = run_window[1] + timedelta(seconds=1)
-            if started < run_window[0] or finished > latest:
-                reasons.append("attempt ran outside the recorded runner window")
-        if stats_window[0] is not None and stats_window[1] is not None:
-            stats_latest = stats_window[1] + timedelta(seconds=1)
-            if started < stats_window[0] or finished > stats_latest:
-                reasons.append("attempt ran outside the reporter stats window")
-    return reasons
+def _end_time(started: datetime | None, duration_ms: Any) -> datetime | None:
+    if started is None or not _is_finite_number(duration_ms) or duration_ms < 0:
+        return None
+    try:
+        return started + timedelta(milliseconds=duration_ms)
+    except OverflowError:
+        return None
 
 
-def _was_executed(result: dict[str, Any]) -> bool:
-    attempts = result.get("attempts")
-    return isinstance(attempts, list) and any(
-        isinstance(attempt, dict)
-        and isinstance(attempt.get("status"), str)
-        and attempt["status"] in UAT_EXECUTED_ATTEMPT_STATUSES
-        for attempt in attempts
-    )
+def _uat_windows(
+    started_at: Any, ended_at: Any, stats: Any
+) -> tuple[list[tuple[str, datetime, datetime]], list[str]]:
+    """Runner and reporter windows, for the raw artifact and the cached receipt alike."""
+
+    errors: list[str] = []
+    windows: list[tuple[str, datetime, datetime]] = []
+    started, ended = _strict_utc_timestamp(started_at), _strict_utc_timestamp(ended_at)
+    if started is None or ended is None or ended < started:
+        errors.append(
+            f"runner window is invalid: started_at={started_at!r}, ended_at={ended_at!r}"
+        )
+    elif ended > datetime.now(UTC):
+        errors.append(f"runner ended_at is in the future: {ended_at!r}")
+    else:
+        windows.append(("recorded runner", started, ended))
+    stats = stats if isinstance(stats, dict) else {}
+    stats_start = _strict_utc_timestamp(stats.get("startTime"))
+    stats_end = _end_time(stats_start, stats.get("duration"))
+    if stats_start is None:
+        errors.append(f"Playwright stats.startTime is invalid: {stats.get('startTime')!r}")
+    elif stats_end is None:
+        errors.append(f"Playwright stats.duration is invalid: {stats.get('duration')!r}")
+    else:
+        if windows and not _within(windows[0], stats_start, stats_end):
+            errors.append("Playwright stats window falls outside the recorded runner window")
+        windows.append(("reporter stats", stats_start, stats_end))
+    return windows, errors
+
+
+def _within(window: tuple[str, datetime, datetime], started: datetime, ended: datetime) -> bool:
+    # Subtract instead of adding, so a window at the calendar's end cannot overflow.
+    return started >= window[1] and ended - window[2] <= UAT_RUNNER_PRECISION
+
+
+def _uat_failure_reasons(
+    results: list[Any], windows: list[tuple[str, datetime, datetime]]
+) -> list[list[str]]:
+    """Reasons each result is not one passing run, in the order of ``results``.
+
+    Raw artifacts and cached receipts use this one check. A single worker runs
+    one attempt at a time, so attempts may touch but never overlap.
+    """
+
+    reasons: list[list[str]] = []
+    spans: list[tuple[datetime, datetime, int]] = []
+    for position, result in enumerate(results):
+        row: list[str] = []
+        reasons.append(row)
+        if not isinstance(result, dict):
+            row.append("result must be a mapping")
+            continue
+        if not isinstance(result.get("test_id"), str) or not result["test_id"].strip():
+            row.append(f"test_id must be a non-empty string, got {result.get('test_id')!r}")
+        if result.get("status") != "passed":
+            row.append(f"terminal status is {result.get('status')!r}, expected 'passed'")
+        if result.get("expected_status") != "passed":
+            row.append(f"expected_status is {result.get('expected_status')!r}, expected 'passed'")
+        if result.get("project") != UAT_PROJECT:
+            row.append(f"project is {result.get('project')!r}, expected {UAT_PROJECT!r}")
+        attempts = result.get("attempts")
+        if not isinstance(attempts, list) or len(attempts) != 1:
+            count = len(attempts) if isinstance(attempts, list) else type(attempts).__name__
+            row.append(f"expected exactly 1 runner attempt, got {count}")
+        for attempt in attempts if isinstance(attempts, list) else []:
+            if not isinstance(attempt, dict):
+                row.append("runner attempt must be a mapping")
+                continue
+            status = attempt.get("status")
+            if status != "passed":
+                row.append(f"attempt status is {status!r}, expected 'passed'")
+            if not _is_strict_int(attempt.get("retry")) or attempt["retry"] != 0:
+                row.append(f"attempt retry must be strict int 0, got {attempt.get('retry')!r}")
+            started = _strict_utc_timestamp(attempt.get("started_at"))
+            ended = _end_time(started, attempt.get("duration_ms"))
+            if started is None:
+                row.append(f"attempt startTime is invalid: {attempt.get('started_at')!r}")
+            elif ended is None:
+                row.append(f"attempt duration is invalid: {attempt.get('duration_ms')!r}")
+            else:
+                row.extend(
+                    f"attempt ran outside the {window[0]} window"
+                    for window in windows
+                    if not _within(window, started, ended)
+                )
+                if isinstance(status, str) and status in UAT_EXECUTED_ATTEMPT_STATUSES:
+                    spans.append((started, ended, position))
+    latest: tuple[datetime, int] | None = None
+    for started, ended, position in sorted(spans):
+        if latest is not None and latest[0] - started > UAT_REPORTER_PRECISION:
+            for row in (reasons[latest[1]], reasons[position]):
+                row.append("attempt overlaps another attempt on the single worker")
+        if latest is None or ended > latest[0]:
+            latest = (ended, position)
+    return [list(dict.fromkeys(row)) for row in reasons]
 
 
 def _uat_counts(results: list[dict[str, Any]]) -> dict[str, int]:
@@ -3530,58 +3726,25 @@ def _uat_receipt(
     suite_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     results = results or []
-    info = suite_info or {}
-    conflicting_ids: set[str] = info.get("conflicting_ids", set())
-    duplicate_ids: set[str] = info.get("duplicate_ids", set())
-    bad_project_ids: set[str] = info.get("bad_project_ids", set())
-    attempt_error_reasons: dict[str, list[str]] = info.get("attempt_error_reasons", {})
-    valid_target_zero_tests: set[str] = info.get("valid_target_zero_tests", set())
-
+    non_passing = non_passing or []
+    info = suite_info or dict.fromkeys(("conflicting", "listed", "executed"), frozenset())
+    conflicting: set[str] = info["conflicting"]
+    listed_ids: set[str] = info["listed"] - conflicting
+    failed_ids = {entry["test_id"] for entry in non_passing}
     target = [
         r
         for r in results
-        if isinstance(r, dict)
-        and isinstance(r.get("test_id"), str)
-        and r["test_id"].startswith(f"{DEFAULT_UAT_SPEC}::")
-        and r["test_id"] not in conflicting_ids
+        if r["test_id"].startswith(f"{DEFAULT_UAT_SPEC}::") and r["test_id"] not in conflicting
     ]
-    by_id: dict[str, dict[str, Any]] = {}
-    for r in target:
-        by_id.setdefault(r["test_id"], r)
-    failed_cases = list(
-        dict.fromkeys(
-            entry["test_id"]
-            for entry in non_passing or []
-            if isinstance(entry, dict) and isinstance(entry.get("test_id"), str)
-        )
-    )
-    failed_set = set(failed_cases)
-    if suite_info is not None:
-        valid_listed_set: set[str] = info["valid_target_listed"]
-        valid_executed_set: set[str] = info["valid_target_executed"]
-        valid_unexpected_set: set[str] = info["valid_target_unexpected"]
-    else:
-        valid_listed_set = set(by_id)
-        valid_executed_set = {cid for cid, r in by_id.items() if _was_executed(r)}
-        valid_unexpected_set = set(by_id)
-
-    listed = [case for case in required_cases if case in valid_listed_set]
-    executed = [case for case in listed if case in valid_executed_set]
-    executed_set = set(executed)
-    passed = [
-        case
-        for case in listed
-        if case in executed_set
-        and case not in failed_set
-        and case not in duplicate_ids
-        and case not in conflicting_ids
-        and case not in bad_project_ids
-        and case not in attempt_error_reasons
-        and case not in valid_target_zero_tests
-    ]
-    required_set = set(required_cases)
+    result_ids = {r["test_id"] for r in target}
+    listed = [case for case in required_cases if case in listed_ids]
+    executed = [case for case in listed if case in info["executed"] and case in result_ids]
+    passed = [case for case in executed if case not in failed_ids]
     counts = counts or _uat_counts(results)
-    target_counts = _uat_counts(target)
+    # A reported pass that this check refused is not counted as one.
+    target_counts = _uat_counts(
+        [r for r in target if r["test_id"] not in failed_ids or r["status"] != "passed"]
+    )
     return {
         "drill": "uat",
         "started_at": started,
@@ -3599,12 +3762,10 @@ def _uat_receipt(
         "listed_required_cases": listed,
         "executed_required_cases": executed,
         "passed_required_cases": passed,
-        "missing_cases": [case for case in required_cases if case not in valid_listed_set],
-        "unexpected_spec_cases": sorted(
-            case for case in valid_unexpected_set if case not in required_set
-        ),
-        "non_passing_cases": non_passing or [],
-        "failed_cases": failed_cases,
+        "missing_cases": [case for case in required_cases if case not in listed_ids],
+        "unexpected_spec_cases": sorted(listed_ids - set(required_cases)),
+        "non_passing_cases": non_passing,
+        "failed_cases": list(dict.fromkeys(entry["test_id"] for entry in non_passing)),
         "total_cases": counts["total_tests"],
         "passed_cases": counts["passed"],
         "intake_spec_cases": target_counts["total_tests"],
@@ -3682,8 +3843,17 @@ def _evaluate_uat_artifact(
         "ended_at": run.get("ended_at"),
         "native_verification": artifact.get("native_verification") if sealed else None,
     }
+    results: list[dict[str, Any]] = []
+    counts: dict[str, int] | None = None
     if sealed:
-        errors.extend(validate_raw_artifact(artifact, "playwright"))
+        artifact_errors = validate_raw_artifact(artifact, "playwright")
+        errors.extend(artifact_errors)
+        # The owner has just parsed the payload and compared it with the sealed
+        # projection, so that projection is the parse result. A projection that
+        # does not match is refused as a whole: none of its cases can count.
+        if not any("exactly match parsed payload" in error for error in artifact_errors):
+            results, counts = artifact["results"], artifact["counts"]
+            errors.extend(artifact["integrity_errors"])
         proof, source_errors = _uat_source_errors(artifact.get("source"))
         errors.extend(source_errors)
         environment = run.get("environment")
@@ -3696,33 +3866,17 @@ def _evaluate_uat_artifact(
             f"report is not a sealed runner artifact from {UAT_ARTIFACT_OWNER}: "
             "process exit and tested source are unknown"
         )
-    results, counts, parser_errors = parse_playwright_payload(
-        payload, expected_project=UAT_PROJECT
-    )
-    errors.extend(parser_errors)
+        results, counts, parser_errors = parse_playwright_payload(
+            payload, expected_project=UAT_PROJECT
+        )
+        errors.extend(parser_errors)
     payload = payload if isinstance(payload, dict) else {}
     stats = payload.get("stats")
-    run_started_at = _strict_utc_timestamp(run.get("started_at"))
-    run_ended_at = _strict_utc_timestamp(run.get("ended_at"))
-    stats_start: datetime | None = None
-    stats_end: datetime | None = None
-    if isinstance(stats, dict):
-        for key in UAT_STATS_KEYS:
-            if not _is_strict_int(stats.get(key)):
-                errors.append(f"Playwright stats.{key} must be a strict integer")
-        stats_start = _strict_utc_timestamp(stats.get("startTime"))
-        stats_duration = stats.get("duration")
-        if stats_start is None:
-            errors.append(f"Playwright stats.startTime is invalid: {stats.get('startTime')!r}")
-        if not _is_finite_number(stats_duration) or stats_duration < 0:
-            errors.append(f"Playwright stats.duration is invalid: {stats_duration!r}")
-        elif stats_start is not None:
-            stats_end = stats_start + timedelta(milliseconds=stats_duration)
-            if run_started_at is not None and run_ended_at is not None:
-                if stats_start < run_started_at or stats_end > run_ended_at + timedelta(seconds=1):
-                    errors.append(
-                        "Playwright stats window falls outside the recorded runner window"
-                    )
+    for key in UAT_STATS_KEYS:
+        if not isinstance(stats, dict) or not _is_strict_int(stats.get(key)):
+            errors.append(f"Playwright stats.{key} must be a strict integer")
+    windows, window_errors = _uat_windows(run.get("started_at"), run.get("ended_at"), stats)
+    errors.extend(window_errors)
     if payload.get("errors") != []:
         errors.append(f"Playwright runner errors: {str(payload.get('errors'))[:500]}")
     root_dir, mode, config_errors = _inspect_uat_config(
@@ -3733,48 +3887,22 @@ def _evaluate_uat_artifact(
     suite_info = _inspect_uat_suites(payload, root_dir)
     errors.extend([*config_errors, *suite_info["errors"]])
 
-    run_window = (run_started_at, run_ended_at)
-    stats_window = (stats_start, stats_end)
-    not_ok: set[str] = suite_info["not_ok"]
-    attempt_error_reasons: dict[str, list[str]] = suite_info["attempt_error_reasons"]
-    duplicate_ids: set[str] = suite_info["duplicate_ids"]
-    conflicting_ids: set[str] = suite_info["conflicting_ids"]
-    bad_project_ids: set[str] = suite_info["bad_project_ids"]
-    valid_target_zero_tests: set[str] = suite_info["valid_target_zero_tests"]
-
+    case_reasons: dict[str, list[str]] = suite_info["reasons"]
     non_passing: list[dict[str, Any]] = []
-    seen_non_passing_ids: set[str] = set()
-    for result in results:
-        tid = result.get("test_id") if isinstance(result, dict) else None
-        reasons = _uat_result_failure_reasons(result, not_ok, run_window, stats_window)
-        if isinstance(tid, str):
-            if tid in duplicate_ids:
-                reasons.append("duplicate normalized test id")
-            if tid in conflicting_ids:
-                reasons.append("suite/spec path invalid or contradicts parent suite")
-            if tid in bad_project_ids:
-                reasons.append(f"invalid or missing project {UAT_PROJECT!r} entry")
-            if tid in attempt_error_reasons:
-                reasons.extend(attempt_error_reasons[tid])
+    for result, reasons in zip(results, _uat_failure_reasons(results, windows), strict=True):
+        reasons = [*reasons, *case_reasons.get(result["test_id"], [])]
         if reasons:
             non_passing.append({**result, "reasons": reasons})
-            if isinstance(tid, str):
-                seen_non_passing_ids.add(tid)
-            errors.append(f"{tid}: {'; '.join(reasons)}")
-    for zero_id in sorted(valid_target_zero_tests):
-        if zero_id not in seen_non_passing_ids:
-            reason = "spec has zero project results"
-            non_passing.append({"test_id": zero_id, "status": "malformed", "reasons": [reason]})
-            errors.append(f"{zero_id}: {reason}")
+    result_ids = {result["test_id"] for result in results}
+    non_passing.extend(
+        {"test_id": case, "status": "malformed", "reasons": reasons}
+        for case, reasons in case_reasons.items()
+        if case not in result_ids
+    )
+    errors.extend(f"{entry['test_id']}: {'; '.join(entry['reasons'])}" for entry in non_passing)
 
     required_cases = _load_expected_uat_cases(mode=mode or UAT_MODE_PRODUCT)[1]
-    seen_specs = {
-        result["test_id"].split("::", 1)[0]
-        for result in results
-        if isinstance(result, dict)
-        and isinstance(result.get("test_id"), str)
-        and "::" in result["test_id"]
-    }
+    seen_specs = {case.split("::", 1)[0] for case in result_ids}
     if mode == UAT_MODE_PRODUCT:
         if missing_specs := sorted(set(CANONICAL_SPEC_INVENTORY) - seen_specs):
             errors.append(f"product packet is missing specs: {missing_specs}")
@@ -3816,16 +3944,14 @@ def _evaluate_uat_artifact(
     receipt.update(
         validation_errors=errors, error="; ".join(errors) if errors else None, passed=not errors
     )
-    if receipt["passed"]:
-        ok, val_errors = validate_uat_drill_result(receipt)
-        if not ok:
-            merged = list(dict.fromkeys([*errors, *val_errors]))
-            receipt.update(validation_errors=merged, error="; ".join(merged), passed=False)
     return receipt
 
 
 def validate_uat_drill_result(uat_result: Any) -> tuple[bool, list[str]]:
-    """Fail-closed check of a UAT receipt before the CLI or cutover trusts it."""
+    """Fail-closed check of a cached ``uat.json`` before cutover reports on it.
+
+    A receipt built by ``run_uat`` in this process has already been checked.
+    """
 
     if not isinstance(uat_result, dict):
         return False, ["uat result must be a mapping"]
@@ -3871,35 +3997,20 @@ def validate_uat_drill_result(uat_result: Any) -> tuple[bool, list[str]]:
     if not _is_strict_int(evidence.get("exit_code")) or evidence["exit_code"] != 0:
         errors.append("evidence.exit_code must be 0")
     errors.extend(f"evidence {error}" for error in _uat_native_errors(evidence))
-    ev_started = _strict_utc_timestamp(evidence.get("started_at"))
-    ev_ended = _strict_utc_timestamp(evidence.get("ended_at"))
-    if ev_started is None:
-        errors.append("evidence.started_at must be a strict UTC timestamp")
-    if ev_ended is None:
-        errors.append("evidence.ended_at must be a strict UTC timestamp")
-    if ev_started is not None and ev_ended is not None and ev_ended < ev_started:
-        errors.append("evidence.ended_at precedes evidence.started_at")
+    windows, window_errors = _uat_windows(
+        evidence.get("started_at"), evidence.get("ended_at"), uat_result.get("stats")
+    )
+    errors.extend(f"evidence {error}" for error in window_errors)
 
     case_results = uat_result.get("case_results")
     if not isinstance(case_results, list):
         errors.append("case_results must be a list")
     else:
-        ids: list[str] = []
-        valid_entries = True
-        for idx, entry in enumerate(case_results):
-            if not isinstance(entry, dict):
-                errors.append(f"case_results[{idx}] must be a mapping")
-                valid_entries = False
-                continue
-            tid = entry.get("test_id")
-            if not isinstance(tid, str) or not tid.strip():
-                errors.append(f"case_results[{idx}].test_id must be a non-empty string")
-                valid_entries = False
-                continue
-            ids.append(tid)
-            if reasons := _uat_result_failure_reasons(entry, set()):
-                errors.append(f"case_results[{tid!r}]: {'; '.join(reasons)}")
-        if not valid_entries or sorted(ids) != sorted(required):
+        for index, reasons in enumerate(_uat_failure_reasons(case_results, windows)):
+            if reasons:
+                errors.append(f"case_results[{index}]: {'; '.join(reasons)}")
+        ids = [entry.get("test_id") if isinstance(entry, dict) else None for entry in case_results]
+        if len(ids) != len(required) or any(case not in ids for case in required):
             errors.append("case_results does not hold each required case exactly once")
 
     total = EXPECTED_PLAYWRIGHT_TEST_COUNT if mode == UAT_MODE_PRODUCT else len(required)
@@ -3930,18 +4041,18 @@ def validate_uat_drill_result(uat_result: Any) -> tuple[bool, list[str]]:
     return not errors, errors
 
 
-def uat_authorization_errors(
-    uat_result: Any,
-    live: dict[str, Any],
-    *,
-    config: ReleaseConfig | None = None,
-    authority: dict[str, Any] | None = None,
-) -> list[str]:
-    """Reasons a structurally valid UAT run still cannot support cutover.
+def _uat_evidence_ref(live: dict[str, Any]) -> str:
+    target = (live.get("targets") or {}).get(UAT_REGISTER_TARGET) or {}
+    ref = target.get("evidence_ref")
+    return ref.strip() if isinstance(ref, str) else ""
+
+
+def uat_authorization_errors(uat_result: Any, live: dict[str, Any]) -> list[str]:
+    """Reasons a structurally valid UAT run is not the registered live run.
 
     The harness cannot tell a governed staging run from an isolated one by
-    looking at the report, so the human-recorded register must name its digest
-    from committed canonical governance files with valid chronological order.
+    looking at the report, so the human-recorded register must name its digest.
+    ``live_register_errors`` checks the order inside the register itself.
     """
 
     uat = uat_result if isinstance(uat_result, dict) else {}
@@ -3955,100 +4066,56 @@ def uat_authorization_errors(
     evidence = evidence if isinstance(evidence, dict) else {}
     errors.extend(f"uat evidence {error}" for error in _uat_native_errors(evidence))
     digest = evidence.get("artifact_sha256")
-    digest_str = digest if isinstance(digest, str) else None
-    target = (live.get("targets") or {}).get(UAT_REGISTER_TARGET) or {}
-    raw_ref = target.get("evidence_ref")
-    ref_str = raw_ref if isinstance(raw_ref, str) else ""
-    if not digest_str or f"sha256:{digest_str}" not in re.split(r"[\s,;#]+", ref_str):
+    ref = _uat_evidence_ref(live)
+    match = UAT_GOVERNED_OBJECT_RE.fullmatch(ref)
+    if match is None:
+        errors.append(
+            f"{UAT_REGISTER_TARGET} evidence_ref must use a governed external URI for one object, "
+            f"gs://<bucket>/<object>#sha256:<digest> or https://<host>/<object>#sha256:<digest>, "
+            f"got {ref!r}"
+        )
+    if match is None or match[2] != digest:
         errors.append(
             f"uat artifact is not recorded in the governed register: {UAT_REGISTER_TARGET} "
-            f"evidence_ref must name sha256:{digest_str}"
+            f"evidence_ref must name sha256:{digest}"
         )
-    if ref_str and not ref_str.strip().startswith(UAT_GOVERNED_EVIDENCE_PREFIXES):
+    target = (live.get("targets") or {}).get(UAT_REGISTER_TARGET) or {}
+    completed_at = _parse_aware_utc_timestamp(target.get("completed_at"))
+    ended_at = _strict_utc_timestamp(evidence.get("ended_at"))
+    if ended_at is None or completed_at is None or completed_at < ended_at:
         errors.append(
-            f"{UAT_REGISTER_TARGET} evidence_ref must use a governed external URI "
-            f"({', '.join(UAT_GOVERNED_EVIDENCE_PREFIXES)}), got {ref_str!r}"
+            f"{UAT_REGISTER_TARGET}.completed_at ({target.get('completed_at')!r}) must be a "
+            f"timezone-aware timestamp at or after uat ended_at ({evidence.get('ended_at')!r})"
         )
+    return errors
 
-    uat_started = _parse_aware_utc_timestamp(evidence.get("started_at"))
-    uat_ended = _parse_aware_utc_timestamp(evidence.get("ended_at"))
-    if uat_started is None or uat_ended is None or uat_ended < uat_started:
-        errors.append("uat evidence is missing valid chronological started_at/ended_at timestamps")
-    else:
-        target_completed = _parse_aware_utc_timestamp(target.get("completed_at"))
-        if target_completed is None or target_completed < uat_ended:
+
+def final_approval_errors(live: dict[str, Any], authority: dict[str, Any]) -> list[str]:
+    """What the final §12 approval still has to cover; pending, not a contradiction.
+
+    The release authority approves unit 3 before it starts, then approves again
+    once the last governed result is in.
+    """
+
+    entries = [live.get("recorded_at")]
+    for group in ("targets", "canary_units"):
+        entries.extend(entry.get("completed_at") for entry in (live.get(group) or {}).values())
+    latest = max(filter(None, map(_parse_aware_utc_timestamp, entries)), default=None)
+    errors: list[str] = []
+    for gate in authority.get("gates") or []:
+        if gate.get("status") != "approved":
+            continue
+        approved_at = _parse_aware_utc_timestamp(gate.get("approved_at"))
+        if approved_at is None:
             errors.append(
-                f"{UAT_REGISTER_TARGET}.completed_at ({target.get('completed_at')!r}) must be "
-                f"a timezone-aware timestamp at or after uat ended_at ({evidence.get('ended_at')!r})"
+                f"§12 gate {gate.get('owner')!r} approved_at must be a timezone-aware timestamp"
             )
-        all_target_times: list[datetime] = []
-        for t_name, t_entry in (live.get("targets") or {}).items():
-            if isinstance(t_entry, dict) and t_entry.get("status") == "completed":
-                t_ts = _parse_aware_utc_timestamp(t_entry.get("completed_at"))
-                if t_ts is None:
-                    errors.append(
-                        f"live target {t_name!r} completed_at must be a timezone-aware timestamp"
-                    )
-                else:
-                    all_target_times.append(t_ts)
-        live_recorded = _parse_aware_utc_timestamp(live.get("recorded_at"))
-        if live_recorded is None:
-            errors.append("live_runtime_evidence.recorded_at must be a timezone-aware timestamp")
-        else:
-            if live_recorded < uat_ended:
-                errors.append(
-                    f"live_runtime_evidence.recorded_at ({live.get('recorded_at')!r}) precedes "
-                    f"uat ended_at ({evidence.get('ended_at')!r})"
-                )
-            if target_completed is not None and live_recorded < target_completed:
-                errors.append(
-                    f"live_runtime_evidence.recorded_at precedes {UAT_REGISTER_TARGET}.completed_at"
-                )
-            if all_target_times and live_recorded < max(all_target_times):
-                errors.append(
-                    "live_runtime_evidence.recorded_at precedes a completed live target timestamp"
-                )
-        canary_times: list[datetime] = []
-        for unit_num, unit_entry in sorted((live.get("canary_units") or {}).items()):
-            if not isinstance(unit_entry, dict):
-                continue
-            u_ts = _parse_aware_utc_timestamp(unit_entry.get("completed_at"))
-            if u_ts is None:
-                errors.append(
-                    f"canary unit {unit_num} completed_at must be a timezone-aware timestamp"
-                )
-            else:
-                canary_times.append(u_ts)
-                if u_ts < uat_ended:
-                    errors.append(
-                        f"canary unit {unit_num} completed_at precedes uat ended_at"
-                    )
-                if target_completed is not None and u_ts < target_completed:
-                    errors.append(
-                        f"canary unit {unit_num} completed_at precedes "
-                        f"{UAT_REGISTER_TARGET}.completed_at"
-                    )
-        if isinstance(authority, dict):
-            latest_evidence = max(
-                [uat_ended, *all_target_times, *canary_times]
-                + ([live_recorded] if live_recorded is not None else [])
+        elif gate.get("owner") == "Release authority" and latest and approved_at < latest:
+            errors.append(
+                f"§12 'Release authority' approved_at ({gate.get('approved_at')!r}) "
+                f"precedes governed evidence completion ({latest.isoformat()})"
             )
-            for gate in authority.get("gates") or []:
-                if not isinstance(gate, dict) or gate.get("status") != "approved":
-                    continue
-                g_ts = _parse_aware_utc_timestamp(gate.get("approved_at"))
-                if g_ts is None:
-                    errors.append(
-                        f"§12 gate {gate.get('owner')!r} approved_at must be a timezone-aware timestamp"
-                    )
-                elif gate.get("owner") == "Release authority" and g_ts < latest_evidence:
-                    errors.append(
-                        f"§12 'Release authority' approved_at ({gate.get('approved_at')!r}) "
-                        f"precedes governed evidence completion ({latest_evidence.isoformat()})"
-                    )
-    if config is not None:
-        errors.extend(governed_infra_errors(config))
-    return list(dict.fromkeys(errors))
+    return errors
 
 
 # Local compatibility fixtures only; product modules must use their durable owners.

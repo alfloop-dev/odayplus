@@ -18,8 +18,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import textwrap
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -83,7 +84,7 @@ def _uat_ids(titles: list[str]) -> list[str]:
     return [f"tests/e2e/{_UAT_SPEC_FILE}::{title}" for title in titles]
 
 
-def _uat_spec_entry(title: str, file: str) -> dict:
+def _uat_spec_entry(title: str, file: str, start: str = "2026-12-28T10:09:50.000Z") -> dict:
     return {
         "title": title,
         "ok": True,
@@ -100,7 +101,9 @@ def _uat_spec_entry(title: str, file: str) -> dict:
                         "duration": 1000,
                         "retry": 0,
                         "errors": [],
-                        "startTime": "2026-12-28T10:01:00.000Z",
+                        "startTime": start,
+                        "workerIndex": 0,
+                        "parallelIndex": 0,
                     }
                 ],
             }
@@ -119,6 +122,10 @@ def _uat_payload(mode: str = "product") -> dict:
         siblings = [Path(spec).name for spec in specs if not spec.endswith(f"/{_UAT_SPEC_FILE}")]
         for index in range(130 - 8):
             titles.setdefault(siblings[index % len(siblings)], []).append(f"sibling case {index}")
+    # One worker: every case starts after the previous one has ended.
+    clock = iter(
+        datetime(2026, 12, 28, 10, 1, tzinfo=UTC) + timedelta(seconds=4 * index) for index in range(130)
+    )
     return {
         "config": {
             "argv": [
@@ -150,7 +157,10 @@ def _uat_payload(mode: str = "product") -> dict:
             {
                 "title": file,
                 "file": file,
-                "specs": [_uat_spec_entry(title, file) for title in cases],
+                "specs": [
+                    _uat_spec_entry(title, file, next(clock).strftime("%Y-%m-%dT%H:%M:%S.000Z"))
+                    for title in cases
+                ],
                 "suites": [],
             }
             for file, cases in titles.items()
@@ -174,7 +184,12 @@ def _uat_suite(payload: dict) -> dict:
 _UNSET = object()
 
 
+_URL_INTAKE = "e161c37e-8122-4026-a18b-1630ea46b96a"
+_MANUAL_INTAKE = "f5a39c4a-ad34-4561-b13a-0fadcc7f7a71"
+
+
 def _native_verification(source: dict[str, str], **overrides: Any) -> dict[str, Any]:
+    """The rows run_product_e2e.sh really recorded in CI run 52681795965."""
     record: dict[str, Any] = {
         "run_id": "5f0c1f5e-3c1b-4a55-9d0e-2f6f3f0a1101",
         "native_exit_code": 0,
@@ -183,12 +198,24 @@ def _native_verification(source: dict[str, str], **overrides: Any) -> dict[str, 
         "web_mode": "production",
         "worker_errors": [],
         "source": dict(source),
-        "confirmed_intake_id": "00000000-0000-0000-0000-000000000101",
+        "confirmed_intake_id": _URL_INTAKE,
         "resolved_listing_id": "00000000-0000-0000-0000-000000000202",
-        "new_url_manual_admissions": [{"job_id": "job-url-1"}],
-        "pure_manual_admissions": [{"job_id": "job-manual-1"}],
-        "new_url_parser_admissions": [{"job_id": "job-parser-1"}],
-        "new_url_matches": [{"match_case_id": "case-url-1"}],
+        "new_url_manual_admissions": [
+            {"intake_id": _URL_INTAKE, "job_id": f"1a2a94a9-762f-584f-9d50-d6cd7995140{index}"} for index in range(4)
+        ],
+        "pure_manual_admissions": [
+            {"intake_id": _MANUAL_INTAKE, "job_id": f"d39e7e84-65b9-51ec-b0e6-f5e25c0fbea{index}"} for index in range(4)
+        ],
+        "new_url_parser_admissions": [
+            {
+                "intake_id": _URL_INTAKE,
+                "job_id": "df51a3c9-768b-5e2f-a2e6-56fec7f675c0",
+                "parser_run_id": "0228ff0a-ad83-55ce-af6d-5633492bd7f5",
+            }
+        ],
+        "new_url_matches": [
+            {"intake_id": _URL_INTAKE, "match_case_id": "561ba169-c6c1-47e1-badd-3faeb0337831", "outcome": "NEW"}
+        ],
     }
     record.update(overrides)
     return record
@@ -233,6 +260,14 @@ def _write_json(path: Path, value: Any) -> Path:
     return path
 
 
+def _cli(phase: str, out_dir: Path, *extra: str) -> int:
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+
+    return release_run.main(
+        ["--phase", phase, "--output-dir", str(out_dir), "--work-dir", str(out_dir.parent / f"work-{phase}"), *extra]
+    )
+
+
 def _run_uat(tmp_path: Path, value: Any) -> dict:
     return drills.run_uat(tmp_path / "uat-work", report_path=_write_json(tmp_path / "uat.json", value))
 
@@ -244,47 +279,54 @@ def _git(root: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _clone_governed_repo(source_root: Path, dest: Path) -> Path:
-    shutil.copytree(source_root, dest)
-    return dest
+class _GovernedRepo:
+    """A checkout, the protected branch it was approved on, and the evidence bucket."""
+
+    def __init__(self, root: Path, remote: Path) -> None:
+        self.root, self.remote = root, remote
+        self.infra = root / "infra" / "assisted-listing-intake"
+        self.objects: dict[str, bytes] = {}
+
+    def read_object(self, uri: str) -> bytes:
+        if uri not in self.objects:
+            raise FileNotFoundError(uri)
+        return self.objects[uri]
+
+    def edit(self, name: str, change: Any) -> None:
+        path = self.infra / name
+        value = yaml.safe_load(path.read_text())
+        change(value)
+        path.write_text(yaml.safe_dump(value))
+
+    def record(self, artifact: dict | None) -> None:
+        """What the release authority would write once the whole ladder has passed."""
+        _live_ladder(self.infra, artifact)
+        if artifact is not None:
+            self.objects[_UAT_OBJECT] = json.dumps(artifact).encode()
+
+    def commit(self) -> None:
+        _git(self.root, "commit", "-qam", "record governed release evidence")
+
+    def approve(self) -> None:
+        """Merge the local commit into the protected branch, as a task PR does."""
+        _git(self.root, "push", "-q", str(self.remote), "HEAD:refs/heads/dev")
 
 
-def _commit_governed_records(
-    repo: Path,
-    *,
-    uat_artifact: dict | None = None,
-    authority_time: str = "2026-12-28T12:00:00Z",
-    target_time: str = "2026-12-28T11:00:00Z",
-    recorded_time: str = "2026-12-28T11:15:00Z",
-    canary_time: str = "2026-12-28T11:30:00Z",
-    evidence_ref_override: str | None = None,
-    commit: bool = True,
-) -> Path:
-    infra = repo / "infra" / "assisted-listing-intake"
-    _approve_all_authority(infra)
-    authority_path = infra / "release_authority.yaml"
-    register = yaml.safe_load(authority_path.read_text())
-    for gate in register["gates"]:
-        gate["approved_at"] = authority_time
-    authority_path.write_text(yaml.safe_dump(register))
+@pytest.fixture()
+def governed(uat_source: Path, tmp_path: Path, monkeypatch) -> _GovernedRepo:
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
 
-    _record_live_evidence(
-        infra,
-        canary_units=[{**_live_unit(u), "completed_at": canary_time} for u in (3, 4, 5, 6, 7)],
-        uat_artifact=uat_artifact,
+    repo = _GovernedRepo(tmp_path / "repo", tmp_path / "approved.git")
+    shutil.copytree(uat_source, repo.root)
+    _git(repo.root, "init", "-q", "--bare", str(repo.remote))
+    repo.approve()
+    monkeypatch.setattr(drills, "UAT_SOURCE_ROOT", repo.root)
+    monkeypatch.setattr(drills, "UAT_APPROVED_REMOTE", str(repo.remote))
+    monkeypatch.setattr(drills, "_read_governed_object", repo.read_object)
+    monkeypatch.setattr(
+        release_run, "load_release_config", lambda infra_dir=None: load_release_config(infra_dir or repo.infra)
     )
-    evidence_path = infra / "live_runtime_evidence.yaml"
-    record = yaml.safe_load(evidence_path.read_text())
-    record["recorded_at"] = recorded_time
-    for target in record["targets"]:
-        target["completed_at"] = target_time
-        if target["target"] == "live_staging_e2e_gcs_cloud_tasks_pubsub" and evidence_ref_override is not None:
-            target["evidence_ref"] = evidence_ref_override
-    evidence_path.write_text(yaml.safe_dump(record))
-    if commit:
-        _git(repo, "add", "infra/assisted-listing-intake")
-        _git(repo, "commit", "-qm", "record governed release evidence")
-    return infra
+    return repo
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -1334,8 +1376,6 @@ def test_uat_case_lists_match_the_real_playwright_selection(mode: str) -> None:
 
 def test_uat_reads_the_real_recorded_reporter_shape() -> None:
     """The committed product artifact is a real run; only its age may fail it."""
-    from datetime import timedelta
-
     artifact = json.loads((REPO_ROOT / RAW_PLAYWRIGHT_PATH).read_text(encoding="utf-8"))
     root_dir, mode, errors = drills._inspect_uat_config(
         artifact["payload"],
@@ -1344,27 +1384,21 @@ def test_uat_reads_the_real_recorded_reporter_shape() -> None:
     )
     assert (mode, errors) == ("product", [])
     suite_info = drills._inspect_uat_suites(artifact["payload"], root_dir)
-    assert suite_info["errors"] == []
-    assert suite_info["not_ok"] == set()
-    assert suite_info["attempt_error_reasons"] == {}
-    assert suite_info["duplicate_ids"] == set()
-    assert suite_info["conflicting_ids"] == set()
-    assert suite_info["bad_project_ids"] == set()
-    window = tuple(
-        datetime.fromisoformat(artifact["run"][key].replace("Z", "+00:00"))
-        for key in ("started_at", "ended_at")
+    assert (suite_info["errors"], suite_info["reasons"], suite_info["conflicting"]) == ([], {}, set())
+    windows, window_errors = drills._uat_windows(
+        artifact["run"]["started_at"], artifact["run"]["ended_at"], artifact["payload"]["stats"]
     )
-    stats = artifact["payload"]["stats"]
-    stats_start = datetime.fromisoformat(stats["startTime"].replace("Z", "+00:00"))
-    stats_window = (stats_start, stats_start + timedelta(milliseconds=stats["duration"]))
-    assert stats_start >= window[0] and stats_window[1] <= window[1] + timedelta(seconds=1)
+    assert window_errors == [] and len(windows) == 2
     assert len(artifact["results"]) == 129
-    for result in artifact["results"]:
-        assert drills._uat_result_failure_reasons(result, set(), window, stats_window) == []
+    assert not any(drills._uat_failure_reasons(artifact["results"], windows))
 
 
-@pytest.mark.parametrize("prefix", ["", "tests/e2e/", "./tests/e2e/", f"{_UAT_ROOT}/tests/e2e/", "tests\\e2e\\"])
-def test_uat_accepts_equivalent_path_forms_and_nested_suites(tmp_path: Path, prefix: str) -> None:
+@pytest.mark.parametrize("checkout", [_UAT_ROOT, "/home/runner/work/odayplus/odayplus"])
+@pytest.mark.parametrize("absolute", [False, True])
+def test_uat_accepts_both_reporter_path_forms_from_any_checkout(
+    tmp_path: Path, checkout: str, absolute: bool
+) -> None:
+    prefix = f"{_UAT_ROOT}/tests/e2e/" if absolute else ""
     payload = _uat_payload()
     suite = _uat_suite(payload)
     for spec in suite["specs"]:
@@ -1374,6 +1408,7 @@ def test_uat_accepts_equivalent_path_forms_and_nested_suites(tmp_path: Path, pre
     for spec in moved:
         del spec["file"]
     suite["suites"] = [{"title": "group", "specs": moved, "suites": []}]
+    payload = json.loads(json.dumps(payload).replace(_UAT_ROOT, checkout))
     result = _run_uat(tmp_path, _seal_uat(payload))
     assert result["passed"] is True, result["validation_errors"]
 
@@ -1387,6 +1422,11 @@ def test_uat_accepts_equivalent_path_forms_and_nested_suites(tmp_path: Path, pre
         f"tests/integration/{_UAT_SPEC_FILE}",
         f"../e2e/{_UAT_SPEC_FILE}",
         f"/other/checkout/tests/e2e/{_UAT_SPEC_FILE}",
+        # One tests/e2e too many: a real file under the root, but not the spec.
+        f"{_UAT_ROOT}/tests/e2e/tests/e2e/{_UAT_SPEC_FILE}",
+        f"tests/e2e/{_UAT_SPEC_FILE}",
+        f"./tests/e2e/{_UAT_SPEC_FILE}",
+        f"tests\\e2e\\{_UAT_SPEC_FILE}",
         "operator-governance.spec.ts",
         123,
     ],
@@ -1399,9 +1439,18 @@ def test_uat_rejects_same_name_and_conflicting_files(tmp_path: Path, level: str,
     if level in ("spec", "both"):
         for spec in suite["specs"]:
             spec["file"] = bad_path
-    result = _run_uat(tmp_path, _seal_uat(payload))
+    report = _write_json(tmp_path / "report.json", _seal_uat(payload))
+    out_dir = tmp_path / "out"
+    assert _cli("uat", out_dir, "--uat-report", str(report)) == 1
+    result = json.loads((out_dir / "uat.json").read_text(encoding="utf-8"))
     assert result["passed"] is False
-    assert result["validation_errors"]
+    if bad_path == "operator-governance.spec.ts" and level == "both":
+        assert "missing required UAT cases" in result["error"]  # consistent, but another spec's cases
+    else:
+        assert "not a canonical spec" in result["error"] or "contradicts its parent" in result["error"]
+    for key in ("listed_required_cases", "executed_required_cases", "passed_required_cases", "case_results"):
+        assert result[key] == [], key
+    assert result["intake_spec_passed_cases"] == 0
 
 
 def _config(field: str, value: Any):
@@ -1445,6 +1494,11 @@ def _first(field: str, value: Any, *, level: str = "attempt"):
         (_first("duration", None), "duration is invalid"),
         (_first("duration", -1), "duration is invalid"),
         (_first("duration", True), "duration is invalid"),
+        (_first("duration", 1e300), "duration is invalid"),
+        (_first("duration", 10**400), "duration is invalid"),
+        (_first("startTime", "9999-12-31T23:59:59.999Z"), "duration is invalid"),
+        (lambda payload: payload["stats"].__setitem__("duration", 1e300), "stats.duration is invalid"),
+        (_first("workerIndex", None), "single worker"),
         (_first("startTime", None), "startTime is invalid"),
         (_first("startTime", "2026-12-28 10:01:00"), "startTime is invalid"),
         (_first("startTime", "2026-12-28T09:59:59.000Z"), "outside the recorded runner window"),
@@ -1498,7 +1552,11 @@ def test_uat_requires_the_ninth_case_in_standalone_mode(tmp_path: Path) -> None:
         ("no_projects", 8, 7, 7),
         ("unknown_status", 8, 7, 7),
         ("missing", 7, 7, 7),
-        ("duplicate", 8, 8, 7),
+        ("duplicate", 8, 7, 7),
+        ("wrong_project", 8, 7, 7),
+        ("two_projects", 8, 7, 7),
+        ("wrong_lane", 8, 8, 7),
+        ("overlap", 8, 8, 6),
         ("undeclared", 8, 8, 8),
         ("all_skipped", 8, 0, 0),
         ("stats", 8, 8, 8),
@@ -1543,6 +1601,14 @@ def test_uat_separates_listed_executed_and_passed_cases(
     elif case == "duplicate":
         specs.append(copy.deepcopy(specs[0]))
         stats["expected"] = 131
+    elif case == "wrong_project":
+        specs[0]["tests"][0].update(projectName="firefox", projectId="firefox")
+    elif case == "two_projects":
+        specs[0]["tests"].append({**specs[0]["tests"][0], "projectName": "firefox", "projectId": "firefox"})
+    elif case == "wrong_lane":
+        specs[0]["tests"][0]["results"][0]["parallelIndex"] = 1
+    elif case == "overlap":
+        specs[0]["tests"][0]["results"][0]["duration"] = 4002
     elif case == "undeclared":
         specs.append(_uat_spec_entry("fabricated case", _UAT_SPEC_FILE))
         stats["expected"] = 131
@@ -1554,6 +1620,26 @@ def test_uat_separates_listed_executed_and_passed_cases(
     assert len(result["listed_required_cases"]) == listed
     assert len(result["executed_required_cases"]) == executed
     assert len(result["passed_required_cases"]) == passed
+    assert result["intake_spec_passed_cases"] == passed + (case == "undeclared")
+
+
+@pytest.mark.parametrize("duration,passed", [(4000, True), (4001, True), (4001.5, False), (4002, False)])
+def test_uat_single_worker_attempts_may_touch_but_not_overlap(tmp_path: Path, duration: float, passed: bool) -> None:
+    """Attempts start 4 s apart; reporter times are whole milliseconds."""
+    payload = _uat_payload()
+    _uat_suite(payload)["specs"][0]["tests"][0]["results"][0]["duration"] = duration
+    result = _run_uat(tmp_path, _seal_uat(payload))
+    assert result["passed"] is passed, result["error"]
+    assert passed or "overlaps another attempt on the single worker" in result["error"]
+
+
+def test_uat_rejects_a_worker_that_ran_every_case_at_once(tmp_path: Path) -> None:
+    payload = _uat_payload()
+    for suite in payload["suites"]:
+        for spec in suite["specs"]:
+            spec["tests"][0]["results"][0]["startTime"] = "2026-12-28T10:01:00.000Z"
+    result = _run_uat(tmp_path, _seal_uat(payload))
+    assert result["passed"] is False and result["passed_required_cases"] == []
 
 
 @pytest.mark.parametrize("outcome", ["failed", "missing_spec"])
@@ -1588,6 +1674,13 @@ def test_uat_requires_a_successful_sealed_run_of_the_current_source(
     edited = copy.deepcopy(good)
     edited["run"]["exit_code"] = False
     assert "hash mismatch" in _run_uat(tmp_path, edited)["error"]
+    edited = copy.deepcopy(good)
+    edited["results"].pop()
+    refused = _run_uat(tmp_path, seal_normalized(edited, "normalized_artifact_sha256"))
+    assert "do not exactly match parsed payload" in refused["error"]
+    assert refused["executed_required_cases"] == refused["passed_required_cases"] == []
+    late = _seal_uat(_uat_payload(), ended_at="9999-12-31T23:59:59Z")
+    assert "in the future" in _run_uat(tmp_path, late)["error"]
     other = _seal_uat(_uat_payload(), command="npx playwright test")
     assert "run.command does not match" in _run_uat(tmp_path, other)["error"]
     other = _seal_uat(_uat_payload(), environment={"project": "chromium", "workers": "4", "retries": "2"})
@@ -1828,12 +1921,8 @@ def test_run_cli_cutover_rejects_bad_cached_uat_receipts(
 
 @pytest.mark.parametrize("case", ["pending", "unbound", "other_digest", "standalone", "skipped", "bare", "bound"])
 def test_run_cli_all_phase_authorizes_only_a_registered_product_run(
-    uat_source: Path, uat_artifact: dict, tmp_path: Path, capsys, monkeypatch, case: str
+    governed: _GovernedRepo, uat_artifact: dict, tmp_path: Path, capsys, case: str
 ) -> None:
-    from delivery_toolchain.release.assisted_listing_intake import run as release_run
-
-    repo = _clone_governed_repo(uat_source, tmp_path / "repo")
-    monkeypatch.setattr(drills, "UAT_SOURCE_ROOT", repo)
     report: dict = uat_artifact
     if case == "standalone":
         report = _seal_uat(_uat_payload("standalone"))
@@ -1847,32 +1936,38 @@ def test_run_cli_all_phase_authorizes_only_a_registered_product_run(
     elif case == "bare":
         report = _uat_payload()
     if case != "pending":
-        registered = {
-            "unbound": None,
-            "other_digest": {"normalized_artifact_sha256": "0" * 64},
-            "bare": uat_artifact,
-        }.get(case, report)
-        _commit_governed_records(repo, uat_artifact=registered)
-    canonical_infra = repo / "infra" / "assisted-listing-intake"
-    monkeypatch.setattr(
-        release_run, "load_release_config", lambda infra_dir=None: load_release_config(infra_dir or canonical_infra)
-    )
-    rc = release_run.main(
-        ["--phase", "all",
-         "--uat-report", str(_write_json(tmp_path / "report.json", report)),
-         "--output-dir", str(tmp_path / "out"), "--work-dir", str(tmp_path / "work")]
-    )
+        governed.record(
+            {"unbound": None, "other_digest": {"normalized_artifact_sha256": "0" * 64}, "bare": uat_artifact}.get(
+                case, report
+            )
+        )
+        governed.commit()
+        governed.approve()
+    out_dir = tmp_path / "out"
+    rc = _cli("all", out_dir, "--uat-report", str(_write_json(tmp_path / "report.json", report)))
     summary = json.loads(capsys.readouterr().out)
-    cutover = json.loads((tmp_path / "out/cutover.json").read_text(encoding="utf-8"))
-    uat_ok = case not in ("skipped", "bare")
-    assert rc == (0 if uat_ok else 1)
-    assert summary["phase_status"]["uat"] is uat_ok
+    cutover = json.loads((out_dir / "cutover.json").read_text(encoding="utf-8"))
+    assert summary["phase_status"]["uat"] is (case not in ("skipped", "bare"))
     assert summary["cutover_authorized"] is (case == "bound")
     assert summary["cutover_blocked"] is (case != "bound")
+    # Pending gates are a correct block. A register that claims the live run is
+    # complete while this evidence says otherwise is drift.
+    assert rc == (0 if case in ("pending", "bound") else 1)
+    assert cutover["production_flags_disabled"] is True
     if case in ("unbound", "other_digest"):
-        assert "not recorded in the governed register" in str(cutover["blocked_reasons"])
+        assert "not recorded in the governed register" in str(cutover["evidence_contradictions"])
     elif case == "standalone":
-        assert "full product packet" in str(cutover["blocked_reasons"])
+        assert "full product packet" in str(cutover["evidence_contradictions"])
+    elif case == "bound":
+        source = cutover["governance_source"]
+        assert source["commit"] == _git(governed.root, "rev-parse", "HEAD")
+        assert source["file_sha256"] == {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in governed.infra.iterdir()
+            if path.name in drills.UAT_GOVERNED_FILES
+        }
+        assert (source["drift"], source["unverified"]) == ([], [])
+    elif case == "pending":
+        assert cutover["evidence_contradictions"] == [] and cutover["governance_source"] is None
 
 
 @pytest.mark.parametrize(
@@ -1971,77 +2066,226 @@ def test_uat_rejects_missing_failed_or_tampered_native_verification(
     assert summary_all["cutover_authorized"] is False, case
 
 
+def _drop_identity(record: dict, group: str, field: str) -> None:
+    for row in record[group]:
+        del row[field]
+
+
+def _other_case(record: dict, group: str) -> None:
+    record[group][0]["intake_id"] = "00000000-0000-0000-0000-0000000000ff"
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="product_e2e_receipt.validate_native_verification accepts any non-empty subset of row keys "
+    "and compares no ids across rows; that shared owner must refuse these, not a second rule here",
+)
 @pytest.mark.parametrize(
-    "case,expected",
+    "change",
     [
-        ("alternate_infra_dir", "alternate --infra-dir"),
-        ("uncommitted_live_yaml", "uncommitted governance files"),
-        ("uncommitted_authority_yaml", "uncommitted governance files"),
-        ("target_before_uat", "completed_at"),
-        ("recorded_before_uat", "recorded_at"),
-        ("canary_before_uat", "canary unit 3 completed_at precedes"),
-        ("authority_before_evidence", "Release authority"),
-        ("local_file_uri", "governed external URI"),
-        ("relative_path_ref", "governed external URI"),
+        pytest.param(lambda r: _drop_identity(r, "new_url_manual_admissions", "intake_id"), id="url_manual_without_intake"),
+        pytest.param(lambda r: _drop_identity(r, "new_url_manual_admissions", "job_id"), id="url_manual_without_job"),
+        pytest.param(lambda r: _drop_identity(r, "pure_manual_admissions", "intake_id"), id="pure_manual_without_intake"),
+        pytest.param(lambda r: _drop_identity(r, "new_url_parser_admissions", "intake_id"), id="parser_without_intake"),
+        pytest.param(lambda r: _drop_identity(r, "new_url_parser_admissions", "parser_run_id"), id="parser_without_run"),
+        pytest.param(lambda r: _drop_identity(r, "new_url_matches", "intake_id"), id="match_without_intake"),
+        pytest.param(lambda r: _drop_identity(r, "new_url_matches", "match_case_id"), id="match_without_case"),
+        pytest.param(lambda r: _drop_identity(r, "new_url_matches", "outcome"), id="match_without_outcome"),
+        pytest.param(lambda r: _other_case(r, "new_url_manual_admissions"), id="url_manual_from_two_cases"),
+        pytest.param(lambda r: _other_case(r, "pure_manual_admissions"), id="pure_manual_from_two_cases"),
+        pytest.param(lambda r: _other_case(r, "new_url_parser_admissions"), id="parser_of_another_case"),
+        pytest.param(lambda r: _other_case(r, "new_url_matches"), id="match_of_another_case"),
+        pytest.param(lambda r: r.update(confirmed_intake_id=_MANUAL_INTAKE), id="confirmed_another_case"),
     ],
 )
-def test_cutover_rejects_alternate_infra_uncommitted_yaml_bad_chronology_and_local_ref(
-    tmp_path: Path, uat_source: Path, uat_artifact: dict, passing_shadow: dict, passing_uat: dict,
-    monkeypatch, case: str, expected: str
+def test_run_cli_uat_refuses_native_rows_without_one_case_identity(
+    tmp_path: Path, uat_source: Path, change: Any
+) -> None:
+    """Open gap: each record below still passes the formal UAT command."""
+    record = _native_verification(source_identity(uat_source))
+    change(record)
+    report = _write_json(tmp_path / "report.json", _seal_uat(_uat_payload(), native_verification=record))
+    assert _cli("uat", tmp_path / "out", "--uat-report", str(report)) == 1
+
+
+@pytest.mark.parametrize("runner_rc", [0, 2])
+def test_runbook_uat_block_only_consumes_the_report_of_a_runner_that_passed(tmp_path: Path, runner_rc: int) -> None:
+    """Run the documented commands with stand-ins for the runner, uv and docker."""
+    runbook = (REPO_ROOT / "docs/runbooks/assisted-listing-intake-release.md").read_text(encoding="utf-8")
+    block = next(b for b in runbook.split("```bash")[1:] if "run_product_e2e.sh" in b.split("```")[0]).split("```")[0]
+    commands = textwrap.dedent(block).split("# Exit 0 needs", 1)[1].split("\n", 1)[1]
+    calls = tmp_path / "calls"
+    for name, body in {
+        "delivery_toolchain/e2e/run_product_e2e.sh": f"exit {runner_rc}",
+        "bin/uv": f'echo "uv $*" >> "{calls}"',
+        "bin/docker": f'echo "docker $*" >> "{calls}"',
+    }.items():
+        tool = tmp_path / name
+        tool.parent.mkdir(parents=True, exist_ok=True)
+        tool.write_text(f"#!/bin/sh\n{body}\n")
+        tool.chmod(0o755)
+    # An earlier green packet of the same commit is still on disk.
+    _write_json(tmp_path / "docs/evidence/e2e/raw_playwright_results.json", {"stale": True})
+    proc = subprocess.run(
+        ["bash", "-c", commands], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env={**os.environ, "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"},
+    )
+    made = calls.read_text(encoding="utf-8").splitlines()
+    assert made[-1] == "docker rm -f intake-uat-postgis"
+    assert ["--phase uat" in call for call in made[:-1]] == ([True] if runner_rc == 0 else [])
+    assert proc.returncode == (0 if runner_rc == 0 else 1), proc.stderr
+
+
+def _set_uat_ref(change: Any):
+    def edit(record: dict) -> None:
+        target = next(t for t in record["targets"] if t["target"] == drills.UAT_REGISTER_TARGET)
+        target["evidence_ref"] = change(*target["evidence_ref"].split("#"))
+    return lambda repo: repo.edit("live_runtime_evidence.yaml", edit)
+
+
+def _set_live(field: str, value: str, unit: int | None = None):
+    def edit(record: dict) -> None:
+        node = record if unit is None else next(u for u in record["canary_units"] if u["unit"] == unit)
+        node[field] = value
+    return lambda repo: repo.edit("live_runtime_evidence.yaml", edit)
+
+
+def _set_target_time(value: str):
+    return lambda repo: repo.edit(
+        "live_runtime_evidence.yaml", lambda r: [t.__setitem__("completed_at", value) for t in r["targets"]]
+    )
+
+
+def _drop_units(*numbers: int):
+    return lambda repo: repo.edit(
+        "live_runtime_evidence.yaml",
+        lambda r: r.__setitem__("canary_units", [u for u in r["canary_units"] if u["unit"] not in numbers]),
+    )
+
+
+def _set_approval(owner: str, **fields: Any):
+    return lambda repo: repo.edit(
+        "release_authority.yaml", lambda r: next(g for g in r["gates"] if g["owner"] == owner).update(fields)
+    )
+
+
+@pytest.mark.parametrize(
+    "case,change,expected,drift",
+    [
+        # Approved records whose content is wrong.
+        ("target_before_uat", _set_target_time("2026-12-28T10:29:00Z"), "at or after uat ended_at", True),
+        ("recorded_before_target", _set_live("recorded_at", "2026-12-28T10:59:00Z"), "recorded_at precedes", True),
+        ("future_record", _set_live("recorded_at", "9999-12-31T23:59:59Z"), "in the future", True),
+        ("calendar_edge", _set_live("recorded_at", "0001-01-01T00:00:00+14:00"), "timezone-aware", True),
+        ("future_approval", _set_approval("QA", approved_at="9999-01-01T00:00:00Z"), "in the future", True),
+        ("local_file_uri", _set_uat_ref(lambda uri, digest: f"file:///tmp/uat.json#{digest}"), "governed external URI", True),
+        ("relative_path", _set_uat_ref(lambda uri, digest: f"docs/uat.json#{digest}"), "governed external URI", True),
+        ("no_host", _set_uat_ref(lambda uri, digest: f"https:///uat.json#{digest}"), "governed external URI", True),
+        ("no_bucket", _set_uat_ref(lambda uri, digest: f"gs:///uat.json#{digest}"), "governed external URI", True),
+        ("no_object", _set_uat_ref(lambda uri, digest: f"gs://odp-release-evidence/#{digest}"), "governed external URI", True),
+        ("detached_digest", _set_uat_ref(lambda uri, digest: f"{uri} {digest}"), "governed external URI", True),
+        ("two_objects", _set_uat_ref(lambda uri, digest: f"gs://b-1/x.json,{uri}#{digest}"), "cannot be read", False),
+        ("object_missing", _set_uat_ref(lambda uri, digest: f"{uri}.old#{digest}"), "cannot be read", False),
+        ("object_differs", lambda repo: repo.objects.__setitem__(_UAT_OBJECT, b'{"payload": {}}'), "does not hold", True),
+        ("object_not_json", lambda repo: repo.objects.__setitem__(_UAT_OBJECT, b"<html>login</html>"), "does not hold", True),
+        # canary_plan order.
+        ("unit3_before_record", _set_live("completed_at", "2026-12-28T11:14:00Z", 3), "unit 3 completed_at must be after", True),
+        ("unit3_with_record", _set_live("completed_at", "2026-12-28T11:15:00Z", 3), "unit 3 completed_at must be after", True),
+        ("unit5_with_unit4", _set_live("completed_at", "2026-12-28T11:34:00Z", 5), "unit 5 completed_at must be after", True),
+        ("unit7_future", _set_live("completed_at", "2199-01-01T00:00:00Z", 7), "in the future", True),
+        ("unit4_skipped", _drop_units(4), "unit 4 has no recorded pass", True),
+        ("unit3_unapproved", _set_approval("Security", status="pending"), "recorded without §12 approval", True),
+        # Pending: nothing recorded is wrong, the ladder or the last approval is not done.
+        ("units_6_7_open", _drop_units(6, 7), "canary register incomplete", False),
+        ("privacy_open", lambda repo: (_drop_units(4, 5, 6, 7)(repo), _set_approval("Privacy", status="pending")(repo)),
+         "approvals pending", False),
+        ("final_approval_open", _set_approval("Release authority", approved_at="2026-12-28T11:20:00Z"),
+         "'Release authority' approved_at", False),
+    ],
+)
+def test_run_cli_all_separates_contradictory_claims_from_pending_gates(
+    governed: _GovernedRepo, uat_artifact: dict, tmp_path: Path, capsys,
+    case: str, change: Any, expected: str, drift: bool,
+) -> None:
+    """Every production flag stays off here; that must not turn a contradiction green."""
+    governed.record(uat_artifact)
+    change(governed)
+    if _git(governed.root, "status", "--porcelain"):
+        governed.commit()
+    governed.approve()
+    out_dir = tmp_path / "out"
+    _write_json(out_dir / "cutover.json", {"passed": True, "cutover_authorized": True, "stale_marker": "old"})
+    rc = _cli("all", out_dir, "--uat-report", str(_write_json(tmp_path / "report.json", uat_artifact)))
+    summary = json.loads(capsys.readouterr().out)
+    cutover = json.loads((out_dir / "cutover.json").read_text(encoding="utf-8"))
+    assert "stale_marker" not in cutover
+    assert summary["cutover_authorized"] is False
+    assert expected in str(cutover["blocked_reasons"]), cutover["blocked_reasons"]
+    assert (expected in str(cutover["evidence_contradictions"])) is drift
+    assert rc == (1 if drift else 0), (summary["failed_phases"], cutover["blocked_reasons"])
+    assert summary["phase_status"]["uat"] is True
+    assert cutover["production_flags_disabled"] is True
+
+
+@pytest.mark.parametrize(
+    "case,expected,drift",
+    [
+        ("local_commit_only", "differs from the approved source", True),
+        ("uncommitted", "on disk differs from the approved source", True),
+        ("swapped_before_check", "used by this run differs", True),
+        ("swapped_after_load", "on disk differs from the approved source", True),
+        ("approval_withdrawn", "differs from the approved source", True),
+        ("approved_source_invalid", "approved governance source is invalid", True),
+        ("untested_commit", "is not part of the approved source", True),
+        ("remote_unavailable", "is unavailable", False),
+        ("branch_missing", "is unavailable", False),
+        ("redirected_remote", "redirects the approved repository URL", False),
+        ("alternate_infra_dir", "alternate --infra-dir", False),
+        ("approved", None, False),
+    ],
+)
+def test_cutover_binds_the_data_it_used_to_the_approved_source(
+    governed: _GovernedRepo, uat_artifact: dict, passing_shadow: dict, passing_uat: dict,
+    tmp_path: Path, monkeypatch, case: str, expected: str | None, drift: bool,
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
-    repo = _clone_governed_repo(uat_source, tmp_path / "repo")
-    monkeypatch.setattr(drills, "UAT_SOURCE_ROOT", repo)
-    digest = uat_artifact["normalized_artifact_sha256"]
-
+    pending = {path.name: path.read_bytes() for path in governed.infra.iterdir()}
+    governed.record(uat_artifact)
+    recorded = {path.name: path.read_bytes() for path in governed.infra.iterdir()}
+    if case != "uncommitted":
+        governed.commit()
+    if case not in ("local_commit_only", "uncommitted", "swapped_before_check"):
+        governed.approve()
     if case == "alternate_infra_dir":
-        alt_infra = tmp_path / "alt-infra"
-        shutil.copytree(repo / "infra" / "assisted-listing-intake", alt_infra)
-        _approve_all_authority(alt_infra)
-        auth_path = alt_infra / "release_authority.yaml"
-        reg = yaml.safe_load(auth_path.read_text())
-        for g in reg["gates"]:
-            g["approved_at"] = "2026-12-28T12:00:00Z"
-        auth_path.write_text(yaml.safe_dump(reg))
-        _record_live_evidence(
-            alt_infra,
-            canary_units=[{**_live_unit(u), "completed_at": "2026-12-28T11:30:00Z"} for u in (3, 4, 5, 6, 7)],
-            uat_artifact=uat_artifact,
-        )
-        ev_path = alt_infra / "live_runtime_evidence.yaml"
-        ev = yaml.safe_load(ev_path.read_text())
-        ev["recorded_at"] = "2026-12-28T11:15:00Z"
-        for t in ev["targets"]:
-            t["completed_at"] = "2026-12-28T11:00:00Z"
-        ev_path.write_text(yaml.safe_dump(ev))
-        cfg = load_release_config(alt_infra)
-    elif case == "uncommitted_live_yaml":
-        infra = _commit_governed_records(repo, uat_artifact=uat_artifact, commit=False)
-        _git(repo, "add", "infra/assisted-listing-intake/release_authority.yaml")
-        _git(repo, "commit", "-qm", "commit authority only")
-        cfg = load_release_config(infra)
-    elif case == "uncommitted_authority_yaml":
-        infra = _commit_governed_records(repo, uat_artifact=uat_artifact, commit=False)
-        _git(repo, "add", "infra/assisted-listing-intake/live_runtime_evidence.yaml")
-        _git(repo, "commit", "-qm", "commit live only")
-        cfg = load_release_config(infra)
-    else:
-        kwargs: dict[str, Any] = {"uat_artifact": uat_artifact}
-        if case == "target_before_uat":
-            kwargs["target_time"] = "2026-07-22T00:00:00Z"
-        elif case == "recorded_before_uat":
-            kwargs["recorded_time"] = "2026-07-23T00:00:00Z"
-        elif case == "canary_before_uat":
-            kwargs["canary_time"] = "2026-07-22T12:00:00Z"
-        elif case == "authority_before_evidence":
-            kwargs["authority_time"] = "2026-07-23T00:00:00Z"
-        elif case == "local_file_uri":
-            kwargs["evidence_ref_override"] = f"file:///tmp/uat.json#sha256:{digest}"
-        elif case == "relative_path_ref":
-            kwargs["evidence_ref_override"] = f"docs/evidence/e2e/raw_playwright_results.json#sha256:{digest}"
-        infra = _commit_governed_records(repo, **kwargs)
-        cfg = load_release_config(infra)
+        shutil.copytree(governed.infra, tmp_path / "alternate")
+    cfg = load_release_config(tmp_path / "alternate" if case == "alternate_infra_dir" else governed.infra)
+
+    evidence = governed.infra / "live_runtime_evidence.yaml"
+    if case == "swapped_before_check":
+        # The unapproved record was loaded, then the approved bytes were put back.
+        for name, raw in pending.items():
+            (governed.infra / name).write_bytes(raw)
+    elif case == "swapped_after_load":
+        evidence.write_bytes(recorded["live_runtime_evidence.yaml"] + b"# edited\n")
+    elif case in ("approval_withdrawn", "approved_source_invalid"):
+        if case == "approval_withdrawn":
+            _set_approval("Security", status="pending")(governed)
+        else:
+            evidence.write_text("recorded: maybe\n")
+        governed.commit()
+        governed.approve()
+        _git(governed.root, "reset", "-q", "--hard", "HEAD~1")
+    elif case == "untested_commit":
+        passing_uat = copy.deepcopy(passing_uat)
+        tree = _git(governed.root, "rev-parse", "HEAD^{tree}")
+        passing_uat["evidence"]["commit_sha"] = _git(governed.root, "commit-tree", tree, "-m", "unreviewed")
+    elif case == "remote_unavailable":
+        shutil.rmtree(governed.remote)
+    elif case == "branch_missing":
+        _git(governed.remote, "update-ref", "-d", "refs/heads/dev")
+    elif case == "redirected_remote":
+        _git(governed.root, "config", f"url.{tmp_path}/other.insteadOf", str(governed.remote))
 
     prior = _prior_passing(passing_shadow, passing_uat)
     prior["canary"] = drills.run_write_canary(
@@ -2054,9 +2298,30 @@ def test_cutover_rejects_alternate_infra_uncommitted_yaml_bad_chronology_and_loc
         live_evidence_report=check_live_runtime_evidence(cfg),
     )
     result = run_cutover_gate(cfg, tmp_path / "out", prior, fresh_phase_names=set(prior))
-    assert result["cutover_authorized"] is False, (case, result)
-    assert result["cutover_blocked"] is True, case
-    assert expected in str(result["blocked_reasons"]), (case, result["blocked_reasons"])
+    assert result["cutover_authorized"] is (expected is None), result["blocked_reasons"]
+    assert result["cutover_blocked"] is (expected is not None)
+    assert result["passed"] is not drift, result["blocked_reasons"]
+    if expected is not None:
+        assert expected in str(result["evidence_contradictions" if drift else "governance_source_errors"])
+        # The source check is the only thing left that refuses this run.
+        assert len(result["blocked_reasons"]) == len(
+            result["evidence_contradictions"] + result["governance_source_errors"]
+        )
+
+
+def test_governed_object_reader_uses_the_release_identity(tmp_path: Path, monkeypatch) -> None:
+    tool = tmp_path / "bin" / "gcloud"
+    tool.parent.mkdir()
+    tool.write_text('#!/bin/sh\n[ "$1 $2 $3" = "storage cat gs://bucket-1/uat.json" ] || exit 1\nprintf sealed\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}{os.pathsep}{os.environ['PATH']}")
+    assert drills._read_governed_object("gs://bucket-1/uat.json") == b"sealed"
+    with pytest.raises(subprocess.CalledProcessError):
+        drills._read_governed_object("gs://bucket-1/other.json")
+
+
+def _attempt(**fields: Any):
+    return lambda receipt: receipt["case_results"][0]["attempts"][0].update(fields)
 
 
 @pytest.mark.parametrize(
@@ -2067,9 +2332,20 @@ def test_cutover_rejects_alternate_infra_uncommitted_yaml_bad_chronology_and_loc
         ("mode_array", lambda d: d.__setitem__("mode", ["product"])),
         ("digest_array", lambda d: d["evidence"].__setitem__("artifact_sha256", ["bad"])),
         ("attempt_status_object", lambda d: d["case_results"][0]["attempts"][0].__setitem__("status", {"ok": True})),
+        ("attempts_scalar", lambda d: d["case_results"][0].__setitem__("attempts", 1)),
+        ("stats_list", lambda d: d.__setitem__("stats", [])),
+        ("huge_duration", _attempt(duration_ms=1e300)),
+        ("huge_integer_duration", _attempt(duration_ms=10**400)),
+        ("huge_stats_duration", lambda d: d["stats"].__setitem__("duration", 1e300)),
+        ("calendar_end", _attempt(started_at="9999-12-31T23:59:59.999Z")),
+        ("runner_calendar_end", lambda d: d["evidence"].__setitem__("ended_at", "9999-12-31T23:59:59Z")),
+        ("before_runner", _attempt(started_at="2026-12-28T09:59:59.000Z")),
+        ("after_runner", _attempt(started_at="2026-12-28T10:31:00.000Z")),
+        ("outside_stats", _attempt(started_at="2026-12-28T10:29:00.000Z")),
+        ("overlap", _attempt(duration_ms=4002)),
     ],
 )
-def test_run_cli_cutover_overwrites_green_receipt_on_nested_unhashable_types(
+def test_run_cli_cutover_overwrites_green_receipt_on_a_bad_cached_uat(
     tmp_path: Path, passing_shadow: dict, passing_uat: dict, capsys, label: str, mutator: Any
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake import run as release_run
@@ -2305,6 +2581,7 @@ def test_uat_denominator_excludes_wrong_path_and_conflicts(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 _EVIDENCE_BASE = "docs/evidence/completion/ODP-INTAKE-RELEASE-001"
+_UAT_OBJECT = "gs://odp-release-evidence/intake-v1/live/raw_playwright_results.json"
 
 
 def _approve_all_authority(infra: Path) -> None:
@@ -2314,7 +2591,7 @@ def _approve_all_authority(infra: Path) -> None:
     for gate in register["gates"]:
         gate["status"] = "approved"
         gate["approver"] = "release-authority@example.com"
-        gate["approved_at"] = "2026-07-23T00:00:00Z"
+        gate["approved_at"] = "2026-12-28T12:00:00Z"
         gate["evidence_ref"] = f"{_EVIDENCE_BASE}/release-drill-report.json"
     authority_path.write_text(yaml.safe_dump(register))
 
@@ -2327,15 +2604,15 @@ def _record_live_evidence(
     record = yaml.safe_load(path.read_text())
     record["recorded"] = True
     record["recorded_by"] = "release-authority@example.com"
-    record["recorded_at"] = "2026-07-23T00:00:00Z"
+    record["recorded_at"] = "2026-12-28T11:15:00Z"
     record["evidence_ref"] = "gs://odp-release-evidence/intake-v1/live/"
     record["error_budget_intact"] = error_budget
     for target in record["targets"]:
         target["status"] = "completed"
-        target["completed_at"] = "2026-07-22T00:00:00Z"
+        target["completed_at"] = "2026-12-28T11:00:00Z"
         target["evidence_ref"] = f"gs://odp-release-evidence/intake-v1/live/{target['target']}.json"
         if uat_artifact and target["target"] == "live_staging_e2e_gcs_cloud_tasks_pubsub":
-            target["evidence_ref"] += f"#sha256:{uat_artifact['normalized_artifact_sha256']}"
+            target["evidence_ref"] = f"{_UAT_OBJECT}#sha256:{uat_artifact['normalized_artifact_sha256']}"
     record["canary_units"] = canary_units or []
     path.write_text(yaml.safe_dump(record))
 
@@ -2344,7 +2621,7 @@ def _live_unit(unit: int, passed: bool = True) -> dict:
     return {
         "unit": unit,
         "passed": passed,
-        "completed_at": "2026-07-22T12:00:00Z",
+        "completed_at": f"2026-12-28T11:{30 + unit}:00Z",
         "evidence_ref": f"gs://odp-release-evidence/intake-v1/live/canary-unit-{unit}.json",
     }
 
@@ -2598,15 +2875,15 @@ def test_cutover_blocked_without_live_evidence_even_when_approved(
 
 
 def test_cutover_authorized_when_approvals_and_live_evidence_recorded(
-    uat_source: Path, passing_shadow: dict, passing_uat: dict, uat_artifact: dict, tmp_path: Path, monkeypatch
+    governed: _GovernedRepo, passing_shadow: dict, passing_uat: dict, uat_artifact: dict, tmp_path: Path
 ) -> None:
-    """Cutover unblocks only after committed approvals, valid chronology and the full live ladder."""
+    """Cutover unblocks only after approved records, valid chronology and the full live ladder."""
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
-    repo = _clone_governed_repo(uat_source, tmp_path / "repo")
-    monkeypatch.setattr(drills, "UAT_SOURCE_ROOT", repo)
-    canonical_infra = _commit_governed_records(repo, uat_artifact=uat_artifact)
-    cfg = load_release_config(canonical_infra)
+    governed.record(uat_artifact)
+    governed.commit()
+    governed.approve()
+    cfg = load_release_config(governed.infra)
     prior = _prior_passing(passing_shadow, passing_uat)
     prior["canary"] = drills.run_write_canary(
         cfg,
@@ -2660,12 +2937,12 @@ def test_cutover_rejects_forged_cached_canary_summary(
 
 
 def test_cutover_blocks_until_all_live_canary_results_are_recorded(
-    infra_copy: Path, passing_shadow: dict, passing_uat: dict, tmp_path: Path
+    infra_copy: Path, passing_shadow: dict, passing_uat: dict, uat_artifact: dict, tmp_path: Path
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
     _approve_all_authority(infra_copy)
-    _record_live_evidence(infra_copy)
+    _record_live_evidence(infra_copy, uat_artifact=uat_artifact)
     cfg = load_release_config(infra_copy)
     canary = drills.run_write_canary(
         cfg,
