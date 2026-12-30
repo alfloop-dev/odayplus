@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -30,6 +31,7 @@ from delivery_toolchain.e2e.check_chromium_prerequisites import (
     check_chromium_prerequisites,
     main,
 )
+from delivery_toolchain.e2e.product_e2e_receipt import PRODUCT_RUNNER_STAGES
 from tests.support.intake_score_synthetic import (
     _wait_for_browser_or_worker_failure,
     write_native_verification_result,
@@ -396,9 +398,24 @@ if plan["result"] is not None:
 sys.exit(plan["native"])
 """
 _RECORDER_STAND_IN = """
-import os
+import json, os, sys
 from pathlib import Path
 Path(os.environ["RECORDER_SAW"]).write_text(Path(os.environ["ODP_E2E_NATIVE_VERIFICATION_FILE"]).read_text())
+sys.exit(json.loads(Path(os.environ["PLAN_FILE"]).read_text())["recorder"])
+"""
+_PYTEST_STAND_IN = """
+import json, os, signal, sys
+from pathlib import Path
+code = json.loads(Path(os.environ["PLAN_FILE"]).read_text())["pytest"]
+if code == "interrupted":
+    os.kill(int(os.environ["ODP_RUNNER_PID"]), signal.SIGTERM)
+    sys.exit(0)
+sys.exit(code)
+"""
+_GENERATOR_STAND_IN = """
+import json, sys
+from pathlib import Path
+Path("docs/evidence/e2e/PRODUCT_E2E_EXECUTION_RECEIPT.json").write_text(json.dumps(sys.argv[1:]))
 """
 
 
@@ -408,8 +425,14 @@ def run_original_runner(tmp_path: Path):
     scripts = checkout / "delivery_toolchain" / "e2e"
     scripts.mkdir(parents=True)
     shutil.copy2(RUNNER_SCRIPT, scripts / "run_product_e2e.sh")
-    for name in ("seed_product_e2e_data", "check_chromium_prerequisites", "run_python_e2e_tests", "generate_product_e2e_receipt"):
+    for name in ("seed_product_e2e_data", "check_chromium_prerequisites"):
         (scripts / f"{name}.py").write_text("")
+    (scripts / "run_python_e2e_tests.py").write_text(_PYTEST_STAND_IN)
+    (scripts / "generate_product_e2e_receipt.py").write_text(_GENERATOR_STAND_IN)
+    # The checked-in receipt of an earlier green run.
+    receipt = checkout / "docs" / "evidence" / "e2e" / "PRODUCT_E2E_EXECUTION_RECEIPT.json"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text('{"status": "passed"}')
     (scripts / "record_playwright_results.py").write_text(_RECORDER_STAND_IN)
     (tmp_path / "native.py").write_text(_NATIVE_STAND_IN)
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null"]
@@ -433,16 +456,16 @@ def run_original_runner(tmp_path: Path):
     (diagnostics / "native-verification.json").write_text(json.dumps(stale))
     (diagnostics / "native-worker-failure.json").write_text('{"first_failure": {"kind": "stale"}}')
 
-    def run(*, native=0, playwright=0, result=None, worker_failure=None, docker=0):
-        (tmp_path / "plan.json").write_text(json.dumps(
-            {"native": native, "playwright": playwright, "result": result, "worker_failure": worker_failure}))
+    def run(*, native=0, playwright=0, recorder=0, pytest=0, result=None, worker_failure=None, docker=0):
+        (tmp_path / "plan.json").write_text(json.dumps({"native": native, "playwright": playwright, "recorder": recorder,
+            "pytest": pytest, "result": result, "worker_failure": worker_failure}))
         saw = tmp_path / "recorder-saw.json"
         completed = subprocess.run(["bash", str(scripts / "run_product_e2e.sh")], cwd=checkout, capture_output=True, text=True,
             timeout=60, env={
                 "PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path),
                 "BASH_FUNC_docker%%": '() { [[ " $* " != *" up "* ]] || return "$DOCKER_UP"; }',
                 "BASH_FUNC_npx%%": "() { echo 'Version 1.61.1'; }",
-                "BASH_FUNC_uv%%": '() { if [[ "$4" == -m ]]; then python3 "$NATIVE_STAND_IN"; else python3 "${@:4}"; fi; }',
+                "BASH_FUNC_uv%%": '() { export ODP_RUNNER_PID=$$; if [[ "$4" == -m ]]; then python3 "$NATIVE_STAND_IN"; else python3 "${@:4}"; fi; }',
                 "DOCKER_UP": str(docker), "NATIVE_STAND_IN": str(tmp_path / "native.py"),
                 "PLAN_FILE": str(tmp_path / "plan.json"), "RECORDER_SAW": str(saw),
                 "INTAKE_TEST_DATABASE_URL": "postgresql://unused.invalid/none",
@@ -505,3 +528,32 @@ def test_runner_startup_failure_leaves_no_earlier_native_outcome(run_original_ru
     assert completed.returncode == 7
     assert not saw.exists() and not handoff.exists()
     assert not (handoff.parent / "native-worker-failure.json").exists()
+
+
+def _recorded_completion(handoff: Path) -> dict:
+    receipt = handoff.parents[1] / "checkout" / "docs" / "evidence" / "e2e" / "PRODUCT_E2E_EXECUTION_RECEIPT.json"
+    arguments = json.loads(receipt.read_text())
+    assert arguments[::2] == ["--run-id", "--started-at", *["--stage"] * len(PRODUCT_RUNNER_STAGES)]
+    return {"run_id": arguments[1], "started_at": arguments[3],
+        "stages": dict(value.split("=") for value in arguments[5::2])}
+
+
+@pytest.mark.parametrize("failed", [{}, {"pytest": 5}, {"recorder": 3}, {"native": 1}, {"playwright": 1}])
+def test_runner_writes_the_receipt_last_with_every_stage_exit(run_original_runner, tmp_path: Path, failed) -> None:
+    before = datetime.now(UTC).replace(microsecond=0)
+    completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"), **failed)
+    assert (completed.returncode == 0) is (not failed), completed.stderr
+    completion = _recorded_completion(handoff)
+    assert completion["run_id"] == json.loads(handoff.read_text())["run_id"]
+    assert before <= datetime.fromisoformat(completion["started_at"]) <= datetime.now(UTC)
+    handed_over = "1" if failed.keys() & {"native", "playwright"} else "0"
+    assert completion["stages"] == {**dict.fromkeys(PRODUCT_RUNNER_STAGES, "0"), "native_handoff": handed_over,
+        **{stage: str(code) for stage, code in failed.items()}}
+
+
+@pytest.mark.parametrize("stopped", [{"docker": 7}, {"pytest": "interrupted"}])
+def test_runner_that_stops_early_leaves_no_receipt(run_original_runner, tmp_path: Path, stopped) -> None:
+    completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"), **stopped)
+    assert completed.returncode != 0
+    evidence = handoff.parents[1] / "checkout" / "docs" / "evidence" / "e2e"
+    assert evidence.is_dir() and not (evidence / "PRODUCT_E2E_EXECUTION_RECEIPT.json").exists()
