@@ -1565,8 +1565,7 @@ store_source AS MATERIALIZED (
             coalesce(identity_source.source_snapshot_ids, ARRAY[]::uuid[])
         ) + 1 AS identity_snapshot_count,
         identity_source.identity_relation_count,
-        identity_source.lineage_complete,
-        identity_source.transaction_lineage_complete
+        identity_source.lineage_complete
     FROM core.stores AS store
     LEFT JOIN LATERAL (
         SELECT
@@ -1581,19 +1580,7 @@ store_source AS MATERIALIZED (
                     ingestion.status = 'SUCCEEDED'
                     AND ingestion.finished_at IS NOT NULL
                 )
-            ) AS lineage_complete,
-            -- The store's half of the lineage proof of its transactions. It is
-            -- the same for each of them, so it is read once per store. NULL
-            -- when the store has no lineage.
-            bool_and(
-                (ingestion.status = 'SUCCEEDED'
-                 AND ingestion.finished_at IS NOT NULL)
-                OR (ingestion.source_kind = 'orders'
-                    AND ingestion.status <> 'SUCCEEDED'
-                    AND ingestion.run_id IN (
-                        SELECT run_id FROM model_ready.order_run_settlements
-                    ))
-            ) AS transaction_lineage_complete
+            ) AS lineage_complete
         FROM data_plane.canonical_lineage AS lineage
         INNER JOIN data_plane.ingestion_runs AS ingestion
             ON ingestion.run_id = lineage.run_id
@@ -1625,7 +1612,7 @@ transaction_source AS MATERIALIZED (
             geography.valid_from
         ) AS source_available_at
     FROM core.transactions AS txn
-    INNER JOIN store_source AS store
+    INNER JOIN core.stores AS store
         ON store.store_id = txn.store_id
     INNER JOIN data_plane.transaction_authority AS authority
         ON authority.transaction_id = txn.transaction_id
@@ -1650,10 +1637,11 @@ transaction_source AS MATERIALIZED (
             array_agg(
                 DISTINCT lineage.source_snapshot_id
                 ORDER BY lineage.source_snapshot_id
+            ) FILTER (
+                WHERE lineage.canonical_table = 'core.transactions'
             ) AS txn_snapshot_ids,
             (
-                count(*) > 0
-                AND coalesce(store.transaction_lineage_complete, FALSE)
+                count(DISTINCT lineage.canonical_table) = 2
                 AND bool_and(
                     (
                         (ingestion.status = 'SUCCEEDED'
@@ -1666,9 +1654,14 @@ transaction_source AS MATERIALIZED (
                                 SELECT run_id FROM model_ready.order_run_settlements
                             ))
                     )
-                    AND lineage.projected_at >= txn.observation_time
-                    AND txn.observation_time >= txn.event_time
-                    AND txn.ingested_at >= txn.observation_time
+                    AND (
+                        lineage.canonical_table <> 'core.transactions'
+                        OR (
+                            lineage.projected_at >= txn.observation_time
+                            AND txn.observation_time >= txn.event_time
+                            AND txn.ingested_at >= txn.observation_time
+                        )
+                    )
                 )
                 AND geography_run.status = 'SUCCEEDED'
                 AND geography_run.finished_at IS NOT NULL
@@ -1677,8 +1670,17 @@ transaction_source AS MATERIALIZED (
         INNER JOIN data_plane.ingestion_runs AS ingestion
             ON ingestion.run_id = lineage.run_id
         WHERE lineage.tenant_id = store.tenant_id
-          AND lineage.canonical_table = 'core.transactions'
-          AND lineage.canonical_id = txn.transaction_id
+          AND (
+                (
+                    lineage.canonical_table = 'core.transactions'
+                    AND lineage.canonical_id = txn.transaction_id
+                )
+                OR
+                (
+                    lineage.canonical_table = 'core.stores'
+                    AND lineage.canonical_id = store.store_id
+                )
+          )
     ) AS source ON TRUE
     WHERE txn.transaction_status = 'succeeded'
       AND txn.currency = 'TWD'
