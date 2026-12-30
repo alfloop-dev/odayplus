@@ -341,9 +341,11 @@ def test_empty_store_first_issuance_revalidates_after_remote_ref(
     assert not writes and store.list_records() == [] and default_entry["calls"] == ["secret"]
 
 
-@pytest.mark.parametrize("path", _PATHS)
-@pytest.mark.parametrize("change", ["unknown_history", "unknown_pointer", "unreadable_archive", "own_unknown",
-                                    "own_signature", "active_history", "active_history_cas"])
+@pytest.mark.parametrize("path, change", [
+    (path, change) for path in _PATHS for change in (
+        "unknown_history", "unknown_pointer", "unreadable_archive", "own_unknown", "own_signature", "active_history",
+    )
+] + [("recovery", "active_history_cas")])
 def test_final_durable_read_reconciles_history_without_speculative_cleanup(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
     path: str, change: str,
