@@ -21,8 +21,8 @@ def _view_body(sql: str, relation: str, next_marker: str) -> str:
 def _assert_geographic_order_days_are_shared(sql: str, body: str) -> None:
     """Geographic views read order days from one shared EOF-proven relation."""
     assert "FROM model_ready.geographic_order_utc_days AS day" in body
-    assert "FROM data_plane.ingestion_runs AS ingestion" not in body.split(
-        "authoritative_order_days AS (", 1
+    assert "FROM data_plane.ingestion_runs AS ingestion" not in re.split(
+        r"authoritative_order_days AS (?:MATERIALIZED )?\(", body, maxsplit=1
     )[1].split("),", 1)[0]
     shared = _view_body(
         sql,
@@ -337,7 +337,11 @@ def test_heatzone_sql_has_forward_cell_label_and_no_feature_leakage() -> None:
     _assert_source_time_point_in_time(body)
     # HeatZone already lags its prior window by a day, so it keeps strict
     # before-origin comparisons on the same source-time availability.
-    assert "max(geography.valid_from) AS identity_available_at" in body
+    opened_stores = body.split("opened_store_day AS MATERIALIZED (", 1)[1]
+    opened_stores = opened_stores.split("cell_origin AS MATERIALIZED (", 1)[0]
+    assert "        geography.valid_from,\n" in opened_stores
+    assert "FROM opened_store_day AS opened" in body
+    assert "max(opened.valid_from) AS identity_available_at" in body
     assert "day.partition_date::timestamp AT TIME ZONE 'UTC'\n                AS feature_cutoff_time" in body
     assert "AND geography.valid_from < origin.feature_cutoff_time" in body
     assert "facts.prior_available_at < facts.feature_cutoff_time" in body
