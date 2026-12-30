@@ -3009,6 +3009,70 @@ def test_malformed_registry_aliases_block_bound_restricted_profiles(
     assert _bound_profile_blockers(profile, payload) == expected
 
 
+def _unreadable_version(shape: str, model: str) -> Any:
+    """A production-aliased version of a disabled model that hides its identity."""
+    item = _registry_item_from_model_version(model)
+    item["aliases"] = ["production"]
+    if shape == "wrapped-in-list":
+        return [item]
+    if shape == "plain-text":
+        return json.dumps(item)
+    if shape == "null":
+        return None
+    if shape == "missing-name":
+        item.pop("model_name")
+        return item
+    item["model_name"] = {
+        "null-name": None, "empty-name": "", "blank-name": " ", "number-name": 7,
+        "list-name": [model], "object-name": {"name": model},
+    }[shape]
+    return item
+
+
+@pytest.mark.parametrize("profile", ["full", "dev-admin", "core-ops"])
+@pytest.mark.parametrize("model", DISABLED_MODELS)
+@pytest.mark.parametrize("shape", [
+    "wrapped-in-list", "plain-text", "null", "missing-name", "null-name", "empty-name",
+    "blank-name", "number-name", "list-name", "object-name",
+])
+def test_a_version_that_hides_its_model_blocks_a_bound_release(
+    profile: str, model: str, shape: str,
+) -> None:
+    from product_ops.deployment import staging_lifecycle
+
+    payload = base.models_payload()
+    payload["items"].append(_unreadable_version(shape, model))
+    payload["count"] = len(payload["items"])
+
+    assert _bound_profile_blockers(profile, payload) == {"models:registry": "mlflow"}
+    if profile in {"full", "core-ops"}:
+        checks = staging_lifecycle.staging_model_gate_checks(
+            bound_readiness(profile),
+            registry_status=200,
+            registry_payload=payload,
+            expected_profile=profile,
+        )
+        assert {check.name: check.dependency for check in checks if not check.ok} == {
+            "models:registry": "mlflow",
+        }
+
+
+@pytest.mark.parametrize("profile", ["full", "dev-admin", "core-ops"])
+@pytest.mark.parametrize("count", [MISSING, None, 0, 2, -1, True, 1.0, "1", [1], {}], ids=repr)
+def test_a_registry_count_that_differs_from_its_versions_blocks_a_bound_release(
+    profile: str, count: Any,
+) -> None:
+    payload = base.models_payload()
+    assert payload["count"] == len(payload["items"]) == 1
+    assert _bound_profile_blockers(profile, payload) == {}
+    if count is MISSING:
+        payload.pop("count")
+    else:
+        payload["count"] = count
+
+    assert _bound_profile_blockers(profile, payload) == {"models:registry": "mlflow"}
+
+
 @pytest.mark.parametrize("model", DISABLED_MODELS)
 @pytest.mark.parametrize(
     "aliases", [MISSING, None, [None], ["challenger", None], []], ids=repr,

@@ -2064,8 +2064,10 @@ def _check_web_login(
     _check(checks, passed, "auth:web_operator_requires_login", detail, "auth")
 
 
-def _has_string_aliases(item: Mapping[str, Any]) -> bool:
-    """ModelVersion.to_dict always emits aliases as a list of strings."""
+def _names_model_and_aliases(item: Any) -> bool:
+    """ModelVersion.to_dict always emits a model name and a list of string aliases."""
+    if not isinstance(item, Mapping) or not _is_text(item.get("model_name")):
+        return False
     aliases = item.get("aliases")
     return isinstance(aliases, list) and all(isinstance(alias, str) for alias in aliases)
 
@@ -2083,24 +2085,23 @@ def _check_model_lineage(
         )
         return
 
-    items = response.payload.get("items")
-    items = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
-    # ModelVersion.to_dict always emits aliases as a list of strings (possibly
-    # empty). Missing, null, non-list, or non-string entries prove neither the
-    # presence nor the absence of a production alias, so they are refused here.
-    malformed_aliases = sum(not _has_string_aliases(item) for item in items)
+    listed = response.payload.get("items")
+    listed = listed if isinstance(listed, list) else []
+    count = response.payload.get("count")
+    # A version whose model or aliases cannot be read, or one the count says is
+    # not listed, proves neither the presence nor the absence of a production
+    # alias, so the whole listing is refused here. An empty alias list is valid.
+    items = [item for item in listed if _names_model_and_aliases(item)]
+    malformed = len(listed) - len(items)
+    count_matches = type(count) is int and count == len(listed)
     _check(
         checks,
-        bool(items) and not malformed_aliases,
+        bool(items) and not malformed and count_matches,
         "models:registry",
-        f"versions={len(items)} malformedAliases={malformed_aliases}",
+        f"versions={len(listed)} malformedVersions={malformed} countMatches={count_matches}",
         "mlflow",
     )
-    production_aliased = [
-        item
-        for item in items
-        if _has_string_aliases(item) and PRODUCTION_ALIAS in item["aliases"]
-    ]
+    production_aliased = [item for item in items if PRODUCTION_ALIAS in item["aliases"]]
 
     for service, model_name in sorted(REQUIRED_MODEL_BINDINGS.items()):
         if service in GOVERNED_DISABLED_SERVICES:
@@ -2111,7 +2112,7 @@ def _check_model_lineage(
             aliased_gd = [
                 item
                 for item in production_aliased
-                if str(item.get("model_name") or "") == model_name
+                if item["model_name"] == model_name
             ]
             _check(
                 checks,
@@ -2128,7 +2129,7 @@ def _check_model_lineage(
         aliased = [
             item
             for item in production_aliased
-            if str(item.get("model_name") or "") == model_name
+            if item["model_name"] == model_name
         ]
         _check(
             checks,
