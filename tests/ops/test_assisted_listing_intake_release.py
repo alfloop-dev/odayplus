@@ -22,8 +22,11 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -1647,6 +1650,15 @@ def test_uat_requires_the_ninth_case_in_standalone_mode(tmp_path: Path) -> None:
     assert result["unexpected_spec_cases"] == _uat_ids([_UAT_STANDALONE_TITLE])
 
 
+_NOT_STARTED = {
+    "never_started": {"startTime": None, "workerIndex": -1},
+    "no_start_time": {"startTime": None},
+    "bad_start_time": {"startTime": "yesterday"},
+    "no_worker": {"workerIndex": -1},
+    "failed_never_started": {"startTime": None, "workerIndex": -1, "status": "failed"},
+}
+
+
 @pytest.mark.parametrize(
     "case,listed,executed,passed",
     [
@@ -1664,6 +1676,12 @@ def test_uat_requires_the_ninth_case_in_standalone_mode(tmp_path: Path) -> None:
         ("wrong_project", 8, 7, 7),
         ("two_projects", 8, 7, 7),
         ("wrong_lane", 8, 8, 7),
+        # A claimed status without a start or without a worker is no execution.
+        ("never_started", 8, 7, 7),
+        ("no_start_time", 8, 7, 7),
+        ("bad_start_time", 8, 7, 7),
+        ("no_worker", 8, 7, 7),
+        ("failed_never_started", 8, 7, 7),
         ("overlap", 8, 8, 6),
         ("undeclared", 8, 8, 8),
         ("all_skipped", 8, 0, 0),
@@ -1715,6 +1733,13 @@ def test_uat_separates_listed_executed_and_passed_cases(
         specs[0]["tests"].append({**specs[0]["tests"][0], "projectName": "firefox", "projectId": "firefox"})
     elif case == "wrong_lane":
         specs[0]["tests"][0]["results"][0]["parallelIndex"] = 1
+    elif case in _NOT_STARTED:
+        attempt = specs[0]["tests"][0]["results"][0]
+        attempt.update(_NOT_STARTED[case])
+        if case == "failed_never_started":
+            specs[0]["ok"] = False
+            specs[0]["tests"][0]["status"] = "unexpected"
+            stats.update(expected=129, unexpected=1)
     elif case == "overlap":
         specs[0]["tests"][0]["results"][0]["duration"] = 4002
     elif case == "undeclared":
@@ -1807,14 +1832,30 @@ def test_uat_product_packet_must_hold_exactly_the_selected_cases(tmp_path: Path,
         assert f"packet holds unselected cases: {unexpected}" in result["error"]
 
 
-def test_uat_refuses_a_product_packet_whose_selection_cannot_be_listed(
-    uat_artifact: dict, tmp_path: Path, monkeypatch
+def test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_nothing(
+    uat_artifact: dict, tmp_path: Path, monkeypatch, capsys
 ) -> None:
     monkeypatch.setattr(drills, "list_product_playwright_cases", list_product_playwright_cases)
-    result = _run_uat(tmp_path, uat_artifact)  # its checkout has no Playwright
-    assert result["passed"] is False
-    assert "the product case selection of this checkout is unknown: Playwright --list failed" in result["error"]
-    assert len(result["passed_required_cases"]) == 8
+    report = _packet(tmp_path / "report.json", uat_artifact)
+    assert _cli("uat", tmp_path / "out", "--uat-report", str(report)) == 1  # its checkout has no Playwright
+    capsys.readouterr()
+    result = json.loads((tmp_path / "out/uat.json").read_text(encoding="utf-8"))
+    assert result["validation_errors"] == [
+        "the product case selection of this checkout is unknown: Playwright --list failed (CalledProcessError)"
+    ]
+    assert result["packet_selection_unknown"] == "Playwright --list failed (CalledProcessError)"
+    assert result["case_counts"]["packet"] == {"expected": None, "listed": 130, "executed": 130, "passed": 130}
+    assert result["missing_packet_cases"] is result["unexpected_packet_cases"] is None
+    # The intake cases are written down in the gate itself, so they are still compared.
+    assert result["case_counts"]["intake_spec"] == dict.fromkeys(drills.UAT_CASE_COLUMNS, 8)
+    assert len(result["case_results"]) == 8
+
+    # A report that cannot be read was compared with nothing either.
+    assert _cli("uat", tmp_path / "none") == 1
+    capsys.readouterr()
+    result = json.loads((tmp_path / "none/uat.json").read_text(encoding="utf-8"))
+    assert result["case_counts"]["packet"] == {"expected": None, "listed": 0, "executed": 0, "passed": 0}
+    assert result["packet_selection_unknown"] == "no packet was compared with it"
 
 
 def test_uat_requires_a_successful_sealed_run_of_the_current_source(
@@ -1869,6 +1910,58 @@ def test_uat_requires_a_successful_sealed_run_of_the_current_source(
     assert "source is stale" in _run_uat(tmp_path, good)["error"]
 
 
+@pytest.mark.parametrize(
+    "path,text,reason",
+    [
+        (None, None, None),
+        (RAW_PLAYWRIGHT_PATH, "{}", None),
+        ("infra/assisted-listing-intake/release_authority.yaml", "changed: true", None),
+        ("docs/evidence/completion/ODP-INTAKE-RELEASE-001/uat.json", "{}", None),
+        ("product.txt", "v2", "UAT source is stale, intervening_touched_paths holds product changes: ['product.txt']"),
+        ("product.txt", None, "UAT source is stale, working_tree_paths holds product changes: ['product.txt']"),
+        ("infra/assisted-listing-intake/release_authority.yaml", None, "uncommitted governance YAML files are not allowed"),
+        ("rewritten history", None, "tested source is not an ancestor of evidence HEAD"),
+    ],
+)
+def test_run_cli_judges_the_source_of_a_report_and_of_its_cached_receipt_alike(
+    uat_source: Path, uat_artifact: dict, passing_shadow: dict, tmp_path: Path, monkeypatch, capsys,
+    path: str | None, text: str | None, reason: str | None,
+) -> None:
+    """The receipt was built at A. ``text`` is then committed; without it the change stays uncommitted."""
+    root = tmp_path / "source"
+    shutil.copytree(uat_source, root)
+    monkeypatch.setattr(drills, "UAT_SOURCE_ROOT", root)
+    report = _packet(tmp_path / "report.json", uat_artifact)
+    cached = tmp_path / "cached"
+    for name in ("readiness", "migration", "killswitch", "restore", "canary"):
+        _write_json(cached / f"{name}.json", {"passed": True})
+    _write_json(cached / "shadow.json", passing_shadow)
+    assert _cli("uat", cached, "--uat-report", str(report)) == 0
+
+    if path == "rewritten history":
+        _git(root, "commit", "-q", "--amend", "-m", "another commit of the same tree")
+    elif path is not None:
+        _mkparent(root / path).write_text(text or "edited", encoding="utf-8")
+        if text is not None:
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "after the tested source")
+    raw_rc = _cli("uat", tmp_path / "raw", "--uat-report", str(report))
+    cached_rc = _cli("cutover", cached)
+    capsys.readouterr()
+    raw = json.loads((tmp_path / "raw/uat.json").read_text(encoding="utf-8"))
+    cutover = json.loads((cached / "cutover.json").read_text(encoding="utf-8"))
+    assert raw_rc == cached_rc == (0 if reason is None else 1)
+    assert raw["passed"] is cutover["drill_gates"]["uat"] is (reason is None)
+    assert (cutover["cutover_authorized"], cutover["cutover_blocked"]) == (False, True)
+    if reason is None:
+        assert raw["validation_errors"] == cutover["uat_validation_errors"] == []
+    else:
+        assert any(reason in error for error in raw["validation_errors"]), raw["validation_errors"]
+        assert [f"evidence {error}" for error in raw["validation_errors"] if "source" in error or "YAML" in error] == [
+            error for error in cutover["uat_validation_errors"] if "source" in error or "YAML" in error
+        ] != []
+
+
 _BAD_INPUTS = {
     "empty": b"",
     "bad_json": b"{not-json",
@@ -1911,7 +2004,7 @@ def test_run_cli_replaces_a_green_receipt_when_the_report_is_bad(
 
 @pytest.mark.parametrize(
     "case",
-    ["valid", "all_skipped", "wrong_file", "failed", "zero_suites", "zero_specs", "no_projects", "stats"],
+    ["valid", "all_skipped", "never_started", "wrong_file", "failed", "zero_suites", "zero_specs", "no_projects", "stats"],
 )
 def test_run_cli_uat_checks_actual_execution_not_spec_ok(
     tmp_path: Path, capsys, case: str
@@ -1927,6 +2020,10 @@ def test_run_cli_uat_checks_actual_execution_not_spec_ok(
             spec["tests"][0].update(status="skipped", expectedStatus="skipped")
             spec["tests"][0]["results"][0]["status"] = "skipped"
         payload["stats"].update(expected=0, skipped=9)
+    elif case == "never_started":
+        # Every row and the totals say passed; no attempt has a start or a worker.
+        for spec in suite["specs"]:
+            spec["tests"][0]["results"][0].update(_NOT_STARTED[case])
     elif case == "wrong_file":
         for node in [suite, *suite["specs"]]:
             node["file"] = f"unrelated/{_UAT_SPEC_FILE}.backup"
@@ -1960,7 +2057,7 @@ def test_run_cli_uat_checks_actual_execution_not_spec_ok(
     assert saved["denominator"] == 9
     assert bool(saved["validation_errors"]) is not valid
     assert saved["report"] == str(report)
-    if case == "all_skipped":
+    if case in ("all_skipped", "never_started"):
         assert len(saved["listed_required_cases"]) == 9
         assert saved["executed_required_cases"] == saved["passed_required_cases"] == []
     elif case == "wrong_file":
@@ -2090,7 +2187,7 @@ def _formal_conditions(infra: Path | None) -> tuple[str, ...]:
     environment = "independent staging environment evidence is missing"
     if infra is None:
         return (environment, "§12 approvals pending", "no live staging runtime evidence",
-                "production canary register incomplete")
+                "production canary register incomplete", "production canary drill incomplete")
     return (environment, "production canary drill incomplete")
 
 
@@ -2454,6 +2551,204 @@ def test_runbook_uat_block_stops_at_the_first_failure_and_cleans_up(tmp_path: Pa
     assert sum(call.startswith("docker exec") for call in made) <= 60
     if message:
         assert message in proc.stderr
+
+
+# Stands in for pytest in both places the runner calls it: as a program it is the
+# native fixture around the browser, as a module the Python stage.
+_PYTEST_STAND_IN = """
+import json, os, sys, time
+from datetime import UTC, datetime
+from pathlib import Path
+
+__version__ = "9.1.1"
+KEPT = Path(os.environ["STAND_IN_DIR"])
+
+
+def main(arguments, plugins):
+    (KEPT / "python-stage").touch()
+    while (KEPT / "hold").exists():
+        time.sleep(0.05)
+    for node in arguments[1:]:
+        plugins[0].reports[node] = [
+            {"phase": phase, "outcome": "passed", "duration_seconds": 0.1, "longrepr": None}
+            for phase in ("setup", "call", "teardown")
+        ]
+    return 0
+
+
+if __name__ == "__main__":
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    Path(os.environ["PLAYWRIGHT_JSON_OUTPUT_NAME"]).write_text((KEPT / "payload").read_text().replace("@now", now))
+    Path(os.environ["ODP_E2E_PLAYWRIGHT_EXIT_FILE"]).write_text("0\\n")
+    native = (KEPT / "native").read_text()
+    for mark in ("ODP_E2E_RUN_ID", "ODP_E2E_TESTED_SOURCE_SHA", "ODP_E2E_TESTED_TREE_SHA"):
+        native = native.replace("@" + mark, os.environ[mark])
+    Path(os.environ["ODP_NATIVE_VERIFICATION_RESULT_FILE"]).write_text(native)
+"""
+
+
+@pytest.fixture()
+def product_checkout(tmp_path: Path, monkeypatch):
+    """A checkout whose own runner, recorder, generator and validators all run for real.
+
+    Only docker, the npx version call and pytest are replaced, so every byte of the
+    packet that ``--phase uat`` then reads was written by the product runner.
+    """
+    root, kept = tmp_path / "checkout", tmp_path / "stand-ins"
+    shutil.copytree(REPO_ROOT / "delivery_toolchain/e2e", root / "delivery_toolchain/e2e",
+        ignore=shutil.ignore_patterns("__pycache__"))
+    (root / "delivery_toolchain/__init__.py").touch()
+    for name in ("seed_product_e2e_data", "check_chromium_prerequisites"):
+        (root / f"delivery_toolchain/e2e/{name}.py").write_text("")
+    (root / ".gitignore").write_text(".odp_data/\n__pycache__/\n")
+    _write_json(root / RECEIPT_PATH, {"status": "passed", "stale_marker": "old-green"})
+    _git(root, "init", "-q")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "tested source")
+    monkeypatch.setattr(drills, "UAT_SOURCE_ROOT", root)
+
+    payload = _uat_payload()
+    payload["stats"].update(startTime="@now", duration=0)
+    for suite in payload["suites"]:
+        for spec in suite["specs"]:
+            spec["tests"][0]["results"][0].update(startTime="@now", duration=0)
+    _write_json(kept / "payload", payload)
+    native = _native_verification(
+        {"commit_sha": "@ODP_E2E_TESTED_SOURCE_SHA", "tree_sha": "@ODP_E2E_TESTED_TREE_SHA"}, run_id="@ODP_E2E_RUN_ID"
+    )
+    _write_json(kept / "native", {key: native[key] for key in native.keys() - {"native_exit_code", "environment"}})
+    (kept / "pytest.py").write_text(_PYTEST_STAND_IN)
+
+    class Ready(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Ready)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = str(server.server_port)
+
+    def start(**fault: str) -> subprocess.Popen:
+        return subprocess.Popen(
+            ["bash", "delivery_toolchain/e2e/run_product_e2e.sh"], cwd=root, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={
+                "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+                "HOME": str(tmp_path), "TMPDIR": str(tmp_path), "PYTHONPATH": str(kept), "STAND_IN_DIR": str(kept),
+                "BASH_FUNC_docker%%": '() { case " $* " in *" down "*) [[ ! -e "$STAND_IN_DIR/python-stage" ]] || return "${DOWN:-0}";; esac; }',
+                "BASH_FUNC_npx%%": "() { echo 'Version 1.61.1'; }",
+                # The writer does its work and then ends the way ``WRITER`` says.
+                "BASH_FUNC_uv%%": '() { shift 3; python3 "$@" || return; if [[ "$1" == - ]]; then return "${WRITER:-0}"; fi; }',
+                "BASH_FUNC_mv%%": '() { if [[ "$*" == *PRODUCT_E2E_EXECUTION_RECEIPT* && -n "${PUBLISH:-}" ]]; then return "$PUBLISH"; fi; command mv "$@"; }',
+                "INTAKE_TEST_DATABASE_URL": "postgresql://unused.invalid/none",
+                **dict.fromkeys(("ODP_E2E_WEB_PORT", "ODP_E2E_API_PORT", "ODP_SCORE_BROWSER_API_PORT",
+                    "ODP_SCORE_BROWSER_WEB_PORT"), port),
+                **fault,
+            },
+        )
+
+    yield root, kept, start
+    server.shutdown()
+    server.server_close()
+
+
+def _regenerate(root: Path, *arguments: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "delivery_toolchain/e2e/generate_product_e2e_receipt.py", *arguments],
+        cwd=root, capture_output=True, text=True, timeout=60,
+    )
+
+
+def _judge(report: Path, out_dir: Path, capsys) -> tuple[int, dict, dict]:
+    """``--phase uat`` on the report, then ``--phase cutover`` on the receipt that left."""
+    code = _cli("uat", out_dir, "--uat-report", str(report))
+    _cli("cutover", out_dir)
+    capsys.readouterr()
+    return code, *(json.loads((out_dir / f"{name}.json").read_text(encoding="utf-8")) for name in ("uat", "cutover"))
+
+
+# The arguments that once let a caller state how a run had ended.
+_CLAIMED_END = [
+    "--started-at", "2026-12-28T00:00:00Z", "--runner-exit", "0", "--cleanup-exit", "0",
+    *(part for stage in PRODUCT_RUNNER_STAGES for part in ("--stage", f"{stage}=0")),
+]
+
+
+@pytest.mark.parametrize(
+    "fault,code",
+    [({}, 0), ({"DOWN": "9"}, 9), ({"WRITER": "137"}, 137), ({"PUBLISH": "6"}, 6)],
+    ids=["whole", "cleanup_failed", "writer_killed", "publishing_failed"],
+)
+def test_run_cli_uat_accepts_only_what_the_runner_itself_published(
+    product_checkout, tmp_path: Path, capsys, fault: dict, code: int
+) -> None:
+    """All stages are green each time; only the end of the run around them differs."""
+    root, _, start = product_checkout
+    process = start(**fault)
+    stdout, stderr = process.communicate(timeout=90)
+    assert process.returncode == code, stdout + stderr
+    report, receipt = root / RAW_PLAYWRIGHT_PATH, root / RECEIPT_PATH
+    assert receipt.exists() is (code == 0)
+    assert not list(receipt.parent.glob(".*")) and not list((root / ".odp_data").glob("product-e2e-packet.*"))
+    rc, uat, cutover = _judge(report, tmp_path / "out", capsys)
+    assert rc == (0 if code == 0 else 1), uat["validation_errors"]
+    assert uat["passed"] is cutover["drill_gates"]["uat"] is (code == 0)
+    assert uat["case_counts"]["packet"] == dict.fromkeys(drills.UAT_CASE_COLUMNS, 130)  # the raw diagnosis is kept
+    run_id = json.loads(report.read_text(encoding="utf-8"))["native_verification"]["run_id"]
+    if code == 0:
+        completion = json.loads(receipt.read_text(encoding="utf-8"))["runner_completion"]
+        assert completion["run_id"] == run_id and completion["stage_exit_codes"] == dict.fromkeys(PRODUCT_RUNNER_STAGES, 0)
+        assert (completion["runner_exit_code"], completion["cleanup_exit_code"]) == (0, 0)
+    else:
+        assert "product runner completion is unknown" in uat["error"]
+
+    # Neither file of this run can be sealed into a finished one afterwards.
+    private = tmp_path / "private"
+    shutil.copytree(receipt.parent, private)
+    output = private / receipt.name
+    output.unlink(missing_ok=True)
+    claimed = _regenerate(root, "--run-id", run_id, "--output", str(output), *_CLAIMED_END)
+    assert claimed.returncode == 2 and not output.exists()
+    diagnosis = _regenerate(root, "--output", str(output))
+    assert diagnosis.returncode == 0 and "Diagnosis only" in diagnosis.stdout, diagnosis.stderr
+    assert "runner_completion" not in json.loads(output.read_text(encoding="utf-8"))
+    rc, uat, cutover = _judge(private / report.name, tmp_path / "rebuilt", capsys)
+    assert rc == 1 and cutover["drill_gates"]["uat"] is False
+    assert "the product runner did not finish" in uat["error"]
+
+
+def test_generator_cannot_touch_what_a_running_product_runner_will_publish(
+    product_checkout, tmp_path: Path, capsys
+) -> None:
+    root, kept, start = product_checkout
+    (kept / "hold").touch()
+    process = start()
+    deadline = time.monotonic() + 60
+    while not (kept / "python-stage").exists():
+        assert process.poll() is None and time.monotonic() < deadline
+        time.sleep(0.05)
+    public = root / RECEIPT_PATH
+    (tmp_path / "link").symlink_to(public.parent)
+    (tmp_path / "alias.json").symlink_to(public)
+    for spelled in (
+        RECEIPT_PATH, RAW_PLAYWRIGHT_PATH, RAW_PYTEST_PATH, str(public),
+        f"docs/../{RECEIPT_PATH}", str(tmp_path / "link" / public.name), str(tmp_path / "alias.json"),
+    ):
+        for stage in ([], ["--pytest-stage", "--run-id", _OTHER_RUN]):
+            refused = _regenerate(root, "--output", spelled, *stage)
+            assert refused.returncode == 2 and "public receipt" in refused.stderr, spelled
+    assert _regenerate(root).returncode == 2  # there is no default destination
+    assert not public.exists()
+    (kept / "hold").unlink()
+    _, stderr = process.communicate(timeout=60)
+    assert process.returncode == 0, stderr
+    rc, uat, _ = _judge(root / RAW_PLAYWRIGHT_PATH, tmp_path / "out", capsys)
+    assert rc == 0, uat["validation_errors"]
+    os.link(public, tmp_path / "hard.json")
+    assert _regenerate(root, "--output", str(tmp_path / "hard.json")).returncode == 2
 
 
 _OTHER_RUN = "00000000-0000-0000-0000-00000000ffff"
@@ -3321,6 +3616,7 @@ def test_cutover_blocked_without_live_evidence_even_when_approved(
     assert result["cutover_blocked"] is True
     assert result["cutover_authorized"] is False
     assert any("no live staging runtime evidence" in r for r in result["blocked_reasons"])
+    assert any("production canary drill incomplete" in r for r in result["blocked_reasons"])
     assert not any("§12 approvals pending" in r for r in result["blocked_reasons"])
     assert result["passed"] is True  # fail-closed state, no drift
 
@@ -3358,32 +3654,39 @@ def test_cutover_authorized_when_approvals_and_live_evidence_recorded(
     assert result["passed"] is False
 
 
-def test_cutover_rejects_forged_cached_canary_summary(
-    infra_copy: Path, passing_shadow: dict, passing_uat: dict, tmp_path: Path
+@pytest.mark.parametrize("register", ["pending", "complete"])
+@pytest.mark.parametrize("canary", ["as_run", "claims_complete"])
+def test_run_cli_cutover_never_reads_a_finished_ladder_from_the_canary_cache(
+    infra_copy: Path, passing_shadow: dict, passing_uat: dict, tmp_path: Path, capsys, register: str, canary: str
 ) -> None:
-    from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
-
-    _approve_all_authority(infra_copy)
-    _record_live_evidence(
-        infra_copy, canary_units=[_live_unit(u) for u in (3, 4, 5, 6, 7)]
-    )
-    cfg = load_release_config(infra_copy)
-    live = check_live_runtime_evidence(cfg)
-    prior = _prior_passing(passing_shadow, passing_uat)
-    prior["canary"] = {
-        "passed": True,
-        "production_ladder_complete": True,
-        "live_evidence_digest": live["evidence_digest"],
-    }
-
-    result = run_cutover_gate(cfg, tmp_path, prior)
-    assert result["production_canary"]["register_complete"] is True
-    assert result["production_canary"]["drill_complete"] is True
-    assert result["cutover_authorized"] is False
-    assert any(
-        "requires fresh in-process drill results" in reason
-        for reason in result["blocked_reasons"]
-    )
+    extra: tuple[str, ...] = ()
+    if register == "complete":
+        _approve_all_authority(infra_copy)
+        _record_live_evidence(infra_copy, canary_units=[_live_unit(u) for u in (3, 4, 5, 6, 7)])
+        extra = ("--infra-dir", str(infra_copy))
+    out_dir = tmp_path / "out"
+    for name in ("readiness", "migration", "killswitch", "restore"):
+        _write_json(out_dir / f"{name}.json", {"passed": True, "blocking_findings": 0, "kill_switch_verified": True})
+    _write_json(out_dir / "shadow.json", passing_shadow)
+    _write_json(out_dir / "uat.json", passing_uat)
+    assert _cli("canary", out_dir, *extra) == 0
+    saved = json.loads((out_dir / "canary.json").read_text(encoding="utf-8"))
+    assert saved["production_ladder_complete"] is False
+    if canary == "claims_complete":  # the digest is the current one, so nothing else gives it away
+        _write_json(out_dir / "canary.json", {**saved, "passed": True, "production_ladder_complete": True})
+    capsys.readouterr()
+    assert _cli("cutover", out_dir, *extra) == 0
+    summary = json.loads(capsys.readouterr().out)
+    cutover = json.loads((out_dir / "cutover.json").read_text(encoding="utf-8"))
+    assert (cutover["cutover_authorized"], cutover["cutover_blocked"]) == (False, True)
+    ladder = cutover["production_canary"]
+    assert ladder["ladder_complete"] is ladder["drill_complete"] is False
+    assert ladder["register_complete"] is (register == "complete")
+    missing = cutover["missing_formal_conditions"]
+    expected = _formal_conditions(infra_copy if extra else None)
+    assert len(missing) == len(expected), missing
+    assert all(reason.startswith(start) for reason, start in zip(missing, expected, strict=True)), missing
+    assert summary["missing_formal_conditions"] == missing
 
 
 def test_cutover_blocks_until_all_live_canary_results_are_recorded(

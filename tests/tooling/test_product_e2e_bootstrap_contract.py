@@ -408,16 +408,31 @@ Path(sys.argv[sys.argv.index("--output") + 1]).write_text("browser results of th
 Path(os.environ["RECORDER_SAW"]).write_text(Path(os.environ["ODP_E2E_NATIVE_VERIFICATION_FILE"]).read_text())
 sys.exit(json.loads(Path(os.environ["PLAN_FILE"]).read_text())["recorder"])
 """
-# Stands in for both calls: the Python stage, and the receipt the supervisor writes.
+# Stands in for both uses: the Python stage is run as a program, and the last step
+# of the runner imports ``generate_receipt`` to seal what it has observed.
 _GENERATOR_STAND_IN = """
 import json, os, signal, sys, time
 from pathlib import Path
 plan = json.loads(Path(os.environ["PLAN_FILE"]).read_text())
 pid = int(os.environ["ODP_CALLER_PID"])
-output = Path(sys.argv[sys.argv.index("--output") + 1])
-if "--pytest-stage" in sys.argv:
+
+
+def generate_receipt(root, *, output_path, runner_completion):
+    assert root == Path.cwd()
+    output_path.write_text(json.dumps(runner_completion))
+    if plan["receipt"] == "runner stopped":
+        os.kill(pid, signal.SIGTERM)
+    if plan["receipt"] == "writer killed":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if plan["receipt"] == "writer raises":
+        raise OSError("no space left")
+    refused = plan["receipt"] == 1
+    return {"validation_errors": ["refused packet"] * refused, "exit_code": int(refused)}
+
+
+if __name__ == "__main__":
     Path(os.environ["PYTEST_SAW"]).write_text(sys.argv[sys.argv.index("--run-id") + 1])
-    output.write_text("python results of this run")
+    Path(sys.argv[sys.argv.index("--output") + 1]).write_text("python results of this run")
     if plan["pytest"] == "wait":
         while not Path(os.environ["PLAN_FILE"]).with_name("go-on").exists():
             time.sleep(0.05)
@@ -429,13 +444,20 @@ if "--pytest-stage" in sys.argv:
         os.kill(int(os.environ["ODP_CALLER_PARENT"]), signal.SIGTERM)
         time.sleep(30)
     sys.exit(plan["pytest"])
-output.write_text(json.dumps(sys.argv[1:]))
-if plan["receipt"] == "runner stopped":
-    os.kill(pid, signal.SIGTERM)
-if plan["receipt"] == "writer killed":
-    os.kill(os.getpid(), signal.SIGKILL)
-sys.exit(plan["receipt"] if isinstance(plan["receipt"], int) else 0)
 """
+# Every command of the runner that is a shell function here goes through this. Once
+# the stages are over, the one that matches FAULT_AT ends as FAULT says.
+_FAULT = """() {
+  if [[ -e "$PYTEST_SAW" && -n "${FAULT_AT:-}" && "$*" == $FAULT_AT ]]; then
+    case "$FAULT" in
+      stop) kill -TERM $$; "${@:2}";;
+      "done then "*) "${@:2}"; return "${FAULT##* }";;
+      *) return "$FAULT";;
+    esac
+  else
+    "${@:2}"
+  fi
+}"""
 
 
 @pytest.fixture
@@ -446,6 +468,7 @@ def run_original_runner(tmp_path: Path):
     shutil.copy2(RUNNER_SCRIPT, scripts / "run_product_e2e.sh")
     for name in ("seed_product_e2e_data", "check_chromium_prerequisites"):
         (scripts / f"{name}.py").write_text("")
+    shutil.copy2(REPO_ROOT / "delivery_toolchain/e2e/product_e2e_receipt.py", scripts)
     (scripts / "generate_product_e2e_receipt.py").write_text(_GENERATOR_STAND_IN)
     # The checked-in receipt of an earlier green run.
     receipt = checkout / "docs" / "evidence" / "e2e" / "PRODUCT_E2E_EXECUTION_RECEIPT.json"
@@ -475,15 +498,18 @@ def run_original_runner(tmp_path: Path):
     (diagnostics / "native-worker-failure.json").write_text('{"first_failure": {"kind": "stale"}}')
 
     def run(*, native=0, playwright=0, recorder=0, pytest=0, receipt=0, result=None, worker_failure=None,
-            docker=0, down=0, keep="0"):
+            docker=0, down=0, keep="0", fault_at="", fault=""):
         (tmp_path / "plan.json").write_text(json.dumps({"native": native, "playwright": playwright, "recorder": recorder,
             "pytest": pytest, "receipt": receipt, "result": result, "worker_failure": worker_failure}))
         saw = tmp_path / "recorder-saw.json"
         completed = subprocess.run(["bash", str(scripts / "run_product_e2e.sh")], cwd=checkout, capture_output=True, text=True,
             timeout=60, env={
                 "PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path),
-                "BASH_FUNC_docker%%": '() { echo "$*" >>"$DOCKER_CALLS"; case " $* " in *" up "*) return "$DOCKER_UP";; '
+                "BASH_FUNC_docker%%": '() { faulty docker docker_stand_in "$@"; }',
+                "BASH_FUNC_docker_stand_in%%": '() { echo "$*" >>"$DOCKER_CALLS"; case " $* " in *" up "*) return "$DOCKER_UP";; '
                     '*" down "*) [[ ! -e "$PYTEST_SAW" ]] || return "$DOCKER_DOWN";; esac; }',
+                "BASH_FUNC_mv%%": '() { faulty mv command mv "$@"; }', "BASH_FUNC_rm%%": '() { faulty rm command rm "$@"; }',
+                "BASH_FUNC_faulty%%": _FAULT, "FAULT_AT": fault_at, "FAULT": str(fault),
                 "BASH_FUNC_npx%%": "() { echo 'Version 1.61.1'; }",
                 "BASH_FUNC_uv%%": '() { export ODP_CALLER_PID=$$ ODP_CALLER_PARENT=$PPID; if [[ "$4" == -m ]]; then python3 "$NATIVE_STAND_IN"; else python3 "${@:4}"; fi; }',
                 "DOCKER_UP": str(docker), "DOCKER_DOWN": str(down), "DOCKER_CALLS": str(tmp_path / "docker-calls"),
@@ -557,15 +583,15 @@ def _evidence(handoff: Path) -> Path:
     return handoff.parents[1] / "checkout" / "docs" / "evidence" / "e2e"
 
 
-def _recorded_completion(handoff: Path, *, published: bool) -> dict:
-    """The arguments of the receipt writer; a refused receipt is only kept as a diagnosis."""
-    receipt, refused = _evidence(handoff) / "PRODUCT_E2E_EXECUTION_RECEIPT.json", handoff.with_name("refused-receipt.json")
-    assert (receipt.exists(), refused.exists()) == (published, not published)
-    arguments = json.loads((receipt if published else refused).read_text())
-    assert arguments[::2] == ["--run-id", "--output", "--started-at", "--runner-exit", "--cleanup-exit",
-        *["--stage"] * len(PRODUCT_RUNNER_STAGES)]
-    return {**dict(zip(arguments[:10:2], arguments[1:10:2], strict=True)),
-        "stages": dict(value.split("=") for value in arguments[11::2])}
+def _published(handoff: Path) -> dict | None:
+    """The completion of the published receipt. Without one, nothing else may hold it either."""
+    receipt = _evidence(handoff) / "PRODUCT_E2E_EXECUTION_RECEIPT.json"
+    assert not list(receipt.parent.glob(".*"))
+    if receipt.exists():
+        return json.loads(receipt.read_text())
+    for folder in (receipt.parent, handoff.parent):
+        assert not [path for path in folder.iterdir() if b"runner_exit_code" in path.read_bytes()]
+    return None
 
 
 @pytest.mark.parametrize("failed", [{}, {"pytest": 5}, {"recorder": 3}, {"native": 1}, {"playwright": 1}, {"down": 9},
@@ -573,36 +599,79 @@ def _recorded_completion(handoff: Path, *, published: bool) -> dict:
 def test_runner_records_how_the_stages_and_the_cleanup_really_ended(run_original_runner, tmp_path: Path, failed) -> None:
     before = datetime.now(UTC).replace(microsecond=0)
     completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"), **failed)
-    completion = _recorded_completion(handoff, published=not failed)
     # One id for the browser record, the Python stage and the receipt.
     run_id = json.loads(handoff.read_text())["run_id"]
-    assert completion["--run-id"] == run_id
     assert (tmp_path / "pytest-saw").read_text() == run_id
-    assert before <= datetime.fromisoformat(completion["--started-at"]) <= datetime.now(UTC)
-    # The writer got a private file. The raw results are in place either way: they
-    # are what a failed run leaves to look at.
-    assert ".odp_data/product-e2e-packet." in completion["--output"]
+    # The raw results are in place either way: they are what a failed run leaves to look at.
     assert (_evidence(handoff) / "raw_playwright_results.json").read_text() == "browser results of this run"
     assert (_evidence(handoff) / "raw_pytest_results.json").read_text() == "python results of this run"
-    stages = {stage: str(code) for stage, code in failed.items() if stage != "down"}
-    handed_over = "1" if stages.keys() & {"native", "playwright"} else "0"
-    assert completion["stages"] == {**dict.fromkeys(PRODUCT_RUNNER_STAGES, "0"), "native_handoff": handed_over, **stages}
-    runner_exit = next((code for code in completion["stages"].values() if code != "0"), "0")
-    assert completion["--runner-exit"] == runner_exit
-    assert completion["--cleanup-exit"] == str(failed.get("down", 0))
+    stages = {stage: code for stage, code in failed.items() if stage != "down"}
+    handed_over = int(bool(stages.keys() & {"native", "playwright"}))
+    stages = {**dict.fromkeys(PRODUCT_RUNNER_STAGES, 0), "native_handoff": handed_over, **stages}
+    runner_exit, cleanup_exit = next(filter(None, stages.values()), 0), failed.get("down", 0)
+    codes = {**stages, "runner": runner_exit, "cleanup": cleanup_exit}
+    line = next(line for line in completed.stdout.splitlines() if line.startswith("Runner status: "))
+    assert dict(item.split("=") for item in line.split()[2:]) == {name: str(code) for name, code in codes.items()}
     # The first failure is the exit of the whole command; a teardown error alone also fails it.
-    assert completed.returncode == (int(runner_exit) or failed.get("down", 0)), completed.stderr
+    assert completed.returncode == (runner_exit or cleanup_exit), completed.stderr
+    completion = _published(handoff)
+    if failed:
+        assert completion is None
+    else:
+        assert before <= datetime.fromisoformat(completion.pop("started_at")) <= datetime.now(UTC)
+        assert completion == {"run_id": run_id, "environment": PRODUCT_ENVIRONMENT, "stage_exit_codes": stages,
+            "runner_exit_code": 0, "cleanup_exit_code": 0}
     assert (tmp_path / "docker-calls").read_text().splitlines()[-1].endswith("down --remove-orphans --volumes")
     assert not list(tmp_path.glob("odp-product-e2e.*"))
     assert not list((tmp_path / "checkout" / ".odp_data").iterdir())
+
+
+# Everything the runner still does once its stages have ended, in order.
+_STEPS_AFTER_THE_STAGES = {
+    "container list": "docker * ps",
+    "container logs": "docker * --tail=200",
+    "database log": "docker * score-postgres",
+    "container cleanup": "docker * down *",
+    "browser results": "mv *raw_playwright_results.json*",
+    "python results": "mv *raw_pytest_results.json*",
+    "run directory": "rm *-rf */odp-product-e2e.*",
+    "packet directory": "rm *-rf */product-e2e-packet.*",
+}
+
+
+@pytest.mark.parametrize("earlier", [0, 5])
+@pytest.mark.parametrize("step", _STEPS_AFTER_THE_STAGES)
+def test_runner_step_that_fails_after_the_stages_fails_the_run_but_hides_nothing(
+    run_original_runner, tmp_path: Path, step: str, earlier: int
+) -> None:
+    completed, handoff, _, _ = run_original_runner(
+        result=_write_result(tmp_path / "result.json"), pytest=earlier,
+        fault_at=_STEPS_AFTER_THE_STAGES[step], fault=6)
+    assert "Exit 6 after the stages: " in completed.stderr
+    assert completed.returncode == (earlier or 6), completed.stderr
+    assert _published(handoff) is None
+
+
+@pytest.mark.parametrize(("fault", "code"), [(6, 6), ("done then 6", 6), ("done then 137", 137), ("stop", 0)])
+def test_runner_publishes_with_its_very_last_step(run_original_runner, tmp_path: Path, fault, code) -> None:
+    """The rename may fail, or be reported as failed; a signal that late changes nothing any more."""
+    completed, handoff, _, _ = run_original_runner(
+        result=_write_result(tmp_path / "result.json"), fault_at="mv *EXECUTION_RECEIPT*", fault=fault)
+    assert completed.returncode == code, completed.stderr
+    assert (_published(handoff) is None) is (code != 0)
+    # Nothing follows the rename: no private directory was left for later.
+    assert not list(tmp_path.glob("odp-product-e2e.*")) and not list((tmp_path / "checkout" / ".odp_data").iterdir())
 
 
 @pytest.mark.parametrize(("stopped", "code"), [
     ({"docker": 7}, 7),                      # startup failed
     ({"pytest": "stages killed"}, 137),      # the process running the stages disappeared
     ({"pytest": "runner stopped"}, 143),     # stopped during a stage
+    ({"fault_at": "docker * down *", "fault": "stop"}, 143),               # stopped during the cleanup
+    ({"fault_at": "docker * down *", "fault": "stop", "pytest": 5}, 5),    # the stage had failed before that
     ({"receipt": "runner stopped"}, 143),    # stopped after the receipt was written
     ({"receipt": "writer killed"}, 137),     # the writer disappeared after writing it
+    ({"receipt": "writer raises"}, 1),
     ({"receipt": 1}, 1),                     # the writer refused the packet
 ])
 def test_runner_that_is_stopped_leaves_no_receipt_and_no_stack(run_original_runner, tmp_path: Path, stopped, code) -> None:
@@ -610,9 +679,10 @@ def test_runner_that_is_stopped_leaves_no_receipt_and_no_stack(run_original_runn
     completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"), **stopped)
     assert completed.returncode == code, completed.stderr
     assert time.monotonic() - started < 25  # the interrupted stage was stopped, not waited for
-    assert _evidence(handoff).is_dir()
-    assert not (_evidence(handoff) / "PRODUCT_E2E_EXECUTION_RECEIPT.json").exists()
+    assert _published(handoff) is None
     assert (tmp_path / "docker-calls").read_text().splitlines()[-1].endswith("down --remove-orphans --volumes")
+    if stopped == {"receipt": 1}:
+        assert "Receipt refused: refused packet" in completed.stderr
 
 
 def test_runner_that_overlaps_another_changes_nothing(run_original_runner, tmp_path: Path) -> None:
@@ -637,7 +707,7 @@ def test_runner_that_overlaps_another_changes_nothing(run_original_runner, tmp_p
     completed, handoff, _, _ = finished[0]
     assert completed.returncode == 0, completed.stderr
     run_id = json.loads(handoff.read_text())["run_id"]
-    assert _recorded_completion(handoff, published=True)["--run-id"] == run_id
+    assert _published(handoff)["run_id"] == run_id
 
     # The lock went with the process. A next run that fails early takes A's receipt away.
     third = run_original_runner(result=result, docker=7)[0]
@@ -647,8 +717,8 @@ def test_runner_that_overlaps_another_changes_nothing(run_original_runner, tmp_p
 def test_runner_that_keeps_its_stack_claims_no_completion(run_original_runner, tmp_path: Path) -> None:
     completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"), keep="1")
     assert completed.returncode == 0, completed.stderr
-    assert "no completion receipt" in completed.stderr
-    assert not (_evidence(handoff) / "PRODUCT_E2E_EXECUTION_RECEIPT.json").exists()
+    assert "(stack kept)" in completed.stdout and "No completion receipt" in completed.stderr
+    assert _published(handoff) is None
     assert sum(" down " in call for call in (tmp_path / "docker-calls").read_text().splitlines()) == 1
 
 
@@ -663,6 +733,9 @@ def test_runner_early_startup_failure_invalidates_prior_receipt(
     receipt = checkout / "docs" / "evidence" / "e2e" / "PRODUCT_E2E_EXECUTION_RECEIPT.json"
     receipt.parent.mkdir(parents=True)
     receipt.write_text('{"status": "passed", "stale": true}', encoding="utf-8")
+    # A run killed outright just before it published left this one.
+    unpublished = receipt.with_name(f".{receipt.name}.earlier-run")
+    unpublished.write_text('{"status": "passed", "stale": true}', encoding="utf-8")
 
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path)}
     blocker = tmp_path / "regular-file"
@@ -691,6 +764,6 @@ def test_runner_early_startup_failure_invalidates_prior_receipt(
             env=env,
         )
         assert proc.returncode != 0
-        assert not receipt.exists(), (failure_mode, proc.stderr)
+        assert not receipt.exists() and not unpublished.exists(), (failure_mode, proc.stderr)
         # Re-entry after an earlier green receipt is restored must also remove it.
         receipt.write_text('{"status": "passed", "stale": true}', encoding="utf-8")

@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Generate a product E2E receipt from two sealed, exact-source raw artifacts."""
+"""Diagnose the two raw product E2E artifacts of this checkout.
+
+This command writes a receipt without ``runner_completion`` to a private file: it
+says what the two files hold, not that a run ended well. ``run_product_e2e.sh``
+alone observes that, and publishes the completed receipt itself.
+"""
 
 from __future__ import annotations
 
@@ -78,8 +83,8 @@ def generate_receipt(
 ) -> dict[str, Any]:
     """Build the receipt of the two raw artifacts in ``root``.
 
-    Only the runner's supervisor supplies ``runner_completion``. It also names its
-    own ``output_path``, and publishes the file itself once this process has ended.
+    Only the last step of ``run_product_e2e.sh`` supplies ``runner_completion``; the
+    command line below cannot. That runner also publishes the file itself.
     """
     paths = {
         "playwright": root / RAW_PLAYWRIGHT_PATH,
@@ -172,41 +177,34 @@ def generate_receipt(
     return receipt
 
 
-def _stage(value: str) -> tuple[str, int]:
-    name, _, code = value.partition("=")
-    return name, int(code)
+def _is_public_receipt(output: Path) -> bool:
+    """Whether ``output``, however it is spelled, is one of the three files a runner publishes."""
+    named = {output.resolve(), output.parent.resolve() / output.name}
+    for public in (ROOT / RAW_PLAYWRIGHT_PATH, ROOT / RAW_PYTEST_PATH, ROOT / RECEIPT_PATH):
+        if named & {public.resolve(), public.parent.resolve() / public.name}:
+            return True
+        if output.exists() and public.exists() and output.samefile(public):
+            return True
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-id", help="ODP_E2E_RUN_ID of the runner calling this")
-    parser.add_argument("--output", type=Path, help="private file of that runner to write")
+    parser.add_argument("--output", type=Path, required=True, help="private file to write")
     parser.add_argument(
         "--pytest-stage", action="store_true", help="run the Python stage for --run-id and stop"
     )
-    parser.add_argument("--started-at", help="UTC start of that runner")
-    parser.add_argument("--runner-exit", type=int, help="observed exit of the process that ran the stages")
-    parser.add_argument("--cleanup-exit", type=int, help="exit of the teardown that followed it")
-    parser.add_argument("--stage", action="append", type=_stage, default=[], metavar="NAME=EXIT_CODE")
+    parser.add_argument("--run-id", help="with --pytest-stage: ODP_E2E_RUN_ID of the runner calling this")
     args = parser.parse_args(argv)
-    of_runner = args.pytest_stage or args.started_at is not None or bool(args.stage)
-    if (of_runner or args.run_id or args.output) and not (args.run_id and args.output):
-        parser.error("a runner must give both --run-id and its private --output")
+    if args.pytest_stage != bool(args.run_id):
+        parser.error("--pytest-stage and --run-id belong together")
+    if _is_public_receipt(args.output):
+        parser.error("--output is a public receipt file: only run_product_e2e.sh publishes those")
     if args.pytest_stage:
         return run_pytest_stage(args.run_id, args.output)
-    completion = None
-    if args.run_id is not None:
-        completion = {
-            "run_id": args.run_id,
-            "started_at": args.started_at,
-            "environment": PRODUCT_ENVIRONMENT,
-            "stage_exit_codes": dict(args.stage),
-            "runner_exit_code": args.runner_exit,
-            "cleanup_exit_code": args.cleanup_exit,
-        }
-    return int(
-        generate_receipt(runner_completion=completion, output_path=args.output)["exit_code"]
-    )
+    receipt = generate_receipt(output_path=args.output)
+    print("Diagnosis only: without runner_completion this is no evidence of a finished run")
+    return int(receipt["exit_code"])
 
 
 if __name__ == "__main__":

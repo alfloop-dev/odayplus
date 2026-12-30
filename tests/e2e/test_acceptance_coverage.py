@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import os
 import subprocess
@@ -4880,31 +4881,41 @@ def test_pytest_stage_seals_only_what_it_ran_itself(
     assert published.read_bytes() == earlier
 
 
-def test_receipt_command_line_records_the_supervisors_observations(
+def test_receipt_command_line_only_diagnoses_and_never_completes_a_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    seen: list[Any] = []
+    repo, _ = _packet_of_one_runner(tmp_path / "repo")
+    monkeypatch.setattr("delivery_toolchain.e2e.generate_product_e2e_receipt.ROOT", repo)
+    published = (repo / RECEIPT_PATH).read_bytes()
+    private = tmp_path / "diagnosis.json"
     monkeypatch.setattr(
         "delivery_toolchain.e2e.generate_product_e2e_receipt.generate_receipt",
-        lambda **given: seen.append(given) or {"exit_code": 0},
+        functools.partial(generate_receipt, repo),
     )
-    private = tmp_path / "receipt.json"
-    stages = [part for stage in PRODUCT_RUNNER_STAGES for part in ("--stage", f"{stage}=0")]
-    observed = ["--started-at", "2026-07-31T00:00:00Z", "--runner-exit", "0", "--cleanup-exit", "9", *stages]
-    assert generate_receipt_main(["--run-id", "run-1", "--output", str(private), *observed]) == 0
-    assert seen.pop() == {"output_path": private, "runner_completion": {
-        "run_id": "run-1", "started_at": "2026-07-31T00:00:00Z", "environment": PRODUCT_ENVIRONMENT,
-        "stage_exit_codes": dict.fromkeys(PRODUCT_RUNNER_STAGES, 0), "runner_exit_code": 0, "cleanup_exit_code": 9,
-    }}
-    # No caller can name another environment, or write a runner's receipt straight into place.
+    assert generate_receipt_main(["--output", str(private)]) == 0
+    assert "Diagnosis only" in capsys.readouterr().out
+    receipt = json.loads(private.read_text(encoding="utf-8"))
+    assert receipt["status"] == "passed" and "runner_completion" not in receipt
+    private.unlink()
+
+    # How a run ended is not something a caller may state, nor may it choose a public file.
     for refused in (
-        ["--run-id", "run-1", "--output", str(private), "--environment", "live_staging", *observed],
-        ["--run-id", "run-1", *observed], ["--output", str(private), *observed], ["--pytest-stage", "--run-id", "run-1"],
+        [],
+        ["--run-id", "run-1"],
+        ["--output", str(private), "--run-id", "run-1"],
+        ["--output", str(private), "--pytest-stage"],
+        *(["--output", str(private), *claim] for claim in (
+            ["--started-at", "2026-07-31T00:00:00Z"], ["--runner-exit", "0"], ["--cleanup-exit", "0"],
+            ["--stage", "pytest=0"], ["--environment", "live_staging"],
+        )),
+        *(["--output", str(repo / name), *stage] for name in (RAW_PLAYWRIGHT_PATH, RAW_PYTEST_PATH, RECEIPT_PATH)
+          for stage in ([], ["--pytest-stage", "--run-id", "run-1"])),
+        ["--output", str(repo / "docs/../docs/evidence/e2e/../e2e" / Path(RECEIPT_PATH).name)],
     ):
         with pytest.raises(SystemExit) as stopped:
             generate_receipt_main(refused)
-        assert stopped.value.code == 2
-    assert seen == []
+        assert stopped.value.code == 2, refused
+    assert not private.exists() and (repo / RECEIPT_PATH).read_bytes() == published
     capsys.readouterr()
 
 

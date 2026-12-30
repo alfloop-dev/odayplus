@@ -129,7 +129,7 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      export INTAKE_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5438/odp_score_browser_ci
 
      # Exit 0 needs every status on its "Runner status" line, cleanup included,
-     # and the receipt check after it to be 0.
+     # and the receipt check after it to be 0. Otherwise it is the first that was not.
      delivery_toolchain/e2e/run_product_e2e.sh
      uv run --frozen --python 3.12 python \
        delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
@@ -146,31 +146,53 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    |---|---|---|
    | `raw_playwright_results.json` | after the browser stage | browser results and the same-run native record |
    | `raw_pytest_results.json` | after the Python stage | the Python acceptance results, sealed with the run id |
-   | `PRODUCT_E2E_EXECUTION_RECEIPT.json` | after the stages ended and the stack was removed | digests, source, tree and commands of both files, and `runner_completion`: run id, start, `environment`, the exit code of `native`, `native_handoff`, `playwright`, `recorder` and `pytest`, `runner_exit_code` and `cleanup_exit_code` |
+   | `PRODUCT_E2E_EXECUTION_RECEIPT.json` | last, after the stages ended, the stack was removed and every other step succeeded | digests, source, tree and commands of both files, and `runner_completion`: run id, start, `environment`, the exit code of `native`, `native_handoff`, `playwright`, `recorder` and `pytest`, `runner_exit_code` and `cleanup_exit_code` |
 
-   `run_product_e2e.sh` supervises: it starts itself again with `--stages`, waits
-   until that process has really ended, stops whatever it left behind, removes the
-   stack, and only then writes the receipt. `generated_at` is therefore the end of
-   the whole packet.
+   `run_product_e2e.sh` supervises: it starts itself again with `--stages` and waits
+   until that process has really ended. It then saves the container logs, removes the
+   stack, puts the two raw files in place and deletes its private directories. Only if
+   the stages and all of these steps exited 0 does it write the receipt, under a hidden
+   name in the same directory, and give it its public name with one rename. Nothing
+   that could change the exit code follows. `generated_at` is therefore the end of the
+   whole packet.
+
+   The exit code is that of the first failure. A later log, move, cleanup or signal
+   problem is printed ("Exit N after the stages: ...") and does not replace it; alone,
+   it fails the run.
 
    One execution owns `docs/evidence/e2e` from its start until its last process has
    ended. It holds a lock on that directory; a second run started meanwhile changes
    nothing and exits 75 ("Another product E2E run still owns ..."). Its first action
-   is to delete the earlier receipt. The packet is built in a private directory of
-   that run, and the receipt gets its public name in one last step.
+   is to delete the earlier receipt.
 
    | How the run ended | Receipt |
    |---|---|
-   | everything exited 0, stack removed, receipt checks passed | published |
-   | a stage or the cleanup failed, or the receipt was refused | none; the two raw files stay as diagnosis, a refused receipt is kept as `refused-receipt.json` in the diagnostics directory (`.odp_data/e2e-diagnostics`) |
-   | startup failed, the run or its receipt writer was killed, or `INT`/`TERM`/`HUP` arrived | none |
+   | everything exited 0, stack and private directories removed, receipt checks passed | published |
+   | a stage or a later step failed, or the receipt was refused | none; the raw files stay as diagnosis, the reasons are on stderr |
+   | startup failed, the run or its receipt writer was killed, or `INT`/`TERM`/`HUP` arrived before the rename | none |
    | `ODP_E2E_KEEP_STACK=1` | none; keep the stack only for debugging |
 
    Because the receipt is a tracked file, `git status` shows it as deleted after a run
    without one; `git checkout -- docs/evidence/e2e` restores the committed (older,
-   refused) copies. A mix of files from two runs is refused, and so is a receipt
-   rebuilt by hand with `generate_product_e2e_receipt.py`, which has no
-   `runner_completion`.
+   refused) copies. A mix of files from two runs is refused.
+
+   Only that last step writes `runner_completion`, from the exit codes it observed
+   itself. `generate_product_e2e_receipt.py --output <private file>` is a diagnosis of
+   the two raw files: it takes no exit codes, writes no `runner_completion`, has no
+   default destination and refuses the three public files, however the path is spelled.
+   UAT refuses a receipt without `runner_completion`, so the raw files of a failed run
+   cannot be sealed into a finished one afterwards.
+
+   **After a forced stop.** `INT`, `TERM` and `HUP` let the native fixture stop its own
+   processes first. `SIGKILL`, a lost host session or an out-of-memory kill does not:
+   the fixture starts its API (port 38299), Web server (port 38300) and browser in
+   sessions of their own, which the runner does not reach. Look for them before the next
+   run with `ss -ltnp 'sport = :38299 or sport = :38300'` and
+   `pgrep -af 'intake_score_browser_server|--native-playwright-phase'`, check that they
+   belong to this checkout, and stop them by process id. The compose stack and the
+   PostGIS container may be left too: `docker compose -p oday-plus-e2e -f
+   infra/docker/docker-compose.e2e.yml down --remove-orphans --volumes`, and
+   `docker rm -f` with the container name from the block above.
 
    This produces drill evidence. `run_product_e2e.sh` always starts its own
    compose stack, local PostGIS and a loopback metadata emulator, and says
@@ -245,7 +267,8 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      in the E2E evidence files, `live_runtime_evidence.yaml`,
      `release_authority.yaml` and this release's completion evidence directory;
      uncommitted working-tree edits to `infra/assisted-listing-intake/*.yaml`
-     are always rejected;
+     are always rejected. `--phase cutover` applies the same check to a cached
+     `uat.json`, so a product commit after the run makes both invalid;
    - the command was filtered or sharded, or reporter config/project metadata
      contradicts `workers=1`, `actualWorkers=1`, `retries=0`, `repeatEach=1`,
      `grep={}`, `tags=[]`, matching `version`, or `project=chromium`;
@@ -261,7 +284,10 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      flaky, timed out, interrupted, failed, an expected failure, or reports
      per-attempt errors. A case that is duplicated, has no result or not exactly
      one `chromium` entry, or has an unknown attempt status counts as listed,
-     not executed;
+     not executed. So does one whose attempt has no valid `startTime` or no
+     `workerIndex` of 0 or more: Playwright records both for every attempt it
+     really began. An attempt that ran on the wrong worker counts as executed,
+     not as passed;
    - `stats.startTime`/`stats.duration` or an attempt falls outside the
      recorded runner window, whose end is written in whole seconds and may be
      exceeded by 1 s, or an attempt ends more than 1 ms after the reporter's own
@@ -288,6 +314,9 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    refusing one attempt of an intake case lowers `passed` by one in both rows and
    nothing else.
    `missing_packet_cases` and `unexpected_packet_cases` name the differences.
+   When the selection is unknown, `packet_selection_unknown` holds the reason,
+   `case_counts.packet.expected` and both lists are `null`, the other three columns
+   count what the report holds, and the phase fails.
    `reported_counts` and `stats` are the reporter's own claims before any check.
 8. **cutover** — governed cutover gate. Evaluates the §12 register, flag
    manifest, and live-evidence register loaded at start, and re-validates a
@@ -304,8 +333,8 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    - pending §12 approvals;
    - live staging runtime evidence that is not recorded;
    - production canary units 3–7 without a recorded pass, or a spent error budget;
-   - once those are recorded, the canary drill itself, whose production units stay
-     blocked by the first condition.
+   - the production canary drill (always, while the first condition is open). The
+     ladder is never read as complete from a cached `canary.json`.
 
    `blocked_reasons` begins with the same list and adds what is wrong with this run:
    an invalid or standalone UAT, an invalid shadow report, a failed drill, cached
@@ -520,6 +549,19 @@ constants in `drills.py`. They served the formal release path, which belongs to
 the parent task. The limits that `dev` already had are unchanged and tested with
 the new first condition switched off (`environment_shown` in the release tests).
 
+**What the review of `5e40c63968` changed.** Each row failed on that commit through
+the public commands and passes now:
+
+| Finding | Before | Now | Regression |
+|---|---|---|---|
+| raw files of a failed run sealed again with claimed exit codes | UAT passed | the command line takes no exit codes; without `runner_completion` UAT is refused | `test_run_cli_uat_accepts_only_what_the_runner_itself_published`, `test_receipt_command_line_only_diagnoses_and_never_completes_a_run` |
+| generator writing a public receipt while a runner owns it | written | exit 2 | `test_generator_cannot_touch_what_a_running_product_runner_will_publish` |
+| private directory removed after publishing; a failed move hid the first exit code | nonzero exit with a green receipt possible | the rename is the last step, the first failure is the exit code | `test_runner_step_that_fails_after_the_stages_fails_the_run_but_hides_nothing`, `test_runner_publishes_with_its_very_last_step` |
+| product commit after the UAT | raw report refused, cached one accepted | both refused for the same reason | `test_run_cli_judges_the_source_of_a_report_and_of_its_cached_receipt_alike` |
+| cached `canary.json` that claims a complete ladder | reported as complete | never complete, all formal conditions listed | `test_run_cli_cutover_never_reads_a_finished_ladder_from_the_canary_cache` |
+| passed rows without a start or worker | counted as executed | listed only | `test_uat_separates_listed_executed_and_passed_cases`, `test_run_cli_uat_checks_actual_execution_not_spec_ok` |
+| selection cannot be listed | expected 0, all cases called unexpected | expected `null` with the reason, nothing compared | `test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_nothing` |
+
 **What this delivery adds to the two release scripts**, by acceptance item:
 
 | Item | Names |
@@ -529,7 +571,7 @@ the new first condition switched off (`environment_shown` in the release tests).
 | 3. no stale or partial verdict | `run.py`: `_write`, `_refused`, `_refuse_all`, `_load_existing` |
 | 4. keep every release limit | `independent_environment_errors`, used by `run_write_canary` and `run_cutover_gate` |
 
-**Before and after.** "Before" ran the public functions of `9db50e46f1` in a
+**The round before.** "Before" ran the public functions of `9db50e46f1` in a
 separate clone:
 
 | Input | Before | Now | Regression |

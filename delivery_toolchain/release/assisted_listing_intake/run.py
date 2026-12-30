@@ -209,7 +209,13 @@ def run_cutover_gate(
     }
     missing_fresh_phases = sorted(required_fresh_phases - fresh_phases)
     canary = phase_results.get("canary") or {}
-    canary_drill_complete = canary.get("production_ladder_complete") is True
+    # Without evidence of the environment no production unit can have been cleared,
+    # and a cached canary.json is only what an earlier run said about itself.
+    canary_drill_complete = (
+        not environment_missing
+        and "canary" in fresh_phases
+        and canary.get("production_ladder_complete") is True
+    )
     live_register_complete = live["production_canary_complete"] is True
     production_ladder_complete = canary_drill_complete and live_register_complete
     canary_evidence_current = (
@@ -237,10 +243,10 @@ def run_cutover_gate(
             f"units 3-7 (missing={live['missing_canary_units']}, "
             f"failed={live['failed_canary_units']})"
         )
-    if live["recorded"] and live_register_complete and not canary_drill_complete:
+    if not canary_drill_complete:
         blocked_reasons.append(
-            "production canary drill incomplete: --phase canary accepted no complete "
-            "ladder through unit 7"
+            "production canary drill incomplete: this run's canary phase accepted no "
+            "complete ladder through unit 7"
         )
     missing_formal_conditions = list(blocked_reasons)
     if live["recorded"] and live_register_complete and not canary_evidence_current:

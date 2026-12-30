@@ -35,7 +35,6 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     RAW_PLAYWRIGHT_PATH,
     RAW_PYTEST_PATH,
     RECEIPT_PATH,
-    SHA_RE,
     _counts_from_results,
     _format_playwright_error,
     _strict_utc_timestamp,
@@ -3249,10 +3248,13 @@ def _inspect_uat_suites(payload: dict[str, Any], root_dir: str) -> dict[str, Any
                         continue
                     status = attempt.get("status")
                     if isinstance(status, str) and status in UAT_EXECUTED_ATTEMPT_STATUSES:
-                        if attributable:
-                            executed.add(test_id)
                         worker = (attempt.get("workerIndex"), attempt.get("parallelIndex"))
-                        if not all(map(_is_strict_int, worker)) or worker[0] < 0 or worker[1] != 0:
+                        on_worker = _is_strict_int(worker[0]) and worker[0] >= 0
+                        # Playwright gives a start and a worker only to an attempt it
+                        # really began; a claimed status alone is no execution.
+                        if attributable and on_worker and _strict_utc_timestamp(attempt.get("startTime")):
+                            executed.add(test_id)
+                        if not on_worker or not _is_strict_int(worker[1]) or worker[1] != 0:
                             row.append(
                                 f"attempt {index} did not run on the single worker: "
                                 f"workerIndex={worker[0]!r}, parallelIndex={worker[1]!r}"
@@ -3481,7 +3483,7 @@ def _uat_receipt(
     mode: str | None,
     required_cases: list[str],
     errors: list[str],
-    selection: frozenset[str] = frozenset(),
+    selection: frozenset[str] | str = "no packet was compared with it",
     results: list[dict[str, Any]] | None = None,
     reported_counts: dict[str, int] | None = None,
     stats: Any = None,
@@ -3496,6 +3498,8 @@ def _uat_receipt(
     no reason against them. Each column is a subset of the one before it, so
     refusing one attempt changes ``passed`` and nothing else. Only expected cases
     are counted: an unexpected one is named on its own and never fills a gap.
+    A ``selection`` that is a string says why the expected cases are unknown. Then
+    ``packet`` counts what was observed, and nothing is called missing or extra.
     ``reported_counts`` and ``stats`` are what the reporter claimed, before any of
     these checks.
     """
@@ -3512,9 +3516,12 @@ def _uat_receipt(
     def in_spec(cases: Any) -> set[str]:
         return {case for case in cases if case.startswith(f"{DEFAULT_UAT_SPEC}::")}
 
-    def tally(expected: set[str]) -> dict[str, int]:
+    def tally(expected: set[str]) -> dict[str, int | None]:
         columns = (expected, listed & expected, executed & expected, passed & expected)
         return dict(zip(UAT_CASE_COLUMNS, map(len, columns), strict=True))
+
+    known = not isinstance(selection, str)
+    packet = tally(set(selection)) if known else {**tally(listed), "expected": None}
 
     diagnosed = in_spec(result["test_id"] for result in results) - conflicting
     return {
@@ -3529,11 +3536,12 @@ def _uat_receipt(
         "stats": stats if isinstance(stats, dict) else {},
         "reported_counts": reported_counts or _counts_from_results(results, include_specs=True),
         "case_counts": {
-            "packet": tally(set(selection)),
+            "packet": packet,
             "intake_spec": tally(set(required_cases)),
         },
-        "missing_packet_cases": sorted(selection - listed),
-        "unexpected_packet_cases": sorted(listed - selection),
+        "packet_selection_unknown": None if known else selection,
+        "missing_packet_cases": sorted(selection - listed) if known else None,
+        "unexpected_packet_cases": sorted(listed - selection) if known else None,
         "denominator": len(required_cases),
         "required_cases": required_cases,
         "listed_required_cases": [case for case in required_cases if case in listed],
@@ -3759,14 +3767,14 @@ def _evaluate_uat_artifact(
     errors.extend(f"{entry['test_id']}: {'; '.join(entry['reasons'])}" for entry in non_passing)
 
     required_cases = _load_expected_uat_cases(mode=mode or UAT_MODE_PRODUCT)[1]
-    selection = frozenset(required_cases)
+    selection: frozenset[str] | str = frozenset(required_cases)
     if mode != UAT_MODE_STANDALONE:
         # Only Playwright itself, in the checkout proven above to be the tested
         # source, knows which cases the product run had to contain.
         try:
             selection = list_product_playwright_cases(UAT_SOURCE_ROOT)
         except ValueError as exc:
-            selection = frozenset()
+            selection = str(exc)
             errors.append(f"the product case selection of this checkout is unknown: {exc}")
 
     receipt = _uat_receipt(
@@ -3844,10 +3852,9 @@ def validate_uat_drill_result(uat_result: Any) -> tuple[bool, list[str]]:
     digest = evidence.get("artifact_sha256")
     if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
         errors.append("evidence.artifact_sha256 is not a sealed artifact digest")
-    for key in ("commit_sha", "tree_sha"):
-        sha_val = evidence.get(key)
-        if not isinstance(sha_val, str) or not SHA_RE.fullmatch(sha_val):
-            errors.append(f"evidence.{key} is invalid")
+    # The report was current when this receipt was built; the checkout may have moved on.
+    source = {key: evidence.get(key) for key in ("commit_sha", "tree_sha")}
+    errors.extend(f"evidence {error}" for error in _uat_source_errors(source)[1])
     if not _is_strict_int(evidence.get("exit_code")) or evidence["exit_code"] != 0:
         errors.append("evidence.exit_code must be 0")
     command = _split_command(evidence.get("command"))
