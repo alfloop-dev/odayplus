@@ -98,7 +98,7 @@ def historical_writer_output(harness: dict, monkeypatch: pytest.MonkeyPatch) -> 
     return fixture
 
 
-@pytest.mark.parametrize("reason", ["missing_key", "dependency", "lookup", "before_sign"])
+@pytest.mark.parametrize("reason", ["missing_key", "dependency", "lookup", "before_sign", "native_dependency"])
 @pytest.mark.parametrize("prior", [False, True])
 def test_preissuance_refusal_does_not_consume_a_future_distinct_approval(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
@@ -113,7 +113,41 @@ def test_preissuance_refusal_does_not_consume_a_future_distinct_approval(
     get = store.find_leases_for_task
     external = bridge.subprocess.run
     fired = []
-    if reason == "missing_key":
+    native_issue = bridge.issue_release_lease
+    archive_dependency = None
+    built, written = [], []
+    if reason == "native_dependency":
+        import release_lease as issuer
+        from task_archive import archive_task_path
+
+        status = _read_status(harness)
+        status["tasks"][0] = {"id": "UNRELATED-DONE", "status": "done"}
+        harness["status_path"].write_text(json.dumps(status))
+        archive = harness["root"] / "ai-task-archive/tasks"
+        archive.mkdir(parents=True, exist_ok=True)
+        archive_dependency = archive / archive_task_path(DEPENDENCY_ID).name
+        archive_dependency.write_text(json.dumps({"task": {"id": DEPENDENCY_ID, "status": "done"}}))
+        build, record = issuer.build_lease, store.record_issued
+
+        def build_lease(**kwargs):
+            built.append(True)
+            return build(**kwargs)
+
+        def record_issued(*args, **kwargs):
+            written.append(True)
+            return record(*args, **kwargs)
+
+        def issue(**kwargs):
+            fired.append(True)
+            # Both bridge admission checks saw done. Only the native issuer's
+            # last dependency read sees this change, before build or persistence.
+            archive_dependency.write_text(json.dumps({"task": {"id": DEPENDENCY_ID, "status": "in_progress"}}))
+            return native_issue(**kwargs)
+
+        monkeypatch.setattr(issuer, "build_lease", build_lease)
+        monkeypatch.setattr(store, "record_issued", record_issued)
+        monkeypatch.setattr(bridge, "issue_release_lease", issue)
+    elif reason == "missing_key":
         monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
     elif reason == "dependency":
         status = _read_status(harness)
@@ -142,10 +176,18 @@ def test_preissuance_refusal_does_not_consume_a_future_distinct_approval(
     assert default_entry["run"](now=later)
     refused = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert refused["state"] == "blocked" and store.list_records() == old_records
+    if reason == "native_dependency":
+        assert fired == [True] and not built and not written
+        assert refused["receipt"].get("issuance_not_attempted") is True
+        assert "lease_state_uncertain" not in refused["receipt"]
+        assert refused["receipt"]["errors"] == ["required dependency expected 'done'"]
     settled = harness["status_path"].read_bytes(), list(default_entry["calls"])
     monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", harness["public_pem"].decode())
     monkeypatch.setattr(store, "find_leases_for_task", get)
     monkeypatch.setattr(bridge.subprocess, "run", external)
+    monkeypatch.setattr(bridge, "issue_release_lease", native_issue)
+    if archive_dependency is not None:
+        archive_dependency.write_text(json.dumps({"task": {"id": DEPENDENCY_ID, "status": "done"}}))
     assert not default_entry["run"](now=later)
     assert settled == (harness["status_path"].read_bytes(), list(default_entry["calls"]))
     status = _read_status(harness)
@@ -155,12 +197,14 @@ def test_preissuance_refusal_does_not_consume_a_future_distinct_approval(
     _assert_settled(harness, default_entry, now=later, expected=None, calls=["secret", "dispatch"])
     assert refused in _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD]
     assert not revoked and all(store.get(row["lease_id"]) == row for row in old_records)
+    if reason == "native_dependency":
+        assert built == [True] and written == [True] and fired == [True]
 
 
 @pytest.mark.parametrize("path", _PATHS)
 @pytest.mark.parametrize("where", ["current", "history", "other_task", "archive"])
 @pytest.mark.parametrize("shape", ["missing_nonce", "numeric_nonce", "early_empty", "early_full",
-                                   "pre_lineage_empty", "pre_lineage_full", "v121_preflight", "v130_first_pending"])
+                                   "pre_lineage_empty", "pre_lineage_full", "v121_preflight", "v130_first_pending", "v151_early_pending"])
 def test_historical_writer_receipts_survive_upgrade(
     harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict,
     path: str, where: str, shape: str,
@@ -168,7 +212,7 @@ def test_historical_writer_receipts_survive_upgrade(
     store, replace, _ = isolated_native_store
     fixture = historical_writer_output
     other_task = where in ("other_task", "archive")
-    entry = fixture[shape if shape in ("v121_preflight", "v130_first_pending") else ("other_" if other_task else "") + shape]
+    entry = fixture[shape if shape.startswith("v") else ("other_" if other_task else "") + shape]
     assert "reservation_not_attempted" not in entry["receipt"]
     if shape.startswith("pre_lineage"):
         assert "lineage_recovery" not in entry["receipt"]
@@ -629,7 +673,7 @@ def test_final_refusal_never_publishes_unverified_lease_ids(
 
 
 @pytest.mark.parametrize("path", _PATHS)
-@pytest.mark.parametrize("manifest_state", ["valid", "missing", "partial", "invalid", "non_utf8"])
+@pytest.mark.parametrize("manifest_state", ["valid", "missing", "partial", "invalid", "non_utf8", "unencodable"])
 @pytest.mark.parametrize("boundary", ["lost_reservation", "expired"])
 def test_final_cleanup_requires_a_latest_complete_release_binding(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
@@ -660,6 +704,8 @@ def test_final_cleanup_requires_a_latest_complete_release_binding(
                 manifest_path.write_text("{invalid")
             elif manifest_state == "non_utf8":
                 manifest_path.write_bytes(b"\xff\xfe")
+            elif manifest_state == "unencodable":
+                manifest_path.write_text(json.dumps(dict(harness["manifest"], release_id="\ud800")))
             if boundary == "lost_reservation":
                 status["tasks"][1][bridge.REQUEST_FIELD]["status"] = "withdrawn"
                 status["tasks"][1]["concurrent_note"] = "preserve this writer"
@@ -818,7 +864,7 @@ def test_complete_pre_reservation_refusals_and_old_interruptions(
 ] + [("fresh", "before_sign")])
 @pytest.mark.parametrize("second", ["invalid_signature", "wrong_release", "verified", "verified_cas_race",
                                     "missing_manifest", "invalid_manifest", "wrong_release_missing_manifest",
-                                    "wrong_release_invalid_manifest", "release_only_manifest", "non_utf8_manifest", "verified_identity_changed", "verified_record_changed"])
+                                    "wrong_release_invalid_manifest", "release_only_manifest", "non_utf8_manifest", "unencodable_manifest", "verified_identity_changed", "verified_record_changed"])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_late_same_approval_duplicates_use_the_initial_cleanup_rule(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
@@ -857,6 +903,8 @@ def test_late_same_approval_duplicates_use_the_initial_cleanup_rule(
                 manifest_path.write_text(json.dumps({"release_id": first["release_id"]}))
             elif second == "non_utf8_manifest":
                 manifest_path.write_bytes(b"\xff\xfe")
+            elif second == "unencodable_manifest":
+                manifest_path.write_text(json.dumps(dict(harness["manifest"], release_id="\ud800")))
 
     if boundary == "before_sign":
         replace(first["lease_id"], None)

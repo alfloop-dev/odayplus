@@ -50,6 +50,7 @@ from delivery_toolchain.release.release_lease import (
     STATE_REVOKED,
     Ed25519PublicKey,
     LeaseError,
+    LeaseIssuanceError,
     LeaseStateStore,
     _parse_timestamp,
     _validity_window_errors,
@@ -977,7 +978,9 @@ def _read_release_inputs(root: Path, candidate_sha: str) -> tuple[Any, dict[str,
         errors.append("release gate registry is unavailable")
     try:
         manifest, manifest_errors = load_manifest(manifest_path, expected_candidate_sha=candidate_sha)
-    except UnicodeDecodeError:
+    except (UnicodeDecodeError, UnicodeEncodeError):
+        # A JSON escape can decode successfully yet have no canonical UTF-8
+        # bytes for the native digest. Both failures mean no release binding.
         manifest, manifest_errors = None, [_MANIFEST_UNAVAILABLE]
     errors.extend(manifest_errors)
     # The loader also returns a parsed object on schema/binding failure. Such
@@ -1659,12 +1662,13 @@ def _history_receipts(
         if lease_id is not None and not receipt.get("lease_state_uncertain"):
             continue
         # Judge persisted generation/stage evidence BEFORE sanitizing output.
-        # Pre-ref writers had no recovery path and retained their exact CAS
-        # failure; their other complete refusals precede issuance. Later dev
+        # Pre-approval-binding writers had no recovery path and retained their
+        # exact CAS failure, including the generation with inner dispatch_ref;
+        # their other complete refusals precede issuance. Later dev
         # collapsed a lost write acknowledgement to 'lease validation failed'
         # with a resolved ref, which is NOT evidence of a no-write outcome.
         errors = receipt.get("errors", [])
-        raw_writer = not any(k in receipt for k in (*_APPROVAL_FIELDS, LINEAGE_RECOVERY_FIELD, "dispatch_ref"))
+        raw_writer = not any(k in receipt for k in (*_APPROVAL_FIELDS, LINEAGE_RECOVERY_FIELD))
         not_attempted = entry.get("state") == "blocked" and not receipt.get("lease_state_uncertain") and (
             receipt.get("issuance_not_attempted") is True
             or receipt.get("reservation_not_attempted") is True
@@ -2625,10 +2629,13 @@ def process_release_lease_issuance(
                     latest = state_store.get(lease["lease_id"])
                     if not _is_unused_record(durable_record) or not json_values_equal(latest, durable_record):
                         raise LeaseError("durable record does not hold the issued lease")
-                except Exception:
-                    # Even a lost persistence acknowledgement is terminal for
-                    # this nonce. Keep the returned id, or explicit uncertainty
-                    # when issuance could not return one; never infer no write.
+                except Exception as exc:
+                    # The native issuer/build validation contract raises this
+                    # type BEFORE record_issued. All other failures, including
+                    # a lost persistence acknowledgement, remain unknown. A
+                    # readback failure after a returned lease is never no-write.
+                    not_attempted = lease is None and isinstance(exc, LeaseIssuanceError)
+                    refusal_context["issuance_not_attempted"] = not_attempted
                     del private_key
                     changed = _record_blocked(
                         config,
@@ -2637,11 +2644,11 @@ def process_release_lease_issuance(
                         request,
                         fingerprint,
                         settings,
-                        ["lease issuance or durable GCS CAS failed"],
+                        exc.errors if not_attempted else ["lease issuance or durable GCS CAS failed"],
                         **refusal_context,
                         lease_id=lease["lease_id"] if lease is not None else None,
                         lease_ids=known_lease_ids,
-                        lease_state_uncertain=lease is None,
+                        lease_state_uncertain=lease is None and not not_attempted,
                         commit_status=commit_status,
                         dispatch_ref_sha=ref_sha,
                     ) or changed
