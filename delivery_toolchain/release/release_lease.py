@@ -456,7 +456,10 @@ class _GCSLeaseStateStore:
         result = self._read(lease_id)
         return result[0] if result else None
 
-    def record_issued(self, lease: dict[str, Any], *, issued_by: str) -> dict[str, Any]:
+    def record_issued(
+        self, lease: dict[str, Any], *, issued_by: str,
+        before_write: Callable[[dict[str, Any]], bool] | None = None,
+    ) -> dict[str, Any]:
         record = {
             "lease_id": lease["lease_id"],
             "state": STATE_ISSUED,
@@ -473,6 +476,8 @@ class _GCSLeaseStateStore:
             "lease": lease,
         }
         payload = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
+        if before_write is not None and not before_write(record):
+            raise LeaseIssuanceError(["lease issuance reservation was not committed"])
         try:
             self._blob(lease["lease_id"]).upload_from_string(
                 payload,
@@ -680,11 +685,19 @@ class LeaseStateStore:
             raise LeaseStateError(f"lease state record {path} is malformed")
         return record
 
-    def record_issued(self, lease: dict[str, Any], *, issued_by: str = "supervisor") -> dict[str, Any]:
-        """Persist a freshly minted lease. Fails closed if the id already exists."""
+    def record_issued(
+        self, lease: dict[str, Any], *, issued_by: str = "supervisor",
+        before_write: Callable[[dict[str, Any]], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Persist once, after the caller has durably bound the exact first record.
+
+        The optional checkpoint receives the native envelope before any write;
+        refusal means no write was attempted. It never receives authority to
+        replace an existing record or to bypass the store's creation CAS.
+        """
 
         if self._remote is not None:
-            return self._remote.record_issued(lease, issued_by=issued_by)
+            return self._remote.record_issued(lease, issued_by=issued_by, before_write=before_write)
 
         path = self._path(lease["lease_id"])
         record = {
@@ -703,6 +716,8 @@ class LeaseStateStore:
             "lease": lease,
         }
         payload = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
+        if before_write is not None and not before_write(record):
+            raise LeaseIssuanceError(["lease issuance reservation was not committed"])
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError as exc:

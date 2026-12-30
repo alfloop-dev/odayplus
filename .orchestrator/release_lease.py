@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -241,6 +242,7 @@ def issue_release_lease(
     approval_id: str | None = None,
     approval_nonce_digest: str | None = None,
     lineage_recovery: dict[str, Any] | None = None,
+    before_write: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
     """Mint a lease and return its complete first durable issuance snapshot.
 
@@ -283,7 +285,7 @@ def issue_release_lease(
         approval_nonce_digest=approval_nonce_digest,
         lineage_recovery=lineage_recovery,
     )
-    return state_store.record_issued(lease, issued_by=ISSUER_NAME)
+    return state_store.record_issued(lease, issued_by=ISSUER_NAME, before_write=before_write)
 
 
 def _load_json(path: Path, label: str) -> tuple[Any, list[str]]:

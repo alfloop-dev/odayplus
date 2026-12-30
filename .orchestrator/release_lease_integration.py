@@ -564,7 +564,11 @@ def _recognizable_issuance(record: Any) -> bool:
                     or not _REF_PATTERN.fullmatch(record["dispatch_ref"])
                     or SHA_PATTERN.fullmatch(record["dispatch_ref"])
                 ))
-                or not json_values_equal(receipt, dict(empty, event="lease_issue_blocked"))
+                or not json_values_equal(
+                    {k: v for k, v in receipt.items() if k not in ("related_lease_ids", "owned_lease_receipts")},
+                    dict(empty, event="lease_issue_blocked"),
+                )
+                or ("related_lease_ids" in receipt and "owned_lease_receipts" not in receipt)
             ):
                 return False
         if "issuance_not_attempted" in receipt and not (
@@ -847,6 +851,63 @@ def _receipt(
     if dispatch_ref_sha is not None:
         document["dispatch_ref_sha"] = dispatch_ref_sha
     return document
+
+
+def _retain_owned_receipts(receipt: dict[str, Any], records: list[dict[str, Any]]) -> None:
+    """Retain the first complete original per id in the existing public receipt.
+
+    Only lookup ids and digests leave the native store; later observations must
+    never replace the original's digest, including across lifecycle transitions.
+    """
+    originals = {row["lease_id"]: row for row in receipt.get("owned_lease_receipts", [])}
+    for row in records:
+        lease_id = row.get("lease_id")
+        if isinstance(lease_id, str) and LEASE_ID_PATTERN.fullmatch(lease_id):
+            originals.setdefault(lease_id, _receipt(
+                None, errors=[_CURRENT_LEASE_CONFLICT], issued_at=_utc(), durable_record=row,
+            ))
+    ids = {row for row in receipt.get("related_lease_ids", [])
+           if isinstance(row, str) and LEASE_ID_PATTERN.fullmatch(row)} | set(originals)
+    ids.discard(receipt.get("lease_id"))
+    if ids:
+        receipt["related_lease_ids"] = sorted(ids)
+    if originals:
+        receipt["owned_lease_receipts"] = [originals[key] for key in sorted(originals)]
+
+
+def _checkpoint_owned_records(
+    config: dict[str, Any], *, task_id: str, fingerprint: str,
+    records: list[dict[str, Any]], expected_issuance: dict[str, Any],
+    expected_request: dict[str, Any], expected_history: list[Any] | None,
+    commit_status: Callable[[dict[str, Any], dict[str, Any]], bool],
+) -> bool:
+    """Advance only the owned reservation CAS before any durable side effect.
+
+    A failed checkpoint stops this cycle; it is not a retry loop or another
+    journal. The original already on the board remains authoritative next time.
+    """
+    checkpoint = deepcopy(expected_issuance)
+    _retain_owned_receipts(checkpoint["receipt"], records)
+    if json_values_equal(checkpoint, expected_issuance):
+        return True
+    reserved = _status_still_reserved(
+        config, task_id=task_id, fingerprint=fingerprint,
+        expected_state=expected_issuance["state"], expected_issuance=expected_issuance,
+        expected_request=expected_request, expected_history=expected_history,
+    )
+    if reserved is None:
+        return False
+    status, task, request = reserved
+    if not _commit_result(
+        config, status, task, checkpoint, commit_status=commit_status,
+        expected_issuance=expected_issuance, expected_request=request, expected_history=expected_history,
+    ):
+        return False
+    # Keep all existing boundary callers pinned to the newly committed version,
+    # never to the stale pre-checkpoint reservation.
+    expected_issuance.clear()
+    expected_issuance.update(deepcopy(checkpoint))
+    return True
 
 
 def _issuance_record(
@@ -1262,6 +1323,7 @@ def _revalidate_reserved_admission(
     archive_dir: Path,
     ref_resolver: Callable[..., str | None],
     current_time: Callable[[], datetime],
+    commit_status: Callable[[dict[str, Any], dict[str, Any]], bool],
     expected_state: str = "issuing",
     expected_issuance: dict[str, Any] | None = None,
     expected_request: dict[str, Any] | None = None,
@@ -1356,8 +1418,18 @@ def _revalidate_reserved_admission(
         # Key resolution is external I/O too. Keep it after the two-read
         # observation and before refreshing release inputs and authorization.
         public_key = _resolve_public_key(public_key_loader, settings)
+    if state_store is not None and not reconciliation_errors:
+        originals = [row for row, _ in records if isinstance(row.get("lease"), dict)
+                     and _record_envelope_matches(row, row["lease"])
+                     and _has_exact_lease_ownership(row["lease"], task_id, request)]
+        if originals and (expected_issuance is None or expected_request is None or not _checkpoint_owned_records(
+            config, task_id=task_id, fingerprint=fingerprint, records=originals,
+            expected_issuance=expected_issuance, expected_request=expected_request,
+            expected_history=expected_history, commit_status=commit_status,
+        )):
+            return None
     # Registry decisions, manifests and build bindings can change during ANY
-    # durable read above. Obtain them afterwards and then reload authorization.
+    # durable read or checkpoint above. Obtain them afterwards and reload authorization.
     registry, manifest, input_errors = _read_release_inputs(
         root, str(request.get("candidate_sha") or "")
     )
@@ -1518,17 +1590,9 @@ def _record_blocked(
         record["receipt"]["reservation_not_attempted"] = True
     if issuance_not_attempted and not lease_state_uncertain:
         record["receipt"]["issuance_not_attempted"] = True
-    originals = {original["lease_id"]: original for original in previous_originals}
-    for row in owned_records or []:
-        if row.get("lease_id") in safe_ids:
-            # An attributed native lookup pointer binds THIS outer approval,
-            # not A1's bearer digests or an unrelated O's identity. Do not copy
-            # unverified payload fields into a public refusal.
-            originals.setdefault(row["lease_id"], _receipt(
-                None, errors=[_CURRENT_LEASE_CONFLICT], issued_at=_utc(), durable_record=row,
-            ))
-    if originals:
-        record["receipt"]["owned_lease_receipts"] = [originals[key] for key in sorted(originals)]
+    if previous_originals:
+        record["receipt"]["owned_lease_receipts"] = deepcopy(previous_originals)
+    _retain_owned_receipts(record["receipt"], owned_records or [])
     if not _receipt_is_replaceable(task, fingerprint):
         # The refusal has nowhere to be stored without destroying the evidence
         # it is about. Leave the board alone and make the reason visible once.
@@ -1793,6 +1857,10 @@ def _reconciled_durable_records(
     current = task.get(ISSUANCE_FIELD, {})
     receipt = current.get("receipt", {}) if isinstance(current, dict) else {}
     if isinstance(receipt, dict):
+        for original in receipt.get("owned_lease_receipts", []):
+            lease_id = original["lease_id"]
+            history_receipts.setdefault(lease_id, []).append(dict(current, state="blocked", receipt=original))
+            listed.setdefault(lease_id, [])
         if receipt.get("lease_state_uncertain") is True:
             uncertain = True
         for lease_id in [receipt.get("lease_id"), *receipt.get("related_lease_ids", [])]:
@@ -2170,8 +2238,11 @@ def _classify_approval_leases(
         result.unowned_errors.append(_UNKNOWN_LEASE_STATE)
     for record, history_entries in records:
         if (
-            not history_entries and _is_unused_record(record)
+            _is_unused_record(record)
             and _has_exact_lease_ownership(record["lease"], task_id, request)
+            and all(entry.get("request_fingerprint") == fingerprint and _historical_record_identity_matches(
+                record, record["lease"], task_id=task_id, expected_lease_id=record["lease_id"], history_entry=entry,
+            ) for entry in history_entries)
         ):
             result.owned.append(record)
             if public_key is not None:
@@ -2351,7 +2422,8 @@ def process_release_lease_issuance(
         admission = _revalidate_reserved_admission(
             config, task_id=task_id, fingerprint=fingerprint, settings=settings,
             root=root, archive_dir=archive_dir, ref_resolver=ref_resolver,
-            current_time=current_time, state_store=state_store, public_key_loader=public_key_loader,
+            current_time=current_time, commit_status=commit_status,
+            state_store=state_store, public_key_loader=public_key_loader,
             initial_admission=True, is_issuing_recovery=is_issuing_recovery,
             **reservation_context,
         )
@@ -2564,7 +2636,8 @@ def process_release_lease_issuance(
                 admission = _revalidate_reserved_admission(
                     config, task_id=task_id, fingerprint=fingerprint, settings=settings,
                     root=root, archive_dir=archive_dir, ref_resolver=ref_resolver,
-                    current_time=current_time, state_store=state_store, public_key=public_key,
+                    current_time=current_time, commit_status=commit_status,
+                    state_store=state_store, public_key=public_key,
                     **reservation_context,
                 )
                 if admission is None:
@@ -2597,6 +2670,10 @@ def process_release_lease_issuance(
                 refusal_context["issuance_not_attempted"] = False
                 try:
                     durable_record = issue_release_lease(
+                        before_write=lambda row, tid=task_id, fp=fingerprint, context=reservation_context: _checkpoint_owned_records(
+                            config, task_id=tid, fingerprint=fp, records=[row],
+                            commit_status=commit_status, **context,
+                        ),
                         task_id=task_id,
                         target_environment=str(request["target_environment"]),
                         status=status,
@@ -2671,7 +2748,7 @@ def process_release_lease_issuance(
             root=root,
             archive_dir=archive_dir,
             ref_resolver=ref_resolver,
-            current_time=current_time,
+            current_time=current_time, commit_status=commit_status,
             **reservation_context,
             state_store=state_store, durable_record=durable_record, public_key=public_key or lease_public_key,
             is_issuing_recovery=is_issuing_recovery,
@@ -2744,6 +2821,7 @@ def process_release_lease_issuance(
             ),
             updated_at=current_time(),
         )
+        _retain_owned_receipts(issued_record["receipt"], known_owned_records)
         expected_issuance = deepcopy(issued_record)
         expected_request = deepcopy(request)
         if not _commit_result(config, status, task, issued_record, commit_status=commit_status, **reservation_context):
@@ -2757,7 +2835,7 @@ def process_release_lease_issuance(
                 root=root,
                 archive_dir=archive_dir,
                 ref_resolver=ref_resolver,
-                current_time=current_time,
+                current_time=current_time, commit_status=commit_status,
                 **reservation_context,
                 state_store=state_store, durable_record=durable_record, public_key=public_key or lease_public_key,
                 is_issuing_recovery=is_issuing_recovery,
@@ -2813,6 +2891,7 @@ def process_release_lease_issuance(
                 ),
                 updated_at=current_time(),
             )
+            _retain_owned_receipts(issued_record["receipt"], known_owned_records)
             expected_issuance = deepcopy(issued_record)
             expected_request = deepcopy(request)
             if not _commit_result(
@@ -2838,7 +2917,7 @@ def process_release_lease_issuance(
             root=root,
             archive_dir=archive_dir,
             ref_resolver=ref_resolver,
-            current_time=current_time,
+            current_time=current_time, commit_status=commit_status,
             expected_state="issued",
             expected_issuance=expected_issuance,
             expected_request=expected_request,
@@ -2853,6 +2932,7 @@ def process_release_lease_issuance(
             # established, so retain the original as well as its board update.
             continue
         status, task, request, post_ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation, _ = post_admission
+        issued_record = deepcopy(expected_issuance)
         known_lease_ids.extend(reconciled_ids)
         if reconciliation is not None:
             known_owned_records.extend(reconciliation.owned)
@@ -2902,16 +2982,9 @@ def process_release_lease_issuance(
                                   if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value)} - {lease["lease_id"]})
             if related_ids:
                 blocked_record["receipt"]["related_lease_ids"] = related_ids
-            if known_owned_records:
-                originals = {}
-                for row in known_owned_records:
-                    if row.get("lease_id") not in [lease["lease_id"], *related_ids]:
-                        continue
-                    originals.setdefault(row["lease_id"], _receipt(
-                        None, errors=[_CURRENT_LEASE_CONFLICT], issued_at=current_time(), durable_record=row,
-                    ))
-                if originals:
-                    blocked_record["receipt"]["owned_lease_receipts"] = [originals[key] for key in sorted(originals)]
+            if issued_record["receipt"].get("owned_lease_receipts"):
+                blocked_record["receipt"]["owned_lease_receipts"] = deepcopy(issued_record["receipt"]["owned_lease_receipts"])
+            _retain_owned_receipts(blocked_record["receipt"], known_owned_records)
             if _commit_result(
                 config,
                 status,

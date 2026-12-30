@@ -1186,7 +1186,7 @@ def test_lost_persistence_response_requires_the_exact_original_before_new_approv
 
 
 @pytest.mark.parametrize("dependency_failed", [False, True])
-@pytest.mark.parametrize("refusal_cas", ["normal", "unrelated_update", "replaced_reservation"])
+@pytest.mark.parametrize("refusal_cas", ["normal", "unrelated_update", "two_unrelated_updates", "replaced_reservation"])
 def test_first_write_snapshot_cannot_be_rebased_onto_the_first_read(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
     dependency_failed: bool, refusal_cas: str,
@@ -1211,7 +1211,8 @@ def test_first_write_snapshot_cannot_be_rebased_onto_the_first_read(
     revoked = _count_revocations(harness, monkeypatch)
     rejected = []
     def commit(config, status):
-        if refusal_cas != "normal" and not rejected and status["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "blocked":
+        limit = 2 if refusal_cas == "two_unrelated_updates" else 1
+        if refusal_cas != "normal" and len(rejected) < limit and status["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "blocked":
             latest = _read_status(harness)
             latest["tasks"][1]["concurrent_note"] = "retain this update"
             if refusal_cas == "replaced_reservation":
@@ -1225,6 +1226,10 @@ def test_first_write_snapshot_cannot_be_rebased_onto_the_first_read(
     assert store.get(competing[0]["lease_id"]) == competing[0]
     assert store.get(other["lease_id"]) == before_other
     task = _read_status(harness)["tasks"][1]
+    if refusal_cas == "two_unrelated_updates":
+        assert len(rejected) == 2 and task[bridge.ISSUANCE_FIELD]["state"] == "issuing"
+        assert default_entry["run"]()
+        task = _read_status(harness)["tasks"][1]
     if refusal_cas == "replaced_reservation":
         assert _read_status(harness) == rejected[0]
         default_entry["run"]()

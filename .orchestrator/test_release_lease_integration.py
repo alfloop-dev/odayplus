@@ -1198,7 +1198,8 @@ def test_release_terminal_receipt_survives_commit_reload(
 
     assert _run(harness, dispatch)
     assert len(dispatch_attempts) == 1
-    assert len(sync_calls) == 3
+    # Reservation, first-original checkpoint, issued receipt, terminal result.
+    assert len(sync_calls) == 4
     expected = "dispatch_unknown" if dispatch_fails else "dispatched"
     snapshot = json.loads(harness["status_path"].read_text())
     record = snapshot["tasks"][1][bridge.ISSUANCE_FIELD]
@@ -1311,8 +1312,7 @@ def test_terminal_publication_preserves_external_issuance_after_refresh(
         snapshot = _read_status(harness)
         task = next(t for t in snapshot["tasks"] if t["id"] == TASK_ID)
         sync_states.append(task[bridge.ISSUANCE_FIELD]["state"])
-        if len(sync_states) == 2:
-            assert sync_states[-1] == "issued"
+        if sync_states[-1] == "issued" and expected_task is None:
             task.setdefault(bridge.ISSUANCE_HISTORY_FIELD, []).append(external_history)
             task["external_writer_marker"] = "must-survive"
             if external_change in {"receipt", "replacement_request"}:
