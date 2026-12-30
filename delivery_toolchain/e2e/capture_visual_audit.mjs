@@ -25,7 +25,8 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPT_REALPATH = fs.realpathSync(fileURLToPath(import.meta.url));
+const SCRIPT_DIR = path.dirname(SCRIPT_REALPATH);
 const GATE_SCRIPT_PATH = path.resolve(SCRIPT_DIR, "check_product_grade_ci_gates.py");
 
 export const EXIT_OK = 0;
@@ -1347,8 +1348,21 @@ async function main() {
   }
 }
 
+function matchesResolvedEntryUrl(entryPath) {
+  if (typeof entryPath !== "string" || entryPath.length === 0 || entryPath === "-") {
+    return false;
+  }
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(entryPath)).href;
+  } catch {
+    return false;
+  }
+}
+
 const isDirectEntry =
-  typeof process.argv[1] === "string" && import.meta.url === pathToFileURL(process.argv[1]).href;
+  typeof process.argv[1] === "string" &&
+  (import.meta.url === pathToFileURL(process.argv[1]).href ||
+    matchesResolvedEntryUrl(process.argv[1]));
 if (isDirectEntry) {
   const code = await main();
   process.exit(code);
