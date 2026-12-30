@@ -2593,6 +2593,21 @@ def named_fleet(board, monkeypatch, **pools):
         yield events, adapter, tick, runtime
 
 
+def test_an_excluded_name_that_two_agents_answer_to_excludes_both():
+    agents = {
+        "codex": {"id": "codex", "display_name": "MainWriter", "provider": "codex", "account_pool": "main"},
+        "writer": {"id": "writer", "display_name": "Codex", "provider": "codex", "account_pool": "other"},
+        "spare": {"id": "spare", "display_name": "SpareWriter", "provider": "codex", "account_pool": "spare"},
+    }
+    fleet = ["MainWriter", "SpareWriter"]
+    with mock.patch.object(worker_failure_policy, "agent_auto_dispatch_block_reason", return_value=None):
+        chosen = [
+            worker_failure_policy.first_viable_agent({"agents": agents}, fleet, excluded, balance_load=False)
+            for excluded in (set(), {"MainWriter"}, {"Codex"})
+        ]
+    assert chosen == ["MainWriter", "SpareWriter", "SpareWriter"]
+
+
 def decided_wait(status, path):
     with clock("2026-12-27T21:26:29Z"):
         decision = native_blocker(status, path, "Display name wait", versioned=False, actor="AlphaWriter")

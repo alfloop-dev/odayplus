@@ -28,6 +28,7 @@ from dispatch_policy import (
     ROLE_HELPER,
     ROLE_OWNER,
     ROLE_REVIEWER,
+    _agent_ids_named,
     dispatch_reason_role,
     normalized_status_set,
     resolve_policy_actor_id,
@@ -3116,7 +3117,10 @@ def first_viable_agent(
     seen: set[str] = set()
     viable: list[str] = []
     excluded_pool_ids = {normalize_agent_id(pool) for pool in (exclude_pools or set()) if normalize_agent_id(pool)}
-    excluded_agent_ids = {agent_id for name in exclude if (agent_id := resolve_policy_actor_id(config, name)[0])}
+    # An excluded name that several agents answer to excludes every one of them.
+    excluded_agent_ids = {
+        agent_id for name in exclude for agent_id in _agent_ids_named(config, name) or {normalize_agent_id(name)}
+    }
     for candidate in preferred:
         name = str(candidate or "").strip()
         if not name or name in seen or name in exclude:
