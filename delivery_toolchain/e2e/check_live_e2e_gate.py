@@ -2067,8 +2067,8 @@ def _check_web_login(
     A 502/503/504 answer is asked again within the ``WEB_LOGIN_*`` limits only
     when the caller passes ``attempts``, the list that receives every try: a
     retry nobody can see afterwards is not allowed. Any other answer, and any
-    transport failure, is judged at once. Without ``attempts`` each page is
-    requested exactly once.
+    transport failure, is judged at once, and nothing answered after the
+    deadline can pass. Without ``attempts`` each page is requested exactly once.
     """
 
     started = monotonic()
@@ -2077,12 +2077,13 @@ def _check_web_login(
     def get(path: str) -> HttpResponse:
         # The query is never recorded; it belongs to the redirect target.
         page = urllib.parse.urlsplit(path).path
+        answer = HttpResponse(status=0, error=f"deadline reached before {page}")
         while True:
             options: dict[str, Any] = {}
             if attempts is not None:
                 remaining = WEB_LOGIN_DEADLINE_SECONDS - (monotonic() - started)
                 if remaining <= 0:
-                    return HttpResponse(status=0, error=f"deadline reached before {page}")
+                    return answer
                 options["time_remaining"] = remaining
                 at = datetime.now(UTC).isoformat(timespec="milliseconds")
                 elapsed = round(monotonic() - started, 3)
@@ -2133,7 +2134,11 @@ def _check_web_login(
             else:
                 outcome = f"status={landing.status}"
             detail = f"{detail} login={outcome}" + ("" if passed else " (expected 200)")
-    if any(count > 1 for count in tries.values()):
+    if passed and attempts is not None and monotonic() - started >= WEB_LOGIN_DEADLINE_SECONDS:
+        # The socket timeout bounds each read, not the whole answer.
+        passed = False
+        detail = f"{detail} answered_after_deadline"
+    if any(item["status"] in WEB_LOGIN_RETRY_STATUSES for item in attempts or ()):
         counts = " ".join(f"{page}={count}" for page, count in tries.items())
         detail = f"{detail} attempts: {counts}"
     _check(checks, passed, "auth:web_operator_requires_login", detail, "auth")

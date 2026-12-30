@@ -2295,11 +2295,14 @@ def test_the_overall_deadline_stops_the_retry_before_the_attempt_limit() -> None
 
 
 def test_both_pages_share_one_deadline() -> None:
-    # The redirect arrives after 58 s; the login 502 has no room for a retry.
-    check, attempts, web = web_login_run(GOOD_REDIRECT, [response(502), response(200)], latency=58.0)
-    assert check.ok is False
+    # The redirect takes 28 s and the login 502 another 28; no room for a retry.
+    check, attempts, web = web_login_run(GOOD_REDIRECT, [response(502), response(200)], latency=28.0)
+    assert (check.ok, check.detail) == (
+        False,
+        "operator status=307 login=status=502 (expected 200) attempts: /operator=1 /login=1",
+    )
     assert tried(attempts) == [("/operator", 1, 307), ("/login", 1, 502)]
-    assert web.sent[-1] == (58, 2)
+    assert web.sent == [(0, 60), (28, 32)]
 
     # No time left at all: the login page is not requested and the gate blocks.
     check, attempts, _ = web_login_run(GOOD_REDIRECT, latency=60.0)
@@ -2308,6 +2311,43 @@ def test_both_pages_share_one_deadline() -> None:
         "operator status=307 login=not_requested_deadline_reached (expected 200)"
     )
     assert tried(attempts) == [("/operator", 1, 307)]
+
+
+@pytest.mark.parametrize(
+    ("latency", "ok", "detail"),
+    [
+        pytest.param(29.9, True, "operator status=307 login=status=200", id="in-time"),
+        pytest.param(
+            30.0, False, "operator status=307 login=status=200 answered_after_deadline", id="at-limit"
+        ),
+        pytest.param(
+            58.0, False, "operator status=307 login=status=200 answered_after_deadline", id="crossed"
+        ),
+    ],
+)
+def test_a_good_answer_that_crosses_the_deadline_never_passes(
+    latency: float, ok: bool, detail: str
+) -> None:
+    check, attempts, _ = web_login_run(GOOD_REDIRECT, latency=latency)
+
+    assert (check.ok, check.detail) == (ok, detail)
+    assert tried(attempts) == [("/operator", 1, 307), ("/login", 1, 200)]
+
+
+def test_an_overslept_wait_sends_nothing_and_keeps_the_last_answer() -> None:
+    clock = FakeClock()
+    web = TimedWebHttp({"anon GET /operator": [response(502), GOOD_REDIRECT]}, clock)
+    checks: list[Any] = []
+    attempts: list[dict[str, Any]] = []
+    gate._check_web_login(
+        http=web, web_url=WEB_URL, checks=checks, attempts=attempts,
+        monotonic=clock.monotonic, sleep=lambda _seconds: clock.sleep(60.0),
+    )
+
+    assert (checks[0].ok, checks[0].detail) == (
+        False, "operator status=502 (expected redirect to /login) attempts: /operator=1"
+    )
+    assert web.calls == ["anon GET /operator"]
 
 
 @pytest.mark.parametrize("status", [502, 503, 504])

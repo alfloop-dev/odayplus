@@ -15,7 +15,7 @@ Task：`ODP-STAGING-LIVE-GATE-TRANSIENT-RETRY-261229`　日期：2026-12-30
 | 可重試狀態 | 502、503、504 | 閘道或上游暫時不可用；其他回應都是要判定的結果 |
 | 每頁上限 | 4 次（首次加 3 次重試） | 紀錄中的 502 是單一回應，前後約 20 秒內其他請求正常 |
 | 間隔 | 5 秒 | 用完次數共等 15 秒，足以越過單次錯誤，又不會遮住較長的中斷 |
-| 整體時限 | 60 秒，兩頁共用 | 含等待與回應時間；下一次重試若落在時限外就停止，每次請求的逾時也不超過剩餘時間 |
+| 整體時限 | 60 秒，兩頁共用 | 含等待與回應時間；下一次重試若落在時限外就停止，每次請求的逾時也不超過剩餘時間。跨過時限才回來的正常回應也判失敗（`answered_after_deadline`） |
 
 - 500、403、其他狀態、連線失敗、跨來源或錯誤轉址、錯誤 `returnTo`：第一次或重試後出現都立即判失敗。
 - 導向 `/login`、`returnTo=/operator`、登入頁 200 的斷言沒有改變。
@@ -24,12 +24,16 @@ Task：`ODP-STAGING-LIVE-GATE-TRANSIENT-RETRY-261229`　日期：2026-12-30
 
 ## 證據格式
 
-報告的 `web_login_attempts` 逐次記錄 `path`（不含查詢字串）、`attempt`、`at`（UTC）、`elapsed_seconds`、`status`、`transport_failed`。有重試時，檢查的 `detail` 另寫次數：
+報告的 `web_login_attempts` 逐次記錄 `path`（不含查詢字串）、`attempt`、`at`（UTC）、`elapsed_seconds`、`status`、`transport_failed`。遇到 502、503、504 時，檢查的 `detail` 另寫次數：
 
 - 重試後成功：`operator status=307 login=status=200 attempts: /operator=2 /login=1`
 - 用完仍失敗：`operator status=502 (expected redirect to /login) attempts: /operator=4`
 
-**尚未完成：** staging 的演練收據由 `staging_lifecycle.py` 的 `staging_live_gate_proof` 產生，目前只保留檢查名稱與結果。因此 staging 重試後成功還不會出現在收據。這個檔案與 `tests/ops/test_ephemeral_staging_lifecycle.py` 不在本卡原本的 `owned_paths`，待擴充後補上。
+staging 的演練收據由 `staging_lifecycle.py` 的 `staging_live_gate_proof` 產生，現在也帶 `web_login_attempts`，欄位與上述相同。每個值都先檢查型別與範圍：
+
+- `path` 只能是 `/operator` 或 `/login`；`attempt` 每頁從 1 連續編號，最多 4；`at` 只能是 UTC 毫秒時間；`elapsed_seconds` 在 0 到 60 之間。
+- `status` 是 100 到 599，連線失敗時為 0；`transport_failed` 是布林值，且必須與 `status` 相符。
+- 出現查詢字串、任意文字、多餘或缺少的欄位、編號跳號時，整份紀錄拒收，該階段判失敗，錯誤訊息不重複內容。不採「略過該列」，因為那會藏掉一次重試。
 
 ## 修正前後對照
 
@@ -39,6 +43,16 @@ Task：`ODP-STAGING-LIVE-GATE-TRANSIENT-RETRY-261229`　日期：2026-12-30
 | --- | --- | --- |
 | 修正前 | 失敗，`operator status=502 (expected redirect to /login)`，與 run 52387924212 的失敗訊息相同 | `/operator` 1 次 |
 | 修正後 | 通過，三次嘗試都留在 `web_login_attempts` | `/operator` 2 次、`/login` 1 次 |
+
+其他序列直接送進兩版的 `_check_web_login`，結果：
+
+| 序列 | 修正前 | 修正後 |
+| --- | --- | --- |
+| `/operator` 持續 502 | 失敗，1 次 | 失敗，4 次，注入時鐘共等 15 秒，訊息含 `attempts: /operator=4` |
+| 307、`/login` 503、200 | 失敗 | 通過，`/login` 2 次 |
+| 307、200 | 通過 | 通過，請求與 `detail` 完全相同 |
+
+完整 staging 演練也有對應案例（`StagingWebOriginLiveGateRegressionTests`）：502 後恢復會得到 `verified`，收據列出三次嘗試；持續 502 用完四次則為 `verification_failed`，且不會送出第五次。
 
 ## 502 調查
 
@@ -73,7 +87,7 @@ PR #2263（`979e616bb`，2026-12-29 併入 dev）已把 staging web 改為常駐
 
 ## 對各環境的影響
 
-- staging、dev、production 都由 `evaluate_gate` 執行同一規則。沒有遇到 502、503、504 時，請求次數與判定都不變；遇到時最多多等 15 秒、多送 3 次匿名 GET。
+- staging、dev、production 都由 `evaluate_gate` 執行同一規則。沒有遇到 502、503、504 時，請求次數與判定都不變，只多一項限制：兩頁合計滿 60 秒才回來的結果判失敗。遇到時，每頁最多多等 15 秒、多送 3 次匿名 GET，兩頁合計仍不超過 60 秒時限。
 - dev 與 production 的部署會寫出完整報告，包含 `web_login_attempts`。
 - `staging_lifecycle.py` 直接呼叫 `_check_web_login` 的階段（API／Web 冒煙、自訂網域、回復演練）沒有提供紀錄清單，所以仍各送一次。自訂網域階段原本就有外層輪詢，不會重複疊加。
 
