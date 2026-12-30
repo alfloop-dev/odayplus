@@ -62,7 +62,11 @@ from solver.netplan import (
     canonical_sha256,
     solve_network_plan,
 )
-from solver.netplan.model import OptionDomainContractError
+from solver.netplan.model import (
+    LeaseAdmissibilityResult,
+    LeaseAdmissibilityStatus,
+    OptionDomainContractError,
+)
 from tests.integration._authz import auth_headers
 from tests.integration._operation_flag_fixtures import (
     NETPLAN_MOVE_EXIT_FLAG,
@@ -2791,3 +2795,152 @@ def test_restricted_operator_corrupt_list_and_detail_vs_out_of_scope_corrupt(nat
                 client.get(f"{path}/{scenario_id}", headers=owner_headers(actor)).status_code
                 == expected_status
             )
+
+
+def test_multiperiod_arrow_move_draft_api_roundtrip_mixed_history_and_corrupt_rejection(
+    native_owner,  # noqa: F811
+) -> None:
+    _register_recorded_ids(native_owner)
+    repository = native_owner.netplan(OWNER_TENANT)
+    plain_scenario, plain_solve = _recorded_solve("old-plain")
+    padded_scenario, padded_solve = _recorded_solve("old-padded-store")
+    historical_ids = []
+    for state_name, solve_overrides in _SOLVE_STATES:
+        scenario_id = f"hist-plain-{state_name}"
+        historical_ids.append(scenario_id)
+        _save_for_solve_state(repository, plain_scenario, plain_solve, scenario_id, solve_overrides)
+    repository.save_scenario(padded_scenario)
+    repository.save_solve(replace(padded_solve, scenario_id="old-padded-store"))
+    historical_ids.append("old-padded-store")
+
+    path = "/api/v1/netplan/scenarios"
+    client = native_owner.client
+    arrow_id = "arrow-move-api-draft"
+    p1_dest = f"{OWNED_STORE} -> B"
+    p2_dest = "C -> D"
+    create_resp = client.post(
+        path,
+        headers=owner_headers("creator", key="create-arrow-move"),
+        json={
+            "tenant_id": OWNER_TENANT,
+            "scenario_name": "arrow-move-draft",
+            "scenario_id": arrow_id,
+            "planning_horizon": "2026-10-01..2027-03-31",
+            "constraints": {"max_budget": 500_000.0, "enforce_lease_admissibility": True},
+            "existing_stores": [
+                {
+                    "store_id": OWNED_STORE,
+                    "period_key": "2026Q4",
+                    "baseline_gross_margin": 100.0,
+                    "improve_gross_margin_uplift": 10.0,
+                    "improve_cost": 10.0,
+                    "move_gross_margin_uplift": 20.0,
+                    "move_cost": 20.0,
+                    "move_destination_site_id": p1_dest,
+                    "exit_cost": 0.0,
+                    "source_snapshot_ids": ["snap-p1"],
+                },
+                {
+                    "store_id": OWNED_STORE,
+                    "period_key": "2027Q1",
+                    "baseline_gross_margin": 100.0,
+                    "improve_gross_margin_uplift": 10.0,
+                    "improve_cost": 10.0,
+                    "move_gross_margin_uplift": 30.0,
+                    "move_cost": 25.0,
+                    "move_destination_site_id": p2_dest,
+                    "exit_cost": 0.0,
+                    "source_snapshot_ids": ["snap-p2"],
+                },
+            ],
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    expected_move_ids = [f"{OWNED_STORE} -> {p2_dest}", f"{p1_dest} -> {p2_dest}"]
+    created_p2_moves = [
+        opt
+        for opt in create_resp.json()["options_by_entity"][OWNED_STORE]
+        if opt["period_key"] == "2027Q1" and opt["action"] == "MOVE"
+    ]
+    assert [opt["lease_admissibility"]["entity_id"] for opt in created_p2_moves] == (
+        expected_move_ids
+    )
+
+    listed = client.get(path, headers=owner_headers("creator"))
+    assert listed.status_code == 200, listed.text
+    assert set(historical_ids + [arrow_id]) <= {item["scenario_id"] for item in listed.json()["items"]}
+
+    detail = client.get(f"{path}/{arrow_id}", headers=owner_headers("creator"))
+    assert detail.status_code == 200, detail.text
+    detail_p2_moves = [
+        opt
+        for opt in detail.json()["options_by_entity"][OWNED_STORE]
+        if opt["period_key"] == "2027Q1" and opt["action"] == "MOVE"
+    ]
+    assert [opt["lease_admissibility"]["entity_id"] for opt in detail_p2_moves] == (
+        expected_move_ids
+    )
+
+    for actor, expected_status in (("foreign", 404), ("outside", 404), ("viewer", 403)):
+        assert (
+            client.get(f"{path}/{arrow_id}", headers=owner_headers(actor)).status_code
+            == expected_status
+        )
+    assert client.get(f"{path}/does-not-exist", headers=owner_headers("creator")).status_code == 404
+    assert client.get(f"{path}/{arrow_id}").status_code == 401
+
+    solve_resp = client.post(
+        f"{path}/{arrow_id}/solve",
+        headers=owner_headers("creator", key="solve-arrow-move"),
+        json={"actor": "creator", "reason": "verify fail-closed missing lease"},
+    )
+    assert solve_resp.status_code == 200, solve_resp.text
+    assert solve_resp.json()["result"]["infeasible"] is True
+
+    decide_resp = client.post(
+        f"{path}/{arrow_id}/decide",
+        headers=owner_headers("creator", key="decide-arrow-move"),
+        json={
+            "actor_id": "creator",
+            "reason": "cannot approve infeasible draft",
+            "decision": "approved",
+        },
+    )
+    assert decide_resp.status_code >= 400, decide_resp.text
+
+    # Corrupt true-duplicate MOVE persisted in scope must still return 500 on both GETs.
+    dup_move = ActionOption(
+        entity_id=OWNED_STORE,
+        action=NetworkAction.MOVE,
+        expected_gross_margin=100.0,
+        budget_cost=10.0,
+        risk_score=0.1,
+        destination_site_id=p2_dest,
+        period_key="2027Q1",
+        source_snapshot_ids=("snap-dup",),
+        lease_admissibility=LeaseAdmissibilityResult(
+            entity_id=f"{OWNED_STORE} -> {p2_dest}",
+            action=NetworkAction.MOVE,
+            status=LeaseAdmissibilityStatus.UNMEASURED,
+            fail_closed_triggered=True,
+            adjusted_budget_cost=None,
+            overlap_window_days=None,
+            reason="dup",
+            evidence_snapshot_id="missing-source+missing-dest",
+            is_simulated=False,
+        ),
+    )
+    corrupt_dup = replace(
+        repository.get_scenario(arrow_id),
+        scenario_id="corrupt-dup-arrow-move",
+        options_by_entity={OWNED_STORE: (dup_move, dup_move)},
+    )
+    repository.save_scenario(corrupt_dup)
+    assert client.get(path, headers=owner_headers("finance")).status_code == 500
+    assert (
+        client.get(f"{path}/corrupt-dup-arrow-move", headers=owner_headers("finance")).status_code
+        == 500
+    )
+    _assert_plain_value_error(
+        repository.get_scenario("corrupt-dup-arrow-move").to_dict, "duplicate"
+    )

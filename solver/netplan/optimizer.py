@@ -272,11 +272,7 @@ def _option_is_lease_admissible(
         if not expected_dest or result.entity_id.strip() != expected_dest:
             return False
     elif option.action is NetworkAction.MOVE:
-        expected_dest = _occupied_destination_site_id(option)
-        if not expected_dest or " -> " not in result.entity_id:
-            return False
-        src_part, dest_part = result.entity_id.split(" -> ", 1)
-        if not src_part.strip() or dest_part.strip() != expected_dest:
+        if not _occupied_destination_site_id(option) or _lease_source_site_id(option) is None:
             return False
     elif not _is_candidate_defer_option(option):
         if not result.entity_id.strip() or " -> " in result.entity_id:
@@ -693,6 +689,21 @@ def _requires_prior_open_for_candidate(
     )
 
 
+_UNASSIGNED_MOVE_DESTINATIONS = ("unassigned-destination", "missing-dest")
+
+
+def _extract_move_lease_source(entity_id: str, expected_dest: str) -> str | None:
+    """Return the full MOVE source site ID when ``entity_id`` ends with `` -> <expected_dest>``."""
+    trimmed = entity_id.strip()
+    if not expected_dest or not trimmed.endswith(expected_dest):
+        return None
+    prefix, sep, trailing = trimmed[: len(trimmed) - len(expected_dest)].rpartition(" -> ")
+    if not sep or trailing.strip():
+        return None
+    source = prefix.strip()
+    return source or None
+
+
 def _lease_source_site_id(option: ActionOption) -> str | None:
     if (
         option.lease_admissibility is None
@@ -701,10 +712,15 @@ def _lease_source_site_id(option: ActionOption) -> str | None:
     ):
         return None
     if option.action is NetworkAction.MOVE:
-        if " -> " not in option.lease_admissibility.entity_id:
-            return None
-        source = option.lease_admissibility.entity_id.split(" -> ", 1)[0].strip()
-        return source or None
+        entity_id = option.lease_admissibility.entity_id
+        expected_dest = _occupied_destination_site_id(option)
+        if expected_dest is not None:
+            return _extract_move_lease_source(entity_id, expected_dest)
+        for placeholder in _UNASSIGNED_MOVE_DESTINATIONS:
+            source = _extract_move_lease_source(entity_id, placeholder)
+            if source is not None:
+                return source
+        return None
     source = option.lease_admissibility.entity_id.strip()
     return source or None
 
