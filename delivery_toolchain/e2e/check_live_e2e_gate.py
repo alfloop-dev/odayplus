@@ -46,6 +46,8 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, date, datetime
+from datetime import time as dt_time
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
@@ -207,6 +209,40 @@ REQUIRED_MODEL_BINDINGS: Mapping[str, str] = {
 # Must stay in sync with production_contracts.governed_disabled_services();
 # anti-drift tests in tests/e2e/test_live_e2e_gate.py enforce this.
 GOVERNED_DISABLED_SERVICES: frozenset[str] = frozenset({"avm", "heatzone", "sitescore"})
+# relation and expected_view_version of models.model_ready.contracts.MODEL_SPECS,
+# pinned for the same reason; the dev-admin suite binds them to the runtime.
+_GOVERNED_DISABLED_SOURCES: Mapping[str, tuple[str, str]] = {
+    "avm": ("model_ready.valuation_view", "valuation-view-v1"),
+    "heatzone": ("model_ready.heatzone_training_view", "heatzone-training-view-v2"),
+    "sitescore": ("model_ready.candidate_site_view", "candidate-site-view-v2"),
+}
+_RUNTIME_REGISTRY_UNAVAILABLE = "PRODUCTION_MODEL_REGISTRY_UNAVAILABLE"
+# Historical v1 fixture spelling of "no registry configured", retained for
+# version 1 receipts only (e.g. tests/ops/test_ephemeral_staging_lifecycle.py).
+_LEGACY_REGISTRY_UNCONFIGURED = "MLFLOW_TRACKING_URI_REQUIRED"
+_ACTIVE_MODEL_RUNTIME_REFUSALS: frozenset[str] = frozenset(
+    {
+        _RUNTIME_REGISTRY_UNAVAILABLE,
+        "PRODUCTION_MODEL_RUNTIME_UNAVAILABLE",
+        "PRODUCTION_MODEL_NOT_APPROVED",
+        "PRODUCTION_MODEL_LINEAGE_INCOMPLETE",
+        "PRODUCTION_MODEL_ARTIFACT_UNAVAILABLE",
+    }
+)
+# Every diagnosis the API composition gives when no registry client could be
+# built (create_app and MlflowProductionModelRuntime.__init__). No model is then
+# resolved and Learning Hub is never bound.
+_REGISTRY_INIT_ERRORS: frozenset[str] = frozenset(
+    {
+        "MLFLOW_TRACKING_URI is required for production model execution",
+        "MLflow registry identity configuration is invalid",
+        "cannot initialize the configured MLflow registry",
+    }
+)
+# production_runtime.require_production_receipt_release: code and diagnosis are
+# both written from the one refusal.
+_RECEIPT_REFUSAL_ERROR = "model-ready inventory receipt refuses production release"
+_LEARNINGHUB_BINDING_ERROR = "LEARNINGHUB_PRODUCTION_BINDING_REQUIRED: "
 # Required evidence fields that every governed-disabled capability must expose.
 # Counts are receipt-backed observations (observedAt + inventoryVersion carry
 # the lineage); activationThreshold is the separate policy gate, never a count.
@@ -228,6 +264,53 @@ _GOVERNED_DISABLED_TEXT_FIELDS = (
     "activationGate",
     "observedAt",
     "inventoryVersion",
+)
+# models.shared_ml.production_contracts._receipt_evidence, pinned for the same
+# reason: what a version 2 inventory receipt adds to the evidence above as
+# ``receiptEvidence``. A version 1 receipt never recorded these facts and emits
+# no such key. The composition cases in tests/e2e/test_live_e2e_gate_dev_admin.py
+# bind this to the runtime.
+_RECEIPT_MEASURED_FIELDS = (
+    "totalRowCount",
+    "qualityMeasuredRowCount",
+    "sourceSnapshotSha256",
+    "temporalMin",
+    "temporalMax",
+)
+_RECEIPT_EVIDENCE_FIELDS = frozenset(
+    {
+        "receiptSha256",
+        "sourceOrigin",
+        "databaseSnapshot",
+        "rowScope",
+        "measurementStatus",
+        "blockedReason",
+        "installerSha256",
+        "releaseRefusal",
+        *_RECEIPT_MEASURED_FIELDS,
+    }
+)
+# Only these fields are projected from the receipt root. Measurements,
+# installers, periods and refusal reasons belong to individual capabilities.
+_RECEIPT_SHARED_FIELDS = (
+    "receiptSha256", "sourceOrigin", "databaseSnapshot", "rowScope",
+)
+_RECEIPT_SHARED_EVIDENCE_FIELDS = ("observedAt", "inventoryVersion", "autoSeeded")
+_RECEIPT_SOURCE_ORIGINS = ("UNKNOWN", "SIMULATED")
+_RECEIPT_ROW_SCOPE = "ENTIRE_VIEW_VERSION"
+_RECEIPT_NOT_QUERIED = "NOT_QUERIED"
+_RECEIPT_MEASURED_STATUSES = ("PARTIAL", "COMPLETE")
+_RECEIPT_MEASUREMENT_REFUSAL_PREFIX = "MODEL_READY_MEASUREMENT_"
+_RECEIPT_OBSERVATION_UNBOUND_REFUSAL = "MODEL_READY_OBSERVATION_UNBOUND"
+_RECEIPT_QUALITY_UNMEASURED = "MODEL_READY_QUALITY_UNMEASURED"
+_RECEIPT_VERSION_MISMATCH = "MODEL_READY_CONTRACT_VERSION_MISMATCH"
+_RECEIPT_INSTALLER_SHA_MISSING = "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING"
+_RECEIPT_DIGEST = re.compile(r"[0-9a-f]{64}")
+_RECEIPT_PG_SNAPSHOT = re.compile(r"\d+:\d+:(?:\d+(?:,\d+)*)?", re.ASCII)
+_RECEIPT_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+_RECEIPT_ISO_UTC = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)",
+    re.ASCII,
 )
 PRODUCTION_ALIAS = "production"
 
@@ -1244,13 +1327,13 @@ def _check_model_limitation(
         models.get("productionBindingsReady") is False
         and models.get("autoSeeded") is False
         and models.get("mode") != "mlflow-production"
-        and bool(str(models.get("error") or "").strip())
+        and _is_text(models.get("error"))
         and MODEL_BINDINGS_UNVERIFIED_REASON in reasons,
         "runtime:model_limitation_reported",
         (
             f"mode={models.get('mode')} ready={models.get('productionBindingsReady')} "
             f"autoSeeded={models.get('autoSeeded')} "
-            f"error={'present' if str(models.get('error') or '').strip() else '<missing>'} "
+            f"error={'present' if _is_text(models.get('error')) else '<missing>'} "
             f"blockingReasons={reasons}"
         ),
         "mlflow",
@@ -1277,23 +1360,363 @@ def _check_model_bindings(
     )
 
 
+def _is_count(value: Any) -> bool:
+    # bool is an int subclass in Python, so reject it explicitly.
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _matches(pattern: re.Pattern[str], value: Any) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _diagnostic_value(
+    source: Mapping[str, Any], field: str, accepts: Callable[[Any], bool]
+) -> str:
+    """Name one field in a check detail without repeating a value nobody validated.
+
+    Details reach the report, the console and the staging failure text, so a
+    refused value is only ever described by one of the fixed words.
+    """
+    if field not in source:
+        return "missing"
+    value = source[field]
+    if value is None:
+        return "null"
+    return str(value) if accepts(value) else "invalid"
+
+
+def _is_measurement_status(value: Any) -> bool:
+    return value == _RECEIPT_NOT_QUERIED or value in _RECEIPT_MEASURED_STATUSES
+
+
+def _is_flag(value: Any) -> bool:
+    return isinstance(value, bool)
+
+
+def _receipt_instant(value: Any) -> datetime | None:
+    """Parse a UTC date (midnight) or an ISO-8601 timestamp with explicit offset."""
+    if not isinstance(value, str):
+        return None
+    try:
+        if _RECEIPT_ISO_DATE.fullmatch(value):
+            return datetime.combine(date.fromisoformat(value), dt_time.min, UTC)
+        parsed = datetime.fromisoformat(value)
+        if parsed.utcoffset() is not None:
+            return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+    return None
+
+
+def _expected_receipt_release_refusal(receipt: Mapping[str, Any]) -> str:
+    """Mirror ``model_ready_receipt.receipt_release_refusal`` precedence for v2."""
+    status = receipt["measurementStatus"]
+    if status != "COMPLETE":
+        return f"{_RECEIPT_MEASUREMENT_REFUSAL_PREFIX}{status}"
+    if receipt["databaseSnapshot"] is None:
+        return _RECEIPT_OBSERVATION_UNBOUND_REFUSAL
+    if receipt["blockedReason"]:
+        return str(receipt["blockedReason"])
+    return f"MODEL_READY_SOURCE_{receipt['sourceOrigin']}"
+
+
+def _receipt_period_valid(
+    period: tuple[Any, Any], *, status: str, observed: int, observed_at: datetime
+) -> bool:
+    """Mirror ``model_ready_receipt._validate_v2_capability`` temporal checks."""
+    if observed == 0:
+        return period == (None, None)
+    if status == "COMPLETE" and (period[0] is None or period[1] is None):
+        return False
+    first = _receipt_instant(period[0]) if period[0] is not None else None
+    last = _receipt_instant(period[1]) if period[1] is not None else None
+    if (period[0] is not None and first is None) or (
+        period[1] is not None and last is None
+    ):
+        return False
+    if first is not None and first > observed_at:
+        return False
+    if last is not None and last > observed_at:
+        return False
+    return not (first is not None and last is not None and first > last)
+
+
+def _disablement_counts_valid(
+    evidence: Mapping[str, Any], *, refused_in_scope: bool, version_matches: bool = True
+) -> bool:
+    """Whether the counts are what the evidence's own receipt says they are.
+
+    Zero is a measurement and always needs real integers. Two explicit nulls are
+    accepted only from a version 2 receipt that states, completely, that the rows
+    were never queried, and only where absent models are in scope: an unknown
+    count can report a disabled model but cannot support a model release.
+    """
+
+    observed, eligible = evidence.get("observedCount"), evidence.get("eligibleCount")
+    measured = _is_count(observed) and _is_count(eligible) and observed <= eligible
+    if "receiptEvidence" not in evidence:
+        return measured
+
+    observed_at_raw = evidence.get("observedAt")
+    observed_at = (
+        _receipt_instant(observed_at_raw)
+        if _matches(_RECEIPT_ISO_UTC, observed_at_raw)
+        else None
+    )
+    if observed_at is None:
+        return False
+
+    receipt = _as_dict(evidence["receiptEvidence"])
+    if not (
+        set(receipt) == _RECEIPT_EVIDENCE_FIELDS
+        and _matches(_RECEIPT_DIGEST, receipt["receiptSha256"])
+        and receipt["sourceOrigin"] in _RECEIPT_SOURCE_ORIGINS
+        and receipt["rowScope"] == _RECEIPT_ROW_SCOPE
+        # None is the contract's own spelling of "not one database snapshot" and
+        # "no installer digest was read"; the key itself is still required.
+        and (
+            receipt["databaseSnapshot"] is None
+            or _matches(_RECEIPT_PG_SNAPSHOT, receipt["databaseSnapshot"])
+        )
+        and (
+            receipt["installerSha256"] is None
+            or _matches(_RECEIPT_DIGEST, receipt["installerSha256"])
+        )
+    ):
+        return False
+
+    status, reason = receipt["measurementStatus"], receipt["blockedReason"]
+    if status == _RECEIPT_NOT_QUERIED:
+        # The contract requires a non-empty string.
+        if not _is_text(reason):
+            return False
+        # PostgresModelReadySource.inventory checks in order (storage.py:311-339):
+        # 1. view_version != expected -> MODEL_READY_CONTRACT_VERSION_MISMATCH
+        #    (installerSha256 may be a digest or null)
+        # 2. installer_sha256 is None -> MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING
+        # 3. contract blocked -> registered non-empty blocked_reason verbatim
+        #    (or relation/columns missing); do not reverse-infer a single cause
+        #    from the reason text when version matches and digest is present
+        #    (or the observation is unbound).
+        if not version_matches:
+            reason_consistent = reason == _RECEIPT_VERSION_MISMATCH
+        elif receipt["databaseSnapshot"] is not None and receipt["installerSha256"] is None:
+            reason_consistent = reason == _RECEIPT_INSTALLER_SHA_MISSING
+        else:
+            reason_consistent = True
+        return (
+            refused_in_scope
+            and {"observedCount", "eligibleCount"} <= set(evidence)
+            and observed is None
+            and eligible is None
+            and all(receipt[field] is None for field in _RECEIPT_MEASURED_FIELDS)
+            and reason_consistent
+            and receipt["releaseRefusal"] == _expected_receipt_release_refusal(receipt)
+        )
+
+    if status not in _RECEIPT_MEASURED_STATUSES or not measured:
+        return False
+    total, quality = receipt["totalRowCount"], receipt["qualityMeasuredRowCount"]
+    source_digest = receipt["sourceSnapshotSha256"]
+    period = (receipt["temporalMin"], receipt["temporalMax"])
+    return (
+        observed <= eligible
+        and (total is None or (_is_count(total) and eligible <= total))
+        and (quality is None or (_is_count(quality) and quality <= observed))
+        and reason == (_RECEIPT_QUALITY_UNMEASURED if observed and quality == 0 else None)
+        and (source_digest is None or _matches(_RECEIPT_DIGEST, source_digest))
+        # No labeled rows, nothing they could cite or span.
+        and (observed > 0 or source_digest is None)
+        and (
+            status == "PARTIAL"
+            or None not in (receipt["installerSha256"], total, quality)
+        )
+        # PostgresModelReadySource.inventory refuses a missing installer digest
+        # before it counts, so no count from its snapshot can lack one.
+        and (receipt["databaseSnapshot"] is None or receipt["installerSha256"] is not None)
+        and _receipt_period_valid(
+            period, status=status, observed=observed, observed_at=observed_at
+        )
+        # No version 2 receipt releases a model, so its refusal must match the contract.
+        and receipt["releaseRefusal"] == _expected_receipt_release_refusal(receipt)
+    )
+
+
+def _v2_receipt_refusals_for(receipt: Mapping[str, Any]) -> frozenset[str]:
+    """Return refusal codes a v2 receipt root may emit for an active service."""
+    refusals = {
+        f"{_RECEIPT_MEASUREMENT_REFUSAL_PREFIX}{_RECEIPT_NOT_QUERIED}",
+        f"{_RECEIPT_MEASUREMENT_REFUSAL_PREFIX}PARTIAL",
+    }
+    snapshot = receipt.get("databaseSnapshot")
+    if snapshot is None:
+        refusals.add(_RECEIPT_OBSERVATION_UNBOUND_REFUSAL)
+    elif _matches(_RECEIPT_PG_SNAPSHOT, snapshot):
+        refusals.add(_RECEIPT_QUALITY_UNMEASURED)
+        origin = receipt.get("sourceOrigin")
+        if isinstance(origin, str) and origin in _RECEIPT_SOURCE_ORIGINS:
+            refusals.add(f"MODEL_READY_SOURCE_{origin}")
+    return frozenset(refusals)
+
+
+def _composition_error_valid(models: Mapping[str, Any], entry: str | None) -> bool:
+    """Whether ``models.error`` is what the API composition joins from ``entry``.
+
+    Once a registry client exists, Learning Hub is either bound, which adds
+    nothing, or refused, which appends its own entry. An absent flag proves
+    neither, so it never explains an error the service did not cause.
+    """
+    error = models.get("error")
+    if models.get("learninghubRegistryBound") is not False:
+        return entry is not None and error == entry
+    head = f"{entry}; {_LEARNINGHUB_BINDING_ERROR}" if entry else _LEARNINGHUB_BINDING_ERROR
+    if not isinstance(error, str) or not error.startswith(head):
+        return False
+    cause = error[len(head) :]
+    return bool(cause.strip()) and not any(
+        segment.startswith(f"{service}: ")
+        for segment in cause.split("; ")
+        for service in REQUIRED_MODEL_BINDINGS
+    )
+
+
+def _active_refusal_valid(
+    models: Mapping[str, Any],
+    *,
+    service: str,
+    receipts: Sequence[Mapping[str, Any]],
+    version_2: bool,
+) -> bool:
+    """Whether an unavailable active service reports one real runtime refusal.
+
+    The reason, the service's own diagnosis, ``models.error`` and the registry
+    flag are four projections of one exception, so they must name the same one.
+    """
+    capability = _as_dict(_as_dict(models.get("capabilities")).get(service))
+    reason, error = capability.get("reasonCode"), capability.get("error")
+    if not (_is_text(reason) and _is_text(error)):
+        return False
+    entry = f"{service}: {reason}: {error}"
+    if error in _REGISTRY_INIT_ERRORS:
+        return (
+            reason == _RUNTIME_REGISTRY_UNAVAILABLE
+            and models.get("learninghubRegistryBound") is not True
+            and models.get("error") == entry
+        )
+    if version_2:
+        # The receipt refuses before any alias is read, so nothing else can fail.
+        return (
+            all(reason in _v2_receipt_refusals_for(receipt) for receipt in receipts if receipt)
+            and any(receipts)
+            and error == f"{service}: {_RECEIPT_REFUSAL_ERROR} ({reason})"
+            and _composition_error_valid(models, entry)
+        )
+    if reason == _LEGACY_REGISTRY_UNCONFIGURED:
+        return (
+            _RECEIPT_REFUSAL_ERROR not in error
+            and models.get("learninghubRegistryBound") is not True
+            and models.get("error") == entry
+        )
+    return (
+        reason in _ACTIVE_MODEL_RUNTIME_REFUSALS
+        # A version 1 receipt refuses nothing.
+        and _RECEIPT_REFUSAL_ERROR not in error
+        and _composition_error_valid(models, entry)
+    )
+
+
 def _check_model_capabilities(
     models: Mapping[str, Any], *, refused_in_scope: bool, checks: list[CheckResult]
 ) -> None:
     capabilities = _as_dict(models.get("capabilities"))
+    # production_contracts projects all three disabled services from ONE
+    # MODEL_READY_RECEIPT. Decide the version across that projection, not per
+    # service: removing one receiptEvidence must not downgrade it to v1 zeros.
+    evidences = [
+        _as_dict(_as_dict(capabilities.get(service)).get("governedDisabledEvidence"))
+        for service in sorted(GOVERNED_DISABLED_SERVICES)
+    ]
+    version_2 = any("receiptEvidence" in evidence for evidence in evidences)
+    receipts = [_as_dict(evidence.get("receiptEvidence")) for evidence in evidences]
+    projections = [
+        (
+            "receiptEvidence" in evidence,
+            *((field in evidence, evidence.get(field)) for field in _RECEIPT_SHARED_EVIDENCE_FIELDS),
+            *((field in receipt, receipt.get(field)) for field in _RECEIPT_SHARED_FIELDS),
+        )
+        for evidence, receipt in zip(evidences, receipts, strict=True)
+    ]
+    _check(
+        checks,
+        all(projection == projections[0] for projection in projections[1:]),
+        "runtime:model_receipt_projection",
+        "governed-disabled services must share receipt version and root evidence",
+        "mlflow",
+    )
+    if version_2:
+        # Every v2 receipt refuses ForecastOps production release, even COMPLETE.
+        # API readiness requires ForecastOps to be available before claiming
+        # productionBindingsReady. A model-free profile cannot waive this fact.
+        _check(
+            checks,
+            models.get("productionBindingsReady") is False,
+            "runtime:model_receipt_bindings",
+            "version 2 inventory cannot support productionBindingsReady",
+            "mlflow",
+        )
+    # The API always states this as a boolean. Only a version 1 projection may
+    # predate the field; unknown is never read as "not bound".
+    registry_bound = models.get("learninghubRegistryBound")
+    _check(
+        checks,
+        (
+            isinstance(registry_bound, bool)
+            and (registry_bound or models.get("productionBindingsReady") is not True)
+        )
+        or ("learninghubRegistryBound" not in models and not version_2),
+        "runtime:model_registry_binding",
+        (
+            "learninghubRegistryBound="
+            f"{_diagnostic_value(models, 'learninghubRegistryBound', _is_flag)} "
+            "productionBindingsReady="
+            f"{_diagnostic_value(models, 'productionBindingsReady', _is_flag)}"
+        ),
+        "mlflow",
+    )
     for service in sorted(REQUIRED_MODEL_BINDINGS):
         capability = _as_dict(capabilities.get(service))
         if service in GOVERNED_DISABLED_SERVICES:
             # Governed-disabled: available must be False, and full evidence
             # must be present in governedDisabledEvidence.
             evidence = _as_dict(capability.get("governedDisabledEvidence"))
-            reason_code = str(capability.get("reasonCode") or "").strip()
-            evidence_reason = str(evidence.get("reasonCode") or "").strip()
-            counts_valid = all(
-                isinstance(evidence.get(field), int)
-                and not isinstance(evidence.get(field), bool)
-                and evidence[field] >= 0
-                for field in ("observedCount", "eligibleCount")
+            reason_code = capability.get("reasonCode")
+            evidence_reason = evidence.get("reasonCode")
+            # production_contracts projects relation@view_version, both required
+            # strings; the relation has no "@", a version may (legacy@import).
+            source_contract = evidence.get("sourceContract")
+            relation, _, view_version = (
+                source_contract if isinstance(source_contract, str) else ""
+            ).partition("@")
+            expected_relation, expected_version = _GOVERNED_DISABLED_SOURCES[service]
+            version_matches = view_version == expected_version
+            source_valid = relation == expected_relation and _is_text(view_version)
+            if "receiptEvidence" in evidence:
+                # Another version is refused before its rows are read: it can be
+                # reported as that mismatch, but never as a measurement.
+                receipt = _as_dict(evidence["receiptEvidence"])
+                mismatch = (
+                    receipt.get("measurementStatus") == _RECEIPT_NOT_QUERIED
+                    and receipt.get("blockedReason") == _RECEIPT_VERSION_MISMATCH
+                )
+                source_valid = source_valid and (version_matches or mismatch)
+            counts_valid = _disablement_counts_valid(
+                evidence,
+                refused_in_scope=refused_in_scope,
+                version_matches=version_matches,
             )
             activation_threshold = evidence.get("activationThreshold")
             activation_threshold_valid = (
@@ -1306,23 +1729,30 @@ def _check_model_capabilities(
                 for field in _GOVERNED_DISABLED_TEXT_FIELDS
             )
             evidence_complete = (
-                bool(reason_code)
+                reason_code == "DATA_CONTRACT_NOT_MATURE"
                 and capability.get("governedDisabled") is True
                 and capability.get("available") is False
+                and capability.get("error") is None
                 # The evidence must describe the same fact as the capability
                 # record; a diverging reasonCode means the evidence was authored
                 # for a different (or stale) disablement decision.
-                and evidence_reason == reason_code
+                and evidence_reason == "DATA_CONTRACT_NOT_MATURE"
+                and source_valid
                 # autoSeeded=False in the evidence is a hard requirement;
                 # True means synthetic/fixture data was substituted.
                 and evidence.get("autoSeeded") is False
-                # bool is an int subclass in Python, so reject it explicitly.
-                # observedCount=0 remains valid receipt-backed evidence.
+                # observedCount=0 remains valid receipt-backed evidence; null is
+                # valid only as a receipt's own "not queried", in refused scope.
                 and counts_valid
                 and activation_threshold_valid
                 and text_fields_valid
             )
 
+            measurement_status = _diagnostic_value(
+                _as_dict(evidence.get("receiptEvidence")),
+                "measurementStatus",
+                _is_measurement_status,
+            )
             _check(
                 checks,
                 evidence_complete,
@@ -1333,6 +1763,10 @@ def _check_model_capabilities(
                     f"evidenceReasonCode={evidence_reason or '<missing>'} "
                     f"evidenceComplete={evidence_complete} "
                     f"evidenceAutoSeeded={evidence.get('autoSeeded')} "
+                    f"observedCount={_diagnostic_value(evidence, 'observedCount', _is_count)} "
+                    f"eligibleCount={_diagnostic_value(evidence, 'eligibleCount', _is_count)} "
+                    f"measurementStatus={measurement_status} "
+                    f"countsValid={counts_valid} refusedInScope={refused_in_scope} "
                     f"inventoryVersion={evidence.get('inventoryVersion') or '<missing>'} "
                     f"observedAt={evidence.get('observedAt') or '<missing>'}"
                 ),
@@ -1341,29 +1775,54 @@ def _check_model_capabilities(
         elif refused_in_scope:
             # A profile that claims no model readiness, with absent models: an active service is either really
             # bound, or truthfully unavailable with the runtime's reason code
-            # (the composition error is asserted once, on ``models.error``). A
-            # capability that is neither -- unavailable with no reason, or
-            # "available" with a reason -- is a manufactured state.
+            # projected identically onto ``models.error``. A capability that is
+            # neither -- unavailable with no reason, contradictory projection,
+            # or "available" with a reason/error -- is a manufactured state.
             available = capability.get("available")
-            reason_code = str(capability.get("reasonCode") or "").strip()
-            truthful = (available is True and not reason_code) or (
-                available is False and bool(reason_code)
+            reason_code = capability.get("reasonCode")
+            cap_error = capability.get("error")
+            not_disabled = (
+                capability.get("governedDisabled") is False
+                and capability.get("governedDisabledEvidence") is None
             )
+            if available is True:
+                truthful = (
+                    not_disabled
+                    and not version_2
+                    and reason_code is None
+                    and cap_error is None
+                    # Only an unbound Learning Hub explains missing bindings here.
+                    and _composition_error_valid(models, None)
+                )
+            else:
+                truthful = (
+                    available is False
+                    and not_disabled
+                    and _active_refusal_valid(
+                        models, service=service, receipts=receipts, version_2=version_2
+                    )
+                )
             _check(
                 checks,
                 truthful,
                 f"runtime:model_capability:{service}",
                 (
                     f"available={available} reasonCode={reason_code or '<missing>'} "
+                    f"error={'present' if _is_text(cap_error) else '<missing>'} "
                     "(refused-in-scope)"
                 ),
                 "mlflow",
             )
         else:
-            # Active service (ForecastOps): must be available=True with no reasonCode.
+            # Active service (ForecastOps): must be available=True with no reasonCode or error.
             _check(
                 checks,
-                capability.get("available") is True and not capability.get("reasonCode"),
+                not version_2
+                and capability.get("governedDisabled") is False
+                and capability.get("governedDisabledEvidence") is None
+                and capability.get("available") is True
+                and capability.get("reasonCode") is None
+                and capability.get("error") is None,
                 f"runtime:model_capability:{service}",
                 (
                     f"available={capability.get('available')} "
@@ -1616,6 +2075,35 @@ def _check_web_login(
     _check(checks, passed, "auth:web_operator_requires_login", detail, "auth")
 
 
+def _names_model_and_aliases(item: Any) -> bool:
+    """ModelVersion.to_dict always emits a model name and a list of string aliases."""
+    if not isinstance(item, Mapping) or not _is_text(item.get("model_name")):
+        return False
+    aliases = item.get("aliases")
+    return isinstance(aliases, list) and all(isinstance(alias, str) for alias in aliases)
+
+
+def _parse_model_registry_listing(
+    payload: Any,
+) -> tuple[bool, list[Mapping[str, Any]], int, int, bool]:
+    """Validate the shared GET /api/v1/learninghub/models listing envelope.
+
+    Learning Hub always emits ``{"items": list, "count": int}`` with an
+    exact ``int`` count equal to ``len(items)`` and every item carrying a
+    non-empty ``model_name`` and a list of string ``aliases``.
+    """
+    mapping = _as_dict(payload)
+    raw_items = mapping.get("items")
+    has_list = isinstance(raw_items, list)
+    listed = raw_items if has_list else []
+    items = [item for item in listed if _names_model_and_aliases(item)]
+    malformed = len(listed) - len(items)
+    count = mapping.get("count")
+    count_matches = has_list and type(count) is int and count == len(listed)
+    structure_valid = has_list and malformed == 0 and count_matches
+    return structure_valid, items, len(listed), malformed, count_matches
+
+
 def _check_model_lineage(
     response: HttpResponse, *, checks: list[CheckResult]
 ) -> None:
@@ -1629,15 +2117,20 @@ def _check_model_lineage(
         )
         return
 
-    items = response.payload.get("items")
-    items = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+    # A version whose model or aliases cannot be read, or one the count says is
+    # not listed, proves neither the presence nor the absence of a production
+    # alias, so the whole listing is refused here. An empty alias list is valid.
+    structure_valid, items, listed_count, malformed, count_matches = (
+        _parse_model_registry_listing(response.payload)
+    )
     _check(
         checks,
-        bool(items),
+        structure_valid and bool(items),
         "models:registry",
-        f"versions={len(items)}",
+        f"versions={listed_count} malformedVersions={malformed} countMatches={count_matches}",
         "mlflow",
     )
+    production_aliased = [item for item in items if PRODUCTION_ALIAS in item["aliases"]]
 
     for service, model_name in sorted(REQUIRED_MODEL_BINDINGS.items()):
         if service in GOVERNED_DISABLED_SERVICES:
@@ -1647,9 +2140,8 @@ def _check_model_lineage(
             # (it would mean a fabricated alias was published).
             aliased_gd = [
                 item
-                for item in items
-                if str(item.get("model_name") or "") == model_name
-                and PRODUCTION_ALIAS in [str(a) for a in (item.get("aliases") or [])]
+                for item in production_aliased
+                if item["model_name"] == model_name
             ]
             _check(
                 checks,
@@ -1665,9 +2157,8 @@ def _check_model_lineage(
 
         aliased = [
             item
-            for item in items
-            if str(item.get("model_name") or "") == model_name
-            and PRODUCTION_ALIAS in [str(alias) for alias in (item.get("aliases") or [])]
+            for item in production_aliased
+            if item["model_name"] == model_name
         ]
         _check(
             checks,
@@ -1723,11 +2214,13 @@ def _is_unpromoted_dev_version(item: Any) -> bool:
     """A registered dev candidate that no approval or alias has touched."""
 
     return (
-        isinstance(item, Mapping)
+        _names_model_and_aliases(item)
         and item.get("stage") == "dev"
-        and item.get("aliases") == []
-        and item.get("approved_by") is None
-        and item.get("approved_at") is None
+        and item["aliases"] == []
+        and "approved_by" in item
+        and item["approved_by"] is None
+        and "approved_at" in item
+        and item["approved_at"] is None
     )
 
 
@@ -1763,16 +2256,13 @@ def _check_model_registry_refused(
     refused = (not response.failed) and response.status == 503
     expected = "503 while production bindings are unverified"
     if registry_bound and not refused:
-        payload = _as_dict(response.payload)
-        items = payload.get("items")
-        served = (not response.failed) and response.status == 200 and isinstance(items, list)
-        refused = served and items == [] and payload.get("count") == 0
+        structure_valid, items, _, _, _ = _parse_model_registry_listing(response.payload)
+        served = (not response.failed) and response.status == 200 and structure_valid
+        refused = served and items == []
         expected = "503, or 200 with no model versions from the bound registry"
         if allow_unpromoted_dev_versions:
             refused = refused or (
-                served
-                and payload.get("count") == len(items)
-                and all(_is_unpromoted_dev_version(item) for item in items)
+                served and all(_is_unpromoted_dev_version(item) for item in items)
             )
             expected = (
                 "503, or 200 from the bound registry with no versions or only unpromoted "
