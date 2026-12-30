@@ -3040,7 +3040,7 @@ def test_wake_up_queued_before_its_name_was_remapped_starts_nobody(board, monkey
         tick("writer", consume=False)
         (queued,) = supervisor.load_event_queue(config)
         assert (queued["reason"], queued["target_agent"]) == ("owned_in_progress_dispatch", "writer")
-        # As an older release or a damaged queue leaves it; reading the queue does not check.
+        # As a damaged queue leaves it; reading the queue does not check.
         missing = {"provider", "account_pool"} - set(recorded)
         Path(config["paths"]["event_queue"]).write_text(json.dumps({k: v for k, v in queued.items() if k not in missing}) + "\n")
         board_before, agents = path.read_bytes(), deepcopy(config["agents"])
@@ -3068,9 +3068,10 @@ METADATA_DRIFT = {
     "no logical id": {"logical_agent_id": None}, "other name": {"target_display_name": "BetaWriter"},
     "empty name": {"target_display_name": ""},
 }
+QUEUED_DRIFT = {"other queued id": {"logical_agent_id": "spare"}, "empty queued id": {"logical_agent_id": ""}}
 
 
-@pytest.mark.parametrize("drifted", [None, "shared pool slot", *SLOT_DRIFT, *METADATA_DRIFT])
+@pytest.mark.parametrize("drifted", [None, "shared pool slot", *SLOT_DRIFT, *METADATA_DRIFT, *QUEUED_DRIFT])
 def test_a_slot_runs_the_agent_the_wake_up_was_queued_for(board, monkeypatch, drifted):
     """A slot only lends its process: the request keeps the logical agent, or nobody starts."""
     config, status, path = board
@@ -3088,11 +3089,12 @@ def test_a_slot_runs_the_agent_the_wake_up_was_queued_for(board, monkeypatch, dr
         (queued,) = supervisor.load_event_queue(config)
         config["agents"]["writer_slot"].update(SLOT_DRIFT.get(drifted, {}))
         queued["metadata"].update(METADATA_DRIFT.get(drifted, {}))
+        queued.update(QUEUED_DRIFT.get(drifted, {}))
         Path(config["paths"]["event_queue"]).write_text(json.dumps(queued) + "\n")
         for worker in ("writer", "spare", "writer"):
             supervisor.process_queue(config, runtime, {}, agent_ids_override=[worker])
     started = [(request.agent_id, request.metadata["logical_agent_id"], request.provider) for request in adapter.requests]
-    assert started == ([] if drifted in {*SLOT_DRIFT, *METADATA_DRIFT} else [("writer_slot", "writer", "codex")])
+    assert started == ([] if drifted in {*SLOT_DRIFT, *METADATA_DRIFT, *QUEUED_DRIFT} else [("writer_slot", "writer", "codex")])
     recorded = [(worker["logical_agent_id"], worker["account_pool"], worker["provider"]) for worker in runtime["workers"].values()]
     assert recorded == [("writer", "owner", "codex")] * len(started)
 
@@ -3127,6 +3129,20 @@ def test_an_alias_that_becomes_a_provider_of_its_own_starts_nobody(board, monkey
         config["providers"]["codex_a"] = {"delivery_mode": "codex"}
         supervisor.process_queue(config, runtime, {}, agent_ids_override=["writer"])
         assert (adapter.requests, runtime["workers"]) == ([], {})
+
+
+def test_a_started_run_may_continue_only_in_the_pool_it_was_launched_on(board, monkeypatch):
+    """The rules for a queued wake-up do not end a run's own retry or resume, and its pool still does."""
+    config, status, path = board
+    with named_fleet(board, monkeypatch, owner="healthy", spare="healthy") as (_events, _adapter, tick, runtime):
+        decided_wait(status, path)
+        tick("writer")
+        (run,) = runtime["workers"].values()
+
+        refusal = supervisor.worker_failure_policy._execution_authority_refusal
+        assert (run["account_pool"], refusal(config, run)) == ("owner", None)
+        config["agents"]["writer"]["account_pool"] = "elsewhere"
+        assert refusal(config, run) is not None
 
 
 def test_ambiguous_display_name_is_never_queued(board):

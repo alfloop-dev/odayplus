@@ -757,18 +757,19 @@ def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) ->
 
     The board keeps only the name, so a name that moved to another agent, account
     pool or provider leaves the card, and with it every board check, unchanged.
-    What the request will carry is compared, by the rules that build it. Each
-    dispatch reason is queued with a provider and a pool, so without them
-    nothing shows that the name still means what it did.
+    What the request will carry is compared, by the rules that build it. The
+    native queue stores the logical agent, the provider and the pool together,
+    so a wake-up that has the first without the others proves nothing.
     """
     agent_id = normalize_agent_id(str(event.get("target_agent") or ""))
     agent = (config.get("agents", {}) or {}).get(agent_id)
     if not isinstance(agent, dict):
         return f"agent {agent_id or '(none)'} is not configured."
     metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
-    logical_id = normalize_agent_id(str(metadata.get("logical_agent_id", agent_id) or ""))
-    if logical_id != agent_id:
-        return f"the wake-up for agent {agent_id} would run as {logical_id or '(none)'}."
+    for record in (event, metadata):
+        logical_id = normalize_agent_id(str(record.get("logical_agent_id", agent_id) or ""))
+        if logical_id != agent_id:
+            return f"the wake-up for agent {agent_id} would run as {logical_id or '(none)'}."
     name = str(event.get("target_display_name") or agent.get("display_name") or agent.get("name") or agent_id)
     for shown in {name, str(metadata.get("target_display_name", name) or "")}:
         current_id, problem = resolve_policy_actor_id(config, shown)
@@ -783,7 +784,7 @@ def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) ->
         queued = str(event.get(field) or "").strip()
         if queued and resolve(queued) != current:
             return f"the {field} of {name} changed from {queued} to {current}."
-        if not queued and dispatch_reason_role(event.get("reason")) is not None:
+        if not queued and "logical_agent_id" in event:
             return f"the wake-up for {name} does not say which {field} it was queued for."
     return slot_block_reason(config, agent_id, agent_id)
 
@@ -808,7 +809,8 @@ def slot_block_reason(config: dict[str, Any], agent_id: str, slot_id: str) -> st
     ):
         if wanted != found:
             return f"slot {slot_id} has the {field} {found or '(none)'}, and {agent_id} has {wanted or '(none)'}."
-    if provider_config_entry(config, str(slot.get("provider") or slot_id))[1]:
+    # A provider that declares no delivery mode is run by the slot's own adapter.
+    if provider_config_entry(config, str(slot.get("provider") or slot_id))[1].get("delivery_mode"):
         conflict = agent_provider_identity_conflict(config, slot_id)
         if conflict:
             return f"{slot_id} is contradictory: {conflict}."

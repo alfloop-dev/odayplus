@@ -463,6 +463,8 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
         "task_id": event.get("task_id"),
         "target_agent": agent["id"],
         "target_display_name": display_name_for(config, agent["id"]),
+        # Who it is for, and on which provider and pool: the launch compares all three.
+        "logical_agent_id": agent["id"],
         "provider": provider_key(config, default=agent["id"], agent_id=agent["id"]),
         "account_pool": agent_account_pool_id(config, agent["id"]),
         "reason": event.get("reason"),

@@ -4686,6 +4686,7 @@ def _preemption_config(slot_count: int = 1) -> dict:
             "id": slot,
             "display_name": "Codex2",
             "provider": "codex",
+            "account_pool": "codex2",
             "dispatch_slot_for": "codex2",
         }
     return cfg
