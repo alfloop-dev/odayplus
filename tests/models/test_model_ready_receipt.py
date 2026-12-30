@@ -68,9 +68,12 @@ from models.shared_ml import (
 )
 from models.shared_ml.artifact_store import LocalModelArtifactStore
 from models.shared_ml.model_ready_receipt import (
+    HISTORICAL_SCHEMA_VERSION,
+    RECEIPT_SCHEMA_VERSION,
     ModelReadyReceiptError,
     compute_receipt_sha256,
     load_model_ready_receipt,
+    receipt_release_refusal,
 )
 from modules.learninghub import InMemoryLearningHubRepository, LearningHubService
 from modules.learninghub.runtime import LearningHubRuntimeConfigurationError
@@ -106,6 +109,7 @@ from tests.integration.test_operator_canonical_wiring import CanonicalHarness, _
 from tests.unit.test_network_canonical_review_projection import report as _sitescore_report
 
 SITESCORE = MODEL_SPECS["sitescore"]
+_SIMULATED_AT = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 class _InventorySource:
@@ -157,12 +161,10 @@ def test_generator_observes_inventory_and_emits_reproducible_hash() -> None:
     assert receipt["integrity"]["content_sha256"] == compute_receipt_sha256(receipt)
 
 
-def test_tampered_or_auto_seeded_receipt_fails_closed(tmp_path) -> None:
-    receipt = build_receipt(
-        _InventorySource(),
-        inventory_version="pg16-test-v1",
-        observed_at=datetime(2026, 7, 25, tzinfo=UTC),
-    )
+@pytest.mark.parametrize("schema_version", [1, 2])
+def test_tampered_or_auto_seeded_receipt_fails_closed(schema_version, tmp_path) -> None:
+    receipt = _historical_receipt() if schema_version == 1 else _simulated_receipt()
+    assert receipt["schema_version"] == schema_version
     receipt["capabilities"]["avm"]["observed_count"] = 1
     path = tmp_path / "receipt.json"
     path.write_text(json.dumps(receipt), encoding="utf-8")
@@ -206,13 +208,24 @@ def _simulated_receipt(
     count: int = 200,
     source=None,
     *,
-    observed_at: datetime = datetime(2026, 1, 1, tzinfo=UTC),
+    observed_at: datetime = _SIMULATED_AT,
 ) -> dict:
     return build_receipt(
         source or _sitescore_source(count),
         inventory_version="SIMULATED-sitescore-activation-boundary",
         observed_at=observed_at,
+        simulated=True,
     )
+
+
+def _historical_receipt() -> dict:
+    """An in-memory copy of the tracked version 1 receipt, the only genuine one.
+
+    The writer emits version 2, so its output never stands in for version 1.
+    """
+    receipt = load_model_ready_receipt()
+    assert receipt["schema_version"] == HISTORICAL_SCHEMA_VERSION == 1
+    return receipt
 
 
 def _load(receipt: dict, tmp_path) -> dict:
@@ -285,17 +298,21 @@ def test_sitescore_inventory_boundary(overrides, minimum_rows_satisfied, trainab
 
 
 def test_receipt_keeps_eligible_and_labeled_sitescore_counts_apart() -> None:
-    receipt = _simulated_receipt(source=_sitescore_source(200, labeled_row_count=199))
-    capability = receipt["capabilities"]["sitescore"]
+    # The view's statistics measure quality on labeled rows only.
+    source = _sitescore_source(200, labeled_row_count=199, quality_measured_row_count=199)
+    capability = _simulated_receipt(source=source)["capabilities"]["sitescore"]
     assert (capability["eligible_count"], capability["observed_count"]) == (200, 199)
+    contradictory = _sitescore_source(200, labeled_row_count=199)
+    with pytest.raises(ModelReadyReceiptError, match="contradict each other"):
+        _simulated_receipt(source=contradictory)
 
 
 @pytest.mark.parametrize("count", [199, 200, 10_000])
 def test_receipt_count_never_enables_sitescore(count, tmp_path, monkeypatch) -> None:
     """The count is one condition; lifting the disablement stays a reviewed change.
 
-    The loader accepts this receipt: neither its age nor the word SIMULATED in
-    its version is judged there. Both must stay visible in the evidence.
+    The loader accepts this receipt: neither its age nor its SIMULATED origin
+    is judged there. Both must stay visible in the evidence.
     """
     contracts = _compose_contracts(_load(_simulated_receipt(count), tmp_path), monkeypatch)
     contract = contracts.PRODUCTION_MODEL_CONTRACTS["sitescore"]
@@ -307,6 +324,8 @@ def test_receipt_count_never_enables_sitescore(count, tmp_path, monkeypatch) -> 
     assert (evidence["eligibleCount"], evidence["activationThreshold"]) == (count, 200)
     assert evidence["inventoryVersion"] == "SIMULATED-sitescore-activation-boundary"
     assert evidence["observedAt"] == "2026-01-01T00:00:00Z"
+    assert evidence["receiptEvidence"]["sourceOrigin"] == "SIMULATED"
+    assert evidence["receiptEvidence"]["releaseRefusal"]
     assert "independent label-authority approval" in evidence["activationGate"]
 
 
@@ -438,6 +457,8 @@ class _TemporalSiteScoreQueryClient:
         )
 
     def query_one(self, sql: str, params: tuple[object, ...] = ()) -> dict[str, object] | None:
+        if "FROM pg_settings" in sql:
+            return None  # Not PostgreSQL: there is no statement_timeout to bound.
         if "to_regclass" in sql:
             return {"relation": params[0]}
         if "FROM model_ready.view_contracts" in sql:
@@ -457,6 +478,7 @@ class _TemporalSiteScoreQueryClient:
             for r in labeled_rows
             if r.get("data_quality_score") is not None and r.get("confidence") is not None
         ]
+        source_ids = sorted({key for r in labeled_rows for key in r["source_snapshot_ids"]})
         temporal_min = (
             min(r["opened_on"] for r in labeled_rows).isoformat() if labeled_rows else None
         )
@@ -467,8 +489,18 @@ class _TemporalSiteScoreQueryClient:
             "total_count": len(self.rows),
             "eligible_count": len(eligible_rows),
             "ineligible_count": len(self.rows) - len(eligible_rows),
+            "unknown_eligibility_count": 0,
+            "eligible_unlabeled_count": len(eligible_rows) - len(labeled_rows),
             "labeled_count": len(labeled_rows),
             "quality_measured_count": len(quality_rows),
+            "source_snapshot_count": len(source_ids),
+            "source_snapshot_sha256": (
+                hashlib.sha256(
+                    ",".join(json.dumps(value) for value in source_ids).encode()
+                ).hexdigest()
+                if source_ids
+                else None
+            ),
             "temporal_min": temporal_min,
             "temporal_max": temporal_max,
         }
@@ -595,7 +627,7 @@ def test_pg16_session_time_zone_changes_the_selected_first_and_last_day(
 
     ``opened_on`` is a DATE, so PostgreSQL resolves it to midnight in the session
     zone before comparing it with the timestamptz bounds. Neither the inventory,
-    the v1 receipt nor ``query_sha256`` shows which zone was in force.
+    the receipt nor ``query_sha256`` shows which zone was in force.
     """
     from product_ops.modeling.release import (
         _content_snapshot_id,
@@ -668,6 +700,10 @@ def test_pg16_session_time_zone_changes_the_selected_first_and_last_day(
     assert (utc_inventory["temporal_min"], utc_inventory["temporal_max"]) == (
         "2026-01-01", f"2026-07-{cutoff_day + 2}"
     )
+    capability = utc_receipt["capabilities"]["sitescore"]
+    assert (utc_receipt["schema_version"], capability["measurement_status"]) == (2, "COMPLETE")
+    assert capability["installer_sha256"] == "b" * 64
+    assert capability["source_snapshot_sha256"] is not None
     assert utc_receipt == taipei_receipt
     assert utc_loaded.query_sha256 == taipei_loaded.query_sha256
 
@@ -1309,10 +1345,10 @@ def test_gate2_formal_report_marks_zero_mature_and_zero_matched_unverified(
     ],
     ids=["age-30d-exact", "future-300s-exact", "age-30d-plus-1s", "future-301s"],
 )
-def test_gate2_receipt_freshness_boundaries_differ_from_model_ready_v1(
+def test_gate2_receipt_freshness_boundaries_differ_from_model_ready_receipts(
     obs_offset, accepted, error_fragment, monkeypatch, tmp_path
 ) -> None:
-    """Gate 2 enforces 30d age and +300s future skew; model-ready v1 enforces neither."""
+    """Gate 2 enforces 30d age and +300s future skew; model-ready receipts enforce neither."""
     now = _GATE2_OBSERVED_AT
     receipt_time = now + obs_offset
     _result, errors, report, _headers, rows = _gate2_report(
@@ -1327,16 +1363,14 @@ def test_gate2_receipt_freshness_boundaries_differ_from_model_ready_v1(
         assert report.reason_code == "UNTRUSTED_EVIDENCE"
         assert rows["Mature Labels"][2] == "UNVERIFIED (UNTRUSTED_EVIDENCE)"
 
-    # Contrast: model-ready v1 loader accepts both out-of-window timestamps if UTC ISO + hash match.
-    v1_receipt = build_receipt(
-        _InventorySource(eligible_row_count=200, labeled_row_count=200),
-        inventory_version="SIMULATED-freshness-v1",
-        observed_at=receipt_time,
-    )
-    v1_path = tmp_path / "v1-receipt.json"
-    write_receipt(v1_receipt, v1_path)
-    loaded_v1 = load_model_ready_receipt(v1_path)
-    assert loaded_v1["observed_at"] == receipt_time.isoformat().replace("+00:00", "Z")
+    # Contrast: the model-ready loader accepts both out-of-window timestamps in
+    # either version if UTC ISO + hash match. It never compares them with a clock.
+    stamp = receipt_time.isoformat().replace("+00:00", "Z")
+    historical = {**_historical_receipt(), "observed_at": stamp}
+    current = _simulated_receipt(200, observed_at=receipt_time)
+    for schema_version, model_ready in ((1, historical), (2, current)):
+        loaded = _load(model_ready, tmp_path)
+        assert (loaded["schema_version"], loaded["observed_at"]) == (schema_version, stamp)
     assert "sitescore" in production_contracts.governed_disabled_services()
 
 
@@ -1590,6 +1624,9 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
     assert receipt["capabilities"]["sitescore"]["view_version"] == inv["contract_version"] == SITESCORE.expected_view_version
     assert receipt["capabilities"]["sitescore"]["eligible_count"] == inv["eligible_row_count"] == 200
     assert receipt["capabilities"]["sitescore"]["observed_count"] == inv["labeled_row_count"] == 200
+    assert receipt["capabilities"]["sitescore"]["measurement_status"] == "COMPLETE"
+    assert receipt["capabilities"]["sitescore"]["source_snapshot_sha256"] == inv["source_snapshot_sha256"] is not None
+    assert receipt["source_origin"] == "SIMULATED"
 
     # SQL filters opened_on < bounds.end, so [temporal_min, temporal_max) drops the last day.
     underbound = DataBounds(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 19, tzinfo=UTC), 1000)
@@ -1740,26 +1777,37 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
 
 @pytest.mark.parametrize("auto_seeded", [True, None, 0, "false"])
 def test_declared_synthetic_receipt_with_200_labels_is_refused(auto_seeded, tmp_path) -> None:
-    with pytest.raises(ModelReadyReceiptError, match="auto_seeded must be exactly false"):
-        _load({**_simulated_receipt(), "auto_seeded": auto_seeded}, tmp_path)
+    for receipt in (_simulated_receipt(), _historical_receipt()):
+        with pytest.raises(ModelReadyReceiptError, match="auto_seeded must be exactly false"):
+            _load({**receipt, "auto_seeded": auto_seeded}, tmp_path)
 
 
 def test_missing_receipt_or_sitescore_evidence_fails_closed(tmp_path, monkeypatch) -> None:
     with pytest.raises(ModelReadyReceiptError, match="receipt is missing"):
         load_model_ready_receipt(tmp_path / "absent.json")
 
-    for field, message in (("eligible_count", "non-negative integer"), ("view_version", "missing")):
-        receipt = _simulated_receipt()
-        del receipt["capabilities"]["sitescore"][field]
-        with pytest.raises(ModelReadyReceiptError, match=message):
-            _load(receipt, tmp_path)
+    for template in (_simulated_receipt(), _historical_receipt()):
+        for field, message in (
+            ("eligible_count", "non-negative integer"), ("view_version", "missing"),
+        ):
+            receipt = copy.deepcopy(template)
+            del receipt["capabilities"]["sitescore"][field]
+            with pytest.raises(ModelReadyReceiptError, match=message):
+                _load(receipt, tmp_path)
 
-    # The current v1 loader accepts missing services, then the registry refuses.
-    # Keep the stages separate: ModelReadyReceiptError is also a RuntimeError.
-    receipt = _simulated_receipt()
-    assert receipt["schema_version"] == 1
-    del receipt["capabilities"]["sitescore"]
-    loaded = _load(receipt, tmp_path)
+    # Version 2 must account for all four services, so the loader itself refuses.
+    current = _simulated_receipt()
+    assert current["schema_version"] == RECEIPT_SCHEMA_VERSION == 2
+    del current["capabilities"]["sitescore"]
+    with pytest.raises(ModelReadyReceiptError, match="no capability entry for 'sitescore'"):
+        _load(current, tmp_path)
+
+    # Historical version 1 keeps its own contract: the loader accepts a missing
+    # service, then the registry refuses. Keep the stages separate, because both
+    # raise the same error.
+    historical = _historical_receipt()
+    del historical["capabilities"]["sitescore"]
+    loaded = _load(historical, tmp_path)
     assert "sitescore" not in loaded["capabilities"]
     with pytest.raises(ModelReadyReceiptError, match="no capability entry for 'sitescore'"):
         _compose_contracts(loaded, monkeypatch)
@@ -1777,38 +1825,99 @@ def test_receipt_generation_refuses_unidentified_sitescore_source(overrides, mes
         _simulated_receipt(source=_sitescore_source(200, **overrides))
 
 
-def test_v1_other_view_version_is_recorded_as_found_with_unread_zero_counts() -> None:
-    """The current v1 writer records unread counts as zero, not an actual observation."""
+def test_other_view_version_is_not_queried_which_differs_from_a_measured_zero(
+    tmp_path, monkeypatch
+) -> None:
+    """Rows of another version are never read, and the receipt never calls that zero."""
 
     class _OtherVersionClient:
+        """Reports a statement_timeout, as PostgreSQL does, so the read is bounded."""
+
+        def __init__(self):
+            self.calls = []
+
         def query_one(self, sql, params=()):
+            if "FROM pg_settings" in sql:
+                return {"setting": "0"}
+            if "set_config('statement_timeout'" in sql:
+                self.calls.append(("timeout", *params))
+                return {"set_config": params[0]}
             if "to_regclass" in sql:
                 return {"relation": params[0]}
-            assert "FROM model_ready.view_contracts" in sql
-            return {"view_version": "SIMULATED-other-version"}
+            assert "FROM model_ready.view_contracts" in sql, sql
+            self.calls.append(("contract", params[-1]))
+            return {"view_version": "SIMULATED-other-version", "installer_sha256": "a" * 64}
 
         def query(self, sql, params=()):
             raise AssertionError("rows of another view version must not be read")
 
-    source = PostgresModelReadySource(_OtherVersionClient())
+    client = _OtherVersionClient()
+    source = PostgresModelReadySource(client, inventory_timeout_ms=1_234)
     assert source.inventory(SITESCORE).blocked_reason == "MODEL_READY_CONTRACT_VERSION_MISMATCH"
-    receipt = _simulated_receipt(source=source)
-    assert receipt["schema_version"] == 1
+    # The only read ran under the inventory limit, and the caller's was restored.
+    assert client.calls == [
+        ("timeout", "1234"), ("contract", SITESCORE.relation), ("timeout", "0"),
+    ]
+
+    receipt = _load(
+        _simulated_receipt(source=_SharedSiteScoreSource(source, observed_at=_SIMULATED_AT)),
+        tmp_path,
+    )
     capability = receipt["capabilities"]["sitescore"]
-    assert capability["view_version"] == "SIMULATED-other-version" != SITESCORE.expected_view_version
-    assert (capability["eligible_count"], capability["observed_count"]) == (0, 0)
+    assert capability["view_version"] == "SIMULATED-other-version"
+    assert capability["expected_view_version"] == SITESCORE.expected_view_version
+    assert capability["installer_sha256"] == "a" * 64
+    assert capability["measurement_status"] == "NOT_QUERIED"
+    assert capability["blocked_reason"] == "MODEL_READY_CONTRACT_VERSION_MISMATCH"
+    assert {key for key, value in capability.items() if value is None} == {
+        "eligible_count", "observed_count", "total_row_count", "ineligible_row_count",
+        "unknown_eligibility_row_count", "eligible_unlabeled_row_count",
+        "quality_measured_row_count", "source_snapshot_count", "source_snapshot_sha256",
+        "temporal_min", "temporal_max",
+    }
+    assert receipt_release_refusal(receipt, "sitescore") == "MODEL_READY_MEASUREMENT_NOT_QUERIED"
+
+    # The expected version over an empty view was read, and its zeros are zeros.
+    empty = _TemporalSiteScoreQueryClient(
+        columns=SITESCORE.required_columns, rows=[], observed_at=_SIMULATED_AT
+    )
+    measured = _load(
+        _simulated_receipt(
+            source=_SharedSiteScoreSource(
+                PostgresModelReadySource(empty), observed_at=_SIMULATED_AT
+            )
+        ),
+        tmp_path,
+    )
+    zero = measured["capabilities"]["sitescore"]
+    assert (zero["measurement_status"], zero["blocked_reason"]) == ("COMPLETE", None)
+    assert (zero["eligible_count"], zero["observed_count"], zero["total_row_count"]) == (0, 0, 0)
+
+    for loaded, count, message in (
+        (receipt, None, "although it was not queried"),
+        (measured, 0, "must be a non-negative integer"),
+    ):
+        contracts = _compose_contracts(loaded, monkeypatch)
+        binding = contracts.PRODUCTION_MODEL_CONTRACTS["sitescore"].governed_disabled_binding
+        assert binding.observed_count == binding.eligible_count == count
+        assert "sitescore" not in contracts.production_model_names()
+        # Swapping an unread count for a zero, or the reverse, is refused.
+        forged = copy.deepcopy(loaded)
+        forged["capabilities"]["sitescore"]["observed_count"] = 0 if count is None else None
+        with pytest.raises(ModelReadyReceiptError, match=message):
+            _load(forged, tmp_path)
 
 
-def test_inventory_distinguishes_installations_but_v1_receipt_omits_digest() -> None:
-    """Current inventory exposes each installed SQL digest; the current v1 receipt does not.
+def test_inventory_and_receipt_distinguish_installations() -> None:
+    """Each installed SQL digest yields its own receipt, even over identical rows.
 
     Neither a SQL digest nor the aggregate fields prove selected row contents.
     All synthetic rows are mature at this fixture's fixed observation cutoff.
+    Version 1 never recorded a digest, and none may be added to it afterwards.
     """
     observed_at = datetime(2026, 10, 17, tzinfo=UTC)
-    digests = ("a" * 64, "c" * 64)
     outputs = []
-    for digest in digests:
+    for digest in ("a" * 64, "c" * 64, "a" * 64):
         client = _TemporalSiteScoreQueryClient(
             columns=SITESCORE.required_columns,
             rows=_simulated_sitescore_rows(200),
@@ -1818,24 +1927,26 @@ def test_inventory_distinguishes_installations_but_v1_receipt_omits_digest() -> 
         source = _SharedSiteScoreSource(PostgresModelReadySource(client), observed_at=observed_at)
         item = _release(source).inventory(SITESCORE)
         receipt = _simulated_receipt(source=source, observed_at=observed_at)
-        assert receipt["schema_version"] == 1
+        assert receipt["schema_version"] == 2
         assert receipt["observed_at"] == "2026-10-17T00:00:00Z"
         capability = receipt["capabilities"]["sitescore"]
-        assert item["installer_sha256"] == digest
-        assert "installer_sha256" not in capability
-        assert digest not in json.dumps(receipt)
+        assert capability["measurement_status"] == "COMPLETE"
+        assert capability["installer_sha256"] == item["installer_sha256"] == digest
         assert capability["view_version"] == item["contract_version"]
         assert capability["eligible_count"] == item["eligible_row_count"] == 200
         assert capability["observed_count"] == item["labeled_row_count"] == 200
         assert (item["temporal_min"], item["temporal_max"]) == ("2026-01-01", "2026-07-19")
         outputs.append((item, receipt))
-    first_item, first_receipt = outputs[0]
-    second_item, second_receipt = outputs[1]
-    assert first_item["installer_sha256"] != second_item["installer_sha256"]
-    assert {k: v for k, v in first_item.items() if k != "installer_sha256"} == {
-        k: v for k, v in second_item.items() if k != "installer_sha256"
+    (first_item, first_receipt), (second_item, second_receipt), (_, third_receipt) = outputs
+    assert {key for key in first_item if first_item[key] != second_item[key]} == {
+        "installer_sha256"
     }
-    assert first_receipt == second_receipt
+    first, second = (item["capabilities"]["sitescore"] for item in (first_receipt, second_receipt))
+    assert {key for key in first if first[key] != second[key]} == {"installer_sha256"}
+    assert first_receipt["integrity"] != second_receipt["integrity"]
+    # Same installation, same facts: the digest is what told the receipts apart.
+    assert third_receipt == first_receipt
+    assert "installer_sha256" not in _historical_receipt()["capabilities"]["sitescore"]
 
 
 def test_query_sha256_binds_query_bounds_only_not_mutable_view_content() -> None:
@@ -1870,8 +1981,19 @@ def test_query_sha256_binds_query_bounds_only_not_mutable_view_content() -> None
     assert inventory_a["installer_sha256"] == inventory_b["installer_sha256"] == "b" * 64
     receipt_a = _simulated_receipt(source=source_a, observed_at=observed_at)
     receipt_b = _simulated_receipt(source=source_b, observed_at=observed_at)
+    capability = receipt_a["capabilities"]["sitescore"]
+    assert capability["measurement_status"] == "COMPLETE"
+    assert capability["source_snapshot_sha256"] is not None
     assert receipt_a == receipt_b
     assert compute_receipt_sha256(receipt_a) == compute_receipt_sha256(receipt_b)
+
+    # Another selection is another query, but the receipt covers the whole view
+    # version and therefore says nothing about which rows a training run took.
+    narrower = source_a.load(SITESCORE, replace(bounds, max_rows=199))
+    assert narrower.query_sha256 != loaded_a.query_sha256
+    assert (len(narrower.rows), len(loaded_a.rows)) == (199, 200)
+    assert receipt_a["row_scope"] == "ENTIRE_VIEW_VERSION"
+    assert _simulated_receipt(source=source_a, observed_at=observed_at) == receipt_a
 
 
 def _simulated_governance_scope() -> dict:
