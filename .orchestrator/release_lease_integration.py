@@ -476,9 +476,9 @@ def _recognizable_issuance(record: Any) -> bool:
         and record.get("approval_nonce_digest", "missing") is None
         and isinstance(receipt.get("errors"), list)
         and "release approval nonce is unavailable or already used" in receipt["errors"]
-        and set(receipt["errors"]) <= {
+        and all(error in (
             "release approval nonce is unavailable or already used", "lease validation failed",
-        }
+        ) for error in receipt["errors"])
     )
     if not no_reservation and not (
         isinstance(record.get("approval_nonce_digest"), str)

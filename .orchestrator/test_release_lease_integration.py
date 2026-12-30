@@ -5970,7 +5970,7 @@ def test_v63_original_reservation_preserves_competing_writer(
 
 @pytest.mark.parametrize("where", ["same_task", "other_task", "archive"])
 @pytest.mark.parametrize("damage", ["nonce_evidence", "top_field", "timestamp", "receipt_field", "errors",
-                                    "uncertain", "related", "schema", "nonce_field"])
+                                    "non_string_error", "uncertain", "related", "schema", "nonce_field"])
 def test_v63_missing_nonce_exception_needs_complete_native_proof(
     harness: dict, default_entry: dict, isolated_native_store, where: str, damage: str,
 ) -> None:
@@ -5988,6 +5988,8 @@ def test_v63_missing_nonce_exception_needs_complete_native_proof(
         entry["receipt"].pop("signature_digest")
     elif damage == "errors":
         entry["receipt"]["errors"] = []
+    elif damage == "non_string_error":
+        entry["receipt"]["errors"].append({"untrusted": []})
     elif damage == "uncertain":
         entry["receipt"]["lease_state_uncertain"] = True
     elif damage == "related":
