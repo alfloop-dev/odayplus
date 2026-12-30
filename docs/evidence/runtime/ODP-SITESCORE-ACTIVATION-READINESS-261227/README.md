@@ -1,7 +1,7 @@
 # SiteScore 啟用條件核對與交接
 
 - 任務：`ODP-SITESCORE-ACTIVATION-READINESS-261227`，接手 `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001` 的 `dev-prerequisites.md` §4.5、§6.1
-- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），前負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），現任負責人 Claude2（第十八輪從 `0a1dc3e9d1a543bddd3abb76fba7fe1b98bd3bd4` 接續，見 §18；第十九輪從 `67d809b0a3cf10ca09290ce315e53a65b4f58c3b` 接續，見 §19），第二十輪協助租約執行 Antigravity4（從 `6cd0c76a9c5a74363690d1d4642fcb41f63b5be5` 接續 PR #2192，不改原負責人，見 §20），第二十一至二十五輪由 Claude2 接回並送審（見 §21–§25），獨立審查 Codex2（第二十一輪起；先前為 Codex）；核對時間 2026-12-30，本輪程式基準 `2d40837611dc`（正常 merge `2747066f9017`，見 §24；第二十五輪接續時 `origin/dev` 沒有新提交，基準不變；第二十三輪為 `4a70a48a6e98`；第二十二輪為 `b1a6430c0ab1`；第二十一輪為 `b5f88a072368`；第十八至二十輪基準為 `1159b5cddabd`；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15–§20）
+- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），前負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），現任負責人 Claude2（第十八輪從 `0a1dc3e9d1a543bddd3abb76fba7fe1b98bd3bd4` 接續，見 §18；第十九輪從 `67d809b0a3cf10ca09290ce315e53a65b4f58c3b` 接續，見 §19），第二十輪協助租約執行 Antigravity4（從 `6cd0c76a9c5a74363690d1d4642fcb41f63b5be5` 接續 PR #2192，不改原負責人，見 §20），第二十一至二十六輪由 Claude2 接回並送審（見 §21–§26），獨立審查 Codex2（第二十一輪起；先前為 Codex）；核對時間 2026-12-30，本輪程式基準 `05c50890f2ff`（#2277，正常 merge `20535d6b24f9`，見 §26；第二十四、二十五輪為 `2d40837611dc`；第二十三輪為 `4a70a48a6e98`；第二十二輪為 `b1a6430c0ab1`；第二十一輪為 `b5f88a072368`；第十八至二十輪基準為 `1159b5cddabd`；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15–§20）
 - 性質：離線核對與交接。測試全用合成資料。本卡沒有登入環境、查詢資料庫、簽核、啟用模型或建立決策
 - 第二輪修正 PR #2192 的退回事項：完整模擬核准的測試（第 3 節）、讀回入口與一致性（4.1、4.2）、PG16 標記與 Gate 2 的分界（4.3）、governance 指令與 scope（4.4）
 - 第三輪修正 PR #2192 的退回事項：補齊 §4.4 `writes.decision`（`action` 與 `body.action` 相等）及 `writes.export_evidence_package` 必驗欄位（`body.contents`、`body.reason`、`body.dateFrom`、`body.dateTo`、`body.format`），將 `--output` 改為 `"$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"`，並以既有 `parse_scope`／`journey_scope` 離線驗證合成 scope
@@ -35,7 +35,7 @@
 | 第七輪已核對部署（歷史分項） | 兩租戶決策仍各 0（`counted`）；`available=false`、`governedDisabled=true`、`DATA_CONTRACT_NOT_MATURE` | [run 52043670671](https://github.com/alfloop-dev/odayplus/actions/runs/52043670671)，`bf683659d769fc63d1bff33f550f8a67aa63e330`，attempt 1 success；已讀取產物 `17950902321` `runtime-release-dev-validation`。計數 2026-12-27T02:53:51Z（SHA-256 `73217cc2131a634a5aa2a43e295f316bd47db6064d8466e2b32be04e71d38a5c`），smoke 2026-12-27T02:59:48Z（SHA-256 `81d883ced0d6a3c2f448dfa903e78610e6c3ad81aa08592aa484eb286e133ad7`）。僅讀既有彙總產物，未登入或重跑部署 |
 | 上述兩個歷史 smoke 的標記數來源 | `eligibleCount=0`、`observedCount=0`，`observedAt=2026-07-25T15:20:00Z`、`inventoryVersion=pg16-production-model-inventory-2026-07-25-v1` | 都是程式內附七月靜態收據，不是部署當時 PG16 合格標記讀數。`52043670671` 的計數檔也沒有 SiteScore 標記分項；**真實合格標記現值仍未知** |
 | 本輪最新已存 Dev 部署分項 | 兩租戶正式決策仍各 0（`counted`）；smoke 仍 `available=false`、`governedDisabled=true`、`DATA_CONTRACT_NOT_MATURE` | run `52133940710`，`d00527660d7ad229597396ea8b34fb2b12fb578a`；只讀已合入 `origin/dev` 的 `ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/`：計數 `acceptance-prerequisite-counts.json` 2026-12-27T16:32:57Z（SHA-256 `ec2befaaf343a94cbb9235718ca1c0fc7feab0ba3a0bc66f88e03b82e0c3ca71`），smoke `cloud-run-smoke.json` 2026-12-27T16:39:04Z（SHA-256 `18a329de9eacd889e8e825241d1a3e485453d54ff3d1d682a2a25ce5d8d2468a`）。smoke 仍沿用七月 v1：`eligibleCount=0`、`observedCount=0`、`observedAt=2026-07-25T15:20:00Z`、`inventoryVersion=pg16-production-model-inventory-2026-07-25-v1`；計數沒有標記分項，**真實合格標記現值未知**。未重跑部署 |
-| Dev 的 PG16 標記盤點（第二十二輪讀回原始 log） | `total_row_count=765`、`ineligible_row_count=765`、`eligible_row_count=0`、`labeled_row_count=0`、`unknown_eligibility_row_count=0`、`quality_measured_row_count=0`、`minimum_rows=200`、`trainable=false`、`blocked_reason=null`；`contract_version=candidate-site-view-v2`，`installer_sha256=aee60e2196ceb380b579ea429213ec87d0686555a337ca8e4f945d6f9b313c74`，與 `product_ops/modeling/sql/model_ready_views.sql` 在 `b1a6430c0ab1` 的 SHA-256 相同 | [run 52638365320](https://github.com/alfloop-dev/odayplus/actions/runs/52638365320) attempt 1（`seed-dev-forecast-train`，`ACTION=inventory`、`MODEL=sitescore`；工具 `ebd44ba38225`，產品程式 `b1a6430c0ab1`）。輸出時間 2026-12-29T23:40:05Z；該行 JSON 的 SHA-256 為 `608844f355b8909cbb83db73e731ff76bf90a3774597f2e1af8af54a16c2202d`。沒有上傳產物，只有工作 log。**可證明與未知的部分見下表** |
+| Dev 的 PG16 標記盤點（第二十二輪讀回原始 log） | `total_row_count=765`、`ineligible_row_count=765`、`eligible_row_count=0`、`labeled_row_count=0`、`unknown_eligibility_row_count=0`、`quality_measured_row_count=0`、`minimum_rows=200`、`trainable=false`、`blocked_reason=null`；`contract_version=candidate-site-view-v2`，`installer_sha256=aee60e2196ceb380b579ea429213ec87d0686555a337ca8e4f945d6f9b313c74`，與 `product_ops/modeling/sql/model_ready_views.sql` 在 `b1a6430c0ab1` 的 SHA-256 相同（#2277 之後的檔案摘要已不同，見 4.2） | [run 52638365320](https://github.com/alfloop-dev/odayplus/actions/runs/52638365320) attempt 1（`seed-dev-forecast-train`，`ACTION=inventory`、`MODEL=sitescore`；工具 `ebd44ba38225`，產品程式 `b1a6430c0ab1`）。輸出時間 2026-12-29T23:40:05Z；該行 JSON 的 SHA-256 為 `608844f355b8909cbb83db73e731ff76bf90a3774597f2e1af8af54a16c2202d`。沒有上傳產物，只有工作 log。**可證明與未知的部分見下表** |
 | 門檻 | 200 | `production_contracts.py` 與 `MODEL_SPECS["sitescore"].minimum_rows` 一致 |
 
 **run `52638365320` 能證明什麼**
@@ -192,7 +192,7 @@
 | 連線有效時區 | 在**選取資料的同一連線、同一交易**讀 `current_setting('TimeZone')` 並保存；步驟 2、3、4 三處都必須是 `UTC`。未記錄、讀不到、不是 `UTC` 或前後不同，一律視為不符（理由見下文「連線時區」） |
 | 部署版本 | 真實來源所在目標環境之部署或安裝證據中的 `release_sha`（Dev 專用 `acceptance-prerequisite-counts.json` 不可替代 staging／production 真實來源證據）。model-ready 收據本身沒有這個欄位 |
 | view 版本 | 收據 `view_version` ＝ inventory `contract_version` ＝ `MODEL_SPECS["sitescore"].expected_view_version` |
-| view 安裝身分（非資料內容） | inventory `installer_sha256` ＝ `model_ready.view_contracts.installer_sha256` ＝ 該部署 SHA 中 `product_ops/modeling/sql/model_ready_views.sql` 的 SHA-256。現行基準 `1159b5cddabd`（自 #2230 合併後的 `236504cee6ea` 起未變）為 `aee60e2196ceb380b579ea429213ec87d0686555a337ca8e4f945d6f9b313c74`；先前基準 `b0c385360760` 至 `68d7134da1fe` 為 `b57c67786a4f28fac238820800a50145f1209b7ee0c5f401126095d33d61899f`。兩者的 `view_version` 都是 `candidate-site-view-v2`。Dev 在 2026-12-29 讀回的是前者（2.1）；staging／production 目標環境安裝哪一版仍未知，必須讀回。v1 capability 無此欄，須與另存同快照安裝證據對照，不能自行補寫舊收據 |
+| view 安裝身分（非資料內容） | inventory `installer_sha256` ＝ `model_ready.view_contracts.installer_sha256` ＝ 該部署 SHA 中 `product_ops/modeling/sql/model_ready_views.sql` 的 SHA-256。現行基準 `05c50890f2ff`（#2277 起）為 `6e44fe588df390419475d953b2b8f69e3a40fb807896432cbba84c19a18bacc1`。**以下都是歷史值，不可當成現行安裝**：`236504cee6ea`（#2230）至 `2d40837611dc` 為 `aee60e2196ceb380b579ea429213ec87d0686555a337ca8e4f945d6f9b313c74`； `b0c385360760` 至 `68d7134da1fe` 為 `b57c67786a4f28fac238820800a50145f1209b7ee0c5f401126095d33d61899f`。三者的 `view_version` 都是 `candidate-site-view-v2`。#2277 只改 `heatzone_training_view`，`candidate_site_view` 的定義沒有變；但摘要涵蓋整個檔案，所以安裝新版後仍要重讀。Dev 在 2026-12-29 讀回的是 `aee60e21…`（2.1），屬 #2277 之前的安裝；staging／production 目標環境安裝哪一版仍未知，必須讀回。v1 capability 無此欄，須與另存同快照安裝證據對照，不能自行補寫舊收據 |
 | 契約狀態 | inventory `contract_trainable` 為 `true`、`blocked_reason` 為空 |
 | 筆數 | 收據 `eligible_count` ＝ inventory `eligible_row_count`；收據 `observed_count` ＝ inventory `labeled_row_count`；兩組都 ≥ 200 |
 | 品質 | inventory `quality_measured_row_count` ≥ 200 |
@@ -526,7 +526,7 @@ Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不
 
 **正式呼叫對照表**
 
-這是本檔唯一一份請求、登入與副作用的判讀。其他段落只引用列號。各列照正式呼叫順序排列：第 1、2 列是人工核對，第 3 至 11 列是六組 runner，第 12 至 18 列是正式判決的 gate。
+這是本檔唯一一份請求、登入與副作用的判讀。其他段落只引用列號。各列照正式呼叫順序排列：第 1、2 列是人工核對，第 3 至 11 列是六組 runner，第 12 至 19 列是正式判決的 gate。
 
 runner 的計數**在送出前就加上**（`LedgerHttp.request`，`live_business_journeys.py:692–733`），與對方接受、拒絕、逾時或回應不完整無關。gate 不用這個計數，它的請求不在六組的 `requests` 內。表中的六組合計，都以其他五組正常完成為前提。
 
@@ -538,18 +538,19 @@ runner 的計數**在送出前就加上**（`LedgerHttp.request`，`live_busines
 | 4 | runner 登入該組每個帳號 | 各業務帳號 | **每個帳號 2 次 `auth_requests`**：`POST /login` 與 `GET /auth/session`（`AUTH_PATHS`，`:178`；`sign_in`，`:7529–7590`）。governance 正常時 4 次登入，共 8 次 | 建立工作階段；runner 不登出，也不改密碼 | 登入被拒時該帳號只計 1 次，session 不符計 2 次。該組 0 筆寫入，後面的組照常執行 |
 | 5 | runner 該組唯讀檢查 | 讀回、權限、瀏覽器可用 | `reads` | 授權稽核 | 該組 0 筆寫入，`preflight_passed` 不是 `true` |
 | 6 | runner 探測 | 跨租戶、拒絕角色；governance 另有三筆匯出 | 五組的跨租戶探測是 GET，計入 `reads`；其餘 10 筆是 POST，計入 `business_writes` | 確認被拒才算沒有落地 | 後面的正式寫入不送，合計少於 21（明細一）。未確認被拒的那筆可能已落地，須查證 |
-| 7 | runner 正式寫入，政策探測以外的 10 筆 | 該組指定帳號 | `business_writes`；觸發工作的另計 `worker_or_provider_triggers` | 業務紀錄、工作 | 後面還有寫入沒送，合計才少於 21；**停在該組最後一筆時，該組已算滿**（明細一）。被拒或回應不明的那筆須查證，不重送 |
-| 8 | expansion 的畫面檢查（Playwright） | 求解之後、送審之前，用 `primary` 帳號另外登入一次（`:1306`、`:10841`；`tests/e2e/live/business-ui.live.ts`） | **不經 `LedgerHttp`，任何 `requests` 欄都看不到** | 多一次真的登入與工作階段 | 送審與核准不送：該組 2 筆，合計 **19 筆、4 次觸發**。看 `ui_checks` |
-| 9 | runner 等工作完成並讀回正式寫入 | 該組帳號 | `reads` | 授權稽核 | 正式寫入已送出，可能已落地。只有 intake 後面還有一筆沒送：決定的讀回失敗時合計 **20 筆、3 次觸發**，政策探測沒有送出。其他組仍是 21 筆、4 次觸發 |
-| 10 | intake 來源政策 `POST /canonical-intakes`，整批最後一筆寫入 | intake `primary` | 送出前已計入：合計 **21 筆、4 次觸發** | 成功時建立一筆 Intake | 503、連線中斷，或 201 但內容不完整，都是 21／4，**是否落地不明**：以 `policy_outcome.correlation_id` 查證，**不可重送** |
-| 11 | runner 讀回隔離結果，再查稽核 | 同上 | `reads` | 授權稽核 | 仍是 21／4，Intake 已建立（明細二） |
+| 7 | runner 正式寫入（政策探測以外的 10 筆），以及 expansion 的兩次中途讀回 | 該組指定帳號。expansion 在求解後、送審後各讀回一次（`:10521`、`:10696`），通過才往下走 | 寫入計入 `business_writes`，觸發工作的另計 `worker_or_provider_triggers`；中途讀回計入 `reads` | 業務紀錄、工作 | 寫入沒有通過：合計見明細一，被拒或回應不明的那筆須查證，不重送。寫入通過但中途讀回失敗：求解後是 **19／4**，送審後是 **20／4**，後面的寫入不送 |
+| 8 | expansion 的畫面檢查（Playwright） | 求解的中途讀回通過之後、送審之前，用 `primary` 帳號另外登入一次（`:1306`、`:10841`；`tests/e2e/live/business-ui.live.ts`） | **不經 `LedgerHttp`，任何 `requests` 欄都看不到** | 多一次真的登入與工作階段 | 送審與核准不送：該組 2 筆，合計 **19 筆、4 次觸發**。看 `ui_checks` |
+| 9 | runner 等工作完成，再做該組結尾讀回 | 該組帳號 | `reads` | 授權稽核 | intake 以外的五組：該組末筆寫入已計數，合計 **21／4**。intake：後面還有第 10 列沒送，決定的讀回失敗是 **20／3**，政策探測沒有送出 |
+| 10 | intake 來源政策 `POST /api/v1/canonical-intakes`，整批最後一筆寫入 | intake `primary` | 送出前已計入：合計 **21／4** | 取得 `submission` 才能主張已建立 Intake | 503、連線失敗，或 201 但回應不完整，都是 21／4 且沒有 `submission`，**是否落地不明**：以 `policy_outcome.correlation_id` 查證，**不可重送**。第 11 列的稽核仍會執行 |
+| 11 | runner 讀回隔離結果（有 `submission` 才做），再查稽核（一定會做） | 同上 | `reads` | 授權稽核 | 仍是 21／4。建立與隔離要分開證明（明細二）；原決定的稽核通過，不能推定政策 Intake 已落地 |
 | 12 | gate 設定檢查 | 「正式判決」的必備表 | 不送請求 | 無 | 0 筆請求、0 次 worker、0 次登入 |
-| 13 | gate 送檢查工作 | 執行環境的 provider 模式與設定一致，且讀得到服務帳號的租戶 | `POST /api/v1/jobs`，同一冪等鍵送 2 次 | 一筆檢查工作 | **worker 執行 0 次**；登入照樣進行（明細三） |
-| 14 | gate 第一次執行 worker | 前一列兩次都正確，且使用 Cloud Run 驅動 | 1 次執行 | 最多處理 4 筆佇列工作，可能含當時已排隊的其他工作 | 執行失敗就不再執行；登入照樣進行 |
-| 15 | gate 再次執行 worker | 明細三的條件**全部**成立 | 每次成立多 1 次 | 同上 | 條件不成立就只讀狀態到時限 |
-| 16 | gate 以初始管理員登入（只有 staging） | 帳號與密碼 | 明細四 | 登入、**新帳號會真的改密碼**、登出 | 前面 worker 或版本檢查不通過，不會擋下這一列。提早停止時不會走到登出 |
-| 17 | gate 的帳號跨租戶 `POST` | 前一列的身分、帳號與稽核檢查都通過 | 1 筆，預期 `422` | 被拒就沒有變動 | 不是預期的拒絕，或讀回有變動，帳號可能已被移動，須先查證；後面不再執行 |
-| 18 | gate 的讀取角色業務 `POST` | **只有 `platform_admin` 另外具有 `auditor` 或 `operator_viewer` 的帳號** | 4 筆，每筆都預期 `403` | 確認 `403` 才算被拒 | 任一筆不是 `403`（包括 `422`）就不通過；其餘幾筆仍會送出 |
+| 13 | gate 送檢查工作 | 執行環境的 provider 模式與設定一致，且讀得到服務帳號的租戶 | `POST /api/v1/jobs`：第一次被拒或回應無效，只送 1 次；第一次通過驗證，才以同一冪等鍵重播，共 2 次 | 一筆檢查工作 | **worker 執行 0 次**；登入照樣進行（明細三） |
+| 14 | gate 第一次執行 worker | 前一列兩次都正確，且使用 Cloud Run 驅動 | 1 次執行 | 最多處理 4 筆佇列工作，可能含當時已排隊的其他工作 | 執行失敗就不再執行，只繼續讀狀態；登入照樣進行 |
+| 15 | gate 再次執行 worker | 明細三的條件**全部**成立 | 每次成立多 1 次 | 同上 | 直接結束或繼續讀狀態，依明細三；登入照樣進行 |
+| 16 | gate 以初始管理員登入（只有 staging） | 帳號與密碼 | 明細四 | 登入、**新帳號會真的改密碼** | 前面 worker 或版本檢查不通過，不會擋下這一列。登入或改密碼不成功就返回，第 17 至 19 列都不執行 |
+| 17 | gate 的帳號跨租戶 `POST` | 帳號清單、帳號快照與租戶有效，且沒有觸發明細四列出的其他返回條件。**`session:session_resolves_account` 或 `admin:bootstrap_audited` 不通過，不一定擋得住這一筆** | 1 筆，預期 `422` | 被拒就沒有變動 | 不是預期的拒絕，或讀回有變動，帳號可能已被移動，須先查證；gate 在此返回，第 18、19 列都不執行 |
+| 18 | gate 的讀取角色業務 `POST` | **只有 `platform_admin` 另外具有 `auditor` 或 `operator_viewer` 的帳號** | 4 筆，每筆都預期 `403` | 確認 `403` 才算被拒 | 任一筆不是 `403`（包括 `422`）就不通過；其餘幾筆與第 19 列仍會送出 |
+| 19 | gate 登出與 HTML 表單登入 | 第 17 列通過 | 依序送 4 筆：首次登出、表單錯誤登入、表單正確登入、第二次登出 | 多一次登入與工作階段 | 首次登出失敗，仍會送兩次表單登入。表單正確登入沒有取得 cookie，才沒有第二次登出 |
 
 **六組流程逐組執行，不是整批全有或全無**
 
@@ -573,7 +574,7 @@ runner 的計數**在送出前就加上**（`LedgerHttp.request`，`live_busines
 
 **明細一：六組筆數與每個停止點**
 
-`business_writes` 是送出的寫入請求數，**不是落地數**。最後一欄是「其他五組都正常，只有這一組停在第 n 筆」時的六組合計，依序為第 1、2、… 筆，寫法是「筆數／觸發次數」：
+`business_writes` 是送出的寫入請求數，**不是落地數**。最後一欄是「其他五組都正常，只有這一組的第 n 筆寫入已送出但沒有通過」時的六組合計，依序為第 1、2、… 筆，寫法是「筆數／觸發次數」。寫入通過之後才在讀回或畫面檢查停下的，看對照表第 7 至 11 列：
 
 | 流程 | 登入帳號／`auth_requests` | 跨租戶探測 | 拒絕角色探測（送該組第一筆寫入） | 另外的匯出探測 | 正式寫入 | `business_writes` | 其中預期被拒／預期落地 | `worker_or_provider_triggers` | 停在第 1、2、… 筆時的六組合計 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -586,7 +587,7 @@ runner 的計數**在送出前就加上**（`LedgerHttp.request`，`live_busines
 | 合計 | 17／34 | GET 5、POST 1 | POST 6 | POST 3 | POST 11 | 21 | 10／11 | 4 | — |
 
 - 數字由既有離線替身逐筆記錄取得，沒有連線到任何環境。停止點是把 21 筆寫入逐一改回 503 測得。
-- **21／4 不代表成功**：全部通過、任何一組停在最後一筆，或寫入後的讀回與稽核失敗，都會是 21／4。
+- **21／4 只表示 21 筆都已計數，不代表成功，也不代表都已落地。** 反過來，讀回失敗也不一定是 21／4，要看後面還有沒有寫入沒送（對照表第 7、9 列）。
 - **`preflight_passed=true` 不代表已有寫入**：除 governance 外，跨租戶探測若沒有被拒，該組會在送出任何 POST 之前停止。
 - **預期被拒的 10 筆**看 `negative_probes` 的 `cross_tenant_denied`、`wrong_role_denied`、`decision_role_export_denied`、`cross_tenant_export_denied`；某項為 `false`、缺少或回應不明時，依第 6 列查證。
 - **`policy_rejected` 不屬於這 10 筆，意思也相反**：它為 `true` 表示 Intake **已經建立**，並被隔離。這一筆算在預期落地的 11 筆內，要用明細二判讀。
@@ -598,10 +599,11 @@ runner 的計數**在送出前就加上**（`LedgerHttp.request`，`live_busines
 | --- | --- | --- | --- |
 | `true` | 以下**全部**成立：`status` 201、`submission.processing_state` 為 `SUBMITTED`、`readback_status` 200、`processing_state` 為 `QUARANTINED`、`durable` 為 `true`，且 `submission.intake_id` 等於 `record_id` | 新 Intake 已落地並被隔離 | 記下該 ID；它是真實留存的紀錄 |
 | `false` | 有 `submission`，但其他條件不全 | **Intake 已建立**，但沒有證明已隔離；可能仍在處理，或進了其他狀態 | 以 `submission.intake_id` 由原 owner 查證現況 |
-| `false` | 沒有 `submission`（回應不是 201、內容不完整或連線中斷） | **不明**，可能已建立；離線讓請求先落地再回 503，`policy_outcome` 與沒有落地時相同 | 以 `policy_outcome.correlation_id` 查證，不重送 |
-| 缺少 | `null` | 這一筆沒有送出（合計少於 21） | 看 `first_failure` 停在哪裡 |
+| `false` | 沒有 `submission`（回應不是 201、內容不完整、帶重播標記或連線中斷） | **不明**，可能已建立；離線讓請求先落地再回 503，`policy_outcome` 與沒有落地時相同 | 以 `policy_outcome.correlation_id` 查證，不重送 |
+| 缺少 | `null` | intake 的 `business_writes` 少於 3 時，這一筆沒有送出 | 看 `first_failure` 停在哪裡；若已是 3，當成不明，改用該組 `correlation_ids` 的 `policy_blocked_submission` 查證，不重送 |
 
 - 第一列成立時，intake 這組仍可能因後面的稽核檢查而為 `FAILED`；Intake 照樣已經存在。
+- 沒有 `submission` 時，稽核只查原決定那一筆。它通過只證明原決定，與政策 Intake 是否落地無關。
 - 被拒的請求仍會留下授權稽核；GET 也可能有稽核紀錄。
 
 **執行正式指令前**：六組都要有同版授權與完整 scope，並由原卡逐組核對，不能只確認 governance。runner 沒有「先檢查六組、全部通過才寫入」的模式。
@@ -659,38 +661,56 @@ python3 delivery_toolchain/e2e/check_live_e2e_gate.py \
 | `ACCEPTANCE_REPORT` | 這次驗收專用的輸出檔 | — |
 
 - 權杖與密碼只放在環境變數，不寫進指令、scope 或報告。
-- **gate 不是唯讀**。執行前要把對照表第 13 至 18 列的寫入都納入授權；它們記在 gate 報告，**不算在六組流程的 21 筆、4 次觸發內**。
-- 本卡只在離線核對參數、缺值拒絕、worker 與登入分支（§23 至 §25），沒有執行這個指令，也沒有取得上述任何憑證。
+- **gate 不是唯讀**。執行前要把對照表第 13 至 19 列的寫入都納入授權；它們記在 gate 報告，**不算在六組流程的 21 筆、4 次觸發內**。
+- 本卡只在離線核對參數、缺值拒絕、worker 與登入分支（§23 至 §26），沒有執行這個指令，也沒有取得上述任何憑證。
 - **結束碼 0 不足以證明完整驗收**：gate 預設只以執行環境結果 `ok` 決定結束碼；`full_acceptance` 是 `BLOCKED` 時仍回 0（`check_live_e2e_gate.py` 的 `main` 與 `_report_full_acceptance`）。加上 `--require-full-acceptance` 才會回 1。兩者都要核對，報告須保存。
 - `PASSED` 需要：`release_profile` 為 `full`、執行環境結果通過，且 `verify_receipt` 的每一項都通過，包括同版 SHA 與 manifest、`LIVE` 類別、封存摘要、六組全部 `PASSED`（`check_live_e2e_gate.py:3239–3295`）。
 - **待部署負責人處理的順序衝突**：`full` 部署腳本在確認發布前就以 `--require-full-acceptance` 執行同一 gate（`deploy_cloud_run_waji.sh:1719–1734`，確認點在其後）。腳本沒有傳收據參數，只能靠 `ODP_LIVE_BUSINESS_JOURNEY_RECEIPT`，而現行 workflow 也沒有設定它。首次部署的版本還沒有同版六流程收據，照現行程式會被拒並回復；而收據又要在該版本上執行才能產生。這是讀程式得到的結論，本卡沒有執行，也不修改；交回 Supervisor 與部署負責人決定（§5）。
 
 **明細三：gate 執行幾次 worker**（`check_live_e2e_gate.py:2806–2859, 2862–3006`；以既有離線替身記錄）
 
-| 情況 | worker 執行次數 |
-| --- | --- |
-| 設定檢查不通過 | 0 |
-| provider 模式不一致，或讀不到服務帳號的租戶 | 0；檢查工作也沒有送出 |
-| 檢查工作被拒，或第二次送出的回應不符 | 0；工作可能已經建立 |
-| 沒有指定 worker job、區域、專案，改等排程 | 0；由排程自己執行，gate 不會再觸發 |
-| 第一次執行失敗 | 1 |
-| 執行成功，讀回 `attempts=1`（不論已完成、執行中或回到 `queued`） | **只有 1** |
-| 執行成功，但讀回的不是同一筆工作 | 1，並判為不通過 |
-| 執行成功，同一筆工作仍是 `queued` 且 `attempts=0` | 時限還沒到時 2 次以上，每次都要重新符合下列條件；時限已到則只有 1 次 |
+三個計數不可混用：
 
-**再次執行的條件，缺一不可**：
+- **重播**：同一冪等鍵的檢查工作 `POST` 送第二次，仍是同一筆工作。
+- **`attempts`**：這一筆檢查工作被 worker 領取的次數。
+- **批次**：gate 執行 worker job 的次數。每批最多處理 4 筆，可能全是更早排隊的工作，所以批次增加時 `attempts` 可以仍是 0。
 
-1. 上一次執行成功。
+| 情況 | 檢查工作 `POST` | gate 執行 worker 的批次 | 接著 |
+| --- | --- | --- | --- |
+| 設定檢查不通過 | 0 | 0 | gate 結束，也不登入 |
+| provider 模式不一致，或讀不到服務帳號的租戶 | 0 | 0 | 結束 worker 檢查 |
+| 第一次 `POST` 被拒或回應無效 | **1** | 0 | 結束 worker 檢查；回應不明時，工作可能已經建立 |
+| 第一次有效，重播被拒或回應不符 | 2 | 0 | 結束 worker 檢查；工作已經建立 |
+| 沒有指定 worker job、區域、專案，改等排程 | 2 | 0 | 只讀狀態，到終態或時限為止；由排程自己執行 |
+| 第一批執行失敗 | 2 | 1 | 不再追加，繼續讀狀態；整體仍不通過 |
+| 第一批成功，**首次有效讀回**就是 `attempts=1` | 2 | 1 | 終態就結束；`running` 或 `queued` 則不再追加，繼續讀狀態 |
+| 讀回同一筆工作仍是 `queued`、`attempts=0` | 2 | 下列條件每成立一次就多 1 批 | 追加成功後立刻再讀 |
+| 追加的那一批執行失敗 | 2 | 含失敗的那一批 | 立即結束，不通過 |
+| 讀回的不是同一筆工作，或已是終態 | 2 | 到當時為止的批次 | 立即結束；身分不符，或終態不是 `succeeded`，就不通過 |
+
+**追加一批的條件，缺一不可**：
+
+1. 上一批執行成功。
 2. 讀回的是同一筆檢查工作：ID、類型、關聯碼與租戶都一致。
 3. 狀態是 `queued`，而且 `attempts` 是整數 `0`；`null`、`false` 都不算。
-4. 使用 Cloud Run 驅動，每次執行都受剩餘時限約束；排程驅動沒有這項能力。
-5. 時限還沒到（預設 600 秒，各次共用）。
+4. 使用 Cloud Run 驅動，每批都受剩餘時限約束；排程驅動沒有這項能力。
+5. 時限還沒到（預設 600 秒，各批共用）。
+6. 已到 `next_batch`：第一次追加不用等；之後要在上一批完成後，再隔一個輪詢間隔。
 
-只要有一次讀到不符合第 3 項，之後即使變回 `queued`、`attempts=0`，也不再執行。所以授權不能只寫「執行一次」，也不能假設一定會執行。
+只要有一次有效讀回不符合第 3 項，之後即使變回 `queued`、`attempts=0`，也不再追加。單次讀取失敗（不是 200）不算有效讀回，會繼續讀。
+
+**不能從末次 `attempts=1` 倒推批次**。以真正的佇列與 worker 入口離線執行（`tests/e2e/test_live_e2e_gate.py` 的 `test_worker_backlog_drains_bound_probe_through_original_entrypoint`）：
+
+| 檢查工作前面已排隊的工作 | 每批之後的狀態／`attempts` | 批次 |
+| --- | --- | --- |
+| 0 筆 | `succeeded`／1 | 1 |
+| 8 筆 | `queued`／0、`queued`／0、`succeeded`／1 | 3 |
+
+兩者最後讀到的都是 `succeeded`／1，gate 報告也沒有批次數；總批次要查 Cloud Run 的執行紀錄。所以授權不能只寫「執行一次」，也不能假設一定會執行。
 
 **明細四：staging 登入的四種情況**（`check_live_e2e_gate.py:1876–2674`；以既有離線替身逐筆記錄）
 
-這張表**只適用於帳號只有 `platform_admin`，而且其他檢查都正常**的情況。設定檢查通過後，登入不看 worker 結果：**worker 執行 0 次時，登入與改密碼照樣會發生**。提早停止時，實際筆數會比表中少。
+這張表**只適用於帳號只有 `platform_admin`，而且其他檢查都正常**的情況。設定檢查通過後，登入不看 worker 結果：**worker 執行 0 次時，登入與改密碼照樣會發生**。提早返回時，實際筆數會比表中少，依下一張表判讀。
 
 | 情況 | 結果 | 登入階段的寫入請求 |
 | --- | --- | --- |
@@ -699,7 +719,23 @@ python3 delivery_toolchain/e2e/check_live_e2e_gate.py \
 | 新帳號，密碼齊全 | 首次登入並改密碼 | `/login` 6 筆、**`/auth/password` 1 筆（真的改密碼）**、帳號跨租戶 `POST` 1 筆、登出 2 筆 |
 | 已改過密碼（有沒有初始密碼都一樣） | 直接以操作密碼登入 | `/login` 4 筆、帳號跨租戶 `POST` 1 筆、登出 2 筆；不改密碼 |
 
-- **帳號另外具有 `auditor` 或 `operator_viewer` 時，再加 4 筆業務 `POST`**，都預期回 `403`（`:2487–2498`）：Intake 送件、審查決定、執行評分、治理決定，路徑都在 `/api/v1/operator/` 下。內容故意不合格，授權失效時應先被格式檢查擋下；但回 `422` 不算通過。這類帳號還須有對應的角色授權稽核紀錄。
+實際送出順序：JSON 錯誤密碼登入 → JSON 正確登入（新帳號在這裡多了初始密碼登入、改密碼、再登入）→ 帳號跨租戶 `POST` 與讀回 → 讀取角色才有的 4 筆業務 `POST` → 首次登出 → 表單錯誤登入 → 表單正確登入 → 第二次登出。
+
+**檢查不通過，不一定會停**：有些檢查只記錄失敗，gate 會繼續往下送。
+
+| 檢查 | 不通過時 | 副作用判讀 |
+| --- | --- | --- |
+| 登入與改密碼：`session:password_login`、`session:must_change_enforced`、`session:first_login_password_rotated` | **返回** | 不送跨租戶 `POST`，也不登出；密碼可能已經改了 |
+| `session:session_resolves_account`、`admin:bootstrap_audited` | **只記錄**（限只有 `platform_admin` 的初始管理員，且下一列的條件有效） | **跨租戶 `POST` 與後面各步照樣送出** |
+| `admin:identity_user_list`、帳號快照或租戶無效、`admin:bootstrap_principal_bound`（API 身分的租戶與角色；只在 session 對得上帳號時檢查） | **返回** | 不送跨租戶 `POST`，也不登出 |
+| 讀取角色另有的 `admin:read_principal_bound`、`admin:read_grant_audited` | **返回** | 同上。session 對不上帳號時，讀取角色在這裡就停 |
+| `session:cross_tenant_denied`、`admin:foreign_tenant_unmodified_readback` | **返回** | 跨租戶 `POST` 已送出，須查證；不登出 |
+| 業務讀取、4 筆業務 `POST`、錯誤角色、管理頁、首次登出（`session:logout`）與登出後重驗、表單錯誤登入 | **只記錄** | 後面各步照樣送出 |
+| 表單正確登入沒有取得 cookie | **返回** | 首次登出已送出；沒有第二次登出 |
+
+**只有在首次登出之前返回，才能說沒有走到首次登出。** 已登入但在這之前返回，那個工作階段不會被 gate 登出。
+
+- **帳號另外具有 `auditor` 或 `operator_viewer` 時，再加 4 筆業務 `POST`**，都預期回 `403`（`:2487–2498`）：Intake 送件、審查決定、執行評分、治理決定，路徑都在 `/api/v1/operator/` 下。內容故意不合格，授權失效時應先被格式檢查擋下；但回 `422` 不算通過。
 - 具有其他業務角色的管理員，會在帳號清單檢查就停止，不會走到跨租戶 `POST`。
 
 - **改密碼不可復原**：初始密碼失效，該帳號其他工作階段全部撤銷（`apps/web/src/app/auth/password/route.ts`）。`session:first_login_password_rotated` 通過後才在後面失敗時，密碼已經改了；之後要以操作密碼登入，不可當成新帳號重來。回應不明時先查證，不重送。
@@ -732,7 +768,7 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
 | --- | --- |
 | 指名 SiteScore 標記主管（步驟 1） | 專案負責人 |
 | 為 `full`／`LIVE` 正式執行備妥**六組**同版授權、帳號與 scope（4.4「六組流程逐組執行」），不能只備 governance；執行者須先讀 4.4「正式呼叫對照表」第 4 至 11 列：單組拒絕不會擋下其他組；21 筆送滿不代表成功；政策探測沒有得到完整回應時須查證，不可重送；成功則留下一筆已隔離的 Intake | 專案負責人與原卡 |
-| 備妥正式驗收 gate 的部署環境、同版 worker job、區域、專案、時限、兩個短效權杖、operator 角色與 Cloud Run 執行權（4.4「正式判決」的表）。授權須涵蓋 gate 自己的寫入（4.4「正式呼叫對照表」第 13 至 18 列）：worker 可能執行零次、一次或多次；staging 即使 worker 沒有執行，也會登入並可能改密碼。先確認該帳號是否已改過密碼、是否只有 `platform_admin`，再決定需要哪些密碼與授權（明細四） | 部署負責人；由原卡接回 |
+| 備妥正式驗收 gate 的部署環境、同版 worker job、區域、專案、時限、兩個短效權杖、operator 角色與 Cloud Run 執行權（4.4「正式判決」的表）。授權須涵蓋 gate 自己的寫入（4.4「正式呼叫對照表」第 13 至 19 列）：worker 可能執行零次、一次或多次；staging 即使 worker 沒有執行，也會登入並可能改密碼。先確認該帳號是否已改過密碼、是否只有 `platform_admin`，再決定需要哪些密碼與授權（明細四） | 部署負責人；由原卡接回 |
 | 決定 `full` 首次部署如何取得同版六流程收據：部署腳本在確認發布前就要求完整驗收，收據卻要在該版本上執行才會產生（4.4「正式判決」） | Supervisor 與部署負責人 |
 | 決定 governance 要等真實標記，還是另行核准以模擬資料在 Dev 啟用 SiteScore。現行條件不允許後者 | 專案負責人 |
 | 決定已授權真實標記來源／目標環境與唯讀擷取路徑（4.1；Dev 僅有模擬資料且 `_emit_acceptance_prerequisite_counts` 僅限 Dev，`model_ready_install` 僅限 staging/production `full`），須保留同交易唯讀、未知即拒、合成限制、4.2 重讀條件，**步驟 2 同交易來源快照身分／內容證明 → 步驟 3 具名綁同一證據、選取、截止與有效 `TimeZone` → 步驟 4 實際訓練快照對照**，不得僅綁彙總／查詢 hash。**這是步驟 2 的前提**；工程由既有 DEV 子卡接回父卡，真實來源授權仍缺 | Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` |
@@ -1234,7 +1270,7 @@ offline uv run --frozen pytest -q tests/ops/test_assisted_listing_intake_migrati
 | --- | --- |
 | 1. 政策請求送出與落地 | §4.4 新增「正式呼叫對照表」，計數一律寫成送出前加上。Intake 決定讀回先失敗是 20／3；最後的政策 `POST` 回 503 或內容不完整是 21／4，落地不明，按 `correlation_id` 查證且不重送。刪除「某一筆正式寫入停下時會較少」 |
 | 2. 認證請求與登入 | `auth_requests` 改為按認證路徑計算，含 `GET /auth/session`；governance 四次登入共八次。expansion 的 Playwright 登入另列，不經 `LedgerHttp` |
-| 3. worker 與管理員登入 | worker 改為零次、一次或多次，列出再次執行的全部條件與 `attempts=1` 只有一次。登入表限定為只有 `platform_admin` 且其他條件正常；讀取角色另有 4 筆預期 `403` 的業務 `POST` |
+| 3. worker 與管理員登入 | worker 改為零次、一次或多次，列出再次執行的條件（`attempts=1` 與批次的關係、檢查不通過時是否返回，由 §26 更正）。登入表限定為只有 `platform_admin` 且其他條件正常；讀取角色另有 4 筆預期 `403` 的業務 `POST` |
 | 4. 階段 A 權限與階段 C 匯出人 | 階段 A 改看角色權限聯集，合格的兩角色組合有六種，`auditor`＋`expansion_user` 是其中之一。指定的兩組匯出人只列為階段 C 的治理要求，不擴權 |
 
 **同類問題，退修未列但一併修正**
@@ -1250,6 +1286,39 @@ offline uv run --frozen pytest -q tests/ops/test_assisted_listing_intake_migrati
 - 認證：六組共 34 次，17 次 `POST /login` 與 17 次 `GET /auth/session`；瀏覽器檢查只在 expansion 執行 1 次，不在其中。
 - 權限：列舉所有單一角色與兩角色組合，再以正式 `sources` 在兩租戶逐一讀取。
 - gate：worker 零次的六種情況中，除了設定檢查不通過，其餘五種都照樣完成登入與改密碼。另驗再次執行的各項條件，以及兩種讀取角色。
+
+**保留的失敗紀錄**：`0d27873e68c5` 的兩次 PG16 逾時（`c6acff56386b0f8f`、`0216c78f96d90ea7`）仍是失敗，見 §22。
+
+**仍未完成（外部條件）**：真實來源的 PG16 合格標記數（門檻 200）、同批來源與時點證明、具名獨立標記核准、正式模型放行、首版可執行回退、六組 `full`／`LIVE` 同版授權，以及兩租戶正式決策與 governance。**SiteScore 維持停用。**
+
+**驗證**：對最終 SHA 的收據、JUnit 位置與雜湊、實跑與略過數、耗時、退出碼及 CI 記於 PR 留言，不寫入本檔。
+
+## 26. 第二十六輪：中途讀回、只記錄的檢查與批次計數（Claude2）
+
+- **裁定**：Supervisor 對 v131、v132 的裁定（2026-12-30）。只修本檔 §4.4、對應明細與同檔摘要；不新增測試、不改產品。
+- **基準**：從 `c5ebd79169cb` 接續，工作樹乾淨。正常 merge `origin/dev` `05c50890f2ff`（#2277），得到 `20535d6b24f9`，無衝突。進來的是 `heatzone_training_view` 的 SQL、它的量測腳本與三份測試。`candidate_site_view` 的定義與本文引用的行號都沒有變，但 `model_ready_views.sql` 的 SHA-256 由 `aee60e21…` 變成 `6e44fe58…`；現行值與歷史值分列於 §4.2。舊收據不跨版沿用。
+
+| 退修 | 處理 |
+| --- | --- |
+| 1. 中途讀回與末筆政策請求 | 對照表第 7 列加入 expansion 的兩次中途讀回；第 9 列分開 intake 與其他五組；第 10、11 列與明細二分開「已計數」「已建立」「已隔離」。刪除「讀回失敗都是 21／4」的概括 |
+| 2. 管理員檢查與實際返回 | 第 16 至 18 列更正，新增第 19 列；明細四新增「檢查不通過，不一定會停」表與送出順序 |
+| 3. 重播、`attempts` 與批次 | 第 13 至 15 列與明細三重寫；補上 `next_batch` 與各種結束方式；刪除「`attempts=1` 就只有 1 次」 |
+
+**離線核對**（合成資料與既有替身，沒有連線到任何環境，也沒有使用真實憑證；探測程式不在提交內）
+
+| 停止點 | 結果 |
+| --- | --- |
+| expansion 求解後讀回 503／送審後讀回 503 | 19／4、20／4 |
+| intake 決定的讀回失敗 | 20／3，`policy_outcome` 為 `null` |
+| 其他五組的結尾讀回失敗；AdLift 工作失敗 | 都是 21／4 |
+| 政策 `POST` 回 503；201 但沒有內容 | 21／4，沒有 `submission`；原決定的稽核仍然通過 |
+| 政策已建立，但讀回 503 | 21／4，有 `submission`，`durable` 為 `false` |
+| 初始管理員的 session 對不上帳號、稽核紀錄缺少，或兩者同時 | 跨租戶 `POST` 1 筆、登出 2 筆，照樣送出 |
+| 帳號清單 503；API 身分的租戶不符 | 跨租戶 `POST` 0 筆、登出 0 筆 |
+| 讀取角色的 session 對不上帳號，或缺角色授權稽核 | 跨租戶 `POST` 0 筆、登出 0 筆 |
+| 首次登出 503；表單登入 503 | 前者仍送兩次表單登入與第二次登出；後者沒有第二次登出 |
+| 檢查工作第一次 503，或 202 但內容無效／重播 503 | `POST` 1 筆／2 筆；worker 都是 0 批 |
+| 前面有 8 筆工作（既有測試） | 3 批，最後是 `succeeded`／1 |
 
 **保留的失敗紀錄**：`0d27873e68c5` 的兩次 PG16 逾時（`c6acff56386b0f8f`、`0216c78f96d90ea7`）仍是失敗，見 §22。
 
