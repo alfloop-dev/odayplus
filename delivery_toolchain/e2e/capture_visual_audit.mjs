@@ -1352,7 +1352,7 @@ async function main() {
   }
 }
 
-/** Node's own parent of the `--require` preloads, or undefined when there are none. */
+/** Node's own parent of the `--require` preloads, or undefined when there is none to be found. */
 function findPreloadParent() {
   for (const module of Object.values(nodeModule._cache)) {
     for (let owner = module, depth = 0; owner && depth < 100; owner = owner.parent, depth += 1) {
@@ -1363,87 +1363,115 @@ function findPreloadParent() {
 }
 
 /**
- * Whether Node reads the token after `flag` as its value. Node's own option parser answers:
- * `node <flag> --version` prints the version and exits 0 unless the flag still needs a value,
- * which is exit code 9. It exits before running any script or preload.
+ * Directories Node can have been started in. It keeps their `node_modules` lookup paths on the
+ * parent of the `--require` preloads. A directory itself named `node_modules` has the same list as
+ * its parent, so each candidate is checked against Node's list instead of derived from it.
  */
-function takesSeparateValue(flag) {
-  if (flag.includes("=")) return false;
-  try {
-    execFileSync(process.execPath, [flag, "--version"], {
-      env: { ...process.env, NODE_OPTIONS: "" },
-      stdio: "ignore",
-    });
-    return false;
-  } catch (err) {
-    if (err.status === 9) return true;
-    throw err;
-  }
+function launchDirectories() {
+  const cwd = process.cwd();
+  const paths = findPreloadParent()?.paths ?? [];
+  if (paths.length === 0) return [cwd];
+  const parent = path.dirname(paths[0]);
+  const matching = [cwd, parent, path.join(parent, "node_modules")].filter(
+    (directory) => nodeModule._nodeModulePaths(directory).join("\0") === paths.join("\0"),
+  );
+  return matching.length > 0 ? matching : [cwd];
 }
 
 /**
- * The script token of Node's launch command line: the first one that is no option or value.
- * The permission model can refuse to start Node's parser. `isValue` then settles the tokens that
- * cannot be the entry, and any other one leaves the entry unknown.
- */
-function launchEntryToken(launch, isValue) {
-  for (let i = 0; i < launch.length; i += 1) {
-    if (launch[i] === "--") return launch[i + 1];
-    if (!launch[i].startsWith("-") || launch[i] === "-") return launch[i];
-    if (!launch[i + 1] || launch[i + 1].startsWith("-")) continue;
-    try {
-      if (takesSeparateValue(launch[i])) i += 1;
-    } catch {
-      if (!isValue(launch[i + 1])) return undefined;
-      i += 1;
-    }
-  }
-  return undefined;
-}
-
-/** Directory Node was started in, which it keeps on the parent of the `--require` preloads. */
-function launchDirectory(preload) {
-  return preload.paths?.length ? path.dirname(preload.paths[0]) : path.parse(process.execPath).root;
-}
-
-/**
- * The entry file Node itself resolved, or undefined when it left no record.
+ * What Node resolved `token` to if it is the entry, or undefined when Node left no such record.
  *
  * Node runs `Module._findPath` for the entry before any `--import` preload or ES module, and
  * keeps the result in `Module._pathCache` under the absolute path plus `\0`. Without `--require`
- * the first such record is the entry. A `--require` preload can add records before it, so the
- * launch command line, which no preload can change, then says which record is the entry.
+ * the first such record is the entry's, whatever the working directory is by now.
  */
-function nodeResolvedEntryFile(preload) {
+function entryRecord(token) {
   const pathCache = nodeModule._pathCache ?? {};
-  if (!preload) {
-    return pathCache[
-      Object.keys(pathCache).find((key) => key.endsWith("\0") && path.isAbsolute(key.slice(0, -1)))
-    ];
+  if (process._preload_modules?.length) {
+    const directory = launchDirectories().find((dir) => pathCache[`${path.resolve(dir, token)}\0`]);
+    return directory && { directory, file: pathCache[`${path.resolve(directory, token)}\0`] };
   }
-  const lookedUp = (token) => pathCache[`${path.resolve(launchDirectory(preload), token)}\0`];
-  const launch = process.report.getReport().header.commandLine.slice(1);
-  const token = launchEntryToken(launch, (value) => {
-    const file = lookedUp(value);
-    return !file || preload.children.some((module) => module.filename === file);
-  });
-  return token && lookedUp(token);
+  const first = Object.keys(pathCache).find(
+    (key) => key.endsWith("\0") && path.isAbsolute(key.slice(0, -1)),
+  );
+  const suffix = `${path.resolve(path.sep, token)}\0`;
+  if (!first?.endsWith(suffix)) return undefined;
+  // What a relative token leaves of the path is the directory Node was started in.
+  const inCwd = path.isAbsolute(token) || first === `${path.resolve(token)}\0`;
+  const directory = inCwd ? process.cwd() : first.slice(0, -suffix.length) || path.sep;
+  return { directory, file: pathCache[first] };
 }
 
-/** Entry check for modes that skip `Module._findPath`; argv[1] is then a path or URL. */
-function argvNamesThisModule() {
-  const entry = process.argv[1];
-  if (!entry || entry === "-") return false;
-  try {
-    const url = path.isAbsolute(entry)
-      ? pathToFileURL(entry)
-      : new URL(entry, pathToFileURL(`${process.cwd()}/`));
-    if (url.href === SCRIPT_URL.href) return true;
-    const real = pathToFileURL(fs.realpathSync(fileURLToPath(url)));
-    return real.href + url.search + url.hash === SCRIPT_URL.href;
-  } catch {
-    return false;
+/**
+ * Every place in Node's launch command line where its options can end. A token after an option
+ * without `=` is either that option's value or the entry; an empty one is a value like any other.
+ */
+function possibleEntryIndexes(launch) {
+  const indexes = [];
+  for (let i = 0; i < launch.length; i += 1) {
+    if (launch[i] === "--") return [...indexes, i + 1];
+    if (launch[i] === "-" || !launch[i].startsWith("-")) return [...indexes, i];
+    const mayTakeNext = !launch[i].includes("=") && i + 1 < launch.length;
+    if (mayTakeNext && !launch[i + 1].startsWith("-")) indexes.push((i += 1));
   }
+  return [...indexes, launch.length];
+}
+
+/**
+ * The entry token of Node's launch command line, or undefined for a launch without one.
+ *
+ * `process.execArgv` holds the options before the entry word for word, so it says where they end.
+ * A preload may have rewritten it. It then matches none of the possible places, and the tokens
+ * Node resolved, or else the script arguments still in `process.argv`, settle which one it was.
+ */
+function launchEntryToken() {
+  const launch = process.report.getReport().header.commandLine.slice(1);
+  const indexes = possibleEntryIndexes(launch);
+  const execArgv = process.execArgv ?? [];
+  const endsOptions = (index) => {
+    const options = launch.slice(0, launch[index - 1] === "--" ? index - 1 : index);
+    return (
+      options.length === execArgv.length && options.every((option, i) => option === execArgv[i])
+    );
+  };
+  const startsArguments = (index) =>
+    process.argv.length > launch.length - index &&
+    launch.slice(index + 1).every((arg, i) => arg === process.argv[i + 2]);
+  let index = indexes.find(endsOptions);
+  if (index === undefined) {
+    const resolved = indexes.filter((i) => i < launch.length && entryRecord(launch[i]));
+    const left = resolved.length > 0 ? resolved : indexes;
+    index = left.length === 1 ? left[0] : left.find(startsArguments);
+  }
+  return launch[index] === "-" ? undefined : launch[index];
+}
+
+/** Both readings of an entry token Node did not look up: `--entry-url` takes a URL, others a path. */
+function entryTokenUrls(token, directory) {
+  const urls = [pathToFileURL(path.resolve(directory, token))];
+  if (!path.isAbsolute(token)) {
+    try {
+      urls.push(new URL(token, pathToFileURL(path.join(directory, path.sep))));
+    } catch {
+      // Not a URL.
+    }
+  }
+  return urls;
+}
+
+/** Whether an entry token Node did not look up leads to this file. */
+function tokenLeadsHere(token) {
+  return launchDirectories()
+    .flatMap((directory) => entryTokenUrls(token, directory))
+    .some((url) => {
+      if (url.href === SCRIPT_URL.href) return true;
+      try {
+        const real = pathToFileURL(fs.realpathSync(fileURLToPath(url)));
+        return real.href + url.search + url.hash === SCRIPT_URL.href;
+      } catch {
+        return false;
+      }
+    });
 }
 
 let cliSettled = false;
@@ -1478,46 +1506,60 @@ function runCliAfterEntryLoads() {
  * A preload imported this module: run the CLI once when Node resolves it again as the entry,
  * which is after every `--import` preload has finished.
  */
-function runCliWhenResolvedAsEntry(recorded, preload) {
+function runCliWhenResolvedAsEntry(token, record) {
+  // An entry Node did not look up reaches the hook as the launch token turned into a URL.
+  const namesEntry = (specifier) =>
+    entryTokenUrls(token, path.sep).some(({ pathname, search, hash }) =>
+      specifier.endsWith(pathname + search + hash),
+    );
+  let repeating = false;
   const hook = nodeModule.registerHooks({
     resolve(specifier, context, nextResolve) {
-      const resolved = nextResolve(specifier, context);
+      let resolved;
+      try {
+        resolved = nextResolve(specifier, context);
+      } catch (err) {
+        if (!repeating) throw err;
+        // An absolute entry does not tell the launch directory, and a preload has changed it. Park
+        // the repeated step: Node's own one still comes, unless the import was not awaited.
+        process.once("beforeExit", () => void runCli());
+        return { url: "data:text/javascript,await new Promise(() => {})", shortCircuit: true };
+      }
       const isThisModule = resolved.url === SCRIPT_URL.href;
-      if (context.parentURL === undefined && (isThisModule || !recorded)) {
+      if (context.parentURL === undefined && (isThisModule || !record)) {
         hook.deregister();
-        if (isThisModule) queueMicrotask(() => void runCli());
-        else cliSettled = true;
+        if (isThisModule && (record || namesEntry(specifier))) queueMicrotask(() => void runCli());
       }
       return resolved;
     },
   });
-  if (!preload || !(recorded || argvNamesThisModule())) return;
-  // An import a `--require` preload did not await can land here after Node resolved the entry.
-  // Repeat Node's own entry step: it waits for the same `--import` preloads, then resolves the
-  // entry. Relative `--import` values belong to the directory Node was started in.
+  if (!record) return;
+  // An import a preload did not await can land here after Node resolved the entry. Repeat Node's
+  // own entry step: it waits for the same `--import` preloads, then resolves the entry. Relative
+  // `--import` values belong to the directory Node was started in.
   const cwd = process.cwd();
-  process.chdir(launchDirectory(preload));
+  process.chdir(record.directory);
+  repeating = true;
   try {
     nodeModule.runMain(fileURLToPath(SCRIPT_URL));
   } finally {
+    repeating = false;
     process.chdir(cwd);
   }
 }
 
 if (isMainThread && (process._eval === undefined || process._forceRepl)) {
-  const preload = findPreloadParent();
-  const entryFile = nodeResolvedEntryFile(preload);
-  const recorded = entryFile !== undefined && pathToFileURL(entryFile).href === SCRIPT_URL.href;
-  const unrecorded = entryFile === undefined;
-  if (import.meta.main === true) {
-    // Also true for an import through the default VM loader, so a record of another entry wins.
-    // `--entry-url` leaves argv[1] relative or a URL and records nothing: a caller's lookup is
-    // then the first record, not the entry.
-    const entryUrl = !path.isAbsolute(process.argv[1] ?? "") && argvNamesThisModule();
-    if (recorded || unrecorded || entryUrl) await runCli();
-  } else if (import.meta.main === false) {
-    if (recorded || unrecorded) runCliWhenResolvedAsEntry(recorded, preload);
-  } else if (recorded || (unrecorded && argvNamesThisModule())) {
-    runCliAfterEntryLoads();
+  // First which file Node was told to run, then when to run it. Neither `process.argv[1]` nor
+  // `import.meta.main`, which a VM import also sets, is evidence of the former.
+  const token = launchEntryToken();
+  const record = token && entryRecord(token);
+  const isEntry = record
+    ? pathToFileURL(record.file).href === SCRIPT_URL.href
+    : Boolean(token) && tokenLeadsHere(token);
+  if (import.meta.main === false) {
+    if (isEntry || (token && !record)) runCliWhenResolvedAsEntry(token, record);
+  } else if (isEntry) {
+    if (import.meta.main) await runCli();
+    else runCliAfterEntryLoads();
   }
 }
