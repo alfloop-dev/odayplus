@@ -3517,6 +3517,13 @@ def governance_location_errors(config: ReleaseConfig) -> list[str]:
     ]
 
 
+def _read_governance_files(commit: str) -> dict[str, bytes]:
+    return {
+        name: _git_bytes("show", f"{commit}:{UAT_GOVERNED_DIR}/{name}")
+        for name in UAT_GOVERNED_FILES
+    }
+
+
 def _read_approved_tip() -> tuple[str, dict[str, bytes]]:
     """Commit and governance files at the current remote tip of the protected branch.
 
@@ -3529,10 +3536,7 @@ def _read_approved_tip() -> tuple[str, dict[str, bytes]]:
             raise LookupError("git configuration redirects the approved repository URL")
         tip = _git_bytes("ls-remote", "--exit-code", UAT_APPROVED_REMOTE, UAT_APPROVED_REF)
         commit = tip.decode().split()[0]
-        return commit, {
-            name: _git_bytes("show", f"{commit}:{UAT_GOVERNED_DIR}/{name}")
-            for name in UAT_GOVERNED_FILES
-        }
+        return commit, _read_governance_files(commit)
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError, IndexError) as exc:
         raise LookupError(
             f"approved governance source {UAT_APPROVED_REF} is unavailable "
@@ -3566,22 +3570,21 @@ def read_approval_history(config: ReleaseConfig) -> dict[str, Any]:
     }
     if report["unverified"]:
         return report
-    register = "release_authority.yaml"
     try:
-        report["commit"], files = _read_approved_tip()
+        report["commit"], _ = _read_approved_tip()
         if _git_bytes("rev-parse", "--is-shallow-repository").strip() != b"false":
             raise LookupError("this checkout is shallow; run 'git fetch --unshallow origin'")
         log = _git_bytes(
             "log", "--first-parent", "--format=%H %cI", report["commit"], "--",
-            f"{UAT_GOVERNED_DIR}/{register}",
+            f"{UAT_GOVERNED_DIR}/release_authority.yaml",
         )
         for line in log.decode().splitlines():
             commit, landed_at = line.split()
-            raw = _git_bytes("show", f"{commit}:{UAT_GOVERNED_DIR}/{register}")
+            files = _read_governance_files(commit)
             try:
-                gates = check_release_authority(_load_governance_bytes({**files, register: raw}))["gates"]
+                gates = check_release_authority(_load_governance_bytes(files))["gates"]
             except ValueError:
-                gates = []  # a register the harness refuses approved nothing
+                gates = []  # governance data the harness refuses approved nothing
             report["versions"].append(
                 {"commit": commit, "landed_at": datetime.fromisoformat(landed_at), "gates": gates}
             )
@@ -3620,7 +3623,7 @@ def check_governance_source(config: ReleaseConfig, tested_source: Any) -> dict[s
     try:
         approved_config = _load_governance_bytes(approved)
     except ValueError as exc:
-        report["drift"].append(f"approved governance source {commit} is invalid: {exc}")
+        report["drift"].append(f"approved governance source is invalid at {commit}: {exc}")
         return report
     for name, field in UAT_GOVERNED_FILES.items():
         if getattr(config, field) != getattr(approved_config, field):

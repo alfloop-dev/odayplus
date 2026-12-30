@@ -2620,7 +2620,7 @@ def _privacy_landed(at: str):
         ("history_unavailable", _GovernedRepo.sign_entry, lambda repo: shutil.rmtree(repo.remote),
          "entry approvals cannot be verified", "blocked"),
         ("shallow_checkout", _GovernedRepo.sign_entry,
-         lambda repo: (repo.root / ".git/shallow").write_text(_git(repo.root, "rev-parse", "HEAD") + "\n"),
+         lambda repo: (repo.root / ".git/shallow").write_text(_git(repo.root, "rev-list", "--max-parents=0", "HEAD") + "\n"),
          "this checkout is shallow", "blocked"),
         # The protected branch moved on while this checkout stayed at the approved commit.
         ("remote_product_change", _GovernedRepo.sign_entry, lambda repo: repo.advance_remote("product.txt"),
