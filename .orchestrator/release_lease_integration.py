@@ -824,6 +824,7 @@ def _receipt(
     issued_at: datetime,
     dispatch_ref: str | None = None,
     dispatch_ref_sha: str | None = None,
+    durable_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     sanitized_errors = _sanitize_errors(errors)
     document = build_receipt(
@@ -834,6 +835,12 @@ def _receipt(
         verifier=ISSUER_NAME,
     )
     document["event"] = "lease_issued" if lease is not None and not sanitized_errors else "lease_issue_blocked"
+    if durable_record is not None:
+        lease_id = durable_record.get("lease_id")
+        if not isinstance(lease_id, str) or not LEASE_ID_PATTERN.fullmatch(lease_id):
+            raise LeaseError("durable record has no safe lookup identity")
+        document["lease_id"] = lease_id
+        document["durable_record_digest"] = _stable_digest(_immutable_record(durable_record), ensure_ascii=True)
     if dispatch_ref is not None:
         document["dispatch_ref"] = dispatch_ref
     if dispatch_ref_sha is not None:
@@ -1514,10 +1521,9 @@ def _record_blocked(
             # An attributed native lookup pointer binds THIS outer approval,
             # not A1's bearer digests or an unrelated O's identity. Do not copy
             # unverified payload fields into a public refusal.
-            pointer = _receipt(None, errors=[_CURRENT_LEASE_CONFLICT], issued_at=_utc())
-            pointer["lease_id"] = row["lease_id"]
-            pointer["durable_record_digest"] = _stable_digest(_immutable_record(row), ensure_ascii=True)
-            originals.setdefault(row["lease_id"], pointer)
+            originals.setdefault(row["lease_id"], _receipt(
+                None, errors=[_CURRENT_LEASE_CONFLICT], issued_at=_utc(), durable_record=row,
+            ))
     if originals:
         record["receipt"]["owned_lease_receipts"] = [originals[key] for key in sorted(originals)]
     if not _receipt_is_replaceable(task, fingerprint):
@@ -2834,8 +2840,9 @@ def process_release_lease_issuance(
             is_issuing_recovery=is_issuing_recovery,
         )
         if post_admission is None:
-            if _has_exact_lease_ownership(lease, task_id, request):
-                _revoke_unused_lease(state_store, durable_record, reason="canonical approval or issuance changed before dispatch")
+            # A competing canonical writer is not a completed admission check.
+            # Neither its authorization nor the latest release binding has been
+            # established, so retain the original as well as its board update.
             continue
         status, task, request, post_ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation, _ = post_admission
         known_lease_ids.extend(reconciled_ids)
@@ -2861,8 +2868,12 @@ def process_release_lease_issuance(
                 _write_activity(
                     config, "release_lease_expired_before_dispatch", task_id=task_id, record=expired_record
                 )
-            if _has_exact_lease_ownership(lease, task_id, request):
-                _revoke_unused_lease(state_store, durable_record, reason="lease or request expired after receipt commit before dispatch")
+            if reconciliation is not None:
+                for cleanup_record in reconciliation.cleanup_candidates(
+                    precondition_failed=True, is_issuing_recovery=is_issuing_recovery,
+                    expected_record=durable_record,
+                ):
+                    _revoke_unused_lease(state_store, cleanup_record, reason="lease or request expired after receipt commit before dispatch")
             continue
 
         if post_errors:
@@ -2888,10 +2899,9 @@ def process_release_lease_issuance(
                 for row in known_owned_records:
                     if row.get("lease_id") not in [lease["lease_id"], *related_ids]:
                         continue
-                    pointer = _receipt(None, errors=[_CURRENT_LEASE_CONFLICT], issued_at=current_time())
-                    pointer["lease_id"] = row["lease_id"]
-                    pointer["durable_record_digest"] = _stable_digest(_immutable_record(row), ensure_ascii=True)
-                    originals.setdefault(row["lease_id"], pointer)
+                    originals.setdefault(row["lease_id"], _receipt(
+                        None, errors=[_CURRENT_LEASE_CONFLICT], issued_at=current_time(), durable_record=row,
+                    ))
                 if originals:
                     blocked_record["receipt"]["owned_lease_receipts"] = [originals[key] for key in sorted(originals)]
             if _commit_result(

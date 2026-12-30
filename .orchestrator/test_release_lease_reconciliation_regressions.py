@@ -629,6 +629,60 @@ def test_final_refusal_never_publishes_unverified_lease_ids(
 
 
 @pytest.mark.parametrize("path", _PATHS)
+@pytest.mark.parametrize("manifest_state", ["valid", "missing", "partial", "invalid", "non_utf8"])
+@pytest.mark.parametrize("boundary", ["lost_reservation", "expired"])
+def test_final_cleanup_requires_a_latest_complete_release_binding(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    path: str, manifest_state: str, boundary: str,
+) -> None:
+    store, _, _ = isolated_native_store
+    request = _approve(harness, "a", NOW)
+    if path == "recovery":
+        _lease_for(harness, request, NOW)
+        _interrupt_issuance(harness, request, NOW)
+    other = _lease_for(harness, dict(request, approval_id="other", nonce="other"), NOW - timedelta(hours=1))
+    before_other = store.get(other["lease_id"])
+    get = store.get
+    fired, originals = [], []
+    clock = [NOW]
+    def final_get(lease_id):
+        row = get(lease_id)
+        status = _read_status(harness)
+        if not fired and status["tasks"][1].get(bridge.ISSUANCE_FIELD, {}).get("state") == "issued":
+            fired.append(True)
+            originals.append(copy.deepcopy(row))
+            manifest_path = harness["root"] / "docs/evidence/gates/RELEASE_MANIFEST.json"
+            if manifest_state == "missing":
+                manifest_path.unlink()
+            elif manifest_state == "partial":
+                manifest_path.write_text(json.dumps({"release_id": row["lease"]["release_id"]}))
+            elif manifest_state == "invalid":
+                manifest_path.write_text("{invalid")
+            elif manifest_state == "non_utf8":
+                manifest_path.write_bytes(b"\xff\xfe")
+            if boundary == "lost_reservation":
+                status["tasks"][1][bridge.REQUEST_FIELD]["status"] = "withdrawn"
+                status["tasks"][1]["concurrent_note"] = "preserve this writer"
+                harness["status_path"].write_text(json.dumps(status))
+            else:
+                clock[0] = NOW + timedelta(minutes=6)
+                harness["store_clock"][0] = clock[0]
+        return row
+    monkeypatch.setattr(store, "get", final_get)
+    revoked = _count_revocations(harness, monkeypatch)
+    assert default_entry["run"](clock=lambda: clock[0])
+    assert fired and "dispatch" not in default_entry["calls"]
+    expected_cleanup = manifest_state == "valid" and boundary == "expired"
+    assert revoked == ([originals[0]["lease_id"]] if expected_cleanup else [])
+    if not expected_cleanup:
+        assert get(originals[0]["lease_id"]) == originals[0]
+    assert get(other["lease_id"]) == before_other
+    evidence = harness["status_path"].read_bytes(), store.list_records(), list(default_entry["calls"])
+    assert not default_entry["run"](clock=lambda: clock[0])
+    assert evidence == (harness["status_path"].read_bytes(), store.list_records(), list(default_entry["calls"]))
+
+
+@pytest.mark.parametrize("path", _PATHS)
 def test_non_utf8_required_archived_dependency_is_terminally_refused(
     harness: dict, default_entry: dict, isolated_native_store, path: str,
 ) -> None:
