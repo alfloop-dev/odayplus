@@ -517,7 +517,8 @@ def _recognizable_issuance(record: Any) -> bool:
         pointer = all(json_values_equal(receipt.get(k), v) and k in receipt
                       for k, v in empty.items() if k not in {"lease_id", "verified_at"})
         if pointer:
-            if record["state"] not in ("issuing", "blocked") or receipt.get("event") != "lease_issue_blocked":
+            if (record["state"] not in ("issuing", "blocked") or receipt.get("event") != "lease_issue_blocked"
+                or (record["state"] == "blocked" and not errors)):
                 return False
         else:
             if no_reservation or not all(k in receipt for k in empty):
@@ -543,16 +544,23 @@ def _recognizable_issuance(record: Any) -> bool:
                 return False
             if not isinstance(record.get("approval_id"), str) or not record["approval_id"]:
                 return False
+        # The first v1 writer predates BOTH outer dispatch-ref fields. Only
+        # that complete generation is historical nonce evidence; losing one
+        # field from a later generation is still corruption. Current recovery
+        # separately requires the current reservation contract.
+        pre_ref = early_receipt and not any(k in record for k in ("dispatch_ref", "dispatch_ref_sha"))
         if record["state"] == "issuing":
             # The reservation writer emits ONLY an empty, unadmitted receipt.
             # A dispatched/unknown receipt relabelled issuing is spent evidence,
             # not a crash reservation. Preserve it rather than dispatching twice.
             if (
                 errors or "dispatch" in record
-                or record.get("dispatch_ref_sha", "missing") is not None
-                or not isinstance(record.get("dispatch_ref"), str)
-                or not _REF_PATTERN.fullmatch(record["dispatch_ref"])
-                or SHA_PATTERN.fullmatch(record["dispatch_ref"])
+                or (not pre_ref and (
+                    record.get("dispatch_ref_sha", "missing") is not None
+                    or not isinstance(record.get("dispatch_ref"), str)
+                    or not _REF_PATTERN.fullmatch(record["dispatch_ref"])
+                    or SHA_PATTERN.fullmatch(record["dispatch_ref"])
+                ))
                 or not json_values_equal(receipt, dict(empty, event="lease_issue_blocked"))
             ):
                 return False
@@ -570,8 +578,8 @@ def _recognizable_issuance(record: Any) -> bool:
         if (no_reservation or record["state"] == "issuing") and (
             not all(k in record for k in (
                 "task_id", "approval_id", "candidate_sha", "manifest_digest", "target_environment",
-                "manifest_run_id", "secret_reference", "state_uri", "workflow", "dispatch_ref",
-                "dispatch_ref_sha", "updated_at",
+                "manifest_run_id", "secret_reference", "state_uri", "workflow", "updated_at",
+                *(() if pre_ref else ("dispatch_ref", "dispatch_ref_sha")),
             ))
             or not isinstance(record["task_id"], str) or not record["task_id"]
             or not isinstance(record["approval_id"], str)
@@ -1297,21 +1305,7 @@ def _revalidate_reserved_admission(
     if state_store is not None:
         try:
             snapshots, records, history_uncertain = _reconciled_durable_records(state_store, task_id, reconciled_task)
-            reconciliation = _classify_approval_leases(
-                snapshots, records, history_uncertain, task_id, request, fingerprint, public_key, None, current_time,
-            )
-            reconciled_ids = [value for row in reconciliation.snapshots for value in _claimed_lease_ids(row)]
-            reconciliation_errors.extend(reconciliation.owned_errors)
-            reconciliation_errors.extend(reconciliation.unowned_errors)
-            if reconciliation.owned and public_key is None:
-                reconciliation_errors.append(_VERIFICATION_MATERIAL_UNAVAILABLE)
-            if durable_record is None:
-                if reconciliation.owned:
-                    reconciliation_errors.append(_CURRENT_LEASE_CONFLICT)
-            elif not any(
-                json_values_equal(row, durable_record) for row in reconciliation.verified
-            ) and durable_record["lease_id"] not in reconciliation.confirmed_current_ids:
-                reconciliation_errors.append(_HISTORICAL_RECORD_CORRUPTED)
+            reconciled_ids = [value for row in snapshots for value in _claimed_lease_ids(row)]
         except Exception:
             reconciliation_errors.append(_LEASE_LOOKUP_FAILED)
     # Registry decisions, manifests and build bindings can change during ANY
@@ -1333,6 +1327,26 @@ def _revalidate_reserved_admission(
         return None
     status, task, request = latest
     now = current_time()
+    if state_store is not None and not reconciliation_errors:
+        # Judge EVERY reconciled record against the manifest read AFTER the
+        # durable I/O, just like initial admission. No first-record exception.
+        try:
+            reconciliation = _classify_approval_leases(
+                snapshots, records, history_uncertain, task_id, request, fingerprint, public_key, manifest, current_time,
+            )
+            reconciliation_errors.extend(reconciliation.owned_errors)
+            reconciliation_errors.extend(reconciliation.unowned_errors)
+            if reconciliation.owned and public_key is None:
+                reconciliation_errors.append(_VERIFICATION_MATERIAL_UNAVAILABLE)
+            if durable_record is None:
+                if reconciliation.owned:
+                    reconciliation_errors.append(_CURRENT_LEASE_CONFLICT)
+            elif not any(
+                json_values_equal(row, durable_record) for row in reconciliation.owned
+            ) and durable_record["lease_id"] not in reconciliation.confirmed_current_ids:
+                reconciliation_errors.append(_HISTORICAL_RECORD_CORRUPTED)
+        except Exception:
+            reconciliation_errors.append(_LEASE_LOOKUP_FAILED)
     errors = request_errors(status, task, request, now=now)
     errors.extend(input_errors)
     errors.extend(_exact_binding_errors(request, registry, manifest))
@@ -1366,15 +1380,13 @@ def _revalidate_reserved_admission(
         history_uncertain = True
         reconciliation_errors.append(_HISTORICAL_RECORD_CORRUPTED)
     precondition_failed = precondition_failed or (nonce_rejected and not history_uncertain)
-    if durable_record is not None and isinstance(manifest, dict) and durable_record["lease"].get("release_id") != manifest.get("release_id"):
-        errors.append("durable lease release_id does not match manifest")
-        precondition_failed = True
     errors.extend(reconciliation_errors)
     # Native verification failures belong to reconciliation, never to the
     # admission preconditions. A late unverifiable twin cannot retire the good
     # lease; confirmed duplicates use the exact same per-record CAS as initially.
     cleanup_records = reconciliation.cleanup_candidates(
         precondition_failed=precondition_failed, is_issuing_recovery=is_issuing_recovery,
+        expected_record=durable_record,
     ) if reconciliation is not None and not durable_errors else []
     return status, task, request, ref_sha, errors, registry, manifest, cleanup_records, reconciled_ids
 
@@ -1545,15 +1557,28 @@ def _history_receipts(
     for entry in history or []:
         receipt = entry.get("receipt") if isinstance(entry, dict) else None
         if isinstance(receipt, dict):
-            errors = _sanitize_errors(receipt.get("errors", []))
-            if receipt.get("lease_state_uncertain") is True or "issuing reservation has no durable lease record" in errors:
+            # These are the finite persisted outcomes of the old recovery and
+            # issuance writers (04e1572f8/dd3bbd66c/dev), not output diagnostics.
+            # Inspect them BEFORE sanitization: early CAS failure maps to a
+            # generic safe message and would otherwise lose its stage evidence.
+            unknown_outcome = (
+                receipt.get("lease_id") is None
+                and not receipt.get("reservation_not_attempted")
+                and bool(set(receipt.get("errors", [])) & {
+                    "issuing reservation has no durable lease record",
+                    "issuing reservation has no active issued lease",
+                    "durable lease does not match current request",
+                    "multiple conflicting durable leases were found",
+                    "lease issuance or durable GCS CAS failed",
+                })
+            )
+            if receipt.get("lease_state_uncertain") is True:
                 malformed = True
-            if "issuing reservation has no active issued lease" in errors and receipt.get("lease_id") is None:
-                # The old writer also emitted this null pointer when the list
-                # contained only OTHER approvals. Their expiry says nothing
-                # about the missing issuance. Resolve only an exact approval
-                # claim; the ordinary two-read/native verification below must
-                # still prove its identity and lifecycle, not this lookup.
+            if unknown_outcome:
+                # The old writer could see only OTHER approvals while this
+                # issuance was invisible. Their expiry proves nothing about it.
+                # Resolve only this receipt's exact approval; the SAME two-read
+                # reconciliation and native lifecycle verification still apply.
                 matches = [row for row in listed_records if isinstance(row.get("lease"), dict)
                            and all(json_values_equal(row["lease"].get(k), entry.get(k))
                                    for k in _APPROVAL_FIELDS)]
@@ -1977,9 +2002,15 @@ class _LeaseReconciliation:
 
     def cleanup_candidates(
         self, *, precondition_failed: bool, is_issuing_recovery: bool,
+        expected_record: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """The existing cleanup policy, independent of which read found a lease."""
-        if not self.verification_available:
+        """The existing cleanup policy, pinned to the original full observation."""
+        if not self.verification_available or (
+            expected_record is not None
+            and not any(json_values_equal(row, expected_record) for row in self.owned)
+        ):
+            # A later listing must never replace A with A' as the CAS baseline,
+            # even if the direct read just before listing still returned A.
             return []
         # One exact owned lease's native failure concerns that lease alone.
         # A bad twin among several never condemns the verified original.
@@ -2441,10 +2472,12 @@ def process_release_lease_issuance(
                 if admission is None:
                     del private_key
                     continue
-                status, task, request, ref_sha, post_errors, registry, manifest, _, reconciled_ids = admission
+                status, task, request, ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids = admission
                 known_lease_ids.extend(reconciled_ids)
                 if post_errors:
                     del private_key
+                    for cleanup_record in cleanup_records:
+                        _revoke_unused_lease(state_store, cleanup_record, reason="existing leases failed pre-sign reconciliation")
                     changed = _record_blocked(
                         config,
                         status,

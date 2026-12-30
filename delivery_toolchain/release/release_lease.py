@@ -773,7 +773,7 @@ class LeaseStateStore:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
                 try:
-                    record = json.loads(handle.read())
+                    record = json.loads(handle.read().decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise LeaseStateError(f"lease state record {path} is unreadable: {exc}") from exc
                 if not isinstance(record, dict):

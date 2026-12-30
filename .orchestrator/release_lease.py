@@ -136,7 +136,10 @@ def _dependency_state(
 ) -> str | None:
     task = index.get(normalize_task_id(dependency_id))
     if isinstance(task, dict):
-        return str(task.get("status"))
+        # Missing/null board status is unresolved evidence, exactly as in an
+        # archive. Do not stringify it into a confirmed non-done state.
+        state = task.get("status")
+        return state if isinstance(state, str) and state.strip() else None
     if archive_dir is None:
         return None
     # Name the snapshot with the archiver's own rule instead of a second

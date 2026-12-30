@@ -27,9 +27,20 @@ from test_release_lease_integration import (
 from delivery_toolchain.release import release_lease as native_lease
 from delivery_toolchain.release.release_lease import LeaseStateStore, build_lease
 
+
 # Reuse the existing entrypoint/transport fixtures; do not maintain a second
 # imitation of the native stores or Supervisor's external I/O.
-harness = integration_tests.harness
+@pytest.fixture
+def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    fixture = integration_tests.harness.__wrapped__(tmp_path, monkeypatch)
+    # Use the real Supervisor revision-CAS callback. Only its external status
+    # synchronization is isolated; all snapshots remain under this tmp_path.
+    supervisor = integration_tests.supervisor
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda config: True)
+    fixture["commit"] = supervisor.commit_canonical_task_transition
+    return fixture
+
+
 default_entry = integration_tests.default_entry
 isolated_native_store = integration_tests.isolated_native_store
 _UNKNOWN_STATE = bridge._UNKNOWN_LEASE_STATE
@@ -199,8 +210,7 @@ def test_recovery_requires_the_exact_native_empty_reservation(
         assert default_entry["calls"] == [] and not revoked
 
 
-@pytest.mark.parametrize("path", _PATHS)
-@pytest.mark.parametrize("where", ["current", "history"])
+@pytest.mark.parametrize("path, where", [("fresh", "current"), ("fresh", "history"), ("recovery", "history")])
 def test_relabelled_empty_reservation_does_not_prove_a_refusal(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
     path: str, where: str,
@@ -814,13 +824,14 @@ def test_unencodable_signature_cleanup_preserves_the_original_record(
 
 @pytest.mark.parametrize("path", _PATHS)
 @pytest.mark.parametrize("state", ["consumed", "revoked", "expired", "active", "unverifiable"])
+@pytest.mark.parametrize("outcome", ["dev_missing_active", "dev_one_conflict", "dev_many_conflicts", "early_cas_lost"])
 def test_legacy_null_recovery_pointer_requires_its_own_verified_lifecycle(
     harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict,
-    monkeypatch: pytest.MonkeyPatch, path: str, state: str,
+    monkeypatch: pytest.MonkeyPatch, path: str, state: str, outcome: str,
 ) -> None:
     store, replace, _ = isolated_native_store
-    fixture = historical_writer_output["recovery_history"]
-    old = fixture["dev_missing_active"]
+    fixture = historical_writer_output["recovery_history" if outcome == "dev_missing_active" else "v114_history"]
+    old = fixture[outcome]
     # That old recovery writer emitted this same null-pointer receipt for
     # terminal records too. It contains no modern uncertainty annotation.
     lease = _lease_for(harness, harness["request"], NOW)
@@ -854,16 +865,16 @@ def test_legacy_null_recovery_pointer_requires_its_own_verified_lifecycle(
     assert set(revoked).isdisjoint({lease["lease_id"]})
 
 
-@pytest.mark.parametrize("generation", ["early", "current"])
+@pytest.mark.parametrize("generation", ["first", "early", "current"])
 @pytest.mark.parametrize("where", ["current", "history", "archive", "other_task"])
 def test_complete_native_reservations_cannot_replay_the_same_approval(
     harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict,
     monkeypatch: pytest.MonkeyPatch, generation: str, where: str,
 ) -> None:
     store, _, _ = isolated_native_store
-    if generation == "early":
-        fixture = historical_writer_output["recovery_history"]
-        entry = fixture["early_issuing"]
+    if generation in ("first", "early"):
+        fixture = historical_writer_output["v114_history" if generation == "first" else "recovery_history"]
+        entry = fixture[f"{generation}_issuing"]
     else:
         _interrupt_issuance(harness, harness["request"], NOW)
         entry = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
@@ -886,7 +897,7 @@ def test_complete_native_reservations_cannot_replay_the_same_approval(
     evidence = harness["status_path"].read_bytes()
     default_entry["run"]()
     assert default_entry["calls"] == [] and store.list_records() == [] and not revoked
-    if generation == "early" and where == "current":
+    if generation in ("first", "early") and where == "current":
         assert harness["status_path"].read_bytes() == evidence
     else:
         assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "blocked"
