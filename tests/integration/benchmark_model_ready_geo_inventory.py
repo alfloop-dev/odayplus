@@ -278,6 +278,17 @@ LAST_DAY = date(2026, 12, 28)
 #                     plus the delivered reread plan, orders by the plan's rows
 #   tenant_skew, store_skew   Zipf exponents
 #   store_snapshots   distinct source snapshots per store
+#
+# Measured 2026-12-30, full inventory through release.py, #2277 -> shipped. Wall
+# time moves with host load; the scans of the reread chain do not:
+#   days_835        cancelled at 180.0 s, no counts -> 71.2 s, 65130 rows
+#   days_540         96.9 s, 582120 scans -> 49.2 s, 0 scans
+#   recorded_runs    65.1 s, 591951 scans -> 31.6 s, 1695 scans
+# Cause: order_run_settlements scanned that chain for nearly every pair of order
+# runs before comparing their bounds, and HeatZone reads the relation three times.
+# NOT explained: DEV exceeded 180 s where recorded_runs needs 65 s here. HeatZone
+# also spills about 1.3 GB of sorts (SiteScore spills nothing), so slower disks
+# are a candidate, but the receipt has no plan or I/O figures to confirm it.
 RECEIPT_CASES = {
     "days_60": {"num_days": 60},
     "days_294": {"num_days": 294},
