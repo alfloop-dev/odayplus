@@ -575,6 +575,7 @@ from runtime_state import (
     queue_event_moved_from_worker,
     queue_event_record,
     replace_event_queue,
+    runtime_state_transaction_lock,
     save_runtime_state,
 )
 from scratch_cleanup import maintain_worker_scratch
@@ -1356,6 +1357,7 @@ def log_runtime_summary(
     quiet: bool,
     verbose: bool,
     previous_heartbeat: str | None = None,
+    loop_pulses: tuple[str, ...] = (),
     warn_after_seconds: float = (
         CONFIG_DEFAULT_POLL_INTERVAL_SECONDS + DEFAULT_HEARTBEAT_WARN_GRACE_SECONDS
     ),
@@ -1365,7 +1367,7 @@ def log_runtime_summary(
     supervisor_state = state.get("supervisor", {}) or {}
     heartbeat = supervisor_state.get("last_heartbeat_at") or "-"
     heartbeat_local = format_runtime_timestamp_local(heartbeat if heartbeat != "-" else None)
-    lag_seconds = heartbeat_lag_seconds(previous_heartbeat, heartbeat)
+    lag_seconds = peak_heartbeat_gap([previous_heartbeat, *loop_pulses, heartbeat])
     lag_summary = f"{lag_seconds:.1f}s" if lag_seconds is not None else "-"
     lifecycle = str(supervisor_state.get("lifecycle") or "idle")
     mode_status = str(supervisor_state.get("mode_status") or "idle")
@@ -6199,6 +6201,38 @@ def dispatch_ready_tasks(
     )
 
 
+def peak_heartbeat_gap(stamps: list[str | None]) -> float | None:
+    gaps = (heartbeat_lag_seconds(a, b) for a, b in zip(stamps, stamps[1:], strict=False))
+    return max((gap for gap in gaps if gap is not None), default=None)
+
+
+def checkpoint_dispatch_progress(
+    config: dict[str, Any], state: dict[str, Any], loop_pulses: list[str]
+) -> None:
+    """Publish only completed, synchronous progress. Never flush in-flight worker changes."""
+    owner = state["supervisor"]
+    now = utc_now()
+    if (heartbeat_lag_seconds(owner.get("last_heartbeat_at"), now) or 0) < 60:
+        return
+    path = config_path(config, "state_file")
+    with runtime_state_transaction_lock(path):
+        snapshot = load_json(path, default={})
+        persisted = snapshot.get("supervisor") or {}
+        if (
+            persisted.get("pid") != os.getpid()
+            or owner.get("pid") != os.getpid()
+            or persisted.get("lifecycle") != "running"
+            or not owner.get("last_loop_started_at")
+            or persisted.get("last_loop_started_at") != owner["last_loop_started_at"]
+            or persisted.get("last_heartbeat_at") != owner.get("last_heartbeat_at")
+        ):
+            return
+        persisted["last_heartbeat_at"] = now
+        write_json(path, snapshot)
+        owner["last_heartbeat_at"] = now
+        loop_pulses.append(now)
+
+
 def run_once(
     config: dict[str, Any],
     *,
@@ -6212,6 +6246,7 @@ def run_once(
     write_supervisor_pid(config)
     loop_started_at = utc_now()
     state = load_runtime_state(config)
+    loop_pulses = [loop_started_at]
     previous_heartbeat = state.get("supervisor", {}).get("last_heartbeat_at")
     planning_state = load_discussion_planning_state()
     stamp_supervisor_runtime_state(
@@ -6264,10 +6299,13 @@ def run_once(
                 loop_started_at=loop_started_at,
             )
         changed = sync_coordination_files(config, state) or changed
+        checkpoint_dispatch_progress(config, state, loop_pulses)
         changed = poll_workers(config, state, provider_report=provider_report) or changed
+        checkpoint_dispatch_progress(config, state, loop_pulses)
         changed = reconcile_queue_records(config, state) or changed
         changed = prune_event_queue(config, state) or changed
         finish_loop_stage_timing(state, "scan_coordination_and_poll", stage_started)
+        checkpoint_dispatch_progress(config, state, loop_pulses)
 
         stage_started = time.monotonic()
         planning_state = load_discussion_planning_state()
@@ -6280,6 +6318,7 @@ def run_once(
             changed = dispatch_discussion_planning(config, state, planning_state, provider_report=provider_report) or changed
         else:
             changed = reconcile_capacity_controller(config, state, provider_report=provider_report) or changed
+            checkpoint_dispatch_progress(config, state, loop_pulses)
             # The Capacity Chair may create only bounded diagnostic sidecars;
             # canonical product work remains owned by the task board.
             if check_control_plane(config, state):
@@ -6302,16 +6341,19 @@ def run_once(
                     config, commit_status=commit_canonical_task_transition
                 ) or changed
                 changed = dispatch_ready_tasks(config, state, provider_report=provider_report) or changed
+                checkpoint_dispatch_progress(config, state, loop_pulses)
         if not dispatch_suppressed_by_watchdog:
             # An in-memory cycle cache fixes every repository base to exactly
             # one freshly fetched remote SHA without creating runtime state or
             # touching a developer's local branch.
             changed = process_queue(config, state, provider_report, base_cache=worker_base_cache) or changed
         finish_loop_stage_timing(state, "dispatch_and_queue", stage_started)
+        checkpoint_dispatch_progress(config, state, loop_pulses)
 
         stage_started = time.monotonic()
         changed = sync_github_bus(config, state) or changed
         finish_loop_stage_timing(state, "github_bus", stage_started)
+        checkpoint_dispatch_progress(config, state, loop_pulses)
         # After the bus sync, so PR state is as fresh as this cycle can make it.
         stage_started = time.monotonic()
         changed = check_branch_drift(config, state) or changed
@@ -6344,6 +6386,7 @@ def run_once(
             quiet=quiet,
             verbose=verbose,
             previous_heartbeat=previous_heartbeat,
+            loop_pulses=tuple(loop_pulses),
             warn_after_seconds=resolve_heartbeat_warn_after_seconds(
                 config, poll_interval=poll_interval
             ),
