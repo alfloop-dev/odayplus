@@ -798,18 +798,22 @@ def launch_delivery_mode(config: dict[str, Any], provider: str, slot: dict[str, 
 def _is_native_wake_up(event: dict[str, Any]) -> bool:
     """Whether the dispatcher or the watcher queued this, and so every field that a launch is checked with.
 
-    Any one trace of them says so, because a damaged event lacks some. The key and the reason
-    are theirs alone. The envelope that a run's own retry is checked with has no id, and one
-    with neither a provider nor a time of queueing never went through the queue.
+    Any one trace of them says so, because a damaged event lacks some, and one of an earlier
+    release never had the others. The dispatcher describes a card by its candidate and its
+    counts even if the card has none, and the reasons of the watcher are its alone. The
+    envelope that a run's own retry is checked with has no id, and one with neither a
+    provider nor a time of queueing never went through the queue.
     """
     metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    described = metadata.get("task") if isinstance(metadata.get("task"), dict) else {}
     if "event_id" not in event:
         return False
-    if "handoff" in metadata or "head" in (metadata.get("task") or {}):
+    if "handoff" in metadata or "head" in described:
         return True
-    return ("provider" in event or "created_at" in event) and (
-        str(event.get("event_key") or "").startswith("dispatcher:")
-        or str(event.get("reason") or "").startswith("status:") or event.get("reason") == "handoff_pending")
+    if str(event.get("event_key") or "").startswith("dispatcher:"):
+        return bool({"review_reopen_count", "review_churn_reassigned_at_count"} & described.keys())
+    reason = str(event.get("reason") or "")
+    return ("provider" in event or "created_at" in event) and (reason.startswith("status:") or reason == "handoff_pending")
 
 
 def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) -> str | None:
