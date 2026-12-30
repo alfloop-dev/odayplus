@@ -346,14 +346,14 @@ Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不
 | 階段 | 何時 | 必須具備 | 此時還不存在，不可預填 |
 | --- | --- | --- | --- |
 | A. 首次業務寫入前 | 8a 送出晉升審查之前 | 步驟 1–7 完成；具名業務授權（寫明租戶、動作、人員、Intake／候選／listing 範圍）；各步驟的現有登入者與獨立決定者；**兩種讀回資格都已備妥**：原生決策讀回者，以及每租戶一位 `sources` 讀回者（須有 `audit:EXPORT`，條件見下方清單）。決策尚未產生，此時只核對資格，不能要求先讀到決策；**寫入前可驗的准入條件**：現有授權、Intake、listing、來源政策與**預期快照**（8a 第 1–3 項）。對應下方清單的 8a、步驟 8 與 `sources` 讀回資格各列 | **候選與其 `dataset_snapshot_id`**、保留報告、決策 ID、決策版本、來源期間，以及引用它們的 `approval_ref` |
-| B. 步驟 8 進行中，兩租戶各自依序 | 8a 完成後 | 上一動作的實際回應與授權讀回：**晉升核准才建立候選**（`promotion.py:565, 722–749`），並在同一請求內由 `enqueue` 核對候選實際的 `dataset_snapshot_id` 與另兩個快照三方一致（8a），產生 `candidate_site_id` 與 `site_score_job_id`；工作成功後才有報告 ID／版本；**送審才產生決策 ID 與該決策的核准 ID**（`network_review_submission.py:254–260, 294–298` 呼叫 `shared/workflow/sitescore.py:487–506` 的 `open_decision`）；決定後才有終態版本（≥ 3） | 另一租戶的決策 ID；步驟 9 的 scope |
+| B. 步驟 8 進行中，兩租戶各自依序 | 8a 完成後 | 上一動作的實際回應與授權讀回：**晉升核准才建立候選**（`promotion.py:568, 722–749`），並在同一請求內由 `enqueue` 核對候選實際的 `dataset_snapshot_id` 與另兩個快照三方一致（8a），產生 `candidate_site_id` 與 `site_score_job_id`；工作成功後才有報告 ID／版本；**送審才產生決策 ID 與該決策的核准 ID**（`network_review_submission.py:254–260, 294–298` 呼叫 `shared/workflow/sitescore.py:487–506` 的 `open_decision`）；決定後才有終態版本（≥ 3） | 另一租戶的決策 ID；步驟 9 的 scope |
 | C. 步驟 9 啟動 runner 前 | 兩租戶都已讀回 `APPROVED` 或 `REJECTED` | 依序：(1) 由階段 A 備妥的人在各自租戶讀 `sources`，該決策須**恰好一筆**；(2) `sources` 的 `decision_version` 須等於原生決策讀回的 `version`；(3) 記下 `period_start`、`period_end`；(4) 用這些實際值綁定四組 ID、`expectedDecisionVersion` 與涵蓋期間的 `dateFrom`／`dateTo`；(5) 重新確認兩筆 governance 待核准項目；(6) **最後**才由具名核准人簽 `approval_ref` 與整份 scope 的 `authorized_by`／`authorization_ref`。對應下方清單的步驟 9 列 | — |
 
 - 步驟 9 的兩個 `approval_id` 是 governance 清單上**另外的**待核准項目，與步驟 8 送審產生的核准 ID 無關。它們可能更早就存在，但狀態會變，所以要在階段 C 重新確認。
 - **`sources` 讀回資格屬階段 A，缺了就不能開始步驟 8**；否則兩租戶寫入後可能沒有人能讀出版本與期間。它可以由步驟 9 的 `exporter`／`foreign_exporter` 兼任。步驟 9 其餘的治理人員與更高分類（`ledger` 要求的 `HIGHLY_RESTRICTED`）可以晚一點備妥，不擋步驟 8，但不得啟動 runner。
 - **原生決策與 `sources` 是兩個來源，不能互相代替**：`GET /api/v1/sitescore/decisions/{id}` 只有決策自己的 `version`，沒有來源期間，讀得到也不代表有匯出權；`sources` 才有 `decision_version`、`period_start`、`period_end` 與 `source_digest`（`evidence_general_preview.py:63–67`）。
 - `sources` 只列已決定且呼叫者有權看到的決策（`:50–62`）。查不到時可能是尚未決定或範圍不足，不能當成決策不存在。
-- **階段 A 的「候選範圍」指的是授權要涵蓋該 listing 日後產生的候選**（租戶、品牌、區域、責任區、heat zone、模組與分類等既有範圍欄位），不是候選 ID。ID 在晉升核准後才有；拿到後先確認送審、決定與兩種讀回人員都看得到這一筆，再繼續步驟 8。看不到就停止並交回授權負責人，不改用別的候選。
+- **階段 A 的「候選範圍」指的是授權要涵蓋該 listing 日後產生的候選**（租戶、品牌、區域、責任區、heat zone、模組與分類等既有範圍欄位），不是候選 ID。ID 在晉升核准後才有；拿到後，送審、決定與原生讀回人員先用各自既有的 GET 確認讀得到這一筆；`sources` 讀回者在決定前查不到任何內容，只能核對其範圍欄位涵蓋這個候選。不涵蓋就停止並交回授權負責人，不改用別的候選。
 - scope 綁定部署的 `release_sha` 與 `manifest_digest`。步驟 8 之後若重新部署，已完成的決策要在新版重新讀回，scope 也要重新核准。
 
 **共用兩租戶前置清單（8a、步驟 8／9 及 §5 共用；不是新准入入口）**
@@ -391,7 +391,7 @@ Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不
   3. **擷取方式、`MANUAL_ENTRY` 例外與 production parser release／run／schema**：
      - **`MANUAL_ENTRY` 例外**：不得攜帶任何 `parser_run_id`、`parser_release_id`、`parser_release_version`、`parser_input_schema_version`、`parser_output_schema_version`（任一非 `None` 即以 `SITESCORE_MANUAL_PARSER_BINDING_DENIED` 拒絕）。
      - **非手動擷取（`SERVER_RETRIEVAL`、`APPROVED_FEED`、`OPERATOR_UPLOAD`）**：其中 `SERVER_RETRIEVAL`／`APPROVED_FEED` 另須 `policy.retrieval_mode == "APPROVED_RETRIEVAL"`；並須綁定同 `source_id`、同正整數 `version`、`validation_status == "PRODUCTION"`、`deprecated_at IS NULL`、具 `artifact_uri`／64 位小寫 hex `artifact_sha256`／`released_by`／`released_at <= now` 的 `intake.parser_releases`（`input_schema_version`、`output_schema_version` 須與 Intake 一致），以及同租戶、`intake_id`／`source_snapshot_id`／`parser_release_id` 皆一致、`status == "SUCCEEDED"`、空 `validation_errors`、物件 `normalized_payload`、正整數 `version` 與 `completed_at <= now` 的 `intake.parser_runs`。
-  4. **候選實際快照（核准後才核對）**：`PromotionService.review_promotion` 在 `APPROVE` 時才建立候選，並把 listing 當時的 snapshot 原值寫入 `candidate.dataset_snapshot_id`（`promotion.py:565, 593–607, 722–749`）。同一請求接著呼叫 `enqueue`（`:840`），由 `intake_score_admission.py:128–130` 核對 `intake.source_snapshot_id == listing.snapshot_id == candidate.dataset_snapshot_id`；不一致回 `SITESCORE_SOURCE_SNAPSHOT_BINDING_DENIED`，不會排入工作。worker 領取時再驗一次。
+  4. **候選實際快照（核准後才核對）**：`PromotionService.review_promotion` 在 `APPROVE` 時才建立候選，並把 listing 當時的 snapshot 原值寫入 `candidate.dataset_snapshot_id`（`promotion.py:568, 593–607, 722–749`）。同一請求接著呼叫 `enqueue`（`:840`），由 `intake_score_admission.py:128–130` 核對 `intake.source_snapshot_id == listing.snapshot_id == candidate.dataset_snapshot_id`；不一致回 `SITESCORE_SOURCE_SNAPSHOT_BINDING_DENIED`，不會排入工作。worker 領取時再驗一次。
      - 核准後讀回：決議為 `SCORE_QUEUED` 或 `COMPLETED` 且有 `candidate_site_id`，表示排隊當下三方一致。決議與 `JobReceipt` 都沒有 snapshot 欄；若要另存實際值，由既有 owner 提供該候選的 `dataset_snapshot_id`，並須等於第 2 項的預期快照。
      - 核准請求被拒或回應不明：先用上述兩個授權 GET 讀回決議現況，再交原 owner，不重送核准。
   **worker 執行後的重驗與模型准入（`modules/sitescore/application/intake_score_worker.py:132–273`；沿既有 signed／fenced 工作，不新增入口）**：
