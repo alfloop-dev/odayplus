@@ -900,7 +900,8 @@ export function OperatorConsole({
           try {
             attempt = await attemptBootstrap(finalAttempt);
           } catch (error) {
-            if (error === accountChanged || finalAttempt || !isRetryableBootstrapFailure(error)) throw error;
+            const failure = error instanceof SessionCheckFailure && subject !== null ? error.reason : error;
+            if (error === accountChanged || finalAttempt || !isRetryableBootstrapFailure(failure)) throw error;
             if (cancelled) return;
             console.warn(`Retrying operator bootstrap (${retry + 1}/${delays.length}):`, error);
             setShellWarmingUp(true);

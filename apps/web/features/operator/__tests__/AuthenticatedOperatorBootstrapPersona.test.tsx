@@ -1290,6 +1290,125 @@ describe("owned reads from explicit no-session POC", () => {
   });
 });
 
+describe("authenticated bootstrap session recheck retry", () => {
+  const authModes = [
+    ["production", "true", undefined],
+    ["authenticated POC", "false", "poc"],
+  ] as const;
+
+  const stubAuthMode = (productionMode: string, productMode: string | undefined) => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", productionMode);
+    if (productMode !== undefined) vi.stubEnv("NEXT_PUBLIC_ODP_PRODUCT_MODE", productMode);
+  };
+
+  const validSessionResponse = (actor: string) =>
+    json({ subject: actor, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+
+  const transientCases = authModes.flatMap(([modeLabel, productionMode, productMode]) =>
+    ([2, 3] as const).flatMap((probeIndex) =>
+      ([
+        ["TypeError", () => Promise.reject(new TypeError("Failed to fetch"))],
+        ["TimeoutError", () => Promise.reject(new DOMException("signal timed out", "TimeoutError"))],
+      ] as const).map(([errorLabel, failSession]) => ({
+        modeLabel,
+        productionMode,
+        productMode,
+        probeIndex,
+        errorLabel,
+        failSession,
+      })),
+    ),
+  );
+
+  it.each(transientCases)(
+    "retries and recovers in $modeLabel when session probe $probeIndex throws $errorLabel",
+    async ({ productionMode, productMode, probeIndex, failSession }) => {
+      stubAuthMode(productionMode, productMode);
+      let sessionProbes = 0;
+      const state = mount({
+        sessionRead: (actor) => {
+          sessionProbes += 1;
+          if (sessionProbes === probeIndex) return failSession();
+          return validSessionResponse(actor);
+        },
+      });
+      await screen.findByText("Account A current row");
+      await waitFor(() => expect(document.querySelector('[data-data-status="ready"]')).toBeVisible());
+      expect(screen.queryByTestId("operator-data-unavailable")).not.toBeInTheDocument();
+      expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
+      expect(bootstrapCalls(state.fetch)).toHaveLength(2);
+      expect(sessionProbes).toBeGreaterThanOrEqual(probeIndex + 3);
+    },
+  );
+
+  const nonRetryableCases = authModes.flatMap(([modeLabel, productionMode, productMode]) =>
+    ([2, 3] as const).flatMap((probeIndex) =>
+      ([
+        ["401", () => json({ detail: "session expired" }, 401), "unauthenticated"],
+        ["503", () => json({ detail: "session 503" }, 503), "server"],
+        ["AbortError", () => Promise.reject(new DOMException("The operation was aborted.", "AbortError")), "unknown"],
+      ] as const).map(([errorLabel, failSession, expectedKind]) => ({
+        modeLabel,
+        productionMode,
+        productMode,
+        probeIndex,
+        errorLabel,
+        failSession,
+        expectedKind,
+      })),
+    ),
+  );
+
+  it.each(nonRetryableCases)(
+    "does not retry in $modeLabel when session probe $probeIndex returns $errorLabel",
+    async ({ productionMode, productMode, probeIndex, failSession, expectedKind }) => {
+      stubAuthMode(productionMode, productMode);
+      let sessionProbes = 0;
+      const state = mount({
+        sessionRead: (actor) => {
+          sessionProbes += 1;
+          if (sessionProbes === probeIndex) return failSession();
+          return validSessionResponse(actor);
+        },
+      });
+      await waitFor(() => {
+        const gate = screen.getByTestId("operator-data-unavailable");
+        expect(gate).toHaveAttribute("data-status", "error");
+        expect(gate).toHaveAttribute("data-failure-kind", expectedKind);
+      });
+      expect(bootstrapCalls(state.fetch)).toHaveLength(1);
+      expect(sessionProbes).toBe(probeIndex);
+      expect(screen.queryByText("Account A current row")).not.toBeInTheDocument();
+      expect(document.querySelector('[data-data-status="ready"]')).not.toBeInTheDocument();
+      expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(authModes)(
+    "exhausts retries and fails closed with network error in %s on persistent TypeError during session recheck",
+    async (_modeLabel, productionMode, productMode) => {
+      stubAuthMode(productionMode, productMode);
+      let sessionProbes = 0;
+      const state = mount({
+        sessionRead: (actor) => {
+          sessionProbes += 1;
+          if (sessionProbes >= 2) return Promise.reject(new TypeError("Failed to fetch"));
+          return validSessionResponse(actor);
+        },
+      });
+      await waitFor(() => {
+        const gate = screen.getByTestId("operator-data-unavailable");
+        expect(gate).toHaveAttribute("data-status", "error");
+        expect(gate).toHaveAttribute("data-failure-kind", "network");
+      });
+      expect(bootstrapCalls(state.fetch)).toHaveLength(delays.length + 1);
+      expect(screen.queryByText("Account A current row")).not.toBeInTheDocument();
+      expect(document.querySelector('[data-data-status="ready"]')).not.toBeInTheDocument();
+      expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
+    },
+  );
+});
+
 
 describe("canonical Network read owner epochs", () => {
   it.each(["HTTP403", "JSON rejection"])("a late old A %s cannot clear current B Network rows", async (boundary) => {
