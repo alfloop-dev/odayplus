@@ -5723,10 +5723,11 @@ def test_v63_recovery_keeps_own_uncertainty_when_only_other_leases_are_listed(
 
 @pytest.mark.parametrize("where", ["same_task", "other_task", "archive"])
 @pytest.mark.parametrize("path", _PATHS)
+@pytest.mark.parametrize("nonce", [None, 7])
 def test_v63_missing_nonce_refusal_does_not_poison_later_approvals(
-    harness: dict, default_entry: dict, isolated_native_store, where: str, path: str,
+    harness: dict, default_entry: dict, isolated_native_store, where: str, path: str, nonce: object,
 ) -> None:
-    _approve(harness, "bad", NOW, nonce=None)
+    _approve(harness, "bad", NOW, nonce=nonce)
     assert default_entry["run"]()
     refused = copy.deepcopy(_read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD])
     assert refused["state"] == "blocked" and refused["approval_nonce_digest"] is None

@@ -19,6 +19,7 @@ from test_release_lease_integration import (
     _approve,
     _assert_settled,
     _count_revocations,
+    _set_request,
     _interrupt_issuance,
     _lease_for,
     _read_status,
@@ -55,25 +56,39 @@ def historical_writer_output(harness: dict, monkeypatch: pytest.MonkeyPatch) -> 
     harness["public_pem"] = key.public_key().public_bytes(serialization.Encoding.PEM,
                                                         serialization.PublicFormat.SubjectPublicKeyInfo)
     monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", harness["public_pem"].decode())
+    # Captured by executing origin/dev b1a6430c and dd3bbd66's unmodified
+    # integration/native writers with that same synthetic seed. Keep complete
+    # old shapes: do not make them by deleting fields from current receipts.
+    fixture.update(json.loads(r'''{
+"early_empty":{"schema_version":1,"state":"blocked","task_id":"ODP-RELEASE-DEPLOY-001","request_fingerprint":"sha256:ea4ed9a5e7a6ec5d4e3dad22889f8d6cb6cb4f0629b64f81893daaa9cc9dc710","approval_id":"approval-20260904-001","approval_nonce_digest":"sha256:bcfc49017ae50db11060fd044d49f0e8356d388f041412f9fd77fcd5722da8a7","candidate_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","manifest_digest":"sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca","target_environment":"dev","manifest_run_id":"33003734045","secret_reference":"projects/999999999999/secrets/test-release-lease-key","state_uri":"gs://unit-test-existing-bucket/release-leases","workflow":".github/workflows/deploy-dev.yml","dispatch_ref":"dev","dispatch_ref_sha":null,"updated_at":"2026-09-04T12:00:00+00:00","receipt":{"schema_version":1,"verifier":".orchestrator/release_lease.py","verified_at":"2026-09-04T12:00:00+00:00","admitted":false,"lease_id":null,"task_id":null,"release_id":null,"candidate_sha":null,"manifest_digest":null,"target_environment":null,"allowed_action":null,"issued_at":null,"expires_at":null,"signature_key_id":null,"nonce_digest":null,"signature_digest":null,"consumed_at":null,"errors":["Secret Manager signing key is unavailable"],"event":"lease_issue_blocked"}},
+"early_full":{"schema_version":1,"state":"dispatched","task_id":"ODP-RELEASE-DEPLOY-001","request_fingerprint":"sha256:ea4ed9a5e7a6ec5d4e3dad22889f8d6cb6cb4f0629b64f81893daaa9cc9dc710","approval_id":"approval-20260904-001","approval_nonce_digest":"sha256:bcfc49017ae50db11060fd044d49f0e8356d388f041412f9fd77fcd5722da8a7","candidate_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","manifest_digest":"sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca","target_environment":"dev","manifest_run_id":"33003734045","secret_reference":"projects/999999999999/secrets/test-release-lease-key","state_uri":"gs://unit-test-existing-bucket/release-leases","workflow":".github/workflows/deploy-dev.yml","dispatch_ref":"dev","dispatch_ref_sha":null,"updated_at":"2026-09-04T12:00:00+00:00","receipt":{"schema_version":1,"verifier":".orchestrator/release_lease.py","verified_at":"2026-09-04T12:00:00+00:00","admitted":true,"lease_id":"lease-22222222222222222222222222222222","task_id":"ODP-RELEASE-DEPLOY-001","release_id":"odp-20260904-001","candidate_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","manifest_digest":"sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca","target_environment":"dev","allowed_action":"deploy","issued_at":"2026-09-04T12:00:00+00:00","expires_at":"2026-09-04T12:05:00+00:00","signature_key_id":"ed25519:56475aa75463474c0285df5dbf2bcab7","nonce_digest":"sha256:8a83665f3798727f14f92ad0e6c99fdab08ee731d6cd644c131223fd2f4fed2a","signature_digest":"sha256:7d1d70ac363fe0faca12511d124ecbd96c6c509e43195640a11b3096e3018545","consumed_at":null,"errors":[],"event":"lease_issued"},"dispatch":"accepted"},
+"early_record":{"lease_id":"lease-22222222222222222222222222222222","state":"issued","issued_at":"2026-09-04T12:00:00+00:00","issued_by":".orchestrator/release_lease.py","expires_at":"2026-09-04T12:05:00+00:00","consumed_at":null,"consumed_by":null,"revoked_at":null,"revoked_reason":null,"lease":{"schema_version":1,"lease_id":"lease-22222222222222222222222222222222","task_id":"ODP-RELEASE-DEPLOY-001","release_id":"odp-20260904-001","candidate_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","manifest_digest":"sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca","target_environment":"dev","allowed_action":"deploy","issued_at":"2026-09-04T12:00:00+00:00","expires_at":"2026-09-04T12:05:00+00:00","nonce":"11111111111111111111111111111111","signature":{"algorithm":"ed25519","key_id":"ed25519:56475aa75463474c0285df5dbf2bcab7","value":"1b88c9f5f38cd0a559bb515186580bb666d9ffdbf23e07fa3bbe8d8ff39d9003c0950a015ecb42abf52a2df9657de85b4c426a7634bfdba19c5aa5a20ef53204"}}},
+"numeric_nonce":{"schema_version":1,"state":"blocked","task_id":"ODP-RELEASE-DEPLOY-001","request_fingerprint":"sha256:b5c27ad97ab976ffa315229ea66c062d180b20ba6d4fdfce0ff619e122b6ea81","approval_id":"approval-20260904-001","approval_nonce_digest":null,"candidate_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","manifest_digest":"sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca","target_environment":"dev","manifest_run_id":"33003734045","secret_reference":"projects/999999999999/secrets/test-release-lease-key","state_uri":"gs://unit-test-existing-bucket/release-leases","workflow":".github/workflows/deploy-dev.yml","dispatch_ref":"dev","dispatch_ref_sha":null,"updated_at":"2026-09-04T12:00:00+00:00","receipt":{"schema_version":1,"verifier":".orchestrator/release_lease.py","verified_at":"2026-09-04T12:00:00+00:00","admitted":false,"lease_id":null,"task_id":null,"release_id":null,"candidate_sha":null,"manifest_digest":null,"target_environment":null,"allowed_action":null,"issued_at":null,"expires_at":null,"request_fingerprint":null,"approval_id":null,"approval_nonce_digest":null,"lineage_recovery":null,"signature_key_id":null,"nonce_digest":null,"signature_digest":null,"consumed_at":null,"errors":["release approval nonce is unavailable or already used"],"event":"lease_issue_blocked","dispatch_ref":"dev"}},
+"unknown_issuance":{"schema_version":1,"state":"blocked","task_id":"ODP-RELEASE-DEPLOY-001","request_fingerprint":"sha256:ea4ed9a5e7a6ec5d4e3dad22889f8d6cb6cb4f0629b64f81893daaa9cc9dc710","approval_id":"approval-20260904-001","approval_nonce_digest":"sha256:bcfc49017ae50db11060fd044d49f0e8356d388f041412f9fd77fcd5722da8a7","candidate_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","manifest_digest":"sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca","target_environment":"dev","manifest_run_id":"33003734045","secret_reference":"projects/999999999999/secrets/test-release-lease-key","state_uri":"gs://unit-test-existing-bucket/release-leases","workflow":".github/workflows/deploy-dev.yml","dispatch_ref":"dev","dispatch_ref_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","updated_at":"2026-09-04T12:00:00+00:00","receipt":{"schema_version":1,"verifier":".orchestrator/release_lease.py","verified_at":"2026-09-04T12:00:00+00:00","admitted":false,"lease_id":null,"task_id":null,"release_id":null,"candidate_sha":null,"manifest_digest":null,"target_environment":null,"allowed_action":null,"issued_at":null,"expires_at":null,"request_fingerprint":null,"approval_id":null,"approval_nonce_digest":null,"lineage_recovery":null,"signature_key_id":null,"nonce_digest":null,"signature_digest":null,"consumed_at":null,"errors":["issuing reservation has no durable lease record"],"event":"lease_issue_blocked","dispatch_ref":"dev","dispatch_ref_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}
+}'''))
     return fixture
 
 
 @pytest.mark.parametrize("path", _PATHS)
 @pytest.mark.parametrize("where", ["current", "history", "other_task", "archive"])
-@pytest.mark.parametrize("shape", ["missing_nonce", "pre_lineage_empty", "pre_lineage_full"])
+@pytest.mark.parametrize("shape", ["missing_nonce", "numeric_nonce", "early_empty", "early_full",
+                                   "pre_lineage_empty", "pre_lineage_full"])
 def test_historical_writer_receipts_survive_upgrade(
     harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict,
     path: str, where: str, shape: str,
 ) -> None:
-    store, _, _ = isolated_native_store
+    store, replace, _ = isolated_native_store
     fixture = historical_writer_output
     other_task = where in ("other_task", "archive")
-    entry = fixture[("other_" if other_task else "") + shape]
+    entry = fixture[("other_" if other_task and shape.startswith(("missing_", "pre_lineage")) else "") + shape]
     assert "reservation_not_attempted" not in entry["receipt"]
     if shape.startswith("pre_lineage"):
         assert "lineage_recovery" not in entry["receipt"]
     if shape == "pre_lineage_full":
         store.record_issued(fixture["other_lease" if other_task else "lease"], issued_by=bridge.ISSUER_NAME)
+    elif shape == "early_full":
+        row = fixture["early_record"]
+        replace(row["lease_id"], row)
     status = _read_status(harness)
     owner = status["tasks"][1] if where in ("current", "history") else {"id": entry["task_id"]}
     owner[bridge.ISSUANCE_HISTORY_FIELD if where == "history" else bridge.ISSUANCE_FIELD] = (
@@ -95,6 +110,59 @@ def test_historical_writer_receipts_survive_upgrade(
                     calls=["dispatch"] if path == "recovery" else ["secret", "dispatch"])
     if where in ("current", "history"):
         assert entry in _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD]
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "not_confirmed"])
+def test_issuing_cannot_replay_a_native_dispatch_receipt(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    store, _, _ = isolated_native_store
+    original = bridge.subprocess.run
+
+    def external_run(command, **kwargs):
+        result = original(command, **kwargs)
+        if command[:4] == ["gh", "api", "--method", "POST"] and outcome == "not_confirmed":
+            raise bridge.RuntimeReleaseDispatchError("test-only-lost-response")
+        return result
+
+    monkeypatch.setattr(bridge.subprocess, "run", external_run)
+    revoked = _count_revocations(harness, monkeypatch)
+    assert default_entry["run"]()
+    status = _read_status(harness)
+    entry = status["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert entry["dispatch"] == outcome and entry["receipt"]["admitted"] is True
+    entry["state"] = "issuing"
+    harness["status_path"].write_text(json.dumps(status))
+    evidence, durable = harness["status_path"].read_bytes(), store.list_records()
+    for _ in range(2):
+        assert not default_entry["run"]()
+        assert harness["status_path"].read_bytes() == evidence
+        assert store.list_records() == durable
+        assert default_entry["calls"] == ["secret", "dispatch"] and not revoked
+
+
+@pytest.mark.parametrize("path", _PATHS)
+def test_upgrade_keeps_native_unknown_issuance_even_when_listing_is_empty(
+    harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict, path: str,
+) -> None:
+    store, replace, _ = isolated_native_store
+    old = historical_writer_output["unknown_issuance"]
+    # An actual persisted row can become invisible to the task listing.
+    hidden = copy.deepcopy(historical_writer_output["early_record"])
+    hidden["lease"] = None
+    replace(hidden["lease_id"], hidden)
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_FIELD] = old
+    harness["status_path"].write_text(json.dumps(status))
+    later = NOW + timedelta(minutes=6)
+    request = _approve(harness, "new", later)
+    if path == "recovery":
+        _interrupt_issuance(harness, request, later)
+        _lease_for(harness, request, later)
+    _assert_settled(harness, default_entry, now=later, expected=[_HISTORICAL_CORRUPTED], calls=[])
+    assert store.get(hidden["lease_id"]) == hidden
+    assert old in _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD]
 
 
 @pytest.mark.parametrize("path", _PATHS)
@@ -187,7 +255,8 @@ def test_empty_store_first_issuance_revalidates_after_remote_ref(
 
 
 @pytest.mark.parametrize("path", _PATHS)
-@pytest.mark.parametrize("change", ["unknown_history", "unknown_pointer", "unreadable_archive", "own_unknown", "own_signature"])
+@pytest.mark.parametrize("change", ["unknown_history", "unknown_pointer", "unreadable_archive", "own_unknown",
+                                    "own_signature", "active_history", "active_history_cas"]) 
 def test_final_durable_read_reconciles_history_without_speculative_cleanup(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
     path: str, change: str,
@@ -207,7 +276,8 @@ def test_final_durable_read_reconciles_history_without_speculative_cleanup(
     # only at the final read, AFTER the invocation's initial reconciliation.
     scratch_store = LeaseStateStore(harness["root"] / "competitor-state")
     prior_row = scratch_store.record_issued(prior, issued_by=bridge.ISSUER_NAME)
-    prior_row["state"] = "unknown"
+    if not change.startswith("active_history"):
+        prior_row["state"] = "unknown"
     entry = bridge._issuance_record(state="dispatched", task_id=TASK_ID, request=prior_request,
                                     fingerprint=bridge.request_fingerprint(TASK_ID, prior_request),
                                     settings=harness["config"]["release_lease_issuer"],
@@ -219,6 +289,18 @@ def test_final_durable_read_reconciles_history_without_speculative_cleanup(
     original_get = store.get
     fired, competing, owned_ids = [], [], []
     revoked = _count_revocations(harness, monkeypatch)
+    raced = []
+    if change == "active_history_cas":
+        revoke = store.revoke
+
+        def racing_revoke(lease, **kwargs):
+            row = original_get(lease["lease_id"])
+            row["issued_by"] = "competing-writer"
+            replace(lease["lease_id"], row)
+            raced.append(copy.deepcopy(row))
+            return revoke(lease, **kwargs)
+
+        monkeypatch.setattr(store, "revoke", racing_revoke)
 
     def get(lease_id):
         row = original_get(lease_id)
@@ -242,30 +324,81 @@ def test_final_durable_read_reconciles_history_without_speculative_cleanup(
             else:
                 task.setdefault(bridge.ISSUANCE_HISTORY_FIELD, []).append(entry)
                 harness["status_path"].write_text(json.dumps(status))
-                if change == "unknown_history":
+                if change in ("unknown_history", "active_history", "active_history_cas"):
                     replace(prior["lease_id"], prior_row)
+        return row
+
+    monkeypatch.setattr(store, "get", get)
+    assert default_entry["run"]()
+    cleanup = path == "recovery" and change == "active_history"
+    assert fired and "dispatch" not in default_entry["calls"]
+    assert revoked == (owned_ids if cleanup else [])
+    assert bool(raced) is (path == "recovery" and change == "active_history_cas")
+    task = _read_status(harness)["tasks"][1]
+    assert task[bridge.ISSUANCE_FIELD]["state"] == "blocked"
+    errors = task[bridge.ISSUANCE_FIELD]["receipt"]["errors"]
+    assert ("release archive contains an unreadable task snapshot" if change == "unreadable_archive"
+            else _UNKNOWN_STATE if change in ("unknown_history", "own_unknown")
+            else bridge._OTHER_APPROVAL_ACTIVE if change.startswith("active_history")
+            else _HISTORICAL_CORRUPTED) in errors
+    if change in ("unknown_pointer", "unknown_history", "active_history", "active_history_cas"):
+        assert task[bridge.ISSUANCE_HISTORY_FIELD] == [entry]
+    if change in ("unknown_history", "active_history", "active_history_cas"):
+        assert store.get(prior["lease_id"]) == prior_row
+    own_row = store.get(owned_ids[0])
+    assert own_row["state"] == ("revoked" if cleanup else "unknown" if change == "own_unknown" else "issued")
+    if raced:
+        assert own_row == raced[0]
+    if competing:
+        assert own_row == competing[0]
+    settled = store.list_records(), harness["status_path"].read_bytes()
+    assert not default_entry["run"]()
+    assert revoked == (owned_ids if cleanup else [])
+    assert (store.list_records(), harness["status_path"].read_bytes()) == settled
+    assert default_entry["calls"] == (["secret"] if path == "fresh" else [])
+
+
+@pytest.mark.parametrize("path", _PATHS)
+@pytest.mark.parametrize("field", ["envelope", "payload", "both"])
+def test_final_refusal_never_publishes_unverified_lease_ids(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    path: str, field: str,
+) -> None:
+    store, replace, _ = isolated_native_store
+    request = _approve(harness, "a", NOW)
+    if path == "recovery":
+        _lease_for(harness, request, NOW)
+        _interrupt_issuance(harness, request, NOW)
+    original_get = store.get
+    fired = []
+    unsafe = "unverified-id\nPRIVATE-RAW-SENTINEL"
+    revoked = _count_revocations(harness, monkeypatch)
+
+    def get(lease_id):
+        row = original_get(lease_id)
+        if not fired and _read_status(harness)["tasks"][1].get(bridge.ISSUANCE_FIELD, {}).get("state") == "issued":
+            fired.append(lease_id)
+            if field in ("envelope", "both"):
+                row["lease_id"] = unsafe
+            if field in ("payload", "both"):
+                row["lease"]["lease_id"] = unsafe
+            replace(lease_id, row)
         return row
 
     monkeypatch.setattr(store, "get", get)
     assert default_entry["run"]()
     assert fired and not revoked and "dispatch" not in default_entry["calls"]
     task = _read_status(harness)["tasks"][1]
+    receipt = task[bridge.ISSUANCE_FIELD]["receipt"]
     assert task[bridge.ISSUANCE_FIELD]["state"] == "blocked"
-    errors = task[bridge.ISSUANCE_FIELD]["receipt"]["errors"]
-    assert ("release archive contains an unreadable task snapshot" if change == "unreadable_archive"
-            else _UNKNOWN_STATE if change in ("unknown_history", "own_unknown")
-            else _HISTORICAL_CORRUPTED) in errors
-    if change in ("unknown_pointer", "unknown_history"):
-        assert task[bridge.ISSUANCE_HISTORY_FIELD] == [entry]
-    if change == "unknown_history":
-        assert store.get(prior["lease_id"]) == prior_row
-    own_row = store.get(owned_ids[0])
-    assert own_row["state"] == ("unknown" if change == "own_unknown" else "issued")
-    if competing:
-        assert own_row == competing[0]
-    settled = store.list_records(), harness["status_path"].read_bytes()
-    assert not default_entry["run"]()
-    assert not revoked and (store.list_records(), harness["status_path"].read_bytes()) == settled
+    assert receipt["lease_id"] == fired[0] and _HISTORICAL_CORRUPTED in receipt["errors"]
+    assert bridge._recognizable_issuance(task[bridge.ISSUANCE_FIELD])
+    durable = store.list_records()
+    for _ in range(2):
+        assert unsafe not in json.dumps(_read_status(harness), ensure_ascii=False)
+        assert "PRIVATE-RAW-SENTINEL" not in harness["activity_path"].read_text()
+        assert not default_entry["run"]()
+        assert store.list_records() == durable and not revoked
     assert default_entry["calls"] == (["secret"] if path == "fresh" else [])
 
 
