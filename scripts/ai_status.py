@@ -2451,6 +2451,8 @@ def _verify_legacy_native_blocker_source(
     try:
         history = orchestrator_common.read_jsonl_history(LOG_FILE)
         files = [_parse_log_lines(lines, strict=True) for lines in (history.live, *(late.lines for late in history.late))]
+    except FileNotFoundError as exc:
+        raise SystemExit(f"Cannot decide legacy blocker for {task_id}: canonical activity log is missing.") from exc
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Cannot decide legacy blocker for {task_id}: canonical activity log: {exc}") from exc
     positions = [

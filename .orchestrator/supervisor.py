@@ -6012,9 +6012,6 @@ def stale_dispatch_skip_message(
         if block_reason:
             return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {block_reason}"
         return None
-    target_reason = queued_target_block_reason(config, event)
-    if target_reason:
-        return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {target_reason}"
     metadata = event.get("metadata") or {}
     notification_reason = str(metadata.get("notification_reason") or reason)
     if is_role_notification(config, notification_reason):
@@ -6055,6 +6052,7 @@ def stale_dispatch_skip_message(
             task_map,
         ):
             stale_reason = "its addressee no longer holds the task in its current status."
+        stale_reason = stale_reason or queued_target_block_reason(config, event)
         if not stale_reason:
             target_agent = str(
                 event.get("target_display_name")
@@ -6107,6 +6105,9 @@ def stale_dispatch_skip_message(
     skip_message = dispatch_ops.stale_dispatch_skip_message(config, event, task_map)
     if skip_message:
         return skip_message
+    target_reason = queued_target_block_reason(config, event)
+    if target_reason:
+        return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {target_reason}"
     role = dispatch_reason_role(reason)
     if role is not None:
         task_id = str(event.get("task_id") or "")
