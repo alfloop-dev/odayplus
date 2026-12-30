@@ -146,6 +146,19 @@ def _stable_digest(payload: dict[str, Any], *, ensure_ascii: bool = False) -> st
     return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _request_snapshot_digest(request: Any) -> str | None:
+    """Hash the complete authorization object with the bearer nonce digested."""
+    if not isinstance(request, dict):
+        return None
+    sanitized = dict(request)
+    if "nonce" in sanitized:
+        sanitized["nonce"] = _safe_digest(sanitized.get("nonce"))
+    try:
+        return _stable_digest(sanitized, ensure_ascii=True)
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return None
+
+
 def issuer_settings(config: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
     """Return the public issuer settings, or only safe configuration errors."""
 
@@ -381,7 +394,7 @@ def _nonce_reuse_errors(
     fingerprint: str,
     nonce_digest: str,
     *,
-    archive_dir: Path,
+    archive_dir: Path | None,
     config: dict[str, Any] | None = None,
 ) -> tuple[list[str], bool]:
     """Return errors and whether native evidence proves a spent/unusable nonce.
@@ -431,6 +444,8 @@ def _nonce_reuse_errors(
         ):
             return ["release_lease_request nonce was already used by a different issuance"], True
 
+    if archive_dir is None:
+        return [], False
     try:
         if not archive_dir.exists():
             return [], False
@@ -622,18 +637,14 @@ def _recognizable_issuance(record: Any) -> bool:
         and SHA256_DIGEST_PATTERN.fullmatch(receipt["durable_record_digest"])
     ):
         return False
+    if "request_digest" in record and not (
+        isinstance(record["request_digest"], str)
+        and SHA256_DIGEST_PATTERN.fullmatch(record["request_digest"])
+    ):
+        return False
     if "owned_lease_receipts" in receipt:
-        originals = receipt["owned_lease_receipts"]
         known_ids = [lease_id, *receipt.get("related_lease_ids", [])]
-        if not isinstance(originals, list) or not originals or not all(
-            isinstance(original, dict) and original.get("lease_id") in known_ids
-            and "owned_lease_receipts" not in original
-            and _recognizable_issuance(dict(record, state="blocked", receipt=original))
-            for original in originals
-        ):
-            return False
-        ids = [original["lease_id"] for original in originals]
-        if len(set(ids)) != len(ids):
+        if _validated_owned_lease_receipts(record, receipt, known_ids=known_ids) is None:
             return False
     return (
         isinstance(lease_id, str) and LEASE_ID_PATTERN.fullmatch(lease_id) is not None
@@ -682,6 +693,13 @@ def _receipt_is_replaceable(task: dict[str, Any], fingerprint: str) -> bool:
             }
             if not all(key in current and json_values_equal(current[key], value) for key, value in expected.items()):
                 return False
+            if "request_digest" in current:
+                req_digest = _request_snapshot_digest(request)
+                if req_digest != current["request_digest"] and not (
+                    request.get("status") != "approved"
+                    and _request_snapshot_digest(dict(request, status="approved")) == current["request_digest"]
+                ):
+                    return False
         return current.get("state") in ("issuing", *_NO_RETRY_STATES)
     return _issuance_history(task) is not None
 
@@ -853,21 +871,90 @@ def _receipt(
     return document
 
 
+def _validated_owned_lease_receipts(
+    record: dict[str, Any],
+    receipt: dict[str, Any],
+    *,
+    known_ids: list[Any] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Strictly validate explicit per-original receipts; never downgrade damage.
+
+    Returns ``[]`` only when the field is absent (legacy generic pointers).
+    An explicitly present field must carry distinct, digest-bound native
+    refusal originals with no nested or uncertain wrapper flags.
+    """
+    if "owned_lease_receipts" not in receipt:
+        return []
+    originals = receipt["owned_lease_receipts"]
+    if not isinstance(originals, list) or not originals:
+        return None
+    forbidden = (
+        "owned_lease_receipts",
+        "related_lease_ids",
+        "lease_state_uncertain",
+        "issuance_not_attempted",
+        "reservation_not_attempted",
+    )
+    allowed_ids = (
+        {value for value in known_ids if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value)}
+        if known_ids is not None
+        else None
+    )
+    seen: set[str] = set()
+    validated: list[dict[str, Any]] = []
+    for original in originals:
+        if not isinstance(original, dict):
+            return None
+        lease_id = original.get("lease_id")
+        digest = original.get("durable_record_digest")
+        if (
+            not isinstance(lease_id, str)
+            or not LEASE_ID_PATTERN.fullmatch(lease_id)
+            or lease_id in seen
+            or (allowed_ids is not None and lease_id not in allowed_ids)
+            or not isinstance(digest, str)
+            or not SHA256_DIGEST_PATTERN.fullmatch(digest)
+            or not json_values_equal(original.get("schema_version"), 1)
+            or any(flag in original for flag in forbidden)
+            or not _recognizable_issuance(dict(record, state="blocked", receipt=original))
+        ):
+            return None
+        seen.add(lease_id)
+        validated.append(original)
+    return validated
+
+
 def _retain_owned_receipts(receipt: dict[str, Any], records: list[dict[str, Any]]) -> None:
     """Retain the first complete original per id in the existing public receipt.
 
     Only lookup ids and digests leave the native store; later observations must
     never replace the original's digest, including across lifecycle transitions.
     """
-    originals = {row["lease_id"]: row for row in receipt.get("owned_lease_receipts", [])}
+    originals: dict[str, dict[str, Any]] = {}
+    raw_originals = receipt.get("owned_lease_receipts", [])
+    if isinstance(raw_originals, list):
+        for row in raw_originals:
+            if (
+                isinstance(row, dict)
+                and isinstance(row.get("lease_id"), str)
+                and LEASE_ID_PATTERN.fullmatch(row["lease_id"])
+                and isinstance(row.get("durable_record_digest"), str)
+                and SHA256_DIGEST_PATTERN.fullmatch(row["durable_record_digest"])
+            ):
+                originals[row["lease_id"]] = row
     for row in records:
+        if not isinstance(row, dict):
+            continue
         lease_id = row.get("lease_id")
         if isinstance(lease_id, str) and LEASE_ID_PATTERN.fullmatch(lease_id):
             originals.setdefault(lease_id, _receipt(
                 None, errors=[_CURRENT_LEASE_CONFLICT], issued_at=_utc(), durable_record=row,
             ))
-    ids = {row for row in receipt.get("related_lease_ids", [])
-           if isinstance(row, str) and LEASE_ID_PATTERN.fullmatch(row)} | set(originals)
+    raw_related = receipt.get("related_lease_ids", [])
+    ids = {
+        row for row in (raw_related if isinstance(raw_related, list) else [])
+        if isinstance(row, str) and LEASE_ID_PATTERN.fullmatch(row)
+    } | set(originals)
     ids.discard(receipt.get("lease_id"))
     if ids:
         receipt["related_lease_ids"] = sorted(ids)
@@ -903,8 +990,177 @@ def _checkpoint_owned_records(
         expected_issuance=expected_issuance, expected_request=request, expected_history=expected_history,
     ):
         return False
+    # Confirm sync did not swap the request, reservation, or history before
+    # advancing callers to the checkpointed version.
+    if _status_still_reserved(
+        config, task_id=task_id, fingerprint=fingerprint,
+        expected_state=expected_issuance["state"], expected_issuance=checkpoint,
+        expected_request=expected_request, expected_history=expected_history,
+    ) is None:
+        return False
     # Keep all existing boundary callers pinned to the newly committed version,
     # never to the stale pre-checkpoint reservation.
+    expected_issuance.clear()
+    expected_issuance.update(deepcopy(checkpoint))
+    return True
+
+
+def _checkpoint_before_write(
+    config: dict[str, Any],
+    *,
+    task_id: str,
+    fingerprint: str,
+    row: dict[str, Any],
+    expected_issuance: dict[str, Any],
+    expected_request: dict[str, Any],
+    expected_history: list[Any] | None,
+    commit_status: Callable[[dict[str, Any], dict[str, Any]], bool],
+    state_store: LeaseStateStore,
+    root: Path,
+    archive_dir: Path,
+    public_key: Any,
+    current_time: Callable[[], datetime],
+) -> bool:
+    """Commit the owned-original checkpoint and revalidate everything post-sync.
+
+    Only returns True when the latest board authorization (without any
+    withdrawal cleanup exception), reservation, history, durable store,
+    release inputs, and eligibility still authorize persisting *row*.
+    """
+    lease = row.get("lease")
+    pending_lease_id = row.get("lease_id")
+    if not isinstance(lease, dict) or not isinstance(pending_lease_id, str) or not LEASE_ID_PATTERN.fullmatch(pending_lease_id):
+        return False
+    reserved = _status_still_reserved(
+        config, task_id=task_id, fingerprint=fingerprint,
+        expected_state="issuing", expected_issuance=expected_issuance,
+        expected_request=expected_request, expected_history=expected_history,
+        allow_withdrawn=False,
+    )
+    if reserved is None:
+        return False
+    status, task, _ = reserved
+    checkpoint = deepcopy(expected_issuance)
+    _retain_owned_receipts(checkpoint["receipt"], [row])
+    if not json_values_equal(checkpoint, expected_issuance):
+        if not _commit_result(
+            config, status, task, checkpoint, commit_status=commit_status,
+            expected_issuance=expected_issuance, expected_request=expected_request,
+            expected_history=expected_history,
+        ):
+            return False
+
+    post_reserved = _status_still_reserved(
+        config, task_id=task_id, fingerprint=fingerprint,
+        expected_state="issuing", expected_issuance=checkpoint,
+        expected_request=expected_request, expected_history=expected_history,
+        allow_withdrawn=False,
+    )
+    if post_reserved is None:
+        return False
+    _, post_task, post_request = post_reserved
+    try:
+        snapshots, records, history_uncertain = _reconciled_durable_records(
+            state_store, task_id, post_task, pending_lease_id=pending_lease_id,
+        )
+    except Exception:
+        return False
+    registry, manifest, input_errors = _read_release_inputs(
+        root, str(post_request.get("candidate_sha") or ""),
+    )
+    if input_errors or not isinstance(manifest, dict) or lease.get("release_id") != manifest.get("release_id"):
+        return False
+    post_reserved = _status_still_reserved(
+        config, task_id=task_id, fingerprint=fingerprint,
+        expected_state="issuing", expected_issuance=checkpoint,
+        expected_request=expected_request, expected_history=expected_history,
+        allow_withdrawn=False,
+    )
+    if post_reserved is None:
+        return False
+    post_status, post_task, post_request = post_reserved
+    now_post = current_time()
+    try:
+        reconciliation = _classify_approval_leases(
+            snapshots, records, history_uncertain, task_id, post_request, fingerprint, public_key, manifest, current_time,
+        )
+    except Exception:
+        return False
+    if (
+        reconciliation.owned
+        or reconciliation.owned_errors
+        or reconciliation.unowned_errors
+        or reconciliation.history_uncertain
+    ):
+        return False
+    lease_exp = _parse_aware_timestamp(lease.get("expires_at"))
+    if lease_exp is None or lease_exp <= now_post:
+        return False
+    pre_write_errors = request_errors(post_status, post_task, post_request, now=now_post)
+    pre_write_errors.extend(_exact_binding_errors(post_request, registry, manifest))
+    pre_write_errors.extend(_build_run_binding_errors(post_request, registry))
+    nonce_errors, _ = _nonce_reuse_errors(
+        post_status, task_id, fingerprint, _safe_digest(post_request.get("nonce")),
+        archive_dir=archive_dir, config=config,
+    )
+    pre_write_errors.extend(nonce_errors)
+    pre_write_errors.extend(issuance_errors(
+        status=post_status, registry=registry, manifest=manifest, manifest_errors=input_errors,
+        task_id=task_id, target_environment=str(post_request.get("target_environment") or ""),
+        release_sha=str(post_request.get("candidate_sha") or ""), archive_dir=archive_dir, root=root,
+    ))
+    if pre_write_errors:
+        return False
+
+    # Final stability confirmation after the post-sync archive/eligibility reads.
+    try:
+        _, final_records, final_uncertain = _reconciled_durable_records(
+            state_store, task_id, post_task, pending_lease_id=pending_lease_id,
+        )
+    except Exception:
+        return False
+    if final_uncertain != history_uncertain or not json_values_equal(
+        {item["lease_id"]: item for item, _ in final_records},
+        {item["lease_id"]: item for item, _ in records},
+    ):
+        return False
+    final_registry, final_manifest, final_input_errors = _read_release_inputs(
+        root, str(post_request.get("candidate_sha") or ""),
+    )
+    final_reserved = _status_still_reserved(
+        config, task_id=task_id, fingerprint=fingerprint,
+        expected_state="issuing", expected_issuance=checkpoint,
+        expected_request=expected_request, expected_history=expected_history,
+        allow_withdrawn=False,
+    )
+    if final_reserved is None:
+        return False
+    final_status, final_task, final_request = final_reserved
+    if not (
+        json_values_equal(final_registry, registry)
+        and json_values_equal(final_manifest, manifest)
+        and final_input_errors == input_errors
+    ):
+        return False
+    final_now = current_time()
+    if lease_exp <= final_now:
+        return False
+    final_errors = request_errors(final_status, final_task, final_request, now=final_now)
+    final_nonce_errors, _ = _nonce_reuse_errors(
+        final_status, task_id, fingerprint, _safe_digest(final_request.get("nonce")),
+        archive_dir=None, config=config,
+    )
+    final_errors.extend(final_nonce_errors)
+    final_errors.extend(issuance_errors(
+        status=final_status, registry=final_registry, manifest=final_manifest,
+        manifest_errors=final_input_errors, task_id=task_id,
+        target_environment=str(final_request.get("target_environment") or ""),
+        release_sha=str(final_request.get("candidate_sha") or ""),
+        archive_dir=archive_dir, root=root,
+    ))
+    if final_errors:
+        return False
+
     expected_issuance.clear()
     expected_issuance.update(deepcopy(checkpoint))
     return True
@@ -922,7 +1178,7 @@ def _issuance_record(
 ) -> dict[str, Any]:
     """Build a durable, publishable record. Never add the lease document."""
 
-    return {
+    record = {
         "schema_version": 1,
         "state": state,
         "task_id": task_id,
@@ -941,6 +1197,10 @@ def _issuance_record(
         "updated_at": updated_at.replace(microsecond=0).isoformat(),
         "receipt": receipt,
     }
+    digest = _request_snapshot_digest(request)
+    if digest is not None:
+        record["request_digest"] = digest
+    return record
 
 
 def _write_activity(
@@ -1283,6 +1543,7 @@ def _status_still_reserved(
     expected_issuance: dict[str, Any] | None = None,
     expected_request: dict[str, Any] | None = None,
     expected_history: list[Any] | None = None,
+    allow_withdrawn: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
     latest = load_status(config)
     task = _task_index(latest, task_id, config=config)
@@ -1292,7 +1553,7 @@ def _status_still_reserved(
     issuance = task.get(ISSUANCE_FIELD)
     compared_request = expected_request
     if (
-        expected_state == "issuing" and isinstance(expected_request, dict)
+        allow_withdrawn and expected_state == "issuing" and isinstance(expected_request, dict)
         and isinstance(request, dict) and request.get("status") != "approved"
     ):
         # Withdrawal of this exact approval permits only its existing refusal
@@ -1475,13 +1736,18 @@ def _revalidate_reserved_admission(
                 reconciliation_errors.append(_HISTORICAL_RECORD_CORRUPTED)
         except Exception:
             reconciliation_errors.append(_LEASE_LOOKUP_FAILED)
-    errors = request_errors(status, task, request, now=now)
+    req_errors = request_errors(status, task, request, now=now)
+    errors = list(req_errors)
     errors.extend(input_errors)
     errors.extend(_exact_binding_errors(request, registry, manifest))
     errors.extend(_build_run_binding_errors(request, registry))
     precondition_failed = bool(errors) or (ref_sha is not None and bool(ref_errors))
     errors.extend(ref_errors)
     errors.extend(durable_errors)
+    board_nonce_errors, board_nonce_rejected = _nonce_reuse_errors(
+        status, task_id, fingerprint, _safe_digest(request.get("nonce")),
+        archive_dir=None, config=config,
+    )
     nonce_errors, nonce_rejected = _nonce_reuse_errors(
         status, task_id, fingerprint, _safe_digest(request.get("nonce")),
         archive_dir=archive_dir, config=config,
@@ -1532,14 +1798,57 @@ def _revalidate_reserved_admission(
         expected_issuance=expected_issuance, expected_request=expected_request,
         expected_history=expected_history,
     )
-    if final_reserved is None or not (
-        json_values_equal(final_reserved[0], status)
-        and json_values_equal(final_registry, registry)
+    if final_reserved is None:
+        return None
+    final_status, final_task, final_request = final_reserved
+    final_req_errors = request_errors(final_status, final_task, final_request, now=now)
+    final_board_nonce_errors, final_board_nonce_rejected = _nonce_reuse_errors(
+        final_status, task_id, fingerprint, _safe_digest(final_request.get("nonce")),
+        archive_dir=None, config=config,
+    )
+    final_uncertain_eligibility: list[str] = []
+    final_eligibility_errors = issuance_errors(
+        status=final_status,
+        registry=final_registry,
+        manifest=final_manifest,
+        manifest_errors=final_input_errors,
+        task_id=task_id,
+        target_environment=str(final_request.get("target_environment") or ""),
+        release_sha=str(final_request.get("candidate_sha") or ""),
+        archive_dir=archive_dir,
+        root=root,
+        uncertain_errors=final_uncertain_eligibility,
+    )
+    evidence_changed = not (
+        json_values_equal(final_registry, registry)
         and json_values_equal(final_manifest, manifest)
         and final_input_errors == input_errors
-    ):
+        and final_req_errors == req_errors
+        and final_board_nonce_errors == board_nonce_errors
+        and final_board_nonce_rejected == board_nonce_rejected
+        and final_eligibility_errors == eligibility_errors
+        and final_uncertain_eligibility == uncertain_eligibility
+    )
+    if evidence_changed:
+        # Before any lease is minted for a fresh approval, retain the explicit
+        # pre-issuance refusal and any unrelated board updates instead of
+        # leaving an ambiguous empty issuing reservation behind.
+        if expected_state == "issuing" and not is_issuing_recovery and durable_record is None:
+            merged_errors = [
+                *errors,
+                *final_req_errors,
+                *final_input_errors,
+                *final_board_nonce_errors,
+                *final_eligibility_errors,
+            ]
+            if not merged_errors:
+                merged_errors.append(_HISTORICAL_RECORD_CORRUPTED)
+            return (
+                final_status, final_task, final_request, ref_sha, merged_errors,
+                final_registry, final_manifest, [], reconciled_ids, reconciliation, False,
+            )
         return None
-    status, task, request = final_reserved
+    status, task, request = final_status, final_task, final_request
     errors.extend(eligibility_errors)
     precondition_failed = precondition_failed or (
         not nonce_errors and len(eligibility_errors) > len(uncertain_eligibility)
@@ -1623,7 +1932,17 @@ def _record_blocked(
             else:
                 lease_state_uncertain = True
             lease_state_uncertain = lease_state_uncertain or previous_receipt.get("lease_state_uncertain") is True
-            previous_originals = previous_receipt.get("owned_lease_receipts", [])
+            known_ids = [
+                previous_receipt.get("lease_id"),
+                *(previous_ids if isinstance(previous_ids, list) else []),
+            ]
+            validated = _validated_owned_lease_receipts(previous, previous_receipt, known_ids=known_ids)
+            if validated is None:
+                lease_state_uncertain = True
+            else:
+                previous_originals = validated
+        else:
+            lease_state_uncertain = True
     safe_ids = sorted({
         value for value in [lease_id, *(lease_ids or [])]
         if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value)
@@ -1761,8 +2080,21 @@ def _history_receipts(
             malformed = True
             continue
         lease_id = receipt.get("lease_id")
-        originals = {original["lease_id"]: original for original in receipt.get("owned_lease_receipts", [])}
-        for related_id in receipt.get("related_lease_ids", []):
+        raw_related = receipt.get("related_lease_ids", [])
+        if not isinstance(raw_related, list):
+            malformed = True
+            related_list: list[Any] = []
+        else:
+            related_list = raw_related
+        validated_originals = _validated_owned_lease_receipts(
+            entry, receipt, known_ids=[lease_id, *related_list],
+        )
+        if validated_originals is None:
+            malformed = True
+            originals = {}
+        else:
+            originals = {original["lease_id"]: original for original in validated_originals}
+        for related_id in related_list:
             # Preserve each confirmed original's own native receipt. Genuine
             # other-approval pointers require a read but inherit no attribution.
             pointer = (dict(entry, receipt=originals[related_id]) if related_id in originals
@@ -1799,7 +2131,19 @@ def _history_receipts(
                     "release request or lease expired",
                     "release approval nonce is unavailable or already used",
                     "release approval nonce was used by an archived issuance",
+                    "release archive contains an unreadable task snapshot",
                 } for error in errors)
+            )
+            or (
+                not raw_writer
+                and errors == ["existing unconsumed lease in state store could not be reconciled"]
+                and not receipt.get("related_lease_ids")
+                and not receipt.get("owned_lease_receipts")
+                and isinstance(entry.get("dispatch_ref_sha"), str)
+                and SHA_PATTERN.fullmatch(entry["dispatch_ref_sha"]) is not None
+                and receipt.get("dispatch_ref_sha") == entry["dispatch_ref_sha"]
+                and isinstance(entry.get("dispatch_ref"), str)
+                and receipt.get("dispatch_ref") == entry["dispatch_ref"]
             )
         )
         if not not_attempted:
@@ -1889,7 +2233,11 @@ def _undispatchable_lease_errors(
 
 
 def _reconciled_durable_records(
-    state_store: LeaseStateStore, task_id: str, task: dict[str, Any]
+    state_store: LeaseStateStore,
+    task_id: str,
+    task: dict[str, Any],
+    *,
+    pending_lease_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], list[dict[str, Any]]]], bool]:
     """Read every durable lease of the task twice and keep what both reads support.
 
@@ -1904,17 +2252,41 @@ def _reconciled_durable_records(
     history_receipts, unresolved, uncertain = _history_receipts(task)
     claimed_ids = [_claimed_lease_ids(record) for record in listed_records]
     claims = Counter(lease_id for ids in claimed_ids for lease_id in set(ids))
+    if pending_lease_id is not None and any(pending_lease_id in ids for ids in claimed_ids):
+        uncertain = True
     listed: dict[str, list[dict[str, Any]]] = {lease_id: [] for lease_id in history_receipts}
     current = task.get(ISSUANCE_FIELD, {})
     receipt = current.get("receipt", {}) if isinstance(current, dict) else {}
+    current_originals: list[dict[str, Any]] = []
     if isinstance(receipt, dict):
-        for original in receipt.get("owned_lease_receipts", []):
-            listed.setdefault(original["lease_id"], [])
+        raw_related = receipt.get("related_lease_ids", [])
+        if not isinstance(raw_related, list):
+            uncertain = True
+            related_list: list[Any] = []
+        else:
+            related_list = raw_related
+        validated_originals = _validated_owned_lease_receipts(
+            current, receipt, known_ids=[receipt.get("lease_id"), *related_list],
+        )
+        if validated_originals is None:
+            uncertain = True
+        else:
+            current_originals = validated_originals
+        for original in current_originals:
+            if original["lease_id"] != pending_lease_id:
+                listed.setdefault(original["lease_id"], [])
         if receipt.get("lease_state_uncertain") is True:
             uncertain = True
-        for lease_id in [receipt.get("lease_id"), *receipt.get("related_lease_ids", [])]:
-            if isinstance(lease_id, str) and LEASE_ID_PATTERN.fullmatch(lease_id):
+        for lease_id in [receipt.get("lease_id"), *related_list]:
+            if (
+                isinstance(lease_id, str)
+                and LEASE_ID_PATTERN.fullmatch(lease_id)
+                and lease_id != pending_lease_id
+            ):
                 listed.setdefault(lease_id, [])
+    if pending_lease_id is not None and LEASE_ID_PATTERN.fullmatch(pending_lease_id):
+        if state_store.get(pending_lease_id) is not None:
+            uncertain = True
     for record, ids in zip(listed_records, claimed_ids, strict=True):
         known_id = next((lease_id for lease_id in ids if lease_id in history_receipts), None)
         if known_id is None and len(ids) == 2 and ids[0] == ids[1] and claims[ids[0]] == 1:
@@ -1938,13 +2310,14 @@ def _reconciled_durable_records(
             # original still matches. It is not a spent historical issuance.
             # On mismatch feed the pointer to the native historical classifier,
             # which refuses safely and cannot treat A' as an owned CAS baseline.
-            for original in receipt.get("owned_lease_receipts", []):
+            for original in current_originals:
                 if original["lease_id"] != lease_id:
                     continue
                 pointer = dict(current, state="blocked", receipt=original)
                 if not _historical_record_identity_matches(
                     latest, latest.get("lease") if isinstance(latest.get("lease"), dict) else {},
                     task_id=task_id, expected_lease_id=lease_id, history_entry=pointer,
+                    require_durable_digest=True,
                 ):
                     receipts.append(pointer)
             reconciled.append((latest, receipts))
@@ -2016,6 +2389,7 @@ def _historical_record_identity_matches(
     task_id: str,
     expected_lease_id: str,
     history_entry: dict[str, Any],
+    require_durable_digest: bool = False,
 ) -> bool:
     """Return True when a durable historical record matches its trusted receipt."""
     if record.get("lease_id") != expected_lease_id:
@@ -2025,6 +2399,8 @@ def _historical_record_identity_matches(
     if str(stored_lease.get("task_id") or "").strip() != task_id:
         return False
     receipt = history_entry.get("receipt") if isinstance(history_entry.get("receipt"), dict) else {}
+    if require_durable_digest and "durable_record_digest" not in receipt:
+        return False
     if "durable_record_digest" in receipt and receipt["durable_record_digest"] != _stable_digest(
         _immutable_record(record), ensure_ascii=True,
     ):
@@ -2723,9 +3099,11 @@ def process_release_lease_issuance(
                 refusal_context["issuance_not_attempted"] = False
                 try:
                     durable_record = issue_release_lease(
-                        before_write=lambda row, tid=task_id, fp=fingerprint, context=reservation_context: _checkpoint_owned_records(
-                            config, task_id=tid, fingerprint=fp, records=[row],
-                            commit_status=commit_status, **context,
+                        before_write=lambda row, tid=task_id, fp=fingerprint, context=reservation_context, pk=public_key, store=state_store: _checkpoint_before_write(
+                            config, task_id=tid, fingerprint=fp, row=row,
+                            commit_status=commit_status, state_store=store,
+                            root=root, archive_dir=archive_dir, public_key=pk,
+                            current_time=current_time, **context,
                         ),
                         task_id=task_id,
                         target_environment=str(request["target_environment"]),
@@ -3045,8 +3423,20 @@ def process_release_lease_issuance(
                                   if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value)} - {lease["lease_id"]})
             if related_ids:
                 blocked_record["receipt"]["related_lease_ids"] = related_ids
-            if issued_record["receipt"].get("owned_lease_receipts"):
-                blocked_record["receipt"]["owned_lease_receipts"] = deepcopy(issued_record["receipt"]["owned_lease_receipts"])
+            validated_originals = _validated_owned_lease_receipts(
+                issued_record,
+                issued_record["receipt"],
+                known_ids=[
+                    issued_record["receipt"].get("lease_id"),
+                    *(
+                        issued_record["receipt"].get("related_lease_ids", [])
+                        if isinstance(issued_record["receipt"].get("related_lease_ids", []), list)
+                        else []
+                    ),
+                ],
+            )
+            if validated_originals:
+                blocked_record["receipt"]["owned_lease_receipts"] = deepcopy(validated_originals)
             _retain_owned_receipts(blocked_record["receipt"], known_owned_records)
             if _commit_result(
                 config,
