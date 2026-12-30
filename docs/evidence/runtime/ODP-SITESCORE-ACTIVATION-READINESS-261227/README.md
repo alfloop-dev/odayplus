@@ -616,9 +616,9 @@ python3 delivery_toolchain/e2e/check_live_e2e_gate.py \
 
 - 權杖與密碼只放在環境變數，不寫進指令、scope 或報告。
 - **gate 不是唯讀**，執行前要把下列寫入納入授權。它們記在 gate 報告，**不算在六組流程的 21 筆、4 次觸發內**：
-  - **檢查工作與 worker**（每個環境都有）：送出一筆 `/api/v1/jobs` 檢查工作（同一冪等鍵送兩次），再執行 worker job，每次最多處理 4 筆佇列工作，可能包含當時已排隊的其他工作。檢查工作若仍在排隊，時限內會**再執行 worker**（`:2806–2859`），所以不能只授權一次執行。
+  - **檢查工作與 worker**（每個環境都有）：送出一筆 `/api/v1/jobs` 檢查工作（同一冪等鍵送兩次），再執行 worker job，每次最多處理 4 筆佇列工作，可能包含當時已排隊的其他工作。檢查工作若仍在排隊，時限內會**再執行 worker**（`check_live_e2e_gate.py:2806–2859`），所以不能只授權一次執行。
   - **登入**（只有 staging）：登入次數計數、工作階段與登出；新帳號另有首次改密碼；以及一筆預期被拒的帳號跨租戶 `POST`。見下節。
-  - 設定檢查全部通過後，各項檢查會依序做完：版本、就緒或 worker 檢查不通過，**不會擋下後面的登入與改密碼**（`:3135–3203`）。
+  - 設定檢查全部通過後，各項檢查會依序做完：版本、就緒或 worker 檢查不通過，**不會擋下後面的登入與改密碼**（`check_live_e2e_gate.py:3135–3203`）。
 - 本卡只在離線核對參數、缺值拒絕與登入分支（§23、§24），沒有執行這個指令，也沒有取得上述任何憑證。
 - **結束碼 0 不足以證明完整驗收**：gate 預設只以執行環境結果 `ok` 決定結束碼；`full_acceptance` 是 `BLOCKED` 時仍回 0（`check_live_e2e_gate.py` 的 `main` 與 `_report_full_acceptance`）。加上 `--require-full-acceptance` 才會回 1。兩者都要核對，報告須保存。
 - `PASSED` 需要：`release_profile` 為 `full`、執行環境結果通過，且 `verify_receipt` 的每一項都通過，包括同版 SHA 與 manifest、`LIVE` 類別、封存摘要、六組全部 `PASSED`（`check_live_e2e_gate.py:3239–3295`）。
