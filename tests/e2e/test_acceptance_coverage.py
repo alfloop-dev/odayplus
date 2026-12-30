@@ -3237,9 +3237,8 @@ def test_record_playwright_results_refuses_bad_native_verification_over_green(
         valid["unexpected"] = "extra"
         native_path.write_text(json.dumps(valid), encoding="utf-8")
     elif case == "disallowed-row-key":
-        valid["new_url_matches"] = [
-            {"match_case_id": "case-1", "intake_id": "intake-1", "reason": "private text"}
-        ]
+        # Every required field stays valid, so only the row allow-list can refuse this.
+        valid["new_url_matches"][0]["reason"] = "private text"
         native_path.write_text(json.dumps(valid), encoding="utf-8")
     elif case == "browser-returncode-mismatch":
         valid["browser_returncode"] = 1
@@ -3331,6 +3330,11 @@ def test_record_playwright_results_refuses_bad_native_verification_over_green(
         "native_verification" in err
         for err in validate_raw_artifact(artifact, "playwright", require_success=True)
     ), case
+    if case == "disallowed-row-key":
+        assert native["run_id"] == "run-expected"
+        assert native["native_exit_code"] == 0
+        assert "new_url_matches[0] must contain only allow-listed" in native["failure"]
+        assert "private text" not in json.dumps(artifact)
     if case == "worker-error-strips-detail":
         assert native["worker_errors"] == [
             {
@@ -3420,6 +3424,196 @@ def test_validate_raw_artifact_rejects_wrong_native_profile_or_web_mode(
     seal_normalized(artifact, "normalized_artifact_sha256")
     errors = validate_raw_artifact(artifact, "playwright", require_success=True)
     assert any(field in err and expected_error in err for err in errors)
+
+
+def _multi_row_native_verification(run_id: str, source: dict[str, str]) -> dict[str, Any]:
+    """The product run admits several jobs per case; no category is one row by contract."""
+    native = _valid_native_verification(run_id=run_id, source=source)
+    for group, identity in (
+        ("new_url_manual_admissions", "job_id"),
+        ("pure_manual_admissions", "job_id"),
+        ("new_url_parser_admissions", "job_id"),
+        ("new_url_matches", "match_case_id"),
+    ):
+        first = native[group][0]
+        native[group] = [first, *({**first, identity: f"{first[identity]}-{n}"} for n in (2, 3))]
+    return native
+
+
+def _seal_and_revalidate_native(
+    tmp_path: Path, native: dict[str, Any], source: dict[str, str]
+) -> tuple[int, dict[str, Any], dict[bool, list[str]]]:
+    """Give one record to both formal consumers: the recorder and the raw artifact check."""
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    native_path = tmp_path / "native-verification.json"
+    payload_path.write_text(json.dumps(_single_playwright_payload()), encoding="utf-8")
+    native_path.write_text(json.dumps(native), encoding="utf-8")
+    returncode = record_playwright_main(
+        _recorder_argv(payload_path, output_path, source=source),
+        environ={
+            "ODP_E2E_RUN_ID": native["run_id"],
+            "ODP_E2E_NATIVE_VERIFICATION_FILE": str(native_path),
+        },
+    )
+    recorded = json.loads(output_path.read_text(encoding="utf-8"))
+    # A record placed in an artifact and resealed never went through the recorder.
+    resealed = {**recorded, "native_verification": native}
+    seal_normalized(resealed, "normalized_artifact_sha256")
+    return returncode, recorded, {
+        require_success: validate_raw_artifact(
+            resealed, "playwright", require_success=require_success
+        )
+        for require_success in (True, False)
+    }
+
+
+@pytest.mark.parametrize("build", [_valid_native_verification, _multi_row_native_verification])
+def test_native_rows_of_one_url_case_and_one_manual_case_are_accepted(
+    tmp_path: Path, build: Any
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    native = build(run_id="run-ok", source=source)
+    returncode, recorded, errors = _seal_and_revalidate_native(tmp_path, native, source)
+    assert returncode == 0
+    assert recorded["native_verification"] == native
+    assert errors == {True: [], False: []}
+
+
+_NATIVE_ROW_FIELDS = [
+    ("new_url_manual_admissions", "intake_id"),
+    ("new_url_manual_admissions", "job_id"),
+    ("pure_manual_admissions", "intake_id"),
+    ("pure_manual_admissions", "job_id"),
+    ("new_url_parser_admissions", "intake_id"),
+    ("new_url_parser_admissions", "job_id"),
+    ("new_url_parser_admissions", "parser_run_id"),
+    ("new_url_matches", "intake_id"),
+    ("new_url_matches", "match_case_id"),
+    ("new_url_matches", "outcome"),
+]
+
+
+def _assert_native_refused(
+    tmp_path: Path, native: dict[str, Any], source: dict[str, str], *expected: str
+) -> None:
+    returncode, recorded, errors = _seal_and_revalidate_native(tmp_path, native, source)
+    assert returncode == 1
+    # The recorder keeps the normal failure diagnostic, never the refused rows.
+    failure = recorded["native_verification"]
+    assert set(failure) == {
+        "run_id",
+        "source",
+        "native_exit_code",
+        "browser_returncode",
+        "worker_errors",
+        "failure",
+    }
+    assert failure["run_id"] == native["run_id"]
+    assert failure["source"] == source
+    assert failure["native_exit_code"] == 0
+    assert validate_raw_artifact(recorded, "playwright", require_success=False) == []
+    assert validate_raw_artifact(recorded, "playwright", require_success=True) != []
+    for fragment in expected:
+        assert fragment in failure["failure"]
+        for reported in errors.values():
+            assert any(fragment in err for err in reported), (fragment, reported)
+
+
+@pytest.mark.parametrize("rows", ["single", "last-of-many"])
+@pytest.mark.parametrize("group,field", _NATIVE_ROW_FIELDS)
+def test_native_row_without_a_required_field_is_refused(
+    tmp_path: Path, group: str, field: str, rows: str
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    build = _valid_native_verification if rows == "single" else _multi_row_native_verification
+    native = build(run_id="run-missing", source=source)
+    del native[group][-1][field]
+    index = len(native[group]) - 1
+    _assert_native_refused(
+        tmp_path, native, source, f"native_verification {group}[{index}] is missing {field}"
+    )
+
+
+@pytest.mark.parametrize("bad_value", ["", "  ", None, 7])
+@pytest.mark.parametrize("group,field", _NATIVE_ROW_FIELDS)
+def test_native_row_with_an_unusable_required_field_is_refused(
+    tmp_path: Path, group: str, field: str, bad_value: Any
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    native = _valid_native_verification(run_id="run-unusable", source=source)
+    native[group][0][field] = bad_value
+    _assert_native_refused(
+        tmp_path, native, source, f"native_verification {group}[0] must contain only allow-listed"
+    )
+
+
+@pytest.mark.parametrize("rows", ["single", "last-of-many"])
+@pytest.mark.parametrize("group", list(dict.fromkeys(group for group, _ in _NATIVE_ROW_FIELDS)))
+def test_native_row_with_only_a_disallowed_field_added_is_refused_by_the_allow_list(
+    tmp_path: Path, group: str, rows: str
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    build = _valid_native_verification if rows == "single" else _multi_row_native_verification
+    native = build(run_id="run-disallowed", source=source)
+    returncode, recorded, errors = _seal_and_revalidate_native(tmp_path, native, source)
+    assert returncode == 0
+    assert recorded["native_verification"] == native
+    assert errors == {True: [], False: []}
+
+    native[group][-1]["reason"] = "private text"
+    index = len(native[group]) - 1
+    refusal = (
+        f"native_verification {group}[{index}] must contain only allow-listed "
+        "non-empty string fields"
+    )
+    _assert_native_refused(tmp_path, native, source, refusal)
+    _, recorded, errors = _seal_and_revalidate_native(tmp_path, native, source)
+    # The allow-list is the only reason: no missing field and no case mismatch.
+    assert errors == {True: [f"raw playwright {refusal}"], False: [f"raw playwright {refusal}"]}
+    assert "private text" not in json.dumps(recorded)
+
+
+@pytest.mark.parametrize(
+    "group,other_case,scope",
+    [
+        (group, other_case, scope)
+        for group, other_cases in (
+            ("new_url_manual_admissions", ("intake-2", "intake-3")),
+            ("new_url_parser_admissions", ("intake-2", "intake-3")),
+            ("new_url_matches", ("intake-2", "intake-3")),
+            ("pure_manual_admissions", ("intake-1", "intake-3")),
+        )
+        for other_case in other_cases
+        for scope in ("first", "last", "appended", "all")
+        # Every manual row in one other separate case is still a valid record.
+        if (group, other_case, scope) != ("pure_manual_admissions", "intake-3", "all")
+    ],
+)
+def test_native_rows_of_another_case_are_refused(
+    tmp_path: Path, group: str, other_case: str, scope: str
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    native = _multi_row_native_verification(run_id="run-mixed", source=source)
+    rows = native[group]
+    if scope == "appended":
+        rows.append({**rows[0], "intake_id": other_case})
+    else:
+        for row in {"first": rows[:1], "last": rows[-1:], "all": rows}[scope]:
+            row["intake_id"] = other_case
+    _assert_native_refused(tmp_path, native, source, f"native_verification {group}")
+
+
+@pytest.mark.parametrize("confirmed", ["intake-2", "intake-3"])
+def test_native_confirmed_intake_of_another_case_is_refused(
+    tmp_path: Path, confirmed: str
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    native = _valid_native_verification(run_id="run-confirmed", source=source)
+    native["confirmed_intake_id"] = confirmed
+    _assert_native_refused(
+        tmp_path, native, source, "new_url_manual_admissions[0] intake_id is not confirmed_intake_id"
+    )
 
 
 @pytest.mark.parametrize("bad_float", [float("inf"), float("-inf"), float("nan")])
