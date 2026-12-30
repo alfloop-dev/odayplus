@@ -161,7 +161,7 @@
 | `python -m product_ops.modeling.install_views inventory` | 不套用 migration，但只數前置資料，自己也註明不是合格標記數 |
 | `python -m product_ops.modeling.sitescore_outcome_benchmark` | 沒有設為唯讀交易；讀出逐筆資料，不是彙總；預設輸出會覆寫已簽入的 Gate 2 收據 |
 | Dev 部署的 `acceptance_prerequisite_counts` | 交易確實唯讀，但只數管理員、受邀帳號與決策，沒有標記數 |
-| seed 分支的 `seed-dev-forecast-train`（`action=inventory`） | 只在未合併的 `seed-dev-data-backfill` 分支，連的是 Dev 模擬資料。它在連線字串設定 `default_transaction_read_only=on`，因此缺 migration 時會失敗而不是寫入；但這只是資料庫連線的預設值，仍走上列同一個 builder，不能證明 MLflow 或其他資源零副作用。輸出沒有 `TimeZone`、交易時間與內容證明。run `52638365320` 用的就是它（2.1）|
+| seed 分支的 `seed-dev-forecast-train`（`action=inventory`） | 只在未合併的 `seed-dev-data-backfill` 分支，連的是 Dev 模擬資料。它在連線字串設定 `default_transaction_read_only=on`，因此缺 migration 時會失敗而不是寫入；但這只是資料庫連線的預設值，仍走上列同一個 builder，不能證明 MLflow 或其他資源零副作用。輸出沒有 `TimeZone`、交易時間與內容證明。run `52638365320` 用的就是它（2.1） |
 
 **在補上已授權的唯讀擷取入口之前，不要對任何環境執行前兩個指令。**
 
@@ -344,7 +344,7 @@ Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不
 
 | 階段 | 何時 | 必須具備 | 此時還不存在，不可預填 |
 | --- | --- | --- | --- |
-| A. 首次業務寫入前 | 8a 送出晉升審查之前 | 步驟 1–7 完成；具名業務授權（寫明租戶、動作、人員、Intake／候選／listing 範圍）；各步驟的現有登入者與獨立決定者；各步驟的讀回責任人，且已證明讀得到。對應下方清單的 8a 與步驟 8 各列 | 保留報告、決策 ID、決策版本、來源期間，以及引用它們的 `approval_ref` |
+| A. 首次業務寫入前 | 8a 送出晉升審查之前 | 步驟 1–7 完成；具名業務授權（寫明租戶、動作、人員、Intake／候選／listing 範圍）；各步驟的現有登入者與獨立決定者；各步驟的讀回責任人，並已核對其角色、模組、分類與範圍足以讀回（決策尚未產生，此時只能核對權限，不能要求先讀到決策）。對應下方清單的 8a 與步驟 8 各列 | 保留報告、決策 ID、決策版本、來源期間，以及引用它們的 `approval_ref` |
 | B. 步驟 8 進行中，兩租戶各自依序 | 8a 完成後 | 上一動作的實際回應與授權讀回：晉升核准產生 `candidate_site_id` 與 `site_score_job_id`；工作成功後才有報告 ID／版本；**送審才產生決策 ID 與該決策的核准 ID**（`network_review_submission.py:254–260, 294–298` 呼叫 `shared/workflow/sitescore.py:487–506` 的 `open_decision`）；決定後才有終態版本（≥ 3） | 另一租戶的決策 ID；步驟 9 的 scope |
 | C. 步驟 9 啟動 runner 前 | 兩租戶都已讀回 `APPROVED` 或 `REJECTED` | 用讀回的實際值綁定四組 ID、`expectedDecisionVersion`、涵蓋來源期間的 `dateFrom`／`dateTo`；重新確認兩筆 governance 待核准項目；**之後**才由具名核准人簽 `approval_ref` 與整份 scope 的 `authorized_by`／`authorization_ref`。對應下方清單的步驟 9 列 | — |
 
@@ -429,7 +429,7 @@ Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不
      - 依動作必填條件（`modules/opsboard/application/network_reviews.py:1190–1257`）：`WAIT` 必填非空 `conditions`（否則 `422`）；`RETURN` 必填非空字串清單 `requiredData`（否則 `422`）；覆寫系統建議時 `overrideAck` 必須為 `true`（否則 `422`）；`GO` 另須開啟 `high_risk.sitescore.approve` 且保留報告 `has_financial_result` 為真（`economics_assessment` 為 `available` 或具備完整舊版財務欄位與回收期，`scoring.py:400–416`）。
    - **兩租戶終態讀回**：**寫入前**先依共用清單指定具兩端授權的同一位雙模組登入者，或本租戶另一位已授權原生讀回者；`GET /sitescore/decisions/{id}` 另要求 `sitescore` 模組、`sitescore:VIEW`、`CONFIDENTIAL` 與候選／listing 授權，**只有 operator_console 的正例不能推定通過**。各以相應本租戶登入身分呼叫 `GET /api/v1/operator/network-reviews` 與 `GET /api/v1/sitescore/decisions/{decision_id}`（跨租戶 `404`），確認終態並記錄實際正整數 `version`（≥ 3 且具完整轉移歷史）。
 
-**步驟 9：scope 必須先核准再執行（階段 C）。** 下表的 ID 與版本取自步驟 8 兩筆終態讀回，不能在步驟 8 之前填寫。使用原卡既有的 `odp.live-business-journey-scope`（`schema_version` 2）。值都填妥後，由具名的人核准並填入 `authorized_by` 與 `authorization_ref`，並綁定這次部署的 `release_sha` 與 `manifest_digest`；換版就要重新核准。`journeys.governance` 需要：
+**步驟 9：scope 必須先核准再執行（階段 C）。** 下表兩個 `evidence_decision_id`、決策版本與來源期間取自步驟 8 兩筆終態讀回，不能提前填寫；兩個 `approval_id` 取自當時的 governance 待核准清單。使用原卡既有的 `odp.live-business-journey-scope`（`schema_version` 2）。值都填妥後，由具名的人核准並填入 `authorized_by` 與 `authorization_ref`，並綁定這次部署的 `release_sha` 與 `manifest_digest`；換版就要重新核准。`journeys.governance` 需要：
 
 | 欄位 | 內容 | 現況 |
 | --- | --- | --- |
