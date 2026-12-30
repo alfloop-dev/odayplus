@@ -5709,15 +5709,26 @@ def test_v63_recovery_keeps_own_uncertainty_when_only_other_leases_are_listed(
         status["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["lease_id"] = own["lease_id"]
         harness["status_path"].write_text(json.dumps(status))
     before = store.list_records()
-    assert default_entry["run"]()
+    evidence = harness["status_path"].read_bytes()
+    assert default_entry["run"]() is (not known)
     receipt = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]
     assert receipt.get("lease_state_uncertain") is True or receipt.get("lease_id") == own["lease_id"]
+    if known:
+        # This hand-mutated issuing pointer is not a native empty reservation.
+        # Keep it verbatim instead of adopting it as a recovery attempt.
+        assert harness["status_path"].read_bytes() == evidence
     assert not default_entry["run"]()
     assert store.list_records() == before
     replace(prior["lease_id"], original_prior)
     later = NOW + timedelta(minutes=6)
     _approve(harness, "b", later)
-    _assert_settled(harness, default_entry, now=later, expected=[_HISTORICAL_CORRUPTED], calls=[])
+    if known:
+        evidence = harness["status_path"].read_bytes()
+        assert not default_entry["run"](now=later)
+        assert not default_entry["run"](now=later)
+        assert harness["status_path"].read_bytes() == evidence and default_entry["calls"] == []
+    else:
+        _assert_settled(harness, default_entry, now=later, expected=[_HISTORICAL_CORRUPTED], calls=[])
     assert store.get(own["lease_id"]) == hidden
 
 

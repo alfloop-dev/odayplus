@@ -19,7 +19,6 @@ from test_release_lease_integration import (
     _approve,
     _assert_settled,
     _count_revocations,
-    _set_request,
     _interrupt_issuance,
     _lease_for,
     _read_status,
@@ -66,6 +65,25 @@ def historical_writer_output(harness: dict, monkeypatch: pytest.MonkeyPatch) -> 
 "numeric_nonce":{"schema_version":1,"state":"blocked","task_id":"ODP-RELEASE-DEPLOY-001","request_fingerprint":"sha256:b5c27ad97ab976ffa315229ea66c062d180b20ba6d4fdfce0ff619e122b6ea81","approval_id":"approval-20260904-001","approval_nonce_digest":null,"candidate_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","manifest_digest":"sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca","target_environment":"dev","manifest_run_id":"33003734045","secret_reference":"projects/999999999999/secrets/test-release-lease-key","state_uri":"gs://unit-test-existing-bucket/release-leases","workflow":".github/workflows/deploy-dev.yml","dispatch_ref":"dev","dispatch_ref_sha":null,"updated_at":"2026-09-04T12:00:00+00:00","receipt":{"schema_version":1,"verifier":".orchestrator/release_lease.py","verified_at":"2026-09-04T12:00:00+00:00","admitted":false,"lease_id":null,"task_id":null,"release_id":null,"candidate_sha":null,"manifest_digest":null,"target_environment":null,"allowed_action":null,"issued_at":null,"expires_at":null,"request_fingerprint":null,"approval_id":null,"approval_nonce_digest":null,"lineage_recovery":null,"signature_key_id":null,"nonce_digest":null,"signature_digest":null,"consumed_at":null,"errors":["release approval nonce is unavailable or already used"],"event":"lease_issue_blocked","dispatch_ref":"dev"}},
 "unknown_issuance":{"schema_version":1,"state":"blocked","task_id":"ODP-RELEASE-DEPLOY-001","request_fingerprint":"sha256:ea4ed9a5e7a6ec5d4e3dad22889f8d6cb6cb4f0629b64f81893daaa9cc9dc710","approval_id":"approval-20260904-001","approval_nonce_digest":"sha256:bcfc49017ae50db11060fd044d49f0e8356d388f041412f9fd77fcd5722da8a7","candidate_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","manifest_digest":"sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca","target_environment":"dev","manifest_run_id":"33003734045","secret_reference":"projects/999999999999/secrets/test-release-lease-key","state_uri":"gs://unit-test-existing-bucket/release-leases","workflow":".github/workflows/deploy-dev.yml","dispatch_ref":"dev","dispatch_ref_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","updated_at":"2026-09-04T12:00:00+00:00","receipt":{"schema_version":1,"verifier":".orchestrator/release_lease.py","verified_at":"2026-09-04T12:00:00+00:00","admitted":false,"lease_id":null,"task_id":null,"release_id":null,"candidate_sha":null,"manifest_digest":null,"target_environment":null,"allowed_action":null,"issued_at":null,"expires_at":null,"request_fingerprint":null,"approval_id":null,"approval_nonce_digest":null,"lineage_recovery":null,"signature_key_id":null,"nonce_digest":null,"signature_digest":null,"consumed_at":null,"errors":["issuing reservation has no durable lease record"],"event":"lease_issue_blocked","dispatch_ref":"dev","dispatch_ref_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}
 }'''))
+    # The same capture run also executed those writers for OTHER-RELEASE-TASK.
+    # Share only byte-identical frozen fields; these literal deltas are captured
+    # outputs too (including the different signed bytes), not current signing.
+    other_identity = {"task_id": "OTHER-RELEASE-TASK", "request_fingerprint":
+                      "sha256:a92311e137c3267576f259e5ccfa0148e574c5d76d681fb92a9e12234f48367f"}
+    fixture["other_early_empty"] = dict(fixture["early_empty"], **other_identity)
+    fixture["other_early_full"] = dict(fixture["early_full"], **other_identity, receipt=dict(
+        fixture["early_full"]["receipt"], task_id="OTHER-RELEASE-TASK",
+        lease_id="lease-44444444444444444444444444444444",
+        nonce_digest="sha256:deb0e38ced1e41de6f92e70e80c418d2d356afaaa99e26f5939dbc7d3ef4772a",
+        signature_digest="sha256:26127b43e3b652214b5d6a1cf6f4623ce56a11e099bc403f87e5f05cd646b794",
+    ))
+    early_lease = fixture["early_record"]["lease"]
+    other_lease = dict(early_lease, task_id="OTHER-RELEASE-TASK", lease_id="lease-44444444444444444444444444444444",
+                       nonce="33333333333333333333333333333333", signature=dict(early_lease["signature"], value=
+                       "ba2386af73e67d9b6d194f0d3a5d5ae3a7a38895f693ed8fe0af76a895ebb6ed4ffd6ae9c166cb41ddcd32fb6b088590209087da277420a2254840a89aa21602"))
+    fixture["other_early_record"] = dict(fixture["early_record"], lease_id=other_lease["lease_id"], lease=other_lease)
+    fixture["other_numeric_nonce"] = dict(fixture["numeric_nonce"], task_id="OTHER-RELEASE-TASK", request_fingerprint=
+        "sha256:e494db9db759e9c3b023847d5ea9e76d0ea04bb02f10ab6bdb1c88125afd1914")
     return fixture
 
 
@@ -80,14 +98,14 @@ def test_historical_writer_receipts_survive_upgrade(
     store, replace, _ = isolated_native_store
     fixture = historical_writer_output
     other_task = where in ("other_task", "archive")
-    entry = fixture[("other_" if other_task and shape.startswith(("missing_", "pre_lineage")) else "") + shape]
+    entry = fixture[("other_" if other_task else "") + shape]
     assert "reservation_not_attempted" not in entry["receipt"]
     if shape.startswith("pre_lineage"):
         assert "lineage_recovery" not in entry["receipt"]
     if shape == "pre_lineage_full":
         store.record_issued(fixture["other_lease" if other_task else "lease"], issued_by=bridge.ISSUER_NAME)
     elif shape == "early_full":
-        row = fixture["early_record"]
+        row = fixture["other_early_record" if other_task else "early_record"]
         replace(row["lease_id"], row)
     status = _read_status(harness)
     owner = status["tasks"][1] if where in ("current", "history") else {"id": entry["task_id"]}
@@ -140,6 +158,36 @@ def test_issuing_cannot_replay_a_native_dispatch_receipt(
         assert harness["status_path"].read_bytes() == evidence
         assert store.list_records() == durable
         assert default_entry["calls"] == ["secret", "dispatch"] and not revoked
+
+
+@pytest.mark.parametrize("change", ["approval_id", "candidate_sha", "manifest_run_id", "admitted", "dispatch", "schema", "metadata"])
+def test_recovery_requires_the_exact_native_empty_reservation(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    store, _, _ = isolated_native_store
+    request = _approve(harness, "a", NOW)
+    _lease_for(harness, request, NOW)
+    _interrupt_issuance(harness, request, NOW)
+    status = _read_status(harness)
+    entry = status["tasks"][1][bridge.ISSUANCE_FIELD]
+    if change in ("approval_id", "candidate_sha", "manifest_run_id"):
+        entry[change] = "contradicts-request"
+    elif change == "admitted":
+        entry["receipt"]["admitted"] = True
+    elif change == "dispatch":
+        entry["dispatch"] = "accepted"
+    elif change == "metadata":
+        entry.pop("state_uri")
+    else:
+        entry.pop("schema_version")
+        entry["receipt"].pop("schema_version")
+    harness["status_path"].write_text(json.dumps(status))
+    evidence, durable = harness["status_path"].read_bytes(), store.list_records()
+    revoked = _count_revocations(harness, monkeypatch)
+    for _ in range(2):
+        assert not default_entry["run"]()
+        assert harness["status_path"].read_bytes() == evidence and store.list_records() == durable
+        assert default_entry["calls"] == [] and not revoked
 
 
 @pytest.mark.parametrize("path", _PATHS)
@@ -202,6 +250,45 @@ def test_full_native_receipt_inner_and_outer_identity_cannot_disagree(
         assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["errors"] == [_HISTORICAL_CORRUPTED]
 
 
+@pytest.mark.parametrize("change", ["partial_inner_binding", "missing_digest", "outer_candidate", "signature", "partial_lease_binding"])
+def test_early_native_evidence_cannot_be_completed_or_rebound(
+    harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict,
+    monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    store, replace, _ = isolated_native_store
+    entry = copy.deepcopy(historical_writer_output["early_full"])
+    row = copy.deepcopy(historical_writer_output["early_record"])
+    if change == "partial_inner_binding":
+        entry["receipt"]["approval_id"] = entry["approval_id"]
+    elif change == "missing_digest":
+        entry["receipt"].pop("signature_digest")
+    elif change == "outer_candidate":
+        entry["candidate_sha"] = "a" * 40
+    elif change == "signature":
+        row["lease"]["signature"]["value"] = "00" * 64
+    else:
+        row["lease"]["request_fingerprint"] = entry["request_fingerprint"]
+        row["lease"]["signature"] = native_lease.sign_lease(row["lease"], private_key=harness["private_key"])
+    replace(row["lease_id"], row)
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_FIELD] = entry
+    harness["status_path"].write_text(json.dumps(status))
+    later = NOW + timedelta(hours=2)
+    _approve(harness, "after-upgrade", later)
+    durable, evidence = store.list_records(), harness["status_path"].read_bytes()
+    revoked = _count_revocations(harness, monkeypatch)
+    changed = default_entry["run"](now=later)
+    if change in ("partial_inner_binding", "missing_digest", "outer_candidate"):
+        assert not changed and harness["status_path"].read_bytes() == evidence
+    else:
+        assert changed
+        receipt = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]
+        assert receipt["errors"] == ([bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE]
+                                     if change == "signature" else [_HISTORICAL_CORRUPTED])
+    assert not default_entry["run"](now=later)
+    assert default_entry["calls"] == [] and store.list_records() == durable and not revoked
+
+
 @pytest.mark.parametrize("change", ["withdrawn", "reservation", "decision", "build", "manifest"])
 def test_empty_store_first_issuance_revalidates_after_remote_ref(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, change: str,
@@ -256,7 +343,7 @@ def test_empty_store_first_issuance_revalidates_after_remote_ref(
 
 @pytest.mark.parametrize("path", _PATHS)
 @pytest.mark.parametrize("change", ["unknown_history", "unknown_pointer", "unreadable_archive", "own_unknown",
-                                    "own_signature", "active_history", "active_history_cas"]) 
+                                    "own_signature", "active_history", "active_history_cas"])
 def test_final_durable_read_reconciles_history_without_speculative_cleanup(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
     path: str, change: str,
@@ -395,7 +482,7 @@ def test_final_refusal_never_publishes_unverified_lease_ids(
     assert bridge._recognizable_issuance(task[bridge.ISSUANCE_FIELD])
     durable = store.list_records()
     for _ in range(2):
-        assert unsafe not in json.dumps(_read_status(harness), ensure_ascii=False)
+        assert "PRIVATE-RAW-SENTINEL" not in json.dumps(_read_status(harness), ensure_ascii=False)
         assert "PRIVATE-RAW-SENTINEL" not in harness["activity_path"].read_text()
         assert not default_entry["run"]()
         assert store.list_records() == durable and not revoked
