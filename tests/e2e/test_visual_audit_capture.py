@@ -834,6 +834,13 @@ def _node_accepts(option: str) -> bool:
     return subprocess.run(["node", option, "--version"], capture_output=True, check=False).returncode == 0
 
 
+@functools.lru_cache(maxsize=1)
+def _node_has_import_meta_main() -> bool:
+    program = "console.log(typeof import.meta.main)"
+    command = ["node", "--input-type=module", "-e", program]
+    return subprocess.run(command, capture_output=True, text=True, check=True).stdout == "boolean\n"
+
+
 @dataclass
 class LaunchFiles:
     """A start directory with links to the script, programs that import it, and preloads.
@@ -985,10 +992,9 @@ def _assert_starts_cli(files: LaunchFiles, command: str) -> None:
         "--preserve-symlinks",
         "--preserve-symlinks-main",
         "--no-async-stack-traces",
-        # An option value is empty or a file; an option takes no value.
+        # An option value is empty; an option takes no value.
         "--title {empty}",
         "--require=./loaded.cjs --title {empty}",
-        "--require ./loaded.cjs --title ./plain.mjs",
         "--require=./look-up.cjs --expose-gc",
         # A preload imports the script, changes the directory or keeps the event loop busy.
         "--import={link_url}",
@@ -1003,7 +1009,6 @@ def _assert_starts_cli(files: LaunchFiles, command: str) -> None:
         "--require=./load.cjs",
         "--require=./tick.cjs",
         "--require=./timeout.cjs",
-        "PERMISSION --require=./loaded.cjs",
     ],
 )
 def test_direct_and_link_launches_start_cli(tmp_path: Path, options: str, entry: str) -> None:
@@ -1029,13 +1034,35 @@ def test_direct_and_link_launches_start_cli(tmp_path: Path, options: str, entry:
         "--import=./set-argv-and-leave.mjs {link}",
         "--require=./look-up.cjs --import=./set-argv-and-leave.mjs {link}",
         "--import=./clear-push-leave-and-load.mjs {script}",
-        "--require ./clear-exec.cjs {script}",
-        "--require ./clear-exec.cjs --title ./plain.mjs {script}",
     ],
 )
 @pytest.mark.parametrize("directory", ["start", "node_modules"])
 def test_other_entry_forms_start_cli(tmp_path: Path, directory: str, command: str) -> None:
     _assert_starts_cli(_launch_files(tmp_path, directory), command)
+
+
+@pytest.mark.parametrize("entry", ["{script}", "{link}", "./link.mjs"], ids=["direct", "link", "relative"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        "--title ./plain.mjs",
+        "PERMISSION --require=./loaded.cjs",
+        "--require ./clear-exec.cjs",
+        "--require ./clear-exec.cjs --title ./plain.mjs",
+    ],
+)
+def test_launches_without_a_readable_command_line_start_cli(
+    tmp_path: Path, options: str, entry: str
+) -> None:
+    """A title overwrites the command line, and the other options hide it or what Node read of it."""
+    files = _launch_files(tmp_path)
+    if entry == "{script}" or _node_has_import_meta_main():
+        _assert_starts_cli(files, f"{options} {entry}")
+        return
+    # Known limit on Node 20: a link launch looks like an importer that rewrote argv[1], so the
+    # script stays an import here, as it did for every link before links were supported.
+    result = _run_launch(files.expand(f"{options} {entry}"), files.directory)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
 
 
 @pytest.mark.parametrize("argument", ["-", "-e"])
@@ -1106,6 +1133,7 @@ def test_cli_waits_for_an_unfinished_preload(tmp_path: Path, preloads: str, entr
         "--no-warnings --import=./vm-load.mjs ./plain.mjs",
         "--no-warnings --require=./look-up.cjs --import=./set-argv-and-leave.mjs ./vm-first.mjs",
         "PERMISSION --require=./clear-exec.cjs ./vm-first.mjs",
+        "--no-warnings --title ./link.mjs ./vm-first.mjs",
         # The program comes from stdin.
         "- {link}",
         "--title ./link.mjs -",

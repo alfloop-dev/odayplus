@@ -1351,46 +1351,55 @@ async function main() {
   }
 }
 
+/** Node's command line, or [] if it cannot be read or a process title was written over it. */
+function readLaunchCommand() {
+  try {
+    const [argv0, ...tokens] = fs.readFileSync("/proc/self/cmdline", "utf8").split("\0");
+    return argv0 === process.argv0 ? tokens.slice(0, -1) : [];
+  } catch {
+    return [];
+  }
+}
+
+function isThisScript(file) {
+  try {
+    return fs.realpathSync(requireFromScript.resolve(path.resolve(file))) === SCRIPT_REALPATH;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Whether Node was started with this file as its script, through a link or not.
  *
  * `process.argv[1]` alone does not say so: eval, stdin and Worker programs put a user argument
- * there, and an importing program may rewrite it. The command line in Node's report never changes,
- * and `process.execArgv` is how many of its tokens Node itself read as options.
+ * there, and an importing program may rewrite it. The command line does not change, and
+ * `process.execArgv` is how many of its tokens Node read as options.
  */
 function isScriptOfThisProcess() {
   if (!isMainThread || (process._eval !== undefined && !process._forceRepl)) return false;
   const { argv, execArgv } = process;
-  const launch = process.report.getReport().header.commandLine.slice(1);
-  const argumentsFit = (i) => launch.slice(i + 1).every((arg, n) => arg === argv[n + 2]);
-  // After "--" a script name may start with "-".
-  const canBeScript = (token, i) => launch[i - 1] === "--" || !token.startsWith("-");
-
-  let index = execArgv.length + (launch[execArgv.length] === "--" ? 1 : 0);
-  let optionsFit = execArgv.every((option, i) => option === launch[i]);
-  // Nothing after the options, or "-": the program comes from stdin.
-  if (optionsFit && (index >= launch.length || launch[index] === "-")) return false;
-  optionsFit &&= canBeScript(launch[index], index);
-  // A preload rewrote execArgv: go by the script arguments instead.
-  if (!optionsFit) index = launch.findIndex((token, i) => canBeScript(token, i) && argumentsFit(i));
-  if (index < 0) return false;
-
-  let file = launch[index];
-  if (!path.isAbsolute(file)) {
-    // Node keeps the path it resolved in the start directory in argv[1]. The current directory
-    // may be another one by now, so nothing else can stand in for a rewritten argv[1].
-    const tail = path.normalize(file).replace(/^(\.\.\/)+/, "");
-    const written = argv[1] === file ? path.resolve(file) : argv[1];
-    if (!argumentsFit(index) || !written?.endsWith(path.sep + tail)) return false;
-    file = written;
+  const launch = readLaunchCommand();
+  const index = execArgv.length + (launch[execArgv.length] === "--" ? 1 : 0);
+  const file = launch[index];
+  const isCommandKnown =
+    launch.length > 0 &&
+    execArgv.every((option, i) => option === launch[i]) &&
+    (launch[index - 1] === "--" || file === "-" || !file?.startsWith("-"));
+  if (!isCommandKnown) {
+    // An importer can put a link in argv[1], so a link needs Node's word that nothing imported it.
+    return argv[1] === SCRIPT_REALPATH || (import.meta.main === true && isThisScript(argv[1]));
   }
-  try {
-    if (fs.realpathSync(requireFromScript.resolve(file)) !== SCRIPT_REALPATH) return false;
-  } catch {
-    return false;
-  }
-  // By the arguments alone, an importer that dropped itself from argv looks like a link launch.
-  return optionsFit || argv[1] === SCRIPT_REALPATH || Boolean(import.meta.main);
+  // Without a script, or with "-", the program comes from stdin.
+  if (file === undefined || file === "-") return false;
+  if (path.isAbsolute(file)) return isThisScript(file);
+  // Node resolved a relative path in the start directory and keeps it in argv[1]. The current
+  // directory may be another one by now, so nothing can stand in for a rewritten argv[1].
+  const isArgvKept =
+    launch.slice(index + 1).every((arg, i) => arg === argv[i + 2]) &&
+    (argv[1] === file ||
+      argv[1]?.endsWith(path.sep + path.normalize(file).replace(/^(\.\.\/)+/, "")));
+  return isArgvKept && isThisScript(argv[1]);
 }
 
 if (isScriptOfThisProcess()) {
