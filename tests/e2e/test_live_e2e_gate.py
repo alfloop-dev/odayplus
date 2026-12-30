@@ -1434,8 +1434,7 @@ def test_login_landing_keeps_a_legitimate_additional_query_parameter() -> None:
 @pytest.mark.parametrize(
     ("landing", "expected"),
     [
-        pytest.param(response(502), "login=status=502 (expected 200)", id="bad-gateway"),
-        pytest.param(response(503), "login=status=503 (expected 200)", id="unavailable"),
+        pytest.param(response(500), "login=status=500 (expected 200)", id="server-error"),
         pytest.param(
             response(302, location=f"{WEB_URL}/login?returnTo=%2Foperator"),
             "login=status=302 (expected 200)",
@@ -1528,7 +1527,7 @@ def test_rejected_login_destination_detail_never_echoes_the_location() -> None:
     assert "secret-value" not in detail
 
 
-@pytest.mark.parametrize("status", [200, 401, 403, 404, 502])
+@pytest.mark.parametrize("status", [200, 401, 403, 404, 429, 500, 501, 505])
 def test_web_operator_route_served_without_login_redirect_blocks(status: int) -> None:
     report, web = run_gate_with_web(response(status))
 
@@ -1613,7 +1612,7 @@ def _staging_public_origin_clients(direct_web_uri: str) -> tuple[Any, Any, Any]:
     return cfg, api_client, web_client
 
 
-def test_staging_public_origin_502_blocks_without_retry_or_direct_fallback(
+def test_staging_public_origin_502_without_an_attempt_record_is_never_retried(
     wire_scope: ExitStack,
 ) -> None:
     from product_ops.deployment import staging_lifecycle as lifecycle
@@ -2058,16 +2057,13 @@ def test_capture_web_login_runs_real_production_no_redirect_handler(
     ]
 
 
-def test_evaluate_gate_502_on_public_origin_operator_never_retries_and_redacts_report() -> None:
+def test_evaluate_gate_persistent_502_on_public_origin_blocks_and_redacts_report() -> None:
     from product_ops.deployment import staging_lifecycle as lifecycle
 
     public_origin = lifecycle.STAGING_WEB_PUBLIC_ORIGIN
     failing_web = RecordingWebHttp(
         {
-            "anon GET /operator": [
-                response(502),
-                response(307, location=f"{public_origin}{LOGIN_LANDING}"),
-            ],
+            "anon GET /operator": response(502),
             f"anon GET {LOGIN_LANDING}": response(200),
         }
     )
@@ -2076,10 +2072,12 @@ def test_evaluate_gate_502_on_public_origin_operator_never_retries_and_redacts_r
     assert report["ok"] is False
     assert blocker_names(report) == {"auth:web_operator_requires_login"}
     assert report["blocking_dependencies"] == ["auth"]
-    assert web_login_blocker(report)["detail"] == "operator status=502 (expected redirect to /login)"
+    assert web_login_blocker(report)["detail"] == (
+        "operator status=502 (expected redirect to /login) attempts: /operator=4"
+    )
     assert report["full_acceptance"]["status"] == "BLOCKED"
-    assert failing_web.calls == ["anon GET /operator"]
-    assert failing_web.options == [("GET /operator", False, False)]
+    assert failing_web.calls == ["anon GET /operator"] * 4
+    assert failing_web.options == [("GET /operator", False, False)] * 4
 
     assert report["inputs"]["secret_values_redacted"] is True
     assert report["inputs"]["web_url_configured"] is True
@@ -2102,6 +2100,229 @@ def test_evaluate_gate_502_on_public_origin_operator_never_retries_and_redacts_r
         ("GET /operator", False, False),
         (f"GET {LOGIN_LANDING}", False, False),
     ]
+
+
+# ---------------------------------------------------------------------------
+# Bounded 502/503/504 retry of the anonymous Web pages
+# (ODP-STAGING-LIVE-GATE-TRANSIENT-RETRY-261229)
+# ---------------------------------------------------------------------------
+
+GOOD_REDIRECT = response(307, location=f"{WEB_URL}{LOGIN_LANDING}")
+
+
+class TimedWebHttp(FakeHttp):
+    """Web double on the injected clock; every answer takes ``latency`` seconds."""
+
+    def __init__(self, routes: dict[str, Any], clock: FakeClock, *, latency: float = 0.0) -> None:
+        super().__init__(routes)
+        self.clock = clock
+        self.latency = latency
+        self.sent: list[tuple[float, float]] = []
+
+    def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        self.sent.append((self.clock.value, kwargs["time_remaining"]))
+        self.clock.value += self.latency
+        return super().request(method, path, **kwargs)
+
+
+def web_login_run(
+    operator: Any, landing: Any = None, *, latency: float = 0.0
+) -> tuple[Any, list[dict[str, Any]], TimedWebHttp]:
+    clock = FakeClock()
+    web = TimedWebHttp(
+        {
+            "anon GET /operator": operator,
+            f"anon GET {LOGIN_LANDING}": response(200) if landing is None else landing,
+        },
+        clock,
+        latency=latency,
+    )
+    checks: list[Any] = []
+    attempts: list[dict[str, Any]] = []
+    gate._check_web_login(
+        http=web, web_url=WEB_URL, checks=checks, attempts=attempts,
+        monotonic=clock.monotonic, sleep=clock.sleep,
+    )
+    (check,) = checks
+    assert check.name == "auth:web_operator_requires_login"
+    assert len(attempts) == len(web.calls)
+    return check, attempts, web
+
+
+def tried(attempts: list[dict[str, Any]]) -> list[tuple[str, int, int]]:
+    return [(item["path"], item["attempt"], item["status"]) for item in attempts]
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_one_gateway_error_on_operator_is_retried_and_stays_visible(status: int) -> None:
+    # The sequence of run 52387924212: one 502, then the normal redirect. It
+    # failed the whole gate while each page was requested only once.
+    clock = FakeClock()
+    web = TimedWebHttp(
+        {
+            "anon GET /operator": [response(status), GOOD_REDIRECT],
+            f"anon GET {LOGIN_LANDING}": response(200),
+        },
+        clock,
+    )
+    checks, report = gate.evaluate_gate(
+        config(), http=FakeHttp(live_routes()), worker_driver=FakeWorkerDriver(),
+        correlation_id=CORRELATION_ID, now=NOW, web_http=web,
+        monotonic=clock.monotonic, sleep=clock.sleep,
+    )
+
+    assert report["ok"] is True, report["blockers"]
+    detail = next(c.detail for c in checks if c.name == "auth:web_operator_requires_login")
+    assert detail == "operator status=307 login=status=200 attempts: /operator=2 /login=1"
+    assert tried(report["web_login_attempts"]) == [
+        ("/operator", 1, status), ("/operator", 2, 307), ("/login", 1, 200),
+    ]
+    assert [item["elapsed_seconds"] for item in report["web_login_attempts"]] == [0, 5, 5]
+    for item in report["web_login_attempts"]:
+        assert gate.datetime.fromisoformat(item["at"]).utcoffset().total_seconds() == 0
+    assert "returnTo" not in json.dumps(report)
+
+
+def test_one_gateway_error_on_the_login_page_is_retried() -> None:
+    check, attempts, _ = web_login_run(GOOD_REDIRECT, [response(503), response(200)])
+
+    assert check.ok is True
+    assert check.detail == "operator status=307 login=status=200 attempts: /operator=1 /login=2"
+    assert tried(attempts) == [("/operator", 1, 307), ("/login", 1, 503), ("/login", 2, 200)]
+
+
+def test_an_unretried_login_check_records_its_attempts_and_keeps_its_detail() -> None:
+    check, attempts, _ = web_login_run(GOOD_REDIRECT)
+
+    assert (check.ok, check.detail) == (True, "operator status=307 login=status=200")
+    assert tried(attempts) == [("/operator", 1, 307), ("/login", 1, 200)]
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+@pytest.mark.parametrize("page", ["/operator", "/login"])
+def test_a_persistent_gateway_error_blocks_and_names_the_attempts(page: str, status: int) -> None:
+    if page == "/operator":
+        check, attempts, web = web_login_run(response(status))
+        expected = (
+            f"operator status={status} (expected redirect to /login) attempts: /operator=4"
+        )
+    else:
+        check, attempts, web = web_login_run(GOOD_REDIRECT, response(status))
+        expected = (
+            f"operator status=307 login=status={status} (expected 200)"
+            " attempts: /operator=1 /login=4"
+        )
+
+    assert (check.ok, check.detail) == (False, expected)
+    failing = [item for item in attempts if item["path"] == page]
+    assert [item["attempt"] for item in failing] == [1, 2, 3, 4]
+    assert web.clock.value == 15.0
+
+
+@pytest.mark.parametrize(
+    ("second", "expected"),
+    [
+        pytest.param(response(500), "status=500 (expected redirect to /login)", id="500"),
+        pytest.param(response(403), "status=403 (expected redirect to /login)", id="403"),
+        pytest.param(response(200), "status=200 (expected redirect to /login)", id="200"),
+        pytest.param(
+            response(307, location="https://login.example.net/login?returnTo=%2Foperator"),
+            "status=307 redirect=cross_origin",
+            id="cross-origin",
+        ),
+        pytest.param(
+            response(307, location=f"{WEB_URL}/login?returnTo=%2Fadmin"),
+            "status=307 redirect=wrong_returnTo",
+            id="wrong-returnTo",
+        ),
+        pytest.param(
+            response(307, location=f"{WEB_URL}/signin?returnTo=%2Foperator"),
+            "status=307 redirect=wrong_login_path",
+            id="wrong-path",
+        ),
+    ],
+)
+def test_any_other_second_answer_is_judged_at_once(second: Any, expected: str) -> None:
+    # A third request would find the good redirect; it must never be sent.
+    check, attempts, web = web_login_run([response(502), second, GOOD_REDIRECT])
+
+    assert (check.ok, check.detail) == (False, f"operator {expected} attempts: /operator=2")
+    assert len(attempts) == 2
+    assert web.calls == ["anon GET /operator"] * 2
+
+
+@pytest.mark.parametrize("status", [500, 403, 404, 302])
+def test_any_other_second_login_answer_is_judged_at_once(status: int) -> None:
+    check, attempts, _ = web_login_run(
+        GOOD_REDIRECT, [response(504), response(status), response(200)]
+    )
+
+    assert check.ok is False
+    assert check.detail == (
+        f"operator status=307 login=status={status} (expected 200)"
+        " attempts: /operator=1 /login=2"
+    )
+    assert len(attempts) == 3
+
+
+def test_a_transport_failure_is_never_retried() -> None:
+    lost = response(0, error="URLError for /operator")
+    check, attempts, _ = web_login_run([lost, GOOD_REDIRECT])
+    assert (check.ok, check.detail) == (False, "URLError for /operator")
+    assert [item["transport_failed"] for item in attempts] == [True]
+
+    check, attempts, _ = web_login_run([response(502), lost, GOOD_REDIRECT])
+    assert check.ok is False
+    assert check.detail == "URLError for /operator attempts: /operator=2"
+    assert [item["transport_failed"] for item in attempts] == [False, True]
+
+    lost_login = response(0, error=f"URLError for {LOGIN_LANDING}")
+    check, attempts, _ = web_login_run(GOOD_REDIRECT, [lost_login, response(200)])
+    assert check.ok is False
+    assert check.detail == "operator status=307 login=transport_failed (expected 200)"
+    assert tried(attempts) == [("/operator", 1, 307), ("/login", 1, 0)]
+    assert "returnTo" not in json.dumps(attempts)
+
+
+def test_the_overall_deadline_stops_the_retry_before_the_attempt_limit() -> None:
+    # 18 s answers: tries start at 0, 23 and 46 s; a fourth would start at 69 s.
+    check, attempts, web = web_login_run(response(502), latency=18.0)
+
+    assert check.ok is False
+    assert check.detail == "operator status=502 (expected redirect to /login) attempts: /operator=3"
+    assert [item["elapsed_seconds"] for item in attempts] == [0, 23, 46]
+    assert [remaining for _, remaining in web.sent] == [60, 37, 14]
+
+
+def test_both_pages_share_one_deadline() -> None:
+    # The redirect arrives after 58 s; the login 502 has no room for a retry.
+    check, attempts, web = web_login_run(GOOD_REDIRECT, [response(502), response(200)], latency=58.0)
+    assert check.ok is False
+    assert tried(attempts) == [("/operator", 1, 307), ("/login", 1, 502)]
+    assert web.sent[-1] == (58, 2)
+
+    # No time left at all: the login page is not requested and the gate blocks.
+    check, attempts, _ = web_login_run(GOOD_REDIRECT, latency=60.0)
+    assert check.ok is False
+    assert check.detail == (
+        "operator status=307 login=not_requested_deadline_reached (expected 200)"
+    )
+    assert tried(attempts) == [("/operator", 1, 307)]
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_a_job_enqueue_answered_with_a_gateway_error_is_sent_once(status: int) -> None:
+    http = FakeHttp(live_routes(**{"POST /api/v1/jobs": response(status)}))
+    clock = FakeClock()
+    _, report = gate.evaluate_gate(
+        config(), http=http, worker_driver=FakeWorkerDriver(), correlation_id=CORRELATION_ID,
+        now=NOW, web_http=passing_web_http(), monotonic=clock.monotonic, sleep=clock.sleep,
+    )
+
+    assert report["ok"] is False
+    assert "worker:enqueue" in blocker_names(report)
+    assert http.calls.count("POST /api/v1/jobs") == 1
+    assert {item["path"] for item in report["web_login_attempts"]} == {"/operator", "/login"}
 
 
 # ---------------------------------------------------------------------------
