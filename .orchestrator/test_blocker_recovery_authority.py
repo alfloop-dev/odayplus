@@ -2776,11 +2776,12 @@ def test_the_request_has_the_candidate_and_the_rule_of_its_own_card(board, monke
         for flags in ([wait], [f"--event-id={note['event_id']}", f"--event-version={note['event_version']}"]):
             on_card(status, path, card, ai_status.command_note, "Exact decision", *flags, actor="Orchestrator")
         untouched = deepcopy(next(row for row in status["tasks"] if row["id"] == other))
-        monkeypatch.setattr(supervisor, "resolve_task_progress_head", heads.get)
         if policy:  # Set after the decision, which would not resume a card whose owner it does not permit.
             config["ready_dispatcher"][dispatch_policy.ROLE_PROVIDER_POLICY_KEY] = policy
-        for _ in range(3):
-            tick("writer", "spare")
+        # Undone before the stand-ins of the boundary: `monkeypatch` would put theirs back after them, for every later test.
+        with mock.patch.object(supervisor, "resolve_task_progress_head", heads.get):
+            for _ in range(3):
+                tick("writer", "spare")
     latest = {row["id"]: row for row in json.loads(path.read_text())["tasks"]}
     named = rule_id == card
     assert (latest[card]["owner"], latest[other]) == ("BetaWriter" if named else "AlphaWriter", untouched)
