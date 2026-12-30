@@ -494,16 +494,30 @@ def run_git_network_process(
         return subprocess.CompletedProcess(["git", *args], process.returncode or 0, stdout, stderr)
 
 
-def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.CompletedProcess[str]:
+def run_gh(
+    args: list[str],
+    *,
+    allow_offline: bool = True,
+    deadline: float | None = None,
+) -> subprocess.CompletedProcess[str]:
     gh_binary = resolve_gh_binary()
     if not gh_binary:
         raise GitHubBusError("GitHub CLI `gh` is not installed.")
-    timeout_seconds = 8.0
+    configured_timeout = 8.0
     try:
         cfg = load_config()
-        timeout_seconds = float((cfg.get("github_bus", {}) or {}).get("command_timeout_seconds", 8))
+        configured_timeout = float((cfg.get("github_bus", {}) or {}).get("command_timeout_seconds", 8))
     except Exception:
-        timeout_seconds = 8.0
+        configured_timeout = 8.0
+    timeout_seconds = configured_timeout
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            message = f"GitHub CLI timed out after 0s while running: gh {' '.join(args)}"
+            if allow_offline:
+                raise GitHubBusOffline(message)
+            raise GitHubBusError(message)
+        timeout_seconds = min(configured_timeout, remaining) if configured_timeout > 0 else remaining
     try:
         proc = run_gh_process(args, timeout_seconds=timeout_seconds, gh_binary=gh_binary)
     except subprocess.TimeoutExpired as exc:

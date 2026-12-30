@@ -1855,6 +1855,19 @@ class WorktreeLeasePublicationMergeTests(unittest.TestCase):
         reloaded = runtime_state.load_runtime_state(self.config)
         self.assertNotIn(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, reloaded["worker_worktrees"]["leases"]["T-1"])
 
+    def test_replaced_registration_identity_does_not_inherit_observation(self) -> None:
+        reg_old = {"admin": "/repo/.git/worktrees/t1", "device": 1, "inode": 100, "checkout_inode": 200}
+        reg_new = {"admin": "/repo/.git/worktrees/t1", "device": 1, "inode": 101, "checkout_inode": 201}
+        old = self._lease(**{runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD: reg_old})
+        new = self._lease(**{runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD: reg_new})
+        self._write(lambda leases: leases.update({"T-1": self._seen(old)}))
+        state = runtime_state.load_runtime_state(self.config)
+        state["worker_worktrees"]["leases"]["T-1"] = deepcopy(new)
+        runtime_state.save_runtime_state(self.config, state)
+        saved = self._saved()["T-1"]
+        self.assertEqual(saved[runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD], reg_new)
+        self.assertNotIn(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, saved)
+
     def test_malformed_leases_do_not_stop_a_save(self) -> None:
         for disk, mem in ((["x"], {}), ({"T-1": "x"}, {"T-1": self._lease()}), ({}, None)):
             with self.subTest(disk=disk, mem=mem):

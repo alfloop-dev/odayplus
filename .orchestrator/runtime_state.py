@@ -147,6 +147,10 @@ REMOTE_BRANCH_OBSERVED_FIELD = "remote_branch_observed_at"
 #: same-second, identical-field replacement never inherits an earlier observation.
 LEASE_ALLOCATION_ID_FIELD = "lease_allocation_id"
 
+#: Native checkout/registration filesystem identity from `_proven_registration`
+#: so a same-path, same-branch, same-base recreation cannot inherit an old lease.
+LEASE_REGISTRATION_IDENTITY_FIELD = "worktree_registration_identity"
+
 _EVENT_ID_TS_RE = re.compile(r"^evt-(\d{8}T\d{6}Z)-[0-9a-fA-F]{8}$")
 
 

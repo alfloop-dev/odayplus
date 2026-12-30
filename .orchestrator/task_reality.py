@@ -243,14 +243,19 @@ def task_reality_findings(
                 }
             )
         else:
+            pr_suffix = (
+                "its PR status could not be verified"
+                if pull_request is _UNSET
+                else "no open PR names a replacement"
+            )
             findings.append(
                 {
                     "kind": "branch_missing",
                     "repairable": False,
                     "field": "branch",
                     "detail": (
-                        f"recorded branch `{branch}` does not exist on the remote and no open "
-                        "PR names a replacement; an owner must point the task at real work"
+                        f"recorded branch `{branch}` does not exist on the remote and "
+                        f"{pr_suffix}; an owner must point the task at real work"
                     ),
                 }
             )

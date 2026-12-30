@@ -2626,7 +2626,7 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(review_present, review_before)
         self.assertEqual(repairable, repairable_after_first)
 
-    def test_reconcile_skips_historical_done_cards_and_leaves_timed_out_pr_cards_alone(self) -> None:
+    def test_reconcile_skips_historical_done_cards_and_keeps_branch_facts_on_unknown_pr(self) -> None:
         config, _ = self._local_repo_config()
         done_task = _task(id="T-DONE-PR", status="done", branch="task/T-DONE-PR", pr_number=501)
         active_pr_a = _task(
@@ -2637,11 +2637,18 @@ class DriverTests(unittest.TestCase):
             next="Keep PR A note",
         )
         active_pr_b = _task(
-            id="T-SLOW-PR-B",
+            id="T-HEALTHY-PR-B",
             status="in_progress",
-            branch="task/T-SLOW-PR-B",
+            branch="task/T-HEALTHY-PR-B",
             pr_number=602,
             next="Keep PR B note",
+        )
+        active_pr_live = _task(
+            id="T-LIVE-PR-C",
+            status="in_progress",
+            branch="dev",
+            pr_number=603,
+            next="Keep live PR C note",
         )
         no_pr_missing = _todo_task(
             id="T-NO-PR-MISS",
@@ -2649,31 +2656,78 @@ class DriverTests(unittest.TestCase):
             branch="task/T-NO-PR-MISS",
             next="Old note",
         )
-        status = {"tasks": [done_task, active_pr_a, active_pr_b, no_pr_missing]}
-        queried_prs: list[int] = []
+        status = {"tasks": [done_task, active_pr_a, active_pr_b, active_pr_live, no_pr_missing]}
+        state: dict = {}
+        queried_rounds: list[list[int]] = []
+        current_round: list[int] = []
 
-        def fake_timeout_pr(pr_number: int, _repo: str):
-            queried_prs.append(pr_number)
-            self.dispatch_engine._mark_pr_record_timed_out()
-            return None
+        def fake_pr(pr_number: int, _repo: str):
+            current_round.append(pr_number)
+            if pr_number == 601:
+                self.dispatch_engine._mark_pr_record_timed_out()
+                return None
+            if pr_number == 602:
+                return _pr(number=602, state="CLOSED", merged=False, headRefName="task/T-HEALTHY-PR-B")
+            return _pr(number=pr_number, state="OPEN", headRefName="dev")
 
+        # Round 1: slow PR 601 times out first; PR 602's vanished delivered branch
+        # is still reported with "its PR status could not be verified", and the
+        # existing-branch PR card stays untouched.
+        sv = self.dispatch_engine._supervisor_module()
+        current_round = []
         with mock.patch.object(
-            self.dispatch_engine, "_remote_branch_names", return_value=set()
+            self.dispatch_engine, "_remote_branch_names", return_value={"dev"}
         ), mock.patch.object(
-            self.dispatch_engine, "_pull_request_record", side_effect=fake_timeout_pr
+            self.dispatch_engine, "_pull_request_record", side_effect=fake_pr
+        ), mock.patch.object(
+            sv, "write_activity_log"
         ), mock.patch.object(
             self.dispatch_engine, "write_activity_log", create=True
         ), mock.patch.object(
             self.dispatch_engine, "commit_canonical_task_transition"
         ):
-            changed = self.dispatch_engine.reconcile_task_reality(config, status)
+            changed1 = self.dispatch_engine.reconcile_task_reality(config, status, state)
+        queried_rounds.append(current_round)
 
-        self.assertTrue(changed)
-        self.assertNotIn(501, queried_prs)
-        self.assertEqual(queried_prs, [601, 602])
-        self.assertEqual(active_pr_a["next"], "Keep PR A note")
-        self.assertEqual(active_pr_b["next"], "Keep PR B note")
+        self.assertTrue(changed1)
+        self.assertNotIn(501, queried_rounds[0])
+        self.assertEqual(queried_rounds[0][0], 601)
+        self.assertEqual(state.get("task_reality_pr_cursor"), "T-HEALTHY-PR-B")
+        self.assertIn("does not exist on the remote", active_pr_a["next"])
+        self.assertIn("its PR status could not be verified", active_pr_a["next"])
+        self.assertNotIn("no open PR names a replacement", active_pr_a["next"])
+        self.assertEqual(active_pr_live["next"], "Keep live PR C note")
         self.assertIn("does not exist on the remote", no_pr_missing["next"])
+
+        # Round 2: cursor rotates directly to T-HEALTHY-PR-B (602) before slow 601.
+        current_round = []
+        active_pr_b["next"] = "Keep PR B note"
+        with mock.patch.object(
+            self.dispatch_engine, "_remote_branch_names", return_value={"dev"}
+        ), mock.patch.object(
+            self.dispatch_engine, "_pull_request_record", side_effect=fake_pr
+        ), mock.patch.object(
+            sv, "write_activity_log"
+        ), mock.patch.object(
+            self.dispatch_engine, "write_activity_log", create=True
+        ), mock.patch.object(
+            self.dispatch_engine, "commit_canonical_task_transition"
+        ):
+            changed2 = self.dispatch_engine.reconcile_task_reality(config, status, state)
+        queried_rounds.append(current_round)
+
+        self.assertTrue(changed2)
+        self.assertEqual(queried_rounds[1][0], 602)
+        self.assertIn("closed without merging", active_pr_b["next"])
+
+        # Direct task_reality_findings check for omitted pull_request (_UNSET).
+        findings_unset = task_reality.task_reality_findings(
+            _task(id="T-UNSET", status="in_progress", branch="task/T-UNSET", pr_number=700),
+            branch_exists=False,
+        )
+        self.assertEqual([f["kind"] for f in findings_unset], ["branch_missing"])
+        self.assertIn("its PR status could not be verified", findings_unset[0]["detail"])
+        self.assertNotIn("no open PR", findings_unset[0]["detail"])
 
 
 if __name__ == "__main__":

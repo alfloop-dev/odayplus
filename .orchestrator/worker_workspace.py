@@ -30,6 +30,7 @@ import verification_evidence
 from runtime_state import (
     ACTIVE_WORKER_STATUSES,
     LEASE_ALLOCATION_ID_FIELD,
+    LEASE_REGISTRATION_IDENTITY_FIELD,
     active_worker_statuses,
     queue_event_moved_from_worker,
     worker_queue_record,
@@ -399,76 +400,8 @@ def _remaining_timeout(deadline: float | None) -> float | None:
     return deadline - time.monotonic()
 
 
-_BASE_WC_GIT_METADATA = _git_metadata
-_BOUNDED_GIT_METADATA_LOCAL = threading.local()
-_BOUNDED_GIT_METADATA_LOCK = threading.RLock()
-_BOUNDED_GIT_METADATA_DEPTH = 0
-_BOUNDED_GIT_METADATA_ORIGINAL: Any = _BASE_WC_GIT_METADATA
-
-
-def _active_git_metadata_deadline() -> float | None:
-    stack = getattr(_BOUNDED_GIT_METADATA_LOCAL, "stack", None)
-    if not stack:
-        return None
-    return stack[-1][0]
-
-
-def _dispatch_bounded_git_metadata(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes] | None:
-    stack = getattr(_BOUNDED_GIT_METADATA_LOCAL, "stack", None)
-    if not stack:
-        return _BOUNDED_GIT_METADATA_ORIGINAL(cwd, *args)
-    deadline, env, wrapped = stack[-1]
-    remaining = _remaining_timeout(deadline)
-    if remaining is not None and remaining <= 0:
-        return None
-    if wrapped is not _BASE_WC_GIT_METADATA:
-        return wrapped(cwd, *args)
-    try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            capture_output=True,
-            check=False,
-            env={**os.environ, **env} if env else None,
-            timeout=remaining,
-        )
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
-
-
-@contextmanager
-def _bounded_git_metadata(
-    *,
-    deadline: float | None = None,
-    env: dict[str, str] | None = None,
-) -> Iterator[None]:
-    """Bound ``worktree_cleanliness._git_metadata`` calls on the current thread."""
-    global _BOUNDED_GIT_METADATA_DEPTH, _BOUNDED_GIT_METADATA_ORIGINAL
-    if deadline is None and env is None:
-        yield
-        return
-    stack = getattr(_BOUNDED_GIT_METADATA_LOCAL, "stack", None)
-    if stack is None:
-        stack = []
-        _BOUNDED_GIT_METADATA_LOCAL.stack = stack
-    with _BOUNDED_GIT_METADATA_LOCK:
-        current = worktree_cleanliness._git_metadata
-        if _BOUNDED_GIT_METADATA_DEPTH == 0:
-            _BOUNDED_GIT_METADATA_ORIGINAL = current
-            worktree_cleanliness._git_metadata = _dispatch_bounded_git_metadata
-        _BOUNDED_GIT_METADATA_DEPTH += 1
-        wrapped = current if current is not _dispatch_bounded_git_metadata else (
-            stack[-1][2] if stack else _BOUNDED_GIT_METADATA_ORIGINAL
-        )
-    stack.append((deadline, env, wrapped))
-    try:
-        yield
-    finally:
-        stack.pop()
-        with _BOUNDED_GIT_METADATA_LOCK:
-            _BOUNDED_GIT_METADATA_DEPTH -= 1
-            if _BOUNDED_GIT_METADATA_DEPTH == 0:
-                worktree_cleanliness._git_metadata = _BOUNDED_GIT_METADATA_ORIGINAL
+_active_git_metadata_deadline = worktree_cleanliness.active_git_metadata_deadline
+_bounded_git_metadata = worktree_cleanliness.bounded_git_metadata
 
 
 def _repository_source_refusal_bounded(
@@ -894,6 +827,16 @@ class _Registration(NamedTuple):
         )
 
 
+def _registration_identity(registration: _Registration) -> dict[str, Any]:
+    """Serializable native checkout/registration identity bound to a lease."""
+    return {
+        "admin": str(registration.admin),
+        "device": registration.device,
+        "inode": registration.inode,
+        "checkout_inode": registration.checkout_inode,
+    }
+
+
 class _LinkProof(NamedTuple):
     """What a directory's link files prove: ``proven`` (with its registration), ``absent``,
     ``foreign`` (provably no checkout of this repository) or ``unknown`` (nothing proven)."""
@@ -935,7 +878,14 @@ def _common_dir(
         return None
 
 
-def _proven_registration(common_dir: Path, checkout: Path, *, protected_paths: tuple[str, ...] = ()) -> _LinkProof:
+def _proven_registration(
+    common_dir: Path,
+    checkout: Path,
+    *,
+    protected_paths: tuple[str, ...] = (),
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
+) -> _LinkProof:
     """The registration ``checkout``'s own link files prove, before Git or anything else reads through them.
 
     The link file must first pass the rule every seed obeys
@@ -985,11 +935,14 @@ def _proven_registration(common_dir: Path, checkout: Path, *, protected_paths: t
         admin_path = git_link_target(checkout.resolve(), content)
     except (OSError, RuntimeError, ValueError) as error:
         return _LinkProof("unknown", f"{link} cannot be read as a Git link: {type(error).__name__}")
+    if deadline is not None and time.monotonic() >= deadline:
+        return _LinkProof("unknown", "deadline_exceeded")
     registrations = common_dir / "worktrees"
     try:
         if admin_path.parent.resolve() != registrations.resolve():
             return _LinkProof("foreign", f"{link} leads into another repository")
-        unsafe_source = git_metadata_source_refusal(checkout, protected_paths=protected_paths)
+        with _bounded_git_metadata(deadline=deadline, env=env):
+            unsafe_source = git_metadata_source_refusal(checkout, protected_paths=protected_paths)
         if unsafe_source:
             return _LinkProof("unknown", unsafe_source)
         parent = os.open(registrations, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -5518,6 +5471,17 @@ def _lease_worker_workspace(
     # inside a repository that has no `scripts/` at all.
     fleet_root = config_path(config, "status_file").parents[0]
     allocation_id = f"wlease-{secrets.token_hex(16)}"
+    common_dir = _common_dir(repo_root)
+    registration_proof = (
+        _proven_registration(common_dir, worktree_path, protected_paths=protected_paths)
+        if common_dir is not None
+        else _LinkProof("unknown")
+    )
+    registration_identity = (
+        _registration_identity(registration_proof.registration)
+        if registration_proof.registration is not None
+        else None
+    )
     request.metadata.update(
         {
             "workspace_mode": "isolated_worktree",
@@ -5531,6 +5495,8 @@ def _lease_worker_workspace(
             LEASE_ALLOCATION_ID_FIELD: allocation_id,
         }
     )
+    if registration_identity is not None:
+        request.metadata[LEASE_REGISTRATION_IDENTITY_FIELD] = dict(registration_identity)
     if protected_paths:
         request.metadata["protected_paths"] = list(protected_paths)
     materialized_context_files = materialize_worker_context_files(config, request, worktree_path)
@@ -5563,6 +5529,8 @@ def _lease_worker_workspace(
         "materialized_source_manifest": request.metadata.get("materialized_source_manifest", []),
         "source_manifest": request.metadata.get("source_manifest", []),
     }
+    if registration_identity is not None:
+        leases[workspace_task_id][LEASE_REGISTRATION_IDENTITY_FIELD] = dict(registration_identity)
     if protected_paths:
         leases[workspace_task_id]["protected_paths"] = list(protected_paths)
     if frozen_base is not None:
