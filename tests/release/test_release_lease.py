@@ -505,6 +505,40 @@ def test_revoke_compares_complete_observation_at_native_write_boundary(
         assert len(locks) == 2
 
 
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32", "utf-8-sig"])
+@pytest.mark.parametrize("transition", ["consume", "revoke"])
+def test_local_transition_preserves_non_utf8_replacement_under_lock(
+    keys, store, monkeypatch, encoding, transition,
+) -> None:
+    from delivery_toolchain.release import release_lease as native
+
+    lease = issued(keys[0], store)
+    expected = store.get(lease["lease_id"])
+    path = store._path(lease["lease_id"])
+    replacement = json.dumps(expected).encode(encoding)
+    flock = native.fcntl.flock
+    locks = []
+
+    def lock(fd, operation):
+        result = flock(fd, operation)
+        if operation == native.fcntl.LOCK_EX and not locks:
+            path.write_bytes(replacement)
+            locks.append(True)
+        return result
+
+    monkeypatch.setattr(native.fcntl, "flock", lock)
+    for _ in range(2):
+        with pytest.raises(LeaseStateError, match="unreadable"):
+            if transition == "revoke":
+                store.revoke(lease, reason="test-only", expected_record=expected)
+            else:
+                store.consume(lease, consumed_by="test-only")
+        assert path.read_bytes() == replacement
+        with pytest.raises(LeaseStateError, match="unreadable"):
+            store.get(lease["lease_id"])
+    assert locks == [True]
+
+
 def test_revoke_preserves_a_gcs_write_after_the_observed_generation(keys, gcs_store, monkeypatch) -> None:
     store, records, Blob = gcs_store
     lease = issued(keys[0], store)
