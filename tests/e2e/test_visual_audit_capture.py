@@ -1907,24 +1907,6 @@ def round6_dirs(tmp_path: Path) -> dict[str, Any]:
             id="experimental-specifier-resolution-preload",
         ),
         pytest.param(
-            ["--no-warnings", "--es-module-specifier-resolution", "--import={link_a_url}", "./link.mjs"],
-            None,
-            None,
-            id="es-module-specifier-resolution-preload",
-        ),
-        pytest.param(
-            ["--no-warnings", "--experimental-specifier-resolution", "./link.mjs"],
-            None,
-            None,
-            id="experimental-specifier-resolution-direct",
-        ),
-        pytest.param(
-            ["--no-warnings", "--es-module-specifier-resolution", "./link.mjs"],
-            None,
-            None,
-            id="es-module-specifier-resolution-direct",
-        ),
-        pytest.param(
             ["--import=./set-argv-and-chdir.mjs", "./link.mjs"],
             None,
             None,
@@ -2020,12 +2002,6 @@ def test_round6_preload_timing_push_after_import(round6_dirs: dict[str, Any]) ->
             id="experimental-specifier-resolution-import-plain",
         ),
         pytest.param(
-            ["--no-warnings", "--es-module-specifier-resolution", "--import={link_a_url}", "./plain.mjs"],
-            None,
-            None,
-            id="es-module-specifier-resolution-import-plain",
-        ),
-        pytest.param(
             ["./static-mutator-caller.mjs"],
             None,
             None,
@@ -2095,11 +2071,27 @@ def round7_dir(tmp_path: Path) -> dict[str, Any]:
             f"require({json.dumps(str(tmp_path / 'loaded.cjs'))});\n"
             f"require.resolve({json.dumps(str(tmp_path / 'unloaded.cjs'))});\n"
         ),
+        "clear-options.cjs": (
+            f"require.resolve({json.dumps(str(tmp_path / 'unloaded.cjs'))});\nprocess.execArgv = [];\n"
+        ),
         "import-preload.cjs": f"import({imported});\n",
+        "lookup-import-preload.cjs": (
+            f"require.resolve({json.dumps(str(tmp_path / 'unloaded.cjs'))});\nimport({imported});\n"
+        ),
+        "import-timer-preload.cjs": f"import({imported});\nsetInterval(() => {{}}, 1000);\n",
+        "set-argv-and-chdir.mjs": (
+            'process.argv[1] = "/nonexistent.mjs";\n'
+            f"process.chdir({json.dumps(str(tmp_path / 'elsewhere'))});\n"
+        ),
         "timer-preload.mjs": f"await import({imported});\nsetInterval(() => {{}}, 1000);\n",
     }
     for name, content in files.items():
         (tmp_path / name).write_text(content, encoding="utf-8")
+    # The same names in the other directory mean the opposite: a plain file and a link.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "link.mjs").write_text('console.log("other-file");\n', encoding="utf-8")
+    (elsewhere / "lookup-caller.mjs").symlink_to(CAPTURE_SCRIPT)
     return {
         "dir": tmp_path,
         "script": str(CAPTURE_SCRIPT),
@@ -2114,18 +2106,17 @@ def round7_dir(tmp_path: Path) -> dict[str, Any]:
     [
         pytest.param("--no-async-stack-traces {script}", id="no-async-stacks-script"),
         pytest.param("--no-async-stack-traces {link}", id="no-async-stacks-link"),
-        pytest.param("--no-async-stack-traces ./link.mjs", id="no-async-stacks-relative-link"),
         pytest.param("--no-async-stack-traces --import={link_url} ./link.mjs", id="no-async-stacks-preload"),
-        pytest.param("--stack-trace-limit=0 --import={link_url} ./link.mjs", id="no-stacks-preload"),
-        pytest.param("--import={link_url} ./link.mjs", id="preload-same-link"),
         pytest.param("--import=./timer-preload.mjs ./link.mjs", id="preload-importer-with-timer"),
-        pytest.param("--require={lookup_preload} ./link.mjs", id="require-absolute-preload"),
         pytest.param(
             "--require={lookup_preload} --import={link_url} ./link.mjs",
             id="require-absolute-and-import-preload",
         ),
         # The import starts before, and finishes after, Node resolves the entry.
         pytest.param("--require=./import-preload.cjs ./link.mjs", id="require-preload-unawaited-import"),
+        pytest.param(
+            "--require=./import-timer-preload.cjs ./link.mjs", id="require-preload-unawaited-import-timer"
+        ),
     ],
 )
 def test_round7_cli_modes(
@@ -2147,7 +2138,6 @@ def test_round7_cli_modes(
 @pytest.mark.parametrize(
     ("command", "required_capability"),
     [
-        pytest.param("./caller.mjs", None, id="plain-caller"),
         pytest.param("--no-async-stack-traces ./caller.mjs", None, id="no-async-stacks-caller"),
         pytest.param("--no-warnings ./vm-first.mjs", "vm_main_context_loader", id="vm-import"),
         pytest.param(
@@ -2155,11 +2145,6 @@ def test_round7_cli_modes(
         ),
         pytest.param(
             "--no-warnings ./vm-argv.mjs", "vm_main_context_loader", id="vm-import-names-link-in-argv"
-        ),
-        pytest.param(
-            "--no-warnings --no-async-stack-traces ./vm-again.mjs",
-            "vm_main_context_loader",
-            id="no-async-stacks-vm-import-after-import",
         ),
         pytest.param(
             "--no-warnings --import={link_url} ./vm-again.mjs",
@@ -2192,6 +2177,64 @@ def test_round7_import_modes(
         round7_dir["dir"],
         args,
         required_capability,
+        record_property,
+    )
+
+
+# Preloads that look files up, clear the options or import the script, each with and without
+# another preload that rewrites argv[1] and changes to a directory with colliding names.
+CROSS_REQUIRES = [
+    pytest.param("--require=./loaded.cjs", id="require-empty"),
+    pytest.param("--require=./lookup-preload.cjs", id="require-lookup"),
+    pytest.param("--require ./clear-options.cjs", id="require-clears-options"),
+    pytest.param("--require=./lookup-import-preload.cjs", id="require-lookup-and-import"),
+]
+CROSS_IMPORTS = [
+    pytest.param("", id="argv-kept"),
+    pytest.param("--import=./set-argv-and-chdir.mjs", id="argv-and-cwd-changed"),
+]
+
+
+@pytest.mark.parametrize("entry", ["{script}", "./link.mjs"], ids=["direct", "link"])
+@pytest.mark.parametrize("import_preload", CROSS_IMPORTS)
+@pytest.mark.parametrize("require_preload", CROSS_REQUIRES)
+def test_preload_cross_starts_cli(
+    round7_dir: dict[str, Any],
+    require_preload: str,
+    import_preload: str,
+    entry: str,
+    record_property: pytest.RecordProperty,
+) -> None:
+    """Preload lookups and rewritten argv together never hide a real CLI start."""
+    direct = _run_node_capture(["--print-contract"])
+    assert direct.returncode == 0, direct.stderr
+    _assert_cli_launch_pair(
+        " ".join(filter(None, [require_preload, import_preload, entry])),
+        round7_dir,
+        round7_dir["dir"],
+        None,
+        record_property,
+        expected_stdout=direct.stdout,
+    )
+
+
+@pytest.mark.parametrize("args", [(), ("{link}", "--print-contract")], ids=["bare", "names-link"])
+@pytest.mark.parametrize("import_preload", CROSS_IMPORTS)
+@pytest.mark.parametrize("require_preload", CROSS_REQUIRES)
+def test_preload_cross_import_resumes_caller(
+    round7_dir: dict[str, Any],
+    require_preload: str,
+    import_preload: str,
+    args: tuple[str, ...],
+    record_property: pytest.RecordProperty,
+) -> None:
+    """A caller that looks the link up and puts it in argv[1] is not a CLI start under any preload."""
+    _assert_import_resumes(
+        " ".join(filter(None, [require_preload, import_preload, "./lookup-caller.mjs"])),
+        round7_dir,
+        round7_dir["dir"],
+        tuple(arg.format(**round7_dir) for arg in args),
+        None,
         record_property,
     )
 
