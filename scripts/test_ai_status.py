@@ -6036,6 +6036,10 @@ class AssignmentAuditReaderTests(unittest.TestCase):
                 self.assertEqual(self.log_file.read_bytes(), payload)
 
 
+    @staticmethod
+    def _stored_line(entry: dict[str, Any], append_id: str) -> bytes:
+        return json.dumps({**entry, "append_id": append_id}, ensure_ascii=False).encode("utf-8") + b"\n"
+
     def _shared_append_writers(self) -> tuple[tuple[str, Any, Any], ...]:
         common = ai_status.orchestrator_common
         cfg = {"paths": {"activity_log": str(self.log_file)}}
@@ -6056,10 +6060,11 @@ class AssignmentAuditReaderTests(unittest.TestCase):
         with (
             mock.patch.object(ai_status.orchestrator_common, "ROOT", self.log_file.parent),
             mock.patch.object(ai_status.orchestrator_common, "utc_now", return_value="2026-12-29T10:00:00Z"),
+            mock.patch.object(ai_status.orchestrator_common.uuid, "uuid4", return_value=mock.Mock(hex="a" * 32)),
         ):
             for writer_name, writer, shape in self._shared_append_writers():
                 shaped = [shape(entry) for entry in added]
-                new_lines = [json.dumps(e, ensure_ascii=False).encode("utf-8") + b"\n" for e in shaped]
+                new_lines = [self._stored_line(e, "a" * 32) for e in shaped]
                 for label, existing, separator, rows in (
                     ("missing", None, b"", []),
                     ("empty", b"", b"", []),
@@ -6087,6 +6092,7 @@ class AssignmentAuditReaderTests(unittest.TestCase):
         with (
             mock.patch.object(ai_status.orchestrator_common, "ROOT", self.log_file.parent),
             mock.patch.object(ai_status.orchestrator_common, "utc_now", return_value="2026-12-29T10:00:00Z"),
+            mock.patch.object(ai_status.orchestrator_common.uuid, "uuid4", return_value=mock.Mock(hex="a" * 32)),
         ):
             for writer_name, writer, shape in self._shared_append_writers():
                 shaped = shape(added)
@@ -6101,7 +6107,7 @@ class AssignmentAuditReaderTests(unittest.TestCase):
                         writer(added)
                         self.assertEqual(
                             self.log_file.read_bytes(),
-                            prefix + tail + b"\n" + json.dumps(shaped, ensure_ascii=False).encode("utf-8") + b"\n",
+                            prefix + tail + b"\n" + self._stored_line(shaped, "a" * 32),
                         )
                         with self.assertRaisesRegex(ValueError, pattern):
                             ai_status.load_logs(strict=True)
