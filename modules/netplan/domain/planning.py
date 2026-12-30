@@ -1425,17 +1425,14 @@ def apply_lease_admissibility_to_options(
                                 else None
                             )
                             source_label = active_site or entity_id
-                            move_pair_id = (
-                                f"{source_label} -> {dest_site_id}"
-                                if dest_site_id
-                                else f"{source_label} -> unassigned-destination"
-                            )
+                            dest_label = dest_site_id or "unassigned-destination"
                             lease_eval = resolved_checker.evaluate_move(
                                 active_store_lease,
                                 dest_lease,
                                 evaluation_date=opt_eval_date,
                                 horizon_end=opt_horizon_end,
-                                entity_id=move_pair_id,
+                                source_entity_id=source_label,
+                                destination_entity_id=dest_label,
                                 base_move_cost=opt.budget_cost,
                                 max_overlap_days=max_overlap_days,
                             )

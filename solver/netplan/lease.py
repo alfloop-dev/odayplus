@@ -1053,6 +1053,8 @@ class LeaseAdmissibilityChecker:
         evaluation_date: date,
         horizon_end: date,
         entity_id: str | None = None,
+        source_entity_id: str | None = None,
+        destination_entity_id: str | None = None,
         base_move_cost: float = 0.0,
         max_overlap_days: int | None = None,
     ) -> LeaseAdmissibilityResult:
@@ -1060,19 +1062,70 @@ class LeaseAdmissibilityChecker:
         overlap_cap = (
             self.max_overlap_days if max_overlap_days is None else max_overlap_days
         )
-        if entity_id is not None:
-            if " -> " not in entity_id:
-                raise ValueError(
-                    f"MOVE entity_id must have '<source> -> <dest>' format, got {entity_id!r}"
-                )
-            expected_source, expected_dest = (
-                part.strip() for part in entity_id.split(" -> ", 1)
-            )
-            if source is not None and expected_source != source.store_id.strip():
+        if source_entity_id is not None or destination_entity_id is not None:
+            expected_source: str | None = None
+            expected_dest: str | None = None
+            if source_entity_id is not None:
+                expected_source = source_entity_id.strip()
+                if not expected_source:
+                    raise ValueError("MOVE source_entity_id must be a non-empty string")
+            if destination_entity_id is not None:
+                expected_dest = destination_entity_id.strip()
+                if not expected_dest:
+                    raise ValueError(
+                        "MOVE destination_entity_id must be a non-empty string"
+                    )
+            if entity_id is not None:
+                trimmed_entity_id = entity_id.strip()
+                if " -> " not in trimmed_entity_id:
+                    raise ValueError(
+                        f"MOVE entity_id must have '<source> -> <dest>' format, got {entity_id!r}"
+                    )
+                if expected_source is not None and expected_dest is not None:
+                    expected_pair = f"{expected_source} -> {expected_dest}"
+                    if trimmed_entity_id != expected_pair:
+                        raise ValueError(
+                            f"MOVE entity_id {entity_id!r} does not match expected "
+                            f"endpoints {expected_pair!r}"
+                        )
+                elif expected_source is not None:
+                    prefix = f"{expected_source} -> "
+                    if not trimmed_entity_id.startswith(prefix):
+                        raise ValueError(
+                            f"MOVE entity_id {entity_id!r} does not start with "
+                            f"expected source {expected_source!r}"
+                        )
+                    expected_dest = trimmed_entity_id[len(prefix) :].strip()
+                    if not expected_dest:
+                        raise ValueError(
+                            f"MOVE entity_id must have '<source> -> <dest>' format, got {entity_id!r}"
+                        )
+                else:
+                    assert expected_dest is not None
+                    suffix = f" -> {expected_dest}"
+                    if not trimmed_entity_id.endswith(suffix):
+                        raise ValueError(
+                            f"MOVE entity_id {entity_id!r} does not end with "
+                            f"expected destination {expected_dest!r}"
+                        )
+                    expected_source = trimmed_entity_id[: -len(suffix)].strip()
+                    if not expected_source:
+                        raise ValueError(
+                            f"MOVE entity_id must have '<source> -> <dest>' format, got {entity_id!r}"
+                        )
+            if (
+                source is not None
+                and expected_source is not None
+                and expected_source != source.store_id.strip()
+            ):
                 raise ValueError(
                     f"MOVE source store lease store_id {source.store_id!r} does not match expected source {expected_source!r}"
                 )
-            if dest is not None and expected_dest != dest.candidate_site_id.strip():
+            if (
+                dest is not None
+                and expected_dest is not None
+                and expected_dest != dest.candidate_site_id.strip()
+            ):
                 raise ValueError(
                     f"MOVE destination candidate lease candidate_site_id {dest.candidate_site_id!r} does not match expected destination {expected_dest!r}"
                 )
@@ -1087,6 +1140,66 @@ class LeaseAdmissibilityChecker:
                 else (expected_dest or "missing-dest")
             )
             pair_id = f"{source_label} -> {dest_label}"
+        elif entity_id is not None:
+            trimmed_entity_id = entity_id.strip()
+            if " -> " not in trimmed_entity_id:
+                raise ValueError(
+                    f"MOVE entity_id must have '<source> -> <dest>' format, got {entity_id!r}"
+                )
+            if trimmed_entity_id.count(" -> ") == 1:
+                expected_source, expected_dest = (
+                    part.strip() for part in trimmed_entity_id.split(" -> ", 1)
+                )
+                if source is not None and expected_source != source.store_id.strip():
+                    raise ValueError(
+                        f"MOVE source store lease store_id {source.store_id!r} does not match expected source {expected_source!r}"
+                    )
+                if (
+                    dest is not None
+                    and expected_dest != dest.candidate_site_id.strip()
+                ):
+                    raise ValueError(
+                        f"MOVE destination candidate lease candidate_site_id {dest.candidate_site_id!r} does not match expected destination {expected_dest!r}"
+                    )
+                source_label = (
+                    source.store_id
+                    if source is not None
+                    else (expected_source or "missing-source")
+                )
+                dest_label = (
+                    dest.candidate_site_id
+                    if dest is not None
+                    else (expected_dest or "missing-dest")
+                )
+                pair_id = f"{source_label} -> {dest_label}"
+            elif source is not None and dest is not None:
+                source_id = source.store_id.strip()
+                dest_id = dest.candidate_site_id.strip()
+                concrete_pair = f"{source_id} -> {dest_id}"
+                matches_source = trimmed_entity_id.startswith(f"{source_id} -> ")
+                matches_dest = trimmed_entity_id.endswith(f" -> {dest_id}")
+                if trimmed_entity_id == concrete_pair:
+                    pair_id = f"{source.store_id} -> {dest.candidate_site_id}"
+                elif matches_source and not matches_dest:
+                    expected_dest = trimmed_entity_id[len(source_id) + 4 :].strip()
+                    raise ValueError(
+                        f"MOVE destination candidate lease candidate_site_id {dest.candidate_site_id!r} does not match expected destination {expected_dest!r}"
+                    )
+                elif matches_dest and not matches_source:
+                    expected_source = trimmed_entity_id[: -(len(dest_id) + 4)].strip()
+                    raise ValueError(
+                        f"MOVE source store lease store_id {source.store_id!r} does not match expected source {expected_source!r}"
+                    )
+                else:
+                    raise ValueError(
+                        f"MOVE leases ({source.store_id!r}, {dest.candidate_site_id!r}) "
+                        f"do not match expected entity_id {entity_id!r}"
+                    )
+            else:
+                raise ValueError(
+                    f"MOVE entity_id {entity_id!r} contains multiple ' -> ' delimiters; "
+                    "pass source_entity_id and destination_entity_id explicitly"
+                )
         else:
             pair_id = (
                 f"{source.store_id if source is not None else 'missing-source'}"

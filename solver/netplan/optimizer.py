@@ -275,7 +275,7 @@ def _option_is_lease_admissible(
         if not _occupied_destination_site_id(option) or _lease_source_site_id(option) is None:
             return False
     elif not _is_candidate_defer_option(option):
-        if not result.entity_id.strip() or " -> " in result.entity_id:
+        if _lease_source_site_id(option) is None:
             return False
     return True
 

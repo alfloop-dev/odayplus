@@ -37,6 +37,7 @@ from modules.netplan.domain.planning import (
     _is_candidate_option,
     _strip_lease_from_options,
     _validate_evaluation_date,
+    _validate_stored_option_domain,
     apply_lease_admissibility_to_options,
     build_outcome_record,
     build_scenario_options,
@@ -1178,6 +1179,7 @@ class NetPlanService:
         scenario = self.repository.get_scenario(scenario_id)
         if scenario is None:
             raise NetPlanNotFoundError(f"scenario {scenario_id} not found")
+        _validate_stored_option_domain(scenario.options_by_entity)
         return scenario
 
     def _require_solve(self, scenario_id: str) -> ScenarioSolveRecord:
