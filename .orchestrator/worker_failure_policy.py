@@ -3410,7 +3410,7 @@ def persist_task_reassignment(
         for blocker in status.get("blockers", []) or []:
             if not isinstance(blocker, dict):
                 return False
-            if str(blocker.get("task_id") or "").strip() != task_id:
+            if blocker.get("task_id") != task_id:
                 continue
             if str(blocker.get("status") or "").strip().lower() == "resolved":
                 continue
@@ -3461,7 +3461,7 @@ def persist_task_reassignment(
         for blocker in status.get("blockers", []) or []:
             if not isinstance(blocker, dict):
                 continue
-            if str(blocker.get("task_id") or "").strip() != task_id:
+            if blocker.get("task_id") != task_id:
                 continue
             if str(blocker.get("status") or "").strip().lower() == "resolved":
                 continue
@@ -3721,7 +3721,7 @@ def _task_active_board_obligations(
         return False, False
     schema = config.get("schema", {}) or {}
     task_id_field = str(schema.get("task_id_field") or "id")
-    task_id = str(task.get(task_id_field) or task.get("id") or "").strip()
+    task_id = str(task.get(task_id_field) or task.get("id") or "")
     if not task_id:
         return False, False
     board = _board_snapshot_for_task_gates(config, task=task, status=status)
@@ -3731,7 +3731,7 @@ def _task_active_board_obligations(
         return False, False
     known_worker_names = {item.casefold() for item in known_agent_display_names(config)}
     has_open_blocker = any(
-        str(blocker.get("task_id") or "").strip() == task_id
+        blocker.get("task_id") == task_id
         and not (
             ignore_orchestrator_event_ref is not None
             and not str(blocker.get("kind") or "").strip()
@@ -3756,7 +3756,7 @@ def _task_active_board_obligations(
         else []
     )
     has_pending_independent_handoff = any(
-        str(handoff.get("task_id") or "").strip() == task_id
+        handoff.get("task_id") == task_id
         and handoff not in designated_review_handoffs
         and not runtime_ai_status._handoff_is_review_finalize_handoff(task, handoff)
         and str(handoff.get("status") or "").strip().lower()

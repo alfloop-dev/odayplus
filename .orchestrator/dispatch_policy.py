@@ -8,7 +8,7 @@ from typing import Any, NamedTuple
 
 from common import normalize_agent_id
 from multi_repo_registry import resolve_repository, resolve_task_repository
-from provider_runtime import provider_config, provider_config_entry
+from provider_runtime import provider_config, provider_config_entry, provider_key
 
 REASON_REVIEW_READY = "review_ready_dispatch"
 REASON_OWNED_FINALIZE = "owned_finalize_dispatch"
@@ -757,25 +757,61 @@ def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) ->
 
     The board keeps only the name, so a name that moved to another agent, account
     pool or provider leaves the card, and with it every board check, unchanged.
+    What the request will carry is compared, by the rules that build it. Each
+    dispatch reason is queued with a provider and a pool, so without them
+    nothing shows that the name still means what it did.
     """
     agent_id = normalize_agent_id(str(event.get("target_agent") or ""))
     agent = (config.get("agents", {}) or {}).get(agent_id)
     if not isinstance(agent, dict):
         return f"agent {agent_id or '(none)'} is not configured."
     metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
-    logical_id = normalize_agent_id(str(metadata.get("logical_agent_id") or agent_id))
+    logical_id = normalize_agent_id(str(metadata.get("logical_agent_id", agent_id) or ""))
     if logical_id != agent_id:
-        return f"the wake-up for agent {agent_id} would run as {logical_id}."
+        return f"the wake-up for agent {agent_id} would run as {logical_id or '(none)'}."
     name = str(event.get("target_display_name") or agent.get("display_name") or agent.get("name") or agent_id)
-    current_id, problem = resolve_policy_actor_id(config, name)
-    if problem or current_id != agent_id:
-        return f"{name} no longer names agent {agent_id} ({problem or f'now {current_id}'})."
-    for field, current in (
-        ("provider", agent_provider_id(config, agent_id)), ("account_pool", agent_account_pool_id(config, agent_id)),
+    for shown in {name, str(metadata.get("target_display_name", name) or "")}:
+        current_id, problem = resolve_policy_actor_id(config, shown)
+        if problem or current_id != agent_id:
+            return f"{shown or '(no name)'} no longer names agent {agent_id} ({problem or f'now {current_id}'})."
+    for field, current, resolve in (
+        # Two spellings can be two configured providers, so the entries are compared and not the names.
+        ("provider", provider_key(config, default=agent_id, agent_id=agent_id),
+         lambda queued: provider_config_entry(config, queued)[0]),
+        ("account_pool", agent_account_pool_id(config, agent_id), normalize_agent_id),
     ):
-        queued = normalize_agent_id(str(event.get(field) or ""))
-        if queued and queued != current:
+        queued = str(event.get(field) or "").strip()
+        if queued and resolve(queued) != current:
             return f"the {field} of {name} changed from {queued} to {current}."
+        if not queued and dispatch_reason_role(event.get("reason")) is not None:
+            return f"the wake-up for {name} does not say which {field} it was queued for."
+    return slot_block_reason(config, agent_id, agent_id)
+
+
+def slot_block_reason(config: dict[str, Any], agent_id: str, slot_id: str) -> str | None:
+    """Why a worker of `agent_id` cannot be started from the record of `slot_id`, or None.
+
+    The request takes its provider from the logical agent, and the process, the
+    adapter and the account pool from the slot. A shared slot may name another
+    provider, but not another pool or another adapter.
+    """
+    agents = config.get("agents", {}) or {}
+    agent, slot = agents.get(agent_id) or {}, agents.get(slot_id) or {}
+    pooled = any(record.get("account_pool") or record.get("quota_group") for record in (agent, slot))
+    recorded_id = normalize_agent_id(str(slot.get("id") or slot_id))
+    if recorded_id != slot_id:
+        return f"the record of {slot_id} would run as {recorded_id}."
+    for field, wanted, found in (
+        # Without any declared pool, `dispatch_slot_for` alone says whose slot it is.
+        *([("account pool", *(agent_account_pool_id(config, key) for key in (agent_id, slot_id)))] if pooled else []),
+        ("adapter", *(normalize_agent_id(str(record.get("adapter") or "")) for record in (agent, slot))),
+    ):
+        if wanted != found:
+            return f"slot {slot_id} has the {field} {found or '(none)'}, and {agent_id} has {wanted or '(none)'}."
+    if provider_config_entry(config, str(slot.get("provider") or slot_id))[1]:
+        conflict = agent_provider_identity_conflict(config, slot_id)
+        if conflict:
+            return f"{slot_id} is contradictory: {conflict}."
     return None
 
 

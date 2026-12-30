@@ -139,6 +139,7 @@ from dispatch_policy import (
     provider_dispatch_group_id,
     ready_dispatch_settings,
     queued_target_block_reason,
+    slot_block_reason,
     _registered_actor_pool,
     resolve_policy_actor_id,
     review_is_independent,
@@ -2028,8 +2029,8 @@ def select_dispatch_agent_id(
     for slot_id in slot_ids:
         if slot_id in active_slots:
             continue
-        if normalize_agent_id(str(agent_config_for(config, slot_id)["id"])) != slot_id:
-            continue  # The request is built from this record and would run as another agent.
+        if slot_block_reason(config, normalized, slot_id):
+            continue
         if agent_auto_dispatch_block_reason(config, state, slot_id, provider_report):
             continue
         return slot_id
@@ -2070,6 +2071,8 @@ def build_request(
         metadata["logical_agent_id"] = logical_agent_id
     if "target_display_name" not in metadata:
         metadata["target_display_name"] = event.get("target_display_name") or display_name_for(config, logical_agent_id)
+    for key in ("dispatch_slot_id", "dispatch_slot"):
+        metadata.pop(key, None)  # Only the slot that this request is built for counts.
     if agent_id_override:
         metadata["dispatch_slot_id"] = agent["id"]
         metadata["dispatch_slot"] = agent.get("slot_id") or agent["id"]
@@ -2862,6 +2865,7 @@ def queue_discussion_planning_event(
         "target_agent": agent["id"],
         "target_display_name": display_name_for(config, agent["id"]),
         "provider": agent.get("provider", agent["id"]),
+        "account_pool": agent_account_pool_id(config, agent["id"]),
         "reason": reason,
         "message": build_discussion_planning_message(planning_state, agent_name, target_files),
         "context_files": [relpath(path) for path in selected_shared_files(config)],
@@ -4380,8 +4384,8 @@ def _replacement_actor(
 
     The candidates are those of the role that is being replaced, and an empty
     list is the operator's answer. They are judged by what the pass itself knows
-    about availability, or a repair would store an actor that the same pass then
-    refuses to wake. A reviewer also shares no pool with the submitted work:
+    about availability, down to a free slot that can deliver, or a repair would
+    store an actor that the same pass then refuses to wake. A reviewer also shares no pool with the submitted work:
     a finalizer that merged a base into another account's commits is not their
     author, and an owner moved by an earlier pass is not either.
     """
@@ -4393,11 +4397,20 @@ def _replacement_actor(
         exclude_pools |= set(source.pools)
     if staying and not is_human_gate_agent(staying):
         exclude_pools.add(_registered_actor_pool(config, staying))
+    state = pass_state if state is None else state
+    candidates = get_agent_reassignment_candidates(config, leaving or staying, role=role, task=task)
+    if state is not None:
+        candidates = [
+            name for name in candidates
+            if dispatch_ops.takeover_readiness(
+                config, state, resolve_policy_actor_id(config, name)[0], provider_report=provider_report,
+            ).free_slots
+        ]
     return first_viable_agent(
         config,
-        get_agent_reassignment_candidates(config, leaving or staying, role=role, task=task),
+        candidates,
         exclude=exclude,
-        state=pass_state if state is None else state,
+        state=state,
         task=task,
         provider_report=provider_report,
         status=status,
@@ -4479,7 +4492,7 @@ def normalize_task_assignment_integrity(
     ) is not None:
         return False
 
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     owner = str(task.get("owner") or "").strip()
     reviewer = str(task.get("reviewer") or "").strip()
     new_owner = owner
@@ -4768,7 +4781,7 @@ def consume_human_continuation_approvals(
                 )
             continue
 
-        task_id = str(task.get("id") or "").strip()
+        task_id = str(task.get("id") or "")
         # Read the wait before the checkpoints below mark it consumed.
         consumed_wait, _ = runtime_ai_status._resolve_active_review_churn_wait(
             task, state=status
@@ -4809,14 +4822,14 @@ def consume_human_continuation_approvals(
             blocker
             for blocker in (status.get("blockers") or [])
             if isinstance(blocker, dict)
-            and str(blocker.get("task_id") or "").strip() == task_id
+            and blocker.get("task_id") == task_id
             and str(blocker.get("status") or "").strip().lower() != "resolved"
         ]
         remaining_independent_handoffs = [
             handoff
             for handoff in (status.get("handoffs") or [])
             if isinstance(handoff, dict)
-            and str(handoff.get("task_id") or "").strip() == task_id
+            and handoff.get("task_id") == task_id
             and str(handoff.get("status") or "").strip().lower()
             not in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}
             and runtime_ai_status._handoff_needs_independent_decision(handoff)
@@ -4990,7 +5003,7 @@ def blocked_task_auto_recovery_eligible(
     if not isinstance(status_snapshot, dict) or not status_snapshot.get(STATUS_WRITE_REVISION_FIELD):
         return False
     snapshot_tasks = task_index_from_status(config, status_snapshot)
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     if not task_id or snapshot_tasks.get(task_id) != task:
         return False
     blockers = status_snapshot.get("blockers")
@@ -5019,7 +5032,7 @@ def blocked_task_auto_recovery_eligible(
         if runtime_ai_status._is_non_worker_actor(waiting_for) or waiting_for.casefold() not in known_workers:
             return False
     for handoff in status_snapshot.get("handoffs") or []:
-        if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
+        if not isinstance(handoff, dict) or handoff.get("task_id") != task_id:
             continue
         if str(handoff.get("status") or "").strip().lower() in {
             "done",
@@ -5042,7 +5055,7 @@ def blocked_task_auto_recovery_eligible(
     for blocker in blockers:
         if not isinstance(blocker, dict):
             return False
-        if str(blocker.get("task_id") or "").strip() != task_id:
+        if blocker.get("task_id") != task_id:
             continue
         if str(blocker.get("status") or "").strip().lower() == "resolved":
             continue
@@ -5075,7 +5088,7 @@ def normalize_mainline_task_assignment(
     ):
         return False
     settings = worker_reassignment_settings(config)
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     if not task_id:
         return False
     task_status = str(task.get("status") or "").lower()

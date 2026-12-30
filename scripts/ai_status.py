@@ -73,7 +73,9 @@ from common import (
     classify_reopen_reason,
 )
 from dispatch_policy import (
+    agent_account_pool_id,
     delivery_merge_target_branch,
+    resolve_policy_actor_id,
     task_branch_name,
     task_explicit_branch,
 )
@@ -88,6 +90,7 @@ from multi_repo_registry import (
     task_artifact_repository_ids,
     task_repository_id,
 )
+from provider_runtime import provider_key
 from runtime_state import enqueue_event, load_event_queue, load_runtime_state
 from task_archive import (
     ARCHIVE_TASKS_DIR,
@@ -1155,9 +1158,8 @@ def _truncate_status_description(text: str, limit: int = 140) -> str:
 def _normalized_task_event_ref(task_id: str, record: Any) -> tuple[str, str, int] | None:
     if not task_id or not isinstance(record, dict):
         return None
-    ref_task_id = str(record.get("task_id") or task_id).strip()
-    if ref_task_id != task_id:
-        return None
+    if (record.get("task_id") or task_id) != task_id:
+        return None  # As written: `T` and ` T ` are two cards.
     if record.get("event_schema_version") == 1:
         event_id = str(record.get("event_id") or "").strip()
         version = record.get("event_version")
@@ -1175,7 +1177,7 @@ def _record_matches_task_event_ref(record: Any, ref: tuple[str, str, int] | None
     if ref[2] > 0:
         return (
             record.get("event_schema_version") == 1
-            and str(record.get("task_id") or "").strip() == ref[0]
+            and record.get("task_id") == ref[0]
             and str(record.get("event_id") or "").strip() == ref[1]
             and type(record.get("event_version")) is int
             and record.get("event_version") == ref[2]
@@ -1190,7 +1192,7 @@ def _record_matches_task_event_ref(record: Any, ref: tuple[str, str, int] | None
         )
         return (
             not is_v1
-            and str(record.get("task_id") or "").strip() == ref[0]
+            and record.get("task_id") == ref[0]
             and str(record.get("legacy_event_id") or "").strip() == ref[1]
         )
     return False
@@ -1239,7 +1241,7 @@ def orchestrator_note_decided_ref(entry: Any, task_id: str) -> tuple[str, str, i
         and type(ver) is int
         and ver > 0
         and str(entry.get("event_id") or "").strip()
-        and str(entry.get("task_id") or task_id).strip() == task_id
+        and (entry.get("task_id") or task_id) == task_id
     ):
         return None
     ref = _normalized_task_event_ref(task_id, entry.get("decided_event"))
@@ -1278,7 +1280,7 @@ def orchestrator_decision_covers_event(
         return False
     if legacy_event_id and legacy_event_id in coverage.bound_legacy_ids:
         return True
-    if isinstance(decision_event, dict) and str(decision_event.get("task_id") or "").strip() == task_id:
+    if isinstance(decision_event, dict) and decision_event.get("task_id") == task_id:
         handed_legacy_id = str(decision_event.get("legacy_event_id") or "").strip()
         legacy_matches = not (legacy_event_id and handed_legacy_id) or handed_legacy_id == legacy_event_id
         presented = (
@@ -1323,7 +1325,7 @@ def _task_event_from_entry(task_id: str, kind: str, entry: dict[str, Any]) -> Ta
         and type(version) is int
         and version > 0
         and bool(event_id)
-        and str(entry.get("task_id") or task_id).strip() == task_id
+        and (entry.get("task_id") or task_id) == task_id
     )
     return TaskDecisionEvent(
         kind=kind,
@@ -1378,7 +1380,7 @@ def _legacy_reopen_event_for_task(
     decision_event = task.get("review_churn_decision_event")
     if (
         isinstance(decision_event, dict)
-        and str(decision_event.get("task_id") or "").strip() == task_id
+        and decision_event.get("task_id") == task_id
         and str(decision_event.get("kind") or "").strip() == "reopen"
     ):
         de_ref = _normalized_task_event_ref(task_id, decision_event)
@@ -1516,7 +1518,7 @@ def task_undecided_decision_events(
     task_status = str(task.get("status") or "").strip().lower()
     if task_status in {"done", "archived", "cancelled"}:
         return []
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     if not task_id:
         return []
 
@@ -1524,7 +1526,7 @@ def task_undecided_decision_events(
     coverage = task_orchestrator_decision_coverage(task, task_id)
     continuation_coverage = task_continuation_decision_coverage(task, task_id, state=board)
     decision_event = task.get("review_churn_decision_event")
-    if not isinstance(decision_event, dict) or str(decision_event.get("task_id") or "").strip() != task_id:
+    if not isinstance(decision_event, dict) or decision_event.get("task_id") != task_id:
         decision_event = {}
     reopen_count = orchestrator_common.substantive_review_reopen_count(task)
 
@@ -1556,7 +1558,7 @@ def task_undecided_decision_events(
 
     known_ids = {event.event_id for event in events if event.event_id}
     for entry in _dict_entries(board.get("handoffs")):
-        if str(entry.get("task_id") or "").strip() != task_id:
+        if entry.get("task_id") != task_id:
             continue
         if canonical_agent_name(entry.get("to")) == "Orchestrator":
             continue
@@ -1757,7 +1759,7 @@ def _task_known_event_refs(
         refs.add((task_id, legacy_reopen.legacy_id, 0))
     for collection_key in ("handoffs", "blockers"):
         for entry in state.get(collection_key) or []:
-            if not isinstance(entry, dict) or str(entry.get("task_id") or "").strip() != task_id:
+            if not isinstance(entry, dict) or entry.get("task_id") != task_id:
                 continue
             ref = _normalized_task_event_ref(task_id, entry)
             if ref is None and collection_key == "blockers":
@@ -1868,7 +1870,7 @@ def _may_share_legacy_blocker_source(task_id: str, row: dict[str, Any], blocker:
     ``original_message`` it preserved can rule out the original text. Only a
     preserved recorded difference does.
     """
-    if str(row.get("task_id") or "").strip() != task_id:
+    if row.get("task_id") != task_id:
         return False
 
     def distinct(values: list[Any], expected: Any, normalize: Callable[[Any], Any]) -> bool:
@@ -1929,6 +1931,7 @@ def _legacy_worker_role_error(
 
 
 _ASSIGNMENT_EVENT_ROLE_FIELDS = ("from_owner", "to_owner", "from_reviewer", "to_reviewer")
+_FILE_CLOCK_TOLERANCE = timedelta(seconds=1)  # The clock of the file system runs behind.
 _FRACTIONAL_SECONDS_RE = re.compile(r"\.(\d+)(?:Z|[+-]\d{2}:?\d{2})?$")
 _WAITING_FOR_ONLY_REPAIR_MSG_RE = re.compile(
     r"^Auto-reconciled task assignment integrity: waiting_for (?P<old>[^\s,]+) -> (?P<new>[^\s,.]+)\.$"
@@ -2128,6 +2131,7 @@ class _RolesSeen(NamedTuple):
 def _legacy_blocker_role_change(
     state: dict[str, Any], task: dict[str, Any], entries: list[dict[str, Any]], positions: list[_LogPosition],
     blocker_idx: int, created_at: datetime, created_iv: _UtcTimeInterval, current: dict[str, str],
+    archived_at: datetime | None,
 ) -> str | None:
     """Why the current roles are not proven to be those of the blocker record, or None.
 
@@ -2140,18 +2144,27 @@ def _legacy_blocker_role_change(
     (accounting for timestamp precision), or, when intervals overlap, already
     logged ahead of it in the same file. Text proves nothing here: a later change repeats it
     word for word, and so can anybody's note.
+
+    What was archived at `archived_at`, before the blocker, can hold a later
+    change than any record that is left. That only matters once the roles were
+    assigned again after the blocker: then a record has to prove them that was
+    made after the archive.
     """
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     changed = "task assignment or roles changed after the original blocker record"
     unproven = (
         "the board records a scheduler reassignment that no event places before the "
         "original blocker record; task roles are not proven unchanged"
     )
     conflicting = "scheduler reassignment evidence is malformed or conflicting; task roles are not proven unchanged"
+    outdated = (
+        "the last record of the roles before the original blocker record may have been replaced since; "
+        "task roles are not proven unchanged"
+    )
     seen: list[_RolesSeen] = []
     source = positions[blocker_idx]
     handoffs = [
-        item for item in _dict_entries(state.get("handoffs")) if str(item.get("task_id") or "").strip() == task_id
+        item for item in _dict_entries(state.get("handoffs")) if item.get("task_id") == task_id
     ]
     event_log_types = ROLE_TRANSFER_LOG_TYPES | {
         ASSIGNMENT_REPAIR_LOG_TYPE,
@@ -2289,9 +2302,23 @@ def _legacy_blocker_role_change(
     last = seen[-1]
     if any(name is not None and name != current[role] for role, name in last.roles.items()):
         return "task roles no longer match the assignment active at the original blocker record"
+    if not reassigned:
+        return None
     # Assigning the same pair again changes nothing, if it is certain that it was the same pair.
-    if reassigned and (last.roles != current or not all(last.settles(item) for item in seen)):
+    if last.roles != current or not all(last.settles(item) for item in seen):
         return changed
+    if archived_at is not None and not (last.exact and last.at.start > archived_at + _FILE_CLOCK_TOLERANCE):
+        return outdated
+    for handoff in handoffs:
+        # A handoff that an `assign` settled says who got its role instead, also when the record of that is gone.
+        superseded = handoff.get("superseded_by_assignment")
+        if not isinstance(superseded, dict) or superseded.get("role") not in current:
+            continue
+        settled_iv = _parse_utc_time_interval(handoff.get("resolved_at"))
+        if active_agent_name(superseded.get("replaced_by")) != last.roles[superseded["role"]] and not (
+            settled_iv is not None and last.at.strictly_after(settled_iv)
+        ):
+            return outdated
     return None
 
 
@@ -2432,7 +2459,7 @@ def _verify_legacy_native_blocker_source(
 
     def is_source(entry: dict[str, Any]) -> bool:
         return (
-            str(entry.get("task_id") or "").strip() == task_id
+            entry.get("task_id") == task_id
             and entry.get("type") == "blocker"
             and _parse_utc_timestamp(entry.get("ts")) == blocker_created_at
             and _legacy_actor_name(entry.get("agent")) == blocker_owner
@@ -2448,8 +2475,7 @@ def _verify_legacy_native_blocker_source(
         raise SystemExit(f"Cannot decide legacy blocker for {task_id}: canonical activity log: {exc}") from exc
     # What was archived since could hold a second source or a role change, and nothing in the
     # rows that are left tells: `ts` is taken before the wait for the log, so it orders nothing.
-    # The second of tolerance is for the clock of the file system, which runs behind.
-    if history.archived_at is not None and history.archived_at >= blocker_created_iv.start - timedelta(seconds=1):
+    if history.archived_at is not None and history.archived_at >= blocker_created_iv.start - _FILE_CLOCK_TOLERANCE:
         raise SystemExit(
             f"Cannot decide legacy blocker for {task_id}: activity records were archived since it was filed "
             f"(at {history.archived_at.isoformat()}); missing/rotated source evidence is not authority"
@@ -2458,7 +2484,7 @@ def _verify_legacy_native_blocker_source(
         _LogPosition(file, line)
         for file, rows in enumerate(files)
         for line, row in enumerate(rows)
-        if str(row.get("task_id") or "").strip() == task_id
+        if row.get("task_id") == task_id
     ]
     task_entries = [files[position.file][position.line] for position in positions]
     source_indices = [idx for idx, entry in enumerate(task_entries) if is_source(entry)]
@@ -2484,14 +2510,14 @@ def _verify_legacy_native_blocker_source(
         )
     role_change = _legacy_blocker_role_change(
         state, task, task_entries, positions, source_indices[0], blocker_created_at, blocker_created_iv,
-        {"owner": task_owner, "reviewer": task_reviewer},
+        {"owner": task_owner, "reviewer": task_reviewer}, history.archived_at,
     )
     if role_change:
         raise SystemExit(f"Cannot decide legacy blocker for {task_id}: {role_change}")
 
 
 def _is_continuation_eligible_blocker(task_id: str, blocker: Any) -> bool:
-    if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+    if not isinstance(blocker, dict) or blocker.get("task_id") != task_id:
         return False
     if str(blocker.get("status") or "").strip().lower() == "resolved":
         return False
@@ -2525,7 +2551,7 @@ def _find_blocker_by_identity_ref(
     target_fp = legacy_fp.strip() if is_legacy else None
     matches: list[dict[str, Any]] = []
     for blocker in state.get("blockers") or []:
-        if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+        if not isinstance(blocker, dict) or blocker.get("task_id") != task_id:
             continue
         identity = _blocker_identity_ref(task_id, blocker)
         if target_v1 is not None:
@@ -2550,7 +2576,7 @@ def _open_human_blockers_partition(
     for blocker in state.get("blockers") or []:
         if (
             not isinstance(blocker, dict)
-            or str(blocker.get("task_id") or "").strip() != task_id
+            or blocker.get("task_id") != task_id
             or str(blocker.get("status") or "").strip().lower() == "resolved"
             or str(blocker.get("waiting_for") or "").strip().casefold()
             not in {"human/ops", "human", "ops"}
@@ -2818,7 +2844,7 @@ def waiting_for_is_historical_resolved_pointer(
     if task_status not in {"in_progress", "review", "review_approved"}:
         return False
     waiting_for = str(task.get("waiting_for") or "").strip()
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     if not waiting_for or not task_id:
         return False
     if task_unresolved_human_or_independent_gate_reason(task):
@@ -2830,7 +2856,7 @@ def waiting_for_is_historical_resolved_pointer(
     folded_wait = waiting_for.casefold()
     has_matching_resolved_blocker = False
     for blocker in state.get("blockers") or []:
-        if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+        if not isinstance(blocker, dict) or blocker.get("task_id") != task_id:
             continue
         if str(blocker.get("status") or "").strip().lower() != "resolved":
             return False
@@ -2847,7 +2873,7 @@ def waiting_for_is_historical_resolved_pointer(
         return False
 
     for handoff in state.get("handoffs") or []:
-        if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
+        if not isinstance(handoff, dict) or handoff.get("task_id") != task_id:
             continue
         if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
             continue
@@ -2889,8 +2915,8 @@ def _handoff_is_designated_reviewer_submission_handoff(
         return False
     if str(task.get("status") or "").strip().lower() != "review":
         return False
-    task_id = str(task.get("id") or "").strip()
-    if not task_id or str(handoff.get("task_id") or "").strip() != task_id:
+    task_id = str(task.get("id") or "")
+    if not task_id or handoff.get("task_id") != task_id:
         return False
     if str(handoff.get("status") or "").strip().lower() != "pending":
         return False
@@ -3040,11 +3066,11 @@ def task_unresolved_board_obligation_reason(
         return static_gate
     if task.get("human_continuation_approval") is not None:
         return "pending human continuation approval"
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     has_open_ordinary_worker_blocker = False
     if isinstance(state, dict) and task_id:
         for blocker in state.get("blockers") or []:
-            if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+            if not isinstance(blocker, dict) or blocker.get("task_id") != task_id:
                 continue
             if str(blocker.get("status") or "").strip().lower() == "resolved":
                 continue
@@ -3055,7 +3081,7 @@ def task_unresolved_board_obligation_reason(
                 continue
             return f"open blocker waiting for {blocker.get('waiting_for') or 'decision'}"
         for handoff in state.get("handoffs") or []:
-            if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
+            if not isinstance(handoff, dict) or handoff.get("task_id") != task_id:
                 continue
             if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
                 continue
@@ -4290,14 +4316,17 @@ def request_supervisor_wakeup(
     state["supervisor_wakeups"] = state["supervisor_wakeups"][-50:]
 
     config = status_runtime_config()
-    if config.get("events", {}).get("enqueue_runtime_events", False) and owner:
+    owner_id, owner_problem = resolve_policy_actor_id(config, owner)
+    if config.get("events", {}).get("enqueue_runtime_events", False) and owner_id and not owner_problem:
         try:
             enqueue_event(
                 config,
                 {
                     "task_id": task_id,
-                    "target_agent": owner,
-                    "provider": owner,
+                    "target_agent": owner_id,
+                    "target_display_name": owner,
+                    "provider": provider_key(config, default=owner_id, agent_id=owner_id),
+                    "account_pool": agent_account_pool_id(config, owner_id),
                     "reason": "owned_finalize_dispatch",
                     "message": (
                         f"Required cross-repo deliveries for {task_id} are mergeable/merged; "
@@ -6376,11 +6405,7 @@ def review_independence_block_reason(owner: str | None, reviewer: str | None) ->
     same leaf so a hand-written assignment cannot record what dispatch would
     refuse to produce.
     """
-    from dispatch_policy import (
-        agent_account_pool_id,
-        resolve_policy_actor_id,
-        review_is_independent,
-    )
+    from dispatch_policy import review_is_independent
 
     owner_name = canonical_agent_name(owner)
     reviewer_name = canonical_agent_name(reviewer)
@@ -8738,7 +8763,7 @@ def settle_transition_worker_handoffs(
     task = get_task(state, task_id)
     resolved_at = timestamp or iso_now()
     for handoff in state.get("handoffs", []) or []:
-        if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
+        if not isinstance(handoff, dict) or handoff.get("task_id") != task_id:
             continue
         if exclude and any(handoff is item for item in exclude):
             continue
@@ -8780,7 +8805,7 @@ def resolve_worker_only_blockers(
     """
     resolved_at = timestamp or iso_now()
     for blocker in state.get("blockers", []) or []:
-        if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+        if not isinstance(blocker, dict) or blocker.get("task_id") != task_id:
             continue
         if not _blocker_is_ordinary_worker_blocker(
             blocker, allow_dependency_kind=allow_dependency_kind
@@ -8862,7 +8887,7 @@ def merge_group_recovery_cause(
     """
     if not isinstance(task, dict):
         return None
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     normalize = orchestrator_common.normalize_agent_id
     reviewer = normalize(str(task.get("reviewer") or ""))
     if not task_id or not reviewer:
@@ -8898,7 +8923,7 @@ def merge_group_recovery_cause(
         handoff
         for handoff in handoffs or []
         if isinstance(handoff, dict)
-        and str(handoff.get("task_id") or "").strip() == task_id
+        and handoff.get("task_id") == task_id
         and str(handoff.get("status") or "").strip().lower() in {"pending", HANDOFF_SUPERSEDED}
     ]
     # Recovery resolves every earlier handoff of the task in the same commit,
@@ -8963,12 +8988,12 @@ def merge_group_route_recovery_hold(task: dict[str, Any], handoffs: Any) -> str:
             return MERGE_ROUTE_RECOVERY_BOUND
         return ""
 
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     failures = [
         handoff
         for handoff in handoffs or []
         if isinstance(handoff, dict)
-        and str(handoff.get("task_id") or "").strip() == task_id
+        and handoff.get("task_id") == task_id
         and str(handoff.get("status") or "").strip().lower() in {"pending", HANDOFF_SUPERSEDED}
         and str(handoff.get("reason") or "") == MERGE_GROUP_FAILURE_HANDOFF_REASON
     ]
@@ -10882,7 +10907,6 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         effective_task.pop("frozen_evidence_base_sha", None)
     if effective_task_class:
         effective_task["task_class"] = effective_task_class
-    from dispatch_policy import resolve_policy_actor_id
 
     policy_config = merged_orchestrator_config()
     for actor_name, actor_role, field in (
@@ -11323,7 +11347,7 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         blocker
         for blocker in (state.get("blockers") or [])
         if isinstance(blocker, dict)
-        and str(blocker.get("task_id") or "").strip() == task_id
+        and blocker.get("task_id") == task_id
         and str(blocker.get("status") or "").strip().lower() != "resolved"
         and str(blocker.get("waiting_for") or "").strip().casefold() in {"human/ops", "human", "ops"}
     ]
@@ -11610,7 +11634,7 @@ def _settle_orchestrator_decision_wait(
         return False
     if bound_ref is None:
         return False
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     decision_event = task.get("review_churn_decision_event")
     decision_ref = _normalized_task_event_ref(task_id, decision_event)
     if decision_ref != bound_ref:
@@ -11656,7 +11680,7 @@ def _settle_orchestrator_decision_wait(
             blocker
             for blocker in (state.get("blockers") or [])
             if isinstance(blocker, dict)
-            and str(blocker.get("task_id") or "").strip() == task_id
+            and blocker.get("task_id") == task_id
             and str(blocker.get("status") or "").strip().lower() != "resolved"
             and canonical_agent_name(blocker.get("waiting_for")) == "Orchestrator"
             and not str(blocker.get("kind") or "").strip()
@@ -11667,7 +11691,7 @@ def _settle_orchestrator_decision_wait(
             handoff
             for handoff in (state.get("handoffs") or [])
             if isinstance(handoff, dict)
-            and str(handoff.get("task_id") or "").strip() == task_id
+            and handoff.get("task_id") == task_id
             and str(handoff.get("status") or "").strip().lower()
             not in {"done", HANDOFF_SUPERSEDED}
             and canonical_agent_name(handoff.get("to")) == "Orchestrator"
@@ -11705,7 +11729,7 @@ def _settle_orchestrator_decision_wait(
         blocker
         for blocker in (state.get("blockers") or [])
         if isinstance(blocker, dict)
-        and str(blocker.get("task_id") or "").strip() == task_id
+        and blocker.get("task_id") == task_id
         and str(blocker.get("status") or "").strip().lower() != "resolved"
     ]
     remaining_orch_blocker = any(
@@ -11719,7 +11743,7 @@ def _settle_orchestrator_decision_wait(
         handoff
         for handoff in (state.get("handoffs") or [])
         if isinstance(handoff, dict)
-        and str(handoff.get("task_id") or "").strip() == task_id
+        and handoff.get("task_id") == task_id
         and str(handoff.get("status") or "").strip().lower()
         not in {"done", HANDOFF_SUPERSEDED}
         and _handoff_needs_independent_decision(handoff)
