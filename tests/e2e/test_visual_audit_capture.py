@@ -793,7 +793,7 @@ def test_cli_refuses_missing_credential_env_vars(tmp_path: Path) -> None:
 
 
 def _run_launch(
-    command: list[str], cwd: Path, *, stdin: str = "", timeout: float = 60
+    command: list[str], cwd: Path, *, stdin: str = "", timeout: float = 12
 ) -> subprocess.CompletedProcess[str]:
     """Run ``node <command>`` with synthetic credentials, which no launch may print."""
     result = subprocess.run(
@@ -972,9 +972,8 @@ def _launch_files(tmp_path: Path, name: str = "start") -> LaunchFiles:
 def _assert_starts_cli(files: LaunchFiles, command: str) -> None:
     """Missing arguments exit 2 with one safe diagnostic; the contract is printed exactly once."""
     launch = files.expand(command)
-    # A preload that never lets the event loop end must not hold the CLI back.
-    timeout = 12 if "tick" in command else 60
-    missing = _run_launch(launch, files.directory, timeout=timeout)
+    # Every launch is bounded, including fire-and-forget imports and busy preloads.
+    missing = _run_launch(launch, files.directory)
     assert missing.returncode == 2, missing.stderr
     assert missing.stdout == ""
     assert missing.stderr.startswith("capture_visual_audit: --base-url is required")
@@ -982,7 +981,7 @@ def _assert_starts_cli(files: LaunchFiles, command: str) -> None:
 
     if "PERMISSION" in command:  # The gate is a child process, which this model refuses.
         return
-    printed = _run_launch([*launch, "--print-contract"], files.directory, timeout=timeout)
+    printed = _run_launch([*launch, "--print-contract"], files.directory)
     assert printed.returncode == 0, printed.stderr
     assert printed.stderr == ""
     assert printed.stdout == _direct_contract_output()
@@ -1005,11 +1004,16 @@ def _assert_starts_cli(files: LaunchFiles, command: str) -> None:
         "--import={link_url}",
         "--import=./load.mjs",
         "--preserve-symlinks-main --import=./load.mjs",
+        "--import=./load-late.mjs",
         "--import=./load-and-tick.mjs",
         "--no-warnings --import=./vm-load.mjs",
         "--import=./leave-and-load.mjs",
+        "--import=./leave-and-load-late.mjs",
         "--import=./tick-and-leave.mjs",
         "--import=./timeout-and-leave.mjs",
+        "--require=./load.cjs",
+        "--require=./tick.cjs",
+        "--require=./timeout.cjs",
     ],
 )
 def test_direct_and_link_launches_start_cli(tmp_path: Path, options: str, entry: str) -> None:
@@ -1332,12 +1336,15 @@ def test_vm_first_preload_runs_caller_then_cli_once(tmp_path: Path, entry: str) 
         "--require ./clear-exec.cjs --import=./set-argv-and-leave.mjs ./assign.mjs {link}",
         # A VM import has no parent module, so it sets import.meta.main like an entry.
         "--no-warnings ./vm-first.mjs",
+        "--no-async-stack-traces --no-warnings ./vm-first.mjs",
         "--no-warnings ./vm-argv.mjs",
         "--no-warnings --title x ./vm-argv.mjs",
+        "--no-async-stack-traces --no-warnings --title x ./vm-argv.mjs",
         "--no-warnings ./vm-again.mjs",
         "--no-warnings ./vm-caller.cjs",
         "--no-warnings ./vm-caller.cjs {link}",
         "--no-warnings --import=./vm-load.mjs ./resumed.cjs",
+        "--no-async-stack-traces --no-warnings --import=./vm-load.mjs ./resumed.cjs",
         "--no-warnings --import=./load.mjs --import=./vm-load.mjs ./resumed.cjs",
         "--no-warnings --import=./vm-load.mjs ./plain.mjs",
         "--no-warnings --require=./look-up.cjs --import=./set-argv-and-leave.mjs ./vm-first.mjs",
