@@ -2696,30 +2696,37 @@ def test_a_measurement_of_another_view_version_blocks(
         ("10:12:10,11", "expected", None, "MODEL_READY_CONTRACT_BLOCKED", False),
         ("10:12:10,11", "expected", None, "OFF", False),
         ("10:12:10,11", "expected", None, "MODEL_READY_CONTRACT_VERSION_MISMATCH", False),
-        # Valid digest retains blocked/relation/columns reasons; rejects sha-missing/mismatch/impossible.
+        # Valid digest retains any non-empty registered blocked_reason verbatim without
+        # reverse-inferring a single cause from the reason text.
         ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_BLOCKED", True),
         ("10:12:10,11", "expected", "b" * 64, "OFF", True),
         ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_RELATION_MISSING", True),
         ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_COLUMNS_MISSING", True),
-        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", False),
-        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_VERSION_MISMATCH", False),
-        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_REGISTRY_MISSING", False),
-        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_NOT_REGISTERED", False),
-        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_QUALITY_UNMEASURED", False),
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", True),
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_VERSION_MISMATCH", True),
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_REGISTRY_MISSING", True),
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_CONTRACT_NOT_REGISTERED", True),
+        ("10:12:10,11", "expected", "b" * 64, "MODEL_READY_QUALITY_UNMEASURED", True),
+        # PostgreSQL snapshot, expected view version without digest: only SHA_MISSING matches.
+        ("10:12:10,11", "expected", None, "MODEL_READY_QUALITY_UNMEASURED", False),
         # PostgreSQL snapshot, mismatched view version: VERSION_MISMATCH wins regardless of digest.
         ("10:12:10,11", "legacy@import", "b" * 64, "MODEL_READY_CONTRACT_VERSION_MISMATCH", True),
+        ("10:12:10,11", "legacy@import", "b" * 64, "MODEL_READY_CONTRACT_BLOCKED", False),
         ("10:12:10,11", "legacy@import", None, "MODEL_READY_CONTRACT_VERSION_MISMATCH", True),
         ("10:12:10,11", "legacy@import", None, "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", False),
-        # Unbound observation: preserves honest double-null and sha-missing positives;
-        # still rejects relation/columns missing without a digest and sha-missing with a digest.
+        # Unbound observation: no text reverse-inference when version matches;
+        # actual version mismatch still requires VERSION_MISMATCH.
         (None, "expected", None, "MODEL_READY_CONTRACT_BLOCKED", True),
         (None, "expected", None, "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", True),
-        (None, "expected", "b" * 64, "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", False),
-        (None, "expected", None, "MODEL_READY_RELATION_MISSING", False),
-        (None, "expected", None, "MODEL_READY_COLUMNS_MISSING", False),
-        (None, "expected", None, "MODEL_READY_CONTRACT_REGISTRY_MISSING", False),
-        (None, "expected", None, "MODEL_READY_CONTRACT_NOT_REGISTERED", False),
-        (None, "expected", None, "MODEL_READY_QUALITY_UNMEASURED", False),
+        (None, "expected", "b" * 64, "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", True),
+        (None, "expected", "b" * 64, "MODEL_READY_CONTRACT_VERSION_MISMATCH", True),
+        (None, "expected", None, "MODEL_READY_RELATION_MISSING", True),
+        (None, "expected", None, "MODEL_READY_COLUMNS_MISSING", True),
+        (None, "expected", None, "MODEL_READY_CONTRACT_REGISTRY_MISSING", True),
+        (None, "expected", None, "MODEL_READY_CONTRACT_NOT_REGISTERED", True),
+        (None, "expected", None, "MODEL_READY_QUALITY_UNMEASURED", True),
+        (None, "legacy@import", None, "MODEL_READY_CONTRACT_VERSION_MISMATCH", True),
+        (None, "legacy@import", None, "MODEL_READY_CONTRACT_BLOCKED", False),
     ],
 )
 def test_not_queried_blocked_reason_follows_storage_precedence(
@@ -3127,6 +3134,294 @@ def test_cli_enforces_string_array_aliases_for_full_release(
         assert "models:registry" in capsys.readouterr().out
 
 
+def _restricted_registry_blockers(
+    profile: str,
+    response: Any,
+    *,
+    deployment: str = "dev",
+) -> dict[str, str]:
+    readiness = refused_by_receipt(profile, NOT_QUERIED["releaseRefusal"], bound=True)
+    readiness["details"]["deploymentMode"] = deployment
+    api = api_routes(
+        **{
+            "anon GET /readiness": base.response(200, readiness),
+            "GET /api/v1/learninghub/models": response,
+        }
+    )
+    if profile == "dev-admin":
+        return blockers(run_dev_admin(api=api)[1])
+    return blockers(
+        base.run_gate(
+            api,
+            cfg=core_ops_config(deployment),
+            web_http=core_ops_web(deployment),
+        )[1]
+    )
+
+
+def _unpromoted_dev_payload_with(field: str, value: Any) -> dict[str, Any]:
+    item = _registry_item_from_model_version("forecast_revenue_interval", version="3")
+    if value is MISSING:
+        item.pop(field, None)
+    else:
+        item[field] = deepcopy(value)
+    return {"items": [item], "count": 1}
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize(
+    "count", [False, True, 0.0, 1.0, "0", None, MISSING, 1, -1], ids=_case_id,
+)
+def test_restricted_empty_registry_requires_exact_int_zero_count(
+    profile: str, count: Any,
+) -> None:
+    from product_ops.deployment import staging_lifecycle
+
+    payload: dict[str, Any] = {"items": []}
+    if count is not MISSING:
+        payload["count"] = count
+    expected = {"models:registry_refused": "mlflow"}
+    assert _restricted_registry_blockers(profile, base.response(200, payload)) == expected
+    if profile == "core-ops":
+        checks = staging_lifecycle.staging_model_gate_checks(
+            refused_by_receipt(profile, NOT_QUERIED["releaseRefusal"], bound=True),
+            registry_status=200,
+            registry_payload=payload,
+            expected_profile=profile,
+        )
+        assert {c.name: c.dependency for c in checks if not c.ok} == expected
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("items", [MISSING, None, {}, "[]"], ids=_case_id)
+def test_restricted_registry_requires_list_items(profile: str, items: Any) -> None:
+    from product_ops.deployment import staging_lifecycle
+
+    payload: dict[str, Any] = {"count": 0}
+    if items is not MISSING:
+        payload["items"] = items
+    expected = {"models:registry_refused": "mlflow"}
+    assert _restricted_registry_blockers(profile, base.response(200, payload)) == expected
+    if profile == "core-ops":
+        checks = staging_lifecycle.staging_model_gate_checks(
+            refused_by_receipt(profile, NOT_QUERIED["releaseRefusal"], bound=True),
+            registry_status=200,
+            registry_payload=payload,
+            expected_profile=profile,
+        )
+        assert {c.name: c.dependency for c in checks if not c.ok} == expected
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+def test_restricted_registry_positive_controls_and_staging_boundary(profile: str) -> None:
+    from product_ops.deployment import staging_lifecycle
+
+    dev_item = _registry_item_from_model_version("forecast_revenue_interval", version="3")
+    dev_listing = {"items": [dev_item], "count": 1}
+
+    assert _restricted_registry_blockers(profile, registry_refused()) == {}
+    assert _restricted_registry_blockers(profile, base.response(200, {"items": [], "count": 0})) == {}
+    assert _restricted_registry_blockers(profile, base.response(200, dev_listing)) == {}
+
+    if profile == "core-ops":
+        readiness = refused_by_receipt(profile, NOT_QUERIED["releaseRefusal"], bound=True)
+        for status, payload in (
+            (503, registry_refused().payload),
+            (200, {"items": [], "count": 0}),
+        ):
+            checks = staging_lifecycle.staging_model_gate_checks(
+                readiness,
+                registry_status=status,
+                registry_payload=payload,
+                expected_profile=profile,
+            )
+            assert {c.name: c.dependency for c in checks if not c.ok} == {}
+        assert _restricted_registry_blockers(
+            profile, base.response(200, dev_listing), deployment="staging"
+        ) == {"models:registry_refused": "mlflow"}
+        staging_checks = staging_lifecycle.staging_model_gate_checks(
+            readiness,
+            registry_status=200,
+            registry_payload=dev_listing,
+            expected_profile=profile,
+        )
+        assert {c.name: c.dependency for c in staging_checks if not c.ok} == {
+            "models:registry_refused": "mlflow",
+        }
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize(
+    "count", [True, False, 1.0, 0.0, "1", None, MISSING, 0, 2], ids=_case_id,
+)
+def test_dev_unpromoted_registry_requires_exact_int_count(
+    profile: str, count: Any,
+) -> None:
+    item = _registry_item_from_model_version("forecast_revenue_interval", version="3")
+    payload: dict[str, Any] = {"items": [item]}
+    if count is not MISSING:
+        payload["count"] = count
+    assert _restricted_registry_blockers(profile, base.response(200, payload)) == {
+        "models:registry_refused": "mlflow",
+    }
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        *(("model_name", v) for v in (MISSING, None, "", " ", 7, True, [], {})),
+        *(
+            ("aliases", v)
+            for v in (
+                MISSING, None, [None], [1], ["production"], ["challenger"],
+                "", {}, 0, False, True,
+            )
+        ),
+        *(("approved_by", v) for v in (MISSING, "", "release-officer", False, 0, [], {})),
+        *(
+            ("approved_at", v)
+            for v in (MISSING, "", "2026-11-14T05:00:00+00:00", False, 0, [], {})
+        ),
+        *(("stage", v) for v in (MISSING, None, "staging", "production", "DEV")),
+    ],
+    ids=lambda v: _case_id(v),
+)
+def test_dev_unpromoted_registry_requires_explicit_valid_fields(
+    profile: str, field: str, value: Any,
+) -> None:
+    payload = _unpromoted_dev_payload_with(field, value)
+    assert _restricted_registry_blockers(profile, base.response(200, payload)) == {
+        "models:registry_refused": "mlflow",
+    }
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("item", [None, [], "dev"], ids=_case_id)
+def test_dev_unpromoted_registry_rejects_non_mapping_items(
+    profile: str, item: Any,
+) -> None:
+    payload = {"items": [item], "count": 1}
+    assert _restricted_registry_blockers(profile, base.response(200, payload)) == {
+        "models:registry_refused": "mlflow",
+    }
+
+
+@pytest.mark.parametrize(
+    ("response", "accepted"),
+    [
+        pytest.param(registry_refused(), True, id="refused-503"),
+        pytest.param(base.response(200, {"items": [], "count": 0}), True, id="empty-int-0"),
+        pytest.param(
+            base.response(
+                200,
+                {
+                    "items": [
+                        _registry_item_from_model_version("forecast_revenue_interval", version="3")
+                    ],
+                    "count": 1,
+                },
+            ),
+            True,
+            id="unpromoted-dev-int-1",
+        ),
+        pytest.param(base.response(200, {"items": [], "count": False}), False, id="empty-false"),
+        pytest.param(base.response(200, {"items": [], "count": 0.0}), False, id="empty-float-0"),
+        pytest.param(
+            base.response(
+                200,
+                {
+                    "items": [
+                        _registry_item_from_model_version("forecast_revenue_interval", version="3")
+                    ],
+                    "count": True,
+                },
+            ),
+            False,
+            id="unpromoted-count-true",
+        ),
+        pytest.param(
+            base.response(200, _unpromoted_dev_payload_with("model_name", MISSING)),
+            False,
+            id="unpromoted-missing-model-name",
+        ),
+        pytest.param(
+            base.response(200, _unpromoted_dev_payload_with("aliases", [None])),
+            False,
+            id="unpromoted-malformed-aliases",
+        ),
+        pytest.param(
+            base.response(200, _unpromoted_dev_payload_with("approved_by", MISSING)),
+            False,
+            id="unpromoted-missing-approved-by",
+        ),
+        pytest.param(
+            base.response(200, _unpromoted_dev_payload_with("approved_at", MISSING)),
+            False,
+            id="unpromoted-missing-approved-at",
+        ),
+    ],
+)
+def test_cli_enforces_shared_registry_structure_for_restricted_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    response: Any,
+    accepted: bool,
+) -> None:
+    readiness = refused_by_receipt("core-ops", NOT_QUERIED["releaseRefusal"], bound=True)
+    evaluate = gate.evaluate_gate
+
+    def offline(config: Any, **kwargs: Any) -> Any:
+        clock = base.FakeClock()
+        kwargs.update(
+            http=base.FakeHttp(
+                api_routes(
+                    **{
+                        "anon GET /readiness": base.response(200, readiness),
+                        "GET /api/v1/learninghub/models": response,
+                    }
+                )
+            ),
+            web_http=base.passing_web_http(),
+            worker_driver=base.FakeWorkerDriver(),
+            correlation_id=base.CORRELATION_ID,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+        )
+        return evaluate(config, **kwargs)
+
+    monkeypatch.setattr(gate, "evaluate_gate", offline)
+    monkeypatch.setenv("ODP_OPERATOR_SMOKE_BEARER_TOKEN", "operator-token-value")
+    monkeypatch.setenv(gate.API_TRANSPORT_TOKEN_ENV, base.TRANSPORT_TOKEN)
+    monkeypatch.setenv("ODP_EXTERNAL_PROVIDER_MODE", "disabled")
+    monkeypatch.delenv("ODP_PRODUCTION_PROVIDER_IDS", raising=False)
+    output = tmp_path / "report.json"
+
+    exit_code = gate.main(
+        [
+            "--api-url", base.API_URL,
+            "--web-url", base.WEB_URL,
+            "--expected-sha", base.EXPECTED_SHA,
+            "--expected-deployment", "dev",
+            "--operator-role", "ops_admin",
+            "--release-profile", "core-ops",
+            "--output", str(output),
+        ]
+    )
+    report = json.loads(output.read_text(encoding="utf-8"))
+    if accepted:
+        assert exit_code == 0
+        assert report["ok"] is True
+        assert blockers(report) == {}
+    else:
+        assert exit_code == 1
+        assert report["ok"] is False
+        assert blockers(report) == {"models:registry_refused": "mlflow"}
+        assert report["blocking_dependencies"] == ["mlflow"]
+        assert "models:registry_refused" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("profile", RESTRICTED)
 @pytest.mark.parametrize("service", DISABLED_SERVICES)
 @pytest.mark.parametrize(("measured", "observed", "eligible"), [(PARTIAL, 3, 5), (EMPTY, 0, 0)])
@@ -3193,8 +3488,12 @@ def test_honest_not_queried_storage_reasons_still_block_full_and_bound(
 @pytest.mark.parametrize("registered,receipt,accepted", [
     ("expected", NOT_QUERIED, True),
     ("legacy@import", VERSION_MISMATCH, True),
-    # The inventory names a version mismatch exactly when there is one.
-    ("expected", VERSION_MISMATCH, False),
+    # A matching expected version with a valid digest may carry a registered
+    # blocked_reason verbatim, even if it matches a system code.
+    ("expected", VERSION_MISMATCH, True),
+    # An expected version without an installer digest must report sha-missing.
+    ("expected", {**VERSION_MISMATCH, "installerSha256": None}, False),
+    # An actual version mismatch must still report MODEL_READY_CONTRACT_VERSION_MISMATCH.
     ("legacy@import", NOT_QUERIED, False),
 ])
 def test_an_unqueried_version_agrees_with_its_blocked_reason(
@@ -4084,6 +4383,9 @@ def test_version_2_not_queried_legacy_import_version_reaches_the_gate(
         ("version-mismatch-without-digest", "MODEL_READY_CONTRACT_VERSION_MISMATCH", None, "legacy@import"),
         ("installer-sha-missing", "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", None, None),
         ("contract-blocked", "OFF", "b" * 64, None),
+        ("contract-blocked", "MODEL_READY_QUALITY_UNMEASURED", "b" * 64, None),
+        ("contract-blocked", "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", "b" * 64, None),
+        ("contract-blocked", "MODEL_READY_CONTRACT_VERSION_MISMATCH", "b" * 64, None),
         ("relation-missing", "MODEL_READY_RELATION_MISSING", "b" * 64, None),
         ("columns-missing", "MODEL_READY_COLUMNS_MISSING", "b" * 64, None),
     ],
@@ -4149,7 +4451,7 @@ def test_postgres_inventory_not_queried_precedence_reaches_the_gate(
                     "view_version": contract_version or base_ver,
                     "contract_state": "ACTIVE" if scenario != "contract-blocked" else "BLOCKED",
                     "training_enabled": scenario != "contract-blocked",
-                    "blocked_reason": "OFF" if scenario == "contract-blocked" else None,
+                    "blocked_reason": expected_reason if scenario == "contract-blocked" else None,
                     "installer_sha256": expected_digest,
                     "row_xmin": "1",
                     "row_ctid": "(0,1)",
@@ -4207,7 +4509,18 @@ def test_postgres_inventory_not_queried_precedence_reaches_the_gate(
     assert full_failed["runtime:model_bindings"] == "mlflow"
     for service in DISABLED_SERVICES:
         assert full_failed[f"runtime:model_capability:{service}"] == "mlflow"
-    if scenario in {"relation-missing", "columns-missing"}:
+    for profile in RESTRICTED:
+        bound = bound_readiness(profile)
+        bound["details"]["models"] = deepcopy(models)
+        bound["details"]["models"]["productionBindingsReady"] = True
+        bound_failed = gate_blockers(bound, profile)
+        assert bound_failed["runtime:model_receipt_bindings"] == "mlflow"
+        for service in DISABLED_SERVICES:
+            assert bound_failed[f"runtime:model_capability:{service}"] == "mlflow"
+    if scenario in {"relation-missing", "columns-missing"} or (
+        scenario == "contract-blocked"
+        and expected_reason != "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING"
+    ):
         for profile in RESTRICTED:
             for service in DISABLED_SERVICES:
                 tampered = deepcopy(models)

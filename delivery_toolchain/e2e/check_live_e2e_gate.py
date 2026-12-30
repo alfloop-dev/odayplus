@@ -304,15 +304,6 @@ _RECEIPT_OBSERVATION_UNBOUND_REFUSAL = "MODEL_READY_OBSERVATION_UNBOUND"
 _RECEIPT_QUALITY_UNMEASURED = "MODEL_READY_QUALITY_UNMEASURED"
 _RECEIPT_VERSION_MISMATCH = "MODEL_READY_CONTRACT_VERSION_MISMATCH"
 _RECEIPT_INSTALLER_SHA_MISSING = "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING"
-_RECEIPT_RELATION_MISSING = "MODEL_READY_RELATION_MISSING"
-_RECEIPT_COLUMNS_MISSING = "MODEL_READY_COLUMNS_MISSING"
-_RECEIPT_IMPOSSIBLE_NOT_QUERIED_REASONS = frozenset(
-    {
-        "MODEL_READY_CONTRACT_REGISTRY_MISSING",
-        "MODEL_READY_CONTRACT_NOT_REGISTERED",
-        _RECEIPT_QUALITY_UNMEASURED,
-    }
-)
 _RECEIPT_DIGEST = re.compile(r"[0-9a-f]{64}")
 _RECEIPT_PG_SNAPSHOT = re.compile(r"\d+:\d+:(?:\d+(?:,\d+)*)?", re.ASCII)
 _RECEIPT_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
@@ -1475,34 +1466,23 @@ def _disablement_counts_valid(
 
     status, reason = receipt["measurementStatus"], receipt["blockedReason"]
     if status == _RECEIPT_NOT_QUERIED:
-        # The contract requires a non-empty string, and the lookups below hash it.
+        # The contract requires a non-empty string.
         if not _is_text(reason):
             return False
-        # PostgresModelReadySource.inventory checks in order:
+        # PostgresModelReadySource.inventory checks in order (storage.py:311-339):
         # 1. view_version != expected -> MODEL_READY_CONTRACT_VERSION_MISMATCH
         #    (installerSha256 may be a digest or null)
         # 2. installer_sha256 is None -> MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING
-        # 3. contract blocked / relation missing / columns missing
-        #    (all retain a valid installerSha256 digest in a PostgreSQL snapshot)
-        installer_missing = receipt["installerSha256"] is None
+        # 3. contract blocked -> registered non-empty blocked_reason verbatim
+        #    (or relation/columns missing); do not reverse-infer a single cause
+        #    from the reason text when version matches and digest is present
+        #    (or the observation is unbound).
         if not version_matches:
             reason_consistent = reason == _RECEIPT_VERSION_MISMATCH
-        elif receipt["databaseSnapshot"] is not None:
-            reason_consistent = (
-                reason != _RECEIPT_VERSION_MISMATCH
-                and reason not in _RECEIPT_IMPOSSIBLE_NOT_QUERIED_REASONS
-                and installer_missing is (reason == _RECEIPT_INSTALLER_SHA_MISSING)
-            )
+        elif receipt["databaseSnapshot"] is not None and receipt["installerSha256"] is None:
+            reason_consistent = reason == _RECEIPT_INSTALLER_SHA_MISSING
         else:
-            reason_consistent = (
-                reason != _RECEIPT_VERSION_MISMATCH
-                and reason not in _RECEIPT_IMPOSSIBLE_NOT_QUERIED_REASONS
-                and (reason != _RECEIPT_INSTALLER_SHA_MISSING or installer_missing)
-                and (
-                    reason not in (_RECEIPT_RELATION_MISSING, _RECEIPT_COLUMNS_MISSING)
-                    or not installer_missing
-                )
-            )
+            reason_consistent = True
         return (
             refused_in_scope
             and {"observedCount", "eligibleCount"} <= set(evidence)
@@ -1705,7 +1685,7 @@ def _check_model_capabilities(
                     receipt.get("measurementStatus") == _RECEIPT_NOT_QUERIED
                     and receipt.get("blockedReason") == _RECEIPT_VERSION_MISMATCH
                 )
-                source_valid = source_valid and (not version_matches) is mismatch
+                source_valid = source_valid and (version_matches or mismatch)
             counts_valid = _disablement_counts_valid(
                 evidence,
                 refused_in_scope=refused_in_scope,
@@ -2072,6 +2052,27 @@ def _names_model_and_aliases(item: Any) -> bool:
     return isinstance(aliases, list) and all(isinstance(alias, str) for alias in aliases)
 
 
+def _parse_model_registry_listing(
+    payload: Any,
+) -> tuple[bool, list[Mapping[str, Any]], int, int, bool]:
+    """Validate the shared GET /api/v1/learninghub/models listing envelope.
+
+    Learning Hub always emits ``{"items": list, "count": int}`` with an
+    exact ``int`` count equal to ``len(items)`` and every item carrying a
+    non-empty ``model_name`` and a list of string ``aliases``.
+    """
+    mapping = _as_dict(payload)
+    raw_items = mapping.get("items")
+    has_list = isinstance(raw_items, list)
+    listed = raw_items if has_list else []
+    items = [item for item in listed if _names_model_and_aliases(item)]
+    malformed = len(listed) - len(items)
+    count = mapping.get("count")
+    count_matches = has_list and type(count) is int and count == len(listed)
+    structure_valid = has_list and malformed == 0 and count_matches
+    return structure_valid, items, len(listed), malformed, count_matches
+
+
 def _check_model_lineage(
     response: HttpResponse, *, checks: list[CheckResult]
 ) -> None:
@@ -2085,20 +2086,17 @@ def _check_model_lineage(
         )
         return
 
-    listed = response.payload.get("items")
-    listed = listed if isinstance(listed, list) else []
-    count = response.payload.get("count")
     # A version whose model or aliases cannot be read, or one the count says is
     # not listed, proves neither the presence nor the absence of a production
     # alias, so the whole listing is refused here. An empty alias list is valid.
-    items = [item for item in listed if _names_model_and_aliases(item)]
-    malformed = len(listed) - len(items)
-    count_matches = type(count) is int and count == len(listed)
+    structure_valid, items, listed_count, malformed, count_matches = (
+        _parse_model_registry_listing(response.payload)
+    )
     _check(
         checks,
-        bool(items) and not malformed and count_matches,
+        structure_valid and bool(items),
         "models:registry",
-        f"versions={len(listed)} malformedVersions={malformed} countMatches={count_matches}",
+        f"versions={listed_count} malformedVersions={malformed} countMatches={count_matches}",
         "mlflow",
     )
     production_aliased = [item for item in items if PRODUCTION_ALIAS in item["aliases"]]
@@ -2185,11 +2183,13 @@ def _is_unpromoted_dev_version(item: Any) -> bool:
     """A registered dev candidate that no approval or alias has touched."""
 
     return (
-        isinstance(item, Mapping)
+        _names_model_and_aliases(item)
         and item.get("stage") == "dev"
-        and item.get("aliases") == []
-        and item.get("approved_by") is None
-        and item.get("approved_at") is None
+        and item["aliases"] == []
+        and "approved_by" in item
+        and item["approved_by"] is None
+        and "approved_at" in item
+        and item["approved_at"] is None
     )
 
 
@@ -2225,16 +2225,13 @@ def _check_model_registry_refused(
     refused = (not response.failed) and response.status == 503
     expected = "503 while production bindings are unverified"
     if registry_bound and not refused:
-        payload = _as_dict(response.payload)
-        items = payload.get("items")
-        served = (not response.failed) and response.status == 200 and isinstance(items, list)
-        refused = served and items == [] and payload.get("count") == 0
+        structure_valid, items, _, _, _ = _parse_model_registry_listing(response.payload)
+        served = (not response.failed) and response.status == 200 and structure_valid
+        refused = served and items == []
         expected = "503, or 200 with no model versions from the bound registry"
         if allow_unpromoted_dev_versions:
             refused = refused or (
-                served
-                and payload.get("count") == len(items)
-                and all(_is_unpromoted_dev_version(item) for item in items)
+                served and all(_is_unpromoted_dev_version(item) for item in items)
             )
             expected = (
                 "503, or 200 from the bound registry with no versions or only unpromoted "
