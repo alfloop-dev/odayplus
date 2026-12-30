@@ -3237,9 +3237,8 @@ def test_record_playwright_results_refuses_bad_native_verification_over_green(
         valid["unexpected"] = "extra"
         native_path.write_text(json.dumps(valid), encoding="utf-8")
     elif case == "disallowed-row-key":
-        valid["new_url_matches"] = [
-            {"match_case_id": "case-1", "intake_id": "intake-1", "reason": "private text"}
-        ]
+        # Every required field stays valid, so only the row allow-list can refuse this.
+        valid["new_url_matches"][0]["reason"] = "private text"
         native_path.write_text(json.dumps(valid), encoding="utf-8")
     elif case == "browser-returncode-mismatch":
         valid["browser_returncode"] = 1
@@ -3331,6 +3330,11 @@ def test_record_playwright_results_refuses_bad_native_verification_over_green(
         "native_verification" in err
         for err in validate_raw_artifact(artifact, "playwright", require_success=True)
     ), case
+    if case == "disallowed-row-key":
+        assert native["run_id"] == "run-expected"
+        assert native["native_exit_code"] == 0
+        assert "new_url_matches[0] must contain only allow-listed" in native["failure"]
+        assert "private text" not in json.dumps(artifact)
     if case == "worker-error-strips-detail":
         assert native["worker_errors"] == [
             {
@@ -3542,6 +3546,32 @@ def test_native_row_with_an_unusable_required_field_is_refused(
     _assert_native_refused(
         tmp_path, native, source, f"native_verification {group}[0] must contain only allow-listed"
     )
+
+
+@pytest.mark.parametrize("rows", ["single", "last-of-many"])
+@pytest.mark.parametrize("group", list(dict.fromkeys(group for group, _ in _NATIVE_ROW_FIELDS)))
+def test_native_row_with_only_a_disallowed_field_added_is_refused_by_the_allow_list(
+    tmp_path: Path, group: str, rows: str
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    build = _valid_native_verification if rows == "single" else _multi_row_native_verification
+    native = build(run_id="run-disallowed", source=source)
+    returncode, recorded, errors = _seal_and_revalidate_native(tmp_path, native, source)
+    assert returncode == 0
+    assert recorded["native_verification"] == native
+    assert errors == {True: [], False: []}
+
+    native[group][-1]["reason"] = "private text"
+    index = len(native[group]) - 1
+    refusal = (
+        f"native_verification {group}[{index}] must contain only allow-listed "
+        "non-empty string fields"
+    )
+    _assert_native_refused(tmp_path, native, source, refusal)
+    _, recorded, errors = _seal_and_revalidate_native(tmp_path, native, source)
+    # The allow-list is the only reason: no missing field and no case mismatch.
+    assert errors == {True: [f"raw playwright {refusal}"], False: [f"raw playwright {refusal}"]}
+    assert "private text" not in json.dumps(recorded)
 
 
 @pytest.mark.parametrize(
