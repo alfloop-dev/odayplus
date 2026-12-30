@@ -15,6 +15,7 @@ import {
   MATCH_OUTCOME_LABEL,
   SOURCE_POLICY_LABEL,
   type AssistedIntake,
+  type CanonicalIntakeSummary,
   type IntakeDecideAction,
   type IntakeStage,
   type MatchOutcome,
@@ -22,6 +23,10 @@ import {
 } from "@oday-plus/openapi-client";
 
 export type IntakeTone = "good" | "watch" | "risk" | "info" | "neutral";
+
+export function supportsAssistedEntry(method: CanonicalIntakeSummary["intake_method"]): boolean {
+  return method === "URL" || method === "MANUAL";
+}
 
 export const INTAKE_LINEAGE_GROUPS = ["identity", "location", "commercial", "property", "provenance"] as const;
 export type IntakeLineageGroup = typeof INTAKE_LINEAGE_GROUPS[number];

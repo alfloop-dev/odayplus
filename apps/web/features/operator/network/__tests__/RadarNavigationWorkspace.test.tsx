@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NetworkFindAreasWorkspace as GrantedReadNetworkWorkspace } from "../../NetworkFindAreasWorkspace";
 import type { Candidate } from "../../types";
@@ -20,6 +20,9 @@ vi.mock("next/navigation", () => ({
 vi.mock("../intake/AssistedIntakeSection", async (original) => ({
   ...await original<typeof import("../intake/AssistedIntakeSection")>(), AssistedIntakeSection: () => <div />,
 }));
+
+// Find Areas mounts the map; loading the real renderer here stalls the next case.
+vi.mock("../HeatZoneMap", () => ({ HeatZoneMap: () => null }));
 
 // Synthetic test responses with recorded relationships; these are not live acceptance evidence.
 const listingId = "6e7c4cc6-840a-451b-a54b-8d56a5930201";
@@ -70,6 +73,40 @@ async function clickListing() {
 }
 
 describe("Radar navigation revalidates current reads and never writes", () => {
+  it.each(["listings", "radar"])("defers scoring on %s and blocks the candidate link if scoring is unavailable", async (tab) => {
+    nav.search = `ws=network&tab=${tab}`;
+    window.history.replaceState(null, "", `/operator?${nav.search}`);
+    const score = vi.fn(() => json({ detail: { code: "SITESCORE_RUNTIME_UNAVAILABLE" } }, 503));
+    reads(() => json(network(true)), score);
+    render(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" />);
+    await screen.findByTestId(`listing-row-${listingId}`);
+    expect(score).not.toHaveBeenCalled();
+    await clickListing();
+    expect(await screen.findByRole("alert")).toHaveTextContent("指定候選點目前無法讀取");
+    expect(score).toHaveBeenCalledTimes(1);
+    expect(nav.push).not.toHaveBeenCalled();
+  });
+
+  it("adds a Find Areas receipt to the recorded compare set instead of replacing it", async () => {
+    nav.search = "ws=network&tab=areas";
+    window.history.replaceState(null, "", `/operator?${nav.search}`);
+    const located = { ...networkCandidate, latitude: 25.036, longitude: 121.45, geocodeVersion: 1,
+      geocodeProvenance: { action: "adopt", formattedAddress: "Recorded location", provider: "synthetic", flags: [] } };
+    const zone = { id: "recorded-zone", label: "Recorded zone", rank: 1, centroid: [121.45, 25.036], demandGap: 0.8,
+      competitionIndex: 0.3, cannibalizationRisk: "low", rentBand: "", confidence: 0.9, recommendedLens: "demand",
+      reasons: [], risks: [], nextStep: "" };
+    const recorded = "6e7c4cc6-840a-451b-a54b-8d56a5930204";
+    const score = vi.fn(() => json({ ...scoring(), compareSet: [recorded] }));
+    reads(() => json({ ...network(), heatZones: [zone], candidates: [located] }), score);
+    render(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" />);
+    const receipt = await screen.findByTestId("find-areas-geocode-receipt");
+    // The compare tab's count shows the same snapshot has arrived.
+    await waitFor(() => expect(screen.getByTestId("network-tab-4")).toHaveTextContent("1"));
+    fireEvent.click(within(receipt).getByRole("button", { name: "加入比較" }));
+    const href = new URL(nav.push.mock.calls.at(-1)?.[0] as string, "http://local");
+    expect(href.searchParams.get("site_ids")).toBe(`${recorded},${candidateId}`);
+  });
+
   it("re-reads the exact relation before opening the existing durable intake", async () => {
     let count = 0;
     const fetchMock = reads(() => { count += 1; return json(network()); });
@@ -203,7 +240,13 @@ describe("Radar navigation lifetime and read ordering", () => {
     reads(() => json(network(true)), () => ++scoreReads === 1
       ? new Promise<Response>((resolve) => { release = resolve; })
       : json({ detail: "Current candidate read denied" }, 403));
-    render(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" />);
+    nav.search = "ws=network&tab=candidates";
+    window.history.replaceState(null, "", `/operator?${nav.search}`);
+    const view = render(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" />);
+    await waitFor(() => expect(scoreReads).toBe(1));
+    nav.search = "ws=network&tab=radar";
+    window.history.replaceState(null, "", `/operator?${nav.search}`);
+    view.rerender(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" />);
     await clickListing();
     expect(await screen.findByRole("alert")).toHaveTextContent("指定候選點目前無法讀取");
     await act(async () => { release(json(scoring())); });
