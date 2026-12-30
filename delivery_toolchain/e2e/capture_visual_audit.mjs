@@ -1477,7 +1477,7 @@ function runCliWhenResolvedAsEntry(recorded) {
  * - Older versions have only the record.
  *
  * Known limits: `--entry-url`, and `--experimental-default-type=module` before 22.18, leave no
- * record. Where `import.meta.main` does not settle it, argv[1] is then the only evidence.
+ * record. Without `import.meta.main`, argv[1] is then the only evidence.
  */
 if (isMainThread && (process._eval === undefined || process._forceRepl)) {
   const entryFile = nodeResolvedEntryFile();
@@ -1488,6 +1488,7 @@ if (isMainThread && (process._eval === undefined || process._forceRepl)) {
     if (recorded || unrecorded || namedByUrl) await runCli();
   } else if (recorded || unrecorded) {
     if (nodeModule.registerHooks) runCliWhenResolvedAsEntry(recorded);
-    if (recorded || argvNamesThisModule()) runCliAfterEntryLoads();
+    const namedByArgv = import.meta.main === undefined && argvNamesThisModule();
+    if (recorded || namedByArgv) runCliAfterEntryLoads();
   }
 }
