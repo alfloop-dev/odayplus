@@ -579,11 +579,12 @@ def _worktree_matches_repo_common_dir(
     try:
         repo_root = Path(repo_root)
         path = Path(path).resolve()
-        for place in (repo_root, path):
-            if deadline is not None and time.monotonic() >= deadline:
-                return False
-            if git_metadata_source_refusal(place, protected_paths=protected_paths):
-                return False
+        with _bounded_git_metadata(deadline=deadline, env=env):
+            for place in (repo_root, path):
+                if deadline is not None and time.monotonic() >= deadline:
+                    return False
+                if git_metadata_source_refusal(place, protected_paths=protected_paths):
+                    return False
 
         def _git_path(cwd: Path, *args: str) -> Path | None:
             if not cwd.exists():
@@ -907,9 +908,27 @@ def _read_lock_reason(directory: int) -> str:
     return read_plain_git_file("locked", dir_fd=directory).decode("utf-8").strip()
 
 
-def _common_dir(repo_root: Path) -> Path | None:
+def _common_dir(
+    repo_root: Path,
+    *,
+    env: dict[str, str] | None = None,
+    deadline: float | None = None,
+    timeout: float | None = None,
+) -> Path | None:
     """This repository's resolved Git common directory, asked of the registry checkout itself."""
-    returncode, output = _git_output(repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    effective_timeout = timeout
+    if deadline is not None:
+        remaining = _remaining_timeout(deadline)
+        if remaining is not None:
+            effective_timeout = remaining if effective_timeout is None else min(effective_timeout, remaining)
+    returncode, output = _git_output(
+        repo_root,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+        env=env,
+        timeout=effective_timeout,
+    )
     try:
         return Path(output).resolve() if returncode == 0 and output else None
     except (OSError, RuntimeError, ValueError):

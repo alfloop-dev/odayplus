@@ -2626,6 +2626,55 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(review_present, review_before)
         self.assertEqual(repairable, repairable_after_first)
 
+    def test_reconcile_skips_historical_done_cards_and_leaves_timed_out_pr_cards_alone(self) -> None:
+        config, _ = self._local_repo_config()
+        done_task = _task(id="T-DONE-PR", status="done", branch="task/T-DONE-PR", pr_number=501)
+        active_pr_a = _task(
+            id="T-SLOW-PR-A",
+            status="in_progress",
+            branch="task/T-SLOW-PR-A",
+            pr_number=601,
+            next="Keep PR A note",
+        )
+        active_pr_b = _task(
+            id="T-SLOW-PR-B",
+            status="in_progress",
+            branch="task/T-SLOW-PR-B",
+            pr_number=602,
+            next="Keep PR B note",
+        )
+        no_pr_missing = _todo_task(
+            id="T-NO-PR-MISS",
+            status="in_progress",
+            branch="task/T-NO-PR-MISS",
+            next="Old note",
+        )
+        status = {"tasks": [done_task, active_pr_a, active_pr_b, no_pr_missing]}
+        queried_prs: list[int] = []
+
+        def fake_timeout_pr(pr_number: int, _repo: str):
+            queried_prs.append(pr_number)
+            self.dispatch_engine._mark_pr_record_timed_out()
+            return None
+
+        with mock.patch.object(
+            self.dispatch_engine, "_remote_branch_names", return_value=set()
+        ), mock.patch.object(
+            self.dispatch_engine, "_pull_request_record", side_effect=fake_timeout_pr
+        ), mock.patch.object(
+            self.dispatch_engine, "write_activity_log", create=True
+        ), mock.patch.object(
+            self.dispatch_engine, "commit_canonical_task_transition"
+        ):
+            changed = self.dispatch_engine.reconcile_task_reality(config, status)
+
+        self.assertTrue(changed)
+        self.assertNotIn(501, queried_prs)
+        self.assertEqual(queried_prs, [601, 602])
+        self.assertEqual(active_pr_a["next"], "Keep PR A note")
+        self.assertEqual(active_pr_b["next"], "Keep PR B note")
+        self.assertIn("does not exist on the remote", no_pr_missing["next"])
+
 
 if __name__ == "__main__":
     unittest.main()
