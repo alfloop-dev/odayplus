@@ -69,13 +69,22 @@ def _now() -> str:
 
 
 def _write(output_dir: Path, name: str, payload: dict[str, Any]) -> None:
-    """Replace one report as a whole; a failed write leaves the previous file."""
+    """Replace one report atomically using a per-call temp file."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    temporary = output_dir / f".{name}.json.tmp"
-    temporary.write_text(
-        json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
-    )
-    os.replace(temporary, output_dir / f"{name}.json")
+    encoded = (
+        json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n"
+    ).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(dir=output_dir, prefix=f".{name}.json.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+        os.replace(tmp_name, output_dir / f"{name}.json")
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _refused(phase: str, reason: str) -> dict[str, Any]:
@@ -184,9 +193,9 @@ def run_cutover_gate(
     contradictions = [*live_register_errors(config, live, authority), *uat_unauthorized]
     unverified = governance_location_errors(config)
     if live["recorded"]:
-        entries = canary_entry_state(
-            config, live, governance_history or read_governance_history(config)
-        )
+        history = governance_history or read_governance_history(config)
+        entries = canary_entry_state(config, live, history)
+        contradictions += list(history.get("source_drift") or [])
         contradictions += [error for errors in entries["drift"].values() for error in errors]
         if not unverified:
             unverified = [
@@ -455,8 +464,7 @@ def main(argv: list[str] | None = None) -> int:
                 migration = results.get("migration") or _load_existing(output_dir, "migration") or {}
                 killswitch = results.get("killswitch") or _load_existing(output_dir, "killswitch") or {}
                 live_now = check_live_runtime_evidence(config)
-                if live_now["recorded"]:
-                    governance_history = drills.read_governance_history(config)
+                governance_history = drills.read_governance_history(config)
                 results["canary"] = drills.run_write_canary(
                     config,
                     work_dir / "canary",

@@ -16,14 +16,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from delivery_toolchain.e2e.product_e2e_receipt import (
+    PRODUCT_ENVIRONMENT_ISOLATED,
+    PRODUCT_ENVIRONMENT_LIVE,
     RAW_PLAYWRIGHT_PATH,
     RAW_PYTEST_PATH,
     RECEIPT_PATH,
     SCHEMA_VERSION,
     bind_scenarios,
+    decode_strict_json_bytes,
     expected_aggregate_counts,
     iso_now,
-    read_json,
     seal_normalized,
     sha256_bytes,
     validate_raw_artifact,
@@ -33,26 +35,45 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
 
 
 def _write_whole(path: Path, value: dict[str, Any]) -> None:
-    """Publish a complete file or none, so an interrupted write is never read back."""
+    """Publish a complete file atomically using a per-call temp file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    encoded = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
-def run_pytest_stage(run_id: str, root: Path = ROOT) -> int:
+def run_pytest_stage(
+    run_id: str,
+    root: Path = ROOT,
+    *,
+    environment: str = PRODUCT_ENVIRONMENT_ISOLATED,
+) -> int:
     """Run the Python stage into a private file and seal it with this run's id.
 
     Only output this very call produced gets the id. A file already in ``root`` is
     never read, so an earlier run's result cannot be relabelled as this one.
     """
+    if environment not in (PRODUCT_ENVIRONMENT_ISOLATED, PRODUCT_ENVIRONMENT_LIVE):
+        raise ValueError(f"unrecognised pytest stage environment: {environment!r}")
     from delivery_toolchain.e2e.run_python_e2e_tests import run_python_tests
 
     with tempfile.TemporaryDirectory(prefix="odp-pytest-stage-") as scratch:
         private = Path(scratch) / Path(RAW_PYTEST_PATH).name
         exit_code = run_python_tests(output_path=private)
-        artifact = read_json(private)
+        artifact = decode_strict_json_bytes(private.read_bytes())
+        if not isinstance(artifact, dict):
+            raise ValueError(f"{private} must contain a JSON object")
     artifact["run_id"] = run_id
+    artifact["environment"] = environment
     _write_whole(root / RAW_PYTEST_PATH, seal_normalized(artifact, "normalized_artifact_sha256"))
     return exit_code
 
@@ -73,7 +94,9 @@ def generate_receipt(
             raise FileNotFoundError(f"raw {runner} artifact missing: {path}")
         raw_bytes = path.read_bytes()
         artifact_hashes[runner] = sha256_bytes(raw_bytes)
-        artifact = read_json(path)
+        artifact = decode_strict_json_bytes(raw_bytes)
+        if not isinstance(artifact, dict):
+            raise ValueError(f"{path} must contain a JSON object")
         artifacts[runner] = artifact
         validation_errors.extend(validate_raw_artifact(artifact, runner))
 
@@ -170,7 +193,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.pytest_stage:
         if not args.run_id:
             parser.error("--pytest-stage needs --run-id")
-        return run_pytest_stage(args.run_id)
+        env = args.environment or PRODUCT_ENVIRONMENT_ISOLATED
+        if env not in (PRODUCT_ENVIRONMENT_ISOLATED, PRODUCT_ENVIRONMENT_LIVE):
+            parser.error(f"unrecognised --environment: {env!r}")
+        return run_pytest_stage(args.run_id, environment=env)
     completion = None
     if args.run_id is not None or args.started_at is not None or args.stage:
         completion = {

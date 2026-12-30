@@ -3019,12 +3019,16 @@ def test_record_playwright_results_cli_exit_code_option_name_and_path_safety(
 
 
 def _valid_native_verification(
-    *, run_id: str = "run-1234", source: dict[str, str] | None = None
+    *,
+    run_id: str = "run-1234",
+    source: dict[str, str] | None = None,
+    environment: str = PRODUCT_ENVIRONMENT_ISOLATED,
 ) -> dict[str, Any]:
     src = source or {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
     return {
         "run_id": run_id,
         "source": src,
+        "environment": environment,
         "native_exit_code": 0,
         "browser_returncode": 0,
         "profile": "URL_MANUAL",
@@ -3680,6 +3684,25 @@ def test_native_rows_may_refer_to_one_identity_but_not_contradict_it(
     assert _seal_and_revalidate_native(tmp_path, native, source)[2] == {True: [], False: []}
     native[group][0][field] = "another"
     _assert_native_refused(tmp_path, native, source, f"{group}[0] {field} is not in {owner}")
+
+
+@pytest.mark.parametrize("build", [_valid_native_verification, _multi_row_native_verification])
+@pytest.mark.parametrize("field,owner", [
+    ("parser_run_id", "new_url_parser_admissions"),
+    ("match_case_id", "new_url_matches"),
+])
+def test_native_cross_intake_references_are_refused(
+    tmp_path: Path, build: Any, field: str, owner: str
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    native = build(run_id="run-cross", source=source)
+    native["pure_manual_admissions"][0][field] = native[owner][0][field]
+    _assert_native_refused(
+        tmp_path,
+        native,
+        source,
+        f"pure_manual_admissions[0] {field} belongs to another intake_id ({owner}[0])",
+    )
 
 
 @pytest.mark.parametrize("confirmed", ["intake-2", "intake-3"])
@@ -4797,6 +4820,7 @@ def test_receipt_records_that_its_own_runner_finished(tmp_path: Path) -> None:
     # starts the Python stage after the browser stage ended.
     pytest_artifact = json.loads((repo / RAW_PYTEST_PATH).read_text(encoding="utf-8"))
     pytest_artifact["run_id"] = "run-1"
+    pytest_artifact["environment"] = PRODUCT_ENVIRONMENT_ISOLATED
     pytest_artifact["run"].update(
         started_at="2026-07-31T00:01:00Z", ended_at="2026-07-31T00:02:00Z"
     )
@@ -4809,6 +4833,7 @@ def test_receipt_records_that_its_own_runner_finished(tmp_path: Path) -> None:
 
     for label, change, expected in (
         ("other run", {"run_id": "run-0"}, "is not the native_verification run_id"),
+        ("repackaged live", {"environment": "live_staging"}, "environment 'live_staging' is not the native_verification environment 'isolated_stack'"),
         ("late start", {"started_at": "2026-07-31T00:00:30Z"}, "precedes runner start"),
         ("no start", {"started_at": None}, "must be a strict UTC timestamp"),
         ("no environment", {"environment": None}, "environment is not recognised"),
@@ -4876,7 +4901,11 @@ def test_pytest_stage_seals_only_what_it_ran_itself(
     monkeypatch.setattr("delivery_toolchain.e2e.run_python_e2e_tests.run_python_tests", stage)
     assert run_pytest_stage("run-7", tmp_path) == exit_code
     artifact = json.loads(published.read_text(encoding="utf-8"))
-    assert (artifact["run_id"], artifact["marker"]) == ("run-7", "this run")
+    assert (artifact["run_id"], artifact["environment"], artifact["marker"]) == (
+        "run-7",
+        PRODUCT_ENVIRONMENT_ISOLATED,
+        "this run",
+    )
     assert artifact["normalized_artifact_sha256"] == normalized_hash(artifact, "normalized_artifact_sha256")
     assert [path.name for path in published.parent.iterdir()] == [published.name]
 
@@ -4903,3 +4932,69 @@ def test_receipt_command_line_records_the_supervisors_observations(monkeypatch: 
         "run_id": "run-1", "started_at": "2026-07-31T00:00:00Z", "environment": PRODUCT_ENVIRONMENT_ISOLATED,
         "stage_exit_codes": dict.fromkeys(PRODUCT_RUNNER_STAGES, 0), "runner_exit_code": 0, "cleanup_exit_code": 9,
     }]
+
+
+def test_write_whole_concurrent_writers_and_single_read_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import concurrent.futures
+    import threading
+
+    from delivery_toolchain.e2e import generate_product_e2e_receipt as generator
+
+    pub_dir = tmp_path / "pub"
+    pub_dir.mkdir()
+    target = pub_dir / "receipt.json"
+    corrupt: list[str] = []
+    stop = threading.Event()
+
+    def reader() -> None:
+        while not stop.is_set():
+            if target.exists():
+                try:
+                    data = json.loads(target.read_text(encoding="utf-8"))
+                    assert "writer" in data and len(data["pad"]) == 2048
+                except Exception as exc:  # pragma: no cover - captured for assertion
+                    corrupt.append(f"{type(exc).__name__}: {exc}")
+
+    def writer(wid: int) -> None:
+        for index in range(30):
+            generator._write_whole(target, {"writer": wid, "index": index, "pad": "x" * 2048})
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            for future in [executor.submit(writer, wid) for wid in range(4)]:
+                future.result()
+    finally:
+        stop.set()
+        thread.join()
+    assert corrupt == []
+    assert [path.name for path in pub_dir.iterdir()] == ["receipt.json"]
+
+    # Swapping the raw file after the single read cannot mismatch digest and parsed content.
+    repo = _clone_packet_repo(tmp_path / "swap")
+    pw_path = repo / RAW_PLAYWRIGHT_PATH
+    original_bytes = pw_path.read_bytes()
+    swapped = json.loads(original_bytes.decode("utf-8"))
+    swapped["run"]["version"] = "Version 9.9.9"
+    seal_normalized(swapped, "normalized_artifact_sha256")
+    swapped_bytes = json.dumps(swapped, ensure_ascii=False, indent=2).encode("utf-8")
+    real_read_bytes = Path.read_bytes
+    reads = 0
+
+    def read_once_then_swap(self: Path) -> bytes:
+        nonlocal reads
+        data = real_read_bytes(self)
+        if self == pw_path:
+            reads += 1
+            self.write_bytes(swapped_bytes)
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", read_once_then_swap)
+    receipt = generate_receipt(repo)
+    assert reads == 1
+    pw_entry = next(entry for entry in receipt["artifacts"] if entry["runner"] == "playwright")
+    assert pw_entry["sha256"] == sha256_bytes(original_bytes)
+    assert pw_entry["version"] == json.loads(original_bytes.decode("utf-8"))["run"]["version"]

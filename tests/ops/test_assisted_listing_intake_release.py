@@ -215,6 +215,7 @@ def _native_verification(source: dict[str, str], **overrides: Any) -> dict[str, 
     """The rows run_product_e2e.sh really recorded in CI run 52681795965."""
     record: dict[str, Any] = {
         "run_id": "5f0c1f5e-3c1b-4a55-9d0e-2f6f3f0a1101",
+        "environment": PRODUCT_ENVIRONMENT_LIVE,
         "native_exit_code": 0,
         "browser_returncode": 0,
         "profile": "URL_MANUAL",
@@ -290,10 +291,15 @@ def _completion(artifact: dict, **changes: Any) -> dict[str, Any]:
     staging run these release tests need has no maintained command yet.
     """
     native = artifact.get("native_verification")
+    default_env = (
+        native.get("environment")
+        if isinstance(native, dict) and native.get("environment") in (PRODUCT_ENVIRONMENT_ISOLATED, PRODUCT_ENVIRONMENT_LIVE)
+        else PRODUCT_ENVIRONMENT_LIVE
+    )
     return {
         "run_id": native.get("run_id") if isinstance(native, dict) else None,
         "started_at": "2026-12-28T09:59:50Z",
-        "environment": PRODUCT_ENVIRONMENT_LIVE,
+        "environment": default_env,
         "stage_exit_codes": dict.fromkeys(PRODUCT_RUNNER_STAGES, 0),
         "runner_exit_code": 0,
         "cleanup_exit_code": 0,
@@ -301,7 +307,14 @@ def _completion(artifact: dict, **changes: Any) -> dict[str, Any]:
     }
 
 
-def _pytest_artifact(source: dict, *, run_id: Any, started_at: str, ended_at: str) -> dict:
+def _pytest_artifact(
+    source: dict,
+    *,
+    run_id: Any,
+    started_at: str,
+    ended_at: str,
+    environment: str = PRODUCT_ENVIRONMENT_LIVE,
+) -> dict:
     payload = {
         "requested_node_ids": list(PYTEST_NODE_IDS),
         "phase_reports": {
@@ -315,6 +328,7 @@ def _pytest_artifact(source: dict, *, run_id: Any, started_at: str, ended_at: st
     return seal_normalized(
         {
             "schema_version": SCHEMA_VERSION, "runner": "pytest", "source": source, "run_id": run_id,
+            "environment": environment,
             "run": {
                 "command": "python -m pytest -q", "version": "pytest 9.1.1; python 3.12.14", "exit_code": 0,
                 "started_at": started_at, "ended_at": ended_at, "environment": {"platform": "linux"},
@@ -336,6 +350,7 @@ def _packet(
     *,
     completion: Any = _UNSET,
     pytest_run_id: Any = _UNSET,
+    pytest_environment: Any = _UNSET,
     generated: str = "2026-12-28T10:31:00Z",
     pytest_started: str = "2026-12-28T10:30:00.500000Z",
     pytest_ended: str = "2026-12-28T10:30:20Z",
@@ -348,15 +363,18 @@ def _packet(
     completion = _completion(artifact) if completion is _UNSET else completion
     if pytest_run_id is _UNSET:
         pytest_run_id = (completion or _completion(artifact))["run_id"]
-    key = (str(root), sha256_bytes(report.read_bytes()), json.dumps(completion), pytest_run_id, generated,
-           pytest_started, pytest_ended)
+    if pytest_environment is _UNSET:
+        pytest_environment = (completion or _completion(artifact))["environment"]
+    key = (str(root), sha256_bytes(report.read_bytes()), json.dumps(completion), pytest_run_id,
+           pytest_environment, generated, pytest_started, pytest_ended)
     if key not in _PACKETS:
         try:
             shutil.copy(report, _mkparent(root / RAW_PLAYWRIGHT_PATH))
             _write_json(
                 root / RAW_PYTEST_PATH,
                 _pytest_artifact(
-                    artifact["source"], run_id=pytest_run_id, started_at=pytest_started, ended_at=pytest_ended
+                    artifact["source"], run_id=pytest_run_id, environment=pytest_environment,
+                    started_at=pytest_started, ended_at=pytest_ended,
                 ),
             )
             with (
@@ -2119,7 +2137,14 @@ def test_run_cli_cutover_rejects_bad_cached_uat_receipts(
         assert bool(saved["uat_validation_errors"]) is not valid, label
 
 
-@pytest.mark.parametrize("case", ["pending", "unbound", "other_digest", "browser_digest", "isolated", "swapped_pytest", "rebuilt_packet", "standalone", "skipped", "bare", "bound"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "pending", "unbound", "other_digest", "browser_digest", "isolated",
+        "repackaged_isolated_as_live", "swapped_pytest", "rebuilt_packet",
+        "standalone", "skipped", "bare", "bound",
+    ],
+)
 def test_run_cli_all_phase_authorizes_only_a_registered_product_run(
     governed: _GovernedRepo, uat_artifact: dict, tmp_path: Path, capsys, case: str
 ) -> None:
@@ -2135,8 +2160,23 @@ def test_run_cli_all_phase_authorizes_only_a_registered_product_run(
         report = _seal_uat(payload)
     elif case == "bare":
         report = _uat_payload()
-    completion = _completion(uat_artifact, environment=PRODUCT_ENVIRONMENT_ISOLATED) if case == "isolated" else _UNSET
-    path = _packet(tmp_path / "report.json", report, completion=completion)
+    elif case in ("isolated", "repackaged_isolated_as_live"):
+        report = _seal_uat(
+            _uat_payload(),
+            native_verification={
+                **uat_artifact["native_verification"],
+                "environment": PRODUCT_ENVIRONMENT_ISOLATED,
+            },
+        )
+    completion = _completion(report, environment=PRODUCT_ENVIRONMENT_ISOLATED) if case == "isolated" else (
+        _completion(report, environment=PRODUCT_ENVIRONMENT_LIVE) if case == "repackaged_isolated_as_live" else _UNSET
+    )
+    pytest_env = (
+        PRODUCT_ENVIRONMENT_ISOLATED
+        if case in ("isolated", "repackaged_isolated_as_live")
+        else _UNSET
+    )
+    path = _packet(tmp_path / "report.json", report, completion=completion, pytest_environment=pytest_env)
     if case != "pending":
         registered = {
             "unbound": None,
@@ -2158,7 +2198,7 @@ def test_run_cli_all_phase_authorizes_only_a_registered_product_run(
     rc = _cli("all", out_dir, "--uat-report", str(path))
     summary = json.loads(capsys.readouterr().out)
     cutover = json.loads((out_dir / "cutover.json").read_text(encoding="utf-8"))
-    assert summary["phase_status"]["uat"] is (case not in ("skipped", "bare", "swapped_pytest"))
+    assert summary["phase_status"]["uat"] is (case not in ("skipped", "bare", "swapped_pytest", "repackaged_isolated_as_live"))
     assert summary["cutover_authorized"] is (case == "bound")
     assert summary["cutover_blocked"] is (case != "bound")
     # Pending gates are a correct block. A register that claims the live run is
@@ -2170,6 +2210,10 @@ def test_run_cli_all_phase_authorizes_only_a_registered_product_run(
         assert "not recorded in the governed register" in str(cutover["evidence_contradictions"])
     elif case == "swapped_pytest":
         assert "receipt pytest artifact hash mismatch" in str(cutover["uat_validation_errors"])
+    elif case == "repackaged_isolated_as_live":
+        assert "environment 'live_staging' is not the native_verification environment 'isolated_stack'" in str(
+            cutover["uat_validation_errors"]
+        )
     elif case == "isolated":
         assert "produced on 'isolated_stack'" in str(cutover["evidence_contradictions"])
     elif case == "standalone":
@@ -2390,6 +2434,10 @@ def test_run_cli_uat_accepts_one_or_many_native_rows_per_case(tmp_path: Path, ua
                      "new_url_matches[0] parser_run_id is not in new_url_parser_admissions", id="match-of-another-run"),
         pytest.param(lambda r: r["new_url_parser_admissions"][0].update(match_case_id="another-case"),
                      "new_url_parser_admissions[0] match_case_id is not in new_url_matches", id="run-of-another-case"),
+        pytest.param(lambda r: r["pure_manual_admissions"][0].update(parser_run_id=r["new_url_parser_admissions"][0]["parser_run_id"]),
+                     "pure_manual_admissions[0] parser_run_id belongs to another intake_id", id="manual-refs-url-parser"),
+        pytest.param(lambda r: r["pure_manual_admissions"][0].update(match_case_id=r["new_url_matches"][0]["match_case_id"]),
+                     "pure_manual_admissions[0] match_case_id belongs to another intake_id", id="manual-refs-url-match"),
     ],
 )
 def test_run_cli_uat_refuses_native_rows_without_one_case_identity(
@@ -2732,6 +2780,26 @@ def _only_privacy(status: str):
          "canary unit 5 was entered at 2026-12-28T11:34:05+00:00 without a recorded pass of unit 4", "contradiction"),
         ("result_and_next_entry_in_one_merge", {"result4": None, "entry5": (
             "2026-12-28T11:34:30Z", lambda repo: (_add_result(4)(repo), _open_unit(5)(repo)))}, None, None, "authorized"),
+        ("unit3_before_own_entry_retro_after_unit4", {
+            "result3": ("2026-12-28T11:33:10Z", lambda repo: repo.edit(
+                "live_runtime_evidence.yaml",
+                lambda r: r["canary_units"].append({**_live_unit(3), "completed_at": "2026-12-28T11:29:00Z"}),
+            )),
+            "retrofix3": ("2026-12-28T11:33:40Z", _set_live("completed_at", "2026-12-28T11:34:00Z", 3)),
+        }, None, "valid recorded pass of unit 3 after its own entry", "contradiction"),
+        ("unit3_before_own_entry_retro_between_3_and_4", {
+            "result3": ("2026-12-28T11:33:10Z", lambda repo: repo.edit(
+                "live_runtime_evidence.yaml",
+                lambda r: r["canary_units"].append({**_live_unit(3), "completed_at": "2026-12-28T11:29:00Z"}),
+            )),
+            "retrofix3": ("2026-12-28T11:33:40Z", _set_live("completed_at", "2026-12-28T11:31:00Z", 3)),
+        }, None, "valid recorded pass of unit 3 after its own entry", "contradiction"),
+        ("historical_duplicate_entry_deleted", {
+            "entry3": ("2026-12-28T11:30:00Z", lambda repo: (_open_unit(3)(repo), _open_unit(3)(repo))),
+            "dedup3": ("2026-12-28T11:33:10Z", lambda repo: repo.edit(
+                "live_runtime_evidence.yaml", lambda r: r.__setitem__("canary_entries", [_entry_row(3)])
+            )),
+        }, None, "not after its entry landed at 2026-12-28T11:33:10", "contradiction"),
         ("budget_spent_before_unit_6", {
             "spent": ("2026-12-28T11:35:20Z", lambda repo: repo.edit("live_runtime_evidence.yaml", lambda r: r.update(error_budget_intact=False))),
             "again": ("2026-12-28T11:36:20Z", lambda repo: repo.edit("live_runtime_evidence.yaml", lambda r: r.update(error_budget_intact=True)))},
@@ -2769,7 +2837,7 @@ def test_run_cli_all_needs_every_unit_entered_on_gates_the_branch_already_met(
         assert expected in str(cutover["blocked_reasons"]), cutover["blocked_reasons"]
         assert (expected in str(cutover["evidence_contradictions"])) is (outcome != "blocked")
     production = [unit for unit in canary["units"] if unit["environment"] == "production"]
-    if outcome in ("contradiction", "blocked"):
+    if outcome in ("contradiction", "blocked") or case == "record_changed_but_not_merged":
         # Neither a complete ladder nor any unit that could be released.
         assert canary["production_ladder_complete"] is False
         assert cutover["production_canary"]["ladder_complete"] is False
@@ -2787,10 +2855,14 @@ _LATER_STEPS = dict.fromkeys([*(f"result{unit}" for unit in (3, 4, 5, 6)), *(f"e
         # Nothing has run yet: may unit 3 start?
         ("entry_landed", {}, None, True, False, None),
         ("no_entry_yet", {"entry3": None}, None, False, True, "canary_entries row for unit 3 landed on refs/heads/dev"),
-        ("entry_only_local", {"entry3": None}, _open_unit(3), False, True, "canary_entries row for unit 3 landed"),
+        ("entry_only_local", {"entry3": None}, _open_unit(3), False, False, "live_register_consistent"),
         ("approvals_only_local", {"approvals": None}, _sign_all, False, False, "live_register_consistent"),
         ("evidence_only_local", {"evidence": None, "entry3": None},
-         lambda repo: (_record_live_evidence(repo.infra), _open_unit(3)(repo)), False, True, "canary_entries row for unit 3 landed"),
+         lambda repo: (_record_live_evidence(repo.infra), _open_unit(3)(repo)), False, False, "live_register_consistent"),
+        ("local_gate_removed", {"approvals": None},
+         lambda repo: repo.edit("canary_plan.yaml", lambda p: p["write_canary_units"][2].__setitem__("entry_gates", ["unit_2_passed"])),
+         False, False, "live_register_consistent"),
+        ("local_completed_unit_added", {}, _add_result(3), False, False, "live_register_consistent"),
         ("entered_before_approvals", {"approvals": ("2026-12-28T11:31:00Z", _sign_all)}, None, False, False,
          "live_register_consistent"),
         ("branch_unreadable", {}, lambda repo: shutil.rmtree(repo.remote), False, False, "entry cannot be verified"),
@@ -2815,6 +2887,7 @@ def test_run_cli_canary_clears_the_first_unit_only_from_the_protected_branch(
     unit3, *later = [unit for unit in canary["units"] if unit["environment"] == "production"]
     assert unit3.get("transition_allowed", False) is cleared, unit3
     assert unit3.get("ready_for_entry", False) is ready, unit3
+    assert not unit3.get("live_result_recorded", False), unit3
     assert not any(unit.get("transition_allowed") for unit in later)
     if cleared:
         assert unit3["awaiting_live_execution"] is True
@@ -3224,7 +3297,7 @@ def test_product_runner_record_decides_uat_cache_and_cutover(
     if case != "no_result":
         evidence = {
             key: value for key, value in _native_verification(source).items()
-            if key not in ("run_id", "source", "native_exit_code", "profile")
+            if key not in ("run_id", "source", "native_exit_code", "profile", "environment")
         }
         for key in NATIVE_VERIFICATION_ADMISSION_KEYS:
             evidence[key] = [{**row, "account": "must-not-leak"} for row in evidence[key]]
@@ -3291,6 +3364,7 @@ def test_product_runner_record_decides_uat_cache_and_cutover(
     kept = saved["evidence"]["native_verification"]
     if valid:
         assert kept == record and kept["run_id"] == env["ODP_E2E_RUN_ID"]
+        assert kept["environment"] == PRODUCT_ENVIRONMENT_ISOLATED
         return
     assert diagnosis in saved["error"], saved["error"]
     assert diagnosis in str(cutover["uat_validation_errors"])
@@ -4516,6 +4590,44 @@ def test_run_cli_canary_preserves_shadow_window_not_executed_target(
         and entry.get("release_gate") is True
         for entry in saved_canary["not_executed_targets"]
     )
+
+
+def test_run_write_concurrent_writers_publish_complete_json(tmp_path: Path) -> None:
+    import concurrent.futures
+    import threading
+
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    target = out_dir / "canary.json"
+    corrupt: list[str] = []
+    stop = threading.Event()
+
+    def reader() -> None:
+        while not stop.is_set():
+            if target.exists():
+                try:
+                    data = json.loads(target.read_text(encoding="utf-8"))
+                    assert "writer" in data and len(data["pad"]) == 2048
+                except Exception as exc:  # pragma: no cover - captured for assertion
+                    corrupt.append(f"{type(exc).__name__}: {exc}")
+
+    def writer(wid: int) -> None:
+        for index in range(30):
+            release_run._write(out_dir, "canary", {"writer": wid, "index": index, "pad": "y" * 2048})
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            for future in [executor.submit(writer, wid) for wid in range(4)]:
+                future.result()
+    finally:
+        stop.set()
+        thread.join()
+    assert corrupt == []
+    assert [path.name for path in out_dir.iterdir()] == ["canary.json"]
 
 
 @pytest.mark.parametrize("bad_dep", ["killswitch", "migration"])

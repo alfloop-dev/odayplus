@@ -61,6 +61,13 @@ if [[ "${1:-}" == "--stages" ]]; then
   : "${ODP_E2E_RUN_ID:?Execution id of the supervising runner required}"
 fi
 
+PRODUCT_RECEIPT="docs/evidence/e2e/PRODUCT_E2E_EXECUTION_RECEIPT.json"
+if [[ "${1:-}" != "--stages" ]]; then
+  # Invalidate any earlier completion receipt before sourcing env, creating temp
+  # dirs, generating a UUID, or touching the diagnostics path.
+  rm -f "$PRODUCT_RECEIPT"
+fi
+
 if [[ -f .env.e2e ]]; then
   set -a
   # shellcheck disable=SC1091
@@ -85,7 +92,6 @@ NATIVE_WORKER_FAILURE_FILE="${DIAGNOSTICS_DIR}/native-worker-failure.json"
 NATIVE_VERIFICATION_FILE="${DIAGNOSTICS_DIR}/native-verification.json"
 COMPOSE=(docker compose -p "$PROJECT" -f infra/docker/docker-compose.e2e.yml)
 PLAYWRIGHT_ARTIFACT="docs/evidence/e2e/raw_playwright_results.json"
-PRODUCT_RECEIPT="docs/evidence/e2e/PRODUCT_E2E_EXECUTION_RECEIPT.json"
 export PATH="/home/lupin/.local/bin:$PATH"
 
 if command -v uv >/dev/null 2>&1; then
@@ -102,15 +108,20 @@ supervise() {
   local -a stage_args=()
   local stage_text=""
 
-  ODP_E2E_RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/odp-product-e2e.XXXXXX")"
-  ODP_E2E_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
-  export ODP_E2E_RUN_DIR ODP_E2E_RUN_ID
-  local started_at
-  started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  rm -f "$PRODUCT_RECEIPT"
+  if [[ -d "$DIAGNOSTICS_DIR" ]]; then
+    rm -f "$NATIVE_WORKER_FAILURE_FILE" "$NATIVE_VERIFICATION_FILE"
+  fi
   mkdir -p "$DIAGNOSTICS_DIR"
   # An earlier run's native outcome or completion receipt must not survive any
   # exit of this one: the receipt is what proves that a runner finished.
   rm -f "$NATIVE_WORKER_FAILURE_FILE" "$NATIVE_VERIFICATION_FILE" "$PRODUCT_RECEIPT"
+
+  ODP_E2E_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  local started_at
+  started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  ODP_E2E_RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/odp-product-e2e.XXXXXX")"
+  export ODP_E2E_RUN_DIR ODP_E2E_RUN_ID
 
   # A stopped execution has no receipt, even if it is stopped after writing it.
   on_stop() {
@@ -334,6 +345,7 @@ if python3 - "$NATIVE_VERIFICATION_RESULT" "$NATIVE_WORKER_FAILURE_FILE" "$NATIV
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 result_path, failure_path, output_path = map(Path, sys.argv[1:4])
@@ -377,15 +389,25 @@ elif result["worker_errors"] != [] or not all(result[key] for key in evidence_ke
     problem = "native verification result is incomplete"
 
 if problem is None:
-    record = {**result, "native_exit_code": native_exit}
+    record = {**result, "native_exit_code": native_exit, "environment": "isolated_stack"}
 else:
     first = (failure or {}).get("first_failure") or {}
     kept = {key: first[key] for key in ("kind", "stage", "error_class", "error_code", "occurred_at") if key in first}
     record = {**identity, "native_exit_code": native_exit, "browser_returncode": playwright_exit,
               "worker_errors": [kept] if kept else [], "failure": problem}
-temporary = output_path.with_name(output_path.name + ".tmp")
-temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-temporary.replace(output_path)
+output_path.parent.mkdir(parents=True, exist_ok=True)
+encoded = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
+fd, tmp_name = tempfile.mkstemp(dir=output_path.parent, prefix=f".{output_path.name}.", suffix=".tmp")
+try:
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(encoded)
+    os.replace(tmp_name, output_path)
+except BaseException:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
 if problem is not None:
     raise SystemExit("Native verification not established: " + problem)
 PY
@@ -421,7 +443,7 @@ stage_ended recorder "$playwright_record_status"
 
 # Runs run_python_e2e_tests.py into a private file and seals it with this run's id.
 if "${PYTHON_COMMAND[@]}" delivery_toolchain/e2e/generate_product_e2e_receipt.py \
-  --pytest-stage --run-id "$ODP_E2E_RUN_ID"; then
+  --pytest-stage --run-id "$ODP_E2E_RUN_ID" --environment isolated_stack; then
   pytest_status=0
 else
   pytest_status=$?

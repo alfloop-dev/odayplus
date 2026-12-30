@@ -68,6 +68,7 @@ NATIVE_VERIFICATION_SUCCESS_KEYS = frozenset(
     {
         "run_id",
         "source",
+        "environment",
         "native_exit_code",
         "browser_returncode",
         "profile",
@@ -1207,6 +1208,10 @@ def validate_native_verification(
         errors.append("native_verification run_id must be a non-empty string")
     elif expected_run_id is not None and run_id != expected_run_id:
         errors.append("native_verification run_id does not match ODP_E2E_RUN_ID")
+    if native.get("environment") not in (PRODUCT_ENVIRONMENT_ISOLATED, PRODUCT_ENVIRONMENT_LIVE):
+        errors.append(
+            f"native_verification environment is not recognised: {native.get('environment')!r}"
+        )
     native_exit = native.get("native_exit_code")
     if not _is_strict_int(native_exit) or native_exit != 0:
         errors.append(f"native_verification native_exit_code is {native_exit!r}, expected 0")
@@ -1228,9 +1233,9 @@ def validate_native_verification(
     if not isinstance(worker_errors, list) or worker_errors != []:
         errors.append("native_verification worker_errors must be empty for a passing run")
     confirmed_intake_id = native.get("confirmed_intake_id")
-    # (field, value) -> the first row that holds it.
-    first_rows: dict[tuple[str, str], str] = {}
-    references: list[tuple[str, str, str]] = []
+    # (field, value) -> (first owning row label, owning row intake_id).
+    first_rows: dict[tuple[str, str], tuple[str, str | None]] = {}
+    references: list[tuple[str, str, str, str | None]] = []
     for key, required in NATIVE_VERIFICATION_REQUIRED_ROW_KEYS.items():
         rows = native.get(key)
         if not isinstance(rows, list) or not rows:
@@ -1265,9 +1270,11 @@ def validate_native_verification(
                 if field not in row:
                     continue
                 if NATIVE_VERIFICATION_IDENTITY_OWNERS.get(field, key) != key:
-                    references.append((f"{key}[{index}]", field, row[field]))
+                    references.append((f"{key}[{index}]", field, row[field], row.get("intake_id")))
                     continue
-                first_row = first_rows.setdefault((field, row[field]), f"{key}[{index}]")
+                first_row, _ = first_rows.setdefault(
+                    (field, row[field]), (f"{key}[{index}]", row.get("intake_id"))
+                )
                 if first_row != f"{key}[{index}]":
                     errors.append(
                         f"native_verification {key}[{index}] {field} is already used by {first_row}"
@@ -1290,11 +1297,16 @@ def validate_native_verification(
         # identity.match_cases holds one row per Intake: a second one contradicts the first.
         if key == "new_url_matches" and len(rows) > 1:
             errors.append(f"native_verification {key} holds {len(rows)} match cases for one intake_id")
-    errors.extend(
-        f"native_verification {label} {field} is not in {NATIVE_VERIFICATION_IDENTITY_OWNERS[field]}"
-        for label, field, value in references
-        if (field, value) not in first_rows
-    )
+    for label, field, value, intake_id in references:
+        owner = first_rows.get((field, value))
+        if owner is None:
+            errors.append(
+                f"native_verification {label} {field} is not in {NATIVE_VERIFICATION_IDENTITY_OWNERS[field]}"
+            )
+        elif intake_id is not None and owner[1] is not None and owner[1] != intake_id:
+            errors.append(
+                f"native_verification {label} {field} belongs to another intake_id ({owner[0]})"
+            )
     return errors
 
 
@@ -2383,8 +2395,18 @@ def validate_runner_completion(
     ):
         if not _is_non_empty_str(run_id) or run_id != observed:
             errors.append(f"{label} run_id {run_id!r} is not the {owner} run_id {observed!r}")
-    if completion["environment"] not in (PRODUCT_ENVIRONMENT_ISOLATED, PRODUCT_ENVIRONMENT_LIVE):
-        errors.append(f"{label} environment is not recognised: {completion['environment']!r}")
+    environment = completion["environment"]
+    if environment not in (PRODUCT_ENVIRONMENT_ISOLATED, PRODUCT_ENVIRONMENT_LIVE):
+        errors.append(f"{label} environment is not recognised: {environment!r}")
+    else:
+        for owner, observed in (
+            ("native_verification", native.get("environment") if isinstance(native, dict) else None),
+            ("pytest artifact", artifacts["pytest"].get("environment")),
+        ):
+            if environment != observed:
+                errors.append(
+                    f"{label} environment {environment!r} is not the {owner} environment {observed!r}"
+                )
     for field in ("runner_exit_code", "cleanup_exit_code"):
         if not _is_strict_int(completion[field]) or completion[field] != 0:
             errors.append(f"{label} {field} is {completion[field]!r}, expected 0")

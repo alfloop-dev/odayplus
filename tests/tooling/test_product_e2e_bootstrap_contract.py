@@ -414,7 +414,10 @@ from pathlib import Path
 plan = json.loads(Path(os.environ["PLAN_FILE"]).read_text())
 pid = int(os.environ["ODP_CALLER_PID"])
 if "--pytest-stage" in sys.argv:
-    Path(os.environ["PYTEST_SAW"]).write_text(sys.argv[sys.argv.index("--run-id") + 1])
+    env_arg = sys.argv[sys.argv.index("--environment") + 1] if "--environment" in sys.argv else ""
+    Path(os.environ["PYTEST_SAW"]).write_text(
+        f"{sys.argv[sys.argv.index('--run-id') + 1]}|{env_arg}"
+    )
     if plan["pytest"] == "stages killed":
         os.kill(pid, signal.SIGKILL)
         time.sleep(30)
@@ -502,6 +505,7 @@ def test_runner_hands_same_run_native_result_to_the_recorder(run_original_runner
     record = json.loads(handoff.read_text())
     assert json.loads(saw.read_text()) == record
     assert record["source"] == head and record["run_id"] != "@run"
+    assert record["environment"] == PRODUCT_ENVIRONMENT_ISOLATED
     assert record["native_exit_code"] == 0 and "failure" not in record
     assert {key: record[key] for key in result if key not in {"run_id", "source"}} == {
         key: result[key] for key in result if key not in {"run_id", "source"}}
@@ -563,7 +567,8 @@ def test_runner_records_how_the_stages_and_the_cleanup_really_ended(run_original
     completion = _recorded_completion(handoff)
     # One id for the browser record, the Python stage and the receipt.
     run_id = json.loads(handoff.read_text())["run_id"]
-    assert completion["--run-id"] == run_id == (tmp_path / "pytest-saw").read_text()
+    assert completion["--run-id"] == run_id
+    assert (tmp_path / "pytest-saw").read_text() == f"{run_id}|{PRODUCT_ENVIRONMENT_ISOLATED}"
     assert before <= datetime.fromisoformat(completion["--started-at"]) <= datetime.now(UTC)
     assert completion["--environment"] == PRODUCT_ENVIRONMENT_ISOLATED
     stages = {stage: str(code) for stage, code in failed.items() if stage != "down"}
@@ -600,3 +605,47 @@ def test_runner_that_keeps_its_stack_claims_no_completion(run_original_runner, t
     assert "no completion receipt" in completed.stderr
     assert not (_evidence(handoff) / "PRODUCT_E2E_EXECUTION_RECEIPT.json").exists()
     assert sum(" down " in call for call in (tmp_path / "docker-calls").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("failure_mode", ["diagnostics_is_file", "tmpdir_is_file", "uuid_fails"])
+def test_runner_early_startup_failure_invalidates_prior_receipt(
+    tmp_path: Path, failure_mode: str
+) -> None:
+    checkout = tmp_path / "checkout"
+    scripts = checkout / "delivery_toolchain" / "e2e"
+    scripts.mkdir(parents=True)
+    shutil.copy2(RUNNER_SCRIPT, scripts / "run_product_e2e.sh")
+    receipt = checkout / "docs" / "evidence" / "e2e" / "PRODUCT_E2E_EXECUTION_RECEIPT.json"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text('{"status": "passed", "stale": true}', encoding="utf-8")
+
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path)}
+    blocker = tmp_path / "regular-file"
+    blocker.write_text("not a directory", encoding="utf-8")
+    if failure_mode == "diagnostics_is_file":
+        env["ODP_E2E_DIAGNOSTICS_DIR"] = str(blocker)
+    elif failure_mode == "tmpdir_is_file":
+        env["ODP_E2E_DIAGNOSTICS_DIR"] = str(tmp_path / "diag")
+        env["TMPDIR"] = str(blocker)
+    else:
+        env["ODP_E2E_DIAGNOSTICS_DIR"] = str(tmp_path / "diag")
+        bad_bin = tmp_path / "bad-bin"
+        bad_bin.mkdir()
+        fake_py = bad_bin / "python3"
+        fake_py.write_text("#!/bin/sh\nexit 19\n", encoding="utf-8")
+        fake_py.chmod(0o755)
+        env["PATH"] = f"{bad_bin}{os.pathsep}{os.environ['PATH']}"
+
+    for _attempt in range(2):
+        proc = subprocess.run(
+            ["bash", str(scripts / "run_product_e2e.sh")],
+            cwd=checkout,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            env=env,
+        )
+        assert proc.returncode != 0
+        assert not receipt.exists(), (failure_mode, proc.stderr)
+        # Re-entry after an earlier green receipt is restored must also remove it.
+        receipt.write_text('{"status": "passed", "stale": true}', encoding="utf-8")

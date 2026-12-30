@@ -62,9 +62,11 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
 )
 from modules.listing.application.intake_release_governance import (
     EXPECTED_FLAG_KEYS,
+    PRODUCTION_CANARY_UNITS,
     REPO_ROOT,
     ReleaseConfig,
     check_live_runtime_evidence,
+    check_release_authority,
     load_release_config,
 )
 from modules.listing.domain.intake_states import (
@@ -2791,14 +2793,36 @@ def _canary_entries(config: ReleaseConfig) -> tuple[set[int], list[str]]:
     return units, errors
 
 
+def _same_canary_result(left: Any, right: Any) -> bool:
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    left_at = _parse_aware_utc_timestamp(left.get("completed_at"))
+    right_at = _parse_aware_utc_timestamp(right.get("completed_at"))
+    return (
+        left.get("passed") is True
+        and right.get("passed") is True
+        and left_at is not None
+        and left_at == right_at
+        and left.get("evidence_ref") == right.get("evidence_ref")
+    )
+
+
 def _unmet_snapshot_gates(
-    snapshot: ReleaseConfig, unit: dict[str, Any], at: datetime | None, *, entering: bool = False
+    snapshot: ReleaseConfig,
+    unit: dict[str, Any],
+    at: datetime | None,
+    *,
+    entering: bool = False,
+    entered_at: dict[int, datetime] | None = None,
+    current_results: dict[int, dict[str, Any]] | None = None,
 ) -> list[str]:
     """Governed entry gates of one production unit that ``snapshot`` does not meet.
 
     With ``at``, everything a gate rests on must also be dated no later than that.
     The error budget is a gate for ``entering`` only: spending it later halts the
-    ladder, it does not make an earlier start wrong.
+    ladder, it does not make an earlier start wrong. When ``entered_at`` is given,
+    a predecessor's recorded pass must also postdate that predecessor's own entry
+    and match ``current_results`` so a later edit cannot ratify an invalid entry.
     """
 
     def dated(value: Any) -> bool:
@@ -2823,15 +2847,34 @@ def _unmet_snapshot_gates(
         else:
             missing = set()
             if gate == "live_staging_evidence_recorded":
-                if not live["recorded"] or not dated(live["recorded_at"]):
+                recorded_at = _parse_aware_utc_timestamp(live["recorded_at"])
+                targets_ok = all(
+                    (completed := _parse_aware_utc_timestamp(target.get("completed_at"))) is not None
+                    and recorded_at is not None
+                    and recorded_at >= completed
+                    for target in (live.get("targets") or {}).values()
+                    if target.get("status") == "completed"
+                )
+                if not live["recorded"] or not dated(live["recorded_at"]) or not targets_ok:
                     unmet.append("recorded live staging evidence")
             elif gate == "error_budget_intact":
                 if entering and live["error_budget_intact"] is not True:
                     unmet.append("an intact error budget")
-            elif previous and int(previous[1]) in production:
-                result = live["canary_units"].get(int(previous[1])) or {}
+            elif previous and (prev_num := int(previous[1])) in production:
+                result = live["canary_units"].get(prev_num) or {}
+                completed = _parse_aware_utc_timestamp(result.get("completed_at"))
                 if result.get("passed") is not True or not dated(result.get("completed_at")):
-                    unmet.append(f"a recorded pass of unit {previous[1]}")
+                    unmet.append(f"a recorded pass of unit {prev_num}")
+                elif entered_at is not None:
+                    prev_entry = entered_at.get(prev_num)
+                    if prev_entry is None or completed is None or completed <= prev_entry:
+                        unmet.append(
+                            f"a valid recorded pass of unit {prev_num} after its own entry"
+                        )
+                    elif not _same_canary_result(result, (current_results or {}).get(prev_num)):
+                        unmet.append(
+                            f"the same recorded pass of unit {prev_num} as the current register"
+                        )
         if missing:
             unmet.append(f"§12 approval: {sorted(missing)}")
     return list(dict.fromkeys(unmet))
@@ -2851,8 +2894,13 @@ def canary_entry_state(
     """
 
     state: dict[str, dict[int, Any]] = {"entered": {}, "pending": {}, "drift": {}, "unverified": {}}
-    results = live.get("canary_units") or {}
-    for unit in _production_units(config):
+    tip_config = history.get("tip_config") if isinstance(history, dict) else None
+    source_drift = list(history.get("source_drift") or []) if isinstance(history, dict) else []
+    eval_config = tip_config if tip_config is not None else config
+    eval_live = check_live_runtime_evidence(tip_config) if tip_config is not None else live
+    results = eval_live.get("canary_units") or {}
+    entered_at: dict[int, datetime] = {}
+    for unit in _production_units(eval_config):
         number = unit["unit"]
         if history is None or history["unverified"]:
             reasons = history["unverified"] if history else ["governance history was not read"]
@@ -2860,10 +2908,14 @@ def canary_entry_state(
                 f"canary unit {number} entry cannot be verified: {reason}" for reason in reasons
             ]
             continue
+        if tip_config is None and source_drift:
+            state["drift"][number] = list(dict.fromkeys(source_drift))
+            continue
         landed = list(
             itertools.takewhile(
                 lambda version, number=number: version["config"] is not None
-                and number in _canary_entries(version["config"])[0],
+                and not (entry_check := _canary_entries(version["config"]))[1]
+                and number in entry_check[0],
                 history["versions"],
             )
         )
@@ -2881,7 +2933,14 @@ def canary_entry_state(
         at = entry["landed_at"].isoformat()
         errors = [
             f"canary unit {number} was entered at {at} without {problem} in force on {UAT_APPROVED_REF}"
-            for problem in _unmet_snapshot_gates(entry["config"], unit, entry["landed_at"], entering=True)
+            for problem in _unmet_snapshot_gates(
+                entry["config"],
+                unit,
+                entry["landed_at"],
+                entering=True,
+                entered_at=entered_at,
+                current_results=results,
+            )
         ]
         finished = None
         if number in results:
@@ -2895,11 +2954,18 @@ def canary_entry_state(
             if finished is None or version["landed_at"] < finished:
                 errors.extend(
                     f"canary unit {number} ran on after {version['commit'][:12]} withdrew {problem}"
-                    for problem in _unmet_snapshot_gates(version["config"], unit, version["landed_at"])
+                    for problem in _unmet_snapshot_gates(
+                        version["config"],
+                        unit,
+                        version["landed_at"],
+                        entered_at=entered_at,
+                        current_results=results,
+                    )
                 )
         if errors:
             state["drift"][number] = list(dict.fromkeys(errors))
         else:
+            entered_at[number] = entry["landed_at"]
             state["entered"][number] = {"commit": entry["commit"], "landed_at": at}
     return state
 
@@ -2939,12 +3005,27 @@ def run_write_canary(
 
     workdir.mkdir(parents=True, exist_ok=True)
     started = _now()
+    tip_config = governance_history.get("tip_config") if isinstance(governance_history, dict) else None
+    source_drift = (
+        list(governance_history.get("source_drift") or [])
+        if isinstance(governance_history, dict)
+        else []
+    )
+    prod_config = tip_config if tip_config is not None else config
+    prod_authority = check_release_authority(tip_config) if tip_config is not None else authority_report
+    prod_live = (
+        check_live_runtime_evidence(tip_config)
+        if tip_config is not None
+        else (live_evidence_report or {"recorded": False})
+    )
     live = live_evidence_report or {"recorded": False}
-    live_recorded = bool(live.get("recorded"))
-    # Human-recorded live production unit results; only valid when the
-    # register itself is recorded (schema-validated fail-closed at load).
+    prod_live_recorded = bool(prod_live.get("recorded"))
+    # Human-recorded live production unit results come from protected dev when
+    # history was read; unmerged local edits trigger source_drift below.
     live_units: dict[int, dict[str, Any]] = (
-        {int(k): v for k, v in (live.get("canary_units") or {}).items()} if live_recorded else {}
+        {int(k): v for k, v in (prod_live.get("canary_units") or {}).items()}
+        if prod_live_recorded
+        else {}
     )
     shadow_valid, shadow_validation_errors = validate_shadow_drill_result(shadow_result, config)
     gate_facts = {
@@ -2955,35 +3036,37 @@ def run_write_canary(
         "unit_2_passed": False,
         # Error budget defaults to intact pre-production; once live evidence
         # is recorded the human attestation in the register is authoritative.
-        "error_budget_intact": bool(live.get("error_budget_intact")) if live_recorded else True,
-        "release_authority_all_approved": bool(authority_report.get("all_approved")),
-        "all_p0_contract_group_approvals": bool(authority_report.get("all_approved")),
-        "live_staging_evidence_recorded": live_recorded,
+        "error_budget_intact": bool(prod_live.get("error_budget_intact")) if prod_live_recorded else True,
+        "release_authority_all_approved": bool(prod_authority.get("all_approved")),
+        "all_p0_contract_group_approvals": bool(prod_authority.get("all_approved")),
+        "live_staging_evidence_recorded": prod_live_recorded,
     }
 
-    register_errors = live_register_errors(config, live, authority_report)
-    entries = canary_entry_state(config, live, governance_history)
-    if live_recorded:
-        register_errors += [e for errors in entries["drift"].values() for e in errors]
+    register_errors = live_register_errors(prod_config, prod_live, prod_authority)
+    register_errors.extend(source_drift)
+    entries = canary_entry_state(prod_config, prod_live, governance_history)
+    register_errors.extend(e for errors in entries["drift"].values() for e in errors)
+    register_errors = list(dict.fromkeys(register_errors))
 
     units_report = []
     ladder_halted = False
-    for unit in config.canary_plan["write_canary_units"]:
+    for unit in prod_config.canary_plan["write_canary_units"]:
+        is_prod = unit["environment"] == "production" or unit["unit"] in PRODUCTION_CANARY_UNITS
         entry_gates = unit.get("entry_gates", [])
         unmet = []
         for gate in entry_gates:
             if isinstance(gate, str) and gate.startswith("release_authority_approved"):
-                pending = set(authority_report.get("pending_owners", []))
+                pending = set(prod_authority.get("pending_owners", []))
                 missing = [o for o in _named_gate_owners(gate) if o in pending]
                 if missing:
                     unmet.append(f"release_authority_approved missing: {missing}")
             elif not gate_facts.get(gate, False):
                 unmet.append(gate)
-        if unit["environment"] == "production":
+        if is_prod:
             if register_errors:
                 unmet.append("live_register_consistent")
             gates_met = not unmet and not ladder_halted
-            for kind in ("unverified", "pending") if live_recorded else ():
+            for kind in ("unverified", "pending"):
                 unmet.extend(entries[kind].get(unit["unit"], []))
 
         if ladder_halted or unmet:
@@ -2995,16 +3078,16 @@ def run_write_canary(
                     "executed": False,
                     "blocked": True,
                     "unmet_entry_gates": unmet or ["ladder_halted_at_first_blocked_unit"],
-                    "expected_blocked": unit["environment"] == "production",
+                    "expected_blocked": is_prod,
                 }
             )
-            if unit["environment"] == "production":
+            if is_prod:
                 # Only the merged entry row is missing: the next governed step.
                 units_report[-1]["ready_for_entry"] = gates_met and unit["unit"] in entries["pending"]
             ladder_halted = True
             continue
 
-        if unit["environment"] == "production":
+        if is_prod:
             # Exact entry gates passed. The drill never executes a production
             # unit on a surrogate: it either accepts the human-recorded live
             # result from the governed register, or marks the unit CLEARED
@@ -3169,7 +3252,7 @@ def run_write_canary(
         "shadow_validation_errors": shadow_validation_errors,
         "not_executed_targets": _extract_not_executed_targets(shadow_result),
         "units": units_report,
-        "live_evidence_recorded": live_recorded,
+        "live_evidence_recorded": prod_live_recorded,
         "live_evidence_digest": live.get("evidence_digest"),
         "live_unit_failures": live_failures,
         "live_register_errors": register_errors,
@@ -3631,6 +3714,27 @@ def _load_governance_bytes(files: dict[str, bytes]) -> ReleaseConfig:
             raise ValueError(str(exc).replace(f"{scratch}/", "")) from None
 
 
+def _compare_governance_tip(
+    config: ReleaseConfig, commit: str, approved: dict[str, bytes]
+) -> tuple[ReleaseConfig, list[str]]:
+    """Parse committed tip files with the shared loader and compare with ``config`` and disk."""
+
+    approved_config = _load_governance_bytes(approved)
+    drift: list[str] = []
+    for name, field in UAT_GOVERNED_FILES.items():
+        if getattr(config, field) != getattr(approved_config, field):
+            drift.append(
+                f"{name} used by this run differs from the approved source {commit}"
+            )
+        try:
+            on_disk = (config.infra_dir / name).read_bytes()
+        except OSError:
+            on_disk = None
+        if on_disk != approved[name]:
+            drift.append(f"{name} on disk differs from the approved source {commit}")
+    return approved_config, drift
+
+
 def read_governance_history(config: ReleaseConfig) -> dict[str, Any]:
     """Every version of the governed records on the protected branch, newest first.
 
@@ -3643,11 +3747,21 @@ def read_governance_history(config: ReleaseConfig) -> dict[str, Any]:
         "commit": None,
         "unverified": governance_location_errors(config),
         "versions": [],
+        "tip_config": None,
+        "source_drift": [],
     }
     if report["unverified"]:
         return report
     try:
-        report["commit"], _ = _read_approved_tip()
+        report["commit"], approved = _read_approved_tip()
+        try:
+            report["tip_config"], report["source_drift"] = _compare_governance_tip(
+                config, report["commit"], approved
+            )
+        except ValueError as exc:
+            report["source_drift"].append(
+                f"approved governance source is invalid at {report['commit']}: {exc}"
+            )
         if _git_bytes("rev-parse", "--is-shallow-repository").strip() != b"false":
             raise LookupError("this checkout is shallow; run 'git fetch --unshallow origin'")
         log = _git_bytes(
@@ -3700,21 +3814,11 @@ def check_governance_source(config: ReleaseConfig, tested_source: Any) -> dict[s
     report["commit"] = commit
     report["file_sha256"] = {name: sha256_bytes(raw) for name, raw in approved.items()}
     try:
-        approved_config = _load_governance_bytes(approved)
+        _, drift = _compare_governance_tip(config, commit, approved)
+        report["drift"].extend(drift)
     except ValueError as exc:
         report["drift"].append(f"approved governance source is invalid at {commit}: {exc}")
         return report
-    for name, field in UAT_GOVERNED_FILES.items():
-        if getattr(config, field) != getattr(approved_config, field):
-            report["drift"].append(
-                f"{name} used by this run differs from the approved source {commit}"
-            )
-        try:
-            on_disk = (config.infra_dir / name).read_bytes()
-        except OSError:
-            on_disk = None
-        if on_disk != approved[name]:
-            report["drift"].append(f"{name} on disk differs from the approved source {commit}")
     proof, errors = verify_evidence_relationship(
         UAT_SOURCE_ROOT, tested_source, allow_worktree_evidence=True, evidence_head=commit
     )
@@ -3764,6 +3868,19 @@ def check_governed_uat_object(live: dict[str, Any]) -> dict[str, list[str]]:
     if sha256_bytes(raw) != digest:
         report["drift"].append(
             f"governed UAT object {uri} does not hold the registered receipt sha256:{digest}"
+        )
+        return report
+    try:
+        decoded = decode_strict_json_bytes(raw)
+    except (ValueError, RecursionError) as exc:
+        report["drift"].append(f"governed UAT object {uri} is malformed: {exc}")
+        return report
+    completion = decoded.get("runner_completion") if isinstance(decoded, dict) else None
+    environment = completion.get("environment") if isinstance(completion, dict) else None
+    if environment != PRODUCT_ENVIRONMENT_LIVE:
+        report["drift"].append(
+            f"governed UAT object {uri} records environment {environment!r}, "
+            f"expected {PRODUCT_ENVIRONMENT_LIVE!r}"
         )
     return report
 
@@ -4023,7 +4140,11 @@ def _uat_completion_errors(evidence: dict[str, Any]) -> list[str]:
                 "run": {key: evidence.get(key) for key in ("started_at", "ended_at")},
                 "native_verification": evidence.get("native_verification"),
             },
-            "pytest": {"run": kept.get("pytest_run"), "run_id": kept.get("pytest_run_id")},
+            "pytest": {
+                "run": kept.get("pytest_run"),
+                "run_id": kept.get("pytest_run_id"),
+                "environment": kept.get("pytest_environment"),
+            },
         },
     )
 
@@ -4058,6 +4179,7 @@ def _read_runner_receipt(
         "generated_at": receipt.get("generated_at"),
         "runner_completion": receipt.get("runner_completion"),
         "pytest_run_id": pytest_artifact.get("run_id"),
+        "pytest_environment": pytest_artifact.get("environment"),
         "pytest_run": {
             key: run.get(key) if isinstance(run, dict) else None for key in ("started_at", "ended_at")
         },
@@ -4379,12 +4501,24 @@ def uat_authorization_errors(uat_result: Any, live: dict[str, Any]) -> list[str]
     kept = evidence.get("runner_receipt")
     kept = kept if isinstance(kept, dict) else {}
     completion = kept.get("runner_completion")
-    environment = completion.get("environment") if isinstance(completion, dict) else None
-    if environment != PRODUCT_ENVIRONMENT_LIVE:
+    completion_env = completion.get("environment") if isinstance(completion, dict) else None
+    native = evidence.get("native_verification")
+    native_env = native.get("environment") if isinstance(native, dict) else None
+    pytest_env = kept.get("pytest_environment")
+    if completion_env != PRODUCT_ENVIRONMENT_LIVE:
         errors.append(
-            f"uat packet was produced on {environment!r}; only a {PRODUCT_ENVIRONMENT_LIVE!r} "
+            f"uat packet was produced on {completion_env!r}; only a {PRODUCT_ENVIRONMENT_LIVE!r} "
             "packet can be registered as live staging evidence"
         )
+    for owner, observed in (
+        ("native_verification", native_env),
+        ("pytest artifact", pytest_env),
+    ):
+        if observed != PRODUCT_ENVIRONMENT_LIVE:
+            errors.append(
+                f"uat {owner} environment is {observed!r}; only a {PRODUCT_ENVIRONMENT_LIVE!r} "
+                "packet can be registered as live staging evidence"
+            )
     digest = kept.get("receipt_sha256")
     ref = _uat_evidence_ref(live)
     match = UAT_GOVERNED_OBJECT_RE.fullmatch(ref)
