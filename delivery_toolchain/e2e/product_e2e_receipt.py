@@ -51,12 +51,13 @@ _STACK_FRAME_RE = re.compile(
 )
 NATIVE_VERIFICATION_REQUIRED_PROFILE = "URL_MANUAL"
 NATIVE_VERIFICATION_REQUIRED_WEB_MODE = "production"
-NATIVE_VERIFICATION_ADMISSION_KEYS = (
-    "new_url_manual_admissions",
-    "pure_manual_admissions",
-    "new_url_parser_admissions",
-    "new_url_matches",
-)
+# Fields the native producer always hands over for each row of a passing run.
+NATIVE_VERIFICATION_REQUIRED_ROW_KEYS = {
+    "new_url_manual_admissions": ("intake_id", "job_id"),
+    "pure_manual_admissions": ("intake_id", "job_id"),
+    "new_url_parser_admissions": ("intake_id", "job_id", "parser_run_id"),
+    "new_url_matches": ("intake_id", "match_case_id", "outcome"),
+}
 NATIVE_VERIFICATION_ROW_KEYS = frozenset(
     {"intake_id", "job_id", "parser_run_id", "match_case_id", "outcome"}
 )
@@ -72,7 +73,7 @@ NATIVE_VERIFICATION_SUCCESS_KEYS = frozenset(
         "worker_errors",
         "confirmed_intake_id",
         "resolved_listing_id",
-        *NATIVE_VERIFICATION_ADMISSION_KEYS,
+        *NATIVE_VERIFICATION_REQUIRED_ROW_KEYS,
     }
 )
 NATIVE_VERIFICATION_FAILURE_KEYS = frozenset(
@@ -1201,21 +1202,43 @@ def validate_native_verification(
             errors.append(f"native_verification {field} must be a non-empty string")
     if not isinstance(worker_errors, list) or worker_errors != []:
         errors.append("native_verification worker_errors must be empty for a passing run")
-    for key in NATIVE_VERIFICATION_ADMISSION_KEYS:
+    confirmed_intake_id = native.get("confirmed_intake_id")
+    for key, required in NATIVE_VERIFICATION_REQUIRED_ROW_KEYS.items():
         rows = native.get(key)
         if not isinstance(rows, list) or not rows:
             errors.append(f"native_verification {key} must be a non-empty list")
             continue
+        intake_ids: set[str] = set()
         for index, row in enumerate(rows):
             if (
                 not isinstance(row, dict)
-                or not row
                 or not set(row).issubset(NATIVE_VERIFICATION_ROW_KEYS)
                 or not all(_is_non_empty_str(val) for val in row.values())
             ):
                 errors.append(
                     f"native_verification {key}[{index}] must contain only allow-listed non-empty string fields"
                 )
+                continue
+            missing = [field for field in required if field not in row]
+            if missing:
+                errors.append(
+                    f"native_verification {key}[{index}] is missing {', '.join(missing)}"
+                )
+            if "intake_id" not in row:
+                continue
+            intake_ids.add(row["intake_id"])
+            # The URL case is the confirmed one; the no-URL case is a separate Intake.
+            is_confirmed = row["intake_id"] == confirmed_intake_id
+            if key == "pure_manual_admissions" and is_confirmed:
+                errors.append(
+                    f"native_verification {key}[{index}] intake_id must differ from confirmed_intake_id"
+                )
+            elif key != "pure_manual_admissions" and not is_confirmed:
+                errors.append(
+                    f"native_verification {key}[{index}] intake_id is not confirmed_intake_id"
+                )
+        if key == "pure_manual_admissions" and len(intake_ids) > 1:
+            errors.append(f"native_verification {key} rows belong to more than one intake_id")
     return errors
 
 
