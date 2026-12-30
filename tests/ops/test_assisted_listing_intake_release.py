@@ -3669,7 +3669,7 @@ def test_canary_blocked_with_approvals_but_no_live_evidence(
         killswitch_result={"kill_switch_verified": True},
         authority_report=authority,
         live_evidence_report=check_live_runtime_evidence(cfg),
-        governance_history=_history(cfg),
+        governance_history=_history(cfg, opened=False),
     )
     unit3 = next(u for u in result["units"] if u["unit"] == 3)
     assert unit3["blocked"] is True

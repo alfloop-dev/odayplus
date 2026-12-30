@@ -165,11 +165,19 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
 
    Only a `SIGKILL` of the supervisor in the moment between writing the receipt and
    its own exit cannot withdraw it; everything the receipt states is finished by then.
-   An earlier receipt is deleted at the start. Because it is a tracked file,
+   An earlier receipt is deleted at the very start of the supervisor, before sourcing
+   `.env.e2e`, creating the temp directory, generating a UUID, or creating the
+   diagnostics directory. Because it is a tracked file,
    `git status` shows it as deleted after a run without a receipt;
    `git checkout -- docs/evidence/e2e` restores the committed (older, refused)
    copies. A mix of files from two runs is refused, and so is a receipt rebuilt by
-   hand with `generate_product_e2e_receipt.py`, which has no `runner_completion`.
+   hand with `generate_product_e2e_receipt.py`, which has no `runner_completion` or
+   whose `runner_completion.environment` disagrees with the `environment` stamped in
+   both `native_verification` and `raw_pytest_results.json`. Both publishing entry
+   points (`generate_product_e2e_receipt.py` and `run.py`, plus the handoff writer in
+   `run_product_e2e.sh`) write through per-call same-directory temp files replaced
+   atomically, and `generate_receipt` hashes and parses each raw artifact from the
+   same single `read_bytes()` buffer.
 
    This produces drill evidence. `run_product_e2e.sh` always starts its own
    compose stack, local PostGIS and a loopback metadata emulator, and its receipt
@@ -257,7 +265,10 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      match case only as a reference to one of those rows. URL, parser and match rows
      must carry `confirmed_intake_id`; the no-URL rows must share one other
      `intake_id`. Admission and parser groups may hold several rows; there is exactly
-     one match row, because `identity.match_cases` is unique per Intake;
+     one match row, because `identity.match_cases` is unique per Intake. A row that
+     references a `parser_run_id` or `match_case_id` must belong to the same
+     `intake_id` as the row that owns that identity; cross-intake references to
+     existing IDs are refused;
    - the tested commit is not this checkout. Later commits are accepted only
      in the E2E evidence files, `live_runtime_evidence.yaml`,
      `release_authority.yaml` and this release's completion evidence directory;
@@ -342,11 +353,19 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
 
      The row has no time field. The entry time is the time of the merge that brought
      it into `dev` (`git log --first-parent`), which nobody can write or back-date.
+     A commit with duplicate or malformed `canary_entries` rows does not count as
+     an entry; later deleting the duplicate only enters the unit from the cleaned
+     merge.
      The records in that merge must already meet the unit's gates: the approvals it
-     names, `recorded: true` with `recorded_at`, a recorded pass of the previous unit
-     and, where the plan asks for it, an intact error budget. The unit has to finish
-     after its entry landed, and no version merged before it finished may withdraw an
-     approval, the live record or the previous pass.
+     names, `recorded: true` with `recorded_at` at or after every completed target,
+     a recorded pass of the previous unit that itself finished after that previous
+     unit's own entry and matches the current register result, and, where the plan
+     asks for it, an intact error budget. The unit has to finish after its entry
+     landed, and no version merged before it finished may withdraw an approval, the
+     live record or the previous pass. `--phase canary` reads the same protected
+     `dev` history and refuses local unmerged changes to `canary_plan.yaml` or
+     `live_runtime_evidence.yaml` instead of clearing units or counting unmerged
+     results.
 
    So one task PR per step: approvals and live evidence, then the entry of unit 3;
    run unit 3; then its result together with the entry of unit 4; and so on. Local
@@ -1013,6 +1032,47 @@ task. Until it is merged and synced here, this job stays red.
 Limits: `canary_entries` is read by this harness only; the loader in
 `intake_release_governance.py` ignores the row. No maintained command produces a
 `live_staging` receipt yet (§2.7), so cutover cannot be authorized today.
+
+Still open, and owned by the parent task: a governed staging run, migration
+reconciliation, production shadow and canary, rollback observation, the named
+cutover approval, and removal of the operator path. No flag, governance register,
+deployment or data was changed. None of this is formal UAT, migration acceptance or
+cutover authorization.
+
+### DEV-14 Round-9 record (2026-12-30)
+
+Tested code: `271261a55d7f346f4145af95f25c5f7249910f14` (anchored on top of
+`d4c7806b1078c43731865f150f2092314328bd1a`, PR #2242 → `dev`). Later edits in
+this round update only two stale test fixtures (`opened=False` and pytest
+`environment`) and this runbook record.
+
+All six findings of the sixth review (v37 reopen
+`646007652fa54940b9edbf54d3e0b17f`) were reproduced in isolation before fixing
+and re-verified after fixing via the formal entry points:
+
+| v37 finding | Before | After | Regression |
+|---|---|---|---|
+| 1. isolated raw repackaged as `live_staging` | `generate_receipt` returned `passed`; `run_uat` passed; `uat_authorization_errors` returned `[]` | `environment` stamped in `native_verification` and `raw_pytest_results.json`; `validate_runner_completion`, `uat_authorization_errors`, and `check_governed_uat_object` all require matching `live_staging` | `test_receipt_records_that_its_own_runner_finished[repackaged live]`, `test_run_cli_all_phase_authorizes_only_a_registered_product_run[repackaged_isolated_as_live]` |
+| 2. retroactive canary ratification & historical duplicate entries | unit 3 completed before its own entry when unit 4 entered then edited after unit 4 entered → accepted; duplicate `canary_entries` row later deleted still used earlier timestamp | `_unmet_snapshot_gates` requires predecessor pass after its own entry and identical to current register; `canary_entry_state` skips snapshots with malformed/duplicate `canary_entries` rows; same-merge `result_and_next_entry_in_one_merge` still passes | `unit3_before_own_entry_retro_after_unit4`, `unit3_before_own_entry_retro_between_3_and_4`, `historical_duplicate_entry_deleted`, `result_and_next_entry_in_one_merge` |
+| 3. formal `--phase canary` trusted local unmerged rules/results | local gate removal + unmerged unit 3 result gave `rc=0`, `passed=true`, `transition_allowed=true`, `live_result_recorded=true` | `read_governance_history` compares tip via shared `_compare_governance_tip`; `run.py --phase canary` always reads it; `run_write_canary` evaluates production units from `tip_config` and fails closed (`rc=1`, `live_register_consistent`) on local drift while preserving genuine pending/offline diagnostics | `local_gate_removed`, `local_completed_unit_added`, `entry_only_local`, `evidence_only_local`, `no_entry_yet`, `entry_landed`, `branch_unreadable` |
+| 4. early startup failure left prior green receipt | `ODP_E2E_DIAGNOSTICS_DIR` as regular file failed `mkdir` before `rm -f`; old receipt survived and passed `run_uat` | `run_product_e2e.sh` removes `PRODUCT_RECEIPT` before env sourcing, `mktemp`, UUID, `date`, and `mkdir`, and removes stale diagnostics only when `DIAGNOSTICS_DIR` is a directory | `test_runner_early_startup_failure_invalidates_prior_receipt` (`diagnostics_is_file`, `tmpdir_is_file`, `uuid_fails`, plus re-entry) |
+| 5. native cross-intake ID references | `pure_manual_admissions[0]` referencing URL case's `parser_run_id` / `match_case_id` passed `validate_native_verification` | `validate_native_verification` tracks owning `intake_id` per ID and rejects cross-intake references; same-intake multi-row references remain accepted | `test_native_cross_intake_references_are_refused`, `test_run_cli_uat_refuses_native_rows_without_one_case_identity` (`manual-refs-url-parser`, `manual-refs-url-match`) |
+| 6. fixed temp publish & raw double-read | concurrent `_write_whole` hit 3 `FileNotFoundError`s on `.out.json.tmp`; `generate_receipt` read raw file twice and returned `exit_code=0` after mid-read swap | `_write_whole`, `run._write`, and `run_product_e2e.sh` handoff use per-call `tempfile.mkstemp` in the target directory + atomic `os.replace` with cleanup; `generate_receipt` hashes and parses one `read_bytes()` buffer | `test_write_whole_concurrent_writers_and_single_read_generation`, `test_run_write_concurrent_writers_publish_complete_json` |
+
+**Regression** (`OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --frozen --python 3.12 python -m pytest -q`,
+host load 14.9–22.9 on 4 cores; production code unchanged between the full runs
+and the two targeted fixture reruns):
+
+| Suites | Result | Duration |
+|---|---|---|
+| `test_assisted_listing_intake_release.py` (598, `-n 3`) | 597 passed, 1 stale fixture failed (`opened=False` rerun passed) → **598 passed, 0 failed, 0 skipped** | 625 s |
+| `test_acceptance_coverage.py` (506) | 504 passed, 2 stale fixture cases failed (`artifact["environment"]` rerun passed) → **506 passed, 0 failed, 0 skipped** | 223 s |
+| `test_product_e2e_bootstrap_contract.py` + `test_ci_product_e2e_evidence.py` (108) | **108 passed, 0 failed, 0 skipped** (exit 0) | 331 s |
+
+`ruff check` on all 7 modified Python files and `git diff --check origin/dev...HEAD`
+passed (exit 0). External PR #2292 (`product-db (1)` fixture calendar) was still
+OPEN at this check and was not touched. Same-head CI on the submitted PR #2242
+head must be checked separately; earlier CI run `52811183200` is not reused.
 
 Still open, and owned by the parent task: a governed staging run, migration
 reconciliation, production shadow and canary, rollback observation, the named

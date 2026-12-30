@@ -4872,6 +4872,7 @@ def test_python_results_of_another_execution_do_not_complete_a_run(
     repo, completion = _packet_of_one_runner(tmp_path)
     artifact = json.loads((repo / RAW_PYTEST_PATH).read_text(encoding="utf-8"))
     # Its times fit the browser stage; only the execution id tells it apart.
+    artifact["environment"] = PRODUCT_ENVIRONMENT_ISOLATED
     artifact["run"].update(started_at="2026-07-31T00:01:00Z", ended_at="2026-07-31T00:02:00Z")
     if run_id is not None:
         artifact["run_id"] = run_id
