@@ -1,8 +1,9 @@
 """Synthetic registry rows and identities. Never installed by application code."""
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from modules.listing.application.intake_audit import AUDIT_RETENTION_KIND
 from modules.listing.application.intake_registry_calendar import (
@@ -21,6 +22,10 @@ OWNER = "00000000-0000-0000-0000-000000000103"
 AT = datetime(2026, 10, 9, 8, 30, tzinfo=UTC)  # Synthetic Friday 16:30 Taipei.
 CALENDAR_ID = f"synthetic-calendar-v1:{TENANT}"
 POLICY_ID = f"synthetic-intake-v1:{TENANT}"
+CALENDAR_TIMEZONE = "Asia/Taipei"
+CALENDAR_HOLIDAY = date(2026, 10, 12)
+# Spans a weekend plus the synthetic SLA and a next-day pause; deliberately finite.
+CALENDAR_HORIZON = timedelta(days=14)
 
 
 def _audit_retention_row():
@@ -53,21 +58,35 @@ def _row(label, kind, parameters):
     )
 
 
-def _calendar_row():
+def _calendar_row(*, at):
+    """Synthetic calendar for the Taipei year of ``at``, bounded at both ends.
+
+    ``at`` is the instant the workflow runs at: ``AT`` for fixed-date cases,
+    which gives the original 2026 row, or the database clock when native SQL
+    reads that. Near a year boundary the year is widened to ``CALENDAR_HORIZON``
+    either side of the day, so the span never approaches the parser's limit.
+    """
+    if at.utcoffset() is None:
+        raise ValueError("The synthetic calendar needs a timezone-aware instant")
+    local_day = at.astimezone(ZoneInfo(CALENDAR_TIMEZONE)).date()
+    first_date = min(date(local_day.year, 1, 1), local_day - CALENDAR_HORIZON)
+    last_date = max(date(local_day.year, 12, 31), local_day + CALENDAR_HORIZON)
+    # The parser refuses an override outside coverage.
+    holidays = [CALENDAR_HOLIDAY] if first_date <= CALENDAR_HOLIDAY <= last_date else []
     return _row(
         "synthetic-calendar-v1",
         CALENDAR_POLICY_KIND,
         {
             "schema_version": 1,
             "duration_basis": "UTC_ELAPSED",
-            "timezone": "Asia/Taipei",
-            "coverage_from": "2026-01-01",
-            "coverage_through": "2026-12-31",
+            "timezone": CALENDAR_TIMEZONE,
+            "coverage_from": first_date.isoformat(),
+            "coverage_through": last_date.isoformat(),
             "weekly_windows": {
                 str(day): [["09:00", "12:00"], ["13:00", "17:00"]] if day <= 5 else []
                 for day in range(1, 8)
             },
-            "date_overrides": {"2026-10-12": []},
+            "date_overrides": {day.isoformat(): [] for day in holidays},
             "ambiguous_time": "REJECT",
             "nonexistent_time": "REJECT",
         },
@@ -118,6 +137,6 @@ def _provider(*, policy=None, calendar=None):
         identities.set_account_roles(account_id, roles)
         identities.set_account_scope(account_id, Scope(tenant_id=TENANT))
     repo = InMemoryDecisionPolicyRepository(
-        [policy or _workflow_row(), calendar or _calendar_row()]
+        [policy or _workflow_row(), calendar or _calendar_row(at=AT)]
     )
     return RegistryIntakeWorkflowPolicy(repo, identities), identities, repo
