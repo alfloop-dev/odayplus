@@ -258,4 +258,109 @@ describe("map viewport follows a real geometry replacement", () => {
     expect(maps.instances).toHaveLength(0);
   });
 
+  it("renders a visible terms link in live mode only for valid http(s) URLs", () => {
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TILE_URL", "https://tiles.example.invalid/{z}/{x}/{y}.png");
+    vi.stubEnv("NEXT_PUBLIC_ODP_GEOCODER_URL", "https://geocoder.example.invalid/search");
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_ATTRIBUTION", "Synthetic Map Attribution");
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TERMS_URL", "https://tiles.example.invalid/terms");
+    const geometry: GeoJSON.Polygon = { type: "Polygon", coordinates: [[[121.5, 25], [121.51, 25], [121.5, 25.01], [121.5, 25]]] };
+    const native = { ...zone("native-terms", [121.5, 25]), h3: "8928308280fffff", geometry };
+    const { unmount } = render(<HeatZoneMap zones={[native]} listings={[]} candidates={[]} selectedZoneId={native.id}
+      freshness={freshness} productionMode dataSource="api" caption="HeatZone Lens：需求熱度" />);
+    const link = screen.getByTestId("heat-zone-map-terms-link");
+    expect(link).toBeVisible();
+    expect(link).toHaveAttribute("href", "https://tiles.example.invalid/terms");
+    unmount();
+
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TERMS_URL", "javascript:alert(1)");
+    const bad = render(<HeatZoneMap zones={[native]} listings={[]} candidates={[]} selectedZoneId={native.id}
+      freshness={freshness} productionMode dataSource="api" caption="HeatZone Lens：需求熱度" />);
+    expect(screen.queryByTestId("heat-zone-map-terms-link")).toBeNull();
+    bad.unmount();
+
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TILE_URL", "");
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TERMS_URL", "https://tiles.example.invalid/terms");
+    render(<HeatZoneMap zones={[native]} listings={[]} candidates={[]} selectedZoneId={native.id}
+      freshness={freshness} productionMode={false} dataSource="fixture" caption="HeatZone Lens：需求熱度" />);
+    expect(screen.queryByTestId("heat-zone-map-terms-link")).toBeNull();
+  });
+
+  it("does not navigate away when clicking the terms link near a zone or candidate, while preserving canvas picks", () => {
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TILE_URL", "https://tiles.example.invalid/{z}/{x}/{y}.png");
+    vi.stubEnv("NEXT_PUBLIC_ODP_GEOCODER_URL", "https://geocoder.example.invalid/search");
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_ATTRIBUTION", "© MapTiler © OpenStreetMap contributors");
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TERMS_URL", "https://tiles.example.invalid/terms");
+    const geometry: GeoJSON.Polygon = { type: "Polygon", coordinates: [[[121.5, 25], [121.51, 25], [121.5, 25.01], [121.5, 25]]] };
+    const native = { ...zone("native-terms", [121.5, 25]), h3: "8928308280fffff", geometry };
+    const assign = vi.spyOn(window.location, "assign").mockImplementation(() => {});
+    try {
+      const zoneView = render(<HeatZoneMap zones={[native]} listings={[]} candidates={[]} selectedZoneId={native.id}
+        freshness={freshness} productionMode dataSource="api" caption="HeatZone Lens：需求熱度" />);
+      const zoneMap = maps.instances[0];
+      zoneMap.project = vi.fn(() => ({ x: 350, y: 80 }));
+      act(() => zoneMap.emit("load"));
+      const canvas = screen.getByTestId("heat-zone-map-canvas");
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+        left: 0, top: 0, right: 600, bottom: 400, width: 600, height: 400, x: 0, y: 0, toJSON: () => ({}),
+      });
+      expect(screen.getByTestId("heat-zone-map-attribution")).toHaveTextContent("© MapTiler © OpenStreetMap contributors");
+
+      const zoneTermsLink = screen.getByTestId("heat-zone-map-terms-link");
+      zoneTermsLink.addEventListener("click", (event) => event.preventDefault());
+      fireEvent.click(zoneTermsLink, { clientX: 350, clientY: 18 });
+      expect(assign).not.toHaveBeenCalled();
+
+      fireEvent.click(canvas, { clientX: 350, clientY: 80 });
+      expect(assign).toHaveBeenCalledTimes(1);
+      expect(assign).toHaveBeenCalledWith("/w/expansion/heatzone?selected=native-terms&drawer=zone");
+      zoneView.unmount();
+
+      assign.mockClear();
+      maps.instances = [];
+      const nearCandidate = candidate("cand-near", [121.5, 25]);
+      const candidateView = render(<HeatZoneMap zones={[native]} listings={[]} candidates={[nearCandidate]} selectedZoneId={native.id}
+        freshness={freshness} productionMode dataSource="api" caption="HeatZone Lens：需求熱度" />);
+      const candMap = maps.instances[0];
+      candMap.project = vi.fn(() => ({ x: 350, y: 80 }));
+      act(() => candMap.emit("load"));
+      const candCanvas = screen.getByTestId("heat-zone-map-canvas");
+      vi.spyOn(candCanvas, "getBoundingClientRect").mockReturnValue({
+        left: 0, top: 0, right: 600, bottom: 400, width: 600, height: 400, x: 0, y: 0, toJSON: () => ({}),
+      });
+
+      const candTermsLink = screen.getByTestId("heat-zone-map-terms-link");
+      candTermsLink.addEventListener("click", (event) => event.preventDefault());
+      fireEvent.click(candTermsLink, { clientX: 350, clientY: 18 });
+      expect(assign).not.toHaveBeenCalled();
+
+      fireEvent.click(candCanvas, { clientX: 350, clientY: 80 });
+      expect(assign).toHaveBeenCalledTimes(1);
+      expect(assign).toHaveBeenCalledWith("/operator?ws=network&candidate=cand-near&tab=candidates");
+      candidateView.unmount();
+    } finally {
+      assign.mockRestore();
+    }
+  });
+
+  it("preserves local fixture attribution for empty env in non-production while keeping production empty", () => {
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TILE_URL", "");
+    vi.stubEnv("NEXT_PUBLIC_ODP_GEOCODER_URL", "");
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_ATTRIBUTION", "");
+    const geometry: GeoJSON.Polygon = { type: "Polygon", coordinates: [[[121.5, 25], [121.51, 25], [121.5, 25.01], [121.5, 25]]] };
+    const native = { ...zone("attr-zone", [121.5, 25]), h3: "8928308280fffff", geometry };
+    const fixtureView = render(<HeatZoneMap zones={[native]} listings={[]} candidates={[]} selectedZoneId={native.id}
+      freshness={freshness} productionMode={false} dataSource="fixture" caption="HeatZone Lens：需求熱度" />);
+    expect(screen.getByTestId("map-boundary-config")).toHaveTextContent("Attribution: ODay Plus local fixture");
+    expect(screen.queryByTestId("heat-zone-map-attribution")).toBeNull();
+    fixtureView.unmount();
+
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TILE_URL", "https://tiles.example.invalid/{z}/{x}/{y}.png");
+    vi.stubEnv("NEXT_PUBLIC_ODP_GEOCODER_URL", "https://geocoder.example.invalid/search");
+    render(<HeatZoneMap zones={[native]} listings={[]} candidates={[]} selectedZoneId={native.id}
+      freshness={freshness} productionMode dataSource="api" caption="HeatZone Lens：需求熱度" />);
+    expect(screen.getByTestId("map-boundary-config")).not.toHaveTextContent("ODay Plus local fixture");
+    expect(screen.getByTestId("heat-zone-map-attribution")).toHaveTextContent("底圖 已設定圖磚");
+    expect(screen.getByTestId("heat-zone-map-attribution")).not.toHaveTextContent("ODay Plus local fixture");
+  });
+
 });

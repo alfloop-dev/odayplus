@@ -1496,7 +1496,11 @@ build_publish_sign "Web" WEB_IMAGE "infra/docker/web.Dockerfile" \
   --build-arg "ODAY_RELEASE_SHA=${ODAY_RELEASE_SHA}" \
   --build-arg "ODP_REQUIRE_LIVE_DATA=${ODP_REQUIRE_LIVE_DATA}" \
   --build-arg "ODP_DATA_BINDING_MODE=${ODP_DATA_BINDING_MODE}" \
-  --build-arg "ODP_PRODUCT_MODE=${ODP_PRODUCT_MODE}"
+  --build-arg "ODP_PRODUCT_MODE=${ODP_PRODUCT_MODE}" \
+  --build-arg "NEXT_PUBLIC_ODP_MAP_TILE_URL=${NEXT_PUBLIC_ODP_MAP_TILE_URL:-}" \
+  --build-arg "NEXT_PUBLIC_ODP_GEOCODER_URL=${NEXT_PUBLIC_ODP_GEOCODER_URL:-}" \
+  --build-arg "NEXT_PUBLIC_ODP_MAP_ATTRIBUTION=${NEXT_PUBLIC_ODP_MAP_ATTRIBUTION:-}" \
+  --build-arg "NEXT_PUBLIC_ODP_MAP_TERMS_URL=${NEXT_PUBLIC_ODP_MAP_TERMS_URL:-}"
 
 echo "Deploying immutable Web candidate without production traffic..."
 # A first release creates the service, and Cloud Run rejects the no-traffic flag
