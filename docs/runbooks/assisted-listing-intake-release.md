@@ -863,3 +863,60 @@ migration reconciliation, production shadow and canary, rollback observation,
 the named cutover approval, and removal of the operator path. No flag,
 governance register, deployment or data was changed. None of this is formal UAT,
 migration acceptance or cutover authorization.
+
+### DEV-14 Round-7 record (2026-12-30)
+
+Tested code: `7454eb06e50546f212e8321ab629c0b171a4f4ab`, which contains
+`origin/dev` `5f5d562472` (PR #2256 merged). The later commit in this round adds
+this record only.
+
+All eight findings of the fourth review are answered. "Before" was measured by
+running the new cases against the unchanged Round-6 code (`08828916c1`) in a
+separate clone; a small shim only supplied the names the tests import.
+
+| Finding | Before | Now | Regression |
+|---|---|---|---|
+| 1. later product change on protected `dev` | exit 0, authorized | contradiction, exit 1; evidence and release records on top are still accepted | `remote_product_change`, `remote_release_record` in `test_run_cli_all_needs_approvals_in_force_and_a_source_the_branch_still_ships`; `test_evidence_relationship_can_be_checked_against_another_branch_tip` |
+| 2. entry approvals and unit order | approvals dated or merged after unit 3 authorized cutover; a contradictory register still cleared units | approvals must have been on `dev` before the unit finished; a contradiction clears no unit; unreadable or shallow history stays blocked | the other cases of the same test; `test_canary_clears_nothing_while_the_register_contradicts_itself` |
+| 3. runner that did not finish | a green browser artifact alone passed, also after a failed Python stage, an interruption or with an older receipt | the same-run receipt, written last, must hold five stage exits of 0 and both file digests, source, tree, command and times | `test_run_cli_uat_needs_the_receipt_of_a_runner_that_finished`, `test_runner_writes_the_receipt_last_with_every_stage_exit`, `test_runner_that_stops_early_leaves_no_receipt`, `test_receipt_records_that_its_own_runner_finished` |
+| 4. seal inside the governed object | missing or wrong seal authorized | contradiction, exit 1 | `object_without_seal`, `object_with_other_seal` |
+| 5. untrusted or unreadable input | duplicate key and non-finite cache accepted; closed directory, long name or bad UTF-8 crashed and left the old green file | strict decoder; every verdict is replaced before the run starts | `test_run_cli_leaves_no_green_verdict_when_an_input_cannot_be_trusted_or_read`, `test_run_cli_replaces_old_verdicts_even_when_the_run_stops_early` |
+| 6. time and path tolerance | reporter overrun of 2 ms and 500 ms accepted; a checkout below `tests/e2e` got a wrong file name | 1 s for the runner's whole seconds, 1 ms for the reporter; paths resolved once from `rootDir` | `test_uat_applies_each_clock_precision_only_to_its_own_window`, `test_reporter_paths_resolve_against_the_reports_own_root` |
+| 7. native outcome and jobs | outcome other than `NEW` and a job shared by two rows accepted | refused in `validate_native_verification`; one and several rows still pass | `test_native_match_that_is_not_a_new_listing_is_refused`, `test_native_rows_that_claim_the_same_job_are_refused` |
+| 8. fixture count and §2.7 block | count 129 depended on a file that changes; the block went on after a failed step and waited for PostGIS without limit | count derived from the inventory; the block stops at the first failure, waits at most 60 attempts and always removes its own container | `test_uat_reads_the_real_recorded_reporter_shape`, `test_runbook_uat_block_stops_at_the_first_failure_and_cleans_up` |
+
+On the Round-6 code 58 of the 174 selected release cases and 23 of the 24 shared
+cases failed. Those that passed there are accepted inputs and refusals that
+already worked.
+
+**One defect found while testing this round:** past approval registers were first
+parsed together with the other governance files of the current `dev` tip, so one
+broken file there made an approved unit look unapproved. Each version is now read
+with the files of its own commit (`2a36f5b220`).
+
+**Real packets.** The receipts of earlier CI runs, such as 52706393799, have no
+`runner_completion`, so UAT refuses them now. The packet of the reviewed commit is
+recorded on PR #2242.
+
+**Regression** (Python 3.12, one BLAS/OMP thread, original limits, host load
+25 to 40 on 4 cores):
+
+| Files | Result |
+|---|---|
+| `test_assisted_listing_intake_release.py` (543, in 3 processes) | 543 passed, 0 failed, 0 skipped, each exit 0 |
+| `test_acceptance_coverage.py` (489) | 489 passed, 0 failed, 0 skipped, exit 0 |
+| `test_product_e2e_bootstrap_contract.py` (41), `test_ci_product_e2e_evidence.py` (59) | 100 passed, 0 failed, 0 skipped, each exit 0 |
+
+**CI.** Run 52771458757, attempt 1, on the Round-6 commit ended red only in
+`product-db (1)`: 1 failed, 1231 passed. The case is
+`test_native_workflow_actions_use_live_sql_registry_directory_and_approver`, with
+`INTAKE_WORKFLOW_POLICY_UNAVAILABLE`. Its fixture calendar ends on 2026-12-31
+(`tests/intake_registry_fixture.py:65`) and the test asks for "now plus one day".
+Run 52776341385 of an unrelated branch failed the same way. That file is outside
+this task and needs its own fix.
+
+Still open, and owned by the parent task: a governed staging run (§2.7),
+migration reconciliation, production shadow and canary, rollback observation,
+the named cutover approval, and removal of the operator path. No flag,
+governance register, deployment or data was changed. None of this is formal UAT,
+migration acceptance or cutover authorization.
