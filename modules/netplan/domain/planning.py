@@ -451,6 +451,23 @@ def _validate_evaluation_date(value: date | None) -> date | None:
     return value
 
 
+def _validate_stored_option_domain(
+    options_by_entity: dict[str, tuple[ActionOption, ...]],
+) -> None:
+    """Enforce option-domain identity integrity while allowing legacy rule drift.
+
+    Reuses ``_validate_option_domain`` (the single validator) so list/detail
+    serialization and staleness checks enforce the same integrity rules.
+    Domains that violate only rules added after scenarios had already been
+    persisted raise ``OptionDomainContractError`` and stay readable under
+    their original keys; inconsistent domains propagate as plain ``ValueError``.
+    """
+    try:
+        _validate_option_domain(options_by_entity)
+    except OptionDomainContractError:
+        return
+
+
 @dataclass(frozen=True)
 class NetPlanScenario:
     scenario_id: str
@@ -536,6 +553,7 @@ class NetPlanScenario:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        _validate_stored_option_domain(self.options_by_entity)
         return {
             "scenario_id": self.scenario_id,
             "tenant_id": self.tenant_id,
@@ -579,9 +597,8 @@ class ScenarioSolveRecord:
         self.__dict__.update(restored)
 
     def is_stale(self, scenario: NetPlanScenario, risk_penalty: float = 100_000.0) -> bool:
-        if not self.problem_hash:
-            return True
-        if self.model_version != scenario.model_version:
+        if not self.problem_hash or self.model_version != scenario.model_version:
+            _validate_stored_option_domain(scenario.options_by_entity)
             return True
         try:
             current_hash = compute_solver_problem_hash(

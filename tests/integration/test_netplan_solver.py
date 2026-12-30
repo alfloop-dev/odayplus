@@ -62,6 +62,7 @@ from solver.netplan import (
     canonical_sha256,
     solve_network_plan,
 )
+from solver.netplan.model import OptionDomainContractError
 from tests.integration._authz import auth_headers
 from tests.integration._operation_flag_fixtures import (
     NETPLAN_MOVE_EXIT_FLAG,
@@ -2542,6 +2543,26 @@ def test_solved_history_with_ids_current_rules_refuse_reads_back_as_stale(native
     assert client.get(f"{path}/unknown", headers=owner_headers()).status_code == 404
 
 
+_SOLVE_STATES = (
+    ("none", None),
+    ("empty-hash", {"problem_hash": ""}),
+    ("other-version", {"model_version": "netplan-network-baseline-v0"}),
+    ("matched", {}),
+)
+
+
+def _save_for_solve_state(repository, scenario, solve, scenario_id: str, solve_overrides):
+    repository.save_scenario(replace(scenario, scenario_id=scenario_id))
+    if solve_overrides is not None:
+        repository.save_solve(replace(solve, scenario_id=scenario_id, **solve_overrides))
+
+
+def _assert_plain_value_error(fn, message: str) -> None:
+    with pytest.raises(ValueError, match=message) as refused:
+        fn()
+    assert not isinstance(refused.value, OptionDomainContractError)
+
+
 def test_corrupt_solved_history_is_refused_even_when_its_ids_are_also_old(native_owner) -> None:  # noqa: F811
     _register_recorded_ids(native_owner)
     repository = native_owner.netplan(OWNER_TENANT)
@@ -2566,47 +2587,207 @@ def test_corrupt_solved_history_is_refused_even_when_its_ids_are_also_old(native
                     entity: defect(entity, scenario.options_by_entity[entity]),
                 }
                 for order in (1, -1):
-                    scenario_id = f"{source_id}-{index}-{defect.__name__}-{order}"
-                    corrupt[scenario_id] = message
-                    repository.save_scenario(
-                        replace(
-                            scenario,
-                            scenario_id=scenario_id,
-                            options_by_entity={
-                                key: domain[key][::order] for key in list(domain)[::order]
-                            },
+                    ordered_domain = {
+                        key: domain[key][::order] for key in list(domain)[::order]
+                    }
+                    for state_name, solve_overrides in _SOLVE_STATES:
+                        scenario_id = f"{source_id}-{index}-{defect.__name__}-{order}-{state_name}"
+                        corrupt[scenario_id] = (message, solve_overrides is not None)
+                        _save_for_solve_state(
+                            repository,
+                            replace(scenario, options_by_entity=ordered_domain),
+                            solve,
+                            scenario_id,
+                            solve_overrides,
                         )
-                    )
-                    repository.save_solve(replace(solve, scenario_id=scenario_id))
-    assert len(corrupt) == 20
+    # A repeated action combined with a later-rule violation was never valid.
+    base_scenario, base_solve = _recorded_solve("old-padded-store")
+    padded_key = next(iter(base_scenario.options_by_entity))
+    kept = base_scenario.options_by_entity[padded_key][0]
+    repeated_periods = (
+        replace(kept, period_key="2026Q4"),
+        replace(kept, period_key="2027Q1"),
+    )
+    for order in (1, -1):
+        for state_name, solve_overrides in _SOLVE_STATES:
+            scenario_id = f"old-padded-store-repeated-periods-{order}-{state_name}"
+            corrupt[scenario_id] = ("whitespace", solve_overrides is not None)
+            _save_for_solve_state(
+                repository,
+                replace(
+                    base_scenario,
+                    options_by_entity={padded_key: repeated_periods[::order]},
+                ),
+                base_solve,
+                scenario_id,
+                solve_overrides,
+            )
+    assert len(corrupt) == 22 * len(_SOLVE_STATES)
 
     path = "/api/v1/netplan/scenarios"
     client = native_owner.client
-    # The list never asks for staleness: it shows every row under its stored ids.
+    # Neither list nor detail may expose corrupt rows, regardless of solve state.
     listed = client.get(path, headers=owner_headers())
-    assert listed.status_code == 200, listed.text
-    items = {item["scenario_id"]: item for item in listed.json()["items"]}
-    assert len(items) == len(corrupt) + 3
+    assert listed.status_code == 500, (listed.status_code, listed.text)
 
-    for scenario_id, message in corrupt.items():
+    for scenario_id, (message, has_solve) in corrupt.items():
         stored = repository.get_scenario(scenario_id)
-        assert list(items[scenario_id]["options_by_entity"]) == list(stored.options_by_entity)
-        with pytest.raises(ValueError, match=message):
-            repository.get_solve(scenario_id).is_stale(stored)
-        detail = client.get(f"{path}/{scenario_id}", headers=owner_headers())
-        assert detail.status_code == 500, (scenario_id, detail.text)
-        for action in ("submit", "solve"):
-            refused = client.post(
-                f"{path}/{scenario_id}/{action}",
-                headers=owner_headers(key=f"{action}-{scenario_id}"),
-                json={"reason": f"{action} corrupt history"},
+        _assert_plain_value_error(stored.to_dict, message)
+        if has_solve:
+            _assert_plain_value_error(
+                lambda s=stored, sid=scenario_id: repository.get_solve(sid).is_stale(s),
+                message,
             )
-            assert refused.status_code == 422, refused.text
-            assert message in refused.json()["detail"]
-        assert repository.get_scenario(scenario_id) == stored
+        detail = client.get(f"{path}/{scenario_id}", headers=owner_headers())
+        assert detail.status_code == 500, (scenario_id, detail.status_code, detail.text)
+        for actor, expected_status in (("foreign", 404), ("outside", 404), ("viewer", 403)):
+            refused_auth = client.get(f"{path}/{scenario_id}", headers=owner_headers(actor))
+            assert refused_auth.status_code == expected_status, (scenario_id, actor, refused_auth.text)
+
+    # Downstream mutations and approvals stay refused on corrupt rows.
+    sample_id = "old-padded-store-0-stray-1-matched"
+    sample_stored = repository.get_scenario(sample_id)
+    for action in ("submit", "solve"):
+        refused = client.post(
+            f"{path}/{sample_id}/{action}",
+            headers=owner_headers(key=f"{action}-{sample_id}"),
+            json={"reason": f"{action} corrupt history"},
+        )
+        assert refused.status_code == 422, refused.text
+        assert "does not match domain" in refused.json()["detail"]
+    assert repository.get_scenario(sample_id) == sample_stored
+    repository.save_scenario(
+        replace(sample_stored, status=NetPlanScenarioStatus.PENDING_APPROVAL)
+    )
+    _assert_plain_value_error(
+        lambda: NetPlanService(repository=repository).decide(
+            sample_id, actor_id="creator", reason="approve corrupt history"
+        ),
+        "does not match domain",
+    )
+    repository.save_scenario(sample_stored)
 
     # The rows they were derived from are old, not corrupt, and stay readable.
     for scenario_id in ("old-padded-store", "old-padded-site", "old-distinct-ids"):
         detail = client.get(f"{path}/{scenario_id}", headers=owner_headers())
         assert detail.status_code == 200, detail.text
         assert detail.json()["solve"]["is_stale"] is True
+
+
+def test_restricted_operator_corrupt_list_and_detail_vs_out_of_scope_corrupt(native_owner) -> None:  # noqa: F811
+    _register_recorded_ids(native_owner)
+    repository = native_owner.netplan(OWNER_TENANT)
+    plain_scenario, plain_solve = _recorded_solve("old-plain")
+    padded_scenario, padded_solve = _recorded_solve("old-padded-store")
+
+    # Valid mixed set for finance (no solve, empty hash, other version, matched,
+    # plus a valid multiperiod scenario repeating KEEP across disjoint periods).
+    valid_ids = []
+    for state_name, solve_overrides in _SOLVE_STATES:
+        scenario_id = f"valid-plain-{state_name}"
+        valid_ids.append(scenario_id)
+        _save_for_solve_state(repository, plain_scenario, plain_solve, scenario_id, solve_overrides)
+    plain_keep = plain_scenario.options_by_entity[OWNED_STORE][0]
+    multiperiod_scenario = replace(
+        plain_scenario,
+        options_by_entity={
+            OWNED_STORE: (
+                replace(plain_keep, period_key="2026Q4"),
+                replace(plain_keep, period_key="2027Q1"),
+            )
+        },
+    )
+    valid_ids.append("valid-multiperiod-repeated-action")
+    _save_for_solve_state(
+        repository,
+        multiperiod_scenario,
+        plain_solve,
+        "valid-multiperiod-repeated-action",
+        {"problem_hash": ""},
+    )
+
+    path = "/api/v1/netplan/scenarios"
+    client = native_owner.client
+    valid_listed = client.get(path, headers=owner_headers("finance"))
+    assert valid_listed.status_code == 200, valid_listed.text
+    assert [item["scenario_id"] for item in valid_listed.json()["items"]] == valid_ids
+    for scenario_id in valid_ids:
+        detail = client.get(f"{path}/{scenario_id}", headers=owner_headers("finance"))
+        assert detail.status_code == 200, (scenario_id, detail.text)
+        assert list(detail.json()["options_by_entity"]) == [OWNED_STORE]
+
+    # Out-of-scope corrupt row: finance's scope excludes padded outer key, so
+    # finance still lists only its valid rows and gets 404 on detail; creator gets 500.
+    padded_key = next(iter(padded_scenario.options_by_entity))
+    out_of_scope_corrupt = replace(
+        padded_scenario,
+        options_by_entity={
+            padded_key: (
+                replace(padded_scenario.options_by_entity[padded_key][0], entity_id=OWNED_STORE),
+                *padded_scenario.options_by_entity[padded_key][1:],
+            )
+        },
+    )
+    _save_for_solve_state(
+        repository, out_of_scope_corrupt, padded_solve, "out-of-scope-corrupt", None
+    )
+    finance_listed = client.get(path, headers=owner_headers("finance"))
+    assert finance_listed.status_code == 200, finance_listed.text
+    assert [item["scenario_id"] for item in finance_listed.json()["items"]] == valid_ids
+    assert (
+        client.get(f"{path}/out-of-scope-corrupt", headers=owner_headers("finance")).status_code
+        == 404
+    )
+    assert client.get(path, headers=owner_headers("creator")).status_code == 500
+    assert (
+        client.get(f"{path}/out-of-scope-corrupt", headers=owner_headers("creator")).status_code
+        == 500
+    )
+
+    # Outer-authorized, inner-corrupt rows: outer key is OWNED_STORE (authorized
+    # for finance), inner option is mismatched or duplicate across all solve states.
+    plain_options = plain_scenario.options_by_entity[OWNED_STORE]
+    in_scope_defects = {
+        "inner-other": (
+            (replace(plain_options[0], entity_id="store-elsewhere"), *plain_options[1:]),
+            "does not match domain",
+        ),
+        "inner-padded": (
+            (replace(plain_options[0], entity_id=f" {OWNED_STORE} "), *plain_options[1:]),
+            "does not match domain",
+        ),
+        "inner-duplicate": (
+            (*plain_options, plain_options[0]),
+            "duplicate",
+        ),
+    }
+    in_scope_ids = {}
+    for defect_name, (bad_options, message) in in_scope_defects.items():
+        for order in (1, -1):
+            for state_name, solve_overrides in _SOLVE_STATES:
+                scenario_id = f"finance-{defect_name}-{order}-{state_name}"
+                in_scope_ids[scenario_id] = (message, solve_overrides is not None)
+                _save_for_solve_state(
+                    repository,
+                    replace(plain_scenario, options_by_entity={OWNED_STORE: bad_options[::order]}),
+                    plain_solve,
+                    scenario_id,
+                    solve_overrides,
+                )
+
+    assert client.get(path, headers=owner_headers("finance")).status_code == 500
+    for scenario_id, (message, has_solve) in in_scope_ids.items():
+        stored = repository.get_scenario(scenario_id)
+        _assert_plain_value_error(stored.to_dict, message)
+        if has_solve:
+            _assert_plain_value_error(
+                lambda s=stored, sid=scenario_id: repository.get_solve(sid).is_stale(s),
+                message,
+            )
+        detail = client.get(f"{path}/{scenario_id}", headers=owner_headers("finance"))
+        assert detail.status_code == 500, (scenario_id, detail.status_code, detail.text)
+        for actor, expected_status in (("foreign", 404), ("outside", 404), ("viewer", 403)):
+            assert (
+                client.get(f"{path}/{scenario_id}", headers=owner_headers(actor)).status_code
+                == expected_status
+            )

@@ -5371,7 +5371,18 @@ _REFUSED_BY_LATER_RULES = {
 )
 def test_solve_is_stale_when_later_domain_rules_refuse_its_stored_options(options) -> None:
     scenario, solve = _solved_before_domain_rules(options)
+    payload = scenario.to_dict()
+    assert list(payload["options_by_entity"]) == list(options)
+    for entity, stored_options in options.items():
+        assert [item["entity_id"] for item in payload["options_by_entity"][entity]] == [
+            option.entity_id for option in stored_options
+        ]
     assert solve.is_stale(scenario) is True
+    assert replace(solve, problem_hash="").is_stale(scenario) is True
+    assert (
+        replace(solve, model_version="netplan-network-baseline-v0").is_stale(scenario)
+        is True
+    )
     assert scenario.options_by_entity == options
     # The same options stay refused as new input, before and after hashing.
     with pytest.raises(ValueError):
@@ -5391,8 +5402,15 @@ def test_solve_is_stale_when_later_domain_rules_refuse_its_stored_options(option
 )
 def test_staleness_does_not_hide_an_inconsistent_stored_domain(options, message) -> None:
     scenario, solve = _solved_before_domain_rules(options)
-    with pytest.raises(ValueError, match=message):
-        solve.is_stale(scenario)
+    for check, args in (
+        (scenario.to_dict, ()),
+        (solve.is_stale, (scenario,)),
+        (replace(solve, problem_hash="").is_stale, (scenario,)),
+        (replace(solve, model_version="netplan-network-baseline-v0").is_stale, (scenario,)),
+    ):
+        with pytest.raises(ValueError, match=message) as refused:
+            check(*args)
+        assert not isinstance(refused.value, OptionDomainContractError)
 
 
 def _in_every_order(options):
@@ -5409,7 +5427,10 @@ def _assert_corrupt_not_stale(options, message) -> None:
     for ordered in _in_every_order(options):
         scenario, solve = _solved_before_domain_rules(ordered)
         for check, args in (
+            (scenario.to_dict, ()),
             (solve.is_stale, (scenario,)),
+            (replace(solve, problem_hash="").is_stale, (scenario,)),
+            (replace(solve, model_version="netplan-network-baseline-v0").is_stale, (scenario,)),
             (optimizer._validate_option_domain, (ordered,)),
         ):
             with pytest.raises(ValueError, match=message) as refused:
@@ -5456,6 +5477,26 @@ def test_an_action_repeated_across_valid_periods_still_solves_and_replays() -> N
     digest = compute_solver_problem_hash(options, constraints, 100_000.0)
     _, solve = _solved_before_domain_rules({"store-a": (_keep("store-a"),)})
     scenario = _multiperiod_scenario(options, constraints)
+    payload = scenario.to_dict()
+    assert [item["period_key"] for item in payload["options_by_entity"]["a"]] == [
+        "2026Q4",
+        "2027Q1",
+    ]
     solve = replace(solve, alternative_limit=3, problem_hash=digest)
     assert solve.is_stale(scenario) is False
     assert solve.is_stale(replace(scenario, constraints=replace(constraints, max_budget=1.0)))
+    solved = optimizer.solve_network_plan(
+        options_by_entity=options,
+        constraints=constraints,
+        alternative_limit=1,
+        isolate_process=False,
+    )
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=options,
+            constraints=constraints,
+            solve_result=solved,
+            alternative_limit=1,
+        )
+        == ()
+    )
