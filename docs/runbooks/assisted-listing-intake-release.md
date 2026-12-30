@@ -771,3 +771,49 @@ clone at each tested commit:
 The smallest gap between two attempts in the first packet is 3 ms, so the 1 ms
 overlap limit does not reject a real run. These are isolated CI runs. None of
 this is formal UAT, migration acceptance or cutover authorization.
+
+### DEV-14 Round-6 record (2026-12-30)
+
+Tested code: `d76eb06e268d6593d47df3c25ec64e1aacd091e3`, which contains
+`origin/dev` `01acfd0fa95e718a443c6feb3cd87d6a9c574f23` (PR #2284 merged). The
+later commit in this round adds this record only.
+
+**Finding 3 is closed.** `validate_native_verification` now requires the case
+identity of every row and compares it across rows. `drills.py` and `run.py` did
+not change; they already call that function. The 13 expected failures are now
+normal regressions, with three missing variants added. Each of the 16 cases
+checks the refusal reason, that the native record is the only reason, and that a
+cached `--phase cutover` also exits 1. Records with one row and with several rows
+per group pass. With the validator from before PR #2284 swapped in, in memory,
+all 16 fail and the two accepted records still pass.
+
+The other seven fourth-review findings keep the Round-5 behavior and regressions
+listed above; all of them ran in the release suite below.
+
+**Real packets**, formal `--phase uat`, in a clone at each tested commit:
+
+| CI run / tested commit | Packet | UAT |
+|---|---|---|
+| 52706393799 / `2380965a2c` (Round-5 head) | 130 of 130 passed, 0 skipped, native 0 | exit 0, 8 of 8 |
+| 52681795965 / `25f58522d3` (Round-4 head) | 130 of 130 passed, 0 skipped, native 0 | exit 0, 8 of 8 |
+| 52676367995 / `cb61e77b51` | 110 passed, 1 failed, 19 skipped, native 1 | exit 1 |
+| 52662290084 / `cf389411aa` | 130 of 130 passed, no native record | exit 1 |
+
+A cached `--phase cutover` authorized none of them. It exits 1 for the two
+passing packets as well, because the output directory held no receipts of the
+other drill phases; it reports no UAT error for them. None of these runs tested
+the Round-6 code: the packet of the reviewed commit is recorded on PR #2242.
+
+**Regression** (Python 3.12, one BLAS/OMP thread, original limits, host load
+about 20 on 4 cores):
+
+| Files | Result |
+|---|---|
+| `test_assisted_listing_intake_release.py` (419) | 419 passed, 0 failed, 0 skipped, no expected failure, exit 0 |
+| `test_acceptance_coverage.py` (472), `test_ci_product_e2e_evidence.py` (59), `test_product_e2e_bootstrap_contract.py` (34) | 565 passed, 0 failed, 0 skipped, exit 0 |
+
+Still open, and owned by the parent task: a governed staging run (§2.7),
+migration reconciliation, production shadow and canary, rollback observation,
+the named cutover approval, and removal of the operator path. No flag,
+governance register, deployment or data was changed. None of this is formal UAT,
+migration acceptance or cutover authorization.
