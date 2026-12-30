@@ -1261,6 +1261,7 @@ def _revalidate_reserved_admission(
     public_key: Any = None,
     is_issuing_recovery: bool = False,
     initial_admission: bool = False,
+    public_key_loader: Callable[..., Any] | None = None,
 ) -> tuple[
     dict[str, Any],
     dict[str, Any],
@@ -1341,6 +1342,10 @@ def _revalidate_reserved_admission(
             reconciled_ids = [value for row in snapshots for value in _claimed_lease_ids(row)]
         except Exception:
             reconciliation_errors.append(_LEASE_LOOKUP_FAILED)
+    if initial_admission:
+        # Key resolution is external I/O too. Keep it after the two-read
+        # observation and before refreshing release inputs and authorization.
+        public_key = _resolve_public_key(public_key_loader, settings)
     # Registry decisions, manifests and build bindings can change during ANY
     # durable read above. Obtain them afterwards and then reload authorization.
     registry, manifest, input_errors = _read_release_inputs(
@@ -2110,7 +2115,7 @@ class _LeaseReconciliation:
     unowned_errors: list[str] = dataclass_field(default_factory=list)
     active_unowned_count: int = 0
     confirmed_current_ids: list[str] = dataclass_field(default_factory=list)
-    verification_available: bool = False
+    public_key: Any = None
     release_binding_available: bool = False
 
     def cleanup_candidates(
@@ -2118,7 +2123,7 @@ class _LeaseReconciliation:
         expected_record: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """The existing cleanup policy, pinned to the original full observation."""
-        if not self.verification_available or not self.release_binding_available or (
+        if self.public_key is None or not self.release_binding_available or (
             expected_record is not None
             and not any(json_values_equal(row, expected_record) for row in self.owned)
         ):
@@ -2145,7 +2150,7 @@ def _classify_approval_leases(
 ) -> _LeaseReconciliation:
     """Classify the same evidence at initial, pre-sign and final admission boundaries."""
     result = _LeaseReconciliation(
-        snapshots, uncertain, verification_available=public_key is not None,
+        snapshots, uncertain, public_key=public_key,
         release_binding_available=(isinstance(manifest, dict)
                                    and manifest.get("candidate_sha") == request.get("candidate_sha")
                                    and manifest.get("manifest_digest") == request.get("manifest_digest")),
@@ -2329,20 +2334,19 @@ def process_release_lease_issuance(
                 issuance_not_attempted=not is_issuing_recovery, **reservation_context,
             ) or changed
             continue
-        public_key = _resolve_public_key(public_key_loader, settings)
         # Initial, pre-sign, recovery and final admission use ONE read ordering
         # and precondition decision. Slow ref/store reads precede the latest
         # release inputs and board/archive dependency checks at every boundary.
         admission = _revalidate_reserved_admission(
             config, task_id=task_id, fingerprint=fingerprint, settings=settings,
             root=root, archive_dir=archive_dir, ref_resolver=ref_resolver,
-            current_time=current_time, state_store=state_store, public_key=public_key,
+            current_time=current_time, state_store=state_store, public_key_loader=public_key_loader,
             initial_admission=True, is_issuing_recovery=is_issuing_recovery,
             **reservation_context,
         )
         if admission is None:
             continue
-        status, task, request, ref_sha, errors, registry, manifest, _, known_lease_ids, reconciliation, precondition_failed = admission
+        status, task, request, ref_sha, errors, registry, manifest, cleanup_records, known_lease_ids, reconciliation, precondition_failed = admission
         if reconciliation is None:
             changed = _record_blocked(
                 config, status, task, request, fingerprint, settings, errors,
@@ -2351,6 +2355,7 @@ def process_release_lease_issuance(
                 issuance_not_attempted=not is_issuing_recovery, **reservation_context,
             ) or changed
             continue
+        public_key = reconciliation.public_key
         durable_records = reconciliation.snapshots
         owned_records = reconciliation.owned
         verified_owned = reconciliation.verified
@@ -2485,6 +2490,8 @@ def process_release_lease_issuance(
 
         else:
             if errors:
+                for cleanup_record in cleanup_records:
+                    _revoke_unused_lease(state_store, cleanup_record, reason="existing lease preconditions failed on fresh issuance")
                 changed = _record_blocked(
                     config,
                     status,
@@ -2879,11 +2886,14 @@ def process_release_lease_issuance(
             if known_owned_records:
                 originals = {}
                 for row in known_owned_records:
+                    if row.get("lease_id") not in [lease["lease_id"], *related_ids]:
+                        continue
                     pointer = _receipt(None, errors=[_CURRENT_LEASE_CONFLICT], issued_at=current_time())
                     pointer["lease_id"] = row["lease_id"]
                     pointer["durable_record_digest"] = _stable_digest(_immutable_record(row), ensure_ascii=True)
                     originals.setdefault(row["lease_id"], pointer)
-                blocked_record["receipt"]["owned_lease_receipts"] = [originals[key] for key in sorted(originals)]
+                if originals:
+                    blocked_record["receipt"]["owned_lease_receipts"] = [originals[key] for key in sorted(originals)]
             if _commit_result(
                 config,
                 status,
