@@ -6039,7 +6039,8 @@ class AssignmentAuditReaderTests(unittest.TestCase):
 
     @staticmethod
     def _stored_line(entry: dict[str, Any], append_id: str) -> bytes:
-        return json.dumps({**entry, "append_id": append_id}, ensure_ascii=False).encode("utf-8") + b"\n"
+        """The leading blank is what becomes the LF of a line that an older CLI puts back without one."""
+        return b" " + json.dumps({**entry, "append_id": append_id}, ensure_ascii=False).encode("utf-8") + b"\n"
 
     def _shared_append_writers(self) -> tuple[tuple[str, Any, Any], ...]:
         common = ai_status.orchestrator_common
@@ -6061,11 +6062,11 @@ class AssignmentAuditReaderTests(unittest.TestCase):
         with (
             mock.patch.object(ai_status.orchestrator_common, "ROOT", self.log_file.parent),
             mock.patch.object(ai_status.orchestrator_common, "utc_now", return_value="2026-12-29T10:00:00Z"),
-            mock.patch.object(ai_status.orchestrator_common.uuid, "uuid4", return_value=mock.Mock(hex="a" * 32)),
+            mock.patch.object(ai_status.orchestrator_common.uuid, "uuid4") as new_id,
         ):
             for writer_name, writer, shape in self._shared_append_writers():
                 shaped = [shape(entry) for entry in added]
-                new_lines = [self._stored_line(e, "a" * 32) for e in shaped]
+                new_lines = [self._stored_line(e, append_id) for e, append_id in zip(shaped, ("a" * 32, "b" * 32), strict=True)]
                 for label, existing, separator, rows in (
                     ("missing", None, b"", []),
                     ("empty", b"", b"", []),
@@ -6082,6 +6083,7 @@ class AssignmentAuditReaderTests(unittest.TestCase):
                             self.log_file.write_bytes(existing)
                         expected = (existing or b"") + separator
                         for count, entry in enumerate(added, start=1):
+                            new_id.return_value = mock.Mock(hex="ab"[count - 1] * 32)
                             writer(entry)
                             expected += new_lines[count - 1]
                             self.assertEqual(self.log_file.read_bytes(), expected)
