@@ -5,8 +5,6 @@ import ast
 import contextlib
 import itertools
 import json
-import os
-import signal
 import subprocess
 import sys
 import tempfile
@@ -895,6 +893,8 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
             status_field="status", artifacts_field="artifacts", next_field="next", last_update_field="last_update"
         )
         self.others: list[dict] = []
+        if not hasattr(self, "_live_processes"):
+            self._live_processes: dict[int, subprocess.Popen] = {}
 
     # -- fixture ---------------------------------------------------------
 
@@ -976,10 +976,44 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
             if event["reason"] == "owned_in_progress_dispatch" and event["event_id"] not in self.seeded
         ]
 
+    def _cleanup_process(self, process: subprocess.Popen) -> int | None:
+        self._live_processes.pop(process.pid, None)
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except OSError:
+            pass
+        if process.poll() is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                return process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                return process.wait(timeout=10)
+        return process.returncode
+
     def _live_process(self, *, cwd: Path | None = None) -> int:
-        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=cwd or self.root)
-        self.addCleanup(lambda: (process.kill(), process.wait()))
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            cwd=cwd or self.root,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self._live_processes[process.pid] = process
+        self.addCleanup(self._cleanup_process, process)
         return process.pid
+
+    def _terminate_live_process(self, pid: int) -> int | None:
+        process = self._live_processes.get(pid)
+        self.assertIsNotNone(process, f"expected tracked live process for pid={pid}")
+        return self._cleanup_process(process)
 
     def _live_runs(self, state: dict, count: int) -> set[str]:
         """Really running workers of other cards, which alone exceed the history budget."""
@@ -1149,6 +1183,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                     before = self._responsibility()
                     for watch, boot in ((False, False), (True, False), (False, True), (True, True)):
                         saved = self._tick(watch=watch, boot=boot)
+                        self.assertIsNone(self._live_processes[pid].poll())
                         self.assertTrue(supervisor.pid_is_alive(pid))
                         self.assertIn(saved["workers"]["run-2"]["status"], runtime_state.ACTIVE_WORKER_STATUSES)
                         if process_kind != "pid":
@@ -1162,8 +1197,10 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                         )
                         self._assert_never_returned(before)
 
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
+                    self.assertIsNone(self._live_processes[pid].poll())
+                    exit_code = self._terminate_live_process(pid)
+                    self.assertIsNotNone(exit_code)
+                    self.assertFalse(supervisor.pid_is_alive(pid))
                     for _ in range(2):
                         saved = self._tick()
                     self.assertFalse(
@@ -1219,6 +1256,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                     before = self._responsibility()
                     for watch, boot in ((False, False), (True, False), (False, True)):
                         saved = self._tick(watch=watch, boot=boot)
+                        self.assertIsNone(self._live_processes[pid].poll())
                         self.assertTrue(supervisor.pid_is_alive(pid))
                         self.assertEqual(saved["workers"]["run-2"]["status"], status)
                         self.assertTrue(supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"]))
@@ -1226,8 +1264,10 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                         self.assertEqual(self._activity("worker_reaped"), [])
                         self._assert_never_returned(before)
 
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
+                    self.assertIsNone(self._live_processes[pid].poll())
+                    exit_code = self._terminate_live_process(pid)
+                    self.assertIsNotNone(exit_code)
+                    self.assertFalse(supervisor.pid_is_alive(pid))
                     if lane == "reviewer" and status == "manual_pending":
                         # An active queue event keeps a dead manual_pending reviewer parked.
                         for _ in range(2):
@@ -1302,6 +1342,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
         before = self._responsibility()
         for watch, boot in ((False, False), (True, False), (False, True)):
             saved = self._tick(watch=watch, boot=boot)
+            self.assertIsNone(self._live_processes[pid].poll())
             self.assertTrue(supervisor.pid_is_alive(pid))
             self.assertEqual(saved["workers"]["run-2"]["status"], "suspended_approval")
             self.assertTrue(supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"]))
@@ -1309,8 +1350,10 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
             self.assertEqual(self._activity("worker_reaped"), [])
             self._assert_never_returned(before)
 
-        os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
+        self.assertIsNone(self._live_processes[pid].poll())
+        exit_code = self._terminate_live_process(pid)
+        self.assertIsNotNone(exit_code)
+        self.assertFalse(supervisor.pid_is_alive(pid))
         for _ in range(2):
             saved = self._tick()
         self.assertFalse(
@@ -1375,6 +1418,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                 before = self._responsibility()
                 for watch, boot in ((False, False), (True, False), (False, True), (True, True)):
                     saved = self._tick(watch=watch, boot=boot)
+                    self.assertIsNone(self._live_processes[pid].poll())
                     self.assertTrue(supervisor.pid_is_alive(pid))
                     self.assertIn("run-2", saved["workers"])
                     self.assertEqual(saved["workers"]["run-2"]["status"], "failed")
@@ -1384,8 +1428,10 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                     )
                     self._assert_never_returned(before)
 
-                os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
+                self.assertIsNone(self._live_processes[pid].poll())
+                exit_code = self._terminate_live_process(pid)
+                self.assertIsNotNone(exit_code)
+                self.assertFalse(supervisor.pid_is_alive(pid))
                 saved = self._tick(watch=True)
                 saved = self._tick(watch=False)
                 self._assert_returned_once(saved, "run-1")
