@@ -628,6 +628,107 @@ def test_final_durable_read_reconciles_history_without_speculative_cleanup(
     assert default_entry["calls"] == (["secret"] if path == "fresh" else [])
 
 
+@pytest.mark.parametrize("path, boundary, change", [
+    (path, boundary, change)
+    for path in _PATHS
+    for boundary in ("archive_final", "expired_submission", "expired_cas")
+    for change in ("dependency", "manifest", "original", "authorization", "none")
+] + [("recovery", "archive_initial", "dependency")])
+def test_archive_and_expired_submission_cannot_authorize_stale_actions(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    path: str, boundary: str, change: str,
+) -> None:
+    store, replace, _ = isolated_native_store
+    request = _approve(harness, "a", NOW, expires_at=(NOW + timedelta(seconds=60)).isoformat())
+    if path == "recovery":
+        _lease_for(harness, request, NOW)
+        _interrupt_issuance(harness, request, NOW)
+    other, other_row = integration_tests._record_other_task_lease(harness)
+    archive = harness["root"] / "ai-task-archive/tasks"
+    archive.mkdir(parents=True)
+    snapshot = archive / "UNRELATED-DONE.json"
+    snapshot.write_text(json.dumps({"task": {"id": "UNRELATED-DONE", "status": "done"}}))
+    if boundary == "archive_initial":
+        status = _read_status(harness)
+        status["tasks"][0]["status"] = "in_progress"
+        harness["status_path"].write_text(json.dumps(status))
+    manifest_path = harness["root"] / "docs/evidence/gates/RELEASE_MANIFEST.json"
+    read_text, commit = Path.read_text, harness["commit"]
+    clock, fired, originals, changed_rows = [NOW], [], [], []
+    revoked = _count_revocations(harness, monkeypatch)
+
+    def mutate():
+        assert not fired
+        fired.append(True)
+        status = _read_status(harness)
+        row = next(row for row in store.find_leases_for_task(TASK_ID) if row["state"] == "issued")
+        originals.append(copy.deepcopy(row))
+        if change == "dependency":
+            status["tasks"][0]["status"] = None
+        elif change == "manifest":
+            manifest_path.unlink()
+        elif change == "original":
+            row["issued_by"] = "competing-original"
+            replace(row["lease_id"], row)
+            changed_rows.append(copy.deepcopy(row))
+        elif change == "authorization":
+            status["tasks"][1][bridge.REQUEST_FIELD]["approved_at"] = (NOW - timedelta(seconds=1)).isoformat()
+        if change in ("dependency", "authorization"):
+            harness["status_path"].write_text(json.dumps(status))
+
+    def archive_read(file, *args, **kwargs):
+        result = read_text(file, *args, **kwargs)
+        if file == snapshot and not fired:
+            state = _read_status(harness)["tasks"][1].get(bridge.ISSUANCE_FIELD, {}).get("state")
+            if (boundary == "archive_initial" and state == "issuing") or (boundary == "archive_final" and state == "issued"):
+                mutate()
+        return result
+
+    def submit(config, status):
+        state = status["tasks"][1].get(bridge.ISSUANCE_FIELD, {}).get("state")
+        if boundary == "expired_cas" and state == "expired_before_dispatch" and not fired:
+            mutate()
+            # A real competing revision rejects the terminal CAS, not a stubbed
+            # return value; it must never authorize cleanup of the old result.
+            latest = _read_status(harness)
+            latest["tasks"][1]["concurrent_note"] = "preserve competing revision"
+            harness["status_path"].write_text(json.dumps(latest))
+        landed = commit(config, status)
+        if landed and state == "issued" and boundary.startswith("expired_"):
+            clock[0] = NOW + timedelta(seconds=61)
+            harness["store_clock"][0] = clock[0]
+        if landed and state == "expired_before_dispatch" and boundary == "expired_submission" and not fired:
+            mutate()
+        return landed
+
+    monkeypatch.setattr(Path, "read_text", archive_read)
+    assert default_entry["run"](commit=submit, clock=lambda: clock[0])
+    assert fired
+    valid_dispatch = boundary == "archive_final" and change == "none"
+    valid_cleanup = boundary == "expired_submission" and change == "none"
+    assert default_entry["calls"] == (["secret"] if path == "fresh" else []) + (["dispatch"] if valid_dispatch else [])
+    assert revoked == ([originals[0]["lease_id"]] if valid_cleanup else [])
+    assert store.get(other["lease_id"]) == other_row
+    if not valid_cleanup:
+        assert store.get(originals[0]["lease_id"]) == (changed_rows[0] if changed_rows else originals[0])
+    settled = store.list_records(), list(default_entry["calls"])
+    default_entry["run"](commit=submit, clock=lambda: clock[0])
+    assert settled == (store.list_records(), list(default_entry["calls"]))
+    assert revoked == ([originals[0]["lease_id"]] if valid_cleanup else [])
+    # Once evidence is restored, only a distinct legal approval may continue.
+    # An altered original remains unprovable even under a new approval.
+    status = _read_status(harness)
+    status["tasks"][0]["status"] = "done"
+    harness["status_path"].write_text(json.dumps(status))
+    manifest_path.write_text(json.dumps(harness["manifest"]))
+    later = NOW + timedelta(minutes=6)
+    _approve(harness, "c", later)
+    _assert_settled(harness, default_entry, now=later,
+                    expected=[_HISTORICAL_CORRUPTED] if change == "original" else None,
+                    calls=[] if change == "original" else ["secret", "dispatch"])
+    assert store.get(other["lease_id"]) == other_row
+
+
 @pytest.mark.parametrize("path", _PATHS)
 @pytest.mark.parametrize("field", ["envelope", "payload", "both"])
 def test_final_refusal_never_publishes_unverified_lease_ids(
