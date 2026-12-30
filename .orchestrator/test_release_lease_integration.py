@@ -4359,6 +4359,8 @@ def isolated_native_store(harness: dict, monkeypatch: pytest.MonkeyPatch, reques
                 return payload
 
             def upload_from_string(self, payload, *, content_type, if_generation_match):
+                # Real GCS encodes text before attempting the generation CAS.
+                payload.encode("utf-8")
                 current = records.get(self.name)
                 if (current[1] if current else 0) != if_generation_match:
                     raise PreconditionFailed()

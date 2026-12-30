@@ -160,7 +160,8 @@ def test_issuing_cannot_replay_a_native_dispatch_receipt(
         assert default_entry["calls"] == ["secret", "dispatch"] and not revoked
 
 
-@pytest.mark.parametrize("change", ["approval_id", "candidate_sha", "manifest_run_id", "admitted", "dispatch", "schema", "metadata"])
+@pytest.mark.parametrize("change", ["approval_id", "candidate_sha", "manifest_run_id", "admitted", "dispatch", "schema", "metadata",
+                                    "outer_ref_sha", "outer_ref_type", "inner_ref", "inner_ref_sha"])
 def test_recovery_requires_the_exact_native_empty_reservation(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
@@ -178,6 +179,14 @@ def test_recovery_requires_the_exact_native_empty_reservation(
         entry["dispatch"] = "accepted"
     elif change == "metadata":
         entry.pop("state_uri")
+    elif change == "outer_ref_sha":
+        entry["dispatch_ref_sha"] = CANDIDATE_SHA
+    elif change == "outer_ref_type":
+        entry["dispatch_ref"] = 7
+    elif change == "inner_ref":
+        entry["receipt"]["dispatch_ref"] = "dev"
+    elif change == "inner_ref_sha":
+        entry["receipt"]["dispatch_ref_sha"] = CANDIDATE_SHA
     else:
         entry.pop("schema_version")
         entry["receipt"].pop("schema_version")
@@ -191,11 +200,20 @@ def test_recovery_requires_the_exact_native_empty_reservation(
 
 
 @pytest.mark.parametrize("path", _PATHS)
+@pytest.mark.parametrize("listing", ["empty", "only_other_expired"])
 def test_upgrade_keeps_native_unknown_issuance_even_when_listing_is_empty(
-    harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict, path: str,
+    harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict,
+    path: str, listing: str,
 ) -> None:
     store, replace, _ = isolated_native_store
-    old = historical_writer_output["unknown_issuance"]
+    if listing == "only_other_expired":
+        fixture = json.loads((Path(__file__).resolve().parents[1] /
+                              "tests/release/fixtures/historical_issuance_recovery_v1.json").read_text())
+        old = fixture["dev_missing_active"]
+        other = fixture["listed_other"]
+        replace(other["lease_id"], other)
+    else:
+        old = historical_writer_output["unknown_issuance"]
     # An actual persisted row can become invisible to the task listing.
     hidden = copy.deepcopy(historical_writer_output["early_record"])
     hidden["lease"] = None
@@ -569,3 +587,160 @@ def test_native_consumption_wait_can_cross_expiry_before_terminal_stamp(
         _lease_for(harness, request, delayed)
     _assert_settled(harness, default_entry, now=delayed, expected=None,
                     calls=["dispatch"] if path == "recovery" else ["secret", "dispatch"])
+
+
+@pytest.mark.parametrize("path", _PATHS)
+@pytest.mark.parametrize("where", ["current", "history", "other_task", "archive"])
+@pytest.mark.parametrize("shape", ["early_None_compound", "early_7_compound", "dev_None_compound",
+                                   "dev_7_compound", "early_issuing", "current_compound"])
+def test_complete_pre_reservation_refusals_and_old_interruptions(
+    harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict,
+    monkeypatch: pytest.MonkeyPatch, path: str, where: str, shape: str,
+) -> None:
+    store, _, _ = isolated_native_store
+    fixture = json.loads((Path(__file__).resolve().parents[1] /
+                          "tests/release/fixtures/historical_issuance_recovery_v1.json").read_text())
+    if shape == "current_compound":
+        _approve(harness, "invalid", NOW, nonce=7, expires_at=(NOW - timedelta(seconds=1)).isoformat(),
+                 manifest_run_id="bad", lineage_recovery={})
+        assert default_entry["run"]()
+        entry = _read_status(harness)["tasks"][1].pop(bridge.ISSUANCE_FIELD)
+        assert entry["receipt"]["reservation_not_attempted"] is True
+    else:
+        entry = fixture[shape]
+    status = _read_status(harness)
+    status["tasks"][1].pop(bridge.ISSUANCE_FIELD, None)
+    owner = status["tasks"][1] if where in ("current", "history") else {"id": TASK_ID}
+    owner[bridge.ISSUANCE_HISTORY_FIELD if where == "history" else bridge.ISSUANCE_FIELD] = (
+        [entry] if where == "history" else entry
+    )
+    if where == "other_task":
+        # A distinct board record may retain an old task's receipt, just as the
+        # archive does; nonce comparison still uses its complete native fields.
+        status["tasks"].append(dict(owner, id="ARCHIVED-RELEASE-TASK"))
+    elif where == "archive":
+        archive = harness["root"] / "ai-task-archive/tasks"
+        archive.mkdir(parents=True)
+        (archive / "historical.json").write_text(json.dumps({"task": owner}))
+    harness["status_path"].write_text(json.dumps(status))
+    later = NOW + timedelta(minutes=6)
+    request = _approve(harness, "after-upgrade", later)
+    if path == "recovery":
+        _interrupt_issuance(harness, request, later)
+        _lease_for(harness, request, later)
+    revoked = _count_revocations(harness, monkeypatch)
+    unknown = shape == "early_issuing" and where in ("current", "history")
+    _assert_settled(harness, default_entry, now=later,
+                    expected=[_HISTORICAL_CORRUPTED] if unknown else None,
+                    calls=[] if unknown else ["dispatch"] if path == "recovery" else ["secret", "dispatch"])
+    assert not revoked
+    if where in ("current", "history"):
+        assert entry in _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD]
+    assert store.list_records()
+
+
+@pytest.mark.parametrize("path", _PATHS)
+@pytest.mark.parametrize("boundary", ["before_receipt", "receipt_retry", "before_dispatch"])
+@pytest.mark.parametrize("second", ["invalid_signature", "verified", "verified_cas_race"])
+def test_late_same_approval_duplicates_use_the_initial_cleanup_rule(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    path: str, boundary: str, second: str,
+) -> None:
+    store, replace, _ = isolated_native_store
+    request = _approve(harness, "a", NOW)
+    first = _lease_for(harness, request, NOW)
+    if path == "recovery":
+        _interrupt_issuance(harness, request, NOW)
+    other = _lease_for(harness, dict(request, approval_id="old", nonce="old"), NOW - timedelta(hours=1))
+    other_before = store.get(other["lease_id"])
+    twin = dict(first, lease_id="lease-" + "b" * 32)
+    twin["signature"] = native_lease.sign_lease(twin, private_key=harness["private_key"])
+    if second == "invalid_signature":
+        twin["signature"]["value"] = "00" * 64
+    fired, raced, revoked = [], [], []
+    original_ref = bridge.subprocess.run
+    original_revoke = store.revoke
+
+    def introduce():
+        if not fired:
+            fired.append(True)
+            store.record_issued(twin)
+
+    def external_run(command, **kwargs):
+        result = original_ref(command, **kwargs)
+        if command[:2] == ["git", "ls-remote"] and boundary == "before_receipt":
+            # First ref lookup is the initial admission; the second is final.
+            refs.append(True)
+            if len(refs) == 2:
+                introduce()
+        return result
+
+    refs = []
+    def commit(config, status):
+        if status["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issued" and not fired:
+            introduce()
+            if boundary == "receipt_retry":
+                return False
+        return harness["commit"](config, status)
+
+    def revoke(lease, **kwargs):
+        if second == "verified_cas_race" and lease["lease_id"] == twin["lease_id"]:
+            row = store.get(twin["lease_id"])
+            row["issued_by"] = "competing-writer"
+            replace(twin["lease_id"], row)
+            raced.append(row)
+        result = original_revoke(lease, **kwargs)
+        revoked.append(lease["lease_id"])
+        return result
+
+    monkeypatch.setattr(bridge.subprocess, "run", external_run)
+    monkeypatch.setattr(store, "revoke", revoke)
+    before_first = store.get(first["lease_id"])
+    assert default_entry["run"](commit=commit if boundary != "before_receipt" else None)
+    assert fired and default_entry["calls"] == []
+    task = _read_status(harness)["tasks"][1]
+    assert task[bridge.ISSUANCE_FIELD]["state"] == "blocked"
+    errors = task[bridge.ISSUANCE_FIELD]["receipt"]["errors"]
+    assert bridge._CURRENT_LEASE_CONFLICT in errors
+    assert _HISTORICAL_CORRUPTED not in errors
+    if second == "invalid_signature":
+        assert not revoked and store.get(first["lease_id"]) == before_first
+        assert store.get(twin["lease_id"])["lease"] == twin
+        assert "lease signature does not verify against the configured public key" in errors
+    else:
+        expected = {first["lease_id"], twin["lease_id"]} - ({twin["lease_id"]} if raced else set())
+        assert set(revoked) == expected and bool(raced) is (second == "verified_cas_race")
+        if raced:
+            assert store.get(twin["lease_id"]) == raced[0]
+    assert store.get(other["lease_id"]) == other_before
+    evidence = harness["status_path"].read_bytes(), store.list_records()
+    assert not default_entry["run"]()
+    assert (harness["status_path"].read_bytes(), store.list_records()) == evidence
+    assert default_entry["calls"] == []
+
+
+@pytest.mark.parametrize("path", _PATHS)
+def test_unencodable_signature_cleanup_preserves_the_original_record(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, path: str,
+) -> None:
+    store, replace, _ = isolated_native_store
+    request = _approve(harness, "a", NOW)
+    own = _lease_for(harness, request, NOW)
+    other = _lease_for(harness, dict(request, approval_id="old", nonce="old"), NOW - timedelta(hours=1))
+    if path == "recovery":
+        _interrupt_issuance(harness, request, NOW)
+    damaged = store.get(own["lease_id"])
+    damaged["lease"]["signature"]["value"] = "\ud800"
+    replace(own["lease_id"], damaged)
+    before = store.list_records()
+    raw = store._path(own["lease_id"]).read_bytes() if store._remote is None else None
+    revoked = _count_revocations(harness, monkeypatch)
+    assert default_entry["run"]()
+    assert store.list_records() == before
+    assert store.get(own["lease_id"]) == damaged and store.get(other["lease_id"]) in before
+    if raw is not None:
+        assert store._path(own["lease_id"]).read_bytes() == raw
+    settled = harness["status_path"].read_bytes()
+    assert not default_entry["run"]()
+    assert store.list_records() == before and harness["status_path"].read_bytes() == settled
+    assert default_entry["calls"] == [] and not revoked
