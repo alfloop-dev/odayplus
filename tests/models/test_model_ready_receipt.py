@@ -1032,6 +1032,43 @@ def test_gate2_prediction_source_authority_hashes_and_row_binding() -> None:
     )
     assert res_reg.is_valid is True and res_reg.reason_code == "PREDICTION_SOURCE_VERIFIED"
 
+    # One digest is enough (content or records) and the declared count is optional,
+    # but the actual rows must still cover every evaluated record.
+    for change in ({"prediction_receipt_hash": reg_receipt["records_sha256"]}, {"record_count": None}):
+        res_one = verify_sitescore_prediction_source(
+            records, model_registry_evidence={**registry_ev, **change},
+            provenance="authenticated_prediction_registry", **expected,
+        )
+        assert res_one.is_valid is True, change
+    short = reg_receipt["records"][:-1]
+    short_hash = build_sitescore_prediction_source_receipt(
+        short, **lineage, observed_at=obs_str,
+        provider_identity="authenticated_prediction_registry",
+        authority_attestation="authenticated_prediction_registry",
+    )["integrity"]["content_sha256"]
+    for change, message in (
+        ({"record_count": len(records) - 1}, "record_count mismatch"),
+        (
+            {"record_count": None, "prediction_records": short, "prediction_receipt_hash": short_hash},
+            "does not match evaluated records count",
+        ),
+    ):
+        res_count = verify_sitescore_prediction_source(
+            records, model_registry_evidence={**registry_ev, **change},
+            provenance="authenticated_prediction_registry", **expected,
+        )
+        assert res_count.is_valid is False
+        assert any(message in err for err in res_count.errors), res_count.errors
+
+    # An entity_id the source does not know still pairs through a matching store_id.
+    renamed = copy.deepcopy(records)
+    renamed[0]["entity_id"] = "tenant-001:renamed"
+    for evidence in (
+        {"prediction_receipt": valid},
+        {"model_registry_evidence": registry_ev, "provenance": "authenticated_prediction_registry"},
+    ):
+        assert verify_sitescore_prediction_source(renamed, **evidence, **expected).is_valid is True
+
     bad_reg_hash = copy.deepcopy(registry_ev)
     bad_reg_hash["prediction_receipt_hash"] = "1" * 64
     res_reg_hash = verify_sitescore_prediction_source(
@@ -1067,21 +1104,83 @@ def test_gate2_prediction_source_authority_hashes_and_row_binding() -> None:
     assert (res_unmatched.is_valid, res_unmatched.reason_code) == (False, "UNMATCHED_PREDICTION_SOURCE")
 
 
+def test_gate2_manifest_report_needs_the_receipt_not_registry_evidence(monkeypatch) -> None:
+    """Registry evidence passes the source layer; the manifest report never reads it."""
+    from models.sitescore.opening_outcome import (
+        evaluate_sitescore_gate2_receipt_for_report,
+        evaluate_sitescore_opening_outcome_benchmark,
+    )
+    from models.sitescore.prediction_source import build_sitescore_prediction_source_receipt
+    from tests.models.test_sitescore_opening_outcome import _freeze_verifier_clock, _json_receipt
+
+    _freeze_verifier_clock(monkeypatch, _GATE2_OBSERVED_AT)
+    registry = "authenticated_prediction_registry"
+    obs_str = _GATE2_OBSERVED_AT.isoformat().replace("+00:00", "Z")
+    lineage = {**_GATE2_LINEAGE, "model_version": "candidate-site-view-v2"}
+    records = [{**row, "model_version": lineage["model_version"]} for row in _gate2_records()]
+    source = build_sitescore_prediction_source_receipt(
+        records, **lineage, observed_at=obs_str, provider_identity=registry, authority_attestation=registry
+    )
+    result = evaluate_sitescore_opening_outcome_benchmark(
+        records,
+        model_registry_evidence={
+            "model_name": "sitescore_propensity",
+            "authority_attestation": registry,
+            "provider_identity": registry,
+            "observed_at": obs_str,
+            "prediction_receipt_hash": source["integrity"]["content_sha256"],
+            "prediction_records": source["records"],
+            "versions": [{
+                "version": lineage["model_version"],
+                "dataset_snapshot_id": lineage["dataset_snapshot_id"],
+                "artifacts": [{"content_sha256": lineage["artifact_lineage_id"]}],
+            }],
+        },
+        provenance=registry, **lineage, observed_at=obs_str,
+    )
+    assert (result.prediction_source_verified, result.is_gate2_passed) == (True, True)
+
+    receipt, card = _json_receipt(result, None)
+    refused = evaluate_sitescore_gate2_receipt_for_report(
+        receipt, model_card_artifact=card, dataset_manifest=records
+    )
+    assert (refused.gate_status, refused.reason_code) == (
+        "REJECTED_GOVERNED_DISABLED", "UNTRUSTED_EVIDENCE"
+    )
+    assert any("Missing authoritative prediction receipt" in error for error in refused.errors)
+
+    # The same result is accepted once the source receipt travels with it, or with one row.
+    inline = [{**records[0], "_prediction_receipt": source}, *records[1:]]
+    for (carried, carried_card), manifest in (
+        (_json_receipt(result, source), records),
+        ((receipt, card), inline),
+    ):
+        accepted = evaluate_sitescore_gate2_receipt_for_report(
+            carried, model_card_artifact=carried_card, dataset_manifest=manifest
+        )
+        assert (accepted.gate_status, accepted.errors) == ("PASSED", ())
+    assert "sitescore" in production_contracts.governed_disabled_services()
+
+
 @pytest.mark.parametrize(
-    ("mutation", "label"),
+    ("mutation", "bounded_rows"),
     [
-        ({"p10": None, "p90": None}, "missing-bounds"),
-        ({"p10": -1.0}, "negative-p10"),
-        ({"p10": 600_000.0, "p90": 400_000.0, "p50": None}, "inverted-bounds"),
-        ({"p50": 100.0}, "p50-below-p10"),
-        ({"p50": 999_999_999.0}, "p50-above-p90"),
+        ({"p10": None, "p90": None}, 199),
+        ({"p10": -1.0}, 200),
+        ({"p10": 600_000.0, "p90": 400_000.0, "p50": None}, 199),
+        ({"p50": 100.0}, 200),
+        ({"p50": 999_999_999.0}, 200),
     ],
     ids=["missing-bounds", "negative-p10", "inverted-bounds", "p50-below-p10", "p50-above-p90"],
 )
 def test_gate2_single_malformed_interval_loses_lineage_despite_70pct_coverage(
-    mutation, label, monkeypatch, tmp_path
+    mutation, bounded_rows, monkeypatch, tmp_path
 ) -> None:
-    """199/200 (99.5%) valid bounds still lose lineage when one record has bad bounds."""
+    """Coverage counts only finite, ordered P10/P90; the source check is stricter.
+
+    A negative P10 or an out-of-range P50 keeps coverage at 200/200, yet every
+    one of these single bad rows costs the whole receipt its lineage.
+    """
     from models.sitescore.prediction_source import (
         build_sitescore_prediction_source_receipt,
         verify_sitescore_prediction_source,
@@ -1101,10 +1200,11 @@ def test_gate2_single_malformed_interval_loses_lineage_despite_70pct_coverage(
     )
     assert (verif.is_valid, verif.reason_code, verif.malformed_interval_count) == (
         False, "MALFORMED_INTERVAL_BOUNDS", 1
-    ), label
+    )
 
     result, errors, report, _headers, rows = _gate2_report(records, monkeypatch, tmp_path)
-    assert result.interval_bounds_coverage_ratio >= 0.70
+    assert (result.interval_bounds_count, result.mature_label_count) == (bounded_rows, 200)
+    assert result.interval_bounds_coverage_ratio == bounded_rows / 200
     assert result.is_interval_bounds_passed is True
     assert result.prediction_source_verified is False
     assert result.is_lineage_governed is False
@@ -3995,6 +4095,31 @@ def test_governance_full_release_rejects_simulated_and_requires_live_binding() -
     # A governance-only command never stands in for the six-journey full acceptance.
     assert by_name["business_journeys:complete_selection"] is False
     assert "sitescore" in production_contracts.governed_disabled_services()
+
+
+def test_full_live_governance_refusal_leaves_the_other_five_journeys_running() -> None:
+    """Preflight is per journey: one refusal does not make the six-journey run write-free."""
+    from tests.e2e import test_live_business_journeys as offline
+
+    scopes = offline.journey_scopes()
+    del scopes["governance"]["approval_ref"]
+    receipt, _web, _ui = offline.run(scope=offline.scope_document(**scopes))
+    journeys = receipt["journeys"]
+    governance = journeys.pop("governance")
+    assert (governance["status"], governance["preflight_passed"]) == ("BLOCKED", False)
+    assert governance["requests"]["business_writes"] == 0
+    assert set(journeys) == {"operations", "growth", "expansion", "franchise", "intake"}
+    for name, entry in journeys.items():
+        assert entry["status"] == "PASSED", name
+        assert entry["requests"]["business_writes"] > 0, name
+    journeys["governance"] = governance
+
+    # The gate's default exit code only reports the runtime, so the verdict must be read.
+    report = offline.gate_report(receipt)
+    gate = offline.fixtures.gate
+    assert (report["ok"], report["full_acceptance"]["status"]) == (True, "BLOCKED")
+    assert gate._report_full_acceptance(report, require=False) == 0
+    assert gate._report_full_acceptance(report, require=True) == 1
 
 
 def test_explicit_intake_dsn_still_selects_the_given_server(monkeypatch) -> None:
