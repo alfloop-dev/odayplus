@@ -206,10 +206,11 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      `uat.json` keeps the whole record as `evidence.native_verification`,
      including the failure text, native exit and worker errors of a refused
      run. Artifacts sealed before PR #2244 (`2d40837611`) hold no such record
-     and are refused. **Open gap:** that shared function does not yet refuse a
-     row without its case identity (`intake_id`, `job_id`, `parser_run_id`,
-     `match_case_id`, `outcome`) or rows of different cases. Until it does,
-     compare those ids by hand before registering a digest;
+     and are refused. Every row must name its case: `intake_id` and `job_id` in
+     both manual groups, also `parser_run_id` in parser rows, and `intake_id`,
+     `match_case_id` and `outcome` in match rows. URL, parser and match rows must
+     carry `confirmed_intake_id`; the no-URL rows must share one other
+     `intake_id`. A group may hold one or several rows (PR #2284, `01acfd0fa9`);
    - the tested commit is not this checkout. Later commits are accepted only
      in the E2E evidence files, `live_runtime_evidence.yaml`,
      `release_authority.yaml` and this release's completion evidence directory;
@@ -746,22 +747,16 @@ gone. The counterexamples were first reproduced on the starting commit.
 |---|---|---|---|
 | 1. extra `tests/e2e/` level in a suite path | exit 0, 8 of 8 passed | exit 1, 0 listed | `test_uat_rejects_same_name_and_conflicting_files`, `test_uat_accepts_both_reporter_path_forms_from_any_checkout` |
 | 2. unreviewed governance data | a local commit authorized | bound to the `dev` tip, the loaded data, the disk and the registered object | `test_cutover_binds_the_data_it_used_to_the_approved_source`, `test_run_cli_all_separates_contradictory_claims_from_pending_gates` |
-| 3. native rows without one case identity | accepted | **still accepted, open** | `test_run_cli_uat_refuses_native_rows_without_one_case_identity` (13 strict expected failures) |
+| 3. native rows without one case identity | accepted | still accepted in this round; closed in Round 6 | `test_run_cli_uat_refuses_native_rows_without_one_case_identity` |
 | 4. overlapping attempts, wrong project | exit 0; wrong project counted as executed | exit 1; not executed | `test_uat_single_worker_attempts_may_touch_but_not_overlap`, `test_uat_separates_listed_executed_and_passed_cases` |
 | 5. huge duration, calendar edge, cached attempt outside the window | uncaught `OverflowError`; cached attempt accepted | exit 1, old `cutover.json` replaced | `test_run_cli_cutover_overwrites_green_receipt_on_a_bad_cached_uat` |
 | 6. contradictory canary claims with all flags off | exit 0 | exit 1; pending gates stay exit 0 | `test_run_cli_all_separates_contradictory_claims_from_pending_gates` |
 | 7. runner failure followed by an old report | UAT step still ran | UAT step skipped | `test_runbook_uat_block_only_consumes_the_report_of_a_runner_that_passed` |
 | 8. repeated parsing and checks | payload parsed twice, receipt checked four times | one parse, no second check in the same process | `test_uat_requires_a_successful_sealed_run_of_the_current_source` |
 
-**Finding 3 is not fixed.** `validate_native_verification` in
-`delivery_toolchain/e2e/product_e2e_receipt.py` owns the native rules and is
-outside this task's files. It accepts any non-empty subset of row keys and
-compares no ids across rows. A real CI record holds `intake_id` and `job_id` in
-both manual groups, plus `parser_run_id` in the parser row and `match_case_id`
-and `outcome` in the match row; the URL, parser, match and confirmed ids name one
-case, the no-URL rows another. When the shared function refuses the 13 altered
-records, those tests start to pass, strict mode reports it, and the marker must
-be removed.
+Finding 3 belonged to `validate_native_verification` in
+`delivery_toolchain/e2e/product_e2e_receipt.py`, outside this task's files. This
+round kept 13 strict expected failures as evidence; Round 6 removed them.
 
 **Real packets**, formal `--phase uat`, then a cached `--phase cutover`, in a
 clone at each tested commit:

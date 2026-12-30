@@ -2075,37 +2075,92 @@ def _other_case(record: dict, group: str) -> None:
     record[group][0]["intake_id"] = "00000000-0000-0000-0000-0000000000ff"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="product_e2e_receipt.validate_native_verification accepts any non-empty subset of row keys "
-    "and compares no ids across rows; that shared owner must refuse these, not a second rule here",
-)
+def _one_row_each(record: dict) -> None:
+    for group in ("new_url_manual_admissions", "pure_manual_admissions", "new_url_parser_admissions", "new_url_matches"):
+        del record[group][1:]
+
+
+def _many_rows_each(record: dict) -> None:
+    for group, own_id in (("new_url_parser_admissions", "job_id"), ("new_url_matches", "match_case_id")):
+        first = record[group][0]
+        record[group] = [first, *({**first, own_id: f"{first[own_id]}-{index}"} for index in (2, 3))]
+
+
+def _whole_group_of(record: dict, group: str, intake_id: str) -> None:
+    for row in record[group]:
+        row["intake_id"] = intake_id
+
+
+@pytest.mark.parametrize("rows", [_one_row_each, _many_rows_each])
+def test_run_cli_uat_accepts_one_or_many_native_rows_per_case(tmp_path: Path, uat_source: Path, rows: Any) -> None:
+    record = _native_verification(source_identity(uat_source))
+    rows(record)
+    report = _write_json(tmp_path / "report.json", _seal_uat(_uat_payload(), native_verification=record))
+    assert _cli("uat", tmp_path / "out", "--uat-report", str(report)) == 0
+    saved = json.loads((tmp_path / "out" / "uat.json").read_text(encoding="utf-8"))
+    assert saved["passed"] is True and saved["validation_errors"] == []
+    assert saved["evidence"]["native_verification"] == record
+
+
 @pytest.mark.parametrize(
-    "change",
+    "change,expected",
     [
-        pytest.param(lambda r: _drop_identity(r, "new_url_manual_admissions", "intake_id"), id="url_manual_without_intake"),
-        pytest.param(lambda r: _drop_identity(r, "new_url_manual_admissions", "job_id"), id="url_manual_without_job"),
-        pytest.param(lambda r: _drop_identity(r, "pure_manual_admissions", "intake_id"), id="pure_manual_without_intake"),
-        pytest.param(lambda r: _drop_identity(r, "new_url_parser_admissions", "intake_id"), id="parser_without_intake"),
-        pytest.param(lambda r: _drop_identity(r, "new_url_parser_admissions", "parser_run_id"), id="parser_without_run"),
-        pytest.param(lambda r: _drop_identity(r, "new_url_matches", "intake_id"), id="match_without_intake"),
-        pytest.param(lambda r: _drop_identity(r, "new_url_matches", "match_case_id"), id="match_without_case"),
-        pytest.param(lambda r: _drop_identity(r, "new_url_matches", "outcome"), id="match_without_outcome"),
-        pytest.param(lambda r: _other_case(r, "new_url_manual_admissions"), id="url_manual_from_two_cases"),
-        pytest.param(lambda r: _other_case(r, "pure_manual_admissions"), id="pure_manual_from_two_cases"),
-        pytest.param(lambda r: _other_case(r, "new_url_parser_admissions"), id="parser_of_another_case"),
-        pytest.param(lambda r: _other_case(r, "new_url_matches"), id="match_of_another_case"),
-        pytest.param(lambda r: r.update(confirmed_intake_id=_MANUAL_INTAKE), id="confirmed_another_case"),
+        *(
+            pytest.param(
+                lambda r, group=group, field=field: _drop_identity(r, group, field),
+                f"{group}[0] is missing {field}",
+                id=f"{group}-without-{field}",
+            )
+            for group, fields in {
+                "new_url_manual_admissions": ("intake_id", "job_id"),
+                "pure_manual_admissions": ("intake_id", "job_id"),
+                "new_url_parser_admissions": ("intake_id", "job_id", "parser_run_id"),
+                "new_url_matches": ("intake_id", "match_case_id", "outcome"),
+            }.items()
+            for field in fields
+        ),
+        *(
+            pytest.param(
+                lambda r, group=group: _other_case(r, group),
+                f"{group}[0] intake_id is not confirmed_intake_id",
+                id=f"{group}-of-another-case",
+            )
+            for group in ("new_url_manual_admissions", "new_url_parser_admissions", "new_url_matches")
+        ),
+        pytest.param(
+            lambda r: _other_case(r, "pure_manual_admissions"),
+            "pure_manual_admissions rows belong to more than one intake_id",
+            id="pure_manual-from-two-cases",
+        ),
+        pytest.param(
+            lambda r: _whole_group_of(r, "pure_manual_admissions", _URL_INTAKE),
+            "pure_manual_admissions[0] intake_id must differ from confirmed_intake_id",
+            id="pure_manual-in-the-url-case",
+        ),
+        pytest.param(
+            lambda r: r.update(confirmed_intake_id=_MANUAL_INTAKE),
+            "new_url_matches[0] intake_id is not confirmed_intake_id",
+            id="confirmed-another-case",
+        ),
     ],
 )
 def test_run_cli_uat_refuses_native_rows_without_one_case_identity(
-    tmp_path: Path, uat_source: Path, change: Any
+    tmp_path: Path, uat_source: Path, change: Any, expected: str
 ) -> None:
-    """Open gap: each record below still passes the formal UAT command."""
+    """The shared native validator is the only reason: the browser report stays 8 of 8 green."""
     record = _native_verification(source_identity(uat_source))
     change(record)
     report = _write_json(tmp_path / "report.json", _seal_uat(_uat_payload(), native_verification=record))
-    assert _cli("uat", tmp_path / "out", "--uat-report", str(report)) == 1
+    out_dir = tmp_path / "out"
+    assert _cli("uat", out_dir, "--uat-report", str(report)) == 1
+    saved = json.loads((out_dir / "uat.json").read_text(encoding="utf-8"))
+    assert saved["passed"] is False
+    assert any(expected in error for error in saved["validation_errors"]), saved["validation_errors"]
+    assert all("native_verification" in error for error in saved["validation_errors"]), saved["validation_errors"]
+    # The cached receipt cannot carry the refused record into the cutover gate.
+    assert _cli("cutover", out_dir) == 1
+    cutover = json.loads((out_dir / "cutover.json").read_text(encoding="utf-8"))
+    assert cutover["cutover_authorized"] is False
 
 
 @pytest.mark.parametrize("runner_rc", [0, 2])
