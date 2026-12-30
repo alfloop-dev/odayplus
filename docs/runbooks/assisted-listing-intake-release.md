@@ -162,8 +162,8 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
 
    One execution owns `docs/evidence/e2e` from its start until its last process has
    ended. It holds a lock on that directory; a second run started meanwhile changes
-   nothing and exits 75 ("Another product E2E run still owns ..."). Its first action
-   is to delete the earlier receipt.
+   nothing and exits 75 ("Another product E2E run still owns ..."). The first thing the
+   owner does is delete the earlier receipt.
 
    | How the run ended | Receipt |
    |---|---|
@@ -549,8 +549,8 @@ constants in `drills.py`. They served the formal release path, which belongs to
 the parent task. The limits that `dev` already had are unchanged and tested with
 the new first condition switched off (`environment_shown` in the release tests).
 
-**What the review of `5e40c63968` changed.** Each row failed on that commit through
-the public commands and passes now:
+**What the review of `5e40c63968` changed.** Each row was reproduced on
+that commit, through the release CLI, the generator command or the runner:
 
 | Finding | Before | Now | Regression |
 |---|---|---|---|
@@ -583,16 +583,17 @@ separate clone:
 | one attempt refused | counts of the packet and of the spec had different meanings | `listed` and `executed` stay, `passed` drops by one | `test_uat_separates_listed_executed_and_passed_cases` |
 | second runner, or a killed receipt writer | shared files overwritten, or a receipt left behind | exit 75 and nothing changed; receipt withdrawn | `test_runner_that_overlaps_another_changes_nothing` and the other runner tests in `test_product_e2e_bootstrap_contract.py` |
 
-**Real packet.** The files of CI run 52831911416 (`product-e2e-acceptance`, tested
-commit `de3621b11e`, before this round) were read by the new phases with a clone of
-that commit as the checkout: `uat` exit 0, 130 of 130 and 8 of 8; `all` and
-`cutover` exit 0, BLOCKED, four formal conditions. This is drill evidence, not a
-staging UAT.
+**Real packet.** The files of CI run 52854653225 (`product-e2e-acceptance` of
+`5e40c63968`, tested commit `0411b07d15`; the first real run of the supervising
+runner, exit 0) were read by the phases above with a clone of that commit as the
+checkout: `uat` 130 of 130 and 8 of 8; `all` and `cutover` exit 0, BLOCKED, five formal
+conditions. This is drill evidence, not a staging UAT. The publishing step changed
+after that run; its first real run is the CI of the submitted commit.
 
-**Size.** Diff against `dev` over the nine files, added/removed lines: 6241/385
-before this round; `drills.py` alone went from 1651/65 to 957/50. The final
-numbers, the test times and the CI state of the submitted commit are on PR #2242,
-because this file is part of that commit.
+**Size.** Diff against `dev` over the nine files, added/removed lines: 6241/385 at
+`9db50e46f1`, 4638/379 at `5e40c63968`. The final numbers, the test times and the CI
+state of the submitted commit are on PR #2242, because this file is part of that
+commit.
 
 Still open, and owned by the parent task: independent evidence of a staging
 environment and its acceptance, a governed staging run, migration reconciliation,
