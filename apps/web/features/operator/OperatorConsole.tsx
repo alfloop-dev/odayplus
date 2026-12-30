@@ -316,6 +316,20 @@ function newCorrelationId(scope: string): string {
   return `corr-${scope}-${random}`;
 }
 
+function canKeepAnonymousFixtureSession(
+  expectedSubject: string | null,
+  fixturesAllowed: boolean,
+  hasObservedSession200: boolean,
+  currentAccount: string | null,
+  status: number | undefined,
+): boolean {
+  return expectedSubject === null
+    && fixturesAllowed
+    && !hasObservedSession200
+    && currentAccount === null
+    && (status === 401 || status === 404);
+}
+
 function dataModeBannerCopy(
   status: OperatorDataAvailability,
   fixturesAllowed: boolean,
@@ -667,18 +681,23 @@ export function OperatorConsole({
       if (!current()) return false;
       if (response.status === 200) {
         bootstrapHasAuthenticatedSession.current = true;
+        const session: unknown = await response.json();
+        if (!current()) return false;
+        if (hasCanonicalScoreSession(session)) actual = session.subject;
+        if (expected !== null && actual === expected) return true;
+      } else if (canKeepAnonymousFixtureSession(
+        expected,
+        fixturesAllowed,
+        bootstrapHasAuthenticatedSession.current,
+        bootstrapAccount.current,
+        response.status,
+      )) {
+        // Legacy isolated POC may explicitly lack the session endpoint. Neither
+        // 401 nor 404 establishes a subject, persona, or authenticated API grant.
+        return true;
       }
-      const session: unknown = await response.json();
-      if (!current()) return false;
-      if (response.status === 200 && hasCanonicalScoreSession(session)) actual = session.subject;
-      if (expected !== null && actual === expected) return true;
-      // Legacy isolated POC may explicitly lack the session endpoint. Neither
-      // 401 nor 404 establishes a subject, persona, or authenticated API grant.
-      if (expected === null && fixturesAllowed && !bootstrapHasAuthenticatedSession.current
-        && [401, 404].includes(response.status)) return true;
     } catch {
       if (!current()) return false;
-      if (expected === null && fixturesAllowed && !bootstrapHasAuthenticatedSession.current && response?.status === 404) return true;
     }
     if (expected === null && actual === null && !bootstrapHasAuthenticatedSession.current) {
       ++bootstrapSequence.current;
@@ -770,15 +789,21 @@ export function OperatorConsole({
           if (response.status === 200) {
             session200Observed = true; bootstrapHasAuthenticatedSession.current = true;
             setBootstrapAuthMode("authenticated"); setShellDataStatus("loading"); clearAuthenticatedRows();
+            const session: unknown = await response.json();
+            if (!current()) throw accountChanged;
+            if (hasCanonicalScoreSession(session)) return session.subject;
+            throw Object.assign(new Error("Operator session is missing, expired or invalid"), { httpStatus: 401 });
           }
-          const session: unknown = await response.json();
-          if (!current()) throw accountChanged;
-          if (response.status === 200 && hasCanonicalScoreSession(session)) return session.subject;
-          if (fixturesAllowed && !bootstrapHasAuthenticatedSession.current && bootstrapAccount.current === null && [401, 404].includes(response.status)) return null;
-          throw Object.assign(new Error("Operator session is missing, expired or invalid"), { httpStatus: response.status === 200 ? 401 : response.status });
+          if (canKeepAnonymousFixtureSession(
+            null,
+            fixturesAllowed,
+            bootstrapHasAuthenticatedSession.current || session200Observed,
+            bootstrapAccount.current,
+            response.status,
+          )) return null;
+          throw Object.assign(new Error("Operator session is missing, expired or invalid"), { httpStatus: response.status });
         } catch (error) {
-          if (error === accountChanged) throw error;
-          if (fixturesAllowed && !bootstrapHasAuthenticatedSession.current && bootstrapAccount.current === null && (response === null || response.status === 404)) return null;
+          if (error === accountChanged || !current()) throw accountChanged;
           throw error;
         }
       }

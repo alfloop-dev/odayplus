@@ -1001,6 +1001,135 @@ describe("owned reads from explicit no-session POC", () => {
     expect(document.querySelector('[data-data-status="ready"]')).not.toBeInTheDocument();
   });
 
+  const interruptedSessionResponse = (status: number) => {
+    const response = json({}, status);
+    response.json = () => Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+    return response;
+  };
+  const unauthenticated401 = () => json({ error: { code: "WEB_SESSION_REQUIRED", summary: "A valid web session is required." } }, 401);
+
+  it.each(["complete", "interrupted"] as const)("keeps explicit anonymous POC fixture labelled on mounted Task recheck with %s 401", async (mode) => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false"); vi.stubEnv("NEXT_PUBLIC_ODP_PRODUCT_MODE", "poc");
+    const fixture = envelope("ops-lead", "Explicit fixture"); fixture.meta.source = "fixture";
+    let afterMount = false;
+    let postMountProbes = 0;
+    let taskGets = 0;
+    const state = mount({ role: "ops-lead", firstBootstrap: json(fixture),
+      sessionRead: () => {
+        if (!afterMount) return unauthenticated401();
+        postMountProbes += 1;
+        return mode === "interrupted" ? interruptedSessionResponse(401) : unauthenticated401();
+      },
+      tasks: () => { taskGets += 1; return json({ items: [] }); } });
+    await screen.findByText("Explicit fixture current row");
+    afterMount = true;
+    fireEvent.click(screen.getByTestId("operator-task-center-button"));
+    await waitFor(() => expect(postMountProbes).toBeGreaterThanOrEqual(1));
+    const popover = await screen.findByTestId("operator-task-center");
+    await within(popover).findByText("FIXTURE", { exact: true });
+    expect(screen.queryByTestId("operator-data-unavailable")).not.toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent("登入已過期");
+    expect(document.querySelector('[data-data-status="fixture"]')).toBeVisible();
+    expect(document.querySelector('[data-data-status="ready"]')).not.toBeInTheDocument();
+    expect(taskGets).toBeGreaterThanOrEqual(1);
+    expect(state.fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+  });
+
+  it("keeps explicit anonymous POC fixture labelled on initial bootstrap with interrupted 401", async () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false"); vi.stubEnv("NEXT_PUBLIC_ODP_PRODUCT_MODE", "poc");
+    const fixture = envelope("ops-lead", "Explicit fixture"); fixture.meta.source = "fixture";
+    mount({ role: "ops-lead", sessionRead: () => interruptedSessionResponse(401), firstBootstrap: json(fixture) });
+    await screen.findByText("Explicit fixture current row");
+    expect(screen.queryByTestId("operator-data-unavailable")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-data-status="fixture"]')).toBeVisible();
+    expect(document.querySelector('[data-data-status="ready"]')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["no-response", "unknown"],
+    [403, "forbidden"],
+    [503, "server"],
+  ] as const)("fails closed when anonymous POC Task recheck observes %s", async (outcome, expectedKind) => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false"); vi.stubEnv("NEXT_PUBLIC_ODP_PRODUCT_MODE", "poc");
+    const fixture = envelope("ops-lead", "Explicit fixture"); fixture.meta.source = "fixture";
+    let afterMount = false;
+    let taskGets = 0;
+    mount({ role: "ops-lead", firstBootstrap: json(fixture),
+      sessionRead: () => {
+        if (!afterMount) return unauthenticated401();
+        if (outcome === "no-response") return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+        return json({ detail: `session ${outcome}` }, outcome);
+      },
+      tasks: () => { taskGets += 1; return json({ items: [] }); } });
+    await screen.findByText("Explicit fixture current row");
+    afterMount = true;
+    fireEvent.click(screen.getByTestId("operator-task-center-button"));
+    await waitFor(() => {
+      const gate = screen.getByTestId("operator-data-unavailable");
+      expect(gate).toHaveAttribute("data-status", "error");
+      expect(gate).toHaveAttribute("data-failure-kind", expectedKind);
+    });
+    expect(screen.queryByText("Explicit fixture current row")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
+    expect(taskGets).toBe(0);
+  });
+
+  it("fails closed when an authenticated POC session hits interrupted 401 on Task recheck", async () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false"); vi.stubEnv("NEXT_PUBLIC_ODP_PRODUCT_MODE", "poc");
+    let expired = false;
+    let taskGets = 0;
+    mount({
+      sessionRead: (actor) => expired
+        ? interruptedSessionResponse(401)
+        : json({ subject: actor, expiresAt: Math.floor(Date.now() / 1000) + 3600 }),
+      tasks: () => { taskGets += 1; return json({ items: [] }); },
+    });
+    await screen.findByText("Account A current row");
+    expired = true;
+    fireEvent.click(screen.getByTestId("operator-task-center-button"));
+    await waitFor(() => {
+      const gate = screen.getByTestId("operator-data-unavailable");
+      expect(gate).toHaveAttribute("data-status", "error");
+      expect(gate).toHaveAttribute("data-failure-kind", "unauthenticated");
+    });
+    expect(taskGets).toBe(0);
+    expect(screen.queryByText("Account A current row")).not.toBeInTheDocument();
+    expect(screen.queryByText("開發／驗收 API 資料")).not.toBeInTheDocument();
+    expect(screen.queryByText("FIXTURE", { exact: true })).not.toBeInTheDocument();
+  });
+
+  it("fails closed in production mode on initial bootstrap with interrupted 401", async () => {
+    const state = mount({ sessionRead: () => interruptedSessionResponse(401) });
+    await waitFor(() => {
+      const gate = screen.getByTestId("operator-data-unavailable");
+      expect(gate).toHaveAttribute("data-status", "error");
+      expect(gate).toHaveAttribute("data-failure-kind", "unauthenticated");
+    });
+    expect(bootstrapCalls(state.fetch)).toHaveLength(0);
+    expect(document.querySelector('[data-data-status="fixture"]')).not.toBeInTheDocument();
+  });
+
+  it("fails closed in production mode on mounted Task recheck with interrupted 401", async () => {
+    let expired = false;
+    let taskGets = 0;
+    mount({
+      sessionRead: (actor) => expired
+        ? interruptedSessionResponse(401)
+        : json({ subject: actor, expiresAt: Math.floor(Date.now() / 1000) + 3600 }),
+      tasks: () => { taskGets += 1; return json({ items: [] }); },
+    });
+    await screen.findByText("Account A current row");
+    expired = true;
+    fireEvent.click(screen.getByTestId("operator-task-center-button"));
+    await waitFor(() => {
+      const gate = screen.getByTestId("operator-data-unavailable");
+      expect(gate).toHaveAttribute("data-status", "error");
+      expect(gate).toHaveAttribute("data-failure-kind", "unauthenticated");
+    });
+    expect(taskGets).toBe(0);
+    expect(screen.queryByText("Account A current row")).not.toBeInTheDocument();
+  });
+
   it.each(["HTTP", "JSON"])("null first-bootstrap %s cannot apply after genuine B becomes current", async (boundary) => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false"); vi.stubEnv("NEXT_PUBLIC_ODP_PRODUCT_MODE", "poc");
     const pending = deferred<Response>(); const body = deferred<unknown>(); const reading = deferred<boolean>();
