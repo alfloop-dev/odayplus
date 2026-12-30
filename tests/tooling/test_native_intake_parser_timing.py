@@ -732,7 +732,9 @@ def test_late_sampler_makes_waits_unknown_and_cannot_change_receipt(stuck, late_
     probe.close()  # a later cleanup must not upgrade the sealed observation either
     assert json.dumps(receipt) == json.dumps(probe.receipt()) == before
     assert "secret" not in before
-    assert "app_db" not in before and "127.0.0.1" not in before and "5432" not in before
+    assert "app_db" not in before and "127.0.0.1" not in before
+    # Timing floats hold arbitrary digits, so only non-float values can prove a port leak.
+    assert "5432" not in json.dumps(json.loads(before, parse_float=lambda _: None))
 
 
 def test_interrupted_injection_keeps_an_incomplete_receipt(monkeypatch):
