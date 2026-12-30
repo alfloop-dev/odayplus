@@ -258,6 +258,7 @@ def split_jsonl_lines(raw_text: str) -> list[str]:
 
 
 BLANK_JSONL_LINE = object()
+APPEND_ID_FIELD = "append_id"
 
 
 def parse_jsonl_line(line: str) -> Any:
@@ -265,10 +266,28 @@ def parse_jsonl_line(line: str) -> Any:
 
     Every reader and the rotation ask here whether a line is a whole record.
     JSON's own blanks around it are no damage; anything else beside it, such as
-    a second record after a bare CR, raises `json.JSONDecodeError`.
+    a second record after a bare CR, raises `json.JSONDecodeError`. Readers get
+    the payload that was appended, without the id that only its writer needs.
     """
     line = line.strip(" \t\r")
-    return json.loads(line) if line else BLANK_JSONL_LINE
+    if not line:
+        return BLANK_JSONL_LINE
+    value = json.loads(line)
+    if isinstance(value, dict):
+        value.pop(APPEND_ID_FIELD, None)
+    return value
+
+
+def _is_unfinished_jsonl_line(line: bytes) -> bool:
+    """Whether the writer of a line without LF may still be at it.
+
+    Data after a first value is damage that no further writing repairs, so such
+    a line is over: it stays one line, and strict readers keep refusing it.
+    """
+    try:
+        return not isinstance(parse_jsonl_line(line.decode("utf-8")), dict)
+    except ValueError as exc:
+        return getattr(exc, "msg", None) != "Extra data"
 
 
 class JsonlHistory(NamedTuple):
@@ -322,9 +341,6 @@ def read_jsonl_lines(path: Path) -> list[str]:
         line for data in (live, *(data[retired.start:] for retired, data in retired_logs))
         for line in split_jsonl_lines(data.decode("utf-8"))
     ]
-
-
-APPEND_ID_FIELD = "append_id"
 
 
 def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
@@ -1788,12 +1804,8 @@ def _rotate_locked_log(log_path: Path, old_handle: BinaryIO, stem: str, suffix: 
     start = len(data)
     if not data.endswith(b"\n"):
         last_line = data.rfind(b"\n") + 1
-        try:
-            whole = isinstance(parse_jsonl_line(data[last_line:].decode("utf-8")), dict)
-        except ValueError:
-            whole = False
-        if not whole:
-            start = last_line  # Its writer may still be at it, so the whole line counts as late.
+        if _is_unfinished_jsonl_line(data[last_line:]):
+            start = last_line  # The whole line counts as late.
     # Cut only at physical LF boundaries; never splitlines() (bare CR / Unicode separators).
     retained = b"".join(io.BytesIO(data[:start]).readlines()[-keep_lines:]) if keep_lines > 0 else b""
     if retained and not retained.endswith(b"\n"):

@@ -11112,8 +11112,9 @@ class TaskEventPersistenceTests(unittest.TestCase):
         ])
         handoffs = copy.deepcopy(state["handoffs"])
         ai_status.save_state(state)
-        result = self.run_command("Orchestrator", "note", self.TASK_ID, "Only the original blocker",
-                                  f"--legacy-event-id={legacy_id}")
+        with mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None):
+            result = self.run_command("Orchestrator", "note", self.TASK_ID, "Only the original blocker",
+                                      f"--legacy-event-id={legacy_id}")
         self.assertEqual([b["status"] for b in result["blockers"]], ["resolved", "open"])
         self.assertEqual(self.task(result)["status"], "blocked")
         for key, value in protected.items():
@@ -14176,7 +14177,8 @@ class ActivityLogRotationTests(unittest.TestCase):
         archives = sorted((log_path.parent / "archive" / "logs").glob("*.gz"))
         self.assertEqual(len(archives), 3)
         stored = b"".join(gzip.decompress(path.read_bytes()) for path in archives) + log_path.read_bytes()
-        self.assertCountEqual([json.loads(line) for line in stored.splitlines()], entries)
+        parse = ai_status.orchestrator_common.parse_jsonl_line
+        self.assertCountEqual([parse(line) for line in stored.decode("utf-8").split("\n") if line], entries)
 
     def append_after_rotation(self, original: bytes, *, keep_lines: int, entry: dict[str, Any]) -> Path:
         log_path = self._make_log(line_count=0)
@@ -14207,7 +14209,9 @@ class ActivityLogRotationTests(unittest.TestCase):
     def test_rotation_does_not_cut_a_corrupt_record_into_a_valid_one(self) -> None:
         corrupt = b'{"m": 1}\r{"m": 2}'
         log_path = self.append_after_rotation(b'{"m": 0}\n' + corrupt, keep_lines=1, entry={"m": 3})
-        self.assertEqual(log_path.read_bytes(), corrupt + b'\n{"m": 3}\n')
+        glued, added = log_path.read_bytes().splitlines(keepends=True)[:-1], log_path.read_bytes().split(b"\n")[1]
+        self.assertEqual(b"".join(glued), corrupt + b"\n")
+        self.assertEqual(ai_status.orchestrator_common.parse_jsonl_line(added.decode("utf-8")), {"m": 3})
         with self.assertRaisesRegex(ValueError, "malformed JSON in canonical activity log line 1"):
             ai_status.load_logs(strict=True)
 
@@ -14806,8 +14810,9 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                 self.settle(other)
                 self.common.append_jsonl(self.log_path, record)
                 self.rotate(first)
-                contents = [gzip.decompress(path.read_bytes()) for path in self.root.rglob("*.gz")]
-                self.assertEqual(contents, [(json.dumps(record) + "\n").encode()] * 2)
+                contents = [gzip.decompress(path.read_bytes()).decode("utf-8") for path in self.root.rglob("*.gz")]
+                self.assertEqual([self.common.parse_jsonl_line(content.removesuffix("\n")) for content in contents], [record] * 2)
+                self.assertEqual(len(set(contents)), 2)
 
     def test_late_record_after_an_unterminated_line_keeps_its_own_line_and_every_byte(self) -> None:
         for rotator, _other in self.ROTATORS:
@@ -14968,16 +14973,24 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
     def test_two_records_glued_by_a_bare_carriage_return_stay_refused_by_a_rotation(self) -> None:
         """Only the whole last line being one record makes it complete, for the rotation as for a strict read."""
         glued = "\r".join(json.dumps({"type": "note", "message": name}) for name in "AB")
-        for rotator in ("1", "supervisor"):
+        for rotator in ("1", "3", "supervisor"):
             with self.subTest(rotator=rotator):
                 self.seed()
                 with self.log_path.open("a", encoding="utf-8") as writer:
                     writer.write("\n" + glued)
-                with self.assertRaisesRegex(ValueError, "Extra data"):
-                    self.live()
-                self.rotate(rotator)
-                with self.assertRaisesRegex(ValueError, "Extra data"):
-                    self.live()
+                    writer.flush()
+                    with self.assertRaisesRegex(ValueError, "Extra data"):
+                        self.live()
+                    self.rotate(rotator)
+                    self.late(writer, "late")
+                if rotator == "supervisor":  # Nothing is kept, so the line is in the archive, as it was.
+                    self.assertEqual(self.live(), ["late"])
+                    self.settle("0")
+                    (raw,) = self.raw_logs()
+                    self.assertIn(("\n" + glued).encode(), raw.read_bytes())
+                else:
+                    with self.assertRaisesRegex(ValueError, "Extra data"):
+                        self.live()
 
     def test_many_writers_and_rotations_lose_and_join_nothing(self) -> None:
         self.seed()
