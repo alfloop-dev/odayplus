@@ -1359,12 +1359,13 @@ def _revalidate_reserved_admission(
         uncertain_errors=uncertain_eligibility,
     )
     errors.extend(eligibility_errors)
-    precondition_failed = precondition_failed or nonce_rejected or (
+    precondition_failed = precondition_failed or (
         not nonce_errors and len(eligibility_errors) > len(uncertain_eligibility)
     )
     if not json_values_equal(task.get(ISSUANCE_HISTORY_FIELD, []), reconciled_history):
         history_uncertain = True
         reconciliation_errors.append(_HISTORICAL_RECORD_CORRUPTED)
+    precondition_failed = precondition_failed or (nonce_rejected and not history_uncertain)
     if durable_record is not None and isinstance(manifest, dict) and durable_record["lease"].get("release_id") != manifest.get("release_id"):
         errors.append("durable lease release_id does not match manifest")
         precondition_failed = True
@@ -2198,7 +2199,7 @@ def process_release_lease_issuance(
             uncertain_errors=uncertain_eligibility,
         )
         errors.extend(eligibility_errors)
-        precondition_failed = precondition_failed or nonce_rejected or (
+        precondition_failed = precondition_failed or (
             not nonce_errors and len(eligibility_errors) > len(uncertain_eligibility)
         )
 
@@ -2257,7 +2258,7 @@ def process_release_lease_issuance(
         status, task, request = reserved
         latest_request_errors = request_errors(status, task, request, now=current_time())
         errors.extend(latest_request_errors)
-        precondition_failed = precondition_failed or bool(latest_request_errors)
+        precondition_failed = precondition_failed or bool(latest_request_errors) or (nonce_rejected and not history_uncertain)
 
         recovery_uncertain = is_issuing_recovery and not owned_records and not confirmed_current_ids
         durable_record: dict[str, Any] | None = None
