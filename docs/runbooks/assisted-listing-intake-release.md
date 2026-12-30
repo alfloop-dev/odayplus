@@ -91,49 +91,70 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    # Clean checkout of the commit under release (the runner refuses tracked
    # edits); Docker with compose, Node 20 and uv (Python 3.12) installed.
    # Ports 3100, 8099, 8077, 38299, 38300 and 5438 must be free.
-   git status --short            # must print nothing
-   make product-e2e-bootstrap    # Node modules, Python environment, Chromium
+   # Paste the whole block: the subshell stops at the first failure and its exit
+   # status is the result.
+   (
+     set -euo pipefail
+     test -z "$(git status --short)"   # clean checkout
+     make product-e2e-bootstrap        # Node modules, Python environment, Chromium
 
-   # Required before running the native URL_MANUAL fixture, matching CI
-   # (.github/workflows/ci.yml): intake_score_synthetic.py starts the host
-   # production Web build while the Docker POC stack stays separate.
-   ODP_PRODUCT_MODE=production \
-     NEXT_PUBLIC_ODP_PRODUCT_MODE=production \
-     ODP_DATA_BINDING_MODE=live \
-     NEXT_PUBLIC_ODP_DATA_BINDING_MODE=live \
-     ODP_E2E_MODE=false \
-     NEXT_PUBLIC_ODP_E2E_MODE=false \
-     npm run build --workspace=@oday-plus/web
+     # Required before running the native URL_MANUAL fixture, matching CI
+     # (.github/workflows/ci.yml): intake_score_synthetic.py starts the host
+     # production Web build while the Docker POC stack stays separate.
+     ODP_PRODUCT_MODE=production \
+       NEXT_PUBLIC_ODP_PRODUCT_MODE=production \
+       ODP_DATA_BINDING_MODE=live \
+       NEXT_PUBLIC_ODP_DATA_BINDING_MODE=live \
+       ODP_E2E_MODE=false \
+       NEXT_PUBLIC_ODP_E2E_MODE=false \
+       npm run build --workspace=@oday-plus/web
 
-   # Disposable PostGIS server, same image and port as CI. The fixture creates
-   # and drops its own scratch databases; never point this at a shared database.
-   docker run -d --name intake-uat-postgis -p 127.0.0.1:5438:5432 \
-     -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=odp_score_browser_ci \
-     postgis/postgis:16-3.5
-   until docker exec intake-uat-postgis pg_isready -h 127.0.0.1 -U postgres \
-     -d odp_score_browser_ci; do sleep 1; done
-   export INTAKE_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5438/odp_score_browser_ci
+     # Disposable PostGIS server, same image and port as CI. The fixture creates
+     # and drops its own scratch databases; never point this at a shared database.
+     # The name is this shell's own, so cleanup cannot remove another container.
+     postgis="intake-uat-postgis-$$"
+     trap 'docker rm -f "$postgis" >/dev/null 2>&1 || true' EXIT
+     docker run -d --name "$postgis" -p 127.0.0.1:5438:5432 \
+       -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=odp_score_browser_ci \
+       postgis/postgis:16-3.5
+     ready=0
+     for _ in $(seq 60); do
+       if timeout 5 docker exec "$postgis" pg_isready -h 127.0.0.1 -U postgres \
+         -d odp_score_browser_ci; then ready=1; break; fi
+       sleep 1
+     done
+     if [ "$ready" != 1 ]; then
+       echo "PostGIS was not ready after 60 attempts" >&2
+       exit 1
+     fi
+     export INTAKE_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5438/odp_score_browser_ci
 
-   # Exit 0 needs all six statuses on its "Runner status" line to be 0.
-   if delivery_toolchain/e2e/run_product_e2e.sh; then
+     # Exit 0 needs all six statuses on its "Runner status" line to be 0.
+     delivery_toolchain/e2e/run_product_e2e.sh
      uv run --frozen --python 3.12 python \
        delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
        --uat-report docs/evidence/e2e/raw_playwright_results.json \
        --output-dir docs/evidence/completion/ODP-INTAKE-RELEASE-001
-     uat_status=$?
-   else
-     echo "Product runner failed: do not use raw_playwright_results.json" >&2
-     uat_status=1
-   fi
-   docker rm -f intake-uat-postgis
-   (exit "$uat_status")
+   )
    ```
 
-   Keep the `if`. The runner can stop before it reaches the recorder (tracked
-   edits, missing Chromium, compose or seed failure), and then
-   `raw_playwright_results.json` is still the packet of an earlier run, possibly
-   a green one of the same commit. Never pass that file to `--phase uat` or
-   `--phase all` after a failed or interrupted run.
+   One product run leaves three files in `docs/evidence/e2e/`, and `--phase uat`
+   reads all three from the directory of `--uat-report`; copy or archive them
+   together:
+
+   | File | Written | Says |
+   |---|---|---|
+   | `raw_playwright_results.json` | after the browser stage | browser results and the same-run native record |
+   | `raw_pytest_results.json` | after the Python stage | the Python acceptance results |
+   | `PRODUCT_E2E_EXECUTION_RECEIPT.json` | last | digests, source, tree and commands of both files, and `runner_completion`: run id, runner start and the exit code of `native`, `native_handoff`, `playwright`, `recorder` and `pytest` |
+
+   The runner deletes the receipt when it starts and writes it as its last step.
+   A run that failed later or was interrupted therefore has either no receipt or a
+   failed one, and its green browser file is refused. So is a mix of files from
+   two runs. Because the receipt is a tracked file, `git status` shows it as
+   deleted after such a run; `git checkout -- docs/evidence/e2e` restores the
+   committed (older, refused) copies. A receipt rebuilt by hand with
+   `generate_product_e2e_receipt.py` has no `runner_completion` and is refused too.
 
    This produces drill evidence. `run_product_e2e.sh` always starts its own
    compose stack, local PostGIS and a loopback metadata emulator, so its result
@@ -148,9 +169,9 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      `record_playwright_results.py` with its same-run native record. **No
      maintained command does this today**; the only caller of the recorder is
      `run_product_e2e.sh`. This stays an open release condition;
-   - a governed `gs://` or `https://` object holding the artifact that the
-     release identity can read, and a release authority to record its URI and
-     digest (§4).
+   - a governed `gs://` or `https://` object holding `raw_playwright_results.json`
+     byte for byte, that the release identity can read, and a release authority to
+     record its URI and digest (§4). Keep the other two files of the packet with it.
 
    With those in place, check the sealed artifact, have the record approved,
    then run the whole gate in one process. The second command needs network
@@ -160,7 +181,7 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    git fetch origin && git status --short   # clean, on the release commit
    uv run --frozen --python 3.12 python \
      delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
-     --uat-report <governed raw_playwright_results.json> --output-dir <new directory>
+     --uat-report <packet directory>/raw_playwright_results.json --output-dir <new directory>
    # Release authority registers evidence.artifact_sha256 through a task PR (§4).
    # After that PR has merged into dev, update this checkout to it:
    git fetch origin && git merge --ff-only origin/dev
@@ -194,6 +215,9 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    The phase reuses the shared parser and artifact checks in
    `delivery_toolchain/e2e/product_e2e_receipt.py` and fails closed when:
    - the report is missing, unreadable, not UTF-8, malformed or not sealed;
+   - in product mode, the pytest file or the receipt beside the report is missing
+     or malformed, the receipt does not match both files, a stage did not exit 0,
+     the run ids differ, or the times are not in runner order;
    - the runner exited nonzero or reported a top-level error;
    - the sealed artifact lacks same-run `native_verification` proving
      `native_exit_code == 0`, `browser_returncode == 0`, `profile == "URL_MANUAL"`,
@@ -208,9 +232,10 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      run. Artifacts sealed before PR #2244 (`2d40837611`) hold no such record
      and are refused. Every row must name its case: `intake_id` and `job_id` in
      both manual groups, also `parser_run_id` in parser rows, and `intake_id`,
-     `match_case_id` and `outcome` in match rows. URL, parser and match rows must
-     carry `confirmed_intake_id`; the no-URL rows must share one other
-     `intake_id`. A group may hold one or several rows (PR #2284, `01acfd0fa9`);
+     `match_case_id` and `outcome` in match rows. `outcome` must be `NEW`, the only
+     result the producer accepts, and no two rows may share a `job_id`.
+     URL, parser and match rows must carry `confirmed_intake_id`; the no-URL rows
+     must share one other `intake_id`. A group may hold one or several rows;
    - the tested commit is not this checkout. Later commits are accepted only
      in the E2E evidence files, `live_runtime_evidence.yaml`,
      `release_authority.yaml` and this release's completion evidence directory;
@@ -222,7 +247,8 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    - `rootDir`, `testDir`, the config file, a suite file and a spec file do not
      agree on one canonical path. A reporter path is read once: absolute paths
      under the recorded `rootDir`, all others relative to it, so
-     `tests/e2e/<spec>` below `rootDir` is a different file. Rows with a wrong
+     `tests/e2e/<spec>` below `rootDir` is a different file, while a checkout that
+     itself lives below a directory called `tests/e2e` is fine. Rows with a wrong
      or conflicting path count as neither listed, executed nor passed;
    - a required case is missing, undeclared, duplicated, skipped, retried,
      flaky, timed out, interrupted, failed, an expected failure, or reports
@@ -230,7 +256,9 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      one `chromium` entry, or has an unknown attempt status counts as listed,
      not executed;
    - `stats.startTime`/`stats.duration` or an attempt falls outside the
-     recorded runner window, that window ends in the future, a time or duration
+     recorded runner window, whose end is written in whole seconds and may be
+     exceeded by 1 s, or an attempt ends more than 1 ms after the reporter's own
+     window, that runner window ends in the future, a time or duration
      cannot be represented, or `stats` contradict the results;
    - an attempt did not run on `parallelIndex` 0, or two attempts overlap by
      more than the reporter's 1 ms precision (one worker runs one at a time).
@@ -239,10 +267,12 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    the projection that function has just compared with the payload. A receipt
    built in this process is not checked again. `validate_uat_drill_result`
    checks a cached `uat.json` when `--phase cutover` reads it back, with the same
-   window, attempt and native rules. Every failure exits nonzero and overwrites
-   the previous receipt. The receipt lists `listed_required_cases`,
-   `executed_required_cases`, and `passed_required_cases` separately against
-   `denominator`.
+   window, attempt, command, native and runner-completion rules, and reads it with
+   the strict decoder: a repeated key or a non-finite number is refused. Every
+   verdict a run is about to give is replaced before it starts, so a failure, an
+   unreadable input, config drift or a crash never leaves an earlier green
+   one. The receipt lists `listed_required_cases`, `executed_required_cases` and
+   `passed_required_cases` separately against `denominator`.
 8. **cutover** — governed cutover gate. Evaluates the §12 register, flag
    manifest, and live-evidence register loaded at start, and re-validates a
    cached `shadow.json` or `uat.json`. A corrupt cache never stops it from
@@ -257,11 +287,14 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    - the five governance files are parsed from that commit by the same loader
      and compared with the data this process loaded, and with the files on disk,
      so swapping a file before or after loading is refused;
-   - the tested UAT commit must be part of that `dev` history;
+   - the tested UAT commit must be part of that `dev` history, and `dev` may hold
+     only evidence and release records on top of it. A later product change on
+     `dev` makes the UAT stale even if this checkout has not been updated;
    - `live_staging_e2e_gcs_cloud_tasks_pubsub.evidence_ref` must be exactly one
      object and its digest, `gs://<bucket>/<object>#sha256:<digest>` or
      `https://<host>/<object>#sha256:<digest>`. The object is read back
-     (`gcloud storage cat` for `gs://`) and must hold that sealed artifact.
+     (`gcloud storage cat` for `gs://`); its embedded seal, the digest of its
+     content and the registered digest must be the same.
 
    If the remote or the object cannot be read, cutover stays blocked.
 
@@ -271,7 +304,17 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      `completed_at` <= `recorded_at`;
    - unit 3 completes after `recorded_at`; each later unit completes after the
      previous unit, which must have a recorded pass;
-   - the approvals a unit's entry gates name are in place.
+   - the approvals a unit's entry gates name were in force before it finished
+     (units 3, 4 and 7). `release_authority.yaml` keeps one current row per owner,
+     so the harness reads the versions of that file on protected `dev`
+     (`git log --first-parent`) and uses the last one merged before the unit's
+     `completed_at`. An approval written, or back-dated, afterwards does not count.
+     The register has no start time, so an approval merged while a unit was already
+     running cannot be told apart; merge it before starting the unit.
+
+   A contradiction blocks every production unit in `canary.json`: none is cleared
+   and the ladder is not complete. If the branch history cannot be read (no
+   network, shallow clone), the recorded units stay blocked, exit 0.
 
    Do not move `recorded_at` when appending canary results: it is the time the
    live staging evidence was attested, which unit 3 has to follow.
@@ -291,8 +334,9 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      a flag is enabled too early, or a drill (including UAT) failed.
 
    The release authority approves twice: before unit 3, as the plan requires,
-   and again after unit 7. Until `approved_at` is at or after the last governed
-   result, the final approval counts as pending.
+   and again after unit 7. Merge the first approval into `dev` before unit 3
+   starts; after unit 7 update the same row and merge it again. Until `approved_at`
+   is at or after the last governed result, the final approval counts as pending.
 
 Exit codes: `0` all executed phases passed (including cutover *correctly
 blocked*), `1` a phase failed, `2` governance-config drift (fail closed).
@@ -323,8 +367,10 @@ as production-ready; the readiness phase proves each rejection at runtime.
 2. Edit `infra/assisted-listing-intake/release_authority.yaml`: set the
    row's `status: approved` and fill `approver`, `approved_at` (UTC ISO),
    `evidence_ref` (link to the exact evidence file/commit).
-3. Commit via a task PR. Automation must never flip a row; the harness
-   treats an approved row without those fields as drift and blocks.
+3. Commit via a task PR and merge it before the unit it is for: the merge time on
+   `dev` is what proves that the approval was in force (§2.8). Automation must
+   never flip a row; the harness treats an approved row without those fields as
+   drift and blocks.
 4. Re-run `--phase all`. Cutover unblocks only when **all** rows are approved,
    live staging runtime evidence is recorded, the current register proves
    passing results through canary unit 7, and every prior phase completed in

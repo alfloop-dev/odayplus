@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -24,11 +25,15 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     seal_normalized,
     sha256_bytes,
     validate_raw_artifact,
+    validate_runner_completion,
     verify_evidence_relationship,
 )
 
 
-def generate_receipt(root: Path = ROOT) -> dict[str, Any]:
+def generate_receipt(
+    root: Path = ROOT, *, runner_completion: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Build the receipt; only the runner itself can supply ``runner_completion``."""
     paths = {
         "playwright": root / RAW_PLAYWRIGHT_PATH,
         "pytest": root / RAW_PYTEST_PATH,
@@ -64,12 +69,19 @@ def generate_receipt(root: Path = ROOT) -> dict[str, Any]:
     scenario_results, binding_errors = bind_scenarios(artifacts, artifact_hashes)
     validation_errors.extend(binding_errors)
     runner_counts = {runner: artifact.get("counts") for runner, artifact in artifacts.items()}
+    generated_at = iso_now()
+    completion = {} if runner_completion is None else {"runner_completion": runner_completion}
+    if completion:
+        validation_errors.extend(
+            validate_runner_completion({"generated_at": generated_at, **completion}, artifacts)
+        )
     receipt: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "receipt_id": "ODP-PRODUCT-E2E-RECEIPT-002",
         "task_id": "ODP-PLAN-ACCEPTANCE-REAL-EXEC-001",
-        "run_id": f"product-e2e-{iso_now()}",
-        "generated_at": iso_now(),
+        "run_id": f"product-e2e-{generated_at}",
+        "generated_at": generated_at,
+        **completion,
         "tested_source": tested_source,
         "evidence_proof_at_generation": evidence_proof,
         "artifacts": [
@@ -113,6 +125,26 @@ def generate_receipt(root: Path = ROOT) -> dict[str, Any]:
     return receipt
 
 
+def _stage(value: str) -> tuple[str, int]:
+    name, _, code = value.partition("=")
+    return name, int(code)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-id", help="ODP_E2E_RUN_ID of the runner calling this as its last step")
+    parser.add_argument("--started-at", help="UTC start of that runner")
+    parser.add_argument("--stage", action="append", type=_stage, default=[], metavar="NAME=EXIT_CODE")
+    args = parser.parse_args(argv)
+    completion = None
+    if args.run_id is not None or args.started_at is not None or args.stage:
+        completion = {
+            "run_id": args.run_id,
+            "started_at": args.started_at,
+            "stage_exit_codes": dict(args.stage),
+        }
+    return int(generate_receipt(runner_completion=completion)["exit_code"])
+
+
 if __name__ == "__main__":
-    generated = generate_receipt()
-    raise SystemExit(int(generated["exit_code"]))
+    raise SystemExit(main())

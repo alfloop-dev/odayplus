@@ -82,6 +82,7 @@ ODP_E2E_PLAYWRIGHT_EXIT_FILE="$(mktemp "${TMPDIR:-/tmp}/odp-playwright-exit.XXXX
 export ODP_E2E_PLAYWRIGHT_EXIT_FILE
 NATIVE_VERIFICATION_RESULT="$(mktemp "${TMPDIR:-/tmp}/odp-native-verification.XXXXXX")"
 PLAYWRIGHT_ARTIFACT="docs/evidence/e2e/raw_playwright_results.json"
+PRODUCT_RECEIPT="docs/evidence/e2e/PRODUCT_E2E_EXECUTION_RECEIPT.json"
 COMPOSE_STARTED=0
 DIAGNOSTICS_CAPTURED=0
 export PATH="/home/lupin/.local/bin:$PATH"
@@ -122,8 +123,10 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$DIAGNOSTICS_DIR"
-# An earlier run's native outcome must not survive any exit of this one.
-rm -f "$NATIVE_WORKER_FAILURE_FILE" "$NATIVE_VERIFICATION_FILE"
+# An earlier run's native outcome or completion receipt must not survive any exit
+# of this one: the receipt is what proves that a runner finished.
+rm -f "$NATIVE_WORKER_FAILURE_FILE" "$NATIVE_VERIFICATION_FILE" "$PRODUCT_RECEIPT"
+RUNNER_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ODP_E2E_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 export ODP_E2E_RUN_ID
 
@@ -335,13 +338,22 @@ else
   pytest_status=$?
 fi
 
-if "${PYTHON_COMMAND[@]}" delivery_toolchain/e2e/generate_product_e2e_receipt.py; then
+capture_diagnostics
+
+# Last step: the receipt binds both artifacts to this run and to how every stage
+# above ended. If anything stops the runner earlier, no receipt exists.
+if "${PYTHON_COMMAND[@]}" delivery_toolchain/e2e/generate_product_e2e_receipt.py \
+  --run-id "$ODP_E2E_RUN_ID" \
+  --started-at "$RUNNER_STARTED_AT" \
+  --stage "native=$native_status" \
+  --stage "native_handoff=$native_handoff_status" \
+  --stage "playwright=$playwright_status" \
+  --stage "recorder=$playwright_record_status" \
+  --stage "pytest=$pytest_status"; then
   receipt_status=0
 else
   receipt_status=$?
 fi
-
-capture_diagnostics
 
 printf "Product E2E diagnostics written to %s\n" "$DIAGNOSTICS_DIR"
 printf "Runner status: native=%s native_handoff=%s playwright=%s recorder=%s pytest=%s receipt=%s\n" \

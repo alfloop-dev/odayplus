@@ -19,6 +19,7 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     E2E_SCENARIOS,
     EVIDENCE_COMMIT_ALLOWLIST,
     EXPECTED_PLAYWRIGHT_TEST_COUNT,
+    PRODUCT_RUNNER_STAGES,
     PYTEST_NODE_IDS,
     RAW_PLAYWRIGHT_PATH,
     RAW_PYTEST_PATH,
@@ -3604,6 +3605,37 @@ def test_native_rows_of_another_case_are_refused(
     _assert_native_refused(tmp_path, native, source, f"native_verification {group}")
 
 
+@pytest.mark.parametrize("position", [0, -1])
+@pytest.mark.parametrize("outcome", ["SAME", "CONFLICT", "new"])
+def test_native_match_that_is_not_a_new_listing_is_refused(
+    tmp_path: Path, outcome: str, position: int
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    native = _multi_row_native_verification(run_id="run-outcome", source=source)
+    native["new_url_matches"][position]["outcome"] = outcome
+    _assert_native_refused(tmp_path, native, source, f"outcome is {outcome!r}, expected 'NEW'")
+
+
+@pytest.mark.parametrize(
+    "group,other,position",
+    [
+        ("new_url_manual_admissions", "pure_manual_admissions", 0),
+        ("new_url_manual_admissions", "new_url_parser_admissions", 0),
+        ("pure_manual_admissions", "new_url_parser_admissions", 0),
+        ("new_url_manual_admissions", "pure_manual_admissions", -1),
+        ("new_url_manual_admissions", "new_url_manual_admissions", -1),
+        ("new_url_parser_admissions", "new_url_parser_admissions", -1),
+    ],
+)
+def test_native_rows_that_claim_the_same_job_are_refused(
+    tmp_path: Path, group: str, other: str, position: int
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    native = _multi_row_native_verification(run_id="run-jobs", source=source)
+    native[other][position]["job_id"] = native[group][0]["job_id"]
+    _assert_native_refused(tmp_path, native, source, "job_id is already used by")
+
+
 @pytest.mark.parametrize("confirmed", ["intake-2", "intake-3"])
 def test_native_confirmed_intake_of_another_case_is_refused(
     tmp_path: Path, confirmed: str
@@ -4654,3 +4686,100 @@ def test_review_matrix_error_members_and_locations_are_validated(mutation: str) 
         stats={"expected": 0, "unexpected": 1, "flaky": 0, "skipped": 0})
     _r, _c, errors = parse_playwright_payload(payload)
     assert errors and any("attempt 0" in error for error in errors)
+
+
+@pytest.mark.parametrize("checkout", ["/work/repo", "/srv/tests/e2e/checkout"])
+def test_reporter_paths_resolve_against_the_reports_own_root(checkout: str) -> None:
+    payload = _single_playwright_payload()
+    payload["config"] = {"rootDir": f"{checkout}/tests/e2e"}
+    spec = payload["suites"][0]["specs"][0]
+    spec["file"] = f"{checkout}/tests/e2e/nested/example.spec.ts"
+    results, _counts, _errors = parse_playwright_payload(payload)
+    assert [item["test_id"] for item in results] == [
+        "tests/e2e/nested/example.spec.ts::single case"
+    ]
+
+
+def test_evidence_relationship_can_be_checked_against_another_branch_tip(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _commit(tmp_path, "product.py", "tested\n", "tested source")
+    source = source_identity(tmp_path)
+    git = ["git", "-C", str(tmp_path)]
+    subprocess.run([*git, "checkout", "-qb", "evidence-only"], check=True)
+    _commit(tmp_path, RAW_PYTEST_PATH, "{}\n", "evidence")
+    subprocess.run([*git, "checkout", "-qb", "product-advance"], check=True)
+    _commit(tmp_path, "product.py", "advanced\n", "product change")
+    subprocess.run([*git, "checkout", "-q", "--detach", source["commit_sha"]], check=True)
+
+    def errors(tip: str | None) -> list[str]:
+        return verify_evidence_relationship(
+            tmp_path, source, allow_worktree_evidence=False, evidence_head=tip
+        )[1]
+
+    assert errors(None) == errors("evidence-only") == []
+    assert any("product.py" in error for error in errors("product-advance"))
+    assert any("cannot be resolved" in error for error in errors("f" * 40))
+    # Another tip has no working tree here; the checkout itself still does.
+    (tmp_path / "product.py").write_text("dirty\n", encoding="utf-8")
+    assert errors("evidence-only") == []
+    assert errors(None) != []
+
+
+def _packet_of_one_runner(path: Path) -> tuple[Path, dict[str, Any]]:
+    """A packet whose browser artifact carries the runner's native record."""
+    repo = _clone_packet_repo(path)
+    raw = repo / RAW_PLAYWRIGHT_PATH
+    artifact = json.loads(raw.read_text(encoding="utf-8"))
+    artifact["native_verification"] = _valid_native_verification(
+        run_id="run-1", source=artifact["source"]
+    )
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    _write_packet_artifact(repo, "playwright", artifact)
+    return repo, {
+        "run_id": "run-1",
+        "started_at": "2026-07-31T00:00:00Z",
+        "stage_exit_codes": dict.fromkeys(PRODUCT_RUNNER_STAGES, 0),
+    }
+
+
+def test_receipt_records_that_its_own_runner_finished(tmp_path: Path) -> None:
+    repo, completion = _packet_of_one_runner(tmp_path)
+    # Both artifacts of the synthetic packet hold the same minute; a real runner
+    # starts the Python stage after the browser stage ended.
+    pytest_artifact = json.loads((repo / RAW_PYTEST_PATH).read_text(encoding="utf-8"))
+    pytest_artifact["run"].update(
+        started_at="2026-07-31T00:01:00Z", ended_at="2026-07-31T00:02:00Z"
+    )
+    seal_normalized(pytest_artifact, "normalized_artifact_sha256")
+    _write_packet_artifact(repo, "pytest", pytest_artifact)
+    receipt = generate_receipt(repo, runner_completion=completion)
+    assert receipt["status"] == "passed", receipt["validation_errors"]
+    assert receipt["runner_completion"] == completion
+    assert validate_receipt_packet(repo, allow_worktree_evidence=True) == []
+
+    for label, change, expected in (
+        ("other run", {"run_id": "run-0"}, "is not the native_verification run_id"),
+        ("late start", {"started_at": "2026-07-31T00:00:30Z"}, "precedes runner start"),
+        ("no start", {"started_at": None}, "must be a strict UTC timestamp"),
+        ("lost stage", {"stage_exit_codes": {"playwright": 0}}, "must hold exactly the stages"),
+        *(
+            (f"{stage} {code!r}", {"stage_exit_codes": {**completion["stage_exit_codes"], stage: code}},
+             f"stage {stage} exited {code!r}")
+            for stage, code in (*((stage, 1) for stage in PRODUCT_RUNNER_STAGES), ("pytest", False))
+        ),
+    ):
+        receipt = generate_receipt(repo, runner_completion={**completion, **change})
+        assert receipt["status"] == "failed" and receipt["exit_code"] == 1, label
+        assert any(expected in error for error in receipt["validation_errors"]), label
+        assert any(
+            expected in error
+            for error in validate_receipt_packet(repo, allow_worktree_evidence=True)
+        ), label
+
+
+def test_receipt_of_mixed_artifacts_is_not_one_finished_run(tmp_path: Path) -> None:
+    # The Python artifact of an earlier minute was left beside a newer browser one.
+    repo, completion = _packet_of_one_runner(tmp_path)
+    receipt = generate_receipt(repo, runner_completion=completion)
+    assert receipt["status"] == "failed"
+    assert any("artifacts of different runs" in error for error in receipt["validation_errors"])

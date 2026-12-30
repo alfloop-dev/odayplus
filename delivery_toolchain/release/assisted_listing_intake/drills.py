@@ -38,23 +38,31 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     EVIDENCE_COMMIT_ALLOWLIST,
     EXPECTED_PLAYWRIGHT_TEST_COUNT,
     RAW_PLAYWRIGHT_PATH,
+    RAW_PYTEST_PATH,
+    RECEIPT_PATH,
     SHA_RE,
     _counts_from_results,
     _format_playwright_error,
     _strict_utc_timestamp,
     decode_strict_json_bytes,
+    normalize_reporter_path,
     normalize_test_id,
     normalized_hash,
     parse_playwright_payload,
+    reconcile_receipt,
+    sha256_bytes,
+    validate_aggregate_receipt,
+    validate_evidence_proof_at_generation,
     validate_native_verification,
     validate_raw_artifact,
+    validate_runner_completion,
     verify_evidence_relationship,
 )
 from modules.listing.application.intake_release_governance import (
     EXPECTED_FLAG_KEYS,
     REPO_ROOT,
     ReleaseConfig,
-    ReleaseConfigError,
+    check_release_authority,
     load_release_config,
 )
 from modules.listing.domain.intake_states import (
@@ -2783,6 +2791,55 @@ def live_register_errors(
     return list(dict.fromkeys(errors))
 
 
+def entry_approval_errors(
+    config: ReleaseConfig, live: dict[str, Any], history: dict[str, Any] | None
+) -> dict[str, dict[int, list[str]]]:
+    """Recorded production units whose entry approvals were not in force at the time.
+
+    ``release_authority.yaml`` holds one current row per owner, and the release
+    authority signs again after unit 7, so that row cannot show what unit 3 was
+    started on. The approved branch history can. ``drift`` means the history was
+    read and holds no such approval; ``unverified`` means it could not be read.
+    """
+
+    report: dict[str, dict[int, list[str]]] = {"drift": {}, "unverified": {}}
+    results = live.get("canary_units") or {}
+    everyone = [gate["owner"] for gate in config.release_authority["gates"]]
+    for unit in config.canary_plan["write_canary_units"]:
+        number, required = unit["unit"], []
+        for gate in unit.get("entry_gates", []):
+            if gate.startswith("release_authority_approved"):
+                required += _named_gate_owners(gate)
+            elif gate in ("release_authority_all_approved", "all_p0_contract_group_approvals"):
+                required += everyone
+        if number not in results or not required:
+            continue
+        if history is None or history["unverified"]:
+            reasons = history["unverified"] if history else ["approval history was not read"]
+            report["unverified"][number] = [
+                f"canary unit {number} entry approvals cannot be verified: {reason}"
+                for reason in reasons
+            ]
+            continue
+        finished = _parse_aware_utc_timestamp(results[number].get("completed_at"))
+        in_force = next(
+            (v for v in history["versions"] if finished and v["landed_at"] < finished), None
+        )
+        approved = {
+            gate["owner"]
+            for gate in (in_force["gates"] if in_force else [])
+            if gate["status"] == "approved"
+            and (signed := _parse_aware_utc_timestamp(gate["approved_at"])) is not None
+            and signed < finished
+        }
+        if missing := sorted(set(required) - approved):
+            report["drift"][number] = [
+                f"canary unit {number} finished at {results[number].get('completed_at')} without "
+                f"these §12 approvals in force on {UAT_APPROVED_REF}: {missing}"
+            ]
+    return report
+
+
 def run_write_canary(
     config: ReleaseConfig,
     workdir: Path,
@@ -2792,6 +2849,7 @@ def run_write_canary(
     killswitch_result: dict[str, Any],
     authority_report: dict[str, Any],
     live_evidence_report: dict[str, Any] | None = None,
+    approval_history: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute the tenant/source write-canary ladder in strict order.
 
@@ -2804,7 +2862,9 @@ def run_write_canary(
     the live environment — the drill never executes it on a surrogate. A
     production unit counts as *passed* only via a human-recorded live
     result in the governed ``live_runtime_evidence.yaml`` register
-    (``live_evidence_report`` from ``check_live_runtime_evidence``).
+    (``live_evidence_report`` from ``check_live_runtime_evidence``) whose entry
+    approvals were in force then (``approval_history`` from
+    ``read_approval_history``). A register that contradicts itself clears nothing.
     """
 
     from modules.external_data.application.source_snapshots import SourceSnapshotService
@@ -2835,6 +2895,10 @@ def run_write_canary(
         "live_staging_evidence_recorded": live_recorded,
     }
 
+    register_errors = live_register_errors(config, live, authority_report)
+    entry_approvals = entry_approval_errors(config, live, approval_history)
+    register_errors += [e for errors in entry_approvals["drift"].values() for e in errors]
+
     units_report = []
     ladder_halted = False
     for unit in config.canary_plan["write_canary_units"]:
@@ -2848,6 +2912,10 @@ def run_write_canary(
                     unmet.append(f"release_authority_approved missing: {missing}")
             elif not gate_facts.get(gate, False):
                 unmet.append(gate)
+        if unit["environment"] == "production":
+            if register_errors:
+                unmet.append("live_register_consistent")
+            unmet.extend(entry_approvals["unverified"].get(unit["unit"], []))
 
         if ladder_halted or unmet:
             units_report.append(
@@ -2990,7 +3058,6 @@ def run_write_canary(
         if not unit_passed:
             ladder_halted = True
 
-    register_errors = live_register_errors(config, live, authority_report)
     executed_units = [u for u in units_report if u.get("executed")]
     production_units = [u for u in units_report if u["environment"] == "production"]
     # Honesty invariants: no production unit ever executes on a surrogate;
@@ -3098,6 +3165,7 @@ UAT_GOVERNED_FILES = {
 # branch, so its current remote tip is the only approved source.
 UAT_APPROVED_REMOTE = "https://github.com/alfloop-dev/odayplus.git"
 UAT_APPROVED_REF = "refs/heads/dev"
+UAT_GOVERNED_DIR = "infra/assisted-listing-intake"
 UAT_RELEASE_RECORD_PREFIX = "docs/evidence/completion/ODP-INTAKE-RELEASE-001/"
 UAT_SOURCE_ROOT = REPO_ROOT
 UAT_EXECUTED_ATTEMPT_STATUSES = frozenset({"passed", "failed", "timedOut", "interrupted"})
@@ -3106,7 +3174,8 @@ UAT_GOVERNED_OBJECT_RE = re.compile(
     r"((?:gs://[a-z0-9][a-z0-9._-]+|https://[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?)"
     r"/[^\s#?]*[^\s#?/])#sha256:([0-9a-f]{64})"
 )
-# The runner records whole seconds; Playwright records whole milliseconds.
+# The runner records whole seconds; Playwright records whole milliseconds. Each
+# recorded end may only be exceeded by the precision of the clock that wrote it.
 UAT_RUNNER_PRECISION = timedelta(seconds=1)
 UAT_REPORTER_PRECISION = timedelta(milliseconds=1)
 UAT_NON_PASSING_COUNT_KEYS = (
@@ -3176,6 +3245,33 @@ def _parse_aware_utc_timestamp(value: Any) -> datetime | None:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None
     return _as_utc(parsed)
+
+
+def _inspect_uat_selection(selection: list[str]) -> tuple[str | None, list[str]]:
+    """Mode selected by the arguments after ``playwright test``, and what is wrong with them."""
+
+    errors: list[str] = []
+    flags = [item for item in selection if item.startswith("-")]
+    specs = sorted(item for item in selection if not item.startswith("-"))
+    if missing_flags := sorted(UAT_REQUIRED_FLAGS - set(flags)):
+        errors.append(f"Playwright command is missing required flags: {missing_flags}")
+    if extra_flags := sorted(set(flags) - UAT_REQUIRED_FLAGS - UAT_OPTIONAL_FLAGS):
+        errors.append(f"Playwright command uses flags that can change the selection: {extra_flags}")
+    if specs == sorted(CANONICAL_SPEC_INVENTORY):
+        return UAT_MODE_PRODUCT, errors
+    if specs == [DEFAULT_UAT_SPEC]:
+        return UAT_MODE_STANDALONE, errors
+    return None, [
+        *errors,
+        "Playwright selection is neither the full product packet nor the standalone UAT spec",
+    ]
+
+
+def _split_command(command: Any) -> list[str]:
+    try:
+        return shlex.split(command) if isinstance(command, str) else []
+    except ValueError:
+        return []
 
 
 def _inspect_uat_config(
@@ -3257,27 +3353,10 @@ def _inspect_uat_config(
     if not isinstance(argv, list) or any(not isinstance(item, str) for item in argv) or argv[2:3] != ["test"]:
         return root_dir, None, [*errors, "config.argv does not record a 'playwright test' command"]
     selection = argv[3:]
-    if command is not None:
-        try:
-            recorded = shlex.split(command) if isinstance(command, str) else []
-        except ValueError:
-            recorded = []
-        if recorded != ["npx", "playwright", "test", *selection]:
-            errors.append("run.command does not match the command recorded by Playwright")
-    flags = [item for item in selection if item.startswith("-")]
-    specs = sorted(item for item in selection if not item.startswith("-"))
-    if missing_flags := sorted(UAT_REQUIRED_FLAGS - set(flags)):
-        errors.append(f"Playwright command is missing required flags: {missing_flags}")
-    if extra_flags := sorted(set(flags) - UAT_REQUIRED_FLAGS - UAT_OPTIONAL_FLAGS):
-        errors.append(f"Playwright command uses flags that can change the selection: {extra_flags}")
-    if specs == sorted(CANONICAL_SPEC_INVENTORY):
-        return root_dir, UAT_MODE_PRODUCT, errors
-    if specs == [DEFAULT_UAT_SPEC]:
-        return root_dir, UAT_MODE_STANDALONE, errors
-    return root_dir, None, [
-        *errors,
-        "Playwright selection is neither the full product packet nor the standalone UAT spec",
-    ]
+    if command is not None and _split_command(command) != ["npx", "playwright", "test", *selection]:
+        errors.append("run.command does not match the command recorded by Playwright")
+    mode, selection_errors = _inspect_uat_selection(selection)
+    return root_dir, mode, [*errors, *selection_errors]
 
 
 def _inspect_uat_suites(payload: dict[str, Any], root_dir: str) -> dict[str, Any]:
@@ -3325,7 +3404,10 @@ def _inspect_uat_suites(payload: dict[str, Any], root_dir: str) -> dict[str, Any
             _, spec_bad = resolve(spec, suite_file, "spec")
             raw_file, title = spec.get("file") or suite_raw, spec.get("title")
             try:
-                test_id = normalize_test_id(raw_file, title if isinstance(title, str) else "")
+                test_id = normalize_test_id(
+                    normalize_reporter_path(raw_file, root_dir),
+                    title if isinstance(title, str) else "",
+                )
             except (AttributeError, ValueError):
                 continue  # the shared parser reports a row it cannot name
             row: list[str] = []
@@ -3427,7 +3509,7 @@ def _git_bytes(*args: str) -> bytes:
 def governance_location_errors(config: ReleaseConfig) -> list[str]:
     """Only the checkout's own governance directory may ever authorize cutover."""
 
-    if config.infra_dir.resolve() == (UAT_SOURCE_ROOT / "infra/assisted-listing-intake").resolve():
+    if config.infra_dir.resolve() == (UAT_SOURCE_ROOT / UAT_GOVERNED_DIR).resolve():
         return []
     return [
         "alternate --infra-dir cannot authorize cutover; governed records must come from "
@@ -3435,13 +3517,89 @@ def governance_location_errors(config: ReleaseConfig) -> list[str]:
     ]
 
 
-def check_governance_source(config: ReleaseConfig, tested_commit: Any) -> dict[str, Any]:
-    """Compare the governance data this run used with the approved source.
+def _read_approved_tip() -> tuple[str, dict[str, bytes]]:
+    """Commit and governance files at the current remote tip of the protected branch.
+
+    Raises ``LookupError`` with the reason when that source cannot be read.
+    """
+
+    try:
+        effective = _git_bytes("ls-remote", "--get-url", UAT_APPROVED_REMOTE).decode().strip()
+        if effective != UAT_APPROVED_REMOTE:
+            raise LookupError("git configuration redirects the approved repository URL")
+        tip = _git_bytes("ls-remote", "--exit-code", UAT_APPROVED_REMOTE, UAT_APPROVED_REF)
+        commit = tip.decode().split()[0]
+        return commit, {
+            name: _git_bytes("show", f"{commit}:{UAT_GOVERNED_DIR}/{name}")
+            for name in UAT_GOVERNED_FILES
+        }
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, IndexError) as exc:
+        raise LookupError(
+            f"approved governance source {UAT_APPROVED_REF} is unavailable "
+            f"({type(exc).__name__}); run 'git fetch origin' with network access and retry"
+        ) from exc
+
+
+def _load_governance_bytes(files: dict[str, bytes]) -> ReleaseConfig:
+    """Parse committed governance files with the loader the harness itself uses."""
+
+    with tempfile.TemporaryDirectory(prefix="intake-approved-governance-") as scratch:
+        for name, raw in files.items():
+            (Path(scratch) / name).write_bytes(raw)
+        try:
+            return load_release_config(Path(scratch))
+        except ValueError as exc:  # ReleaseConfigError, or bytes that are not UTF-8
+            raise ValueError(str(exc).replace(f"{scratch}/", "")) from None
+
+
+def read_approval_history(config: ReleaseConfig) -> dict[str, Any]:
+    """Every version of the §12 register on the protected branch, newest first.
+
+    ``landed_at`` is when the merge that brought the version in was made, so an
+    approval written or back-dated afterwards cannot appear to have been in force.
+    """
+
+    report: dict[str, Any] = {
+        "commit": None,
+        "unverified": governance_location_errors(config),
+        "versions": [],
+    }
+    if report["unverified"]:
+        return report
+    register = "release_authority.yaml"
+    try:
+        report["commit"], files = _read_approved_tip()
+        if _git_bytes("rev-parse", "--is-shallow-repository").strip() != b"false":
+            raise LookupError("this checkout is shallow; run 'git fetch --unshallow origin'")
+        log = _git_bytes(
+            "log", "--first-parent", "--format=%H %cI", report["commit"], "--",
+            f"{UAT_GOVERNED_DIR}/{register}",
+        )
+        for line in log.decode().splitlines():
+            commit, landed_at = line.split()
+            raw = _git_bytes("show", f"{commit}:{UAT_GOVERNED_DIR}/{register}")
+            try:
+                gates = check_release_authority(_load_governance_bytes({**files, register: raw}))["gates"]
+            except ValueError:
+                gates = []  # a register the harness refuses approved nothing
+            report["versions"].append(
+                {"commit": commit, "landed_at": datetime.fromisoformat(landed_at), "gates": gates}
+            )
+    except LookupError as exc:
+        report["unverified"].append(str(exc))
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        report["unverified"].append(f"approval history cannot be read ({type(exc).__name__})")
+    return report
+
+
+def check_governance_source(config: ReleaseConfig, tested_source: Any) -> dict[str, Any]:
+    """Compare the governance data and the tested source with the approved branch.
 
     The remote tip of the protected branch is read once and parsed by the same
     loader, then compared with the parsed data in ``config``, not with whatever
-    is on disk or in ``HEAD`` later. ``unverified`` means the source could not
-    be read; ``drift`` means it was read and disagrees. Neither may authorize.
+    is on disk or in ``HEAD`` later. The tested source must still be what that tip
+    ships, however old this checkout is. ``unverified`` means the source could
+    not be read; ``drift`` means it was read and disagrees. Neither may authorize.
     """
 
     report: dict[str, Any] = {
@@ -3453,36 +3611,17 @@ def check_governance_source(config: ReleaseConfig, tested_commit: Any) -> dict[s
         "drift": [],
     }
     try:
-        effective = _git_bytes("ls-remote", "--get-url", UAT_APPROVED_REMOTE).decode().strip()
-        if effective != UAT_APPROVED_REMOTE:
-            report["unverified"].append("git configuration redirects the approved repository URL")
-            return report
-        tip = _git_bytes("ls-remote", "--exit-code", UAT_APPROVED_REMOTE, UAT_APPROVED_REF)
-        commit = tip.decode().split()[0]
-        approved = {
-            name: _git_bytes("show", f"{commit}:infra/assisted-listing-intake/{name}")
-            for name in UAT_GOVERNED_FILES
-        }
-    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, IndexError) as exc:
-        report["unverified"].append(
-            f"approved governance source {UAT_APPROVED_REF} is unavailable "
-            f"({type(exc).__name__}); run 'git fetch origin' with network access and retry"
-        )
+        commit, approved = _read_approved_tip()
+    except LookupError as exc:
+        report["unverified"].append(str(exc))
         return report
     report["commit"] = commit
-    report["file_sha256"] = {
-        name: hashlib.sha256(raw).hexdigest() for name, raw in approved.items()
-    }
-    with tempfile.TemporaryDirectory(prefix="intake-approved-governance-") as scratch:
-        for name, raw in approved.items():
-            (Path(scratch) / name).write_bytes(raw)
-        try:
-            approved_config = load_release_config(Path(scratch))
-        except ReleaseConfigError as exc:
-            report["drift"].append(
-                f"approved governance source is invalid: {str(exc).replace(scratch, commit)}"
-            )
-            return report
+    report["file_sha256"] = {name: sha256_bytes(raw) for name, raw in approved.items()}
+    try:
+        approved_config = _load_governance_bytes(approved)
+    except ValueError as exc:
+        report["drift"].append(f"approved governance source {commit} is invalid: {exc}")
+        return report
     for name, field in UAT_GOVERNED_FILES.items():
         if getattr(config, field) != getattr(approved_config, field):
             report["drift"].append(
@@ -3494,14 +3633,21 @@ def check_governance_source(config: ReleaseConfig, tested_commit: Any) -> dict[s
             on_disk = None
         if on_disk != approved[name]:
             report["drift"].append(f"{name} on disk differs from the approved source {commit}")
-    try:
-        _git_bytes("merge-base", "--is-ancestor", str(tested_commit), commit)
-    except subprocess.CalledProcessError:
+    proof, errors = verify_evidence_relationship(
+        UAT_SOURCE_ROOT, tested_source, allow_worktree_evidence=True, evidence_head=commit
+    )
+    if changed := _uat_product_paths(proof.get("intervening_touched_paths", [])):
         report["drift"].append(
-            f"uat tested commit {tested_commit} is not part of the approved source {commit}"
+            f"uat tested source is stale: the approved source {commit} holds later product "
+            f"changes: {changed}"
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        report["unverified"].append(f"cannot place the uat tested commit: {type(exc).__name__}")
+    for error in errors:
+        if "cannot be resolved" in error:
+            report["unverified"].append(f"cannot place the uat tested source: {error}")
+        elif not error.startswith("intervening commits touch"):
+            report["drift"].append(
+                f"uat tested source is not part of the approved source {commit}: {error}"
+            )
     return report
 
 
@@ -3515,7 +3661,11 @@ def _read_governed_object(uri: str) -> bytes:
 
 
 def check_governed_uat_object(live: dict[str, Any]) -> dict[str, list[str]]:
-    """Read the registered object and prove its digest is the one registered with it."""
+    """Read the registered object and prove it is the artifact registered with it.
+
+    The seal embedded in the object, the digest of its content and the registered
+    digest must all be the same: ``--phase uat`` would refuse a broken seal too.
+    """
 
     report: dict[str, list[str]] = {"unverified": [], "drift": []}
     match = UAT_GOVERNED_OBJECT_RE.fullmatch(_uat_evidence_ref(live))
@@ -3530,14 +3680,32 @@ def check_governed_uat_object(live: dict[str, Any]) -> dict[str, list[str]]:
         )
         return report
     try:
-        actual = normalized_hash(decode_strict_json_bytes(raw), "normalized_artifact_sha256")
+        artifact = decode_strict_json_bytes(raw)
+        actual = normalized_hash(artifact, "normalized_artifact_sha256")
+        seal = artifact.get("normalized_artifact_sha256")
     except (AttributeError, TypeError, ValueError, RecursionError):
-        actual = None
+        actual = seal = None
+    if actual == digest and seal != digest:
+        report["drift"].append(
+            f"governed UAT object {uri} carries seal {seal!r}, not its own sha256:{digest}"
+        )
     if actual != digest:
         report["drift"].append(
             f"governed UAT object {uri} does not hold the registered artifact sha256:{digest}"
         )
     return report
+
+
+def _uat_product_paths(paths: list[str]) -> list[str]:
+    """Changed paths that are neither E2E evidence nor a governed release record."""
+
+    return [
+        path
+        for path in paths
+        if path not in EVIDENCE_COMMIT_ALLOWLIST
+        and path not in UAT_RELEASE_RECORD_PATHS
+        and not path.startswith(UAT_RELEASE_RECORD_PREFIX)
+    ]
 
 
 def _uat_source_errors(source: Any) -> tuple[dict[str, Any], list[str]]:
@@ -3558,13 +3726,7 @@ def _uat_source_errors(source: Any) -> tuple[dict[str, Any], list[str]]:
             ("intervening commits touch non-evidence", "working tree contains non-evidence")
         )
     ]
-    disallowed_intervening = [
-        path
-        for path in proof.get("intervening_touched_paths", [])
-        if path not in EVIDENCE_COMMIT_ALLOWLIST
-        and path not in UAT_RELEASE_RECORD_PATHS
-        and not path.startswith(UAT_RELEASE_RECORD_PREFIX)
-    ]
+    disallowed_intervening = _uat_product_paths(proof.get("intervening_touched_paths", []))
     if disallowed_intervening:
         remaining.append(
             f"UAT source is stale, intervening_touched_paths holds product changes: "
@@ -3601,13 +3763,17 @@ def _end_time(started: datetime | None, duration_ms: Any) -> datetime | None:
         return None
 
 
+# Name, start, end and the precision that end was recorded with.
+_Window = tuple[str, datetime, datetime, timedelta]
+
+
 def _uat_windows(
     started_at: Any, ended_at: Any, stats: Any
-) -> tuple[list[tuple[str, datetime, datetime]], list[str]]:
+) -> tuple[list[_Window], list[str]]:
     """Runner and reporter windows, for the raw artifact and the cached receipt alike."""
 
     errors: list[str] = []
-    windows: list[tuple[str, datetime, datetime]] = []
+    windows: list[_Window] = []
     started, ended = _strict_utc_timestamp(started_at), _strict_utc_timestamp(ended_at)
     if started is None or ended is None or ended < started:
         errors.append(
@@ -3616,7 +3782,7 @@ def _uat_windows(
     elif ended > datetime.now(UTC):
         errors.append(f"runner ended_at is in the future: {ended_at!r}")
     else:
-        windows.append(("recorded runner", started, ended))
+        windows.append(("recorded runner", started, ended, UAT_RUNNER_PRECISION))
     stats = stats if isinstance(stats, dict) else {}
     stats_start = _strict_utc_timestamp(stats.get("startTime"))
     stats_end = _end_time(stats_start, stats.get("duration"))
@@ -3627,17 +3793,17 @@ def _uat_windows(
     else:
         if windows and not _within(windows[0], stats_start, stats_end):
             errors.append("Playwright stats window falls outside the recorded runner window")
-        windows.append(("reporter stats", stats_start, stats_end))
+        windows.append(("reporter stats", stats_start, stats_end, UAT_REPORTER_PRECISION))
     return windows, errors
 
 
-def _within(window: tuple[str, datetime, datetime], started: datetime, ended: datetime) -> bool:
+def _within(window: _Window, started: datetime, ended: datetime) -> bool:
     # Subtract instead of adding, so a window at the calendar's end cannot overflow.
-    return started >= window[1] and ended - window[2] <= UAT_RUNNER_PRECISION
+    return started >= window[1] and ended - window[2] <= window[3]
 
 
 def _uat_failure_reasons(
-    results: list[Any], windows: list[tuple[str, datetime, datetime]]
+    results: list[Any], windows: list[_Window]
 ) -> list[list[str]]:
     """Reasons each result is not one passing run, in the order of ``results``.
 
@@ -3698,18 +3864,6 @@ def _uat_failure_reasons(
     return [list(dict.fromkeys(row)) for row in reasons]
 
 
-def _uat_counts(results: list[dict[str, Any]]) -> dict[str, int]:
-    counts = _counts_from_results(results)
-    counts["total_specs"] = len(
-        {
-            r["test_id"].split("::", 1)[0]
-            for r in results
-            if isinstance(r, dict) and isinstance(r.get("test_id"), str) and "::" in r["test_id"]
-        }
-    )
-    return counts
-
-
 def _uat_receipt(
     *,
     started: str,
@@ -3740,10 +3894,11 @@ def _uat_receipt(
     listed = [case for case in required_cases if case in listed_ids]
     executed = [case for case in listed if case in info["executed"] and case in result_ids]
     passed = [case for case in executed if case not in failed_ids]
-    counts = counts or _uat_counts(results)
+    counts = counts or _counts_from_results(results, include_specs=True)
     # A reported pass that this check refused is not counted as one.
-    target_counts = _uat_counts(
-        [r for r in target if r["test_id"] not in failed_ids or r["status"] != "passed"]
+    target_counts = _counts_from_results(
+        [r for r in target if r["test_id"] not in failed_ids or r["status"] != "passed"],
+        include_specs=True,
     )
     return {
         "drill": "uat",
@@ -3778,6 +3933,72 @@ def _uat_receipt(
     }
 
 
+def _uat_completion_errors(evidence: dict[str, Any]) -> list[str]:
+    """Check the kept end of the product runner, for a new and a cached receipt alike."""
+
+    kept = evidence.get("runner_receipt")
+    if not isinstance(kept, dict):
+        return ["runner_receipt is missing: the product runner is not known to have finished"]
+    errors = [
+        f"runner_receipt.{key} is not a file digest"
+        for key in ("receipt_sha256", "playwright_sha256", "pytest_sha256")
+        if not isinstance(kept.get(key), str) or not _SHA256_RE.fullmatch(kept[key])
+    ]
+    return errors + validate_runner_completion(
+        kept,
+        {
+            "playwright": {
+                "run": {key: evidence.get(key) for key in ("started_at", "ended_at")},
+                "native_verification": evidence.get("native_verification"),
+            },
+            "pytest": {"run": kept.get("pytest_run")},
+        },
+    )
+
+
+def _read_runner_receipt(
+    report_path: Path, artifact: dict[str, Any], file_sha256: str
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Reconcile the browser artifact with the receipt its runner wrote last.
+
+    ``run_product_e2e.sh`` writes the three files of one packet into one directory.
+    """
+
+    names = {key: Path(path).name for key, path in (("receipt", RECEIPT_PATH), ("pytest", RAW_PYTEST_PATH))}
+    files: dict[str, Any] = {}
+    digests = {"playwright": file_sha256}
+    for key, name in names.items():
+        try:
+            raw = report_path.with_name(name).read_bytes()
+            files[key] = decode_strict_json_bytes(raw)
+        except (OSError, ValueError, RecursionError) as exc:
+            return None, [
+                f"product runner completion is unknown: {name} beside the report cannot be read: "
+                f"{type(exc).__name__}: {exc}"
+            ]
+        if not isinstance(files[key], dict):
+            return None, [f"product runner completion is unknown: {name} is not a JSON object"]
+        digests[key] = sha256_bytes(raw)
+    receipt, pytest_artifact = files["receipt"], files["pytest"]
+    run = pytest_artifact.get("run")
+    kept = {
+        **{f"{key}_sha256": value for key, value in digests.items()},
+        "generated_at": receipt.get("generated_at"),
+        "runner_completion": receipt.get("runner_completion"),
+        "pytest_run": {
+            key: run.get(key) if isinstance(run, dict) else None for key in ("started_at", "ended_at")
+        },
+    }
+    return kept, [
+        *validate_raw_artifact(pytest_artifact, "pytest"),
+        *validate_aggregate_receipt(receipt),
+        *reconcile_receipt(receipt, {"playwright": artifact, "pytest": pytest_artifact}, digests),
+        *validate_evidence_proof_at_generation(
+            UAT_SOURCE_ROOT, artifact.get("source"), receipt.get("evidence_proof_at_generation")
+        ),
+    ]
+
+
 def run_uat(
     workdir: Path,
     *,
@@ -3787,8 +4008,10 @@ def run_uat(
     """Evaluate the sealed Playwright artifact of the role-based operator UAT.
 
     ``report_path`` is the artifact written by ``record_playwright_results.py``
-    (``run_product_e2e.sh`` does this). A bare reporter JSON is still parsed for
-    diagnostics but never passes: it carries no process exit or source identity.
+    (``run_product_e2e.sh`` does this). A product run also needs the pytest
+    artifact and the receipt its runner wrote last, in the same directory. A bare
+    reporter JSON is still parsed for diagnostics but never passes: it carries no
+    process exit or source identity.
     """
 
     started = _now()
@@ -3807,25 +4030,28 @@ def run_uat(
         _load_expected_uat_cases(spec)
     except ValueError as exc:
         return fail(str(exc))
-    if report_path is None or not Path(report_path).is_file():
-        return fail(
-            "no Playwright artifact supplied; run delivery_toolchain/e2e/run_product_e2e.sh "
-            f"and pass --uat-report {RAW_PLAYWRIGHT_PATH}"
-        )
+    how = f"run delivery_toolchain/e2e/run_product_e2e.sh and pass --uat-report {RAW_PLAYWRIGHT_PATH}"
+    if report_path is None:
+        return fail(f"no Playwright artifact supplied; {how}")
     try:
-        artifact = decode_strict_json_bytes(Path(report_path).read_bytes())
-    except (OSError, ValueError, RecursionError) as exc:
+        raw = Path(report_path).read_bytes()
+        artifact = decode_strict_json_bytes(raw)
+    except OSError as exc:
+        return fail(f"Playwright artifact cannot be read ({type(exc).__name__}); {how}")
+    except (ValueError, RecursionError) as exc:
         return fail(f"malformed Playwright artifact: {exc}")
     if not isinstance(artifact, dict):
         return fail("malformed Playwright artifact: expected a JSON object")
     try:
-        return _evaluate_uat_artifact(artifact, started=started, report_path=report_path)
+        return _evaluate_uat_artifact(
+            artifact, sha256_bytes(raw), started=started, report_path=Path(report_path)
+        )
     except (TypeError, ValueError, AttributeError, KeyError, OverflowError, RecursionError) as exc:
         return fail(f"malformed Playwright artifact: {type(exc).__name__}: {exc}")
 
 
 def _evaluate_uat_artifact(
-    artifact: dict[str, Any], *, started: str, report_path: Path | None
+    artifact: dict[str, Any], file_sha256: str, *, started: str, report_path: Path
 ) -> dict[str, Any]:
     sealed = "payload" in artifact
     payload = artifact["payload"] if sealed else artifact
@@ -3886,6 +4112,13 @@ def _evaluate_uat_artifact(
     )
     suite_info = _inspect_uat_suites(payload, root_dir)
     errors.extend([*config_errors, *suite_info["errors"]])
+    if sealed and mode != UAT_MODE_STANDALONE:
+        evidence["runner_receipt"], receipt_errors = _read_runner_receipt(
+            report_path, artifact, file_sha256
+        )
+        errors.extend(receipt_errors)
+        if evidence["runner_receipt"] is not None:
+            errors.extend(_uat_completion_errors(evidence))
 
     case_reasons: dict[str, list[str]] = suite_info["reasons"]
     non_passing: list[dict[str, Any]] = []
@@ -3996,7 +4229,12 @@ def validate_uat_drill_result(uat_result: Any) -> tuple[bool, list[str]]:
             errors.append(f"evidence.{key} is invalid")
     if not _is_strict_int(evidence.get("exit_code")) or evidence["exit_code"] != 0:
         errors.append("evidence.exit_code must be 0")
+    command = _split_command(evidence.get("command"))
+    if command[:3] != ["npx", "playwright", "test"] or _inspect_uat_selection(command[3:]) != (mode, []):
+        errors.append(f"evidence.command is not the {mode} UAT command: {evidence.get('command')!r}")
     errors.extend(f"evidence {error}" for error in _uat_native_errors(evidence))
+    if mode == UAT_MODE_PRODUCT:
+        errors.extend(f"evidence {error}" for error in _uat_completion_errors(evidence))
     windows, window_errors = _uat_windows(
         evidence.get("started_at"), evidence.get("ended_at"), uat_result.get("stats")
     )
@@ -4048,7 +4286,7 @@ def _uat_evidence_ref(live: dict[str, Any]) -> str:
 
 
 def uat_authorization_errors(uat_result: Any, live: dict[str, Any]) -> list[str]:
-    """Reasons a structurally valid UAT run is not the registered live run.
+    """Reasons a UAT run that has already been validated is not the registered live run.
 
     The harness cannot tell a governed staging run from an isolated one by
     looking at the report, so the human-recorded register must name its digest.
@@ -4064,7 +4302,6 @@ def uat_authorization_errors(uat_result: Any, live: dict[str, Any]) -> list[str]
         )
     evidence = uat.get("evidence")
     evidence = evidence if isinstance(evidence, dict) else {}
-    errors.extend(f"uat evidence {error}" for error in _uat_native_errors(evidence))
     digest = evidence.get("artifact_sha256")
     ref = _uat_evidence_ref(live)
     match = UAT_GOVERNED_OBJECT_RE.fullmatch(ref)
