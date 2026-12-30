@@ -136,6 +136,7 @@ from dispatch_policy import (
     dispatch_reason_role,
     is_execution_dispatch_reason,
     normalized_status_set,
+    own_slot_ids,
     provider_dispatch_group_id,
     ready_dispatch_settings,
     queued_target_block_reason,
@@ -1863,21 +1864,8 @@ def logical_worker_slot_ids(config: dict[str, Any], agent_id: str | None) -> lis
     if not normalized:
         return []
     agents = config.get("agents", {}) or {}
-    logical_agent = agents.get(normalized) or {}
-    slot_ids: list[str] = []
-    seen: set[str] = set()
-    for raw_slot in logical_agent.get("worker_slots", []) or []:
-        slot_id = normalize_agent_id(str(raw_slot or ""))
-        if slot_id and slot_id in agents and slot_id not in seen:
-            seen.add(slot_id)
-            slot_ids.append(slot_id)
-    for slot_id, slot_agent in agents.items():
-        if normalize_agent_id(str((slot_agent or {}).get("dispatch_slot_for") or "")) != normalized:
-            continue
-        normalized_slot = normalize_agent_id(slot_id)
-        if normalized_slot and normalized_slot not in seen:
-            seen.add(normalized_slot)
-            slot_ids.append(normalized_slot)
+    slot_ids = own_slot_ids(config, normalized)
+    seen = set(slot_ids)
     account_pool = agent_account_pool_id(config, normalized)
     if account_pool:
         for slot_id, slot_agent in agents.items():
@@ -4087,7 +4075,7 @@ def _recoverable_mismatched_management_waiting_for(
         return None
     try:
         raw_lines = read_jsonl_lines(log_path)
-    except (OSError, UnicodeDecodeError):
+    except (OSError, ValueError):
         return None
     task_entries: list[dict[str, Any]] = []
     for raw_line in raw_lines:
@@ -6154,7 +6142,27 @@ def worktree_block_still_matches_dispatch(
 
 
 def build_dispatch_event(task: dict[str, Any], target_agent: str, reason: str, task_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    return dispatch_ops.build_dispatch_event(task, target_agent, reason, task_map)
+    return bind_event_to_card(dispatch_ops.build_dispatch_event(task, target_agent, reason, task_map), task)
+
+
+def _event_describes_its_card(event: dict[str, Any]) -> bool:
+    described = event.get("task") or {}
+    return "id" not in described or described["id"] == event.get("task_id")
+
+
+def bind_event_to_card(event: dict[str, Any], task: dict[str, Any] | None) -> dict[str, Any]:
+    """The event with the id and the candidate of the card it is for.
+
+    `dispatch_engine` describes a card by its trimmed id, which can be that of
+    another card, and then has the candidate of that one.
+    """
+    if _event_describes_its_card(event):
+        return event
+    described = event["task"]
+    if not task or task.get("id") != event.get("task_id"):
+        raise ValueError(f"the wake-up describes {described['id']!r}, and no card has the id {event.get('task_id')!r}")
+    snapshot = task_progress_snapshot(task)
+    return {**event, "task": {**described, "id": snapshot["id"], "head": snapshot["head"]}}
 
 
 def requeue_task_for_ci_repair(
@@ -6186,6 +6194,8 @@ def requeue_task_for_ci_repair(
 
 def queue_dispatch_event_safely(config: dict[str, Any], event: dict[str, Any]) -> bool:
     try:
+        if not _event_describes_its_card(event):
+            event = bind_event_to_card(event, task_index_from_status(config, load_status(config)).get(event.get("task_id")))
         return bool(queue_delivery_event(config, event))
     except Exception as exc:
         message = f"Dispatch event failed closed: {type(exc).__name__}: {exc}"

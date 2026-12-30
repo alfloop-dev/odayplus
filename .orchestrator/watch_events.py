@@ -472,7 +472,7 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
         "target_files": task.get("artifacts") or [],
         "metadata": {
             "handoff": event.get("handoff"),
-            "task": {**task, **({"id": event.get("task_id")} if "id" in task else {})},  # As the board writes it.
+            "task": task,
         },
     }
     queue_payload = enqueue_event(config, queue_payload)

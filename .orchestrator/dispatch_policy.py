@@ -725,6 +725,28 @@ def agent_provider_id(config: dict[str, Any], agent_id: str | None) -> str:
     return normalize_agent_id(str(agent.get("provider") or normalized))
 
 
+def own_slot_ids(config: dict[str, Any], agent_id: str) -> list[str]:
+    """The slots that the agent's record lists, then those that name the agent."""
+    agents = config.get("agents", {}) or {}
+    listed = [normalize_agent_id(str(slot or "")) for slot in (agents.get(agent_id) or {}).get("worker_slots", []) or []]
+    naming = [
+        normalize_agent_id(slot_id) for slot_id, slot in agents.items()
+        if normalize_agent_id(str((slot or {}).get("dispatch_slot_for") or "")) == agent_id]
+    return [slot_id for slot_id in dict.fromkeys([*(slot for slot in listed if slot in agents), *naming]) if slot_id]
+
+
+def _own_account(config: dict[str, Any], agent: dict[str, Any], agent_id: str) -> tuple[str, bool]:
+    """The account pool of one record, and whether it or its provider declares it."""
+    explicit = agent.get("account_pool") or agent.get("quota_group")
+    if explicit:
+        return normalize_agent_id(str(explicit)), True
+    # As the record spells it: the request looks up that provider first, and another can share its normalized id.
+    provider = str(agent.get("provider") or agent_id)
+    entry = provider_config(config, provider)
+    declared = any(entry.get(key) for key in ("quota_group", "dispatch_group", "account_group"))
+    return provider_dispatch_group_id(config, provider), declared
+
+
 def agent_quota_group_id(config: dict[str, Any], agent_id: str | None) -> str:
     """Return the real account pool for an execution identity.
 
@@ -740,16 +762,24 @@ def agent_quota_group_id(config: dict[str, Any], agent_id: str | None) -> str:
     """
     normalized = normalize_agent_id(agent_id or "")
     agent = (config.get("agents", {}) or {}).get(normalized, {}) or {}
-    explicit_pool = agent.get("account_pool") or agent.get("quota_group")
-    if explicit_pool:
-        return normalize_agent_id(str(explicit_pool))
-    provider_id = agent_provider_id(config, agent_id)
-    return provider_dispatch_group_id(config, provider_id or agent_id)
+    pool, declared = _own_account(config, agent, normalized)
+    if not declared and normalized:
+        # Its runs are billed to the account of its slots, so that is its account if they agree on one.
+        agents = config.get("agents", {}) or {}
+        slots = {_own_account(config, agents.get(slot_id) or {}, slot_id)[0] for slot_id in own_slot_ids(config, normalized)}
+        if len(slots) == 1:
+            return slots.pop()
+    return pool
 
 
 def agent_account_pool_id(config: dict[str, Any], agent_id: str | None) -> str:
     """Semantic alias used for independence checks and dashboard reporting."""
     return agent_quota_group_id(config, agent_id)
+
+
+# What `queue_delivery_event` always writes beside the target, and how the keys of the other producers begin.
+QUEUED_WAKE_UP_FIELDS = ("created_at", "metadata", "target_files")
+OTHER_PRODUCER_KEY_PREFIXES = ("github-resume:", "coordination:", "discussion:")
 
 
 def launch_identity(config: dict[str, Any], agent_id: str) -> dict[str, str]:
@@ -768,10 +798,9 @@ def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) ->
 
     The board keeps only the name, so a name that moved to another agent, account
     pool or provider leaves the card, and with it every board check, unchanged.
-    A wake-up of the native queue, which every release writes with the handoff it
-    is about, has to say all of what it was queued for: without that it proves
-    nothing, and the next dispatch pass queues another one. Nobody repeats the
-    wake-ups of other producers, so those answer for what they do say.
+    A wake-up of the native queue has to say all of what it was queued for:
+    without that it proves nothing, and the next pass queues another one. Nobody
+    repeats the wake-ups of other producers, so those answer for what they do say.
     """
     agent_id = normalize_agent_id(str(event.get("target_agent") or ""))
     agent = (config.get("agents", {}) or {}).get(agent_id)
@@ -785,7 +814,11 @@ def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) ->
         current_id, problem = resolve_policy_actor_id(config, shown)
         if problem or current_id != agent_id:
             return f"{shown or '(no name)'} no longer names agent {agent_id} ({problem or f'now {current_id}'})."
-    native = "event_id" in event and "handoff" in metadata  # Not the envelope that a run's own retry is checked with.
+    # Not the envelope that a run's own retry is checked with, which has no id.
+    native = "event_id" in event and (
+        "handoff" in metadata
+        or bool(event.get("event_key")) and any(field in event for field in QUEUED_WAKE_UP_FIELDS)
+        and not str(event["event_key"]).startswith(OTHER_PRODUCER_KEY_PREFIXES))
     for field, current in launch_identity(config, agent_id).items():
         if field not in event and not native:
             continue
@@ -807,12 +840,7 @@ def slot_block_reason(config: dict[str, Any], agent_id: str, slot_id: str) -> st
     wanted, found = launch_identity(config, agent_id), launch_identity(config, slot_id)
     if found["logical_agent_id"] != slot_id:
         return f"the record of {slot_id} would run as {found['logical_agent_id'] or '(none)'}."
-    # An agent that has no account of its own, by its record or its provider, uses that of its slot.
-    records = (config.get("agents", {}) or {}).get(agent_id) or {}, slot
-    provider = provider_config(config, agent_provider_id(config, agent_id))
-    pooled = any(record.get("account_pool") or record.get("quota_group") for record in (*records, provider)) or (
-        provider.get("dispatch_group") or provider.get("account_group"))
-    for field in ("account_pool", "adapter") if pooled else ("adapter",):
+    for field in ("account_pool", "adapter"):
         if wanted[field] != found[field]:
             return f"slot {slot_id} has the {field} {found[field] or '(none)'}, and {agent_id} has {wanted[field] or '(none)'}."
     # A provider that declares no delivery mode is run by the slot's own adapter.
@@ -884,9 +912,9 @@ def _literal_policy_ids(values: Any) -> list[str] | None:
 
 
 def _task_policy_id(task: dict[str, Any] | None) -> str:
-    """The id a task-scoped rule is asked about, or empty when there is none."""
+    """The id a task-scoped rule is asked about, as the board writes it, or empty when there is none."""
     value = task.get("id") if isinstance(task, dict) else None
-    return value.strip() if isinstance(value, str) else ""
+    return value if isinstance(value, str) and value.strip() else ""
 
 
 def _policy_agent_id_is_logical(config: dict[str, Any], agent_id: str) -> bool:

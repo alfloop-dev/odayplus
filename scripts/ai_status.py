@@ -2122,6 +2122,7 @@ class _RolesSeen(NamedTuple):
     logged: _LogPosition | None  # Where the activity log holds it, if it was appended there.
     roles: dict[str, str | None]
     saved: bool = False  # The board itself has this record.
+    until: bool = False  # Held up to then; a change at the same time came after it.
 
 
 def _legacy_blocker_role_change(
@@ -2147,6 +2148,11 @@ def _legacy_blocker_role_change(
     of an earlier release has no event and does not say what it replaced. Then
     the board has to hold the last change before the blocker, made after
     everything that was archived at `archived_at`.
+
+    Earlier releases left no event, but the scheduler's write that moved a role
+    also added a handoff to whoever got it. That orders the change like an event
+    does, also when it is newer than the last event on the board. Each role is
+    judged by its own last change.
     """
     task_id = str(task.get("id") or "")
     changed = "task assignment or roles changed after the original blocker record"
@@ -2288,26 +2294,41 @@ def _legacy_blocker_role_change(
         message = handoff.get("message")
         if handoff.get("assignment_event") is not None or not isinstance(message, str):
             continue
-        sent_iv = _parse_utc_time_interval(handoff.get("created_at"))
-        if (sent_iv is None or not sent_iv.strictly_before(created_iv)) and (
-            _recorded_role_transfer(task, handoff, entries)
-            or _role_transfer_named_by(
-                message, canonical_agent_name(handoff.get("from")), canonical_agent_name(handoff.get("to"))
-            )
-        ):
+        recorded = _recorded_role_transfer(task, handoff, entries)
+        role = recorded or _role_transfer_named_by(
+            message, canonical_agent_name(handoff.get("from")), canonical_agent_name(handoff.get("to"))
+        )
+        if not role:
+            continue
+        sent_iv, settled_iv = (_parse_utc_time_interval(handoff.get(field)) for field in ("created_at", "resolved_at"))
+        if sent_iv is None or not sent_iv.strictly_before(created_iv):
             return unproven
+        moved = {role: active_agent_name(handoff.get("to")) or None}
+        if handoff.get("status") == "done" and settled_iv is not None and settled_iv.strictly_before(created_iv):
+            # That release sends a repeated transfer in the same record without a new `created_at`.
+            if not isinstance(handoff.get("superseded_by_assignment"), dict):
+                seen.append(_RolesSeen(settled_iv, None, moved, bool(recorded), until=True))
+        elif moved[role] != current[role]:
+            return outdated  # Still to be settled at the blocker, so the role had not moved on.
+        seen.append(_RolesSeen(sent_iv, None, moved, bool(recorded)))
     if not _assignment_note_is_accounted_for(task, handoffs, entries, created_iv):
         return unproven
 
-    last = max(seen, key=lambda item: (item.at.start, item.at.end, item.logged or (-1, -1)), default=None)
-    if last and any(name is not None and name != current[role] for role, name in last.roles.items()):
-        return "task roles no longer match the assignment active at the original blocker record"
-    if reassigned and not (
-        last and last.saved
-        and all(item.roles == last.roles or last.at.strictly_after(item.at) for item in seen)
-        and (archived_at is None or last.at.start > archived_at + _FILE_CLOCK_TOLERANCE)
-    ):
-        return changed
+    last_of: dict[str, _RolesSeen] = {}
+    for role, name in current.items():
+        known = [item for item in seen if item.roles.get(role) is not None]
+        last = max(
+            known, key=lambda item: (item.at.start, not item.until, item.at.end, item.logged or (-1, -1)), default=None)
+        if last is not None:
+            last_of[role] = last
+            if last.roles[role] != name:
+                return "task roles no longer match the assignment active at the original blocker record"
+        if reassigned and not (
+            last and last.saved
+            and all(item.roles[role] == name or last.at.strictly_after(item.at) for item in known)
+            and (archived_at is None or last.at.start > archived_at + _FILE_CLOCK_TOLERANCE)
+        ):
+            return changed
     for handoff in handoffs:
         # A handoff that an `assign` settled says who had its role until then and who got it instead.
         superseded = handoff.get("superseded_by_assignment")
@@ -2317,6 +2338,7 @@ def _legacy_blocker_role_change(
         held = [] if settled_iv is not None and settled_iv.strictly_before(created_iv) else [(sent_iv, handoff.get("to"))]
         if settled_iv is None or not settled_iv.strictly_after(created_iv):
             held.append((settled_iv, superseded.get("replaced_by")))
+        last = last_of.get(superseded["role"])
         if any(
             active_agent_name(name) != current[superseded["role"]]
             and not (since is not None and last is not None and last.at.strictly_after(since))
@@ -3703,8 +3725,8 @@ def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
             )
         return []
     try:
-        raw_lines = orchestrator_common.read_jsonl_lines(LOG_FILE)
-    except (OSError, UnicodeDecodeError) as exc:
+        raw_lines = orchestrator_common.read_jsonl_lines(LOG_FILE, strict=strict)
+    except (OSError, ValueError) as exc:
         if strict:
             raise ValueError(f"canonical activity log is unreadable: {exc}") from exc
         raise
@@ -9913,7 +9935,7 @@ def _validate_assign_optional_pin_removal(
         )
     try:
         eq_lines = orchestrator_common.read_jsonl_lines(event_queue_path)
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise SystemExit(
             f"Cannot clear frozen_evidence_base_sha on {task_id}: "
             f"event queue is unreadable: {exc}"
