@@ -1362,6 +1362,16 @@ def _expected_gate_contract() -> dict[str, Any]:
     }
 
 
+@functools.lru_cache(maxsize=1)
+def _direct_contract_output() -> str:
+    """Contract text of a plain direct launch, checked against the gate; other launches match it."""
+    direct = _run_node_capture(["--print-contract"])
+    assert direct.returncode == 0, direct.stderr
+    assert direct.stderr == ""
+    assert json.loads(direct.stdout) == _expected_gate_contract()
+    return direct.stdout
+
+
 def _assert_cli_launch_pair(
     command: str | list[str],
     links: dict[str, str],
@@ -1370,7 +1380,6 @@ def _assert_cli_launch_pair(
     record_property: pytest.RecordProperty,
     *,
     env_extra: dict[str, str] | None = None,
-    expected_stdout: str | None = None,
 ) -> None:
     caps = _node_capabilities()
     if required_capability is not None and not caps[required_capability]:
@@ -1399,9 +1408,7 @@ def _assert_cli_launch_pair(
     printed = _run_launch(command, links, cwd, "--print-contract", env_extra=env_extra)
     assert printed.returncode == 0, printed.stderr
     assert printed.stderr == ""
-    if expected_stdout is not None:
-        assert printed.stdout == expected_stdout
-    assert json.loads(printed.stdout) == _expected_gate_contract()
+    assert printed.stdout == _direct_contract_output()
 
 
 def _assert_import_resumes(
@@ -1697,11 +1704,6 @@ def test_round6_paired_cli_modes(
     record_property: pytest.RecordProperty,
 ) -> None:
     """Paired CLI cases must exit 2 (missing args) and print the exact gate contract."""
-    direct = _run_node_capture(["--print-contract"])
-    assert direct.returncode == 0, direct.stderr
-    assert direct.stderr == ""
-    assert json.loads(direct.stdout) == _expected_gate_contract()
-
     expanded_env = (
         {k: v.format(**round6_dirs) for k, v in env_extra.items()} if env_extra else None
     )
@@ -1712,14 +1714,11 @@ def test_round6_paired_cli_modes(
         required_capability,
         record_property,
         env_extra=expanded_env,
-        expected_stdout=direct.stdout,
     )
 
 
 def test_round6_preload_timing_push_after_import(round6_dirs: dict[str, Any]) -> None:
     """Args appended by preload after awaiting import(link) are visible when CLI main runs."""
-    direct = _run_node_capture(["--print-contract"])
-    assert direct.returncode == 0, direct.stderr
     printed = _run_launch(
         ["--import=./preload-push-after-import.mjs", "./link.mjs"],
         round6_dirs,
@@ -1727,8 +1726,7 @@ def test_round6_preload_timing_push_after_import(round6_dirs: dict[str, Any]) ->
     )
     assert printed.returncode == 0, printed.stderr
     assert printed.stderr == ""
-    assert printed.stdout == direct.stdout
-    assert json.loads(printed.stdout) == _expected_gate_contract()
+    assert printed.stdout == _direct_contract_output()
 
 
 @pytest.mark.parametrize(
@@ -1824,6 +1822,9 @@ def round7_dir(tmp_path: Path) -> dict[str, Any]:
         "lookup-import-preload.cjs": (
             f"require.resolve({json.dumps(str(tmp_path / 'unloaded.cjs'))});\nimport({imported});\n"
         ),
+        # The first timer never ends; the second ends after the delay a guess might wait for.
+        "interval-preload.cjs": f"import({imported});\nsetInterval(() => {{}}, 1000);\n",
+        "timeout-preload.cjs": f"import({imported});\nsetTimeout(() => {{}}, 1900);\n",
         "delay.mjs": (
             f"await import({imported});\n"
             "await new Promise((resolve) => setTimeout(resolve, 1800));\n"
@@ -1870,15 +1871,12 @@ def test_round7_cli_modes(
     round7_dir: dict[str, Any], command: str, record_property: pytest.RecordProperty
 ) -> None:
     """The entry is recognised without stack traces, loader hooks or an untouched argv."""
-    direct = _run_node_capture(["--print-contract"])
-    assert direct.returncode == 0, direct.stderr
     _assert_cli_launch_pair(
         command,
         round7_dir,
         round7_dir["dir"],
         None,
         record_property,
-        expected_stdout=direct.stdout,
     )
 
 
@@ -1953,15 +1951,12 @@ def test_preload_cross_starts_cli(
     record_property: pytest.RecordProperty,
 ) -> None:
     """Preload lookups and rewritten argv together never hide a real CLI start."""
-    direct = _run_node_capture(["--print-contract"])
-    assert direct.returncode == 0, direct.stderr
     _assert_cli_launch_pair(
         " ".join(filter(None, [require_preload, import_preload, entry])),
         round7_dir,
         round7_dir["dir"],
         None,
         record_property,
-        expected_stdout=direct.stdout,
     )
 
 
@@ -1988,86 +1983,121 @@ def test_preload_cross_import_resumes_caller(
 
 @pytest.mark.parametrize("entry", ["{script}", "./link.mjs"], ids=["direct", "link"])
 @pytest.mark.parametrize(
-    "options",
+    "command",
     [
-        pytest.param(["--require", "./clear-options.cjs", "--import", "./unloaded.cjs"], id="import-sep"),
-        pytest.param(["--require=./clear-options.cjs", "--import=./unloaded.cjs"], id="import-eq"),
-        pytest.param(["--require", "./clear-options.cjs", "--title", "./unloaded.cjs"], id="title-sep"),
-        pytest.param(["--require=./clear-options.cjs", "--title=./unloaded.cjs"], id="title-eq"),
+        # The value of a separated option, or an argument of the script, is a file Node looked up.
+        pytest.param("--require ./clear-options.cjs --import ./unloaded.cjs ENTRY", id="import-sep"),
+        pytest.param("--require=./clear-options.cjs --import=./unloaded.cjs ENTRY", id="import-eq"),
+        pytest.param("--require ./clear-options.cjs --title ./unloaded.cjs ENTRY", id="title-sep"),
+        pytest.param("--require=./clear-options.cjs --title=./unloaded.cjs ENTRY", id="title-eq"),
+        pytest.param(
+            "--require=./lookup-import-preload.cjs --expose-gc ENTRY --environment ./unloaded.cjs",
+            id="valueless-flag-and-looked-up-argument",
+        ),
+        # Something a preload started keeps the event loop busy.
+        pytest.param("--require=./interval-preload.cjs ENTRY", id="require-interval"),
+        pytest.param("--require=./timeout-preload.cjs ENTRY", id="require-timeout"),
+        pytest.param(
+            "--require=./interval-preload.cjs --import=./timer-preload.mjs"
+            " --import=./set-argv-and-chdir.mjs ENTRY",
+            id="require-and-import-interval-argv-and-cwd-changed",
+        ),
     ],
 )
-def test_v33_group1_cleared_exec_argv_separated_options_start_cli(
+def test_options_and_busy_preloads_start_cli(
     round7_dir: dict[str, Any],
-    options: list[str],
+    command: str,
     entry: str,
     record_property: pytest.RecordProperty,
 ) -> None:
-    """Cleared execArgv with separated or = option values never vetoes a real CLI start."""
-    direct = _run_node_capture(["--print-contract"])
-    assert direct.returncode == 0, direct.stderr
+    """Option values, script arguments and running timers never hide or delay a real CLI start."""
     _assert_cli_launch_pair(
-        [*options, entry],
+        command.replace("ENTRY", entry),
         round7_dir,
         round7_dir["dir"],
         None,
         record_property,
-        expected_stdout=direct.stdout,
     )
 
 
 @pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
 @pytest.mark.parametrize(
-    "options",
+    ("command", "required_capability"),
     [
-        pytest.param(["--require", "./clear-options.cjs", "--title", "./link.mjs"], id="title-sep"),
-        pytest.param(["--require=./clear-options.cjs", "--title=./link.mjs"], id="title-eq"),
+        pytest.param(
+            "--require ./clear-options.cjs --title ./link.mjs ./lookup-caller.mjs", None, id="title-sep"
+        ),
+        pytest.param(
+            "--require=./clear-options.cjs --title=./link.mjs ./lookup-caller.mjs", None, id="title-eq"
+        ),
+        pytest.param(
+            "--require=./loaded.cjs --expose-gc ./lookup-caller.mjs --environment ./link.mjs",
+            None,
+            id="expose-gc-option-names-link",
+        ),
+        pytest.param(
+            "--require=./loaded.cjs --expose-gc ./lookup-caller.mjs ./link.mjs",
+            None,
+            id="expose-gc-argument-names-link",
+        ),
+        pytest.param(
+            "--require=./loaded.cjs --use-strict ./lookup-caller.mjs --environment ./link.mjs",
+            None,
+            id="use-strict-option-names-link",
+        ),
+        pytest.param(
+            "--no-warnings --require=./loaded.cjs ./vm-first.mjs",
+            "vm_main_context_loader",
+            id="require-empty-vm-first",
+        ),
     ],
 )
-def test_v33_group2_title_naming_link_resumes_caller(
+def test_options_and_arguments_naming_link_resume_caller(
     round7_dir: dict[str, Any],
-    options: list[str],
+    command: str,
+    required_capability: str | None,
     args: tuple[str, ...],
     record_property: pytest.RecordProperty,
 ) -> None:
-    """A --title value matching the link never triggers CLI when lookup-caller imports it."""
+    """The link as an option value or argument, or a first VM import, is not a CLI start."""
     _assert_import_resumes(
-        [*options, "./lookup-caller.mjs"],
+        command,
         round7_dir,
         round7_dir["dir"],
         args,
-        None,
+        required_capability,
         record_property,
     )
 
 
+@pytest.mark.parametrize("entry", ["{script}", "./link.mjs"], ids=["direct", "link"])
 @pytest.mark.parametrize(
-    "cmd",
+    "preloads",
     [
-        pytest.param(["--require", "./loaded.cjs", "--import", "./delay.mjs", "./link.mjs"], id="with-require"),
-        pytest.param(["--import", "./delay.mjs", "./link.mjs"], id="without-require"),
+        pytest.param([], id="import-only"),
+        pytest.param(["--require", "./loaded.cjs"], id="require-empty"),
+        pytest.param(["--require=./import-preload.cjs"], id="require-import"),
+        pytest.param(["--require=./interval-preload.cjs"], id="require-interval"),
     ],
 )
-def test_v33_group3_delayed_preload_waits_for_entry(
+def test_unfinished_preload_holds_cli_back(
     round7_dir: dict[str, Any],
-    cmd: list[str],
+    preloads: list[str],
+    entry: str,
     record_property: pytest.RecordProperty,
 ) -> None:
-    """A preload waiting 1800ms before adding --print-contract prints the contract once."""
-    direct = _run_node_capture(["--print-contract"])
-    assert direct.returncode == 0, direct.stderr
+    """The CLI waits 1800ms for the preload that adds --print-contract, then prints it once."""
     record_property("capability_mode", "executed")
-    printed = _run_launch(cmd, round7_dir, round7_dir["dir"])
+    printed = _run_launch(
+        [*preloads, "--import=./delay.mjs", entry], round7_dir, round7_dir["dir"]
+    )
     assert printed.returncode == 0, printed.stderr
     assert printed.stderr == ""
-    assert printed.stdout == direct.stdout
-    assert json.loads(printed.stdout) == _expected_gate_contract()
+    assert printed.stdout == _direct_contract_output()
 
 
-@pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
-def test_round7_import_needs_only_file_reads_under_permission_model(
-    round7_dir: dict[str, Any], args: tuple[str, ...], record_property: pytest.RecordProperty
-) -> None:
-    """With only the caller and script directories readable, a plain import needs no worker."""
+def _permission_options(round7_dir: dict[str, Any]) -> list[str]:
+    """Options that make only the caller and script directories readable on this Node."""
     directories = [f"{round7_dir['dir']}/*", f"{CAPTURE_SCRIPT.parent}/*"]
     # The flag was renamed, and Node before 20.10 or so takes one comma-separated list instead
     # of repeated flags. A caller that does not import the script shows which form works.
@@ -2087,14 +2117,51 @@ def test_round7_import_needs_only_file_reads_under_permission_model(
         if _run_launch([*form, "./control.mjs"], round7_dir, round7_dir["dir"]).returncode == 0
     ]
     assert bool(usable) == _node_capabilities()["permission_model"]
+    return (usable or forms)[0]
+
+
+@pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
+@pytest.mark.parametrize(
+    "launch",
+    [
+        pytest.param(["./caller.mjs"], id="caller"),
+        pytest.param(["--require", "./loaded.cjs", "./lookup-caller.mjs"], id="require-caller"),
+    ],
+)
+def test_round7_import_needs_only_file_reads_under_permission_model(
+    round7_dir: dict[str, Any],
+    launch: list[str],
+    args: tuple[str, ...],
+    record_property: pytest.RecordProperty,
+) -> None:
+    """With only the caller and script directories readable, an import needs no worker or child."""
     _assert_import_resumes(
-        [*(usable or forms)[0], "./caller.mjs"],
+        [*_permission_options(round7_dir), *launch],
         round7_dir,
         round7_dir["dir"],
         args,
         "permission_model",
         record_property,
     )
+
+
+@pytest.mark.parametrize("entry", ["{script}", "./link.mjs"], ids=["direct", "link"])
+def test_permission_model_does_not_silence_cli_after_require_preload(
+    round7_dir: dict[str, Any], entry: str, record_property: pytest.RecordProperty
+) -> None:
+    """Node's option parser cannot be started here; missing arguments must still exit 2."""
+    if not _node_capabilities()["permission_model"]:
+        record_property("capability_mode", "requires_permission_model")
+        return
+    record_property("capability_mode", "executed")
+    missing = _run_launch(
+        [*_permission_options(round7_dir), "--require", "./import-preload.cjs", entry],
+        round7_dir,
+        round7_dir["dir"],
+    )
+    assert missing.returncode == 2, missing.stderr
+    assert missing.stdout == ""
+    assert missing.stderr.startswith("capture_visual_audit: --base-url is required")
 
 
 def test_node_runtime_capability_matrix_reports_executed_vs_unsupported(
