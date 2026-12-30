@@ -612,7 +612,33 @@ def test_model_ready_sql_is_real_causal_and_activates_supported_outcomes() -> No
     assert "origin.feature_cutoff_time - interval '1 day'" in lowered
     assert "day.partition_date >= origin.origin_date - 91" in lowered
     assert "day.partition_date < origin.origin_date - 1" in lowered
-    assert "source_txn.event_time >= origin.feature_cutoff_time" in lowered
+    # Events and both label bounds share one sorted set of instants, so the label
+    # window stays [feature_cutoff_time, label_window_end). Comments are removed
+    # first: only executed SQL can satisfy these checks.
+    heatzone = lowered.split("create or replace view model_ready.heatzone_training_view", 1)[1]
+    heatzone = heatzone.split("comment on view model_ready.heatzone_training_view", 1)[0]
+    heatzone = " ".join(re.sub(r"--[^\n]*", "", heatzone).split())
+    for shared_instants in (
+        "origin.feature_cutoff_time + interval '28 days' as label_window_end",
+        "array_agg(distinct bound.instant order by bound.instant) as instants",
+        "(origin.feature_cutoff_time), (origin.label_window_end) ) as bound (instant)",
+        "width_bucket(source_txn.event_time, bounds.instants) as event_segment",
+        "from transaction_source as source_txn cross join window_bounds as bounds",
+        "width_bucket(origin.feature_cutoff_time, bounds.instants) as label_first_segment",
+        "width_bucket(origin.label_window_end, bounds.instants) as label_end_segment",
+        "from origin_window as origin cross join window_bounds as bounds",
+    ):
+        assert heatzone.count(shared_instants) == 1, shared_instants
+    # Lower bound included by the label's own filter, upper bound excluded by the join.
+    assert (
+        "sum(sales.net_revenue) filter ( where sales.event_segment >= origin.label_first_segment )"
+        " as realized_28d_cell_net_revenue"
+    ) in heatzone
+    assert (
+        "sales.event_segment < origin.label_end_segment group by origin.cell_origin_id"
+    ) in heatzone
+    assert "event_segment > origin.label_first_segment" not in heatzone
+    assert "event_segment <= origin.label_end_segment" not in heatzone
     assert "count(distinct day.partition_date)" in lowered
     assert "identity_available_at < feature_cutoff_time" in lowered
     assert "authority.source_kind = 'orders'" in lowered

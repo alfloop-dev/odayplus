@@ -46,7 +46,7 @@ PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 EPHEMERAL_TEST_PATH = REPO_ROOT / "infra" / "terraform" / "tests" / "test_ephemeral_staging.py"
 EPHEMERAL_TEST_RELPATH = EPHEMERAL_TEST_PATH.relative_to(REPO_ROOT)
 EPHEMERAL_NODE_PREFIX = f"{EPHEMERAL_TEST_RELPATH.as_posix()}::"
-EXPECTED_EPHEMERAL_TEST_COUNT = 25
+EXPECTED_EPHEMERAL_TEST_COUNT = 26
 EXACT_SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 
 
@@ -370,7 +370,7 @@ class StagingIaCChangeScopeClassificationTests(unittest.TestCase):
 
 
 class EphemeralStagingTestCollectionIntegrityTests(unittest.TestCase):
-    EXPECTED_TEST_COUNT = 25
+    EXPECTED_TEST_COUNT = 26
 
     def test_ephemeral_staging_test_file_exists(self) -> None:
         self.assertTrue(
@@ -392,11 +392,11 @@ class EphemeralStagingTestCollectionIntegrityTests(unittest.TestCase):
             if attr.startswith("test_")
         ]
 
-        # EphemeralStagingModuleContractTests has 17 contract tests + 1 standalone plan test = 18
+        # EphemeralStagingModuleContractTests has 18 contract tests + 1 standalone plan test = 19
         # EphemeralStagingDefaultTenantPlanTests has 4 default/empty/long/explicit tenant plan tests
         # + 1 password-login runtime binding plan test + 1 Web NEG plan test
         # + 1 restore-rehearsal A/B bucket IAM plan test = 7
-        # Total = 25 tests
+        # Total = 26 tests
         self.assertEqual(
             len(contract_tests) + len(plan_tests),
             self.EXPECTED_TEST_COUNT,
@@ -405,6 +405,10 @@ class EphemeralStagingTestCollectionIntegrityTests(unittest.TestCase):
         self.assertIn("test_ephemeral_staging_module_structure_and_tokens", contract_tests)
         self.assertIn("test_module_contains_isolated_resources", contract_tests)
         self.assertIn("test_all_release_scoped_cloud_run_resources_use_controlled_vpc_egress", contract_tests)
+        self.assertIn(
+            "test_staging_services_stay_warm_and_all_run_resources_receive_manifest_digest",
+            contract_tests,
+        )
         self.assertIn("test_module_variables_validation_rules", contract_tests)
         self.assertIn("test_module_no_dynamic_timestamp_leak", contract_tests)
         # ODP-STAGING-REHEARSAL-NETWORK-IDENTITY-001 (design §12.5.1 items 1-3).

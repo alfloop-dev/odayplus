@@ -795,8 +795,12 @@ describe("AssistedIntakeSection production container", () => {
         return json({ code: "NOT_FOUND" }, 404);
       }));
       nav.reset(`selected=${record.id}&dialog=assignmentSla&decision=transfer`);
-      render(<AssistedIntakeSection activeRoleId="expansion-manager" activeSubjectId="subject-1" />);
-      expect(await screen.findByTestId("transfer-targets-unavailable")).toBeInTheDocument();
+      // Flush both resolved reads (inbox, then its assignment directory) before
+      // checking the terminal denial. The intermediate loading UI also disables submit.
+      await act(async () => {
+        render(<AssistedIntakeSection activeRoleId="expansion-manager" activeSubjectId="subject-1" />);
+      });
+      expect(screen.getByTestId("transfer-targets-unavailable")).toBeInTheDocument();
       expect(screen.getByTestId("transfer-submit-btn")).toBeDisabled();
       expect(screen.queryByRole("option", { name: /Synthetic steward/ })).toBeNull();
       fireEvent.click(screen.getByTestId("transfer-submit-btn"));

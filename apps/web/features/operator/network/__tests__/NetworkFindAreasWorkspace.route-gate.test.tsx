@@ -411,10 +411,8 @@ describe("NetworkFindAreasWorkspace route and gate behavior", () => {
     const createAuthenticatedReadGuard = (current: () => boolean) => async () => current();
     const props = { activeRoleId: "platform-admin" as const, selectedHeatZoneId: "live-zone", createAuthenticatedReadGuard };
     try {
-      if (change === "tenant context") {
-        navigation.search = "ws=network&tab=compare";
-        window.history.replaceState(null, "", "/operator?ws=network&tab=compare");
-      }
+      navigation.search = change === "tenant context" ? "ws=network&tab=compare" : "ws=network&tab=score";
+      window.history.replaceState(null, "", `/operator?${navigation.search}`);
       const view = render(<NetworkFindAreasWorkspace {...props} />);
       await waitFor(() => expect(paths.every(path => counts.get(path) === 1)).toBe(true));
       if (pendingStage === "JSON") await waitFor(() => expect(jsonReads).toBe(4));
@@ -543,6 +541,8 @@ describe("NetworkFindAreasWorkspace route and gate behavior", () => {
   });
 
   it("uses the active verified persona for every Network read without false fixture labels", async () => {
+    navigation.search = "ws=network&tab=score";
+    window.history.replaceState(null, "", `/operator?${navigation.search}`);
     const view = render(
       <NetworkFindAreasWorkspace activeRoleId="platform-admin" selectedHeatZoneId="live-zone"
         liveCandidates={unavailableCandidates} liveHeatZones={unavailableHeatZones} />,

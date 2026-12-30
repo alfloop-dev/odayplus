@@ -2811,7 +2811,8 @@ def _await_terminal_status(
     expected_job_type: str,
     expected_payload: Mapping[str, Any],
     deadline: float,
-    on_unclaimed: Callable[[float], bool] | None,
+    drain: Callable[[float], tuple[bool, str]] | None,
+    checks: list[CheckResult],
     config: GateConfig,
     monotonic: Callable[[], float],
     sleep: Callable[[float], None],
@@ -2820,6 +2821,7 @@ def _await_terminal_status(
 
     status_value, last_detail = "unverified", "no job readback before deadline"
     path = f"/api/v1/jobs/{urllib.parse.quote(job_id, safe='')}"
+    next_batch = monotonic()
     while (remaining := deadline - monotonic()) > 0:
         polled = http.request("GET", path, time_remaining=remaining)
         remaining = deadline - monotonic()
@@ -2842,12 +2844,17 @@ def _await_terminal_status(
                 return "unverified", f"{last_detail} successful job has no recorded attempt"
             if status_value in TERMINAL_JOB_STATUSES:
                 return status_value, last_detail
-            if (on_unclaimed is not None and status_value == "queued"
-                    and type(attempts) is int and attempts == 0):
-                if not on_unclaimed(remaining):
+            # A completed batch can consist entirely of older work. Only the
+            # original, still-unclaimed job can justify another batch.
+            if status_value != "queued" or type(attempts) is not int or attempts != 0:
+                drain = None
+            if drain and monotonic() >= next_batch:
+                ok, detail = drain(deadline - monotonic())
+                if not ok:
+                    _check(checks, False, "worker:backlog_drain_trigger", detail, "worker")
                     return status_value, f"{last_detail} follow-up worker execution failed"
-                on_unclaimed = None
-                continue  # The explicit execution waited for completion; read its receipt now.
+                next_batch = monotonic() + config.poll_interval_seconds
+                continue  # Read the completed batch immediately, even near the deadline.
         sleep(min(config.poll_interval_seconds, max(0.0, deadline - monotonic())))
     return status_value, last_detail
 
@@ -2983,13 +2990,6 @@ def _check_worker_and_audit(
         drained, drain_detail = worker_driver.drain()
     _check(checks, drained, "worker:drain_trigger", drain_detail, "worker")
 
-    # Permit one more batch at the same existing size. The scheduled-only path
-    # never starts a Cloud Run execution.
-    def drain_unclaimed(remaining: float) -> bool:
-        ok, detail = bounded_drain(remaining)
-        _check(checks, ok, "worker:backlog_drain_trigger", detail, "worker")
-        return ok
-
     status_value, last_detail = _await_terminal_status(
         http=http,
         job_id=job_id,
@@ -2997,7 +2997,8 @@ def _check_worker_and_audit(
         expected_job_type=WORKER_PROBE_JOB_TYPE,
         expected_payload=probe_payload,
         deadline=deadline,
-        on_unclaimed=drain_unclaimed if drained and callable(bounded_drain) else None,
+        drain=bounded_drain if drained and callable(bounded_drain) else None,
+        checks=checks,
         config=config,
         monotonic=monotonic,
         sleep=sleep,
