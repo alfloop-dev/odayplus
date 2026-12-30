@@ -79,9 +79,15 @@ def process_tree_activity(root_pid: int | None) -> dict[str, int]:
         except (OSError, IndexError, ValueError):
             continue
         try:
-            children = (proc_root / "task" / str(pid) / "children").read_text(encoding="utf-8")
-            pending.extend(int(value) for value in children.split())
-        except (OSError, ValueError):
+            # Linux records children under the thread that spawned them. Only
+            # enqueue child PIDs: the process counters already cover its threads.
+            for thread in (proc_root / "task").iterdir():
+                try:
+                    children = (thread / "children").read_text(encoding="utf-8")
+                    pending.extend(int(value) for value in children.split())
+                except (OSError, ValueError):
+                    continue  # One thread can exit while its siblings remain.
+        except OSError:
             pass
         try:
             for line in (proc_root / "io").read_text(encoding="utf-8").splitlines():
