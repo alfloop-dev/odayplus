@@ -56,9 +56,20 @@ from shared.jobs.queue import (
     JobStatus,
     NonRetryableJobError,
 )
-from tests.intake_registry_fixture import APPROVER, MANAGER, OWNER
+from tests.intake_registry_fixture import (
+    APPROVER,
+    AT,
+    MANAGER,
+    OWNER,
+    _calendar_row,
+    _workflow_row,
+)
 from tests.integration import test_operator_intake_workflow_postgresql as workflow
-from tests.integration.test_intake_registry_calendar_postgresql import _bundle
+from tests.integration.test_intake_registry_calendar_postgresql import (
+    _bundle,
+    _database_now,
+    _insert_policy,
+)
 from tests.integration.test_operator_intake_workflow_postgresql import (
     BASE,
     _claim_intake_job,
@@ -2353,6 +2364,20 @@ def test_native_sql_promotion_ignores_the_legacy_write_flag(intake_db, tmp_path)
 
 @live
 def test_native_sql_workflow_command_ignores_the_legacy_write_flag(bridge_database, monkeypatch):
+    # Native SQL submits on the database clock, which the bridge's fixed AT calendar
+    # does not follow. Registry versions are immutable, so add a later pair instead.
+    fixed, starts = _workflow_row(), AT + timedelta(days=1)
+    with bridge_database.connect() as conn:
+        calendar = replace(
+            _calendar_row(at=_database_now(conn)), policy_version_id=f"synthetic-calendar-native:{TENANT}",
+            policy_label="synthetic-calendar-native", policy_id="synthetic-calendar-native")
+        conn.execute("UPDATE workflow.decision_policies SET effective_to=%s WHERE policy_version_id=%s",
+                     (starts, fixed.policy_version_id))
+        _insert_policy(conn, calendar)
+        _insert_policy(conn, replace(
+            fixed, policy_version_id=f"synthetic-intake-native:{TENANT}", policy_label="synthetic-intake-native",
+            policy_id="synthetic-intake-native", effective_from=starts,
+            parameters={**fixed.parameters, "calendar_version_id": calendar.policy_version_id}))
     bundle = _bundle(bridge_database, monkeypatch)
     try:
         client = _v1_client(bundle, feature_flag_registry=UnavailableFeatureFlagRegistry())
@@ -2363,9 +2388,11 @@ def test_native_sql_workflow_command_ignores_the_legacy_write_flag(bridge_databa
         intake_id = created.json()["intake_id"]
         with bridge_database.connect() as conn:
             conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
-            version, due_at = conn.execute(
-                "SELECT i.version, a.due_at FROM intake.intakes i JOIN workflow.assignments a USING (intake_id) "
+            version, due_at, calendar_version = conn.execute(
+                "SELECT i.version, a.due_at, s.calendar_version FROM intake.intakes i "
+                "JOIN workflow.assignments a USING (intake_id) JOIN workflow.sla_instances s USING (assignment_id) "
                 "WHERE i.intake_id = %s", (intake_id,)).fetchone()
+        assert calendar_version == calendar.policy_version_id
         assigned = client.put(f"/api/v1/intakes/{intake_id}/assignment", json={
             "owner_subject_id": OWNER, "owner_role": "expansion-staff", "due_at": due_at.isoformat(),
             "reason": "Synthetic native assignment",

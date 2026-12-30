@@ -463,7 +463,10 @@ def test_native_worker_report_uses_original_review_rounds(native_scope_pg, monke
     from modules.sitescore.tests.test_sitescore_production_runtime import RecordingRuntime
     from shared.auth import Role
     from tests.integration import test_network_review_submission_sod as signed_harness
-    from tests.integration.test_intake_registry_calendar_postgresql import _insert_policy
+    from tests.integration.test_intake_registry_calendar_postgresql import (
+        _database_now,
+        _insert_policy,
+    )
     from tests.integration.test_intake_score_delivery_postgresql import _approve_native_score
     from tests.integration.test_operator_intake_promotion_postgresql import _claim_native_score_job
     from tests.integration.test_operator_intake_workflow_postgresql import (
@@ -483,7 +486,9 @@ def test_native_worker_report_uses_original_review_rounds(native_scope_pg, monke
     parameters = deepcopy(workflow.parameters)
     parameters["assignee_role_bindings"]["site-reviewer"] = Role.SITE_REVIEWER.value
     with database.connect() as connection:
-        for policy in (replace(workflow, parameters=parameters), _calendar_row(), _audit_retention_row()):
+        # The native approval and worker below run on the real database clock.
+        calendar = _calendar_row(at=_database_now(connection))
+        for policy in (replace(workflow, parameters=parameters), calendar, _audit_retention_row()):
             _insert_policy(connection, policy)
 
     _, promotion = _approve_native_score(database, bundle)
