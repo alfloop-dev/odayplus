@@ -1483,6 +1483,37 @@ async function switchGanttViewBothWays(page: Page, width: number) {
   ];
 }
 
+/**
+ * The seeded chart mounts only once the first store has a selected scenario.
+ * operator-network-rebalance.spec.ts leaves one behind in the full packet; when
+ * it did not, reach the same state through the same API steps, so that a failure
+ * there is not reported a second time as a layout failure here.
+ */
+async function ensureSelectedRebalanceScenario(page: Page) {
+  const base = `${process.env.ODP_API_BASE_URL ?? "http://127.0.0.1:8099"}/api/v1/operator/network-rebalance`;
+  const headers = {
+    "x-subject-id": "operator-expansion-manager",
+    "x-roles": "expansion_user",
+    "x-operator-role": "expansion-staff",
+    "x-tenant-id": "tenant-a",
+  };
+  const firstStore = async () => {
+    const response = await page.request.get(base, { headers });
+    expect(response.status(), await response.text()).toBe(200);
+    return (await response.json()).stores[0] as { id: string; selectedScenarioId?: string | null };
+  };
+  const { id, selectedScenarioId } = await firstStore();
+  if (selectedScenarioId) return;
+  for (const step of [
+    "reset", `stores/${id}/avm/request`, `stores/${id}/avm/complete`, `stores/${id}/netplan/solve`,
+    `stores/${id}/scenarios/move/select`,
+  ]) {
+    const response = await page.request.post(`${base}/${step}`, { headers, data: { actorRoleId: "expansionManager" } });
+    expect(response.status(), `${step}: ${await response.text()}`).toBe(200);
+  }
+  expect((await firstStore()).selectedScenarioId).toBe("move");
+}
+
 async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInfo) {
   const allConstraintClasses = [
     "CAPITAL",
@@ -3046,6 +3077,7 @@ test.describe("Network Find Areas Package 10 layout", () => {
 
   test("390px stacks lens, map and zone detail inside the viewport", async ({ page }, testInfo) => {
     test.setTimeout(120_000);
+    await ensureSelectedRebalanceScenario(page);
     await openFindAreas(page, 390);
     const g = await page.evaluate(() => {
       const rect = (selector: string) => document.querySelector<HTMLElement>(selector)!.getBoundingClientRect();
@@ -3084,32 +3116,18 @@ test.describe("Network Find Areas Package 10 layout", () => {
       ["score", "network-panel-sitescore"], ["compare", "network-panel-compare"], ["review", "network-panel-review"],
       ["rebalance", "network-panel-rebalance"], ["composition", "heatzone-merge-split-panel"],
     ] as const) {
-      const rebalanceRead = tab === "rebalance" ? page.waitForResponse((response) =>
-        response.request().method() === "GET"
-        && new URL(response.url()).pathname === "/api/v1/operator/network-rebalance") : null;
       // Observe only the tab with the chart: its frame callback must not add
       // work to the map and comparison pages before it.
       if (tab === "rebalance") await page.addInitScript(installGanttToggleWatch);
       await page.goto(`/operator?ws=network&tab=${tab}`);
       await expect(page.getByTestId(panelId)).toBeVisible({ timeout: 30_000 });
       await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
-      let ganttMounted = false;
-      if (rebalanceRead) {
-        // The chart exists only once the first store has a selected scenario.
-        // operator-network-rebalance.spec.ts selects one earlier in the full
-        // packet, so there it must be mounted; alone, the seed has none.
-        const { stores } = await (await rebalanceRead).json() as { stores: { selectedScenarioId?: string | null }[] };
-        ganttMounted = Boolean(stores[0].selectedScenarioId);
-        if (process.env.ODP_OPERATOR_PRODUCT_GATE === "1") {
-          expect(ganttMounted, "full packet leaves a selected scenario").toBe(true);
-        }
-        await expect(page.getByTestId("netplan-gantt-chart")).toHaveCount(ganttMounted ? 1 : 0);
-        testInfo.annotations.push({ type: "gantt-mounted", description: String(ganttMounted) });
-      }
+      // Before axe, so the full-page audit always includes the chart.
+      if (tab === "rebalance") await expect(page.getByTestId("netplan-gantt-chart")).toBeVisible({ timeout: 30_000 });
       const audit = await new AxeBuilder({ page }).analyze();
       expect(audit.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]), tab).toEqual([]);
       expect(await page.evaluate(() => document.documentElement.scrollWidth), tab).toBeLessThanOrEqual(390);
-      if (ganttMounted) {
+      if (tab === "rebalance") {
         // Seeded data; re-entry and every trigger run on the synthetic plan in
         // expectGanttContrastAndAriaStructure, whose chart is always mounted.
         await testInfo.attach("gantt-toggle-frames.json", {
