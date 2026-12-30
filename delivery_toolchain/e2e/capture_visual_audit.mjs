@@ -1352,6 +1352,74 @@ async function main() {
   }
 }
 
+/**
+ * Whether Node was told to run this file, from the record its ES module loader keeps of every
+ * resolution: only the entry (or a VM import) is resolved without a parent. `null` means Node has
+ * not come to the entry yet, `undefined` that this Node version does not show the record.
+ *
+ * The loader reads `context.conditions` only for something it has not resolved before, so a getter
+ * that throws answers the question without resolving, loading or running anything.
+ */
+function isEntryByLoaderRecord() {
+  if (typeof nodeModule.registerHooks !== "function") return undefined;
+  const base = pathToFileURL(path.join(process.cwd(), path.sep));
+  const candidates = new Set([SCRIPT_URL.href]);
+  for (const file of Object.values(nodeModule._pathCache ?? {})) {
+    if (path.isAbsolute(file)) candidates.add(pathToFileURL(file).href);
+  }
+  // `--entry-url` takes a URL and leaves nothing in `_pathCache`.
+  for (const token of launchTokens()) {
+    if (URL.canParse(token, base)) candidates.add(new URL(token, base).href);
+  }
+
+  let answer;
+  const hook = nodeModule.registerHooks({
+    resolve(_specifier, context, nextResolve) {
+      context.parentURL = undefined;
+      const { conditions } = context;
+      const recorded = (url) => {
+        Object.defineProperty(context, "conditions", {
+          configurable: true,
+          get() {
+            throw new Error("not resolved before");
+          },
+        });
+        try {
+          return nextResolve(url).url;
+        } catch {
+          return undefined;
+        } finally {
+          Object.defineProperty(context, "conditions", {
+            configurable: true,
+            writable: true,
+            value: conditions,
+          });
+        }
+      };
+      // The record counts only if it tells a new URL from the same URL once resolved.
+      const control = `${SCRIPT_URL.href}#${crypto.randomUUID()}`;
+      const unseen = recorded(control) === undefined;
+      nextResolve(control);
+      if (unseen && recorded(control) !== undefined) {
+        const resolved = [...candidates].map(recorded).filter((url) => url !== undefined);
+        // Next to another entry, this file was imported through a VM.
+        answer = resolved.length > 0 ? resolved.every((url) => url === SCRIPT_URL.href) : null;
+      }
+      return { url: SCRIPT_URL.href, shortCircuit: true };
+    },
+  });
+  try {
+    import.meta.resolve(SCRIPT_URL.href);
+  } finally {
+    hook.deregister();
+  }
+  return answer;
+}
+
+function launchTokens() {
+  return process.report.getReport().header.commandLine.slice(1);
+}
+
 /** Node's own parent of the `--require` preloads, or undefined when there is none to be found. */
 function findPreloadParent() {
   for (const module of Object.values(nodeModule._cache)) {
@@ -1363,43 +1431,29 @@ function findPreloadParent() {
 }
 
 /**
- * Directories Node can have been started in. It keeps their `node_modules` lookup paths on the
- * parent of the `--require` preloads. A directory itself named `node_modules` has the same list as
- * its parent, so each candidate is checked against Node's list instead of derived from it.
- */
-function launchDirectories() {
-  const cwd = process.cwd();
-  const paths = findPreloadParent()?.paths ?? [];
-  if (paths.length === 0) return [cwd];
-  const parent = path.dirname(paths[0]);
-  const matching = [cwd, parent, path.join(parent, "node_modules")].filter(
-    (directory) => nodeModule._nodeModulePaths(directory).join("\0") === paths.join("\0"),
-  );
-  return matching.length > 0 ? matching : [cwd];
-}
-
-/**
- * What Node resolved `token` to if it is the entry, or undefined when Node left no such record.
+ * Files Node may have looked `token` up as if it is the entry; more than one if the records fit two.
  *
  * Node runs `Module._findPath` for the entry before any `--import` preload or ES module, and
  * keeps the result in `Module._pathCache` under the absolute path plus `\0`. Without `--require`
- * the first such record is the entry's, whatever the working directory is by now.
+ * the first such record is the entry's, whatever the working directory is by now. With it, the
+ * parent of the preloads keeps the `node_modules` lookup paths of the directory Node was started
+ * in, which a directory itself named `node_modules` shares with its parent.
  */
-function entryRecord(token) {
+function lookedUpFiles(token) {
   const pathCache = nodeModule._pathCache ?? {};
   if (process._preload_modules?.length) {
-    const directory = launchDirectories().find((dir) => pathCache[`${path.resolve(dir, token)}\0`]);
-    return directory && { directory, file: pathCache[`${path.resolve(directory, token)}\0`] };
+    const cwd = process.cwd();
+    const paths = findPreloadParent()?.paths ?? nodeModule._nodeModulePaths(cwd);
+    const parent = paths.length > 0 ? path.dirname(paths[0]) : cwd;
+    const files = [cwd, parent, path.join(parent, "node_modules")]
+      .filter((dir) => nodeModule._nodeModulePaths(dir).join("\0") === paths.join("\0"))
+      .map((dir) => pathCache[`${path.resolve(dir, token)}\0`]);
+    return [...new Set(files.filter(Boolean))];
   }
   const first = Object.keys(pathCache).find(
     (key) => key.endsWith("\0") && path.isAbsolute(key.slice(0, -1)),
   );
-  const suffix = `${path.resolve(path.sep, token)}\0`;
-  if (!first?.endsWith(suffix)) return undefined;
-  // What a relative token leaves of the path is the directory Node was started in.
-  const inCwd = path.isAbsolute(token) || first === `${path.resolve(token)}\0`;
-  const directory = inCwd ? process.cwd() : first.slice(0, -suffix.length) || path.sep;
-  return { directory, file: pathCache[first] };
+  return first?.endsWith(`${path.resolve(path.sep, token)}\0`) ? [pathCache[first]] : [];
 }
 
 /**
@@ -1425,7 +1479,7 @@ function possibleEntryIndexes(launch) {
  * Node resolved, or else the script arguments still in `process.argv`, settle which one it was.
  */
 function launchEntryToken() {
-  const launch = process.report.getReport().header.commandLine.slice(1);
+  const launch = launchTokens();
   const indexes = possibleEntryIndexes(launch);
   const execArgv = process.execArgv ?? [];
   const endsOptions = (index) => {
@@ -1439,46 +1493,48 @@ function launchEntryToken() {
     launch.slice(index + 1).every((arg, i) => arg === process.argv[i + 2]);
   let index = indexes.find(endsOptions);
   if (index === undefined) {
-    const resolved = indexes.filter((i) => i < launch.length && entryRecord(launch[i]));
+    const resolved = indexes.filter((i) => i < launch.length && lookedUpFiles(launch[i]).length > 0);
     const left = resolved.length > 0 ? resolved : indexes;
     index = left.length === 1 ? left[0] : left.find(startsArguments);
   }
   return launch[index] === "-" ? undefined : launch[index];
 }
 
-/** Both readings of an entry token Node did not look up: `--entry-url` takes a URL, others a path. */
-function entryTokenUrls(token, directory) {
-  const urls = [pathToFileURL(path.resolve(directory, token))];
-  if (!path.isAbsolute(token)) {
+/** URLs of the files Node may have been told to run, from how it was launched. */
+function launchedUrls() {
+  const token = launchEntryToken();
+  if (!token) return [];
+  const files = lookedUpFiles(token);
+  if (files.length === 0 && !Object.keys(nodeModule._pathCache ?? {}).some(path.isAbsolute)) {
+    // `--experimental-default-type=module` skips the lookup.
     try {
-      urls.push(new URL(token, pathToFileURL(path.join(directory, path.sep))));
+      files.push(fs.realpathSync(path.resolve(token)));
     } catch {
-      // Not a URL.
+      // Not a file.
     }
   }
-  return urls;
+  return files.map((file) => pathToFileURL(file).href);
 }
 
-/** Whether an entry token Node did not look up leads to this file. */
-function tokenLeadsHere(token) {
-  return launchDirectories()
-    .flatMap((directory) => entryTokenUrls(token, directory))
-    .some((url) => {
-      if (url.href === SCRIPT_URL.href) return true;
-      try {
-        const real = pathToFileURL(fs.realpathSync(fileURLToPath(url)));
-        return real.href + url.search + url.hash === SCRIPT_URL.href;
-      } catch {
-        return false;
-      }
-    });
+/**
+ * Whether the ES module loader holds the module at `url`. It returns or refuses a module it has
+ * before it parses the text given here, which is no module, so nothing is loaded or run.
+ */
+function isLoaded(url) {
+  const file = fileURLToPath(url);
+  try {
+    new nodeModule(file)._compile("not a module", file, "module");
+    return true;
+  } catch (err) {
+    return err.name !== "SyntaxError";
+  }
 }
 
-let cliSettled = false;
+let cliStarted = false;
 
 async function runCli() {
-  if (cliSettled) return;
-  cliSettled = true;
+  if (cliStarted) return;
+  cliStarted = true;
   // Same code Node uses for an unsettled top-level await: a stalled run must not look successful.
   process.exitCode ??= 13;
   const secrets = [process.env[ENV_USERNAME] || "", process.env[ENV_PASSWORD] || ""];
@@ -1490,76 +1546,46 @@ async function runCli() {
   }
 }
 
-/**
- * Without `import.meta.main`, run the CLI once Node has finished loading the entry. Node 20
- * removes its `handleProcessExit` listener at that point, whatever else keeps the process alive.
- * Node 22.0-22.17 has no such listener, which leaves `beforeExit`.
- */
-function runCliAfterEntryLoads() {
-  process.on("removeListener", (event, listener) => {
-    if (event === "exit" && listener.name === "handleProcessExit") void runCli();
-  });
-  process.once("beforeExit", () => void runCli());
-}
-
-/**
- * A preload imported this module: run the CLI once when Node resolves it again as the entry,
- * which is after every `--import` preload has finished.
- */
-function runCliWhenResolvedAsEntry(token, record) {
-  // An entry Node did not look up reaches the hook as the launch token turned into a URL.
-  const namesEntry = (specifier) =>
-    entryTokenUrls(token, path.sep).some(({ pathname, search, hash }) =>
-      specifier.endsWith(pathname + search + hash),
-    );
-  let repeating = false;
+/** A preload imported this file: run the CLI if Node resolves it as the entry later on. */
+function runCliWhenResolvedAsEntry() {
   const hook = nodeModule.registerHooks({
     resolve(specifier, context, nextResolve) {
-      let resolved;
-      try {
-        resolved = nextResolve(specifier, context);
-      } catch (err) {
-        if (!repeating) throw err;
-        // An absolute entry does not tell the launch directory, and a preload has changed it. Park
-        // the repeated step: Node's own one still comes, unless the import was not awaited.
-        process.once("beforeExit", () => void runCli());
-        return { url: "data:text/javascript,await new Promise(() => {})", shortCircuit: true };
-      }
-      const isThisModule = resolved.url === SCRIPT_URL.href;
-      if (context.parentURL === undefined && (isThisModule || !record)) {
+      const resolved = nextResolve(specifier, context);
+      if (context.parentURL === undefined) {
         hook.deregister();
-        if (isThisModule && (record || namesEntry(specifier))) queueMicrotask(() => void runCli());
+        if (resolved.url === SCRIPT_URL.href) queueMicrotask(() => void runCli());
       }
       return resolved;
     },
   });
-  if (!record) return;
-  // An import a preload did not await can land here after Node resolved the entry. Repeat Node's
-  // own entry step: it waits for the same `--import` preloads, then resolves the entry. Relative
-  // `--import` values belong to the directory Node was started in.
-  const cwd = process.cwd();
-  process.chdir(record.directory);
-  repeating = true;
-  try {
-    nodeModule.runMain(fileURLToPath(SCRIPT_URL));
-  } finally {
-    repeating = false;
-    process.chdir(cwd);
-  }
 }
 
-if (isMainThread && (process._eval === undefined || process._forceRepl)) {
-  // First which file Node was told to run, then when to run it. Neither `process.argv[1]` nor
-  // `import.meta.main`, which a VM import also sets, is evidence of the former.
-  const token = launchEntryToken();
-  const record = token && entryRecord(token);
-  const isEntry = record
-    ? pathToFileURL(record.file).href === SCRIPT_URL.href
-    : Boolean(token) && tokenLeadsHere(token);
-  if (import.meta.main === false) {
-    if (isEntry || (token && !record)) runCliWhenResolvedAsEntry(token, record);
-  } else if (isEntry) {
-    if (import.meta.main) await runCli();
-    else runCliAfterEntryLoads();
+/**
+ * For a Node version without the loader record. Node 20 listens for `exit` with
+ * `handleProcessExit` until the entry has loaded, which is after every preload. If the launch fits
+ * two files, the entry is by then the loaded one. A version without that listener starts at once.
+ */
+async function runCliByLaunchRecord() {
+  const urls = launchedUrls();
+  if (!urls.includes(SCRIPT_URL.href)) return;
+  const others = urls.filter((url) => url !== SCRIPT_URL.href);
+  if (!process.listeners("exit").some(({ name }) => name === "handleProcessExit")) {
+    if (others.length === 0) await runCli();
+    return;
   }
+  const onRemove = (event, listener) => {
+    if (event !== "exit" || listener.name !== "handleProcessExit") return;
+    process.off("removeListener", onRemove);
+    if (others.length === 0 || (isLoaded(SCRIPT_URL) && !others.some(isLoaded))) void runCli();
+  };
+  process.on("removeListener", onRemove);
+}
+
+// Which file Node was told to run comes from Node's own records. Neither `process.argv[1]`, which
+// a preload can change, nor `import.meta.main`, which a VM import also sets, says so.
+if (isMainThread && (process._eval === undefined || process._forceRepl)) {
+  const isEntry = isEntryByLoaderRecord();
+  if (isEntry) await runCli();
+  else if (isEntry === null) runCliWhenResolvedAsEntry();
+  else if (isEntry === undefined) await runCliByLaunchRecord();
 }

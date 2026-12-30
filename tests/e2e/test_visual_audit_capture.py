@@ -1357,6 +1357,17 @@ class LaunchFiles:
         return parts
 
 
+# `--import` preloads that change to the parent directory and import the script there.
+LATE_PRELOADS = (
+    "leave-and-load.mjs",
+    "leave-and-load-late.mjs",
+    "leave-load-and-tick.mjs",
+    "leave-load-and-timeout.mjs",
+)
+# Names that exist both in the start directory and in its parent.
+SHARED_NAMES = ("link.mjs", "caller.mjs", "lookup-caller.mjs", "vm-first.mjs", "vm-script.mjs")
+
+
 def _launch_files(tmp_path: Path, name: str = "start") -> LaunchFiles:
     directory = tmp_path / name
     directory.mkdir()
@@ -1366,8 +1377,10 @@ def _launch_files(tmp_path: Path, name: str = "start") -> LaunchFiles:
         link.symlink_to(CAPTURE_SCRIPT)
     link = directory / "link.mjs"
     (tmp_path / "link.mjs").write_text('console.log("other-file");\n', encoding="utf-8")
-    for caller in ("caller.mjs", "lookup-caller.mjs", "vm-first.mjs"):
+    for caller in ("caller.mjs", "lookup-caller.mjs", "vm-first.mjs", "vm-script.mjs"):
         (tmp_path / caller).symlink_to(CAPTURE_SCRIPT)
+    for preload in LATE_PRELOADS:
+        (tmp_path / preload).write_text('console.log("other-file");\n', encoding="utf-8")
 
     def js(value: Path | str) -> str:
         return json.dumps(str(value))
@@ -1376,11 +1389,16 @@ def _launch_files(tmp_path: Path, name: str = "start") -> LaunchFiles:
     load = f"import({js(link.as_uri())})"
     leave = f"process.chdir({js(tmp_path)});\n"
     look_up = f"require.resolve({js(directory / 'unloaded.cjs')});\n"
+    look_up_here, look_up_parent = (
+        "".join(f"require.resolve({js(place / shared)});\n" for shared in SHARED_NAMES)
+        for place in (directory, tmp_path)
+    )
     target = 'import { pathToFileURL } from "node:url";\nconst target = process.argv[2];\n'
     load_target = f"await import(pathToFileURL(target).href);\n{resumed}"
-    vm_load = (
-        f"await vm.runInThisContext({js(load)}, "
+    vm_load, vm_load_script = (
+        f"await vm.runInThisContext({js(code)}, "
         "{ importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });\n"
+        for code in (load, f"import({js(CAPTURE_SCRIPT.as_uri())})")
     )
     files = {
         # Callers: each imports the script, most after making themselves look like a CLI start.
@@ -1414,6 +1432,7 @@ def _launch_files(tmp_path: Path, name: str = "start") -> LaunchFiles:
             f"process.argv[1] = {js(link)};\nawait {load};\n{resumed}"
         ),
         "vm-first.mjs": f'import vm from "node:vm";\n{vm_load}{resumed}',
+        "vm-script.mjs": f'import vm from "node:vm";\n{vm_load_script}{resumed}',
         "vm-argv.mjs": f'import vm from "node:vm";\nprocess.argv[1] = {js(link)};\n{vm_load}{resumed}',
         "vm-again.mjs": f'import vm from "node:vm";\nawait {load};\n{vm_load}{resumed}',
         # `--import` preloads.
@@ -1421,6 +1440,10 @@ def _launch_files(tmp_path: Path, name: str = "start") -> LaunchFiles:
         "load-late.mjs": f"{load};\n",
         "leave-and-load.mjs": f"{leave}await {load};\n",
         "leave-and-load-late.mjs": f"{leave}{load};\n",
+        "leave-load-and-tick.mjs": f"{leave}{load};\nsetInterval(() => {{}}, 1000);\n",
+        "leave-load-and-timeout.mjs": (
+            f'{leave}{load};\nsetTimeout(() => console.log("timer-fired"), 1900);\n'
+        ),
         "rewrite-all-and-load.mjs": (
             'process.execArgv = [];\nprocess.argv.push("--environment", "local-review");\n'
             f"{leave}await {load};\n"
@@ -1435,6 +1458,9 @@ def _launch_files(tmp_path: Path, name: str = "start") -> LaunchFiles:
         "loaded.cjs": "",
         "unloaded.cjs": "",
         "look-up.cjs": f"require({js(directory / 'loaded.cjs')});\n{look_up}",
+        "look-up-parent.cjs": look_up_parent,
+        "look-up-here-first.cjs": look_up_here + look_up_parent,
+        "look-up-parent-first.cjs": look_up_parent + look_up_here,
         "clear-exec.cjs": f"{look_up}process.execArgv = [];\n",
         "clear-exec-push-argv.cjs": (
             f'{look_up}process.execArgv = [];\nprocess.argv.push("--environment", "local-review");\n'
@@ -1528,8 +1554,6 @@ def _assert_starts_cli(
         "--import=./load.mjs",
         "--import=./load-late.mjs",
         "--import=./load-and-tick.mjs",
-        "--import=./leave-and-load.mjs",
-        "--import=./leave-and-load-late.mjs",
         "--import=./rewrite-all-and-load.mjs",
         "--import=./set-argv-and-leave.mjs",
         "--import=./set-argv-and-leave.mjs --import={link_url}",
@@ -1537,7 +1561,6 @@ def _assert_starts_cli(
         "--require={dir}/look-up.cjs --import={link_url}",
         # Preloads look files up, rewrite argv and execArgv, and change to the other directory.
         "--require=./loaded.cjs --import=./set-argv-and-leave.mjs",
-        "--require=./look-up.cjs --import=./set-argv-and-leave.mjs",
         "--require ./clear-exec.cjs --import=./set-argv-and-leave.mjs",
         "--require=./look-up-and-load.cjs --import=./set-argv-and-leave.mjs",
         # An option value is empty, or is a file Node looked up.
@@ -1576,7 +1599,6 @@ def test_direct_and_link_launches_start_cli(
         ("--preserve-symlinks --preserve-symlinks-main --import={link_url} ./link.mjs", None),
         # The start directory cannot be read off an absolute or parent-relative entry.
         ("--import={link_url} {link}", None),
-        ("--import=./leave-and-load-late.mjs {link}", None),
         ("--import=./load-late.mjs ../{dir_name}/link.mjs", None),
         # Node finds these entries by extension and directory lookup.
         ("noext", None),
@@ -1608,6 +1630,68 @@ def test_start_directory_named_node_modules_starts_cli(
     _assert_starts_cli(files, f"--require=./loaded.cjs {options} {entry}", None, record_property)
 
 
+# Which same-named files Node has looked up before it resolves the entry, and in which order.
+LOOK_UPS = pytest.mark.parametrize(
+    "look_up", ["look-up", "look-up-parent", "look-up-here-first", "look-up-parent-first"]
+)
+# Start directory and options; an absolute preload path does not tell the start directory.
+LAYOUTS = pytest.mark.parametrize(
+    ("directory", "options"),
+    [
+        ("start", "--require=./{}.cjs"),
+        ("node_modules", "--require=./{}.cjs"),
+        ("node_modules", "--require={{dir}}/{}.cjs"),
+        ("node_modules", "--require={{dir}}/{}.cjs --import=./load.mjs"),
+    ],
+    ids=["start", "node_modules", "absolute", "absolute-loaded"],
+)
+SAME_NAME_COMMAND = "--no-warnings {} --import=./set-argv-and-leave.mjs ./{}"
+
+
+@LOOK_UPS
+@LAYOUTS
+def test_looking_up_same_named_files_keeps_the_entry(
+    tmp_path: Path,
+    directory: str,
+    options: str,
+    look_up: str,
+    record_property: pytest.RecordProperty,
+) -> None:
+    command = SAME_NAME_COMMAND.format(options.format(look_up), "link.mjs")
+    _assert_starts_cli(_launch_files(tmp_path, directory), command, None, record_property)
+
+
+@LOOK_UPS
+@pytest.mark.parametrize("caller", SHARED_NAMES[1:])
+@LAYOUTS
+def test_looking_up_same_named_files_keeps_an_import(
+    tmp_path: Path,
+    directory: str,
+    options: str,
+    caller: str,
+    look_up: str,
+    record_property: pytest.RecordProperty,
+) -> None:
+    files = _launch_files(tmp_path, directory)
+    capability = "vm_main_context_loader" if caller.startswith("vm-") else None
+    command = SAME_NAME_COMMAND.format(options.format(look_up), caller)
+    for args in ((), ("--print-contract",)):
+        _assert_import_resumes(files, command, args, capability, record_property)
+
+
+@pytest.mark.parametrize("entry", ["{script}", "{link}", "./link.mjs"], ids=["direct", "link", "relative"])
+@pytest.mark.parametrize("same_name", [True, False], ids=["same-name", "alone"])
+@pytest.mark.parametrize("preload", LATE_PRELOADS)
+def test_preload_that_leaves_runs_once_and_does_not_hold_cli_back(
+    tmp_path: Path, preload: str, same_name: bool, entry: str, record_property: pytest.RecordProperty
+) -> None:
+    """No same-named preload of the new directory runs, and nothing waits for the timers."""
+    files = _launch_files(tmp_path)
+    if not same_name:
+        (tmp_path / preload).unlink()
+    _assert_starts_cli(files, f"--import=./{preload} {entry}", None, record_property)
+
+
 def test_preload_from_node_options_starts_cli(
     tmp_path: Path, record_property: pytest.RecordProperty
 ) -> None:
@@ -1626,6 +1710,8 @@ def test_preload_from_node_options_starts_cli(
         "--require=./load.cjs",
         "--require=./tick.cjs",
         "--import=./load-late.mjs",
+        "--import=./leave-and-load-late.mjs",
+        "--import=./leave-load-and-tick.mjs",
     ],
 )
 def test_unfinished_preload_holds_cli_back(tmp_path: Path, preloads: str, entry: str) -> None:
@@ -1720,6 +1806,8 @@ BARE_AND_PRINT = pytest.mark.parametrize(
         ("--require=./loaded.cjs --title ./link.mjs -", None),
         # A VM import with Node's default loader has no parent either and sets import.meta.main.
         ("--no-warnings ./vm-first.mjs", "vm_main_context_loader"),
+        ("--no-warnings ./vm-script.mjs", "vm_main_context_loader"),
+        ("--no-warnings --import=./load-late.mjs ./vm-script.mjs", "vm_main_context_loader"),
         ("--no-warnings ./vm-argv.mjs", "vm_main_context_loader"),
         ("--no-warnings ./vm-again.mjs", "vm_main_context_loader"),
         ("--no-warnings --import={link_url} ./vm-again.mjs", "vm_main_context_loader"),
