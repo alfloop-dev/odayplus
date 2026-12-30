@@ -1348,12 +1348,12 @@ async function main() {
   }
 }
 
-function matchesScriptRealpath(entryPath) {
-  if (typeof entryPath !== "string" || entryPath.length === 0) {
+function matchesResolvedEntryUrl(entryPath) {
+  if (typeof entryPath !== "string" || entryPath.length === 0 || entryPath === "-") {
     return false;
   }
   try {
-    return fs.realpathSync(entryPath) === SCRIPT_REALPATH;
+    return import.meta.url === pathToFileURL(fs.realpathSync(entryPath)).href;
   } catch {
     return false;
   }
@@ -1362,7 +1362,7 @@ function matchesScriptRealpath(entryPath) {
 const isDirectEntry =
   typeof process.argv[1] === "string" &&
   (import.meta.url === pathToFileURL(process.argv[1]).href ||
-    matchesScriptRealpath(process.argv[1]));
+    matchesResolvedEntryUrl(process.argv[1]));
 if (isDirectEntry) {
   const code = await main();
   process.exit(code);

@@ -25,7 +25,7 @@ import os
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
@@ -635,9 +635,14 @@ def run_stub_server(cfg: StubConfig) -> Iterator[str]:
 
 
 def _run_node_capture(
-    args: list[str],
+    args: Sequence[str] = (),
     *,
+    node_args: Sequence[str] = (),
+    entry: str | Path | None = CAPTURE_SCRIPT,
+    cwd: Path = ROOT,
+    stdin_text: str | None = None,
     env_override: dict[str, str | None] | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     if env_override is not None:
@@ -646,12 +651,18 @@ def _run_node_capture(
                 env.pop(key, None)
             else:
                 env[key] = value
+    cmd = ["node", *node_args]
+    if entry is not None:
+        cmd.append(str(entry))
+    cmd.extend(args)
     return subprocess.run(
-        ["node", str(CAPTURE_SCRIPT), *args],
-        cwd=ROOT,
+        cmd,
+        cwd=cwd,
+        input=stdin_text,
         env=env,
         capture_output=True,
         text=True,
+        timeout=timeout,
         check=False,
     )
 
@@ -803,33 +814,6 @@ def test_print_contract_matches_gate_without_duplicating_route_list() -> None:
         assert str(width) not in source, f"viewport literal duplicated in capture script: {width}"
 
 
-def _run_node(
-    cmd: list[str],
-    *,
-    cwd: Path = ROOT,
-    stdin_text: str | None = None,
-    env_override: dict[str, str | None] | None = None,
-    timeout: float = 12.0,
-) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    if env_override is not None:
-        for key, value in env_override.items():
-            if value is None:
-                env.pop(key, None)
-            else:
-                env[key] = value
-    return subprocess.run(
-        cmd,
-        cwd=cwd,
-        input=stdin_text,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-
-
 def _expected_gate_contract() -> dict[str, Any]:
     routes = sorted(GATE.REQUIRED_VISUAL_ROUTES)
     data_dep = set(GATE.DATA_DEPENDENT_VISUAL_ROUTES)
@@ -846,25 +830,43 @@ def _expected_gate_contract() -> dict[str, Any]:
 
 
 def _assert_cli_entry_contract(
-    cmd: list[str],
     *,
+    node_args: Sequence[str] = (),
+    entry: str | Path = CAPTURE_SCRIPT,
     cwd: Path,
     direct_contract_stdout: str,
+    expected_stderr_prefix: str = "",
 ) -> None:
     env = {
         "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
         "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
     }
-    missing = _run_node(cmd, cwd=cwd, env_override=env)
+    missing = _run_node_capture(
+        [],
+        node_args=node_args,
+        entry=entry,
+        cwd=cwd,
+        env_override=env,
+        timeout=12.0,
+    )
     assert missing.returncode == 2, missing.stderr
     assert missing.stdout == ""
-    assert missing.stderr.startswith("capture_visual_audit: --base-url is required"), missing.stderr
+    assert missing.stderr.startswith(
+        f"{expected_stderr_prefix}capture_visual_audit: --base-url is required"
+    ), missing.stderr
     assert missing.stderr.count("capture_visual_audit:") == 1
     _assert_no_secrets_leaked(missing.stdout, missing.stderr)
 
-    printed = _run_node([*cmd, "--print-contract"], cwd=cwd, env_override=env)
+    printed = _run_node_capture(
+        ["--print-contract"],
+        node_args=node_args,
+        entry=entry,
+        cwd=cwd,
+        env_override=env,
+        timeout=12.0,
+    )
     assert printed.returncode == 0, printed.stderr
-    assert printed.stderr == ""
+    assert printed.stderr == expected_stderr_prefix
     assert json.loads(printed.stdout) == _expected_gate_contract()
     assert printed.stdout == direct_contract_stdout
     _assert_no_secrets_leaked(printed.stdout, printed.stderr)
@@ -872,42 +874,81 @@ def _assert_cli_entry_contract(
 
 @pytest.mark.parametrize(
     "entry_mode",
-    ["absolute", "relative", "symlink", "relative_symlink", "preserve_symlinks_main"],
+    [
+        "absolute",
+        "relative",
+        "symlink",
+        "relative_symlink",
+        "preserve_symlinks_main",
+        "dot_slash_dash",
+    ],
 )
 def test_cli_entry_modes_validate_missing_args_and_print_contract(
     tmp_path: Path,
     entry_mode: str,
 ) -> None:
-    direct_contract = _run_node(["node", str(CAPTURE_SCRIPT), "--print-contract"])
+    direct_contract = _run_node_capture(["--print-contract"], timeout=12.0)
     assert direct_contract.returncode == 0, direct_contract.stderr
     link = tmp_path / "audit link.mjs"
     link.symlink_to(CAPTURE_SCRIPT)
 
+    node_args: Sequence[str] = ()
+    entry: str | Path = CAPTURE_SCRIPT
+    cwd = ROOT
     if entry_mode == "absolute":
-        cmd, cwd = ["node", str(CAPTURE_SCRIPT)], ROOT
+        entry, cwd = CAPTURE_SCRIPT, ROOT
     elif entry_mode == "relative":
-        cmd, cwd = ["node", str(CAPTURE_SCRIPT.relative_to(ROOT))], ROOT
+        entry, cwd = CAPTURE_SCRIPT.relative_to(ROOT), ROOT
     elif entry_mode == "symlink":
-        cmd, cwd = ["node", str(link)], ROOT
+        entry, cwd = link, ROOT
     elif entry_mode == "relative_symlink":
-        cmd, cwd = ["node", f"./{link.name}"], tmp_path
+        entry, cwd = f"./{link.name}", tmp_path
+    elif entry_mode == "preserve_symlinks_main":
+        node_args, entry, cwd = ("--preserve-symlinks-main",), link, tmp_path
     else:
-        cmd, cwd = ["node", "--preserve-symlinks-main", str(link)], tmp_path
+        dash_link = tmp_path / "-"
+        dash_link.symlink_to(CAPTURE_SCRIPT)
+        entry, cwd = "./-", tmp_path
 
-    _assert_cli_entry_contract(cmd, cwd=cwd, direct_contract_stdout=direct_contract.stdout)
+    _assert_cli_entry_contract(
+        node_args=node_args,
+        entry=entry,
+        cwd=cwd,
+        direct_contract_stdout=direct_contract.stdout,
+    )
 
 
 @pytest.mark.parametrize(
     "import_mode",
-    ["esm_file", "cjs_dynamic_import", "node_eval", "node_eval_missing_argv1", "stdin", "worker"],
+    [
+        "esm_file",
+        "cjs_dynamic_import",
+        "node_eval",
+        "node_eval_missing_argv1",
+        "stdin",
+        "stdin_implicit_with_dash_symlink",
+        "stdin_explicit_dash",
+        "stdin_explicit_dash_print_contract",
+        "worker",
+    ],
 )
 def test_module_imports_do_not_start_cli(tmp_path: Path, import_mode: str) -> None:
     link = tmp_path / "audit-link.mjs"
     link.symlink_to(CAPTURE_SCRIPT)
+    dash_link = tmp_path / "-"
+    dash_link.symlink_to(CAPTURE_SCRIPT)
     broken = tmp_path / "broken.mjs"
     broken.symlink_to(tmp_path / "missing-target.mjs")
     link_uri = json.dumps(link.as_uri())
+    real_uri = json.dumps(CAPTURE_SCRIPT.as_uri())
+    env = {
+        "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
+        "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
+    }
 
+    node_args: list[str] = []
+    entry: str | Path | None = None
+    args: list[str] = []
     stdin_text: str | None = None
     if import_mode == "esm_file":
         caller = tmp_path / "caller.mjs"
@@ -918,32 +959,40 @@ def test_module_imports_do_not_start_cli(tmp_path: Path, import_mode: str) -> No
             'console.log("caller-resumed");\n',
             encoding="utf-8",
         )
-        cmd = ["node", str(caller)]
+        entry = caller
     elif import_mode == "cjs_dynamic_import":
         caller = tmp_path / "caller.cjs"
         caller.write_text(
             f'import({link_uri}).then(() => console.log("caller-resumed"));\n',
             encoding="utf-8",
         )
-        cmd = ["node", str(caller)]
+        entry = caller
     elif import_mode == "node_eval":
-        cmd = [
-            "node",
+        node_args = [
             "--input-type=module",
             "-e",
             f'await import({link_uri}); console.log("caller-resumed");',
         ]
     elif import_mode == "node_eval_missing_argv1":
-        cmd = [
-            "node",
+        node_args = [
             "--input-type=module",
             "-e",
             f'await import({link_uri}); console.log("caller-resumed");',
-            str(broken),
         ]
+        args = [str(broken)]
     elif import_mode == "stdin":
-        cmd = ["node", "--input-type=module"]
+        node_args = ["--input-type=module"]
         stdin_text = f'await import({link_uri}); console.log("caller-resumed");\n'
+    elif import_mode == "stdin_implicit_with_dash_symlink":
+        node_args = ["--input-type=module"]
+        stdin_text = f'await import({real_uri}); console.log("caller-resumed");\n'
+    elif import_mode == "stdin_explicit_dash":
+        node_args = ["--input-type=module", "-"]
+        stdin_text = f'await import({real_uri}); console.log("caller-resumed");\n'
+    elif import_mode == "stdin_explicit_dash_print_contract":
+        node_args = ["--input-type=module", "-"]
+        args = ["--print-contract"]
+        stdin_text = f'await import({real_uri}); console.log("caller-resumed");\n'
     else:
         caller = tmp_path / "worker-host.mjs"
         worker_code = (
@@ -958,39 +1007,81 @@ def test_module_imports_do_not_start_cli(tmp_path: Path, import_mode: str) -> No
             'w.on("exit", (code) => { if (code !== 0) process.exitCode = code; });\n',
             encoding="utf-8",
         )
-        cmd = ["node", str(caller)]
+        entry = caller
 
-    res = _run_node(cmd, cwd=tmp_path, stdin_text=stdin_text, timeout=12.0)
+    res = _run_node_capture(
+        args,
+        node_args=node_args,
+        entry=entry,
+        cwd=tmp_path,
+        stdin_text=stdin_text,
+        env_override=env,
+        timeout=12.0,
+    )
     assert res.returncode == 0, res.stderr
     assert res.stdout == "caller-resumed\n"
     assert res.stderr == ""
+    _assert_no_secrets_leaked(res.stdout, res.stderr)
 
 
-@pytest.mark.parametrize("preload_file", ["load-late.mjs", "load.cjs", "tick.cjs"])
-def test_direct_entry_with_preloads_matches_dev(tmp_path: Path, preload_file: str) -> None:
-    direct_contract = _run_node(["node", str(CAPTURE_SCRIPT), "--print-contract"])
+@pytest.mark.parametrize(
+    "preload_case",
+    [
+        "load-late.mjs",
+        "load.cjs",
+        "tick.cjs",
+        "query_import",
+        "hash_import",
+        "preserve_symlinks_import",
+    ],
+)
+def test_direct_entry_with_preloads_matches_dev(tmp_path: Path, preload_case: str) -> None:
+    direct_contract = _run_node_capture(["--print-contract"], timeout=12.0)
     assert direct_contract.returncode == 0, direct_contract.stderr
     link = tmp_path / "audit-link.mjs"
     link.symlink_to(CAPTURE_SCRIPT)
     link_uri = json.dumps(link.as_uri())
 
-    if preload_file == "load-late.mjs":
-        (tmp_path / preload_file).write_text(f"import({link_uri});\n", encoding="utf-8")
-        preload_flag = f"--import=./{preload_file}"
-    elif preload_file == "load.cjs":
-        (tmp_path / preload_file).write_text(f"import({link_uri});\n", encoding="utf-8")
-        preload_flag = f"--require=./{preload_file}"
-    else:
-        (tmp_path / preload_file).write_text(
+    expected_stderr_prefix = ""
+    if preload_case == "load-late.mjs":
+        (tmp_path / preload_case).write_text(f"import({link_uri});\n", encoding="utf-8")
+        node_args = [f"--import=./{preload_case}"]
+    elif preload_case == "load.cjs":
+        (tmp_path / preload_case).write_text(f"import({link_uri});\n", encoding="utf-8")
+        node_args = [f"--require=./{preload_case}"]
+    elif preload_case == "tick.cjs":
+        (tmp_path / preload_case).write_text(
             f"import({link_uri});\nsetInterval(() => {{}}, 1000);\n",
             encoding="utf-8",
         )
-        preload_flag = f"--require=./{preload_file}"
+        node_args = [f"--require=./{preload_case}"]
+    else:
+        later = tmp_path / "later.mjs"
+        later.write_text('console.error("later-preload-ran");\n', encoding="utf-8")
+        expected_stderr_prefix = "later-preload-ran\n"
+        if preload_case == "query_import":
+            node_args = [
+                f"--import={CAPTURE_SCRIPT.as_uri()}?review=1",
+                f"--import={later.as_uri()}",
+            ]
+        elif preload_case == "hash_import":
+            node_args = [
+                f"--import={CAPTURE_SCRIPT.as_uri()}#review",
+                f"--import={later.as_uri()}",
+            ]
+        else:
+            node_args = [
+                "--preserve-symlinks",
+                f"--import={link.as_uri()}",
+                f"--import={later.as_uri()}",
+            ]
 
     _assert_cli_entry_contract(
-        ["node", preload_flag, str(CAPTURE_SCRIPT)],
+        node_args=node_args,
+        entry=CAPTURE_SCRIPT,
         cwd=tmp_path,
         direct_contract_stdout=direct_contract.stdout,
+        expected_stderr_prefix=expected_stderr_prefix,
     )
 
 
