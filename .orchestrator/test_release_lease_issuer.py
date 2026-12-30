@@ -152,7 +152,9 @@ def issue(supervisor: dict, **overrides) -> dict:
         "root": supervisor["tmp_path"],
     }
     kwargs.update(overrides)
-    return issue_release_lease(**kwargs)
+    record = issue_release_lease(**kwargs)
+    assert record == store.get(record["lease_id"])
+    return record["lease"]
 
 
 # --------------------------------------------------------------------------

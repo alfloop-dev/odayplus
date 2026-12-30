@@ -103,6 +103,7 @@ _CURRENT_LEASE_MISMATCH = "current approval durable lease binding does not match
 _CURRENT_LEASE_USED = "current approval durable lease was already used or revoked"
 _UNKNOWN_LEASE_STATE = "durable lease state is unknown"
 _LEASE_LOOKUP_FAILED = "durable lease state lookup failed"
+_MANIFEST_UNAVAILABLE = "release manifest is unavailable for lease reconciliation"
 _RECONCILIATION_DIAGNOSTICS = frozenset({
     _VERIFICATION_MATERIAL_UNAVAILABLE,
     _HISTORICAL_SIGNATURE_UNVERIFIABLE,
@@ -114,6 +115,7 @@ _RECONCILIATION_DIAGNOSTICS = frozenset({
     _CURRENT_LEASE_MISMATCH,
     _CURRENT_LEASE_USED,
     _UNKNOWN_LEASE_STATE,
+    _MANIFEST_UNAVAILABLE,
 })
 # The only durable-record fields a native CAS transition may change.
 _TRANSITION_DATA_FIELDS = ("consumed_at", "consumed_by", "revoked_at", "revoked_reason")
@@ -1543,64 +1545,57 @@ def _has_exact_lease_ownership(
 
 
 def _history_receipts(
-    task: dict[str, Any], listed_records: list[dict[str, Any]],
-) -> tuple[dict[str, list[dict[str, Any]]], bool]:
-    """Return receipts by durable lease id, and whether any entry is unusable.
+    task: dict[str, Any],
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], bool]:
+    """Collect lookup pointers and approvals whose write outcome needs evidence.
 
-    A refusal can explicitly name no lease. A superseded issuing reservation
-    cannot prove that: the process may have persisted a lease before losing
-    authorization or its write acknowledgement. Keep it as unknown evidence.
+    A null id is not a no-write receipt. Recognize proof of a pre-sign refusal,
+    not an ever-growing list of unknown error strings: dev sanitized a lost CAS
+    acknowledgement to the same generic diagnostic as request validation.
     """
     by_lease_id: dict[str, list[dict[str, Any]]] = {}
+    unresolved: list[dict[str, Any]] = []
     history = _issuance_history(task)
     malformed = history is None
     for entry in history or []:
-        receipt = entry.get("receipt") if isinstance(entry, dict) else None
-        if isinstance(receipt, dict):
-            # These are the finite persisted outcomes of the old recovery and
-            # issuance writers (04e1572f8/dd3bbd66c/dev), not output diagnostics.
-            # Inspect them BEFORE sanitization: early CAS failure maps to a
-            # generic safe message and would otherwise lose its stage evidence.
-            unknown_outcome = (
-                receipt.get("lease_id") is None
-                and not receipt.get("reservation_not_attempted")
-                and bool(set(receipt.get("errors", [])) & {
-                    "issuing reservation has no durable lease record",
-                    "issuing reservation has no active issued lease",
-                    "durable lease does not match current request",
-                    "multiple conflicting durable leases were found",
-                    "lease issuance or durable GCS CAS failed",
-                })
-            )
-            if receipt.get("lease_state_uncertain") is True:
-                malformed = True
-            if unknown_outcome:
-                # The old writer could see only OTHER approvals while this
-                # issuance was invisible. Their expiry proves nothing about it.
-                # Resolve only this receipt's exact approval; the SAME two-read
-                # reconciliation and native lifecycle verification still apply.
-                matches = [row for row in listed_records if isinstance(row.get("lease"), dict)
-                           and all(json_values_equal(row["lease"].get(k), entry.get(k))
-                                   for k in _APPROVAL_FIELDS)]
-                if len(matches) == 1 and len(_claimed_lease_ids(matches[0])) == 2:
-                    lease_id = matches[0]["lease_id"]
-                    by_lease_id.setdefault(lease_id, []).append(dict(entry, receipt=dict(receipt, lease_id=lease_id)))
-                else:
-                    malformed = True
-        if isinstance(receipt, dict):
-            for related_id in receipt.get("related_lease_ids", []):
-                by_lease_id.setdefault(related_id, []).append({"receipt": {"lease_id": related_id}})
-        lease_id = receipt.get("lease_id") if isinstance(receipt, dict) else None
-        if isinstance(lease_id, str) and lease_id:
-            by_lease_id.setdefault(lease_id, []).append(entry)
-        elif (
-            not isinstance(receipt, dict)
-            or receipt.get("lease_id", "") is not None
-            or entry.get("state") not in ("issuing", "blocked")
-            or entry.get("state") == "issuing"
-        ):
+        receipt = entry.get("receipt")
+        if not isinstance(receipt, dict):
             malformed = True
-    return by_lease_id, malformed
+            continue
+        lease_id = receipt.get("lease_id")
+        for related_id in receipt.get("related_lease_ids", []):
+            # Related ids may belong to OTHER approvals. They require a direct
+            # read but do not inherit this receipt's approval identity.
+            by_lease_id.setdefault(related_id, []).append({"receipt": {"lease_id": related_id}})
+        if isinstance(lease_id, str):
+            by_lease_id.setdefault(lease_id, []).append(entry)
+        # Full native receipts already bind a known lease, as do lookup-only
+        # pointers unless the writer explicitly retained an uncertain outcome.
+        if lease_id is not None and not receipt.get("lease_state_uncertain"):
+            continue
+        errors = _sanitize_errors(receipt.get("errors", []))
+        not_attempted = entry.get("state") == "blocked" and not receipt.get("lease_state_uncertain") and (
+            receipt.get("reservation_not_attempted") is True
+            or entry.get("approval_nonce_digest", "missing") is None
+            or errors == ["Secret Manager signing key is unavailable"]
+            or (
+                # dev pre-reservation validation: ref lookup has not occurred.
+                # Pre-ref writers did not sanitize CAS failures, so the complete
+                # ref-bearing generation is essential to this stage evidence.
+                "dispatch_ref_sha" in entry and entry["dispatch_ref_sha"] is None
+                and "dispatch_ref" in receipt and "dispatch_ref_sha" not in receipt
+                and errors and all(error in {
+                    "lease validation failed", "manifest_run_id format is invalid",
+                    "release_lease_request.lineage_recovery is invalid",
+                    "release request or lease expired",
+                    "release approval nonce is unavailable or already used",
+                    "release approval nonce was used by an archived issuance",
+                } for error in errors)
+            )
+        )
+        if not not_attempted:
+            unresolved.append(entry)
+    return by_lease_id, unresolved, malformed
 
 
 def _claimed_lease_ids(record: dict[str, Any]) -> list[str]:
@@ -1696,7 +1691,7 @@ def _reconciled_durable_records(
     it is never counted as an active lease and never justifies a revocation.
     """
     listed_records = state_store.find_leases_for_task(task_id)
-    history_receipts, uncertain = _history_receipts(task, listed_records)
+    history_receipts, unresolved, uncertain = _history_receipts(task)
     claimed_ids = [_claimed_lease_ids(record) for record in listed_records]
     claims = Counter(lease_id for ids in claimed_ids for lease_id in set(ids))
     listed: dict[str, list[dict[str, Any]]] = {lease_id: [] for lease_id in history_receipts}
@@ -1726,7 +1721,29 @@ def _reconciled_durable_records(
         if latest is None or len(rows) > 1 or not all(_is_same_or_transitioned(row, latest) for row in rows):
             uncertain = True
         else:
-            reconciled.append((latest, history_receipts.get(lease_id, [])))
+            reconciled.append((latest, list(history_receipts.get(lease_id, []))))
+    for entry in unresolved:
+        receipt = entry["receipt"]
+        matches = []
+        for record, receipts in reconciled:
+            lease = record.get("lease")
+            lease_id = record.get("lease_id")
+            if receipt.get("lease_id") not in (None, lease_id) or not isinstance(lease, dict):
+                continue
+            # Resolve only the exact original, never a terminal OTHER approval.
+            # Several confirmed duplicates are several originals, not ambiguity.
+            pointer = dict(entry, receipt=dict(receipt, lease_id=lease_id))
+            if all(k in lease and k in entry and json_values_equal(lease[k], entry[k]) for k in _APPROVAL_FIELDS) and (
+                _historical_record_identity_matches(record, lease, task_id=task_id,
+                    expected_lease_id=lease_id, history_entry=pointer)
+            ):
+                matches.append((receipts, pointer))
+        if not matches:
+            uncertain = True
+        for receipts, pointer in matches:
+            # Lifecycle/signature/schema validation remains in the single native
+            # classification below, just as for an explicitly named original.
+            receipts.append(pointer)
     return snapshots, reconciled, uncertain
 
 
@@ -1981,7 +1998,9 @@ def _current_lease_errors(
         return ["lease signature does not verify against the configured public key"]
     except OverflowError:
         return ["lease timestamps are outside the comparable range"]
-    if not verify_errs and isinstance(manifest, dict) and lease.get("release_id") != manifest.get("release_id"):
+    if not isinstance(manifest, dict):
+        verify_errs.append(_MANIFEST_UNAVAILABLE)
+    elif not verify_errs and lease.get("release_id") != manifest.get("release_id"):
         verify_errs.append("durable lease release_id does not match manifest")
     return verify_errs
 
@@ -1999,13 +2018,14 @@ class _LeaseReconciliation:
     active_unowned_count: int = 0
     confirmed_current_ids: list[str] = dataclass_field(default_factory=list)
     verification_available: bool = False
+    release_binding_available: bool = False
 
     def cleanup_candidates(
         self, *, precondition_failed: bool, is_issuing_recovery: bool,
         expected_record: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """The existing cleanup policy, pinned to the original full observation."""
-        if not self.verification_available or (
+        if not self.verification_available or not self.release_binding_available or (
             expected_record is not None
             and not any(json_values_equal(row, expected_record) for row in self.owned)
         ):
@@ -2031,7 +2051,8 @@ def _classify_approval_leases(
     manifest: dict[str, Any] | None, current_time: Callable[[], datetime],
 ) -> _LeaseReconciliation:
     """Classify the same evidence at initial, pre-sign and final admission boundaries."""
-    result = _LeaseReconciliation(snapshots, uncertain, verification_available=public_key is not None)
+    result = _LeaseReconciliation(snapshots, uncertain, verification_available=public_key is not None,
+                                  release_binding_available=isinstance(manifest, dict))
     if any(row.get("state") not in LEASE_STATES for row in snapshots):
         result.unowned_errors.append(_UNKNOWN_LEASE_STATE)
     for record, history_entries in records:
@@ -2495,7 +2516,7 @@ def process_release_lease_issuance(
 
                 lease = None
                 try:
-                    lease = issue_release_lease(
+                    durable_record = issue_release_lease(
                         task_id=task_id,
                         target_environment=str(request["target_environment"]),
                         status=status,
@@ -2519,11 +2540,13 @@ def process_release_lease_issuance(
                             else request.get(LINEAGE_RECOVERY_FIELD)
                         ),
                     )
+                    lease = durable_record["lease"]
                     lease_public_key = private_key.public_key()
                     known_lease_ids.append(lease["lease_id"])
-                    # Later checks compare with what the store really holds.
-                    durable_record = state_store.get(lease["lease_id"])
-                    if not _is_unused_record(durable_record) or not json_values_equal(durable_record["lease"], lease):
+                    # The first write's COMPLETE snapshot owns every later read
+                    # and cleanup CAS. A same-id A' cannot become our baseline.
+                    latest = state_store.get(lease["lease_id"])
+                    if not _is_unused_record(durable_record) or not json_values_equal(latest, durable_record):
                         raise LeaseError("durable record does not hold the issued lease")
                 except Exception:
                     # Even a lost persistence acknowledgement is terminal for

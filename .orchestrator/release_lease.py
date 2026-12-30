@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from task_archive import archive_task_path, normalize_task_id, task_status  # noqa: E402
+from task_archive import archive_task_path, normalize_task_id  # noqa: E402
 
 from delivery_toolchain.release.check_runtime_admission import (  # noqa: E402
     registry_admission_errors,
@@ -136,12 +136,17 @@ def _dependency_state(
 ) -> str | None:
     task = index.get(normalize_task_id(dependency_id))
     if isinstance(task, dict):
-        # Missing/null board status is unresolved evidence, exactly as in an
-        # archive. Do not stringify it into a confirmed non-done state.
+        # Board and archive evidence use the same type rule below.
         state = task.get("status")
-        return state if isinstance(state, str) and state.strip() else None
-    if archive_dir is None:
+    elif archive_dir is None:
         return None
+    else:
+        state = _archived_dependency_state(archive_dir, dependency_id)
+    return state.strip().lower() if isinstance(state, str) and state.strip() else None
+
+
+def _archived_dependency_state(archive_dir: Path, dependency_id: str) -> Any:
+    """Read the existing archive envelope without coercing unknown JSON types."""
     # Name the snapshot with the archiver's own rule instead of a second
     # guess at it. `archive_task_path` keeps the task id verbatim, so the
     # files on disk are upper-case; lower-casing the name here missed every
@@ -161,12 +166,9 @@ def _dependency_state(
     # and preserves the task under `task`. It has no top-level `status`, so
     # reading one resolved every archived dependency to the string "None".
     snapshot = archived.get("task")
-    if isinstance(snapshot, dict):
-        status = task_status(snapshot)
-        if status:
-            return status
-    terminal_status = str(archived.get("terminal_status") or "").strip().lower()
-    return terminal_status or None
+    if isinstance(snapshot, dict) and "status" in snapshot:
+        return snapshot["status"]
+    return archived.get("terminal_status")
 
 
 def issuance_errors(
@@ -240,11 +242,11 @@ def issue_release_lease(
     approval_nonce_digest: str | None = None,
     lineage_recovery: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Mint and durably record one lease, or raise `LeaseIssuanceError`.
+    """Mint a lease and return its complete first durable issuance snapshot.
 
-    The lease is recorded `issued` before it is returned. If recording fails the
-    lease is never handed out, so a lease can only exist in a caller's hands
-    after the Supervisor has committed to being able to see it consumed.
+    The caller must preserve this exact record through readback and cleanup CAS;
+    a later read cannot redefine which record this signing operation wrote.
+    The CLI exposes only its nested lease, never the state-store envelope.
     """
 
     errors = issuance_errors(
@@ -281,8 +283,7 @@ def issue_release_lease(
         approval_nonce_digest=approval_nonce_digest,
         lineage_recovery=lineage_recovery,
     )
-    state_store.record_issued(lease, issued_by=ISSUER_NAME)
-    return lease
+    return state_store.record_issued(lease, issued_by=ISSUER_NAME)
 
 
 def _load_json(path: Path, label: str) -> tuple[Any, list[str]]:
@@ -326,7 +327,7 @@ def _cmd_issue(args: argparse.Namespace) -> int:
     try:
         private_key = load_private_key(key_path=args.private_key_file)
         state_store = LeaseStateStore(args.state_dir)
-        lease = issue_release_lease(
+        record = issue_release_lease(
             task_id=args.task_id,
             target_environment=args.environment,
             status=status,
@@ -345,6 +346,7 @@ def _cmd_issue(args: argparse.Namespace) -> int:
     except LeaseError as exc:
         return _print_blocked([str(exc)])
 
+    lease = record["lease"]
     document = json.dumps(lease, indent=2, ensure_ascii=False) + "\n"
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
