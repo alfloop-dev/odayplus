@@ -1740,6 +1740,7 @@ EXIT_SCHEMA = {
     "cases": _optional([{"classname": _text(_CLASSNAME), "name": _text(_TEST_NAME), "outcome": _one_of(*_OUTCOMES),
         "error_phase?": _one_of("setup", "teardown", "unknown"), "error_class?": _identifier,
         "skip_category?": _one_of("database_unreachable", "other"), "properties": PROPERTY_SCHEMA}]),
+    "pg_server_version_num?": _count,
     "receipt_rejected_fields": [_text(re.compile(r"[A-Za-z0-9_.<>\[\]]{1,120}"))],
 }
 ABORT_SCHEMA = {"label": _one_of(*SUMMARY_ORDER), "max_cpu_psi": _maybe_number, "wait_quiet_seconds": _is_finite_number,
@@ -2179,7 +2180,14 @@ def _wait_problems(op: dict, sampler: str) -> list[str]:
     return sorted(problems)
 
 
-def _assess_control(control: str, node: dict, ops: list[dict], sampler: dict | None) -> list[str]:
+def _assess_control(
+    control: str,
+    node: dict,
+    ops: list[dict],
+    sampler: dict | None,
+    *,
+    exit_code: int | None = None,
+) -> list[str]:
     """Reasons why a control was NOT established; empty means its own evidence is present."""
     waits = Counter(q["wait"]["status"] for op in ops for q in op["queries"])
     passed = node["call_outcome"] == "passed"
@@ -2209,6 +2217,16 @@ def _assess_control(control: str, node: dict, ops: list[dict], sampler: dict | N
         if not passed:
             missing.append("original_test_not_passed_without_probe")
     elif control == "rollback":
+        if node["call_outcome"] != "failed":
+            missing.append("rollback_control_call_not_failed")
+        if exit_code != 1:
+            missing.append("rollback_control_exit_not_nonzero")
+        if node["raised_class"] != "NativeParserConflict":
+            missing.append("rollback_control_raised_class_not_deadline_conflict")
+        if node["raised_is_deadline"] is not True:
+            missing.append("rollback_control_deadline_not_confirmed")
+        if node["case_error_class"] != "NativeParserConflict":
+            missing.append("rollback_control_junit_error_class_mismatch")
         if node["rollback"] != "unchanged":
             missing.append("persisted_state_not_confirmed")
     return missing
@@ -2284,6 +2302,11 @@ def _check_identity(raw: dict, spec: dict, meta: dict, reasons: list[str]) -> bo
     source = {"baseline": BASELINE_SHA, "candidate": CANDIDATE_SHA}.get(variant, meta.get("head"))
     plugin = spec["expects_plugin_receipt"]
     rollback_sha = meta.get("rollback_harness_sha256") if spec["label"] == "baseline-4ms-rollback" else None
+    group_pg = raw.get("pg_server_version_num")
+    meta_pg = meta.get("pg_server_version_num")
+    pg_ok = group_pg is None or (
+        _is_strict_int(group_pg) and 160000 <= group_pg < 170000 and group_pg == meta_pg
+    )
     checks = {
         f"label_mismatch:{raw.get('label')}!={spec['label']}": raw.get("label") == spec["label"],
         "source_mismatch": raw.get("source") == source,
@@ -2298,6 +2321,7 @@ def _check_identity(raw: dict, spec: dict, meta: dict, reasons: list[str]) -> bo
         "sample_ms_mismatch": raw.get("sample_ms") == (MATRIX_SAMPLE_MS if plugin else None),
         "sampler_mismatch": raw.get("sampler") == spec["sampler"],
         "node_refs_mismatch": raw.get("node_refs") == _expected_node_refs_for_spec(spec),
+        "pg_version_mismatch": pg_ok,
     }
     failed = [reason for reason, holds in checks.items() if not holds]
     for reason in failed:
@@ -2384,7 +2408,7 @@ def _check_sampler(record: dict, spec: dict, audit: dict, reasons: list[str]) ->
 
 
 def _assess_node(spec: dict, nodeid: str, outcome: str | None, record: dict | None, case: dict | None,
-        audit: dict, reasons: list[str]) -> tuple[dict, list[dict]]:
+        audit: dict, reasons: list[str], *, exit_code: int | None = None) -> tuple[dict, list[dict]]:
     """Judge one original test node: measured, honestly not reached, or missing evidence."""
     contract, name = NODE_CONTRACTS[nodeid], nodeid.split("::")[-1]
     ops = [op for op in (record or {}).get("operations", ()) if op["phase"] == "call"]
@@ -2428,10 +2452,16 @@ def _assess_node(spec: dict, nodeid: str, outcome: str | None, record: dict | No
                 problems.append("enqueue_without_fault_reached")
     elif outcome == "passed" and contract["kind"] is not None:
         rollback = "asserted_by_original_test"
+    case_error_class = (case or {}).get("error_class")
+    raised_class = properties.get("baseline_raised_class")
+    raised_is_deadline = {"True": True, "False": False}.get(properties.get("baseline_raised_is_deadline"))
     node = {
         "node_ref": _node_ref(nodeid),
         "node": name,
         "call_outcome": outcome,
+        "case_error_class": case_error_class,
+        "raised_class": raised_class,
+        "raised_is_deadline": raised_is_deadline,
         "measurement_reasons": problems,
         "operations_expected": contract["operations"],
         "operations_observed": len(own),
@@ -2448,7 +2478,11 @@ def _assess_node(spec: dict, nodeid: str, outcome: str | None, record: dict | No
         _add_unique_reason(reasons, f"{problem}:{name}")
     control = spec["controls"].get(nodeid)
     if control:
-        missing = _assess_control(control, node, own, record["sampler"] if record else None) if called else ["not_called"]
+        missing = (
+            _assess_control(control, node, own, record["sampler"] if record else None, exit_code=exit_code)
+            if called
+            else ["not_called"]
+        )
         node["control"] = {"name": control, "established": not missing, "reasons": missing}
     return node, ops
 
@@ -2588,9 +2622,16 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
     nodes, operations = [], []
     for nodeid in spec["expected_nodes"] or ():
         ref = _node_ref(nodeid)
-        node, ops = _assess_node(spec, nodeid, calls.get(ref), records.get(ref), cases.get(ref), audit, reasons)
+        node, ops = _assess_node(
+            spec, nodeid, calls.get(ref), records.get(ref), cases.get(ref), audit, reasons, exit_code=exit_code
+        )
         nodes.append(node)
         operations += [_operation_summary(op, node) for op in ops]
+    pg_version = (
+        raw.get("pg_server_version_num")
+        if raw.get("pg_server_version_num") is not None
+        else meta.get("pg_server_version_num")
+    )
     carried = ("source", "source_tree", "source_verified_before", "source_verified_after", "head", "probe_sha256",
         "tooling_test_sha256", "rollback_harness_sha256", "niceness", "delay_ms", "sample_ms", "sampler", "exit_code",
         "elapsed_seconds", "waited_for_quiet_seconds", "host_cpu_busy_percent", "cpu_pressure_some_percent",
@@ -2600,6 +2641,7 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
         "declared_label": label,
         "actual_label": raw.get("label"),
         "identity_mismatch": identity_mismatch,
+        "pg_server_version_num": pg_version,
         **{key: raw.get(key) for key in carried},
         "test_exit": {
             "exit_code": exit_code,
@@ -2654,6 +2696,40 @@ def summarize_matrix_run(
             _add_unique_reason(rec["sampling"]["reasons"], f"duplicate_actual_label:{rec['actual_label']}")
             rec["sampling"]["complete"] = False
             rec["identity_mismatch"] = True
+    by_label = {r["label"]: r for r in runs}
+    paired_comparisons = []
+    paired_pg_version_mismatch_delays = []
+    for delay in (0, 2, 4):
+        b_label, c_label = f"baseline-{delay}ms", f"candidate-{delay}ms"
+        b_run, c_run = by_label.get(b_label), by_label.get(c_label)
+        if b_run is None and c_run is None:
+            continue
+        b_pg = b_run["pg_server_version_num"] if b_run is not None else None
+        c_pg = c_run["pg_server_version_num"] if c_run is not None else None
+        both_present = b_run is not None and c_run is not None
+        matched = (
+            both_present
+            and _is_strict_int(b_pg)
+            and _is_strict_int(c_pg)
+            and 160000 <= b_pg < 170000
+            and 160000 <= c_pg < 170000
+            and b_pg == c_pg
+        )
+        if both_present and not matched:
+            paired_pg_version_mismatch_delays.append(f"{delay}ms")
+            for pair_run in (b_run, c_run):
+                _add_unique_reason(pair_run["sampling"]["reasons"], f"paired_pg_version_mismatch:{delay}ms")
+                pair_run["sampling"]["complete"] = False
+                pair_run["identity_mismatch"] = True
+        paired_comparisons.append({
+            "delay_ms": delay,
+            "baseline_label": b_label,
+            "candidate_label": c_label,
+            "baseline_pg_server_version_num": b_pg,
+            "candidate_pg_server_version_num": c_pg,
+            "both_present": both_present,
+            "pg_version_matched": matched,
+        })
     controls = [{"label": r["label"], "node": n["node"], **n["control"]} for r in runs for n in r["nodes"] if n["control"]]
     measurement_complete = not missing_labels and all(r["sampling"]["complete"] for r in runs)
     controls_established = not missing_labels and all(c["established"] for c in controls)
@@ -2684,12 +2760,15 @@ def summarize_matrix_run(
             "incomplete_labels": [r["label"] for r in runs if not r["sampling"]["complete"]],
             "duplicate_labels": duplicate_labels,
             "identity_mismatch_labels": [r["label"] for r in runs if r["identity_mismatch"]],
+            "paired_pg_version_mismatch_delays": paired_pg_version_mismatch_delays,
             "all_setup_error_labels": labels_with("all_setup_errors"),
             "partial_call_labels": labels_with("partial_calls:"),
         },
+        "paired_comparisons": paired_comparisons,
         "controls": controls,
         "matrix_cells": [
-            {"label": r["label"], "exit_code": r["exit_code"], "sample_ms": r["sample_ms"], **{key: n[key] for key in (
+            {"label": r["label"], "pg_server_version_num": r["pg_server_version_num"],
+                "exit_code": r["exit_code"], "sample_ms": r["sample_ms"], **{key: n[key] for key in (
                 "node", "call_outcome", "deadline_reached", "parser_enqueue_completed", "rollback", "not_reached", "waits")},
                 "sql_counts": [[op["sql_count"], op["deadline_sql_count"]] for op in r["operations"]
                     if op["node_ref"] == n["node_ref"]]}
@@ -2702,7 +2781,13 @@ def summarize_matrix_run(
 
     def conclude(forbidden_hits):
         clean = not any(audit.values()) and not meta_errors and not forbidden_hits
-        complete = measurement_complete and controls_established and clean and len(runs) == len(selected_labels)
+        complete = (
+            measurement_complete
+            and controls_established
+            and not paired_pg_version_mismatch_delays
+            and clean
+            and len(runs) == len(selected_labels)
+        )
         summary["audit"]["forbidden_hits"] = forbidden_hits
         summary["sampling_completeness"].update(audit_clean=clean, selected_scope_complete=complete,
             full_matrix_complete=complete and run_scope == "full")
@@ -2828,6 +2913,8 @@ def _run_matrix_group(spec: dict, prepared: dict, out: Path, args: argparse.Name
         "cases": cases,
         "receipt_rejected_fields": sorted(set(rejected)),
     }
+    if prepared.get("pg_server_version_num") is not None:
+        rec["pg_server_version_num"] = prepared["pg_server_version_num"]
     _write_json(out / f"{label}-exit.json", rec, EXIT_SCHEMA)
     print(f"{label}: exit={exit_code} pressure={rec['cpu_pressure_some_percent']}% waited={waited}s "
         f"counts={counts} elapsed={elapsed:.1f}s load={load[0]:.1f} hostcpu={rec['host_cpu_busy_percent']}%", flush=True)
@@ -2889,6 +2976,7 @@ def run_matrix_cli(argv: list[str] | None = None) -> int:
         _write_json(out / "preflight-failure.json", failure, PREFLIGHT_SCHEMA)
         print(f"PREFLIGHT_FAILED: {json.dumps(failure)}\nMATRIX_INCOMPLETE", flush=True)
         return 1
+    prepared["pg_server_version_num"] = version
     for source in sources.values():
         _verify_import_origins(args.python, source, args.dsn)
     meta = {
@@ -3047,8 +3135,11 @@ def _make_synthetic_operation(op_id: int, kind: str, phase: str = "call", parent
     }
 
 
-def _synthetic_operations(spec: dict, nodeid: str) -> list[dict]:
+def _synthetic_operations(spec: dict, nodeid: str, *, fault_reached: str | None = None) -> list[dict]:
     contract = NODE_CONTRACTS[nodeid]
+    if nodeid == BASELINE_4MS_ROLLBACK_NODE and fault_reached == "[]":
+        return [_make_synthetic_operation(1, contract["kind"], delay_ms=spec["delay_ms"],
+            sampler=spec["sampler"], stages=_ADMIT_STAGES, enqueued=False, end_ms=779.0)]
     return [_make_synthetic_operation(index, contract["kind"], delay_ms=spec["delay_ms"], sampler=spec["sampler"],
         stages=contract["stages"], lock=nodeid == _LOCK_WAIT_NODE,
         enqueued=bool(contract["stages"]) and contract["kind"] == "parser_admit")
@@ -3079,6 +3170,8 @@ def _write_synthetic_group(
     receipt_sample_ms: float = MATRIX_SAMPLE_MS,
     exit_fields: dict | None = None,
     properties_by_node: dict[str, dict] | None = None,
+    error_class_by_node: dict[str, str | None] | None = None,
+    pg_server_version_num: int | None = 160009,
     extra_jsonl_field: dict | None = None,
     write_receipt: bool | None = None,
     write_session: bool = True,
@@ -3107,11 +3200,29 @@ def _write_synthetic_group(
     cases = []
     for idx, nodeid in enumerate(selected_nodes):
         fault = _fault_properties(spec, nodeid)
-        properties = {} if not fault or outcomes[idx] in ("setup_error", "skipped") else {
-            fault[0]: '["audit"]' if nodeid == ROOT_REGRESSION_NODES[5] else '["key_after_enqueue"]',
-            fault[1]: "True"}
-        cases.append({"classname": _expected_junit_classname(nodeid), "name": nodeid.split("::", 1)[-1],
-            "outcome": outcomes[idx], "properties": (properties_by_node or {}).get(nodeid, properties)})
+        if not fault or outcomes[idx] in ("setup_error", "skipped"):
+            properties = {}
+        elif nodeid == BASELINE_4MS_ROLLBACK_NODE and outcomes[idx] == "failure":
+            properties = {
+                "baseline_fault_reached": "[]",
+                "baseline_raised_class": "NativeParserConflict",
+                "baseline_raised_is_deadline": "True",
+                "baseline_rollback_unchanged": "True",
+            }
+        else:
+            properties = {
+                fault[0]: '["audit"]' if nodeid == ROOT_REGRESSION_NODES[5] else '["key_after_enqueue"]',
+                fault[1]: "True",
+            }
+        resolved_props = (properties_by_node or {}).get(nodeid, properties)
+        case = {"classname": _expected_junit_classname(nodeid), "name": nodeid.split("::", 1)[-1],
+            "outcome": outcomes[idx], "properties": resolved_props}
+        if error_class_by_node and nodeid in error_class_by_node:
+            if error_class_by_node[nodeid] is not None:
+                case["error_class"] = error_class_by_node[nodeid]
+        elif nodeid == BASELINE_4MS_ROLLBACK_NODE and outcomes[idx] == "failure":
+            case["error_class"] = "NativeParserConflict"
+        cases.append(case)
     exit_record = {
         "label": label if actual_label is None else actual_label,
         "head": head,
@@ -3137,8 +3248,10 @@ def _write_synthetic_group(
         "counts": {"passed": passed, "failure": failed, "setup_error": setup_error, "skipped": skipped},
         "cases": cases if cases_override is None else cases_override,
         "receipt_rejected_fields": [],
-        **(exit_fields or {}),
     }
+    if pg_server_version_num is not None:
+        exit_record["pg_server_version_num"] = pg_server_version_num
+    exit_record.update(exit_fields or {})
     (directory / f"{label}-exit.json").write_text(json.dumps(exit_record), encoding="utf-8")
     if not (plugin if write_receipt is None else write_receipt):
         return
@@ -3160,7 +3273,13 @@ def _write_synthetic_group(
             for phase, outcome in phases]
         operations = (operations_by_node or {}).get(nodeid)
         if operations is None:
-            operations = _synthetic_operations(spec, nodeid) if any(p == "call" for p, _ in phases) else []
+            operations = (
+                _synthetic_operations(
+                    spec, nodeid, fault_reached=cases[idx]["properties"].get("baseline_fault_reached")
+                )
+                if any(p == "call" for p, _ in phases)
+                else []
+            )
         test_rows.append({
             "type": "test",
             "node_ref": ref,
@@ -3495,7 +3614,9 @@ def test_matrix_summary_lists_unreached_stages_only_with_deadline_evidence(tmp_p
     ("candidate-unloaded", {"exit_code": 1, "passed": 2, "failed": 1}, "unloaded",
         "original_test_not_passed_without_probe"),
     ("baseline-4ms-rollback", {"exit_code": 1, "passed": 0, "failed": 1, "properties_by_node": {
-        BASELINE_4MS_ROLLBACK_NODE: {"baseline_fault_reached": '["key_after_enqueue"]',
+        BASELINE_4MS_ROLLBACK_NODE: {"baseline_fault_reached": "[]",
+            "baseline_raised_class": "NativeParserConflict",
+            "baseline_raised_is_deadline": "True",
             "baseline_rollback_unchanged": "False"}}}, "rollback", "persisted_state_not_confirmed"),
 ])
 def test_matrix_controls_need_their_own_evidence(tmp_path, label, group, control, reason):
@@ -3521,15 +3642,31 @@ def test_matrix_summary_requires_rollback_evidence_and_source_verification(tmp_p
     assert "receipt_sample_ms_mismatch" in summary["runs"][0]["sampling"]["reasons"]
 
 
-def _populate_full_synthetic_matrix(directory: Path, *, baseline_4ms_exit_code: int = 0) -> None:
+def _populate_full_synthetic_matrix(
+    directory: Path,
+    *,
+    baseline_4ms_exit_code: int = 0,
+    pg_server_version_num: int | None = 160009,
+) -> None:
     _write_synthetic_meta(directory, run_scope="full", selected_labels=list(SUMMARY_ORDER))
     for spec in MATRIX_GROUP_SPECS:
         label = spec["label"]
         expected = spec["expected_calls"] or 1
         if label == "baseline-4ms" and baseline_4ms_exit_code != 0:
-            _write_synthetic_group(directory, label, exit_code=baseline_4ms_exit_code, passed=0, failed=expected)
+            _write_synthetic_group(
+                directory, label, exit_code=baseline_4ms_exit_code, passed=0, failed=expected,
+                pg_server_version_num=pg_server_version_num,
+            )
+        elif label == "baseline-4ms-rollback":
+            _write_synthetic_group(
+                directory, label, exit_code=1, passed=0, failed=expected,
+                pg_server_version_num=pg_server_version_num,
+            )
         else:
-            _write_synthetic_group(directory, label, exit_code=0, passed=expected)
+            _write_synthetic_group(
+                directory, label, exit_code=0, passed=expected,
+                pg_server_version_num=pg_server_version_num,
+            )
 
 
 def test_matrix_summary_full_13_group_positive_case(tmp_path):
@@ -3540,14 +3677,26 @@ def test_matrix_summary_full_13_group_positive_case(tmp_path):
     assert summary["run_scope"] == "full"
     assert len(summary["runs"]) == 13
     assert len(summary["test_exit_summary"]["by_label"]) == 13
-    assert summary["test_exit_summary"]["nonzero_labels"] == ["baseline-4ms"]
+    assert summary["test_exit_summary"]["nonzero_labels"] == ["baseline-4ms", "baseline-4ms-rollback"]
     assert summary["test_exit_summary"]["by_label"]["baseline-4ms"] == 1
+    assert summary["test_exit_summary"]["by_label"]["baseline-4ms-rollback"] == 1
     assert summary["sampling_completeness"]["full_matrix_complete"] is True
     assert summary["sampling_completeness"]["selected_scope_complete"] is True
     assert summary["sampling_completeness"]["duplicate_labels"] == []
     assert summary["sampling_completeness"]["identity_mismatch_labels"] == []
+    assert summary["sampling_completeness"]["paired_pg_version_mismatch_delays"] == []
     assert summary["sampling_completeness"]["missing_labels"] == []
     assert summary["sampling_completeness"]["incomplete_labels"] == []
+    rollback_run = next(r for r in summary["runs"] if r["label"] == "baseline-4ms-rollback")
+    rollback_node = rollback_run["nodes"][0]
+    assert rollback_node["call_outcome"] == "failed"
+    assert rollback_node["raised_class"] == "NativeParserConflict"
+    assert rollback_node["raised_is_deadline"] is True
+    assert rollback_node["case_error_class"] == "NativeParserConflict"
+    assert rollback_node["rollback"] == "unchanged"
+    assert rollback_node["control"] == {"name": "rollback", "established": True, "reasons": []}
+    assert len(summary["paired_comparisons"]) == 3
+    assert all(p["both_present"] and p["pg_version_matched"] for p in summary["paired_comparisons"])
     # candidate-controls legitimately has 0 call operations for CONTROL_NODES[0].
     controls = next(r for r in summary["runs"] if r["label"] == "candidate-controls")
     assert controls["sampling"]["complete"] is True
@@ -3557,7 +3706,198 @@ def test_matrix_summary_full_13_group_positive_case(tmp_path):
         "rollback", "unloaded", "sampler_off", "lock_wait", "no_lock", "sampling_failure"}
     assert all(c["established"] for c in summary["controls"])
     assert len(summary["matrix_cells"]) == 18 and all(c["sql_counts"] for c in summary["matrix_cells"])
+    assert {c["pg_server_version_num"] for c in summary["matrix_cells"]} == {160009}
     assert {c["sample_ms"] for c in summary["matrix_cells"]} == {MATRIX_SAMPLE_MS}
+
+
+def test_matrix_summary_rejects_invalid_rollback_control_and_pg_version_pair_mismatch(tmp_path):
+    def _overwrite_rollback(**kwargs):
+        case_dir = tmp_path / kwargs.pop("case_name")
+        _populate_full_synthetic_matrix(case_dir, baseline_4ms_exit_code=1)
+        (case_dir / "baseline-4ms-rollback-exit.json").unlink()
+        (case_dir / "baseline-4ms-rollback.jsonl").unlink()
+        _write_synthetic_group(case_dir, "baseline-4ms-rollback", **kwargs)
+        assert run_matrix_cli(["--summarize-only", "--output-dir", str(case_dir)]) == 1
+        return json.loads((case_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+
+    valid_props = {
+        "baseline_fault_reached": "[]",
+        "baseline_raised_class": "NativeParserConflict",
+        "baseline_raised_is_deadline": "True",
+        "baseline_rollback_unchanged": "True",
+    }
+    cases = [
+        (
+            "normal-return",
+            {"exit_code": 0, "passed": 1, "failed": 0},
+            {
+                "rollback_control_call_not_failed",
+                "rollback_control_exit_not_nonzero",
+                "rollback_control_raised_class_not_deadline_conflict",
+                "rollback_control_deadline_not_confirmed",
+                "rollback_control_junit_error_class_mismatch",
+            },
+            (),
+        ),
+        (
+            "other-exception",
+            {
+                "exit_code": 1,
+                "passed": 0,
+                "failed": 1,
+                "properties_by_node": {
+                    BASELINE_4MS_ROLLBACK_NODE: {
+                        **valid_props,
+                        "baseline_raised_class": "RuntimeError",
+                        "baseline_raised_is_deadline": "False",
+                    }
+                },
+                "error_class_by_node": {BASELINE_4MS_ROLLBACK_NODE: "RuntimeError"},
+            },
+            {
+                "rollback_control_raised_class_not_deadline_conflict",
+                "rollback_control_deadline_not_confirmed",
+                "rollback_control_junit_error_class_mismatch",
+            },
+            (),
+        ),
+        (
+            "same-class-not-deadline",
+            {
+                "exit_code": 1,
+                "passed": 0,
+                "failed": 1,
+                "properties_by_node": {
+                    BASELINE_4MS_ROLLBACK_NODE: {**valid_props, "baseline_raised_is_deadline": "False"}
+                },
+            },
+            {"rollback_control_deadline_not_confirmed"},
+            (),
+        ),
+        (
+            "missing-deadline-flag",
+            {
+                "exit_code": 1,
+                "passed": 0,
+                "failed": 1,
+                "properties_by_node": {
+                    BASELINE_4MS_ROLLBACK_NODE: {
+                        k: v for k, v in valid_props.items() if k != "baseline_raised_is_deadline"
+                    }
+                },
+            },
+            {"rollback_control_deadline_not_confirmed"},
+            (),
+        ),
+        (
+            "missing-raised-class",
+            {
+                "exit_code": 1,
+                "passed": 0,
+                "failed": 1,
+                "properties_by_node": {
+                    BASELINE_4MS_ROLLBACK_NODE: {
+                        k: v for k, v in valid_props.items() if k != "baseline_raised_class"
+                    }
+                },
+            },
+            {"rollback_control_raised_class_not_deadline_conflict"},
+            (),
+        ),
+        (
+            "setup-error",
+            {"exit_code": 1, "passed": 0, "failed": 0, "setup_error": 1},
+            {"not_called"},
+            ("all_setup_errors",),
+        ),
+        (
+            "state-mutated",
+            {
+                "exit_code": 1,
+                "passed": 0,
+                "failed": 1,
+                "properties_by_node": {
+                    BASELINE_4MS_ROLLBACK_NODE: {**valid_props, "baseline_rollback_unchanged": "False"}
+                },
+            },
+            {"persisted_state_not_confirmed"},
+            (),
+        ),
+        (
+            "exit-zero-with-failure",
+            {"exit_code": 0, "passed": 0, "failed": 1},
+            {"rollback_control_exit_not_nonzero"},
+            ("exit_code_junit_mismatch",),
+        ),
+        (
+            "exit-one-with-pass",
+            {"exit_code": 1, "passed": 1, "failed": 0},
+            {"rollback_control_call_not_failed"},
+            ("nonzero_exit_without_test_failure",),
+        ),
+        (
+            "exit-two-with-failure",
+            {"exit_code": 2, "passed": 0, "failed": 1},
+            {"rollback_control_exit_not_nonzero"},
+            ("abnormal_exit_code:2",),
+        ),
+        (
+            "junit-error-class-mismatch",
+            {
+                "exit_code": 1,
+                "passed": 0,
+                "failed": 1,
+                "error_class_by_node": {BASELINE_4MS_ROLLBACK_NODE: "AssertionError"},
+            },
+            {"rollback_control_junit_error_class_mismatch"},
+            (),
+        ),
+    ]
+    for case_name, kwargs, expected_control_reasons, expected_sampling_reasons in cases:
+        summary = _overwrite_rollback(case_name=case_name, **kwargs)
+        assert summary["sampling_completeness"]["full_matrix_complete"] is False, case_name
+        assert summary["sampling_completeness"]["selected_scope_complete"] is False, case_name
+        assert summary["sampling_completeness"]["controls_established"] is False, case_name
+        rollback_run = next(r for r in summary["runs"] if r["label"] == "baseline-4ms-rollback")
+        control = rollback_run["nodes"][0]["control"]
+        assert control["established"] is False, case_name
+        assert expected_control_reasons <= set(control["reasons"]), (case_name, control)
+        for reason in expected_sampling_reasons:
+            assert reason in rollback_run["sampling"]["reasons"], (case_name, rollback_run["sampling"])
+        if case_name == "state-mutated":
+            assert summary["audit"]["rollback_violations"] == 1
+            assert summary["sampling_completeness"]["audit_clean"] is False
+
+    # Paired PG16 minor-version mismatch rejects the 0ms pair and the full matrix.
+    pg_dir = tmp_path / "pg-pair-mismatch"
+    _populate_full_synthetic_matrix(pg_dir, baseline_4ms_exit_code=1)
+    cand_exit_path = pg_dir / "candidate-0ms-exit.json"
+    cand_exit = json.loads(cand_exit_path.read_text(encoding="utf-8"))
+    cand_exit["pg_server_version_num"] = 160015
+    cand_exit_path.write_text(json.dumps(cand_exit), encoding="utf-8")
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(pg_dir)]) == 1
+    pg_summary = json.loads((pg_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert pg_summary["sampling_completeness"]["full_matrix_complete"] is False
+    assert pg_summary["sampling_completeness"]["selected_scope_complete"] is False
+    assert pg_summary["sampling_completeness"]["paired_pg_version_mismatch_delays"] == ["0ms"]
+    pair_0 = next(p for p in pg_summary["paired_comparisons"] if p["delay_ms"] == 0)
+    assert pair_0["both_present"] is True and pair_0["pg_version_matched"] is False
+    assert pair_0["baseline_pg_server_version_num"] == 160009
+    assert pair_0["candidate_pg_server_version_num"] == 160015
+    cand_run = next(r for r in pg_summary["runs"] if r["label"] == "candidate-0ms")
+    assert "pg_version_mismatch" in cand_run["sampling"]["reasons"]
+    assert "paired_pg_version_mismatch:0ms" in cand_run["sampling"]["reasons"]
+    base_run = next(r for r in pg_summary["runs"] if r["label"] == "baseline-0ms")
+    assert "paired_pg_version_mismatch:0ms" in base_run["sampling"]["reasons"]
+
+    # Backward compatibility: receipts from before per-group pg_server_version_num still verify.
+    legacy_dir = tmp_path / "legacy-no-group-pg"
+    _populate_full_synthetic_matrix(legacy_dir, baseline_4ms_exit_code=1, pg_server_version_num=None)
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(legacy_dir)]) == 0
+    legacy_summary = json.loads((legacy_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert legacy_summary["sampling_completeness"]["full_matrix_complete"] is True
+    assert all(p["pg_version_matched"] and p["baseline_pg_server_version_num"] == 160009
+        for p in legacy_summary["paired_comparisons"])
 
 
 def test_matrix_summary_rejects_mislabeled_and_duplicate_group(tmp_path):
@@ -3811,7 +4151,10 @@ def test_matrix_summary_detects_missing_group_in_full_run(tmp_path):
         if label == "root-regressions":
             continue
         expected = spec["expected_calls"] or 1
-        _write_synthetic_group(run_dir, label, exit_code=0, passed=expected)
+        if label == "baseline-4ms-rollback":
+            _write_synthetic_group(run_dir, label, exit_code=1, passed=0, failed=expected)
+        else:
+            _write_synthetic_group(run_dir, label, exit_code=0, passed=expected)
     summary = summarize_matrix_run(run_dir)
     assert summary["run_scope"] == "full"
     assert summary["missing_labels"] == ["root-regressions"]
@@ -3826,7 +4169,10 @@ def test_matrix_summary_detects_missing_group_in_full_run(tmp_path):
         if label == "root-regressions":
             continue
         expected = spec["expected_calls"] or 1
-        _write_synthetic_group(cli_dir, label, exit_code=0, passed=expected)
+        if label == "baseline-4ms-rollback":
+            _write_synthetic_group(cli_dir, label, exit_code=1, passed=0, failed=expected)
+        else:
+            _write_synthetic_group(cli_dir, label, exit_code=0, passed=expected)
     assert run_matrix_cli(["--summarize-only", "--output-dir", str(cli_dir)]) == 1
 
 
