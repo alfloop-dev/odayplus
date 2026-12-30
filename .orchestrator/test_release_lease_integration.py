@@ -3560,7 +3560,9 @@ def _assert_settled(
     assert all(after[lease_id]["state"] == "revoked" for lease_id in revoked)
     assert len(after) == len(durable) + calls.count("secret")
     settled = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+    write_count = len(harness.get("native_writes", []))
     assert not default_entry["run"](now=now)
+    assert len(harness.get("native_writes", [])) == write_count
     assert settled == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
     assert _store_snapshot(harness) == after
     assert default_entry["calls"] == before_calls + calls
@@ -4396,6 +4398,7 @@ def isolated_native_store(harness: dict, monkeypatch: pytest.MonkeyPatch, reques
                 generation = records.get(blob.name, (None, 0))[1]
                 blob.upload_from_string(json.dumps(record), content_type="application/json", if_generation_match=generation)
 
+    harness["native_writes"] = writes
     return store, replace, writes
 
 

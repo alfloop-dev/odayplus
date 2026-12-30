@@ -362,6 +362,7 @@ def test_empty_store_first_issuance_revalidates_after_remote_ref(
 @pytest.mark.parametrize("path, change", [
     (path, change) for path in _PATHS for change in (
         "unknown_history", "unknown_pointer", "unreadable_archive", "own_unknown", "own_signature", "active_history",
+        "unknown_dependency", "failed_dependency",
     )
 ] + [("recovery", "active_history_cas")])
 def test_final_durable_read_reconciles_history_without_speculative_cleanup(
@@ -428,6 +429,12 @@ def test_final_durable_read_reconciles_history_without_speculative_cleanup(
                 archive = harness["root"] / "ai-task-archive/tasks"
                 archive.mkdir(parents=True)
                 (archive / "unreadable.json").write_bytes(b"\xff\xfe")
+            elif change in ("unknown_dependency", "failed_dependency"):
+                if change == "unknown_dependency":
+                    status["tasks"][0]["id"] = "OTHER-DEPENDENCY"
+                else:
+                    status["tasks"][0]["status"] = "in_progress"
+                harness["status_path"].write_text(json.dumps(status))
             else:
                 task.setdefault(bridge.ISSUANCE_HISTORY_FIELD, []).append(entry)
                 harness["status_path"].write_text(json.dumps(status))
@@ -437,7 +444,7 @@ def test_final_durable_read_reconciles_history_without_speculative_cleanup(
 
     monkeypatch.setattr(store, "get", get)
     assert default_entry["run"]()
-    cleanup = path == "recovery" and change == "active_history"
+    cleanup = (path == "recovery" and change == "active_history") or change == "failed_dependency"
     assert fired and "dispatch" not in default_entry["calls"]
     assert revoked == (owned_ids if cleanup else [])
     assert bool(raced) is (path == "recovery" and change == "active_history_cas")
@@ -445,6 +452,7 @@ def test_final_durable_read_reconciles_history_without_speculative_cleanup(
     assert task[bridge.ISSUANCE_FIELD]["state"] == "blocked"
     errors = task[bridge.ISSUANCE_FIELD]["receipt"]["errors"]
     assert ("release archive contains an unreadable task snapshot" if change == "unreadable_archive"
+            else "required dependency expected 'done'" if change in ("unknown_dependency", "failed_dependency")
             else _UNKNOWN_STATE if change in ("unknown_history", "own_unknown")
             else bridge._OTHER_APPROVAL_ACTIVE if change.startswith("active_history")
             else _HISTORICAL_CORRUPTED) in errors
@@ -788,3 +796,46 @@ def test_legacy_null_recovery_pointer_requires_its_own_verified_lifecycle(
     assert store.get(lease["lease_id"]) == before
     assert old in _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD]
     assert set(revoked).isdisjoint({lease["lease_id"]})
+
+
+@pytest.mark.parametrize("generation", ["early", "current"])
+@pytest.mark.parametrize("where", ["current", "history", "archive", "other_task"])
+def test_complete_native_reservations_cannot_replay_the_same_approval(
+    harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict,
+    monkeypatch: pytest.MonkeyPatch, generation: str, where: str,
+) -> None:
+    store, _, _ = isolated_native_store
+    if generation == "early":
+        fixture = json.loads((Path(__file__).resolve().parents[1] /
+                              "tests/release/fixtures/historical_issuance_recovery_v1.json").read_text())
+        entry = fixture["early_issuing"]
+    else:
+        _interrupt_issuance(harness, harness["request"], NOW)
+        entry = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert entry["request_fingerprint"] == bridge.request_fingerprint(TASK_ID, harness["request"])
+    status = _read_status(harness)
+    task = status["tasks"][1]
+    task.pop(bridge.ISSUANCE_FIELD, None)
+    if where == "current":
+        task[bridge.ISSUANCE_FIELD] = entry
+    elif where == "history":
+        task[bridge.ISSUANCE_HISTORY_FIELD] = [entry]
+    elif where == "archive":
+        archive = harness["root"] / "ai-task-archive/tasks"
+        archive.mkdir(parents=True)
+        (archive / "historical.json").write_text(json.dumps({"task": {"id": TASK_ID, bridge.ISSUANCE_FIELD: entry}}))
+    else:
+        status["tasks"].append({"id": "OTHER-TASK", bridge.ISSUANCE_FIELD: entry})
+    harness["status_path"].write_text(json.dumps(status))
+    revoked = _count_revocations(harness, monkeypatch)
+    evidence = harness["status_path"].read_bytes()
+    default_entry["run"]()
+    assert default_entry["calls"] == [] and store.list_records() == [] and not revoked
+    if generation == "early" and where == "current":
+        assert harness["status_path"].read_bytes() == evidence
+    else:
+        assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "blocked"
+    settled = harness["status_path"].read_bytes()
+    assert not default_entry["run"]()
+    assert harness["status_path"].read_bytes() == settled
+    assert default_entry["calls"] == [] and store.list_records() == [] and not revoked

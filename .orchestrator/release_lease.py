@@ -74,6 +74,7 @@ def dependency_errors(
     task_id: str,
     *,
     archive_dir: Path | None = None,
+    uncertain_errors: list[str] | None = None,
 ) -> list[str]:
     """Return why *task_id*'s dependency graph does not authorise a release yet.
 
@@ -116,10 +117,13 @@ def dependency_errors(
             continue
         state = _dependency_state(index, dependency_id, archive_dir)
         if state is None:
-            errors.append(
+            error = (
                 f"dependency {dependency_id} of {task_id} cannot be resolved in the status "
                 "document or the task archive; refusing to assume it is complete"
             )
+            errors.append(error)
+            if uncertain_errors is not None:
+                uncertain_errors.append(error)
         elif state != DONE_STATUS:
             errors.append(
                 f"dependency {dependency_id} of {task_id} is {state!r}, expected {DONE_STATUS!r}"
@@ -173,15 +177,23 @@ def issuance_errors(
     release_sha: str | None = None,
     archive_dir: Path | None = None,
     root: Path = ROOT,
+    uncertain_errors: list[str] | None = None,
 ) -> list[str]:
-    """Return every precondition that blocks issuing a lease for this request."""
+    """Return every refusal; optionally identify unresolved native evidence.
+
+    The optional sink preserves the list API while letting the bridge separate
+    uncertain dependencies from confirmed precondition failures without parsing
+    diagnostics. Both are still admission refusals.
+    """
 
     errors: list[str] = []
     if target_environment not in TARGET_ENVIRONMENTS:
         errors.append(
             f"target_environment {target_environment!r} must be one of {list(TARGET_ENVIRONMENTS)}"
         )
-    errors.extend(dependency_errors(status, task_id, archive_dir=archive_dir))
+    errors.extend(dependency_errors(
+        status, task_id, archive_dir=archive_dir, uncertain_errors=uncertain_errors,
+    ))
     errors.extend(manifest_errors)
 
     candidate_sha = None

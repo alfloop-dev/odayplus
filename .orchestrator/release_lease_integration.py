@@ -401,7 +401,12 @@ def _nonce_reuse_errors(
                 # Only the live receipt may continue this approval. The same
                 # fingerprint in history was superseded, so it is spent even
                 # after its lease expired.
-                if index > 0 or (archived and record.get("state") != "issuing"):
+                if index > 0 or (archived and (
+                    record.get("state") != "issuing" or "schema_version" in record
+                )):
+                    # The pre-schema issuing nonce audit was not a reservation.
+                    # A complete native archived reservation, however, may have
+                    # written a lease before interruption and is never replayed.
                     return True
             elif record.get("approval_nonce_digest") == nonce_digest:
                 return True
@@ -1340,19 +1345,23 @@ def _revalidate_reserved_admission(
         archive_dir=archive_dir, config=config,
     )
     errors.extend(nonce_errors)
+    uncertain_eligibility: list[str] = []
     eligibility_errors = issuance_errors(
-            status=status,
-            registry=registry,
-            manifest=manifest,
-            manifest_errors=input_errors,
-            task_id=task_id,
-            target_environment=str(request.get("target_environment") or ""),
-            release_sha=str(request.get("candidate_sha") or ""),
-            archive_dir=archive_dir,
-            root=root,
-        )
+        status=status,
+        registry=registry,
+        manifest=manifest,
+        manifest_errors=input_errors,
+        task_id=task_id,
+        target_environment=str(request.get("target_environment") or ""),
+        release_sha=str(request.get("candidate_sha") or ""),
+        archive_dir=archive_dir,
+        root=root,
+        uncertain_errors=uncertain_eligibility,
+    )
     errors.extend(eligibility_errors)
-    precondition_failed = precondition_failed or nonce_rejected or (not nonce_errors and bool(eligibility_errors))
+    precondition_failed = precondition_failed or nonce_rejected or (
+        not nonce_errors and len(eligibility_errors) > len(uncertain_eligibility)
+    )
     if not json_values_equal(task.get(ISSUANCE_HISTORY_FIELD, []), reconciled_history):
         history_uncertain = True
         reconciliation_errors.append(_HISTORICAL_RECORD_CORRUPTED)
@@ -1973,7 +1982,9 @@ class _LeaseReconciliation:
             return []
         # One exact owned lease's native failure concerns that lease alone.
         # A bad twin among several never condemns the verified original.
-        if len(self.owned) == 1 and (self.owned_errors or precondition_failed):
+        if len(self.owned) == 1 and (
+            precondition_failed or (self.owned_errors and (is_issuing_recovery or not self.unowned_errors))
+        ):
             return self.owned
         if len(self.verified) > 1 and (is_issuing_recovery or not self.unowned_errors):
             return self.verified
@@ -2173,19 +2184,23 @@ def process_release_lease_issuance(
             status, task_id, fingerprint, _safe_digest(request.get("nonce")), archive_dir=archive_dir, config=config
         )
         errors.extend(nonce_errors)
+        uncertain_eligibility: list[str] = []
         eligibility_errors = issuance_errors(
-                status=status,
-                registry=registry,
-                manifest=manifest,
-                manifest_errors=input_errors,
-                task_id=task_id,
-                target_environment=str(request.get("target_environment") or ""),
-                release_sha=str(request.get("candidate_sha") or ""),
-                archive_dir=archive_dir,
-                root=root,
-            )
+            status=status,
+            registry=registry,
+            manifest=manifest,
+            manifest_errors=input_errors,
+            task_id=task_id,
+            target_environment=str(request.get("target_environment") or ""),
+            release_sha=str(request.get("candidate_sha") or ""),
+            archive_dir=archive_dir,
+            root=root,
+            uncertain_errors=uncertain_eligibility,
+        )
         errors.extend(eligibility_errors)
-        precondition_failed = precondition_failed or nonce_rejected or (not nonce_errors and bool(eligibility_errors))
+        precondition_failed = precondition_failed or nonce_rejected or (
+            not nonce_errors and len(eligibility_errors) > len(uncertain_eligibility)
+        )
 
         try:
             state_store = LeaseStateStore(settings["state_uri"], require_existing=True)
