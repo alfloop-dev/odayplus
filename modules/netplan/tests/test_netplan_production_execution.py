@@ -30,7 +30,10 @@ from modules.netplan import (
     compute_solver_problem_hash,
     load_lease_dataset,
 )
-from modules.netplan.domain.planning import apply_lease_admissibility_to_options
+from modules.netplan.domain.planning import (
+    ScenarioSolveRecord,
+    apply_lease_admissibility_to_options,
+)
 from shared.governance import (
     InMemoryDecisionPolicyRepository,
     default_netplan_disclosure_policy,
@@ -5319,3 +5322,67 @@ def test_partly_missing_period_caps_keep_the_recorded_ones_and_replay(tmp_path, 
         replace(restored.constraints, **{missing: {"2026Q4": -1.0}})
     with pytest.raises(ValueError, match=missing):
         NetPlanConstraints.from_mapping({"max_budget": 1.0, missing: ["2026Q4"]})
+
+
+def _keep(entity_id: str, period_key: str = "", **fields) -> ActionOption:
+    return ActionOption(
+        entity_id, NetworkAction.KEEP, 100_000.0, 0.0, 0.1, period_key=period_key, **fields
+    )
+
+
+def _solved_before_domain_rules(options) -> tuple[NetPlanScenario, ScenarioSolveRecord]:
+    clean = {"store-a": (_keep("store-a"),)}
+    constraints = NetPlanConstraints(max_budget=80_000.0)
+    solve = ScenarioSolveRecord(
+        scenario_id="old",
+        result=optimizer.solve_network_plan(
+            options_by_entity=clean, constraints=constraints, isolate_process=False
+        ),
+        solved_at=datetime(2026, 11, 1, tzinfo=UTC),
+        problem_hash="0" * 64,
+    )
+    return _multiperiod_scenario(options, constraints), solve
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {" store-a ": (_keep(" store-a "),)},
+        {" ": (_keep(" "),)},
+        {"store-a": (_keep("store-a", destination_site_id=" site-1 "),)},
+        {"store-a": (_keep("store-a", "  "),)},
+        {"store-a": (_keep("store-a", "2026Q4@x"),)},
+        {"store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b"),)},
+        {"store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b", "wave-1"),)},
+        {"store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b", "2026-Q4"),)},
+        {"store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b", "2026-11-01..2027-01-31"),)},
+    ],
+    ids=[
+        "padded", "blank", "destination", "blank-period", "delimiter",
+        "mixed-blank", "mixed-opaque", "alias", "overlap",
+    ],
+)
+def test_solve_is_stale_when_later_domain_rules_refuse_its_stored_options(options) -> None:
+    scenario, solve = _solved_before_domain_rules(options)
+    assert solve.is_stale(scenario) is True
+    assert scenario.options_by_entity == options
+    # The same options stay refused as new input, before and after hashing.
+    with pytest.raises(ValueError):
+        compute_solver_problem_hash(options, scenario.constraints, 100_000.0)
+    with pytest.raises(ValueError):
+        optimizer.solve_network_plan(
+            options_by_entity=options, constraints=scenario.constraints, isolate_process=False
+        )
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"store-a": (_keep("store-b"),)}, "does not match domain"),
+        ({"store-a": (_keep("store-a"), _keep("store-a"))}, "duplicate"),
+    ],
+)
+def test_staleness_does_not_hide_an_inconsistent_stored_domain(options, message) -> None:
+    scenario, solve = _solved_before_domain_rules(options)
+    with pytest.raises(ValueError, match=message):
+        solve.is_stale(scenario)

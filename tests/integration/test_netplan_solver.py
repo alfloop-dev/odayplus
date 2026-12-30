@@ -59,6 +59,7 @@ from solver.netplan import (
     NetPlanConstraints,
     NetworkAction,
     NetworkPlanSolveResult,
+    canonical_sha256,
     solve_network_plan,
 )
 from tests.integration._authz import auth_headers
@@ -2307,3 +2308,232 @@ def test_historical_scenarios_stay_inside_their_tenant_and_object_scope(native_o
     assert get(path, headers=owner_headers("outside")).json() == {"items": [], "count": 0}
     assert get(path, headers=owner_headers("viewer")).status_code == 403
     assert get(path).status_code == 401
+
+
+# problem_hash values recorded by release 584986037 (before the period caps and
+# the identity rules) when its own service created and solved these inputs.
+_RECORDED_SOLVES = {
+    "old-plain": (
+        (OWNED_STORE,), (),
+        "b1798356219164a6771ddaef5eb7224833ae3dee7b51a375acac872c756fb9d4",
+    ),
+    "old-padded-store": (
+        (f" {OWNED_STORE} ",), (),
+        "4d6f2b6fe9b876e0e42d60d3adb0e86b556840671cd6fe406e0a75fa72d2defe",
+    ),
+    "old-padded-site": (
+        (OWNED_STORE,), (" site-9 ",),
+        "45cfbc310feeff917e7117d30ed227b011fd5b1e2c26b02e675edb631e2a714f",
+    ),
+    "old-distinct-ids": (
+        (OWNED_STORE, f"{OWNED_STORE} "), (),
+        "0a64a2d4510e929bb7f0149351e577d9981a4fb89054107f5326bca54b2ad90b",
+    ),
+}
+
+
+def _recorded_solve(scenario_id: str):
+    """The scenario and solve 584986037 stored, ids exactly as it keyed them.
+
+    Current code refuses to build padded ids, so solve under clean stand-ins and
+    put the recorded ids back. The digest proves the domain is the original one:
+    it is that release's formula over the restored options.
+    """
+    stores, sites, recorded_hash = _RECORDED_SOLVES[scenario_id]
+    stand_ins = {f"entity-{index}": raw for index, raw in enumerate((*stores, *sites))}
+    clean = list(stand_ins)
+    source = InMemoryNetPlanRepository()
+    service = NetPlanService(repository=source)
+    service.create_scenario(
+        tenant_id=OWNER_TENANT,
+        scenario_name=scenario_id,
+        planning_horizon="2026Q4",
+        existing_stores=[
+            {
+                "store_id": entity,
+                "baseline_gross_margin": 180_000,
+                "improve_gross_margin_uplift": 90_000,
+                "improve_cost": 80_000,
+                "move_gross_margin_uplift": 130_000,
+                "move_cost": 140_000,
+                "exit_cost": 20_000,
+                "source_snapshot_ids": ["snap-1"],
+            }
+            for entity in clean[: len(stores)]
+        ],
+        candidate_sites=[
+            {
+                "candidate_site_id": entity,
+                "expected_gross_margin": 160_000,
+                "open_cost": 120_000,
+                "risk_score": 0.2,
+                "source_snapshot_ids": ["snap-2"],
+            }
+            for entity in clean[len(stores) :]
+        ],
+        constraints=NetPlanConstraints(max_budget=300_000, max_average_risk=0.6),
+        scenario_id=scenario_id,
+        correlation_id=f"corr-{scenario_id}",
+        created_at=MOMENT,
+    )
+    solve = service.solve(scenario_id, solved_at=MOMENT)
+
+    def original(options):
+        return tuple(replace(o, entity_id=stand_ins[o.entity_id]) for o in options)
+
+    scenario = source.get_scenario(scenario_id)
+    scenario = _with_historical_constraints(
+        replace(
+            scenario,
+            options_by_entity={
+                stand_ins[entity]: original(options)
+                for entity, options in scenario.options_by_entity.items()
+            },
+        ),
+        "enforce_multiperiod_sequencing",
+        *PERIOD_CAPS,
+    )
+    solve = replace(
+        solve,
+        problem_hash=recorded_hash,
+        result=replace(
+            solve.result,
+            selected_actions=original(solve.result.selected_actions),
+            alternatives=tuple(
+                replace(item, actions=original(item.actions))
+                for item in solve.result.alternatives
+            ),
+        ),
+    )
+    return scenario, solve
+
+
+def _hash_as_584986037(scenario) -> str:
+    return canonical_sha256(
+        {
+            "entities": sorted(scenario.options_by_entity),
+            "options": {
+                entity: [option.to_dict() for option in options]
+                for entity, options in scenario.options_by_entity.items()
+            },
+            "constraints": scenario.constraints.to_dict(),
+            "risk_penalty": 100_000.0,
+            "alternative_limit": 3,
+            "model_version": scenario.model_version,
+        }
+    )
+
+
+def test_solved_history_with_ids_current_rules_refuse_reads_back_as_stale(native_owner) -> None:  # noqa: F811
+    padded = f" {OWNED_STORE} "
+    trailing = f"{OWNED_STORE} "
+    registered = native_owner.stores.get_store(OWNED_STORE)
+    for store_id in (padded, trailing):
+        native_owner.stores.save_store(replace(registered, store_id=store_id))
+    # Explicit store grants are trimmed, so only a tenant-wide actor reaches a
+    # store registered under a padded id.
+    native_owner.mappings["creator"]["scope"]["store_ids"] = []
+    listing = {
+        "id": "listing-9",
+        "tenantId": OWNER_TENANT,
+        "storeId": OWNED_STORE,
+        "regionId": "north",
+    }
+    site = {"id": " site-9 ", "listingId": "listing-9", "tenantId": OWNER_TENANT}
+    native_owner.listing_state.save(
+        OWNER_TENANT, {"listings": [listing], "candidates": [site]}
+    )
+
+    repository = native_owner.netplan(OWNER_TENANT)
+    solves = {}
+    for scenario_id in _RECORDED_SOLVES:
+        scenario, solves[scenario_id] = _recorded_solve(scenario_id)
+        repository.save_scenario(scenario)
+        repository.save_solve(solves[scenario_id])
+    current = _draft("current", _constraints(), tenant_id=OWNER_TENANT)
+    current = replace(
+        current,
+        options_by_entity={
+            OWNED_STORE: tuple(
+                replace(option, entity_id=OWNED_STORE)
+                for option in current.options_by_entity["store-001"]
+            )
+        },
+    )
+    repository.save_scenario(current)
+    NetPlanService(repository=repository).solve("current")
+
+    path = "/api/v1/netplan/scenarios"
+    client = native_owner.client
+    listed = client.get(path, headers=owner_headers())
+    assert listed.status_code == 200, listed.text
+    listed_items = {item["scenario_id"]: item for item in listed.json()["items"]}
+    assert list(listed_items) == [*_RECORDED_SOLVES, "current"]
+    assert listed.json()["count"] == len(listed_items)
+
+    for scenario_id, (stores, sites, recorded_hash) in _RECORDED_SOLVES.items():
+        restored = repository.get_scenario(scenario_id)
+        assert _hash_as_584986037(restored) == recorded_hash
+        response = client.get(f"{path}/{scenario_id}", headers=owner_headers())
+        assert response.status_code == 200, response.text
+        detail = response.json()
+        assert listed_items[scenario_id].items() <= detail.items()
+        # Every id comes back as stored: not trimmed, merged or dropped.
+        assert set(detail["options_by_entity"]) == {*stores, *sites}
+        for entity, options in detail["options_by_entity"].items():
+            assert {option["entity_id"] for option in options} == {entity}
+        assert detail["solve"]["result"] == solves[scenario_id].result.to_dict()
+        assert detail["solve"]["problem_hash"] == recorded_hash
+        # Only the solve whose ids are still accepted stays current.
+        incompatible = scenario_id != "old-plain"
+        assert detail["solve"]["is_stale"] is incompatible
+        readiness = detail["approval_disclosure_readiness"]
+        assert readiness["ready"] is False
+        assert (readiness["blocker"] == "missing_or_stale_solve") is incompatible
+
+    detail = client.get(f"{path}/current", headers=owner_headers())
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["solve"]["is_stale"] is False
+
+    # Readable is not usable: nothing downstream accepts the incompatible solve.
+    for scenario_id in ("old-padded-store", "old-padded-site", "old-distinct-ids"):
+        before = repository.get_scenario(scenario_id)
+        submitted = client.post(
+            f"{path}/{scenario_id}/submit",
+            headers=owner_headers(key=f"submit-{scenario_id}"),
+            json={"reason": "submit old solve"},
+        )
+        assert submitted.status_code == 422, submitted.text
+        assert "stale solve result" in submitted.json()["detail"]
+        resolved = client.post(
+            f"{path}/{scenario_id}/solve",
+            headers=owner_headers(key=f"solve-{scenario_id}"),
+            json={"reason": "solve old scenario"},
+        )
+        assert resolved.status_code == 422, resolved.text
+        assert "cannot have leading or trailing whitespace" in resolved.json()["detail"]
+        assert repository.get_scenario(scenario_id) == before
+        assert repository.get_solve(scenario_id) == solves[scenario_id]
+
+        repository.save_scenario(replace(before, status=NetPlanScenarioStatus.PENDING_APPROVAL))
+        with pytest.raises(NetPlanApprovalError, match="stale solve result cannot be approved"):
+            NetPlanService(repository=repository).decide(
+                scenario_id, actor_id="creator", reason="approve old solve"
+            )
+        repository.save_scenario(before)
+
+    for actor, status in (("foreign", 404), ("outside", 404), ("viewer", 403)):
+        for scenario_id in ("old-padded-store", "old-padded-site"):
+            refused = client.get(f"{path}/{scenario_id}", headers=owner_headers(actor))
+            assert refused.status_code == status, refused.text
+    # A grant for the clean id is not a grant for the padded ones.
+    scoped = client.get(path, headers=owner_headers("finance"))
+    assert [item["scenario_id"] for item in scoped.json()["items"]] == [
+        "old-plain",
+        "old-padded-site",
+        "current",
+    ]
+    for scenario_id in ("old-padded-store", "old-distinct-ids"):
+        hidden = client.get(f"{path}/{scenario_id}", headers=owner_headers("finance"))
+        assert hidden.status_code == 404, hidden.text
+    assert client.get(f"{path}/unknown", headers=owner_headers()).status_code == 404

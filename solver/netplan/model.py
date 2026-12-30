@@ -21,6 +21,16 @@ GOVERNED_ENABLED = "GOVERNED_ENABLED"
 RESERVED_PERIOD_KEY_DELIMITER = "@"
 
 
+class OptionDomainContractError(ValueError):
+    """An option domain the current identity or period rules do not accept.
+
+    Raised only for rules added after scenarios had already been persisted, so
+    a stored domain can break one without being corrupt. New input is refused
+    like any other ``ValueError``; ``ScenarioSolveRecord.is_stale`` tells it
+    apart from an inconsistent domain, which no release accepted.
+    """
+
+
 def _validate_period_key_delimiter(
     period_key: str,
     *,
@@ -28,7 +38,7 @@ def _validate_period_key_delimiter(
 ) -> str:
     """Reject the multi-period slot delimiter ``@`` inside period keys."""
     if RESERVED_PERIOD_KEY_DELIMITER in period_key:
-        raise ValueError(
+        raise OptionDomainContractError(
             f"{field_name} cannot contain reserved delimiter "
             f"{RESERVED_PERIOD_KEY_DELIMITER!r}: {period_key!r}"
         )

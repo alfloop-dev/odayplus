@@ -34,6 +34,7 @@ from solver.netplan import (
     parse_planning_horizon,
 )
 from solver.netplan.model import (
+    OptionDomainContractError,
     _optional_float,
     _parse_finite_float,
     _validate_period_key_delimiter,
@@ -582,13 +583,20 @@ class ScenarioSolveRecord:
             return True
         if self.model_version != scenario.model_version:
             return True
-        current_hash = compute_solver_problem_hash(
-            scenario.options_by_entity,
-            scenario.constraints,
-            risk_penalty,
-            self.alternative_limit,
-            scenario.model_version,
-        )
+        try:
+            current_hash = compute_solver_problem_hash(
+                scenario.options_by_entity,
+                scenario.constraints,
+                risk_penalty,
+                self.alternative_limit,
+                scenario.model_version,
+            )
+        except OptionDomainContractError:
+            # An earlier release solved identities the current rules refuse, so
+            # no current hash exists to match. The record stays readable under
+            # its original ids but can never count as the latest solve. Any
+            # other hashing failure is a real defect and still propagates.
+            return True
         return self.problem_hash != current_hash
 
     def to_dict(self) -> dict[str, Any]:

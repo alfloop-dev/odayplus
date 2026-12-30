@@ -34,6 +34,7 @@ from solver.netplan.model import (
     ManagementBaselineInput,
     NetPlanConstraints,
     NetworkAction,
+    OptionDomainContractError,
     _validate_period_key_delimiter,
     canonical_sha256,
 )
@@ -3203,15 +3204,15 @@ def _validate_option_domain(
     normalized_entities: dict[str, str] = {}
     for entity_id, options in options_by_entity.items():
         if not isinstance(entity_id, str) or not entity_id.strip():
-            raise ValueError("entity_id must be a non-empty string")
+            raise OptionDomainContractError("entity_id must be a non-empty string")
         if entity_id != entity_id.strip():
-            raise ValueError(
+            raise OptionDomainContractError(
                 f"entity_id {entity_id!r} cannot have leading or trailing whitespace"
             )
         norm_entity = entity_id.strip()
         prior_entity = normalized_entities.setdefault(norm_entity, entity_id)
         if prior_entity != entity_id:
-            raise ValueError(
+            raise OptionDomainContractError(
                 f"entity_id keys {prior_entity!r} and {entity_id!r} collide after normalization"
             )
         seen_by_action: defaultdict[tuple[str, NetworkAction], list[str | None]] = defaultdict(list)
@@ -3224,11 +3225,11 @@ def _validate_option_domain(
                 option.destination_site_id is not None
                 and option.destination_site_id != option.destination_site_id.strip()
             ):
-                raise ValueError(
+                raise OptionDomainContractError(
                     f"destination_site_id {option.destination_site_id!r} cannot have leading or trailing whitespace"
                 )
             if option.period_key != "" and not _normalized_period_key(option.period_key):
-                raise ValueError(
+                raise OptionDomainContractError(
                     f"option period_key for {entity_id!r}:{option.action.value!r} cannot be whitespace-only"
                 )
             period = _normalized_period_key(option.period_key)
@@ -3242,7 +3243,7 @@ def _validate_option_domain(
                 else:
                     prior_key = interval_keys.setdefault(interval, period)
                     if prior_key != period:
-                        raise ValueError(
+                        raise OptionDomainContractError(
                             f"period_key aliases {prior_key!r} and {period!r} describe the same interval; "
                             "use one period_key consistently across options and caps"
                         )
@@ -3271,11 +3272,11 @@ def _validate_option_domain(
                 )
             prior_sources.append(lease_source)
     if has_blank_period and has_non_blank_period:
-        raise ValueError(
+        raise OptionDomainContractError(
             "mixed blank and non-blank period_key values in scenario options; declare period_key consistently"
         )
     if interval_keys and opaque_keys:
-        raise ValueError(
+        raise OptionDomainContractError(
             "mixed calendar and opaque period_key values in scenario options; declare period_key consistently"
         )
     ordered_intervals = sorted(interval_keys.items(), key=lambda item: item[0])
@@ -3283,7 +3284,7 @@ def _validate_option_domain(
         ordered_intervals, ordered_intervals[1:], strict=False
     ):
         if curr_start <= prev_end:
-            raise ValueError(
+            raise OptionDomainContractError(
                 f"overlapping period_key intervals {prev_key!r} "
                 f"({prev_start.isoformat()}..{prev_end.isoformat()}) and {curr_key!r} "
                 f"({curr_start.isoformat()}..{curr_end.isoformat()}); "
