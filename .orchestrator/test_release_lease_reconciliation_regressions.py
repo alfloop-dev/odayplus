@@ -160,7 +160,7 @@ def test_preissuance_refusal_does_not_consume_a_future_distinct_approval(
 @pytest.mark.parametrize("path", _PATHS)
 @pytest.mark.parametrize("where", ["current", "history", "other_task", "archive"])
 @pytest.mark.parametrize("shape", ["missing_nonce", "numeric_nonce", "early_empty", "early_full",
-                                   "pre_lineage_empty", "pre_lineage_full", "v121_preflight"])
+                                   "pre_lineage_empty", "pre_lineage_full", "v121_preflight", "v130_first_pending"])
 def test_historical_writer_receipts_survive_upgrade(
     harness: dict, default_entry: dict, isolated_native_store, historical_writer_output: dict,
     path: str, where: str, shape: str,
@@ -168,7 +168,7 @@ def test_historical_writer_receipts_survive_upgrade(
     store, replace, _ = isolated_native_store
     fixture = historical_writer_output
     other_task = where in ("other_task", "archive")
-    entry = fixture[shape if shape == "v121_preflight" else ("other_" if other_task else "") + shape]
+    entry = fixture[shape if shape in ("v121_preflight", "v130_first_pending") else ("other_" if other_task else "") + shape]
     assert "reservation_not_attempted" not in entry["receipt"]
     if shape.startswith("pre_lineage"):
         assert "lineage_recovery" not in entry["receipt"]
@@ -764,7 +764,7 @@ def test_complete_pre_reservation_refusals_and_old_interruptions(
 ] + [("fresh", "before_sign")])
 @pytest.mark.parametrize("second", ["invalid_signature", "wrong_release", "verified", "verified_cas_race",
                                     "missing_manifest", "invalid_manifest", "wrong_release_missing_manifest",
-                                    "wrong_release_invalid_manifest", "release_only_manifest", "non_utf8_manifest", "verified_identity_changed"])
+                                    "wrong_release_invalid_manifest", "release_only_manifest", "non_utf8_manifest", "verified_identity_changed", "verified_record_changed"])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_late_same_approval_duplicates_use_the_initial_cleanup_rule(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
@@ -849,7 +849,7 @@ def test_late_same_approval_duplicates_use_the_initial_cleanup_rule(
     if not (path == "fresh" and boundary in ("initial", "initial_ref") and "manifest" in second):
         assert bridge._CURRENT_LEASE_CONFLICT in errors
     assert _HISTORICAL_CORRUPTED not in errors
-    if second not in ("verified", "verified_cas_race", "verified_identity_changed"):
+    if second not in ("verified", "verified_cas_race", "verified_identity_changed", "verified_record_changed"):
         assert not revoked and store.get(first["lease_id"]) == before_first
         assert store.get(twin["lease_id"])["lease"] == twin
         assert ("release manifest is unavailable for lease reconciliation" if "manifest" in second else
@@ -865,12 +865,16 @@ def test_late_same_approval_duplicates_use_the_initial_cleanup_rule(
     assert not default_entry["run"]()
     assert (harness["status_path"].read_bytes(), store.list_records()) == evidence
     assert default_entry["calls"] == expected_calls
-    if second in ("verified", "verified_identity_changed"):
-        if second == "verified_identity_changed":
+    changed_original = second in ("verified_identity_changed", "verified_record_changed")
+    if second == "verified" or changed_original:
+        if changed_original:
             damaged = store.get(twin["lease_id"])
-            damaged["lease"]["approval_id"] = "rebound-approval"
-            damaged["approval_id"] = "rebound-approval"
-            damaged["lease"]["signature"] = native_lease.sign_lease(damaged["lease"], private_key=harness["private_key"])
+            if second == "verified_identity_changed":
+                damaged["lease"]["approval_id"] = "rebound-approval"
+                damaged["approval_id"] = "rebound-approval"
+                damaged["lease"]["signature"] = native_lease.sign_lease(damaged["lease"], private_key=harness["private_key"])
+            else:
+                damaged["issued_by"] = "rebound-writer"
             replace(twin["lease_id"], damaged)
         # The refusal points at BOTH confirmed duplicates; each native revoked
         # row must remain verifiable when the next, distinct approval arrives.
@@ -884,8 +888,8 @@ def test_late_same_approval_duplicates_use_the_initial_cleanup_rule(
             ])
         _approve(harness, "after-duplicates", later)
         _assert_settled(harness, default_entry, now=later,
-                        expected=[_HISTORICAL_CORRUPTED] if second == "verified_identity_changed" else None,
-                        calls=[] if second == "verified_identity_changed" else ["secret", "dispatch"])
+                        expected=[_HISTORICAL_CORRUPTED] if changed_original else None,
+                        calls=[] if changed_original else ["secret", "dispatch"])
         assert store.get(other["lease_id"]) == other_before
         assert set(revoked) == {first["lease_id"], twin["lease_id"]}
 
@@ -1130,10 +1134,19 @@ def test_first_write_snapshot_cannot_be_rebased_onto_the_first_read(
     assert not default_entry["run"]()
     assert (harness["status_path"].read_bytes(), store.list_records()) == evidence
     assert default_entry["calls"] == ["secret"] and not revoked
+    if refusal_cas != "replaced_reservation":
+        status = _read_status(harness)
+        status["tasks"][0]["status"] = "done"
+        harness["status_path"].write_text(json.dumps(status))
+        later = NOW + timedelta(minutes=6)
+        _approve(harness, "after-changed-original", later)
+        _assert_settled(harness, default_entry, now=later, expected=[_HISTORICAL_CORRUPTED], calls=[])
+        assert not revoked and store.get(competing[0]["lease_id"]) == competing[0]
+        assert store.get(other["lease_id"]) == before_other
 
 
 @pytest.mark.parametrize("where", ["board", "archive_task", "archive_terminal"])
-@pytest.mark.parametrize("state", [None, True, 7, 1.0, [], {}, "in_progress", "done"])
+@pytest.mark.parametrize("state", [None, True, 7, 1.0, [], {}, "omitted", "in_progress", "done"])
 @pytest.mark.parametrize("boundary", ["initial", "initial_get", "before_dispatch"])
 def test_dependency_evidence_uses_the_same_status_type_at_each_boundary(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
@@ -1152,17 +1165,21 @@ def test_dependency_evidence_uses_the_same_status_type_at_each_boundary(
         fired.append(True)
         status = _read_status(harness)
         if where == "board":
-            status["tasks"][0]["status"] = state
+            if state == "omitted":
+                status["tasks"][0].pop("status")
+            else:
+                status["tasks"][0]["status"] = state
         else:
             from task_archive import archive_task_path
             status["tasks"][0] = {"id": "UNRELATED-DONE", "status": "done"}
             archive = harness["root"] / "ai-task-archive/tasks"
             archive.mkdir(parents=True)
             snapshot = {"task": {"id": DEPENDENCY_ID}}
-            if where == "archive_task":
-                snapshot["task"]["status"] = state
-            else:
-                snapshot["terminal_status"] = state
+            if state != "omitted":
+                if where == "archive_task":
+                    snapshot["task"]["status"] = state
+                else:
+                    snapshot["terminal_status"] = state
             (archive / archive_task_path(DEPENDENCY_ID).name).write_text(json.dumps(snapshot))
         harness["status_path"].write_text(json.dumps(status))
 
