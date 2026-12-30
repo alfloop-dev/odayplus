@@ -665,7 +665,7 @@ def _resolve_active_review_churn_wait(
     state: dict[str, Any] | None = None,
 ) -> tuple[ReviewChurnWaitBound | None, str | None]:
     """Return the active, unconsumed review-churn wait bound for ``task``."""
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     escalated_count = _continuation_nonnegative_int(task.get("review_churn_escalated_at_count"))
     escalated_at = str(task.get("review_churn_escalated_at") or "").strip()
     reassigned_count = _continuation_nonnegative_int(task.get("review_churn_reassigned_at_count"))
@@ -862,16 +862,16 @@ def continuation_approval_is_version_superseded(
         return False
     if str(approval.get("status") or "").strip().lower() != "issued":
         return False
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     if not task_id:
         return False
-    if str(approval.get("task_id") or "").strip() != task_id:
+    if str(approval.get("task_id") or "") != task_id:
         return False
-    if str(approval.get("task_scope") or "").strip() != task_id:
+    if str(approval.get("task_scope") or "") != task_id:
         return False
     scope = approval.get("scope")
     scoped_task_id = scope.get("task_id") if isinstance(scope, dict) else scope
-    if str(scoped_task_id or "").strip() != task_id:
+    if str(scoped_task_id or "") != task_id:
         return False
     if canonical_agent_name(approval.get("issued_by")) != "Human/Ops":
         return False
@@ -983,16 +983,16 @@ def continuation_approval_validation_error(
     if str(approval.get("status") or "").strip().lower() != "issued":
         return "approval is not in issued state"
 
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     if not task_id:
         return "task has no id"
-    if str(approval.get("task_id") or "").strip() != task_id:
+    if str(approval.get("task_id") or "") != task_id:
         return "approval task scope does not match the task"
-    if str(approval.get("task_scope") or "").strip() != task_id:
+    if str(approval.get("task_scope") or "") != task_id:
         return "approval task_scope does not match the task"
     scope = approval.get("scope")
     scoped_task_id = scope.get("task_id") if isinstance(scope, dict) else scope
-    if str(scoped_task_id or "").strip() != task_id:
+    if str(scoped_task_id or "") != task_id:
         return "approval scope does not match the task"
     for epoch_field in ("review_reopen_count", "review_churn_escalated_at_count"):
         if epoch_field not in approval:
@@ -1659,7 +1659,7 @@ def build_orchestrator_decision_event(
     reopen_count: int | None = None,
     wait_origin: str | None = None,
 ) -> dict[str, Any]:
-    resolved_task_id = str(task_id or task.get("id") or "").strip()
+    resolved_task_id = str(task_id or task.get("id") or "")
     resolved_owner = str(owner if owner is not None else (task.get("owner") or "")).strip()
     resolved_reviewer = str(
         reviewer if reviewer is not None else (task.get("reviewer") or "")
@@ -1975,6 +1975,23 @@ def _assignment_note_digest(note: str) -> str:
     return hashlib.sha256(note.encode("utf-8")).hexdigest()
 
 
+def _new_assignment_event(
+    task: dict[str, Any], *, task_id: str, from_owner: str, from_reviewer: str, message: str, at: str,
+) -> dict[str, Any]:
+    """Which roles one change of a card found and left, read inside the board write that makes it."""
+    return {
+        "event_schema_version": 1,
+        "event_id": uuid.uuid4().hex,
+        "task_id": task_id,
+        "at": at,
+        "from_owner": from_owner,
+        "to_owner": str(task.get("owner") or ""),
+        "from_reviewer": from_reviewer,
+        "to_reviewer": str(task.get("reviewer") or ""),
+        "message_sha256": _assignment_note_digest(message),
+    }
+
+
 def record_assignment_event(
     task: dict[str, Any], *, task_id: str, from_owner: str, from_reviewer: str, message: str, at: str,
 ) -> dict[str, Any] | None:
@@ -1986,17 +2003,8 @@ def record_assignment_event(
     stays when later notes replace the text. Returns the event if a role moved:
     the same record goes into that change's handoff and activity entry.
     """
-    event = {
-        "event_schema_version": 1,
-        "event_id": uuid.uuid4().hex,
-        "task_id": task_id,
-        "at": at,
-        "from_owner": from_owner,
-        "to_owner": str(task.get("owner") or ""),
-        "from_reviewer": from_reviewer,
-        "to_reviewer": str(task.get("reviewer") or ""),
-        "message_sha256": _assignment_note_digest(message),
-    }
+    event = _new_assignment_event(
+        task, task_id=task_id, from_owner=from_owner, from_reviewer=from_reviewer, message=message, at=at)
     task["assignment_event"] = event
     if not _assignment_event_moves_role(event):
         return None
@@ -2113,42 +2121,28 @@ class _RolesSeen(NamedTuple):
     at: _UtcTimeInterval
     logged: _LogPosition | None  # Where the activity log holds it, if it was appended there.
     roles: dict[str, str | None]
-    is_assign: bool = False
-    exact: bool = True  # False when `at` is only when it was logged.
-
-    def settles(self, earlier: _RolesSeen) -> bool:
-        """Whether this record provably came after `earlier`, or the two agree."""
-        return (
-            earlier.roles == self.roles
-            or (self.exact and self.at.strictly_after(earlier.at))
-            # `assign` logs as it changes the roles and nothing logs a change early,
-            # so whatever was logged before it had happened before it.
-            or (self.is_assign and earlier.logged is not None and self.logged is not None
-                and earlier.logged.written_before(self.logged))
-        )
 
 
 def _legacy_blocker_role_change(
     state: dict[str, Any], task: dict[str, Any], entries: list[dict[str, Any]], positions: list[_LogPosition],
     blocker_idx: int, created_at: datetime, created_iv: _UtcTimeInterval, current: dict[str, str],
-    archived_at: datetime | None,
 ) -> str | None:
     """Why the current roles are not proven to be those of the blocker record, or None.
 
-    Two writers move roles. `assign` logs before it commits the board, and
-    nothing logged since the blocker has been archived, so every later
-    `assign` is here. The scheduler commits the board
+    Two writers move roles. `assign` logs before it commits the board, so its
+    record alone does not say that it did. The scheduler commits the board
     first and logs afterwards, so its record can be missing or can follow a
-    blocker it preceded. What orders its changes is the event that
-    `record_assignment_event` wrote with the roles: strictly before the blocker
-    (accounting for timestamp precision), or, when intervals overlap, already
-    logged ahead of it in the same file. Text proves nothing here: a later change repeats it
-    word for word, and so can anybody's note.
+    blocker it preceded. Both put an event into the board write, and it orders
+    their changes: strictly before the blocker (accounting for timestamp
+    precision), or, when intervals overlap, already logged ahead of it in the
+    same file. Text proves nothing here: a later change repeats it word for
+    word, and so can anybody's note.
 
-    What was archived at `archived_at`, before the blocker, can hold a later
-    change than any record that is left. That only matters once the roles were
-    assigned again after the blocker: then a record has to prove them that was
-    made after the archive.
+    Nothing logged since the blocker has been archived, so every later `assign`
+    is here, and its event says which roles it found on the board. If all later
+    changes found and left the current roles, those are the roles of the blocker
+    record; what was logged before it can only contradict that. A later `assign`
+    without an event does not say what it replaced.
     """
     task_id = str(task.get("id") or "")
     changed = "task assignment or roles changed after the original blocker record"
@@ -2158,7 +2152,7 @@ def _legacy_blocker_role_change(
     )
     conflicting = "scheduler reassignment evidence is malformed or conflicting; task roles are not proven unchanged"
     outdated = (
-        "the last record of the roles before the original blocker record may have been replaced since; "
+        "a handoff on the board gives a role to somebody else at the original blocker record; "
         "task roles are not proven unchanged"
     )
     seen: list[_RolesSeen] = []
@@ -2169,6 +2163,7 @@ def _legacy_blocker_role_change(
     event_log_types = ROLE_TRANSFER_LOG_TYPES | {
         ASSIGNMENT_REPAIR_LOG_TYPE,
         "task_assignment_waiting_for_restored",
+        "assign",
     }
 
     events: dict[str, dict[str, Any]] = {}
@@ -2194,7 +2189,6 @@ def _legacy_blocker_role_change(
             return conflicting
     on_board = set(events)
 
-    reassigned: list[dict[str, Any]] = []
     proven_wait_repairs = 0
     for idx, entry in enumerate(entries):
         if idx == blocker_idx:
@@ -2230,21 +2224,12 @@ def _legacy_blocker_role_change(
         if entry_type == "assign":
             message = str(entry.get("message") or "").strip()
             named = re.match(rf"Assigned {re.escape(task_id)} to (\S+) with reviewer (\S+)(?: |$)", message)
-            assigned: dict[str, str | None] = (
+            if not before:
+                return changed
+            seen.append(_RolesSeen(entry_iv or created_iv, positions[idx], (
                 {"owner": active_agent_name(named[1]), "reviewer": active_agent_name(named[2])}
                 if named else {"owner": message, "reviewer": message}
-            )
-            if before:
-                seen.append(_RolesSeen(entry_iv or created_iv, positions[idx], assigned, True, entry_iv is not None))
-            elif (
-                entry_iv is None
-                or entry_iv.strictly_before(created_iv)
-                or canonical_agent_name(entry.get("agent")) != "Orchestrator"
-                or assigned != current
-            ):
-                return changed
-            else:
-                reassigned.append(entry)
+            )))
             continue
         if not before:
             if (
@@ -2261,7 +2246,7 @@ def _legacy_blocker_role_change(
         moved: dict[str, str | None] = {
             role: active_agent_name(entry.get(f"to_{role}")) or None for role in current
         }
-        seen.append(_RolesSeen(entry_iv or created_iv, positions[idx], moved, exact=False))
+        seen.append(_RolesSeen(entry_iv or created_iv, positions[idx], moved))
 
     for event_id, event in events.items():
         at_iv = _parse_utc_time_interval(event["at"])
@@ -2269,15 +2254,18 @@ def _legacy_blocker_role_change(
         logged = positions[logged_at[event_id]] if event_id in logged_at else None
         logged_first = logged is not None and logged.written_before(source)
         roles: dict[str, str | None] = {role: active_agent_name(event[f"to_{role}"]) for role in current}
+        assigned = logged is not None and entries[logged_at[event_id]].get("type") == "assign"
         if at_iv.strictly_after(created_iv):
             if _assignment_event_moves_role(event) or roles != current:
                 return changed
-            continue  # The scheduler wrote to the card later and found the roles it still has.
+            continue  # Somebody wrote to the card later and found the roles it still has.
         if (
             (at_iv.strictly_before(created_iv) and (event_id in on_board or logged_first))
             or (at_iv.overlaps(created_iv) and logged_first)
         ):
-            seen.append(_RolesSeen(at_iv, logged, roles))
+            # An `assign` that the board does not have was not saved, moved nothing or was followed by another change.
+            if event_id in on_board or not assigned:
+                seen.append(_RolesSeen(at_iv, logged, roles))
         elif _assignment_event_moves_role(event) or roles != current:
             return unproven
 
@@ -2296,27 +2284,22 @@ def _legacy_blocker_role_change(
     if not _assignment_note_is_accounted_for(task, handoffs, entries, created_iv):
         return unproven
 
-    seen.sort(key=lambda item: (item.at.start, item.at.end, item.logged or (-1, -1)))
-    if not seen:
-        return changed if reassigned else None
-    last = seen[-1]
-    if any(name is not None and name != current[role] for role, name in last.roles.items()):
+    last = max(seen, key=lambda item: (item.at.start, item.at.end, item.logged or (-1, -1)), default=None)
+    if last and any(name is not None and name != current[role] for role, name in last.roles.items()):
         return "task roles no longer match the assignment active at the original blocker record"
-    if not reassigned:
-        return None
-    # Assigning the same pair again changes nothing, if it is certain that it was the same pair.
-    if last.roles != current or not all(last.settles(item) for item in seen):
-        return changed
-    if archived_at is not None and not (last.exact and last.at.start > archived_at + _FILE_CLOCK_TOLERANCE):
-        return outdated
     for handoff in handoffs:
-        # A handoff that an `assign` settled says who got its role instead, also when the record of that is gone.
+        # A handoff that an `assign` settled says who had its role until then and who got it instead.
         superseded = handoff.get("superseded_by_assignment")
         if not isinstance(superseded, dict) or superseded.get("role") not in current:
             continue
-        settled_iv = _parse_utc_time_interval(handoff.get("resolved_at"))
-        if active_agent_name(superseded.get("replaced_by")) != last.roles[superseded["role"]] and not (
-            settled_iv is not None and last.at.strictly_after(settled_iv)
+        sent_iv, settled_iv = (_parse_utc_time_interval(handoff.get(field)) for field in ("created_at", "resolved_at"))
+        held = [] if settled_iv is not None and settled_iv.strictly_before(created_iv) else [(sent_iv, handoff.get("to"))]
+        if settled_iv is None or not settled_iv.strictly_after(created_iv):
+            held.append((settled_iv, superseded.get("replaced_by")))
+        if any(
+            active_agent_name(name) != current[superseded["role"]]
+            and not (since is not None and last is not None and last.at.strictly_after(since))
+            for since, name in held
         ):
             return outdated
     return None
@@ -2510,7 +2493,7 @@ def _verify_legacy_native_blocker_source(
         )
     role_change = _legacy_blocker_role_change(
         state, task, task_entries, positions, source_indices[0], blocker_created_at, blocker_created_iv,
-        {"owner": task_owner, "reviewer": task_reviewer}, history.archived_at,
+        {"owner": task_owner, "reviewer": task_reviewer},
     )
     if role_change:
         raise SystemExit(f"Cannot decide legacy blocker for {task_id}: {role_change}")
@@ -2705,7 +2688,7 @@ def resolve_continuation_covered_blockers(
     Never closes a blocker by matching prose, by kind alone, or because it is
     the only one open: an unbound blocker keeps waiting for its own decision.
     """
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     covered = approval.get("covered_blocker_refs")
     if not task_id or not isinstance(covered, list) or len(covered) != 1:
         return 0
@@ -2762,7 +2745,7 @@ def task_continuation_decision_coverage(
         registered = registry.get(str(nonce).strip()) if isinstance(registry, dict) else None
         if registered is not None and (
             not isinstance(registered, dict)
-            or str(registered.get("task_id") or "").strip() != task_id
+            or str(registered.get("task_id") or "") != task_id
             or registered.get("approval_id") != approval.get("approval_id")
         ):
             continue
@@ -10944,6 +10927,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
 
     timestamp = iso_now()
     superseded_audit: dict[str, Any] = {}
+    previous = dict(task) if task is not None else None
     if task is None:
         validate_dependency_update(state, task_id, requested_dependencies)
         if archived_task_snapshot(task_id):
@@ -10972,7 +10956,6 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             task["last_update"] = timestamp
             task["next"] = task.get("next") or "Assignment created"
         else:
-            previous = dict(task)
             task["owner"] = owner
             task["reviewer"] = reviewer
             if title:
@@ -11014,6 +10997,14 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
                 ),
             }
         )
+    if previous is not None:
+        # The record is written before the board is saved, so the board keeps the event of a change too.
+        event = _new_assignment_event(
+            task, task_id=task_id, from_owner=str(previous.get("owner") or ""),
+            from_reviewer=str(previous.get("reviewer") or ""), message=log_entry["message"], at=timestamp)
+        if _assignment_event_moves_role(event):
+            task["role_change_event"] = event
+        log_entry["assignment_event"] = event
     append_log(log_entry)
     if requested_dependencies:
         append_log(

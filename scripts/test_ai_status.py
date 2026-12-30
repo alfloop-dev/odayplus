@@ -7,6 +7,7 @@ import copy
 import gzip
 import hashlib
 import io
+import itertools
 import json
 import multiprocessing
 import os
@@ -14150,7 +14151,7 @@ class ActivityLogRotationTests(unittest.TestCase):
                 ai_status.maybe_rotate_activity_log()
             after_inode = log_path.stat().st_ino
             self.assertNotEqual(before_inode, after_inode)
-            self.assertEqual(old_fd.read(), original)
+            self.assertEqual(old_fd.read(), original + b"\n", "only the mark of where the rotation stopped reading")
 
     def test_append_log_triggers_rotation(self) -> None:
         log_path = self._make_log(size_per_line=200, line_count=50)  # ~10 KB
@@ -14376,7 +14377,9 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         """Every record outside the live log, each file read strictly line by line."""
         texts = [gzip.decompress(path.read_bytes()) for path in self.root.rglob("*.gz")]
         for retired in self.common._retired_logs(self.log_path):
-            texts += retired.split(retired.path.read_bytes())
+            rotated, late = self.common._split_retired_log(self.log_path, retired, retired.path.read_bytes())
+            # Rotated records are archived at once, and their file can still be there for late ones.
+            texts += [late] if self.common._published_archive(self.log_path, retired.archive) else [rotated, late]
         return [json.loads(line) for text in texts for line in text.decode("utf-8").split("\n") if line.strip()]
 
     def assert_everything_kept(self, *messages: str) -> None:
@@ -14512,7 +14515,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                 self.rotate(rotator)
                 self.assertNotEqual(self.log_path.stat().st_ino, inode)
                 self.assertEqual([path.stat().st_ino for path in self.raw_logs()], [inode])
-                self.assertEqual(list(self.root.rglob("*.gz")), [])
+                self.assertEqual(len(list(self.root.rglob("*.gz"))), 1)
 
                 new_log = self.log_path.read_bytes()
                 self.late(writer, "after eof")
@@ -14623,8 +14626,10 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                 os.open(self.raw_logs()[0], os.O_WRONLY | os.O_NONBLOCK)
             return real_open(*args, **kwargs)
 
-        with mock.patch.object(gzip, "open", side_effect=opened):
+        with self.failing_archive("gzip"):
             self.rotate("0")
+        with mock.patch.object(gzip, "open", side_effect=opened):
+            self.settle("0")
         with self.raw_logs()[0].open("a", encoding="utf-8") as writer:
             self.late(writer, "opened late")
         self.settle("supervisor")
@@ -14655,8 +14660,8 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                     self.assert_everything_kept("whole", *added)
                     continue
                 # What the writer never finished is stored verbatim, and the gap in the evidence is known.
-                (archive,) = self.root.rglob("*.gz")
-                self.assertTrue(gzip.decompress(archive.read_bytes()).endswith(b'{"type": "note", "mess'))
+                (archive,) = self.root.rglob("late-*.gz")
+                self.assertEqual(gzip.decompress(archive.read_bytes()), b'{"type": "note", "mess')
                 self.assertIsNotNone(self.common.read_jsonl_history(self.log_path).archived_at)
 
     def test_unproven_writer_state_keeps_the_raw_log(self) -> None:
@@ -14700,7 +14705,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                     self.assertEqual([path.stat().st_ino for path in self.raw_logs()], [inode])
                     self.assertEqual(
                         [json.loads(line) for line in self.common.split_jsonl_lines(
-                            self.raw_logs()[0].read_text(encoding="utf-8"))], self.OLD)
+                            self.raw_logs()[0].read_text(encoding="utf-8").removesuffix("\n\n"))], self.OLD)
                     self.assertEqual(list(self.root.rglob("*.gz")), [])
                     self.finish(self.start(lambda other=other: self.settle(other))[0])
                     self.assertEqual((self.raw_logs(), list(self.root.rglob("*.tmp"))), ([], []))
@@ -14774,8 +14779,8 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                         self.settle(other)
                         stored = [entry["message"] for entry in self.archived() if entry["message"] == "same"]
                         late = [
-                            line for retired in self.common._retired_logs(self.log_path)
-                            for line in retired.split(retired.path.read_bytes())[1].splitlines() if line.strip()
+                            line for _retired, _rotated, late in self.common._read_log_files(self.log_path)[2]
+                            for line in late.splitlines() if line.strip()
                         ]
                         # A late record is read where it is stored, so it is in both lists.
                         self.assertEqual(self.live().count("same") + len(stored) - len(late), 2)
@@ -14831,7 +14836,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                 everything = raw.read_bytes()
                 self.rotations("0")
                 late = next(path for path in self.root.rglob("late-*.gz"))
-                rotated = late.with_name(late.name.removeprefix("late-"))
+                rotated = next(self.root.rglob(late.name.removeprefix("late-")))
                 stored = [gzip.decompress(path.read_bytes()) for path in (rotated, late)]
                 self.assertEqual((stored[0], b"".join(stored)), (original, everything))
                 self.assert_archived_once("glued")
@@ -14975,7 +14980,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                         self.assertEqual(pending, [])
                         self.assertEqual(len(set(self.stored_ids())), 1 + (len(rotations) == 2))
                         read = [e["message"] for lines in self.common.read_jsonl_history(self.log_path).files
-                                for e in map(self.common.parse_jsonl_line, lines)]
+                                for e in map(self.common.parse_jsonl_line, filter(None, lines))]
                         self.assertEqual(read.count("same"), 2)
                         self.settle("supervisor")
                         added = self.rotations("supervisor", "0")
@@ -15032,6 +15037,88 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                             for message in set(late):
                                 self.assertEqual(stored.count(message), late.count(message))
                             self.assertEqual(set(stored) | set(self.live()), {*old, *late, *added})
+
+    def overtaken_append(
+        self, entry: str, keep: int, snapshot: str, truncated: str, late: Any,
+    ) -> None:
+        """Append `new` through a real entry point that rotates first, while an older CLI rotates the same file.
+
+        The older CLI reads before or during the rotation, and truncates before or after the exchange.
+        `late` then writes through a handle that was opened before all of it.
+        """
+        exchange, (archive, _truncate) = self.common._exchange_names, self.older_cli_rotation()
+
+        def cut_in(new: Path, log: Path) -> None:
+            if snapshot == "during":
+                archive()
+            if truncated == "after":
+                exchange(new, log)
+            rows = gzip.decompress(next((self.root / "archive" / "logs").glob("*T0100Z.gz")).read_bytes())
+            os.truncate(opened.fileno(), 0)
+            opened.write(b"".join(rows.splitlines(keepends=True)[-keep:]) if keep else b"")
+            late(opened)
+            if truncated == "before":
+                exchange(new, log)
+
+        record = {"type": "note", "message": "new"}
+        with self.log_path.open("ab", buffering=0) as opened, mock.patch.object(self.common, "_exchange_names", cut_in):
+            if snapshot == "before":
+                archive()
+            if entry == "supervisor":
+                self.common.write_activity_log(self.config(1), record)
+            else:
+                with mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", int(entry)):
+                    ai_status.append_log(record)
+
+    def test_append_that_overtakes_a_truncation_is_read_once_beside_every_other(self) -> None:
+        """Whatever the older CLI left in the file, copies count once and independent records count each."""
+        old, last = [entry["message"] for entry in self.OLD], (json.dumps(self.OLD[-1], ensure_ascii=False) + "\n").encode()
+        different = last.replace(b"old 4", b"other")
+        for with_ids in (True, False):
+            for entry, keep, snapshot, truncated, late in itertools.product(
+                ("1", "supervisor"), (0, 1, 1000), ("before", "during"), ("before", "after"),
+                ((), (last,), (different,), (different, last)),
+            ):
+                with self.subTest(with_ids=with_ids, entry=entry, keep=keep, snapshot=snapshot, truncated=truncated, late=late):
+                    self.seed()
+                    self.log_path.write_bytes(b"" if with_ids else self.log_path.read_bytes() + b"\n")
+                    for record in self.OLD if with_ids else ():
+                        self.common.append_jsonl(self.log_path, record)
+                    self.overtaken_append(entry, keep, snapshot, truncated, lambda log, late=late: [log.write(row) for row in late])
+                    added = [json.loads(row)["message"] for row in late]
+                    # Without an id, a mark or a next record, one copy looks like one independent record: read, not dropped.
+                    unknown = old[-1:] if (with_ids, keep, snapshot, late) == (False, 1, "before", ()) else []
+                    kept = old[-1:] if entry == "1" else []
+                    self.assertEqual(self.live(), [*kept, "new", *unknown, *added])
+                    read = [self.common.parse_jsonl_line(line)["message"]
+                            for lines in self.common.read_jsonl_history(self.log_path).files for line in lines if line]
+                    self.assertCountEqual(read, [*old, "new", *unknown, *added])
+                    self.settle("supervisor")
+                    self.assertEqual(self.live(), [*kept, "new", *unknown, *added])
+                    self.rotations("supervisor", "0")
+                    self.assert_archived_once("new", *(message for message in added if message not in old))
+
+    def test_record_that_follows_a_truncated_one_without_a_newline_is_a_record_of_its_own(self) -> None:
+        """An older CLI kept the last record, which nobody had ended, and an older writer went straight on after it."""
+        first, second = (json.dumps({"type": "note", "message": name}).encode() for name in "AB")
+        for entry, lead, snapshot, truncated, between in itertools.product(
+            ("1", "supervisor"), (b"\r", b"", b" "), ("before", "during"), ("before", "after"), (b"", b"\r"),
+        ):
+            with self.subTest(entry=entry, lead=lead, snapshot=snapshot, truncated=truncated, between=between):
+                self.seed()
+                with self.log_path.open("ab") as log:
+                    log.write(b"\n" + lead + first)
+                self.overtaken_append(entry, 1, snapshot, truncated, lambda log, row=between + second: log.write(row))
+                if between and snapshot == "before":  # One damaged line, whoever wrote its halves.
+                    with self.assertRaisesRegex(ValueError, "Extra data"):
+                        self.live()
+                    continue
+                for _ in range(2):
+                    self.assertEqual(self.live(), [*(["A"] if entry == "1" else []), "new", "B"])
+                    self.settle("supervisor")
+                added = self.rotations("supervisor", "0")
+                self.assert_archived_once("new", "B")
+                self.assert_everything_kept("A", "new", "B", *added)
 
     def test_whole_late_record_without_a_final_newline_stays_a_record(self) -> None:
         """Nobody ends the line any more, but it is complete: it is read until the next rotation and never joined."""

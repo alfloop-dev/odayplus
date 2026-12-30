@@ -2101,7 +2101,7 @@ def _dispatch_owner(config, task):
 def _failed_assignment(config, worker):
     task = worker_dispatch_task_snapshot(worker)
     schema = config.get("schema") or {}
-    task_id = str(worker.get("task_id") or task.get(schema.get("task_id_field", "id")) or "").strip()
+    task_id = str(worker.get("task_id") or task.get(schema.get("task_id_field", "id")) or "")
     actor = _dispatch_owner(config, task)
     request = worker.get("request_snapshot")
     if not actor and isinstance(request, dict) and request.get("reason") == "helper_claim_dispatch":
@@ -2150,7 +2150,7 @@ def _assignment_failures(state, task, agent_id, config):
     if not task:
         return
     config = config or {}
-    task_id = str(task.get((config.get("schema") or {}).get("task_id_field", "id")) or "").strip()
+    task_id = str(task.get((config.get("schema") or {}).get("task_id_field", "id")) or "")
     if not task_id:
         return
     actor = _dispatch_owner(config, task)
@@ -2191,14 +2191,14 @@ def clear_task_failure_streak(
         provider_id = bound_actor or normalize_agent_id(provider or "")
     else:
         provider_id = normalize_agent_id(provider or "")
-    task_id = str(task_id or "").strip()
+    task_id = str(task_id or "")
     if not task_id or not provider_id:
         return
     _task_failure_streak_bucket(state).pop(_failure_streak_key(task_id, provider_id), None)
 
 @_entrypoint
 def clear_task_failure_streaks_for_task(state: dict[str, Any], task_id: str | None) -> None:
-    task_id = str(task_id or "").strip()
+    task_id = str(task_id or "")
     if not task_id:
         return
     bucket = _task_failure_streak_bucket(state)
@@ -2208,7 +2208,7 @@ def clear_task_failure_streaks_for_task(state: dict[str, Any], task_id: str | No
 @_entrypoint
 def resolve_task_progress_head(task_id: str | None) -> str | None:
     """Resolve the task branch HEAD without making dispatch depend on git availability."""
-    task_id = str(task_id or "").strip()
+    task_id = str(task_id or "")
     if not task_id:
         return None
     try:
@@ -2222,7 +2222,7 @@ def resolve_task_progress_head(task_id: str | None) -> str | None:
 def task_progress_snapshot(task: dict[str, Any] | None) -> dict[str, Any]:
     """Return durable task progress state; metadata, notes and assignments are not meaningful progress."""
     task = task if isinstance(task, dict) else {}
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     head = (
         str(task.get("head") or "").strip() or None
         if "head" in task
@@ -2519,7 +2519,7 @@ def _task_has_active_non_worker_waiting_for(
         return False
     if allow_orchestrator and waiting_for == "Orchestrator":
         board = _board_snapshot_for_task_gates(config, task=task, status=status)
-        task_id = str(task.get("id") or "").strip()
+        task_id = str(task.get("id") or "")
         decision = task.get("review_churn_decision_event")
         decision_ref = runtime_ai_status._normalized_task_event_ref(task_id, decision)
         if isinstance(board, dict) and decision_ref is not None and isinstance(decision, dict) and decision.get("wait_origin") == "continuation_consume":
@@ -3829,7 +3829,7 @@ def _undecided_task_event(
         return None
     review_or_finalize = _review_or_finalize_statuses(config)
     schema = config.get("schema", {}) or {}
-    task_id = str(task.get(str(schema.get("task_id_field") or "id")) or task.get("id") or "").strip()
+    task_id = str(task.get(str(schema.get("task_id_field") or "id")) or task.get("id") or "")
     if not task_id:
         return None
 
@@ -3933,7 +3933,7 @@ def reassign_tasks_after_review_churn(
             (
                 item
                 for item in (status.get(tasks_path, []) or [])
-                if isinstance(item, dict) and str(item.get(task_id_field) or "").strip() == task_id
+                if isinstance(item, dict) and str(item.get(task_id_field) or "") == task_id
             ),
             None,
         )
@@ -3957,7 +3957,7 @@ def reassign_tasks_after_review_churn(
 
     changed = False
     task_ids = dict.fromkeys(
-        str(item.get(task_id_field) or "").strip() for item in _dict_entries(status.get(tasks_path))
+        str(item.get(task_id_field) or "") for item in _dict_entries(status.get(tasks_path))
     )
     for task_id in task_ids:
         if not task_id or task_id in skipped:

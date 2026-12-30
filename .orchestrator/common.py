@@ -300,17 +300,19 @@ class JsonlHistory(NamedTuple):
     archived_at: datetime | None  # When records last went into an archive, where nobody reads them back.
 
 
-def _read_log_files(path: Path) -> tuple[int, bytes, list[tuple[_RetiredLog, bytes]]]:
-    """The live log, after its inode, and the rotated-out files that are not archived yet."""
+def _read_log_files(path: Path) -> tuple[int, bytes, list[tuple[_RetiredLog, bytes, bytes]]]:
+    """The live log, after its inode, and what each file that is still being retired was rotated with and got late."""
     with _rotation_lock(path, fcntl.LOCK_SH), locked_jsonl(path, "rb") as handle:
-        retired_logs = [(retired, retired.path.read_bytes()) for retired in _retired_logs(path)]
+        retired_logs = [
+            (retired, *_split_retired_log(path, retired, retired.path.read_bytes())) for retired in _retired_logs(path)
+        ]
         return os.fstat(handle.fileno()).st_ino, handle.read(), retired_logs
 
 
 def read_jsonl_history(path: Path) -> JsonlHistory:
     live_inode, live, retired_logs = _read_log_files(path)
     # Taken after the read, so an archive that is only being made counts as one too many, never too few.
-    pending = {retired.archive for retired, _data in retired_logs}
+    pending = {retired.archive for retired, _rotated, _late in retired_logs}
     archived_at = [
         version[-1] for archive, version in _archives(path).items()
         if archive.name.removeprefix(LATE_ARCHIVE_PREFIX) not in pending
@@ -320,14 +322,9 @@ def read_jsonl_history(path: Path) -> JsonlHistory:
 
     copies = {}  # A rotation starts the next log with copies of the last records of this one.
     parts = [(live_inode, live, b"")]
-    for retired, data in retired_logs:
-        rotated, late = retired.split(data)
+    for retired, rotated, late in retired_logs:
         if retired.kept and rotated:
-            ended = rotated if rotated.endswith(b"\n") else rotated + b"\n"
-            if len(ended) < retired.kept:
-                rotated = b""  # An older CLI left fewer of them here than the next log has.
-            else:
-                copies[retired.replaced_by] = ended[-retired.kept:]
+            copies[retired.replaced_by] = (rotated if rotated.endswith(b"\n") else rotated + b"\n")[-retired.kept:]
         parts.append((retired.inode, rotated, late))
 
     files = [
@@ -344,7 +341,7 @@ def read_jsonl_lines(path: Path) -> list[str]:
     """
     _inode, live, retired_logs = _read_log_files(path)
     return [
-        line for data in (live, *(retired.split(data)[1] for retired, data in retired_logs))
+        line for data in (live, *(late for _retired, _rotated, late in retired_logs))
         for line in split_jsonl_lines(data.decode("utf-8"))
     ]
 
@@ -1638,8 +1635,8 @@ def _activity_log_rotate_threshold(config: dict[str, Any]) -> int:
 # in one step. So the name says all there is to know, wherever a process stopped:
 # - inode `new` is still here: never exchanged, only copies of retained records;
 # - inode `old` is here: the log that was rotated. Bytes from `start` on arrived late,
-#   if those before it are still the ones that `digest` is of. An older CLI rewrites a
-#   log in place, also this one, and then nothing in it is known to be stored elsewhere;
+#   if those before it are still the ones that `digest` is of. They are archived at once,
+#   because an older CLI can still replace them, in place, by copies of the last of them;
 # - any other inode: a log that an older release started in between, all of it late.
 # `at` is when it happened, by the clock of the file system, and part of `archive`.
 # `new` starts with `kept` bytes that are copies of the last records before `start`.
@@ -1661,13 +1658,6 @@ class _RetiredLog(NamedTuple):
     start: int
     kept: int
     digest: str
-
-    def split(self, data: bytes) -> tuple[bytes, bytes]:
-        """The content of this file as (what was rotated, what arrived late)."""
-        rotated = data[:self.start]
-        if len(rotated) < self.start or _content_digest(rotated) != self.digest:
-            return b"", data
-        return rotated, data[self.start:]
 
 
 def _content_digest(data: bytes) -> str:
@@ -1699,6 +1689,80 @@ def _archives(log_path: Path) -> dict[Path, tuple[int, ...]]:
 def _older_rotation_path(log_path: Path) -> Path:
     """Where the Supervisor of an older release keeps the log it moved away until it is archived."""
     return log_path.with_suffix(log_path.suffix + ".rotating")
+
+
+def _published_archive(log_path: Path, name: str) -> Path | None:
+    return next((path for directory in _archive_dirs(log_path) if (path := directory / name).exists()), None)
+
+
+def _split_retired_log(log_path: Path, retired: _RetiredLog, data: bytes) -> tuple[bytes, bytes]:
+    """The content of a retired file as (what was rotated, what arrived late)."""
+    if len(data) >= retired.start and _content_digest(data[:retired.start]) == retired.digest:
+        return data[:retired.start], data[retired.start:]
+    # An older CLI truncated it. Without the archive nothing here is known to be stored elsewhere.
+    archive = _published_archive(log_path, retired.archive)
+    if archive is None:
+        return b"", data
+    rotated = gzip.decompress(archive.read_bytes())
+    return rotated, data[_leading_copies(data, rotated):]
+
+
+def _end_of_read_log(data: bytes) -> bytes:
+    """A blank line that a rotation leaves where it stopped reading, after ending the last record.
+
+    An older CLI that reads the log from here on copies it too, which tells its
+    copies from an independent record with the same text.
+    """
+    return b"\n" if data.endswith(b"\n") else b"\n\n"
+
+
+def _leading_copies(now: bytes, rotated: bytes) -> int:
+    """How much of a truncated log is copies of the last records of `rotated`, and did not arrive late.
+
+    An older CLI keeps the last lines as `bytes.splitlines` counts them, and the next
+    record can follow without LF. In order of proof: copies up to the end mark of the
+    rotation; an `append_id`, or a whole record that the next one is glued to; the
+    fewest last lines that something follows. What is left out is read twice, never lost.
+    """
+    if marked := _shortest_tail(now, rotated + _end_of_read_log(rotated)):
+        return marked
+    records = {line.strip() for line in rotated.splitlines()}
+    ids = {found[0].get(APPEND_ID_FIELD) for record in records if (found := _first_record(record))} - {None}
+    copied = offset = 0
+    for line in io.BytesIO(now):
+        if found := _first_record(line):
+            record, end = found
+            known = record.get(APPEND_ID_FIELD) in ids
+            if known and not line[end:].strip():
+                copied = offset + len(line)
+            elif line[end:end + 1] == b"{" and (known or line[:end].strip() in records):
+                copied = offset + end
+        offset += len(line)
+    return _shortest_tail(now, rotated, longer_than=copied, followed=not copied) or copied
+
+
+def _shortest_tail(now: bytes, rotated: bytes, *, longer_than: int = 0, followed: bool = False) -> int:
+    """The length of the fewest last lines of `rotated` that `now` starts with, or 0."""
+    begin = len(rotated)
+    for line in reversed(rotated.splitlines(keepends=True)):
+        begin -= len(line)
+        if len(rotated) - begin > longer_than and now.startswith(line) and now.startswith(rotated[begin:]):
+            rest = now[len(rotated) - begin:]
+            # Behind a bare CR it is one damaged line, not a record and the next.
+            if (rest.strip() or not followed) and (rotated.endswith(b"\n") or not rest.startswith(b"\r")):
+                return len(rotated) - begin
+    return 0
+
+
+def _first_record(line: bytes) -> tuple[dict[str, Any], int] | None:
+    """The JSON object that a line starts with, and where it ends in the line."""
+    begin = len(line) - len(line.lstrip(b" \t\r\n"))
+    try:
+        text = line[begin:].decode("utf-8")
+        record, end = json.JSONDecoder().raw_decode(text)
+    except ValueError:
+        return None
+    return (record, begin + len(text[:end].encode("utf-8"))) if isinstance(record, dict) else None
 
 
 @contextmanager
@@ -1747,7 +1811,8 @@ def _no_writer_left(retired: BinaryIO) -> bool:
 
 def _publish_archive(data: bytes, name: str, archive_dir: Path, log_path: Path) -> None:
     """Durably store `data` as gzip. A name belongs to one rotation, so an attempt only replaces its own."""
-    archive_dir = next((other for other in _archive_dirs(log_path) if (other / name).exists()), archive_dir)
+    published = _published_archive(log_path, name)
+    archive_dir = published.parent if published else archive_dir
     archive_dir.mkdir(parents=True, exist_ok=True)
     for leftover in archive_dir.glob(f".{name}.*.tmp"):
         leftover.unlink(missing_ok=True)
@@ -1788,24 +1853,18 @@ def _settle_retired_log(log_path: Path, retired: _RetiredLog, archive_dir: Path)
 
     Late records stay readable until the log they are read with is rotated too. They get
     an archive of their own: joined to a last line without LF they would not be a line.
-    For the same reason only a line that both parts are pieces of is put together again.
     """
     with retired.path.open("rb") as handle:
         if not _no_writer_left(handle):
             return
-        data = handle.read()
-        rotated, late = retired.split(data)
-        if not late.strip():
-            rotated, late = data, b""
-        elif b"\n" not in late and _is_unfinished_jsonl_line(late):
-            # Its writer never finished it, and now never will.
-            if not rotated or rotated.endswith(b"\n"):
-                rotated, late = b"", data
-        elif log_path.exists() and log_path.stat().st_ino == retired.replaced_by:
-            return
-        if rotated:
+        rotated, late = _split_retired_log(log_path, retired, handle.read())
+        if rotated and _published_archive(log_path, retired.archive) is None:
             _publish_archive(rotated, retired.archive, archive_dir, log_path)
-        if late:
+        if late.strip():
+            # A line that its writer never finished, and now never will, is no record to be read.
+            unfinished = b"\n" not in late.lstrip() and _is_unfinished_jsonl_line(late.lstrip())
+            if not unfinished and log_path.exists() and log_path.stat().st_ino == retired.replaced_by:
+                return
             _publish_archive(late, LATE_ARCHIVE_PREFIX + retired.archive, archive_dir, log_path)
         if fcntl.fcntl(handle.fileno(), fcntl.F_GETLEASE) == fcntl.F_RDLCK:
             retired.path.unlink()
@@ -1825,8 +1884,10 @@ def _settle_retired_logs(log_path: Path, archive_dir: Path) -> None:
             print(f"Warning: {retired.path} is kept until it can be archived: {exc}", file=sys.stderr)
 
 
-def _rotate_locked_log(log_path: Path, old_handle: BinaryIO, stem: str, suffix: str, keep_lines: int) -> Path:
-    """Exchange the locked log for a new file that holds its last `keep_lines` records."""
+def _rotate_locked_log(
+    log_path: Path, old_handle: BinaryIO, stem: str, suffix: str, keep_lines: int, archive_dir: Path,
+) -> Path:
+    """Exchange the locked log for a new file that holds its last `keep_lines` records, and archive what it had."""
     old_handle.seek(0)
     data = old_handle.read()
     start = len(data)
@@ -1855,36 +1916,25 @@ def _rotate_locked_log(log_path: Path, old_handle: BinaryIO, stem: str, suffix: 
         at += 1
     name = f"{at}.{new.st_ino}.{old.st_ino}.{start}.{len(retained)}.{_content_digest(data[:start])}"
     retired_path = Path(raw_temp).rename(retired_dir / f"{archive}.{name}.raw")
-    held_path = retired_dir / f"{stem}-{at}-held{suffix}.{name}.held"
+    held_archive = f"{stem}-{at}-held{suffix}"
+    held_path = retired_dir / f"{held_archive}.{name}.held"
     os.link(log_path, held_path)
     if not _has_name(held_path, old):
         held_path.unlink()
         raise OSError(errno.ESTALE, "an older release rotated the log", str(log_path))
     _fsync_path(retired_dir)
+    if start == len(data) == os.fstat(old_handle.fileno()).st_size:
+        old_handle.write(_end_of_read_log(data))
+        old_handle.flush()
     _exchange_names(retired_path, log_path)
     _fsync_path(log_path.parent)
-    if _has_name(retired_path, old) and not (now := retired_path.read_bytes()).startswith(data[:start]):
-        # An older CLI truncated the file since it was read here, to its own copies of the last records.
-        # With no copies in the new log there is nothing to tell apart, and all of it stays readable.
-        copied = _leading_copies(now, data, start) if retained else 0
-        name = f"{at}.{new.st_ino}.{old.st_ino}.{copied}.{len(retained)}.{_content_digest(now[:copied])}"
-        retired_path = retired_path.rename(retired_dir / f"{archive}.{name}.raw")
-        _fsync_path(retired_dir)
+    if start:
+        try:
+            _publish_archive(
+                data[:start], archive if _has_name(retired_path, old) else held_archive, archive_dir, log_path)
+        except OSError as exc:
+            print(f"Warning: {retired_path} is archived later: {exc}", file=sys.stderr)
     return retired_path
-
-
-def _leading_copies(now: bytes, data: bytes, start: int) -> int:
-    """How much of `now` is a copy of the records that end at `start` in `data`.
-
-    An older CLI keeps the last lines of the log, as `bytes.splitlines` counts them. The
-    fewest that fit are taken: what is left out here is read twice, never lost.
-    """
-    begin = len(data)
-    for line in reversed(data.splitlines(keepends=True)):
-        begin -= len(line)
-        if begin < start and now.startswith(line) and now.startswith(data[begin:]):
-            return start - begin
-    return 0
 
 
 def rotate_jsonl(
@@ -1904,8 +1954,8 @@ def rotate_jsonl(
     removed only after its archive is published and the kernel confirms that no
     writer has it open. Until then every call, from either rotator, tries again.
 
-    Returns the archive, or the raw file while it cannot be archived yet, and
-    None when nothing was rotated.
+    Returns the archive, or the raw file while there is none yet, and None when
+    nothing was rotated.
     """
     if threshold <= 0:
         return None
@@ -1923,14 +1973,14 @@ def rotate_jsonl(
             with locked_jsonl(log_path, "a+b") as old_handle:
                 if os.fstat(old_handle.fileno()).st_size > threshold:  # Else another writer was first.
                     retired_path = _rotate_locked_log(
-                        log_path, old_handle, archive_stem, archive_suffix, keep_lines)
+                        log_path, old_handle, archive_stem, archive_suffix, keep_lines, archive_dir)
             # The old handle is closed by now: it was itself open for writing.
         finally:
             _settle_retired_logs(log_path, archive_dir)
-        if retired_path is None or retired_path.exists():
-            return retired_path
+        if retired_path is None:
+            return None
         archive = RETIRED_LOG_NAME_RE.fullmatch(retired_path.name)["archive"]
-        return next(path for path in (archive_dir / archive, archive_dir / (LATE_ARCHIVE_PREFIX + archive)) if path.exists())
+        return _published_archive(log_path, archive) or (retired_path if retired_path.exists() else None)
 
 
 def _rotate_activity_log_if_needed(config: dict[str, Any], log_path: Path) -> None:
@@ -2267,6 +2317,8 @@ def summarize_failure_reason(reason: str | None, provider: str | None = None, *,
 
 def task_brief_path(task_id: str | None) -> Path:
     slug = normalize_agent_id(task_id or "unknown-task") or "unknown-task"
+    if task_id and task_id != task_id.strip():  # Another card than the one without the blanks.
+        slug += f"-{hashlib.sha256(task_id.encode()).hexdigest()[:12]}"
     return TASK_BRIEFS_DIR / f"{slug}.md"
 
 
@@ -2313,7 +2365,7 @@ def _recent_task_activity(config: dict[str, Any], task_id: str, *, limit: int = 
                 except json.JSONDecodeError:
                     # Ignore a partially-written tail line rather than stalling dispatch.
                     continue
-                if str(entry.get("task_id") or "").strip() != task_id:
+                if str(entry.get("task_id") or "") != task_id:
                     continue
                 entries.append(entry)
                 if len(entries) >= limit:
@@ -2440,7 +2492,7 @@ def validate_destination_context_path(
 
 
 def task_brief_canonical_hash(task: dict[str, Any]) -> str:
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     source_docs = [normalize_source_doc_path(str(item)) for item in (task.get("source_docs") or []) if str(item).strip()]
     acceptance = [str(item).strip() for item in (task.get("acceptance") or []) if str(item).strip()]
     verification = [str(item).strip() for item in (task.get("verification") or []) if str(item).strip()]
@@ -2515,22 +2567,28 @@ def is_task_brief_stale(text: str, task: dict[str, Any]) -> bool:
     return False
 
 
-def validate_task_archive_ambiguity(config: dict[str, Any], task_id: str | None) -> None:
-    if not task_id:
-        return
-    status_data = load_status(config)
-    tasks = status_data.get("tasks", []) or []
-    active_task = next((t for t in tasks if str(t.get("id") or "").strip() == task_id), None)
-    s_root = delivery_status_root(config)
-    archive_file = s_root / "ai-task-archive" / "tasks" / f"{task_id}.json"
+def _board_and_archived_task(
+    config: dict[str, Any], tasks: list[Any], task_id: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """The records of exactly this card on the board and in the archive; the archive looks ids up without blanks."""
+    active_task = next((t for t in tasks if isinstance(t, dict) and str(t.get("id") or "") == task_id), None)
+    archive_file = delivery_status_root(config) / "ai-task-archive" / "tasks" / f"{task_id}.json"
     archived_task = None
     if archive_file.exists():
         snapshot = load_json(archive_file, default=None)
         if isinstance(snapshot, dict) and isinstance(snapshot.get("task"), dict):
             archived_task = snapshot["task"]
-    if not archived_task:
+    if not archived_task and task_id == task_id.strip():
         from task_archive import load_archived_task
         archived_task = load_archived_task(task_id)
+    return active_task, archived_task
+
+
+def validate_task_archive_ambiguity(config: dict[str, Any], task_id: str | None) -> None:
+    if not task_id:
+        return
+    active_task, archived_task = _board_and_archived_task(
+        config, load_status(config).get("tasks", []) or [], task_id)
 
     if active_task and archived_task:
         for k in ("status", "owner", "reviewer", "last_update", "title", "phase", "summary_zh", "next"):
@@ -2569,17 +2627,7 @@ def generate_task_brief_content(
 
     resolver = TaskResolver(tasks)
 
-    active_task = next((t for t in tasks if str(t.get("id") or "").strip() == task_id), None)
-    s_root = delivery_status_root(config)
-    archive_file = s_root / "ai-task-archive" / "tasks" / f"{task_id}.json"
-    archived_task = None
-    if archive_file.exists():
-        snapshot = load_json(archive_file, default=None)
-        if isinstance(snapshot, dict) and isinstance(snapshot.get("task"), dict):
-            archived_task = snapshot["task"]
-    if not archived_task:
-        from task_archive import load_archived_task
-        archived_task = load_archived_task(task_id)
+    active_task, archived_task = _board_and_archived_task(config, tasks, task_id)
 
     validate_task_archive_ambiguity(config, task_id)
 
@@ -2744,10 +2792,8 @@ def write_task_brief(config: dict[str, Any], task_id: str | None) -> Path | None
 
     status_data = load_status(config)
     tasks = status_data.get("tasks", []) or []
-    from task_archive import TaskResolver
-
-    resolver = TaskResolver(tasks)
-    task = resolver.get(task_id)
+    active_task, archived_task = _board_and_archived_task(config, tasks, task_id)
+    task = active_task or archived_task
     if task is None:
         return None
 
@@ -2785,10 +2831,8 @@ def execution_context_files(
 
     status_data = load_status(config)
     tasks = status_data.get("tasks", []) or []
-    from task_archive import TaskResolver
-
-    resolver = TaskResolver(tasks)
-    task = resolver.get(task_id)
+    active_task, archived_task = _board_and_archived_task(config, tasks, str(task_id or ""))
+    task = active_task or archived_task
 
     is_mutating_or_p0 = False
     if task:

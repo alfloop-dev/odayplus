@@ -139,6 +139,7 @@ from dispatch_policy import (
     provider_dispatch_group_id,
     ready_dispatch_settings,
     queued_target_block_reason,
+    launch_identity,
     slot_block_reason,
     _registered_actor_pool,
     resolve_policy_actor_id,
@@ -566,7 +567,6 @@ from provider_runtime import (
     configured_provider_binary,
     provider_config,
     provider_config_entry,
-    provider_key,
     provider_section,
     provider_uses_claude_cli,
 )
@@ -2020,7 +2020,7 @@ def select_dispatch_agent_id(
     normalized = normalize_agent_id(agent_id or "")
     slot_ids = logical_worker_slot_ids(config, normalized)
     if not slot_ids:
-        return normalized
+        return None if slot_block_reason(config, normalized, normalized) else normalized
     active_slots = {
         normalize_agent_id(str(worker.get("agent_id") or ""))
         for worker in state.get("workers", {}).values()
@@ -2057,11 +2057,7 @@ def build_request(
     # owned by the logical target so aliases keep their provider-specific
     # credentials, HOME, model rotation state, and failure attribution when a
     # shared slot launches the worker.
-    logical_provider = provider_key(
-        config,
-        default=str(logical_agent.get("provider") or logical_agent["id"]),
-        agent_id=logical_agent["id"],
-    )
+    logical_provider = launch_identity(config, normalize_agent_id(event["target_agent"]))["provider"]
     metadata = dict(event.get("metadata", {}) or {})
     model_preference = resolve_agent_model_preference(config, logical_agent)
     if model_preference and "model_preference" not in metadata:
@@ -2109,9 +2105,7 @@ def request_snapshot(request: DeliveryRequest) -> dict[str, Any]:
 
 
 def worker_workspace_task_id(request: DeliveryRequest) -> str | None:
-    metadata_task_id = str(request.metadata.get("workspace_task_id") or "").strip()
-    task_id = metadata_task_id or str(request.task_id or "").strip()
-    return task_id or None
+    return str(request.metadata.get("workspace_task_id") or request.task_id or "") or None
 
 
 
@@ -2141,7 +2135,7 @@ def bind_helper_execution_claim(
     dispatched_claim = dispatched_task.get("helper_execution_lease")
     if not isinstance(dispatched_claim, dict) or not dispatched_claim:
         return False
-    task_id = str(request.task_id or dispatched_task.get("id") or "").strip()
+    task_id = str(request.task_id or dispatched_task.get("id") or "")
     run_id = str(worker_run_id or "").strip()
     claimed_by = normalize_agent_id(str(dispatched_claim.get("claimed_by") or ""))
     try:
@@ -3832,7 +3826,7 @@ def review_submission_is_complete(config: dict[str, Any], task: dict[str, Any]) 
     submission = task.get("review_submission")
     if not isinstance(submission, dict):
         return False
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     github = task.get("github") if isinstance(task.get("github"), dict) else {}
     explicit_branch = str(github.get("head_branch") or task.get("branch") or "").strip()
     expected_branch = explicit_branch or f"task/{task_id}"
@@ -3978,7 +3972,7 @@ def _recoverable_mismatched_management_waiting_for(
     revision = status.get(STATUS_WRITE_REVISION_FIELD)
     if not isinstance(revision, str) or not revision.strip():
         return None
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     if not task_id or task_index_from_status(config, status).get(task_id) != task:
         return None
     blockers = status.get("blockers")
@@ -4399,13 +4393,12 @@ def _replacement_actor(
         exclude_pools.add(_registered_actor_pool(config, staying))
     state = pass_state if state is None else state
     candidates = get_agent_reassignment_candidates(config, leaving or staying, role=role, task=task)
-    if state is not None:
-        candidates = [
-            name for name in candidates
-            if dispatch_ops.takeover_readiness(
-                config, state, resolve_policy_actor_id(config, name)[0], provider_report=provider_report,
-            ).free_slots
-        ]
+    identities = {name: resolve_policy_actor_id(config, name) for name in candidates}
+    candidates = [
+        name for name, (agent_id, problem) in identities.items()
+        if not problem and (state is None or dispatch_ops.takeover_readiness(
+            config, state, agent_id, provider_report=provider_report).free_slots)
+    ]
     return first_viable_agent(
         config,
         candidates,
@@ -4442,7 +4435,7 @@ def normalize_task_assignment_integrity(
     waiting_for_missing = "waiting_for_missing" in issues
     waiting_for_unavailable = any(issue.startswith("waiting_for_unavailable:") for issue in issues)
     if not assignment_issues and not waiting_for_unavailable and not waiting_for_missing:
-        task_id = str(task.get("id") or "").strip()
+        task_id = str(task.get("id") or "")
         owner = str(task.get("owner") or "").strip()
         reviewer = str(task.get("reviewer") or "").strip()
         recovery = _recoverable_mismatched_management_waiting_for(config, status, task)
@@ -5283,7 +5276,7 @@ def _dispatcher_owner_execution_priority(
     task_id_field = schema.get("task_id_field", "id")
     owner_field = schema.get("assignee_field", "owner")
 
-    task_id = str(task.get(task_id_field) or "").strip()
+    task_id = str(task.get(task_id_field) or "")
     if not task_id:
         return None
 
@@ -5468,6 +5461,7 @@ def worker_dispatch_event(config: dict[str, Any], worker: dict[str, Any]) -> dic
         "target_agent": logical_id,
         "target_display_name": target,
         "provider": provider,
+        **({"account_pool": worker["account_pool"]} if worker.get("account_pool") else {}),
         "metadata": metadata,
     }
 
@@ -5932,7 +5926,7 @@ def worker_can_be_preempted(
 
     request_snapshot = worker.get("request_snapshot") or {}
     dispatch_reason = str(request_snapshot.get("reason") or worker.get("reason") or "").strip()
-    task_id = str(worker.get("task_id") or "").strip()
+    task_id = str(worker.get("task_id") or "")
     task = task_map.get(task_id) or {}
     task_status = str(task.get("status") or "").lower()
 

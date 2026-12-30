@@ -30,8 +30,8 @@ from common import (
     utc_now,
     write_activity_log,
 )
-from dispatch_policy import agent_account_pool_id, resolve_policy_actor_id
-from provider_runtime import provider_config, provider_key
+from dispatch_policy import launch_identity, resolve_policy_actor_id
+from provider_runtime import provider_config
 from runtime_state import enqueue_event, load_runtime_state, save_runtime_state
 from task_archive import DEFAULT_RECENT_LIMIT, recent_terminal_summaries
 
@@ -320,7 +320,7 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
             "- 盡量把輸出限制在上面列出的相關檔案；若需新增檔案，只能新增 support artifact。\n"
             "- 完成後請交接給指定 reviewer，由 parent owner 決定是否吸收進主線。\n"
         )
-    task_id = str(event.get("task_id") or "").strip()
+    task_id = str(event.get("task_id") or "")
     reason = str(event.get("reason") or "wakeup").strip()
     normalized_reason = reason.lower()
     is_nonmutating = task_payload.get("mutates_canonical") is False or str(task_payload.get("mutates_canonical", "")).strip().lower() == "false"
@@ -458,20 +458,22 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
     context_files = event.get("context_files") or execution_context_files(config, event.get("task_id"))
     event["context_files"] = context_files
     message = render_wakeup_message(config, event, agent["id"])
+    task = event.get("task") or {}
     queue_payload = {
         "event_key": event.get("key"),
         "task_id": event.get("task_id"),
         "target_agent": agent["id"],
         "target_display_name": display_name_for(config, agent["id"]),
-        # Who it is for, and on which provider and pool: the launch compares all three.
-        "logical_agent_id": agent["id"],
-        "provider": provider_key(config, default=agent["id"], agent_id=agent["id"]),
-        "account_pool": agent_account_pool_id(config, agent["id"]),
+        # Who it is for and what that runs on: the launch compares all of it.
+        **launch_identity(config, agent["id"]),
         "reason": event.get("reason"),
         "message": message,
         "context_files": context_files,
-        "target_files": event.get("task", {}).get("artifacts") or [],
-        "metadata": {"handoff": event.get("handoff"), "task": event.get("task", {})},
+        "target_files": task.get("artifacts") or [],
+        "metadata": {
+            "handoff": event.get("handoff"),
+            "task": {**task, **({"id": event.get("task_id")} if "id" in task else {})},  # As the board writes it.
+        },
     }
     queue_payload = enqueue_event(config, queue_payload)
     write_activity_log(

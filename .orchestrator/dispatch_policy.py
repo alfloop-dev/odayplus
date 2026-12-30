@@ -231,9 +231,9 @@ def resolve_policy_actor_id(config: dict[str, Any], name: str | None) -> tuple[s
         return "", f"actor name {literal!r} matches more than one configured agent"
     agent_id = next(iter(matches), normalize_agent_id(literal))
     # A request is built from the record, so a record with another id starts that other agent.
-    recorded_id = normalize_agent_id(str(((config.get("agents", {}) or {}).get(agent_id) or {}).get("id") or agent_id))
+    recorded_id = launch_identity(config, agent_id)["logical_agent_id"]
     if recorded_id != agent_id:
-        return "", f"agent {agent_id} is configured under the id of {recorded_id}"
+        return "", f"agent {agent_id} is configured under the id of {recorded_id or '(none)'}"
     return agent_id, None
 
 
@@ -326,7 +326,7 @@ def task_branch_name(task: dict[str, Any] | None, task_id: str | None = None) ->
     explicit = task_explicit_branch(task)
     if explicit:
         return explicit
-    resolved_id = str(task_id or (task or {}).get("id") or "").strip()
+    resolved_id = str(task_id or (task or {}).get("id") or "")
     return f"task/{resolved_id}"
 
 
@@ -398,7 +398,7 @@ def immutable_review_source_authors(
     delivery-identity scanner submission used. The recorded authors must be
     exactly what that scan finds.
     """
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     source_base = str(submission.get("source_base") or "").strip().lower()
     source_head = str(submission.get("source_head") or "").strip().lower()
     # The registry's own verdict, asked again each time: no Git command may
@@ -752,40 +752,47 @@ def agent_account_pool_id(config: dict[str, Any], agent_id: str | None) -> str:
     return agent_quota_group_id(config, agent_id)
 
 
+def launch_identity(config: dict[str, Any], agent_id: str) -> dict[str, str]:
+    """Who a request built for this logical agent runs as, by the resolvers that build it and account for it."""
+    agent = (config.get("agents", {}) or {}).get(agent_id) or {}
+    return {
+        "logical_agent_id": normalize_agent_id(str(agent.get("id", agent_id) or "")),
+        "provider": provider_key(config, default=str(agent.get("provider") or agent_id), agent_id=agent_id),
+        "account_pool": agent_account_pool_id(config, agent_id),
+        "adapter": normalize_agent_id(str(agent.get("adapter") or "")),
+    }
+
+
 def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) -> str | None:
     """Why the agent that a wake-up was queued for is no longer the one its name stands for, or None.
 
     The board keeps only the name, so a name that moved to another agent, account
     pool or provider leaves the card, and with it every board check, unchanged.
-    What the request will carry is compared, by the rules that build it. The
-    native queue stores the logical agent, the provider and the pool together,
-    so a wake-up that has the first without the others proves nothing.
+    A wake-up of the native queue, which every release writes with the handoff it
+    is about, has to say all of what it was queued for: without that it proves
+    nothing, and the next dispatch pass queues another one. Nobody repeats the
+    wake-ups of other producers, so those answer for what they do say.
     """
     agent_id = normalize_agent_id(str(event.get("target_agent") or ""))
     agent = (config.get("agents", {}) or {}).get(agent_id)
     if not isinstance(agent, dict):
         return f"agent {agent_id or '(none)'} is not configured."
     metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
-    for record in (event, metadata):
-        logical_id = normalize_agent_id(str(record.get("logical_agent_id", agent_id) or ""))
-        if logical_id != agent_id:
-            return f"the wake-up for agent {agent_id} would run as {logical_id or '(none)'}."
+    if "logical_agent_id" in metadata and normalize_agent_id(str(metadata["logical_agent_id"] or "")) != agent_id:
+        return f"the wake-up for agent {agent_id} would run as {metadata['logical_agent_id'] or '(none)'}."
     name = str(event.get("target_display_name") or agent.get("display_name") or agent.get("name") or agent_id)
     for shown in {name, str(metadata.get("target_display_name", name) or "")}:
         current_id, problem = resolve_policy_actor_id(config, shown)
         if problem or current_id != agent_id:
             return f"{shown or '(no name)'} no longer names agent {agent_id} ({problem or f'now {current_id}'})."
-    for field, current, resolve in (
-        # Two spellings can be two configured providers, so the entries are compared and not the names.
-        ("provider", provider_key(config, default=agent_id, agent_id=agent_id),
-         lambda queued: provider_config_entry(config, queued)[0]),
-        ("account_pool", agent_account_pool_id(config, agent_id), normalize_agent_id),
-    ):
-        queued = str(event.get(field) or "").strip()
-        if queued and resolve(queued) != current:
-            return f"the {field} of {name} changed from {queued} to {current}."
-        if not queued and "logical_agent_id" in event:
-            return f"the wake-up for {name} does not say which {field} it was queued for."
+    native = "event_id" in event and "handoff" in metadata  # Not the envelope that a run's own retry is checked with.
+    for field, current in launch_identity(config, agent_id).items():
+        if field not in event and not native:
+            continue
+        queued = str(event.get(field) or "")
+        # The native queue has the provider that the name stood for, others what the agent's record says.
+        if queued != current and (native or field != "provider" or queued != str(agent.get("provider") or agent_id)):
+            return f"the {field} of {name} changed from {queued or '(not recorded)'} to {current or '(none)'}."
     return slot_block_reason(config, agent_id, agent_id)
 
 
@@ -796,19 +803,18 @@ def slot_block_reason(config: dict[str, Any], agent_id: str, slot_id: str) -> st
     adapter and the account pool from the slot. A shared slot may name another
     provider, but not another pool or another adapter.
     """
-    agents = config.get("agents", {}) or {}
-    agent, slot = agents.get(agent_id) or {}, agents.get(slot_id) or {}
-    pooled = any(record.get("account_pool") or record.get("quota_group") for record in (agent, slot))
-    recorded_id = normalize_agent_id(str(slot.get("id") or slot_id))
-    if recorded_id != slot_id:
-        return f"the record of {slot_id} would run as {recorded_id}."
-    for field, wanted, found in (
-        # Without any declared pool, `dispatch_slot_for` alone says whose slot it is.
-        *([("account pool", *(agent_account_pool_id(config, key) for key in (agent_id, slot_id)))] if pooled else []),
-        ("adapter", *(normalize_agent_id(str(record.get("adapter") or "")) for record in (agent, slot))),
-    ):
-        if wanted != found:
-            return f"slot {slot_id} has the {field} {found or '(none)'}, and {agent_id} has {wanted or '(none)'}."
+    slot = (config.get("agents", {}) or {}).get(slot_id) or {}
+    wanted, found = launch_identity(config, agent_id), launch_identity(config, slot_id)
+    if found["logical_agent_id"] != slot_id:
+        return f"the record of {slot_id} would run as {found['logical_agent_id'] or '(none)'}."
+    # An agent that has no account of its own, by its record or its provider, uses that of its slot.
+    records = (config.get("agents", {}) or {}).get(agent_id) or {}, slot
+    provider = provider_config(config, agent_provider_id(config, agent_id))
+    pooled = any(record.get("account_pool") or record.get("quota_group") for record in (*records, provider)) or (
+        provider.get("dispatch_group") or provider.get("account_group"))
+    for field in ("account_pool", "adapter") if pooled else ("adapter",):
+        if wanted[field] != found[field]:
+            return f"slot {slot_id} has the {field} {found[field] or '(none)'}, and {agent_id} has {wanted[field] or '(none)'}."
     # A provider that declares no delivery mode is run by the slot's own adapter.
     if provider_config_entry(config, str(slot.get("provider") or slot_id))[1].get("delivery_mode"):
         conflict = agent_provider_identity_conflict(config, slot_id)
