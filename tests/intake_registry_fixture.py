@@ -1,8 +1,9 @@
 """Synthetic registry rows and identities. Never installed by application code."""
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from modules.listing.application.intake_audit import AUDIT_RETENTION_KIND
 from modules.listing.application.intake_registry_calendar import (
@@ -21,6 +22,10 @@ OWNER = "00000000-0000-0000-0000-000000000103"
 AT = datetime(2026, 10, 9, 8, 30, tzinfo=UTC)  # Synthetic Friday 16:30 Taipei.
 CALENDAR_ID = f"synthetic-calendar-v1:{TENANT}"
 POLICY_ID = f"synthetic-intake-v1:{TENANT}"
+CALENDAR_TIMEZONE = "Asia/Taipei"
+CALENDAR_BASE_LAST_DATE = date(2026, 12, 31)
+# Spans a weekend plus the synthetic SLA and a next-day pause; deliberately finite.
+CALENDAR_HORIZON = timedelta(days=14)
 
 
 def _audit_retention_row():
@@ -53,16 +58,24 @@ def _row(label, kind, parameters):
     )
 
 
-def _calendar_row():
+def _calendar_row(*, at=None):
+    """Synthetic calendar whose bounded coverage reaches the time under test.
+
+    ``at`` is the instant the workflow runs at. Fixed-date cases pass ``AT`` and
+    get the original 2026 row whatever today is. Without it the row follows the
+    current time, because native SQL workflows read the real database clock.
+    """
+    local_day = (at or datetime.now(UTC)).astimezone(ZoneInfo(CALENDAR_TIMEZONE)).date()
+    last_date = max(CALENDAR_BASE_LAST_DATE, local_day + CALENDAR_HORIZON)
     return _row(
         "synthetic-calendar-v1",
         CALENDAR_POLICY_KIND,
         {
             "schema_version": 1,
             "duration_basis": "UTC_ELAPSED",
-            "timezone": "Asia/Taipei",
+            "timezone": CALENDAR_TIMEZONE,
             "coverage_from": "2026-01-01",
-            "coverage_through": "2026-12-31",
+            "coverage_through": last_date.isoformat(),
             "weekly_windows": {
                 str(day): [["09:00", "12:00"], ["13:00", "17:00"]] if day <= 5 else []
                 for day in range(1, 8)
@@ -118,6 +131,6 @@ def _provider(*, policy=None, calendar=None):
         identities.set_account_roles(account_id, roles)
         identities.set_account_scope(account_id, Scope(tenant_id=TENANT))
     repo = InMemoryDecisionPolicyRepository(
-        [policy or _workflow_row(), calendar or _calendar_row()]
+        [policy or _workflow_row(), calendar or _calendar_row(at=AT)]
     )
     return RegistryIntakeWorkflowPolicy(repo, identities), identities, repo

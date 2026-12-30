@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -28,6 +28,7 @@ from shared.infrastructure.persistence.factory import build_persistence
 from tests.intake_registry_fixture import (
     APPROVER,
     AT,
+    CALENDAR_HORIZON,
     MANAGER,
     OWNER,
     TENANT,
@@ -72,6 +73,11 @@ def _insert_policy(conn, row):
             list(row.declared_inputs),
         ),
     )
+
+
+def _database_now(conn):
+    """The clock native SQL workflows run on, not the test host's."""
+    return conn.execute("SELECT clock_timestamp()").fetchone()[0]
 
 
 def _seed_identities(conn):
@@ -153,7 +159,7 @@ def test_native_submission_uses_the_existing_sql_workflow_policy_and_current_app
     with db.connect() as conn:
         _seed_identities(conn)
         _insert_policy(conn, _workflow_row())
-        _insert_policy(conn, _calendar_row())
+        _insert_policy(conn, _calendar_row(at=_database_now(conn)))
         _insert_policy(conn, _audit_retention_row())
     bundle = _bundle(db, monkeypatch)
     try:
@@ -233,7 +239,7 @@ def test_expand_migration_preserves_registry_rows_and_rejects_unknown_kind(intak
                 expected["effective_to"] = successor["effective_from"]
             assert after[row["policy_version_id"]] == expected
         _insert_policy(conn, _workflow_row())
-        _insert_policy(conn, _calendar_row())
+        _insert_policy(conn, _calendar_row(at=AT))
         _insert_policy(conn, _audit_retention_row())
         from dataclasses import replace
 
@@ -278,7 +284,7 @@ def test_expand_migration_preserves_registry_rows_and_rejects_unknown_kind(intak
             ),
             (
                 "DELETE FROM workflow.decision_policies WHERE policy_version_id=%s",
-                (_calendar_row().policy_version_id,),
+                (_calendar_row(at=AT).policy_version_id,),
             ),
         ):
             with pytest.raises(errors.CheckViolation) as failure:
@@ -308,7 +314,7 @@ def test_factory_resolves_sql_versions_and_rechecks_live_identity_scope(
     with db.connect() as conn:
         _seed_identities(conn)
         _insert_policy(conn, _workflow_row())
-        _insert_policy(conn, _calendar_row())
+        _insert_policy(conn, _calendar_row(at=AT))
         _insert_policy(conn, _audit_retention_row())
     apply_upgrade_to_database(db.url())
     bundle = _bundle(db, monkeypatch)
@@ -364,7 +370,7 @@ def test_sql_policy_http_pause_resume_survives_restart_and_flush_failure(
     with db.connect() as conn:
         _seed_identities(conn)
         _insert_policy(conn, _workflow_row())
-        _insert_policy(conn, _calendar_row())
+        _insert_policy(conn, _calendar_row(at=AT))
         _insert_policy(conn, _audit_retention_row())
 
     class Clock(datetime):
@@ -489,7 +495,7 @@ def test_assignment_transitions_and_sla_completion_are_durable_atomic_and_replay
     with db.connect() as conn:
         _seed_identities(conn)
         _insert_policy(conn, replace(row, parameters=parameters))
-        _insert_policy(conn, _calendar_row())
+        _insert_policy(conn, _calendar_row(at=AT))
         _insert_policy(conn, _audit_retention_row())
 
     class Clock(datetime):
@@ -771,7 +777,7 @@ def test_native_workflow_actions_use_live_sql_registry_directory_and_approver(in
     with db.connect() as conn:
         _seed_identities(conn)
         _insert_policy(conn, replace(row, parameters=parameters))
-        _insert_policy(conn, _calendar_row())
+        _insert_policy(conn, _calendar_row(at=_database_now(conn)))
         _insert_policy(conn, _audit_retention_row())
     caller = {}
     roles = {MANAGER: Role.SITE_REVIEWER, OWNER: Role.EXPANSION_USER}
@@ -976,8 +982,8 @@ def test_native_workflow_actions_use_live_sql_registry_directory_and_approver(in
             assert accepted.json()["status"] == "CLAIMED" and accepted.json()["owner_subject_id"] == MANAGER
             sla_version = client.get("/api/v1/canonical-intakes/" + iid).json()["workflow"]["sla_version"]
             with db.connect() as conn:
-                now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
-            expected = (now + (datetime(2026, 1, 2, tzinfo=UTC) - datetime(2026, 1, 1, tzinfo=UTC))).isoformat()
+                now = _database_now(conn)
+            expected = (now + timedelta(days=1)).isoformat()
             paused = client.post(f"/api/v1/sla-instances/{sid}/actions/pause",
                 json={"reason": "Synthetic approved hold", "expected_resume_at": expected},
                 headers={"Idempotency-Key": "synthetic-native-reg-pause", "If-Match": f'W/"{sla_version}"'})
@@ -993,5 +999,140 @@ def test_native_workflow_actions_use_live_sql_registry_directory_and_approver(in
             bundle.assisted_intake_store.refresh(TENANT)
             assert iid not in bundle.assisted_intake_store.intakes
             assert aid not in bundle.assisted_intake_store.assignments and sid not in bundle.assisted_intake_store.slas
+    finally:
+        bundle.engine.close()
+
+
+# Taipei: 2026-12-30 Wed, 12-31 Thu, 2027-01-01 Fri, 01-04 Mon. Each case pauses
+# on submission, resumes one working hour later and moves the deadline by it.
+@pytest.mark.parametrize(
+    "submitted,closed,due_at,resumed,resumed_due_at,refusal_2026",
+    [
+        ("2026-12-30T16:00+08:00", (), "2026-12-31T10:00+08:00",
+         "2026-12-30T17:00+08:00", "2026-12-31T11:00+08:00", None),
+        # The original failure: creation fits 2026, the next-day pause does not.
+        ("2026-12-31T09:00+08:00", (), "2026-12-31T11:00+08:00",
+         "2026-12-31T10:00+08:00", "2026-12-31T12:00+08:00", "pause"),
+        ("2026-12-31T16:00+08:00", (), "2027-01-01T10:00+08:00",
+         "2027-01-01T09:00+08:00", "2027-01-01T11:00+08:00", "create"),
+        ("2026-12-31T16:00+08:00", ("2027-01-01",), "2027-01-04T10:00+08:00",
+         "2027-01-04T09:00+08:00", "2027-01-04T11:00+08:00", "create"),
+        ("2027-01-01T16:00+08:00", (), "2027-01-04T10:00+08:00",
+         "2027-01-04T09:00+08:00", "2027-01-04T11:00+08:00", "create"),
+    ],
+)
+def test_native_sla_crosses_the_year_and_refuses_uncovered_dates(
+    intake_blank_db, monkeypatch, submitted, closed, due_at, resumed, resumed_due_at, refusal_2026
+):
+    """Native create/pause/resume at a chosen database time, against the SQL registry."""
+    from apps.api.app.routes import canonical_intakes
+    from apps.api.oday_api.security import dependencies
+    from shared.audit import InMemoryAuditLog
+    from shared.auth import Principal, Scope
+    from tests.intake_workflow_fixture import seed_synthetic_intake_read_flag
+
+    db, submitted_at = intake_blank_db, datetime.fromisoformat(submitted)
+    _upgrade(db, "head")
+    apply_upgrade_to_database(db.url())
+    calendar = _calendar_row(at=submitted_at)
+    calendar.parameters["date_overrides"].update({day: [] for day in closed})
+    original = replace(_calendar_row(at=AT), policy_version_id="synthetic-calendar-2026:" + TENANT,
+                       policy_label="synthetic-calendar-2026", policy_id="synthetic-calendar-2026")
+    workflow = _workflow_row()
+    original_workflow = replace(
+        workflow, policy_version_id="synthetic-intake-2026:" + TENANT,
+        policy_label="synthetic-intake-2026", policy_id="synthetic-intake-2026",
+        parameters={**workflow.parameters, "calendar_version_id": original.policy_version_id},
+    )
+    with db.connect() as conn:
+        _seed_identities(conn)
+        for row in (original, original_workflow, calendar, _audit_retention_row()):
+            _insert_policy(conn, row)
+    principal = Principal(MANAGER, frozenset({Role.SITE_REVIEWER}), Scope(tenant_id=TENANT))
+    monkeypatch.setattr(canonical_intakes, "principal_from_headers", lambda _: principal)
+    monkeypatch.setattr(dependencies, "principal_from_headers", lambda _: principal)
+    bundle = _bundle(db, monkeypatch)
+    clock, query_one = {}, bundle.engine.query_one
+
+    def set_clock(at):
+        # This throwaway database's two clock reads: the submission default and
+        # the command clock. Product code and the registry are unchanged.
+        clock["at"] = at
+        with db.connect() as conn:
+            conn.execute(f"ALTER TABLE intake.intakes ALTER submitted_at SET DEFAULT '{at.isoformat()}'")
+
+    def query_at_clock(sql, params=()):
+        if sql == "SELECT clock_timestamp() AS at":
+            return query_one("SELECT ?::timestamptz AS at", (clock["at"].isoformat(),))
+        return query_one(sql, params)
+
+    def snapshot():
+        with db.connect() as conn:
+            return [conn.execute(f"SELECT row_to_json(t) FROM {table} t ORDER BY row_to_json(t)::text").fetchall()
+                    for table in ("intake.intakes", "workflow.assignments", "workflow.sla_instances",
+                                  "workflow.sla_transitions", "workflow.sla_pause_intervals",
+                                  "audit.audit_events", "workflow.outbox_events")]
+
+    monkeypatch.setattr(bundle.engine, "query_one", query_at_clock)
+    try:
+        seed_synthetic_intake_read_flag(bundle.feature_flag_registry, TENANT)
+        app = FastAPI()
+        app.state.persistence_bundle, app.state.audit_log = bundle, InMemoryAuditLog()
+        app.include_router(listings.create_assisted_intake_router(
+            bundle.assisted_intake_store, workflow_policy=bundle.assisted_intake_workflow_policy), prefix="/api/v1")
+        with TestClient(app) as client:
+            def create(key):
+                return client.post("/api/v1/canonical-intakes", headers={"Idempotency-Key": "synthetic-year-create-" + key},
+                    json={"intake_method": "MANUAL", "scope": {}, "reason": "Synthetic cross-year workflow"})
+
+            def current(created):
+                assert created.status_code == 201, created.text
+                return client.get("/api/v1/canonical-intakes/" + created.json()["intake_id"]).json()["workflow"]
+
+            def pause(workflow, key, expected):
+                return client.post(f"/api/v1/sla-instances/{workflow['sla_instance_id']}/actions/pause",
+                    json={"reason": "Synthetic approved hold", "expected_resume_at": expected.isoformat()},
+                    headers={"Idempotency-Key": "synthetic-year-pause-" + key, "If-Match": f'W/"{workflow["sla_version"]}"'})
+
+            def refused(command, *args):
+                before = snapshot()
+                response = command(*args)
+                assert response.status_code == 503, response.text
+                assert snapshot() == before
+
+            # The unextended 2026 calendar reproduces the reported 503.
+            set_clock(submitted_at)
+            next_day = submitted_at + timedelta(days=1)
+            if refusal_2026 == "create":
+                refused(create, "2026-row")
+            else:
+                held = current(create("2026-row"))
+                if refusal_2026 == "pause":
+                    refused(pause, held, "2026-row", next_day)
+                else:
+                    assert pause(held, "2026-row", next_day).status_code == 200
+            with db.connect() as conn:
+                conn.execute("UPDATE workflow.decision_policies SET effective_to=%s WHERE policy_version_id=%s",
+                             (original_workflow.effective_from + timedelta(days=1), original_workflow.policy_version_id))
+                _insert_policy(conn, replace(workflow, effective_from=original_workflow.effective_from + timedelta(days=1)))
+
+            created = create("covered")
+            held = current(created)
+            assert held["calendar_version"] == calendar.policy_version_id
+            assert datetime.fromisoformat(held["due_at"]) == datetime.fromisoformat(due_at)
+            # Coverage stays finite: the day after it is refused, without a write.
+            last_day = submitted_at + CALENDAR_HORIZON
+            assert last_day.date().isoformat() == calendar.parameters["coverage_through"]
+            refused(pause, held, "uncovered", last_day + timedelta(days=1))
+            paused = pause(held, "covered", next_day)
+            assert paused.status_code == 200, paused.text
+            set_clock(datetime.fromisoformat(resumed))
+            result = client.post(f"/api/v1/sla-instances/{held['sla_instance_id']}/actions/resume",
+                json={"reason": "Synthetic hold released"},
+                headers={"Idempotency-Key": "synthetic-year-resume", "If-Match": f'W/"{paused.json()["version"]}"'})
+            assert result.status_code == 200, result.text
+            assert datetime.fromisoformat(result.json()["due_at"]) == datetime.fromisoformat(resumed_due_at)
+            set_clock(last_day + timedelta(days=1))
+            refused(create, "uncovered")
     finally:
         bundle.engine.close()

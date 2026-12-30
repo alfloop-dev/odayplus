@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
 import pytest
@@ -16,6 +16,7 @@ from shared.auth import Role, Scope
 from tests.intake_registry_fixture import (
     APPROVER,
     AT,
+    CALENDAR_HORIZON,
     CALENDAR_ID,
     MANAGER,
     OWNER,
@@ -38,7 +39,7 @@ def test_weekend_holiday_lunch_and_timezone_produce_registry_checkpoints():
     assert plan.schedule.due_soon_at == datetime(2026, 10, 13, 1, 30, tzinfo=UTC)
     assert plan.schedule.due_at == datetime(2026, 10, 13, 2, 30, tzinfo=UTC)
     assert plan.schedule.breach_at == datetime(2026, 10, 13, 3, 30, tzinfo=UTC)
-    calendar = RegistryBusinessCalendar.from_policy(_calendar_row())
+    calendar = RegistryBusinessCalendar.from_policy(_calendar_row(at=AT))
     assert calendar.working_duration_between(AT, plan.schedule.due_at) == timedelta(minutes=120)
 
 
@@ -95,7 +96,7 @@ def test_assignment_registry_requires_explicit_scope_for_each_authority(account_
 
 
 def test_lunch_break_and_microseconds_are_not_counted_as_work():
-    calendar = RegistryBusinessCalendar.from_policy(_calendar_row())
+    calendar = RegistryBusinessCalendar.from_policy(_calendar_row(at=AT))
     start = datetime(2026, 10, 9, 3, 59, 30, 123456, tzinfo=UTC)
     result = calendar.add_working_duration(start, timedelta(minutes=1))
     assert result == datetime(2026, 10, 9, 5, 0, 30, 123456, tzinfo=UTC)
@@ -117,7 +118,7 @@ def test_lunch_break_and_microseconds_are_not_counted_as_work():
     ],
 )
 def test_invalid_calendar_records_fail_closed(change):
-    row = _calendar_row()
+    row = _calendar_row(at=AT)
     with pytest.raises(IntakeWorkflowUnavailable):
         RegistryBusinessCalendar.from_policy(replace(row, parameters={**row.parameters, **change}))
 
@@ -133,7 +134,7 @@ def test_invalid_calendar_records_fail_closed(change):
     ],
 )
 def test_invalid_day_windows_are_rejected(windows):
-    row = _calendar_row()
+    row = _calendar_row(at=AT)
     p = deepcopy(row.parameters)
     p["weekly_windows"]["1"] = windows
     with pytest.raises(IntakeWorkflowUnavailable):
@@ -141,15 +142,89 @@ def test_invalid_day_windows_are_rejected(windows):
 
 
 def test_calendar_exhaustion_does_not_guess_a_deadline():
-    calendar = RegistryBusinessCalendar.from_policy(_calendar_row())
+    calendar = RegistryBusinessCalendar.from_policy(_calendar_row(at=AT))
     with pytest.raises(IntakeWorkflowUnavailable):
         calendar.add_working_duration(datetime(2027, 1, 1, tzinfo=UTC), timedelta(minutes=1))
     with pytest.raises(IntakeWorkflowUnavailable):
         calendar.add_working_duration(AT, timedelta(days=10000))
 
 
+def test_fixed_date_row_keeps_its_original_coverage_and_holiday():
+    parameters = _calendar_row(at=AT).parameters
+    assert parameters["coverage_from"] == "2026-01-01"
+    assert parameters["coverage_through"] == "2026-12-31"
+    assert parameters["date_overrides"] == {"2026-10-12": []}
+
+
+# Taipei: 2026-12-30 Wed, 12-31 Thu, 2027-01-01 Fri, 01-04 Mon.
+@pytest.mark.parametrize(
+    "submitted,closed,due_at,fits_2026",
+    [
+        ("2026-12-30T16:30+08:00", (), "2026-12-31T10:30+08:00", True),
+        ("2026-12-31T09:00+08:00", (), "2026-12-31T11:00+08:00", True),
+        ("2026-12-31T16:30+08:00", (), "2027-01-01T10:30+08:00", False),
+        ("2026-12-31T16:30+08:00", ("2027-01-01",), "2027-01-04T10:30+08:00", False),
+        ("2027-01-01T00:30+08:00", (), "2027-01-01T11:00+08:00", False),
+        ("2027-01-01T16:30+08:00", (), "2027-01-04T10:30+08:00", False),
+    ],
+)
+def test_sla_crosses_the_year_only_with_coverage_for_the_tested_time(
+    submitted, closed, due_at, fits_2026
+):
+    at, scope = datetime.fromisoformat(submitted), {"tenant_id": TENANT}
+    row = _calendar_row(at=at)
+    row.parameters["date_overrides"].update({day: [] for day in closed})
+    provider, _, _ = _provider(calendar=row)
+    schedule = provider.resolve_initial(scope, at).schedule
+    assert schedule.due_at == datetime.fromisoformat(due_at)
+    assert provider.calendar_for(scope).permits_pause(
+        schedule, "Synthetic approved hold", at + timedelta(days=1)
+    )
+    # The unextended 2026 row still refuses work it does not cover.
+    provider, _, _ = _provider()
+    if fits_2026:
+        assert provider.resolve_initial(scope, at).schedule == schedule
+    else:
+        with pytest.raises(IntakeWorkflowUnavailable):
+            provider.resolve_initial(scope, at)
+
+
+@pytest.mark.parametrize(
+    "instant,local_day",
+    [
+        ("2026-12-31T15:59:59+00:00", date(2026, 12, 31)),
+        ("2026-12-31T16:00:00+00:00", date(2027, 1, 1)),
+    ],
+)
+def test_extended_coverage_follows_the_taipei_day_and_stays_bounded(instant, local_day):
+    at, scope = datetime.fromisoformat(instant), {"tenant_id": TENANT}
+    row = _calendar_row(at=at)
+    last = local_day + CALENDAR_HORIZON
+    assert row.parameters["coverage_through"] == last.isoformat()
+    provider, _, _ = _provider(calendar=row)
+    schedule = provider.resolve_initial(scope, at).schedule
+    calendar = provider.calendar_for(scope)
+    first_uncovered = datetime.fromisoformat(f"{last + timedelta(days=1)}T00:00+08:00")
+    assert calendar.permits_pause(
+        schedule, "Synthetic approved hold", first_uncovered - timedelta(microseconds=1)
+    )
+    with pytest.raises(IntakeWorkflowUnavailable):
+        calendar.permits_pause(schedule, "Synthetic approved hold", first_uncovered)
+    with pytest.raises(IntakeWorkflowUnavailable):
+        provider.resolve_initial(scope, first_uncovered)
+
+
+def test_default_row_covers_a_workflow_started_now():
+    now, scope = datetime.now(UTC), {"tenant_id": TENANT}
+    provider, _, _ = _provider(calendar=_calendar_row())
+    schedule = provider.resolve_initial(scope, now).schedule
+    assert provider.calendar_for(scope).permits_pause(
+        schedule, "Synthetic approved hold", now + timedelta(days=1)
+    )
+
+
 def test_explicit_open_weekend_override_is_honored():
-    row = _calendar_row()
+    row = _calendar_row(at=AT)
     p = deepcopy(row.parameters)
     p["date_overrides"]["2026-10-10"] = [["10:00", "11:00"]]
     c = RegistryBusinessCalendar.from_policy(replace(row, parameters=p))
@@ -160,7 +235,7 @@ def test_explicit_open_weekend_override_is_honored():
 
 @pytest.mark.parametrize("mode,hours", [("EARLIER", 2), ("LATER", 1)])
 def test_explicit_dst_fold_selects_the_approved_interval(mode, hours):
-    row = _calendar_row()
+    row = _calendar_row(at=AT)
     p = deepcopy(row.parameters)
     p.update(timezone="America/New_York", ambiguous_time=mode)
     p["date_overrides"]["2026-11-01"] = [["01:00", "02:00"]]
@@ -174,7 +249,7 @@ def test_explicit_dst_fold_selects_the_approved_interval(mode, hours):
     "day,windows", [("2026-03-08", [["02:00", "03:00"]]), ("2026-11-01", [["01:00", "02:00"]])]
 )
 def test_dst_gap_or_unapproved_fold_fails_closed(day, windows):
-    row = _calendar_row()
+    row = _calendar_row(at=AT)
     p = deepcopy(row.parameters)
     p["timezone"] = "America/New_York"
     p["date_overrides"][day] = windows
