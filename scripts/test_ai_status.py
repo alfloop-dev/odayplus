@@ -14358,17 +14358,12 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         return sorted(self.root.rglob("*.raw"))
 
     def archived(self) -> list[dict[str, Any]]:
-        stored = [gzip.decompress(path.read_bytes()) for path in self.root.rglob("*.gz")]
-        stored += [path.read_bytes() for path in self.raw_logs()]
-        rows = []
-        for text in (raw.decode("utf-8") for raw in stored):
-            # Archives are verbatim: an earlier release joins its record to a last line without LF.
-            position = 0
-            while text[position:].strip("\n"):
-                position += len(text[position:]) - len(text[position:].lstrip("\n"))
-                row, position = json.JSONDecoder().raw_decode(text, position)
-                rows.append(row)
-        return rows
+        """Every record outside the live log, each file read strictly line by line."""
+        texts = [gzip.decompress(path.read_bytes()) for path in self.root.rglob("*.gz")]
+        for retired in self.common._retired_logs(self.log_path):
+            data = retired.path.read_bytes()
+            texts += [data[:retired.start], data[retired.start:]]
+        return [json.loads(line) for text in texts for line in text.decode("utf-8").split("\n") if line.strip()]
 
     def assert_everything_kept(self, *messages: str) -> None:
         """Each record is whole and stored; the live log is a strict, ordered suffix."""
@@ -14488,7 +14483,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
 
     def assert_archived_once(self, *messages: str) -> None:
         """Nothing is pending any more and each of these has exactly one stored copy per record written."""
-        self.assertEqual((self.raw_logs(), list(self.root.rglob("*.swap")), list(self.root.rglob(".new.*"))), ([], [], []))
+        self.assertEqual((self.raw_logs(), list(self.root.rglob("*.held")), list(self.root.rglob(".new.*"))), ([], [], []))
         stored = [entry["message"] for entry in self.archived()]
         for message in set(messages):
             self.assertEqual(stored.count(message), messages.count(message), message)
@@ -14523,9 +14518,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                 self.assertEqual([path.stat().st_ino for path in self.raw_logs()], [inode])
 
                 added = self.rotations(other)
-                self.assertEqual(self.live()[-2:], ["after eof", "second half"], "a later rotation keeps them readable once")
-                added += self.rotations(rotator)
-                self.assertNotIn("after eof", self.live())
+                self.assertNotIn("after eof", self.live(), "they stay as long as the log they are read with")
                 self.assert_archived_once("after eof", "second half")
                 self.assert_everything_kept("after eof", "second half", *added)
 
@@ -14626,26 +14619,31 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         self.assert_archived_once("opened late")
         self.assert_everything_kept("opened late", *added)
 
-    def test_half_visible_unlocked_write_is_not_cut_in_two(self) -> None:
-        for keep in ("0", "2"):
-            with self.subTest(keep=keep):
+    def test_half_written_record_is_not_cut_in_two(self) -> None:
+        """An earlier release writes a long record in more than one step, and the rotation falls between them."""
+        for rotator, finished in ((r, f) for r in ("0", "2", "supervisor") for f in (True, False)):
+            with self.subTest(rotator=rotator, finished=finished):
                 self.seed()
-                half = '\n{"type": "note", "mess'
-                with self.log_path.open("a", encoding="utf-8") as writer:
-                    writer.write(half)
-                real_chmod = os.fchmod
-
-                def finished(*args: Any, _real: Any = real_chmod) -> None:
-                    with self.log_path.open("a", encoding="utf-8") as writer:
-                        if not self.log_path.read_bytes().endswith(b"\n"):
-                            writer.write('age": "whole"}\n')
-                    _real(*args)
-
-                with mock.patch.object(os, "fchmod", side_effect=finished):
-                    self.rotate(keep)
-                self.settle(keep)
-                self.assertEqual(self.live(), [self.OLD[-1]["message"], "whole"] if keep == "2" else [])
-                self.assertEqual((self.raw_logs(), self.archived()), ([], [*self.OLD, {"type": "note", "message": "whole"}]))
+                kept = [entry["message"] for entry in self.OLD][-2:] if rotator == "2" else []
+                writer = self.log_path.open("a", encoding="utf-8")
+                writer.write('\n{"type": "note", "mess')
+                writer.flush()
+                self.rotate(rotator)
+                with self.assertRaisesRegex(ValueError, "malformed JSON"):
+                    ai_status.load_logs(strict=True)
+                writer.write('age": "whole"}\n' if finished else "")
+                writer.close()
+                self.settle(rotator)
+                self.assertEqual(self.live(), [*kept, *(["whole"] if finished else [])])
+                if finished:
+                    added = self.rotations("0")
+                    self.assert_archived_once("whole")
+                    self.assert_everything_kept("whole", *added)
+                    continue
+                # What the writer never finished is stored verbatim, and the gap in the evidence is known.
+                (archive,) = self.root.rglob("*.gz")
+                self.assertTrue(gzip.decompress(archive.read_bytes()).endswith(b'{"type": "note", "mess'))
+                self.assertIsNotNone(self.common.read_jsonl_history(self.log_path).late_archived_at)
 
     def test_unproven_writer_state_keeps_the_raw_log(self) -> None:
         self.seed()
@@ -14704,8 +14702,20 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                 self.assertEqual(self.live(), [entry["message"] for entry in self.OLD] + ["supervisor", "cli"])
                 self.assertEqual([path for path in self.root.rglob("*") if path.is_file()], [self.log_path])
 
-    def test_process_killed_at_any_step_loses_and_repeats_nothing(self) -> None:
-        """Each kill is followed by an independent record with the text of the late one."""
+    def test_cli_killed_at_any_step_loses_and_repeats_nothing(self) -> None:
+        self.assert_killed_rotation_is_finished("0", "supervisor")
+
+    def test_cli_that_keeps_records_killed_at_any_step_loses_and_repeats_nothing(self) -> None:
+        self.assert_killed_rotation_is_finished("2", "supervisor")
+
+    def test_supervisor_killed_at_any_step_loses_and_repeats_nothing(self) -> None:
+        self.assert_killed_rotation_is_finished("supervisor", "0")
+
+    def assert_killed_rotation_is_finished(self, rotator: str, other: str) -> None:
+        """Each kill is followed by an independent record with the text of the late one.
+
+        This process took no part in the killed rotation, so it is the restarted one.
+        """
         def die(owner: Any, name: str, when: Any, *, after: bool) -> Any:
             real = getattr(owner, name)
 
@@ -14720,46 +14730,138 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
 
             return mock.patch.object(owner, name, call)
 
-        any_call = lambda *_: True  # noqa: E731
-        to_swap = lambda _src, dst: dst.endswith(".swap")  # noqa: E731
-        to_archive = lambda _src, dst: dst.endswith(".gz")  # noqa: E731
-        seen = lambda _src, dst: "-" in dst.rsplit(".", 2)[-2] and raw(dst)  # noqa: E731
-        raw = lambda path, *_: path.endswith(".raw")  # noqa: E731
-        swapped = lambda path, *_: path.endswith(".swap")  # noqa: E731
-        # (how many rotations the late record has been through, step, before or after it)
+        def named(*parts: str) -> Any:
+            return lambda *paths: any(part in Path(paths[-1]).name for part in parts)
+
+        any_call, exchange = named(""), (self.common, "_exchange_names")
         steps = [
-            (0, os, "link", any_call, True), (0, tempfile, "mkstemp", any_call, True), (0, Path, "rename", to_swap, True),
-            (0, self.common, "_exchange_names", any_call, False), (0, self.common, "_exchange_names", any_call, True),
-            (0, Path, "unlink", swapped, True), (0, Path, "rename", seen, False), (0, Path, "rename", seen, True),
-            (1, self.common, "_exchange_names", any_call, True), (1, os, "replace", to_archive, False),
-            (1, os, "replace", to_archive, True), (1, Path, "unlink", raw, False), (1, Path, "unlink", raw, True),
+            (tempfile, "mkstemp", lambda *_: True, True), (Path, "rename", named(".raw"), True), (os, "link", any_call, True),
+            (*exchange, any_call, False), (*exchange, any_call, True), (Path, "unlink", named(".held"), True),
+            (os, "replace", named(".gz"), False), (os, "replace", named(".gz"), True),
+            (os, "replace", named("late-"), False), (os, "replace", named("late-"), True),
+            (Path, "unlink", named(".raw"), False), (Path, "unlink", named(".raw"), True),
         ]
-        for rotator, other in self.ROTATORS:
-            for rotations, owner, name, when, after in steps:
-                with self.subTest(rotator=rotator, rotations=rotations, name=name, after=after):
+        for n, (owner, name, when, after) in enumerate(steps):
+            for restart in ("retry", "rotate"):
+                with self.subTest(step=n, name=name, after=after, restart=restart):
                     self.seed()
                     with self.log_path.open("a", encoding="utf-8") as writer:
-                        self.rotate(rotator)
+                        self.rotate("0")
                         self.late(writer, "same")
-                    messages = ["same", *self.rotations(*[other] * rotations), "pending"]
                     self.supervisor_append("pending")
                     with die(owner, name, when, after=after):
-                        process = self.start(lambda rotator=rotator: self.rotate(rotator))[0]
+                        process = self.start(lambda: self.rotate(rotator))[0]
                     process.join(self.MOVE_TIMEOUT)
                     self.assertEqual(process.exitcode, 9)
-                    self.assert_everything_kept(*messages)
-                    self.assertEqual(self.live().count("same"), 1 if self.raw_or_swapped("same") else 0)
+                    self.assertLessEqual(self.live().count("same"), 1)
 
                     self.old_supervisor_appends("same")
-                    expected = self.live().count("same")
-                    self.finish(self.start(lambda other=other: self.settle(other))[0])
-                    self.assertEqual(self.live().count("same"), expected)
-                    messages += self.rotations("0", "supervisor")
+                    if restart == "retry":
+                        self.settle(other)
+                        stored = [entry["message"] for entry in self.archived() if entry["message"] == "same"]
+                        late = [line for item in self.common.read_jsonl_history(self.log_path).late for line in item.lines]
+                        # A late record is read where it is stored, so it is in both lists.
+                        self.assertEqual(self.live().count("same") + len(stored) - len(late), 2)
+                    messages = ["same", "pending", *self.rotations("supervisor", "0")]
                     self.assert_archived_once("same", "same")
                     self.assert_everything_kept(*messages)
 
-    def raw_or_swapped(self, message: str) -> bool:
-        return any(message.encode() in path.read_bytes() for path in self.raw_logs())
+    def test_restart_that_rotates_at_once_reads_the_next_record_once(self) -> None:
+        """Killed with the new names in place but not exchanged; an older writer adds a record; nobody retries first."""
+        for rotator, kept in (("0", 0), ("1", 1), ("supervisor", 0)):
+            with self.subTest(rotator=rotator):
+                self.seed()
+                with mock.patch.object(self.common, "_exchange_names", lambda *_: os._exit(9)):
+                    process = self.start(lambda rotator=rotator: self.rotate(rotator))[0]
+                    process.join(self.MOVE_TIMEOUT)
+                self.assertEqual(process.exitcode, 9)
+                self.common.append_jsonl(self.log_path, {"type": "note", "message": "B"})
+                self.finish(self.start(lambda rotator=rotator: self.rotate(rotator))[0])
+                self.assertEqual(self.live(), ["B"] * kept)
+                self.assert_archived_once("B", *(entry["message"] for entry in self.OLD))
+
+    def test_retry_by_the_other_entry_point_never_merges_two_records_with_one_text(self) -> None:
+        """Both land in one archive stamp; the first one's archive failed and the other entry point finished it."""
+        for first, other in (("0", "supervisor"), ("supervisor", "0")):
+            with (
+                self.subTest(first=first),
+                mock.patch.object(ai_status, "datetime", wraps=datetime) as cli,
+                mock.patch.object(self.common, "datetime", wraps=datetime) as supervisor,
+            ):
+                cli.now.return_value = supervisor.now.return_value = datetime(2026, 12, 30, 1, 0, tzinfo=UTC)
+                self.seed()
+                self.log_path.unlink()
+                record = {"type": "note", "message": "A"}
+                self.common.append_jsonl(self.log_path, record)
+                with self.failing_archive("gzip"):
+                    self.rotate(first)
+                self.settle(other)
+                self.common.append_jsonl(self.log_path, record)
+                self.rotate(first)
+                contents = [gzip.decompress(path.read_bytes()) for path in self.root.rglob("*.gz")]
+                self.assertEqual(contents, [(json.dumps(record) + "\n").encode()] * 2)
+
+    def test_late_record_after_an_unterminated_line_keeps_its_own_line_and_every_byte(self) -> None:
+        for rotator, _other in self.ROTATORS:
+            with self.subTest(rotator=rotator):
+                self.seed()
+                original = self.log_path.read_bytes()
+                with self.log_path.open("a", encoding="utf-8") as writer:
+                    self.rotate(rotator)
+                    self.late(writer, "glued")
+                (raw,) = self.raw_logs()
+                everything = raw.read_bytes()
+                self.rotations("0")
+                late = next(path for path in self.root.rglob("late-*.gz"))
+                rotated = late.with_name(late.name.removeprefix("late-"))
+                stored = [gzip.decompress(path.read_bytes()) for path in (rotated, late)]
+                self.assertEqual((stored[0], b"".join(stored)), (original, everything))
+                self.assert_archived_once("glued")
+
+    def older_cli_rotates(self) -> None:
+        """Rotation as the CLI without a log lock does it: archive, then truncate the same file."""
+        archive = self.root / "archive" / "logs" / "ai-activity-log.jsonl-old.gz"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(gzip.compress(self.log_path.read_bytes()))
+        self.log_path.write_bytes(b"")
+
+    def test_append_that_an_older_rotation_overtakes_is_readable_or_fails(self) -> None:
+        """The older release rotates after the append checked that it holds the log, and before it writes."""
+        entries = {
+            "cli": lambda: ai_status.append_log({"type": "note", "message": "mine"}),
+            "supervisor": lambda: self.supervisor_append("mine"),
+        }
+        for entry, append in entries.items():
+            for older in (self.old_supervisor_rotates, self.older_cli_rotates):
+                for new_log in (True, False):
+                    with self.subTest(entry=entry, older=older.__name__, new_log=new_log):
+                        self.seed()
+                        real, cuts = self.common._has_name, []
+
+                        def overtaken(
+                            path: Path, file: Any, _real: Any = real, _cuts: list[int] = cuts, _older: Any = older,
+                            _new: bool = new_log,
+                        ) -> bool:
+                            held = _real(path, file)
+                            if not _cuts:
+                                _cuts.append(1)
+                                _older()
+                                if _new:
+                                    self.old_supervisor_appends("new log")
+                            return held
+
+                        with (
+                            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9),
+                            mock.patch.object(self.common, "_has_name", overtaken),
+                        ):
+                            append()
+                        self.assertEqual(self.live(), [*(["new log"] if new_log else []), "mine"])
+                        self.seed()
+                        with (
+                            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9),
+                            mock.patch.object(os, "fstat", side_effect=OSError("cannot prove it")), self.assertRaises(OSError),
+                        ):
+                            append()
 
     def test_many_writers_and_rotations_lose_and_join_nothing(self) -> None:
         self.seed()

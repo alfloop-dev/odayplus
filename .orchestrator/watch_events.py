@@ -30,7 +30,7 @@ from common import (
     utc_now,
     write_activity_log,
 )
-from dispatch_policy import resolve_policy_actor_id
+from dispatch_policy import agent_account_pool_id, resolve_policy_actor_id
 from provider_runtime import provider_config
 from runtime_state import enqueue_event, load_runtime_state, save_runtime_state
 from task_archive import DEFAULT_RECENT_LIMIT, recent_terminal_summaries
@@ -464,6 +464,7 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
         "target_agent": agent["id"],
         "target_display_name": display_name_for(config, agent["id"]),
         "provider": agent.get("provider", agent["id"]),
+        "account_pool": agent_account_pool_id(config, agent["id"]),
         "reason": event.get("reason"),
         "message": message,
         "context_files": context_files,

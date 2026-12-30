@@ -190,47 +190,55 @@ class ReviewSourceIdentity(NamedTuple):
         return not self.submitter or normalize_agent_id(self.submitter) == normalize_agent_id(owner or "")
 
 
+def _agent_ids_named(config: dict[str, Any], name: str | None) -> set[str]:
+    """Every configured agent that `name` refers to, by agent id or as a logical agent's display name.
+
+    Neither kind of match outranks the other: `Codex` naming agent `codex` by id
+    and agent `writer` by display name is two agents.
+    """
+    agents = config.get("agents", {}) or {}
+    wanted = str(name or "").strip().casefold()
+    if not wanted:
+        return set()
+    agent_id = normalize_agent_id(wanted)
+    matches = {agent_id} if agent_id and isinstance(agents.get(agent_id), dict) else set()
+    for key, agent in agents.items():
+        if (
+            isinstance(agent, dict)
+            and not _is_slot_record(agent)
+            and str(agent.get("display_name") or agent.get("name") or "").strip().casefold() == wanted
+        ):
+            matches.add(normalize_agent_id(str(key)))
+    return matches
+
+
+def _is_slot_record(agent: dict[str, Any]) -> bool:
+    return bool(str(agent.get("dispatch_slot_for") or agent.get("dispatch_slot_for_pool") or "").strip())
+
+
 def resolve_policy_actor_id(config: dict[str, Any], name: str | None) -> tuple[str, str | None]:
     """Resolve a board actor name to one configured agent id, or explain ambiguity.
 
     The board records display names; pools, providers and role policies are keyed
-    by agent id. A match against an agent id does not outrank a match against a
-    non-slot agent's display name: if two configured agents answer to the same
-    name, return an error so every caller fails closed. An unconfigured name
-    keeps its normalized spelling so callers can treat it as unregistered or as
-    an out-of-band actor consistently.
+    by agent id. If two configured agents answer to the same name, return an
+    error so every caller fails closed. An unconfigured name keeps its
+    normalized spelling so callers can treat it as unregistered or as an
+    out-of-band actor consistently.
     """
-    agents = config.get("agents", {}) or {}
     literal = str(name or "").strip()
-    wanted = literal.casefold()
-    if not wanted:
-        return "", None
-    normalized = normalize_agent_id(literal)
-    matches = {normalized} if normalized and isinstance(agents.get(normalized), dict) else set()
-    for key, agent in agents.items():
-        if not isinstance(agent, dict):
-            continue
-        is_slot = bool(str(agent.get("dispatch_slot_for") or agent.get("dispatch_slot_for_pool") or "").strip())
-        if not is_slot and str(agent.get("display_name") or agent.get("name") or "").strip().casefold() == wanted:
-            matches.add(normalize_agent_id(str(key)))
-    if len(matches) == 1:
-        return next(iter(matches)), None
+    matches = _agent_ids_named(config, literal)
     if len(matches) > 1:
         return "", f"actor name {literal!r} matches more than one configured agent"
-    return normalized, None
+    return next(iter(matches), normalize_agent_id(literal)), None
 
 
 def _registered_actor_id(config: dict[str, Any], name: str, *, source_author: bool = False) -> str:
     """The configured agent id a recorded actor name refers to, or empty.
 
-    A name is registered when it is an agent id, the configured display name of
-    a logical (non-slot) agent, or both -- provided every one of those matches
-    is the same agent. Adapters record `LLM-Agent` as the display name, so an
-    id match does not outrank a display-name match: `Codex` naming agent
-    `codex` by id and agent `writer` by display name is two actors, and picking
-    either would drop the other's pool. Such a conflict, and anything else --
-    including a label that merely resembles a registered one -- is unknown, not
-    guessed.
+    A name is registered when everything it matches is the same agent. Adapters
+    record `LLM-Agent` as the display name, so picking one of two matches would
+    drop the other's pool. Such a conflict, and anything else -- including a
+    label that merely resembles a registered one -- is unknown, not guessed.
 
     `source_author` is for a name just read from immutable Git and nothing else:
     it also counts the literal `source_aliases` a logical agent declares for
@@ -240,20 +248,13 @@ def _registered_actor_id(config: dict[str, Any], name: str, *, source_author: bo
     and any malformed declaration leave the catalog unable to say who wrote the
     range, so nothing resolves.
     """
-    agents = config.get("agents", {}) or {}
     literal = str(name or "").strip()
     wanted = literal.casefold()
     if not wanted:
         return ""
-    agent_id = normalize_agent_id(name)
-    matches = {agent_id} if agent_id and isinstance(agents.get(agent_id), dict) else set()
-    for key, agent in agents.items():
-        if not isinstance(agent, dict):
-            continue
-        is_slot = bool(str(agent.get("dispatch_slot_for") or agent.get("dispatch_slot_for_pool") or "").strip())
-        if not is_slot and str(agent.get("display_name") or agent.get("name") or "").strip().casefold() == wanted:
-            matches.add(normalize_agent_id(str(key)))
-        if not source_author or "source_aliases" not in agent:
+    matches = _agent_ids_named(config, literal)
+    for key, agent in (config.get("agents", {}) or {}).items() if source_author else ():
+        if not isinstance(agent, dict) or "source_aliases" not in agent:
             continue
         aliases = agent["source_aliases"]
         if not isinstance(aliases, list) or not all(
@@ -261,7 +262,7 @@ def _registered_actor_id(config: dict[str, Any], name: str, *, source_author: bo
         ):
             return ""
         if wanted in {alias.casefold() for alias in aliases}:
-            if is_slot or literal not in aliases:
+            if _is_slot_record(agent) or literal not in aliases:
                 return ""
             matches.add(normalize_agent_id(str(key)))
     return next(iter(matches)) if len(matches) == 1 else ""
@@ -744,6 +745,29 @@ def agent_quota_group_id(config: dict[str, Any], agent_id: str | None) -> str:
 def agent_account_pool_id(config: dict[str, Any], agent_id: str | None) -> str:
     """Semantic alias used for independence checks and dashboard reporting."""
     return agent_quota_group_id(config, agent_id)
+
+
+def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) -> str | None:
+    """Why the agent that a wake-up was queued for is no longer the one its name stands for, or None.
+
+    The board keeps only the name, so a name that moved to another agent, account
+    pool or provider leaves the card, and with it every board check, unchanged.
+    """
+    agent_id = normalize_agent_id(str(event.get("target_agent") or ""))
+    agent = (config.get("agents", {}) or {}).get(agent_id)
+    if not isinstance(agent, dict):
+        return None  # Nobody to start; the checks of the role say so.
+    name = str(event.get("target_display_name") or agent.get("display_name") or agent.get("name") or agent_id)
+    current_id, problem = resolve_policy_actor_id(config, name)
+    if problem or current_id != agent_id:
+        return f"{name} no longer names agent {agent_id} ({problem or f'now {current_id}'})."
+    for field, current in (
+        ("provider", agent_provider_id(config, agent_id)), ("account_pool", agent_account_pool_id(config, agent_id)),
+    ):
+        queued = normalize_agent_id(str(event.get(field) or ""))
+        if queued and queued != current:
+            return f"the {field} of {name} changed from {queued} to {current}."
+    return None
 
 
 def review_is_independent(config: dict[str, Any], owner: str | None, reviewer: str | None) -> bool:

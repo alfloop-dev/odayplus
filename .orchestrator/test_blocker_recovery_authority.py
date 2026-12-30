@@ -1317,15 +1317,25 @@ def repair_reviewer(config, path, in_window=None):
     return latest
 
 
-def rotate_to_last_record(log_path):
-    """Rotate through the real writer until only the newest activity record is left."""
+OTHER_CARD = {"ts": "2026-12-27T20:30:00Z", "agent": "Orchestrator", "type": "wake_queued", "task_id": "OTHER-1", "message": "-"}
+
+
+def rotate_to_last_record(log_path, *, reaches_back=True):
+    """Rotate through the real writer until only the newest activity record of the card is left.
+
+    Unless told otherwise an older record of another card stays ahead of it, as in any log in
+    use: it shows that the rotation dropped nothing from the newest record's own second.
+    """
+    if reaches_back:
+        *earlier, last = common.read_jsonl_lines(log_path)
+        log_path.write_text("\n".join([*earlier, json.dumps(OTHER_CARD), last]) + "\n", encoding="utf-8")
     with (
         mock.patch.object(ai_status, "LOG_FILE", log_path),
         mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
-        mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 1),
+        mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 1 + reaches_back),
     ):
         assert ai_status.maybe_rotate_activity_log() is not None
-        return ai_status.load_logs(strict=True)
+        return ai_status.load_logs(strict=True)[reaches_back:]
 
 
 def assert_refused_without_change(status, path, decision, match):

@@ -2011,6 +2011,7 @@ def _is_proven_waiting_for_only_repair(
     entry: dict[str, Any],
     entry_idx: int,
     entries: list[dict[str, Any]],
+    positions: list[_LogPosition],
     blocker_idx: int,
     created_at: datetime,
     created_iv: _UtcTimeInterval,
@@ -2024,7 +2025,7 @@ def _is_proven_waiting_for_only_repair(
     ``task_assignment_waiting_for_restored`` record all agree on that single
     non-role wait repair.
     """
-    if entry_idx <= blocker_idx or entry.get("task_id") != task_id:
+    if not positions[blocker_idx].written_before(positions[entry_idx]) or entry.get("task_id") != task_id:
         return False
     if entry.get("assignment_event") is not None:
         return False
@@ -2060,7 +2061,7 @@ def _is_proven_waiting_for_only_repair(
     restorations = [
         item
         for idx, item in enumerate(entries)
-        if idx > entry_idx
+        if positions[entry_idx].written_before(positions[idx])
         and item.get("type") == "task_assignment_waiting_for_restored"
         and item.get("task_id") == task_id
         and _parse_utc_timestamp(item.get("repaired_event_ts")) == repair_ts
@@ -2076,11 +2077,22 @@ def _is_proven_waiting_for_only_repair(
     )
 
 
+class _LogPosition(NamedTuple):
+    """Which file of the activity log holds a record, and where in it."""
+
+    file: int
+    line: int
+
+    def written_before(self, other: _LogPosition) -> bool:
+        """Records in one file are in the order written; a rotated-out file says nothing about the live one."""
+        return self.file == other.file and self.line < other.line
+
+
 class _RolesSeen(NamedTuple):
     """Roles some record shows the task held before the blocker was written."""
 
     at: _UtcTimeInterval
-    idx: int | None  # Position in the activity log, if it was appended there.
+    logged: _LogPosition | None  # Where the activity log holds it, if it was appended there.
     roles: dict[str, str | None]
     is_assign: bool = False
     exact: bool = True  # False when `at` is only when it was logged.
@@ -2092,24 +2104,25 @@ class _RolesSeen(NamedTuple):
             or (self.exact and self.at.strictly_after(earlier.at))
             # `assign` logs as it changes the roles and nothing logs a change early,
             # so whatever was logged before it had happened before it.
-            or (self.is_assign and earlier.idx is not None and self.idx is not None and earlier.idx < self.idx)
+            or (self.is_assign and earlier.logged is not None and self.logged is not None
+                and earlier.logged.written_before(self.logged))
         )
 
 
 def _legacy_blocker_role_change(
-    state: dict[str, Any], task: dict[str, Any], entries: list[dict[str, Any]], blocker_idx: int,
-    created_at: datetime, created_iv: _UtcTimeInterval, current: dict[str, str],
+    state: dict[str, Any], task: dict[str, Any], entries: list[dict[str, Any]], positions: list[_LogPosition],
+    blocker_idx: int, created_at: datetime, created_iv: _UtcTimeInterval, current: dict[str, str],
 ) -> str | None:
     """Why the current roles are not proven to be those of the blocker record, or None.
 
     Two writers move roles. `assign` logs before it commits the board, and
-    rotation drops only the oldest records, so with the blocker record still in
-    the log every later `assign` is there too. The scheduler commits the board
+    `_legacy_source_gap` has established that everything logged since the
+    blocker is here, so every later `assign` is too. The scheduler commits the board
     first and logs afterwards, so its record can be missing or can follow a
     blocker it preceded. What orders its changes is the event that
     `record_assignment_event` wrote with the roles: strictly before the blocker
     (accounting for timestamp precision), or, when intervals overlap, already
-    logged ahead of it. Text proves nothing here: a later change repeats it
+    logged ahead of it in the same file. Text proves nothing here: a later change repeats it
     word for word, and so can anybody's note.
     """
     task_id = str(task.get("id") or "").strip()
@@ -2120,6 +2133,7 @@ def _legacy_blocker_role_change(
     )
     conflicting = "scheduler reassignment evidence is malformed or conflicting; task roles are not proven unchanged"
     seen: list[_RolesSeen] = []
+    source = positions[blocker_idx]
     handoffs = [
         item for item in _dict_entries(state.get("handoffs")) if str(item.get("task_id") or "").strip() == task_id
     ]
@@ -2180,7 +2194,10 @@ def _legacy_blocker_role_change(
         ):
             continue
         entry_iv = _parse_utc_time_interval(entry.get("ts"))
-        before = idx < blocker_idx and (entry_iv is None or not entry_iv.strictly_after(created_iv))
+        if positions[idx].file == source.file:
+            before = idx < blocker_idx and (entry_iv is None or not entry_iv.strictly_after(created_iv))
+        else:
+            before = entry_iv is not None and entry_iv.strictly_before(created_iv)
         if entry_type == "assign":
             message = str(entry.get("message") or "").strip()
             named = re.match(rf"Assigned {re.escape(task_id)} to (\S+) with reviewer (\S+)(?: |$)", message)
@@ -2189,7 +2206,7 @@ def _legacy_blocker_role_change(
                 if named else {"owner": message, "reviewer": message}
             )
             if before:
-                seen.append(_RolesSeen(entry_iv or created_iv, idx, assigned, True, entry_iv is not None))
+                seen.append(_RolesSeen(entry_iv or created_iv, positions[idx], assigned, True, entry_iv is not None))
             elif (
                 entry_iv is None
                 or entry_iv.strictly_before(created_iv)
@@ -2205,7 +2222,7 @@ def _legacy_blocker_role_change(
                 entry_type == ASSIGNMENT_REPAIR_LOG_TYPE
                 and proven_wait_repairs == 0
                 and _is_proven_waiting_for_only_repair(
-                    task_id, entry, idx, entries, blocker_idx, created_at, created_iv, current
+                    task_id, entry, idx, entries, positions, blocker_idx, created_at, created_iv, current
                 )
             ):
                 proven_wait_repairs += 1
@@ -2215,12 +2232,13 @@ def _legacy_blocker_role_change(
         moved: dict[str, str | None] = {
             role: active_agent_name(entry.get(f"to_{role}")) or None for role in current
         }
-        seen.append(_RolesSeen(entry_iv or created_iv, idx, moved, exact=False))
+        seen.append(_RolesSeen(entry_iv or created_iv, positions[idx], moved, exact=False))
 
     for event_id, event in events.items():
         at_iv = _parse_utc_time_interval(event["at"])
         assert at_iv is not None
-        logged_first = logged_at.get(event_id, blocker_idx) < blocker_idx
+        logged = positions[logged_at[event_id]] if event_id in logged_at else None
+        logged_first = logged is not None and logged.written_before(source)
         roles: dict[str, str | None] = {role: active_agent_name(event[f"to_{role}"]) for role in current}
         if at_iv.strictly_after(created_iv):
             if _assignment_event_moves_role(event) or roles != current:
@@ -2230,7 +2248,7 @@ def _legacy_blocker_role_change(
             (at_iv.strictly_before(created_iv) and (event_id in on_board or logged_first))
             or (at_iv.overlaps(created_iv) and logged_first)
         ):
-            seen.append(_RolesSeen(at_iv, logged_at.get(event_id), roles))
+            seen.append(_RolesSeen(at_iv, logged, roles))
         elif _assignment_event_moves_role(event) or roles != current:
             return unproven
 
@@ -2249,7 +2267,7 @@ def _legacy_blocker_role_change(
     if not _assignment_note_is_accounted_for(task, handoffs, entries, created_iv):
         return unproven
 
-    seen.sort(key=lambda item: (item.at.start, item.at.end, -1 if item.idx is None else item.idx))
+    seen.sort(key=lambda item: (item.at.start, item.at.end, item.logged or (-1, -1)))
     if not seen:
         return changed if reassigned else None
     last = seen[-1]
@@ -2294,6 +2312,32 @@ def _assignment_note_is_accounted_for(
         )
         for entry in entries
     )
+
+
+def _legacy_source_gap(
+    history: orchestrator_common.JsonlHistory, files: list[list[dict[str, Any]]], source: _LogPosition,
+    created: _UtcTimeInterval, is_source: Callable[[dict[str, Any]], bool],
+) -> str | None:
+    """Why records from the blocker's second or later may be missing from the readable log, or None."""
+    if source.file:
+        late = history.late[source.file - 1]
+        if not late.followed:
+            return "its record reached a rotated log late and later records have been rotated away since"
+        try:
+            rotated = _parse_log_lines(late.rotated, strict=True)
+        except ValueError as exc:
+            return f"the rotated part of its file is unreadable ({exc})"
+        return "its record is in the rotated part of its file too" if any(map(is_source, rotated)) else None
+    if history.late_archived_at is not None and history.late_archived_at >= created.start:
+        return "records that reached a rotated log late were archived after it"
+    # Rotation drops the oldest records only. What stands before the source and is
+    # older than its second shows that none of that second or later was dropped.
+    if history.rotated_at is not None and history.rotated_at >= created.start and not any(
+        (at := _parse_utc_time_interval(row.get("ts"))) is not None and at.strictly_before(created)
+        for row in files[0][:source.line]
+    ):
+        return "the log was rotated since that second and keeps nothing from before it"
+    return None
 
 
 def _verify_legacy_native_blocker_source(
@@ -2393,21 +2437,30 @@ def _verify_legacy_native_blocker_source(
         and blocker_created_iv is not None
         and blocker_message is not None
     )
-    try:
-        logs = load_logs(strict=True)
-    except ValueError as exc:
-        raise SystemExit(f"Cannot decide legacy blocker for {task_id}: {exc}") from exc
-    task_entries = [entry for entry in logs if str(entry.get("task_id") or "").strip() == task_id]
     expected_message = f"Blocked on {blocker_waiting_for}: {blocker_message}"
-    source_indices = [
-        idx
-        for idx, entry in enumerate(task_entries)
-        if entry.get("type") == "blocker"
-        and _parse_utc_timestamp(entry.get("ts")) == blocker_created_at
-        and _legacy_actor_name(entry.get("agent")) == blocker_owner
-        and isinstance(entry.get("message"), str)
-        and entry.get("message") == expected_message
+
+    def is_source(entry: dict[str, Any]) -> bool:
+        return (
+            str(entry.get("task_id") or "").strip() == task_id
+            and entry.get("type") == "blocker"
+            and _parse_utc_timestamp(entry.get("ts")) == blocker_created_at
+            and _legacy_actor_name(entry.get("agent")) == blocker_owner
+            and entry.get("message") == expected_message
+        )
+
+    try:
+        history = orchestrator_common.read_jsonl_history(LOG_FILE)
+        files = [_parse_log_lines(lines, strict=True) for lines in (history.live, *(late.lines for late in history.late))]
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot decide legacy blocker for {task_id}: canonical activity log: {exc}") from exc
+    positions = [
+        _LogPosition(file, line)
+        for file, rows in enumerate(files)
+        for line, row in enumerate(rows)
+        if str(row.get("task_id") or "").strip() == task_id
     ]
+    task_entries = [files[position.file][position.line] for position in positions]
+    source_indices = [idx for idx, entry in enumerate(task_entries) if is_source(entry)]
     if len(source_indices) != 1 or (
         (src := task_entries[source_indices[0]]).get("task_id") != task_id
         or any(
@@ -2428,8 +2481,13 @@ def _verify_legacy_native_blocker_source(
             "activity record matching task, owner, created_at and full blocker message; "
             "missing/rotated, duplicate or versioned source evidence is not authority"
         )
+    gap = _legacy_source_gap(history, files, positions[source_indices[0]], blocker_created_iv, is_source)
+    if gap:
+        raise SystemExit(
+            f"Cannot decide legacy blocker for {task_id}: {gap}; missing/rotated source evidence is not authority"
+        )
     role_change = _legacy_blocker_role_change(
-        state, task, task_entries, source_indices[0], blocker_created_at, blocker_created_iv,
+        state, task, task_entries, positions, source_indices[0], blocker_created_at, blocker_created_iv,
         {"owner": task_owner, "reviewer": task_reviewer},
     )
     if role_change:
@@ -3627,6 +3685,10 @@ def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
         if strict:
             raise ValueError(f"canonical activity log is unreadable: {exc}") from exc
         raise
+    return _parse_log_lines(raw_lines, strict=strict)
+
+
+def _parse_log_lines(raw_lines: list[str], *, strict: bool) -> list[dict[str, Any]]:
     logs: list[dict[str, Any]] = []
     for line_no, raw_line in enumerate(raw_lines, start=1):
         line = raw_line.strip(" \t")

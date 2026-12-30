@@ -134,6 +134,8 @@ from dispatch_policy import (
     normalized_status_set,
     provider_dispatch_group_id,
     ready_dispatch_settings,
+    queued_target_block_reason,
+    _registered_actor_pool,
     resolve_policy_actor_id,
     review_is_independent,
     role_provider_block_reason,
@@ -3889,7 +3891,7 @@ def task_actor_assignment_block_reason(
         return None
     if not agent_can_take_task(config, name, task, role=role, assignment_only=True):
         return f"actor {name} is disabled or not eligible for this task"
-    pool_reason = account_pool_dispatch_block_reason(config, name, runtime_state=state)
+    pool_reason = account_pool_dispatch_block_reason(config, actor_id, runtime_state=state)
     # A pool cooldown affects availability, not the assigned role.
     if pool_reason and not pool_reason.partition(":")[0].endswith(" is cooldown"):
         return pool_reason
@@ -4459,7 +4461,7 @@ def normalize_task_assignment_integrity(
             status=status,
             role="owner",
             assignment_only=True,
-            exclude_pools={agent_account_pool_id(config, reviewer)} if reviewer and not is_human_gate_agent(reviewer) else set(),
+            exclude_pools={_registered_actor_pool(config, reviewer)} if reviewer and not is_human_gate_agent(reviewer) else set(),
         )
         if replacement:
             new_owner = replacement
@@ -4495,7 +4497,7 @@ def normalize_task_assignment_integrity(
             # account's commits is not their author, and an owner moved by an
             # earlier pass is not either; dropping any of those pools hands the
             # review back to an account that wrote part of the branch.
-            exclude_pools={agent_account_pool_id(config, new_owner)} | author_pool_exclusions,
+            exclude_pools={_registered_actor_pool(config, new_owner)} | author_pool_exclusions,
         )
         if replacement:
             new_reviewer = replacement
@@ -5141,7 +5143,7 @@ def normalize_mainline_task_assignment(
             exclude={new_owner} | set(source.agents),
             task=task,
             role="reviewer",
-            exclude_pools={agent_account_pool_id(config, new_owner)} | author_pool_exclusions,
+            exclude_pools={_registered_actor_pool(config, new_owner)} | author_pool_exclusions,
         )
         if not replacement_reviewer or is_human_gate_agent(replacement_reviewer):
             return False
@@ -5519,15 +5521,13 @@ def owner_notification_block_reason(
         return "task approval is frozen."
     if not owner or is_human_gate_agent(owner):
         return "task has no agent owner."
-    owner_id, owner_problem = resolve_policy_actor_id(config, owner)
-    if owner_problem:
-        return f"task owner cannot be resolved: {owner_problem}."
-    agent = agent_config_for(config, owner_id)
-    current_provider = str(agent.get("provider", owner_id))
+    target_reason = queued_target_block_reason(config, event)
+    if target_reason:
+        return target_reason
     if (
-        normalize_agent_id(str(event.get("target_agent") or "")) != agent["id"]
-        or str(event.get("target_display_name") or display_name_for(config, agent["id"])) != owner
-        or normalize_agent_id(str(event.get("provider") or "")) != normalize_agent_id(current_provider)
+        str(event.get("target_display_name") or display_name_for(config, str(event.get("target_agent") or ""))) != owner
+        or resolve_policy_actor_id(config, owner)[0] != normalize_agent_id(str(event.get("target_agent") or ""))
+        or not event.get("provider")
     ):
         return "notification no longer names the current owner."
     metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
@@ -6012,6 +6012,9 @@ def stale_dispatch_skip_message(
         if block_reason:
             return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {block_reason}"
         return None
+    target_reason = queued_target_block_reason(config, event)
+    if target_reason:
+        return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {target_reason}"
     metadata = event.get("metadata") or {}
     notification_reason = str(metadata.get("notification_reason") or reason)
     if is_role_notification(config, notification_reason):

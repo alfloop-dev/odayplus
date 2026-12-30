@@ -3116,21 +3116,24 @@ def first_viable_agent(
     seen: set[str] = set()
     viable: list[str] = []
     excluded_pool_ids = {normalize_agent_id(pool) for pool in (exclude_pools or set()) if normalize_agent_id(pool)}
-    excluded_agent_ids = set(exclude) | {normalize_agent_id(ex) for ex in exclude if normalize_agent_id(ex)}
+    excluded_agent_ids = {agent_id for name in exclude if (agent_id := resolve_policy_actor_id(config, name)[0])}
     for candidate in preferred:
         name = str(candidate or "").strip()
-        if not name or name in seen or name in exclude or normalize_agent_id(name) in excluded_agent_ids:
+        if not name or name in seen or name in exclude:
+            continue
+        agent_id, problem = resolve_policy_actor_id(config, name)
+        if problem or agent_id in excluded_agent_ids:
             continue
         seen.add(name)
         if is_human_gate_agent(name):
             continue
         if name in known:
             block_reason = agent_auto_dispatch_block_reason(
-                config, state, name, provider_report=provider_report
+                config, state, agent_id, provider_report=provider_report
             )
             if block_reason:
                 continue
-            if agent_account_pool_id(config, name) in excluded_pool_ids:
+            if agent_account_pool_id(config, agent_id) in excluded_pool_ids:
                 continue
             if task is not None and not agent_can_take_task(
                 config,
