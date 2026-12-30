@@ -85,9 +85,11 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    the product runner records, never a bare Playwright JSON report:
 
    ```bash
-   # Clean checkout of the commit under release; Docker, Node 20, Chromium
-   # and uv (Python 3.12) installed.
-   make product-e2e-bootstrap
+   # Clean checkout of the commit under release (the runner refuses tracked
+   # edits); Docker with compose, Node 20 and uv (Python 3.12) installed.
+   # Ports 3100, 8099, 8077, 38299, 38300 and 5438 must be free.
+   git status --short            # must print nothing
+   make product-e2e-bootstrap    # Node modules, Python environment, Chromium
 
    # Required before running the native URL_MANUAL fixture, matching CI
    # (.github/workflows/ci.yml): intake_score_synthetic.py starts the host
@@ -100,11 +102,52 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      NEXT_PUBLIC_ODP_E2E_MODE=false \
      npm run build --workspace=@oday-plus/web
 
-   export INTAKE_TEST_DATABASE_URL=<PostGIS server for disposable scratch databases>
+   # Disposable PostGIS server, same image and port as CI. The fixture creates
+   # and drops its own scratch databases; never point this at a shared database.
+   docker run -d --name intake-uat-postgis -p 127.0.0.1:5438:5432 \
+     -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=odp_score_browser_ci \
+     postgis/postgis:16-3.5
+   until docker exec intake-uat-postgis pg_isready -h 127.0.0.1 -U postgres \
+     -d odp_score_browser_ci; do sleep 1; done
+   export INTAKE_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5438/odp_score_browser_ci
+
+   # Exit 0 needs all six statuses on its "Runner status" line to be 0.
    delivery_toolchain/e2e/run_product_e2e.sh
-   python3 delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
+   uv run --frozen --python 3.12 python \
+     delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
      --uat-report docs/evidence/e2e/raw_playwright_results.json \
      --output-dir docs/evidence/completion/ODP-INTAKE-RELEASE-001
+   docker rm -f intake-uat-postgis
+   ```
+
+   This produces drill evidence. `run_product_e2e.sh` always starts its own
+   compose stack, local PostGIS and a loopback metadata emulator, so its result
+   is **not** the governed staging run that §4 asks for and must not be
+   registered as one. For the governed run, all of these must exist first:
+
+   - staging deployed from the commit under release, with GCS, Cloud Tasks and
+     Pub/Sub live, and its migration reconciliation accepted;
+   - staging accounts for the operator, manager and reviewer roles, issued by
+     the staging owner (never copied into this repository);
+   - the product packet run against that staging environment and sealed by
+     `record_playwright_results.py` with its same-run native record. **No
+     maintained command does this today**; the only caller of the recorder is
+     `run_product_e2e.sh`. This stays an open release condition;
+   - a governed `gs://` or `https://` location for the artifact, and a release
+     authority to record its digest (§4).
+
+   With those in place, check the sealed artifact on the committed governance
+   files, then run the whole gate in one process:
+
+   ```bash
+   git fetch origin && git status --short   # clean, on the release commit
+   uv run --frozen --python 3.12 python \
+     delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
+     --uat-report <governed raw_playwright_results.json> --output-dir <new directory>
+   # Release authority registers evidence.artifact_sha256 through a task PR (§4).
+   uv run --frozen --python 3.12 python \
+     delivery_toolchain/release/assisted_listing_intake/run.py --phase all \
+     --uat-report <same file> --output-dir <new directory>
    ```
 
    `run_product_e2e.sh` starts the compose stack and its seed data, then runs
@@ -137,14 +180,14 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      `native_exit_code == 0`, `browser_returncode == 0`, `profile == "URL_MANUAL"`,
      `web_mode == "production"`, empty `worker_errors`, a non-empty `run_id`,
      matching `source`/`tree`, and non-empty persisted URL/manual/no-URL
-     admission and match records. The record must hold exactly the fields that
-     `run_product_e2e.sh` writes for a verified run; a `failure` record, an
-     extra or missing field, or an empty or unknown row is refused.
-     `uat.json` keeps the id as `evidence.native_run_id`.
-     `run_product_e2e.sh` writes this record since PR #2257 (`9ab4911380`), and
-     compares its `run_id` with the run. `record_playwright_results.py` seals it
-     only from PR #2244 (`DEV-FIX-566894C65FA2F9DD`) on. Until that PR is in the
-     tested commit, every real product artifact fails this check, as intended;
+     admission and match records. `validate_native_verification`, the
+     function the recorder itself uses, owns these rules: a `failure` record,
+     an extra or missing field, or an empty or unknown row is refused. The
+     recorder has already compared `run_id` with the run's `ODP_E2E_RUN_ID`.
+     `uat.json` keeps the whole record as `evidence.native_verification`,
+     including the failure text, native exit and worker errors of a refused
+     run. Artifacts sealed before PR #2244 (`2d40837611`) hold no such record
+     and are refused;
    - the tested commit is not this checkout. Later commits are accepted only
      in the E2E evidence files, `live_runtime_evidence.yaml`,
      `release_authority.yaml` and this release's completion evidence directory;
@@ -165,7 +208,8 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      recorded runner window, or `stats` contradict the results.
 
    `validate_uat_drill_result` runs before writing `uat.json` and again inside
-   cutover, so `uat.json`, summary status, `uat_validation_errors`, and exit
+   cutover, and applies `validate_native_verification` to the kept record each
+   time, so `uat.json`, summary status, `uat_validation_errors`, and exit
    code agree on every failure and overwrite any prior green receipt. The
    receipt lists `listed_required_cases`, `executed_required_cases`, and
    `passed_required_cases` separately against `denominator`.
@@ -564,3 +608,78 @@ Before review submission: PR #2244 must merge, this branch must take the new
 `dev`, the shared validator must replace the local one, and one real
 `run_product_e2e.sh` artifact from that commit must be checked. None of the
 above is formal UAT, migration acceptance or cutover authorization.
+
+### DEV-14 Round-4 record (2026-12-30)
+
+Tested code: `9bd5402fffc2c384be9239a598278f068fad45c6`, which contains
+`origin/dev` `2d40837611dc09a366caf184c8a9777f9396f167` (PR #2244 merged).
+Later commits in this round change this document only. This record replaces the
+open items of the Round-2 and Round-3 records above.
+
+**One native rule.** `drills._inspect_uat_native_verification`, its field sets
+and the four copied summary fields (`native_verified`, `native_run_id`,
+`native_exit_code`, `native_profile`) are gone. The recorder, the `uat` phase,
+the cached `uat.json` check and the cutover gate all call
+`product_e2e_receipt.validate_native_verification`. `_inspect_uat_suites` no
+longer repeats report rules that `parse_playwright_payload` owns. It keeps the
+canonical path rule, the listed/executed/passed split and the attempt error text.
+
+**One record through every entry point.**
+`test_product_runner_record_decides_uat_cache_and_cutover` runs the real
+`write_native_verification_result`, the handoff block read from
+`run_product_e2e.sh`, the recorder, `--phase uat` and a cached
+`--phase cutover`. The browser report is synthetic and has 8 of 8 cases passed
+in every row:
+
+| Case | Handoff / recorder / UAT / cutover exit | UAT |
+|---|---|---|
+| same run | 0 / 0 / 0 / 0 | passed, cutover still not authorized |
+| native exit 1; worker failure file; no result; browser exit 1 | 1 / 1 / 1 / 1 | refused, failure text kept |
+| other `run_id`; other tree; empty match rows | 0 / 1 / 1 / 1 | refused, failure text kept |
+| recorder called without the native record | 0 / 0 / 1 / 1 | refused |
+
+With the native check removed in a scratch copy, 12 of these tests fail.
+
+**Real `run_product_e2e.sh` artifacts.** Both come from merge-queue CI. Each was
+given to `--phase uat` and then a cached `--phase cutover`, with a clone at the
+tested commit as the source. Neither contains the DEV-14 code.
+
+| CI run / tested commit | Artifact | Gate |
+|---|---|---|
+| 52662290084 / `cf389411aa`, before #2244 | 130 of 130 passed, 8 of 8 UAT cases passed, no native record | exit 1 / 1, only error: missing same-run `native_verification` |
+| 52676367995 / `cb61e77b51`, with #2244 | 110 passed, 1 failed (`socket hang up` in `operator-network-assisted-intake.spec.ts`), 19 skipped, 8 of 8 UAT cases passed, native exit 1 | exit 1 / 1, native failure and attempt error text kept |
+
+The passing artifact must come from the reviewed commit itself, so its run id,
+digest and gate result are recorded on PR #2242 and not in this file.
+
+**Regression** (Python 3.12, one BLAS/OMP thread, original limits):
+
+| Files | Result |
+|---|---|
+| `test_assisted_listing_intake_release.py` (335) | 335 passed, 0 failed, 0 skipped, exit 0 |
+| `test_acceptance_coverage.py`, `test_ci_product_e2e_evidence.py`, `test_product_e2e_bootstrap_contract.py` (462) | 462 passed, 0 failed, 0 skipped, exit 0 |
+
+**The 30-second timeout no longer occurs.** The limit and the assertions of
+`test_original_migration_cleanup_cli_uses_new_copy_and_preserves_wal_source`
+are unchanged. It passed in the full run (9.2 s for all three CLI calls), and
+again alone at the same time as an `origin/dev` copy (7.6 s and 9.2 s). One
+`rollback` CLI call, three runs each, both copies at the same time:
+
+| Stage | Candidate | `origin/dev` `2d40837611` |
+|---|---|---|
+| process start | 0.05-0.09 s | 0.05-0.25 s |
+| import, wall / CPU | 1.6-2.7 s / 1.3-1.5 s | 2.1-4.5 s / 1.7-1.9 s |
+| WAL rollback, wall / CPU | 0.06-0.48 s / 0.03 s | 0.05-0.16 s / 0.03 s |
+
+Host load was 7.6-16.1, lower than the 24-34 of Round 3. The import itself also
+became lighter: importing the CLI took 10-13 s of CPU in Round 3 and now loads
+none of mlflow, evidently, scipy, sklearn, pandas or `modules.learninghub`. The
+base has the same result, so this comes from `dev`, not from DEV-14.
+
+CI run 52631797244 on the previous head `14d11fc414` finished with 29 jobs
+passed and one skipped (`Request automatic dev release after checks`). It does
+not verify this head.
+
+Still open, and not claimed here: a governed staging run (§2.7), migration
+reconciliation, production shadow and canary, cutover approval, and removal of
+the operator path. No flag, governance register, deployment or data was changed.
