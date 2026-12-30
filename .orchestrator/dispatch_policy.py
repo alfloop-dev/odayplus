@@ -777,11 +777,6 @@ def agent_account_pool_id(config: dict[str, Any], agent_id: str | None) -> str:
     return agent_quota_group_id(config, agent_id)
 
 
-# What `queue_delivery_event` always writes beside the target, and how the keys of the other producers begin.
-QUEUED_WAKE_UP_FIELDS = ("created_at", "metadata", "target_files")
-OTHER_PRODUCER_KEY_PREFIXES = ("github-resume:", "coordination:", "discussion:")
-
-
 def launch_identity(config: dict[str, Any], agent_id: str) -> dict[str, str]:
     """Who a request built for this logical agent runs as, by the resolvers that build it and account for it."""
     agent = (config.get("agents", {}) or {}).get(agent_id) or {}
@@ -814,11 +809,9 @@ def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) ->
         current_id, problem = resolve_policy_actor_id(config, shown)
         if problem or current_id != agent_id:
             return f"{shown or '(no name)'} no longer names agent {agent_id} ({problem or f'now {current_id}'})."
-    # Not the envelope that a run's own retry is checked with, which has no id.
-    native = "event_id" in event and (
-        "handoff" in metadata
-        or bool(event.get("event_key")) and any(field in event for field in QUEUED_WAKE_UP_FIELDS)
-        and not str(event["event_key"]).startswith(OTHER_PRODUCER_KEY_PREFIXES))
+    # Only that queue writes a handoff, or a card with the candidate that its dispatcher looked up for it.
+    # The envelope that a run's own retry is checked with has no id.
+    native = "event_id" in event and ("handoff" in metadata or "head" in (metadata.get("task") or {}))
     for field, current in launch_identity(config, agent_id).items():
         if field not in event and not native:
             continue

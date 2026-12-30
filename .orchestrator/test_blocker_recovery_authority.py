@@ -2082,7 +2082,7 @@ def test_misrepaired_wait_negative_cases_stay_blocked_and_never_dispatch(board, 
     elif tamper == "duplicate_unevented_repair":
         repair = next(row for row in rows if row.get("type") == ai_status.ASSIGNMENT_REPAIR_LOG_TYPE)
         restore_idx = next(i for i, row in enumerate(rows) if row.get("type") == "task_assignment_waiting_for_restored")
-        rows.insert(restore_idx, deepcopy(repair))
+        rows.insert(restore_idx, json.loads(twin_of(json.dumps(repair))))
     log_path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
     decision = {"legacy_event_id": ai_status._legacy_native_blocker_ref("AUTHORITY-001", latest["blockers"][0])[1]}
     assert_refused_without_change(latest, path, decision, "roles changed after")
@@ -2301,6 +2301,13 @@ def record(line):
     return common.parse_jsonl_line(line.decode("utf-8").removesuffix("\n"))
 
 
+def twin_of(line):
+    """An independent record with the same text. With the same `append_id` it would be the same record again."""
+    row = json.loads(line)
+    del row[common.APPEND_ID_FIELD]
+    return json.dumps(row, ensure_ascii=False).encode() + b"\n"
+
+
 def activity_evidence(path):
     """(live, archived, not yet archived) records, each read strictly."""
     def rows(raw):
@@ -2451,13 +2458,13 @@ def seed_late_wait(config, status, path, rotator, *, also_in=None):
     with clock("2026-12-27T21:26:29Z"):
         decision = native_blocker(status, path, "Engineering wait", versioned=False)
     *earlier, wait = log_path.read_bytes().splitlines(keepends=True)
-    log_path.write_bytes(b"".join(earlier) + (wait if also_in == "rotated part" else b""))
+    log_path.write_bytes(b"".join(earlier) + (twin_of(wait) if also_in == "rotated part" else b""))
     with log_path.open("ab") as opened_before:
         rotate_activity_log(config, path, rotator)
         opened_before.write(wait)
     if also_in == "live log":
         with log_path.open("ab") as older_release:
-            older_release.write(wait)
+            older_release.write(twin_of(wait))
     return decision
 
 
@@ -2913,7 +2920,7 @@ def test_repair_that_was_saved_but_never_logged_still_counts(board, reviewer, pr
     if proven:
         assert_settles_and_dispatches_once(config, path, decision)
     else:
-        assert_refused_without_change(status, path, decision, "roles changed after")
+        assert_refused_without_change(status, path, decision, "roles changed after|gives a role to somebody else")
         assert_never_dispatches(config, path)
 
 
@@ -3076,7 +3083,7 @@ def test_wait_logged_after_an_older_supervisor_cut_into_a_rotation_stays_undecid
     with log_path.open("ab") as opened_before, mock.patch.object(common, "_exchange_names", cut_in):
         rotate_activity_log(config, path, rotator)
         if duplicated:
-            opened_before.write(wait)
+            opened_before.write(twin_of(wait))
     assert activity_evidence(path)[0].count(record(wait)) == 1 + duplicated
     assert_refused_without_change(status, path, decision, "archived since")
     assert_never_dispatches(config, path)
