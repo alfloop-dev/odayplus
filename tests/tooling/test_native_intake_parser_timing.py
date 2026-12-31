@@ -13,13 +13,17 @@ It extracts the submission, baseline and candidate commits, runs each group from
 its own verified source and writes only allow-listed fields. Test exits,
 measurement completeness and control results are reported separately; exit 0
 needs complete measurements, established controls and a clean audit, NOT passing
-product tests. Raw pytest/JUnit output is never written.
+product tests. The tool's own group is the exception: it must pass as the whole
+collected file, with the 6ms PostgreSQL control. Baseline and candidate compare
+only when both receipts record the same PostgreSQL version themselves. Raw
+pytest/JUnit output is never written.
 """
 from __future__ import annotations
 
 import argparse
 import ast
 import contextvars
+import functools
 import hashlib
 import inspect
 import json
@@ -1432,6 +1436,7 @@ BASELINE_SHA = "b0c385360760ced4fee41853db00d540374107c0"
 CANDIDATE_SHA = "855efe4e384fbf9ce32951b5607ca2074353fb89"
 PROBE_PATH = "tests/support/native_intake_parser_timing.py"
 TOOLING_TARGET_NODE = "tests/tooling/test_native_intake_parser_timing.py"
+TOOLING_6MS_CONTROL = "test_pg16_current_checkout_6ms_deadline_expiry_persisted_unchanged"
 ROLLBACK_HARNESS_NAME = "test_baseline_4ms_rollback.py"
 MATRIX_SAMPLE_MS = 10  # one fixed sampling interval for every group
 IMPORT_ORIGIN_MODULES = (
@@ -1507,6 +1512,17 @@ NODE_CONTRACTS = {
     ROOT_REGRESSION_NODES[3]: _contract("parser_admit", 2, _CONFIRMED_STAGES),
     ROOT_REGRESSION_NODES[4]: _contract("parser_admit", 1),
     ROOT_REGRESSION_NODES[5]: _contract("parser_admit", 1, _ADMIT_STAGES),
+}
+# The original tests which compare persisted state before and after, and the comparison
+# each one makes. A passing node outside this table proves nothing about rollback.
+_ADMISSION_STATE_ASSERTION = "persisted(case) == original"
+_REQUEST_STATE_ASSERTION = "snapshot(assisted) == before"
+PERSISTED_STATE_ASSERTIONS = {
+    MATRIX_NODES[0]: _ADMISSION_STATE_ASSERTION,
+    MATRIX_NODES[1]: _REQUEST_STATE_ASSERTION,
+    MATRIX_NODES[2]: _REQUEST_STATE_ASSERTION,
+    _LOCK_WAIT_NODE: _ADMISSION_STATE_ASSERTION,
+    **dict.fromkeys(ROOT_REGRESSION_NODES, _ADMISSION_STATE_ASSERTION),
 }
 BUDGET_CLASS_BY_KIND = {"parser_admit": "NativeParserCommandBudget", "http": "NativeIntakeCommandBudget"}
 
@@ -1742,6 +1758,7 @@ EXIT_SCHEMA = {
     "cases": _optional([{"classname": _text(_CLASSNAME), "name": _text(_TEST_NAME), "outcome": _one_of(*_OUTCOMES),
         "error_phase?": _one_of("setup", "teardown", "unknown"), "error_class?": _identifier,
         "skip_category?": _one_of("database_unreachable", "other"), "properties": PROPERTY_SCHEMA}]),
+    "collected_cases?": _optional([{"classname": _text(_CLASSNAME), "name": _text(_TEST_NAME)}]),
     "pg_server_version_num?": _count,
     "receipt_rejected_fields": [_text(re.compile(r"[A-Za-z0-9_.<>\[\]]{1,120}"))],
 }
@@ -1893,6 +1910,13 @@ def _error_class(message: str) -> str:
     return found[1] if found else "unclassified"
 
 
+def _case_identity(classname: str, name: str) -> tuple[str, str]:
+    """Unexpected identity stays distinguishable without persisting its text."""
+    if _CLASSNAME.fullmatch(classname) and _TEST_NAME.fullmatch(name):
+        return classname, name
+    return "unlisted", "test_unlisted_" + _node_ref(classname + "::" + name)[:16]
+
+
 def _parse_junit(raw: bytes) -> tuple[list[dict], dict[str, int], dict[str, str]] | None:
     """Reduce in-memory JUnit to allow-listed cases; also return values the audit must not find."""
     try:
@@ -1908,10 +1932,7 @@ def _parse_junit(raw: bytes) -> tuple[list[dict], dict[str, int], dict[str, str]
             database = None
         if database:
             sensitive[f"engineering_database_{len(sensitive)}"] = database
-        classname, name = item.attrib.get("classname") or "", item.attrib.get("name") or ""
-        if not (_CLASSNAME.fullmatch(classname) and _TEST_NAME.fullmatch(name)):
-            # Unexpected identity stays distinguishable without persisting its text.
-            classname, name = "unlisted", "test_unlisted_" + _node_ref(classname + "::" + name)[:16]
+        classname, name = _case_identity(item.attrib.get("classname") or "", item.attrib.get("name") or "")
         case = {"classname": classname, "name": name, "outcome": "passed",
             "properties": _filter_allowlisted_properties(props)}
         for tag, outcome in (("error", "setup_error"), ("failure", "failure"), ("skipped", "skipped")):
@@ -2077,6 +2098,35 @@ def _postgresql_preflight(python: str, root: Path, dsn: str) -> dict:
         return json.loads(result.stdout)
     except ValueError:
         return {"error_class": "PreflightProcessFailed", "sqlstate": None}
+
+
+def _collect_tooling_cases(python: str, root: Path, dsn: str) -> list[dict[str, str]] | None:
+    """What the tooling file itself defines, asked of pytest separately from the run; None if unknown."""
+    code = ("import json,sys,pytest\n"
+        "class Collected:\n"
+        "    def pytest_collection_finish(self, session):\n"
+        "        with open(sys.argv[1],'w',encoding='utf-8') as stream:\n"
+        "            json.dump([item.nodeid for item in session.items],stream)\n"
+        "raise SystemExit(pytest.main(['--collect-only','-q','-p','no:cacheprovider',sys.argv[2]],"
+        "plugins=[Collected()]))\n")
+    with tempfile.TemporaryDirectory(prefix="parser-timing-") as private:
+        listing = Path(private) / "collected.json"
+        try:
+            result = subprocess.run([python, "-c", code, str(listing), TOOLING_TARGET_NODE], cwd=root,
+                env=_matrix_environment(root, dsn), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=300)
+        except subprocess.TimeoutExpired:
+            return None
+        if result.returncode != 0 or not listing.exists():
+            return None
+        nodeids = json.loads(listing.read_text(encoding="utf-8"))
+    collected = []
+    for nodeid in nodeids:
+        # A parameter id may itself contain "::", so split only the part before it.
+        path, bracket, params = nodeid.partition("[")
+        classname, name = _case_identity(_expected_junit_classname(path), path.split("::", 1)[-1] + bracket + params)
+        collected.append({"classname": classname, "name": name})
+    return collected
 
 
 # --- Measurement evidence ---------------------------------------------------
@@ -2331,6 +2381,23 @@ def _check_identity(raw: dict, spec: dict, meta: dict, reasons: list[str]) -> bo
     return bool(failed)
 
 
+def _check_tooling(raw: dict, actual: Counter, valid: list[dict], reasons: list[str]) -> None:
+    """The tool's own tests count only as one whole passing file, 6ms PostgreSQL control included."""
+    if raw.get("exit_code") != 0:
+        _add_unique_reason(reasons, f"tooling_exit_not_zero:{raw.get('exit_code')}")
+    collected = raw.get("collected_cases")
+    if not collected or None in collected:
+        _add_unique_reason(reasons, "tooling_collection_unknown")
+    else:
+        expected = Counter((c["classname"], c["name"]) for c in collected)
+        for kind, nodes in (("missing", expected - actual), ("unexpected", actual - expected)):
+            if nodes:
+                _add_unique_reason(reasons, f"tooling_{kind}_nodes:{nodes.total()}")
+    control = (_expected_junit_classname(TOOLING_TARGET_NODE), TOOLING_6MS_CONTROL)
+    if not any((c["classname"], c["name"], c["outcome"]) == (*control, "passed") for c in valid):
+        _add_unique_reason(reasons, "tooling_6ms_control_not_passed")
+
+
 def _check_junit(raw: dict, spec: dict, reasons: list[str]) -> tuple[dict[str, dict], dict[str, int]]:
     """Validate JUnit identity/counts; return {node_ref: case} only for an exact node match."""
     counts, cases = raw.get("counts"), raw.get("cases")
@@ -2351,6 +2418,7 @@ def _check_junit(raw: dict, spec: dict, reasons: list[str]) -> tuple[dict[str, d
     if any(count > 1 for count in actual.values()):
         _add_unique_reason(reasons, "junit_duplicate_nodes")
     if spec["expected_nodes"] is None:
+        _check_tooling(raw, actual, valid, reasons)
         return {}, recomputed
     expected = {(_expected_junit_classname(n), n.split("::", 1)[-1]): _node_ref(n) for n in spec["expected_nodes"]}
     if set(expected) - set(actual):
@@ -2452,7 +2520,7 @@ def _assess_node(spec: dict, nodeid: str, outcome: str | None, record: dict | No
                 problems.append("fault_reached_without_enqueue")
             if reached_faults == "[]" and enqueued and nodeid != ROOT_REGRESSION_NODES[5]:
                 problems.append("enqueue_without_fault_reached")
-    elif outcome == "passed" and contract["kind"] is not None:
+    elif outcome == "passed" and nodeid in PERSISTED_STATE_ASSERTIONS:
         rollback = "asserted_by_original_test"
     case_error_class = (case or {}).get("error_class")
     raised_class = properties.get("baseline_raised_class")
@@ -2629,11 +2697,6 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
         )
         nodes.append(node)
         operations += [_operation_summary(op, node) for op in ops]
-    pg_version = (
-        raw.get("pg_server_version_num")
-        if raw.get("pg_server_version_num") is not None
-        else meta.get("pg_server_version_num")
-    )
     carried = ("source", "source_tree", "source_verified_before", "source_verified_after", "head", "probe_sha256",
         "tooling_test_sha256", "rollback_harness_sha256", "niceness", "delay_ms", "sample_ms", "sampler", "exit_code",
         "elapsed_seconds", "waited_for_quiet_seconds", "host_cpu_busy_percent", "cpu_pressure_some_percent",
@@ -2643,7 +2706,8 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
         "declared_label": label,
         "actual_label": raw.get("label"),
         "identity_mismatch": identity_mismatch,
-        "pg_server_version_num": pg_version,
+        # Only this receipt's own version; the directory's run-meta may describe another batch.
+        "pg_server_version_num": raw.get("pg_server_version_num"),
         **{key: raw.get(key) for key in carried},
         "test_exit": {
             "exit_code": exit_code,
@@ -2701,6 +2765,7 @@ def summarize_matrix_run(
     by_label = {r["label"]: r for r in runs}
     paired_comparisons = []
     paired_pg_version_mismatch_delays = []
+    paired_pg_version_unknown_delays = []
     for delay in (0, 2, 4):
         b_label, c_label = f"baseline-{delay}ms", f"candidate-{delay}ms"
         b_run, c_run = by_label.get(b_label), by_label.get(c_label)
@@ -2709,15 +2774,11 @@ def summarize_matrix_run(
         b_pg = b_run["pg_server_version_num"] if b_run is not None else None
         c_pg = c_run["pg_server_version_num"] if c_run is not None else None
         both_present = b_run is not None and c_run is not None
-        matched = (
-            both_present
-            and _is_strict_int(b_pg)
-            and _is_strict_int(c_pg)
-            and 160000 <= b_pg < 170000
-            and 160000 <= c_pg < 170000
-            and b_pg == c_pg
-        )
-        if both_present and not matched:
+        # None is unknown: a version either receipt lacks is never supplied from elsewhere.
+        matched = None if b_pg is None or c_pg is None else b_pg == c_pg and 160000 <= b_pg < 170000
+        if both_present and matched is None:
+            paired_pg_version_unknown_delays.append(f"{delay}ms")
+        if both_present and matched is False:
             paired_pg_version_mismatch_delays.append(f"{delay}ms")
             for pair_run in (b_run, c_run):
                 _add_unique_reason(pair_run["sampling"]["reasons"], f"paired_pg_version_mismatch:{delay}ms")
@@ -2732,6 +2793,7 @@ def summarize_matrix_run(
             "both_present": both_present,
             "pg_version_matched": matched,
         })
+    pg_version_unknown_labels = [r["label"] for r in runs if r["pg_server_version_num"] is None]
     controls = [{"label": r["label"], "node": n["node"], **n["control"]} for r in runs for n in r["nodes"] if n["control"]]
     measurement_complete = not missing_labels and all(r["sampling"]["complete"] for r in runs)
     controls_established = not missing_labels and all(c["established"] for c in controls)
@@ -2763,6 +2825,8 @@ def summarize_matrix_run(
             "duplicate_labels": duplicate_labels,
             "identity_mismatch_labels": [r["label"] for r in runs if r["identity_mismatch"]],
             "paired_pg_version_mismatch_delays": paired_pg_version_mismatch_delays,
+            "paired_pg_version_unknown_delays": paired_pg_version_unknown_delays,
+            "pg_version_unknown_labels": pg_version_unknown_labels,
             "all_setup_error_labels": labels_with("all_setup_errors"),
             "partial_call_labels": labels_with("partial_calls:"),
         },
@@ -2787,6 +2851,8 @@ def summarize_matrix_run(
             measurement_complete
             and controls_established
             and not paired_pg_version_mismatch_delays
+            and not paired_pg_version_unknown_delays
+            and not (run_scope == "full" and pg_version_unknown_labels)
             and clean
             and len(runs) == len(selected_labels)
         )
@@ -2851,6 +2917,7 @@ def _run_matrix_group(spec: dict, prepared: dict, out: Path, args: argparse.Name
     if rollback:
         nodes = [str(archive_root / BASELINE_4MS_ROLLBACK_NODE)]
         cmd += ["-c", str(root / "pyproject.toml"), f"--rootdir={archive_root}"]
+    collected = _collect_tooling_cases(args.python, root, args.dsn) if spec["expected_nodes"] is None else None
     waited = wait_for_quiet_cpu(args.max_cpu_psi, args.wait_quiet_seconds)
     junit = os.memfd_create("matrix-junit")
     try:
@@ -2915,6 +2982,8 @@ def _run_matrix_group(spec: dict, prepared: dict, out: Path, args: argparse.Name
         "cases": cases,
         "receipt_rejected_fields": sorted(set(rejected)),
     }
+    if spec["expected_nodes"] is None:
+        rec["collected_cases"] = collected
     if prepared.get("pg_server_version_num") is not None:
         rec["pg_server_version_num"] = prepared["pg_server_version_num"]
     _write_json(out / f"{label}-exit.json", rec, EXIT_SCHEMA)
@@ -3137,6 +3206,14 @@ def _make_synthetic_operation(op_id: int, kind: str, phase: str = "call", parent
     }
 
 
+@functools.cache
+def _whole_tooling_file() -> tuple[tuple[str, str], ...]:
+    """The identities a real whole-file receipt holds, from the runner's own collection."""
+    collected = _collect_tooling_cases(sys.executable, ROOT, "unused")
+    assert collected, "pytest could not collect this file"
+    return tuple((c["classname"], c["name"]) for c in collected)
+
+
 def _synthetic_operations(spec: dict, nodeid: str, *, fault_reached: str | None = None) -> list[dict]:
     contract = NODE_CONTRACTS[nodeid]
     if nodeid == BASELINE_4MS_ROLLBACK_NODE and fault_reached == "[]":
@@ -3190,13 +3267,15 @@ def _write_synthetic_group(
     expected_source = {"baseline": BASELINE_SHA, "candidate": CANDIDATE_SHA}.get(variant, head)
     resolved_delay = spec["delay_ms"] if delay_ms is None else delay_ms
     resolved_sampler = spec["sampler"] if sampler is None else sampler
+    if label == "tooling":  # always the whole file; `passed` is whatever did not end otherwise
+        passed = len(_whole_tooling_file()) - failed - setup_error - skipped
+        tooling_cases = [{"classname": classname, "name": name} for classname, name in _whole_tooling_file()]
+        exit_fields = {"collected_cases": tooling_cases, **(exit_fields or {})}
     outcomes = ["passed"] * passed + ["failure"] * failed + ["setup_error"] * setup_error + ["skipped"] * skipped
-    if nodes is not None:
-        selected_nodes = list(nodes)
-    elif spec["expected_nodes"] is not None:
-        selected_nodes = list(spec["expected_nodes"])
-    else:
-        selected_nodes = [f"{TOOLING_TARGET_NODE}::test_tooling_{idx}" for idx in range(max(1, len(outcomes)))]
+    if label == "tooling":
+        cases_override = cases_override or [
+            {**case, "outcome": outcome, "properties": {}} for case, outcome in zip(tooling_cases, outcomes, strict=True)]
+    selected_nodes = list(spec["expected_nodes"] or () if nodes is None else nodes)
     outcomes += ["passed"] * (len(selected_nodes) - len(outcomes))
 
     cases = []
@@ -3687,6 +3766,8 @@ def test_matrix_summary_full_13_group_positive_case(tmp_path):
     assert summary["sampling_completeness"]["duplicate_labels"] == []
     assert summary["sampling_completeness"]["identity_mismatch_labels"] == []
     assert summary["sampling_completeness"]["paired_pg_version_mismatch_delays"] == []
+    assert summary["sampling_completeness"]["paired_pg_version_unknown_delays"] == []
+    assert summary["sampling_completeness"]["pg_version_unknown_labels"] == []
     assert summary["sampling_completeness"]["missing_labels"] == []
     assert summary["sampling_completeness"]["incomplete_labels"] == []
     rollback_run = next(r for r in summary["runs"] if r["label"] == "baseline-4ms-rollback")
@@ -3892,14 +3973,144 @@ def test_matrix_summary_rejects_invalid_rollback_control_and_pg_version_pair_mis
     base_run = next(r for r in pg_summary["runs"] if r["label"] == "baseline-0ms")
     assert "paired_pg_version_mismatch:0ms" in base_run["sampling"]["reasons"]
 
-    # Backward compatibility: receipts from before per-group pg_server_version_num still verify.
-    legacy_dir = tmp_path / "legacy-no-group-pg"
-    _populate_full_synthetic_matrix(legacy_dir, baseline_4ms_exit_code=1, pg_server_version_num=None)
-    assert run_matrix_cli(["--summarize-only", "--output-dir", str(legacy_dir)]) == 0
-    legacy_summary = json.loads((legacy_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
-    assert legacy_summary["sampling_completeness"]["full_matrix_complete"] is True
-    assert all(p["pg_version_matched"] and p["baseline_pg_server_version_num"] == 160009
-        for p in legacy_summary["paired_comparisons"])
+
+def _summarize_cli(directory: Path, *labels: str) -> tuple[int, dict]:
+    rc = run_matrix_cli(["--summarize-only", "--output-dir", str(directory), *labels])
+    return rc, json.loads((directory / SUMMARY_NAME).read_text(encoding="utf-8"))
+
+
+def test_matrix_pg_version_is_never_supplied_from_outside_the_group_receipt(tmp_path):
+    """Two batches on 160009 and 160015 whose groups did not record it must not become a matched pair."""
+    first, second = tmp_path / "pg-160009", tmp_path / "pg-160015"
+    labels = ["baseline-0ms", "candidate-0ms"]
+    for directory, version in ((first, 160009), (second, 160015)):
+        meta = _write_synthetic_meta(directory, run_scope="partial", selected_labels=labels)
+        (directory / "run-meta.json").write_text(json.dumps({**meta, "pg_server_version_num": version}), encoding="utf-8")
+    _write_synthetic_group(first, "baseline-0ms", passed=3, pg_server_version_num=None)
+    _write_synthetic_group(second, "candidate-0ms", passed=3, pg_server_version_num=None)
+    for suffix in ("-exit.json", ".jsonl"):
+        (second / f"candidate-0ms{suffix}").rename(first / f"candidate-0ms{suffix}")
+    rc, summary = _summarize_cli(first)
+    completeness, (pair,) = summary["sampling_completeness"], summary["paired_comparisons"]
+    assert rc == 1 and completeness["selected_scope_complete"] is False
+    assert pair["both_present"] is True and pair["pg_version_matched"] is None
+    assert pair["baseline_pg_server_version_num"] is pair["candidate_pg_server_version_num"] is None
+    assert completeness["paired_pg_version_unknown_delays"] == ["0ms"]
+    assert completeness["paired_pg_version_mismatch_delays"] == []  # unknown is not a proven difference
+    assert completeness["pg_version_unknown_labels"] == labels
+    assert {c["pg_server_version_num"] for c in summary["matrix_cells"]} == {None}
+
+    # One side recording its version does not vouch for the other.
+    one_side = tmp_path / "one-side"
+    _write_synthetic_meta(one_side, run_scope="partial", selected_labels=labels)
+    _write_synthetic_group(one_side, "baseline-0ms", passed=3)
+    _write_synthetic_group(one_side, "candidate-0ms", passed=3, pg_server_version_num=None)
+    rc, summary = _summarize_cli(one_side)
+    (pair,) = summary["paired_comparisons"]
+    assert rc == 1 and pair["pg_version_matched"] is None
+    assert (pair["baseline_pg_server_version_num"], pair["candidate_pg_server_version_num"]) == (160009, None)
+
+    # A whole legacy matrix is not complete, yet each group stays readable with its original exit.
+    legacy = tmp_path / "legacy"
+    _populate_full_synthetic_matrix(legacy, baseline_4ms_exit_code=1, pg_server_version_num=None)
+    rc, summary = _summarize_cli(legacy)
+    assert rc == 1 and summary["sampling_completeness"]["full_matrix_complete"] is False
+    assert summary["sampling_completeness"]["paired_pg_version_unknown_delays"] == ["0ms", "2ms", "4ms"]
+    assert summary["sampling_completeness"]["measurement_complete"] is True
+    for label, exit_code in (("baseline-4ms", 1), ("candidate-4ms", 0)):
+        (legacy / SUMMARY_NAME).unlink()
+        rc, summary = _summarize_cli(legacy, label)
+        assert rc == 0 and summary["test_exit_summary"]["by_label"] == {label: exit_code}
+        assert summary["runs"][0]["pg_server_version_num"] is None
+
+    # An unpaired group without a version leaves the pairs matched but not the full matrix complete.
+    unpaired = tmp_path / "unpaired"
+    _populate_full_synthetic_matrix(unpaired)
+    _write_synthetic_group(unpaired, "candidate-controls", passed=3, pg_server_version_num=None)
+    rc, summary = _summarize_cli(unpaired)
+    assert rc == 1 and all(p["pg_version_matched"] for p in summary["paired_comparisons"])
+    assert summary["sampling_completeness"]["pg_version_unknown_labels"] == ["candidate-controls"]
+    assert summary["sampling_completeness"]["full_matrix_complete"] is False
+    assert summary["sampling_completeness"]["selected_scope_complete"] is False
+
+
+def _tooling_receipt(*, drop_run: str | None = None, drop_everywhere: str | None = None, add: str | None = None) -> dict:
+    """Whole-file receipt fields with one named node removed from, or added to, the run."""
+    whole = [{"classname": classname, "name": name} for classname, name in _whole_tooling_file()]
+    collected = [c for c in whole if c["name"] != drop_everywhere]
+    cases = [{**c, "outcome": "passed", "properties": {}} for c in collected if c["name"] != drop_run]
+    if add:
+        cases.append({**whole[0], "name": add, "outcome": "passed", "properties": {}})
+    return {"cases_override": cases, "exit_fields": {"collected_cases": collected,
+        "counts": {"passed": len(cases), "failure": 0, "setup_error": 0, "skipped": 0}}}
+
+
+def test_matrix_tooling_group_is_complete_only_as_the_whole_passing_file(tmp_path):
+    summary = _summarize_one(tmp_path / "whole", "tooling")
+    run = summary["runs"][0]
+    assert run["sampling"]["complete"] is True and summary["sampling_completeness"]["selected_scope_complete"] is True
+    assert run["test_exit"]["passed"] == len(_whole_tooling_file()) > 100
+    assert TOOLING_6MS_CONTROL in {case["name"] for case in run["cases"]}
+    this_test = "test_matrix_tooling_group_is_complete_only_as_the_whole_passing_file"
+    control = "tooling_6ms_control_not_passed"
+    counterexamples = {
+        "exit-one": ({"exit_code": 1, "failed": 1}, {"tooling_exit_not_zero:1"}),
+        "timeout": ({"exit_code": None}, {"tooling_exit_not_zero:None", "process_timeout"}),
+        "missing-node": (_tooling_receipt(drop_run=this_test), {"tooling_missing_nodes:1"}),
+        "missing-6ms": (_tooling_receipt(drop_run=TOOLING_6MS_CONTROL), {"tooling_missing_nodes:1", control}),
+        # The file no longer defining the control is not a reason to stop requiring it.
+        "6ms-not-collected": (_tooling_receipt(drop_everywhere=TOOLING_6MS_CONTROL), {control}),
+        "unexpected-node": (_tooling_receipt(add="test_not_in_this_file"), {"tooling_unexpected_nodes:1"}),
+        "no-collection": ({"exit_fields": {"collected_cases": None}}, {"tooling_collection_unknown"}),
+    }
+    for name, (group, expected) in counterexamples.items():
+        summary = _summarize_one(tmp_path / name, "tooling", **group)
+        assert set(summary["runs"][0]["sampling"]["reasons"]) == expected, name
+        assert summary["runs"][0]["exit_code"] == group.get("exit_code", 0), name
+        assert summary["sampling_completeness"]["measurement_complete"] is False, name
+        assert summary["sampling_completeness"]["selected_scope_complete"] is False, name
+    # Without an external database the control is skipped, which is not a pass.
+    skipped = _tooling_receipt()
+    next(c for c in skipped["cases_override"] if c["name"] == TOOLING_6MS_CONTROL)["outcome"] = "skipped"
+    skipped["exit_fields"]["counts"].update(passed=len(_whole_tooling_file()) - 1, skipped=1)
+    summary = _summarize_one(tmp_path / "skipped-6ms", "tooling", **skipped)
+    assert set(summary["runs"][0]["sampling"]["reasons"]) == {"skipped_cases:1", control}
+    # Product groups keep a non-zero exit apart from measurement completeness.
+    summary = _summarize_one(tmp_path / "product", "baseline-4ms", exit_code=1, passed=0, failed=3)
+    assert summary["runs"][0]["exit_code"] == 1 and summary["runs"][0]["sampling"]["complete"] is True
+
+
+def _source_comparisons(source: str, nodeid: str) -> set[str] | None:
+    """Every comparison written in the named test, or None when this source does not define it."""
+    name = nodeid.split("::")[-1].split("[")[0]
+    found = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == name]
+    return {ast.unparse(n) for n in ast.walk(found[0]) if isinstance(n, ast.Compare)} if found else None
+
+
+def test_matrix_rollback_label_follows_the_original_tests_own_state_comparison(tmp_path):
+    summary = _summarize_one(tmp_path / "controls", "candidate-controls")
+    rollback = {n["node_ref"]: n["rollback"] for n in summary["runs"][0]["nodes"]}
+    assert summary["runs"][0]["exit_code"] == 0
+    assert rollback == {_node_ref(CONTROL_NODES[0]): "not_observed", _node_ref(_PURE_RETURN_NODE): "not_observed",
+        _node_ref(_LOCK_WAIT_NODE): "asserted_by_original_test"}
+    # The same comparison proves nothing when the test did not pass.
+    summary = _summarize_one(tmp_path / "failed", "baseline-0ms", exit_code=1, passed=2, failed=1)
+    assert [n["rollback"] for n in summary["runs"][0]["nodes"]] == [
+        "asserted_by_original_test", "asserted_by_original_test", "not_observed"]
+    # The dedicated control keeps its own evidence and label.
+    assert BASELINE_4MS_ROLLBACK_NODE not in PERSISTED_STATE_ASSERTIONS
+    summary = _summarize_one(tmp_path / "dedicated", "baseline-4ms-rollback", exit_code=1, passed=0, failed=1)
+    assert summary["runs"][0]["nodes"][0]["rollback"] == "unchanged"
+
+    state_comparisons = {_ADMISSION_STATE_ASSERTION, _REQUEST_STATE_ASSERTION}
+    checked = 0
+    for nodeid in dict.fromkeys([*MATRIX_NODES, *CONTROL_NODES, *ROOT_REGRESSION_NODES]):
+        comparisons = _source_comparisons((ROOT / nodeid.split("::")[0]).read_text(encoding="utf-8"), nodeid)
+        if comparisons is not None:  # some nodes exist only on the candidate commit
+            checked += 1
+            expected = {PERSISTED_STATE_ASSERTIONS[nodeid]} if nodeid in PERSISTED_STATE_ASSERTIONS else set()
+            assert comparisons & state_comparisons == expected, nodeid
+    assert checked >= len(MATRIX_NODES)
 
 
 def test_matrix_summary_rejects_mislabeled_and_duplicate_group(tmp_path):
