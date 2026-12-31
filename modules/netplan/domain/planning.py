@@ -41,6 +41,7 @@ from solver.netplan.model import (
 from solver.netplan.optimizer import (
     _is_candidate_defer_option,
     _normalized_period_key,
+    _OptionDomainRefused,
     _period_sort_key,
     _validate_option_domain,
 )
@@ -453,16 +454,16 @@ def _validate_evaluation_date(value: date | None) -> date | None:
 def _validate_stored_option_domain(
     options_by_entity: dict[str, tuple[ActionOption, ...]],
 ) -> None:
-    """Refuse a stored option domain that contradicts itself.
+    """Refuse a stored option domain that is certainly corrupt.
 
     Reading and commands share this check. It covers integrity only: an option
     filed under another entity, periods declared for some options but not all,
-    and one option stored twice. Lease evidence is compared exactly as recorded,
+    and one option stored twice. Lease ids are compared exactly as recorded,
     never parsed. ``_validate_option_domain`` still decides what may be solved.
     """
     declares_period: set[bool] = set()
     for entity_id, options in options_by_entity.items():
-        recorded: dict[tuple[str, NetworkAction], list[str | None]] = {}
+        recorded: dict[tuple[str, NetworkAction], list[ActionOption]] = {}
         for option in options:
             if option.entity_id != entity_id:
                 raise ValueError(
@@ -470,22 +471,43 @@ def _validate_stored_option_domain(
                 )
             period = _normalized_period_key(option.period_key)
             declares_period.add(bool(period))
-            lease = option.lease_admissibility
-            lease_entity_id = lease.entity_id if lease is not None else None
             prior = recorded.setdefault((period, option.action), [])
             if prior and (
-                lease_entity_id is None or None in prior or lease_entity_id in prior
+                not period or any(_is_stored_twice(option, other) for other in prior)
             ):
                 raise ValueError(
                     "duplicate (entity_id, period_key, action) option identity: "
                     f"({entity_id!r}, {period!r}, {option.action.value!r})"
                 )
-            prior.append(lease_entity_id)
+            prior.append(option)
     if len(declares_period) > 1:
         raise ValueError(
             "mixed blank and non-blank period_key values in scenario options; "
             "declare period_key consistently"
         )
+
+
+def _is_stored_twice(option: ActionOption, other: ActionOption) -> bool:
+    """Whether two options for one entity, period and action must be the same.
+
+    The builder repeats an action in a period only to evaluate the lease of each
+    site the entity may have reached, so OPEN, a deferred candidate, and an
+    option without a lease never repeat. Unmeasured moves from two sites can
+    print the same lease id, and nothing recorded says whether they did.
+    """
+    leases = (option.lease_admissibility, other.lease_admissibility)
+    if (
+        None in leases
+        or option.action is NetworkAction.OPEN
+        or _is_candidate_defer_option(option)
+        or _is_candidate_defer_option(other)
+    ):
+        return True
+    if leases[0].entity_id != leases[1].entity_id:
+        return False
+    return option.action is not NetworkAction.MOVE or all(
+        lease.status is not LeaseAdmissibilityStatus.UNMEASURED for lease in leases
+    )
 
 
 @dataclass(frozen=True)
@@ -621,19 +643,18 @@ class ScenarioSolveRecord:
         if not self.problem_hash or self.model_version != scenario.model_version:
             return True
         try:
-            _validate_option_domain(scenario.options_by_entity)
-        except ValueError:
-            # An earlier release solved identities the solver now refuses, so no
-            # current hash exists to match. The record stays readable under its
-            # original ids but can never count as the latest solve.
+            current_hash = compute_solver_problem_hash(
+                scenario.options_by_entity,
+                scenario.constraints,
+                risk_penalty,
+                self.alternative_limit,
+                scenario.model_version,
+            )
+        except _OptionDomainRefused:
+            # The solver refuses these stored options, so no current hash exists
+            # to match. The record stays readable under its original ids but can
+            # never count as the latest solve.
             return True
-        current_hash = compute_solver_problem_hash(
-            scenario.options_by_entity,
-            scenario.constraints,
-            risk_penalty,
-            self.alternative_limit,
-            scenario.model_version,
-        )
         return self.problem_hash != current_hash
 
     def to_dict(self) -> dict[str, Any]:

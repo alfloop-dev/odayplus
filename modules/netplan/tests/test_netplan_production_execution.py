@@ -11,6 +11,7 @@ from ortools.sat.python import cp_model
 
 import modules.netplan.application.planning as planning
 import modules.netplan.application.production as production
+import modules.netplan.domain.planning as domain_planning
 import solver.netplan.optimizer as optimizer
 from modules.netplan import (
     ActionOption,
@@ -5521,38 +5522,42 @@ def _move(entity_id: str, destination: str, lease_entity_id: str | None, period_
     )
 
 
+def _count_domain_checks(monkeypatch) -> list[object]:
+    checks: list[object] = []
+    validate = optimizer._validate_option_domain
+    for module in (optimizer, domain_planning):
+        monkeypatch.setattr(
+            module,
+            "_validate_option_domain",
+            lambda options: (checks.append(options), validate(options))[1],
+        )
+    return checks
+
+
 @pytest.mark.parametrize(
-    ("first", "second", "readable"),
-    [
-        ("A -> C", "B -> C", True),
-        ("A -> C", "A -> B -> C", True),
-        ("A -> C", "A  -> C", True),
-        ("A -> C", "A -> C", False),
-        ("A -> B -> C", "A -> B -> C", False),
-        ("A -> C", None, False),
-        (None, "A -> C", False),
-        (None, None, False),
-    ],
+    ("second", "stale"), [("B -> C", False), ("A  -> C", True), ("A -> C", True)]
 )
-def test_stored_duplicates_compare_the_recorded_lease_id_without_parsing_it(
-    first, second, readable
-) -> None:
-    options = {"A": (_move("A", "C", first), _move("A", "C", second))}
-    if not readable:
-        _assert_corrupt_not_stale(options, "duplicate")
-        return
+def test_staleness_runs_the_solver_domain_check_once(monkeypatch, second, stale) -> None:
+    options = {"A": tuple(_move("A", "C", lease, "2026Q4") for lease in ("A -> C", second))}
     scenario, solve = _solved_before_domain_rules(options)
-    assert [
-        item["lease_admissibility"]["entity_id"]
-        for item in scenario.to_dict()["options_by_entity"]["A"]
-    ] == [first, second]
-    assert solve.is_stale(scenario) is True
-    if first.split(" -> ", 1)[0].strip() == second.split(" -> ", 1)[0].strip():
-        # Readable is not solvable: both ids name the same source to the solver.
-        with pytest.raises(ValueError, match="duplicate"):
-            optimizer.solve_network_plan(
-                options_by_entity=options, constraints=scenario.constraints, isolate_process=False
-            )
+    if not stale:
+        solve = replace(
+            solve,
+            problem_hash=compute_solver_problem_hash(
+                options, scenario.constraints, 100_000.0, solve.alternative_limit
+            ),
+        )
+    checks = _count_domain_checks(monkeypatch)
+    assert solve.is_stale(scenario) is stale
+    assert len(checks) == 1
+
+
+def test_staleness_only_absorbs_a_refused_option_domain() -> None:
+    scenario, solve = _solved_before_domain_rules({"store-a": (_keep("store-a"),)})
+    with pytest.raises(ValueError, match="alternative_limit must be non-negative"):
+        replace(solve, alternative_limit=-1).is_stale(scenario)
+    with pytest.raises(ValueError, match="JSON compliant"):
+        solve.is_stale(scenario, risk_penalty=float("nan"))
 
 
 def _store_lease(store_id: str) -> StoreLeaseContract:

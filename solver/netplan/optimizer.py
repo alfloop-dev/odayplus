@@ -67,6 +67,10 @@ class _IndependentSearchLimit(ValueError):
     pass
 
 
+class _OptionDomainRefused(ValueError):
+    """The problem hash was refused by ``_validate_option_domain`` alone."""
+
+
 @dataclass(frozen=True)
 class NetworkPlanCandidate:
     actions: tuple[ActionOption, ...]
@@ -3177,7 +3181,10 @@ def compute_solver_problem_hash(
     if alternative_limit < 0:
         raise ValueError("alternative_limit must be non-negative")
     canonical = _canonical_options_by_entity(options_by_entity)
-    _validate_option_domain(canonical)
+    try:
+        _validate_option_domain(canonical)
+    except ValueError as exc:
+        raise _OptionDomainRefused(str(exc)) from exc
     payload = {
         "entities": list(canonical.keys()),
         "options": {

@@ -80,6 +80,7 @@ from solver.netplan.optimizer import (
     _action_signature_for_actions,
     _action_slot_key_pairs,
     _is_multiperiod_domain,
+    _validate_option_domain,
 )
 
 
@@ -629,8 +630,15 @@ class NetPlanService:
         occurred_at: datetime | None = None,
         selected_candidate_id: str | None = None,
     ) -> NetPlanScenario:
-        scenario = self._require_scenario(scenario_id)
-        solve = self.repository.get_solve(scenario_id)
+        try:
+            scenario = self._require_scenario(scenario_id)
+            solve = self.repository.get_solve(scenario_id)
+            if solve is None:
+                # With a solve, is_stale below puts the options through this
+                # same check; without one nothing else would.
+                _validate_option_domain(scenario.options_by_entity)
+        except ValueError as exc:
+            raise NetPlanApprovalError(str(exc)) from exc
         if solve is not None and solve.is_stale(scenario):
             raise NetPlanApprovalError(
                 "stale solve result cannot be submitted for approval: scenario parameters have changed since last solve"
