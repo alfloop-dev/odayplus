@@ -3617,32 +3617,6 @@ def test_forecast_horizon_mid_series_historical_correction_excludes_affected_ori
         prepare_model_rows(spec, immature_loaded)
 
 
-def _patch_prepare_with_simulated_confidence_fixture(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    confidence: float = 0.8,
-) -> None:
-    """Provide explicit simulated test-data confidence for positive PG snapshot tests.
-
-    Asserts the canonical PostgreSQL forecast-training-view-v3 still emits NULL
-    for unmeasured confidence and keeps views, storage, prepare_model_rows, and
-    simulated_history_readback.py unchanged.
-    """
-    from product_ops.modeling import release as modeling_release
-
-    real_prepare = modeling_release.prepare_model_rows
-
-    def _prepare_with_fixture(spec, loaded):
-        prepared = real_prepare(spec, loaded)
-        assert all(row.mapping["confidence"] is None for row in prepared)
-        return tuple(
-            replace(row, mapping={**row.mapping, "confidence": confidence})
-            for row in prepared
-        )
-
-    monkeypatch.setattr(modeling_release, "prepare_model_rows", _prepare_with_fixture)
-
-
 @pytest.mark.requires_live_env
 def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and_origin_rows(
     intake_blank_db,
@@ -3694,7 +3668,8 @@ def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and
         for offset in range(total_days):
             day = start_day + timedelta(days=offset)
             runs[day] = _insert_settled_utc_order_run(
-                connection, day, name_prefix="hc", processed_count=2, valid_loaded=2
+                connection, day, name_prefix="hc",
+                read_labels=(f"hc-a-{offset}", f"hc-b-{offset}"),
             )
             txn_ids_a[day] = _insert_store_txn(
                 connection,
@@ -3771,23 +3746,23 @@ def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and
             for row in after_exp.rows
         )
         snapshot_as_of = max(r["label_maturity_time"] for r in after_exp.rows)
-        assert all(row["confidence"] is None for row in after_loaded.rows)
-        unmeasured_prepared = prepare_model_rows(spec, replace(after_loaded, as_of_time=snapshot_as_of))
-        assert len(unmeasured_prepared) == len(after_exp.rows)
-        assert all(row.mapping["confidence"] is None for row in unmeasured_prepared)
-        with pytest.raises(DatasetQualityAdmissionError, match="missing quality fields: confidence"):
-            LearningHubService().register_dataset_snapshot(
-                [row.mapping for row in unmeasured_prepared],
-                require_training_eligible=True,
+        # The same runs without one of their digests are unmeasured and refused.
+        with connection.transaction(force_rollback=True):
+            connection.execute("UPDATE data_plane.ingestion_runs SET raw_checksum = NULL")
+            unmeasured_loaded = source.load(spec, bounds)
+            assert all(row["confidence"] is None for row in unmeasured_loaded.rows)
+            unmeasured_prepared = prepare_model_rows(
+                spec, replace(unmeasured_loaded, as_of_time=snapshot_as_of)
             )
-        # Explicit simulated test-data measurement for the positive admission check;
-        # canonical forecast-training-view-v3 intentionally outputs NULL confidence.
-        measured_after_loaded = replace(
-            after_loaded,
-            rows=tuple({**row, "confidence": 0.8} for row in after_loaded.rows),
-            as_of_time=snapshot_as_of,
-        )
-        prepared = prepare_model_rows(spec, measured_after_loaded)
+            assert len(unmeasured_prepared) == len(after_exp.rows)
+            assert all(row.mapping["confidence"] is None for row in unmeasured_prepared)
+            with pytest.raises(DatasetQualityAdmissionError, match="missing quality fields: confidence"):
+                LearningHubService().register_dataset_snapshot(
+                    [row.mapping for row in unmeasured_prepared],
+                    require_training_eligible=True,
+                )
+        assert {row["confidence"] for row in after_loaded.rows} == {1.0}
+        prepared = prepare_model_rows(spec, replace(after_loaded, as_of_time=snapshot_as_of))
         assert len(prepared) == len(after_exp.rows)
         snapshot = LearningHubService().register_dataset_snapshot(
             [row.mapping for row in prepared],
@@ -3834,14 +3809,10 @@ def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and
         )
         assert windowed_healthy_expected > 0
         windowed_as_of = max(r["label_maturity_time"] for r in windowed_exp.rows)
-        assert all(row["confidence"] is None for row in windowed_loaded.rows)
-        # Explicit simulated test-data measurement for the positive windowed check.
-        measured_windowed_loaded = replace(
-            windowed_loaded,
-            rows=tuple({**row, "confidence": 0.8} for row in windowed_loaded.rows),
-            as_of_time=windowed_as_of,
+        assert {row["confidence"] for row in windowed_loaded.rows} == {1.0}
+        windowed_prepared = prepare_model_rows(
+            spec, replace(windowed_loaded, as_of_time=windowed_as_of)
         )
-        windowed_prepared = prepare_model_rows(spec, measured_windowed_loaded)
         windowed_snapshot = LearningHubService().register_dataset_snapshot(
             [row.mapping for row in windowed_prepared],
             require_training_eligible=True,
@@ -4022,7 +3993,8 @@ def test_postgresql_forecast_historical_correction_exact_maturity_boundary_reach
         for offset in range(total_days):
             day = start_day + timedelta(days=offset)
             runs[day] = _insert_settled_utc_order_run(
-                connection, day, name_prefix="hceq", processed_count=2, valid_loaded=2
+                connection, day, name_prefix="hceq",
+                read_labels=(f"hceq-a-{offset}", f"hceq-b-{offset}"),
             )
             txn_ids_a[day] = _insert_store_txn(
                 connection,
@@ -4126,7 +4098,6 @@ def test_postgresql_forecast_historical_correction_exact_maturity_boundary_reach
 def test_postgresql_readback_cli_cross_module_snapshot_reuse_and_rerun_idempotency(
     intake_blank_db,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify full PG16 readback reuses persisted DatasetSnapshot ID, scores HeatZone, and separates cohorts."""
     import argparse
@@ -4138,9 +4109,6 @@ def test_postgresql_readback_cli_cross_module_snapshot_reuse_and_rerun_idempoten
             pytest.skip("Readback CLI canonical migrations require PostGIS; bundled pgserver lacks it")
 
     readback = _load_readback_module()
-    # Explicit simulated test-data confidence for positive snapshot reuse and rerun
-    # idempotency; NULL confidence refusal is verified in companion PostgreSQL cases.
-    _patch_prepare_with_simulated_confidence_fixture(monkeypatch)
     args = argparse.Namespace(
         as_of="2026-12-02",
         stores=3,
@@ -4179,7 +4147,6 @@ def test_postgresql_readback_cli_cross_module_snapshot_reuse_and_rerun_idempoten
 def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
     intake_blank_db,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Codex2 Round-3 Finding #3 via real PG16 view/load (no parallel model-ready builder)."""
     import contextlib
@@ -4307,6 +4274,14 @@ def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
         datetime.combine(last_utc_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
         100_000,
     )
+    # Runs that never recorded a canonical digest are refused; then restore the
+    # digest, which the pipeline recorded equal to the raw one.
+    with psycopg.connect(**params) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM data_plane.ingestion_runs "
+            "WHERE raw_checksum IS DISTINCT FROM canonical_checksum"
+        ).fetchone() == (0,)
+        connection.execute("UPDATE data_plane.ingestion_runs SET canonical_checksum = NULL")
     with pytest.raises(DatasetQualityAdmissionError, match="missing quality fields: confidence"):
         readback._collect_readback_state(
             params=params,
@@ -4320,7 +4295,8 @@ def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
             snapshot_db_path=scratch / "snap-unmeasured.sqlite3",
             snapshot_run_id="pg-r3-unmeasured",
         )
-    _patch_prepare_with_simulated_confidence_fixture(monkeypatch)
+    with psycopg.connect(**params) as connection:
+        connection.execute("UPDATE data_plane.ingestion_runs SET canonical_checksum = raw_checksum")
     capture: dict[str, object] = {}
     state = readback._collect_readback_state(
         params=params,
@@ -4592,9 +4568,6 @@ def test_postgresql_readback_reports_zero_admitted_rows_with_affected_origin_rec
     with intake_blank_db.connect() as connection:
         _install_forecast_canonical_schema(connection)
         connection.execute(
-            "ALTER TABLE data_plane.canonical_lineage ADD COLUMN content_sha256 TEXT"
-        )
-        connection.execute(
             """
             INSERT INTO core.stores (store_id, tenant_id, store_format_code, opened_on, source_store_id)
             VALUES (%s, %s, 'laundry', %s, 'ZR-STORE')
@@ -4604,7 +4577,9 @@ def test_postgresql_readback_reports_zero_admitted_rows_with_affected_origin_rec
         txn_ids: dict[date, uuid.UUID] = {}
         for offset in range(total_days):
             day = start_day + timedelta(days=offset)
-            run_id = _insert_settled_utc_order_run(connection, day, name_prefix="zr")
+            run_id = _insert_settled_utc_order_run(
+                connection, day, name_prefix="zr", read_labels=(f"zr-{offset}",)
+            )
             txn_ids[day] = _insert_store_txn(
                 connection,
                 tenant_id=tenant_id,
@@ -4614,9 +4589,6 @@ def test_postgresql_readback_reports_zero_admitted_rows_with_affected_origin_rec
                 label=f"zr-{offset}",
                 net_amount=300.0 + offset,
             )
-        connection.execute(
-            "UPDATE data_plane.canonical_lineage SET content_sha256 = md5(source_id)"
-        )
         ModelReadyViewInstaller(_PsycopgClient(connection)).install()
         # One order inside the only complete 4-week window is corrected after the window.
         corr_time = _utc_at(end_day + timedelta(days=3), 12)
