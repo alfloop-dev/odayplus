@@ -13,10 +13,12 @@ import time
 import unittest
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from itertools import product
 from pathlib import Path
 from unittest import mock
 
 import common
+import runtime_state
 import supervisor_watchdog
 
 
@@ -447,7 +449,7 @@ class SupervisorWatchdogTests(unittest.TestCase):
                 "stale_heartbeat",
             )
 
-        save_state.assert_called_once_with(self.config, runtime_state, enters_safe_mode=True)
+        save_state.assert_called_once_with(self.config, runtime_state, enters_safe_mode=True, refusal=None)
         self.assertEqual(runtime_state["watchdog"]["safe_mode_reason"], "stale_heartbeat")
 
 
@@ -510,6 +512,19 @@ while "--work" in sys.argv:
     time.sleep(0.05)
 time.sleep(600)
 """
+
+
+def wait_until_awaited(state_file: Path) -> None:
+    """Return once somebody waits for the transaction lock of ``state_file``."""
+    inode = state_file.with_name(f"{state_file.name}.lock").stat().st_ino
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        for line in Path("/proc/locks").read_text(encoding="utf-8").splitlines():
+            fields = line.split()
+            if fields[1] == "->" and fields[6].endswith(f":{inode}"):
+                return
+        time.sleep(0.01)
+    raise AssertionError("nobody waits for the lock")
 
 
 class StaleSupervisorReplacementTests(unittest.TestCase):
@@ -625,6 +640,20 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
             result = supervisor_watchdog.run_watchdog(self.config, restart=True)
         self.addCleanup(self.kill_and_reap, result["new_pid"])
         return result
+
+    def run_watchdog_behind(self, meanwhile: Callable[[], object]) -> dict:
+        """A supervisor holds the lock of the state while the watchdog decides, and does ``meanwhile`` before it lets go.
+
+        The watchdog has read all it reads outside the lock by then: the kernel lists it as waiting.
+        """
+        results: list[dict] = []
+        waiter = threading.Thread(target=lambda: results.append(self.run_watchdog()))
+        with runtime_state.runtime_state_transaction_lock(self.state_file):
+            waiter.start()
+            wait_until_awaited(self.state_file)
+            meanwhile()
+        waiter.join(30)
+        return results[0]
 
     def watchdog_state(self) -> dict:
         return json.loads((self.root / "watchdog-state.json").read_text(encoding="utf-8"))
@@ -758,17 +787,152 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
                 result = self.run_watchdog()
                 self.assertEqual((result["decision"], result["reason"]), expected)
 
+    def test_heartbeat_shows_progress_and_the_loop_start_only_how_long_it_takes(self) -> None:
+        # (loop started, last heartbeat, loop finished, last command progress) seconds ago, and the
+        # number of the loop started last and of the one finished last, if the version numbers them.
+        healthy, busy = ("observe_only", "supervisor_healthy"), ("observe_only", "supervisor_busy")
+        stale, too_long = ("restart_supervisor", "stale_heartbeat"), ("restart_supervisor", "long_loop")
+        cases = (
+            ("681s loop that gets on", (681, 30, None, 30), (2, 1), healthy),
+            ("heartbeat at 3400, probe at 3700", (3700, 300, None, 10), (2, 1), too_long),
+            ("older than a heartbeat may be, but gets on", (1200, 300, None, 300), (2, 1), healthy),
+            ("long stage with recent commands", (1300, 1000, None, 10), (2, 1), busy),
+            ("stalled after its last stage", (1300, 1000, None, 300), (2, 1), stale),
+            ("long stage past the cap", (3700, 1000, None, 10), (2, 1), stale),
+            ("finished loop, idle between loops", (4000, 30, 30, 30), (2, 2), healthy),
+            ("began in the second the last one ended", (3700, 300, 3700, 10), (2, 1), too_long),
+            ("ended in the second it began, recorded late", (3700, 300, 3700, 300), (2, 2), healthy),
+            ("ended in the second it began, silent since", (3700, 3700, 3700, 10), (2, 2), stale),
+            ("no loop numbers, fresh heartbeat", (3700, 300, None, 300), None, healthy),
+            ("no loop numbers, recent commands", (3500, 3500, None, 10), None, busy),
+            ("no loop numbers, past the cap", (3700, 3700, None, 10), None, stale),
+        )
+        for case, (started_ago, heartbeat_ago, finished_ago, idle), numbers, expected in cases:
+            with self.subTest(case):
+                old = self.spawn_old_supervisor()
+                now = datetime.now(UTC)
+                recorded: dict[str, object] = {
+                    "last_loop_started_at": supervisor_watchdog.isoformat_utc(now - timedelta(seconds=started_ago)),
+                    "last_loop_finished_at": (
+                        None if finished_ago is None
+                        else supervisor_watchdog.isoformat_utc(now - timedelta(seconds=finished_ago))
+                    ),
+                }
+                if numbers is not None:
+                    recorded["last_loop_seq"], recorded["last_finished_loop_seq"] = numbers
+                self.write_heartbeat(heartbeat_ago, **recorded)
+                mark, started = common.finished_commands_mark(old.pid), common.process_started(old.pid)
+                at = supervisor_watchdog.isoformat_utc(now - timedelta(seconds=idle))
+                (self.root / "watchdog-state.json").write_text(
+                    json.dumps({"loop_progress": {"pid": old.pid, "started": started, "mark": mark, "at": at}}),
+                    encoding="utf-8",
+                )
+                result = {"new_pid": None}
+                try:
+                    result = self.run_watchdog()
+                    self.assertEqual((result["decision"], result["reason"]), expected)
+                    self.assertEqual(result["stopped_pids"], [old.pid] if expected[0] == "restart_supervisor" else [])
+                finally:
+                    # Each case starts with the lock free, whatever the one before decided.
+                    self.kill_and_reap(result["new_pid"])
+                    self.kill_and_reap(old.pid)
+
+    def test_a_recorded_process_is_named_whatever_the_clock_says(self) -> None:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        kept, replaced = ("observe_only", "supervisor_healthy"), ("restart_supervisor", "stale_heartbeat")
+        too_long = ("restart_supervisor", "long_loop")
+        loop = {"last_loop_seq": 2, "last_finished_loop_seq": 1}
+        # The pid is the holder's in every case, and so is the start unless it says otherwise. The holder has just
+        # started. (recorded beside the pid, heartbeat age, loop age or None between loops) -> decision.
+        own, other_boot = {"boot_id": boot_id}, {"boot_id": "an-earlier-boot"}
+        cases = (
+            ("own, stale", own, 1200, None, replaced),
+            ("own, in a fast loop", own, 5, 5, kept),
+            ("own, past the cap", own, 5, 3700, too_long),
+            ("own, clock set back since", own, -3600, None, kept),
+            ("earlier boot, stale", other_boot, 1200, None, kept),
+            ("earlier boot, past the cap", other_boot, 5, 3700, kept),
+            ("earlier boot, ahead of the clock", other_boot, -3600, -3600, kept),
+            ("earlier start, stale", {**own, "earlier": 1}, 1200, None, kept),
+            ("earlier start, ahead of the clock", {**own, "earlier": 1}, -3600, None, kept),
+            ("no boot recorded, before the holder", {}, 1200, None, kept),
+            ("no boot recorded, the holder's", {}, 0, 0, kept),
+            ("nothing recorded, before the holder", None, 1200, None, kept),
+        )
+        for case, recorded, age, loop_age, expected in cases:
+            with self.subTest(case):
+                old = self.spawn_old_supervisor()
+                (self.root / "watchdog-state.json").write_text("{}", encoding="utf-8")
+                fields: dict[str, object] = {"pid": old.pid}
+                if recorded is not None:
+                    earlier = recorded.get("earlier", 0)
+                    fields["process"] = {
+                        "pid": old.pid, "started": common.process_started(old.pid) - earlier,
+                        **{name: value for name, value in recorded.items() if name != "earlier"},
+                    }
+                if loop_age is not None:
+                    fields.update(loop, last_loop_started_at=supervisor_watchdog.isoformat_utc(
+                        datetime.now(UTC) - timedelta(seconds=loop_age)
+                    ))
+                self.write_heartbeat(age, **fields)
+                result = {"new_pid": None}
+                try:
+                    result = self.run_watchdog()
+                    self.assertEqual((result["decision"], result["reason"]), expected)
+                    self.assertEqual(result["stopped_pids"], [old.pid] if expected[0] == "restart_supervisor" else [])
+                    self.assertEqual(old.poll() is None, expected == kept)
+                finally:
+                    self.kill_and_reap(result["new_pid"])
+                    self.kill_and_reap(old.pid)
+
+    def test_an_earlier_record_does_not_hide_that_this_one_never_records_its_own(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        ticks, pid = os.sysconf("SC_CLK_TCK"), 4242
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        for running_for, healthy in ((600, True), (1200, False)):
+            started = int((time.clock_gettime(time.CLOCK_BOOTTIME) - running_for) * ticks)
+            for case, process, age in (
+                ("earlier boot, fresh", {"started": started, "boot_id": "an-earlier-boot"}, 0),
+                ("earlier boot, ahead of the clock", {"started": started, "boot_id": "an-earlier-boot"}, -3600),
+                ("earlier start, fresh", {"started": started - 1, "boot_id": boot_id}, 0),
+                ("no boot, before it started", {"started": started}, 9000),
+            ):
+                with self.subTest(case, running_for=running_for):
+                    recorded = {"supervisor": {
+                        "pid": pid, "process": {"pid": pid, **process}, "lifecycle": "running",
+                        "last_heartbeat_at": supervisor_watchdog.isoformat_utc(now - timedelta(seconds=age)),
+                    }}
+                    judged = supervisor_watchdog.state_of_holder(recorded, (pid, started), now)
+                    health = supervisor_watchdog.evaluate_supervisor_health(judged, pid, True, now, settings)
+                    self.assertEqual(health["healthy"], healthy, health)
+            # Its own heartbeat counts whatever else the record leaves out, or the watchdog cannot read.
+            for unread, process in (
+                (False, {"started": started, "boot_id": boot_id}), (False, {"started": started}), (False, {}),
+                (True, {"started": started, "boot_id": boot_id}),
+            ):
+                with self.subTest("own", running_for=running_for, unread=unread, process=process):
+                    recorded = {"supervisor": {
+                        "pid": pid, "process": {"pid": pid, **process}, "last_heartbeat_at": supervisor_watchdog.isoformat_utc(now),
+                    }}
+                    missing = self.root / ("no-such-file" if unread else "boot_id")
+                    if not unread:
+                        missing.write_text(boot_id + "\n", encoding="ascii")
+                    with mock.patch.object(runtime_state, "BOOT_ID_PATH", missing):
+                        self.assertIs(supervisor_watchdog.state_of_holder(recorded, (pid, started), now), recorded)
+
     def test_progress_of_another_process_is_none_of_this_one(self) -> None:
         old = self.spawn_old_supervisor()
         now = datetime.now(UTC).replace(microsecond=0)
         holder = supervisor_watchdog.lock_holder(self.config)
         pid, started = old.pid, common.process_started(old.pid)
         self.assertEqual(holder, (pid, started))
-        for case, other in (("another pid", (pid + 1, started)), ("the same pid, reused", (pid, started - 1))):
+        for case, other in (
+            ("another pid", {"pid": pid + 1, "started": started}), ("the same pid, reused", {"pid": pid, "started": started - 1}),
+            ("the same pid and start, earlier boot", {"pid": pid, "started": started, "boot_id": "an-earlier-boot"}),
+        ):
             with self.subTest(case):
-                state = {"loop_progress": {
-                    "pid": other[0], "started": other[1], "mark": -1, "at": supervisor_watchdog.isoformat_utc(now),
-                }}
+                state = {"loop_progress": {**other, "mark": -1, "at": supervisor_watchdog.isoformat_utc(now)}}
                 self.assertIsNone(supervisor_watchdog.observe_loop_progress(state, holder, now))
                 self.assertIsNone(supervisor_watchdog.observe_loop_progress(state, holder, now))
         self.assertIsNone(supervisor_watchdog.observe_loop_progress(state, None, now))
@@ -808,6 +972,112 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
                 # Judged by its own heartbeat, it is healthy.
                 self.assertEqual(self.run_watchdog()["reason"], "supervisor_healthy")
                 self.kill_and_reap(taken[0].pid)
+
+    def test_a_verdict_on_a_loop_is_dropped_once_the_same_process_has_got_on(self) -> None:
+        # What is recorded: (loop started, last heartbeat) seconds ago, and (loop started last, finished last).
+        too_long, stale = ((3700, 50), (2, 1)), ((1300, 1000), (2, 1))
+        cases = (
+            ("finished it", too_long, ((3700, 0), (2, 2)), "supervisor_got_on:long_loop"),
+            ("finished it and is in the next", too_long, ((0, 0), (3, 2)), "supervisor_got_on:long_loop"),
+            ("still in it, with a newer heartbeat", too_long, ((3700, 0), (2, 1)), None),
+            ("still in it", too_long, too_long, None),
+            ("silent, finished it", stale, ((1300, 0), (2, 2)), "supervisor_got_on:stale_heartbeat"),
+            ("silent, finished it, late to be seen", stale, ((1300, 950), (2, 2)), "supervisor_got_on:stale_heartbeat"),
+            ("silent, with a newer heartbeat", stale, ((1300, 0), (2, 1)), "supervisor_got_on:stale_heartbeat"),
+            ("silent, with one that is as old", stale, ((1300, 950), (2, 1)), None),
+            ("silent and past the cap, with a newer heartbeat", ((3700, 1000), (2, 1)), ((3700, 0), (2, 1)), None),
+            ("silent still", stale, stale, None),
+            ("cannot be read any more", stale, None, "state_unreadable:stale_heartbeat"),
+        )
+        for run, (case, judged, since, kept_for) in product((self.run_watchdog, self.run_watchdog_behind), cases):
+            with self.subTest(case, run=run.__name__):
+                old = self.spawn_old_supervisor()
+                (self.root / "watchdog-state.json").write_text("{}", encoding="utf-8")
+                process = runtime_state.supervisor_process_record(old.pid, common.process_started(old.pid))
+
+                def record(state, process=process) -> None:
+                    if state is None:
+                        self.state_file.write_text("{", encoding="utf-8")
+                        return
+                    (started_ago, heartbeat_ago), (started, finished) = state
+                    self.write_heartbeat(
+                        heartbeat_ago, **process, last_loop_seq=started, last_finished_loop_seq=finished,
+                        last_loop_started_at=supervisor_watchdog.isoformat_utc(
+                            datetime.now(UTC) - timedelta(seconds=started_ago)
+                        ),
+                    )
+
+                recorded: list[str] = []
+
+                def get_on(since=since, record=record, recorded=recorded) -> None:
+                    record(since)
+                    recorded.append(self.state_file.read_text(encoding="utf-8"))
+
+                record(judged)
+                result = {"new_pid": None}
+                try:
+                    result = run(get_on)
+                    if kept_for is None:
+                        self.assertEqual(
+                            (result["decision"], result["stopped_pids"]), ("restart_supervisor", [old.pid])
+                        )
+                        self.assertEqual(result["reason"], "long_loop" if judged is too_long else "stale_heartbeat")
+                        self.assertEqual(len(self.watchdog_state()["restart_attempts"]), 1)
+                        continue
+                    self.assertEqual((result["decision"], result["reason"]), ("observe_only", kept_for))
+                    self.assertEqual((result["stopped_pids"], result["new_pid"]), ([], None))
+                    self.assertIsNone(old.poll())
+                    # Neither safe mode nor anything else is written, and the restart budget is as it was.
+                    self.assertEqual(self.state_file.read_text(encoding="utf-8"), recorded[0])
+                    self.assertEqual(self.watchdog_state()["restart_attempts"], [])
+                    self.assertFalse(self.watchdog_state()["circuit"].get("open"))
+                finally:
+                    self.kill_and_reap(result["new_pid"])
+                    self.kill_and_reap(old.pid)
+
+    def test_a_verdict_falls_with_the_process_it_is_on(self) -> None:
+        def stops(old):
+            process = runtime_state.supervisor_process_record(old.pid, common.process_started(old.pid))
+            self.write_heartbeat(0, **process, lifecycle="stopping")
+
+        def is_gone(old):
+            self.kill_and_reap(old.pid)
+
+        cases = (
+            ("is stopping", False, stops, "supervisor_got_on:stale_heartbeat"),
+            ("is gone", False, is_gone, "supervisor_stopped:stale_heartbeat"),
+            ("is gone, another has the lock", False, self.hand_over, "supervisor_changed:stale_heartbeat"),
+            ("was gone, another has the lock", True, self.hand_over, "supervisor_changed:pid_not_alive"),
+            ("was gone", True, is_gone, None),
+        )
+        for run, (case, was_gone, meanwhile, kept_for) in product((self.run_watchdog, self.run_watchdog_behind), cases):
+            with self.subTest(case, run=run.__name__):
+                old = self.spawn_old_supervisor()
+                (self.root / "watchdog-state.json").write_text("{}", encoding="utf-8")
+                process = runtime_state.supervisor_process_record(old.pid, common.process_started(old.pid))
+                self.write_heartbeat(1200, **process)
+                if was_gone:
+                    self.kill_and_reap(old.pid)
+                came: list[object] = []
+                result = {"new_pid": None}
+                try:
+                    with mock.patch.object(supervisor_watchdog, "terminate_supervisor_processes") as signalled:
+                        result = run(lambda meanwhile=meanwhile, old=old, came=came: came.append(meanwhile(old)))
+                    signalled.assert_not_called()
+                    if kept_for is None:
+                        self.assertEqual((result["decision"], result["reason"]), ("restart_supervisor", "pid_not_alive"))
+                        self.assertEqual(len(self.watchdog_state()["restart_attempts"]), 1)
+                        continue
+                    self.assertEqual((result["decision"], result["reason"]), ("observe_only", kept_for))
+                    self.assertIsNone(result["new_pid"])
+                    self.assertNotIn("watchdog", json.loads(self.state_file.read_text(encoding="utf-8")))
+                    self.assertEqual(self.watchdog_state()["restart_attempts"], [])
+                    self.assertFalse(self.watchdog_state()["circuit"].get("open"))
+                finally:
+                    for process in (old, came[0] if came else None):
+                        if process is not None:
+                            self.kill_and_reap(process.pid)
+                    self.kill_and_reap(result["new_pid"])
 
     def test_a_reused_pid_is_not_signalled_for_its_predecessor(self) -> None:
         old = self.spawn_old_supervisor()

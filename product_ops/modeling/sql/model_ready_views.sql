@@ -1,4 +1,4 @@
--- ODay Plus model-ready contracts, version 2026-07-26.1.
+-- ODay Plus model-ready contracts, version 2026-12-31.1.
 --
 -- Apply only after the canonical PostgreSQL and data-plane migrations/backfill.
 -- This artifact creates training rows exclusively by selecting persisted source
@@ -452,9 +452,66 @@ SELECT partition_date, finished_at, run_ids FROM modern_utc_days;
 
 CREATE OR REPLACE VIEW model_ready.forecast_store_days AS
 WITH settled_order_runs AS (
-    SELECT run_id, min(finished_at) AS finished_at
+    SELECT run_id, min(finished_at) AS finished_at,
+           -- The EOF whose clock is used above also supplies the digests of a
+           -- run that could only be settled by approval.
+           (array_agg(eof_run_id ORDER BY finished_at, eof_run_id))[1] AS eof_run_id
     FROM model_ready.order_run_settlements
     GROUP BY run_id
+),
+owned_run_members AS (
+    -- Lineage keeps one owner per snapshot: the first run that projected it.
+    -- Same encoding as apps.data_platform.serialization.aggregate_checksum.
+    SELECT member.run_id, count(DISTINCT member.digest) AS member_count,
+           encode(sha256(convert_to(
+               string_agg(DISTINCT member.digest, E'\n' ORDER BY member.digest), 'UTF8'
+           )), 'hex') AS checksum
+    FROM (
+        SELECT lineage.run_id,
+               (lineage.source_snapshot_id::text || ':' || nullif(lineage.content_sha256, ''))
+                   COLLATE "C" AS digest
+        FROM data_plane.canonical_lineage AS lineage
+        INNER JOIN data_plane.ingestion_runs AS owner
+            ON owner.run_id = lineage.run_id AND owner.source_kind = lineage.source_kind
+    ) AS member
+    GROUP BY member.run_id
+),
+run_digests AS (
+    -- NULL: a digest is absent, so nothing is measured. FALSE: digests disagree.
+    SELECT run.run_id,
+           CASE
+               WHEN nullif(evidence.source_checksum, '') IS NULL
+                 OR nullif(evidence.raw_checksum, '') IS NULL
+                 OR nullif(evidence.canonical_checksum, '') IS NULL THEN NULL
+               WHEN evidence.source_checksum <> evidence.raw_checksum
+                 OR evidence.raw_checksum <> evidence.canonical_checksum THEN FALSE
+               -- Recompute only when lineage still holds every record the run
+               -- read. A run that reread another run's snapshots owns fewer:
+               -- its recorded digests stand, neither recomputed nor refuted.
+               WHEN members.member_count >= evidence.processed_count
+                   THEN members.checksum = evidence.canonical_checksum
+               ELSE TRUE
+           END AS digests_agree
+    FROM data_plane.ingestion_runs AS run
+    LEFT JOIN settled_order_runs AS settled
+        ON settled.run_id = run.run_id AND run.status <> 'SUCCEEDED'
+    INNER JOIN data_plane.ingestion_runs AS evidence
+        ON evidence.run_id = coalesce(settled.eof_run_id, run.run_id)
+    LEFT JOIN owned_run_members AS members ON members.run_id = evidence.run_id
+),
+transaction_digests AS (
+    -- Joined once as a set; a reader that ignores these columns pays nothing.
+    SELECT lineage.tenant_id, lineage.canonical_id,
+           array_agg(DISTINCT lineage.source_snapshot_id::text)
+               FILTER (WHERE NOT run_digests.digests_agree) AS mismatched_snapshot_ids,
+           bool_and(
+               run_digests.digests_agree IS NOT NULL
+               AND nullif(lineage.content_sha256, '') IS NOT NULL
+           ) AS evidence_complete
+    FROM data_plane.canonical_lineage AS lineage
+    INNER JOIN run_digests ON run_digests.run_id = lineage.run_id
+    WHERE lineage.canonical_table = 'core.transactions'
+    GROUP BY lineage.tenant_id, lineage.canonical_id
 ),
 orders_scope AS (
     -- Mongo orders windows on createdAt OR updatedAt in global _id order.
@@ -508,12 +565,16 @@ transaction_source AS (
         ) AS source_run_complete,
         source.source_run_finished_at,
         source.source_partition_finished_at,
-        source.source_projected_at
+        source.source_projected_at,
+        digests.mismatched_snapshot_ids AS digest_mismatched_snapshot_ids,
+        digests.evidence_complete AS digest_evidence_complete
     FROM core.transactions AS txn
     INNER JOIN core.stores AS store
         ON store.store_id = txn.store_id
     LEFT JOIN data_plane.transaction_authority AS authority
         ON authority.transaction_id = txn.transaction_id
+    LEFT JOIN transaction_digests AS digests
+        ON digests.tenant_id = store.tenant_id AND digests.canonical_id = txn.transaction_id
     LEFT JOIN LATERAL (
         SELECT
             array_agg(
@@ -617,6 +678,10 @@ transaction_daily AS (
         -- Flatten after grouping to keep one authority read per transaction.
         string_agg(array_to_string(source_txn.source_snapshot_ids, ','), ',')
             AS encoded_snapshot_ids,
+        string_agg(array_to_string(source_txn.digest_mismatched_snapshot_ids, ','), ',')
+            AS encoded_mismatched_snapshot_ids,
+        -- A transaction without lineage has no source to look evidence up for.
+        bool_and(coalesce(source_txn.digest_evidence_complete, FALSE)) AS digest_evidence_complete,
         max(source_txn.source_run_finished_at) AS source_run_finished_at
     FROM calendar_transactions AS source_txn
     GROUP BY
@@ -653,7 +718,10 @@ mature_daily AS (
             proof.finished_at,
             (transaction_daily.date + 1)::timestamp AT TIME ZONE transaction_daily.calendar_timezone
         ) AS label_maturity_time,
-        orders_scope.unsettled_during AS source_scope_unsettled_during
+        orders_scope.unsettled_during AS source_scope_unsettled_during,
+        transaction_daily.digest_evidence_complete,
+        string_to_array(transaction_daily.encoded_mismatched_snapshot_ids, ',')
+            AS digest_mismatched_snapshot_ids
     FROM transaction_daily
     LEFT JOIN LATERAL (
         SELECT array_agg(DISTINCT snapshot_id ORDER BY snapshot_id) AS source_snapshot_ids
@@ -677,7 +745,7 @@ SELECT calendar_timezone, tenant_id, store_id, business_date, window_start, wind
        daily_net_revenue, transaction_count, source_snapshot_ids, lineage_complete,
        source_run_complete, source_scope_settled, label_maturity_time, orders_ready_at,
        (CASE WHEN orders_ready_at IS NULL THEN 0.0 ELSE 1.0 END)::double precision AS data_quality_score,
-       source_scope_unsettled_during
+       source_scope_unsettled_during, digest_evidence_complete, digest_mismatched_snapshot_ids
 FROM ready_daily;
 
 COMMENT ON VIEW model_ready.forecast_store_days IS
@@ -834,7 +902,7 @@ CREATE OR REPLACE VIEW model_ready.forecast_training_view AS
 WITH mature_daily AS (
     SELECT tenant_id, store_id, business_date AS date, daily_net_revenue, source_snapshot_ids,
            lineage_complete, source_run_complete, source_scope_settled, label_maturity_time,
-           data_quality_score
+           data_quality_score, digest_evidence_complete, digest_mismatched_snapshot_ids
     FROM model_ready.forecast_store_days
     WHERE calendar_timezone = 'UTC'
 ),
@@ -859,20 +927,32 @@ causal_window AS (
         max(label_maturity_time) OVER prior_28_days AS prior_feature_maturity_time,
         -- Same comma-safe UUID encoding as forecast_store_days: a window
         -- aggregate cannot be DISTINCT, so the IDs are deduplicated below.
-        string_agg(array_to_string(source_snapshot_ids, ','), ',') OVER (
-            store_history RANGE BETWEEN '28 days' PRECEDING AND CURRENT ROW
-        ) AS encoded_window_snapshot_ids
+        string_agg(array_to_string(source_snapshot_ids, ','), ',') OVER label_and_prior_28_days
+            AS encoded_window_snapshot_ids,
+        string_agg(array_to_string(digest_mismatched_snapshot_ids, ','), ',')
+            OVER label_and_prior_28_days AS encoded_window_mismatched_ids,
+        bool_and(digest_evidence_complete) OVER label_and_prior_28_days
+            AS window_digest_evidence_complete
     FROM mature_daily AS daily
     WINDOW
         store_history AS (PARTITION BY tenant_id, store_id ORDER BY date),
         prior_28_days AS (
             store_history RANGE BETWEEN '28 days' PRECEDING AND '1 day' PRECEDING
+        ),
+        label_and_prior_28_days AS (
+            store_history RANGE BETWEEN '28 days' PRECEDING AND CURRENT ROW
         )
 ),
 point_in_time AS (
     SELECT
         causal_window.*,
-        lineage_window.source_snapshot_ids AS lineage_window_snapshot_ids
+        lineage_window.source_snapshot_ids AS lineage_window_snapshot_ids,
+        cardinality(lineage_window.source_snapshot_ids) AS window_snapshot_count,
+        -- Normally there is no mismatch, and then nothing is unpacked.
+        CASE WHEN encoded_window_mismatched_ids IS NULL THEN 0 ELSE (
+            SELECT count(DISTINCT snapshot_id)
+            FROM unnest(string_to_array(encoded_window_mismatched_ids, ',')) AS mismatched(snapshot_id)
+        ) END AS window_mismatched_snapshot_count
     FROM causal_window
     LEFT JOIN LATERAL (
         SELECT array_agg(DISTINCT snapshot_id ORDER BY snapshot_id)
@@ -883,7 +963,7 @@ point_in_time AS (
 )
 SELECT
     'forecast_training_view'::text AS view_name,
-    'forecast-training-view-v3'::text AS view_version,
+    'forecast-training-view-v4'::text AS view_version,
     concat(tenant_id::text, ':', store_id::text, ':', date::text) AS entity_id,
     tenant_id,
     store_id,
@@ -900,8 +980,13 @@ SELECT
     rolling_mean_28,
     lineage_window_snapshot_ids AS source_snapshot_ids,
     data_quality_score,
-    -- Source-run completeness is measured above; predictive confidence is not.
-    NULL::double precision AS confidence,
+    -- Reconciliation coverage of the label day and prior 28 days, not predictive
+    -- confidence: distinct source snapshots whose recorded digests agree, over
+    -- all of them. One snapshot without evidence leaves the row unmeasured.
+    CASE WHEN window_digest_evidence_complete AND window_snapshot_count > 0
+        THEN (window_snapshot_count - window_mismatched_snapshot_count)::double precision
+            / window_snapshot_count
+    END AS confidence,
     (
         lineage_complete
         AND source_run_complete
@@ -909,6 +994,7 @@ SELECT
         AND prior_day_count_28 = 28
         AND prior_complete_day_count_28 = 28
         AND source_scope_settled
+        AND window_mismatched_snapshot_count = 0
         AND revenue_lag_1 IS NOT NULL
         AND revenue_lag_7 IS NOT NULL
         AND rolling_mean_7 IS NOT NULL
@@ -924,6 +1010,7 @@ SELECT
         WHEN cardinality(lineage_window_snapshot_ids) = 0 THEN 'SOURCE_LINEAGE_MISSING'
         WHEN prior_complete_day_count_28 <> prior_day_count_28
             THEN 'PRIOR_SOURCE_NOT_COMPLETE'
+        WHEN window_mismatched_snapshot_count > 0 THEN 'SOURCE_DIGEST_MISMATCH'
         WHEN prior_day_count_28 <> 28 THEN 'INSUFFICIENT_28_DAY_HISTORY'
         WHEN revenue_lag_1 IS NULL OR revenue_lag_7 IS NULL
             THEN 'DAILY_HISTORY_GAP'
@@ -940,7 +1027,7 @@ SELECT
 FROM point_in_time;
 
 COMMENT ON VIEW model_ready.forecast_training_view IS
-    'v2: tenant/store daily revenue labels from core.transactions; all features use only prior dates.';
+    'v4: tenant/store daily revenue labels from core.transactions; all features use only prior dates. confidence is source reconciliation coverage, not predictive confidence.';
 
 CREATE OR REPLACE VIEW model_ready.candidate_site_view AS
 WITH authoritative_order_days AS (
@@ -2320,7 +2407,7 @@ INSERT INTO model_ready.view_contracts (
     (
         'model_ready.forecast_training_view',
         'forecast_training_view',
-        'forecast-training-view-v3',
+        'forecast-training-view-v4',
         ARRAY[
             'core.transactions',
             'core.stores',

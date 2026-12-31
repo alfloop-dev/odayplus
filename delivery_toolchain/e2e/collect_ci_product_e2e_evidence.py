@@ -53,7 +53,11 @@ def collect_evidence(root: Path, output: Path, *, expect_complete: bool = False)
         if not path.is_file() or path.is_symlink():
             omitted.append({"path": relative, "reason": "missing or non-regular output"})
             continue
-        raw = path.read_bytes()
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:  # the next run of this checkout deletes them first
+            omitted.append({"path": relative, "reason": f"output cannot be read: {exc.strerror}"})
+            continue
         try:
             payload = decode_strict_json_bytes(raw)
         except (ValueError, UnicodeError, RecursionError) as exc:
@@ -93,8 +97,13 @@ def collect_evidence(root: Path, output: Path, *, expect_complete: bool = False)
             for item in omitted
             if not item["reason"].startswith("malformed JSON:")
         )
+        # The archived copy, never the workspace again: another run may work there
+        # after the copy was made, and only these files are what CI keeps. Each of them
+        # names the source captured above, or it would have been omitted.
         if not omitted:
-            errors.extend(validate_receipt_packet(root, allow_worktree_evidence=True))
+            errors.extend(
+                validate_receipt_packet(root, require_completion=True, packet_dir=output)
+            )
     manifest = {
         "kind": "odayplus.ci-product-e2e-evidence",
         "collected_at": iso_now(),

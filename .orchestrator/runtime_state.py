@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import sys
 import tempfile
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
@@ -98,6 +101,8 @@ def default_state() -> dict[str, Any]:
             "lifecycle": "idle",
             "last_successful_loop_at": None,
             "last_loop_started_at": None,
+            "last_loop_seq": 0,
+            "last_finished_loop_seq": None,
             "last_loop_finished_at": None,
             "last_loop_duration_ms": None,
             "last_loop_error": None,
@@ -135,10 +140,40 @@ RETIRED_STATE_KEYS: frozenset[str] = frozenset(
 # Without it a merge cannot tell "I changed this" from "this changed since I
 # read it", nor "I dropped this run" from "someone else created it".
 READ_BASE_KEY = "_read_base"
+PUBLISH_HEARTBEAT_CLOCK_KEY = "_publish_heartbeat_clock"
+
+# What a running loop wants done when one item of a long stage is on disk; None outside a loop.
+# It lives here because the supervisor runs as ``__main__`` while ``worker_lifecycle`` calls the
+# copy imported as ``supervisor``: a variable of that module would be two.
+LOOP_PROGRESS: ContextVar[Callable[[], None] | None] = ContextVar(
+    "loop_progress", default=None
+)
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 
 
-def _remember_read_base(state: dict[str, Any], evidence: set[str]) -> None:
+def _record_digest(record: Any) -> str:
+    return hashlib.sha256(json.dumps(record, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _read_record_digests(state: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """What each worker run and queue record was when read, to tell later whether this writer changed it."""
+    workers = state.get("workers") if isinstance(state.get("workers"), dict) else {}
+    events = (state.get("queue") or {}).get("events") if isinstance(state.get("queue"), dict) else {}
+    return {
+        "workers": {str(k): _record_digest(v) for k, v in workers.items() if isinstance(v, dict)},
+        "queue_events": {
+            str(k): _record_digest(v) for k, v in (events if isinstance(events, dict) else {}).items()
+            if isinstance(v, dict)
+        },
+    }
+
+
+def _remember_read_base(
+    state: dict[str, Any], evidence: set[str], record_digests: dict[str, dict[str, str]] | None = None,
+) -> None:
     state[READ_BASE_KEY] = {
+        **(record_digests if record_digests is not None else _read_record_digests(state)),
+        "supervisor": deepcopy(state["supervisor"]),
         "handoff_blocks": deepcopy(state["worker_worktrees"]["handoff_blocks"]),
         # The runs that had no final outcome yet when they were read.
         "open_workers": [
@@ -152,6 +187,15 @@ def _remember_read_base(state: dict[str, Any], evidence: set[str]) -> None:
 
 def _nonnegative_cursor_revision(value: Any) -> int:
     if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def normalize_loop_seq(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
         return 0
     try:
         return max(0, int(value))
@@ -174,7 +218,13 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     # times over 23h without a single alarm (2026-08-07 -> 2026-08-08).
     # Retiring a key is now a deliberate edit to RETIRED_STATE_KEYS, not the
     # default outcome of forgetting one.
-    state.update({k: v for k, v in raw.items() if k not in RETIRED_STATE_KEYS and k != READ_BASE_KEY})
+    state.update(
+        {
+            k: v
+            for k, v in raw.items()
+            if k not in RETIRED_STATE_KEYS and k not in (READ_BASE_KEY, PUBLISH_HEARTBEAT_CLOCK_KEY)
+        }
+    )
     state.setdefault("tasks", {})
     recent_terminal_tasks = state.get("recent_terminal_tasks")
     state["recent_terminal_tasks"] = recent_terminal_tasks if isinstance(recent_terminal_tasks, list) else []
@@ -264,6 +314,11 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     state["supervisor"].setdefault("lifecycle", "idle")
     state["supervisor"].setdefault("last_successful_loop_at", None)
     state["supervisor"].setdefault("last_loop_started_at", None)
+    state["supervisor"]["last_loop_seq"] = normalize_loop_seq(
+        state["supervisor"].get("last_loop_seq", 0)
+    )
+    # None: recorded by a version that does not number its loops.
+    state["supervisor"].setdefault("last_finished_loop_seq", None)
     state["supervisor"].setdefault("last_loop_finished_at", None)
     state["supervisor"].setdefault("last_loop_duration_ms", None)
     state["supervisor"].setdefault("last_loop_error", None)
@@ -776,6 +831,8 @@ def prune_worker_records(
 
 def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     state = migrate_state(load_json(config_path(config, "state_file"), default=default_state()))
+    # As read from disk: what loading derives below is a change of this writer's own.
+    record_digests = _read_record_digests(state)
     queued_events = load_jsonl(config_path(config, "event_queue"))
     _rebuild_queue_records(state, queued_events)
 
@@ -783,7 +840,7 @@ def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     evidence = _current_handoff_evidence(config, state, pending_approval_runs)
     prune_orphaned_active_workers(state, pending_approval_runs=pending_approval_runs, evidence=evidence)
     prune_worker_records(state, evidence=evidence)
-    _remember_read_base(state, evidence)
+    _remember_read_base(state, evidence, record_digests)
     return state
 
 
@@ -1353,12 +1410,100 @@ def _merge_handoff_blocks(
 SAFE_MODE_FIELDS = ("safe_mode_until", "safe_mode_reason", "safe_mode_started_at", "safe_mode_start_id")
 
 
+def current_boot_id() -> str | None:
+    """What the kernel calls the time since the host booted, or None: a start in clock ticks names a process only in it."""
+    try:
+        return BOOT_ID_PATH.read_text(encoding="ascii").strip() or None
+    except (OSError, ValueError):
+        return None
+
+
+def supervisor_process_record(pid: int, started: int | None) -> dict[str, Any]:
+    """What a supervisor records of itself: the process ``pid`` of this boot that began at ``started``."""
+    return {"pid": pid, "process": {"pid": pid, "started": started, "boot_id": current_boot_id()}}
+
+
+def supervisor_process(supervisor_state: dict[str, Any]) -> tuple[Any, Any, Any]:
+    """The pid of the process that recorded ``supervisor_state``, when it started and in which boot: together its name.
+
+    The start is ``common.process_started``. It and the boot are None if they
+    were not recorded, and count only beside their own pid: an older version
+    leaves those of its predecessor.
+    """
+    pid, process = supervisor_state.get("pid"), supervisor_state.get("process")
+    named = process if isinstance(process, dict) and process.get("pid") == pid else {}
+    return pid, named.get("started"), named.get("boot_id")
+
+
+def is_supervisor_record_of(recorded: dict[str, Any], writer: dict[str, Any]) -> bool:
+    """Whether ``recorded`` is from the process that ``writer`` names, as far as it says from which."""
+    pid, started, boot_id = supervisor_process(recorded)
+    writer_pid, writer_started, writer_boot_id = supervisor_process(writer)
+    return (
+        pid == writer_pid
+        and started in (None, writer_started)
+        and (boot_id == writer_boot_id or None in (boot_id, writer_boot_id))
+    )
+
+
+def is_proven_supervisor_record_of(recorded: dict[str, Any], writer: dict[str, Any]) -> bool:
+    """Whether ``recorded`` says in full that it is from the process that ``writer`` names."""
+    process = supervisor_process(recorded)
+    return None not in process and process == supervisor_process(writer)
+
+
+def loop_position(supervisor_state: dict[str, Any]) -> tuple[int, int]:
+    """How far a supervisor process has got: the loop it started last and the one it finished last."""
+    return (
+        normalize_loop_seq(supervisor_state.get("last_loop_seq")),
+        normalize_loop_seq(supervisor_state.get("last_finished_loop_seq")),
+    )
+
+
+def _merge_supervisor_state(
+    base_sup: dict[str, Any] | None,
+    disk_sup: dict[str, Any],
+    mem_sup: dict[str, Any],
+) -> dict[str, Any]:
+    """The supervisor record after a save: only the process that recorded it may change it, and only forward.
+
+    Neither the owner nor the order of two records is told from the wall clock,
+    which has whole seconds and can be set back.
+    """
+    if isinstance(base_sup, dict) and mem_sup == base_sup:
+        # Auxiliary writers (watcher, --clear-provider-pause) did not touch supervisor.
+        return deepcopy(disk_sup)
+    if disk_sup.get("pid") is None:
+        return deepcopy(mem_sup)
+    if not is_supervisor_record_of(disk_sup, mem_sup):
+        return deepcopy(disk_sup)
+    if mem_sup.get("lifecycle") != "stopping" and (
+        disk_sup.get("lifecycle") == "stopping" or loop_position(disk_sup) > loop_position(mem_sup)
+    ):
+        return deepcopy(disk_sup)
+    merged_sup = deepcopy(mem_sup)
+    disk_hb, mem_hb = _proven_time(disk_sup.get("last_heartbeat_at")), _proven_time(mem_sup.get("last_heartbeat_at"))
+    if disk_hb is not None and (mem_hb is None or disk_hb > mem_hb):
+        merged_sup["last_heartbeat_at"] = disk_sup["last_heartbeat_at"]
+    return merged_sup
+
+
 def merge_runtime_states(
-    disk_state: dict[str, Any], in_mem_state: dict[str, Any], *, enters_safe_mode: bool = False,
+    disk_state: dict[str, Any],
+    in_mem_state: dict[str, Any],
+    *,
+    enters_safe_mode: bool = False,
+    takes_over: bool = False,
 ) -> dict[str, Any]:
     if not isinstance(disk_state, dict):
         return migrate_state(in_mem_state)
     disk_state = migrate_state(disk_state)
+    if enters_safe_mode:
+        # The watchdog owns these fields and nothing else. What its snapshot says
+        # of all the rest was read before it judged, and may be out of date.
+        decided = in_mem_state["watchdog"]
+        disk_state["watchdog"].update({name: decided.get(name) for name in (*SAFE_MODE_FIELDS, "last_decision")})
+        return disk_state
     merged = migrate_state(in_mem_state)
 
     # The singleton loop owns the round-robin cursor. A monotonic revision,
@@ -1383,19 +1528,26 @@ def merge_runtime_states(
     # Only the watchdog enters safe mode or takes it back. Everyone else saves
     # what they read earlier, which may be neither: a safe mode withdrawn since
     # would return, and one entered since would be lost.
-    if not enters_safe_mode:
-        merged["watchdog"].update({name: disk_state["watchdog"].get(name) for name in SAFE_MODE_FIELDS})
+    merged["watchdog"].update({name: disk_state["watchdog"].get(name) for name in SAFE_MODE_FIELDS})
 
     read_base = in_mem_state.get(READ_BASE_KEY) or {}
+    # Who has just taken the singleton lock replaces the record of its predecessor.
+    if not takes_over:
+        raw_base_sup = read_base.get("supervisor")
+        base_sup = migrate_state({"supervisor": raw_base_sup})["supervisor"] if isinstance(raw_base_sup, dict) else None
+        merged["supervisor"] = _merge_supervisor_state(base_sup, disk_state["supervisor"], merged["supervisor"])
     mem_blocks = merged["worker_worktrees"]["handoff_blocks"]
     merged["worker_worktrees"]["handoff_blocks"] = _merge_handoff_blocks(
-        # The watchdog saves an unmarked snapshot and never touches a block.
-        mem_blocks if enters_safe_mode else read_base.get("handoff_blocks") or {},
+        read_base.get("handoff_blocks") or {},
         disk_state["worker_worktrees"]["handoff_blocks"],
         mem_blocks,
     )
 
     read_as_open = set(read_base.get("open_workers") or ())
+    # A record this writer left as it read it says nothing against what was
+    # written since: the record on disk stands, whole.
+    read_workers = read_base.get("workers") if isinstance(read_base.get("workers"), dict) else {}
+    read_events = read_base.get("queue_events") if isinstance(read_base.get("queue_events"), dict) else {}
     disk_workers = disk_state.get("workers", {})
     if isinstance(disk_workers, dict):
         in_mem_workers = merged.setdefault("workers", {})
@@ -1417,6 +1569,8 @@ def merge_runtime_states(
                     # A wrapper can be reaped before its child exits, though, and
                     # until then the run still occupies its slot.
                     in_mem_workers[run_id]["status"] = "superseded"
+            elif read_workers.get(run_id) == _record_digest(in_mem_workers[run_id]):
+                in_mem_workers[run_id] = deepcopy(disk_worker)
             else:
                 in_mem_workers[run_id] = _merge_worker_record(
                     disk_worker,
@@ -1430,7 +1584,7 @@ def merge_runtime_states(
         for evt_id, disk_evt in disk_events.items():
             if not isinstance(disk_evt, dict):
                 continue
-            if evt_id not in mem_events:
+            if evt_id not in mem_events or read_events.get(evt_id) == _record_digest(mem_events[evt_id]):
                 mem_events[evt_id] = deepcopy(disk_evt)
             else:
                 mem_events[evt_id] = _merge_queue_record(
@@ -1455,6 +1609,8 @@ def merge_runtime_states(
             (merged.get("provider_guardrails") or {}).get("cleared_pauses"),
         )
 
+    if "supervisor" in merged:
+        in_mem_state["supervisor"] = merged["supervisor"]
     if "workers" in merged:
         in_mem_state["workers"] = merged["workers"]
     if "queue" in merged:
@@ -1480,12 +1636,57 @@ def runtime_state_transaction_lock(state_path: Path):
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
-def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_safe_mode: bool = False) -> None:
+def _replace_file(path: Path, text: str) -> None:
+    """Put ``text`` in place of ``path`` at once, or leave ``path`` as it is and nothing beside it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+        handle.close()
+        os.replace(handle.name, path)
+    except BaseException:
+        # Whatever goes wrong here as well must not take the place of the failure itself.
+        with suppress(OSError):
+            handle.close()
+        with suppress(OSError):
+            os.unlink(handle.name)
+        raise
+
+
+def write_runtime_state(path: Path, state: dict[str, Any]) -> None:
+    """Write the whole runtime state, for a caller that holds its transaction lock."""
+    _replace_file(path, json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+
+
+def save_runtime_state(
+    config: dict[str, Any], state: dict[str, Any], *, enters_safe_mode: bool = False, takes_over: bool = False,
+    refusal: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Merge ``state`` into the state on disk, under its lock.
+
+    ``takes_over`` is for the supervisor that has just taken the singleton lock.
+    ``refusal`` is asked once the lock is held, when no other writer can change
+    the file any more. If it names a reason, nothing is written and that is returned.
+    """
     path = config_path(config, "state_file")
+    publish_spec = state.pop(PUBLISH_HEARTBEAT_CLOCK_KEY, None)
+    publish_clock = publish_spec.get("clock") if isinstance(publish_spec, dict) else publish_spec
+    publish_receipt = publish_spec.get("receipt") if isinstance(publish_spec, dict) else None
+    intended_sup = state.get("supervisor") if isinstance(state.get("supervisor"), dict) else {}
+    intended_pid = intended_sup.get("pid")
+    intended_lifecycle = intended_sup.get("lifecycle")
+    intended_loop_started_at = intended_sup.get("last_loop_started_at")
+    intended_loop_seq = normalize_loop_seq(intended_sup.get("last_loop_seq", 0))
     with runtime_state_transaction_lock(path):
+        if refusal is not None and (refused := refusal()) is not None:
+            return refused
         disk_state = load_json(path, default={})
         if disk_state and isinstance(disk_state, dict):
-            merged = merge_runtime_states(disk_state, state, enters_safe_mode=enters_safe_mode)
+            merged = merge_runtime_states(
+                disk_state, state, enters_safe_mode=enters_safe_mode, takes_over=takes_over
+            )
         else:
             merged = migrate_state(state)
 
@@ -1503,7 +1704,8 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
             queued_events = None
         pending_approval_runs = _pending_approval_run_ids(config)
         evidence = _current_handoff_evidence(config, merged, pending_approval_runs)
-        if queued_events is not None:
+        # Entering safe mode leaves the workers and the queue as they are on disk.
+        if queued_events is not None and not enters_safe_mode:
             _rebuild_queue_records(merged, queued_events)
             # Re-apply the same authoritative-anchor pruning after the locked
             # union.  Otherwise a stale record present only on disk can be
@@ -1512,20 +1714,46 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
                 merged, pending_approval_runs=pending_approval_runs, evidence=evidence
             )
 
-        compact_worker_history(
-            merged,
-            int(config.get("supervisor", {}).get("max_worker_history", 200)),
-            evidence=evidence,
-        )
+        if not enters_safe_mode:
+            compact_worker_history(
+                merged,
+                int(config.get("supervisor", {}).get("max_worker_history", 200)),
+                evidence=evidence,
+            )
 
         persisted = migrate_state(merged)
-        write_json(path, persisted)
+        published_heartbeat: str | None = None
+        if callable(publish_clock) and not enters_safe_mode:
+            persisted_sup = persisted.get("supervisor")
+            if (
+                isinstance(persisted_sup, dict)
+                and intended_pid == os.getpid()
+                and is_supervisor_record_of(persisted_sup, intended_sup)
+                and persisted_sup.get("lifecycle") == intended_lifecycle
+                and persisted_sup.get("last_loop_started_at") == intended_loop_started_at
+                and normalize_loop_seq(persisted_sup.get("last_loop_seq", 0)) == intended_loop_seq
+            ):
+                published_at = str(publish_clock())
+                persisted_sup["last_heartbeat_at"] = published_at
+                published_heartbeat = published_at
+        write_runtime_state(path, persisted)
+        if published_heartbeat is not None and isinstance(publish_receipt, dict):
+            publish_receipt["published"] = True
+            publish_receipt["written_at"] = published_heartbeat
+            publish_receipt["visible_at"] = published_heartbeat
+            visible_at = str(publish_clock())
+            published_dt = _proven_time(published_heartbeat)
+            visible_dt = _proven_time(visible_at)
+            if published_dt is not None and (visible_dt is None or published_dt > visible_dt):
+                visible_at = published_heartbeat
+            publish_receipt["visible_at"] = visible_at
 
     # Keep the caller's live view aligned with concurrent data incorporated
     # under the transaction lock.
     state.clear()
     state.update(deepcopy(persisted))
     _remember_read_base(state, evidence)
+    return None
 
 
 def load_event_queue(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1601,16 +1829,7 @@ def replace_event_queue(
             and str(event.get("event_id") or "") not in retained_ids
         ]
         payload = [*retained_events, *concurrent_events]
-        path.parent.mkdir(parents=True, exist_ok=True)
-        serialized = "".join(f"{json.dumps(event, ensure_ascii=False)}\n" for event in payload)
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=path.parent, delete=False
-        ) as handle:
-            handle.write(serialized)
-            handle.flush()
-            os.fsync(handle.fileno())
-            temp_path = Path(handle.name)
-        os.replace(temp_path, path)
+        _replace_file(path, "".join(f"{json.dumps(event, ensure_ascii=False)}\n" for event in payload))
 
 
 def queue_event_record(state: dict[str, Any], event_id: str) -> dict[str, Any]:

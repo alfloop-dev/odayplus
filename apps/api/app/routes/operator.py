@@ -864,23 +864,6 @@ def create_operator_router(
                 )
             return repository
 
-        def require_model_runtime() -> Any:
-            if model_runtime is None:
-                from fastapi import HTTPException, status
-
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail={
-                        "code": "SITESCORE_RUNTIME_UNAVAILABLE",
-                        "dependency": "model_runtime",
-                        "message": (
-                            "live Operator SiteScore requires the canonical "
-                            "MLflow production runtime"
-                        ),
-                    },
-                )
-            return model_runtime
-
         listing_state_repository = DurableOperatorDomainStateRepository(
             document_store,
             "network-listings",
@@ -1000,7 +983,7 @@ def create_operator_router(
                         "sitescore_repository",
                         tenant_id,
                     ),
-                    model_runtime=require_model_runtime(),
+                    model_runtime=model_runtime,
                     current_model_admission=getattr(
                         getattr(score_execution_service, "repository", None), "model_admission", None,
                     ),

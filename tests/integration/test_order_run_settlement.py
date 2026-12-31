@@ -43,6 +43,8 @@ from apps.data_platform.mapping import SourceContractError, project_transaction
 from apps.data_platform.pipeline import DataPlaneRunner
 from apps.data_platform.source import MongoSource
 from apps.data_platform.store import PsycopgCanonicalStore, _PostgresLookup
+from models.model_ready.contracts import MODEL_SPECS
+from models.model_ready.storage import PostgresModelReadySource
 from product_ops.data_platform import backfill
 from product_ops.modeling.install_views import ModelReadyViewInstaller
 
@@ -688,6 +690,192 @@ def test_a_settlement_ends_when_the_run_or_its_proof_changes(plane: Plane) -> No
             "reread_snapshot_ids[2:] || NULL::uuid WHERE run_id = %s", run,
         )
     assert plane.unsettled() == set()
+
+
+def _measured(connection: Any) -> dict[int, tuple[Any, ...]]:
+    """Day offset -> (snapshots read, confidence, eligible, reason)."""
+    return {
+        (day - FIRST_DAY).days: tuple(rest)
+        for day, *rest in connection.execute(
+            "SELECT date, cardinality(source_snapshot_ids), confidence, is_training_eligible, "
+            "exclusion_reason FROM model_ready.forecast_training_view ORDER BY date"
+        ).fetchall()
+    }
+
+
+def _daily_run(connection: Any, offset: int) -> str:
+    [(run_id,)] = connection.execute(
+        "SELECT run_id::text FROM data_plane.ingestion_runs WHERE window_start = %s AND window_end = %s",
+        (_at(offset), _at(offset + 1)),
+    ).fetchall()
+    return run_id
+
+
+ELIGIBLE = range(28, DAYS)
+MISMATCH = "SOURCE_DIGEST_MISMATCH"
+
+
+def test_forecast_confidence_is_measured_from_the_digests_the_pipeline_recorded(plane: Plane) -> None:
+    for offset in range(DAYS):
+        plane.order(offset)
+        plane.order(offset, suffix="-b")
+    assert plane.cli(0, DAYS, days=1) == 0
+    spec = MODEL_SPECS["forecastops"]
+    clean = {offset: (58, 1.0, True, None) for offset in ELIGIBLE}
+    with plane.connect() as connection:
+        source = PostgresModelReadySource(_Client(connection))
+
+        def eligible_rows() -> dict[int, tuple[Any, ...]]:
+            rows = _measured(connection)
+            return {offset: rows[offset] for offset in ELIGIBLE}
+
+        assert eligible_rows() == clean
+        inventory = source.inventory(spec)
+        assert inventory.ready and inventory.blocked_reason is None
+        assert inventory.quality_measured_row_count == inventory.labeled_row_count == len(ELIGIBLE)
+
+        set_run = "UPDATE data_plane.ingestion_runs SET {} WHERE run_id = %s"
+        set_lineage = "UPDATE data_plane.canonical_lineage SET {} WHERE run_id = %s AND source_id LIKE '%%-b'"
+        # Run 2 is read by target days up to 30: exactly the 28 days before them.
+        unknown = {**clean, **{offset: (58, None, True, None) for offset in (28, 29, 30)}}
+        refuted = {**clean, **{offset: (58, 56 / 58, False, MISMATCH) for offset in (28, 29, 30)}}
+        for change, expected in (
+            # Any one absent digest is unknown, even beside two that disagree.
+            (set_run.format("source_checksum = NULL"), unknown),
+            (set_run.format("raw_checksum = NULL"), unknown),
+            (set_run.format("canonical_checksum = NULL"), unknown),
+            (set_run.format("canonical_checksum = ''"), unknown),
+            (set_run.format("raw_checksum = repeat('f', 64), canonical_checksum = NULL"), unknown),
+            (set_lineage.format("content_sha256 = ''"), unknown),
+            (set_run.format("source_checksum = repeat('f', 64)"), refuted),
+            (set_run.format("raw_checksum = repeat('f', 64)"), refuted),
+            (set_run.format("canonical_checksum = repeat('f', 64)"), refuted),
+            # Three equal digests which the run's own complete lineage refutes.
+            (set_run.format(
+                "source_checksum = repeat('f', 64), raw_checksum = repeat('f', 64), "
+                "canonical_checksum = repeat('f', 64)"), refuted),
+            (set_lineage.format("content_sha256 = repeat('f', 64)"), refuted),
+        ):
+            with connection.transaction(force_rollback=True):
+                connection.execute(change, (_daily_run(connection, 2),))
+                assert eligible_rows() == expected, change
+
+        # Nothing measured: loadable, never ready, and no other signal stands in.
+        with connection.transaction(force_rollback=True):
+            connection.execute("UPDATE data_plane.ingestion_runs SET raw_checksum = NULL")
+            unmeasured = source.inventory(spec)
+            assert unmeasured.loadable and not unmeasured.ready
+            assert unmeasured.quality_measured_row_count == 0
+            assert unmeasured.blocked_reason == "MODEL_READY_QUALITY_UNMEASURED"
+        # A transaction without lineage has no source to match at all.
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "DELETE FROM data_plane.canonical_lineage WHERE run_id = %s AND source_id LIKE '%%-b'",
+                (_daily_run(connection, 2),),
+            )
+            assert eligible_rows()[30] == (57, None, False, "PRIOR_SOURCE_NOT_COMPLETE")
+        # Every source refuted is a measured zero, not an unknown.
+        with connection.transaction(force_rollback=True):
+            connection.execute("UPDATE data_plane.ingestion_runs SET raw_checksum = repeat('f', 64)")
+            assert eligible_rows() == {offset: (58, 0.0, False, MISMATCH) for offset in ELIGIBLE}
+
+
+def test_forecast_confidence_of_a_snapshot_reread_by_another_day(plane: Plane) -> None:
+    """Lineage keeps the first reader, so the second run's members cannot be restored."""
+    for offset in range(DAYS):
+        plane.order(offset)
+    # Created on day 5 and updated on day 8: both daily windows select it, unchanged.
+    plane.orders.documents["order-005"]["updatedAt"] = _at(8, 3)
+    assert plane.cli(0, DAYS, days=1) == 0
+    with plane.connect() as connection:
+        first, second = _daily_run(connection, 5), _daily_run(connection, 8)
+        assert connection.execute(
+            "SELECT run.processed_count, count(*) FROM data_plane.ingestion_runs AS run "
+            "JOIN data_plane.canonical_lineage AS lineage USING (run_id) "
+            "WHERE run_id = %s GROUP BY 1", (second,),
+        ).fetchone() == (2, 1)
+        # One snapshot read twice counts once, and incomplete members refute nothing.
+        assert _measured(connection)[30] == (29, 1.0, True, None)
+        tamper = "UPDATE data_plane.canonical_lineage SET content_sha256 = repeat('f', 64) WHERE run_id = %s"
+        with connection.transaction(force_rollback=True):
+            connection.execute(tamper, (first,))
+            assert _measured(connection)[30] == (29, 28 / 29, False, MISMATCH)
+        # The documented limit: a change in the second run's own record is not
+        # recomputable. Its three recorded digests are still compared.
+        with connection.transaction(force_rollback=True):
+            connection.execute(tamper, (second,))
+            assert _measured(connection)[30] == (29, 1.0, True, None)
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "UPDATE data_plane.ingestion_runs SET raw_checksum = repeat('f', 64) WHERE run_id = %s",
+                (second,),
+            )
+            assert _measured(connection)[30] == (29, 28 / 29, False, MISMATCH)
+
+
+def test_forecast_confidence_of_an_approved_run_uses_its_eof_digests(plane: Plane) -> None:
+    for offset in range(DAYS):
+        plane.order(offset)
+    failed = plane.historical_run(_window(0, 10), days_ago=9, limit=4, **FAILED)
+    assert plane.cli(0, DAYS, days=1) == 0
+    # Unapproved: its four records have neither digests of their own nor a proof.
+    with plane.connect() as connection:
+        assert _measured(connection)[28] == (29, None, False, "PRIOR_SOURCE_NOT_COMPLETE")
+        # Day 32 reads none of those records, only days its window leaves unproven.
+        assert _measured(connection)[32] == (29, 1.0, False, "PRIOR_SOURCE_NOT_COMPLETE")
+    assert plane.settle(failed, 0, 10) == 0
+    with plane.connect() as connection:
+        assert connection.execute(
+            "SELECT source_checksum, raw_checksum, canonical_checksum "
+            "FROM data_plane.ingestion_runs WHERE run_id = %s", (failed,),
+        ).fetchone() == (None, None, None)
+        measured = _measured(connection)
+        assert {measured[offset] for offset in ELIGIBLE} == {(29, 1.0, True, None)}
+        change = (
+            "UPDATE data_plane.ingestion_runs SET raw_checksum = {} WHERE run_id = "
+            "(SELECT completion_run_id FROM model_ready.order_run_settlement_approvals)"
+        )
+        with connection.transaction(force_rollback=True):
+            connection.execute(change.format("NULL"))
+            assert _measured(connection)[28] == (29, None, True, None)
+            assert _measured(connection)[32] == (29, 1.0, True, None)
+        with connection.transaction(force_rollback=True):
+            connection.execute(change.format("repeat('f', 64)"))
+            assert _measured(connection)[28] == (29, 25 / 29, False, MISMATCH)
+            assert _measured(connection)[32] == (29, 1.0, True, None)
+
+
+def test_forecast_confidence_never_admits_quarantined_partial_or_empty_reads(plane: Plane) -> None:
+    for offset in range(DAYS + 1):
+        if offset != 3:  # Day 3's run reads nothing.
+            plane.order(offset)
+    plane.order(5, suffix="-bad")
+    plane.orders.documents["order-005-bad"]["place"] = "SIMULATED-unknown-place"
+    plane.order(DAYS, suffix="-b")
+    assert plane.cli(0, DAYS, days=1) == 0
+    with plane.connect() as connection:
+        empty, dirty = (
+            connection.execute(
+                "SELECT status, processed_count, quarantined_count, source_checksum = raw_checksum, "
+                "raw_checksum = canonical_checksum FROM data_plane.ingestion_runs WHERE run_id = %s",
+                (_daily_run(connection, offset),),
+            ).fetchone()
+            for offset in (3, 5)
+        )
+        assert empty == ("SUCCEEDED", 0, 0, True, True)
+        assert dirty == ("SUCCEEDED", 2, 1, True, False)
+        measured = _measured(connection)
+        # An empty batch agrees with itself but is no day of history.
+        assert 3 not in measured
+        assert measured[4] == (4, 1.0, False, "INSUFFICIENT_28_DAY_HISTORY")
+        # The quarantined day: canonical content is not what the source held.
+        assert measured[5][1:] == (4 / 5, False, "SOURCE_RUN_NOT_COMPLETE")
+        assert measured[30][1:3] == (27 / 28, False)
+        assert not any(row[2] for row in measured.values())
+    # An unfinished page agrees with its own digests, yet proves no whole day.
+    plane.historical_run(_window(DAYS, DAYS + 1), days_ago=0, limit=1)
+    with plane.connect() as connection:
+        assert _measured(connection)[DAYS] == (29, 1.0, False, "SOURCE_RUN_NOT_COMPLETE")
 
 
 def test_settlement_options_are_checked_before_any_read(plane: Plane, capsys) -> None:

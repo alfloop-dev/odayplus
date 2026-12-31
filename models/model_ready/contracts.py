@@ -170,8 +170,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         model_name=PRODUCTION_MODEL_CONTRACTS["forecastops"].model_name or "",
         relation="model_ready.forecast_training_view",
         # Installed SQL contract, versioned apart from the model feature schema:
-        # v3 reports unmeasured confidence as NULL; the features did not change.
-        expected_view_version="forecast-training-view-v3",
+        # v4 measures confidence as source reconciliation coverage and keeps NULL
+        # for missing digests; the features did not change.
+        expected_view_version="forecast-training-view-v4",
         kind=ModelKind.REGRESSION,
         algorithm="lightgbm_regressor",
         label_name=FORECASTOPS_LABEL_NAME,
