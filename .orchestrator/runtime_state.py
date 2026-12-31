@@ -1662,10 +1662,13 @@ def write_runtime_state(path: Path, state: dict[str, Any]) -> None:
 
 def save_runtime_state(
     config: dict[str, Any], state: dict[str, Any], *, enters_safe_mode: bool = False, takes_over: bool = False,
-) -> None:
+    refusal: Callable[[], str | None] | None = None,
+) -> str | None:
     """Merge ``state`` into the state on disk, under its lock.
 
     ``takes_over`` is for the supervisor that has just taken the singleton lock.
+    ``refusal`` is asked once the lock is held, when no other writer can change
+    the file any more. If it names a reason, nothing is written and that is returned.
     """
     path = config_path(config, "state_file")
     publish_spec = state.pop(PUBLISH_HEARTBEAT_CLOCK_KEY, None)
@@ -1677,6 +1680,8 @@ def save_runtime_state(
     intended_loop_started_at = intended_sup.get("last_loop_started_at")
     intended_loop_seq = normalize_loop_seq(intended_sup.get("last_loop_seq", 0))
     with runtime_state_transaction_lock(path):
+        if refusal is not None and (refused := refusal()) is not None:
+            return refused
         disk_state = load_json(path, default={})
         if disk_state and isinstance(disk_state, dict):
             merged = merge_runtime_states(
@@ -1748,6 +1753,7 @@ def save_runtime_state(
     state.clear()
     state.update(deepcopy(persisted))
     _remember_read_base(state, evidence)
+    return None
 
 
 def load_event_queue(config: dict[str, Any]) -> list[dict[str, Any]]:

@@ -1,8 +1,10 @@
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
@@ -12,12 +14,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import approval_queue
 import common
 import runtime_state
 import supervisor as sv
 import supervisor_watchdog
 import watch_events
 from adapters.base import DeliveryResult
+from test_supervisor_watchdog import wait_until_awaited
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "scripts" / "orchestrator"))
 import rollout_supervisor_runtime as rollout  # noqa: E402
@@ -2572,30 +2576,41 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                     runtime_state.save_runtime_state(self.config, late)
                     self.assertEqual(json.loads(self.state_path.read_text())["supervisor"], done)
 
-    def _probe(self, seconds, *, stale_after, idle):
-        """What the watchdog and a rollout that waits for this supervisor each decide by the state on disk."""
+    def _watchdog_at(self, stack, seconds, *, stale_after, idle, stopped=None):
+        """Until ``stack`` ends a watchdog runs at ``seconds``, and what it stops goes to ``stopped``. Returns its settings."""
         self.config["watchdog"] = {
             "state_file": str(self.tmp_dir / "watchdog-state.json"), "metrics_file": str(self.tmp_dir / "metrics.jsonl"),
             "heartbeat_stale_seconds": stale_after, "backoff_schedule_seconds": [0], "max_restarts_per_window": 99,
             "max_restarts_per_hour": 99,
         }
-        before = json.loads(self.state_path.read_text())
         now = SimpleNamespace(now=lambda _zone: datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=seconds))
         settings = supervisor_watchdog.watchdog_settings(self.config)
         resource = {"disk_free_gb": 10.0, "disk_used_percent": 50.0, "memory_available_mb": 4096, "load_1m": 1.0,
                     "active_worker_count": 0, "state_parent_writable": True}
+
+        def stop(*_args):
+            if stopped is not None:
+                stopped.append(seconds)
+            return {}, True
+
+        for target, name, value in (
+            (supervisor_watchdog, "datetime", now), (rollout, "datetime", now),
+            (supervisor_watchdog, "lock_holder", lambda _config: None),
+            (supervisor_watchdog, "supervisor_lock_held", lambda _config: True),
+            (supervisor_watchdog, "observe_loop_progress", lambda *_args: idle),
+            (supervisor_watchdog, "resource_snapshot", lambda *_args: resource),
+            (supervisor_watchdog, "stop_live_supervisor", stop),
+            (supervisor_watchdog, "start_supervisor", lambda *_args: (4242, None)),
+        ):
+            stack.enter_context(patch.object(target, name, value))
+        return settings
+
+    def _probe(self, seconds, *, stale_after, idle):
+        """What the watchdog and a rollout that waits for this supervisor each decide by the state on disk."""
+        before = json.loads(self.state_path.read_text())
         with ExitStack() as stack:
-            for target, name, value in (
-                (supervisor_watchdog, "datetime", now), (rollout, "datetime", now),
-                (supervisor_watchdog, "lock_holder", lambda _config: None),
-                (supervisor_watchdog, "supervisor_lock_held", lambda _config: True),
-                (supervisor_watchdog, "observe_loop_progress", lambda *_args: idle),
-                (supervisor_watchdog, "resource_snapshot", lambda *_args: resource),
-                (supervisor_watchdog, "stop_live_supervisor", lambda *_args: ({}, True)),
-                (supervisor_watchdog, "start_supervisor", lambda *_args: (4242, None)),
-                (rollout.common, "iter_supervisor_pids", lambda _runtime: [self.pid]),
-            ):
-                stack.enter_context(patch.object(target, name, value))
+            settings = self._watchdog_at(stack, seconds, stale_after=stale_after, idle=idle)
+            stack.enter_context(patch.object(rollout.common, "iter_supervisor_pids", lambda _runtime: [self.pid]))
             serving = rollout.loaded_runtime_failure(
                 SimpleNamespace(config=self.config, settings=settings), self.tmp_dir,
                 PROVENANCE["code_sha"], PROVENANCE["config_digest"], self.pid,
@@ -2725,13 +2740,14 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             yield
 
     def _run_stages(self, stages, *, probes=(), watch=False, planning=False, launches=None, wakes=None, module=sv,
-                    fail_at=(), fail_step="replace", booting=False, logged_lines=None):
+                    fail_at=(), fail_step="replace", booting=False, logged_lines=None, dead=None, each=lambda: None):
         """Run bootstrap and one loop whose ``stages`` (name, second it ends at) take all the time.
 
         ``launches`` (second it ends at, whether a worker starts) are events for the real queue.
         ``wakes`` (second it ends at, "queued" or why not) are cards for the real ready dispatcher. The
         optional heartbeat writes fail at the seconds in ``fail_at``, at ``fail_step`` of the atomic write.
-        ``module`` runs the loop, which is the first one of its process if it is ``booting``.
+        ``module`` runs the loop, which is the first one of its process if it is ``booting``: then it settles the
+        workers in ``dead`` (record, second it is looked at until). ``each`` is called as a stage begins.
         Returns the age of the heartbeat on disk as each stage begins, the state on disk
         at each second of ``probes``, and the state the loop leaves.
         """
@@ -2741,6 +2757,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         pending, snapshots, ages = sorted(probes), {}, {}
 
         def pass_time(name, end):
+            each()
             on_disk = json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"]
             ages[name] = sv.heartbeat_lag_seconds(on_disk, fake_utc_now())
             # The disk as the probes see it that come before this stage is done.
@@ -2782,6 +2799,21 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 raise OSError(28, "No space left on device")
             return enqueue(config, event)
 
+        def look_at(task_id):
+            # A worker takes its time once, before anything is done about it.
+            if task_id not in ages:
+                pass_time(task_id, next(end for worker, end in dead if worker["task_id"] == task_id))
+
+        back_up, read_log = sv._quarantine_and_preserve_dirty_worktree, module.update_from_log
+
+        def look_at_worktree(config, state, worktree, task_id, **kwargs):
+            look_at(task_id)
+            return back_up(config, state, worktree, task_id, **kwargs)
+
+        def look_at_log(config, worker):
+            look_at(worker["task_id"])
+            read_log(config, worker)
+
         effects = {"process_queue": module.process_queue} if launches else {}
         if wakes:
             effects["dispatch_ready_tasks"] = module.dispatch_ready_tasks
@@ -2799,6 +2831,10 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             json.dumps({"event_id": f"evt-{number}", "task_id": f"TASK-{number}", "target_agent": "codex",
                         "provider": "codex", "reason": "owned_ready_dispatch", "message": "work"}) + "\n"
             for number in range(len(launches or ()))
+        ) + "".join(
+            json.dumps({"event_id": worker["queue_event_id"], "task_id": worker["task_id"], "target_agent": "codex",
+                        "provider": "codex", "reason": "owned_ready_dispatch", "message": "work"}) + "\n"
+            for worker, _end in dead or ()
         ))
         with ExitStack() as stack:
             self._run_once_context(
@@ -2827,6 +2863,14 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 stack.enter_context(patch.object(sv.runtime_ai_status, "resolve_task_sha", lambda *_args, **_kwargs: None))
                 stack.enter_context(patch.object(watch_events, "enqueue_event", append_wake))
             module.bootstrap_supervisor_runtime_state(self.config)
+            if dead:
+                stack.enter_context(patch.object(sv, "_quarantine_and_preserve_dirty_worktree", look_at_worktree))
+                stack.enter_context(patch.object(module, "update_from_log", look_at_log))
+                state = json.loads(self.state_path.read_text())
+                for worker, _end in dead:
+                    state["workers"][worker["run_id"]] = deepcopy(worker)
+                    state["queue"]["events"][worker["queue_event_id"]] = {"status": "started"}
+                self.state_path.write_text(json.dumps(state))
             for name, end in stages:
                 target = module.release_lease_integration if name == "process_release_lease_issuance" else module
                 stack.enter_context(patch.object(target, name, side_effect=stage(name, end)))
@@ -3059,8 +3103,8 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
               "supervisor.agent_can_take_task": lambda _config, name, *_args, **_kwargs: name != "Codex",
               "supervisor.persist_task_reassignment": saved(True)},
              (patch.object(sv, "persist_task_reassignment", saved(False)),), 1),
-            ("work kept of dead workers", boot, {"supervisor.preserve_dead_worker_worktree": saved(True)},
-             (patch.object(sv, "preserve_dead_worker_worktree", saved(False)),), 3),
+            ("work kept of dead workers", boot, {"supervisor._back_up_dead_worker_worktree": saved(True)},
+             (patch.object(sv, "_back_up_dead_worker_worktree", saved(False)),), 3),
         )
         for case, run, stands_in, not_saved, items in cases:
             for fails in (False, True):
@@ -3079,6 +3123,181 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                     else:
                         run()
                     self.assertEqual(len(reported), 0 if fails else items)
+
+    def test_a_watchdog_that_waits_for_the_lock_judges_what_the_loop_has_just_written(self):
+        # The loop holds the lock to write (heartbeat, second) when the watchdog probes. All that it can read is older.
+        got_on = "supervisor_got_on:"
+        cases = (
+            ("the loop is finished", (("poll_workers", 3550), ("sync_github_bus", 3600)), 3600, 900, got_on + "long_loop"),
+            ("the next stage is finished", (("poll_workers", 3000), ("sync_github_bus", 3400), ("check_branch_drift", 3410)),
+             3400, 360, got_on + "stale_heartbeat"),
+            ("a stage is finished past the limit of the loop", (("poll_workers", 3700), ("sync_github_bus", 3710)),
+             3700, 360, None),
+        )
+        write = runtime_state.write_runtime_state
+        for case, stages, second, stale_after, kept_for in cases:
+            with self.subTest(case), ExitStack() as stack:
+                decisions, stopped, watchdogs = [], [], []
+                (self.tmp_dir / "watchdog-state.json").unlink(missing_ok=True)
+
+                def probe(decisions=decisions):
+                    decisions.append(supervisor_watchdog.run_watchdog(self.config, restart=True))
+
+                def write_while_awaited(path, payload, second=second, watchdogs=watchdogs, probe=probe):
+                    if not watchdogs and payload["supervisor"]["last_heartbeat_at"] == at(second):
+                        watchdogs.append(threading.Thread(target=probe))
+                        watchdogs[0].start()
+                        wait_until_awaited(self.state_path)
+                    write(path, payload)
+
+                def decided(watchdogs=watchdogs):
+                    for watchdog in watchdogs:
+                        watchdog.join(30)
+
+                self._watchdog_at(stack, second, stale_after=stale_after, idle=300, stopped=stopped)
+                stack.enter_context(patch.object(runtime_state, "write_runtime_state", write_while_awaited))
+                _ages, _snapshots, final = self._run_stages(stages, each=decided)
+                decided()
+                attempts = json.loads((self.tmp_dir / "watchdog-state.json").read_text())["restart_attempts"]
+                self.assertEqual(final["supervisor"]["last_successful_loop_at"], at(stages[-1][1]))
+                final = json.loads(self.state_path.read_text())
+                if kept_for is None:
+                    self.assertEqual((decisions[0]["decision"], decisions[0]["reason"]), ("restart_supervisor", "stale_heartbeat"))
+                    self.assertTrue(final["watchdog"]["safe_mode_until"])
+                    self.assertEqual((stopped, len(attempts)), ([second], 1))
+                    continue
+                self.assertEqual((decisions[0]["decision"], decisions[0]["reason"]), ("observe_only", kept_for))
+                self.assertFalse(final["watchdog"].get("safe_mode_until"))
+                self.assertEqual((stopped, attempts), ([], []))
+
+    def _dead_workers(self):
+        """Four workers that are gone, each with a worktree of its own in a real repository."""
+        repo = self.tmp_dir / "repo"
+
+        def git(*args, cwd=repo):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                           cwd=cwd, check=True, capture_output=True)
+
+        repo.mkdir()
+        git("init", "-b", "dev")
+        (repo / "README.md").write_text("base\n")
+        git("add", "README.md")
+        git("commit", "-m", "base")
+        self.config.update(
+            coordination={"repositories": {"pantheon": {"repo": None, "local_path": str(repo), "default_branch": "dev"}}},
+            branch_workflow={"task_branch_prefix": "task/", "dev_branch": "dev"},
+            providers={"codex": {"delivery_mode": "codex"}, "claude": {"delivery_mode": "claude_cli"}},
+            agents={name: {"display_name": name.title(), "provider": name, "adapter": adapter, "account_pool": f"{name}_main"}
+                    for name, adapter in (("codex", "codex"), ("claude", "claude_cli"))},
+        )
+        self.status_path.write_text(json.dumps({"tasks": [
+            {"id": f"TASK-{number}", "status": "todo", "owner": "Codex", "reviewer": "Claude", "repository": "pantheon"}
+            for number in range(4)
+        ]}))
+        workers = []
+        for number in range(4):
+            worktree = self.tmp_dir / "worktrees" / f"task-{number}"
+            git("worktree", "add", "-b", f"task/TASK-{number}", str(worktree))
+            workers.append({"run_id": f"run-{number}", "task_id": f"TASK-{number}", "status": "running", "pid": 0,
+                            "provider": "codex", "agent_id": "codex", "queue_event_id": f"evt-{number}",
+                            "workspace_path": str(worktree), "workspace_branch": f"task/TASK-{number}"})
+        return workers
+
+    def test_boot_publishes_each_worker_it_has_saved_something_of(self):
+        """Settling dead workers takes until 120, 240, 350 and 2000; what counts is what is on disk of each."""
+        healthy, stale = "supervisor_healthy", "stale_heartbeat"
+        gets_on = {
+            119: (119, healthy, "waits"), 120: (0, healthy, "waits"), 240: (0, healthy, "waits"),
+            350: (0, healthy, "waits"), 361: (11, healthy, "waits"), 710: (360, healthy, "waits"), 711: (361, stale, stale),
+        }
+        second_hangs = {240: (120, healthy, "waits"), 480: (360, healthy, "waits"), 481: (361, stale, stale)}
+        nothing = {120: (120, healthy, "waits"), 350: (350, healthy, "waits"), 360: (360, healthy, "waits"),
+                   361: (361, stale, stale)}
+        ends, hangs = (120, 240, 350, 2000), (120, 2000, 2010, 2020)
+        records = self._dead_workers()
+        backups = self.tmp_dir / ".orchestrator" / "worktree-dirt-backups"
+        evidence = self.tmp_dir / "evidence"
+        fence = {"pending_fence": {"pool_id": "codex_main", "reason": "quota"}}
+        add_approval = sv.ensure_worker_deferred_approval
+
+        def deferral(number):
+            return {"id": f"tool-{number}", "name": "Bash", "input": {"command": f"make step-{number}"}}
+
+        def approval_of(number):
+            use = deferral(number)
+            return {"provider": "claude", "worker_run_id": f"run-{number}", "tool_use_id": use["id"],
+                    "tool_name": use["name"], "tool_input": use["input"]}
+
+        def queued_before():
+            for number in range(4):
+                approval_queue.create_approval(self.config, approval_of(number))
+
+        def hook_is_first(config, item):
+            approval_queue.create_approval(config, approval_of(int(item["worker_run_id"][-1])))
+            return add_approval(config, item)
+
+        def not_saved(*_args, **_kwargs):
+            raise OSError(28, "No space left on device")
+
+        # (what each worker left, what is set up, ends, probes, how many are saved by the loop)
+        cases = (
+            ("fenced, all with work", "work", fence, None, (), ends, gets_on, 4),
+            ("fenced, the second hangs", "work", fence, None, (), hangs, second_hangs, 4),
+            ("fenced, nothing to back up", "", fence, None, (), ends, nothing, 0),
+            ("fenced, no backup can be written", "work", fence, lambda: backups.write_text(""), (), ends, nothing, 0),
+            ("dead, all with work", "work", {}, None, (), ends, gets_on, 4),
+            ("dead, nothing to back up", "", {}, None, (), ends, nothing, 0),
+            ("dead, how it failed is recorded", "log", {}, None, (), ends, gets_on, 4),
+            ("the first ran out of quota, which fences the others", "quota", {}, None, (), ends, gets_on, 4),
+            ("deferred tools, new", "deferral", {}, None, (), ends, gets_on, 4),
+            ("deferred tools, the second hangs", "deferral", {}, None, (), hangs, second_hangs, 4),
+            ("deferred tools, all in the queue", "deferral", {}, queued_before, (), ends, nothing, 4),
+            ("deferred tools, the hook is first", "deferral", {}, None,
+             (patch.object(sv, "ensure_worker_deferred_approval", hook_is_first),), ends, nothing, 4),
+            ("deferred tools, no approval can be saved", "deferral", {}, None,
+             (patch.object(approval_queue, "save_approval_state", not_saved),), ends, nothing, 0),
+        )
+        # What the loop finds out by itself does not depend on the copy of the module that runs it; what it reports may.
+        for module, tried in ((sv, cases), (self._supervisor_as_main(), [case for case in cases if case[6] is gets_on])):
+            for case, left, fields, prepare, patches, until, probes, saved in tried:
+                with self.subTest(case, module=module.__name__), ExitStack() as stack:
+                    subprocess.run(["rm", "-rf", str(backups), str(evidence)], check=True)
+                    backups.parent.mkdir(exist_ok=True)
+                    self.approval_path.write_text(json.dumps({"pending": [], "history": []}))
+                    dead = []
+                    for number, record in enumerate(records):
+                        worker = {**record, **deepcopy(fields)}
+                        draft, log = Path(worker["workspace_path"]) / "draft.py", self.tmp_dir / f"run-{number}.log"
+                        draft.unlink(missing_ok=True)
+                        if left in ("work", "quota"):
+                            draft.write_text(f"unfinished = {number}\n")
+                        if left == "log" or (left == "quota" and number == 0):
+                            log.write_text("ERROR: You've hit your usage limit.\n" if left == "quota"
+                                           else "ERROR: stream disconnected before completion\n")
+                            worker["log_path"] = str(log)
+                        elif left == "deferral":
+                            log.write_text(json.dumps({"type": "result", "stop_reason": "tool_deferred",
+                                                       "session_id": "s", "deferred_tool_use": deferral(number)}) + "\n")
+                            worker.update(log_path=str(log), provider="claude", agent_id="claude")
+                        dead.append((worker, until[number]))
+                    if prepare is not None:
+                        prepare()
+                    for patched in patches:
+                        stack.enter_context(patched)
+                    ages, snapshots, final = self._run_stages(
+                        (("sync_github_bus", 2030),), probes=probes, module=module, booting=True, dead=dead)
+                    self.assertEqual([name for name in ages if name.startswith("TASK-")], [f"TASK-{n}" for n in range(4)])
+                    on_disk = (
+                        json.loads(self.approval_path.read_text())["pending"] if left == "deferral"
+                        else list(evidence.glob("*.json")) if left == "log"
+                        else list(backups.glob("*/backup_checksums.sha256"))
+                    )
+                    self.assertEqual(len(on_disk), saved)
+                    self.assertEqual(final["supervisor"]["last_successful_loop_at"], at(2030))
+                    for second, expected in probes.items():
+                        with self.subTest(second=second):
+                            self.state_path.write_bytes(snapshots[second])
+                            self.assertEqual(self._probe(second, stale_after=360, idle=300), expected)
 
     def test_other_failures_still_end_the_loop(self):
         def fail(*_args, **_kwargs):

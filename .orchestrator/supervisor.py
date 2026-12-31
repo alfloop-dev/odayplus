@@ -224,7 +224,6 @@ _WORKSPACE_HELPER_FUNCTIONS = [
     "prepare_worker_workspace",
     "prune_orphan_worktrees",
     "_dead_owner_continuation_eligible",
-    "preserve_dead_worker_worktree",
     "WorkerHandoffSeal",
     "seal_worker_handoff",
     "record_unsealed_worker_handoff",
@@ -363,6 +362,21 @@ for _workspace_name in _WORKSPACE_HELPER_FUNCTIONS:
 for _failure_name in _FAILURE_HELPER_FUNCTIONS:
     if hasattr(worker_failure_policy, _failure_name):
         globals()[_failure_name] = getattr(worker_failure_policy, _failure_name)
+
+_back_up_dead_worker_worktree = worker_workspace.preserve_dead_worker_worktree
+
+
+def preserve_dead_worker_worktree(*args: Any, **kwargs: Any) -> QuarantineOutcome:
+    """``worker_workspace.preserve_dead_worker_worktree``, which reports each backup it has made to the running loop.
+
+    Whoever settles dead workers one by one calls it, and what they return does
+    not tell a backup from a worktree that had nothing to back up.
+    """
+    outcome = _back_up_dead_worker_worktree(*args, **kwargs)
+    if outcome:
+        report_item_on_disk()
+    return outcome
+
 
 # Keep the canonical status-write boundary text in this file for existing
 # source-based supervisor invariants.
@@ -3576,7 +3590,6 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                     trigger="boot_handoff_recovery",
                 ):
                     changed = True
-                    report_item_on_disk()
             continue
         if worker.get("status") not in active_statuses:
             continue
@@ -3589,7 +3602,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
             update_from_log(config, worker)
             if _deferred_tool_use_receipt(worker) is not None:
                 try:
-                    correlate_deferred_tool_approval(
+                    approval = correlate_deferred_tool_approval(
                         config,
                         worker,
                         load_approval_state(config),
@@ -3611,6 +3624,9 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                     # Preserve it for the normal poll path instead of treating
                     # the missing PID as a generic worker exit.
                     changed = True
+                    # None if it was in the queue. The permission hook may have added it since: that one names no source.
+                    if (approval or {}).get("correlation_source") == "supervisor_deferred_tool_receipt":
+                        report_item_on_disk()
         alive = pid_is_alive(worker.get("pid"))
         missing_process = worker.get("status") in {"running", "stalled"} and not alive
         expired_lease = alive and worker_lease_is_expired(config, worker, now)
@@ -3631,14 +3647,13 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
         # writing to its worktree. Preservation used to wait for the next lease
         # attempt on this task, which is precisely the attempt that fails when
         # the worker died before publishing a branch.
-        if preserve_dead_worker_worktree(
+        preserve_dead_worker_worktree(
             config,
             state,
             worker,
             task=task_map.get(str(worker.get("task_id") or "")),
             trigger="expired_lease" if expired_lease else "missing_process",
-        ):
-            report_item_on_disk()
+        )
         reason = (
             "Worker lease expired during supervisor boot reconciliation."
             if expired_lease
@@ -3744,6 +3759,8 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                 reason=detected_reason,
                 failure_kind=str(failure.get("kind") or ""),
             )
+            if raw_ref:
+                report_item_on_disk()
             record_task_failure_streak(
                 state,
                 worker,

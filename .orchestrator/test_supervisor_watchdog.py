@@ -13,6 +13,7 @@ import time
 import unittest
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from itertools import product
 from pathlib import Path
 from unittest import mock
 
@@ -448,7 +449,7 @@ class SupervisorWatchdogTests(unittest.TestCase):
                 "stale_heartbeat",
             )
 
-        save_state.assert_called_once_with(self.config, runtime_state, enters_safe_mode=True)
+        save_state.assert_called_once_with(self.config, runtime_state, enters_safe_mode=True, refusal=None)
         self.assertEqual(runtime_state["watchdog"]["safe_mode_reason"], "stale_heartbeat")
 
 
@@ -511,6 +512,19 @@ while "--work" in sys.argv:
     time.sleep(0.05)
 time.sleep(600)
 """
+
+
+def wait_until_awaited(state_file: Path) -> None:
+    """Return once somebody waits for the transaction lock of ``state_file``."""
+    inode = state_file.with_name(f"{state_file.name}.lock").stat().st_ino
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        for line in Path("/proc/locks").read_text(encoding="utf-8").splitlines():
+            fields = line.split()
+            if fields[1] == "->" and fields[6].endswith(f":{inode}"):
+                return
+        time.sleep(0.01)
+    raise AssertionError("nobody waits for the lock")
 
 
 class StaleSupervisorReplacementTests(unittest.TestCase):
@@ -626,6 +640,20 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
             result = supervisor_watchdog.run_watchdog(self.config, restart=True)
         self.addCleanup(self.kill_and_reap, result["new_pid"])
         return result
+
+    def run_watchdog_behind(self, meanwhile: Callable[[], object]) -> dict:
+        """A supervisor holds the lock of the state while the watchdog decides, and does ``meanwhile`` before it lets go.
+
+        The watchdog has read all it reads outside the lock by then: the kernel lists it as waiting.
+        """
+        results: list[dict] = []
+        waiter = threading.Thread(target=lambda: results.append(self.run_watchdog()))
+        with runtime_state.runtime_state_transaction_lock(self.state_file):
+            waiter.start()
+            wait_until_awaited(self.state_file)
+            meanwhile()
+        waiter.join(30)
+        return results[0]
 
     def watchdog_state(self) -> dict:
         return json.loads((self.root / "watchdog-state.json").read_text(encoding="utf-8"))
@@ -961,8 +989,8 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
             ("silent still", stale, stale, None),
             ("cannot be read any more", stale, None, "state_unreadable:stale_heartbeat"),
         )
-        for case, judged, since, kept_for in cases:
-            with self.subTest(case):
+        for run, (case, judged, since, kept_for) in product((self.run_watchdog, self.run_watchdog_behind), cases):
+            with self.subTest(case, run=run.__name__):
                 old = self.spawn_old_supervisor()
                 (self.root / "watchdog-state.json").write_text("{}", encoding="utf-8")
                 process = runtime_state.supervisor_process_record(old.pid, common.process_started(old.pid))
@@ -988,7 +1016,7 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
                 record(judged)
                 result = {"new_pid": None}
                 try:
-                    result = self.run_watchdog(get_on)
+                    result = run(get_on)
                     if kept_for is None:
                         self.assertEqual(
                             (result["decision"], result["stopped_pids"]), ("restart_supervisor", [old.pid])
@@ -1006,6 +1034,50 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
                 finally:
                     self.kill_and_reap(result["new_pid"])
                     self.kill_and_reap(old.pid)
+
+    def test_a_verdict_falls_with_the_process_it_is_on(self) -> None:
+        def stops(old):
+            process = runtime_state.supervisor_process_record(old.pid, common.process_started(old.pid))
+            self.write_heartbeat(0, **process, lifecycle="stopping")
+
+        def is_gone(old):
+            self.kill_and_reap(old.pid)
+
+        cases = (
+            ("is stopping", False, stops, "supervisor_got_on:stale_heartbeat"),
+            ("is gone", False, is_gone, "supervisor_stopped:stale_heartbeat"),
+            ("is gone, another has the lock", False, self.hand_over, "supervisor_changed:stale_heartbeat"),
+            ("was gone, another has the lock", True, self.hand_over, "supervisor_changed:pid_not_alive"),
+            ("was gone", True, is_gone, None),
+        )
+        for run, (case, was_gone, meanwhile, kept_for) in product((self.run_watchdog, self.run_watchdog_behind), cases):
+            with self.subTest(case, run=run.__name__):
+                old = self.spawn_old_supervisor()
+                (self.root / "watchdog-state.json").write_text("{}", encoding="utf-8")
+                process = runtime_state.supervisor_process_record(old.pid, common.process_started(old.pid))
+                self.write_heartbeat(1200, **process)
+                if was_gone:
+                    self.kill_and_reap(old.pid)
+                came: list[object] = []
+                result = {"new_pid": None}
+                try:
+                    with mock.patch.object(supervisor_watchdog, "terminate_supervisor_processes") as signalled:
+                        result = run(lambda meanwhile=meanwhile, old=old, came=came: came.append(meanwhile(old)))
+                    signalled.assert_not_called()
+                    if kept_for is None:
+                        self.assertEqual((result["decision"], result["reason"]), ("restart_supervisor", "pid_not_alive"))
+                        self.assertEqual(len(self.watchdog_state()["restart_attempts"]), 1)
+                        continue
+                    self.assertEqual((result["decision"], result["reason"]), ("observe_only", kept_for))
+                    self.assertIsNone(result["new_pid"])
+                    self.assertNotIn("watchdog", json.loads(self.state_file.read_text(encoding="utf-8")))
+                    self.assertEqual(self.watchdog_state()["restart_attempts"], [])
+                    self.assertFalse(self.watchdog_state()["circuit"].get("open"))
+                finally:
+                    for process in (old, came[0] if came else None):
+                        if process is not None:
+                            self.kill_and_reap(process.pid)
+                    self.kill_and_reap(result["new_pid"])
 
     def test_a_reused_pid_is_not_signalled_for_its_predecessor(self) -> None:
         old = self.spawn_old_supervisor()

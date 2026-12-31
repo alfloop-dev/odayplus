@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -547,14 +548,21 @@ def verdict_outdated(
     judged: dict[str, Any],
     holder: tuple[int, int] | None,
     pid: int | None,
+    alive: bool,
     now: datetime,
     settings: dict[str, Any],
 ) -> str | None:
-    """Why the unhealthy verdict on ``holder`` in the state ``judged`` does not hold by the state on disk now, or None.
+    """Why the unhealthy verdict on ``holder`` in the state ``judged`` does not hold now, or None.
 
-    A verdict by its times is on one loop. Once that loop is finished or another
-    has begun it says nothing any more, and a newer heartbeat may refute it.
+    It is on the process that held the singleton lock, and by its times on one
+    loop of it. Once that loop is finished or another has begun it says nothing
+    any more, and a newer heartbeat may refute it.
     """
+    current_holder = lock_holder(config)
+    if current_holder != holder:
+        return "supervisor_stopped" if current_holder is None else "supervisor_changed"
+    if not alive:
+        return None
     latest, error = load_runtime_state_file(config)
     if error:
         return "state_unreadable"
@@ -567,7 +575,21 @@ def verdict_outdated(
     return None
 
 
-def enter_watchdog_safe_mode(config: dict[str, Any], runtime_state: dict[str, Any], now: datetime, settings: dict[str, Any], reason: str, start_id: str | None = None) -> None:
+def enter_watchdog_safe_mode(
+    config: dict[str, Any],
+    runtime_state: dict[str, Any],
+    now: datetime,
+    settings: dict[str, Any],
+    reason: str,
+    start_id: str | None = None,
+    *,
+    outdated: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Enter safe mode, unless ``outdated`` says why the decision to do so does not hold any more: then return that.
+
+    It is asked inside the transaction that writes. The supervisor may hold the
+    lock to record that it got on, and whoever waits for it decided before that.
+    """
     safe_for = max(30, int(settings.get("safe_mode_seconds")))
     watchdog = runtime_state.setdefault("watchdog", {})
     watchdog["safe_mode_until"] = isoformat_utc(now + timedelta(seconds=safe_for))
@@ -579,7 +601,7 @@ def enter_watchdog_safe_mode(config: dict[str, Any], runtime_state: dict[str, An
     # approval broker and watchdog).  Always use its locked merge writer so a
     # restart decision cannot overwrite worker/queue updates made after the
     # watchdog loaded its snapshot.
-    save_runtime_state(config, runtime_state, enters_safe_mode=True)
+    return save_runtime_state(config, runtime_state, enters_safe_mode=True, refusal=outdated)
 
 
 def new_start_id(now: datetime) -> str:
@@ -758,6 +780,7 @@ def probe_supervisor(
     new_pid: int | None = None
     log_path: Path | None = None
     stopped: dict[int, bool] = {}
+    start_id = new_start_id(now)
     attempt: dict[str, Any] | None = None
     if not pressure_reasons:
         early_close_cleared_pressure_circuit(watchdog_state, now)
@@ -795,21 +818,16 @@ def probe_supervisor(
         elif selection_lost := runtime_selection_refusal():
             decision = "suppress_restart"
             reason = f"selection_lost:{selection_lost}"
-        elif (current_holder := lock_holder(config)) not in (holder, None):
-            # Someone else has the lock by now, and the next probe judges that one.
-            decision = "observe_only"
-            reason = f"supervisor_changed:{health.get('reason')}"
-        elif alive and current_holder == holder and (
-            outdated := verdict_outdated(config, runtime_state, holder, pid, now, settings)
+        elif outdated := enter_watchdog_safe_mode(
+            config, runtime_state, now, settings, str(health["reason"]), start_id,
+            outdated=lambda: verdict_outdated(config, runtime_state, holder, pid, alive, now, settings),
         ):
-            # Still the same one, but no longer where it was judged. The next probe judges it anew.
+            # Nothing was written. The next probe judges anew whoever has the lock by then.
             decision = "observe_only"
-            reason = f"{outdated}:{health.get('reason')}"
+            reason = f"{outdated}:{health['reason']}"
         else:
             decision = "restart_supervisor"
-            reason = str(health.get("reason") or "unhealthy")
-            start_id = new_start_id(now)
-            enter_watchdog_safe_mode(config, runtime_state, now, settings, reason, start_id)
+            reason = str(health["reason"])
             lock_free = True
             if alive:
                 # Alive but unhealthy (stale/missing heartbeat, degraded): the old
