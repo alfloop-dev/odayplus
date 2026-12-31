@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from delivery_toolchain.governance import verify_ci_product_jobs as ci_rule
 from delivery_toolchain.release import automatic_dev as auto
 from delivery_toolchain.release.check_release_phase import phase_errors
 from tests.release.test_release_manifest import (
@@ -40,10 +41,25 @@ def context(monkeypatch, tmp_path):
 
 
 def ci():
-    return {"event": "push", "head_branch": "dev", "head_sha": SHA,
+    return {"id": 100, "run_attempt": 1, "event": "push", "head_branch": "dev", "head_sha": SHA,
             "path": auto.CI_WORKFLOW, "repository": {"full_name": REPO},
             "head_repository": {"full_name": REPO}, "status": "completed",
             "conclusion": "success"}
+
+
+CI_JOBS_PATH = "actions/runs/100/attempts/1/jobs?per_page=100"
+
+
+def job_page(results, run_id=100, attempt=1):
+    """The jobs GitHub lists for one attempt, from a name -> conclusion mapping."""
+    return {"total_count": len(results), "jobs": [
+        {"id": index, "run_id": run_id, "run_attempt": attempt, "name": name, "conclusion": result}
+        for index, (name, result) in enumerate(results.items(), 1)]}
+
+
+def ran_everything(scope="product_or_mixed"):
+    """A dev push that ran its own checks."""
+    return {**ci_rule.expected_queue_jobs(scope), ci_rule.RELEASE_JOB: "success"}
 
 
 def branch():
@@ -170,6 +186,8 @@ def fake_api(manifest, *, artifact_name=auto.DEPLOYED_ARTIFACT, expired=False,
             if artifact_name is None:
                 return {"artifacts": []}
             return {"artifacts": [{"id": 900 + run_id, "name": artifact_name, "expired": expired}]}
+        if path == CI_JOBS_PATH:
+            return job_page(ran_everything())
         if "/attempts/" in path and path.endswith("/jobs?per_page=100"):
             parts = path.split("actions/runs/")[1].split("/")
             run_id = int(parts[0])
@@ -363,16 +381,19 @@ def test_workflow_keeps_one_deployment_implementation_and_manual_gate():
     trigger = ci_jobs["automatic-dev-release"]
     assert "github.event_name == 'push'" in trigger["if"]
     assert "refs/heads/dev" in trigger["if"]
-    assert set(trigger["needs"]) == {"freeze-policy", "orchestrator", "product", "performance-gate", "product-e2e-gate"}
+    assert set(trigger["needs"]) == {
+        "freeze-policy", "change-scope", "orchestrator", "product", "performance-gate", "product-e2e-gate"}
     assert trigger["permissions"]["actions"] == "write"
 
 
 CI_WORKFLOW_PATH = auto.CI_WORKFLOW
 
 
-def _release_requested(condition, *, event="push", ref="refs/heads/dev", **results):
+def _release_requested(condition, *, event="push", ref="refs/heads/dev", scope="product_or_mixed",
+                       reuse_run="", **results):
     """Evaluate the trigger's own expression for the results GitHub would supply."""
-    values = {"github.event_name": event, "github.ref": ref}
+    values = {"github.event_name": event, "github.ref": ref, "needs.change-scope.outputs.scope": scope,
+              "needs.change-scope.outputs.reuse_run": reuse_run}
     for job in ("orchestrator", "product", "performance-gate", "product-e2e-gate"):
         values[f"needs.{job}.result"] = results.get(job.replace("-", "_"), "success")
     source = condition.strip().removeprefix("${{").removesuffix("}}")
@@ -384,7 +405,16 @@ def _release_requested(condition, *, event="push", ref="refs/heads/dev", **resul
 @pytest.mark.parametrize(("facts", "requested"), [
     ({}, True),
     # A tooling-only change skips both gates and still releases, as before.
-    ({"performance_gate": "skipped", "product_e2e_gate": "skipped"}, True),
+    ({"scope": "development_tooling", "performance_gate": "skipped", "product_e2e_gate": "skipped"}, True),
+    ({"scope": "development_tooling", "performance_gate": "skipped", "product_e2e_gate": "skipped",
+      "reuse_run": "101/1"}, True),
+    # In product scope a skipped gate needs the merge_group run that replaced it.
+    ({"performance_gate": "skipped"}, False),
+    ({"performance_gate": "skipped", "reuse_run": "101/1"}, True),
+    ({"performance_gate": "failure", "reuse_run": "101/1"}, False),
+    ({"product_e2e_gate": "skipped"}, False),
+    ({"product_e2e_gate": "skipped", "reuse_run": "101/1"}, False),
+    ({"scope": "", "performance_gate": "skipped"}, False),
     ({"product_e2e_gate": "failure"}, False),
     ({"product_e2e_gate": "cancelled"}, False),
     ({"product_e2e_gate": ""}, False),
@@ -656,6 +686,8 @@ def test_pagination_limit_reached_with_qualifying_records_fails_closed(monkeypat
             return {"workflow_runs": page_100_runs}
         if path.endswith("/artifacts?per_page=100"):
             return {"artifacts": [{"id": 1001, "name": auto.DEPLOYED_ARTIFACT, "expired": False}]}
+        if path == CI_JOBS_PATH:
+            return job_page(ran_everything())
         if "/attempts/" in path and path.endswith("/jobs?per_page=100"):
             return {"jobs": [{"name": auto.DEPLOY_JOB, "conclusion": "success", "completed_at": "2026-07-27T14:52:00Z"}]}
         if path.startswith("deployments?"):
@@ -1518,3 +1550,199 @@ def test_exhausted_read_timeouts_still_surface_as_timeout(monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired):
         auto.github("repos/o/r/deployments", sleep=lambda _: None)
     assert len(calls) == 3
+
+
+# --- a dev push that stands on the merge queue's run of the same commit ---------
+
+QUEUE_PATH = f"actions/workflows/ci.yml/runs?event=merge_group&head_sha={SHA}&per_page=100"
+QUEUE_JOBS_PATH = "actions/runs/101/attempts/1/jobs?per_page=100"
+SCOPES = ["product_or_mixed", "development_tooling"]
+GITHUB_RUNS = json.loads((
+    ROOT / "docs/evidence/runtime/ODP-CI-REUSE-MERGE-GROUP-RESULT-261227/github-runs.json").read_text())
+
+
+def reused_push(scope, shard_name="orchestrator-shard"):
+    """A push whose lanes were all skipped; GitHub lists each skipped job once."""
+    e2e = "success" if scope == "product_or_mixed" else "skipped"
+    return {"freeze-policy / select": "success", "change-scope": "success", "orchestrator": "success",
+            "product": "success", "product-e2e-gate": e2e, ci_rule.RELEASE_JOB: "success",
+            shard_name: "skipped", **dict.fromkeys(ci_rule.PRODUCT_SCOPE_LANES, "skipped")}
+
+
+def queue_facts(scope="product_or_mixed", push=None):
+    run = {**ci(), "id": 101, "event": "merge_group",
+           "head_branch": "gh-readonly-queue/dev/pr-2204-" + "a" * 40}
+    return {
+        "actions/runs/100": ci(), "branches/dev": branch(),
+        CI_JOBS_PATH: job_page(push or reused_push(scope)),
+        QUEUE_PATH: {"total_count": 1, "workflow_runs": [run]},
+        "actions/runs/101": run,
+        QUEUE_JOBS_PATH: job_page(ci_rule.expected_queue_jobs(scope), run_id=101),
+    }
+
+
+@pytest.fixture
+def push_context(monkeypatch, context):
+    """The environment of the change-scope job on the first attempt of a dev push."""
+    def select(facts, scope="product_or_mixed", **env):
+        for key, value in {"GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ATTEMPT": "1", "CI_SCOPE": scope, **env}.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setattr(auto, "api", facts if callable(facts) else facts.__getitem__)
+        return auto.main(["select-queue-ci"])
+    return select
+
+
+def drop_job(facts, name):
+    page = facts[QUEUE_JOBS_PATH]
+    page["jobs"] = [job for job in page["jobs"] if job["name"] != name]
+    page["total_count"] = len(page["jobs"])
+
+
+def set_job(facts, target, **change):
+    job, = [job for job in facts[QUEUE_JOBS_PATH]["jobs"] if job["name"] == target]
+    job.update(change)
+
+
+def set_run(facts, **change):
+    run = {**facts["actions/runs/101"], **change}
+    facts["actions/runs/101"] = run
+    facts[QUEUE_PATH]["workflow_runs"] = [run]
+
+
+INCOMPLETE_QUEUE_RUNS = {
+    "no run": lambda f: f[QUEUE_PATH].update(total_count=0, workflow_runs=[]),
+    "two runs": lambda f: f[QUEUE_PATH].update(total_count=2, workflow_runs=[f["actions/runs/101"]] * 2),
+    "still running": lambda f: set_run(f, status="in_progress", conclusion=None),
+    "cancelled": lambda f: set_run(f, conclusion="cancelled"),
+    "failed": lambda f: set_run(f, conclusion="failure"),
+    "other commit": lambda f: set_run(f, head_sha="f" * 40),
+    "other event": lambda f: set_run(f, event="pull_request"),
+    "other workflow": lambda f: set_run(f, path=".github/workflows/other.yml"),
+    "main queue": lambda f: set_run(f, head_branch="gh-readonly-queue/main/pr-2204-" + "a" * 40),
+    "fork": lambda f: set_run(f, head_repository={"full_name": "fork/repo"}),
+    "other repository": lambda f: set_run(f, repository={"full_name": "other/repo"}),
+    "unknown attempt": lambda f: set_run(f, run_attempt=None),
+    "rerun meanwhile": lambda f: f.update({"actions/runs/101": {**f["actions/runs/101"], "run_attempt": 2}}),
+    "narrower scope": lambda f: f.update({
+        QUEUE_JOBS_PATH: job_page(ci_rule.expected_queue_jobs("development_tooling"), run_id=101)}),
+    "missing unit shard": lambda f: drop_job(f, "product-lint-unit (2)"),
+    "missing database shard": lambda f: drop_job(f, "product-db (1)"),
+    "missing orchestrator shard": lambda f: drop_job(f, "orchestrator-shard (rest)"),
+    "skipped shard": lambda f: set_job(f, "product-db (0)", conclusion="skipped"),
+    "cancelled lane": lambda f: set_job(f, "product-node", conclusion="cancelled"),
+    "unfinished lane": lambda f: set_job(f, "product-security", conclusion=None),
+    "performance-gate failed": lambda f: set_job(f, "performance-gate", conclusion="failure"),
+    "performance-gate running": lambda f: set_job(f, "performance-gate", conclusion=None),
+    "repeated job": lambda f: set_job(f, "product-db (0)", name="product-db (1)"),
+    "unknown job": lambda f: set_job(f, "product-db (0)", name="product-db (9)"),
+    "job of another run": lambda f: set_job(f, "product-db (0)", run_id=999),
+    "job of another attempt": lambda f: set_job(f, "product-db (0)", run_attempt=2),
+    "truncated list": lambda f: f[QUEUE_JOBS_PATH].update(total_count=131),
+    "no job list": lambda f: f[QUEUE_JOBS_PATH].pop("jobs"),
+    "API unavailable": lambda f: f.pop("actions/runs/101"),
+}
+
+
+@pytest.mark.parametrize("scope", SCOPES)
+def test_dev_push_reuses_a_complete_merge_group_run(push_context, capsys, scope):
+    assert push_context(queue_facts(scope), scope) == 0
+    # The run id and attempt are the record ci.yml keeps, and nothing else is printed.
+    assert capsys.readouterr().out == "101/1\n"
+
+
+@pytest.mark.parametrize("damage", INCOMPLETE_QUEUE_RUNS)
+def test_incomplete_merge_group_run_means_full_ci_and_no_release(monkeypatch, push_context, capsys, damage):
+    facts = queue_facts()
+    INCOMPLETE_QUEUE_RUNS[damage](facts)
+    assert push_context(facts) == 1
+    assert capsys.readouterr().out.startswith("Merge queue CI not reused: ")
+    # A green push that skipped its checks is not released on the same evidence.
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    with pytest.raises(auto.Refused, match="not proven"):
+        auto.verify_ci(SHA, "dev", "100")
+
+
+@pytest.mark.parametrize("failure", [
+    auto.Refused("GitHub read/dispatch failed; inspect Actions permissions and retry."),
+    subprocess.TimeoutExpired(["gh"], 60), OSError("gh missing"), json.JSONDecodeError("bad", "", 0),
+])
+def test_failed_lookup_means_full_ci(push_context, capsys, failure):
+    def read(path):
+        raise failure
+    assert push_context(read) == 1
+    assert capsys.readouterr().out.startswith("Merge queue CI not reused: ")
+
+
+@pytest.mark.parametrize("env", [
+    {"GITHUB_EVENT_NAME": "workflow_dispatch"}, {"GITHUB_EVENT_NAME": "pull_request"},
+    {"GITHUB_EVENT_NAME": "merge_group"}, {"GITHUB_REF": "refs/heads/main"}, {"GITHUB_RUN_ATTEMPT": "2"},
+    {"GITHUB_SHA": "HEAD"}, {"CI_SCOPE": ""}, {"CI_SCOPE": "development_tooling"},
+])
+def test_only_the_first_attempt_of_a_dev_push_may_reuse(push_context, env):
+    assert push_context(queue_facts(), **env) == 1
+
+
+@pytest.mark.parametrize("scope", SCOPES)
+@pytest.mark.parametrize("shard_name", ["orchestrator-shard", "orchestrator-shard (${{ matrix.shard }})"])
+def test_reused_push_is_released_on_its_merge_group_run(monkeypatch, context, capsys, scope, shard_name):
+    facts = queue_facts(scope, reused_push(scope, shard_name))
+    monkeypatch.setattr(auto, "api", facts.__getitem__)
+    assert auto.verify_ci(SHA, "dev", "100") is False
+    assert "reused merge_group CI run 101/1" in capsys.readouterr().out
+    # The merge_group run itself never stands in for the dev push.
+    with pytest.raises(auto.Refused, match="same-repository dev push"):
+        auto.verify_ci(SHA, "dev", "101")
+
+
+@pytest.mark.parametrize("scope", SCOPES)
+def test_push_that_ran_its_checks_needs_no_merge_group_run(monkeypatch, context, scope):
+    facts = queue_facts(scope, ran_everything(scope))
+    for path in (QUEUE_PATH, QUEUE_JOBS_PATH, "actions/runs/101"):
+        del facts[path]
+    monkeypatch.setattr(auto, "api", facts.__getitem__)
+    assert auto.verify_ci(SHA, "dev", "100") is False
+
+
+@pytest.mark.parametrize("change", [
+    {"product-db (1)": "skipped"}, {"performance-gate": "skipped"}, {"product-e2e-gate": "skipped"},
+    {"product-node": "failure"}, {"product": "skipped"}, {"orchestrator": "skipped"},
+    dict.fromkeys(ci_rule.PRODUCT_SCOPE_LANES, "skipped"),
+    {f"orchestrator-shard ({shard})": "skipped" for shard in ci_rule.ORCHESTRATOR_SHARDS},
+])
+def test_green_push_with_an_unexplained_skip_is_refused(monkeypatch, context, change):
+    """Even beside a complete merge_group run: only a fully reused push may stand on one."""
+    monkeypatch.setattr(auto, "api", queue_facts(push={**ran_everything(), **change}).__getitem__)
+    with pytest.raises(auto.Refused, match="not proven"):
+        auto.verify_ci(SHA, "dev", "100")
+
+
+def recorded_read(case):
+    push, group = case["push"], case["merge_group"]
+    pages = {
+        f"actions/workflows/ci.yml/runs?event=merge_group&head_sha={push['head_sha']}&per_page=100":
+            {"total_count": case["merge_group_total"], "workflow_runs": [group]},
+        **{f"actions/runs/{run['id']}": run for run in (push, group)},
+        **{f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100": case[jobs]
+           for run, jobs in ((push, "push_jobs"), (group, "merge_group_jobs"))},
+    }
+    return pages.__getitem__
+
+
+def test_recorded_runs_of_2d6dc668_can_be_reused():
+    case = GITHUB_RUNS["reusable"]
+    assert ci_rule.find_queue_run(recorded_read(case), sha=case["push"]["head_sha"], repo=REPO,
+                                  scope="product_or_mixed") == "52049559613/1"
+    assert ci_rule.check_push_run(recorded_read(case), case["push"], REPO) is None
+
+
+def test_recorded_green_merge_group_of_2204_cannot_be_reused():
+    """PR #2204: a green tooling-only last group, merged in one push with a product change."""
+    case = GITHUB_RUNS["queue_skipped_product"]
+    assert (case["push"]["id"], case["merge_group"]["id"]) == (52075069120, 52071315814)
+    assert case["merge_group"]["conclusion"] == "success"
+    with pytest.raises(ValueError, match="52071315814 cannot be reused") as refused:
+        ci_rule.find_queue_run(recorded_read(case), sha=case["push"]["head_sha"], repo=REPO,
+                               scope="product_or_mixed")
+    for lane in (*ci_rule.PRODUCT_SCOPE_LANES, "product-e2e-gate"):
+        assert f"{lane}=skipped" in str(refused.value)
+    assert ci_rule.check_push_run(recorded_read(case), case["push"], REPO) is None

@@ -17,6 +17,7 @@ import json
 import re
 import sys
 import threading
+from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -27,6 +28,7 @@ from uuid import UUID, uuid5
 
 import pytest
 
+from apps.data_platform.serialization import aggregate_checksum
 from models.model_ready.contracts import (
     MODEL_SPECS,
     DataBounds,
@@ -376,6 +378,8 @@ def _install_forecast_canonical_schema(connection: Any) -> None:
             resumed_from TEXT,
             final_cursor TEXT,
             source_checksum TEXT,
+            raw_checksum TEXT,
+            canonical_checksum TEXT,
             window_start TIMESTAMPTZ,
             window_end TIMESTAMPTZ,
             started_at TIMESTAMPTZ NOT NULL,
@@ -388,6 +392,7 @@ def _install_forecast_canonical_schema(connection: Any) -> None:
             source_snapshot_id UUID NOT NULL,
             source_kind TEXT NOT NULL,
             source_id TEXT NOT NULL,
+            content_sha256 TEXT NOT NULL,
             run_id UUID NOT NULL,
             tenant_id UUID NOT NULL,
             canonical_table TEXT NOT NULL,
@@ -445,6 +450,10 @@ def _install_forecast_canonical_schema(connection: Any) -> None:
     )
 
 
+def _content_sha256(label: str) -> str:
+    return hashlib.sha256(label.encode()).hexdigest()
+
+
 def _insert_settled_utc_order_run(
     connection: Any,
     day: date,
@@ -454,7 +463,19 @@ def _insert_settled_utc_order_run(
     source_database: str = "fongniao_prod",
     processed_count: int = 1,
     valid_loaded: int = 1,
+    read_labels: Sequence[str] | None = None,
 ) -> UUID:
+    """``read_labels`` names the ``_insert_store_txn`` records the run read.
+
+    It records the digests the pipeline would have recorded for them. Without
+    it the run has no digests, like the runs that predate them.
+    """
+    checksum = None
+    if read_labels is not None:
+        processed_count = valid_loaded = len(read_labels)
+        checksum = aggregate_checksum(
+            [f"{_uuid(f'snap:{label}')}:{_content_sha256(label)}" for label in read_labels]
+        )
     run_id = _uuid(f"run:{name_prefix}:{day.isoformat()}")
     win_start = _utc_at(day, 0)
     win_end = _utc_at(day + timedelta(days=1), 0)
@@ -464,8 +485,8 @@ def _insert_settled_utc_order_run(
             run_id, source_database, source_kind, partition_key, status,
             processed_count, valid_loaded, quarantined_count,
             reconciled, partition_complete, window_start, window_end,
-            started_at, finished_at
-        ) VALUES (%s, %s, 'orders', %s, 'SUCCEEDED', %s, %s, 0, TRUE, %s, %s, %s, %s, %s)
+            started_at, finished_at, source_checksum, raw_checksum, canonical_checksum
+        ) VALUES (%s, %s, 'orders', %s, 'SUCCEEDED', %s, %s, 0, TRUE, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
             run_id,
@@ -478,6 +499,9 @@ def _insert_settled_utc_order_run(
             win_end,
             win_end,
             win_end + timedelta(minutes=2),
+            checksum,
+            checksum,
+            checksum,
         ),
     )
     return run_id
@@ -520,11 +544,14 @@ def _insert_store_txn(
     connection.execute(
         """
         INSERT INTO data_plane.canonical_lineage (
-            source_snapshot_id, source_kind, source_id, run_id, tenant_id,
+            source_snapshot_id, source_kind, source_id, content_sha256, run_id, tenant_id,
             canonical_table, canonical_id, projected_at
-        ) VALUES (%s, 'orders', %s, %s, %s, 'core.transactions', %s, %s)
+        ) VALUES (%s, 'orders', %s, %s, %s, %s, 'core.transactions', %s, %s)
         """,
-        (snapshot_id, label, run_id, tenant_id, txn_id, obs_time + timedelta(minutes=1)),
+        (
+            snapshot_id, label, _content_sha256(label), run_id, tenant_id, txn_id,
+            obs_time + timedelta(minutes=1),
+        ),
     )
     return txn_id
 
@@ -844,8 +871,12 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
         runs: dict[date, UUID] = {}
         for offset in range(total_days):
             day = start_day + timedelta(days=offset)
+            gap = {50: "usd-", 100: "fail-", 150: "refund-"}.get(offset, "")
             runs[day] = _insert_settled_utc_order_run(
-                connection, day, name_prefix="seg24w", processed_count=3, valid_loaded=3
+                connection, day, name_prefix="seg24w",
+                read_labels=(
+                    f"a-{offset}", *((f"b-{offset}",) if offset >= 30 else ()), f"c-{gap}{offset}",
+                ),
             )
             # Store A (210 days): sufficient for true 168d contiguous 24w window (182 eligible rows -> 15 w24 rows)
             _insert_store_txn(
@@ -932,11 +963,11 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
                 training_rows=tr_map,
             )
             inv = source.inventory(spec)
-            # Loadable, but the canonical view measures no confidence.
-            assert inv.loadable is True
-            assert inv.ready is False
-            assert inv.quality_measured_row_count == 0
+            assert inv.ready is True
+            assert inv.blocked_reason is None
+            assert inv.quality_measured_row_count == inv.labeled_row_count > 0
             loaded = source.load(spec, bounds)
+            assert {row["confidence"] for row in loaded.rows} == {1.0}
             expanded = expand_forecast_horizon_rows(loaded.rows)
             readback._verify_24w_contiguous_windows(loaded.rows, expanded)
             snapshot_as_of = max(r["label_maturity_time"] for r in expanded)
@@ -955,14 +986,8 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
                     DurableLearningHubRepository(doc_store),
                     DocumentStoreLineageRecorder(doc_store),
                 )
-                raw_snapshot_rows = [r.mapping for r in prepared]
-                assert all(row["confidence"] is None for row in raw_snapshot_rows)
-                with pytest.raises(DatasetQualityAdmissionError, match="confidence"):
-                    materializer.materialize(raw_snapshot_rows, run_id=run_id)
-                # Idempotency below uses explicit measured-confidence fixture
-                # rows; the canonical view above has no such measurement.
                 mat = materializer.materialize(
-                    [{**row, "confidence": 0.8} for row in raw_snapshot_rows],
+                    [row.mapping for row in prepared],
                     run_id=run_id,
                     require_training_eligible=True,
                     materialized_at=snapshot_as_of,
@@ -1098,7 +1123,7 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
 
 
 _SUPERSEDED_VIEW_VERSIONS = {
-    "forecastops": ("forecast-training-view-v3", "forecast-training-view-v2"),
+    "forecastops": ("forecast-training-view-v4", "forecast-training-view-v3"),
     "listing_property_avm": (
         "listing-property-valuation-view-v2",
         "listing-property-valuation-view-v1",
@@ -1109,12 +1134,20 @@ _SUPERSEDED_VIEW_VERSIONS = {
 def _install_view_projection(
     client: _PsycopgClient, *, score: str, versions: dict[str, tuple[str, str]] | None = None
 ) -> None:
-    """Install the canonical SQL with a constant where it now reports unknown."""
+    """Install SQL whose listing scores are the constant ``score``.
+
+    ``versions`` relabels the views as superseded ones and gives Forecast the
+    same unmeasured constant; the current Forecast measurement is never replaced.
+    """
     sql = MODEL_READY_SQL_PATH.read_text(encoding="utf-8")
-    for column, occurrences in (("confidence", 2), ("data_quality_score", 1)):
+    for column in ("confidence", "data_quality_score"):
         unknown = f"NULL::double precision AS {column}"
-        assert sql.count(unknown) == occurrences
+        assert sql.count(unknown) == 1
         sql = sql.replace(unknown, f"{score}::double precision AS {column}")
+    if versions:
+        measured = re.compile(r"CASE WHEN window_digest_evidence_complete.*?END AS confidence", re.S)
+        sql, replaced = measured.subn(f"{score}::double precision AS confidence", sql)
+        assert replaced == 1
     for current, superseded in (versions or {}).values():
         assert sql.count(f"'{current}'") == 2
         sql = sql.replace(f"'{current}'", f"'{superseded}'")
@@ -1127,7 +1160,11 @@ def _install_view_projection(
 
 @pytest.mark.requires_live_env
 def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snapshot(intake_blank_db) -> None:
-    """Source qualification is not a measurement of confidence or AVM quality."""
+    """Succeeded, reconciled runs without digests measure no Forecast confidence.
+
+    The same rows are measured and admitted once the runs carry their digests;
+    the official-sale source measures neither score.
+    """
     with intake_blank_db.connect() as connection:
         _install_forecast_canonical_schema(connection)
         # Minimal official-sale inputs, matching the columns the canonical view consumes.
@@ -1205,12 +1242,11 @@ def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snap
         # A source that did measure zero stays zero and counts as measured.
         with connection.transaction(force_rollback=True):
             _install_view_projection(client, score="0.0")
-            for key in keys:
-                spec = MODEL_SPECS[key]
-                zero = source.inventory(spec)
-                assert zero.ready and zero.blocked_reason is None
-                assert zero.quality_measured_row_count == zero.labeled_row_count > 0
-                assert {row["confidence"] for row in source.load(spec, bounds).rows} == {0.0}
+            spec = MODEL_SPECS["listing_property_avm"]
+            zero = source.inventory(spec)
+            assert zero.ready and zero.blocked_reason is None
+            assert zero.quality_measured_row_count == zero.labeled_row_count > 0
+            assert {row["confidence"] for row in source.load(spec, bounds).rows} == {0.0}
 
         ModelReadyViewInstaller(client).install()
         for key in keys:
@@ -1240,6 +1276,8 @@ def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snap
                 assert {getattr(record, field) for record in records} == {None}
             with pytest.raises(DatasetQualityAdmissionError, match="missing quality fields"):
                 materializer.materialize(records, run_id=f"unknown-{key}")
+            if key == "forecastops":
+                continue  # Its measurement comes from the database, below.
             # Explicitly measured fixture scores exercise the same loader's output
             # mapping, not evidence that the official source measured these values.
             for measured in (0.0, 0.25):
@@ -1255,6 +1293,89 @@ def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snap
                 ).snapshot
                 for field in unknown_fields:
                     assert {getattr(record, field) for record in measured_snapshot.records} == {measured}
+
+        # Each run read exactly its own order; record what the pipeline would have.
+        for offset in range(70):
+            label = f"quality-{offset}"
+            checksum = aggregate_checksum([f"{_uuid(f'snap:{label}')}:{_content_sha256(label)}"])
+            connection.execute(
+                "UPDATE data_plane.ingestion_runs SET source_checksum = %s, raw_checksum = %s, "
+                "canonical_checksum = %s WHERE run_id = %s",
+                (checksum, checksum, checksum,
+                 _uuid(f"run:quality:{(start + timedelta(days=offset)).isoformat()}")),
+            )
+        spec = MODEL_SPECS["forecastops"]
+        measured_inventory = source.inventory(spec)
+        assert measured_inventory.ready and measured_inventory.blocked_reason is None
+        assert measured_inventory.quality_measured_row_count == measured_inventory.labeled_row_count == 42
+        prepared = prepare_model_rows(spec, source.load(spec, bounds))
+        admitted = DatasetSnapshotMaterializer(InMemoryLearningHubRepository()).materialize(
+            [row.mapping for row in prepared], run_id="measured-forecastops",
+            require_training_eligible=True,
+        ).snapshot
+        assert {record.confidence for record in admitted.records} == {1.0}
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_forecast_confidence_counts_only_the_tenants_own_snapshots(intake_blank_db) -> None:
+    """Daily runs read both tenants; one more run read only the second tenant."""
+    tenants = {name: (_uuid(f"tenant:mixed-{name}"), _uuid(f"store:mixed-{name}")) for name in "ab"}
+    start, days = date(2026, 3, 1), 29
+    target = start + timedelta(days=days - 1)
+    with intake_blank_db.connect() as connection:
+        _install_forecast_canonical_schema(connection)
+        for tenant, store in tenants.values():
+            connection.execute(
+                "INSERT INTO core.stores (store_id, tenant_id, store_format_code, opened_on) "
+                "VALUES (%s, %s, 'laundry', '2025-01-01')", (store, tenant),
+            )
+        runs = {}
+        for offset in range(days):
+            day = start + timedelta(days=offset)
+            runs[offset] = _insert_settled_utc_order_run(
+                connection, day, name_prefix="mixed", read_labels=(f"mixed-a-{offset}", f"mixed-b-{offset}"),
+            )
+            for name, (tenant, store) in tenants.items():
+                _insert_store_txn(connection, tenant_id=tenant, store_id=store, run_id=runs[offset],
+                                  day=day, label=f"mixed-{name}-{offset}", net_amount=100.0)
+        only_b = _insert_settled_utc_order_run(
+            connection, target, name_prefix="mixed-only-b", read_labels=("mixed-only-b",),
+        )
+        _insert_store_txn(connection, tenant_id=tenants["b"][0], store_id=tenants["b"][1], run_id=only_b,
+                          day=target, label="mixed-only-b", net_amount=100.0)
+        client = _PsycopgClient(connection)
+        ModelReadyViewInstaller(client).install()
+
+        def measured() -> dict[str, tuple[Any, ...]]:
+            return {
+                name: connection.execute(
+                    "SELECT cardinality(source_snapshot_ids), confidence, is_training_eligible, "
+                    "exclusion_reason FROM model_ready.forecast_training_view "
+                    "WHERE tenant_id = %s AND date = %s", (tenant, target),
+                ).fetchone()
+                for name, (tenant, _store) in tenants.items()
+            }
+
+        clean = {"a": (29, 1.0, True, None), "b": (30, 1.0, True, None)}
+        assert measured() == clean
+        disagree = "UPDATE data_plane.ingestion_runs SET raw_checksum = repeat('f', 64) WHERE run_id = %s"
+        with connection.transaction(force_rollback=True):
+            connection.execute(disagree, (only_b,))
+            assert measured() == {
+                "a": clean["a"], "b": (30, 29 / 30, False, "SOURCE_DIGEST_MISMATCH"),
+            }
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "UPDATE data_plane.ingestion_runs SET raw_checksum = NULL WHERE run_id = %s", (only_b,)
+            )
+            assert measured() == {"a": clean["a"], "b": (30, None, True, None)}
+        # A shared run's digest covers both tenants, so neither can rely on it.
+        with connection.transaction(force_rollback=True):
+            connection.execute(disagree, (runs[5],))
+            assert measured() == {
+                "a": (29, 28 / 29, False, "SOURCE_DIGEST_MISMATCH"),
+                "b": (30, 29 / 30, False, "SOURCE_DIGEST_MISMATCH"),
+            }
 
 
 def _install_inventory_relation(
@@ -1441,6 +1562,7 @@ def test_postgresql_inventory_keeps_installer_digest_and_count_state(
                 assert item["installer_sha256"] == digest
                 assert item["contract_version"] == version
                 assert {item[name] for name in _MEASURED_COUNTS} == {None}
+                assert item["exclusion_reason_counts"] is None
                 assert item["temporal_min"] is item["temporal_max"] is None
                 assert item["ready"] is False
                 with pytest.raises(ModelReadyDataError, match=reason):
@@ -3467,7 +3589,8 @@ def _install_forecast_view_over_store_days(client: _PsycopgClient) -> None:
         "store_id uuid, business_date date, daily_net_revenue double precision, "
         "source_snapshot_ids text[], lineage_complete boolean, source_run_complete boolean, "
         "source_scope_settled boolean, label_maturity_time timestamptz, "
-        "data_quality_score double precision); " + body
+        "data_quality_score double precision, digest_evidence_complete boolean, "
+        "digest_mismatched_snapshot_ids text[]); " + body
     )
     spec = MODEL_SPECS["forecastops"]
     client.execute(
@@ -3489,11 +3612,14 @@ def _expected_forecast_row(days: dict[date, dict[str, Any]], day: date) -> dict[
     lag_7 = days.get(day - timedelta(days=7), {}).get("revenue")
     complete = [row for row in prior if row["lineage"] and row["run"]]
     snapshots = sorted({value for row in (*prior, target) for value in row["snapshots"] or ()})
+    mismatched = {value for row in (*prior, target) for value in row["mismatched"] or ()}
+    measured = bool(snapshots) and all(row["evidence"] for row in (*prior, target))
     prior_maturity = max((row["mature"] for row in prior), default=None)
     checks = (
         target["lineage"], target["run"], target["settled"],
         bool(snapshots) or None,  # cardinality(NULL) is unknown, not zero
         len(prior) == 28, len(complete) == 28, lag_1 is not None, lag_7 is not None,
+        not mismatched,
     )
     return {
         "revenue_lag_1": lag_1,
@@ -3503,6 +3629,7 @@ def _expected_forecast_row(days: dict[date, dict[str, Any]], day: date) -> dict[
         "source_snapshot_ids": snapshots or None,
         "prior_feature_maturity_time": prior_maturity,
         "feature_snapshot_time": max(filter(None, (target["mature"], prior_maturity))),
+        "confidence": (len(snapshots) - len(mismatched)) / len(snapshots) if measured else None,
         "is_training_eligible": False if False in checks else None if None in checks else True,
     }
 
@@ -3526,6 +3653,12 @@ def test_postgresql_forecast_lookback_is_calendar_exact_and_reads_its_source_onc
         (tenant, _uuid("store:unknown")): {35: {"run": None}, 69: {"run": None}},
         (tenant, _uuid("store:unsettled")): {day: {"settled": False} for day in range(70)},
         (tenant, _uuid("store:no-lineage")): {day: {"snapshots": None} for day in range(70)},
+        # Days 14 and 16 name the same shared snapshot: one mismatch, not two.
+        (tenant, _uuid("store:mismatched")): {
+            14: {"mismatched": [str(_uuid("snap:7:week-2"))]},
+            16: {"mismatched": [str(_uuid("snap:7:week-2")), str(_uuid("snap:7:16"))]},
+        },
+        (tenant, _uuid("store:no-digests")): {40: {"evidence": False}},
     }
     history: dict[tuple[UUID, UUID], dict[date, dict[str, Any]]] = {}
     for index, (key, overrides) in enumerate(defects.items()):
@@ -3534,7 +3667,7 @@ def test_postgresql_forecast_lookback_is_calendar_exact_and_reads_its_source_onc
                 "revenue": float(1000 * index + day * day % 101),
                 # Shared across neighbours and repeated, so only distinct ids survive.
                 "snapshots": [str(_uuid(f"snap:{index}:{part}")) for part in (day, f"week-{day // 7}")],
-                "lineage": True, "run": True, "settled": True,
+                "lineage": True, "run": True, "settled": True, "evidence": True, "mismatched": None,
                 # Not monotonic in date: the latest prior maturity is not always yesterday's.
                 "mature": _utc_at(start + timedelta(days=day + 1), (day * 7) % 24),
                 **(overrides.get(day) or {}),
@@ -3551,9 +3684,10 @@ def test_postgresql_forecast_lookback_is_calendar_exact_and_reads_its_source_onc
                 for zone, revenue in (("UTC", row["revenue"]), ("Asia/Taipei", -1.0)):
                     client.execute(
                         "INSERT INTO model_ready.forecast_store_days "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, ?, ?)",
                         (zone, tenant_id, store_id, day, revenue, row["snapshots"],
-                         row["lineage"], row["run"], row["settled"], row["mature"]),
+                         row["lineage"], row["run"], row["settled"], row["mature"],
+                         row["evidence"], row["mismatched"]),
                     )
         expected = {
             (*key, day): _expected_forecast_row(days, day)
@@ -3565,6 +3699,7 @@ def test_postgresql_forecast_lookback_is_calendar_exact_and_reads_its_source_onc
             want = expected[row["tenant_id"], row["store_id"], row["date"]]
             assert {name: row[name] for name in want} == want, row["entity_id"]
 
+        assert {row["confidence"] for row in expected.values()} > {None, 1.0}
         verdicts = [row["is_training_eligible"] for row in expected.values()]
         statements: list[tuple[str, tuple[Any, ...]]] = []
         query_one = client.query_one
@@ -3900,11 +4035,29 @@ def test_canonical_store_keeps_availability_only_for_exact_transaction_replays(
     assert read("order-5") == before
 
 
+def _forget_order_digests(monkeypatch: pytest.MonkeyPatch, *, when: Any) -> None:
+    """After a run completes, leave the database without orders digests, as legacy runs are."""
+    from apps.data_platform.store import PsycopgCanonicalStore
+
+    complete_run = PsycopgCanonicalStore.complete_run
+
+    def complete_without_digests(self: Any, *args: Any, **kwargs: Any) -> None:
+        complete_run(self, *args, **kwargs)
+        if when():
+            with self._connect() as connection:
+                connection.execute(
+                    "UPDATE data_plane.ingestion_runs SET canonical_checksum = NULL "
+                    "WHERE source_kind = 'orders' AND canonical_checksum IS NOT NULL"
+                )
+
+    monkeypatch.setattr(PsycopgCanonicalStore, "complete_run", complete_without_digests)
+
+
 @pytest.mark.requires_live_env
 def test_readback_cli_reports_unmeasured_quality_without_admitting_snapshot(
-    intake_pg_server, tmp_path
+    intake_pg_server, tmp_path, monkeypatch
 ) -> None:
-    """Use the actual forecast view, without a confidence fixture."""
+    """Real runs that recorded no canonical digest leave every row unmeasured."""
     import psycopg
 
     with intake_pg_server.connect(intake_pg_server.admin_params["dbname"]) as connection:
@@ -3913,6 +4066,7 @@ def test_readback_cli_reports_unmeasured_quality_without_admitting_snapshot(
         ).fetchone():
             pytest.skip("Readback CLI canonical migrations require PostGIS")
     readback = _load_readback()
+    _forget_order_digests(monkeypatch, when=lambda: True)
     out = tmp_path / "rejected.json"
     scratch = tmp_path / "scratch"
     result = readback.main([
@@ -3951,10 +4105,8 @@ def test_readback_cli_reports_unmeasured_quality_without_admitting_snapshot(
 def test_readback_cli_never_reports_a_rejected_replay_as_idempotent(
     intake_pg_server, tmp_path, monkeypatch
 ) -> None:
-    """The first pass is admitted with a confidence fixture; the replay has none."""
+    """The first pass is measured and admitted; the digests are gone by the replay."""
     import psycopg
-
-    from product_ops.modeling import release as modeling_release
 
     with intake_pg_server.connect(intake_pg_server.admin_params["dbname"]) as connection:
         if not connection.execute(
@@ -3963,7 +4115,6 @@ def test_readback_cli_never_reports_a_rejected_replay_as_idempotent(
             pytest.skip("Readback CLI canonical migrations require PostGIS")
     readback = _load_readback()
     real_backfill = readback.backfill.main
-    real_prepare = modeling_release.prepare_model_rows
     replayed: list[bool] = []
 
     def track_replay(argv: list[str]) -> int:
@@ -3971,14 +4122,8 @@ def test_readback_cli_never_reports_a_rejected_replay_as_idempotent(
             replayed.append(True)
         return real_backfill(argv)
 
-    def prepare_measured_until_replay(spec, loaded):
-        prepared = real_prepare(spec, loaded)
-        if replayed:
-            return prepared
-        return tuple(replace(row, mapping={**row.mapping, "confidence": 0.8}) for row in prepared)
-
     monkeypatch.setattr(readback.backfill, "main", track_replay)
-    monkeypatch.setattr(modeling_release, "prepare_model_rows", prepare_measured_until_replay)
+    _forget_order_digests(monkeypatch, when=lambda: bool(replayed))
     out = tmp_path / "rejected-replay.json"
     scratch = tmp_path / "scratch"
     result = readback.main([
@@ -4029,13 +4174,10 @@ def test_readback_cli_full_replay_on_isolated_postgresql(
     The second pass is a full ``--no-resume`` replay of the same batch. It must
     re-project every record and still reproduce the same dataset_snapshot_id with
     one lineage record. If the source content really changed in between, the same
-    command must report a non-idempotent rerun and exit non-zero. Snapshot
-    idempotency uses an explicit confidence fixture, not a canonical measurement;
-    the unmodified PostgreSQL path's missing-quality rejection is tested above.
+    command must report a non-idempotent rerun and exit non-zero. Admission uses
+    the confidence measured from the digests the real pipeline recorded.
     """
     import psycopg
-
-    from product_ops.modeling import release as modeling_release
 
     with intake_pg_server.connect(intake_pg_server.admin_params["dbname"]) as connection:
         if not connection.execute(
@@ -4043,14 +4185,6 @@ def test_readback_cli_full_replay_on_isolated_postgresql(
         ).fetchone():
             pytest.skip("Readback CLI canonical migrations require PostGIS; bundled pgserver lacks it")
     readback = _load_readback()
-    real_prepare = modeling_release.prepare_model_rows
-
-    def prepare_with_measured_confidence_fixture(spec, loaded):
-        prepared = real_prepare(spec, loaded)
-        assert all(row.mapping["confidence"] is None for row in prepared)
-        return tuple(replace(row, mapping={**row.mapping, "confidence": 0.8}) for row in prepared)
-
-    monkeypatch.setattr(modeling_release, "prepare_model_rows", prepare_with_measured_confidence_fixture)
     admin_dsn = psycopg.conninfo.make_conninfo(**intake_pg_server.admin_params)
     common = ["--admin-dsn", admin_dsn, "--stores", "2", "--order-days", "120"]
 
@@ -4067,6 +4201,7 @@ def test_readback_cli_full_replay_on_isolated_postgresql(
     assert first_only["all_exit_zero"] and first_only["all_partitions_succeeded_and_reconciled"]
     assert first_only["order_processed_total"] >= single["source"]["orders"] > 0
     assert single["training_contract"]["minimum_rows_met"] is True
+    assert single["dataset_snapshot"]["status"] == "materialized"
     assert single["dataset_snapshot"]["reloaded_matches_original"] is True
     assert single["observation_status_audit"]["unknown_zero_filled_count"] == 0
 

@@ -11,6 +11,7 @@ from ortools.sat.python import cp_model
 
 import modules.netplan.application.planning as planning
 import modules.netplan.application.production as production
+import modules.netplan.domain.planning as domain_planning
 import solver.netplan.optimizer as optimizer
 from modules.netplan import (
     ActionOption,
@@ -30,17 +31,25 @@ from modules.netplan import (
     compute_solver_problem_hash,
     load_lease_dataset,
 )
-from modules.netplan.domain.planning import apply_lease_admissibility_to_options
+from modules.netplan.domain.planning import (
+    ScenarioSolveRecord,
+    apply_lease_admissibility_to_options,
+)
 from shared.governance import (
     InMemoryDecisionPolicyRepository,
     default_netplan_disclosure_policy,
 )
+from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+from shared.infrastructure.persistence.engine import SqliteEngine
+from shared.infrastructure.persistence.repositories import DurableNetPlanRepository
 from solver.netplan import (
     BUSINESS_UAT_VERIFIED,
+    CandidateSiteLeaseTerms,
     FixedManagementApprovalReceiptVerifier,
     LeaseAdmissibilityChecker,
     LeaseAdmissibilityResult,
     NetPlanConstraints,
+    StoreLeaseContract,
     compare_solver_against_management_baseline,
     validate_network_plan_solve_result,
 )
@@ -5178,3 +5187,509 @@ def test_multiperiod_period_key_delimiter_rejected_and_at_in_entity_id_preserved
     ) == (
         ("A@P", "KEEP"),
     )
+
+
+_PERIOD_CAPS = {
+    "max_budget_by_period": {"2026Q4": 100_000.0, "2027Q1": 50_000.0},
+    "max_construction_days_by_period": {"2026Q4": 10.0, "2027Q1": 10.0},
+    "max_equipment_units_by_period": {"2026Q4": 5.0, "2027Q1": 5.0},
+    "max_labour_headcount_by_period": {"2026Q4": 5.0, "2027Q1": 5.0},
+}
+
+
+def _reloaded_without(tmp_path, scenario: NetPlanScenario, *fields: str):
+    """Persist ``scenario`` as a release without ``fields`` did, then reopen it."""
+    state = {k: v for k, v in scenario.constraints.__dict__.items() if k not in fields}
+    historical = object.__new__(NetPlanConstraints)
+    historical.__dict__.update(state)
+    path = str(tmp_path / "netplan.sqlite3")
+    engine = SqliteEngine(path)
+    DurableNetPlanRepository(SqliteDocumentStore(engine)).save_scenario(
+        replace(scenario, constraints=historical)
+    )
+    engine.close()
+    return SqliteEngine(path)
+
+
+def _capped_options():
+    return {
+        "store-a": tuple(
+            ActionOption(
+                "store-a",
+                action,
+                margin,
+                cost,
+                0.1,
+                construction_days=days,
+                equipment_units=1.0,
+                labour_headcount=1.0,
+                period_key=period,
+                source_snapshot_ids=("store-a-live",),
+            )
+            for period in ("2026Q4", "2027Q1")
+            for action, margin, cost, days in (
+                (NetworkAction.KEEP, 100_000.0, 0.0, 0.0),
+                (NetworkAction.IMPROVE, 180_000.0, 60_000.0, 8.0),
+            )
+        )
+    }
+
+
+def test_single_period_constraints_saved_before_period_caps_keep_their_hash(tmp_path) -> None:
+    options = {
+        "store-a": (
+            ActionOption("store-a", NetworkAction.KEEP, 100_000.0, 0.0, 0.1),
+            ActionOption("store-a", NetworkAction.IMPROVE, 180_000.0, 60_000.0, 0.2),
+        )
+    }
+    constraints = NetPlanConstraints(max_budget=80_000.0, max_average_risk=0.5)
+    scenario = _multiperiod_scenario(options, constraints)
+    engine = _reloaded_without(
+        tmp_path, scenario, "enforce_multiperiod_sequencing", *_PERIOD_CAPS
+    )
+    try:
+        restored = DurableNetPlanRepository(SqliteDocumentStore(engine)).get_scenario(
+            scenario.scenario_id
+        )
+    finally:
+        engine.close()
+
+    assert restored == scenario
+    for name in _PERIOD_CAPS:
+        assert getattr(restored.constraints, name) == {}
+        assert name not in restored.constraints.to_dict()
+    assert restored.constraints.has_period_caps is False
+    assert restored.constraints.sequencing_constraint_active is False
+    assert restored.constraints.modelled_classes() == (ConstraintClass.CAPITAL,)
+    # Recorded by the release that preceded the period caps, not by this code.
+    assert (
+        compute_solver_problem_hash(options, restored.constraints, 100_000.0, 3)
+        == "6aabe1385359457e3f15021d048d6449da1eebacaf3e42dcb6cb44dc900bee95"
+    )
+
+
+@pytest.mark.parametrize("missing", _PERIOD_CAPS)
+def test_partly_missing_period_caps_keep_the_recorded_ones_and_replay(tmp_path, missing) -> None:
+    recorded = {name: caps for name, caps in _PERIOD_CAPS.items() if name != missing}
+    scenario = _multiperiod_scenario(
+        _capped_options(),
+        NetPlanConstraints(
+            max_budget=150_000.0,
+            max_construction_days=20.0,
+            enforce_multiperiod_sequencing=True,
+            **recorded,
+        ),
+    )
+    engine = _reloaded_without(tmp_path, scenario, missing)
+    try:
+        repository = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        restored = repository.get_scenario(scenario.scenario_id)
+        assert restored == scenario
+        assert getattr(restored.constraints, missing) == {}
+        for name, caps in recorded.items():
+            assert getattr(restored.constraints, name) == caps
+
+        solve = NetPlanService(repository=repository).solve(
+            scenario.scenario_id, alternative_limit=1
+        )
+        persisted = repository.get_solve(scenario.scenario_id)
+    finally:
+        engine.close()
+
+    expected = optimizer.solve_network_plan(
+        options_by_entity=scenario.options_by_entity,
+        constraints=scenario.constraints,
+        alternative_limit=1,
+        isolate_process=False,
+    )
+    assert solve.result == persisted.result == expected
+    assert persisted.is_stale(restored) is False
+    assert validate_network_plan_solve_result(
+        options_by_entity=restored.options_by_entity,
+        constraints=restored.constraints,
+        solve_result=persisted.result,
+        alternative_limit=1,
+    ) == ()
+    # Q1 can afford no IMPROVE only while its recorded budget cap still binds.
+    improved = {
+        option.period_key
+        for option in persisted.result.selected_actions
+        if option.action is NetworkAction.IMPROVE
+    }
+    assert improved == (
+        {"2026Q4", "2027Q1"} if missing == "max_budget_by_period" else {"2026Q4"}
+    )
+
+    # Reloading history relaxes nothing about new input.
+    with pytest.raises(ValueError, match=missing):
+        replace(restored.constraints, **{missing: {"2026Q4": -1.0}})
+    with pytest.raises(ValueError, match=missing):
+        NetPlanConstraints.from_mapping({"max_budget": 1.0, missing: ["2026Q4"]})
+
+
+def _keep(entity_id: str, period_key: str = "", **fields) -> ActionOption:
+    return ActionOption(
+        entity_id, NetworkAction.KEEP, 100_000.0, 0.0, 0.1, period_key=period_key, **fields
+    )
+
+
+def _solved_before_domain_rules(options) -> tuple[NetPlanScenario, ScenarioSolveRecord]:
+    clean = {"store-a": (_keep("store-a"),)}
+    constraints = NetPlanConstraints(max_budget=80_000.0)
+    solve = ScenarioSolveRecord(
+        scenario_id="old",
+        result=optimizer.solve_network_plan(
+            options_by_entity=clean, constraints=constraints, isolate_process=False
+        ),
+        solved_at=datetime(2026, 11, 1, tzinfo=UTC),
+        problem_hash="0" * 64,
+    )
+    return _multiperiod_scenario(options, constraints), solve
+
+
+# One consistent domain per rule added after scenarios had been persisted.
+_REFUSED_BY_LATER_RULES = {
+    "padded": {" store-a ": (_keep(" store-a "),)},
+    "blank": {" ": (_keep(" "),)},
+    "destination": {"store-a": (_keep("store-a", destination_site_id=" site-1 "),)},
+    "blank-period": {"store-a": (_keep("store-a", "  "),)},
+    "delimiter": {"store-a": (_keep("store-a", "2026Q4@x"),)},
+    "mixed-opaque": {
+        "store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b", "wave-1"),)
+    },
+    "alias": {
+        "store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b", "2026-Q4"),)
+    },
+    "overlap": {
+        "store-a": (_keep("store-a", "2026Q4"),),
+        "store-b": (_keep("store-b", "2026-11-01..2027-01-31"),),
+    },
+    # An action repeated across periods says nothing about a row being corrupt.
+    "repeated-padded": {" a ": (_keep(" a ", "2026Q4"), _keep(" a ", "2027Q1"))},
+    "repeated-alias": {"a": (_keep("a", "2026Q4"), _keep("a", "2026-Q4"))},
+    "repeated-mixed-opaque": {"a": (_keep("a", "2026Q4"), _keep("a", "wave-1"))},
+    "repeated-delimiter": {"a": (_keep("a", "2026Q4@x"), _keep("a", "2027Q1"))},
+}
+
+
+@pytest.mark.parametrize(
+    "options", _REFUSED_BY_LATER_RULES.values(), ids=_REFUSED_BY_LATER_RULES.keys()
+)
+def test_solve_is_stale_when_later_domain_rules_refuse_its_stored_options(options) -> None:
+    scenario, solve = _solved_before_domain_rules(options)
+    payload = scenario.to_dict()
+    assert list(payload["options_by_entity"]) == list(options)
+    for entity, stored_options in options.items():
+        assert [item["entity_id"] for item in payload["options_by_entity"][entity]] == [
+            option.entity_id for option in stored_options
+        ]
+    assert solve.is_stale(scenario) is True
+    assert replace(solve, problem_hash="").is_stale(scenario) is True
+    assert (
+        replace(solve, model_version="netplan-network-baseline-v0").is_stale(scenario)
+        is True
+    )
+    assert scenario.options_by_entity == options
+    # The same options stay refused as new input, before and after hashing.
+    with pytest.raises(ValueError):
+        compute_solver_problem_hash(options, scenario.constraints, 100_000.0)
+    with pytest.raises(ValueError):
+        optimizer.solve_network_plan(
+            options_by_entity=options, constraints=scenario.constraints, isolate_process=False
+        )
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"store-a": (_keep("store-b"),)}, "does not match domain"),
+        ({"store-a": (_keep("store-a"), _keep("store-a"))}, "duplicate"),
+        ({"a": (_keep("a"), _keep("a", "2026Q4"))}, "mixed blank"),
+        ({"a": (_keep("a", "2026Q4"),), "b": (_keep("b"),)}, "mixed blank"),
+        ({"a": (_keep("a", "2026Q4"),), "b": (_keep("b", "  "),)}, "mixed blank"),
+        ({" a ": (_keep(" a "),), "b": (_keep("b"), _keep("b", "2026Q4"))}, "mixed blank"),
+        (
+            {"a": (_keep("a", "2026Q4"), replace(_keep("a"), action=NetworkAction.IMPROVE))},
+            "mixed blank",
+        ),
+    ],
+    ids=[
+        "mismatch", "duplicate", "mixed-entity", "mixed-domain", "mixed-whitespace",
+        "mixed-padded", "mixed-actions",
+    ],
+)
+def test_staleness_does_not_hide_an_inconsistent_stored_domain(options, message) -> None:
+    _assert_corrupt_not_stale(options, message)
+
+
+def _in_every_order(options):
+    """The same domain with its entities, its options, or both reversed."""
+    for reverse_entities in (False, True):
+        for reverse_options in (False, True):
+            yield {
+                entity: options[entity][::-1] if reverse_options else options[entity]
+                for entity in sorted(options, reverse=reverse_entities)
+            }
+
+
+def _assert_corrupt_not_stale(options, message) -> None:
+    for ordered in _in_every_order(options):
+        scenario, solve = _solved_before_domain_rules(ordered)
+        for check, args in (
+            (scenario.to_dict, ()),
+            (solve.is_stale, (scenario,)),
+            (replace(solve, problem_hash="").is_stale, (scenario,)),
+            (replace(solve, model_version="netplan-network-baseline-v0").is_stale, (scenario,)),
+        ):
+            with pytest.raises(ValueError, match=message):
+                check(*args)
+        with pytest.raises(ValueError):
+            optimizer._validate_option_domain(ordered)
+
+
+@pytest.mark.parametrize("rule", _REFUSED_BY_LATER_RULES)
+def test_a_later_rule_never_hides_an_inconsistent_stored_domain(rule) -> None:
+    options = _REFUSED_BY_LATER_RULES[rule]
+    stray = _keep("store-z")
+    # The defect sits in the entity that breaks the later rule, or in a clean
+    # entity checked before or after it.
+    for entity, (kept, *_) in options.items():
+        _assert_corrupt_not_stale({**options, entity: (kept, stray)}, "does not match domain")
+        _assert_corrupt_not_stale({**options, entity: (kept, kept)}, "duplicate")
+    for entity in ("", "zz"):
+        clean = replace(kept, entity_id=entity, destination_site_id=None)
+        _assert_corrupt_not_stale({**options, entity: (clean, stray)}, "does not match domain")
+        _assert_corrupt_not_stale({**options, entity: (clean, clean)}, "duplicate")
+
+
+def test_an_action_repeated_across_valid_periods_still_solves_and_replays() -> None:
+    options = {"a": (_keep("a", "2026Q4"), _keep("a", "2027Q1"))}
+    constraints = NetPlanConstraints(max_budget=80_000.0)
+    digest = compute_solver_problem_hash(options, constraints, 100_000.0)
+    _, solve = _solved_before_domain_rules({"store-a": (_keep("store-a"),)})
+    scenario = _multiperiod_scenario(options, constraints)
+    payload = scenario.to_dict()
+    assert [item["period_key"] for item in payload["options_by_entity"]["a"]] == [
+        "2026Q4",
+        "2027Q1",
+    ]
+    solve = replace(solve, alternative_limit=3, problem_hash=digest)
+    assert solve.is_stale(scenario) is False
+    assert solve.is_stale(replace(scenario, constraints=replace(constraints, max_budget=1.0)))
+    solved = optimizer.solve_network_plan(
+        options_by_entity=options,
+        constraints=constraints,
+        alternative_limit=1,
+        isolate_process=False,
+    )
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=options,
+            constraints=constraints,
+            solve_result=solved,
+            alternative_limit=1,
+        )
+        == ()
+    )
+
+
+def _move(entity_id: str, destination: str, lease_entity_id: str | None, period_key: str = ""):
+    option = ActionOption(
+        entity_id,
+        NetworkAction.MOVE,
+        100_000.0,
+        10_000.0,
+        0.1,
+        destination_site_id=destination,
+        period_key=period_key,
+        source_snapshot_ids=("snap-move",),
+    )
+    if lease_entity_id is None:
+        return option
+    return replace(
+        option,
+        lease_admissibility=LeaseAdmissibilityResult(
+            entity_id=lease_entity_id,
+            action=NetworkAction.MOVE,
+            status=LeaseAdmissibilityStatus.UNMEASURED,
+            fail_closed_triggered=True,
+            adjusted_budget_cost=None,
+            overlap_window_days=None,
+            reason="missing lease data",
+            evidence_snapshot_id="missing-source+missing-dest",
+            is_simulated=False,
+        ),
+    )
+
+
+def _count_domain_checks(monkeypatch) -> list[object]:
+    checks: list[object] = []
+    validate = optimizer._validate_option_domain
+    for module in (optimizer, domain_planning):
+        monkeypatch.setattr(
+            module,
+            "_validate_option_domain",
+            lambda options: (checks.append(options), validate(options))[1],
+        )
+    return checks
+
+
+@pytest.mark.parametrize(
+    ("second", "stale"), [("B -> C", False), ("A  -> C", True), ("A -> C", True)]
+)
+def test_staleness_runs_the_solver_domain_check_once(monkeypatch, second, stale) -> None:
+    options = {"A": tuple(_move("A", "C", lease, "2026Q4") for lease in ("A -> C", second))}
+    scenario, solve = _solved_before_domain_rules(options)
+    if not stale:
+        solve = replace(
+            solve,
+            problem_hash=compute_solver_problem_hash(
+                options, scenario.constraints, 100_000.0, solve.alternative_limit
+            ),
+        )
+    checks = _count_domain_checks(monkeypatch)
+    assert solve.is_stale(scenario) is stale
+    assert len(checks) == 1
+
+
+def test_staleness_only_absorbs_a_refused_option_domain() -> None:
+    scenario, solve = _solved_before_domain_rules({"store-a": (_keep("store-a"),)})
+    with pytest.raises(ValueError, match="alternative_limit must be non-negative"):
+        replace(solve, alternative_limit=-1).is_stale(scenario)
+    with pytest.raises(ValueError, match="JSON compliant"):
+        solve.is_stale(scenario, risk_penalty=float("nan"))
+
+
+def _store_lease(store_id: str) -> StoreLeaseContract:
+    return StoreLeaseContract(
+        store_id=store_id,
+        lease_contract_id="LC-1",
+        lease_start_date=date(2024, 1, 1),
+        lease_expiry_date=date(2027, 6, 30),
+        monthly_rent=10_000.0,
+        deposit_amount=0.0,
+        break_clause_allowed=True,
+        break_notice_months=0,
+        early_termination_penalty=0.0,
+        restoration_cost_estimate=0.0,
+        landlord_consent_status=LandlordConsentStatus.APPROVED,
+        alteration_permitted=True,
+        source_system="MANUAL_VERIFIED_EXPORT",
+        source_snapshot_id="store-lease-1",
+        is_simulated=False,
+    )
+
+
+def _site_lease(site_id: str) -> CandidateSiteLeaseTerms:
+    return CandidateSiteLeaseTerms(
+        candidate_site_id=site_id,
+        listing_id="LST-1",
+        available_from=date(2026, 10, 1),
+        available_to=None,
+        signing_deadline=date(2026, 12, 31),
+        expected_monthly_rent=10_000.0,
+        security_deposit=0.0,
+        fitout_grace_days=30,
+        zoning_commercial_permitted=True,
+        source_feed_id="PARTNER_FEED_EXPANSION",
+        source_snapshot_id="site-lease-1",
+        is_simulated=False,
+    )
+
+
+_MOVE_WINDOW = {"evaluation_date": date(2026, 10, 1), "horizon_end": date(2026, 12, 31)}
+
+
+def _solve_with(solver: str, options, constraints):
+    if solver == "mip":
+        return optimizer.solve_network_plan(
+            options_by_entity=options,
+            constraints=constraints,
+            alternative_limit=1,
+            isolate_process=False,
+        )
+    scenario = replace(
+        _multiperiod_scenario(options, constraints), planning_horizon="2026-10-01..2027-03-31"
+    )
+    return production._solve_ortools_cp_sat(scenario)
+
+
+@pytest.mark.parametrize("solver", ["mip", "cpsat"])
+@pytest.mark.parametrize("period_key", ["", "2026Q4"])
+def test_move_evidence_for_other_endpoints_never_satisfies_a_colliding_pair(
+    solver, period_key
+) -> None:
+    # A moving to "B -> C" and "A -> B" moving to C both print "A -> B -> C".
+    evidence = LeaseAdmissibilityChecker().evaluate_move(
+        _store_lease("A"),
+        _site_lease("B -> C"),
+        entity_id="A -> B -> C",
+        base_move_cost=10_000.0,
+        **_MOVE_WINDOW,
+    )
+    assert evidence.is_admissible is True
+    assert evidence.entity_id == "A -> B -> C"
+
+    def domain(entity_id: str, destination: str):
+        move = _move(entity_id, destination, None, period_key)
+        return {
+            entity_id: (
+                replace(
+                    move,
+                    budget_cost=evidence.adjusted_budget_cost,
+                    lease_admissibility=replace(evidence, base_budget_cost=move.budget_cost),
+                ),
+            )
+        }
+
+    free = NetPlanConstraints(max_budget=500_000.0)
+    enforced = replace(free, enforce_lease_admissibility=True)
+    own, colliding = domain("A", "B -> C"), domain("A -> B", "C")
+
+    def replay(options, result):
+        return validate_network_plan_solve_result(
+            options_by_entity=options,
+            constraints=enforced,
+            solve_result=result,
+            alternative_limit=len(result.alternatives),
+            expected_solver_version=result.solver_version,
+        )
+
+    # The evidence does support the move it was measured for.
+    accepted = _solve_with(solver, own, enforced)
+    assert accepted.infeasible is False
+    assert replay(own, accepted) == ()
+
+    refused = _solve_with(solver, colliding, enforced)
+    assert refused.infeasible is True
+    assert refused.selected_actions == ()
+    # A recorded plan that selects the wrongly bound move does not replay either.
+    forged = _solve_with(solver, colliding, free)
+    assert forged.infeasible is False
+    assert replay(colliding, forged)
+
+
+@pytest.mark.parametrize(
+    ("source", "destination", "entity_id", "recorded_as"),
+    [
+        ("A", None, "A -> ", "A -> missing-dest"),
+        ("A", None, "A -> C", "A -> C"),
+        ("A", None, "A -> B -> C", "A -> B -> C"),
+        (None, "C", " -> C", "missing-source -> C"),
+        (None, "C", "A -> C", "A -> C"),
+        (None, None, "A -> ", "A -> missing-dest"),
+    ],
+)
+def test_one_sided_move_evidence_is_unmeasured_instead_of_an_error(
+    source, destination, entity_id, recorded_as
+) -> None:
+    result = LeaseAdmissibilityChecker().evaluate_move(
+        _store_lease(source) if source else None,
+        _site_lease(destination) if destination else None,
+        entity_id=entity_id,
+        **_MOVE_WINDOW,
+    )
+    assert result.status is LeaseAdmissibilityStatus.UNMEASURED
+    assert result.is_admissible is False
+    assert result.fail_closed_triggered is True
+    assert result.entity_id == recorded_as

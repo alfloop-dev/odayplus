@@ -121,6 +121,24 @@ python -m product_ops.modeling.release inventory --model forecastops
 
 The `all` command remains non-zero while any binding lacks its realized label.
 
+`exclusion_reason_counts` says why rows of the expected view version are not
+training eligible. It is read in the same statement as the other counts:
+
+- an object maps each code that occurred to its number of rows. The numbers add
+  up to `ineligible_row_count` + `unknown_eligibility_row_count`; a code that is
+  not listed had no rows, and `{}` means that no row was excluded;
+- `null` means unknown, never zero: the view has no `exclusion_reason` column, or
+  the statistics were not read;
+- the names are the fixed codes of `model_ready_views.sql`, plus
+  `REASON_NOT_STATED` (the view gave no reason) and `OTHER_REASON` (any other
+  text, which is counted but never printed).
+
+Each view decides the reason with one `CASE`, so a row reports only the first
+condition it meets. Fixing that condition can reveal another one behind it. Do
+not read a code as the only thing its rows are missing, or its count as the
+number of rows that would become eligible. The counts do not affect
+`measurement_status`, `ready`, `trainable`, or the inventory receipt.
+
 ## Bounded training
 
 `--data-origin` is required (`real` or `simulated`), has no default, and is
