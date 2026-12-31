@@ -1023,6 +1023,7 @@ class LearningHubService:
                 current_production_version=version,
                 rollback_target=rollback_target,
                 check_live_aliases=True,
+                check_remote_aliases=True,
             )
         else:
             rollback_version = None
@@ -1250,10 +1251,19 @@ class LearningHubService:
                     command=command,
                 )
                 effects_started = True
-                expected_targets = {
-                    existing.version: existing
-                    for existing in self.repository.list_model_versions(model_name)
-                }
+                strict_disabled_rollback = (
+                    release_type is ReleaseType.ROLLBACK
+                    and self._disabled_model_spec(model_name) is not None
+                )
+                expected_targets: dict[str, ModelVersion] | None = (
+                    {
+                        existing.version: existing
+                        for existing in self.repository.list_model_versions(model_name)
+                    }
+                    if strict_disabled_rollback
+                    else None
+                )
+                governed_target: ModelVersion | None = None
                 if release_type is ReleaseType.FULL:
                     alias_mutations = []
                     current_production = self.repository.get_alias(
@@ -1273,7 +1283,6 @@ class LearningHubService:
                                 model_name=model_name,
                                 version=existing.version,
                                 stage=ModelStage.RETIRED,
-                                expected_target=existing,
                             )
                             self.repository.save_model_version(
                                 existing.with_stage(ModelStage.RETIRED)
@@ -1283,7 +1292,6 @@ class LearningHubService:
                             model_name=model_name,
                             version=current_production.version,
                             stage=ModelStage.RETIRED,
-                            expected_target=current_production,
                         )
                         self.repository.save_model_version(
                             current_production.with_stage(ModelStage.RETIRED)
@@ -1302,13 +1310,11 @@ class LearningHubService:
                         )
                         .with_approval(approved_by)
                     )
-                    expected_targets[version] = approved_version
                     self.registry.sync_release_metadata(approved_version)
                     self.registry.transition_stage(
                         model_name=model_name,
                         version=version,
                         stage=target_stage,
-                        expected_target=approved_version,
                     )
                     self.repository.save_model_version(approved_version)
                     alias_mutations.extend(
@@ -1317,7 +1323,6 @@ class LearningHubService:
                             (ModelAlias.CHAMPION, version),
                         )
                     )
-                    governed_target = approved_version
                 elif release_type is ReleaseType.ROLLBACK:
                     if rollback_version is None:
                         raise LearningHubError("rollback target resolution failed")
@@ -1333,7 +1338,9 @@ class LearningHubService:
                             model_name=model_name,
                             version=existing.version,
                             stage=replacement_stage,
-                            expected_target=existing,
+                            expected_target=(
+                                existing if strict_disabled_rollback else None
+                            ),
                         )
                         self.repository.save_model_version(
                             existing.with_stage(replacement_stage)
@@ -1348,13 +1355,21 @@ class LearningHubService:
                         )
                         .with_approval(approved_by)
                     )
-                    expected_targets[rollback_version.version] = approved_rollback
-                    self.registry.sync_release_metadata(approved_rollback)
+                    if expected_targets is not None:
+                        expected_targets[rollback_version.version] = approved_rollback
+                    self.registry.sync_release_metadata(
+                        approved_rollback,
+                        expected_target=(
+                            approved_rollback if strict_disabled_rollback else None
+                        ),
+                    )
                     self.registry.transition_stage(
                         model_name=model_name,
                         version=rollback_version.version,
                         stage=ModelStage.PRODUCTION,
-                        expected_target=approved_rollback,
+                        expected_target=(
+                            approved_rollback if strict_disabled_rollback else None
+                        ),
                     )
                     self.repository.save_model_version(approved_rollback)
                     alias_mutations = [
@@ -1362,7 +1377,8 @@ class LearningHubService:
                         (ModelAlias.CHAMPION, rollback_version.version),
                         (ModelAlias.PREVIOUS_PRODUCTION, model_version.version),
                     ]
-                    governed_target = approved_rollback
+                    if strict_disabled_rollback:
+                        governed_target = approved_rollback
                 else:
                     staged_version = model_version.with_stage(target_stage)._replace(
                         monitoring_config={
@@ -1370,17 +1386,14 @@ class LearningHubService:
                             **governance,
                         }
                     )
-                    expected_targets[version] = staged_version
                     self.registry.sync_release_metadata(staged_version)
                     self.registry.transition_stage(
                         model_name=model_name,
                         version=version,
                         stage=target_stage,
-                        expected_target=staged_version,
                     )
                     self.repository.save_model_version(staged_version)
                     alias_mutations = [(released_alias, version)]
-                    governed_target = staged_version
             saga = self._save_saga(saga, state=ReleaseSagaState.MODEL_STATE_APPLIED)
             with self._release_effects(saga):
                 # Re-read governance for every release type: the card, named approval,
@@ -1396,17 +1409,25 @@ class LearningHubService:
                         f"release governance for {model_name}:{released_version} changed "
                         "after model state was staged"
                     )
+                strict_disabled_rollback = (
+                    release_type is ReleaseType.ROLLBACK
+                    and self._disabled_model_spec(model_name) is not None
+                )
                 self._synchronize_aliases(
                     model_name,
                     alias_mutations,
-                    expected_targets=expected_targets,
+                    expected_targets=(
+                        expected_targets if strict_disabled_rollback else None
+                    ),
                 )
                 self.registry.assert_release_governance(
                     model_name=model_name,
                     version=released_version,
                     expected=latest_governance,
                     alias=released_alias,
-                    expected_target=governed_target,
+                    expected_target=(
+                        governed_target if strict_disabled_rollback else None
+                    ),
                 )
             saga = self._save_saga(saga, state=ReleaseSagaState.ALIASES_APPLIED)
             audit_event = command["audit_event"]
@@ -1635,9 +1656,6 @@ class LearningHubService:
                             model_name=model_name,
                             alias=alias,
                             version=prior_version,
-                            expected_target=(
-                                expected_targets.get(prior_version) if expected_targets else None
-                            ),
                         )
                 except Exception as compensation_exc:
                     compensation_errors.append(
@@ -1687,8 +1705,6 @@ class LearningHubService:
                     model_name=model_name,
                     version=snapshot.version,
                     stage=snapshot.stage,
-                    expected_target=snapshot,
-                    verify_evidence=False,
                 )
             except Exception as exc:
                 errors.append(
@@ -2127,9 +2143,86 @@ class LearningHubService:
         its separate snapshot-restore primitive and is intentionally unaffected.
         """
         target_version = target.version if target is not None else None
-        protected = {ModelAlias.PRODUCTION, ModelAlias.CHAMPION, ModelAlias.CANARY}
-        if self._disabled_model_spec(model_name) is not None:
-            protected |= {ModelAlias.SHADOW, ModelAlias.PREVIOUS_PRODUCTION}
+        is_disabled = self._disabled_model_spec(model_name) is not None
+        if not is_disabled:
+            if alias not in {ModelAlias.PRODUCTION, ModelAlias.CHAMPION, ModelAlias.CANARY}:
+                return target_version, None
+            if target is None:
+                if remote_before is None and durable_before is None:
+                    return None, None
+                raise LearningHubError("ALIAS_REPAIR_COMMITTED_RELEASE_REQUIRED")
+            kinds = (
+                {ReleaseType.CANARY}
+                if alias is ModelAlias.CANARY
+                else {ReleaseType.FULL, ReleaseType.ROLLBACK}
+            )
+            receipts = [
+                row
+                for row in self.repository.list_release_decisions()
+                if isinstance(row, ModelReleaseDecision)
+                and row.model_name == model_name
+                and row.release_type in kinds
+            ]
+            if not receipts or any(
+                type(row.release_revision) is not int or row.release_revision < 1
+                for row in receipts
+            ):
+                raise LearningHubError("ALIAS_REPAIR_COMMITTED_RELEASE_REQUIRED")
+            receipt = max(receipts, key=lambda row: row.release_revision)
+            if (
+                sum(row.release_revision == receipt.release_revision for row in receipts) != 1
+                or receipt.to_version != target_version
+                or receipt.scope != "global"
+            ):
+                raise LearningHubError("ALIAS_REPAIR_CURRENT_RELEASE_TARGET_REQUIRED")
+            saga = self.repository.get_release_saga(receipt.release_id)
+            if (
+                saga is None
+                or saga.operation != "MODEL_RELEASE"
+                or saga.scope != "global"
+                or saga.state is not ReleaseSagaState.COMPLETED
+                or saga.decision != receipt
+                or saga.model_name != model_name
+                or saga.release_revision != receipt.release_revision
+                or saga.command.get("decision") != receipt
+                or saga.idempotency_key != receipt.idempotency_key
+                or saga.audit_event_id != receipt.audit_event_id
+                or saga.command.get("approval_id") != receipt.approval_id
+                or saga.command.get("release_type") != receipt.release_type.value
+                or saga.command.get("requested_by") != receipt.requested_by
+                or saga.command.get("approved_by") != receipt.approved_by
+            ):
+                raise LearningHubError("ALIAS_REPAIR_COMMITTED_RELEASE_REQUIRED")
+            canonical = self._require_model_version(model_name, target_version)
+            card = self._require_model_card(model_name, target_version)
+            if (
+                not card.is_approved
+                or not receipt.model_card_checksum
+                or _model_card_checksum(card) != receipt.model_card_checksum
+                or canonical.dataset_snapshot_id != receipt.dataset_snapshot_id
+                or canonical.artifact_uri != receipt.model_artifact_uri
+            ):
+                raise LearningHubError("ALIAS_REPAIR_RELEASE_EVIDENCE_CONFLICT")
+            expected = self._release_governance_metadata(
+                model_name=model_name,
+                version=target_version,
+                saga=saga,
+                command=saga.command,
+            )
+            self.registry.assert_release_governance(
+                model_name=model_name,
+                version=target_version,
+                expected=expected,
+            )
+            return target_version, None
+
+        protected = {
+            ModelAlias.PRODUCTION,
+            ModelAlias.CHAMPION,
+            ModelAlias.CANARY,
+            ModelAlias.SHADOW,
+            ModelAlias.PREVIOUS_PRODUCTION,
+        }
         if alias not in protected:
             return target_version, None
         if target is None:
@@ -2186,6 +2279,9 @@ class LearningHubService:
         _assert_remote_raw_lineage(expected_model)
         if alias is ModelAlias.SHADOW:
             return target_version, expected_model
+        card = self._require_model_card(model_name, target_version)
+        if _model_card_checksum(card) != receipt.model_card_checksum:
+            raise LearningHubError("ALIAS_REPAIR_RELEASE_EVIDENCE_CONFLICT")
         expected = self._release_governance_metadata(model_name=model_name,
             version=target_version, saga=saga, command=saga.command)
         self.registry.assert_release_governance(
@@ -2926,6 +3022,7 @@ class LearningHubService:
         current_production_version: str | None = None,
         rollback_target: str | None = None,
         check_live_aliases: bool = True,
+        check_remote_aliases: bool = False,
     ) -> None:
         spec = self._disabled_model_spec(model_name)
         if spec is None:
@@ -2939,6 +3036,19 @@ class LearningHubService:
         # proven by completed FULL/ROLLBACK receipts; never trust an alias alone.
         if release_type is not ReleaseType.ROLLBACK:
             raise LearningHubError(blocked_message)
+        if check_remote_aliases:
+            for alias in (
+                ModelAlias.PRODUCTION,
+                ModelAlias.CHAMPION,
+                ModelAlias.PREVIOUS_PRODUCTION,
+            ):
+                try:
+                    self.registry.assert_alias_consistent(
+                        model_name=model_name,
+                        alias=alias,
+                    )
+                except MlflowAliasSynchronizationError as exc:
+                    raise LearningHubError(f"{blocked_message} ({exc})") from exc
         if check_live_aliases:
             live_production = self.repository.get_alias(model_name, ModelAlias.PRODUCTION)
             if live_production is None or (

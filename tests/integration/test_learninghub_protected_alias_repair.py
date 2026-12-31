@@ -806,16 +806,23 @@ def test_alias_repair_fixture_ignores_external_mlflow_registry_uri_and_shared_ar
 ):
     from pathlib import Path
 
-    shared_artifacts = Path("/tmp/model_artifacts")
-    before_shared = (
-        {
-            p.resolve(): (p.stat().st_mtime_ns, p.stat().st_size)
-            for p in shared_artifacts.rglob("*")
-            if p.is_file()
-        }
-        if shared_artifacts.exists()
-        else {}
-    )
+    shared_artifacts = Path("/tmp/model_artifacts").resolve()
+    recorded_store_dirs: list[Path] = []
+    recorded_writes: list[Path] = []
+    orig_init = LocalModelArtifactStore.__init__
+    orig_save = LocalModelArtifactStore.save_model_card
+
+    def spy_init(self, base_dir=None):
+        orig_init(self, base_dir)
+        recorded_store_dirs.append(Path(self.base_dir).resolve())
+
+    def spy_save(self, model_card, artifact_uri=None):
+        saved = orig_save(self, model_card, artifact_uri=artifact_uri)
+        recorded_writes.append(Path(saved).resolve())
+        return saved
+
+    monkeypatch.setattr(LocalModelArtifactStore, "__init__", spy_init)
+    monkeypatch.setattr(LocalModelArtifactStore, "save_model_card", spy_save)
 
     external_registry = tmp_path / "external-registry.sqlite3"
     external_uri = f"sqlite:///{external_registry}"
@@ -854,6 +861,12 @@ def test_alias_repair_fixture_ignores_external_mlflow_registry_uri_and_shared_ar
         assert _aliases(case, model_name=model_name, alias=ModelAlias.SHADOW) == ("1.0.0", "1.0.0")
 
         expected_artifacts = (isolated_dir / "own-model-artifacts").resolve()
+        assert recorded_store_dirs
+        assert all(p.is_relative_to(isolated_dir.resolve()) for p in recorded_store_dirs)
+        assert all(not p.is_relative_to(shared_artifacts) for p in recorded_store_dirs)
+        assert recorded_writes
+        assert all(p.is_relative_to(expected_artifacts) for p in recorded_writes)
+        assert all(not p.is_relative_to(shared_artifacts) for p in recorded_writes)
         assert Path(case.service.artifact_store.base_dir).resolve() == expected_artifacts
         card_files = list(expected_artifacts.rglob("model_card.yaml"))
         assert len(card_files) == 3
@@ -869,13 +882,45 @@ def test_alias_repair_fixture_ignores_external_mlflow_registry_uri_and_shared_ar
     assert check_external.search_registered_models() == []
     assert check_external.search_model_versions("") == []
 
-    after_shared = (
-        {
-            p.resolve(): (p.stat().st_mtime_ns, p.stat().st_size)
-            for p in shared_artifacts.rglob("*")
-            if p.is_file()
-        }
-        if shared_artifacts.exists()
-        else {}
-    )
-    assert after_shared == before_shared
+
+@pytest.mark.parametrize("alias", [ModelAlias.PRODUCTION, ModelAlias.CHAMPION])
+@pytest.mark.parametrize("authority", ["durable", "remote"])
+def test_enabled_model_alias_repair_after_reapproval_preserves_evidence_conflict_code(
+    tmp_path, monkeypatch, alias, authority,
+):
+    from datetime import UTC, datetime
+
+    from models.shared_ml import ModelCardApproval
+
+    with _case(tmp_path, monkeypatch, model_name=MODEL) as case:
+        _complete_two_releases(case)
+        card = case.repository.get_model_card(MODEL, "1.1.0")
+        case.repository.save_model_card(
+            replace(
+                card,
+                approvals=(
+                    *card.approvals,
+                    ModelCardApproval(
+                        approver="reviewer-reapproval",
+                        role="release_owner",
+                        decision="approved",
+                        approved_at=datetime.now(UTC),
+                    ),
+                ),
+            )
+        )
+        if authority == "durable":
+            case.registry._require_client().delete_registered_model_alias(MODEL, alias.value)
+        else:
+            case.repository.clear_alias(MODEL, alias)
+
+        before = _repair_state(case, MODEL, alias)
+        with pytest.raises(LearningHubError, match="^ALIAS_REPAIR_RELEASE_EVIDENCE_CONFLICT$"):
+            _repair(
+                case,
+                authority,
+                key=f"enabled-reapproval-{alias.value}-{authority}",
+                model_name=MODEL,
+                alias=alias,
+            )
+        assert _repair_state(case, MODEL, alias) == before

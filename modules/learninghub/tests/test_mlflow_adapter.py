@@ -361,9 +361,7 @@ def test_duplicate_domain_version_rejects_at_all_write_boundaries_without_mutati
             expected_target=model_version,
         )
     with pytest.raises(MlflowAliasSynchronizationError, match="ambiguous"):
-        adapter.sync_release_metadata(model_version)
-    with pytest.raises(MlflowAliasSynchronizationError, match="ambiguous"):
-        adapter.restore_release_metadata(model_version)
+        adapter.sync_release_metadata(model_version, expected_target=model_version)
     with pytest.raises(MlflowAliasSynchronizationError, match="ambiguous"):
         adapter.assert_release_governance(
             model_name=model_version.model_name,
@@ -455,10 +453,7 @@ def test_single_drifted_raw_version_rejects_at_all_write_boundaries(
             expected_target=model_version,
         )
     with pytest.raises(ValueError, match=error_match):
-        adapter.sync_release_metadata(model_version)
-    if tag_key in {"artifact_uri", "artifact_sha256", "source_run_id"}:
-        with pytest.raises(ValueError, match=error_match):
-            adapter.restore_release_metadata(model_version)
+        adapter.sync_release_metadata(model_version, expected_target=model_version)
     with pytest.raises(ValueError, match=error_match):
         adapter.assert_release_governance(
             model_name=model_version.model_name,
@@ -527,3 +522,66 @@ def test_governance_tag_update_preserves_shadow_alias_reconciliation(
         expected_target=shadow_mv,
     )
     assert repaired_remote is not None and repaired_remote.version == shadow_mv.version
+
+
+def test_default_non_strict_registration_and_compensation_match_legacy_semantics(
+    tmp_path: Path,
+    tracking_uri: str,
+) -> None:
+    adapter = _adapter(tracking_uri)
+    mv_no_sha = replace(
+        _model_version(tmp_path),
+        artifact_uri="gs://oday-artifacts/site_revenue_path/2026.06.27/model.pkl",
+        monitoring_config={},
+    )
+    adapter.register_model_version(mv_no_sha)
+
+    # Re-registering the same gs:// version adding artifact_sha256 succeeds (origin/dev semantics).
+    digest = "sha256:" + "b" * 64
+    mv_with_sha = replace(mv_no_sha, monitoring_config={"artifact_sha256": digest})
+    updated = adapter.register_model_version(mv_with_sha)
+    assert updated.artifact_sha256 == digest
+
+    # Duplicate raw version + drifted tag must not block compensation restore_release_metadata.
+    client = adapter._require_client()
+    raw = client.search_model_versions(f"name = '{mv_no_sha.model_name}'")[0]
+    client.create_model_version(
+        name=mv_no_sha.model_name,
+        source=raw.source,
+        run_id=raw.run_id,
+        tags=dict(raw.tags),
+    )
+    client.set_model_version_tag(
+        mv_no_sha.model_name,
+        str(raw.version),
+        "oday.model_version.artifact_sha256",
+        "sha256:" + "0" * 64,
+    )
+    restored = adapter.restore_release_metadata(mv_with_sha)
+    assert restored.version == mv_with_sha.version
+
+
+def test_assert_alias_consistent_detects_remote_durable_mismatch(
+    tmp_path: Path,
+    tracking_uri: str,
+) -> None:
+    from modules.learninghub.infrastructure.mlflow_adapter import (
+        MlflowAliasSynchronizationError,
+    )
+
+    adapter = _adapter(tracking_uri)
+    v1 = _model_version(tmp_path, stage=ModelStage.DEV, aliases=frozenset())
+    v2 = replace(v1, version="2026.06.28", run_id="run-v2")
+    adapter.register_model_version(v1)
+    adapter.register_model_version(v2)
+    adapter.set_alias(model_name=v1.model_name, alias=ModelAlias.PRODUCTION, version=v1.version)
+
+    adapter.assert_alias_consistent(model_name=v1.model_name, alias=ModelAlias.PRODUCTION)
+
+    client = adapter._require_client()
+    raw_v2 = adapter._find_model_version(v2.model_name, v2.version)
+    client.set_registered_model_alias(
+        v1.model_name, ModelAlias.PRODUCTION.value, str(raw_v2.version)
+    )
+    with pytest.raises(MlflowAliasSynchronizationError, match="alias precondition mismatch"):
+        adapter.assert_alias_consistent(model_name=v1.model_name, alias=ModelAlias.PRODUCTION)
