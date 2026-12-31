@@ -795,6 +795,14 @@ def launch_delivery_mode(config: dict[str, Any], provider: str, slot: dict[str, 
     return provider_config(config, provider).get("delivery_mode", slot.get("adapter", "file_inbox"))
 
 
+def is_watcher_wake_up(event: dict[str, Any]) -> bool:
+    """Whether the watcher queued this. It does so once and marks it as seen, so nobody repeats one that is dropped."""
+    reason = str(event.get("reason") or "")
+    return (
+        "event_id" in event and (reason.startswith("status:") or reason == "handoff_pending")
+        and not str(event.get("event_key") or "").startswith("dispatcher:"))
+
+
 def _is_native_wake_up(event: dict[str, Any]) -> bool:
     """Whether the dispatcher or the watcher queued this, and so every field that a launch is checked with.
 
@@ -812,8 +820,7 @@ def _is_native_wake_up(event: dict[str, Any]) -> bool:
         return True
     if str(event.get("event_key") or "").startswith("dispatcher:"):
         return bool({"review_reopen_count", "review_churn_reassigned_at_count"} & described.keys())
-    reason = str(event.get("reason") or "")
-    return ("provider" in event or "created_at" in event) and (reason.startswith("status:") or reason == "handoff_pending")
+    return ("provider" in event or "created_at" in event) and is_watcher_wake_up(event)
 
 
 def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) -> str | None:
@@ -822,7 +829,8 @@ def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) ->
     The board keeps only the name, so a name that moved to another agent, account
     pool or provider leaves the card, and with it every board check, unchanged.
     A wake-up of the native queue has to say all of what it was queued for:
-    without that it proves nothing, and the next pass queues another one. Nobody
+    without that it proves nothing. The next pass queues another one of the
+    dispatcher's; one of the watcher's waits (`supervisor.wake_up_is_held`). Nobody
     repeats the wake-ups of other producers, so those answer for what they do say.
     """
     agent_id = normalize_agent_id(str(event.get("target_agent") or ""))

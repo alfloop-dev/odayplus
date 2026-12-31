@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -446,7 +446,8 @@ def append_jsonl(path: Path, payload: dict[str, Any], *, keep_copy: bool = False
     A release without the lock can also have read the log before the record came and
     replace the log by what it read long after this returned. Nothing on disk tells that
     it is about to. So for a log that is rotated, `keep_copy` stores the record beside the
-    log as well, first, where only this release writes, and readers find it there.
+    log as well, where only this release writes, and readers find it there. That copy counts
+    from when the record is known to be stored: one of an append that failed is no record.
     """
     ensure_parent(path)
     line = json.dumps({**payload, APPEND_ID_FIELD: uuid.uuid4().hex}, ensure_ascii=False).encode("utf-8")
@@ -457,8 +458,7 @@ def append_jsonl(path: Path, payload: dict[str, Any], *, keep_copy: bool = False
             if end := handle.seek(0, os.SEEK_END):
                 handle.seek(end - 1)  # Not relative: it can be truncated by now.
                 end_line = b"" if handle.read(1) == b"\n" else b"\n"
-            if keep_copy:
-                _copy_append(path, os.fstat(handle.fileno()).st_ino, line)
+            confirm = _copy_append(path, os.fstat(handle.fileno()).st_ino, line) if keep_copy else None
             # Append mode writes at EOF regardless of the read position.
             handle.write(end_line + b" " + line + b"\n")
             handle.flush()
@@ -468,11 +468,18 @@ def append_jsonl(path: Path, payload: dict[str, Any], *, keep_copy: bool = False
             _end_line_before(handle, start, b" " + line + b"\n")
             stored = os.pread(handle.fileno(), len(line) + 3, max(0, start - 1))
             if is_log and _has_line(stored, line, at_start=start <= 0):
+                if confirm:
+                    confirm()
                 return
         # After the log's own lock: rotations take the two in the opposite order.
         with _rotation_lock(path, fcntl.LOCK_SH):
             if _is_stored(path, written, known, line):
+                if confirm:
+                    confirm()
                 return
+
+
+UNCONFIRMED_COPY = b"?"  # Before a copy whose append has not succeeded. No JSON value starts with it.
 
 
 def _append_copy_path(log_path: Path, inode: int) -> Path:
@@ -484,27 +491,43 @@ def _append_copies(log_path: Path) -> dict[int, bytes]:
     return {int(copy.stem): copy.read_bytes() for copy in sorted(_retired_log_dir(log_path).glob("*.appended"))}
 
 
-def _copy_append(log_path: Path, inode: int, line: bytes) -> None:
-    """Store a record that is about to be appended to the log, which is locked and has this inode."""
+def _copy_append(log_path: Path, inode: int, line: bytes) -> Callable[[], None]:
+    """Store a record that is about to be appended to the log, which is locked and has this inode.
+
+    Returns what confirms the copy. That only replaces one byte, so it needs no more space
+    and cannot fail for the lack of it after the record is in the log.
+    """
     copy_path = _append_copy_path(log_path, inode)
     copy_path.parent.mkdir(parents=True, exist_ok=True)
     with copy_path.open("ab") as copy:
         if not copy.tell():
             copy.write(b"%d" % time.time_ns())  # Older archives have none of these records.
-        copy.write(b"\n" + line + b"\n")  # What an interrupted write left before it stays a line of its own.
+        copy.write(b"\n")  # What an interrupted write left before it stays a line of its own.
+        at, file = copy.tell(), os.fstat(copy.fileno())
+        copy.write(UNCONFIRMED_COPY + line + b"\n")
+
+    def confirm() -> None:
+        with suppress(FileNotFoundError), copy_path.open("r+b") as copy:
+            if os.path.samestat(os.fstat(copy.fileno()), file):  # Else the log is archived, and its copies are gone.
+                copy.seek(at)
+                copy.write(b" ")
+
+    return confirm
 
 
 def _lost_records(log_path: Path, copies: Iterable[bytes], stored: Iterable[bytes]) -> bytes:
     """The whole records of `copies` that are no line of `stored`, and of no other log file or archive either.
 
     Only an older CLI cuts a log, and never before it has archived what it read. A copy that
-    was never finished was never confirmed.
+    was not confirmed is of an append that failed or was interrupted: it proves nothing.
     """
     archives = _archives(log_path)
     if not any(_is_older_cli_archive(log_path, path) for path in archives):
         return b""
     copies = list(copies)
-    records = {line: None for copy in copies for line in copy.split(b"\n") if APPEND_ID_BYTES_RE.search(line)}
+    records = {
+        line.strip(b" \t\r"): None for copy in copies for line in copy.split(b"\n")
+        if not line.startswith(UNCONFIRMED_COPY) and APPEND_ID_BYTES_RE.search(line)}
 
     def elsewhere() -> Iterator[bytes]:
         for path in (log_path, *(retired.path for retired in _retired_logs(log_path))):

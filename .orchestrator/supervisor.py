@@ -139,6 +139,7 @@ from dispatch_policy import (
     own_slot_ids,
     provider_dispatch_group_id,
     ready_dispatch_settings,
+    is_watcher_wake_up,
     queued_target_block_reason,
     launch_delivery_mode,
     launch_identity,
@@ -1076,7 +1077,7 @@ def compute_mode_occupancy(config: dict[str, Any], state: dict[str, Any]) -> dic
         record_status = str(record.get("status") or "queued")
         if record_status in {"completed", "failed", "done"}:
             continue
-        if event_id in active_event_ids:
+        if event_id in active_event_ids or wake_up_is_held(config, event):
             continue
         mode = event_dispatch_mode(event)
         bucket = occupancy.setdefault(mode, {"running": 0, "pending": 0, "queued": 0})
@@ -1348,6 +1349,10 @@ def stamp_supervisor_runtime_state(
 def bootstrap_supervisor_runtime_state(config: dict[str, Any], *, lifecycle: str = "starting") -> dict[str, Any]:
     heartbeat_at = utc_now()
     state = load_runtime_state(config)
+    try:
+        adopt_watcher_wake_ups(config, state)
+    except (OSError, ValueError) as exc:  # They stay held, which loses nothing.
+        console_log(f"wake-ups of an earlier release stay held: {exc}", quiet=SUPERVISOR_LOG_QUIET)
     stamp_supervisor_runtime_state(
         config,
         state,
@@ -1828,7 +1833,7 @@ def queued_quota_group_counts(config: dict[str, Any], state: dict[str, Any]) -> 
         if event_id in active_queue_event_ids:
             continue
         record = queue_records.get(event_id, {})
-        if record.get("status") in {"completed", "failed"}:
+        if record.get("status") in {"completed", "failed"} or wake_up_is_held(config, event):
             continue
         group_id = agent_quota_group_id(config, str(event.get("target_agent") or ""))
         if not group_id:
@@ -4740,7 +4745,7 @@ def consume_human_continuation_approvals(
             # task remains blocked, so a later cycle cannot turn bad state into
             # an execution capability.
             approval_id = str(approval.get("approval_id") or "").strip()
-            task_id = str(task.get("id") or approval.get("task_id") or "").strip()
+            task_id = str(task.get("id") or approval.get("task_id") or "")
             dedup_key = f"{approval_id}:{task_id}:{rejection_reason}"
             reported = state.setdefault("human_continuation_approval_rejected", {})
             if isinstance(reported, dict) and dedup_key not in reported:
@@ -5305,7 +5310,7 @@ def canonical_dispatchable_task_ids(
     schema = config.get("schema", {}) or {}
     task_id_field = schema.get("task_id_field", "id")
     task_map = {
-        str(task.get(task_id_field) or "").strip(): task
+        str(task[task_id_field]): task
         for task in tasks
         if isinstance(task, dict) and str(task.get(task_id_field) or "").strip()
     }
@@ -5567,6 +5572,72 @@ def queue_event_is_undelivered_owner_notification(
     return owner_notification_block_reason(config, event, task_map) is None
 
 
+def wake_up_is_held(config: dict[str, Any], event: dict[str, Any]) -> bool:
+    """Whether a wake-up of the watcher waits because nothing proves that its target is still what it was queued for.
+
+    Launching it could wake another agent, account or adapter, and dropping it would lose
+    the only wake-up there is. So it starts nobody and takes no slot, and the dispatcher
+    works on the card as if it were not there, until its handoff is settled, a whole
+    wake-up replaces it or the configuration that it was queued under is back.
+    """
+    return is_watcher_wake_up(event) and queued_target_block_reason(config, event) is not None
+
+
+def _watcher_wake_up_is_wanted(
+    config: dict[str, Any], event: dict[str, Any], task_map: dict[str, dict[str, Any]]
+) -> bool:
+    return stale_role_notification_reason(config, event, task_map, getattr(task_map, "pending_handoff_keys", frozenset())) is None
+
+
+def adopt_watcher_wake_ups(config: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Write into the wake-ups that an earlier release's watcher queued whom and what they were queued for.
+
+    That release did not say it. It did store the digest of the configuration that its
+    process loaded and when it started, so one that it queued after that, while this
+    process has loaded the same configuration, was for what the resolvers say now. Has to
+    run before this process stamps the state with its own start.
+    """
+    previous = state.get("supervisor") or {}
+    since = _parse_iso_utc(str(previous.get("started_at") or ""))
+    digest = loaded_runtime_provenance().get("config_digest")
+    selected = os.environ.get(CONFIG_PATH_ENV_VAR)
+    if since is None or not selected or not digest or previous.get("loaded_config_digest") != digest:
+        return False
+    try:  # The digest does not cover the overlay.
+        overlay = Path(selected).with_name("config.local.json").stat()
+        if max(overlay.st_mtime, overlay.st_ctime) >= since.timestamp():
+            return False
+    except FileNotFoundError:
+        pass
+    try:
+        events = load_event_queue(config)
+    except KeyError:
+        return False
+    adopted = []
+    for event in events:
+        queued_at = _parse_iso_utc(str(event.get("created_at") or ""))
+        # That watcher took the board's name for the id and wrote what the record of that id says, or the id again.
+        agent_id, problem = resolve_policy_actor_id(config, str(event.get("target_display_name") or ""))
+        queued_for = str(event.get("target_agent") or "")
+        record = (config.get("agents") or {}).get(queued_for) or {}
+        whole = {
+            **event, "target_agent": agent_id, "target_display_name": display_name_for(config, agent_id),
+            **launch_identity(config, agent_id), "adopted_at": utc_now()}
+        if (
+            is_watcher_wake_up(event) and not problem
+            and not {"logical_agent_id", "account_pool", "adapter"} & event.keys()
+            and event.get("provider") == record.get("provider", queued_for)
+            and queued_at is not None and queued_at > since  # In that same second another process may have queued it.
+            and queued_target_block_reason(config, whole) is None
+        ):
+            event = whole
+        adopted.append(event)
+    if adopted == events:
+        return False
+    replace_event_queue(config, original_events=events, retained_events=adopted)
+    return True
+
+
 def queue_event_is_orphaned(
     config: dict[str, Any],
     event: dict[str, Any],
@@ -5582,6 +5653,11 @@ def queue_event_is_orphaned(
         # A pre-launch wait intentionally has no worker. Keep it through the
         # reset tick so normal dispatch eligibility can decide its next step.
         return False
+    if status in {"", "queued", "pending"}:
+        if wake_up_is_held(config, event):
+            return True  # Whatever its age: no worker is to come for it. `prune_event_queue` keeps it.
+        if event.get("adopted_at") and is_watcher_wake_up(event):
+            return not _watcher_wake_up_is_wanted(config, event, task_index_from_status(config, load_status(config)))
     age_seconds = queue_event_age_seconds(event)
     if age_seconds is None or age_seconds <= orphaned_queue_event_grace_seconds(config):
         return False
@@ -5699,6 +5775,31 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
         related_workers = [worker for worker in state.get("workers", {}).values() if worker.get("queue_event_id") == event_id]
         holders = queue_event_holders(state, event_id)
         has_active_worker = any(worker.get("status") in active_statuses for worker in holders)
+        if (
+            not related_workers and str(record.get("status") or "queued") in {"queued", "pending"}
+            and wake_up_is_held(config, event) and _watcher_wake_up_is_wanted(config, event, task_map)
+            and not any(
+                event.get("event_key") and other.get("event_key") == event["event_key"] and not wake_up_is_held(config, other)
+                for other in events)
+        ):
+            reason = f"Held until its target is proven: {queued_target_block_reason(config, event)}"
+            record = queue_event_record(state, event_id)
+            if record.get("last_wait_reason") != reason:
+                record["last_wait_reason"] = reason
+                write_activity_log(
+                    config,
+                    {
+                        "type": "wake_held",
+                        "task_id": event.get("task_id"),
+                        "target_agent": event.get("target_display_name") or event.get("target_agent"),
+                        "queue_event_id": event_id,
+                        "message": reason,
+                    },
+                )
+                changed = True
+            kept.append(event)
+            kept_ids.add(event_id)
+            continue
         if queue_event_is_orphaned(config, event, record, related_workers):
             age_seconds = queue_event_age_seconds(event)
             write_activity_log(

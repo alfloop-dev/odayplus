@@ -822,7 +822,7 @@ def continuation_approval_gate_error(
     if not is_active:
         return active_error
     if isinstance(state, dict):
-        task_id = str(task.get("id") or "").strip()
+        task_id = str(task.get("id") or "")
         if task_id:
             eligible_open, ineligible_open = _open_human_blockers_partition(state, task_id)
             if (eligible_open or ineligible_open) and not eligible_open:
@@ -4002,10 +4002,18 @@ def task_archive_recent_limit() -> int:
     return DEFAULT_ARCHIVE_RECENT_LIMIT
 
 
+def _is_archive_of(task_id: str, snapshot: dict[str, Any] | None) -> bool:
+    """Whether a snapshot is of the card with this id. Its file is named without the blanks that can tell two cards apart."""
+    task = snapshot.get("task") if isinstance(snapshot, dict) else None
+    return isinstance(task, dict) and task.get("id", task_id) == task_id
+
+
 def archive_terminal_task_from_state(state: dict[str, Any], task: dict[str, Any], *, archived_at: str | None = None) -> dict[str, Any]:
-    task_id = str(task.get("id") or "").strip()
-    if not task_id:
+    task_id = str(task.get("id") or "")
+    if not task_id.strip():
         raise SystemExit("Cannot archive a task without an id")
+    if not _is_archive_of(task_id, archived := archived_task_snapshot(task_id)) and archived:
+        raise SystemExit(f"Cannot archive {task_id!r}: its archive file holds {archived['task']['id']!r}")
     related_handoffs = [deepcopy(handoff) for handoff in state.get("handoffs", []) if handoff.get("task_id") == task_id]
     related_blockers = [deepcopy(blocker) for blocker in state.get("blockers", []) if blocker.get("task_id") == task_id]
     snapshot = archive_task_snapshot(
@@ -4039,8 +4047,8 @@ def prune_archived_active_tasks(state: dict[str, Any]) -> list[str]:
     pruned_ids: list[str] = []
     remaining_tasks: list[dict[str, Any]] = []
     for task in state.get("tasks", []):
-        task_id = str(task.get("id") or "").strip()
-        if task_id and archived_task_snapshot(task_id):
+        task_id = str(task.get("id") or "")
+        if task_id and _is_archive_of(task_id, archived_task_snapshot(task_id)):
             pruned_ids.append(task_id)
             continue
         remaining_tasks.append(task)
@@ -4328,7 +4336,7 @@ def request_supervisor_wakeup(
     gate: dict[str, Any],
 ) -> dict[str, Any]:
     """Record and, when enabled, enqueue a wake for a newly-ready owner lane."""
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
     owner = str(task.get("owner") or "").strip()
     timestamp = iso_now()
     wake = {
@@ -4384,7 +4392,7 @@ def refresh_cross_repo_delivery_gate(
     } if isinstance(previous, dict) else set()
     gate = evaluate_cross_repo_delivery_gate(task, state)
     task["cross_repo_delivery_gate"] = gate
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task.get("id") or "")
 
     existing = {
         str(item.get("id") or _cross_repo_blocker_key(task_id, str(item.get("requirement_id") or ""))): item
@@ -4448,7 +4456,7 @@ def guard_cross_repo_delivery_gate(
 ) -> dict[str, Any]:
     gate = refresh_cross_repo_delivery_gate(state, task)
     if gate.get("status") == "blocked":
-        task_id = str(task.get("id") or "").strip()
+        task_id = str(task.get("id") or "")
         message = str(task.get("next") or "required cross-repo delivery remains unresolved")
         raise CrossRepoDeliveryBlocked(
             f"Cannot finalize task {task_id}: {message}. "
@@ -8784,16 +8792,8 @@ def settle_transition_worker_handoffs(
     worker handoffs stay pending unless the caller is archiving via ``supersede``
     after the obligation guard has already rejected every non-worker obligation.
 
-    The Supervisor's transitions trim the id, and a card whose id has blanks around
-    it is another card. The transition has just dated its own card, so that says which
-    one this is; if it does not, nobody's handoff is settled.
+    ``task_id`` is the id as the board writes it: one that differs by blanks is another card.
     """
-    named = [item for item in _dict_entries(state.get("tasks")) if str(item.get("id") or "").strip() == task_id.strip()]
-    if len(named) > 1 or (named and named[0]["id"] != task_id):
-        changed = [item for item in named if timestamp and item.get("last_update") == timestamp]
-        if len(changed) != 1:
-            return
-        task_id = changed[0]["id"]
     all_participants = {canonical_agent_name(raw) for raw in participants} - {""}
     canonical_participants = {name for name in all_participants if not _is_non_worker_actor(name)}
     task = get_task(state, task_id)

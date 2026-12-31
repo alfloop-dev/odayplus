@@ -77,7 +77,14 @@ def is_role_notification(config: dict[str, Any], reason: str) -> bool:
 
 
 def _is_for(config: dict[str, Any], event: dict[str, Any], name: Any) -> bool:
-    """Whether a wake went to the agent that the board calls `name`, by the resolver that queued it."""
+    """Whether a wake was queued for the agent that the board calls `name`.
+
+    By that name or by the resolver that queued it. Whether the name still stands for
+    the same agent is what `queued_target_block_reason` answers.
+    """
+    queued_name = normalize_agent_id(str(event.get("target_display_name") or ""))
+    if queued_name and queued_name == normalize_agent_id(str(name or "")):
+        return True
     agent_id, problem = resolve_policy_actor_id(config, str(name or ""))
     return not problem and bool(agent_id) and agent_id == normalize_agent_id(str(event.get("target_agent") or ""))
 
@@ -304,6 +311,16 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
     return events
 
 
+def _task_branch(config: dict[str, Any], task_id: str) -> str:
+    """The branch that the worktree of this card is made for."""
+    from worker_workspace import worker_task_branch
+
+    schema = config.get("schema") or {}
+    tasks = load_status(config).get(schema.get("tasks_path", "tasks")) or []
+    card = next((task for task in tasks if isinstance(task, dict) and task.get(schema.get("task_id_field", "id")) == task_id), None)
+    return worker_task_branch(config, task_id or "(none)", card)
+
+
 def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_agent: str) -> str:
     agent = agent_config_for(config, target_agent)
     template_path = resolve_path(agent.get("wake_template") or ".orchestrator/templates/wakeup.txt")
@@ -368,9 +385,8 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
         lifecycle_guardrails = ""
     branch_workflow = config.get("branch_workflow") if isinstance(config.get("branch_workflow"), dict) else {}
     base_branch = str(branch_workflow.get("dev_branch") or "dev")
-    task_branch_prefix = str(branch_workflow.get("task_branch_prefix") or "task/")
     task_id_kebab = re.sub(r"[^a-z0-9]+", "-", task_id.lower()).strip("-") if task_id else "none"
-    branch_name = f"{task_branch_prefix}{task_id}" if task_id else f"{task_branch_prefix}(none)"
+    branch_name = _task_branch(config, task_id)
     lane = re.sub(r"[^a-z0-9]+", "-", str(target_agent or "").lower()).strip("-") or "unknown"
     if normalized_reason == "owned_finalize_dispatch":
         branch_work_guardrails = (

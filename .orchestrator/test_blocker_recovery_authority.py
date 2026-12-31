@@ -2795,11 +2795,98 @@ def test_the_request_has_the_candidate_and_the_rule_of_its_own_card(board, monke
     assert len(events) == 1
 
 
+def with_status_command(path):
+    """The launcher that the Supervisor starts after a delivery, running this checkout's own command in its own process."""
+    launcher = path.parent / "scripts" / "ai-status.sh"
+    launcher.parent.mkdir()
+    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{THIS_DIR.parent}/scripts/ai_status.py" "$@"\n')
+    launcher.chmod(0o755)
+
+
+@pytest.mark.parametrize("other_first", [True, False])
+@pytest.mark.parametrize("card,other", TWINS)
+def test_every_step_from_the_wait_to_the_repaired_review_keeps_the_card_it_is_about(board, monkeypatch, card, other, other_first):
+    """Both cards may run. Decision, launch, its report to the board, progress and review repair each touch one card, once."""
+    config, status, path = board
+    path = path.with_name("ai-status.json")  # Where the command looks.
+    config["paths"]["status_file"] = str(path)
+    with_status_command(path)
+    log_path = activity_log_path(path)
+    owners = {card: "AlphaWriter", other: "TwinWriter"}  # Of one account, and each with a worker of its own.
+
+    def rows(kind):
+        entries = [json.loads(line) for line in common.read_jsonl_lines(log_path)]
+        return [entry["task_id"] for entry in entries if entry.get("type") == kind]
+
+    def cards():
+        latest = json.loads(path.read_text())
+        pending = [row["task_id"] for row in latest["handoffs"] if row["status"] == "pending"]
+        return latest, {row["id"]: row for row in latest["tasks"]}, pending
+
+    with named_fleet((config, status, path), monkeypatch, owner="healthy") as (events, adapter, tick, _runtime):
+        config["account_pools"]["owner"]["max_concurrent"] = 2
+        task = {**status["tasks"][0], "status": "in_progress"}
+        both = [{**deepcopy(task), "id": each, "branch": branch, "owner": owners[each]} for each, branch in ((card, "task/one"), (other, "task/two"))]
+        status["tasks"] = both[::-1] if other_first else both
+        save(path, status)
+        for decided in (card, other):  # One after the other, so that at each step the other one is there to be hit.
+            wait = unversioned_wait(status, path, decided, actor=owners[decided])
+            on_card(status, path, decided, ai_status.command_note, "Exact decision", wait, actor="Orchestrator")
+        def send(state):
+            state["handoffs"] += [
+                {"task_id": each, "from": "Claude", "to": owners[each], "status": "pending", "message": "Go on",
+                 "created_at": "2026-12-27T22:00:00Z"} for each in (card, other)]
+            save(path, state)
+
+        # The next native command closes what an owner in progress was sent, so only a card in `todo` can show a mix-up.
+        next(row for row in status["tasks"] if row["id"] == other)["status"] = "todo"
+        send(status)
+        before = cards()[1]
+        for count, started in enumerate((card, other), start=1):
+            untouched = next(each for each in (card, other) if each != started)
+            tick("writer" if started == card else "twin")
+            assert [request.task_id for request in adapter.requests] == [card, other][:count]
+            failed = [line for line in common.read_jsonl_lines(log_path) if "sync_failed" in line]
+            assert rows("task_dispatch_synced") == [card, other][:count], failed
+            _latest, now, pending = cards()
+            assert now[started]["status"] == "in_progress"
+            assert now[started]["next"] == (
+                f"Supervisor re-dispatched {started}; task remains in progress." if started == card
+                else f"Supervisor auto-started {started} after successful dispatch.")
+            if count == 1:
+                assert now[untouched] == before[untouched]
+                assert pending == [untouched], "each launch settles its own handoff"
+            else:
+                assert pending == []
+        for _ in range(3):
+            tick("writer", "twin")
+        assert len(events) == len(adapter.requests) == 2
+    at = "2026-12-27T23:00:00Z"
+    latest = json.loads(path.read_text())
+    send(latest)
+    for count, each in enumerate((card, other), start=1):  # In one second, so no time tells the two apart.
+        on_card(latest, path, each, ai_status.command_progress, f"Report {count}", actor=owners[each], at=at)
+        _latest, now, pending = cards()
+        assert (now[each]["next"], now[each]["last_update"]) == (f"Report {count}", at)
+        assert pending == [card, other][count:]
+    for row in latest["tasks"]:
+        row["status"] = "review"  # Without a submission, both have to go back to their owner.
+    send(latest)
+    with clock("2026-12-27T23:30:00Z"), mock.patch.object(supervisor, "sync_status_pipeline", return_value=True):
+        for _ in range(2):
+            supervisor.repair_unsubmitted_review_tasks(config, json.loads(path.read_text()))
+    _latest, now, pending = cards()
+    assert ({row["status"] for row in now.values()}, pending) == ({"in_progress"}, [])
+    assert sorted(rows("review_submission_repaired")) == sorted((card, other))
+    assert (now[card]["branch"], now[other]["branch"]) == ("task/one", "task/two")
+
+
 def recorded_branch(task, branch):
     task.pop("branch", None)
     return {**task, **({"branch": branch} if branch else {})}
 
 
+@pytest.mark.parametrize("prefix", [None, "work/"])
 @pytest.mark.parametrize("other_first", [True, False])
 @pytest.mark.parametrize("blank,plain,started", [  # The branch that each of the two cards records.
     ("task/AUTHORITY-001-clean", "task/AUTHORITY-001", ["plain", "blank"]), ("task/AUTHORITY-001-clean", None, ["plain", "blank"]),
@@ -2807,10 +2894,13 @@ def recorded_branch(task, branch):
     ("task/AUTHORITY-001", None, ["plain"]), ("task/same", "task/same", ["plain"]), ("task/bad name", None, ["plain"]),
 ])
 def test_a_card_whose_id_has_blanks_is_worked_on_only_in_a_branch_of_its_own(
-    board, monkeypatch, blank, plain, started, other_first,
+    board, monkeypatch, blank, plain, started, other_first, prefix,
 ):
     """Git and a worktree cannot be named by the blanks, so without a branch the id would name the other card's."""
     config, status, path = board
+    if prefix:  # What a card without a recorded branch gets is what its worktree is made for.
+        config["branch_workflow"] = {"task_branch_prefix": prefix}
+        blank, plain = (branch and branch.replace("task/", prefix) for branch in (blank, plain))
     cards = {"blank": " AUTHORITY-001 ", "plain": "AUTHORITY-001"}
     with named_fleet(board, monkeypatch, owner="healthy") as (events, adapter, tick, runtime):
         config["account_pools"]["owner"]["max_concurrent"] = 2
@@ -2823,6 +2913,9 @@ def test_a_card_whose_id_has_blanks_is_worked_on_only_in_a_branch_of_its_own(
             tick("writer", "twin")
     assert {request.task_id for request in adapter.requests} == {cards[name] for name in started}
     assert len(adapter.requests) == len(events) == len(started)
+    derived = f"{prefix or 'task/'}AUTHORITY-001"
+    for request in adapter.requests:  # And its worker is told so.
+        assert f"`{(blank if request.task_id == cards['blank'] else plain) or derived}`" in request.message
     if "blank" not in started:  # Nor does it answer for the other card anywhere else.
         assert next(row for row in json.loads(path.read_text())["tasks"] if row["id"] == cards["blank"]) == rows[0]
 
@@ -2831,17 +2924,20 @@ def test_a_card_whose_id_has_blanks_is_worked_on_only_in_a_branch_of_its_own(
 @pytest.mark.parametrize("moved,submitted,gate", [
     (None, "task/AUTHORITY-001-clean", None),  # Complete: the other card has no part in it.
     (None, None, None), (None, "task/AUTHORITY-001", None), ("blank", None, "human"), ("plain", "task/AUTHORITY-001-clean", None),
+    ("both", "task/AUTHORITY-001-clean", None),
 ])
 def test_repairing_the_review_of_one_card_settles_no_handoff_of_its_twin(board, moved, submitted, gate, other_first):
-    """`status_transition` settles by the trimmed id. Exact pull request, base, commit and branch are the card's own."""
+    """Exact pull request, base, commit and branch are the card's own, and so is the handoff, also in the same second."""
     config, status, path = board
     submission = {"pr_number": 7, "base_branch": "dev", "remote_sha": "a" * 40, "source_head": "a" * 40}
     task = {**status["tasks"][0], "status": "review", "waiting_for": None, "last_update": "2026-12-27T20:00:00Z"}
     blank = recorded_branch({**task, "id": " AUTHORITY-001 "}, submitted)
     blank["review_submission"] = {**submission, "branch": submitted or "task/AUTHORITY-001"}
     plain = recorded_branch({**task, "id": "AUTHORITY-001"}, "task/AUTHORITY-001")
-    if moved != "plain":
+    if moved not in {"plain", "both"}:
         plain["review_submission"] = {**submission, "branch": "task/AUTHORITY-001"}
+    if moved == "both":
+        del blank["review_submission"]["remote_sha"]
     if gate:
         blank["human_required_roles"] = ["Ops"]
     status["tasks"] = [plain, blank] if other_first else [blank, plain]
@@ -2856,7 +2952,10 @@ def test_repairing_the_review_of_one_card_settles_no_handoff_of_its_twin(board, 
     latest = json.loads(path.read_text())
     ids = {"blank": blank["id"], "plain": plain["id"]}
     changed = {row["id"] for row in latest["tasks"] if row != before[row["id"]]}
-    assert changed == ({ids[moved]} if moved else set())
+    assert changed == (set(ids.values()) if moved == "both" else {ids[moved]} if moved else set())
+    log_path = activity_log_path(path)
+    repairs = [json.loads(line) for line in common.read_jsonl_lines(log_path)] if log_path.exists() else []
+    assert sorted(row["task_id"] for row in repairs if row["type"] == "review_submission_repaired") == sorted(changed)
     assert {row["task_id"] for row in latest["handoffs"] if row["status"] != "pending"} == changed
 
 
@@ -2949,6 +3048,69 @@ def test_assignment_that_was_logged_but_not_saved_proves_nothing(board, saved, g
     else:
         assert_refused_without_change(status, path, decision, "roles changed after|no longer match")
         assert_never_dispatches(config, path)
+
+
+@pytest.mark.parametrize("cut", [False, True], ids=["log kept", "log cut later"])
+@pytest.mark.parametrize("dies", ["before the copy", "before the record", "before it is confirmed", None])
+@pytest.mark.parametrize("entry", ["command", "supervisor"])
+def test_a_role_change_whose_record_was_never_written_is_no_evidence(board, entry, dies, cut):
+    """An older CLI has been here, so copies are read. One counts only if its append succeeded, and then for good."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    add_third_agent(config)
+    seed_assigned_card(config, status, path)
+    older = log_path.read_bytes()
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    for copies in log_path.parent.rglob("*.appended"):
+        copies.unlink()  # The helper has rewritten the wait as an earlier release stores it, and that one keeps no copies.
+    archive = log_path.parent / "archive" / "logs" / "ai-activity-log.jsonl-2026-12-27T2010Z.gz"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.write_bytes(gzip.compress(older))
+    date_archives(log_path.parent)
+    waited = log_path.read_bytes()
+
+    real_copy = common._copy_append
+
+    def copy(*args):
+        if dies == "before the copy":
+            raise OSError("disk")
+        confirm = real_copy(*args)
+        if dies == "before the record":
+            raise OSError("disk")
+
+        def interrupted():
+            raise OSError("disk")
+
+        return interrupted if dies else confirm
+
+    change = {"type": "assign", "task_id": "AUTHORITY-001", "message": "Assigned AUTHORITY-001 to Codex with reviewer Antigravity"}
+
+    def append():
+        if entry == "command":
+            with mock.patch.object(ai_status, "LOG_FILE", log_path):
+                ai_status.append_log({"ts": "2026-12-27T21:30:00Z", "agent": "Orchestrator", **change})
+        else:
+            with clock("2026-12-27T21:30:00Z"):
+                supervisor.write_activity_log(config, change)
+
+    with mock.patch.object(common, "_copy_append", copy):
+        if dies:
+            with pytest.raises(OSError, match="disk"):
+                append()
+        else:
+            append()
+    written = dies in {None, "before it is confirmed"}  # The record itself is in the log.
+    assert (log_path.read_bytes() != waited) is written
+    if cut:  # An older CLI that had read the log before the record puts back what it had read.
+        log_path.write_bytes(waited)
+    known = [json.loads(line).get("message") for line in common.read_jsonl_lines(log_path)].count(change["message"])
+    assert known == int(dies is None or (written and not cut)), "confirmed is never lost, unconfirmed is never made up"
+    if known:
+        assert_refused_without_change(status, path, decision, "roles changed after")
+        assert_never_dispatches(config, path)
+    else:
+        assert_settles_and_dispatches_once(config, path, decision)
 
 
 @pytest.mark.parametrize("given_back_by", ["this release", "an earlier release"])
@@ -3616,7 +3778,7 @@ def test_a_wake_up_starts_only_in_the_mode_that_really_delivers_it(
 @pytest.mark.parametrize("role", ["reviewer", "addressee", "owner"])
 @pytest.mark.parametrize("change", [None, "id in another spelling", "name moved to another agent", "name shared by two agents"])
 def test_a_watcher_wake_up_for_a_display_name_starts_that_agent_once(board, monkeypatch, role, change):
-    """The watcher marks a wake as seen when it queues it, so refusing a true one would lose it for good."""
+    """The watcher marks a wake as seen when it queues it, so dropping one would lose it for good."""
     config, status, path = board
     config["schema"] = json.loads((THIS_DIR / "config.example.json").read_text())["schema"]
     config["events"] = {"enqueue_runtime_events": True, "review_statuses": ["review"], "status_targets": {"in_progress": "owner"}}
@@ -3639,6 +3801,7 @@ def test_a_watcher_wake_up_for_a_display_name_starts_that_agent_once(board, monk
             watch_events.run_scan(config, watch, replay=scan == 0)
         (queued,) = supervisor.load_event_queue(config)
         assert (queued["target_agent"], queued["target_display_name"], queued["adapter"]) == ("writer", "AlphaWriter", "codex")
+        agents = deepcopy(config["agents"])
         config["agents"]["writer"].update(REMAPPED.get(change, {}).get("writer", {}))
         config["agents"]["spare"].update(REMAPPED.get(change, {}).get("spare", {}))
         with (
@@ -3648,17 +3811,120 @@ def test_a_watcher_wake_up_for_a_display_name_starts_that_agent_once(board, monk
             mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
         ):
             for worker in ("writer", "spare", "writer"):
+                supervisor.prune_event_queue(config, runtime)
                 supervisor.process_queue(config, runtime, {}, agent_ids_override=[worker])
+            if change in REMAPPED:  # It wakes nobody else, and it is still there when the name means that agent again.
+                assert (adapter.requests, supervisor.load_event_queue(config)) == ([], [queued])
+                config["agents"] = agents
+                for _ in range(2):
+                    supervisor.prune_event_queue(config, runtime)
+                    supervisor.process_queue(config, runtime, {}, agent_ids_override=["writer"])
     record = runtime["queue"]["events"][queued["event_id"]]
-    if change in REMAPPED:
-        assert (adapter.requests, record["skip_reason"]) == ([], "stale_dispatch_event")
-        return
     assert len(adapter.requests) == 1, record
     (request,) = adapter.requests
     assert (request.agent_id.casefold(), request.task_id, request.metadata["target_display_name"]) == (
         "writer", "AUTHORITY-001", "AlphaWriter"), record
     if role == "addressee":  # And what it was queued for travels with it.
         assert request.metadata["handoff"] == status["handoffs"][0]
+
+
+def queued_by_the_earlier_release(event, agent, *, by_name):
+    """What `watch_events.queue_delivery_event` of 87960a907 stores for this wake: it took the board's name for the id."""
+    target = common.normalize_agent_id(event["target_display_name"]) if by_name else agent["id"]
+    kept = {key: value for key, value in event.items() if key not in {"logical_agent_id", "account_pool", "adapter"}}
+    return {**kept, "target_agent": target, "target_display_name": target if by_name else event["target_display_name"],
+            "provider": target if by_name else agent["provider"]}
+
+
+UPGRADE = {
+    None: {}, "another configuration": {"digest": "0" * 16}, "no digest stored": {"digest": None},
+    "queued before that process": {"started_at": "2026-12-31T00:00:00Z"}, "overlay changed since": {"overlay": True},
+    "pool changed": {"agents": {"writer": {"account_pool": "spare"}}}, "adapter changed": {"agents": {"writer": {"adapter": "claude"}}},
+    "name moved": {"agents": REMAPPED["name moved to another agent"]},
+}
+
+
+@pytest.mark.parametrize("by_name", [True, False])
+@pytest.mark.parametrize("kind", ["handoff", "review"])
+@pytest.mark.parametrize("upgrade", UPGRADE)
+def test_a_wake_up_of_the_earlier_watcher_is_delivered_once_or_kept(board, monkeypatch, upgrade, kind, by_name):
+    """It is marked as seen, so it never comes again. It starts what it was queued for if that is proven, or it waits."""
+    config, status, path = board
+    config["schema"] = json.loads((THIS_DIR / "config.example.json").read_text())["schema"]
+    config["events"] = {"enqueue_runtime_events": True, "review_statuses": ["review" if kind == "review" else "elsewhere"]}
+    change = UPGRADE[upgrade]
+    with named_fleet(board, monkeypatch, owner="healthy", spare="healthy") as (_events, adapter, _tick, _runtime):
+        if not by_name:  # As in the running fleet, where the ids are the names.
+            config["agents"]["alphawriter"] = {**config["agents"].pop("writer"), "id": "alphawriter"}
+        agent_id = "writer" if by_name else "alphawriter"
+        status["tasks"][0].update(status="review", owner="Claude", reviewer="AlphaWriter", review_submission={
+            "submitted_by": "Claude", "source_authors": ["Claude"], "source_base": "b" * 40, "source_head": "a" * 40,
+            "remote_sha": "a" * 40, "branch": "task/AUTHORITY-001", "pr_number": 1, "base_branch": "dev"})
+        handoff = {"task_id": "AUTHORITY-001", "from": "Claude", "to": "AlphaWriter", "status": "pending",
+                   "message": "Please review", "created_at": "2026-12-27T21:00:00Z"}
+        status["handoffs"] = [handoff] if kind == "handoff" else []
+        save(path, status)
+        cfg_path = path.with_name("config.json")
+        cfg_path.write_text(json.dumps(config))
+        monkeypatch.setattr(supervisor, "_LOADED_PROVENANCE", None)
+        monkeypatch.setattr(supervisor, "_TREE_PROVENANCE_CACHE", None)
+        digest = hashlib.sha256(cfg_path.read_bytes()).hexdigest()[:16]
+        state = supervisor.load_runtime_state(config)
+        watch_events.run_scan(config, state, replay=True)
+        (whole,) = supervisor.load_event_queue(config)
+        queued = queued_by_the_earlier_release(whole, config["agents"][agent_id], by_name=by_name)
+        queued["created_at"] = "2026-12-30T00:10:00Z"  # Longer ago than a missing worker is waited for.
+        queue = Path(config["paths"]["event_queue"])
+        queue.write_text(json.dumps(queued) + "\n")
+        state["supervisor"].update(
+            pid=1, started_at=change.get("started_at", "2026-12-30T00:00:00Z"), loaded_code_sha="8" * 40,
+            loaded_config_digest=change.get("digest", digest))
+        supervisor.save_runtime_state(config, state)
+        if change.get("overlay"):
+            path.with_name("config.local.json").write_text("{}")
+        if "agents" in change:  # The new process loads what the configuration says by now.
+            for changed, fields in change["agents"].items():
+                config["agents"][agent_id if changed == "writer" else changed].update(fields)
+            cfg_path.write_text(json.dumps(config))
+        state = supervisor.bootstrap_supervisor_runtime_state(config)
+
+        def loop():
+            watch_events.run_scan(config, state, replay=False)
+            supervisor.prune_event_queue(config, state)
+            for worker in (agent_id, "spare", agent_id):
+                supervisor.process_queue(config, state, {}, agent_ids_override=[worker])
+
+        with (
+            mock.patch.object(dispatch_policy, "immutable_review_source_authors", return_value=(("Claude",), None)),
+            mock.patch.object(supervisor, "review_source_block_reason", return_value=None),
+            mock.patch.object(ai_status, "resolve_task_sha", return_value="a" * 40),
+            mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+        ):
+            for _ in range(3):
+                loop()
+            if upgrade is None:
+                (request,) = adapter.requests
+                (run,) = state["workers"].values()
+                assert (request.agent_id, request.task_id, request.delivery_mode) == (agent_id, "AUTHORITY-001", "codex")
+                assert (run["logical_agent_id"], run["account_pool"]) == (agent_id, "owner")
+                assert request.metadata["handoff"] == (handoff if kind == "handoff" else None)
+                return
+            assert (adapter.requests, state["workers"]) == ([], {})
+            assert supervisor.load_event_queue(config) == [queued], "it is still there, as it was queued"
+            assert supervisor.outstanding_delivery_indexes(config, state) == (set(), set(), set())
+            assert supervisor.queued_quota_group_counts(config, state) == {}, "and is in nobody's way"
+            log = [json.loads(line) for line in common.read_jsonl_lines(activity_log_path(path))]
+            assert [row["queue_event_id"] for row in log if row["type"] == "wake_held"] == [queued["event_id"]]
+            assert json.loads(path.read_text())["handoffs"] == status["handoffs"]
+            if "agents" in change:
+                return
+            # The explicit replay asks the board, and its own wake-up takes the place of the one that proves nothing.
+            watch_events.run_scan(config, state, replay=True)
+            for _ in range(3):
+                loop()
+            (request,) = adapter.requests
+            assert (request.agent_id, request.task_id) == (agent_id, "AUTHORITY-001")
+            assert [event["event_id"] for event in supervisor.load_event_queue(config)] != [queued["event_id"]]
 
 
 @pytest.mark.parametrize("named,registered,named_later,registered_later,starts", [
