@@ -2041,6 +2041,87 @@ def _is_proven_waiting_for_only_repair(
     )
 
 
+_SCHEDULER_ROLE_CHANGES_RE = re.compile(
+    r"(?:Auto-reconciled task assignment integrity: |Auto-reassigned \S+ away from unavailable lane [^;]*; )"
+    r"(?P<changes>.+?)\.(?: No unresolved dependency or human/external gate remains\.)?"
+)
+
+
+def _roles_moved_by(message: Any) -> dict[str, str] | None:
+    """Whom a scheduler message that lists its changes gives each role; None if it is not one.
+
+    One repair can move both roles. It sends one handoff, so only its words name the second.
+    """
+    match = _SCHEDULER_ROLE_CHANGES_RE.fullmatch(message) if isinstance(message, str) else None
+    if match is None:
+        return None
+    given: dict[str, str] = {}
+    for change in match["changes"].split(", "):
+        named = re.fullmatch(r"(owner|reviewer|waiting_for) (.*) -> (\S.*)", change)
+        if named is None or named[1] in given:
+            return None
+        given[named[1]] = active_agent_name(named[3])
+    given.pop("waiting_for", None)
+    return given
+
+
+def _roles_moved_by_repair(entry: dict[str, Any]) -> dict[str, str] | None:
+    """The roles that a logged assignment repair moved; None if its words, issues and author do not agree."""
+    given, issues = _roles_moved_by(entry.get("message")), entry.get("issues")
+    if not given:
+        return given
+    if (
+        canonical_agent_name(entry.get("agent")) != "Orchestrator"
+        or not isinstance(issues, list) or not all(isinstance(item, str) for item in issues)
+        or "owner" in given and not any(item.startswith("owner_unavailable:") for item in issues)
+        # A new owner can cost the reviewer its independence, which is no issue of its own.
+        or "owner" not in given and not any(item.startswith(_ROLE_CHANGE_REPAIR_ISSUES[1:]) for item in issues)
+    ):
+        return None
+    return given
+
+
+def _is_ordinary_handoff(
+    task: dict[str, Any], handoff: dict[str, Any], handoffs: list[dict[str, Any]], entries: list[dict[str, Any]],
+) -> bool:
+    """Whether a review command or a CI return provably sent it. It moves no role, whatever its text says.
+
+    Those commands stamp what they send, which the scheduler never does. An older
+    one has no stamp, but its command logged it; one record accounts for one handoff.
+    """
+    if any(handoff.get(field) is not None for field in ("event_schema_version", "event_id", "event_version", "legacy_event_id")):
+        # A reopen keeps its finding on the card. The scheduler can reuse its handoff, but not without other words.
+        ref = _normalized_task_event_ref(str(task.get("id")), handoff)
+        return ref is not None and ref[2] > 0 and any(
+            (item.get("event_id"), item.get("event_version")) == (ref[1], ref[2])
+            and all(item.get(field) == handoff.get(sent) for field, sent in (
+                ("by", "from"), ("owner", "to"), ("at", "created_at"), ("message", "message")))
+            for item in _dict_entries(task.get("review_reopen_history"))
+        )
+    kind, pr_number = handoff.get("handoff_kind"), handoff.get("pr_number")
+    if handoff.get("reason") or kind == "review_finalize" and isinstance(handoff.get("review_candidate"), dict):
+        return True
+    if kind is not None:
+        return (
+            kind == "review_submission" and type(pr_number) is int and pr_number > 0
+            and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", str(handoff.get("submission_sha") or "")) is not None
+        )
+    identity = ("from", "to", "created_at", "message")
+    if sum(all(other.get(field) == handoff.get(field) for field in identity) for other in handoffs) != 1:
+        return False
+    sender, target, message = handoff.get("from"), handoff.get("to"), handoff.get("message")
+    return any(
+        entry.get("ts") == handoff.get("created_at")
+        and (
+            entry.get("type") == "handoff" and entry.get("agent") == sender
+            and entry.get("message") == f"Handoff to {target}: {message}"
+            or entry.get("type") == "re_review" and entry.get("agent") in {sender, target}
+            and entry.get("message") == message
+        )
+        for entry in entries
+    ) or bool(_matching_review_submission_events(str(handoff.get("task_id")), handoff, entries))
+
+
 def _legacy_blocker_role_change(
     state: dict[str, Any], task: dict[str, Any], entries: list[dict[str, Any]],
     source_idx: int, filed: _UtcInterval, current: dict[str, str],
@@ -2051,8 +2132,10 @@ def _legacy_blocker_role_change(
     scheduler saves the board first, with a handoff to whoever got the role and
     the same words in `assignment_note`, and logs afterwards, so its record can
     be missing or can follow a blocker it preceded. ``entries`` holds everything
-    logged for the card since the blocker; none of it may be a role change. What
-    was recorded earlier can only contradict the current roles.
+    logged for the card since the blocker; none of it may be a role change. An
+    `assign` of the current pair is none if a record from before the blocker
+    already gives that pair; alone, it does not say whom it replaced.
+    What was recorded earlier can otherwise only contradict the current roles.
     """
     task_id = str(task.get("id") or "")
     changed = "task assignment or roles changed after the original blocker record"
@@ -2060,9 +2143,10 @@ def _legacy_blocker_role_change(
         "the board records a scheduler reassignment that nothing places before the "
         "original blocker record; task roles are not proven unchanged"
     )
-    # When a role was given, whether that is only when it was last known to be held, and the log row.
-    seen: list[tuple[_UtcInterval, bool, int, dict[str, str]]] = []
-    wait_repaired = False
+    # When a role was given, whether that is only when it was last known to be held, the log row,
+    # to whom, and whether a native record proves it: words alone can contradict but not support.
+    seen: list[tuple[_UtcInterval, bool, int, dict[str, str], bool]] = []
+    wait_repaired = assigned_again = False
     for idx, entry in enumerate(entries):
         entry_type = str(entry.get("type") or "").strip()
         if entry_type != "assign" and entry_type not in ROLE_TRANSFER_LOG_TYPES | {ASSIGNMENT_REPAIR_LOG_TYPE}:
@@ -2075,23 +2159,36 @@ def _legacy_blocker_role_change(
             ):
                 wait_repaired = True
                 continue
-            return changed
+            if entry_type != "assign" or idx < source_idx or logged is None or logged.strictly_before(filed):
+                return changed
         if entry_type == "assign":
             named = re.match(
                 rf"Assigned {re.escape(task_id)} to (\S+) with reviewer (\S+)(?: |$)", str(entry.get("message") or "").strip())
             if named is None:
                 return changed
             given = {"owner": active_agent_name(named[1]), "reviewer": active_agent_name(named[2])}
+            if idx > source_idx:
+                if given != current:
+                    return changed
+                assigned_again = True
+                continue
+        elif entry_type == ASSIGNMENT_REPAIR_LOG_TYPE:
+            moved = _roles_moved_by_repair(entry)
+            if moved is None:
+                return "a scheduler repair before the original blocker record does not prove which roles it moved"
+            given = moved
         else:
             given = {role: name for role in current if (name := active_agent_name(entry.get(f"to_{role}")))}
-        seen.append((logged, False, idx, given))
+        seen.append((logged, False, idx, given, True))
 
     handoffs = [item for item in _dict_entries(state.get("handoffs")) if item.get("task_id") == task_id]
-    for handoff in handoffs:
+    transfers = [item for item in handoffs if not _is_ordinary_handoff(task, item, handoffs, entries)]
+    for handoff in transfers:
         message = handoff.get("message")
         if not isinstance(message, str):
             continue
-        role = _recorded_role_transfer(task, handoff, entries) or _role_transfer_named_by(
+        recorded = _recorded_role_transfer(task, handoff, entries)
+        role = recorded or _role_transfer_named_by(
             message, canonical_agent_name(handoff.get("from")), canonical_agent_name(handoff.get("to"))
         )
         if not role:
@@ -2105,38 +2202,45 @@ def _legacy_blocker_role_change(
         given = {role: active_agent_name(handoff.get("to"))}
         if not settled_before and given[role] != current[role]:
             return "a handoff that was open at the original blocker record gives a role to somebody else"
-        seen.append((sent, False, -1, given))
+        seen.append((sent, False, -1, {**(_roles_moved_by(message) or {}), **given}, bool(recorded)))
         if settled_before and not isinstance(handoff.get("superseded_by_assignment"), dict):
-            seen.append((settled, True, -1, given))
+            seen.append((settled, True, -1, given, bool(recorded)))
     for handoff in handoffs:
         # A handoff that an `assign` settled says who got its role instead.
         superseded, settled = handoff.get("superseded_by_assignment"), _utc_interval(handoff.get("resolved_at"))
         if isinstance(superseded, dict) and superseded.get("role") in current:
             if settled is None or not settled.strictly_before(filed):
                 return changed
-            seen.append((settled, False, -1, {superseded["role"]: active_agent_name(superseded.get("replaced_by"))}))
-    if not _assignment_note_is_accounted_for(task, handoffs, entries, filed):
+            seen.append((settled, False, -1, {superseded["role"]: active_agent_name(superseded.get("replaced_by"))}, True))
+    if not _assignment_note_is_accounted_for(task, transfers, entries[:source_idx], entries[source_idx:], filed):
         return unproven
 
     for role, name in current.items():
         known = [item for item in seen if role in item[3]]
-        if known and max(known, key=lambda item: (item[0].start, not item[1], item[2]))[3][role] != name:
-            return "task roles no longer match the assignment active at the original blocker record"
+        proven = [item for item in known if item[4]]
+        for records in (known, proven):
+            if records and max(records, key=lambda item: (item[0].start, not item[1], item[2]))[3][role] != name:
+                return "task roles no longer match the assignment active at the original blocker record"
+        if assigned_again and not proven:
+            return f"{changed}: a later assign names the same {role}, but no earlier record does"
     return None
 
 
 def _assignment_note_is_accounted_for(
-    task: dict[str, Any], handoffs: list[dict[str, Any]], entries: list[dict[str, Any]], filed: _UtcInterval,
+    task: dict[str, Any], transfers: list[dict[str, Any]], earlier: list[dict[str, Any]],
+    later: list[dict[str, Any]], filed: _UtcInterval,
 ) -> bool:
     """Whether the reassignment that wrote the current `assignment_note` preceded the blocker, or moved no role.
 
     The board write that moved a role also added a handoff with the same words.
-    Only the wait repairs, which move no role, sent none.
+    Two that move no role sent none: a wait repair, and the resumption of a card
+    whose dependency was released, which resolves its waits and so has to be
+    logged before this one, with the same owner and reviewer on both sides.
     """
     note = task.get("assignment_note")
     if not isinstance(note, str) or not note.strip():
         return True
-    sent = [item for item in handoffs if item.get("message") == note]
+    sent = [item for item in transfers if item.get("message") == note]
     if sent:
         return all(
             # The scheduler gives a role to a worker; what it sends here asks for a decision.
@@ -2151,7 +2255,16 @@ def _assignment_note_is_accounted_for(
             or entry.get("type") == ASSIGNMENT_REPAIR_LOG_TYPE
             and note.startswith("Auto-reconciled task assignment integrity: waiting_for ")
         )
-        for entry in entries
+        for entry in [*earlier, *later]
+    ) or any(
+        entry.get("message") == note
+        and entry.get("type") == "task_reassigned"
+        and canonical_agent_name(entry.get("agent")) == "Orchestrator"
+        and all(
+            (name := active_agent_name(entry.get(f"to_{role}"))) and name == active_agent_name(entry.get(f"from_{role}"))
+            for role in ("owner", "reviewer")
+        )
+        for entry in earlier
     )
 
 
@@ -2244,13 +2357,14 @@ def _verify_legacy_native_blocker_source(
     try:
         # Nothing locks the log, so the order matters: a rotation of the CLI writes its archive before it
         # shortens the log, and one of the Supervisor moves the whole log away, the source with it.
-        raw = LOG_FILE.read_bytes() if LOG_FILE.exists() else b"\n"
-        if not raw.endswith(b"\n"):  # The decision would be glued to that record and spoil both.
-            raise ValueError("the last activity record is not terminated")
-        if re.search(rb"\r(?!\n)", raw):  # Reading as text would make two records of that line.
-            raise ValueError("an activity record holds a bare carriage return")
-        logs = load_logs(strict=True)
+        before = LOG_FILE.stat() if LOG_FILE.exists() else None
+        logs = load_logs(strict=True, whole=True)
         archived_at = _activity_log_archived_at(LOG_FILE)
+        after = LOG_FILE.stat()
+        if before is None or any(
+            getattr(before, field) != getattr(after, field) for field in ("st_ino", "st_size", "st_mtime_ns")
+        ):
+            raise ValueError("the activity log changed while it was read; decide again")
     except (OSError, ValueError) as exc:
         raise refuse(exc) from exc
     # What was archived since could hold a second source or a role change, and nothing in the
@@ -3488,7 +3602,22 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return record
 
 
-def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
+def _refuse_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _whole_log_text() -> str:
+    """The activity log, read once, if every record in it ends the way the writers end one."""
+    raw = LOG_FILE.read_bytes()
+    if raw and not raw.endswith(b"\n"):  # The next record would be glued to that one and spoil both.
+        raise ValueError("the last activity record is not terminated")
+    if re.search(rb"\r(?!\n)", raw):  # Reading as text would make two records of that line.
+        raise ValueError("an activity record holds a bare carriage return")
+    return raw.decode("utf-8").replace("\r\n", "\n")
+
+
+def load_logs(*, strict: bool = False, whole: bool = False) -> list[dict[str, Any]]:
+    """Read the activity log; `strict` refuses a bad record, `whole` also one whose end is in doubt."""
     if not LOG_FILE.exists():
         if strict:
             raise ValueError(
@@ -3496,7 +3625,7 @@ def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
             )
         return []
     try:
-        text = LOG_FILE.read_text(encoding="utf-8")
+        text = _whole_log_text() if whole else LOG_FILE.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         if strict:
             raise ValueError(f"canonical activity log is unreadable: {exc}") from exc
@@ -3508,7 +3637,11 @@ def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
         if not line:
             continue
         try:
-            parsed = json.loads(line, object_pairs_hook=_unique_fields if strict else None)
+            parsed = json.loads(
+                line,
+                object_pairs_hook=_unique_fields if strict else None,
+                parse_constant=_refuse_constant if strict else None,
+            )
         except ValueError as exc:
             if strict:
                 raise ValueError(

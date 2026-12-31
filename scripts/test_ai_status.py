@@ -9947,10 +9947,17 @@ class TaskEventPersistenceTests(unittest.TestCase):
                 self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
                 self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
 
-        # 5. A later assign of the same pair does not say what it replaced, so it proves nothing.
+        # 5. A later assign of the same pair does not say whom it replaced; an earlier record of the pair does.
+        reset()
+        ai_status.LOG_FILE.write_bytes(base_logs_bytes.splitlines(keepends=True)[-1])
+        self.run_command("Orchestrator", "assign", self.TASK_ID, "Pi", "Codex")
+        self.assert_legacy_decision_refused(legacy_id, "no earlier record does")
         reset()
         self.run_command("Orchestrator", "assign", self.TASK_ID, "Pi", "Codex")
-        self.assert_legacy_decision_refused(legacy_id, "assignment|roles")
+        state = self.run_command("Orchestrator", "note", self.TASK_ID, "Same pair throughout", f"--legacy-event-id={legacy_id}")
+        self.assertEqual(state["blockers"][-1]["status"], "resolved")
+        self.assertEqual(state["handoffs"], base_state["handoffs"])  # Another decision is still asked for there.
+        self.assertEqual((self.task(state)["status"], self.task(state)["waiting_for"]), ("blocked", "Orchestrator"))
 
         # 6. Versioned v1 native blocker still settles after assign round-trip
         clean = copy.deepcopy(base_state)
@@ -10942,6 +10949,9 @@ class TaskEventPersistenceTests(unittest.TestCase):
             ("no log", None, "activity log is missing"),
             ("bad row", "".join(lines) + "{bad\n", "malformed JSON"),
             ("row that is no object", "".join(lines) + "[]\n", "non-object entry"),
+            *((f"{value} in another row", f'{{"type": "note", "x": [{value}]}}\n' + "".join(lines), f"{value} is not JSON")
+              for value in ("NaN", "Infinity", "-Infinity")),
+            ("NaN in the source", "".join(earlier) + '{"x": NaN, ' + line[1:], "NaN is not JSON"),
             ("glued rows", "".join(earlier) + line.rstrip("\n") + line, "malformed JSON"),
             ("rows parted by a bare CR", "".join(earlier) + line.rstrip("\n") + "\r" + line, "bare carriage return"),
             ("last row not terminated", "".join(lines).rstrip("\n"), "not terminated"),
@@ -10980,6 +10990,28 @@ class TaskEventPersistenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, refusal):
                     self.run_command("Orchestrator", "note", self.TASK_ID, "Which?", f"--legacy-event-id={legacy_id}")
                 self.assertEqual([path.read_bytes() if path.exists() else None for path in files], before)
+        # Another writer reaches the log right after its first read: what is checked is what is parsed.
+        original_read = Path.read_bytes
+        for label, added in (("complete row", '{"type": "note"}\n'), ("row not terminated", '{"type": "note"}'),
+                             ("bare CR", '{"type": "note"}\r{"type": "note"}\n'), ("second source", line)):
+            with self.subTest(written_after_the_first_read=label):
+                ai_status.save_state(copy.deepcopy(initial))
+                ai_status.LOG_FILE.write_text("".join(lines), encoding="utf-8")
+                reads: list[bytes] = []
+
+                def read_bytes(path: Path, reads: list[bytes] = reads, added: str = added) -> bytes:
+                    content = original_read(path)
+                    if path == ai_status.LOG_FILE:
+                        reads.append(content)
+                        if len(reads) == 1:
+                            path.write_bytes(content + added.encode())
+                    return content
+
+                before = [ai_status.STATUS_FILE.read_bytes(), ("".join(lines) + added).encode()]
+                with mock.patch.object(Path, "read_bytes", read_bytes), self.assertRaisesRegex(SystemExit, "changed while it was read"):
+                    self.run_command("Orchestrator", "note", self.TASK_ID, "Which?", f"--legacy-event-id={legacy_id}")
+                self.assertEqual(reads, ["".join(lines).encode()])
+                self.assertEqual([ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()], before)
         # An archive written since then could hold a second source or a role change; one that cannot be read, too.
         filed = ai_status.parse_timestamp(source["ts"]).timestamp()
         ai_status.save_state(copy.deepcopy(initial))

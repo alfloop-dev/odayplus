@@ -110,7 +110,7 @@ def orchestrator_note(status, path, message, *, event_id=None, event_version=Non
 
 
 @contextmanager
-def dispatch_boundary(config, *, mock_churn=True, real_availability=False):
+def dispatch_boundary(config, *, mock_churn=True, mock_submission_repair=True, real_availability=False):
     """Leave recovery, its full snapshot/persistence wiring and the queue writer unmocked."""
     events = []
     real_queue = supervisor.queue_delivery_event
@@ -123,8 +123,9 @@ def dispatch_boundary(config, *, mock_churn=True, real_availability=False):
 
     patched_supervisor = [
         "repair_open_task_metadata",
-        "repair_unsubmitted_review_tasks",
     ]
+    if mock_submission_repair:
+        patched_supervisor.append("repair_unsubmitted_review_tasks")
     if mock_churn:
         patched_supervisor.append("reassign_tasks_after_review_churn")
 
@@ -1113,12 +1114,12 @@ def test_reviewer_repair_committed_before_its_log_record_keeps_the_wait(board, a
     launch.assert_not_called()
 
 
-def assert_never_dispatches(config, path):
+def assert_never_dispatches(config, path, agent_id="codex"):
     before = json.loads(path.read_text())
     runtime = {"workers": {}, "queue": {"events": {}}}
     with dispatch_boundary(config) as (events, _audit, launch):
-        dispatch(config, state=runtime)
-        dispatch(config, state=runtime)
+        dispatch(config, agent_id, state=runtime)
+        dispatch(config, agent_id, state=runtime)
     after = json.loads(path.read_text())
     assert events == []
     assert (after["tasks"], after["blockers"], after["handoffs"]) == (
@@ -1126,7 +1127,7 @@ def assert_never_dispatches(config, path):
     launch.assert_not_called()
 
 
-def assert_settles_and_dispatches_once(config, path, decision):
+def assert_settles_and_dispatches_once(config, path, decision, agent_id="codex"):
     """The exact decision resumes the card once; a replay changes nothing and wakes nobody."""
     status = json.loads(path.read_text())
     keep = ("owner", "reviewer", "branch", "artifacts", "review_reopen_history", "assignment_note")
@@ -1134,13 +1135,13 @@ def assert_settles_and_dispatches_once(config, path, decision):
     handoffs = deepcopy(status["handoffs"])
     runtime = {"workers": {}, "queue": {"events": {}}}
     with dispatch_boundary(config) as (events, _audit, launch):
-        dispatch(config, state=runtime)
+        dispatch(config, agent_id, state=runtime)
         assert events == []
         orchestrator_note(status, path, "Exact decision", **decision)
-        dispatch(config, state=runtime)
-        dispatch(config, state=runtime)
+        dispatch(config, agent_id, state=runtime)
+        dispatch(config, agent_id, state=runtime)
         assert_refused_without_change(status, path, decision, "resolved")
-        dispatch(config, state=runtime)
+        dispatch(config, agent_id, state=runtime)
     assert [event["task_id"] for event in events] == ["AUTHORITY-001"]
     latest = json.loads(path.read_text())
     assert {key: latest["tasks"][0].get(key) for key in keep} == protected
@@ -1589,7 +1590,7 @@ def test_scheduler_repair_before_the_blocker_counts_only_if_every_record_says_so
 @pytest.mark.parametrize("round_trip", [True, False])
 @pytest.mark.parametrize("last_assign", [None, "Claude", "Antigravity"])
 def test_a_repair_that_was_saved_but_never_logged_still_says_who_reviews(board, round_trip, last_assign):
-    """Its handoff proves the reviewer at the wait; an `assign` after the wait does not say whom it replaced."""
+    """Its handoff proves the reviewer at the wait; an `assign` after the wait has to name the same one."""
     config, status, path = board
     add_third_agent(config)
     status.update(agents=[], tasks=[])
@@ -1612,19 +1613,24 @@ def test_a_repair_that_was_saved_but_never_logged_still_says_who_reviews(board, 
     status = json.loads(path.read_text())
     with clock("2026-12-27T21:26:29Z"):
         decision = native_blocker(status, path, "Engineering wait", versioned=False)
-    if last_assign is None:
+    if last_assign is not None:
+        native_assign(status, path, last_assign, "2026-12-27T21:30:00Z")
+    if last_assign != "Claude":  # The handoff gives the reviewer whom the later assign only names again.
         assert_settles_and_dispatches_once(config, path, decision)
         return
-    native_assign(status, path, last_assign, "2026-12-27T21:30:00Z")
-    assert_refused_without_change(status, path, decision, "assignment or roles changed")
+    assert_refused_without_change(status, path, decision, "gives a role to somebody else")
     assert_never_dispatches(config, path)
 
 
-@pytest.mark.parametrize("settled_at, proven", [
-    ("2026-12-27T21:19:00Z", True), ("2026-12-27T21:21:00Z", False), ("2026-12-27T21:26:29Z", False), (None, False),
+@pytest.mark.parametrize("settled_at, noted, proven", [
+    ("2026-12-27T21:19:00Z", True, True), ("2026-12-27T21:19:00Z", False, False),
+    ("2026-12-27T21:21:00Z", True, False), ("2026-12-27T21:26:29Z", True, False), (None, True, False),
 ])
-def test_a_superseded_handoff_says_who_got_the_role_and_when(board, settled_at, proven):
-    """The board can say that the role went to somebody else when no record of that is left in the log."""
+def test_a_superseded_handoff_says_who_got_the_role_and_when(board, settled_at, noted, proven):
+    """The board can say that the role went to somebody else when no record of that is left in the log.
+
+    That it came back needs a record too: the words of a handoff alone, without the card's note, are none.
+    """
     config, status, path = board
     add_third_agent(config)
     seed_assigned_card(config, status, path)
@@ -1635,6 +1641,8 @@ def test_a_superseded_handoff_says_who_got_the_role_and_when(board, settled_at, 
          "message": "PR is open", "resolved_at": settled_at, "superseded_by_assignment": {
              "role": "reviewer", "replaced_by": "Antigravity", "by": "Orchestrator", "source": "former_review_submission"}},
     ]
+    if noted:
+        status["tasks"][0]["assignment_note"] = status["handoffs"][0]["message"]
     with clock("2026-12-27T21:26:29Z"):
         decision = native_blocker(status, path, "Engineering wait", versioned=False)
     if proven:
@@ -1668,6 +1676,242 @@ def test_a_reused_handoff_does_not_date_the_reassignment_it_was_sent_for_again(b
     assert [row["created_at"] for row in status["handoffs"]] == ["2026-12-27T21:00:00Z", "2026-12-27T21:10:00Z"]
     assert_refused_without_change(status, path, decision, "not proven unchanged")
     assert_never_dispatches(config, path)
+
+
+def move_both_roles(config, path, at, in_window=None):
+    """Replace a disabled owner and a disabled reviewer in one pass of the real assignment repair."""
+    config["agents"]["codex2"] = {"id": "codex2", "display_name": "Codex2", "provider": "codex", "account_pool": "fourth"}
+    add_third_agent(config)
+    for name in ("codex", "claude"):
+        config["agents"][name]["enabled"] = False
+    config["worker_reassignment"] = {
+        "enabled": True, "owner_fallbacks": {"Codex": ["Codex2"]}, "reviewer_fallbacks": {"Claude": ["Antigravity"]}}
+    real_write = supervisor.write_activity_log
+
+    def write(write_config, entry):
+        if entry.get("type") == ai_status.ASSIGNMENT_REPAIR_LOG_TYPE and in_window:
+            in_window(entry)
+        real_write(write_config, entry)
+
+    snapshot = json.loads(path.read_text())
+    with (
+        clock(at),
+        mock.patch.object(supervisor, "sync_status_pipeline", return_value=True),
+        mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None),
+        mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None),
+        mock.patch.object(supervisor, "write_activity_log", side_effect=write),
+    ):
+        assert supervisor.normalize_task_assignment_integrity(
+            config, {"workers": {}, "queue": {"events": {}}}, snapshot, snapshot["tasks"][0])
+    latest = json.loads(path.read_text())
+    assert (latest["tasks"][0]["owner"], latest["tasks"][0]["reviewer"]) == ("Codex2", "Antigravity")
+    assert [(row["from"], row["to"]) for row in latest["handoffs"]] == [("Codex", "Codex2")]
+    return latest
+
+
+def rewrite_log(path, change):
+    log_path = activity_log_path(path)
+    rows = change([json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()])
+    log_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+@pytest.mark.parametrize("case, refusal", [
+    ("logged", None),
+    ("never logged", None),  # The handoff and the card's note were saved in the write that moved both roles.
+    ("never logged, note replaced", "no longer match|not proven"),
+    ("logged without its issues", "does not prove which roles"),
+    ("logged by a worker", "does not prove which roles"),
+    ("logged after the wait", "roles changed after"),
+    ("reviewer assigned since", None),
+    ("reviewer assigned away before the wait, unrecorded", "no longer match"),
+])
+def test_one_repair_that_moved_both_roles_before_the_blocker_proves_both(board, case, refusal):
+    """It sends one handoff, to the new owner; its message and issues are all that name the new reviewer."""
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    decisions = []
+
+    class Died(Exception):
+        pass
+
+    def file_wait():
+        latest = json.loads(path.read_text())
+        with clock("2026-12-27T21:26:29Z"):
+            decisions.append(native_blocker(latest, path, "Engineering wait", versioned=False, actor="Codex2"))
+
+    def in_window(entry):
+        if case.startswith("never logged"):
+            raise Died
+        if case == "logged after the wait":
+            file_wait()
+
+    try:
+        move_both_roles(config, path, "2026-12-27T21:20:00Z", in_window)
+    except Died:
+        pass
+    status = json.loads(path.read_text())
+    if case == "never logged, note replaced":
+        status["tasks"][0]["assignment_note"] = "Something else"
+    elif case == "reviewer assigned since":
+        config["agents"]["claude"]["enabled"] = True
+        with (clock("2026-12-27T21:22:00Z"), mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
+              mock.patch.object(ai_status, "LOG_FILE", activity_log_path(path))):
+            ai_status.command_assign(status, ["AUTHORITY-001", "Codex2", "Claude"])
+    elif case.startswith("reviewer assigned away"):
+        config["agents"]["claude"]["enabled"] = True
+        status["tasks"][0]["reviewer"] = "Claude"
+    save(path, status)
+    if case == "logged without its issues":
+        rewrite_log(path, lambda rows: [{key: value for key, value in row.items() if key != "issues"} for row in rows])
+    elif case == "logged by a worker":
+        rewrite_log(path, lambda rows: [
+            {**row, "agent": "Codex"} if row["type"] == ai_status.ASSIGNMENT_REPAIR_LOG_TYPE else row for row in rows])
+    if not decisions:
+        file_wait()
+    if refusal is None:
+        assert_settles_and_dispatches_once(config, path, decisions[0], "codex2")
+    else:
+        assert_refused_without_change(json.loads(path.read_text()), path, decisions[0], refusal)
+        assert_never_dispatches(config, path, "codex2")
+
+
+@pytest.mark.parametrize("case, refusal", [
+    ("logged", None), ("never logged", "not proven unchanged"), ("logged by a worker", "not proven unchanged"),
+    ("logged without the earlier owner", "not proven unchanged"), ("logged after the wait", "roles changed after"),
+])
+def test_a_card_resumed_after_its_dependency_can_have_its_next_wait_decided(board, case, refusal):
+    """The scheduler resumes it with the roles it had: a note on the card and a record in the log, but no handoff."""
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    task = status["tasks"][0]
+    task.update(status="blocked", waiting_for="Claude", depends_on=["UPSTREAM-001"], next="waiting for dependencies: UPSTREAM-001")
+    status["tasks"].append({"id": "UPSTREAM-001", "status": "done", "depends_on": []})
+    status["blockers"] = [hard_blocker(kind="dependency", message=task["next"], created_at="2026-12-27T20:30:00Z")]
+    save(path, status)
+    snapshot = json.loads(path.read_text())
+    with (clock("2026-12-27T21:00:00Z"), mock.patch.object(supervisor, "sync_status_pipeline", return_value=True),
+          mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None)):
+        assert supervisor.normalize_mainline_task_assignment(
+            config, snapshot["tasks"][0], {row["id"]: row for row in snapshot["tasks"]}, status_snapshot=snapshot)
+    status = json.loads(path.read_text())
+    task = status["tasks"][0]
+    assert (task["status"], task["owner"], task["reviewer"], status["handoffs"]) == ("todo", "Codex", "Claude", [])
+    assert task["assignment_note"].startswith("Reopened stale blocked task AUTHORITY-001")
+    resumed = []
+
+    def change(rows):
+        resumed.append(rows[-1])
+        assert rows[-1]["type"] == "task_reassigned"
+        if case == "logged by a worker":
+            return [*rows[:-1], {**rows[-1], "agent": "Codex"}]
+        if case == "logged without the earlier owner":
+            return [*rows[:-1], {key: value for key, value in rows[-1].items() if key != "from_owner"}]
+        return rows if case == "logged" else rows[:-1]
+
+    rewrite_log(path, change)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    if case == "logged after the wait":
+        rewrite_log(path, lambda rows: [*rows, *resumed])
+    if refusal is None:
+        assert_settles_and_dispatches_once(config, path, decision)
+    else:
+        assert_refused_without_change(status, path, decision, refusal)
+        assert_never_dispatches(config, path)
+
+
+@pytest.mark.parametrize("earlier_assign", [True, False])
+@pytest.mark.parametrize("assigned_at", ["2026-12-27T21:26:29Z", "2026-12-27T21:30:00Z"])
+def test_assigning_the_same_pair_again_needs_an_earlier_record_of_it(board, earlier_assign, assigned_at):
+    """An `assign` does not say whom it replaced. With a record of the pair from before the wait, nothing moved."""
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    if not earlier_assign:
+        rotate_away(activity_log_path(path))
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    native_assign(status, path, "Claude", assigned_at)
+    if earlier_assign:
+        assert_settles_and_dispatches_once(config, path, decision)
+    else:
+        assert_refused_without_change(status, path, decision, "no earlier record does")
+        assert_never_dispatches(config, path)
+
+
+QUOTED_TRANSFERS = [
+    "Auto-reassigned review from Codex to Claude after repeated quota failures; see the review",
+    "Auto-reconciled task assignment integrity: reviewer Codex -> Claude.",
+]
+
+
+@pytest.mark.parametrize("quoted", QUOTED_TRANSFERS)
+@pytest.mark.parametrize("sent_by", [
+    "handoff", "re_review", "handoff before stamps", "re_review before stamps", "handoff before stamps, not logged",
+    "the scheduler",
+])
+def test_an_ordinary_handoff_that_quotes_a_reassignment_moves_no_role(board, sent_by, quoted):
+    """What sent it decides, not its words, even in the second of the wait."""
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    task = status["tasks"][0]
+    at = "2026-12-27T21:26:29Z"
+    if sent_by == "the scheduler":
+        with clock(at), mock.patch.object(supervisor, "sync_status_pipeline", return_value=True):
+            assert worker_failure_policy.persist_task_reassignment(
+                config, task_id=task["id"], new_owner="Codex", new_reviewer="Claude", message=quoted,
+                handoff_to="Claude", handoff_from="Codex")
+        status = json.loads(path.read_text())
+    else:
+        task["review_submission"] = {"remote_sha": "a" * 40, "pr_number": 7, "branch": task["branch"], "base_branch": "dev",
+                                     "submitted_by": "Codex"}
+        command, args = ((ai_status.command_handoff, ["Claude", quoted]) if sent_by.startswith("handoff")
+                         else (ai_status.command_re_review, [quoted]))
+        with (clock(at), mock.patch.object(ai_status, "current_actor_validated", return_value="Codex"),
+              mock.patch.object(ai_status, "LOG_FILE", activity_log_path(path))):
+            command(status, [task["id"], *args])
+        task.pop("review_submission")  # Its authors are not what this case is about.
+        if "before stamps" in sent_by:
+            for field in ("handoff_kind", "submission_sha", "pr_number"):
+                status["handoffs"][-1].pop(field)
+        if sent_by.endswith("not logged"):
+            rewrite_log(path, lambda rows: rows[:-1])
+    assert (status["handoffs"][-1]["message"], status["handoffs"][-1]["created_at"]) == (quoted, at)
+    with clock(at):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    if sent_by in {"the scheduler", "handoff before stamps, not logged"}:
+        assert_refused_without_change(status, path, decision, "not proven unchanged")
+        assert_never_dispatches(config, path)
+        return
+    # Neither is it the record that the card's own note of a reassignment needs.
+    noted = deepcopy(status)
+    noted["tasks"][0]["assignment_note"] = quoted
+    noted["handoffs"][-1]["created_at"] = "2026-12-27T21:00:00Z"
+    if "before stamps" not in sent_by:
+        save(path, noted)
+        assert_refused_without_change(noted, path, decision, "not proven unchanged")
+        save(path, status)
+    orchestrator_note(status, path, "Exact decision", **decision)
+    assert (status["tasks"][0]["status"], status["blockers"][-1]["status"]) == ("in_progress", "resolved")
+
+
+def test_a_review_finding_that_quotes_a_reassignment_moves_no_role(board):
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    quoted = "Auto-reassigned ownership from Claude to Codex after a quota failure is not in the audit"
+    with (clock("2026-12-27T21:26:28Z"), mock.patch.object(ai_status, "current_actor_validated", return_value="Claude"),
+          mock.patch.object(ai_status, "LOG_FILE", activity_log_path(path))):
+        status["tasks"][0]["status"] = "review"
+        ai_status.command_reopen(status, ["AUTHORITY-001", quoted])
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    reused = deepcopy(status)
+    moved = "Auto-reassigned ownership from Claude to Codex after repeated quota failures"
+    reused["handoffs"][-1].update(message=moved, status="pending")
+    save(path, reused)
+    assert_refused_without_change(reused, path, decision, "not proven unchanged")
+    save(path, status)
+    orchestrator_note(status, path, "Exact decision", **decision)
+    assert status["blockers"][-1]["status"] == "resolved"
 
 
 def git(cwd, *args):
@@ -1738,32 +1982,64 @@ class RecordingAdapter:
 def test_native_decision_resumes_the_submitted_candidate_once_and_keeps_everything_else(board, candidate):
     """One card from the wait to the provider: native decision, three real ticks, one takeover of the same candidate.
 
-    Real: the commands, the board, the log, the queue, the launch path, the source authors read from Git and the
-    worktree prepared on the submitted commit. A stand-in: the provider process.
+    Real: the commands with the submission they write, the board, the log, the review handover policy, the submission
+    repair, the queue, the launch path, the source authors read from Git and the worktree prepared on the submitted
+    commit. Stand-ins: GitHub's view of the pull request and the provider process.
     """
     config, status, path = board
     add_third_agent(config)
     seed_assigned_card(config, status, path)
     task = status["tasks"][0]
-    task["review_submission"] = {
-        "submitted_by": "Codex", "submitted_at": "2026-12-27T20:30:00Z", "source_authors": ["Codex"],
-        "source_base": candidate["base"], "source_head": candidate["head"], "remote_sha": candidate["head"],
-        "branch": candidate["branch"], "base": "dev", "pr_number": "7", "pr_url": "https://example.invalid/pull/7"}
-    task.update(review_gate_sha=candidate["head"], pr_number="7")
-
     def command(actor, function, *args, at):
         with (clock(at), mock.patch.object(ai_status, "current_actor_validated", return_value=actor),
               mock.patch.object(ai_status, "LOG_FILE", activity_log_path(path))):
             function(status, [task["id"], *args])
         save(path, status)
 
-    # A complete earlier review round: a finding, and its own exact decision.
+    # Submitted by the real command; only GitHub's answer about the pull request is a stand-in.
+    pull_request = {
+        "number": 7, "state": "OPEN", "url": "https://example.invalid/pull/7", "headRefName": candidate["branch"],
+        "headRefOid": candidate["head"], "baseRefName": "dev", "isDraft": False, "statusCheckRollup": []}
+    with mock.patch.object(ai_status, "run_gh_json_command", return_value=pull_request):
+        command("Codex", ai_status.command_submit_review, "7", "Ready for review", at="2026-12-27T20:30:00Z")
+    submission = task["review_submission"]
+    assert {key: submission[key] for key in ("pr_number", "branch", "base_branch", "remote_sha", "source_base", "source_head")} == {
+        "pr_number": 7, "branch": candidate["branch"], "base_branch": "dev", "remote_sha": candidate["head"],
+        "source_base": candidate["base"], "source_head": candidate["head"]}
+    assert supervisor.review_submission_is_complete(config, task)
+    assert dispatch_policy.task_review_source_identity(config, task).agents
+
+    runtime, adapter = {"workers": {}, "queue": {"events": {}}}, RecordingAdapter()
+
+    @contextmanager
+    def scheduler():
+        with (
+            dispatch_boundary(config, mock_churn=False, mock_submission_repair=False) as (events, _audit, launch),
+            mock.patch.object(supervisor, "build_adapter", return_value=adapter),
+            mock.patch.object(supervisor, "resolve_task_progress_head", lambda task_id: ai_status.resolve_task_sha(task_id)),
+        ):
+            launch.side_effect = START_WORKER
+            yield events
+
+    def tick():
+        dispatch(config, state=runtime)
+        supervisor.process_queue(config, runtime, {}, agent_ids_override=["codex"])
+
+    # A complete earlier review round of this candidate: a finding, handed over once by the real policy and decided.
     command("Claude", ai_status.command_reopen, "Reviewer finding", at="2026-12-27T20:40:00Z")
     finding = task["review_reopen_history"][-1]
+    with scheduler() as events, clock("2026-12-27T20:45:00Z"):
+        tick()
+        tick()
+    assert (events, adapter.requests) == ([], [])
+    status = json.loads(path.read_text())
+    task = status["tasks"][0]
+    assert (task["status"], task["waiting_for"], task["review_submission"]) == ("blocked", "Orchestrator", submission)
+    assert [(row["to"], row["event_id"]) for row in status["handoffs"] if row["to"] == "Orchestrator"] == [
+        ("Orchestrator", finding["event_id"])]
     command("Orchestrator", ai_status.command_note, "Fix the finding", f"--event-id={finding['event_id']}",
             f"--event-version={finding['event_version']}", at="2026-12-27T20:50:00Z")
-    for handoff in status["handoffs"]:
-        handoff.update(status="done", resolved_at="2026-12-27T20:50:00Z")
+    assert (task["status"], [row["status"] for row in status["blockers"]]) == ("in_progress", ["resolved"])
     others = [
         {"task_id": "AUTHORITY-001", "from": "Codex", "to": "Antigravity", "status": "pending",
          "message": "Compare the parser limits", "created_at": "2026-12-27T21:00:00Z"},
@@ -1773,22 +2049,15 @@ def test_native_decision_resumes_the_submitted_candidate_once_and_keeps_everythi
     status["handoffs"] += deepcopy(others)
     with clock("2026-12-27T21:26:29Z"):
         decision = native_blocker(status, path, "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", versioned=False)
-    fields = ("owner", "reviewer", "branch", "artifacts", "review_submission", "review_gate_sha", "pr_number",
+    fields = ("owner", "reviewer", "branch", "artifacts", "review_submission", "pr_number", "pr_url",
               "review_reopen_history", "review_reopen_count")
     protected = {key: deepcopy(task[key]) for key in fields}
     notes, handoffs = deepcopy(task["note_history"]), deepcopy(status["handoffs"])
-    runtime, adapter = {"workers": {}, "queue": {"events": {}}}, RecordingAdapter()
-
-    def tick():
-        dispatch(config, state=runtime)
-        supervisor.process_queue(config, runtime, {}, agent_ids_override=["codex"])
-
     with (
-        dispatch_boundary(config) as (events, _audit, launch),
-        mock.patch.object(supervisor, "build_adapter", return_value=adapter),
-        mock.patch.object(supervisor, "resolve_task_progress_head", lambda task_id: ai_status.resolve_task_sha(task_id)),
+        scheduler() as events,
+        mock.patch.object(supervisor, "reassign_tasks_after_review_churn",
+                          wraps=supervisor.reassign_tasks_after_review_churn) as churn,
     ):
-        launch.side_effect = START_WORKER
         tick()
         orchestrator_note(status, path, "Approved, resume (ordinary note only)")
         tick()
@@ -1801,6 +2070,7 @@ def test_native_decision_resumes_the_submitted_candidate_once_and_keeps_everythi
         assert_refused_without_change(latest, path, decision, "resolved")
         tick()
 
+    assert churn.call_count >= 6  # The real handover policy judged the same candidate on every tick.
     (request,) = adapter.requests
     assert (len(events), request.task_id, request.agent_id) == (1, "AUTHORITY-001", "codex")
     assert adapter.checkouts == [(candidate["branch"], candidate["head"])]
@@ -1809,6 +2079,7 @@ def test_native_decision_resumes_the_submitted_candidate_once_and_keeps_everythi
     latest = json.loads(path.read_text())
     task = latest["tasks"][0]
     assert {key: task[key] for key in fields} == protected
+    assert supervisor.review_submission_is_complete(config, task)
     assert latest["handoffs"] == handoffs
     assert [row for row in latest["handoffs"] if row["status"] == "pending"] == others
     assert task["note_history"][:len(notes)] == notes
