@@ -1881,10 +1881,12 @@ class _UtcInterval(NamedTuple):
         return other is not None and self.instant is not None and self.instant == other.instant
 
     def may_be_same_instant(self, other: _UtcInterval) -> bool:
-        """Two full times are compared as written; what an incomplete one leaves out could be the other."""
-        if self.instant is not None and other.instant is not None:
-            return self.instant == other.instant
-        return self.start < other.end and other.start < self.end
+        """Only two full times can prove two events.
+
+        One that leaves out its zone or seconds is never told apart, however far
+        away it looks: the bounds of the interval are an estimate, and only order things.
+        """
+        return self.instant is None or other.instant is None or self.instant == other.instant
 
 
 # The time of day as it is written: minute, second, fraction and zone, each if it is there.
@@ -1930,8 +1932,9 @@ def _may_share_legacy_blocker_source(task_id: str, row: dict[str, Any], blocker:
 
     An activity record is one event, so it can prove one blocker. Only a
     recorded difference in the card, time, owner, text or target tells two rows
-    apart. Kind, event fields and status are not in that record, a field the row
-    lacks says nothing, and ``retarget_blocker`` rewrites target and text.
+    apart, and in the time only if both are written in full. Kind, event fields
+    and status are not in that record, a field the row lacks says nothing, and
+    ``retarget_blocker`` rewrites target and text.
     """
     if _names_other_card(task_id, row.get("task_id")):
         return False

@@ -1234,22 +1234,31 @@ def test_refused_legacy_source_never_dispatches(board, case):
 
 
 @pytest.mark.parametrize("second", ["activity record", "blocker"])
-@pytest.mark.parametrize(("recorded", "proven"), [
-    ("2026-12-28T20:26:29", False), ("2026-12-26T22:26:29", False),  # With +23:00 and -23:00, the wait itself.
-    ("2026-12-28T21:26:30", True), ("2026-12-26T21:26:28", True),  # More than any offset away.
+@pytest.mark.parametrize(("recorded", "differs", "proven"), [
+    ("2026-12-28T20:26:29", {}, False), ("2026-12-26T22:26:29", {}, False),
+    ("2026-12-28T21:26:30", {}, False), ("2026-12-26T21:26:28", {}, False),  # A day and a second away.
+    ("2027-06-01T00:00:00", {}, False), ("2026-12-30T21:26Z", {}, False), ("2026-01-01", {}, False),
+    ("2026-12-28T21:26:30Z", {}, True), ("2026-12-26T21:26:28+00:00", {}, True),  # Written in full.
+    ("2026-12-28T21:26:30", {"message": "Another wait"}, True), ("2026-12-28T21:26:30", {"owner": "Codex2"}, True),
 ])
-def test_a_second_row_without_a_zone_keeps_the_wait_if_an_offset_makes_it_the_source(board, second, recorded, proven):
+def test_a_second_row_without_a_full_time_keeps_the_wait_unless_something_else_tells_it_apart(
+    board, second, recorded, differs, proven,
+):
     config, status, path = board
     seed_assigned_card(config, status, path)
     with clock("2026-12-27T21:26:29Z"):
         decision = native_blocker(status, path, "Engineering wait", versioned=False)
     if second == "blocker":
         # An open one would hold the card by itself; beside a resolved one, a wrong decision releases it.
-        status["blockers"].append({**deepcopy(status["blockers"][-1]), "created_at": recorded, "status": "resolved"})
+        status["blockers"].append({
+            **deepcopy(status["blockers"][-1]), "created_at": recorded, "status": "resolved", **differs})
         match = "another blocker row could come from the same original activity record"
     else:
         log_path = activity_log_path(path)
-        common.append_jsonl(log_path, {**json.loads(log_path.read_text(encoding="utf-8").splitlines()[-1]), "ts": recorded})
+        logged = {"agent": differs["owner"]} if "owner" in differs else {
+            key: f"Blocked on Orchestrator: {value}" for key, value in differs.items()}
+        common.append_jsonl(
+            log_path, {**json.loads(log_path.read_text(encoding="utf-8").splitlines()[-1]), "ts": recorded, **logged})
         match = "original unversioned activity record"
     save(path, status)
     if proven:
