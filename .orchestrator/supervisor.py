@@ -16,7 +16,6 @@ import sys
 import tempfile
 import time
 import uuid
-from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -79,10 +78,6 @@ from common import (
     PROVIDER_CLI_FAMILY,
     provider_launcher_missing_cli,
     PROVIDER_LAUNCHER_MISSING_PATTERN,
-    BLANK_JSONL_LINE,
-    exact_utc_timestamp,
-    parse_jsonl_line,
-    read_jsonl_lines,
     relpath,
     resolve_path,
     runtime_selection_refusal,
@@ -120,7 +115,6 @@ from coordination_file_watcher import sync_coordination_files
 # without importing the supervisor. They stay bound in this module's namespace,
 # which is the one every existing caller -- and every test patch point -- uses.
 from dispatch_policy import (
-    ReviewSourceIdentity,
     DISPATCH_STATUS_ACTIONS,
     REASON_HELPER_CLAIM,
     REASON_OWNED_FINALIZE,
@@ -137,16 +131,8 @@ from dispatch_policy import (
     dispatch_reason_role,
     is_execution_dispatch_reason,
     normalized_status_set,
-    own_slot_ids,
     provider_dispatch_group_id,
     ready_dispatch_settings,
-    is_watcher_wake_up,
-    queued_target_block_reason,
-    launch_delivery_mode,
-    launch_identity,
-    slot_block_reason,
-    _registered_actor_pool,
-    resolve_policy_actor_id,
     review_is_independent,
     role_provider_block_reason,
     review_source_block_reason,
@@ -571,6 +557,7 @@ from provider_runtime import (
     configured_provider_binary,
     provider_config,
     provider_config_entry,
+    provider_key,
     provider_section,
     provider_uses_claude_cli,
 )
@@ -1078,7 +1065,7 @@ def compute_mode_occupancy(config: dict[str, Any], state: dict[str, Any]) -> dic
         record_status = str(record.get("status") or "queued")
         if record_status in {"completed", "failed", "done"}:
             continue
-        if event_id in active_event_ids or wake_up_is_held(config, event):
+        if event_id in active_event_ids:
             continue
         mode = event_dispatch_mode(event)
         bucket = occupancy.setdefault(mode, {"running": 0, "pending": 0, "queued": 0})
@@ -1350,10 +1337,6 @@ def stamp_supervisor_runtime_state(
 def bootstrap_supervisor_runtime_state(config: dict[str, Any], *, lifecycle: str = "starting") -> dict[str, Any]:
     heartbeat_at = utc_now()
     state = load_runtime_state(config)
-    try:
-        adopt_watcher_wake_ups(config, state)
-    except (OSError, ValueError) as exc:  # They stay held, which loses nothing.
-        console_log(f"wake-ups of an earlier release stay held: {exc}", quiet=SUPERVISOR_LOG_QUIET)
     stamp_supervisor_runtime_state(
         config,
         state,
@@ -1834,7 +1817,7 @@ def queued_quota_group_counts(config: dict[str, Any], state: dict[str, Any]) -> 
         if event_id in active_queue_event_ids:
             continue
         record = queue_records.get(event_id, {})
-        if record.get("status") in {"completed", "failed"} or wake_up_is_held(config, event):
+        if record.get("status") in {"completed", "failed"}:
             continue
         group_id = agent_quota_group_id(config, str(event.get("target_agent") or ""))
         if not group_id:
@@ -1871,8 +1854,21 @@ def logical_worker_slot_ids(config: dict[str, Any], agent_id: str | None) -> lis
     if not normalized:
         return []
     agents = config.get("agents", {}) or {}
-    slot_ids = own_slot_ids(config, normalized)
-    seen = set(slot_ids)
+    logical_agent = agents.get(normalized) or {}
+    slot_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_slot in logical_agent.get("worker_slots", []) or []:
+        slot_id = normalize_agent_id(str(raw_slot or ""))
+        if slot_id and slot_id in agents and slot_id not in seen:
+            seen.add(slot_id)
+            slot_ids.append(slot_id)
+    for slot_id, slot_agent in agents.items():
+        if normalize_agent_id(str((slot_agent or {}).get("dispatch_slot_for") or "")) != normalized:
+            continue
+        normalized_slot = normalize_agent_id(slot_id)
+        if normalized_slot and normalized_slot not in seen:
+            seen.add(normalized_slot)
+            slot_ids.append(normalized_slot)
     account_pool = agent_account_pool_id(config, normalized)
     if account_pool:
         for slot_id, slot_agent in agents.items():
@@ -2015,7 +2011,7 @@ def select_dispatch_agent_id(
     normalized = normalize_agent_id(agent_id or "")
     slot_ids = logical_worker_slot_ids(config, normalized)
     if not slot_ids:
-        return None if slot_block_reason(config, normalized, normalized) else normalized
+        return normalized
     active_slots = {
         normalize_agent_id(str(worker.get("agent_id") or ""))
         for worker in state.get("workers", {}).values()
@@ -2023,8 +2019,6 @@ def select_dispatch_agent_id(
     }
     for slot_id in slot_ids:
         if slot_id in active_slots:
-            continue
-        if slot_block_reason(config, normalized, slot_id):
             continue
         if agent_auto_dispatch_block_reason(config, state, slot_id, provider_report):
             continue
@@ -2052,7 +2046,11 @@ def build_request(
     # owned by the logical target so aliases keep their provider-specific
     # credentials, HOME, model rotation state, and failure attribution when a
     # shared slot launches the worker.
-    logical_provider = launch_identity(config, normalize_agent_id(event["target_agent"]))["provider"]
+    logical_provider = provider_key(
+        config,
+        default=str(logical_agent.get("provider") or logical_agent["id"]),
+        agent_id=logical_agent["id"],
+    )
     metadata = dict(event.get("metadata", {}) or {})
     model_preference = resolve_agent_model_preference(config, logical_agent)
     if model_preference and "model_preference" not in metadata:
@@ -2062,8 +2060,6 @@ def build_request(
         metadata["logical_agent_id"] = logical_agent_id
     if "target_display_name" not in metadata:
         metadata["target_display_name"] = event.get("target_display_name") or display_name_for(config, logical_agent_id)
-    for key in ("dispatch_slot_id", "dispatch_slot"):
-        metadata.pop(key, None)  # Only the slot that this request is built for counts.
     if agent_id_override:
         metadata["dispatch_slot_id"] = agent["id"]
         metadata["dispatch_slot"] = agent.get("slot_id") or agent["id"]
@@ -2073,7 +2069,9 @@ def build_request(
     return DeliveryRequest(
         agent_id=agent["id"],
         provider=logical_provider,
-        delivery_mode=launch_delivery_mode(config, logical_provider, agent),
+        delivery_mode=provider_config(
+            config, logical_provider
+        ).get("delivery_mode", agent.get("adapter", "file_inbox")),
         message=event["message"],
         task_id=event.get("task_id"),
         reason=event.get("reason"),
@@ -2098,7 +2096,9 @@ def request_snapshot(request: DeliveryRequest) -> dict[str, Any]:
 
 
 def worker_workspace_task_id(request: DeliveryRequest) -> str | None:
-    return str(request.metadata.get("workspace_task_id") or request.task_id or "") or None
+    metadata_task_id = str(request.metadata.get("workspace_task_id") or "").strip()
+    task_id = metadata_task_id or str(request.task_id or "").strip()
+    return task_id or None
 
 
 
@@ -2128,7 +2128,7 @@ def bind_helper_execution_claim(
     dispatched_claim = dispatched_task.get("helper_execution_lease")
     if not isinstance(dispatched_claim, dict) or not dispatched_claim:
         return False
-    task_id = str(request.task_id or dispatched_task.get("id") or "")
+    task_id = str(request.task_id or dispatched_task.get("id") or "").strip()
     run_id = str(worker_run_id or "").strip()
     claimed_by = normalize_agent_id(str(dispatched_claim.get("claimed_by") or ""))
     try:
@@ -2852,7 +2852,6 @@ def queue_discussion_planning_event(
         "target_agent": agent["id"],
         "target_display_name": display_name_for(config, agent["id"]),
         "provider": agent.get("provider", agent["id"]),
-        "account_pool": agent_account_pool_id(config, agent["id"]),
         "reason": reason,
         "message": build_discussion_planning_message(planning_state, agent_name, target_files),
         "context_files": [relpath(path) for path in selected_shared_files(config)],
@@ -3752,11 +3751,6 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
         ]
         if related_active:
             continue
-        if wake_up_is_held(config, event) and _watcher_wake_up_is_wanted(config, event, task_map):
-            _reset_queue_record_for_redispatch(record, reason="started queue record waits until its target is proven")
-            counts["started_queue_records_requeued"] += 1
-            changed = True
-            continue
         skip_message = stale_dispatch_skip_message(config, event, task_map)
         if skip_message:
             record["status"] = "completed"
@@ -3824,7 +3818,7 @@ def review_submission_is_complete(config: dict[str, Any], task: dict[str, Any]) 
     submission = task.get("review_submission")
     if not isinstance(submission, dict):
         return False
-    task_id = str(task.get("id") or "")
+    task_id = str(task.get("id") or "").strip()
     github = task.get("github") if isinstance(task.get("github"), dict) else {}
     explicit_branch = str(github.get("head_branch") or task.get("branch") or "").strip()
     expected_branch = explicit_branch or f"task/{task_id}"
@@ -3833,7 +3827,7 @@ def review_submission_is_complete(config: dict[str, Any], task: dict[str, Any]) 
         pr_number = int(submission.get("pr_number") or 0)
     except (TypeError, ValueError):
         pr_number = 0
-    task_ref = task_id.strip().lower().replace("_", "-")  # No Git name has the blanks that a card's id can have.
+    task_ref = task_id.lower().replace("_", "-")
     branch_ref = expected_branch.strip("/").lower().replace("_", "-")
     # A task may need a distinct, auditable replacement branch (for example
     # ``task/<task-id>-clean``) while an older PR ref remains published. Accept
@@ -3881,10 +3875,8 @@ def task_actor_assignment_block_reason(
         return "missing actor"
     if is_human_gate_agent(name):
         return None
-    actor_id, actor_problem = resolve_policy_actor_id(config, name)
-    if actor_problem:
-        return actor_problem
-    agent = (config.get("agents", {}) or {}).get(actor_id)
+    normalized = normalize_agent_id(name)
+    agent = (config.get("agents", {}) or {}).get(normalized)
     if not isinstance(agent, dict):
         return f"unregistered actor {name}"
     if agent_is_dispatch_slot(agent):
@@ -3893,11 +3885,11 @@ def task_actor_assignment_block_reason(
         return None
     if not agent_can_take_task(config, name, task, role=role, assignment_only=True):
         return f"actor {name} is disabled or not eligible for this task"
-    pool_reason = account_pool_dispatch_block_reason(config, actor_id, runtime_state=state)
+    pool_reason = account_pool_dispatch_block_reason(config, name, runtime_state=state)
     # A pool cooldown affects availability, not the assigned role.
     if pool_reason and not pool_reason.partition(":")[0].endswith(" is cooldown"):
         return pool_reason
-    provider = str(agent.get("provider") or actor_id)
+    provider = str(agent.get("provider") or normalized)
     return provider_runtime_config_block_reason(config, provider)
 
 
@@ -3970,7 +3962,7 @@ def _recoverable_mismatched_management_waiting_for(
     revision = status.get(STATUS_WRITE_REVISION_FIELD)
     if not isinstance(revision, str) or not revision.strip():
         return None
-    task_id = str(task.get("id") or "")
+    task_id = str(task.get("id") or "").strip()
     if not task_id or task_index_from_status(config, status).get(task_id) != task:
         return None
     blockers = status.get("blockers")
@@ -4043,7 +4035,7 @@ def _recoverable_mismatched_management_waiting_for(
         return None
     if open_blocker.get("retargeted_at"):
         return None
-    blocker_created_at = exact_utc_timestamp(open_blocker.get("created_at"))
+    blocker_created_at = _parse_utc_datetime(open_blocker.get("created_at"))
     blocker_message = str(open_blocker.get("message") or "").strip()
     if blocker_created_at is None or not blocker_message:
         return None
@@ -4084,17 +4076,18 @@ def _recoverable_mismatched_management_waiting_for(
     if not log_path.is_file():
         return None
     try:
-        raw_lines = read_jsonl_lines(log_path)
-    except (OSError, ValueError):
+        raw_lines = log_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
         return None
     task_entries: list[dict[str, Any]] = []
     for raw_line in raw_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
         try:
-            entry = parse_jsonl_line(raw_line)
+            entry = json.loads(stripped)
         except (ValueError, TypeError):
             return None
-        if entry is BLANK_JSONL_LINE:
-            continue
         if not isinstance(entry, dict):
             return None
         if entry.get("task_id") == task_id:
@@ -4116,7 +4109,7 @@ def _recoverable_mismatched_management_waiting_for(
         idx
         for idx, entry in enumerate(task_entries)
         if entry.get("type") == "blocker"
-        and exact_utc_timestamp(entry.get("ts")) == blocker_created_at
+        and _parse_utc_datetime(entry.get("ts")) == blocker_created_at
         and str(entry.get("agent") or "").strip() == owner
         and str(entry.get("message") or "").strip() == expected_blocker_message
     ]
@@ -4128,7 +4121,7 @@ def _recoverable_mismatched_management_waiting_for(
     for idx, entry in enumerate(task_entries):
         if entry.get("type") != "task_assignment_integrity_repaired":
             continue
-        entry_ts = exact_utc_timestamp(entry.get("ts"))
+        entry_ts = _parse_utc_datetime(entry.get("ts"))
         if idx > blocker_idx or (entry_ts is not None and entry_ts >= blocker_created_at and idx >= blocker_idx):
             repair_matches.append(idx)
         elif entry_ts is not None and entry_ts > blocker_created_at:
@@ -4137,15 +4130,13 @@ def _recoverable_mismatched_management_waiting_for(
         return None
     repair_idx = repair_matches[0]
     repair_event = task_entries[repair_idx]
-    repair_ts = exact_utc_timestamp(repair_event.get("ts"))
+    repair_ts = _parse_utc_datetime(repair_event.get("ts"))
     if repair_ts is None or repair_ts < blocker_created_at:
         return None
     if str(repair_event.get("agent") or "").strip() != "Orchestrator":
         return None
     if str(repair_event.get("message") or "").strip() != assignment_note:
         return None
-    if repair_event.get("assignment_event") != task.get("assignment_event"):
-        return None  # The same words, but the record of another reassignment.
     if _parse_waiting_for_repair_clause(str(repair_event.get("message") or "").strip()) != note_clause:
         return None
     repair_issues = repair_event.get("issues")
@@ -4159,7 +4150,7 @@ def _recoverable_mismatched_management_waiting_for(
     for idx, entry in enumerate(task_entries):
         if idx in {blocker_idx, repair_idx}:
             continue
-        entry_ts = exact_utc_timestamp(entry.get("ts"))
+        entry_ts = _parse_utc_datetime(entry.get("ts"))
         if idx <= blocker_idx and (entry_ts is None or entry_ts <= blocker_created_at):
             continue
         if entry_ts is None or entry_ts < blocker_created_at:
@@ -4355,62 +4346,6 @@ def repair_unsubmitted_review_tasks(
     return status_transition.repair_unsubmitted_review_tasks(config, status, state)
 
 
-#: The runtime state and the provider report of the dispatch pass in progress. The pass calls
-#: both assignment repairs without the report, and the second one without the state as well.
-_DISPATCH_PASS: ContextVar[tuple[dict[str, Any] | None, dict[str, Any] | None]] = ContextVar(
-    "dispatch_pass", default=(None, None))
-
-
-def _replacement_actor(
-    config: dict[str, Any],
-    task: dict[str, Any],
-    source: ReviewSourceIdentity,
-    *,
-    role: str,
-    owner: str,
-    reviewer: str,
-    status: dict[str, Any],
-    state: dict[str, Any] | None = None,
-) -> str | None:
-    """Who may take over `role`, for both assignment repairs of a dispatch pass.
-
-    The candidates are those of the role that is being replaced, and an empty
-    list is the operator's answer. They are judged by what the pass itself knows
-    about availability, down to a free slot that can deliver, or a repair would
-    store an actor that the same pass then refuses to wake. A reviewer also shares no pool with the submitted work:
-    a finalizer that merged a base into another account's commits is not their
-    author, and an owner moved by an earlier pass is not either.
-    """
-    pass_state, provider_report = _DISPATCH_PASS.get()
-    leaving, staying = (owner, reviewer) if role == ROLE_OWNER else (reviewer, owner)
-    exclude, exclude_pools = {leaving, staying}, set()
-    if role == ROLE_REVIEWER:
-        exclude |= set(source.agents)
-        exclude_pools |= set(source.pools)
-    if staying and not is_human_gate_agent(staying):
-        exclude_pools.add(_registered_actor_pool(config, staying))
-    state = pass_state if state is None else state
-    candidates = get_agent_reassignment_candidates(config, leaving or staying, role=role, task=task)
-    identities = {name: resolve_policy_actor_id(config, name) for name in candidates}
-    candidates = [
-        name for name, (agent_id, problem) in identities.items()
-        if not problem and (state is None or dispatch_ops.takeover_readiness(
-            config, state, agent_id, provider_report=provider_report).free_slots)
-    ]
-    return first_viable_agent(
-        config,
-        candidates,
-        exclude=exclude,
-        state=state,
-        task=task,
-        provider_report=provider_report,
-        status=status,
-        role=role,
-        assignment_only=True,
-        exclude_pools=exclude_pools,
-    )
-
-
 def normalize_task_assignment_integrity(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -4433,7 +4368,7 @@ def normalize_task_assignment_integrity(
     waiting_for_missing = "waiting_for_missing" in issues
     waiting_for_unavailable = any(issue.startswith("waiting_for_unavailable:") for issue in issues)
     if not assignment_issues and not waiting_for_unavailable and not waiting_for_missing:
-        task_id = str(task.get("id") or "")
+        task_id = str(task.get("id") or "").strip()
         owner = str(task.get("owner") or "").strip()
         reviewer = str(task.get("reviewer") or "").strip()
         recovery = _recoverable_mismatched_management_waiting_for(config, status, task)
@@ -4444,7 +4379,6 @@ def normalize_task_assignment_integrity(
             f"{recovery['to_waiting_for']} from consistent open blocker and "
             "assignment-integrity repair evidence."
         )
-        recovery_receipt: dict[str, Any] = {}
         if not persist_task_reassignment(
             config,
             task_id=task_id,
@@ -4457,7 +4391,6 @@ def normalize_task_assignment_integrity(
             handoff_from=None,
             resolve_open_blockers=False,
             status_snapshot=status,
-            assignment_event_receipt=recovery_receipt,
         ):
             return False
         write_activity_log(
@@ -4470,7 +4403,6 @@ def normalize_task_assignment_integrity(
                 "to_waiting_for": recovery["to_waiting_for"],
                 "blocker_created_at": recovery["blocker_created_at"],
                 "repaired_event_ts": recovery["repaired_event_ts"],
-                **recovery_receipt,
             },
         )
         return True
@@ -4483,7 +4415,7 @@ def normalize_task_assignment_integrity(
     ) is not None:
         return False
 
-    task_id = str(task.get("id") or "")
+    task_id = str(task.get("id") or "").strip()
     owner = str(task.get("owner") or "").strip()
     reviewer = str(task.get("reviewer") or "").strip()
     new_owner = owner
@@ -4500,6 +4432,7 @@ def normalize_task_assignment_integrity(
     # hands. Independently of the pin, the reviewer search excludes every pool
     # of the submitted work: each source author, the submitter and the owner.
     source = task_review_source_identity(config, task)
+    author_pool_exclusions = set(source.pools)
     author_is_pinned = source.pins_owner(owner)
 
     if (
@@ -4507,8 +4440,18 @@ def normalize_task_assignment_integrity(
         and not is_human_gate_agent(owner)
         and not author_is_pinned
     ):
-        replacement = _replacement_actor(
-            config, task, source, role=ROLE_OWNER, owner=owner, reviewer=reviewer, status=status, state=state)
+        owner_candidates = get_agent_reassignment_candidates(config, owner, role="owner", task=task)
+        replacement = first_viable_agent(
+            config,
+            owner_candidates,
+            exclude={owner, reviewer},
+            state=state,
+            task=task,
+            status=status,
+            role="owner",
+            assignment_only=True,
+            exclude_pools={agent_account_pool_id(config, reviewer)} if reviewer and not is_human_gate_agent(reviewer) else set(),
+        )
         if replacement:
             new_owner = replacement
             changes.append(f"owner {owner} -> {new_owner}")
@@ -4528,8 +4471,23 @@ def normalize_task_assignment_integrity(
         "reviewer_shares_source_account_pool" in assignment_issues
     )
     if reviewer_needs_replacement and not is_human_gate_agent(reviewer) and not source.error:
-        replacement = _replacement_actor(
-            config, task, source, role=ROLE_REVIEWER, owner=new_owner, reviewer=reviewer, status=status, state=state)
+        reviewer_candidates = get_agent_reassignment_candidates(config, reviewer or owner, role="reviewer", task=task)
+        replacement = first_viable_agent(
+            config,
+            reviewer_candidates,
+            exclude={new_owner, reviewer} | set(source.agents),
+            state=state,
+            task=task,
+            status=status,
+            role="reviewer",
+            assignment_only=True,
+            # Every pool of the submitted work is excluded alongside the
+            # current owner's. A finalizer that merged a base into another
+            # account's commits is not their author, and an owner moved by an
+            # earlier pass is not either; dropping any of those pools hands the
+            # review back to an account that wrote part of the branch.
+            exclude_pools={agent_account_pool_id(config, new_owner)} | author_pool_exclusions,
+        )
         if replacement:
             new_reviewer = replacement
             changes.append(f"reviewer {reviewer} -> {new_reviewer}")
@@ -4565,7 +4523,10 @@ def normalize_task_assignment_integrity(
             isinstance(item, dict)
             and item.get("task_id") == task_id
             and str(item.get("status") or "").strip().lower() != "done"
-            and runtime_ai_status._handoff_needs_independent_decision(item)
+            and (
+                is_human_gate_agent(item.get("to"))
+                or _canonical_management_wait_actor(item.get("to")) is not None
+            )
             for item in (status.get("handoffs", []) or [])
         )
         replacement_waiting_for = new_owner if not has_protected_wait else None
@@ -4594,7 +4555,6 @@ def normalize_task_assignment_integrity(
     handoff_source = (
         owner if new_owner != owner else (reviewer if new_reviewer != reviewer else None)
     )
-    repair_receipt: dict[str, Any] = {}
     if not persist_task_reassignment(
         config,
         task_id=task_id,
@@ -4605,7 +4565,6 @@ def normalize_task_assignment_integrity(
         handoff_to=handoff_target,
         handoff_from=handoff_source,
         status_snapshot=status,
-        assignment_event_receipt=repair_receipt,
     ):
         return False
     write_activity_log(
@@ -4615,7 +4574,6 @@ def normalize_task_assignment_integrity(
             "task_id": task_id,
             "message": message,
             "issues": issues,
-            **repair_receipt,
         },
     )
     return True
@@ -4751,7 +4709,7 @@ def consume_human_continuation_approvals(
             # task remains blocked, so a later cycle cannot turn bad state into
             # an execution capability.
             approval_id = str(approval.get("approval_id") or "").strip()
-            task_id = str(task.get("id") or approval.get("task_id") or "")
+            task_id = str(task.get("id") or approval.get("task_id") or "").strip()
             dedup_key = f"{approval_id}:{task_id}:{rejection_reason}"
             reported = state.setdefault("human_continuation_approval_rejected", {})
             if isinstance(reported, dict) and dedup_key not in reported:
@@ -4772,7 +4730,7 @@ def consume_human_continuation_approvals(
                 )
             continue
 
-        task_id = str(task.get("id") or "")
+        task_id = str(task.get("id") or "").strip()
         # Read the wait before the checkpoints below mark it consumed.
         consumed_wait, _ = runtime_ai_status._resolve_active_review_churn_wait(
             task, state=status
@@ -4813,17 +4771,21 @@ def consume_human_continuation_approvals(
             blocker
             for blocker in (status.get("blockers") or [])
             if isinstance(blocker, dict)
-            and blocker.get("task_id") == task_id
+            and str(blocker.get("task_id") or "").strip() == task_id
             and str(blocker.get("status") or "").strip().lower() != "resolved"
         ]
-        remaining_independent_handoffs = [
+        remaining_non_worker_handoffs = [
             handoff
             for handoff in (status.get("handoffs") or [])
             if isinstance(handoff, dict)
-            and handoff.get("task_id") == task_id
+            and str(handoff.get("task_id") or "").strip() == task_id
             and str(handoff.get("status") or "").strip().lower()
             not in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}
-            and runtime_ai_status._handoff_needs_independent_decision(handoff)
+            and (
+                is_human_gate_agent(str(handoff.get("to") or ""))
+                or runtime_ai_status.canonical_agent_name(handoff.get("to"))
+                in runtime_ai_status.NON_WORKER_ACTORS
+            )
         ]
         has_static_gate = bool(
             runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
@@ -4857,7 +4819,7 @@ def consume_human_continuation_approvals(
         existing_decision_event = task.get("review_churn_decision_event")
         if (
             remaining_open_blockers
-            or remaining_independent_handoffs
+            or remaining_non_worker_handoffs
             or has_static_gate
             or has_remaining_undecided
         ):
@@ -4866,8 +4828,8 @@ def consume_human_continuation_approvals(
                 task["waiting_for"] = str(remaining_open_blockers[-1]["waiting_for"]).strip()
                 if isinstance(existing_decision_event, dict) and existing_decision_event.get("wait_retained_for_undecided"):
                     existing_decision_event["wait_retained_for_undecided"] = False
-            elif remaining_independent_handoffs and str(remaining_independent_handoffs[-1].get("to") or "").strip():
-                task["waiting_for"] = str(remaining_independent_handoffs[-1]["to"]).strip()
+            elif remaining_non_worker_handoffs and str(remaining_non_worker_handoffs[-1].get("to") or "").strip():
+                task["waiting_for"] = str(remaining_non_worker_handoffs[-1]["to"]).strip()
                 if isinstance(existing_decision_event, dict) and existing_decision_event.get("wait_retained_for_undecided"):
                     existing_decision_event["wait_retained_for_undecided"] = False
             elif has_static_gate:
@@ -4892,7 +4854,7 @@ def consume_human_continuation_approvals(
             elif (
                 has_remaining_undecided
                 and not remaining_open_blockers
-                and not remaining_independent_handoffs
+                and not remaining_non_worker_handoffs
                 and not has_static_gate
             ):
                 task["next"] = (
@@ -4989,12 +4951,12 @@ def blocked_task_auto_recovery_eligible(
     No blocker or task prose heuristic may authorize releasing a block. Only a
     versioned canonical board snapshot with nonempty, resolver-satisfied
     ``depends_on``, zero native event-bound or non-dependency blockers, zero
-    active independent handoffs, and no static or human/external gate qualifies.
+    active non-worker handoffs, and no static or human/external gate qualifies.
     """
     if not isinstance(status_snapshot, dict) or not status_snapshot.get(STATUS_WRITE_REVISION_FIELD):
         return False
     snapshot_tasks = task_index_from_status(config, status_snapshot)
-    task_id = str(task.get("id") or "")
+    task_id = str(task.get("id") or "").strip()
     if not task_id or snapshot_tasks.get(task_id) != task:
         return False
     blockers = status_snapshot.get("blockers")
@@ -5020,17 +4982,27 @@ def blocked_task_auto_recovery_eligible(
     known_workers = {item.casefold() for item in known_agent_display_names(config)}
     waiting_for = str(task.get("waiting_for") or "").strip()
     if waiting_for:
-        if runtime_ai_status._is_non_worker_actor(waiting_for) or waiting_for.casefold() not in known_workers:
+        canonical_wait = runtime_ai_status.canonical_agent_name(waiting_for)
+        if (
+            is_human_gate_agent(waiting_for)
+            or waiting_for in runtime_ai_status.NON_WORKER_ACTORS
+            or canonical_wait in runtime_ai_status.NON_WORKER_ACTORS
+            or waiting_for.casefold() not in known_workers
+        ):
             return False
     for handoff in status_snapshot.get("handoffs") or []:
-        if not isinstance(handoff, dict) or handoff.get("task_id") != task_id:
+        if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
             continue
         if str(handoff.get("status") or "").strip().lower() in {
             "done",
             runtime_ai_status.HANDOFF_SUPERSEDED,
         }:
             continue
-        if runtime_ai_status._handoff_needs_independent_decision(handoff):
+        target = str(handoff.get("to") or "").strip()
+        if (
+            is_human_gate_agent(target)
+            or runtime_ai_status.canonical_agent_name(target) in runtime_ai_status.NON_WORKER_ACTORS
+        ):
             return False
     declared_dependencies = [
         str(dep).strip() for dep in (task.get("depends_on") or []) if str(dep).strip()
@@ -5046,7 +5018,7 @@ def blocked_task_auto_recovery_eligible(
     for blocker in blockers:
         if not isinstance(blocker, dict):
             return False
-        if blocker.get("task_id") != task_id:
+        if str(blocker.get("task_id") or "").strip() != task_id:
             continue
         if str(blocker.get("status") or "").strip().lower() == "resolved":
             continue
@@ -5079,7 +5051,7 @@ def normalize_mainline_task_assignment(
     ):
         return False
     settings = worker_reassignment_settings(config)
-    task_id = str(task.get("id") or "")
+    task_id = str(task.get("id") or "").strip()
     if not task_id:
         return False
     task_status = str(task.get("status") or "").lower()
@@ -5129,12 +5101,13 @@ def normalize_mainline_task_assignment(
     # same rule applies: the finalizer is preserved, and every pool of the
     # submitted work stays out of the reviewer search.
     source = task_review_source_identity(config, task)
+    author_pool_exclusions = set(source.pools)
 
     if owner and not owner_allowed:
         if is_human_gate_agent(owner) or source.pins_owner(owner):
             return False
-        replacement_owner = _replacement_actor(
-            config, task, source, role=ROLE_OWNER, owner=owner, reviewer=reviewer, status=status_snapshot)
+        owner_candidates = get_agent_reassignment_candidates(config, owner, role="owner", task=task)
+        replacement_owner = first_viable_agent(config, owner_candidates, exclude={owner, reviewer}, task=task, role="owner")
         if not replacement_owner or is_human_gate_agent(replacement_owner):
             return False
         new_owner = replacement_owner
@@ -5143,21 +5116,28 @@ def normalize_mainline_task_assignment(
     if not reviewer or not reviewer_allowed or reviewer == new_owner:
         if (reviewer and is_human_gate_agent(reviewer)) or source.error:
             return False
-        replacement_reviewer = _replacement_actor(
-            config, task, source, role=ROLE_REVIEWER, owner=new_owner, reviewer=reviewer, status=status_snapshot)
+        reviewer_candidates: list[str] = []
+        if reviewer:
+            reviewer_candidates.append(reviewer)
+            reviewer_candidates.extend(get_agent_reassignment_candidates(config, reviewer, role="reviewer", task=task))
+        if owner:
+            reviewer_candidates.extend(get_agent_reassignment_candidates(config, owner, role="reviewer", task=task))
+            reviewer_candidates.extend(get_agent_reassignment_candidates(config, owner, role="owner", task=task))
+        replacement_reviewer = first_viable_agent(
+            config,
+            reviewer_candidates,
+            exclude={new_owner} | set(source.agents),
+            task=task,
+            role="reviewer",
+            exclude_pools={agent_account_pool_id(config, new_owner)} | author_pool_exclusions,
+        )
         if not replacement_reviewer or is_human_gate_agent(replacement_reviewer):
             return False
         new_reviewer = replacement_reviewer
-        changed_fields.append(f"reviewer {reviewer or '(unset)'} -> {new_reviewer}")
+        if replacement_reviewer != reviewer:
+            changed_fields.append(f"reviewer {reviewer or '(unset)'} -> {new_reviewer}")
 
     if new_owner == owner and new_reviewer == reviewer and not reopen_blocked:
-        return False
-    if (
-        changed_fields
-        and not is_human_gate_agent(new_owner)
-        and not is_human_gate_agent(new_reviewer)
-        and not review_is_independent(config, new_owner, new_reviewer)
-    ):
         return False
 
     blocked_agents = [
@@ -5177,7 +5157,6 @@ def normalize_mainline_task_assignment(
         message = f"{message} No unresolved dependency or human/external gate remains."
     handoff_target = new_owner if new_owner != owner else (new_reviewer if new_reviewer != reviewer else None)
     handoff_source = owner if new_owner != owner else (reviewer if new_reviewer != reviewer else None)
-    reassign_receipt: dict[str, Any] = {}
     if not persist_task_reassignment(
         config,
         task_id=task_id,
@@ -5189,7 +5168,6 @@ def normalize_mainline_task_assignment(
         handoff_from=handoff_source,
         resolve_open_blockers=reopen_blocked,
         status_snapshot=status_snapshot,
-        assignment_event_receipt=reassign_receipt,
     ):
         return False
     write_activity_log(
@@ -5203,7 +5181,6 @@ def normalize_mainline_task_assignment(
             "from_reviewer": reviewer,
             "to_reviewer": new_reviewer,
             "policy": "sidecar_only_agent_mainline_guard",
-            **reassign_receipt,
         },
     )
     console_log(
@@ -5274,7 +5251,7 @@ def _dispatcher_owner_execution_priority(
     task_id_field = schema.get("task_id_field", "id")
     owner_field = schema.get("assignee_field", "owner")
 
-    task_id = str(task.get(task_id_field) or "")
+    task_id = str(task.get(task_id_field) or "").strip()
     if not task_id:
         return None
 
@@ -5316,7 +5293,7 @@ def canonical_dispatchable_task_ids(
     schema = config.get("schema", {}) or {}
     task_id_field = schema.get("task_id_field", "id")
     task_map = {
-        str(task[task_id_field]): task
+        str(task.get(task_id_field) or "").strip(): task
         for task in tasks
         if isinstance(task, dict) and str(task.get(task_id_field) or "").strip()
     }
@@ -5459,7 +5436,6 @@ def worker_dispatch_event(config: dict[str, Any], worker: dict[str, Any]) -> dic
         "target_agent": logical_id,
         "target_display_name": target,
         "provider": provider,
-        **({"account_pool": worker["account_pool"]} if worker.get("account_pool") else {}),
         "metadata": metadata,
     }
 
@@ -5528,13 +5504,12 @@ def owner_notification_block_reason(
         return "task approval is frozen."
     if not owner or is_human_gate_agent(owner):
         return "task has no agent owner."
-    target_reason = queued_target_block_reason(config, event)
-    if target_reason:
-        return target_reason
+    agent = agent_config_for(config, owner)
+    current_provider = str(agent.get("provider", owner))
     if (
-        str(event.get("target_display_name") or display_name_for(config, str(event.get("target_agent") or ""))) != owner
-        or resolve_policy_actor_id(config, owner)[0] != normalize_agent_id(str(event.get("target_agent") or ""))
-        or not event.get("provider")
+        normalize_agent_id(str(event.get("target_agent") or "")) != agent["id"]
+        or str(event.get("target_display_name") or display_name_for(config, agent["id"])) != owner
+        or normalize_agent_id(str(event.get("provider") or "")) != normalize_agent_id(current_provider)
     ):
         return "notification no longer names the current owner."
     metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
@@ -5578,116 +5553,12 @@ def queue_event_is_undelivered_owner_notification(
     return owner_notification_block_reason(config, event, task_map) is None
 
 
-def wake_up_is_held(config: dict[str, Any], event: dict[str, Any]) -> bool:
-    """Whether a wake-up of the watcher waits because nothing proves that its target is still what it was queued for.
-
-    Launching it could wake another agent, account or adapter, and dropping it would lose
-    the only wake-up there is. So it starts nobody and takes no slot, and the dispatcher
-    works on the card as if it were not there, until its handoff is settled, a whole
-    wake-up replaces it or the configuration that it was queued under is back.
-    """
-    return is_watcher_wake_up(event) and queued_target_block_reason(config, event) is not None
-
-
-def _wake_up_waits_for_its_target(
-    config: dict[str, Any], event: dict[str, Any], record: dict[str, Any], workers: list[dict[str, Any]]
-) -> bool:
-    """Whether a held wake-up is still to be delivered, whatever it was waiting for before.
-
-    Queued, waiting for a slot, for a model to cool down or for a failed launch to be
-    decided: none of them started anybody. One that did start and has no run left counts
-    for as long as it would be queued again.
-    """
-    active_statuses = active_worker_statuses(config)
-    if any(worker.get("status") in active_statuses for worker in workers) or not wake_up_is_held(config, event):
-        return False
-    status = str(record.get("status") or "queued").lower()
-    if status in {"started", "manual_pending", "stalled"}:
-        age_seconds = queue_event_age_seconds(event)
-        return not workers and (age_seconds is None or age_seconds <= orphaned_queue_event_grace_seconds(config))
-    return status in {"queued", "pending", "retry_backoff"}
-
-
-def _watcher_wake_up_is_wanted(
-    config: dict[str, Any], event: dict[str, Any], task_map: dict[str, dict[str, Any]]
-) -> bool:
-    return stale_role_notification_reason(config, event, task_map, getattr(task_map, "pending_handoff_keys", frozenset())) is None
-
-
-# A process reads its configuration before it records its start, and says nowhere how long before.
-CONFIG_LOAD_ALLOWANCE = timedelta(minutes=5)
-
-
-def _overlay_is_unchanged_since(config_file: Path, started_at: datetime) -> bool:
-    """Whether a process that recorded its start then has loaded the `config.local.json` of now, or none if there is none.
-
-    A file that is not there cannot say since when. Its directory can: adding or removing
-    a name changes it. If anything else has changed it since, nothing is proven.
-    """
-    overlay = config_file.with_name("config.local.json")
-    try:
-        seen = [overlay.stat(), overlay.lstat()]
-    except FileNotFoundError:
-        if os.path.lexists(overlay):
-            return False
-        seen = [overlay.parent.stat()]
-    loaded_after = (started_at - CONFIG_LOAD_ALLOWANCE).timestamp()
-    return all(max(found.st_mtime, found.st_ctime) < loaded_after for found in seen)
-
-
-def adopt_watcher_wake_ups(config: dict[str, Any], state: dict[str, Any]) -> bool:
-    """Write into the wake-ups that an earlier release's watcher queued whom and what they were queued for.
-
-    That release did not say it. It did store the digest of the configuration that its
-    process loaded and when it started, so one that it queued after that, while this
-    process has loaded the same configuration, was for what the resolvers say now. Has to
-    run before this process stamps the state with its own start.
-    """
-    previous = state.get("supervisor") or {}
-    since = _parse_iso_utc(str(previous.get("started_at") or ""))
-    digest = loaded_runtime_provenance().get("config_digest")
-    selected = os.environ.get(CONFIG_PATH_ENV_VAR)
-    if since is None or not selected or not digest or previous.get("loaded_config_digest") != digest:
-        return False
-    if not _overlay_is_unchanged_since(Path(selected), since):  # The digest does not cover it.
-        return False
-    try:
-        events = load_event_queue(config)
-    except KeyError:
-        return False
-    adopted = []
-    for event in events:
-        queued_at = _parse_iso_utc(str(event.get("created_at") or ""))
-        # That watcher took the board's name for the id and wrote what the record of that id says, or the id again.
-        agent_id, problem = resolve_policy_actor_id(config, str(event.get("target_display_name") or ""))
-        queued_for = str(event.get("target_agent") or "")
-        record = (config.get("agents") or {}).get(queued_for) or {}
-        whole = {
-            **event, "target_agent": agent_id, "target_display_name": display_name_for(config, agent_id),
-            **launch_identity(config, agent_id), "adopted_at": utc_now()}
-        if (
-            is_watcher_wake_up(event) and not problem
-            and not {"logical_agent_id", "account_pool", "adapter"} & event.keys()
-            and event.get("provider") == record.get("provider", queued_for)
-            and queued_at is not None and queued_at > since  # In that same second another process may have queued it.
-            and queued_target_block_reason(config, whole) is None
-        ):
-            event = whole
-        adopted.append(event)
-    if adopted == events:
-        return False
-    replace_event_queue(config, original_events=events, retained_events=adopted)
-    return True
-
-
 def queue_event_is_orphaned(
     config: dict[str, Any],
     event: dict[str, Any],
     record: dict[str, Any],
     related_workers: list[dict[str, Any]],
 ) -> bool:
-    if _wake_up_waits_for_its_target(config, event, record, related_workers):
-        return True  # Whatever its age: no worker is to come for it. `prune_event_queue` keeps it.
     if related_workers:
         return False
     status = str(record.get("status") or "").lower()
@@ -5697,11 +5568,6 @@ def queue_event_is_orphaned(
         # A pre-launch wait intentionally has no worker. Keep it through the
         # reset tick so normal dispatch eligibility can decide its next step.
         return False
-    if (
-        status in {"", "queued", "pending", "retry_backoff"} and is_watcher_wake_up(event)
-        and (event.get("adopted_at") or record.get("held_at"))
-    ):  # It has waited for its target, so its age says nothing.
-        return not _watcher_wake_up_is_wanted(config, event, task_index_from_status(config, load_status(config)))
     age_seconds = queue_event_age_seconds(event)
     if age_seconds is None or age_seconds <= orphaned_queue_event_grace_seconds(config):
         return False
@@ -5819,35 +5685,6 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
         related_workers = [worker for worker in state.get("workers", {}).values() if worker.get("queue_event_id") == event_id]
         holders = queue_event_holders(state, event_id)
         has_active_worker = any(worker.get("status") in active_statuses for worker in holders)
-        if (
-            _wake_up_waits_for_its_target(config, event, record, holders)
-            and _watcher_wake_up_is_wanted(config, event, task_map)
-            and not any(
-                event.get("event_key") and other.get("event_key") == event["event_key"] and not wake_up_is_held(config, other)
-                for other in events)
-        ):
-            reason = f"Held until its target is proven: {queued_target_block_reason(config, event)}"
-            record = queue_event_record(state, event_id)
-            if record.get("status") in {"started", "manual_pending", "stalled"}:
-                _reset_queue_record_for_redispatch(record, reason="queue record had no worker holding it")
-                changed = True
-            if record.get("held_for") != reason:
-                record["held_for"] = reason
-                record.setdefault("held_at", utc_now())
-                write_activity_log(
-                    config,
-                    {
-                        "type": "wake_held",
-                        "task_id": event.get("task_id"),
-                        "target_agent": event.get("target_display_name") or event.get("target_agent"),
-                        "queue_event_id": event_id,
-                        "message": reason,
-                    },
-                )
-                changed = True
-            kept.append(event)
-            kept_ids.add(event_id)
-            continue
         if queue_event_is_orphaned(config, event, record, related_workers):
             age_seconds = queue_event_age_seconds(event)
             write_activity_log(
@@ -6062,7 +5899,7 @@ def worker_can_be_preempted(
 
     request_snapshot = worker.get("request_snapshot") or {}
     dispatch_reason = str(request_snapshot.get("reason") or worker.get("reason") or "").strip()
-    task_id = str(worker.get("task_id") or "")
+    task_id = str(worker.get("task_id") or "").strip()
     task = task_map.get(task_id) or {}
     task_status = str(task.get("status") or "").lower()
 
@@ -6197,7 +6034,6 @@ def stale_dispatch_skip_message(
             task_map,
         ):
             stale_reason = "its addressee no longer holds the task in its current status."
-        stale_reason = stale_reason or queued_target_block_reason(config, event)
         if not stale_reason:
             target_agent = str(
                 event.get("target_display_name")
@@ -6250,9 +6086,6 @@ def stale_dispatch_skip_message(
     skip_message = dispatch_ops.stale_dispatch_skip_message(config, event, task_map)
     if skip_message:
         return skip_message
-    target_reason = queued_target_block_reason(config, event)
-    if target_reason:
-        return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {target_reason}"
     role = dispatch_reason_role(reason)
     if role is not None:
         task_id = str(event.get("task_id") or "")
@@ -6290,27 +6123,7 @@ def worktree_block_still_matches_dispatch(
 
 
 def build_dispatch_event(task: dict[str, Any], target_agent: str, reason: str, task_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    return bind_event_to_card(dispatch_ops.build_dispatch_event(task, target_agent, reason, task_map), task)
-
-
-def _event_describes_its_card(event: dict[str, Any]) -> bool:
-    described = event.get("task") or {}
-    return "id" not in described or described["id"] == event.get("task_id")
-
-
-def bind_event_to_card(event: dict[str, Any], task: dict[str, Any] | None) -> dict[str, Any]:
-    """The event with the id and the candidate of the card it is for.
-
-    `dispatch_engine` describes a card by its trimmed id, which can be that of
-    another card, and then has the candidate of that one.
-    """
-    if _event_describes_its_card(event):
-        return event
-    described = event["task"]
-    if not task or task.get("id") != event.get("task_id"):
-        raise ValueError(f"the wake-up describes {described['id']!r}, and no card has the id {event.get('task_id')!r}")
-    snapshot = task_progress_snapshot(task)
-    return {**event, "task": {**described, "id": snapshot["id"], "head": snapshot["head"]}}
+    return dispatch_ops.build_dispatch_event(task, target_agent, reason, task_map)
 
 
 def requeue_task_for_ci_repair(
@@ -6342,8 +6155,6 @@ def requeue_task_for_ci_repair(
 
 def queue_dispatch_event_safely(config: dict[str, Any], event: dict[str, Any]) -> bool:
     try:
-        if not _event_describes_its_card(event):
-            event = bind_event_to_card(event, task_index_from_status(config, load_status(config)).get(event.get("task_id")))
         return bool(queue_delivery_event(config, event))
     except Exception as exc:
         message = f"Dispatch event failed closed: {type(exc).__name__}: {exc}"
@@ -6379,17 +6190,13 @@ def dispatch_ready_tasks(
     agent_ids_override: list[str] | None = None,
     max_dispatches_override: int | None = None,
 ) -> bool:
-    dispatch_pass = _DISPATCH_PASS.set((state, provider_report))
-    try:
-        return dispatch_ops.dispatch_ready_tasks(
-            config,
-            state,
-            provider_report=provider_report,
-            agent_ids_override=agent_ids_override,
-            max_dispatches_override=max_dispatches_override,
-        )
-    finally:
-        _DISPATCH_PASS.reset(dispatch_pass)
+    return dispatch_ops.dispatch_ready_tasks(
+        config,
+        state,
+        provider_report=provider_report,
+        agent_ids_override=agent_ids_override,
+        max_dispatches_override=max_dispatches_override,
+    )
 
 
 def run_once(

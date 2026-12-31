@@ -8,7 +8,7 @@ from typing import Any, NamedTuple
 
 from common import normalize_agent_id
 from multi_repo_registry import resolve_repository, resolve_task_repository
-from provider_runtime import provider_config, provider_config_entry, provider_key
+from provider_runtime import provider_config, provider_config_entry
 
 REASON_REVIEW_READY = "review_ready_dispatch"
 REASON_OWNED_FINALIZE = "owned_finalize_dispatch"
@@ -190,60 +190,17 @@ class ReviewSourceIdentity(NamedTuple):
         return not self.submitter or normalize_agent_id(self.submitter) == normalize_agent_id(owner or "")
 
 
-def _agent_ids_named(config: dict[str, Any], name: str | None) -> set[str]:
-    """Every configured agent that `name` refers to, by agent id or as a logical agent's display name.
-
-    Neither kind of match outranks the other: `Codex` naming agent `codex` by id
-    and agent `writer` by display name is two agents.
-    """
-    agents = config.get("agents", {}) or {}
-    wanted = str(name or "").strip().casefold()
-    if not wanted:
-        return set()
-    agent_id = normalize_agent_id(wanted)
-    matches = {agent_id} if agent_id and isinstance(agents.get(agent_id), dict) else set()
-    for key, agent in agents.items():
-        if (
-            isinstance(agent, dict)
-            and not _is_slot_record(agent)
-            and str(agent.get("display_name") or agent.get("name") or "").strip().casefold() == wanted
-        ):
-            matches.add(normalize_agent_id(str(key)))
-    return matches
-
-
-def _is_slot_record(agent: dict[str, Any]) -> bool:
-    return bool(str(agent.get("dispatch_slot_for") or agent.get("dispatch_slot_for_pool") or "").strip())
-
-
-def resolve_policy_actor_id(config: dict[str, Any], name: str | None) -> tuple[str, str | None]:
-    """Resolve a board actor name to one configured agent id, or explain ambiguity.
-
-    The board records display names; pools, providers and role policies are keyed
-    by agent id. If two configured agents answer to the same name, return an
-    error so every caller fails closed. An unconfigured name keeps its
-    normalized spelling so callers can treat it as unregistered or as an
-    out-of-band actor consistently.
-    """
-    literal = str(name or "").strip()
-    matches = _agent_ids_named(config, literal)
-    if len(matches) > 1:
-        return "", f"actor name {literal!r} matches more than one configured agent"
-    agent_id = next(iter(matches), normalize_agent_id(literal))
-    # A request is built from the record, so a record with another id starts that other agent.
-    recorded_id = launch_identity(config, agent_id)["logical_agent_id"]
-    if recorded_id != agent_id:
-        return "", f"agent {agent_id} is configured under the id of {recorded_id or '(none)'}"
-    return agent_id, None
-
-
 def _registered_actor_id(config: dict[str, Any], name: str, *, source_author: bool = False) -> str:
     """The configured agent id a recorded actor name refers to, or empty.
 
-    A name is registered when everything it matches is the same agent. Adapters
-    record `LLM-Agent` as the display name, so picking one of two matches would
-    drop the other's pool. Such a conflict, and anything else -- including a
-    label that merely resembles a registered one -- is unknown, not guessed.
+    A name is registered when it is an agent id, the configured display name of
+    a logical (non-slot) agent, or both -- provided every one of those matches
+    is the same agent. Adapters record `LLM-Agent` as the display name, so an
+    id match does not outrank a display-name match: `Codex` naming agent
+    `codex` by id and agent `writer` by display name is two actors, and picking
+    either would drop the other's pool. Such a conflict, and anything else --
+    including a label that merely resembles a registered one -- is unknown, not
+    guessed.
 
     `source_author` is for a name just read from immutable Git and nothing else:
     it also counts the literal `source_aliases` a logical agent declares for
@@ -253,13 +210,20 @@ def _registered_actor_id(config: dict[str, Any], name: str, *, source_author: bo
     and any malformed declaration leave the catalog unable to say who wrote the
     range, so nothing resolves.
     """
+    agents = config.get("agents", {}) or {}
     literal = str(name or "").strip()
     wanted = literal.casefold()
     if not wanted:
         return ""
-    matches = _agent_ids_named(config, literal)
-    for key, agent in (config.get("agents", {}) or {}).items() if source_author else ():
-        if not isinstance(agent, dict) or "source_aliases" not in agent:
+    agent_id = normalize_agent_id(name)
+    matches = {agent_id} if agent_id and isinstance(agents.get(agent_id), dict) else set()
+    for key, agent in agents.items():
+        if not isinstance(agent, dict):
+            continue
+        is_slot = bool(str(agent.get("dispatch_slot_for") or agent.get("dispatch_slot_for_pool") or "").strip())
+        if not is_slot and str(agent.get("display_name") or agent.get("name") or "").strip().casefold() == wanted:
+            matches.add(normalize_agent_id(str(key)))
+        if not source_author or "source_aliases" not in agent:
             continue
         aliases = agent["source_aliases"]
         if not isinstance(aliases, list) or not all(
@@ -267,7 +231,7 @@ def _registered_actor_id(config: dict[str, Any], name: str, *, source_author: bo
         ):
             return ""
         if wanted in {alias.casefold() for alias in aliases}:
-            if _is_slot_record(agent) or literal not in aliases:
+            if is_slot or literal not in aliases:
                 return ""
             matches.add(normalize_agent_id(str(key)))
     return next(iter(matches)) if len(matches) == 1 else ""
@@ -326,7 +290,7 @@ def task_branch_name(task: dict[str, Any] | None, task_id: str | None = None) ->
     explicit = task_explicit_branch(task)
     if explicit:
         return explicit
-    resolved_id = str(task_id or (task or {}).get("id") or "")
+    resolved_id = str(task_id or (task or {}).get("id") or "").strip()
     return f"task/{resolved_id}"
 
 
@@ -398,7 +362,7 @@ def immutable_review_source_authors(
     delivery-identity scanner submission used. The recorded authors must be
     exactly what that scan finds.
     """
-    task_id = str(task.get("id") or "")
+    task_id = str(task.get("id") or "").strip()
     source_base = str(submission.get("source_base") or "").strip().lower()
     source_head = str(submission.get("source_head") or "").strip().lower()
     # The registry's own verdict, asked again each time: no Git command may
@@ -725,28 +689,6 @@ def agent_provider_id(config: dict[str, Any], agent_id: str | None) -> str:
     return normalize_agent_id(str(agent.get("provider") or normalized))
 
 
-def own_slot_ids(config: dict[str, Any], agent_id: str) -> list[str]:
-    """The slots that the agent's record lists, then those that name the agent."""
-    agents = config.get("agents", {}) or {}
-    listed = [normalize_agent_id(str(slot or "")) for slot in (agents.get(agent_id) or {}).get("worker_slots", []) or []]
-    naming = [
-        normalize_agent_id(slot_id) for slot_id, slot in agents.items()
-        if normalize_agent_id(str((slot or {}).get("dispatch_slot_for") or "")) == agent_id]
-    return [slot_id for slot_id in dict.fromkeys([*(slot for slot in listed if slot in agents), *naming]) if slot_id]
-
-
-def _own_account(config: dict[str, Any], agent: dict[str, Any], agent_id: str) -> tuple[str, bool]:
-    """The account pool of one record, and whether it or its provider declares it."""
-    explicit = agent.get("account_pool") or agent.get("quota_group")
-    if explicit:
-        return normalize_agent_id(str(explicit)), True
-    # As the record spells it: the request looks up that provider first, and another can share its normalized id.
-    provider = str(agent.get("provider") or agent_id)
-    entry = provider_config(config, provider)
-    declared = any(entry.get(key) for key in ("quota_group", "dispatch_group", "account_group"))
-    return provider_dispatch_group_id(config, provider), declared
-
-
 def agent_quota_group_id(config: dict[str, Any], agent_id: str | None) -> str:
     """Return the real account pool for an execution identity.
 
@@ -762,14 +704,11 @@ def agent_quota_group_id(config: dict[str, Any], agent_id: str | None) -> str:
     """
     normalized = normalize_agent_id(agent_id or "")
     agent = (config.get("agents", {}) or {}).get(normalized, {}) or {}
-    pool, declared = _own_account(config, agent, normalized)
-    if not declared and normalized:
-        # Its runs are billed to the account of its slots, so that is its account if they agree on one.
-        agents = config.get("agents", {}) or {}
-        slots = {_own_account(config, agents.get(slot_id) or {}, slot_id)[0] for slot_id in own_slot_ids(config, normalized)}
-        if len(slots) == 1:
-            return slots.pop()
-    return pool
+    explicit_pool = agent.get("account_pool") or agent.get("quota_group")
+    if explicit_pool:
+        return normalize_agent_id(str(explicit_pool))
+    provider_id = agent_provider_id(config, agent_id)
+    return provider_dispatch_group_id(config, provider_id or agent_id)
 
 
 def agent_account_pool_id(config: dict[str, Any], agent_id: str | None) -> str:
@@ -777,117 +716,9 @@ def agent_account_pool_id(config: dict[str, Any], agent_id: str | None) -> str:
     return agent_quota_group_id(config, agent_id)
 
 
-def launch_identity(config: dict[str, Any], agent_id: str) -> dict[str, str]:
-    """Who a request built for this logical agent runs as, by the resolvers that build it and account for it."""
-    agent_id = normalize_agent_id(agent_id)  # Whichever spelling the record or the board has.
-    agent = (config.get("agents", {}) or {}).get(agent_id) or {}
-    provider = provider_key(config, default=str(agent.get("provider") or agent_id), agent_id=agent_id)
-    return {
-        "logical_agent_id": normalize_agent_id(str(agent.get("id", agent_id) or "")),
-        "provider": provider,
-        "account_pool": agent_account_pool_id(config, agent_id),
-        "adapter": normalize_agent_id(launch_delivery_mode(config, provider, agent)),
-    }
-
-
-def launch_delivery_mode(config: dict[str, Any], provider: str, slot: dict[str, Any]) -> str:
-    """The adapter that a request for this provider is delivered by, from the record of the slot that runs it."""
-    return provider_config(config, provider).get("delivery_mode", slot.get("adapter", "file_inbox"))
-
-
-def is_watcher_wake_up(event: dict[str, Any]) -> bool:
-    """Whether the watcher queued this. It does so once and marks it as seen, so nobody repeats one that is dropped."""
-    reason = str(event.get("reason") or "")
-    return (
-        "event_id" in event and (reason.startswith("status:") or reason == "handoff_pending")
-        and not str(event.get("event_key") or "").startswith("dispatcher:"))
-
-
-def _is_native_wake_up(event: dict[str, Any]) -> bool:
-    """Whether the dispatcher or the watcher queued this, and so every field that a launch is checked with.
-
-    Any one trace of them says so, because a damaged event lacks some, and one of an earlier
-    release never had the others. The dispatcher describes a card by its candidate and its
-    counts even if the card has none, and the reasons of the watcher are its alone. The
-    envelope that a run's own retry is checked with has no id, and one with neither a
-    provider nor a time of queueing never went through the queue.
-    """
-    metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
-    described = metadata.get("task") if isinstance(metadata.get("task"), dict) else {}
-    if "event_id" not in event:
-        return False
-    if "handoff" in metadata or "head" in described:
-        return True
-    if str(event.get("event_key") or "").startswith("dispatcher:"):
-        return bool({"review_reopen_count", "review_churn_reassigned_at_count"} & described.keys())
-    return ("provider" in event or "created_at" in event) and is_watcher_wake_up(event)
-
-
-def queued_target_block_reason(config: dict[str, Any], event: dict[str, Any]) -> str | None:
-    """Why the agent that a wake-up was queued for is no longer the one its name stands for, or None.
-
-    The board keeps only the name, so a name that moved to another agent, account
-    pool or provider leaves the card, and with it every board check, unchanged.
-    A wake-up of the native queue has to say all of what it was queued for:
-    without that it proves nothing. The next pass queues another one of the
-    dispatcher's; one of the watcher's waits (`supervisor.wake_up_is_held`). Nobody
-    repeats the wake-ups of other producers, so those answer for what they do say.
-    """
-    agent_id = normalize_agent_id(str(event.get("target_agent") or ""))
-    agent = (config.get("agents", {}) or {}).get(agent_id)
-    if not isinstance(agent, dict):
-        return f"agent {agent_id or '(none)'} is not configured."
-    metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
-    if "logical_agent_id" in metadata and normalize_agent_id(str(metadata["logical_agent_id"] or "")) != agent_id:
-        return f"the wake-up for agent {agent_id} would run as {metadata['logical_agent_id'] or '(none)'}."
-    name = str(event.get("target_display_name") or agent.get("display_name") or agent.get("name") or agent_id)
-    for shown in {name, str(metadata.get("target_display_name", name) or "")}:
-        current_id, problem = resolve_policy_actor_id(config, shown)
-        if problem or current_id != agent_id:
-            return f"{shown or '(no name)'} no longer names agent {agent_id} ({problem or f'now {current_id}'})."
-    native = _is_native_wake_up(event)
-    for field, current in launch_identity(config, agent_id).items():
-        if field not in event and not native:
-            continue
-        queued = str(event.get(field) or "")
-        # The native queue has the provider that the name stood for, others what the agent's record says.
-        if queued != current and (native or field != "provider" or queued != str(agent.get("provider") or agent_id)):
-            return f"the {field} of {name} changed from {queued or '(not recorded)'} to {current or '(none)'}."
-    return slot_block_reason(config, agent_id, agent_id)
-
-
-def slot_block_reason(config: dict[str, Any], agent_id: str, slot_id: str) -> str | None:
-    """Why a worker of `agent_id` cannot be started from the record of `slot_id`, or None.
-
-    The request takes its provider from the logical agent, and the process, the
-    account pool and, if the provider has none, the adapter from the slot. A shared
-    slot may name another provider, but not another pool or another adapter.
-    """
-    slot = (config.get("agents", {}) or {}).get(slot_id) or {}
-    wanted, found = launch_identity(config, agent_id), launch_identity(config, slot_id)
-    if found["logical_agent_id"] != slot_id:
-        return f"the record of {slot_id} would run as {found['logical_agent_id'] or '(none)'}."
-    own_mode = provider_config_entry(config, str(slot.get("provider") or slot_id))[1].get("delivery_mode")
-    if not own_mode and not slot.get("adapter"):  # It says nothing of its own, so what the request does with it counts.
-        found["adapter"] = normalize_agent_id(launch_delivery_mode(config, wanted["provider"], slot))
-    for field in ("account_pool", "adapter"):
-        if wanted[field] != found[field]:
-            return f"slot {slot_id} has the {field} {found[field] or '(none)'}, and {agent_id} has {wanted[field] or '(none)'}."
-    # A provider that declares no delivery mode is run by the slot's own adapter.
-    if own_mode:
-        conflict = agent_provider_identity_conflict(config, slot_id)
-        if conflict:
-            return f"{slot_id} is contradictory: {conflict}."
-    return None
-
-
 def review_is_independent(config: dict[str, Any], owner: str | None, reviewer: str | None) -> bool:
-    owner_id, owner_problem = resolve_policy_actor_id(config, owner)
-    reviewer_id, reviewer_problem = resolve_policy_actor_id(config, reviewer)
-    if owner_problem or reviewer_problem:
-        return False
-    owner_pool = agent_account_pool_id(config, owner_id)
-    reviewer_pool = agent_account_pool_id(config, reviewer_id)
+    owner_pool = agent_account_pool_id(config, owner)
+    reviewer_pool = agent_account_pool_id(config, reviewer)
     return bool(owner_pool and reviewer_pool and owner_pool != reviewer_pool)
 
 
@@ -942,9 +773,9 @@ def _literal_policy_ids(values: Any) -> list[str] | None:
 
 
 def _task_policy_id(task: dict[str, Any] | None) -> str:
-    """The id a task-scoped rule is asked about, as the board writes it, or empty when there is none."""
+    """The id a task-scoped rule is asked about, or empty when there is none."""
     value = task.get("id") if isinstance(task, dict) else None
-    return value if isinstance(value, str) and value.strip() else ""
+    return value.strip() if isinstance(value, str) else ""
 
 
 def _policy_agent_id_is_logical(config: dict[str, Any], agent_id: str) -> bool:
@@ -1220,22 +1051,6 @@ def role_provider_block_reason(
     error = role_provider_policy_error(config)
     if error:
         return f"role_provider_policy is enabled but malformed ({error}); dispatch fails closed"
-    name = str(agent_name or "").strip()
-    label = name or "(unnamed agent)"
-    actor_id, actor_problem = resolve_policy_actor_id(config, name)
-    if actor_problem:
-        direct_id = normalize_agent_id(name)
-        if direct_id and direct_id in (config.get("agents", {}) or {}):
-            direct_conflict = agent_provider_identity_conflict(config, direct_id)
-            if direct_conflict:
-                return (
-                    f"{label} provider identity is contradictory ({direct_conflict}), "
-                    f"so role {normalize_agent_id(role or '')} fails closed"
-                )
-        return (
-            f"{label} cannot be resolved ({actor_problem}), so "
-            f"role {normalize_agent_id(role or '')} fails closed"
-        )
     # A frozen closeout is outside the policy for the existing actor recorded on it.
     # Here the policy would not be choosing who should do the work -- the work is done and
     # its head is pinned. Applying it would evict the owner from finalizing its
@@ -1245,10 +1060,8 @@ def role_provider_block_reason(
     # evaluating a different actor that is not already recorded on the frozen task.
     if not grants_new_authority and task_closeout_is_frozen(config, task):
         recorded_actor = str((task or {}).get(role or "") or "").strip()
-        if recorded_actor:
-            recorded_id, recorded_problem = resolve_policy_actor_id(config, recorded_actor)
-            if not recorded_problem and recorded_id and recorded_id == actor_id:
-                return None
+        if recorded_actor and normalize_agent_id(recorded_actor) == normalize_agent_id(agent_name or ""):
+            return None
     if task_class is None and isinstance(task, dict):
         task_class = str(task.get("task_class") or "")
     task_id = _task_policy_id(task)
@@ -1264,11 +1077,13 @@ def role_provider_block_reason(
     allowed = allowed_role_provider_ids(config, role=role, task_class=task_class, task_id=task_id)
     if allowed is None:
         return None
+    name = str(agent_name or "").strip()
     # Resolve identity from the name as given. A display placeholder must never
     # reach the resolver: `normalize_agent_id` would turn it into a perfectly
     # ordinary-looking id, and an agent with no identity would stop failing
     # closed because it had acquired a fabricated one.
-    identities = agent_provider_identity_ids(config, actor_id)
+    identities = agent_provider_identity_ids(config, name)
+    label = name or "(unnamed agent)"
     scope = f"role {normalize_agent_id(role or '')}"
     if task_class:
         scope = f"{scope} on task_class {normalize_agent_id(task_class)}"
@@ -1280,7 +1095,7 @@ def role_provider_block_reason(
         # An agent whose provider cannot be resolved is an unknown provider, and
         # an unknown provider is not evidence of permission.
         return f"{label} has no resolvable provider identity, so {scope} fails closed"
-    conflict = agent_provider_identity_conflict(config, actor_id)
+    conflict = agent_provider_identity_conflict(config, name)
     if conflict:
         # Matching is a union over aliases, so a record that names two different
         # providers would be admitted by whichever of them the rule happens to

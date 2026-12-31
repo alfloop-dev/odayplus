@@ -30,7 +30,7 @@ from common import (
     utc_now,
     write_activity_log,
 )
-from dispatch_policy import launch_delivery_mode, launch_identity, resolve_policy_actor_id
+from provider_runtime import provider_config
 from runtime_state import enqueue_event, load_runtime_state, save_runtime_state
 from task_archive import DEFAULT_RECENT_LIMIT, recent_terminal_summaries
 
@@ -76,19 +76,6 @@ def is_role_notification(config: dict[str, Any], reason: str) -> bool:
     return lowered == HANDOFF_REASON or lowered in {f"status:{value}" for value in review_statuses(config)}
 
 
-def _is_for(config: dict[str, Any], event: dict[str, Any], name: Any) -> bool:
-    """Whether a wake was queued for the agent that the board calls `name`.
-
-    By that name or by the resolver that queued it. Whether the name still stands for
-    the same agent is what `queued_target_block_reason` answers.
-    """
-    queued_name = normalize_agent_id(str(event.get("target_display_name") or ""))
-    if queued_name and queued_name == normalize_agent_id(str(name or "")):
-        return True
-    agent_id, problem = resolve_policy_actor_id(config, str(name or ""))
-    return not problem and bool(agent_id) and agent_id == normalize_agent_id(str(event.get("target_agent") or ""))
-
-
 def stale_role_notification_reason(
     config: dict[str, Any],
     event: dict[str, Any],
@@ -109,9 +96,9 @@ def stale_role_notification_reason(
             return "event carries no original handoff."
         if handoff_key(handoff) not in pending_handoff_keys:
             return "the handoff it was queued for is no longer pending."
-        if str(handoff.get("task_id") or "") != str(event.get("task_id") or "") or not _is_for(
-            config, event, handoff.get("to")
-        ):
+        if str(handoff.get("task_id") or "") != str(event.get("task_id") or "") or normalize_agent_id(
+            str(handoff.get("to") or "")
+        ) != normalize_agent_id(str(event.get("target_agent") or "")):
             return "event does not address its original handoff."
         return None
     task_id = str(event.get("task_id") or "")
@@ -123,7 +110,7 @@ def stale_role_notification_reason(
     )
     if current is None or current["reason"].lower() != reason:
         return f"task is no longer in {reason.removeprefix('status:')}."
-    if not _is_for(config, event, current["target_agent"]):
+    if normalize_agent_id(current["target_agent"]) != normalize_agent_id(str(event.get("target_agent") or "")):
         return f"the reviewer is now {current['target_agent']}."
     return None
 
@@ -311,16 +298,6 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
     return events
 
 
-def _task_branch(config: dict[str, Any], task_id: str) -> str:
-    """The branch that the worktree of this card is made for."""
-    from worker_workspace import worker_task_branch
-
-    schema = config.get("schema") or {}
-    tasks = load_status(config).get(schema.get("tasks_path", "tasks")) or []
-    card = next((task for task in tasks if isinstance(task, dict) and task.get(schema.get("task_id_field", "id")) == task_id), None)
-    return worker_task_branch(config, task_id or "(none)", card)
-
-
 def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_agent: str) -> str:
     agent = agent_config_for(config, target_agent)
     template_path = resolve_path(agent.get("wake_template") or ".orchestrator/templates/wakeup.txt")
@@ -342,7 +319,7 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
             "- 盡量把輸出限制在上面列出的相關檔案；若需新增檔案，只能新增 support artifact。\n"
             "- 完成後請交接給指定 reviewer，由 parent owner 決定是否吸收進主線。\n"
         )
-    task_id = str(event.get("task_id") or "")
+    task_id = str(event.get("task_id") or "").strip()
     reason = str(event.get("reason") or "wakeup").strip()
     normalized_reason = reason.lower()
     is_nonmutating = task_payload.get("mutates_canonical") is False or str(task_payload.get("mutates_canonical", "")).strip().lower() == "false"
@@ -385,8 +362,9 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
         lifecycle_guardrails = ""
     branch_workflow = config.get("branch_workflow") if isinstance(config.get("branch_workflow"), dict) else {}
     base_branch = str(branch_workflow.get("dev_branch") or "dev")
+    task_branch_prefix = str(branch_workflow.get("task_branch_prefix") or "task/")
     task_id_kebab = re.sub(r"[^a-z0-9]+", "-", task_id.lower()).strip("-") if task_id else "none"
-    branch_name = _task_branch(config, task_id)
+    branch_name = f"{task_branch_prefix}{task_id}" if task_id else f"{task_branch_prefix}(none)"
     lane = re.sub(r"[^a-z0-9]+", "-", str(target_agent or "").lower()).strip("-") or "unknown"
     if normalized_reason == "owned_finalize_dispatch":
         branch_work_guardrails = (
@@ -462,39 +440,21 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
         )
         return False
 
-    # The board names actors by display name; the queue, its pool and its consumer use the agent id.
-    agent_id, problem = resolve_policy_actor_id(config, target_agent)
-    if problem:
-        write_activity_log(
-            config,
-            {
-                "type": "wake_skipped",
-                "task_id": event.get("task_id"),
-                "message": f"Skipped wake-up for reason {event.get('reason')}: {problem}.",
-            },
-        )
-        return False
-
-    agent = agent_config_for(config, agent_id)
+    agent = agent_config_for(config, target_agent)
     context_files = event.get("context_files") or execution_context_files(config, event.get("task_id"))
     event["context_files"] = context_files
-    message = render_wakeup_message(config, event, agent_id)
-    task = event.get("task") or {}
+    message = render_wakeup_message(config, event, target_agent)
     queue_payload = {
         "event_key": event.get("key"),
         "task_id": event.get("task_id"),
-        "target_agent": agent_id,
-        "target_display_name": display_name_for(config, agent_id),
-        # Who it is for and what that runs on: the launch compares all of it.
-        **launch_identity(config, agent_id),
+        "target_agent": agent["id"],
+        "target_display_name": display_name_for(config, agent["id"]),
+        "provider": agent.get("provider", agent["id"]),
         "reason": event.get("reason"),
         "message": message,
         "context_files": context_files,
-        "target_files": task.get("artifacts") or [],
-        "metadata": {
-            "handoff": event.get("handoff"),
-            "task": task,
-        },
+        "target_files": event.get("task", {}).get("artifacts") or [],
+        "metadata": {"handoff": event.get("handoff"), "task": event.get("task", {})},
     }
     queue_payload = enqueue_event(config, queue_payload)
     write_activity_log(
@@ -502,8 +462,10 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
         {
             "type": "wake_queued",
             "task_id": event.get("task_id"),
-            "target_agent": display_name_for(config, agent_id),
-            "delivery_mode": launch_delivery_mode(config, agent.get("provider", agent_id), agent),
+            "target_agent": display_name_for(config, agent["id"]),
+            "delivery_mode": provider_config(
+                config, agent.get("provider", agent["id"])
+            ).get("delivery_mode", agent.get("adapter", "file_inbox")),
             "message": f"Wake-up queued for supervisor: {event.get('reason')}",
             "queue_event_id": queue_payload["event_id"],
         },

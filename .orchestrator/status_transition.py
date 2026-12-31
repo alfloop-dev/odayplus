@@ -288,7 +288,7 @@ def sync_dispatched_task_status(config: dict[str, Any], event: dict[str, Any]) -
         )
         return False
 
-    task_id = str(event.get("task_id") or "")  # As the board writes it: without its blanks it can be another card.
+    task_id = str(event.get("task_id") or "").strip()
     target_agent = str(event.get("target_display_name") or sv.display_name_for(config, str(event.get("target_agent") or ""))).strip()
     if not task_id or not target_agent:
         return False
@@ -383,7 +383,7 @@ def sync_preempted_task_status(config: dict[str, Any], worker: dict[str, Any]) -
         return False
 
     dispatch_reason = str(worker.get("request_snapshot", {}).get("reason") or worker.get("reason") or "").strip()
-    task_id = str(worker.get("task_id") or "")
+    task_id = str(worker.get("task_id") or "").strip()
     target_agent = sv.display_name_for(
         config,
         worker_logical_dispatch_agent_id(config, worker) or str(worker.get("provider") or ""),
@@ -485,7 +485,7 @@ def reassert_approved_review_gate_if_due(
     if last_ts and current_ts - last_ts < interval:
         return False
 
-    task_id = str(task.get("id") or "")
+    task_id = str(task.get("id") or "").strip()
     if not task_id or not (config.get("paths") or {}).get("status_file"):
         return False
     # CI probes run outside the canonical lock. Never publish from their old
@@ -528,7 +528,7 @@ def repair_open_task_metadata(config: dict[str, Any], status: dict[str, Any]) ->
             continue
         if str(task.get("priority") or "").strip().upper() in {"P0", "P1", "P2", "P3"}:
             continue
-        task_id = str(task.get("id") or "")
+        task_id = str(task.get("id") or "").strip()
         parent_id = str(task.get("helper_parent") or "").strip()
         if not parent_id and "-SIDECAR-" in task_id:
             parent_id = task_id.split("-SIDECAR-", 1)[0]
@@ -587,7 +587,7 @@ def _merge_group_publication_owner_return_due(
         or task.get("helper_execution_lease")
     ):
         return False
-    task_id = str(task.get("id") or "")
+    task_id = str(task.get("id") or "").strip()
     _agents, active_task_agents = sv.active_worker_indexes(
         state, sv.active_worker_statuses(config), config
     )
@@ -616,7 +616,7 @@ def _merge_group_recovery_pr_merged_on_source_head(
     A missing, unknown, malformed or drifted fact moves nothing.
     """
     ai = runtime_ai_status
-    task_id = str(task.get("id") or "")
+    task_id = str(task.get("id") or "").strip()
     try:
         pr_number = int(submission.get("pr_number"))
         if pr_number <= 0 or int(task.get("pr_number")) != pr_number:
@@ -700,7 +700,7 @@ def repair_unsubmitted_review_tasks(
             # merge. The task goes back to it exactly like any owner-return,
             # except that the committed cause and the route are kept: the
             # reviewer decision is still owed for this same head.
-            task_id = str(task.get("id") or "")
+            task_id = str(task.get("id") or "").strip()
             pr_number = (task.get("review_submission") or {}).get("pr_number")
             message = (
                 f"Merge group recovery: PR #{pr_number} has merged, but its review submission was "
@@ -730,7 +730,7 @@ def repair_unsubmitted_review_tasks(
             continue
         if sv.review_submission_is_complete(config, task):
             continue
-        task_id = str(task.get("id") or "")
+        task_id = str(task.get("id") or "").strip()
         if sv.task_is_human_gate(task):
             task["status"] = "blocked"
             task["waiting_for"] = "Human/Ops"

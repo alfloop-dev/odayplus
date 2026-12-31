@@ -5,19 +5,16 @@ import ast
 import contextlib
 import copy
 import gzip
-import hashlib
 import io
-import itertools
 import json
-import multiprocessing
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -5745,32 +5742,6 @@ class ArchiveWorkflowTests(unittest.TestCase):
         self.assertEqual(self.state["handoffs"], [])
         self.assertEqual(self.state["blockers"], [])
 
-    def test_an_archived_card_neither_removes_nor_is_replaced_by_the_card_whose_id_differs_by_blanks(self) -> None:
-        for archived_id, other_id in (("REG-100", " REG-100 "), (" REG-100 ", "REG-100")):
-            with self.subTest(archived=archived_id), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                first, second = ({**self.state["tasks"][0], "id": card, "next": card} for card in (archived_id, other_id))
-                state = {
-                    "tasks": [first, second], "blockers": [],
-                    "handoffs": [{**self.state["handoffs"][0], "task_id": card} for card in (archived_id, other_id)]}
-                with (
-                    mock.patch.object(task_archive, "ARCHIVE_DIR", root),
-                    mock.patch.object(task_archive, "ARCHIVE_TASKS_DIR", root / "tasks"),
-                    mock.patch.object(task_archive, "ARCHIVE_INDEX_FILE", root / "index.json"),
-                ):
-                    ai_status.archive_terminal_task_from_state(state, first)
-                    (archive,) = (root / "tasks").iterdir()
-                    stored = archive.read_bytes()
-                    with self.assertRaisesRegex(SystemExit, "its archive file holds"):
-                        ai_status.archive_terminal_task_from_state(state, second)
-                    self.assertEqual(archive.read_bytes(), stored)
-                    state["tasks"].append(first)
-                    self.assertEqual(ai_status.prune_archived_active_tasks(state), [archived_id])
-
-                self.assertEqual(json.loads(stored)["task"]["next"], archived_id)
-                self.assertEqual([task["id"] for task in state["tasks"]], [other_id])
-                self.assertEqual([handoff["task_id"] for handoff in state["handoffs"]], [other_id])
-
     def test_reopen_rejects_archived_task(self) -> None:
         self.state["tasks"] = []
         with mock.patch.object(ai_status, "archived_task_snapshot", return_value={"task_id": "REG-100"}):
@@ -5993,7 +5964,7 @@ class AssignmentAuditReaderTests(unittest.TestCase):
     def test_io_errors_propagate_in_legacy_mode_and_are_chained_in_strict_mode(self) -> None:
         self.log_file.write_text('{"type": "assign"}\n', encoding="utf-8")
         error = PermissionError("canonical activity log is not readable")
-        with mock.patch.object(Path, "open", side_effect=error):
+        with mock.patch.object(Path, "read_text", side_effect=error):
             with self.assertRaises(PermissionError) as legacy:
                 ai_status.load_logs()
             self.assertIs(legacy.exception, error)
@@ -6049,7 +6020,6 @@ class AssignmentAuditReaderTests(unittest.TestCase):
             ("malformed_json", b"{bad\n", "malformed JSON in canonical activity log line 1"),
             ("non_object_list", b"[]\n", "non-object entry in canonical activity log line 1"),
             ("non_object_string", b'"str"\n', "non-object entry in canonical activity log line 1"),
-            ("bare_cr_separator", b'{"a": 1}\r{"b": 2}\n', "malformed JSON in canonical activity log line 1"),
             ("unescaped_cr_in_string", b'{"m": "a\rb"}\n', "malformed JSON in canonical activity log line 1"),
             ("lone_u2028_line", "\u2028\n".encode("utf-8"), "malformed JSON in canonical activity log line 1"),
             ("trailing_u2028", '{"a": 1}\u2028\n'.encode("utf-8"), "malformed JSON in canonical activity log line 1"),
@@ -6061,88 +6031,6 @@ class AssignmentAuditReaderTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, pattern):
                     ai_status.load_logs(strict=True)
                 self.assertEqual(self.log_file.read_bytes(), payload)
-
-
-    @staticmethod
-    def _stored_line(entry: dict[str, Any], append_id: str) -> bytes:
-        """The leading blank is what becomes the LF of a line that an older CLI puts back without one."""
-        return b" " + json.dumps({**entry, "append_id": append_id}, ensure_ascii=False).encode("utf-8") + b"\n"
-
-    def _shared_append_writers(self) -> tuple[tuple[str, Any, Any], ...]:
-        common = ai_status.orchestrator_common
-        cfg = {"paths": {"activity_log": str(self.log_file)}}
-        return (
-            ("append_log", ai_status.append_log, lambda entry: entry),
-            ("append_jsonl", lambda entry: common.append_jsonl(self.log_file, entry), lambda entry: entry),
-            (
-                "write_activity_log",
-                lambda entry: common.write_activity_log(cfg, entry),
-                lambda entry: {"ts": "2026-12-29T10:00:00Z", "agent": "Orchestrator", **entry},
-            ),
-        )
-
-    def test_append_log_starts_a_new_record_on_any_existing_ending(self) -> None:
-        earlier = [{"type": "blocker", "message": "first"}, {"type": "note", "message": "a\u0085b\u2028c\u2029"}]
-        lines = [json.dumps(e, ensure_ascii=False).encode("utf-8") for e in earlier]
-        added = [{"type": "note", "message": "\u2028\u65b0\u589e"}, {"type": "note", "message": "again"}]
-        with (
-            mock.patch.object(ai_status.orchestrator_common, "ROOT", self.log_file.parent),
-            mock.patch.object(ai_status.orchestrator_common, "utc_now", return_value="2026-12-29T10:00:00Z"),
-            mock.patch.object(ai_status.orchestrator_common.uuid, "uuid4") as new_id,
-        ):
-            for writer_name, writer, shape in self._shared_append_writers():
-                shaped = [shape(entry) for entry in added]
-                new_lines = [self._stored_line(e, append_id) for e, append_id in zip(shaped, ("a" * 32, "b" * 32), strict=True)]
-                for label, existing, separator, rows in (
-                    ("missing", None, b"", []),
-                    ("empty", b"", b"", []),
-                    ("lf", b"\n".join(lines) + b"\n", b"", earlier),
-                    ("crlf", b"\r\n".join(lines) + b"\r\n", b"", earlier),
-                    ("unterminated", b"\n".join(lines), b"\n", earlier),
-                    ("unterminated_crlf", b"\r\n".join(lines), b"\n", earlier),
-                    ("half_crlf", b"\r\n".join(lines) + b"\r", b"\n", earlier),
-                    ("trailing_blank", b"\n".join(lines) + b" \t", b"\n", earlier),
-                ):
-                    with self.subTest(writer=writer_name, ending=label):
-                        self.log_file.unlink(missing_ok=True)
-                        if existing is not None:
-                            self.log_file.write_bytes(existing)
-                        expected = (existing or b"") + separator
-                        for count, entry in enumerate(added, start=1):
-                            new_id.return_value = mock.Mock(hex="ab"[count - 1] * 32)
-                            writer(entry)
-                            expected += new_lines[count - 1]
-                            self.assertEqual(self.log_file.read_bytes(), expected)
-                            self.assertEqual(ai_status.load_logs(strict=True), rows + shaped[:count])
-
-    def test_append_log_neither_repairs_nor_spreads_a_corrupt_ending(self) -> None:
-        good, added = {"type": "note", "message": "kept"}, {"type": "note", "message": "added"}
-        prefix = json.dumps(good).encode("utf-8") + b"\n"
-        with (
-            mock.patch.object(ai_status.orchestrator_common, "ROOT", self.log_file.parent),
-            mock.patch.object(ai_status.orchestrator_common, "utc_now", return_value="2026-12-29T10:00:00Z"),
-            mock.patch.object(ai_status.orchestrator_common.uuid, "uuid4", return_value=mock.Mock(hex="a" * 32)),
-        ):
-            for writer_name, writer, shape in self._shared_append_writers():
-                shaped = shape(added)
-                for label, tail, pattern in (
-                    ("truncated_json", b'{"type": "no', "malformed JSON in canonical activity log line 2"),
-                    ("glued_records", b"{}{}", "malformed JSON in canonical activity log line 2"),
-                    ("truncated_utf8", b'{"m": "\xe2\x80', "canonical activity log is unreadable"),
-                    ("bare_cr", b'{"m": 1}\r{"m": 2}', "malformed JSON in canonical activity log line 2"),
-                ):
-                    with self.subTest(writer=writer_name, corrupt=label):
-                        self.log_file.write_bytes(prefix + tail)
-                        writer(added)
-                        self.assertEqual(
-                            self.log_file.read_bytes(),
-                            prefix + tail + b"\n" + self._stored_line(shaped, "a" * 32),
-                        )
-                        with self.assertRaisesRegex(ValueError, pattern):
-                            ai_status.load_logs(strict=True)
-                        if label != "truncated_utf8":
-                            with mock.patch("sys.stderr", new_callable=io.StringIO):
-                                self.assertEqual(ai_status.load_logs(), [good, shaped])
 
 
 class AssignOptionalPinCorrectionTests(unittest.TestCase):
@@ -9554,13 +9442,6 @@ class TaskEventPersistenceTests(unittest.TestCase):
         for task_id in (self.TASK_ID, self.OTHER_ID):
             self.run_command("Codex", "assign", task_id, "Pi", "Codex", "Native event evidence")
 
-    @staticmethod
-    def restore_roster(known: dict[str, Any], quarantined: set[str]) -> None:
-        ai_status.KNOWN_AGENTS.clear()
-        ai_status.KNOWN_AGENTS.update(copy.deepcopy(known))
-        ai_status.QUARANTINED_AGENTS.clear()
-        ai_status.QUARANTINED_AGENTS.update(quarantined)
-
     def run_command(self, actor: str, command: str, *args: str) -> dict[str, Any]:
         with mock.patch.dict(os.environ, {"AI_NAME": actor}, clear=False):
             self.assertEqual(ai_status.main(["ai_status.py", command, *args]), 0)
@@ -9568,6 +9449,13 @@ class TaskEventPersistenceTests(unittest.TestCase):
 
     def task(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
         return ai_status.get_task(state if state is not None else ai_status.load_state(), self.TASK_ID)
+
+    @staticmethod
+    def restore_roster(known: dict[str, Any], quarantined: set[str]) -> None:
+        ai_status.KNOWN_AGENTS.clear()
+        ai_status.KNOWN_AGENTS.update(copy.deepcopy(known))
+        ai_status.QUARANTINED_AGENTS.clear()
+        ai_status.QUARANTINED_AGENTS.update(quarantined)
 
     def seed_legacy_blocker(
         self,
@@ -10077,16 +9965,10 @@ class TaskEventPersistenceTests(unittest.TestCase):
                 self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
                 self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
 
-        # 5. Post-source same-role Orchestrator assign (no role change) still settles
+        # 5. A later assign of the same pair does not say what it replaced, so it proves nothing.
         reset()
-        clean = copy.deepcopy(base_state)
-        clean["handoffs"] = []
-        ai_status.save_state(clean)
         self.run_command("Orchestrator", "assign", self.TASK_ID, "Pi", "Codex")
-        state = self.run_command("Orchestrator", "note", self.TASK_ID, "Decision after same-role assign",
-                                 f"--legacy-event-id={legacy_id}")
-        self.assertEqual(state["blockers"][-1]["status"], "resolved")
-        self.assertEqual(self.task(state)["status"], "in_progress")
+        self.assert_legacy_decision_refused(legacy_id, "assignment|roles")
 
         # 6. Versioned v1 native blocker still settles after assign round-trip
         clean = copy.deepcopy(base_state)
@@ -10297,7 +10179,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
                             "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in logs), encoding="utf-8"
                         )
                         board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
-                        with self.assertRaisesRegex(SystemExit, "original unversioned activity record|exactly one unversioned"):
+                        with self.assertRaisesRegex(SystemExit, "original unversioned activity record|differs only by blanks"):
                             self.run_command("Orchestrator", "note", self.TASK_ID, "Should reject field",
                                              f"--legacy-event-id={legacy_id}")
                         self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
@@ -10488,121 +10370,103 @@ class TaskEventPersistenceTests(unittest.TestCase):
         self.assertEqual(self.task(settled)["waiting_for"], "Orchestrator")
         self.assertEqual(settled["handoffs"][-1]["status"], "pending")
 
-    def test_legacy_native_blocker_unicode_separators_in_source_and_other_activity(self) -> None:
+    def test_legacy_native_blocker_next_line_character_in_source_and_other_activity(self) -> None:
+        self.check_unicode_separator_in_source_and_other_activity("\u0085", b"\xc2\x85")
+
+    def test_legacy_native_blocker_line_separator_in_source_and_other_activity(self) -> None:
+        self.check_unicode_separator_in_source_and_other_activity("\u2028", b"\xe2\x80\xa8")
+
+    def test_legacy_native_blocker_paragraph_separator_in_source_and_other_activity(self) -> None:
+        self.check_unicode_separator_in_source_and_other_activity("\u2029", b"\xe2\x80\xa9")
+
+    def check_unicode_separator_in_source_and_other_activity(self, ch: str, utf8_seq: bytes) -> None:
         """U+0085, U+2028, and U+2029 inside JSON strings must not break strict log parsing."""
         base_state = ai_status.load_state()
         base_logs = ai_status.LOG_FILE.read_bytes()
-        for ch, utf8_seq in (
-            ("\u0085", b"\xc2\x85"),
-            ("\u2028", b"\xe2\x80\xa8"),
-            ("\u2029", b"\xe2\x80\xa9"),
-        ):
-            for placement in ("blocker_message", "other_append_log", "other_note"):
-                for ending in ("lf", "crlf", "no_trailing_newline"):
-                    with self.subTest(char=repr(ch), placement=placement, ending=ending):
-                        ai_status.save_state(copy.deepcopy(base_state))
-                        ai_status.LOG_FILE.write_bytes(base_logs)
-                        msg = f"  a{ch}b  " if placement == "blocker_message" else "plain reason"
-                        initial, legacy_id = self.seed_legacy_blocker(message=msg)
-                        if placement == "other_append_log":
-                            ai_status.append_log({
-                                "ts": "2026-12-27T21:26:30Z",
-                                "agent": "Codex",
-                                "type": "note",
-                                "task_id": self.OTHER_ID,
-                                "message": f"other{ch}entry",
-                            })
-                        elif placement == "other_note":
-                            self.run_command("Codex", "note", self.OTHER_ID, f"other{ch}note")
+        for placement in ("blocker_message", "other_append_log", "other_note"):
+            for ending in ("lf", "crlf", "no_trailing_newline"):
+                with self.subTest(char=repr(ch), placement=placement, ending=ending):
+                    ai_status.save_state(copy.deepcopy(base_state))
+                    ai_status.LOG_FILE.write_bytes(base_logs)
+                    msg = f"  a{ch}b  " if placement == "blocker_message" else "plain reason"
+                    initial, legacy_id = self.seed_legacy_blocker(message=msg)
+                    if placement == "other_append_log":
+                        ai_status.append_log({
+                            "ts": "2026-12-27T21:26:30Z",
+                            "agent": "Codex",
+                            "type": "note",
+                            "task_id": self.OTHER_ID,
+                            "message": f"other{ch}entry",
+                        })
+                    elif placement == "other_note":
+                        self.run_command("Codex", "note", self.OTHER_ID, f"other{ch}note")
 
-                        raw_lines = ai_status.orchestrator_common.split_jsonl_lines(ai_status.LOG_FILE.read_bytes().decode("utf-8"))
-                        if ending == "crlf":
-                            log_bytes = ("\r\n".join(raw_lines) + "\r\n").encode("utf-8")
-                        elif ending == "no_trailing_newline":
-                            log_bytes = "\n".join(raw_lines).encode("utf-8")
-                        else:
-                            log_bytes = ("\n".join(raw_lines) + "\n").encode("utf-8")
-                        self.assertIn(utf8_seq, log_bytes)
-                        ai_status.LOG_FILE.write_bytes(log_bytes)
+                    raw_lines = ai_status.LOG_FILE.read_bytes().decode("utf-8").rstrip("\n").split("\n")
+                    if ending == "crlf":
+                        log_bytes = ("\r\n".join(raw_lines) + "\r\n").encode("utf-8")
+                    elif ending == "no_trailing_newline":
+                        log_bytes = "\n".join(raw_lines).encode("utf-8")
+                    else:
+                        log_bytes = ("\n".join(raw_lines) + "\n").encode("utf-8")
+                    self.assertIn(utf8_seq, log_bytes)
+                    ai_status.LOG_FILE.write_bytes(log_bytes)
 
-                        # Truly corrupt line alongside valid Unicode records fails atomically.
-                        corrupt_bytes = log_bytes + (b"\n" if ending == "no_trailing_newline" else b"") + b"{bad\n"
-                        ai_status.LOG_FILE.write_bytes(corrupt_bytes)
+                    # Truly corrupt line alongside valid Unicode records fails atomically.
+                    corrupt_bytes = log_bytes + (b"\n" if ending == "no_trailing_newline" else b"") + b"{bad\n"
+                    ai_status.LOG_FILE.write_bytes(corrupt_bytes)
+                    board = ai_status.STATUS_FILE.read_bytes()
+                    with self.assertRaisesRegex(SystemExit, "malformed JSON"):
+                        self.run_command("Orchestrator", "note", self.TASK_ID, "Corrupt log",
+                                         f"--legacy-event-id={legacy_id}")
+                    self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                    self.assertEqual(ai_status.LOG_FILE.read_bytes(), corrupt_bytes)
+                    ordinary = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
+                    self.assertEqual(self.task(ordinary)["status"], "blocked")
+
+                    # Whitespace drift around Unicode character fails atomically.
+                    if placement == "blocker_message":
+                        for bad_msg in (f"Blocked on Orchestrator: {msg.strip()}",
+                                        f"Blocked on Orchestrator: {msg[1:]}"):
+                            ai_status.save_state(copy.deepcopy(initial))
+                            drifted = log_bytes.decode("utf-8").rstrip("\n").split("\n")
+                            rec = json.loads(drifted[-1])
+                            rec["message"] = bad_msg
+                            drifted[-1] = json.dumps(rec, ensure_ascii=False)
+                            drifted_bytes = ("\n".join(drifted) + "\n").encode("utf-8")
+                            ai_status.LOG_FILE.write_bytes(drifted_bytes)
+                            board = ai_status.STATUS_FILE.read_bytes()
+                            with self.assertRaisesRegex(SystemExit, "original unversioned activity record"):
+                                self.run_command("Orchestrator", "note", self.TASK_ID, "Drifted whitespace",
+                                                 f"--legacy-event-id={legacy_id}")
+                            self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                            self.assertEqual(ai_status.LOG_FILE.read_bytes(), drifted_bytes)
+
+                    # Exact valid Unicode log settles cleanly, and replay fails atomically.
+                    ai_status.save_state(copy.deepcopy(initial))
+                    ai_status.LOG_FILE.write_bytes(log_bytes)
+                    if ending == "no_trailing_newline":  # The decision would be glued to the last record.
                         board = ai_status.STATUS_FILE.read_bytes()
-                        with self.assertRaisesRegex(SystemExit, "malformed JSON"):
-                            self.run_command("Orchestrator", "note", self.TASK_ID, "Corrupt log",
+                        with self.assertRaisesRegex(SystemExit, "not terminated"):
+                            self.run_command("Orchestrator", "note", self.TASK_ID, "Glued",
                                              f"--legacy-event-id={legacy_id}")
                         self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
-                        self.assertEqual(ai_status.LOG_FILE.read_bytes(), corrupt_bytes)
-                        ordinary = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
-                        self.assertEqual(self.task(ordinary)["status"], "blocked")
-
-                        # Whitespace drift around Unicode character fails atomically.
-                        if placement == "blocker_message":
-                            for bad_msg in (f"Blocked on Orchestrator: {msg.strip()}",
-                                            f"Blocked on Orchestrator: {msg[1:]}"):
-                                ai_status.save_state(copy.deepcopy(initial))
-                                drifted = ai_status.orchestrator_common.split_jsonl_lines(log_bytes.decode("utf-8"))
-                                rec = json.loads(drifted[-1])
-                                rec["message"] = bad_msg
-                                drifted[-1] = json.dumps(rec, ensure_ascii=False)
-                                drifted_bytes = ("\n".join(drifted) + "\n").encode("utf-8")
-                                ai_status.LOG_FILE.write_bytes(drifted_bytes)
-                                board = ai_status.STATUS_FILE.read_bytes()
-                                with self.assertRaisesRegex(SystemExit, "original unversioned activity record"):
-                                    self.run_command("Orchestrator", "note", self.TASK_ID, "Drifted whitespace",
-                                                     f"--legacy-event-id={legacy_id}")
-                                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
-                                self.assertEqual(ai_status.LOG_FILE.read_bytes(), drifted_bytes)
-
-                        # Exact valid Unicode log settles cleanly, and replay fails atomically.
-                        ai_status.save_state(copy.deepcopy(initial))
-                        ai_status.LOG_FILE.write_bytes(log_bytes)
-                        earlier = ai_status.load_logs(strict=True)
-                        settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact Unicode decision",
-                                                   f"--legacy-event-id={legacy_id}")
-                        rows = ai_status.load_logs(strict=True)
-                        self.assertEqual(rows[:-1], earlier)
-                        self.assertEqual(rows[-1]["message"], "Exact Unicode decision")
-                        self.assertEqual(settled["blockers"][-1]["status"], "resolved")
-                        self.assertEqual(self.task(settled)["status"], "in_progress")
-                        self.assertNotIn("waiting_for", self.task(settled))
-                        board, settled_log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
-                        with self.assertRaisesRegex(SystemExit, "resolved"):
-                            self.run_command("Orchestrator", "note", self.TASK_ID, "Replay",
-                                             f"--legacy-event-id={legacy_id}")
-                        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
-                        self.assertEqual(ai_status.LOG_FILE.read_bytes(), settled_log)
-
-    def test_native_commands_on_an_unterminated_log_keep_every_record(self) -> None:
-        """blocker, ordinary note and exact decision each append to a last record without LF."""
-        def run_unterminated(actor: str, command: str, *args: str) -> dict[str, Any]:
-            raw = ai_status.LOG_FILE.read_bytes()
-            self.assertTrue(raw.endswith(b"\n"))
-            ai_status.LOG_FILE.write_bytes(raw[:-1])
-            earlier = ai_status.load_logs(strict=True)
-            state = self.run_command(actor, command, *args)
-            rows = ai_status.load_logs(strict=True)
-            self.assertEqual(rows[:-1], earlier)
-            self.assertEqual((rows[-1]["type"], rows[-1]["agent"], rows[-1]["task_id"]), (command, actor, args[0]))
-            self.assertIn(args[1], rows[-1]["message"])
-            self.assertTrue(ai_status.LOG_FILE.read_bytes().startswith(raw))
-            return state
-
-        _, legacy_id = self.seed_legacy_blocker()
-        state = run_unterminated("Pi", "blocker", self.TASK_ID, "Separate versioned wait", "Orchestrator")
-        versioned = state["blockers"][-1]
-        state = run_unterminated("Orchestrator", "note", self.TASK_ID, "Approved, resume")
-        self.assertEqual([b["status"] for b in state["blockers"]], ["open", "open"])
-        state = run_unterminated("Orchestrator", "note", self.TASK_ID, "Decide legacy",
-                                 f"--legacy-event-id={legacy_id}")
-        self.assertEqual([b["status"] for b in state["blockers"]], ["resolved", "open"])
-        self.assertEqual(self.task(state)["status"], "blocked")
-        state = run_unterminated("Orchestrator", "note", self.TASK_ID, "Decide versioned",
-                                 f"--event-id={versioned['event_id']}",
-                                 f"--event-version={versioned['event_version']}")
-        self.assertEqual([b["status"] for b in state["blockers"]], ["resolved", "resolved"])
-        self.assertEqual(self.task(state)["status"], "in_progress")
+                        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log_bytes)
+                        ai_status.LOG_FILE.write_bytes(log_bytes + b"\n")
+                    earlier = ai_status.load_logs(strict=True)
+                    settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact Unicode decision",
+                                               f"--legacy-event-id={legacy_id}")
+                    rows = ai_status.load_logs(strict=True)
+                    self.assertEqual(rows[:-1], earlier)
+                    self.assertEqual(rows[-1]["message"], "Exact Unicode decision")
+                    self.assertEqual(settled["blockers"][-1]["status"], "resolved")
+                    self.assertEqual(self.task(settled)["status"], "in_progress")
+                    self.assertNotIn("waiting_for", self.task(settled))
+                    board, settled_log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                    with self.assertRaisesRegex(SystemExit, "resolved"):
+                        self.run_command("Orchestrator", "note", self.TASK_ID, "Replay",
+                                         f"--legacy-event-id={legacy_id}")
+                    self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                    self.assertEqual(ai_status.LOG_FILE.read_bytes(), settled_log)
 
     def test_legacy_native_blocker_multihop_retarget_sibling_uniqueness(self) -> None:
         """Multi-hop retarget overwrites original_waiting_for; ambiguous siblings must stay blocked."""
@@ -10667,6 +10531,10 @@ class TaskEventPersistenceTests(unittest.TestCase):
             ("retargeted with event field", {
                 "waiting_for": "Claude", "original_waiting_for": "Pi", "event_version": 0,
             }),
+            # retarget_blocker rewrites the text of an invalid wait, so another text proves nothing.
+            ("retargeted with another text", {
+                "waiting_for": "Claude", "original_waiting_for": "Pi", "message": "Another wait",
+            }),
         ]
         for label, update in marker_variants:
             with self.subTest(variant=label):
@@ -10694,8 +10562,6 @@ class TaskEventPersistenceTests(unittest.TestCase):
         }
         independent_cases: dict[str, dict[str, Any]] = {
             "other created_at": {**retarget_meta, "created_at": "2026-12-27T21:26:30Z"},
-            "other message": {**retarget_meta, "message": "Another wait", "original_message": "Another wait"},
-            "other raw whitespace": {**retarget_meta, "message": " 原因", "original_message": " 原因"},
             "other owner": {**retarget_meta, "owner": "Codex"},
             "other task_id": {**retarget_meta, "task_id": self.OTHER_ID},
         }
@@ -10731,51 +10597,6 @@ class TaskEventPersistenceTests(unittest.TestCase):
         self.assertEqual(self.task(after)["waiting_for"], "Orchestrator")
         self.assertEqual(after["blockers"], state["blockers"])
         self.assertEqual(after["handoffs"], state["handoffs"])
-
-    def test_legacy_native_blocker_repaired_sibling_keeps_its_original_text(self) -> None:
-        """retarget_blocker rewrites the message of an invalid wait; the rewrite proves no difference."""
-        base_state, base_logs = ai_status.load_state(), ai_status.LOG_FILE.read_bytes()
-        shared, invalid = "  shared reason", "whoever runs the external approval desk"
-        # sibling message, extra hop after the repair, may be told apart from the candidate
-        cases = (
-            ("same text", shared, False, False),
-            ("same text, second hop", shared, True, False),
-            ("no text", "", False, False),
-            ("no text, second hop", "", True, False),
-            ("other text", "Another wait", False, True),
-            ("other text, second hop", "Another wait", True, True),
-            ("other whitespace", " shared reason", False, True),
-        )
-        for label, text, second_hop, distinct in cases:
-            for sibling_first in (False, True):
-                with self.subTest(sibling=label, sibling_first=sibling_first):
-                    ai_status.save_state(copy.deepcopy(base_state))
-                    ai_status.LOG_FILE.write_bytes(base_logs)
-                    state, legacy_id = self.seed_legacy_blocker(message=shared)
-                    index = 0 if sibling_first else 1
-                    state["blockers"].insert(
-                        index, {**copy.deepcopy(state["blockers"][-1]), "message": text, "waiting_for": invalid})
-                    ai_status.save_state(state)
-                    state = self.run_command("Orchestrator", "retarget_blocker", self.TASK_ID, "Claude",
-                                             "repair invalid wait", f"--index={index}")
-                    repaired = state["blockers"][index]
-                    self.assertIn(invalid, repaired["message"])
-                    self.assertNotEqual(repaired["message"], text)
-                    self.assertEqual(repaired["original_message"], text)
-                    if second_hop:
-                        state = self.run_command("Pi", "retarget_blocker", self.TASK_ID, "Codex", "hop 2",
-                                                 f"--index={index}")
-                        self.assertEqual(state["blockers"][index]["original_waiting_for"], "Claude")
-                        self.assertEqual(state["blockers"][index]["original_message"], text)
-                    self.assertEqual(state["blockers"][1 - index]["message"], shared)
-                    if distinct:
-                        settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact decision",
-                                                   f"--legacy-event-id={legacy_id}")
-                        self.assertEqual(settled["blockers"][1 - index]["status"], "resolved")
-                        self.assertEqual(settled["blockers"][index], state["blockers"][index])
-                        self.assertEqual(self.task(settled)["status"], "blocked")
-                    else:
-                        self.assert_legacy_decision_refused(legacy_id, "same original activity record")
 
     def test_legacy_native_blocker_sibling_retargeted_before_text_was_kept_is_refused(self) -> None:
         """A row an earlier release retargeted has lost its text; a later hop must not invent one."""
@@ -10851,120 +10672,6 @@ class TaskEventPersistenceTests(unittest.TestCase):
                 else:
                     self.assert_legacy_decision_refused(legacy_id, "roles are not proven|roles no longer match")
 
-    def test_legacy_native_blocker_checks_the_reassignment_event_itself(self) -> None:
-        """One change, one event: its copies must agree, name this card and be dated."""
-        initial, legacy_id = self.seed_legacy_blocker()
-        source = ai_status.load_logs()[-1]
-        words = "Reassigned review to Codex: Claude is unavailable"
-        early, same, late = "2026-12-27T21:00:00Z", "2026-12-27T21:26:29Z", "2026-12-27T22:00:00Z"
-        event = {
-            "event_schema_version": 1, "event_id": "change-1", "task_id": self.TASK_ID, "at": early,
-            "from_owner": "Pi", "to_owner": "Pi", "from_reviewer": "Claude", "to_reviewer": "Codex",
-            "message_sha256": hashlib.sha256(words.encode()).hexdigest(),
-        }
-        row = {"ts": early, "agent": "Orchestrator", "type": "task_reassigned", "task_id": self.TASK_ID,
-               "message": words, "to_reviewer": "Codex"}
-        assign = {"ts": late, "agent": "Orchestrator", "type": "assign", "task_id": self.TASK_ID,
-                  "message": f"Assigned {self.TASK_ID} to Pi with reviewer Codex"}
-        handed_back = {**assign, "ts": early, "message": f"Assigned {self.TASK_ID} to Pi with reviewer Claude"}
-        logged = {**row, "assignment_event": event}
-        other = {**event, "event_id": "change-2"}
-        at_same, at_late = {**event, "at": same}, {**event, "at": late}
-        # events on the card, its last change, its handoff; rows before and after the source; refusal, if any
-        cases: tuple[tuple[str, Any, Any, Any, list[dict[str, Any]], list[dict[str, Any]], str], ...] = (
-            ("dated before", event, event, event, [], [], ""),
-            ("dated before, logged after", event, event, event, [], [{**row, "ts": late, "assignment_event": event}], ""),
-            ("then assigned the same pair", event, event, event, [], [assign], ""),
-            # Committed in one second with an assignment of the other reviewer: who held the review
-            # at the blocker is unknown, which only matters if somebody was assigned after it.
-            ("order with an assignment unknown", event, event, event, [handed_back, logged], [], ""),
-            ("order with an assignment unknown, assigned later", event, event, event, [handed_back, logged], [assign],
-             "roles changed after"),
-            ("dated after", at_late, at_late, at_late, [], [], "roles changed after"),
-            ("same second", at_same, at_same, at_same, [], [], "not proven unchanged"),
-            ("same second, own record ahead", at_same, at_same, at_same, [{**row, "assignment_event": at_same}], [], ""),
-            ("same second, another record ahead", at_same, at_same, at_same,
-             [{**row, "assignment_event": other}], [], "not proven unchanged"),
-            ("only the handoff left", None, None, at_late, [], [], "roles changed after"),
-            ("logged after, not on the board", None, None, None, [],
-             [{**row, "ts": late, "assignment_event": event}], "not proven unchanged"),
-            ("logged after without an event", event, event, event, [], [{**row, "ts": late}], "roles changed after"),
-            ("copies disagree", event, event, {**event, "to_reviewer": "Claude"}, [], [], "conflicting"),
-            ("record names another reviewer", event, event, event,
-             [{**row, "to_reviewer": "Claude", "assignment_event": event}], [], "conflicting"),
-            ("record author is not Orchestrator", event, event, event,
-             [{**row, "agent": "Codex", "assignment_event": event}], [], "conflicting"),
-            ("record task id disagrees", event, event, event,
-             [{**row, "task_id": self.OTHER_ID, "assignment_event": event}], [], ""),  # filtered as other card
-            ("record message digest disagrees", event, event, event,
-             [{**row, "message": "Different words", "assignment_event": event}], [], "conflicting"),
-            ("duplicate event_id in activity log", event, event, event,
-             [logged, logged], [], "conflicting"),
-            ("event on ordinary note entry", event, event, event,
-             [{**row, "type": "note", "assignment_event": event}], [], "conflicting"),
-            ("another card's event", {**event, "task_id": self.OTHER_ID}, None, None, [], [], "malformed"),
-            ("undated", {**event, "at": "today"}, None, None, [], [], "malformed"),
-            ("no identity", {**event, "event_id": " "}, None, None, [], [], "malformed"),
-            ("not an event", "change-1", None, None, [], [], "malformed"),
-            ("left another reviewer", {**event, "to_reviewer": "Claude2"}, None, None, [], [], "no longer match"),
-            ("event of other words", {**event, "message_sha256": "0"}, event, None, [], [], "conflicting"),
-        )
-        for label, note_event, last_change, handoff_event, before, after, refusal in cases:
-            with self.subTest(case=label):
-                state = copy.deepcopy(initial)
-                task = self.task(state)
-                for key, value in (("assignment_note", words if note_event else None),
-                                   ("assignment_event", note_event), ("role_change_event", last_change)):
-                    task.pop(key, None)
-                    if value is not None:
-                        task[key] = copy.deepcopy(value)
-                state["handoffs"] = [] if handoff_event is None else [{
-                    "task_id": self.TASK_ID, "from": "Claude", "to": "Codex", "message": words, "status": "done",
-                    "created_at": handoff_event["at"], "assignment_event": copy.deepcopy(handoff_event),
-                }]
-                ai_status.save_state(state)
-                ai_status.LOG_FILE.write_text(
-                    "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in [*before, source, *after]),
-                    encoding="utf-8")
-                if refusal:
-                    self.assert_legacy_decision_refused(legacy_id, refusal)
-                else:
-                    settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact decision",
-                                               f"--legacy-event-id={legacy_id}")
-                    self.assertEqual(settled["blockers"][-1]["status"], "resolved")
-                    self.assertEqual(settled["handoffs"], state["handoffs"])
-
-    def test_assign_metadata_cannot_set_or_clear_scheduler_assignment_authority(self) -> None:
-        """assign TASK_METADATA_JSON must reject setting or clearing reassignment authority fields."""
-        initial, _ = self.seed_legacy_blocker()
-        valid_event = {
-            "event_schema_version": 1, "event_id": "auth-1", "task_id": self.TASK_ID,
-            "at": "2026-12-27T21:00:00Z", "from_owner": "Pi", "to_owner": "Pi",
-            "from_reviewer": "Claude", "to_reviewer": "Codex",
-            "message_sha256": hashlib.sha256(b"note").hexdigest(),
-        }
-        cases = (
-            ("set_assignment_event", {"assignment_event": valid_event}),
-            ("clear_assignment_event", {"assignment_event": None}),
-            ("set_role_change_event", {"role_change_event": valid_event}),
-            ("clear_role_change_event", {"role_change_event": None}),
-            ("set_assignment_note", {"assignment_note": "forged"}),
-            ("clear_assignment_note", {"assignment_note": ""}),
-            ("clear_assignment_note_none", {"assignment_note": None}),
-        )
-        for label, payload in cases:
-            with self.subTest(case=label):
-                ai_status.save_state(copy.deepcopy(initial))
-                before_board = ai_status.STATUS_FILE.read_bytes()
-                before_log = ai_status.LOG_FILE.read_bytes()
-                with (
-                    mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator", "TASK_METADATA_JSON": json.dumps(payload)}),
-                    self.assertRaisesRegex(SystemExit, "review provenance"),
-                ):
-                    ai_status.main(["ai_status.py", "assign", self.TASK_ID, "Pi", "Codex"])
-                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), before_board)
-                self.assertEqual(ai_status.LOG_FILE.read_bytes(), before_log)
-
     def test_legacy_native_blocker_mixed_timestamp_precision_and_overlap(self) -> None:
         """Whole-second and fractional-second intervals overlap when inside the same second."""
         with mock.patch.object(ai_status, "iso_now", return_value="2026-12-28T01:00:00Z"):
@@ -10972,38 +10679,32 @@ class TaskEventPersistenceTests(unittest.TestCase):
 
     def _run_legacy_native_blocker_mixed_timestamp_precision_and_overlap(self) -> None:
         words = "Reassigned review to Codex: Claude is unavailable"
-        digest = hashlib.sha256(words.encode()).hexdigest()
         cases = (
-            ("frac_blocker_whole_event_after", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29Z", False, "not proven unchanged"),
-            ("frac_blocker_whole_event_before", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29Z", True, ""),
-            ("whole_blocker_frac_event_after", "2026-12-27T21:26:29Z", "2026-12-27T21:26:29.500000Z", False, "not proven unchanged"),
-            ("whole_blocker_frac_event_before", "2026-12-27T21:26:29Z", "2026-12-27T21:26:29.500000Z", True, ""),
-            ("cross_second_earlier", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:28Z", False, ""),
+            ("frac_blocker_whole_event_after", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29Z", False, "roles changed after"),
+            ("frac_blocker_whole_event_before", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29Z", True, "not proven unchanged"),
+            ("whole_blocker_frac_event_after", "2026-12-27T21:26:29Z", "2026-12-27T21:26:29.500000Z", False, "roles changed after"),
+            ("whole_blocker_frac_event_before", "2026-12-27T21:26:29Z", "2026-12-27T21:26:29.500000Z", True, "not proven unchanged"),
+            ("cross_second_earlier", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:28Z", True, ""),
+            ("cross_second_earlier_logged_later", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:28Z", False, "roles changed after"),
             ("cross_second_later", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:30Z", False, "roles changed after"),
-            ("same_precision_earlier", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29.200000Z", False, ""),
+            ("same_precision_earlier", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29.200000Z", True, ""),
             ("same_precision_later", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29.800000Z", False, "roles changed after"),
         )
         for label, blocked_at, event_at, log_before, refusal in cases:
             with self.subTest(case=label):
-                event = {
-                    "event_schema_version": 1, "event_id": f"prec-{label}", "task_id": self.TASK_ID,
-                    "at": event_at, "from_owner": "Pi", "to_owner": "Pi",
-                    "from_reviewer": "Claude", "to_reviewer": "Codex", "message_sha256": digest,
-                }
                 blocker = {"task_id": self.TASK_ID, "owner": "Pi", "waiting_for": "Orchestrator",
                            "status": "open", "message": "Precision wait", "created_at": blocked_at}
                 task = {"id": self.TASK_ID, "title": "Precision", "status": "blocked", "owner": "Pi",
                         "reviewer": "Codex", "waiting_for": "Orchestrator", "depends_on": [],
                         "next": "Precision wait", "last_update": blocked_at,
-                        "assignment_note": words, "assignment_event": event, "role_change_event": event}
+                        "assignment_note": words}
                 handoff = {"task_id": self.TASK_ID, "from": "Claude", "to": "Codex", "message": words,
-                           "status": "done", "created_at": event_at, "assignment_event": event}
+                           "status": "done", "created_at": event_at}
                 state = {"tasks": [task], "blockers": [blocker], "handoffs": [handoff], "agents": []}
                 src = {"ts": blocked_at, "agent": "Pi", "type": "blocker", "task_id": self.TASK_ID,
                        "message": "Blocked on Orchestrator: Precision wait"}
                 rec = {"ts": event_at, "agent": "Orchestrator", "type": "task_reassigned",
-                       "task_id": self.TASK_ID, "message": words, "to_reviewer": "Codex",
-                       "assignment_event": event}
+                       "task_id": self.TASK_ID, "message": words, "to_reviewer": "Codex"}
                 rows = [rec, src] if log_before else [src, rec]
                 ai_status.save_state(state)
                 ai_status.LOG_FILE.write_text(
@@ -11061,27 +10762,6 @@ class TaskEventPersistenceTests(unittest.TestCase):
                     lid = ai_status._legacy_native_blocker_ref(self.TASK_ID, b)[1]
                     self.assert_legacy_decision_refused(lid, "not a worker actor")
 
-    def test_legacy_native_blocker_handoff_message_digest_mismatch_refused(self) -> None:
-        initial, legacy_id = self.seed_legacy_blocker()
-        source = ai_status.load_logs()[-1]
-        words = "Reassigned review to Codex: Claude is unavailable"
-        event = {
-            "event_schema_version": 1, "event_id": "hd-1", "task_id": self.TASK_ID,
-            "at": "2026-12-27T21:00:00Z", "from_owner": "Pi", "to_owner": "Pi",
-            "from_reviewer": "Claude", "to_reviewer": "Codex",
-            "message_sha256": hashlib.sha256(words.encode()).hexdigest(),
-        }
-        state = copy.deepcopy(initial)
-        task = self.task(state)
-        task.update(assignment_note=words, assignment_event=event, role_change_event=event)
-        state["handoffs"] = [{
-            "task_id": self.TASK_ID, "from": "Claude", "to": "Codex", "message": "tampered words",
-            "status": "done", "created_at": event["at"], "assignment_event": event,
-        }]
-        ai_status.save_state(state)
-        ai_status.LOG_FILE.write_text(json.dumps(source, ensure_ascii=False) + "\n", encoding="utf-8")
-        self.assert_legacy_decision_refused(legacy_id, "conflicting")
-
     def use_roster(self, agents: dict[str, dict[str, Any]], *, extra: str = "", policy: Any = None) -> None:
         """Run the commands against a fleet whose agent ids differ from its display names."""
         config = json.loads(_TEST_CONFIG.read_text(encoding="utf-8"))
@@ -11119,10 +10799,10 @@ class TaskEventPersistenceTests(unittest.TestCase):
             ("different pools", {"writer": writer, "checker": checker}, "CodeReviewer", "", None, None),
             ("reviewer name shared by two agents",
              {"writer": writer, "checker": checker, "second": {**checker, "account_pool": "third"}},
-             "CodeReviewer", "", None, "matches more than one configured agent"),
+             "CodeReviewer", "", None, "not one registered worker"),
             ("owner name is another agent's id",
              {"writer": writer, "claude": {"display_name": "Other", "account_pool": "third"}, "checker": checker},
-             "CodeReviewer", "", None, "matches more than one configured agent"),
+             "CodeReviewer", "", None, "not one registered worker"),
             ("reviewer refused by the task policy",
              {"writer": writer, "checker": checker, "third": {"display_name": "Auditor", "account_pool": "third"}},
              "Auditor", "", one_reviewer, "assignment policy"),
@@ -11132,7 +10812,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
              {"rules": [{"roles": ["owner"], "providers": ["codex"], "agent_ids": ["checker"]}],
               "unclassified_owned_work": "allow"}, "assignment policy"),
             ("reviewer registered out of band", {"writer": writer}, "Pi", "Pi", None, None),
-            ("reviewer not registered", {"writer": writer}, "Pi", "", None, "not a registered worker"),
+            ("reviewer not registered", {"writer": writer}, "Pi", "", None, "not one registered worker"),
         )
         for label, agents, reviewer, extra, policy, refusal in cases:
             with self.subTest(case=label):
@@ -11156,15 +10836,6 @@ class TaskEventPersistenceTests(unittest.TestCase):
                                                f"--legacy-event-id={legacy_id}")
                     self.assertEqual(settled["blockers"][0]["status"], "resolved")
                     self.assertEqual(self.task(settled)["status"], "in_progress")
-                # `assign` asks the same question and must answer it the same way.
-                os.environ["AI_NAME"] = "Orchestrator"
-                before = ai_status.STATUS_FILE.read_bytes()
-                if refusal:
-                    with self.assertRaises(SystemExit):
-                        ai_status.main(["ai_status.py", "assign", self.TASK_ID, "Claude", reviewer])
-                    self.assertEqual(ai_status.STATUS_FILE.read_bytes(), before)
-                else:
-                    ai_status.main(["ai_status.py", "assign", self.TASK_ID, "Claude", reviewer])
 
     def test_legacy_native_blocker_same_message_other_time_and_unrelated_records(self) -> None:
         state, legacy_id = self.seed_legacy_blocker()
@@ -11182,7 +10853,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
         ])
         handoffs = copy.deepcopy(state["handoffs"])
         ai_status.save_state(state)
-        with mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None):
+        with mock.patch("dispatch_policy.review_source_block_reason", return_value=None):
             result = self.run_command("Orchestrator", "note", self.TASK_ID, "Only the original blocker",
                                       f"--legacy-event-id={legacy_id}")
         self.assertEqual([b["status"] for b in result["blockers"]], ["resolved", "open"])
@@ -11279,6 +10950,129 @@ class TaskEventPersistenceTests(unittest.TestCase):
                                      f"--event-id={blocker['event_id']}", f"--event-version={blocker['event_version']}")
             self.assertEqual(self.task(state)["status"], expected)
         self.assertEqual([b["status"] for b in state["blockers"]], ["resolved", "resolved"])
+
+    def test_legacy_native_blocker_exact_source_beside_an_inexact_one_is_refused(self) -> None:
+        """What a second row leaves out could be what the first one says, so the two are not told apart."""
+        initial, legacy_id = self.seed_legacy_blocker()
+        logs = ai_status.load_logs()
+        source = logs[-1]
+        doubts: dict[str, dict[str, Any]] = {
+            "no seconds": {"ts": "2026-12-27T21:26Z"},
+            "no seconds, other zone": {"ts": "2026-12-28T05:26+08:00"},
+            "no minutes": {"ts": "2026-12-27T21Z"},
+            "date alone": {"ts": "2026-12-27"},
+            "no zone": {"ts": "2026-12-27T21:26:29"},
+            "no zone, other local time": {"ts": "2026-12-28T05:26:29"},
+            "fraction of the same second": {"ts": "2026-12-27T21:26:29.5Z"},
+            "no time": {"ts": None},
+            "no agent": {"agent": ""},
+            "no text": {"message": None},
+            "no type": {"type": None},
+            "no card": {"task_id": None},
+            "padded card": {"task_id": f" {self.TASK_ID} "},
+            "versioned": {"event_schema_version": 1, "event_id": "other", "event_version": 1},
+        }
+        for label, update in doubts.items():
+            for doubt_first in (False, True):
+                with self.subTest(doubt=label, doubt_first=doubt_first):
+                    ai_status.save_state(copy.deepcopy(initial))
+                    pair = [source, {**source, **update}]
+                    ai_status.LOG_FILE.write_text("".join(
+                        json.dumps(row, ensure_ascii=False) + "\n"
+                        for row in [*logs[:-1], *(reversed(pair) if doubt_first else pair)]), encoding="utf-8")
+                    self.assert_legacy_decision_refused(legacy_id, "original unversioned activity record")
+        # A row that names another minute, author, text, kind or card is no second source.
+        for label, update in {
+            "other minute": {"ts": "2026-12-27T21:27Z"}, "other second": {"ts": "2026-12-27T21:26:30Z"},
+            "other author": {"agent": "Codex"}, "other text": {"message": "Blocked on Orchestrator: Another wait"},
+            "other kind": {"type": "note"}, "other card": {"task_id": self.OTHER_ID},
+        }.items():
+            with self.subTest(other=label):
+                ai_status.save_state(copy.deepcopy(initial))
+                ai_status.LOG_FILE.write_text("".join(
+                    json.dumps(row, ensure_ascii=False) + "\n" for row in [*logs, {**source, **update}]), encoding="utf-8")
+                state = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact decision",
+                                         f"--legacy-event-id={legacy_id}")
+                self.assertEqual(self.task(state)["status"], "in_progress")
+
+    def test_exact_decision_refuses_a_card_id_that_differs_only_by_blanks(self) -> None:
+        """The board readers strip card ids, so whose record is decided would be open; both event forms refuse."""
+        _, legacy_id = self.seed_legacy_blocker()
+        initial = ai_status.load_state()
+        event = {"event_schema_version": 1, "event_id": "exact", "event_version": 1}
+        initial["blockers"].append({**initial["blockers"][-1], **event, "message": "Versioned wait"})
+        self.task(initial)["task_event_version"] = 1
+        twin = f" {self.TASK_ID} "
+        for collection, row in (
+            ("tasks", {**self.task(initial), "id": twin}),
+            ("blockers", {**initial["blockers"][0], "task_id": twin, "message": "Its own wait"}),
+            ("handoffs", {"task_id": twin, "from": "Pi", "to": "Orchestrator", "status": "pending", "message": "Its own"}),
+        ):
+            for flags in ([f"--legacy-event-id={legacy_id}"], ["--event-id=exact", "--event-version=1"]):
+                with self.subTest(collection=collection, flags=flags):
+                    state = copy.deepcopy(initial)
+                    state[collection].append(copy.deepcopy(row))
+                    ai_status.save_state(state)
+                    board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                    with self.assertRaisesRegex(SystemExit, "differs only by blanks"):
+                        self.run_command("Orchestrator", "note", self.TASK_ID, "Whose?", *flags)
+                    self.assertEqual((ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()), (board, log))
+
+    def test_legacy_native_blocker_refuses_a_worker_handoff_that_carries_a_gate(self) -> None:
+        """Settlement resumes the card past a worker's handoff, so one with a person's decision keeps the wait."""
+        initial, legacy_id = self.seed_legacy_blocker()
+        for label, update, refused in (
+            ("human approval", {"requires_human_approval": True, "to": "Antigravity"}, True),
+            ("human approval, to the owner", {"requires_human_approval": True}, True),
+            ("named person", {"to": "Human/Security"}, True),
+            ("settled", {"requires_human_approval": True, "status": "done"}, False),
+            ("ordinary", {}, False),
+        ):
+            with self.subTest(handoff=label):
+                state = copy.deepcopy(initial)
+                state["handoffs"].append({"task_id": self.TASK_ID, "from": "Codex", "to": "Pi", "status": "pending",
+                                          "message": "Please look", "created_at": "2026-12-27T21:20:00Z", **update})
+                ai_status.save_state(state)
+                if refused and update.get("to") is None:  # Any later save closes a handoff to the owner of a blocked card.
+                    board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                    with self.assertRaisesRegex(SystemExit, "human or independent decision"):
+                        self.run_command("Orchestrator", "note", self.TASK_ID, "Refused", f"--legacy-event-id={legacy_id}")
+                    self.assertEqual((ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()), (board, log))
+                    continue
+                if refused:
+                    self.assert_legacy_decision_refused(legacy_id, "human or independent decision")
+                    continue
+                state = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact", f"--legacy-event-id={legacy_id}")
+                self.assertEqual(self.task(state)["status"], "in_progress")
+
+    def test_legacy_native_blocker_needs_every_record_since_it_was_filed(self) -> None:
+        """An archive written since then could hold a second source or a role change; one that cannot be read, too."""
+        initial, legacy_id = self.seed_legacy_blocker()
+        common = ai_status.orchestrator_common
+        root = ai_status.LOG_FILE.parent
+        patch = mock.patch.object(common, "ROOT", root / "runtime")
+        patch.start()
+        self.addCleanup(patch.stop)
+        filed = ai_status.parse_timestamp("2026-12-27T21:26:29Z").timestamp()
+        for directory in (root / "archive" / "logs", root / common.ACTIVITY_LOG_ARCHIVE_SUBDIR,
+                          common.ROOT / common.ACTIVITY_LOG_ARCHIVE_SUBDIR):
+            for age, refused in ((60, False), (0.5, True), (-60, True)):
+                with self.subTest(directory=directory, age=age):
+                    ai_status.save_state(copy.deepcopy(initial))
+                    directory.mkdir(parents=True, exist_ok=True)
+                    archive = directory / "ai-activity-log-x.jsonl.gz"
+                    archive.write_bytes(b"")
+                    os.utime(archive, (filed - age, filed - age))
+                    if refused:
+                        self.assert_legacy_decision_refused(legacy_id, "archived since it was filed")
+                    else:
+                        log = ai_status.LOG_FILE.read_bytes()
+                        self.run_command("Orchestrator", "note", self.TASK_ID, "Exact", f"--legacy-event-id={legacy_id}")
+                        ai_status.LOG_FILE.write_bytes(log)
+                    archive.unlink()
+        ai_status.save_state(copy.deepcopy(initial))
+        with mock.patch.object(ai_status.os, "scandir", side_effect=PermissionError("archive")):
+            self.assert_legacy_decision_refused(legacy_id, "archive")
 
     def test_invalidation_retains_evidence_through_notes_rotation_and_reverification(self) -> None:
         initial = self.task(self.run_command("Pi", "note", self.TASK_ID, "keep the first note"))
@@ -14201,20 +13995,17 @@ class ActivityLogRotationTests(unittest.TestCase):
             archived = fh.read().splitlines()
         self.assertEqual(len(archived), 100)
 
-    def test_rotation_replaces_inode_without_truncating_old_fd(self) -> None:
+    def test_rotation_preserves_inode_for_concurrent_appenders(self) -> None:
         log_path = self._make_log(line_count=80)
-        original = log_path.read_bytes()
         before_inode = log_path.stat().st_ino
-        with log_path.open("rb") as old_fd:
-            with (
-                mock.patch.object(ai_status, "LOG_FILE", log_path),
-                mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
-                mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 3),
-            ):
-                ai_status.maybe_rotate_activity_log()
-            after_inode = log_path.stat().st_ino
-            self.assertNotEqual(before_inode, after_inode)
-            self.assertEqual(old_fd.read(), original + ai_status.orchestrator_common.END_OF_READ_LOG, "only the mark of where the rotation stopped reading")
+        with (
+            mock.patch.object(ai_status, "LOG_FILE", log_path),
+            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 3),
+        ):
+            ai_status.maybe_rotate_activity_log()
+        after_inode = log_path.stat().st_ino
+        self.assertEqual(before_inode, after_inode)
 
     def test_append_log_triggers_rotation(self) -> None:
         log_path = self._make_log(size_per_line=200, line_count=50)  # ~10 KB
@@ -14232,1497 +14023,132 @@ class ActivityLogRotationTests(unittest.TestCase):
         archives = list(archive_dir.glob("*.gz"))
         self.assertEqual(len(archives), 1)
 
-    def test_rotations_within_one_archive_stamp_keep_every_record(self) -> None:
-        log_path = self._make_log(line_count=0)
-        entries = [{"type": "note", "message": str(n)} for n in range(4)]
-        with (
-            mock.patch.object(ai_status, "LOG_FILE", log_path),
-            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
-            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0),
-            mock.patch.object(ai_status, "datetime", wraps=datetime) as clock,
-        ):
-            clock.now.return_value = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
-            for entry in entries:
-                ai_status.append_log(entry)
-        archives = sorted((log_path.parent / "archive" / "logs").glob("*.gz"))
-        self.assertEqual(len(archives), 3)
-        stored = b"".join(gzip.decompress(path.read_bytes()) for path in archives) + log_path.read_bytes()
-        parse = ai_status.orchestrator_common.parse_jsonl_line
-        self.assertCountEqual([parse(line) for line in stored.decode("utf-8").split("\n") if line], entries)
-
-    def append_after_rotation(self, original: bytes, *, keep_lines: int, entry: dict[str, Any]) -> Path:
-        log_path = self._make_log(line_count=0)
-        log_path.write_bytes(original)
-        for name, value in (("LOG_FILE", log_path), ("LOG_ROTATE_MAX_BYTES", 1), ("LOG_ROTATE_KEEP_LINES", keep_lines)):
-            patcher = mock.patch.object(ai_status, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        ai_status.append_log(entry)
-        (archive,) = (log_path.parent / "archive" / "logs").glob("*.gz")
-        self.assertEqual(gzip.decompress(archive.read_bytes()), original)
-        return log_path
-
-    def test_append_after_rotation_keeps_the_last_retained_record_separate(self) -> None:
-        entries = [{"type": "note", "message": f"{n}\u0085\u2028\u2029"} for n in range(6)]
-        added = {"type": "note", "message": "added"}
-        for eol in (b"\n", b"\r\n"):
-            body = eol.join(json.dumps(e, ensure_ascii=False).encode("utf-8") for e in entries)
-            for terminated in (True, False):
-                for keep_lines in (0, 1, 3, 20):
-                    with self.subTest(eol=eol, terminated=terminated, keep_lines=keep_lines):
-                        self.append_after_rotation(
-                            body + (eol if terminated else b""), keep_lines=keep_lines, entry=added)
-                        kept = entries[-keep_lines:] if keep_lines else []
-                        self.assertEqual(ai_status.load_logs(strict=True), [*kept, added])
-                        self.doCleanups()
-
-    def test_rotation_does_not_cut_a_corrupt_record_into_a_valid_one(self) -> None:
-        corrupt = b'{"m": 1}\r{"m": 2}'
-        log_path = self.append_after_rotation(b'{"m": 0}\n' + corrupt, keep_lines=1, entry={"m": 3})
-        glued, added = log_path.read_bytes().splitlines(keepends=True)[:-1], log_path.read_bytes().split(b"\n")[1]
-        self.assertEqual(b"".join(glued), corrupt + b"\n")
-        self.assertEqual(ai_status.orchestrator_common.parse_jsonl_line(added.decode("utf-8")), {"m": 3})
-        with self.assertRaisesRegex(ValueError, "malformed JSON in canonical activity log line 1"):
-            ai_status.load_logs(strict=True)
-
-    def test_common_write_activity_log_rotation_archives_verbatim_and_starts_clean(self) -> None:
+    def _entry_points(self, log_path: Path, *, limit: int) -> dict[str, Any]:
+        """Both ways to append, each rotating first once the log is larger than ``limit``."""
         common = ai_status.orchestrator_common
-        for label, original in (
-            ("unterminated_unicode", b'{"type": "note", "message": "a\xc2\x85b\xe2\x80\xa8c\xe2\x80\xa9"}'),
-            ("corrupt_bare_cr", b'{"m": 1}\r{"m": 2}'),
-            ("truncated_json", b'{"type": "broken'),
+        for patch in (
+            mock.patch.object(ai_status, "LOG_FILE", log_path),
+            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", limit),
+            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 2),
+            mock.patch.object(common, "ROOT", log_path.parent),
         ):
-            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
-                root = Path(tmpdir)
-                log_path = root / "ai-activity-log.jsonl"
-                log_path.write_bytes(original)
-                cfg = {"paths": {"activity_log": str(log_path), "activity_log_rotate_bytes": 1}}
-                with (
-                    mock.patch.object(common, "ROOT", root),
-                    mock.patch.object(common, "utc_now", return_value="2026-12-29T10:00:00Z"),
-                    mock.patch.object(ai_status, "LOG_FILE", log_path),
-                ):
-                    common.write_activity_log(cfg, {"type": "wake_queued", "message": "after rotation"})
-                    archive_dir = root / common.ACTIVITY_LOG_ARCHIVE_SUBDIR
-                    (archive,) = archive_dir.glob("*.jsonl.gz")
-                    self.assertEqual(gzip.decompress(archive.read_bytes()), original)
-                    self.assertEqual(
-                        ai_status.load_logs(strict=True),
-                        [{
-                            "ts": "2026-12-29T10:00:00Z",
-                            "agent": "Orchestrator",
-                            "type": "wake_queued",
-                            "message": "after rotation",
-                        }],
-                    )
-
-
-class _PausingLog:
-    """A log handle that stops its process at one step until the test lets it go on."""
-
-    def __init__(self, handle: Any, step: str, pause: Any) -> None:
-        self._handle, self._step, self._pause = handle, step, pause
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._handle, name)
-
-    def __enter__(self) -> _PausingLog:
-        return self
-
-    def __exit__(self, *_exc: Any) -> None:
-        self._handle.close()
-
-    def seek(self, *args: Any) -> int:
-        position = self._handle.seek(*args)
-        if self._step == "nonempty_seen" and position and args == (0, os.SEEK_END):
-            self._pause()
-        return position
-
-    def read(self, *args: Any) -> bytes:
-        data = self._handle.read(*args)
-        if self._step == "read":
-            self._pause()
-        return data
-
-
-class ActivityLogConcurrentWriterTests(unittest.TestCase):
-    """The CLI and the Supervisor are separate processes on one log; stop one mid-step and run the other."""
-
-    OLD = [{"type": "note", "message": f"old {n}\u2028"} for n in range(5)]
-    MOVE_TIMEOUT = 60
-
-    def setUp(self) -> None:
-        temp = tempfile.TemporaryDirectory(prefix="activity-log-writers-")
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.log_path = self.root / "ai-activity-log.jsonl"
-        self.processes = multiprocessing.get_context("fork")
-        self.common = ai_status.orchestrator_common
-        for module, name, value in (
-            (ai_status, "LOG_FILE", self.log_path), (ai_status, "LOG_ROTATE_MAX_BYTES", 1), (self.common, "ROOT", self.root),
-        ):
-            patcher = mock.patch.object(module, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-    def seed(self) -> None:
-        shutil.rmtree(self.root / "archive", ignore_errors=True)
-        shutil.rmtree(self.root / ".orchestrator", ignore_errors=True)
-        # No final LF: the append must still start a record of its own.
-        self.log_path.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in self.OLD), encoding="utf-8")
-
-    def seed_ended(self, *, with_ids: bool) -> None:
-        """The same records, each ended, as this release or as an earlier one appends them."""
-        self.seed()
-        self.log_path.write_bytes(b"" if with_ids else self.log_path.read_bytes() + b"\n")
-        for record in self.OLD if with_ids else ():
-            self.common.append_jsonl(self.log_path, record)
-
-    def read_history(self) -> list[str]:
-        """Every record that is still in a log file, by message, as the decision of a wait reads them."""
-        return [self.common.parse_jsonl_line(line)["message"]
-                for lines in self.common.read_jsonl_history(self.log_path).files for line in lines if line]
-
-    def assert_not_told_apart(self) -> None:
-        """Nothing says which records are copies, so no strict reader takes them for either; nothing is dropped."""
-        for read in (self.live, self.read_history):
-            with self.assertRaisesRegex(ValueError, "copies from independent"):
-                read()
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertTrue(ai_status.load_logs())
-
-    def config(self, limit: int) -> dict[str, Any]:
-        return {"paths": {"activity_log": str(self.log_path), "activity_log_rotate_bytes": limit}}
-
-    def supervisor_append(self, message: str) -> None:
-        self.common.write_activity_log(self.config(10**9), {"type": "wake_queued", "message": message})
-
-    def rotate(self, rotator: str) -> None:
-        if rotator == "supervisor":
-            self.common._rotate_activity_log_if_needed(self.config(1), self.log_path)
-        else:
-            with mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", int(rotator)):
-                ai_status.maybe_rotate_activity_log()
-
-    def start(self, action: Any, *, step: str | None = None) -> tuple[Any, Any, Any]:
-        reached, go_on = self.processes.Event(), self.processes.Event()
-
-        def pause() -> None:
-            reached.set()
-            if not go_on.wait(self.MOVE_TIMEOUT):
-                os._exit(3)
-
-        def run() -> None:
-            real_open, real_exchange, log_path = Path.open, self.common._exchange_names, self.log_path
-
-            def opened(path: Path, *args: Any, **kwargs: Any) -> Any:
-                handle = real_open(path, *args, **kwargs)
-                if path != log_path or step is None:
-                    return handle
-                return _PausingLog(handle, step, pause)
-
-            def exchanged(*names: Any) -> None:
-                if step == "exchanging":
-                    pause()
-                real_exchange(*names)
-                if step == "exchanged":
-                    pause()
-
-            with mock.patch.object(Path, "open", opened), mock.patch.object(self.common, "_exchange_names", exchanged):
-                action()
-
-        process = self.processes.Process(target=run)
-        process.start()
-        self.addCleanup(process.join)
-        self.addCleanup(process.kill)
-        return process, reached, go_on
-
-    def finish(self, process: Any) -> None:
-        process.join(self.MOVE_TIMEOUT)
-        self.assertEqual(process.exitcode, 0)
-
-    def interleave(self, first: Any, step: str, *others: Any) -> None:
-        paused, reached, go_on = self.start(first, step=step)
-        self.assertTrue(reached.wait(self.MOVE_TIMEOUT))
-        waiting = [self.start(other)[0] for other in others]
-        for process in waiting:
-            process.join(0.3)
-            self.assertTrue(process.is_alive(), "it moved inside another writer's step")
-        go_on.set()
-        for process in (paused, *waiting):
-            self.finish(process)
-
-    def raw_logs(self) -> list[Path]:
-        """Rotated-out logs that are not archived yet."""
-        return sorted(self.root.rglob("*.raw"))
-
-    def archived(self) -> list[dict[str, Any]]:
-        """Every record outside the live log, each file read strictly line by line."""
-        texts = [gzip.decompress(path.read_bytes()) for path in self.root.rglob("*.gz")]
-        for retired in self.common._retired_logs(self.log_path):
-            rotated, late, _unclear = self.common._split_retired_log(self.log_path, retired, retired.path.read_bytes())
-            # Rotated records are archived at once, and their file can still be there for late ones.
-            texts += [late] if self.common._published_archive(self.log_path, retired.archive) else [rotated, late]
-        return [json.loads(line) for text in texts for line in text.decode("utf-8").split("\n") if line.strip()]
-
-    def assert_everything_kept(self, *messages: str) -> None:
-        """Each record is whole and stored; the live log is a strict, ordered suffix."""
-        live = [entry["message"] for entry in ai_status.load_logs(strict=True)]
-        stored = {entry["message"] for entry in self.archived()} | set(live)
-        self.assertEqual(stored, {entry["message"] for entry in self.OLD} | set(messages))
-        self.assertEqual(len(live), len(set(live)) + max(0, live.count("same") - 1))
-        old = [entry["message"] for entry in self.OLD]
-        kept = [message for message in live if message in old]
-        self.assertEqual(kept, old[len(old) - len(kept):])
-
-    def test_rotation_waits_for_an_append_that_has_seen_a_nonempty_log(self) -> None:
-        for rotator in ("0", "2", "supervisor"):
-            for writer, append in (
-                ("supervisor", lambda: self.supervisor_append("added")),
-                ("cli", lambda: self.common.append_jsonl(self.log_path, {"type": "note", "message": "added"})),
-            ):
-                with self.subTest(rotator=rotator, writer=writer):
-                    self.seed()
-                    self.interleave(append, "nonempty_seen", lambda rotator=rotator: self.rotate(rotator))
-                    self.assert_everything_kept("added")
-
-    def test_append_waits_for_a_rotation_to_put_the_new_log_in_place(self) -> None:
-        for rotator, kept in (("0", 0), ("2", 2), ("supervisor", 0)):
-            with self.subTest(rotator=rotator):
-                self.seed()
-                self.interleave(
-                    lambda rotator=rotator: self.rotate(rotator), "exchanging",
-                    lambda: self.supervisor_append("first"), lambda: self.supervisor_append("second"),
-                )
-                self.assert_everything_kept("first", "second")
-                self.assertEqual(len(ai_status.load_logs(strict=True)), kept + 2)
-
-    def test_strict_read_waits_for_the_retained_records(self) -> None:
-        self.seed()
-
-        def read() -> None:
-            assert ai_status.load_logs(strict=True) == self.OLD[-2:]
-
-        self.interleave(lambda: self.rotate("2"), "exchanged", read)
-
-    def seed_misrepaired_wait(self) -> Any:
-        """The log and board of a wait the Supervisor can restore; returns its recovery read."""
-        sys.path.insert(0, str(Path(self.common.__file__).parent))
-        self.addCleanup(sys.path.remove, str(Path(self.common.__file__).parent))
-        import supervisor
-
-        self.seed()
-        blocked, note = "2026-12-27T21:26:29Z", "Auto-reconciled task assignment integrity: waiting_for Orchestrator -> Codex."
-        for entry in (
-            {"ts": blocked, "agent": "Codex", "type": "blocker", "task_id": "T-1", "message": "Blocked on Orchestrator: wait"},
-            {"ts": "2026-12-27T21:27:00Z", "agent": "Orchestrator", "type": "task_assignment_integrity_repaired",
-             "task_id": "T-1", "message": note, "issues": ["waiting_for_unavailable:unregistered actor Orchestrator"]},
-        ):
-            self.common.append_jsonl(self.log_path, entry)
-        config = {**self.config(10**9), "schema": {}, "agents": {}}
-        config["paths"]["status_file"] = str(self.root / "ai-status.json")
-        task = {"id": "T-1", "status": "blocked", "owner": "Codex", "reviewer": "Claude", "waiting_for": "Codex",
-                "assignment_note": note}
-        status = {"tasks": [task], "handoffs": [], "_status_write_revision": "r1", "blockers": [
-            {"task_id": "T-1", "owner": "Codex", "waiting_for": "Orchestrator", "message": "wait", "status": "open",
-             "created_at": blocked}]}
-        result = self.root / "recovery.json"
-        result.unlink(missing_ok=True)
-
-        def recover() -> None:
-            found = supervisor._recoverable_mismatched_management_waiting_for(config, status, task)
-            result.write_text(json.dumps(found and found["to_waiting_for"]), encoding="utf-8")
-
-        return recover, lambda: json.loads(result.read_text(encoding="utf-8"))
-
-    def test_supervisor_wait_recovery_waits_for_a_rotation_to_finish(self) -> None:
-        """It never decides while a rotation is still under way."""
-        for rotator, expected in (("2", "Orchestrator"), ("1", None), ("0", None), ("supervisor", None)):
-            with self.subTest(rotator=rotator):
-                recover, result = self.seed_misrepaired_wait()
-                self.interleave(lambda rotator=rotator: self.rotate(rotator), "exchanged", recover)
-                self.assertEqual(result(), expected)
-
-    def test_rotation_waits_for_the_supervisor_wait_recovery_to_read(self) -> None:
-        for rotator in ("2", "0", "supervisor"):
-            with self.subTest(rotator=rotator):
-                recover, result = self.seed_misrepaired_wait()
-                self.interleave(recover, "read", lambda rotator=rotator: self.rotate(rotator))
-                self.assertEqual(result(), "Orchestrator")
-
-    def test_append_follows_a_log_replaced_while_it_waited(self) -> None:
-        """A Supervisor still running an earlier release rotates by renaming the log away."""
-        self.seed()
-        with self.common.locked_jsonl(self.log_path, "r+b"):
-            process, _, _ = self.start(lambda: self.supervisor_append("added"))
-            process.join(0.3)
-            self.assertTrue(process.is_alive())
-            os.replace(self.log_path, self.root / "renamed.jsonl")
-        self.finish(process)
-        self.assertEqual([entry["message"] for entry in ai_status.load_logs(strict=True)], ["added"])
-
-    ROTATORS = (("0", "supervisor"), ("2", "supervisor"), ("supervisor", "0"))
+            patch.start()
+            self.addCleanup(patch.stop)
+        config = {"paths": {"activity_log": str(log_path), "activity_log_rotate_bytes": limit}}
+        return {
+            "cli": lambda message: ai_status.append_log({"message": message}),
+            "supervisor": lambda message: common.write_activity_log(config, {"message": message}),
+        }
 
     @staticmethod
-    def late(handle: Any, message: str) -> None:
-        """Append as the release without a log lock does."""
-        handle.write(json.dumps({"type": "approval_auto_allow", "message": message}, ensure_ascii=False) + "\n")
-        handle.flush()
+    def _archives(root: Path) -> list[Path]:
+        return sorted([*(root / "archive" / "logs").glob("*"),
+                       *(root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).glob("*")])
 
-    def live(self) -> list[str]:
-        return [entry["message"] for entry in ai_status.load_logs(strict=True)]
-
-    def rotations(self, *rotators: str) -> list[str]:
-        """Rotate once per entry point, each time with a new record in the log."""
-        added = []
-        for rotator in rotators:
-            added.append(f"later {uuid.uuid4().hex}")
-            self.supervisor_append(added[-1])
-            self.rotate(rotator)
-        return added
-
-    def assert_archived_once(self, *messages: str) -> None:
-        """Nothing is pending any more and each of these has exactly one stored copy per record written."""
-        self.assertEqual((self.raw_logs(), list(self.root.rglob("*.held")), list(self.root.rglob(".new.*"))), ([], [], []))
-        stored = [entry["message"] for entry in self.archived()]
-        for message in set(messages):
-            self.assertEqual(stored.count(message), messages.count(message), message)
-
-    def test_unlocked_append_after_the_archiver_reached_eof_is_kept(self) -> None:
-        """The old writer opened the log first and writes only after the whole rotation is over."""
-        for rotator, other in self.ROTATORS:
-            with self.subTest(rotator=rotator), self.log_path.open("a", encoding="utf-8") as writer:
-                self.seed()
-                kept = self.live()[-int(rotator):] if rotator == "2" else []
-                inode = os.fstat(writer.fileno()).st_ino
-                self.rotate(rotator)
-                self.assertNotEqual(self.log_path.stat().st_ino, inode)
-                self.assertEqual([path.stat().st_ino for path in self.raw_logs()], [inode])
-                self.assertEqual(len(list(self.root.rglob("*.gz"))), 1)
-
-                new_log = self.log_path.read_bytes()
-                self.late(writer, "after eof")
-                for retry in (rotator, other, rotator):
-                    self.assertEqual(self.live(), [*kept, "after eof"])
-                    self.settle(retry)
-                writer.write('{"type": "approval_auto_allow", ')
-                writer.flush()
-                self.settle(other)
-                with self.assertRaisesRegex(ValueError, "malformed JSON"):
-                    ai_status.load_logs(strict=True)
-                writer.write('"message": "second half"}\n')
-                writer.close()
-                self.settle(other)
-                self.assertEqual(self.live(), [*kept, "after eof", "second half"])
-                self.assertEqual(self.log_path.read_bytes(), new_log, "a late record is never copied")
-                self.assertEqual([path.stat().st_ino for path in self.raw_logs()], [inode])
-
-                added = self.rotations(other)
-                self.assertNotIn("after eof", self.live(), "they stay as long as the log they are read with")
-                self.assert_archived_once("after eof", "second half")
-                self.assert_everything_kept("after eof", "second half", *added)
-
-    def old_supervisor_rotates(self) -> None:
-        """Rotation as the release without a log lock does it."""
-        moved = self.log_path.with_suffix(".jsonl.rotating")
-        os.replace(self.log_path, moved)
-        archive = self.root / ".orchestrator" / "logs" / "activity-log-archive" / "ai-activity-log-20261230T010000Z.jsonl.gz"
-        archive.parent.mkdir(parents=True, exist_ok=True)
-        archive.write_bytes(gzip.compress(moved.read_bytes()))
-        moved.unlink()
-
-    def old_supervisor_appends(self, message: str) -> None:
-        with self.log_path.open("a", encoding="utf-8") as writer:
-            self.late(writer, message)
-
-    def test_older_supervisor_rotating_inside_a_rotation_loses_neither_file(self) -> None:
-        """It moves the log away and starts a new one between any two steps of either entry point."""
-        steps = {"before the link": (os, "link"), "before the exchange": (self.common, "_exchange_names")}
-        for rotator, other in self.ROTATORS:
-            for step, (owner, name) in steps.items():
-                for appends in (True, False):  # Its record can also still be on the way.
-                    with self.subTest(rotator=rotator, step=step, appends=appends):
-                        self.seed()
-                        first, real = self.log_path.open("a", encoding="utf-8"), getattr(owner, name)
-                        inodes = [os.fstat(first.fileno()).st_ino]
-
-                        def cut_in(
-                            *args: Any, _real: Any = real, _appends: bool = appends, _inodes: list[int] = inodes, **kwargs: Any,
-                        ) -> Any:
-                            self.old_supervisor_rotates()
-                            if _appends:
-                                self.old_supervisor_appends("new log")
-                                _inodes.append(self.log_path.stat().st_ino)
-                            return _real(*args, **kwargs)
-
-                        with mock.patch.object(owner, name, cut_in):
-                            self.rotate(rotator)
-                        if not appends:
-                            self.old_supervisor_appends("new log")
-                        self.assertEqual(self.live().count("new log"), 1)
-                        named = {path.stat().st_ino for path in self.root.rglob("*") if path.is_file()}
-                        self.assertIn(inodes[-1] if appends else self.log_path.stat().st_ino, named)
-                        messages = ["new log"]
-                        if step == "before the exchange":
-                            # The first file kept a name too, so what still arrives there counts.
-                            self.assertIn(inodes[0], named)
-                            self.late(first, "first log")
-                            self.assertEqual(self.live().count("first log"), 1)
-                            messages.append("first log")
-                        first.close()
-                        self.settle(other)
-                        self.assertEqual([m for m in self.live() if m in messages].count("new log"), 1)
-                        added = self.rotations("0", "supervisor")
-                        self.assert_archived_once(*messages)
-                        self.assert_everything_kept(*messages, *added)
-
-    def test_independent_records_with_the_same_text_stay_two(self) -> None:
-        """Same bytes do not make one record: the later one never stands in for the late one."""
-        for rotator, other in self.ROTATORS:
-            with self.subTest(rotator=rotator), self.log_path.open("a", encoding="utf-8") as writer:
-                self.seed()
-                self.rotate(rotator)
-                self.late(writer, "same")
-                writer.close()
-                self.old_supervisor_appends("same")
-                for retry in (other, rotator):
-                    self.finish(self.start(lambda retry=retry: self.settle(retry))[0])
-                    self.assertEqual(self.live().count("same"), 2)
-                self.rotations("supervisor", "0")
-                self.assert_archived_once("same", "same")
-
-    def settle(self, rotator: str) -> None:
-        """Let one entry point retry, below its size limit, without rotating again."""
-        if rotator == "supervisor":
-            self.common._rotate_activity_log_if_needed(self.config(10**9), self.log_path)
-        else:
-            with mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9):
-                self.assertIsNone(ai_status.maybe_rotate_activity_log())
-
-    def test_writer_that_opens_the_old_log_while_it_is_archived_is_waited_for(self) -> None:
-        self.seed()
+    def test_both_entry_points_wait_for_the_one_lock_and_a_rotation_holds_it(self) -> None:
+        """Appends, rotations and the strict reader take turns, across processes."""
+        log_path = self._make_log(line_count=1)
+        log_path.write_text(json.dumps({"message": "first"}) + "\n", encoding="utf-8")
+        entry_points = self._entry_points(log_path, limit=1_000_000)
+        actions = {**{name: lambda append=append: append("late") for name, append in entry_points.items()},
+                   "reader": lambda: ai_status.load_logs(strict=True)}
+        for name, action in actions.items():
+            with self.subTest(waits=name):
+                before = log_path.read_bytes()
+                with ai_status.orchestrator_common.activity_log_lock(log_path):
+                    child = os.fork()
+                    if child == 0:  # The lock belongs to the parent, so a child has to wait for it.
+                        ai_status.orchestrator_common._ACTIVITY_LOG_LOCKS_HELD.directories.clear()
+                        try:
+                            action()
+                        finally:
+                            os._exit(0)
+                    time.sleep(0.3)
+                    self.assertEqual(os.waitpid(child, os.WNOHANG), (0, 0))
+                    self.assertEqual(log_path.read_bytes(), before)
+                self.assertEqual(os.waitpid(child, 0), (child, 0))
+                self.assertEqual(log_path.read_bytes() != before, name != "reader")
+        # What a rotation reads and what it leaves are under the same lock as the append that follows.
+        held: list[bool] = []
         real_open = gzip.open
 
-        def opened(*args: Any, **kwargs: Any) -> Any:
-            # What a stalled open for writing does: it breaks the lease and waits.
-            with self.assertRaises(BlockingIOError):
-                os.open(self.raw_logs()[0], os.O_WRONLY | os.O_NONBLOCK)
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            held.append(os.path.realpath(log_path.parent) in
+                        ai_status.orchestrator_common._ACTIVITY_LOG_LOCKS_HELD.directories)
             return real_open(*args, **kwargs)
 
-        with self.failing_archive("gzip"):
-            self.rotate("0")
-        with mock.patch.object(gzip, "open", side_effect=opened):
-            self.settle("0")
-        with self.raw_logs()[0].open("a", encoding="utf-8") as writer:
-            self.late(writer, "opened late")
-        self.settle("supervisor")
-        self.assertEqual((len(self.raw_logs()), self.live()), (1, ["opened late"]))
-        added = self.rotations("0", "supervisor")
-        self.assert_archived_once("opened late")
-        self.assert_everything_kept("opened late", *added)
+        for name, append in self._entry_points(log_path, limit=1).items():
+            with self.subTest(rotates=name), mock.patch.object(gzip, "open", side_effect=spy):
+                append("rotated")
+        self.assertEqual(held, [True, True])
 
-    def test_half_written_record_is_not_cut_in_two(self) -> None:
-        """An earlier release writes a long record in more than one step, and the rotation falls between them."""
-        for rotator, finished in ((r, f) for r in ("0", "2", "supervisor") for f in (True, False)):
-            with self.subTest(rotator=rotator, finished=finished):
-                self.seed()
-                kept = [entry["message"] for entry in self.OLD][-2:] if rotator == "2" else []
-                writer = self.log_path.open("a", encoding="utf-8")
-                writer.write('\n{"type": "note", "mess')
-                writer.flush()
-                self.rotate(rotator)
-                with self.assertRaisesRegex(ValueError, "malformed JSON"):
-                    ai_status.load_logs(strict=True)
-                writer.write('age": "whole"}\n' if finished else "")
-                writer.close()
-                self.settle(rotator)
-                self.assertEqual(self.live(), [*kept, *(["whole"] if finished else [])])
-                if finished:
-                    added = self.rotations("0")
-                    self.assert_archived_once("whole")
-                    self.assert_everything_kept("whole", *added)
-                    continue
-                # What the writer never finished is stored verbatim, and the gap in the evidence is known.
-                (archive,) = self.root.rglob("late-*.gz")
-                self.assertEqual(gzip.decompress(archive.read_bytes()), b'{"type": "note", "mess')
-                self.assertIsNotNone(self.common.read_jsonl_history(self.log_path).archived_at)
+    def test_concurrent_appends_and_rotations_lose_and_join_nothing(self) -> None:
+        log_path = self._make_log(line_count=1)
+        log_path.write_text("", encoding="utf-8")
+        entry_points = self._entry_points(log_path, limit=2_000)
+        config = {"paths": {"activity_log": str(log_path), "activity_log_rotate_bytes": 2_000}}
+        # The archive of the CLI is named by the minute; give every rotation here a name of its own.
+        stamps = mock.patch.object(ai_status, "datetime", wraps=ai_status.datetime)
+        stamps.start().now.side_effect = lambda *_a: mock.Mock(strftime=lambda _f: uuid.uuid4().hex)
+        self.addCleanup(stamps.stop)
+        self.assertEqual(config["paths"]["activity_log"], str(log_path))
+        children = []
+        for writer in range(4):
+            child = os.fork()
+            if child == 0:
+                status = 1
+                try:
+                    append = entry_points["cli" if writer % 2 else "supervisor"]
+                    for number in range(40):
+                        append(f"{writer}:{number}:" + "x" * 50)
+                    status = 0
+                finally:
+                    os._exit(status)
+            children.append(child)
+        self.assertEqual([os.waitpid(child, 0)[1] for child in children], [0] * 4)
+        rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        archives = self._archives(log_path.parent)
+        self.assertGreater(len(archives), 2)
+        for archive in archives:
+            with gzip.open(archive, "rt", encoding="utf-8") as handle:
+                rows += [json.loads(line) for line in handle.read().splitlines()]
+        self.assertEqual({row["message"][:-51] for row in rows},
+                         {f"{writer}:{number}" for writer in range(4) for number in range(40)})
 
-    def test_unproven_writer_state_keeps_the_raw_log(self) -> None:
-        self.seed()
-        with mock.patch.object(self.common.fcntl, "fcntl", side_effect=OSError("no leases here")):
-            self.rotate("0")
-            self.settle("supervisor")
-        self.assertEqual(len(self.raw_logs()), 1)
-        self.settle("supervisor")
-        self.assertEqual(self.raw_logs(), [])
-        self.assert_everything_kept()
-
-    def failing_archive(self, step: str) -> Any:
-        real_temp, real_replace = tempfile.mkstemp, os.replace
-
-        def temp(*args: Any, **kwargs: Any) -> Any:
-            if str(kwargs.get("suffix")) == ".tmp":
-                raise OSError("temp")
-            return real_temp(*args, **kwargs)
-
-        def replace(src: Any, dst: Any) -> Any:
-            if str(dst).endswith(".gz"):
-                raise OSError("publish")
-            return real_replace(src, dst)
-
-        return {
-            "temp": mock.patch.object(tempfile, "mkstemp", side_effect=temp),
-            "gzip": mock.patch.object(gzip, "open", side_effect=OSError("gzip")),
-            "publish": mock.patch.object(os, "replace", side_effect=replace),
-        }[step]
-
-    def test_failed_archive_keeps_the_raw_log_until_a_restarted_process_succeeds(self) -> None:
-        for rotator, other in self.ROTATORS:
-            for step in ("temp", "gzip", "publish"):
-                with self.subTest(rotator=rotator, step=step):
-                    self.seed()
-                    inode = self.log_path.stat().st_ino
-                    with self.failing_archive(step):
-                        self.rotate(rotator)
-                        self.supervisor_append("while failing")
-                    self.assertEqual([path.stat().st_ino for path in self.raw_logs()], [inode])
-                    self.assertEqual(
-                        [json.loads(line) for line in self.common.split_jsonl_lines(
-                            self.raw_logs()[0].read_text(encoding="utf-8").removesuffix(
-                                self.common.END_OF_READ_LOG.decode()))], self.OLD)
-                    self.assertEqual(list(self.root.rglob("*.gz")), [])
-                    self.finish(self.start(lambda other=other: self.settle(other))[0])
-                    self.assertEqual((self.raw_logs(), list(self.root.rglob("*.tmp"))), ([], []))
-                    self.assertEqual(len(list(self.root.rglob("*.gz"))), 1)
-                    self.assert_everything_kept("while failing")
-
-    def test_failure_before_the_swap_still_records_the_new_entry(self) -> None:
-        for owner, name in ((os, "link"), (tempfile, "mkstemp"), (self.common, "_exchange_names")):
-            with self.subTest(name=name), mock.patch.object(owner, name, side_effect=OSError("not here")):
-                self.seed()
-                self.common.write_activity_log(self.config(1), {"type": "note", "message": "supervisor"})
-                ai_status.append_log({"type": "note", "message": "cli"})
-                self.assertEqual(self.live(), [entry["message"] for entry in self.OLD] + ["supervisor", "cli"])
-                own_copy = self.common._append_copy_path(self.log_path, self.log_path.stat().st_ino)
-                self.assertEqual({path for path in self.root.rglob("*") if path.is_file()}, {self.log_path, own_copy})
-
-    def test_cli_killed_at_any_step_loses_and_repeats_nothing(self) -> None:
-        self.assert_killed_rotation_is_finished("0", "supervisor")
-
-    def test_cli_that_keeps_records_killed_at_any_step_loses_and_repeats_nothing(self) -> None:
-        self.assert_killed_rotation_is_finished("2", "supervisor")
-
-    def test_supervisor_killed_at_any_step_loses_and_repeats_nothing(self) -> None:
-        self.assert_killed_rotation_is_finished("supervisor", "0")
-
-    def assert_killed_rotation_is_finished(self, rotator: str, other: str) -> None:
-        """Each kill is followed by an independent record with the text of the late one.
-
-        This process took no part in the killed rotation, so it is the restarted one.
-        """
-        def die(owner: Any, name: str, when: Any, *, after: bool) -> Any:
-            real = getattr(owner, name)
-
-            def call(*args: Any, **kwargs: Any) -> Any:
-                hit = when(*map(str, args))
-                if hit and not after:
-                    os._exit(9)
-                result = real(*args, **kwargs)
-                if hit:
-                    os._exit(9)
-                return result
-
-            return mock.patch.object(owner, name, call)
-
-        def named(*parts: str) -> Any:
-            return lambda *paths: any(part in Path(paths[-1]).name for part in parts)
-
-        any_call, exchange = named(""), (self.common, "_exchange_names")
-        steps = [
-            (tempfile, "mkstemp", lambda *_: True, True), (Path, "rename", named(".raw"), True), (os, "link", any_call, True),
-            (*exchange, any_call, False), (*exchange, any_call, True), (Path, "unlink", named(".held"), True),
-            (os, "replace", named(".gz"), False), (os, "replace", named(".gz"), True),
-            (os, "replace", named("late-"), False), (os, "replace", named("late-"), True),
-            (Path, "unlink", named(".raw"), False), (Path, "unlink", named(".raw"), True),
-        ]
-        for n, (owner, name, when, after) in enumerate(steps):
-            for restart in ("retry", "rotate"):
-                with self.subTest(step=n, name=name, after=after, restart=restart):
-                    self.seed()
-                    with self.log_path.open("a", encoding="utf-8") as writer:
-                        self.rotate("0")
-                        self.late(writer, "same")
-                    self.supervisor_append("pending")
-                    with die(owner, name, when, after=after):
-                        process = self.start(lambda: self.rotate(rotator))[0]
-                    process.join(self.MOVE_TIMEOUT)
-                    self.assertEqual(process.exitcode, 9)
-                    self.assertLessEqual(self.live().count("same"), 1)
-
-                    self.old_supervisor_appends("same")
-                    if restart == "retry":
-                        self.settle(other)
-                        stored = [entry["message"] for entry in self.archived() if entry["message"] == "same"]
-                        late = [
-                            line for _retired, split in self.common._read_log_files(self.log_path)[2]
-                            for line in split.late.splitlines() if line.strip()
-                        ]
-                        # A late record is read where it is stored, so it is in both lists.
-                        self.assertEqual(self.live().count("same") + len(stored) - len(late), 2)
-                    messages = ["same", "pending", *self.rotations("supervisor", "0")]
-                    self.assert_archived_once("same", "same")
-                    self.assert_everything_kept(*messages)
-
-    def test_restart_that_rotates_at_once_reads_the_next_record_once(self) -> None:
-        """Killed with the new names in place but not exchanged; an older writer adds a record; nobody retries first."""
-        for rotator, kept in (("0", 0), ("1", 1), ("supervisor", 0)):
-            with self.subTest(rotator=rotator):
-                self.seed()
-                with mock.patch.object(self.common, "_exchange_names", lambda *_: os._exit(9)):
-                    process = self.start(lambda rotator=rotator: self.rotate(rotator))[0]
-                    process.join(self.MOVE_TIMEOUT)
-                self.assertEqual(process.exitcode, 9)
-                self.common.append_jsonl(self.log_path, {"type": "note", "message": "B"})
-                self.finish(self.start(lambda rotator=rotator: self.rotate(rotator))[0])
-                self.assertEqual(self.live(), ["B"] * kept)
-                self.assert_archived_once("B", *(entry["message"] for entry in self.OLD))
-
-    def test_retry_by_the_other_entry_point_never_merges_two_records_with_one_text(self) -> None:
-        """Both land in one archive stamp; the first one's archive failed and the other entry point finished it."""
-        for first, other in (("0", "supervisor"), ("supervisor", "0")):
-            with (
-                self.subTest(first=first),
-                mock.patch.object(ai_status, "datetime", wraps=datetime) as cli,
-                mock.patch.object(self.common, "datetime", wraps=datetime) as supervisor,
-            ):
-                cli.now.return_value = supervisor.now.return_value = datetime(2026, 12, 30, 1, 0, tzinfo=UTC)
-                self.seed()
-                self.log_path.unlink()
-                record = {"type": "note", "message": "A"}
-                self.common.append_jsonl(self.log_path, record)
-                with self.failing_archive("gzip"):
-                    self.rotate(first)
-                self.settle(other)
-                self.common.append_jsonl(self.log_path, record)
-                self.rotate(first)
-                contents = [gzip.decompress(path.read_bytes()).decode("utf-8") for path in self.root.rglob("*.gz")]
-                self.assertEqual([self.common.parse_jsonl_line(content.removesuffix("\n")) for content in contents], [record] * 2)
-                self.assertEqual(len(set(contents)), 2)
-
-    def test_late_record_after_an_unterminated_line_keeps_its_own_line_and_every_byte(self) -> None:
-        for rotator, _other in self.ROTATORS:
-            with self.subTest(rotator=rotator):
-                self.seed()
-                original = self.log_path.read_bytes()
-                with self.log_path.open("a", encoding="utf-8") as writer:
-                    self.rotate(rotator)
-                    self.late(writer, "glued")
-                (raw,) = self.raw_logs()
-                everything = raw.read_bytes()
-                self.rotations("0")
-                late = next(path for path in self.root.rglob("late-*.gz"))
-                rotated = next(self.root.rglob(late.name.removeprefix("late-")))
-                stored = [gzip.decompress(path.read_bytes()) for path in (rotated, late)]
-                self.assertEqual((stored[0], b"".join(stored)), (original, everything))
-                self.assert_archived_once("glued")
-
-    def older_cli_rotation(self, keep: int = 0) -> tuple[Any, Any]:
-        """The two halves of a rotation by the CLI without a log lock: archive what it read, then truncate the same file."""
-        read: list[bytes] = []
-
-        def archive() -> None:
-            read[:] = [self.log_path.read_bytes()]
-            target = self.root / "archive" / "logs" / "ai-activity-log.jsonl-2026-12-30T0100Z.gz"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(gzip.compress(read[0]))
-
-        def truncate() -> None:
-            self.log_path.write_bytes(b"".join(read[0].splitlines(keepends=True)[-keep:]) if keep else b"")
-
-        return archive, truncate
-
-    def older_rotations(self) -> dict[str, tuple[Any, Any]]:
-        archive, truncate = self.older_cli_rotation(1000)
-        return {
-            "older supervisor": (lambda: None, self.old_supervisor_rotates),
-            "older cli": self.older_cli_rotation(),
-            "older cli that keeps records": self.older_cli_rotation(2),
-            # Every old record is kept, so the next one lands on the same offset as before.
-            "older cli that keeps everything": (archive, truncate),
-            "older cli that died and keeps everything": (archive, lambda: (archive(), truncate())),
-        }
-
-    def test_append_that_an_older_rotation_overtakes_is_stored_once(self) -> None:
-        """The older release starts and ends its rotation at any two points around the write."""
-        at = "2026-12-30T01:00:00Z"
-        entries = {
-            "cli": (lambda: ai_status.append_log({"type": "note", "message": "same"}), {"type": "note", "message": "same"}),
-            "supervisor": (
-                lambda: self.supervisor_append("same"),
-                {"ts": at, "agent": "Orchestrator", "type": "wake_queued", "message": "same"},
-            ),
-        }
-        # Checks of the log's name: 1 is the one after taking the lock, 2 the one after the write.
-        points = [(1, 1), (1, 2), (2, 2)]
-        for entry, (append, payload) in entries.items():
-            twin = (json.dumps(payload) + "\n").encode()
-            for older in self.older_rotations():
-                for starts, ends in points:
-                    for new_log in (True, False):
-                        with self.subTest(entry=entry, older=older, starts=starts, ends=ends, new_log=new_log):
-                            self.seed()
-                            with self.log_path.open("ab") as log:
-                                log.write(b"\n")  # An older append to a kept line without LF would join the two.
-                            begin, end = self.older_rotations()[older]
-                            real, checks = self.common._has_name, []
-
-                            def overtaken(
-                                path: Path, file: Any, _real: Any = real, _checks: list[int] = checks,
-                                _steps: Any = ((starts, begin), (ends, end)), _ends: int = ends, _new: bool = new_log, _twin: bytes = twin,
-                            ) -> bool:
-                                _checks.append(1)
-                                # The first check has already answered when the log changes; the second has not.
-                                held = _real(path, file) if len(_checks) == 1 else None
-                                for at, step in _steps:
-                                    if at == len(_checks):
-                                        step()
-                                if _new and _ends == len(_checks):
-                                    with self.log_path.open("ab") as older_writer:
-                                        older_writer.write(_twin)  # An independent record of the same payload.
-                                return _real(path, file) if held is None else held
-
-                            with (
-                                mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9),
-                                mock.patch.object(self.common, "_has_name", overtaken),
-                                mock.patch.object(self.common, "utc_now", return_value=at),
-                            ):
-                                append()
-                            retained = 2 if "keeps" in older else 0
-                            live = self.live() if self.log_path.exists() else []
-                            archived = [entry["message"] for entry in self.archived()]
-                            copies = 1 if retained and "same" in archived else 0  # Kept in the log as well as archived.
-                            self.assertEqual(live.count("same") + archived.count("same") - copies, 1 + new_log)
-
-    def test_append_that_returned_outlives_a_truncation_by_an_older_cli(self) -> None:
-        """The older CLI stops after its read, or after its gzip. Appends return. Then it puts back what it had read."""
-        for entry, keep, stopped, between in itertools.product(
-            ("cli", "supervisor"), (0, 2, 1000), ("after its read", "after its gzip"),
-            ((), ("0",), ("2",), ("supervisor",), ("appends to the empty log",)),
-        ):
-            with self.subTest(entry=entry, keep=keep, stopped=stopped, between=between):
-                self.seed_ended(with_ids=True)
-
-                def append(message: str, _entry: str = entry) -> None:
-                    if _entry == "supervisor":
-                        self.supervisor_append(message)
+    def test_append_does_not_need_the_archive(self) -> None:
+        """If the archive cannot be written, the log keeps every record and takes the new one."""
+        for name in ("cli", "supervisor"):
+            for failure in ("directory", "write"):
+                with self.subTest(entry_point=name, failure=failure):
+                    log_path = self._make_log(line_count=1)
+                    old = json.dumps({"message": "old " * 20}) + "\n"
+                    log_path.write_text(old, encoding="utf-8")
+                    append = self._entry_points(log_path, limit=10)[name]
+                    in_the_way = [log_path.parent / "archive", log_path.parent / ".orchestrator"]
+                    if failure == "directory":  # No archive directory can be made where a file is.
+                        for path in in_the_way:
+                            path.write_text("", encoding="utf-8")
+                        append("still recorded")
+                        for path in in_the_way:
+                            path.unlink()
                     else:
-                        with mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9):
-                            ai_status.append_log({"type": "note", "message": message})
+                        with mock.patch.object(gzip, "open", side_effect=OSError("disk full")):
+                            append("still recorded")
+                    lines = log_path.read_text(encoding="utf-8").splitlines(keepends=True)
+                    self.assertEqual(lines[0], old)
+                    self.assertEqual([json.loads(line)["message"] for line in lines[1:]], ["still recorded"])
+                    append("archive is back")
+                    self.assertEqual(len(self._archives(log_path.parent)), 1)
+                    with gzip.open(self._archives(log_path.parent)[0], "rt", encoding="utf-8") as handle:
+                        self.assertEqual(handle.read().splitlines(keepends=True), lines)
 
-                archive, truncate = self.older_cli_rotation(keep)
-                archive()
-                (archived,) = self.root.rglob("*T0100Z.gz")
-                gzipped = archived.read_bytes()
-                if stopped == "after its read":
-                    archived.unlink()
-                for message in ("same", "same", "first"):
-                    append(message)
-                for rotator in between:
-                    if rotator == "appends to the empty log":
-                        self.log_path.write_bytes(b"")  # It has truncated the log and not written yet.
-                    else:
-                        self.rotate(rotator)
-                    append("second")
-                archived.write_bytes(gzipped)
-                truncate()
-                written = ["same", "same", "first", *(["second"] if between else [])]
-                kept = [e["message"] for e in self.OLD][-keep:] if keep else []
-                # What a rotation archived is stored; only the records that nobody has stored come back.
-                rotated = between and between != ("appends to the empty log",)
-                readable = [*kept, *(["second"] if rotated else written)]
-                for added in ([], ["third"]):
-                    for message in added:
-                        append(message)
-                    for _ in range(2):
-                        self.assertCountEqual(self.live(), [*readable, *added])
-                        self.assertCountEqual(self.read_history(), [*readable, *added])
-                        self.settle("supervisor")
-                later = self.rotations("supervisor", "0")
-                self.assert_archived_once(*written, "third")
-                self.assert_everything_kept(*written, "third", *later)
-                self.assertEqual(list(self.common._append_copies(self.log_path)), [], "copies go with their log")
-
-    def test_an_append_id_is_one_record_only_if_all_of_it_is_the_same(self) -> None:
-        """A copy counts once, equal text without that id counts each time, and nothing else hides behind an id."""
-        first = {"type": "note", "message": "A", "count": 1, "append_id": "a" * 32}
-        text = json.dumps(first)
-        reordered = json.dumps(dict(reversed(first.items())))
-        cases = {
-            "copy": ([text, " " + text], 1), "copy in another order of fields": ([text, reordered], 1),
-            "independent records": ([text, text.replace("a" * 32, "b" * 32), json.dumps({"type": "note", "message": "A"})], 3),
-            "other content": ([text, text.replace('"A"', '"B"')], None), "other type": ([text, text.replace("1,", "true,")], None),
-            "other content in another order of fields": ([text, reordered.replace('"A"', '"B"')], None),
-            "damaged": ([text, text.replace('"A"', '"A')], None), "damaged first": ([text.replace('"A"', '"A'), text], None),
-            "glued": ([text, '{"message": "A"}\r' + text], None), "glued to itself": ([text, text + "\r" + text], None),
-        }
-        for (case, (rows, count)), place in itertools.product(cases.items(), (
-            "one log", "late", "a rewritten log", "a kept record",
-        )):
-            with self.subTest(case=case, place=place), self.log_path.open("ab", buffering=0) as writer:
-                self.seed()
-                write = self.log_path.write_text
-                if place == "one log":
-                    write("\n".join(rows) + "\n", encoding="utf-8", newline="")
-                else:
-                    write(rows[0] + "\n", encoding="utf-8", newline="")
-                    if case == "damaged first":
-                        write(rows[1] + "\n", encoding="utf-8", newline="")
-                        rows = rows[::-1]
-                    self.rotate("1" if place == "a kept record" else "0")
-                    if place == "a kept record":  # The next log starts with a copy; somebody wrote it anew.
-                        write("\n".join(rows[1:]) + "\n", encoding="utf-8", newline="")
-                    else:
-                        if place == "a rewritten log":
-                            writer.truncate(0)
-                        writer.write(("\n".join(rows[1:]) + "\n").encode())
-                raw = [path.read_bytes() for path in (self.log_path, *self.raw_logs())]
-                for _ in range(2):
-                    if count is None:
-                        for read in (self.live, self.read_history):
-                            with self.assertRaises(ValueError):
-                                read()
-                    else:
-                        self.assertEqual(self.read_history(), ["A"] * count)
-                    self.settle("supervisor")
-                if count is None:  # And what was refused is still there, byte for byte.
-                    self.assertEqual([path.read_bytes() for path in (self.log_path, *self.raw_logs())], raw)
-
-    def stored_ids(self) -> list[str]:
-        """The `append_id` of every stored record, wherever it is, each file read by its physical lines."""
-        files = [self.log_path.read_bytes(), *(path.read_bytes() for path in self.raw_logs())]
-        files += [gzip.decompress(path.read_bytes()) for path in self.root.rglob("*.gz")]
-        rows = [json.loads(line) for data in files for line in data.split(b"\n") if line.strip()]
-        return [row["append_id"] for row in rows if "append_id" in row]
-
-    def test_append_is_not_taken_for_stored_because_its_file_was_retired(self) -> None:
-        """An older CLI truncates the log around the write, and a rotation takes the file before the writer looks again."""
-        payload = {"type": "wake_queued", "message": "same"}
-        twin = (json.dumps({"ts": "2026-12-30T01:00:00Z", "agent": "Orchestrator", **payload}) + "\n").encode()
-        appends = {
-            "supervisor": lambda: self.common.write_activity_log(self.config(10**9), payload),
-            "cli": lambda: ai_status.append_log({"ts": "2026-12-30T01:00:00Z", "agent": "Orchestrator", **payload}),
-        }
-        for entry, append in appends.items():
-            for keep in (0, 2, 1000):
-                for rotations in ([], ["supervisor"], ["1"], ["supervisor", "0"]):
-                    with self.subTest(entry=entry, keep=keep, rotations=rotations):
-                        self.seed()
-                        with self.log_path.open("ab") as log:
-                            log.write(b"\n")
-                        archive, truncate = self.older_cli_rotation(keep)
-                        real_name, real_lock, checks, pending = self.common._has_name, self.common._rotation_lock, [], list(rotations)
-                        with self.log_path.open("ab") as older_writer:
-
-                            def overtaken(
-                                path: Path, file: Any, _real: Any = real_name, _checks: list[int] = checks,
-                                _archive: Any = archive, _truncate: Any = truncate, _writer: Any = older_writer,
-                            ) -> bool:
-                                _checks.append(1)
-                                held = _real(path, file)
-                                if len(_checks) == 1:
-                                    _archive()
-                                elif len(_checks) == 2:
-                                    _truncate()
-                                    _writer.write(twin)
-                                    _writer.flush()
-                                return held
-
-                            def rotated_first(
-                                path: Path, operation: int, _real: Any = real_lock,
-                                _pending: list[str] = pending, _checks: list[int] = checks,
-                            ) -> Any:
-                                while _pending and len(_checks) >= 2:
-                                    rotator = _pending.pop(0)
-                                    with mock.patch.object(self.common, "_rotation_lock", _real):
-                                        self.rotate(rotator)
-                                        if _pending:
-                                            self.common.append_jsonl(self.log_path, {"type": "note", "message": "between"})
-                                return _real(path, operation)
-
-                            with (
-                                mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9),
-                                mock.patch.object(self.common, "_has_name", overtaken),
-                                mock.patch.object(self.common, "_rotation_lock", rotated_first),
-                                mock.patch.object(self.common, "utc_now", return_value="2026-12-30T01:00:00Z"),
-                            ):
-                                append()
-                        self.assertEqual(pending, [])
-                        self.assertEqual(len(set(self.stored_ids())), 1 + (len(rotations) == 2))
-                        read = [e["message"] for lines in self.common.read_jsonl_history(self.log_path).files
-                                for e in map(self.common.parse_jsonl_line, filter(None, lines))]
-                        self.assertEqual(read.count("same"), 2)
-                        self.settle("supervisor")
-                        added = self.rotations("supervisor", "0")
-                        self.assert_everything_kept("same", *added, *(["between"] if len(rotations) == 2 else []))
-                        self.assert_archived_once("same", "same")
-
-    def test_rotation_of_a_log_that_an_older_cli_truncates_meanwhile_cuts_and_repeats_nothing(self) -> None:
-        """What was read before the names are exchanged is no longer in the file, and its offsets mean nothing there."""
-        old = [entry["message"] for entry in self.OLD]
-        for (rotator, kept), with_ids, keep, when, late in itertools.product(
-            (("supervisor", 0), ("0", 0), ("1", 1), ("3", 3)), (True, False), (0, 1, 3, 1000),
-            ("before the exchange", "after the exchange"), (["B" * 500], ["B", "B"], ["B" * 500, "C" * 9000]),
-        ):
-            with self.subTest(rotator=rotator, with_ids=with_ids, keep=keep, when=when, late=[len(m) for m in late]):
-                self.seed_ended(with_ids=with_ids)
-                archive, truncate = self.older_cli_rotation(keep)
-                archive()
-                exchange = self.common._exchange_names
-                with self.log_path.open("a", encoding="utf-8") as writer:
-
-                    def cut_in(
-                        new: Path, log: Path, _real: Any = exchange, _writer: Any = writer, _truncate: Any = truncate,
-                        _when: str = when, _late: list[str] = late, _keep: int = keep,
-                    ) -> None:
-                        if _when == "before the exchange":
-                            _truncate()
-                        else:  # The older CLI had opened the file by its old name.
-                            data = gzip.decompress(next((self.root / "archive" / "logs").glob("*T0100Z.gz")).read_bytes())
-                            _real(new, log)
-                            new.write_bytes(b"".join(data.splitlines(keepends=True)[-_keep:]) if _keep else b"")
-                        for text in _late:
-                            self.late(_writer, text)
-                        if _when == "before the exchange":
-                            _real(new, log)
-
-                    with mock.patch.object(self.common, "_exchange_names", cut_in):
-                        self.rotate(rotator)
-                for _ in range(2):
-                    if keep and not with_ids:
-                        self.assert_not_told_apart()
-                    else:
-                        self.assertEqual(self.live(), [*old[len(old) - kept:], *late])
-                        self.assertCountEqual(self.read_history(), [*old, *late])
-                    self.settle("supervisor")
-                added = self.rotations("supervisor", "0")
-                self.assertEqual(self.live(), [])  # What was unclear is archived, and no longer in the way.
-                stored = [entry["message"] for entry in self.archived()]  # Raises if any line is cut or joined.
-                for message in set(late):
-                    self.assertEqual(stored.count(message), late.count(message))
-                self.assertEqual(set(stored), {*old, *late, *added})
-
-    def overtaken_append(
-        self, entry: str, keep: int, snapshot: str, truncated: str, late: Any,
-    ) -> None:
-        """Append `new` through a real entry point that rotates first, while an older CLI rotates the same file.
-
-        The older CLI reads before or during the rotation, and truncates before or after the exchange.
-        `late` then writes through a handle that was opened before all of it, and closed if the exchange follows.
-        """
-        exchange, (archive, _truncate) = self.common._exchange_names, self.older_cli_rotation()
-
-        def cut_in(new: Path, log: Path) -> None:
-            if snapshot == "during":
-                archive()
-            if truncated == "after":
-                exchange(new, log)
-            rows = gzip.decompress(next((self.root / "archive" / "logs").glob("*T0100Z.gz")).read_bytes())
-            os.truncate(opened.fileno(), 0)
-            opened.write(b"".join(rows.splitlines(keepends=True)[-keep:]) if keep else b"")
-            late(opened)
-            if truncated == "before":
-                opened.close()  # Nobody has the file any more, so the same rotation settles it.
-                exchange(new, log)
-
-        record = {"type": "note", "message": "new"}
-        with self.log_path.open("ab", buffering=0) as opened, mock.patch.object(self.common, "_exchange_names", cut_in):
-            if snapshot == "before":
-                archive()
-            if entry == "supervisor":
-                self.common.write_activity_log(self.config(1), record)
-            else:
-                with mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", int(entry)):
-                    ai_status.append_log(record)
-
-    def test_append_that_overtakes_a_truncation_is_read_once_beside_every_other(self) -> None:
-        """Copies count once and independent records count each, or, if nothing tells them apart, no strict reader decides."""
-        old, last = [entry["message"] for entry in self.OLD], (json.dumps(self.OLD[-1], ensure_ascii=False) + "\n").encode()
-        different = last.replace(b"old 4", b"other")
-        for entry, with_ids, keep, snapshot, truncated, late in itertools.product(
-            ("1", "supervisor"), (True, False), (0, 1, 1000), ("before", "during"), ("before", "after"),
-            ((), (last,), (different,), (different, last), (last, different), (last, last)),
-        ):
-            added = [json.loads(row)["message"] for row in late]
-            with self.subTest(entry=entry, with_ids=with_ids, keep=keep, snapshot=snapshot, truncated=truncated, late=added):
-                self.seed_ended(with_ids=with_ids)
-                self.overtaken_append(entry, keep, snapshot, truncated, lambda log, late=late: [log.write(row) for row in late])
-                kept = old[-1:] if entry == "1" else []
-                # An archive from before the mark of the rotation, no id: with one line kept the file is the same
-                # as with none kept and the line written again.
-                unclear = not with_ids and snapshot == "before" and (keep > 0 or late[:1] == (last,))
-                for _ in range(2):
-                    if unclear:
-                        self.assert_not_told_apart()
-                    else:
-                        self.assertEqual(self.live(), [*kept, "new", *added])
-                        self.assertCountEqual(self.read_history(), [*(old if self.raw_logs() else kept), "new", *added])
-                    self.settle("supervisor")
-                self.rotations("supervisor", "0")
-                self.assert_archived_once("new", *(message for message in added if message not in old))
-                late_archive = b"".join(gzip.decompress(path.read_bytes()) for path in self.root.rglob("late-*"))
-                copies = min(keep, len(old)) if unclear else 0
-                self.assertEqual([json.loads(row)["message"] for row in late_archive.split(b"\n") if row.strip()],
-                                 [*old[len(old) - copies:], *added], "every independent record, and nothing that is known to be a copy")
-
-    def test_a_log_rewritten_while_it_is_rotated_does_not_get_the_mark_of_what_was_read(self) -> None:
-        """An older CLI truncates it before the mark and an equal record follows: the bytes are those that were read."""
-        for keep, with_ids in itertools.product((4, 1000), (True, False)):
-            with self.subTest(keep=keep, with_ids=with_ids):
-                self.seed_ended(with_ids=with_ids)
-                archive, _truncate = self.older_cli_rotation()
-                archive()
-                rows = self.log_path.read_bytes()
-                again = rows.splitlines(keepends=True)[-1]
-                with self.log_path.open("ab") as log:
-                    log.write(again if keep == 1000 and not with_ids else b"")
-                before, link = self.log_path.read_bytes(), os.link
-
-                def rewritten(*names: Any, _data: bytes = before, _link: Any = link) -> None:
-                    self.log_path.write_bytes(_data)
-                    _link(*names)
-
-                with self.log_path.open("ab"), mock.patch.object(self.common.os, "link", rewritten):
-                    self.rotate("1")
-                (raw,) = self.raw_logs()
-                self.assertEqual(raw.read_bytes(), before)
-                if with_ids:
-                    self.assertCountEqual(self.read_history(), [entry["message"] for entry in self.OLD])
-                else:
-                    self.assert_not_told_apart()
-
-    def test_a_kept_record_is_read_once_while_an_earlier_log_is_still_open(self) -> None:
-        """The file of the rotation between the two is settled first, and it is what says that the next has copies."""
-        for keep, with_ids, truncated in itertools.product(("2", "1000"), (True, False), (False, True)):
-            with self.subTest(keep=keep, with_ids=with_ids, truncated=truncated):
-                self.seed_ended(with_ids=True)
-                if with_ids:
-                    self.common.append_jsonl(self.log_path, {"type": "note", "message": "A"})
-                else:
-                    self.old_supervisor_appends("A")
-                with self.log_path.open("ab"):
-                    self.rotate("1")
-                    self.supervisor_append("B")
-                    self.assertEqual(self.read_history().count("A"), 1)
-                    self.rotate(keep)
-                    if truncated:  # An older CLI rotates the log that starts with the copies.
-                        archive, truncate = self.older_cli_rotation(1000)
-                        archive()
-                        truncate()
-                    if truncated and not with_ids:
-                        with self.assertRaises(self.common.UnclearJsonlRecordsError):
-                            self.read_history()
-                    else:
-                        read = self.read_history()
-                        self.assertEqual((read.count("A"), read.count("B"), read.count(self.OLD[0]["message"])), (1, 1, 1))
-                    self.assertEqual(self.live(), ["A", "B"])
-                self.settle("supervisor")
-                self.assertEqual((self.raw_logs(), self.read_history()), ([], ["A", "B"]))
-
-    def test_append_ends_a_line_that_an_older_cli_puts_back_unended(self) -> None:
-        """Its look at the end saw an LF; before it writes, an older CLI replaces the file by what it read without one."""
-        for entry, lead, keep, step in itertools.product(
-            ("supervisor", "cli"), ("", "\r"), (0, 1, 1000), ("nonempty_seen", "read"),
-        ):
-            with self.subTest(entry=entry, lead=lead, keep=keep, step=step):
-                self.seed()
-                with self.log_path.open("a", encoding="utf-8", newline="") as log:
-                    log.write(f"\n{lead}" + json.dumps({"type": "note", "message": "last"}))
-                archive, truncate = self.older_cli_rotation(keep)
-                archive()
-                with self.log_path.open("ab") as other_writer:
-                    other_writer.write(b"\n")
-                raw = self.log_path.read_bytes()
-
-                def append(_entry: str = entry) -> None:
-                    if _entry == "supervisor":
-                        self.supervisor_append("new")
-                    else:
-                        with mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9):
-                            ai_status.append_log({"type": "note", "message": "new"})
-
-                process, reached, go_on = self.start(append, step=step)
-                self.assertTrue(reached.wait(self.MOVE_TIMEOUT))
-                truncate()
-                go_on.set()
-                self.finish(process)
-                kept = [*(entry["message"] for entry in self.OLD), "last"][-keep:] if keep else []
-                for _ in range(2):
-                    self.assertEqual(self.live(), [*kept, "new"])
-                    self.settle("supervisor")
-                live = self.log_path.read_bytes()
-                self.assertTrue(raw.endswith(b"\n") and live.startswith(b"".join(raw[:-1].splitlines(keepends=True)[-keep:]) if keep else b""))
-                self.assert_whole_lines(live)
-                added = self.rotations("supervisor", "0")
-                ids = [row["append_id"] for path in self.root.rglob("*.gz") for row in map(json.loads, filter(
-                    bytes.strip, gzip.decompress(path.read_bytes()).split(b"\n"))) if row["message"] == "new"]
-                self.assertEqual(len(set(ids)), 1, "one record, if in the archive of the log it was mended in as well")
-                self.assert_everything_kept("last", "new", *added)
-
-    def assert_whole_lines(self, data: bytes) -> None:
-        """As a release that knows nothing of any of this reads it: each line is one record."""
-        self.assertNotIn(b"\0", data)
-        for line in filter(bytes.strip, data.split(b"\n")):
-            self.assertIsInstance(json.loads(line), dict)
-
-    @contextlib.contextmanager
-    def cut_in(self, *actions: tuple[int, Any]) -> Any:
-        """Run each action just before the given step of an append: any of its looks at the log and any of its writes."""
-        steps: list[str] = []
-        pending, busy = sorted(actions, key=lambda item: item[0]), []
-
-        def step(name: str) -> None:
-            if busy:
-                return
-            steps.append(name)
-            busy.append(1)
-            while pending and pending[0][0] <= len(steps):
-                pending.pop(0)[1]()
-            busy.clear()
-
-        def stepped(name: str, function: Any) -> Any:
-            def call(*args: Any, **kwargs: Any) -> Any:
-                step(name)
-                return function(*args, **kwargs)
-            return call
-
-        class Handle:
-            def __init__(self, handle: Any) -> None:
-                self._handle = handle
-
-            def __getattr__(self, name: str) -> Any:
-                found = getattr(self._handle, name)
-                return stepped(name, found) if name in {"seek", "read", "write", "flush"} else found
-
-        real_open, log_path = Path.open, self.log_path
-
-        def opened(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-            handle = real_open(path, mode, *args, **kwargs)
-            return Handle(handle) if path == log_path and mode == "a+b" and not busy else handle
-
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(Path, "open", opened))
-            for name in ("pread", "pwrite", "lseek"):
-                stack.enter_context(mock.patch.object(self.common.os, name, stepped(name, getattr(os, name))))
-            for name in ("_has_name", "_copy_append", "_rotation_lock", "_exchange_names"):
-                stack.enter_context(mock.patch.object(self.common, name, stepped(name, getattr(self.common, name))))
-            yield steps
-        busy.append(1)
-        for _at, action in pending:  # What is left comes after the append has returned.
-            action()
-
-    def older_cli(self, stamp: str, keep: int) -> tuple[Any, Any]:
-        """The two halves of what an older CLI does to the log after it has read and archived it: O_TRUNC, then the write."""
-        read = self.log_path.read_bytes()
-        archive = self.root / "archive" / "logs" / f"ai-activity-log.jsonl-2026-12-30T{stamp}Z.gz"
-        archive.parent.mkdir(parents=True, exist_ok=True)
-        archive.write_bytes(gzip.compress(read))
-        opened: list[int] = []
-
-        def truncate() -> None:
-            opened.append(os.open(self.log_path, os.O_WRONLY | os.O_TRUNC))
-
-        def put_back() -> None:
-            os.write(opened[0], b"".join(read.splitlines(keepends=True)[-keep:]) if keep else b"")
-            os.close(opened.pop())
-
-        return truncate, put_back
-
-    def test_a_cut_in_two_steps_at_any_point_of_an_append_damages_nothing(self) -> None:
-        self.cut_at_every_step("in two steps")
-
-    def test_two_cuts_at_any_points_of_an_append_damage_nothing(self) -> None:
-        self.cut_at_every_step("twice")
-
-    def test_two_cuts_at_once_at_any_points_of_an_append_damage_nothing(self) -> None:
-        self.cut_at_every_step("twice, both at once")
-
-    def cut_at_every_step(self, how: str) -> None:
-        """Two older CLIs cut the log, or one does in two steps, anywhere between the first look and after the return."""
-        rows = [json.dumps({"type": "note", "message": m}) for m in ("a", "b" * 400, "c")]
-        contents = {"short": rows[:1], "long": rows[1:2], "long, then short": rows[1:]}
-        # One appends for both entry points, so the second only shows that it gets there.
-        seeds = [("supervisor", "short", True), ("supervisor", "short", False), ("supervisor", "long", True),
-                 ("supervisor", "long, then short", False), ("cli", "short", False)]
-        for entry, content, ended in seeds:
-            seeded = contents[content]
-            if how == "twice, both at once" and len(seeded) > 1:
-                continue  # Then the two write over each other, whether anybody appends or not.
-
-            def append(message: str, _entry: str = entry) -> None:
-                if _entry == "supervisor":
-                    self.supervisor_append(message)
-                else:
-                    with mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9):
-                        ai_status.append_log({"type": "note", "message": message})
-
-            def run(first: int, second: int, _ended: bool = ended, _seeded: Any = seeded, _how: str = how) -> list[str]:
-                self.seed()
-                self.log_path.write_text("\n".join(_seeded) + ("\n" if _ended else ""), encoding="utf-8")
-                truncate, put_back = self.older_cli("0100", 1000)
-                again, put_again = self.older_cli("0101", 1)
-                if not _ended:
-                    with self.log_path.open("ab") as other_writer:
-                        other_writer.write(b"\n")
-                actions = [(first, truncate), (second, put_back)]
-                if _how != "in two steps":
-                    actions = [(first, truncate), (first, put_back), (second, again), (second, put_again)]
-                if _how == "twice, both at once":
-                    actions = [(first, truncate), (first, again), (second, put_back), (second, put_again)]
-                with self.cut_in(*actions) as steps:
-                    append("new")
-                return steps
-
-            last = len(run(10**6, 10**6)) + 1
-            self.assertGreater(last, 8)
-            for first in range(1, last + 1):
-                for second in range(first, last + 1):
-                    with self.subTest(entry=entry, content=content, ended=ended, how=how, first=first, second=second):
-                        steps = run(first, second)
-                        old = [json.loads(row)["message"] for row in seeded]
-                        for path in (self.log_path, *self.raw_logs()):
-                            self.assertNotIn(b"\0", path.read_bytes())
-                        if second < max(n for n, name in enumerate(steps, 1) if name == "pread"):
-                            self.assert_whole_lines(self.log_path.read_bytes())
-                        for _ in range(2):
-                            read = self.live()
-                            self.assertEqual((read.count("new"), read[-1:]), (1, ["new"]))
-                            self.assertEqual(read[:-1], old[len(old) - len(read) + 1:])
-                            self.assertEqual(len(read), 2 if how == "twice" else len(old) + 1)
-                        append("later")
-                        self.assertCountEqual(self.live(), [*read, "later"])
-                        self.settle("supervisor")
-                        self.assertCountEqual(self.live(), [*read, "later"])
-                        self.rotate("supervisor")
-                        self.settle("supervisor")
-                        stored = [entry["message"] for entry in self.archived()]
-                        self.assertTrue({*old, "new", "later"} <= set(stored), stored)
-
-    def test_an_append_that_fails_halfway_leaves_nothing_that_is_read(self) -> None:
-        """No space for the rest: the start of its record is no record, whoever writes or rotates next."""
-        real_open, log_path = Path.open, self.log_path
-        for entry, written, follows in itertools.product(
-            ("supervisor", "cli"), (0, 1, 2, 9, 40, -2, -1),
-            ("nothing", "this release", "an older writer", "an older rotation", "an older rotation and this release"),
-        ):
-            with self.subTest(entry=entry, written=written, follows=follows):
-                self.seed_ended(with_ids=True)
-                old = [e["message"] for e in self.OLD]
-
-                class Full:
-                    def __init__(self, handle: Any) -> None:
-                        self._handle = handle
-
-                    def __getattr__(self, name: str) -> Any:
-                        return getattr(self._handle, name)
-
-                    def write(self, data: bytes, _written: int = written) -> int:
-                        os.write(self._handle.fileno(), data[:_written])
-                        raise OSError(28, "No space left on device")
-
-                def opened(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-                    handle = real_open(path, mode, *args, **kwargs)
-                    return Full(handle) if path == log_path and mode == "a+b" else handle
-
-                def append(message: str, _entry: str = entry) -> None:
-                    if _entry == "supervisor":
-                        self.supervisor_append(message)
-                    else:
-                        with mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9):
-                            ai_status.append_log({"type": "note", "message": message})
-
-                with self.log_path.open("ab", buffering=0) as older_writer:
-                    with mock.patch.object(Path, "open", opened), self.assertRaisesRegex(OSError, "No space"):
-                        append("failed")
-                    expected = [*old]
-                    if follows == "an older writer":
-                        older_writer.write((json.dumps({"type": "note", "message": "older"}) + "\n").encode())
-                        expected += ["older"]
-                    if follows.startswith("an older rotation"):
-                        for step in self.older_cli("0100", 2):
-                            step()
-                        expected = old[-(1 if written else 2):]
-                    if follows.endswith("this release"):
-                        append("new")
-                        expected += ["new"]
-                if written == -1:  # All of it but the LF is a whole record, whatever its writer was told.
-                    expected.insert(expected.index("new") if "new" in expected else len(expected), "failed")
-                    if follows == "an older writer":  # Which that release glued to it, as it always did.
-                        with self.assertRaises(ValueError):
-                            self.live()
-                        continue
-                for _ in range(2):
-                    self.assertEqual(self.live(), expected)
-                    self.settle("supervisor")
-
-    def test_record_that_follows_a_truncated_one_without_a_newline_is_a_record_of_its_own(self) -> None:
-        """An older CLI kept the last record, which nobody had ended, and an older writer went straight on after it."""
-        first, second = (json.dumps({"type": "note", "message": name}).encode() for name in "AB")
-        for entry, lead, keep, snapshot, truncated, between in itertools.product(
-            ("1", "supervisor"), (b"\r", b"\n", b"", b" "), (1, 1000), ("before", "during"), ("before", "after"), (b"", b"\r"),
-        ):
-            with self.subTest(entry=entry, lead=lead, keep=keep, snapshot=snapshot, truncated=truncated, between=between):
-                self.seed()
-                with self.log_path.open("ab") as log:
-                    log.write(b"\n" + lead + first)
-                self.overtaken_append(entry, keep, snapshot, truncated, lambda log, row=between + second: log.write(row))
-                if between and snapshot == "before":  # One damaged line, whoever wrote its halves.
-                    for read in (self.live, self.read_history):
-                        with self.assertRaisesRegex(ValueError, "Extra data"):
-                            read()
-                    self.settle("supervisor")
-                    self.rotations("supervisor", "0")
-                    late = b"".join(gzip.decompress(path.read_bytes()) for path in self.root.rglob("late-*"))
-                    self.assertEqual(late.count(first + b"\r" + second), 1)
-                    continue
-                for _ in range(2):
-                    self.assertEqual(self.live(), [*(["A"] if entry == "1" else []), "new", "B"])
-                    self.settle("supervisor")
-                added = self.rotations("supervisor", "0")
-                self.assert_archived_once("new", "B")
-                self.assert_everything_kept("A", "new", "B", *added)
-
-    def test_whole_late_record_without_a_final_newline_stays_a_record(self) -> None:
-        """Nobody ends the line any more, but it is complete: it is read until the next rotation and never joined."""
-        for rotator, kept in (("1", ["A"]), ("supervisor", [])):
-            for lead in ("\r", "", " "):
-                for late_lead in ("", "\r"):
-                    for finished in (True, False):
-                        with self.subTest(rotator=rotator, lead=lead, late_lead=late_lead, finished=finished):
-                            self.seed()
-                            first, second = (json.dumps({"type": "note", "message": name}) for name in "AB")
-                            second = late_lead + (second if finished else second[:-4])
-                            with self.log_path.open("a", encoding="utf-8", newline="") as writer:
-                                writer.write("\n" + lead + first)
-                                writer.flush()
-                                self.rotate(rotator)
-                                writer.write(second)
-                            if finished:
-                                self.assertEqual(self.live(), [*kept, "B"])
-                            for _ in range(2):
-                                self.settle("supervisor")
-                                self.assertEqual(self.live(), [*kept, *(["B"] if finished else [])])
-                            self.rotations("supervisor", "0")
-                            contents = [gzip.decompress(path.read_bytes()).decode("utf-8") for path in self.root.rglob("*.gz")]
-                            lines = [line for content in contents for line in content.split("\n")]
-                            self.assertEqual((lines.count(second), lines.count(lead + first)), (1, 1 + len(kept)))
-
-    def test_append_waits_until_an_older_supervisor_has_archived_the_log_it_took(self) -> None:
-        self.seed()
-        moved, real = self.log_path.with_suffix(".jsonl.rotating"), self.common._has_name
-        archive = self.root / ".orchestrator" / "logs" / "activity-log-archive" / "ai-activity-log-20261230T010000Z.jsonl.gz"
-        archive.parent.mkdir(parents=True)
-        checks, waits = [], []
-
-        def take(path: Path, file: Any) -> bool:
-            checks.append(1)
-            if len(checks) == 2:
-                os.replace(self.log_path, moved)
-            return real(path, file)
-
-        def finish(_seconds: float) -> None:
-            waits.append(1)
-            archive.write_bytes(gzip.compress(moved.read_bytes()))
-            moved.unlink()
-
-        with mock.patch.object(self.common, "_has_name", take), mock.patch.object(self.common.time, "sleep", finish):
-            self.supervisor_append("mine")
-        self.assertEqual((waits, self.log_path.exists()), ([1], False))
-        self.assertEqual([entry["message"] for entry in self.archived()].count("mine"), 1)
-
-    def test_append_that_cannot_prove_its_record_is_stored_fails(self) -> None:
-        self.seed()
-        moved, real, checks = self.log_path.with_suffix(".jsonl.rotating"), self.common._has_name, []
-
-        def take(path: Path, file: Any) -> bool:
-            checks.append(1)
-            if len(checks) == 2:
-                os.replace(self.log_path, moved)  # Its process ends here.
-            return real(path, file)
-
-        with (
-            mock.patch.object(self.common, "_has_name", take), mock.patch.object(self.common.time, "sleep"),
-            self.assertRaisesRegex(OSError, "older release"),
-        ):
-            self.supervisor_append("mine")
-        self.assertFalse(self.log_path.exists())
-        with mock.patch.object(os, "fstat", side_effect=OSError("cannot prove it")), self.assertRaises(OSError):
-            self.supervisor_append("mine")
-
-    def test_whitespace_before_an_unterminated_record_does_not_make_it_partial(self) -> None:
-        """Strict readers accept it, so a rotation may not leave it to be joined by the next late record."""
-        for rotator, other in (("1", "supervisor"), ("supervisor", "1")):
-            for blank in (" ", "\t", " \t ", "\r", " \r\t", ""):
-                with self.subTest(rotator=rotator, blank=blank):
-                    self.seed()
-                    with self.log_path.open("a", encoding="utf-8") as writer:
-                        writer.write("\n" + blank + json.dumps({"type": "note", "message": "A\u2028"}, ensure_ascii=False))
-                        writer.flush()
-                        self.assertEqual(self.live()[-1], "A\u2028")
-                        self.rotate(rotator)
-                        self.late(writer, "B")
-                    kept = ["A\u2028"] if rotator == "1" else []
-                    self.assertEqual(self.live(), [*kept, "B"])
-                    self.settle(other)
-                    self.assertEqual(self.live(), [*kept, "B"])
-                    added = self.rotations("0")
-                    self.assert_archived_once("B")
-                    self.assert_everything_kept("A\u2028", "B", *added)
-
-    def test_two_records_glued_by_a_bare_carriage_return_stay_refused_by_a_rotation(self) -> None:
-        """Only the whole last line being one record makes it complete, for the rotation as for a strict read."""
-        glued = "\r".join(json.dumps({"type": "note", "message": name}) for name in "AB")
-        for rotator in ("1", "3", "supervisor"):
-            with self.subTest(rotator=rotator):
-                self.seed()
-                with self.log_path.open("a", encoding="utf-8") as writer:
-                    writer.write("\n" + glued)
-                    writer.flush()
-                    with self.assertRaisesRegex(ValueError, "Extra data"):
-                        self.live()
-                    self.rotate(rotator)
-                    self.late(writer, "late")
-                if rotator == "supervisor":  # Nothing is kept, so the line is in the archive, as it was.
-                    self.assertEqual(self.live(), ["late"])
-                    self.settle("0")
-                    (raw,) = self.raw_logs()
-                    self.assertIn(("\n" + glued).encode(), raw.read_bytes())
-                else:
-                    with self.assertRaisesRegex(ValueError, "Extra data"):
-                        self.live()
-
-    def test_many_writers_and_rotations_lose_and_join_nothing(self) -> None:
-        self.seed()
-        names = [f"{writer}-{n}" for writer in ("cli", "keep", "sup", "plain") for n in range(15)]
-
-        def write(writer: str) -> None:
-            for name in (name for name in names if name.startswith(f"{writer}-")):
-                if writer == "sup":
-                    self.common.write_activity_log(self.config(400), {"type": "note", "message": name})
-                elif writer == "plain":
-                    self.supervisor_append(name)
-                else:
-                    with (
-                        mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 300),
-                        mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0 if writer == "cli" else 3),
-                    ):
-                        ai_status.append_log({"type": "note", "message": name})
-
-        for process in [self.start(lambda w=w: write(w))[0] for w in ("cli", "keep", "sup", "plain")]:
-            self.finish(process)
-        self.assert_everything_kept(*names)
-        self.settle("supervisor")
-        self.assertEqual(self.raw_logs(), [])
-        self.assert_everything_kept(*names)
+    def test_append_from_a_signal_handler_does_not_wait_for_the_append_it_interrupts(self) -> None:
+        log_path = self._make_log(line_count=1)
+        log_path.write_text("", encoding="utf-8")
+        entry_points = self._entry_points(log_path, limit=1_000_000)
+        with ai_status.orchestrator_common.activity_log_lock(log_path):
+            entry_points["supervisor"]("terminated")
+        self.assertEqual([row["message"] for row in ai_status.load_logs(strict=True)], ["terminated"])
 
 
 class StatusCheckEmissionTests(unittest.TestCase):

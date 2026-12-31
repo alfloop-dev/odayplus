@@ -28,10 +28,8 @@ from dispatch_policy import (
     ROLE_HELPER,
     ROLE_OWNER,
     ROLE_REVIEWER,
-    _agent_ids_named,
     dispatch_reason_role,
     normalized_status_set,
-    resolve_policy_actor_id,
     role_provider_block_reason,
 )
 from dispatch_policy import DEFAULT_FROZEN_CLOSEOUT_STATUSES, task_closeout_is_frozen, task_review_source_identity
@@ -2101,7 +2099,7 @@ def _dispatch_owner(config, task):
 def _failed_assignment(config, worker):
     task = worker_dispatch_task_snapshot(worker)
     schema = config.get("schema") or {}
-    task_id = str(worker.get("task_id") or task.get(schema.get("task_id_field", "id")) or "")
+    task_id = str(worker.get("task_id") or task.get(schema.get("task_id_field", "id")) or "").strip()
     actor = _dispatch_owner(config, task)
     request = worker.get("request_snapshot")
     if not actor and isinstance(request, dict) and request.get("reason") == "helper_claim_dispatch":
@@ -2150,7 +2148,7 @@ def _assignment_failures(state, task, agent_id, config):
     if not task:
         return
     config = config or {}
-    task_id = str(task.get((config.get("schema") or {}).get("task_id_field", "id")) or "")
+    task_id = str(task.get((config.get("schema") or {}).get("task_id_field", "id")) or "").strip()
     if not task_id:
         return
     actor = _dispatch_owner(config, task)
@@ -2191,14 +2189,14 @@ def clear_task_failure_streak(
         provider_id = bound_actor or normalize_agent_id(provider or "")
     else:
         provider_id = normalize_agent_id(provider or "")
-    task_id = str(task_id or "")
+    task_id = str(task_id or "").strip()
     if not task_id or not provider_id:
         return
     _task_failure_streak_bucket(state).pop(_failure_streak_key(task_id, provider_id), None)
 
 @_entrypoint
 def clear_task_failure_streaks_for_task(state: dict[str, Any], task_id: str | None) -> None:
-    task_id = str(task_id or "")
+    task_id = str(task_id or "").strip()
     if not task_id:
         return
     bucket = _task_failure_streak_bucket(state)
@@ -2208,7 +2206,7 @@ def clear_task_failure_streaks_for_task(state: dict[str, Any], task_id: str | No
 @_entrypoint
 def resolve_task_progress_head(task_id: str | None) -> str | None:
     """Resolve the task branch HEAD without making dispatch depend on git availability."""
-    task_id = str(task_id or "")
+    task_id = str(task_id or "").strip()
     if not task_id:
         return None
     try:
@@ -2222,7 +2220,7 @@ def resolve_task_progress_head(task_id: str | None) -> str | None:
 def task_progress_snapshot(task: dict[str, Any] | None) -> dict[str, Any]:
     """Return durable task progress state; metadata, notes and assignments are not meaningful progress."""
     task = task if isinstance(task, dict) else {}
-    task_id = str(task.get("id") or "")
+    task_id = str(task.get("id") or "").strip()
     head = (
         str(task.get("head") or "").strip() or None
         if "head" in task
@@ -2519,7 +2517,7 @@ def _task_has_active_non_worker_waiting_for(
         return False
     if allow_orchestrator and waiting_for == "Orchestrator":
         board = _board_snapshot_for_task_gates(config, task=task, status=status)
-        task_id = str(task.get("id") or "")
+        task_id = str(task.get("id") or "").strip()
         decision = task.get("review_churn_decision_event")
         decision_ref = runtime_ai_status._normalized_task_event_ref(task_id, decision)
         if isinstance(board, dict) and decision_ref is not None and isinstance(decision, dict) and decision.get("wait_origin") == "continuation_consume":
@@ -2571,30 +2569,6 @@ def _task_has_active_non_worker_waiting_for(
     return True
 
 
-def _card_has_no_branch_of_its_own(
-    config: dict[str, Any], task: dict[str, Any], *, status: dict[str, Any] | None = None,
-) -> bool:
-    """Whether nothing says which branch belongs to a card whose id has blanks around it.
-
-    Git has no such name, so what is derived from the id is the branch, and with it the
-    worktree and the candidate, of the card without the blanks. Such a card needs a branch
-    recorded on it that no other card uses; until somebody records one, nobody works on it
-    and no transition is made for it. With one it is a card like any other.
-    """
-    task_id = str(task.get("id") or "")
-    if task_id == task_id.strip():
-        return False
-    supervisor = _supervisor_module()
-    branch = supervisor.worker_task_branch(config, task_id, task)  # The one that its worktree would be made for.
-    if str(task.get("branch") or "").strip() != branch:
-        return True
-    board = _board_snapshot_for_task_gates(config, task=task, status=status)
-    others = board.get("tasks") if isinstance(board, dict) else None
-    return not isinstance(others, list) or any(
-        isinstance(other, dict) and other.get("id") != task_id
-        and supervisor.worker_task_branch(config, str(other.get("id") or ""), other) == branch for other in others)
-
-
 @_entrypoint
 def task_has_unresolved_decision_obligation(
     config: dict[str, Any],
@@ -2620,8 +2594,6 @@ def task_has_unresolved_decision_obligation(
     ):
         return True
     if task.get("human_continuation_approval") is not None:
-        return True
-    if _card_has_no_branch_of_its_own(config, task, status=status):
         return True
     if _task_has_active_non_worker_waiting_for(
         config,
@@ -2662,11 +2634,8 @@ def agent_can_take_task(
     name = str(agent_name or "").strip()
     if not name:
         return False
-    actor_id, actor_problem = resolve_policy_actor_id(config, name)
-    if actor_problem:
-        return False
-    normalized = actor_id or normalize_agent_id(name)
-    agent = (config.get("agents", {}) or {}).get(actor_id) if isinstance(config.get("agents"), dict) else None
+    normalized = normalize_agent_id(name)
+    agent = (config.get("agents", {}) or {}).get(normalized) if isinstance(config.get("agents"), dict) else None
     if isinstance(agent, dict) and agent_is_dispatch_slot(agent):
         return False
     # A task may contain historical/coordinator labels that are not worker
@@ -2705,20 +2674,10 @@ def agent_can_take_task(
     # own, as a helper or as a failover target, even when review-churn
     # handover automation is disabled. Naming it as owner again is a
     # decision, and that assignment is honoured.
-    owner_id, owner_problem = resolve_policy_actor_id(config, str(task.get("owner") or ""))
-    owner_match_keys = {normalize_agent_id(str(task.get("owner") or ""))}
-    if not owner_problem and owner_id:
-        owner_match_keys.add(owner_id)
-    failed_owner_keys: set[str] = set()
-    for item in _review_churn_failed_owners(task):
-        failed_owner_keys.add(normalize_agent_id(item))
-        item_id, item_problem = resolve_policy_actor_id(config, item)
-        if not item_problem and item_id:
-            failed_owner_keys.add(item_id)
     if (
         role != ROLE_REVIEWER
-        and (role == ROLE_HELPER or normalized not in owner_match_keys)
-        and normalized in failed_owner_keys
+        and (role == ROLE_HELPER or normalized != normalize_agent_id(str(task.get("owner") or "")))
+        and normalized in {normalize_agent_id(item) for item in _review_churn_failed_owners(task)}
     ):
         return False
     # Role/provider eligibility is asked here, once, for every lane that can
@@ -2734,7 +2693,7 @@ def agent_can_take_task(
     if (
         role != "reviewer"
         and is_capacity_sidecar(task)
-        and normalized not in owner_match_keys
+        and normalize_agent_id(name) != normalize_agent_id(str(task.get("owner") or ""))
     ):
         return False
     if task_is_sidecar(task):
@@ -3143,27 +3102,21 @@ def first_viable_agent(
     seen: set[str] = set()
     viable: list[str] = []
     excluded_pool_ids = {normalize_agent_id(pool) for pool in (exclude_pools or set()) if normalize_agent_id(pool)}
-    # An excluded name that several agents answer to excludes every one of them.
-    excluded_agent_ids = {
-        agent_id for name in exclude for agent_id in _agent_ids_named(config, name) or {normalize_agent_id(name)}
-    }
+    excluded_agent_ids = set(exclude) | {normalize_agent_id(ex) for ex in exclude if normalize_agent_id(ex)}
     for candidate in preferred:
         name = str(candidate or "").strip()
-        if not name or name in seen or name in exclude:
-            continue
-        agent_id, problem = resolve_policy_actor_id(config, name)
-        if problem or agent_id in excluded_agent_ids:
+        if not name or name in seen or name in exclude or normalize_agent_id(name) in excluded_agent_ids:
             continue
         seen.add(name)
         if is_human_gate_agent(name):
             continue
         if name in known:
             block_reason = agent_auto_dispatch_block_reason(
-                config, state, agent_id, provider_report=provider_report
+                config, state, name, provider_report=provider_report
             )
             if block_reason:
                 continue
-            if agent_account_pool_id(config, agent_id) in excluded_pool_ids:
+            if agent_account_pool_id(config, name) in excluded_pool_ids:
                 continue
             if task is not None and not agent_can_take_task(
                 config,
@@ -3371,10 +3324,7 @@ def persist_task_reassignment(
     task_updates: dict[str, Any] | None = None,
     event_reference: dict[str, Any] | None = None,
     status_snapshot: dict[str, Any] | None = None,
-    assignment_event_receipt: dict[str, Any] | None = None,
 ) -> bool:
-    if assignment_event_receipt is not None:
-        assignment_event_receipt.clear()
     if status_snapshot is not None:
         # Recovery was authorized against this exact board. Do not load a new
         # board and resolve blockers which appeared after that decision. The
@@ -3397,7 +3347,7 @@ def persist_task_reassignment(
     if (
         new_waiting_for
         and new_waiting_for != task.get("waiting_for")
-        and runtime_ai_status._is_non_worker_actor(task.get("waiting_for"))
+        and task.get("waiting_for") in runtime_ai_status.NON_WORKER_ACTORS
         and any(
             blocker.get("task_id") == task_id
             and blocker.get("status") == "open"
@@ -3436,7 +3386,7 @@ def persist_task_reassignment(
         for blocker in status.get("blockers", []) or []:
             if not isinstance(blocker, dict):
                 return False
-            if blocker.get("task_id") != task_id:
+            if str(blocker.get("task_id") or "").strip() != task_id:
                 continue
             if str(blocker.get("status") or "").strip().lower() == "resolved":
                 continue
@@ -3468,12 +3418,6 @@ def persist_task_reassignment(
         task["waiting_for"] = new_waiting_for
     task["last_update"] = timestamp
     task["assignment_note"] = message
-    # Committed with the roles, before any activity record of this change exists.
-    role_change = runtime_ai_status.record_assignment_event(
-        task, task_id=task_id, from_owner=old_owner, from_reviewer=old_reviewer, message=message, at=timestamp,
-    )
-    committed_event_copy = deepcopy(task["assignment_event"])
-    role_change_link = {"assignment_event": dict(role_change)} if role_change else {}
     if isinstance(task_updates, dict):
         task.update(task_updates)
     # Reassignment is coordination metadata, not resolution of an external
@@ -3487,7 +3431,7 @@ def persist_task_reassignment(
         for blocker in status.get("blockers", []) or []:
             if not isinstance(blocker, dict):
                 continue
-            if blocker.get("task_id") != task_id:
+            if str(blocker.get("task_id") or "").strip() != task_id:
                 continue
             if str(blocker.get("status") or "").strip().lower() == "resolved":
                 continue
@@ -3562,13 +3506,13 @@ def persist_task_reassignment(
             None,
         )
         if existing_handoff is not None:
-            existing_handoff.update(status="pending", message=message, **role_change_link)
+            existing_handoff["status"] = "pending"
+            existing_handoff["message"] = message
             existing_handoff.pop("resolved_at", None)
         else:
             handoffs.append(
                 {
                     **(event_reference or {}),
-                    **role_change_link,
                     "task_id": task_id,
                     "from": handoff_from or old_owner or old_reviewer or new_owner,
                     "to": handoff_to,
@@ -3579,11 +3523,8 @@ def persist_task_reassignment(
             )
 
     committed = commit_canonical_task_transition(config, status)
-    if committed:
-        if status_snapshot is not None:
-            status_transition.sync_status_snapshot_dict(config, status_snapshot, deepcopy(status))
-        if assignment_event_receipt is not None:
-            assignment_event_receipt["assignment_event"] = deepcopy(committed_event_copy)
+    if committed and status_snapshot is not None:
+        status_transition.sync_status_snapshot_dict(config, status_snapshot, deepcopy(status))
     return committed
 
 
@@ -3689,7 +3630,12 @@ def blocker_auto_recovery_authorized(
     waiting_for = str(blocker.get("waiting_for") or "").strip()
     if not waiting_for:
         return False
-    if runtime_ai_status._is_non_worker_actor(waiting_for):
+    canonical_wait = runtime_ai_status.canonical_agent_name(waiting_for)
+    if (
+        is_human_gate_agent(waiting_for)
+        or waiting_for in runtime_ai_status.NON_WORKER_ACTORS
+        or canonical_wait in runtime_ai_status.NON_WORKER_ACTORS
+    ):
         return False
     workers = (
         known_worker_names
@@ -3724,7 +3670,12 @@ def _blocker_is_active_obligation(
     waiting_for = str(blocker.get("waiting_for") or "").strip()
     if not waiting_for:
         return True
-    if runtime_ai_status._is_non_worker_actor(waiting_for):
+    canonical_wait = runtime_ai_status.canonical_agent_name(waiting_for)
+    if (
+        is_human_gate_agent(waiting_for)
+        or waiting_for in runtime_ai_status.NON_WORKER_ACTORS
+        or canonical_wait in runtime_ai_status.NON_WORKER_ACTORS
+    ):
         return True
     workers = (
         known_worker_names
@@ -3747,7 +3698,7 @@ def _task_active_board_obligations(
         return False, False
     schema = config.get("schema", {}) or {}
     task_id_field = str(schema.get("task_id_field") or "id")
-    task_id = str(task.get(task_id_field) or task.get("id") or "")
+    task_id = str(task.get(task_id_field) or task.get("id") or "").strip()
     if not task_id:
         return False, False
     board = _board_snapshot_for_task_gates(config, task=task, status=status)
@@ -3757,7 +3708,7 @@ def _task_active_board_obligations(
         return False, False
     known_worker_names = {item.casefold() for item in known_agent_display_names(config)}
     has_open_blocker = any(
-        blocker.get("task_id") == task_id
+        str(blocker.get("task_id") or "").strip() == task_id
         and not (
             ignore_orchestrator_event_ref is not None
             and not str(blocker.get("kind") or "").strip()
@@ -3781,8 +3732,8 @@ def _task_active_board_obligations(
         if ignore_designated_review_handoff_for
         else []
     )
-    has_pending_independent_handoff = any(
-        handoff.get("task_id") == task_id
+    has_pending_non_worker_handoff = any(
+        str(handoff.get("task_id") or "").strip() == task_id
         and handoff not in designated_review_handoffs
         and not runtime_ai_status._handoff_is_review_finalize_handoff(task, handoff)
         and str(handoff.get("status") or "").strip().lower()
@@ -3790,14 +3741,17 @@ def _task_active_board_obligations(
         and not (
             ignore_orchestrator_event_ref is not None
             and runtime_ai_status.canonical_agent_name(handoff.get("to")) == "Orchestrator"
-            and not runtime_ai_status.task_unresolved_human_or_independent_gate_reason(handoff)
             and runtime_ai_status._record_matches_task_event_ref(handoff, ignore_orchestrator_event_ref)
         )
-        and runtime_ai_status._handoff_needs_independent_decision(handoff)
+        and (
+            is_human_gate_agent(str(handoff.get("to") or ""))
+            or runtime_ai_status.canonical_agent_name(handoff.get("to"))
+            in runtime_ai_status.NON_WORKER_ACTORS
+        )
         for handoff in (board.get("handoffs") or [])
         if isinstance(handoff, dict)
     )
-    return has_open_blocker, has_pending_independent_handoff
+    return has_open_blocker, has_pending_non_worker_handoff
 
 
 def _nonnegative_int(value: Any) -> int:
@@ -3855,7 +3809,7 @@ def _undecided_task_event(
         return None
     review_or_finalize = _review_or_finalize_statuses(config)
     schema = config.get("schema", {}) or {}
-    task_id = str(task.get(str(schema.get("task_id_field") or "id")) or task.get("id") or "")
+    task_id = str(task.get(str(schema.get("task_id_field") or "id")) or task.get("id") or "").strip()
     if not task_id:
         return None
 
@@ -3959,7 +3913,7 @@ def reassign_tasks_after_review_churn(
             (
                 item
                 for item in (status.get(tasks_path, []) or [])
-                if isinstance(item, dict) and str(item.get(task_id_field) or "") == task_id
+                if isinstance(item, dict) and str(item.get(task_id_field) or "").strip() == task_id
             ),
             None,
         )
@@ -3983,7 +3937,7 @@ def reassign_tasks_after_review_churn(
 
     changed = False
     task_ids = dict.fromkeys(
-        str(item.get(task_id_field) or "") for item in _dict_entries(status.get(tasks_path))
+        str(item.get(task_id_field) or "").strip() for item in _dict_entries(status.get(tasks_path))
     )
     for task_id in task_ids:
         if not task_id or task_id in skipped:
