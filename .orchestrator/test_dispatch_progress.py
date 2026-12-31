@@ -1745,6 +1745,8 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
             disk = json.loads(self.state_path.read_text())
             disk["supervisor"]["last_loop_started_at"] = "2025-12-31T23:55:00Z"
+            # The loop before ended with the heartbeat it published; only the next one's start is delayed.
+            disk["supervisor"]["last_loop_finished_at"] = "2026-01-01T00:00:00Z"
             self.state_path.write_text(json.dumps(disk))
             clock = [200.0]
 
