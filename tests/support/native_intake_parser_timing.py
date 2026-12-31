@@ -26,6 +26,9 @@ idle/ClientRead), ambiguous or overlapping executes on the same PID (including
 unobserved Cursor.execute calls outside an observed operation), unconfirmed
 PIDs, cross-source or unconfirmed sources, missing, failed, partial-visibility
 and out-of-interval samples remain unknown.
+execute_start_ms is the last thing read before the original Cursor.execute, after
+the pending SQL was published and the lock released; time before it belongs to
+observer_ms, and a sample taken while the start was still unset stays unknown.
 If the sampler misses its stop deadline, sampler.stopped is false and EVERY wait
 in that test is unknown; SQL, stage and root-budget timing do not depend on the
 sampler and are kept. execute_end_ms is recorded immediately when the original
@@ -44,6 +47,10 @@ receipt has null times and counts as incomplete_sql_count. Query and
 sampler overhead are reported; this probe perturbs timing and is not an SLO gate.
 Use sampler=off at 0ms and an unloaded run to bound that perturbation.
 
+The first record holds the caller's --parser-timing-run-id (null when not given), so
+a launcher can tie its own exit receipt to this file. Each test record lists the
+observed connections with the PostgreSQL version the server reported on that
+connection; null means it could not be read, and is never filled in from elsewhere.
 The session record contains pytest's actual exit status and phase counts; retain
 JUnit and the launching process's exit receipt too (setup errors are not passes).
 No variant loader, product fallback, assertion/clock/timeout patch or retry exists.
@@ -98,6 +105,15 @@ def connection_source(connection):
     if not isinstance(dbname, str) or not dbname:
         return None
     return ((host, port), dbname)
+
+
+def connection_server_version(connection):
+    """What this connection's own server reported when it connected (no extra SQL), or None."""
+    try:
+        version = connection.info.server_version
+    except Exception:
+        return None  # closed or unreadable: unknown, never assumed
+    return version if isinstance(version, int) and not isinstance(version, bool) and version > 0 else None
 
 
 def sql_deadline_past_root(budget):
@@ -265,7 +281,11 @@ class TimingProbe:
         stage_id = self.stages.get()[-1] if self.stages.get() else None
         with self.lock:
             # Retain the object until finalization so object IDs cannot be reused.
-            alias = self.connections.setdefault(connection, len(self.connections) + 1)
+            seen = self.connections.get(connection)
+            if seen is None:
+                seen = self.connections[connection] = {"connection": len(self.connections) + 1,
+                    "server_version_num": connection_server_version(connection)}
+            alias = seen["connection"]
             query_id = len(operation["queries"]) + 1
             pending_key = next(self._pending_ids)
             query = {"id": query_id, "connection": alias, "stage": stage_id,
@@ -287,16 +307,15 @@ class TimingProbe:
         backend = (raw_backend if isinstance(raw_backend, int)
             and not isinstance(raw_backend, bool) and raw_backend > 0 else None)
         source = connection_source(connection) if backend is not None else None
-        # Publish only the actual execute interval, after the injected delay.
         with self.lock:
-            exec_start = self.now()
             query["_backend_pid"] = backend
             query["_source"] = source
-            query["execute_start_ms"] = exec_start
             self.pending[pending_key] = (source, backend, query)
         execute_end = None
         caught = None
         try:
+            # Everything above is observer time. Nothing may come between these two lines.
+            query["execute_start_ms"] = self.now()
             result = perform(cursor, statement, *args, **kwargs)
             execute_end = self.now()
             return result
@@ -307,15 +326,18 @@ class TimingProbe:
         finally:
             if execute_end is None:
                 execute_end = self.now()
+            called = query["execute_start_ms"] is not None
             with self.lock:
-                query["execute_end_ms"] = execute_end
+                if called:
+                    query["execute_end_ms"] = execute_end
                 self.pending.pop(pending_key, None)
             if caught is not None:
                 query["error"] = error_category(caught)
-            query["execute_ms"] = execute_end - query["execute_start_ms"]
-            ended = self.now()
-            query["observer_ms"] = max(0, ended - started - query["injected_ms"] - query["execute_ms"])
-            query["end_ms"] = ended  # last: marks a complete query for receipt()
+            if called:  # interrupted before the original call: incomplete, not a zero-length execute
+                query["execute_ms"] = execute_end - query["execute_start_ms"]
+                ended = self.now()
+                query["observer_ms"] = max(0, ended - started - query["injected_ms"] - query["execute_ms"])
+                query["end_ms"] = ended  # last: marks a complete query for receipt()
 
     def record_sampler_error(self, category):
         """Caller holds lock."""
@@ -328,6 +350,8 @@ class TimingProbe:
             observed_pending = [(source, pid, q) for source, pid, q in pending if q is not None]
             if not observed_pending or self.sealed:
                 return
+            # Published but not yet called: this sample cannot describe that SQL.
+            not_called = {id(q) for _, _, q in observed_pending if q["execute_start_ms"] is None}
             self.monitor["attempts"] += 1
         start = self.now()
         categories, failure = {}, None
@@ -379,7 +403,7 @@ class TimingProbe:
             self.monitor["query_ms"] += end - start
             for source, pid, query in observed_pending:
                 category = "unknown"
-                if (failure is None and not has_unconfirmed_pid and sampler_cluster is not None
+                if (failure is None and id(query) not in not_called and not has_unconfirmed_pid and sampler_cluster is not None
                         and source is not None and source[0] == sampler_cluster
                         and potential_pid_counts[pid] == 1 and pid in categories
                         and categories[pid][0] == source[1]):
@@ -554,6 +578,7 @@ class TimingProbe:
         with self.lock:
             sampler = {**self.monitor, "errors": list(self.monitor["errors"])}
             unobserved = [dict(item) for item in self.unobserved_intervals]
+            connections = [dict(item) for item in self.connections.values()]
             operations = [{**operation, "stages": [dict(s) for s in operation["stages"]],
                 "queries": [{**q, "_samples": list(q["_samples"])} for q in operation["queries"]]}
                 for operation in self.operations]
@@ -606,12 +631,13 @@ class TimingProbe:
                 target["deadline_sql_count"] = sum(q["category"] == "deadline" for q in queries)
                 for field in ("injected_ms", "execute_ms", "observer_ms"):
                     target[field] = sum(q[field] for q in queries)
-        return {"operations": operations, "sampler": sampler}
+        return {"connections": connections, "operations": operations, "sampler": sampler}
 
 
 def pytest_addoption(parser):
     group = parser.getgroup("parser timing (explicit engineering probe)")
     group.addoption("--parser-timing-output", help="New JSONL receipt file (never overwritten)")
+    group.addoption("--parser-timing-run-id", help="One-time 32-digit hex ID of this launch, copied into the receipt")
     group.addoption("--parser-timing-delay-ms", type=float, default=0)
     group.addoption("--parser-timing-sample-ms", type=float, default=10)
     group.addoption("--parser-timing-sampler", choices=("live", "off", "fail"), default="live")
@@ -626,17 +652,21 @@ def pytest_configure(config):
         raise pytest.UsageError("Parser timing requires delay 0..100ms and sampling 1..1000ms")
     if getattr(config.option, "numprocesses", 0) or hasattr(config, "workerinput"):
         raise pytest.UsageError("Parser timing requires serial pytest, not xdist")
-    plugin = TimingPlugin(Path(output), delay, sample, config.getoption("parser_timing_sampler"))
+    run_id = config.getoption("parser_timing_run_id")
+    if run_id is not None and not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise pytest.UsageError("Parser timing run ID must be 32 lowercase hex digits")
+    plugin = TimingPlugin(Path(output), delay, sample, config.getoption("parser_timing_sampler"), run_id)
     config.pluginmanager.register(plugin, "parser-timing-receipts")
     config.add_cleanup(plugin.close)
 
 
 class TimingPlugin:
-    def __init__(self, output, delay, sample, sampler):
+    def __init__(self, output, delay, sample, sampler, run_id=None):
         self.stream = output.open("x", encoding="utf-8")
         self.settings = {"delay_ms": delay, "sample_ms": sample, "sampler": sampler}
         self.probe = None
         self.counts = Counter()
+        self.emit({"type": "run", "run_id": run_id})  # first, so an interrupted run is still identified
 
     def emit(self, record):
         self.stream.write(json.dumps(record, allow_nan=False) + "\n")

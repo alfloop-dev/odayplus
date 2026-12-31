@@ -14,9 +14,15 @@ its own verified source and writes only allow-listed fields. Test exits,
 measurement completeness and control results are reported separately; exit 0
 needs complete measurements, established controls and a clean audit, NOT passing
 product tests. The tool's own group is the exception: it must pass as the whole
-collected file, with the 6ms PostgreSQL control. Baseline and candidate compare
-only when both receipts record the same PostgreSQL version themselves. Raw
-pytest/JUnit output is never written.
+collected file, with the 6ms PostgreSQL control. Raw pytest/JUnit output is never
+written.
+
+Each group gets a one-time run ID. The probe writes it, and the PostgreSQL version
+its observed connections reported, into the group's JSONL; the exit receipt then
+records the same ID, that file's SHA256 and that version beside the exit code.
+Baseline and candidate compare only when both groups prove this. Anything missing,
+mixed or mismatched makes the pair unknown. The preflight version only decides
+whether to start. Older receipts stay readable one group at a time.
 """
 from __future__ import annotations
 
@@ -30,6 +36,7 @@ import json
 import math
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -361,6 +368,7 @@ def test_pg16_wait_controls(intake_blank_db, monkeypatch, mode):
         probe.close()
     receipt = probe.receipt()
     assert receipt["sampler"]["stopped"]
+    assert receipt["connections"] == [{"connection": 1, "server_version_num": version}]
     observed = receipt["operations"][0]["queries"][0]
     if mode == "sampling_failure":
         assert observed["wait"]["status"] == "unknown"
@@ -803,6 +811,7 @@ def test_setup_error(broken):
     text = output.read_text()
     assert "secret" not in text
     records = [json.loads(line) for line in text.splitlines()]
+    assert records[0] == {"type": "run", "run_id": None}  # no ID was given, so none is claimed
     assert records[-1]["exitstatus"] == 1
     assert records[-1]["phase_counts"] == {"setup:passed": 2, "call:passed": 1, "teardown:passed": 3,
         "call:failed": 1, "setup:failed": 1}
@@ -1432,6 +1441,107 @@ def test_clock_boundary_consistency_across_lock_acquisition(monkeypatch):
     assert op_receipt["end_ms"] + op_receipt["root_remaining_end_ms"] == pytest.approx(750.0)
 
 
+@pytest.mark.parametrize("gap_ms", [0, 50])
+def test_delay_between_publishing_and_the_original_call_is_not_execute_time(monkeypatch, gap_ms):
+    """The host may stop the probe after it publishes the pending SQL and before the original call."""
+    clock = [0.0]
+    monkeypatch.setattr("tests.support.native_intake_parser_timing.time.monotonic", lambda: clock[0])
+    probe = TimingProbe(sampler="live")
+    probe.phase = "call"
+    connection = make_connection(backend_pid=55)
+    gaps = []
+
+    class Sampler:
+        info = make_info(dbname="postgres", backend_pid=999)
+
+        def execute(self, statement, parameters):
+            return SimpleNamespace(fetchall=lambda: [(55, "app_db", "active", "Lock")])
+
+    class GapAfterPublishing:
+        """Releasing the lock which published the pending SQL is where the delay happens."""
+
+        def __init__(self, real):
+            self.real = real
+
+        def __enter__(self):
+            return self.real.__enter__()
+
+        def __exit__(self, *error):
+            self.real.__exit__(*error)
+            if probe.pending and not gaps:
+                gaps.append(clock[0])
+                probe.sample(Sampler())
+                clock[0] += gap_ms / 1000
+
+    probe.lock = GapAfterPublishing(probe.lock)
+
+    def perform(*args, **kwargs):
+        clock[0] += .006
+        return "result"
+
+    with probe.observe("parser_admit"):
+        assert probe.execute(perform, SimpleNamespace(connection=connection), "SELECT 1") == "result"
+    probe.close()
+    receipt = probe.receipt()
+    assert gaps == [0.0] and receipt["sampler"]["attempts"] == 1
+    observed = receipt["operations"][0]["queries"][0]
+    assert observed["execute_ms"] == pytest.approx(6)
+    assert observed["execute_start_ms"] == pytest.approx(gap_ms)
+    assert observed["observer_ms"] == pytest.approx(gap_ms)
+    # With no clock movement the sample touches the interval, but its start was not known yet.
+    assert observed["wait"]["status"] == "unknown"
+    assert observed["wait"]["known_samples"] == 0 and observed["wait"]["categories"] == {}
+
+
+def test_interruption_before_the_original_call_leaves_no_execute_time(monkeypatch):
+    probe = TimingProbe(sampler="off")
+    connection = make_connection()
+    now, performed, interrupted = probe.now, [], []
+
+    def interrupted_now():
+        if probe.pending and not interrupted:
+            interrupted.append(True)
+            pytest.fail("secret-interruption")
+        return now()
+    monkeypatch.setattr(probe, "now", interrupted_now)
+    with pytest.raises(pytest.fail.Exception), probe.observe("parser_admit"):
+        probe.execute(lambda *a: performed.append(a), SimpleNamespace(connection=connection), "SELECT 1")
+    monkeypatch.undo()
+    probe.close()
+    operation = probe.receipt()["operations"][0]
+    assert performed == [] and not probe.pending
+    assert (operation["sql_count"], operation["incomplete_sql_count"]) == (0, 1)
+    assert operation["queries"][0]["execute_start_ms"] is operation["queries"][0]["execute_ms"] is None
+
+
+def test_server_version_is_read_from_each_observed_connection_and_never_guessed():
+    class Closed:
+        backend_pid = 3
+
+        @property
+        def server_version(self):
+            raise RuntimeError("secret-closed")
+
+    def connection(info):
+        return type("Connection", (), {"info": info})()
+
+    first, second = (connection(SimpleNamespace(backend_pid=n, server_version=v)) for n, v in ((1, 160009), (2, 160015)))
+    unread = [connection(info) for info in (Closed(), SimpleNamespace(backend_pid=4),
+        SimpleNamespace(backend_pid=5, server_version=0), SimpleNamespace(backend_pid=6, server_version=True))]
+    probe = TimingProbe(sampler="off")
+    probe.execute(lambda *a: None, SimpleNamespace(connection=second), "SELECT 1")  # outside any operation
+    with probe.observe("parser_admit"):
+        for item in (first, second, first, *unread):
+            probe.execute(lambda *a: None, SimpleNamespace(connection=item), "SELECT 1")
+    probe.close()
+    receipt = probe.receipt()
+    assert receipt["connections"] == [{"connection": 1, "server_version_num": 160009},
+        {"connection": 2, "server_version_num": 160015},
+        *({"connection": n, "server_version_num": None} for n in (3, 4, 5, 6))]
+    assert [q["connection"] for q in receipt["operations"][0]["queries"]] == [1, 2, 1, 3, 4, 5, 6]
+    assert "secret" not in json.dumps(receipt)
+
+
 BASELINE_SHA = "b0c385360760ced4fee41853db00d540374107c0"
 CANDIDATE_SHA = "855efe4e384fbf9ce32951b5607ca2074353fb89"
 PROBE_PATH = "tests/support/native_intake_parser_timing.py"
@@ -1644,6 +1754,7 @@ def test_baseline_key_after_enqueue_deadline_expiry_persisted_unchanged(
 DEADLINE_SQLSTATES = frozenset({"55P03", "57014"})
 _SHA_PATTERN = re.compile(r"[0-9a-f]{7,64}")
 _REF_PATTERN = re.compile(r"[0-9a-f]{64}")
+_RUN_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
 _STAGE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}\.[A-Za-z_][A-Za-z0-9_]{0,79}")
 _SQLSTATE = re.compile(r"[0-9A-Z]{5}")
@@ -1716,9 +1827,11 @@ _PHASE_COUNTS = _mapping(
     lambda k: k in {f"{p}:{o}" for p in ("setup", "call", "teardown") for o in ("passed", "failed", "skipped")},
     _count)
 RECEIPT_SCHEMAS = {
+    "run": {"type": _one_of("run"), "run_id": _optional(_text(_RUN_ID_PATTERN))},
     "test": {"type": _one_of("test"), "node_ref": _ref,
         "settings": {"delay_ms": _is_finite_number, "sample_ms": _is_finite_number,
             "sampler": _one_of("live", "off", "fail")},
+        "connections?": [{"connection": _count, "server_version_num": _optional(_count)}],
         "operations": [_OPERATION],
         "sampler": {"mode": _one_of("live", "off", "fail"), "attempts": _count, "query_ms": _is_finite_number,
             "errors": [_ERROR], "stopped": _is_bool}},
@@ -1742,7 +1855,8 @@ _OUTCOMES = ("passed", "failure", "setup_error", "skipped")
 _VARIANT_TREES = {"tree_submission": _sha, "tree_baseline": _sha, "tree_candidate": _sha}
 META_SCHEMA = {"head": _sha, "baseline_sha": _sha, "candidate_sha": _sha, **_VARIANT_TREES,
     "probe_sha256": _ref, "tooling_test_sha256": _ref, "rollback_harness_sha256": _ref,
-    "sample_ms": _is_finite_number, "pg_server_version_num": _count,
+    "sample_ms": _is_finite_number, "preflight_pg_server_version_num?": _count,
+    "pg_server_version_num?": _count,  # the preflight value under its name in older receipts
     "run_scope?": _one_of("full", "partial"), "selected_labels?": [_one_of(*SUMMARY_ORDER)]}
 EXIT_SCHEMA = {
     "label": _one_of(*SUMMARY_ORDER), "head": _sha, "source": _sha, "source_tree": _sha,
@@ -1759,7 +1873,8 @@ EXIT_SCHEMA = {
         "error_phase?": _one_of("setup", "teardown", "unknown"), "error_class?": _identifier,
         "skip_category?": _one_of("database_unreachable", "other"), "properties": PROPERTY_SCHEMA}]),
     "collected_cases?": _optional([{"classname": _text(_CLASSNAME), "name": _text(_TEST_NAME)}]),
-    "pg_server_version_num?": _count,
+    "run_id?": _text(_RUN_ID_PATTERN), "receipt_sha256?": _optional(_ref),
+    "pg_server_version_num?": _optional(_count),
     "receipt_rejected_fields": [_text(re.compile(r"[A-Za-z0-9_.<>\[\]]{1,120}"))],
 }
 ABORT_SCHEMA = {"label": _one_of(*SUMMARY_ORDER), "max_cpu_psi": _maybe_number, "wait_quiet_seconds": _is_finite_number,
@@ -1820,6 +1935,21 @@ def _project_receipt_row(row: object, rejected: list[str]) -> dict | None:
         rejected.append("<record>")
         return None
     return _project(row, schema, rejected, kind)
+
+
+def _receipt_pg_versions(rows: list[dict]) -> list[int | None]:
+    """Distinct versions reported by the connections which ran observed SQL; None is an unread one."""
+    versions = set()
+    for row in rows:
+        if row["type"] == "test":
+            reported = {c["connection"]: c["server_version_num"] for c in row.get("connections") or []}
+            used = {query["connection"] for op in row["operations"] for query in op["queries"]}
+            versions |= {reported.get(connection) for connection in used | set(reported)}
+    return sorted(versions, key=lambda version: (version is None, version))
+
+
+def _single_pg_version(versions: list[int | None]) -> int | None:
+    return versions[0] if len(versions) == 1 else None
 
 
 def _write_json(path: Path, value: object, schema: object) -> None:
@@ -2318,7 +2448,7 @@ def _validate_run_meta(meta: dict, rejected: list[str]) -> list[str]:
         errors.append("meta_candidate_sha_mismatch")
     if meta.get("sample_ms") != MATRIX_SAMPLE_MS:
         errors.append("meta_sample_ms_mismatch")
-    version = meta.get("pg_server_version_num")
+    version = meta.get("preflight_pg_server_version_num", meta.get("pg_server_version_num"))
     if not _is_strict_int(version) or not 160000 <= version < 170000:
         errors.append("meta_invalid_pg_version")
     return errors
@@ -2354,11 +2484,6 @@ def _check_identity(raw: dict, spec: dict, meta: dict, reasons: list[str]) -> bo
     source = {"baseline": BASELINE_SHA, "candidate": CANDIDATE_SHA}.get(variant, meta.get("head"))
     plugin = spec["expects_plugin_receipt"]
     rollback_sha = meta.get("rollback_harness_sha256") if spec["label"] == "baseline-4ms-rollback" else None
-    group_pg = raw.get("pg_server_version_num")
-    meta_pg = meta.get("pg_server_version_num")
-    pg_ok = group_pg is None or (
-        _is_strict_int(group_pg) and 160000 <= group_pg < 170000 and group_pg == meta_pg
-    )
     checks = {
         f"label_mismatch:{raw.get('label')}!={spec['label']}": raw.get("label") == spec["label"],
         "source_mismatch": raw.get("source") == source,
@@ -2373,12 +2498,31 @@ def _check_identity(raw: dict, spec: dict, meta: dict, reasons: list[str]) -> bo
         "sample_ms_mismatch": raw.get("sample_ms") == (MATRIX_SAMPLE_MS if plugin else None),
         "sampler_mismatch": raw.get("sampler") == spec["sampler"],
         "node_refs_mismatch": raw.get("node_refs") == _expected_node_refs_for_spec(spec),
-        "pg_version_mismatch": pg_ok,
     }
     failed = [reason for reason, holds in checks.items() if not holds]
     for reason in failed:
         _add_unique_reason(reasons, reason)
     return bool(failed)
+
+
+def _check_run_binding(raw: dict, rows: list[dict], receipt_sha256: str | None,
+        versions: list[int | None]) -> tuple[list[str], list[str]]:
+    """(missing, mismatched) evidence that timing file, PostgreSQL version and exit code are one execution's."""
+    runs = [row for row in rows if row["type"] == "run"]
+    run_id = runs[0]["run_id"] if len(runs) == 1 and rows[0] is runs[0] else None
+    missing = [f"exit_{field}_missing" for field in ("run_id", "receipt_sha256") if raw.get(field) is None]
+    if "pg_server_version_num" not in raw:
+        missing.append("exit_pg_version_missing")
+    if run_id is None:
+        missing.append("receipt_run_id_missing")
+    mismatched = []
+    if run_id is not None and raw.get("run_id") is not None and raw["run_id"] != run_id:
+        mismatched.append("run_id_mismatch")
+    if raw.get("receipt_sha256") is not None and raw["receipt_sha256"] != receipt_sha256:
+        mismatched.append("receipt_sha256_mismatch")
+    if not missing and raw["pg_server_version_num"] != _single_pg_version(versions):
+        mismatched.append("exit_pg_version_mismatch")
+    return missing, mismatched
 
 
 def _check_tooling(raw: dict, actual: Counter, valid: list[dict], reasons: list[str]) -> None:
@@ -2614,7 +2758,10 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
     receipt_path = output_dir / f"{label}.jsonl"
     receipt_present = receipt_path.exists()
     refs = _expected_node_refs_for_spec(spec)
+    receipt_sha256 = _file_sha256(receipt_path) if receipt_present else None
     session, records, calls = None, {}, {}
+    versions: list[int | None] = []
+    unproven = ["probe_not_loaded"] if not plugin else ["missing_probe_receipt"]
     if plugin and not receipt_present:
         _add_unique_reason(reasons, "missing_probe_receipt")
     elif not plugin and receipt_present:
@@ -2631,6 +2778,12 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
             _add_unique_reason(reasons, f"receipt_schema:{item}")
         # A partly rejected receipt cannot prove a measurement.
         rows = [] if dropped else rows
+        versions = _receipt_pg_versions(rows)
+        missing, mismatched = _check_run_binding(raw, rows, receipt_sha256, versions)
+        # Older receipts lack the fields and stay readable; a contradiction is not one measurement.
+        for reason in mismatched:
+            _add_unique_reason(reasons, reason)
+        unproven = [*missing, *mismatched, *(["identity_mismatch"] if identity_mismatch else [])]
         sessions = [r for r in rows if r["type"] == "session"]
         if not sessions:
             _add_unique_reason(reasons, "missing_session_record")
@@ -2689,6 +2842,11 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
         kind = "partial_calls" if effective < expected_calls else "excess_calls"
         _add_unique_reason(reasons, f"{kind}:{effective}/{expected_calls}")
 
+    # Known only when one execution's own connections all reported the same version.
+    pg_version = None if unproven else _single_pg_version(versions)
+    if pg_version is not None and not 160000 <= pg_version < 170000:
+        _add_unique_reason(reasons, "pg_version_not_16")
+
     nodes, operations = [], []
     for nodeid in spec["expected_nodes"] or ():
         ref = _node_ref(nodeid)
@@ -2706,8 +2864,11 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
         "declared_label": label,
         "actual_label": raw.get("label"),
         "identity_mismatch": identity_mismatch,
-        # Only this receipt's own version; the directory's run-meta may describe another batch.
-        "pg_server_version_num": raw.get("pg_server_version_num"),
+        "run_id": raw.get("run_id"),
+        "run_binding": {"expected": plugin, "proven": not unproven, "reasons": unproven},
+        "pg_server_version_num": pg_version,
+        "receipt_pg_server_versions": versions,
+        "exit_pg_server_version_num": raw.get("pg_server_version_num"),  # as written, not evidence by itself
         **{key: raw.get(key) for key in carried},
         "test_exit": {
             "exit_code": exit_code,
@@ -2717,7 +2878,7 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
             "setup_error": counts["setup_error"],
             "skipped": counts["skipped"],
         },
-        "receipt_sha256": _file_sha256(receipt_path) if receipt_present else None,
+        "receipt_sha256": receipt_sha256,
         "session": session,
         "nodes": nodes,
         "operations": operations,
@@ -2749,6 +2910,8 @@ def summarize_matrix_run(
     rejected: list[str] = []
     meta = _project(_load_json(output_dir / "run-meta.json"), META_SCHEMA, rejected) or {}
     meta_errors = _validate_run_meta(meta, rejected)
+    legacy_preflight = meta.pop("pg_server_version_num", None)
+    meta.setdefault("preflight_pg_server_version_num", legacy_preflight)
     run_scope, selected_labels = _selected_scope(meta, expected_labels)
     audit = dict.fromkeys(("budget_violations", "sql_deadline_violations", "boundary_violations",
         "rollback_violations", "sampler_stop_failures"), 0)
@@ -2774,7 +2937,7 @@ def summarize_matrix_run(
         b_pg = b_run["pg_server_version_num"] if b_run is not None else None
         c_pg = c_run["pg_server_version_num"] if c_run is not None else None
         both_present = b_run is not None and c_run is not None
-        # None is unknown: a version either receipt lacks is never supplied from elsewhere.
+        # None is unknown: a version either group cannot prove is never supplied from elsewhere.
         matched = None if b_pg is None or c_pg is None else b_pg == c_pg and 160000 <= b_pg < 170000
         if both_present and matched is None:
             paired_pg_version_unknown_delays.append(f"{delay}ms")
@@ -2792,8 +2955,13 @@ def summarize_matrix_run(
             "candidate_pg_server_version_num": c_pg,
             "both_present": both_present,
             "pg_version_matched": matched,
+            "unknown_reasons": {r["label"]: r["run_binding"]["reasons"] or [
+                "no_connection_version" if len(r["receipt_pg_server_versions"]) < 2 else "mixed_connection_versions"]
+                for r in (b_run, c_run) if r is not None and r["pg_server_version_num"] is None},
         })
-    pg_version_unknown_labels = [r["label"] for r in runs if r["pg_server_version_num"] is None]
+    # Groups without the probe have no observed connection, so they cannot report a version.
+    pg_version_unknown_labels = [r["label"] for r in runs
+        if r["run_binding"]["expected"] and r["pg_server_version_num"] is None]
     controls = [{"label": r["label"], "node": n["node"], **n["control"]} for r in runs for n in r["nodes"] if n["control"]]
     measurement_complete = not missing_labels and all(r["sampling"]["complete"] for r in runs)
     controls_established = not missing_labels and all(c["established"] for c in controls)
@@ -2827,6 +2995,9 @@ def summarize_matrix_run(
             "paired_pg_version_mismatch_delays": paired_pg_version_mismatch_delays,
             "paired_pg_version_unknown_delays": paired_pg_version_unknown_delays,
             "pg_version_unknown_labels": pg_version_unknown_labels,
+            "run_binding_unproven_labels": [r["label"] for r in runs
+                if r["run_binding"]["expected"] and not r["run_binding"]["proven"]],
+            "probe_not_loaded_labels": [r["label"] for r in runs if not r["run_binding"]["expected"]],
             "all_setup_error_labels": labels_with("all_setup_errors"),
             "partial_call_labels": labels_with("partial_calls:"),
         },
@@ -2917,6 +3088,7 @@ def _run_matrix_group(spec: dict, prepared: dict, out: Path, args: argparse.Name
     if rollback:
         nodes = [str(archive_root / BASELINE_4MS_ROLLBACK_NODE)]
         cmd += ["-c", str(root / "pyproject.toml"), f"--rootdir={archive_root}"]
+    run_id = secrets.token_hex(16)  # this launch only; ties the JSONL to the exit receipt
     collected = _collect_tooling_cases(args.python, root, args.dsn) if spec["expected_nodes"] is None else None
     waited = wait_for_quiet_cpu(args.max_cpu_psi, args.wait_quiet_seconds)
     junit = os.memfd_create("matrix-junit")
@@ -2926,8 +3098,8 @@ def _run_matrix_group(spec: dict, prepared: dict, out: Path, args: argparse.Name
             cmd.append(f"--junitxml=/dev/fd/{junit}")
             if plugin:
                 cmd += ["-p", "tests.support.native_intake_parser_timing", f"--parser-timing-output={receipt}",
-                    f"--parser-timing-delay-ms={spec['delay_ms']}", f"--parser-timing-sample-ms={MATRIX_SAMPLE_MS}",
-                    f"--parser-timing-sampler={spec['sampler']}"]
+                    f"--parser-timing-run-id={run_id}", f"--parser-timing-delay-ms={spec['delay_ms']}",
+                    f"--parser-timing-sample-ms={MATRIX_SAMPLE_MS}", f"--parser-timing-sampler={spec['sampler']}"]
             cpu, pressure = _read_cpu_ticks(), _cpu_pressure()
             load, start = os.getloadavg(), time.monotonic()
             try:
@@ -2939,6 +3111,7 @@ def _run_matrix_group(spec: dict, prepared: dict, out: Path, args: argparse.Name
             elapsed = max(0.001, time.monotonic() - start)
             pressure_after = _cpu_pressure()
             rejected: list[str] = []
+            receipt_sha256, versions = None, []
             if receipt.exists():
                 rows = []
                 for line in receipt.read_text(encoding="utf-8").splitlines():
@@ -2946,8 +3119,11 @@ def _run_matrix_group(spec: dict, prepared: dict, out: Path, args: argparse.Name
                         rows.append(_project_receipt_row(json.loads(line), rejected))
                     except ValueError:
                         rejected.append("<malformed>")
-                with (out / f"{label}.jsonl").open("x", encoding="utf-8") as stream:
-                    stream.writelines(json.dumps(row, allow_nan=False) + "\n" for row in rows if row is not None)
+                content = "".join(json.dumps(row, allow_nan=False) + "\n" for row in rows if row is not None).encode()
+                with (out / f"{label}.jsonl").open("xb") as stream:
+                    stream.write(content)
+                receipt_sha256 = hashlib.sha256(content).hexdigest()
+                versions = [] if rejected else _receipt_pg_versions(rows)
         with os.fdopen(os.dup(junit), "rb") as stream:
             stream.seek(0)
             parsed = _parse_junit(stream.read())
@@ -2957,6 +3133,9 @@ def _run_matrix_group(spec: dict, prepared: dict, out: Path, args: argparse.Name
     sensitive.update({f"{label}_{key}": value for key, value in databases.items()})
     rec = {
         "label": label,
+        "run_id": run_id,
+        "receipt_sha256": receipt_sha256,
+        "pg_server_version_num": _single_pg_version(versions),
         "head": prepared["head"],
         "source": source.sha,
         "source_tree": source.tree,
@@ -2984,8 +3163,6 @@ def _run_matrix_group(spec: dict, prepared: dict, out: Path, args: argparse.Name
     }
     if spec["expected_nodes"] is None:
         rec["collected_cases"] = collected
-    if prepared.get("pg_server_version_num") is not None:
-        rec["pg_server_version_num"] = prepared["pg_server_version_num"]
     _write_json(out / f"{label}-exit.json", rec, EXIT_SCHEMA)
     print(f"{label}: exit={exit_code} pressure={rec['cpu_pressure_some_percent']}% waited={waited}s "
         f"counts={counts} elapsed={elapsed:.1f}s load={load[0]:.1f} hostcpu={rec['host_cpu_busy_percent']}%", flush=True)
@@ -3047,7 +3224,6 @@ def run_matrix_cli(argv: list[str] | None = None) -> int:
         _write_json(out / "preflight-failure.json", failure, PREFLIGHT_SCHEMA)
         print(f"PREFLIGHT_FAILED: {json.dumps(failure)}\nMATRIX_INCOMPLETE", flush=True)
         return 1
-    prepared["pg_server_version_num"] = version
     for source in sources.values():
         _verify_import_origins(args.python, source, args.dsn)
     meta = {
@@ -3057,7 +3233,7 @@ def run_matrix_cli(argv: list[str] | None = None) -> int:
         **{f"tree_{variant}": source.tree for variant, source in sources.items()},
         **{key: prepared[key] for key in ("probe_sha256", "tooling_test_sha256", "rollback_harness_sha256")},
         "sample_ms": MATRIX_SAMPLE_MS,
-        "pg_server_version_num": version,
+        "preflight_pg_server_version_num": version,  # decided the start; no group's version comes from it
         "run_scope": run_scope,
         "selected_labels": selected_labels,
     }
@@ -3145,7 +3321,7 @@ def _write_synthetic_meta(
         "tooling_test_sha256": "b" * 64,
         "rollback_harness_sha256": "c" * 64,
         "sample_ms": MATRIX_SAMPLE_MS,
-        "pg_server_version_num": 160009,
+        "preflight_pg_server_version_num": 160009,
     }
     if run_scope is not None:
         meta["run_scope"] = run_scope
@@ -3251,6 +3427,8 @@ def _write_synthetic_group(
     properties_by_node: dict[str, dict] | None = None,
     error_class_by_node: dict[str, str | None] | None = None,
     pg_server_version_num: int | None = 160009,
+    run_id: str = "d" * 32,
+    legacy: bool = False,
     extra_jsonl_field: dict | None = None,
     write_receipt: bool | None = None,
     write_session: bool = True,
@@ -3330,11 +3508,18 @@ def _write_synthetic_group(
         "cases": cases if cases_override is None else cases_override,
         "receipt_rejected_fields": [],
     }
-    if pg_server_version_num is not None:
-        exit_record["pg_server_version_num"] = pg_server_version_num
-    exit_record.update(exit_fields or {})
-    (directory / f"{label}-exit.json").write_text(json.dumps(exit_record), encoding="utf-8")
+
+    def write_exit(content: bytes | None) -> None:
+        if legacy:  # before run IDs: at most the preflight's version, as if it were the group's own
+            exit_record["pg_server_version_num"] = pg_server_version_num
+        else:
+            exit_record.update(run_id=run_id, pg_server_version_num=pg_server_version_num if content else None,
+                receipt_sha256=hashlib.sha256(content).hexdigest() if content else None)
+        exit_record.update(exit_fields or {})
+        (directory / f"{label}-exit.json").write_text(json.dumps(exit_record), encoding="utf-8")
+
     if not (plugin if write_receipt is None else write_receipt):
+        write_exit(None)
         return
 
     phase_rows, test_rows = [], []
@@ -3366,6 +3551,8 @@ def _write_synthetic_group(
             "node_ref": ref,
             "settings": {"delay_ms": resolved_delay if receipt_delay_ms is None else receipt_delay_ms,
                 "sample_ms": receipt_sample_ms, "sampler": r_sampler},
+            **({} if legacy else {"connections": [
+                {"connection": 1, "server_version_num": pg_server_version_num}] if operations else []}),
             "operations": operations,
             "sampler": {
                 "mode": sampler_mode or r_sampler,
@@ -3376,14 +3563,16 @@ def _write_synthetic_group(
             },
             **(extra_jsonl_field if idx == 0 and extra_jsonl_field else {}),
         })
-    rows = phase_rows + test_rows
+    rows = ([] if legacy else [{"type": "run", "run_id": run_id}]) + phase_rows + test_rows
     if write_session:
         session = {"type": "session", "exitstatus": exit_code if session_exitstatus is None else session_exitstatus,
             "phase_counts": session_phase_counts or dict(Counter(f"{r['phase']}:{r['outcome']}" for r in phase_rows))}
         rows += [session] * (2 if extra_session else 1)
         if trailing_after_session:
             rows.append({**phase_rows[-1]})
-    (directory / f"{label}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    content = "".join(json.dumps(row) + "\n" for row in rows).encode()
+    (directory / f"{label}.jsonl").write_bytes(content)
+    write_exit(content)
 
 
 def _summarize_one(directory: Path, label: str, **group) -> dict:
@@ -3476,7 +3665,7 @@ def test_matrix_audit_covers_every_file_and_refuses_unlisted_fields(tmp_path):
     assert not (tmp_path / "refused.json").exists()
 
 
-def _commit_matrix_repository(repo: Path, monkeypatch, product_tests: str = "") -> None:
+def _commit_matrix_repository(repo: Path, monkeypatch, product_tests: str = "", extra: dict[str, str] | None = None) -> None:
     """A tiny repository holding the ACTUAL probe/tool bytes and stand-in product files."""
     files = {
         PROBE_PATH: (ROOT / PROBE_PATH).read_bytes(),
@@ -3486,6 +3675,7 @@ def _commit_matrix_repository(repo: Path, monkeypatch, product_tests: str = "") 
         "modules/listing/application/native_intake_parser.py": b"",
         "shared/infrastructure/persistence/postgresql.py": b"",
         **{path: product_tests.encode() for path in {n.split("::")[0] for n in MATRIX_NODES}},
+        **{path: content.encode() for path, content in (extra or {}).items()},
     }
     for path in list(files):
         files.update({f"{parent}/__init__.py": b"" for parent in Path(path).parents if str(parent) != "."})
@@ -3727,7 +3917,7 @@ def _populate_full_synthetic_matrix(
     directory: Path,
     *,
     baseline_4ms_exit_code: int = 0,
-    pg_server_version_num: int | None = 160009,
+    **group,
 ) -> None:
     _write_synthetic_meta(directory, run_scope="full", selected_labels=list(SUMMARY_ORDER))
     for spec in MATRIX_GROUP_SPECS:
@@ -3736,17 +3926,17 @@ def _populate_full_synthetic_matrix(
         if label == "baseline-4ms" and baseline_4ms_exit_code != 0:
             _write_synthetic_group(
                 directory, label, exit_code=baseline_4ms_exit_code, passed=0, failed=expected,
-                pg_server_version_num=pg_server_version_num,
+                **group,
             )
         elif label == "baseline-4ms-rollback":
             _write_synthetic_group(
                 directory, label, exit_code=1, passed=0, failed=expected,
-                pg_server_version_num=pg_server_version_num,
+                **group,
             )
         else:
             _write_synthetic_group(
                 directory, label, exit_code=0, passed=expected,
-                pg_server_version_num=pg_server_version_num,
+                **group,
             )
 
 
@@ -3768,6 +3958,10 @@ def test_matrix_summary_full_13_group_positive_case(tmp_path):
     assert summary["sampling_completeness"]["paired_pg_version_mismatch_delays"] == []
     assert summary["sampling_completeness"]["paired_pg_version_unknown_delays"] == []
     assert summary["sampling_completeness"]["pg_version_unknown_labels"] == []
+    assert summary["sampling_completeness"]["run_binding_unproven_labels"] == []
+    # Reported, not hidden: without the probe there is no connection to report a version.
+    assert summary["sampling_completeness"]["probe_not_loaded_labels"] == ["tooling", "candidate-unloaded"]
+    assert summary["preflight_pg_server_version_num"] == 160009 and "pg_server_version_num" not in summary
     assert summary["sampling_completeness"]["missing_labels"] == []
     assert summary["sampling_completeness"]["incomplete_labels"] == []
     rollback_run = next(r for r in summary["runs"] if r["label"] == "baseline-4ms-rollback")
@@ -3954,10 +4148,7 @@ def test_matrix_summary_rejects_invalid_rollback_control_and_pg_version_pair_mis
     # Paired PG16 minor-version mismatch rejects the 0ms pair and the full matrix.
     pg_dir = tmp_path / "pg-pair-mismatch"
     _populate_full_synthetic_matrix(pg_dir, baseline_4ms_exit_code=1)
-    cand_exit_path = pg_dir / "candidate-0ms-exit.json"
-    cand_exit = json.loads(cand_exit_path.read_text(encoding="utf-8"))
-    cand_exit["pg_server_version_num"] = 160015
-    cand_exit_path.write_text(json.dumps(cand_exit), encoding="utf-8")
+    _write_synthetic_group(pg_dir, "candidate-0ms", passed=3, pg_server_version_num=160015)
     assert run_matrix_cli(["--summarize-only", "--output-dir", str(pg_dir)]) == 1
     pg_summary = json.loads((pg_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
     assert pg_summary["sampling_completeness"]["full_matrix_complete"] is False
@@ -3968,7 +4159,6 @@ def test_matrix_summary_rejects_invalid_rollback_control_and_pg_version_pair_mis
     assert pair_0["baseline_pg_server_version_num"] == 160009
     assert pair_0["candidate_pg_server_version_num"] == 160015
     cand_run = next(r for r in pg_summary["runs"] if r["label"] == "candidate-0ms")
-    assert "pg_version_mismatch" in cand_run["sampling"]["reasons"]
     assert "paired_pg_version_mismatch:0ms" in cand_run["sampling"]["reasons"]
     base_run = next(r for r in pg_summary["runs"] if r["label"] == "baseline-0ms")
     assert "paired_pg_version_mismatch:0ms" in base_run["sampling"]["reasons"]
@@ -3979,49 +4169,101 @@ def _summarize_cli(directory: Path, *labels: str) -> tuple[int, dict]:
     return rc, json.loads((directory / SUMMARY_NAME).read_text(encoding="utf-8"))
 
 
-def test_matrix_pg_version_is_never_supplied_from_outside_the_group_receipt(tmp_path):
-    """Two batches on 160009 and 160015 whose groups did not record it must not become a matched pair."""
-    first, second = tmp_path / "pg-160009", tmp_path / "pg-160015"
+def _copy_batch(source: Path, dest: Path, *, receipts_from: Path | None = None, label: str = "candidate-0ms") -> Path:
+    """A kept batch without its summary, optionally with one group's timing file taken from another batch."""
+    dest.mkdir()
+    for path in source.iterdir():
+        if path.name != SUMMARY_NAME:
+            (dest / path.name).write_bytes(path.read_bytes())
+    if receipts_from is not None:
+        (dest / f"{label}.jsonl").write_bytes((receipts_from / f"{label}.jsonl").read_bytes())
+    return dest
+
+
+@pytest.mark.parametrize("shape,rc_alone,reasons", [
+    # As kept from the 160009 and 160015 batches: neither file says which run it belongs to.
+    ("both-legacy", 0, ["exit_run_id_missing", "exit_receipt_sha256_missing", "receipt_run_id_missing"]),
+    ("legacy-exit", 0, ["exit_run_id_missing", "exit_receipt_sha256_missing"]),
+    ("legacy-timing", 1, ["receipt_run_id_missing", "receipt_sha256_mismatch"]),
+    ("both-current", 1, ["run_id_mismatch", "receipt_sha256_mismatch"]),
+    # The same ID proves nothing for a file which is not the one the exit receipt describes.
+    ("same-id-other-bytes", 1, ["receipt_sha256_mismatch", "exit_pg_version_mismatch"]),
+])
+def test_matrix_timing_file_from_another_batch_never_pairs(tmp_path, shape, rc_alone, reasons):
+    """Same label, commit, probe, nodes, settings and 3/3 result; only the batch differs."""
     labels = ["baseline-0ms", "candidate-0ms"]
-    for directory, version in ((first, 160009), (second, 160015)):
-        meta = _write_synthetic_meta(directory, run_scope="partial", selected_labels=labels)
-        (directory / "run-meta.json").write_text(json.dumps({**meta, "pg_server_version_num": version}), encoding="utf-8")
-    _write_synthetic_group(first, "baseline-0ms", passed=3, pg_server_version_num=None)
-    _write_synthetic_group(second, "candidate-0ms", passed=3, pg_server_version_num=None)
-    for suffix in ("-exit.json", ".jsonl"):
-        (second / f"candidate-0ms{suffix}").rename(first / f"candidate-0ms{suffix}")
-    rc, summary = _summarize_cli(first)
-    completeness, (pair,) = summary["sampling_completeness"], summary["paired_comparisons"]
+    first, second = tmp_path / "pg-160009", tmp_path / "pg-160015"
+    for directory in (first, second):
+        _write_synthetic_meta(directory, run_scope="partial", selected_labels=labels)
+        _write_synthetic_group(directory, "baseline-0ms", passed=3)
+    _write_synthetic_group(first, "candidate-0ms", passed=3, legacy=shape in ("both-legacy", "legacy-exit"))
+    _write_synthetic_group(second, "candidate-0ms", passed=3, legacy=shape in ("both-legacy", "legacy-timing"),
+        run_id=("d" if shape == "same-id-other-bytes" else "e") * 32,
+        pg_server_version_num=160015 if shape == "same-id-other-bytes" else 160009)
+    mixed = _copy_batch(first, tmp_path / "mixed", receipts_from=second)
+    rc, summary = _summarize_cli(mixed)
+    (pair,), completeness = summary["paired_comparisons"], summary["sampling_completeness"]
     assert rc == 1 and completeness["selected_scope_complete"] is False
     assert pair["both_present"] is True and pair["pg_version_matched"] is None
-    assert pair["baseline_pg_server_version_num"] is pair["candidate_pg_server_version_num"] is None
+    assert (pair["baseline_pg_server_version_num"], pair["candidate_pg_server_version_num"]) == (160009, None)
+    assert pair["unknown_reasons"] == {"candidate-0ms": reasons}
     assert completeness["paired_pg_version_unknown_delays"] == ["0ms"]
-    assert completeness["paired_pg_version_mismatch_delays"] == []  # unknown is not a proven difference
-    assert completeness["pg_version_unknown_labels"] == labels
-    assert {c["pg_server_version_num"] for c in summary["matrix_cells"]} == {None}
+    assert completeness["run_binding_unproven_labels"] == ["candidate-0ms"]
+    # The original exit code is kept either way; only a contradiction makes the group itself unusable.
+    (mixed / SUMMARY_NAME).unlink()
+    rc, summary = _summarize_cli(mixed, "candidate-0ms")
+    assert rc == rc_alone and summary["test_exit_summary"]["by_label"] == {"candidate-0ms": 0}
+    # The unmixed current batch is the positive control.
+    if shape == "both-current":
+        rc, summary = _summarize_cli(first)
+        assert rc == 0 and summary["paired_comparisons"][0]["pg_version_matched"] is True
 
-    # One side recording its version does not vouch for the other.
-    one_side = tmp_path / "one-side"
-    _write_synthetic_meta(one_side, run_scope="partial", selected_labels=labels)
-    _write_synthetic_group(one_side, "baseline-0ms", passed=3)
-    _write_synthetic_group(one_side, "candidate-0ms", passed=3, pg_server_version_num=None)
-    rc, summary = _summarize_cli(one_side)
+
+def test_matrix_pg_version_needs_the_groups_own_bound_receipt(tmp_path):
+    labels = ["baseline-0ms", "candidate-0ms"]
+    for name, exit_fields, reason in (
+        ("exit-says-otherwise", {"pg_server_version_num": 160015}, "exit_pg_version_mismatch"),
+        ("exit-without-id", {"run_id": None}, "exit_run_id_missing"),
+        ("other-source", {"source": BASELINE_SHA}, "identity_mismatch"),
+        ("other-probe", {"probe_sha256": "f" * 64}, "identity_mismatch"),
+    ):
+        directory = tmp_path / name
+        _write_synthetic_meta(directory, run_scope="partial", selected_labels=labels)
+        _write_synthetic_group(directory, "baseline-0ms", passed=3)
+        _write_synthetic_group(directory, "candidate-0ms", passed=3, exit_fields=exit_fields)
+        rc, summary = _summarize_cli(directory)
+        (pair,) = summary["paired_comparisons"]
+        assert rc == 1 and pair["pg_version_matched"] is None, name
+        assert reason in pair["unknown_reasons"]["candidate-0ms"], (name, pair)
+
+    # Bound receipts whose connections could not report a version stay unknown as well.
+    unread = tmp_path / "unread"
+    _write_synthetic_meta(unread, run_scope="partial", selected_labels=labels)
+    _write_synthetic_group(unread, "baseline-0ms", passed=3)
+    _write_synthetic_group(unread, "candidate-0ms", passed=3, pg_server_version_num=None)
+    rc, summary = _summarize_cli(unread)
     (pair,) = summary["paired_comparisons"]
     assert rc == 1 and pair["pg_version_matched"] is None
-    assert (pair["baseline_pg_server_version_num"], pair["candidate_pg_server_version_num"]) == (160009, None)
+    assert pair["unknown_reasons"] == {"candidate-0ms": ["no_connection_version"]}
+    assert summary["runs"][1]["run_binding"]["proven"] is True
 
-    # A whole legacy matrix is not complete, yet each group stays readable with its original exit.
+    # A whole older matrix is not complete, yet each group stays readable with its original exit.
     legacy = tmp_path / "legacy"
-    _populate_full_synthetic_matrix(legacy, baseline_4ms_exit_code=1, pg_server_version_num=None)
+    _populate_full_synthetic_matrix(legacy, baseline_4ms_exit_code=1, legacy=True)
+    meta = json.loads((legacy / "run-meta.json").read_text(encoding="utf-8"))
+    meta["pg_server_version_num"] = meta.pop("preflight_pg_server_version_num")
+    (legacy / "run-meta.json").write_text(json.dumps(meta), encoding="utf-8")
     rc, summary = _summarize_cli(legacy)
     assert rc == 1 and summary["sampling_completeness"]["full_matrix_complete"] is False
     assert summary["sampling_completeness"]["paired_pg_version_unknown_delays"] == ["0ms", "2ms", "4ms"]
     assert summary["sampling_completeness"]["measurement_complete"] is True
+    assert {c["pg_server_version_num"] for c in summary["matrix_cells"]} == {None}
     for label, exit_code in (("baseline-4ms", 1), ("candidate-4ms", 0)):
         (legacy / SUMMARY_NAME).unlink()
         rc, summary = _summarize_cli(legacy, label)
         assert rc == 0 and summary["test_exit_summary"]["by_label"] == {label: exit_code}
-        assert summary["runs"][0]["pg_server_version_num"] is None
+        run = summary["runs"][0]
+        assert run["pg_server_version_num"] is None and run["exit_pg_server_version_num"] == 160009
 
     # An unpaired group without a version leaves the pairs matched but not the full matrix complete.
     unpaired = tmp_path / "unpaired"
@@ -4032,6 +4274,85 @@ def test_matrix_pg_version_is_never_supplied_from_outside_the_group_receipt(tmp_
     assert summary["sampling_completeness"]["pg_version_unknown_labels"] == ["candidate-controls"]
     assert summary["sampling_completeness"]["full_matrix_complete"] is False
     assert summary["sampling_completeness"]["selected_scope_complete"] is False
+
+
+# What the probe patches when it loads, as empty stand-ins.
+STAND_IN_PRODUCT_CLASSES = {
+    "modules/listing/application/native_intake_assisted_entry_history.py": {
+        "NativeAssistedEntryHistory": ("committed_result_with_command",)},
+    "modules/listing/application/native_intake_parser.py": {"NativeIntakeParserOwner": ("admit", "_confirm")},
+    "modules/listing/application/native_intake_parser_input.py": {
+        "NativeParserManualInputReader": ("read", "current_authority")},
+    "modules/listing/application/native_intake_parser_prerequisites.py": {
+        "NativeParserAdmissionPrerequisites": ("verify",)},
+    "modules/listing/application/native_intake_pending_commands.py": {
+        "NativeIntakeCommandBudget": ("__init__",),
+        "NativeIntakePendingCommands": ("require_clear", "terminal_closure")},
+    "shared/infrastructure/persistence/job_queue.py": {"DurableJobQueue": ("enqueue",)},
+}
+# Versions per connection, by group: the preflight in this test always answers 160009.
+STAND_IN_SERVER_VERSIONS = {
+    "baseline-0": [160015], "candidate-0": [160016],  # all three differ
+    "baseline-2": [160009, 160015], "candidate-2": [160009],  # one group met two servers
+    "baseline-4": [160015], "candidate-4": [160015],  # agree with each other, not with the preflight
+}
+STAND_IN_OBSERVED_TESTS = '''
+from pathlib import Path
+from types import SimpleNamespace
+@pytest.fixture(autouse=True)
+def observed(request):
+    group = f"{Path('product.txt').read_text()}-{request.config.getoption('parser_timing_delay_ms'):g}"
+    probe = request.config.pluginmanager.get_plugin("parser-timing-receipts").probe
+    with probe.observe("parser_admit"):
+        for version in VERSIONS[group]:
+            info = SimpleNamespace(backend_pid=1, server_version=version)
+            connection = type("Connection", (), {"info": info})()
+            probe.execute(lambda *a: None, SimpleNamespace(connection=connection), "SELECT 1")
+'''
+
+
+def test_matrix_runner_binds_each_group_to_its_own_run_and_measured_version(tmp_path, monkeypatch):
+    """Through the real runner, plugin and pytest: receipt writing, then pairing."""
+    repo = tmp_path / "repo"
+    _commit_matrix_repository(repo, monkeypatch,
+        f"MODE = 'normal'\nVERSIONS = {STAND_IN_SERVER_VERSIONS!r}\n" + STAND_IN_PRODUCT_TESTS + STAND_IN_OBSERVED_TESTS,
+        {path: "".join(f"class {name}:\n" + "".join(f"    def {method}(self, *a, **k): pass\n" for method in methods)
+            for name, methods in classes.items()) for path, classes in STAND_IN_PRODUCT_CLASSES.items()})
+    monkeypatch.setattr(sys.modules[__name__], "_postgresql_preflight", lambda *_: {"server_version_num": 160009})
+
+    def run(name, *labels):
+        # Nothing listens on port 1: the sampler records that, and no database is involved.
+        assert run_matrix_cli(["--output-dir", str(tmp_path / name), "--archive-root", str(tmp_path / f"{name}-src"),
+            "--repo", str(repo), "--dsn", "postgresql://u@127.0.0.1:1/x", *labels]) == 1
+        return tmp_path / name
+
+    pairs = [f"{variant}-{delay}ms" for delay in (0, 2, 4) for variant in ("baseline", "candidate")]
+    first = run("first", *pairs)
+    summary = json.loads((first / SUMMARY_NAME).read_text(encoding="utf-8"))
+    assert summary["audit"]["forbidden_hits"] == [] and summary["preflight_pg_server_version_num"] == 160009
+    exits = {label: json.loads((first / f"{label}-exit.json").read_text(encoding="utf-8")) for label in pairs}
+    assert {label: rec["exit_code"] for label, rec in exits.items()} == dict.fromkeys(pairs, 0)
+    assert {label: rec["pg_server_version_num"] for label, rec in exits.items()} == {
+        "baseline-0ms": 160015, "candidate-0ms": 160016, "baseline-2ms": None, "candidate-2ms": 160009,
+        "baseline-4ms": 160015, "candidate-4ms": 160015}
+    assert len({rec["run_id"] for rec in exits.values()}) == len(pairs)
+    for label, rec in exits.items():
+        content = (first / f"{label}.jsonl").read_bytes()
+        assert json.loads(content.splitlines()[0]) == {"type": "run", "run_id": rec["run_id"]}
+        assert rec["receipt_sha256"] == hashlib.sha256(content).hexdigest()
+    assert [p["pg_version_matched"] for p in summary["paired_comparisons"]] == [False, None, True]
+    assert summary["paired_comparisons"][1]["unknown_reasons"] == {"baseline-2ms": ["mixed_connection_versions"]}
+    assert summary["runs"][pairs.index("baseline-2ms")]["receipt_pg_server_versions"] == [160009, 160015]
+    assert all(r["run_binding"]["proven"] for r in summary["runs"])
+
+    # A second launch of one group: identical label, commits, probe, nodes, version and result.
+    second = run("second", "candidate-4ms")
+    mixed = _copy_batch(first, tmp_path / "mixed", receipts_from=second, label="candidate-4ms")
+    rc, summary = _summarize_cli(mixed, "baseline-4ms", "candidate-4ms")
+    (pair,) = summary["paired_comparisons"]
+    assert rc == 1 and pair["pg_version_matched"] is None
+    assert pair["unknown_reasons"] == {"candidate-4ms": ["run_id_mismatch", "receipt_sha256_mismatch"]}
+    assert summary["test_exit_summary"]["by_label"] == {"baseline-4ms": 0, "candidate-4ms": 0}
 
 
 def _tooling_receipt(*, drop_run: str | None = None, drop_everywhere: str | None = None, add: str | None = None) -> dict:
