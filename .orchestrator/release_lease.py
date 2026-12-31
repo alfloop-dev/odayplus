@@ -33,6 +33,7 @@ import json
 import sys
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +51,9 @@ from task_archive import (  # noqa: E402
     validate_archive_correction_record,
 )
 
+from delivery_toolchain.e2e.check_release_gate_registry import OPEN_STATUSES  # noqa: E402
 from delivery_toolchain.release.check_runtime_admission import (  # noqa: E402
+    NOT_APPLICABLE_STATUS,
     registry_admission_errors,
 )
 from delivery_toolchain.release.release_lease import (  # noqa: E402
@@ -92,7 +95,7 @@ def dependency_errors(
     task_id: str,
     *,
     archive_dir: Path | None = None,
-    uncertain_errors: list[str] | None = None,
+    confirmed_errors: list[str] | None = None,
     archived_states: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return why *task_id*'s dependency graph does not authorise a release yet.
@@ -126,49 +129,35 @@ def dependency_errors(
     if depends_on is None:
         depends_on = []
     if not isinstance(depends_on, list):
-        error = f"task {task_id} has a malformed depends_on field"
-        if uncertain_errors is not None:
-            uncertain_errors.append(error)
-        return [error]
+        return [f"task {task_id} has a malformed depends_on field"]
 
     errors: list[str] = []
     for raw in depends_on:
         if not isinstance(raw, str):
-            error = f"task {task_id} declares a non-string dependency id"
-            errors.append(error)
-            if uncertain_errors is not None:
-                uncertain_errors.append(error)
+            errors.append(f"task {task_id} declares a non-string dependency id")
             continue
         dependency_id = raw.strip()
         if not dependency_id:
-            error = f"task {task_id} declares an empty dependency id"
-            errors.append(error)
-            if uncertain_errors is not None:
-                uncertain_errors.append(error)
+            errors.append(f"task {task_id} declares an empty dependency id")
             continue
         state = _dependency_state(index, dependency_id, archive_dir, archived_states=archived_states)
         if state is None:
-            error = (
+            errors.append(
                 f"dependency {dependency_id} of {task_id} cannot be resolved in the status "
                 "document or the task archive; refusing to assume it is complete"
             )
-            errors.append(error)
-            if uncertain_errors is not None:
-                uncertain_errors.append(error)
         elif state == DONE_STATUS:
             continue
         elif state in KNOWN_INCOMPLETE_DEPENDENCY_STATUSES:
-            errors.append(
-                f"dependency {dependency_id} of {task_id} is {state!r}, expected {DONE_STATUS!r}"
-            )
+            error = f"dependency {dependency_id} of {task_id} is {state!r}, expected {DONE_STATUS!r}"
+            errors.append(error)
+            if confirmed_errors is not None:
+                confirmed_errors.append(error)
         else:
-            error = (
+            errors.append(
                 f"dependency {dependency_id} of {task_id} has unrecognized status {state!r}; "
                 "refusing to assume its completion state"
             )
-            errors.append(error)
-            if uncertain_errors is not None:
-                uncertain_errors.append(error)
     return errors
 
 
@@ -217,17 +206,20 @@ def _archived_dependency_state(archive_dir: Path, dependency_id: str) -> str | N
     path = archive_dir / archive_task_path(dependency_id).name
     corr_path = archive_dir.parent / "corrections" / archive_correction_path(dependency_id).name
     try:
-        # Any I/O failure, exists() included, leaves the outcome unknown; it
-        # must neither read as "no correction" nor escape without a receipt.
         snap_bytes = path.read_bytes()
         archived = json.loads(snap_bytes.decode("utf-8"))
-        corrected = corr_path.exists()
-        corr_payload = json.loads(corr_path.read_bytes().decode("utf-8")) if corrected else None
+        # Only a missing file means "no correction". Any other I/O failure
+        # leaves the outcome unknown, and exists() would hide some of them.
+        try:
+            correction = corr_path.read_bytes()
+        except FileNotFoundError:
+            correction = None
+        corr_payload = json.loads(correction.decode("utf-8")) if correction is not None else None
     except (OSError, ValueError):
         return None
     if not isinstance(archived, dict):
         return None
-    if corrected:
+    if correction is not None:
         if validate_archive_correction_record(corr_payload, normalized, snap_bytes):
             return None
         return "blocked"
@@ -303,14 +295,14 @@ def issuance_errors(
     release_sha: str | None = None,
     archive_dir: Path | None = None,
     root: Path = ROOT,
-    uncertain_errors: list[str] | None = None,
+    confirmed_errors: list[str] | None = None,
     archived_states: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Return every refusal; optionally identify unresolved native evidence.
+    """Return every refusal; optionally collect the ones that are confirmed facts.
 
-    The optional sink preserves the list API while letting the bridge separate
-    uncertain dependencies from confirmed precondition failures without parsing
-    diagnostics. Both are still admission refusals.
+    A confirmed refusal is a known incomplete dependency, or a registry that
+    refuses only for an explicit no-go or an open target gate. The bridge may
+    act on those; every other refusal still refuses, but proves nothing.
     """
 
     errors: list[str] = []
@@ -322,7 +314,7 @@ def issuance_errors(
         status,
         task_id,
         archive_dir=archive_dir,
-        uncertain_errors=uncertain_errors,
+        confirmed_errors=confirmed_errors,
         archived_states=archived_states,
     ))
     errors.extend(manifest_errors)
@@ -335,17 +327,45 @@ def issuance_errors(
             candidate_sha = candidate
 
     expected_digest = manifest.get("manifest_digest") if manifest and not manifest_errors else None
-    errors.extend(
-        registry_admission_errors(
-            registry,
-            release_sha=release_sha or candidate_sha or "",
-            environment=target_environment,
-            expected_manifest_digest=expected_digest,
-            allowed_environments=TARGET_ENVIRONMENTS,
-            root=root,
-        )
+    check_registry = partial(
+        registry_admission_errors,
+        release_sha=release_sha or candidate_sha or "",
+        environment=target_environment,
+        expected_manifest_digest=expected_digest,
+        allowed_environments=TARGET_ENVIRONMENTS,
+        root=root,
     )
+    registry_errors = check_registry(registry)
+    errors.extend(registry_errors)
+    if (
+        registry_errors and confirmed_errors is not None
+        and not check_registry(_without_confirmed_registry_refusals(registry, target_environment))
+    ):
+        confirmed_errors.extend(registry_errors)
     return errors
+
+
+def _without_confirmed_registry_refusals(registry: Any, environment: str) -> Any:
+    """Lift only an explicit no-go and in-schema open target gates.
+
+    Whatever the native check still refuses afterwards (null or out-of-schema
+    values, damaged bindings, git relationships) was never a confirmed refusal.
+    """
+    if not isinstance(registry, dict):
+        return registry
+    release, gates = registry.get("release"), registry.get("gates")
+    if not isinstance(release, dict) or not isinstance(gates, list):
+        return registry
+    return dict(
+        registry,
+        release=dict(release, decision="go") if release.get("decision") == "no-go" else release,
+        gates=[
+            dict(gate, status=NOT_APPLICABLE_STATUS, release_sha=release.get("candidate_sha"))
+            if isinstance(gate, dict) and gate.get("admission_target") == environment
+            and gate.get("status") in OPEN_STATUSES else gate
+            for gate in gates
+        ],
+    )
 
 
 def issue_release_lease(

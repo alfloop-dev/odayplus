@@ -636,13 +636,14 @@ class LeaseStateStore:
             return self._remote.list_records()
         records: list[dict[str, Any]] = []
         try:
-            # Path.glob() reports an unreadable directory as an empty one.
-            os.listdir(self._dir)
-            for path in sorted(self._dir.glob("*.json")):
-                lease_id = path.stem
-                if not LEASE_ID_PATTERN.fullmatch(lease_id):
+            # One listing, whose errors surface. Path.glob() reports an
+            # unreadable directory as an empty one.
+            for name in sorted(os.listdir(self._dir)):
+                lease_id = name.removesuffix(".json")
+                if lease_id == name or not LEASE_ID_PATTERN.fullmatch(lease_id):
                     continue
-                # is_file() hides a disappearance between glob and stat as a
+                path = self._path(lease_id)
+                # is_file() hides a disappearance between listing and stat as a
                 # non-record. Keep real non-files filtered, but fail closed
                 # when metadata for an enumerated eligible name is lost.
                 if not stat.S_ISREG(path.stat().st_mode):
@@ -674,10 +675,10 @@ class LeaseStateStore:
             path = self._path(lease_id)
         except LeaseStateError:
             return None
-        if not path.exists():
-            return None
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None  # Only a missing file is absence; exists() hides ENOTDIR and ELOOP too.
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             # Bytes that are not UTF-8 are as unreadable as bytes that are not
             # JSON. Left unwrapped, UnicodeDecodeError escapes every caller that

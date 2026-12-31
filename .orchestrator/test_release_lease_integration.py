@@ -2344,7 +2344,7 @@ def test_revision_checking_writer_recovers_after_two_issued_cas_rejections(
 def test_release_inputs_are_reloaded_after_cas_and_sync_callbacks(
     harness: dict, phase: str, input_change: str
 ) -> None:
-    """Fresh gate, manifest and build inputs revoke stale retry/dispatch admission."""
+    """Fresh inputs refuse stale retry/dispatch admission; only an explicit no-go revokes."""
     initial_status = _read_status(harness)
     initial_status["_status_write_revision"] = "revision-before-input-change"
     harness["status_path"].write_text(json.dumps(initial_status), encoding="utf-8")
@@ -2402,7 +2402,9 @@ def test_release_inputs_are_reloaded_after_cas_and_sync_callbacks(
     final_status = _read_status(harness)
     record = final_status["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
-    assert harness["store"].find_leases_for_task(TASK_ID)[0]["state"] == "revoked"
+    assert harness["store"].find_leases_for_task(TASK_ID)[0]["state"] == (
+        "revoked" if input_change == "no_go" else "issued"
+    )
     if phase == "cas":
         assert final_status["tasks"][0]["notes"] == ["preserve concurrent writer"]
         assert final_status["_status_write_revision"].startswith("revision-accepted-")
@@ -3493,10 +3495,9 @@ def test_default_entry_fresh_current_lease_conflict(
     assert result["state"] == "blocked"
     assert result["receipt"]["errors"] == expected
     assert "lease validation failed" not in result["receipt"]["errors"]
-    # Missing material or an unverifiable signature leaves the lease unknown, so
-    # it is kept. A verified original with only a known failure is still revoked.
+    # Only a verified original refused for a listed reason is revoked.
     assert harness["store"].get(lease["lease_id"])["state"] == (
-        "issued" if condition in ("missing_key", "unencodable_field") or "signature" in condition else "revoked"
+        "revoked" if condition in ("release_id_mismatch", "duplicate") else "issued"
     )
     assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
     public_output = json.dumps(result) + harness["activity_path"].read_text()
@@ -3656,9 +3657,10 @@ def test_default_entry_recovery_refuses_a_fingerprint_already_in_history(
     task[bridge.ISSUANCE_HISTORY_FIELD] = [task.pop(bridge.ISSUANCE_FIELD)]
     harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
     _interrupt_issuance(harness, request, later)
-    revoked = {_lease_for(harness, request, later)["lease_id"]} if current_lease else set()
+    if current_lease:
+        _lease_for(harness, request, later)
     _assert_settled(
-        harness, default_entry, now=later, calls=[], revoked=revoked,
+        harness, default_entry, now=later, calls=[],
         expected=[_NONCE_USED, _CONFLICT, _ALREADY_USED] if current_lease
         else [_NO_ACTIVE_LEASE, _CONFLICT, _ALREADY_USED],
     )
@@ -3834,16 +3836,16 @@ def test_default_entry_current_approval_binding_mismatch_is_not_another_approval
     request = _approve(harness, "a", NOW)
     mismatched_at = NOW - timedelta(hours=1) if expired else NOW
     _lease_for(harness, request, mismatched_at, **binding)
-    expected, revoked = [_CONFLICT, _BINDING_MISMATCH], set()
+    expected = [_CONFLICT, _BINDING_MISMATCH]
     if path != "fresh":
         _interrupt_issuance(harness, request, NOW)
     if path == "recovery_without_lease":
         expected = [_NO_ACTIVE_LEASE if expired else _REQUEST_MISMATCH, *expected]
     elif path == "recovery_with_lease":
-        own = _lease_for(harness, request, NOW)
+        _lease_for(harness, request, NOW)
         if not expired:
-            expected, revoked = [_MULTIPLE, *expected], {own["lease_id"]}
-    _assert_settled(harness, default_entry, now=NOW, expected=expected, calls=[], revoked=revoked)
+            expected = [_MULTIPLE, *expected]
+    _assert_settled(harness, default_entry, now=NOW, expected=expected, calls=[])
     assert "test-only-" not in harness["status_path"].read_text() + harness["activity_path"].read_text()
 
 
@@ -5018,12 +5020,11 @@ def test_default_entry_uncomparable_request_expiry_is_refused(
 ) -> None:
     request = dict(_approve(harness, "a", NOW), expires_at=expires_at)
     _set_request(harness, request)
-    revoked = set()
     if recovery:
         _interrupt_issuance(harness, request, NOW)
-        revoked = {_lease_for(harness, request, NOW)["lease_id"]}
+        _lease_for(harness, request, NOW)
     _assert_settled(
-        harness, default_entry, now=NOW, calls=[], revoked=revoked,
+        harness, default_entry, now=NOW, calls=[],
         expected=["lease validation failed", *(["release request or lease expired"] if recovery else [])],
     )
 

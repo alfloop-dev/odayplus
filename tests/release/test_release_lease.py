@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -971,13 +972,35 @@ def test_malformed_superseded_leases_refuses_issuance(keys, case) -> None:
     assert any(fragment in error for error in excinfo.value.errors), excinfo.value.errors
 
 
-def test_unreadable_state_directory_is_not_an_empty_history(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("call", ["listdir", "scandir"])
+def test_a_failed_listing_is_never_an_empty_history(tmp_path, keys, monkeypatch, call) -> None:
+    """Whichever call really enumerates the store, its failure must not read as no leases."""
     store = LeaseStateStore(tmp_path)
+    store.record_issued(make_lease(keys[0]))
+    complete, native, failed = store.list_records(), getattr(os, call), []
 
     def denied(path=".", *args):
+        if Path(path) != tmp_path:
+            return native(path, *args)
+        failed.append(path)
         raise PermissionError(13, "test-only-denied")
 
-    monkeypatch.setattr("os.scandir", denied)
-    monkeypatch.setattr("os.listdir", denied)
-    with pytest.raises(LeaseStateError, match="incomplete lease history"):
-        store.list_records()
+    monkeypatch.setattr(os, call, denied)
+    try:
+        assert store.list_records() == complete and not failed
+    except LeaseStateError as exc:
+        assert failed and "incomplete lease history" in str(exc) and "test-only-denied" not in str(exc)
+
+
+@pytest.mark.parametrize("damage", ["not_a_directory", "symlink_loop"])
+def test_a_direct_read_failure_is_not_a_missing_record(tmp_path, damage) -> None:
+    lease_id = "lease-" + "a" * 32
+    store = LeaseStateStore(tmp_path / "state")
+    assert store.get(lease_id) is None
+    if damage == "symlink_loop":
+        store._path(lease_id).symlink_to(store._path(lease_id))
+    else:
+        (tmp_path / "state").rmdir()
+        (tmp_path / "state").write_text("not a directory")
+    with pytest.raises(LeaseStateError, match="unreadable"):
+        store.get(lease_id)

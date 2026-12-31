@@ -173,32 +173,17 @@ def test_an_unfinished_dependency_blocks_issuance() -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    "status",
-    ["todo", "in_progress", "review", "review_approved", "blocked", "cancelled", "superseded"],
-)
-def test_known_incomplete_dependency_statuses_are_not_marked_uncertain(status: str) -> None:
-    uncertain: list[str] = []
-    errors = dependency_errors(
-        build_status(dependency_status=status),
-        TASK_ID,
-        uncertain_errors=uncertain,
-    )
-    assert errors == [f"dependency {DEPENDENCY_ID} of {TASK_ID} is {status!r}, expected 'done'"]
-    assert uncertain == []
-
-
-@pytest.mark.parametrize("status", ["unknown_status", "completed", "archived", "pending_review"])
-def test_unrecognized_dependency_statuses_are_marked_uncertain(status: str) -> None:
-    uncertain: list[str] = []
-    errors = dependency_errors(
-        build_status(dependency_status=status),
-        TASK_ID,
-        uncertain_errors=uncertain,
-    )
-    assert len(errors) == 1
-    assert uncertain == errors
-    assert "dependency" in errors[0]
+@pytest.mark.parametrize("status, known", [
+    *((status, True) for status in ("todo", "in_progress", "review", "review_approved", "blocked", "cancelled", "superseded")),
+    *((status, False) for status in ("unknown_status", "completed", "archived", "pending_review")),
+])
+def test_only_known_incomplete_dependency_statuses_are_confirmed(status: str, known: bool) -> None:
+    confirmed: list[str] = []
+    errors = dependency_errors(build_status(dependency_status=status), TASK_ID, confirmed_errors=confirmed)
+    assert len(errors) == 1 and "dependency" in errors[0]
+    assert confirmed == (errors if known else [])
+    if known:
+        assert errors == [f"dependency {DEPENDENCY_ID} of {TASK_ID} is {status!r}, expected 'done'"]
 
 
 def test_an_unresolvable_dependency_is_a_blocker_not_a_pass() -> None:
@@ -276,10 +261,10 @@ def test_superseded_and_invalidated_dependencies_follow_canonical_archive_rules(
 
     board_sup = build_status(depends_on=["SUP-BOARD"])
     board_sup["tasks"].append({"id": "SUP-BOARD", "status": "done", "terminal_outcome": "superseded"})
-    uncertain: list[str] = []
-    errors = dependency_errors(board_sup, TASK_ID, uncertain_errors=uncertain)
+    confirmed: list[str] = []
+    errors = dependency_errors(board_sup, TASK_ID, confirmed_errors=confirmed)
     assert any("is 'superseded', expected 'done'" in e for e in errors)
-    assert uncertain == []
+    assert confirmed == errors
 
     archive = tmp_path / "tasks"
     corr_dir = tmp_path / "corrections"
@@ -297,10 +282,10 @@ def test_superseded_and_invalidated_dependencies_follow_canonical_archive_rules(
         }),
         encoding="utf-8",
     )
-    uncertain = []
-    errors = dependency_errors(build_status(depends_on=["SUP-ARCH"]), TASK_ID, archive_dir=archive, uncertain_errors=uncertain)
+    confirmed = []
+    errors = dependency_errors(build_status(depends_on=["SUP-ARCH"]), TASK_ID, archive_dir=archive, confirmed_errors=confirmed)
     assert any("is 'superseded', expected 'done'" in e for e in errors)
-    assert uncertain == []
+    assert confirmed == errors
 
     inv_path = write_archive_snapshot(archive, "INV-ARCH", "done")
     inv_bytes = inv_path.read_bytes()
@@ -318,17 +303,17 @@ def test_superseded_and_invalidated_dependencies_follow_canonical_archive_rules(
         }),
         encoding="utf-8",
     )
-    uncertain = []
-    errors = dependency_errors(build_status(depends_on=["INV-ARCH"]), TASK_ID, archive_dir=archive, uncertain_errors=uncertain)
+    confirmed = []
+    errors = dependency_errors(build_status(depends_on=["INV-ARCH"]), TASK_ID, archive_dir=archive, confirmed_errors=confirmed)
     assert any("is 'blocked', expected 'done'" in e for e in errors)
-    assert uncertain == []
+    assert confirmed == errors
 
     corrupt_path = write_archive_snapshot(archive, "CORR-ARCH", "done")
     corrupt_path.read_bytes()
     (corr_dir / archive_correction_path("CORR-ARCH").name).write_text("{bad-json", encoding="utf-8")
-    uncertain = []
-    errors = dependency_errors(build_status(depends_on=["CORR-ARCH"]), TASK_ID, archive_dir=archive, uncertain_errors=uncertain)
-    assert errors and uncertain
+    confirmed = []
+    errors = dependency_errors(build_status(depends_on=["CORR-ARCH"]), TASK_ID, archive_dir=archive, confirmed_errors=confirmed)
+    assert errors and confirmed == []
 
 
 @pytest.mark.parametrize("bad_release", ["bad-str", ["list"], 123, True])
