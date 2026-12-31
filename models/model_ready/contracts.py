@@ -703,7 +703,7 @@ def release_evidence_gaps(
     receipt, gaps = _receipt_gaps(spec)
     gaps += _candidate_gaps(spec, repository, version, receipt)
     if release_type != "SHADOW":
-        gaps += _rollback_gaps(repository, version, release_type, rollback_target)
+        gaps += _rollback_gaps(spec, repository, version, release_type, rollback_target)
     return (*dict.fromkeys(gaps), _LABEL_APPROVAL_GAP)
 
 
@@ -877,17 +877,20 @@ def _candidate_gaps(
 
 
 def _rollback_gaps(
-    repository: Any, version: str, release_type: str, rollback_target: str | None
+    spec: ModelSpec,
+    repository: Any,
+    version: str,
+    release_type: str,
+    rollback_target: str | None,
 ) -> list[str]:
     """Require another approved version that a later ROLLBACK can really restore.
 
     ROLLBACK restores PREVIOUS_PRODUCTION. FULL moves the current PRODUCTION
     there, so before a FULL or CANARY release that is the version to name.
     """
-    model_name = PRODUCTION_MODEL_CONTRACTS["sitescore"].model_name or ""
     is_rollback = release_type == "ROLLBACK"
     restorable = repository.get_alias(
-        model_name, ModelAlias.PREVIOUS_PRODUCTION if is_rollback else ModelAlias.PRODUCTION
+        spec.model_name, ModelAlias.PREVIOUS_PRODUCTION if is_rollback else ModelAlias.PRODUCTION
     )
     if rollback_target == version:
         return ["ROLLBACK_TARGET_IS_THE_RELEASED_VERSION"]
@@ -897,7 +900,7 @@ def _rollback_gaps(
         return ["ROLLBACK_TARGET_NOT_PREVIOUS_PRODUCTION"]
     if restorable.version == version:
         return ["ROLLBACK_TARGET_IS_THE_RELEASED_VERSION"]
-    card = repository.get_model_card(model_name, restorable.version)
+    card = repository.get_model_card(spec.model_name, restorable.version)
     validation = card and repository.get_validation_run(card.validation_run_id)
     if not (card and card.is_complete and card.is_approved and validation and validation.passed):
         return ["ROLLBACK_TARGET_NOT_APPROVED"]
