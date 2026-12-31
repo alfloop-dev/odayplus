@@ -542,6 +542,31 @@ def loop_is_under_way(health: dict[str, Any], idle_seconds: float | None, settin
     )
 
 
+def verdict_outdated(
+    config: dict[str, Any],
+    judged: dict[str, Any],
+    holder: tuple[int, int] | None,
+    pid: int | None,
+    now: datetime,
+    settings: dict[str, Any],
+) -> str | None:
+    """Why the unhealthy verdict on ``holder`` in the state ``judged`` does not hold by the state on disk now, or None.
+
+    A verdict by its times is on one loop. Once that loop is finished or another
+    has begun it says nothing any more, and a newer heartbeat may refute it.
+    """
+    latest, error = load_runtime_state_file(config)
+    if error:
+        return "state_unreadable"
+    before, after = state_of_holder(judged, holder, now), state_of_holder(latest, holder, now)
+    if (
+        loop_position(after.get("supervisor") or {}) != loop_position(before.get("supervisor") or {})
+        or evaluate_supervisor_health(after, pid, True, now, settings)["healthy"]
+    ):
+        return "supervisor_got_on"
+    return None
+
+
 def enter_watchdog_safe_mode(config: dict[str, Any], runtime_state: dict[str, Any], now: datetime, settings: dict[str, Any], reason: str, start_id: str | None = None) -> None:
     safe_for = max(30, int(settings.get("safe_mode_seconds")))
     watchdog = runtime_state.setdefault("watchdog", {})
@@ -770,10 +795,16 @@ def probe_supervisor(
         elif selection_lost := runtime_selection_refusal():
             decision = "suppress_restart"
             reason = f"selection_lost:{selection_lost}"
-        elif lock_holder(config) not in (holder, None):
+        elif (current_holder := lock_holder(config)) not in (holder, None):
             # Someone else has the lock by now, and the next probe judges that one.
             decision = "observe_only"
             reason = f"supervisor_changed:{health.get('reason')}"
+        elif alive and current_holder == holder and (
+            outdated := verdict_outdated(config, runtime_state, holder, pid, now, settings)
+        ):
+            # Still the same one, but no longer where it was judged. The next probe judges it anew.
+            decision = "observe_only"
+            reason = f"{outdated}:{health.get('reason')}"
         else:
             decision = "restart_supervisor"
             reason = str(health.get("reason") or "unhealthy")

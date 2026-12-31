@@ -7,6 +7,7 @@ import unittest
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1298,7 +1299,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         disk["supervisor"]["last_loop_started_at"] = "2025-12-31T23:55:00Z"
         self.state_path.write_text(json.dumps(disk))
 
-        real_write_json = runtime_state.write_json
+        real_write_json = runtime_state.write_runtime_state
         delayed_once = [False]
         write_count = [0]
         observed_stale = {}
@@ -1332,7 +1333,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
 
         with ExitStack() as stack:
             stack.enter_context(
-                patch.object(runtime_state, "write_json", side_effect=delayed_start_write)
+                patch.object(runtime_state, "write_runtime_state", side_effect=delayed_start_write)
             )
             self._run_once_context(
                 stack,
@@ -1374,7 +1375,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         disk["supervisor"]["last_loop_started_at"] = "2025-12-31T23:55:00Z"
         self.state_path.write_text(json.dumps(disk))
 
-        real_write_json = runtime_state.write_json
+        real_write_json = runtime_state.write_runtime_state
         delayed_once = [False]
         logged_lines = []
 
@@ -1390,7 +1391,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
 
         with ExitStack() as stack:
             stack.enter_context(
-                patch.object(runtime_state, "write_json", side_effect=delayed_start_write)
+                patch.object(runtime_state, "write_runtime_state", side_effect=delayed_start_write)
             )
             self._run_once_context(
                 stack,
@@ -1419,7 +1420,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             return 1000.0 + clock[0]
 
         self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
-        real_write_json = sv.write_json
+        real_write_json = sv.write_runtime_state
         delayed_once = [False]
         write_count = [0]
         observed_stale = {}
@@ -1462,7 +1463,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             return False
 
         with ExitStack() as stack:
-            stack.enter_context(patch.object(sv, "write_json", side_effect=delayed_cp_write))
+            stack.enter_context(patch.object(sv, "write_runtime_state", side_effect=delayed_cp_write))
             self._run_once_context(
                 stack,
                 fake_utc_now=fake_utc_now,
@@ -1499,7 +1500,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             return 1000.0 + clock[0]
 
         self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
-        real_write_json = runtime_state.write_json
+        real_write_json = runtime_state.write_runtime_state
         delayed_once = [False]
         write_count = [0]
         logged_lines = []
@@ -1518,7 +1519,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
 
         with ExitStack() as stack:
             stack.enter_context(
-                patch.object(runtime_state, "write_json", side_effect=delayed_end_write)
+                patch.object(runtime_state, "write_runtime_state", side_effect=delayed_end_write)
             )
             self._run_once_context(
                 stack,
@@ -1566,7 +1567,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             return 1000.0 + clock[0]
 
         self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
-        real_write_json = runtime_state.write_json
+        real_write_json = runtime_state.write_runtime_state
         delayed_once = [False]
         write_count = [0]
         logged_lines = []
@@ -1585,7 +1586,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
 
         with ExitStack() as stack:
             stack.enter_context(
-                patch.object(runtime_state, "write_json", side_effect=delayed_end_write)
+                patch.object(runtime_state, "write_runtime_state", side_effect=delayed_end_write)
             )
             self._run_once_context(
                 stack,
@@ -1640,7 +1641,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
 
             with ExitStack() as stack:
                 stack.enter_context(
-                    patch.object(runtime_state, "write_json", side_effect=OSError("disk full"))
+                    patch.object(runtime_state, "write_runtime_state", side_effect=OSError("disk full"))
                 )
                 self._run_once_context(
                     stack, fake_utc_now=fake_utc_now, fake_monotonic=fake_monotonic, logged_lines=[]
@@ -1679,7 +1680,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             clock[0] = 200.0
             with (
                 patch.object(sv, "utc_now", side_effect=fake_utc_now),
-                patch.object(sv, "write_json", side_effect=OSError("fsync failed")),
+                patch.object(sv, "write_runtime_state", side_effect=OSError("fsync failed")),
             ):
                 sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
             self.assertEqual(owner_state["supervisor"]["last_heartbeat_at"], "2026-01-01T00:00:00Z")
@@ -1698,7 +1699,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 raise OSError("cp fail")
 
             with ExitStack() as stack:
-                stack.enter_context(patch.object(sv, "write_json", side_effect=fail_cp_write))
+                stack.enter_context(patch.object(sv, "write_runtime_state", side_effect=fail_cp_write))
                 self._run_once_context(
                     stack,
                     fake_utc_now=fake_utc_now,
@@ -1724,7 +1725,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             def fake_monotonic():
                 return 1000.0 + clock[0]
 
-            real_write_json = runtime_state.write_json
+            real_write_json = runtime_state.write_runtime_state
             failed_once = [False]
             logged_lines = []
 
@@ -1741,7 +1742,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
 
             with ExitStack() as stack:
                 stack.enter_context(
-                    patch.object(runtime_state, "write_json", side_effect=fail_success_end)
+                    patch.object(runtime_state, "write_runtime_state", side_effect=fail_success_end)
                 )
                 self._run_once_context(
                     stack,
@@ -1783,7 +1784,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             def fake_monotonic():
                 return 1000.0 + clock[0]
 
-            real_write_json = runtime_state.write_json
+            real_write_json = runtime_state.write_runtime_state
             delayed_once = [False]
             observed_health = {}
             logged_lines = []
@@ -1809,7 +1810,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
 
             with ExitStack() as stack:
                 stack.enter_context(
-                    patch.object(runtime_state, "write_json", side_effect=delayed_start_write)
+                    patch.object(runtime_state, "write_runtime_state", side_effect=delayed_start_write)
                 )
                 self._run_once_context(
                     stack,
@@ -1890,7 +1891,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             return 1000.0 + clock[0]
 
         self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
-        real_write_json = runtime_state.write_json
+        real_write_json = runtime_state.write_runtime_state
         logged_lines = []
         degraded_write_attempted = [False]
 
@@ -1912,7 +1913,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             return real_write_json(path, payload)
 
         with ExitStack() as stack:
-            stack.enter_context(patch.object(runtime_state, "write_json", side_effect=fail_degraded_write))
+            stack.enter_context(patch.object(runtime_state, "write_runtime_state", side_effect=fail_degraded_write))
             self._run_once_context(
                 stack,
                 fake_utc_now=fake_utc_now,
@@ -1975,7 +1976,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             def fake_monotonic():
                 return 1000.0 + clock[0]
 
-            real_write_json = runtime_state.write_json
+            real_write_json = runtime_state.write_runtime_state
             logged_lines = []
             hook_called = [False]
             degraded_failed = [False]
@@ -2006,7 +2007,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 return real_write_json(path, payload)
 
             with ExitStack() as stack:
-                stack.enter_context(patch.object(runtime_state, "write_json", side_effect=maybe_fail_degraded))
+                stack.enter_context(patch.object(runtime_state, "write_runtime_state", side_effect=maybe_fail_degraded))
                 self._run_once_context(
                     stack,
                     fake_utc_now=fake_utc_now,
@@ -2079,7 +2080,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             def fake_monotonic():
                 return 1000.0 + clock[0]
 
-            real_write_json = runtime_state.write_json
+            real_write_json = runtime_state.write_runtime_state
             real_remember = runtime_state._remember_read_base
             logged_lines = []
             injected = [False]
@@ -2157,11 +2158,11 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 stage_effects["check_branch_drift"] = raise_stage
 
             with ExitStack() as stack:
-                stack.enter_context(patch.object(runtime_state, "write_json", side_effect=inject_write))
+                stack.enter_context(patch.object(runtime_state, "write_runtime_state", side_effect=inject_write))
                 stack.enter_context(
                     patch.object(runtime_state, "_remember_read_base", side_effect=inject_post_save)
                 )
-                stack.enter_context(patch.object(sv, "write_json", side_effect=inject_cp_write))
+                stack.enter_context(patch.object(sv, "write_runtime_state", side_effect=inject_cp_write))
                 self._run_once_context(
                     stack,
                     fake_utc_now=fake_utc_now,
@@ -2691,12 +2692,46 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                         age, watchdog, serving = self._probe(second, stale_after=stale_after, idle=idle)
                         self.assertEqual((age, watchdog, serving), probes[(second, idle)])
 
-    def _run_stages(self, stages, *, probes=(), watch=False, planning=False, launches=None, module=sv, fail_at=(),
-                    logged_lines=None):
+    @contextmanager
+    def _failing_disk(self, step, error, *, also=None):
+        """The disk fails ``runtime_state`` with ``error`` at ``step`` of its atomic write, and with ``also`` at the cleanup."""
+        make = tempfile.NamedTemporaryFile
+
+        def fail(*_args, **_kwargs):
+            raise error
+
+        def fail_cleanup(*_args, **_kwargs):
+            raise also
+
+        def half_written(*args, **kwargs):
+            handle = make(*args, **kwargs)
+            write = handle.write
+
+            def write_half(text):
+                write(text[: len(text) // 2])
+                handle.flush()
+                raise error
+
+            handle.write = write_half
+            return handle
+
+        with ExitStack() as stack:
+            if step == "write":
+                stack.enter_context(patch.object(runtime_state.tempfile, "NamedTemporaryFile", half_written))
+            else:
+                stack.enter_context(patch.object(runtime_state.os, step, fail))
+            if also is not None:
+                stack.enter_context(patch.object(runtime_state.os, "unlink", fail_cleanup))
+            yield
+
+    def _run_stages(self, stages, *, probes=(), watch=False, planning=False, launches=None, wakes=None, module=sv,
+                    fail_at=(), fail_step="replace", booting=False, logged_lines=None):
         """Run bootstrap and one loop whose ``stages`` (name, second it ends at) take all the time.
 
-        ``launches`` (second it ends at, whether a worker starts) are events for the real queue. The
-        optional heartbeat writes fail at the seconds in ``fail_at``. ``module`` runs the loop.
+        ``launches`` (second it ends at, whether a worker starts) are events for the real queue.
+        ``wakes`` (second it ends at, "queued" or why not) are cards for the real ready dispatcher. The
+        optional heartbeat writes fail at the seconds in ``fail_at``, at ``fail_step`` of the atomic write.
+        ``module`` runs the loop, which is the first one of its process if it is ``booting``.
         Returns the age of the heartbeat on disk as each stage begins, the state on disk
         at each second of ``probes``, and the state the loop leaves.
         """
@@ -2720,9 +2755,8 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             return run
 
         def write_heartbeat(path, payload):
-            if clock[0] in fail_at:
-                raise OSError(28, "No space left on device")
-            common.write_json(path, payload)
+            with self._failing_disk(fail_step, OSError(28, "No space left on device")) if clock[0] in fail_at else nullcontext():
+                runtime_state.write_runtime_state(path, payload)
 
         def deliver(request):
             number = int(request.task_id.rpartition("-")[2])
@@ -2733,7 +2767,34 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 manual_confirmation_required=False, run_id=f"run-{number}", error=None if starts else "refused",
             )
 
+        def check_card(_state, task, *_args, **_kwargs):
+            # The last check before a card is chosen, and again before it is queued: by then its branch and
+            # its PR have been asked for, which is what takes the time.
+            end, outcome = wakes[int(task["id"].rpartition("-")[2])]
+            if task["id"] not in ages:
+                pass_time(task["id"], end)
+            return outcome == "refused"
+
+        enqueue = watch_events.enqueue_event
+
+        def append_wake(config, event):
+            if wakes[int(event["task_id"].rpartition("-")[2])][1] == "queue not writable":
+                raise OSError(28, "No space left on device")
+            return enqueue(config, event)
+
         effects = {"process_queue": module.process_queue} if launches else {}
+        if wakes:
+            effects["dispatch_ready_tasks"] = module.dispatch_ready_tasks
+            self.config["ready_dispatcher"] = {"max_dispatches_per_tick": len(wakes)}
+            self.config["agents"] = {
+                f"codex{number}": {"display_name": f"Codex{number}", "provider": f"codex{number}", "adapter": "codex"}
+                for number in range(len(wakes) + 1)
+            }
+            self.status_path.write_text(json.dumps({"tasks": [
+                {"id": f"WAKE-{number}", "status": "todo", "priority": "P1", "owner": f"Codex{number}",
+                 "reviewer": f"Codex{len(wakes)}", "depends_on": []}
+                for number in range(len(wakes))
+            ]}))
         self.queue_path.write_text("".join(
             json.dumps({"event_id": f"evt-{number}", "task_id": f"TASK-{number}", "target_agent": "codex",
                         "provider": "codex", "reason": "owned_ready_dispatch", "message": "work"}) + "\n"
@@ -2745,10 +2806,11 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 logged_lines=[] if logged_lines is None else logged_lines, watch=watch, module=module,
                 stage_side_effects=effects,
             )
+            stack.enter_context(patch.object(module, "_BOOT_RECONCILED", not booting))
             stack.enter_context(patch.object(module, "loaded_runtime_provenance", return_value=PROVENANCE))
             stack.enter_context(patch.object(module, "_PROCESS_LOOP_SEQ_BY_PID", {}))
             stack.enter_context(patch.object(module, "discussion_planning_is_active", return_value=planning))
-            stack.enter_context(patch.object(module, "write_json", write_heartbeat))
+            stack.enter_context(patch.object(module, "write_runtime_state", write_heartbeat))
             # The queue calls the module imported as ``supervisor``, whichever one runs the loop.
             for name, value in (
                 ("utc_now", fake_utc_now), ("prepare_worker_workspace", lambda *_args, **_kwargs: (True, None)),
@@ -2760,6 +2822,10 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 ("sync_dispatched_task_status", lambda *_args: True),
             ) if launches else ():
                 stack.enter_context(patch.object(sv, name, value))
+            if wakes:
+                stack.enter_context(patch("dispatch_engine.worktree_block_still_matches_dispatch", check_card))
+                stack.enter_context(patch.object(sv.runtime_ai_status, "resolve_task_sha", lambda *_args, **_kwargs: None))
+                stack.enter_context(patch.object(watch_events, "enqueue_event", append_wake))
             module.bootstrap_supervisor_runtime_state(self.config)
             for name, end in stages:
                 target = module.release_lease_integration if name == "process_release_lease_issuance" else module
@@ -2770,11 +2836,56 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         snapshots.update(dict.fromkeys(pending, final))
         return ages, snapshots, json.loads(final)
 
-    def test_a_queue_publishes_each_worker_it_has_started(self):
-        # In production the loop runs in ``__main__`` and the queue calls the copy imported as ``supervisor``.
+    def _supervisor_as_main(self):
+        """In production the loop runs in ``__main__``, and the stages call the copy imported as ``supervisor``."""
         spec = importlib.util.spec_from_file_location("supervisor_as_main", sv.__file__)
         as_main = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(as_main)
+        return as_main
+
+    def test_the_ready_dispatcher_publishes_each_wake_it_has_queued(self):
+        healthy, stale, too_long = "supervisor_healthy", "stale_heartbeat", "long_loop"
+        before, after = (("sync_coordination_files", 250), ("poll_workers", 291)), (("sync_github_bus", 681),)
+        ends = (378, 465, 552)
+        none_queued = {378: (128, healthy, "waits"), 610: (360, healthy, "waits"), 611: (361, stale, stale)}
+        cases = (
+            # The last card is looked at until 639 and refused; that the whole stage is done is published then.
+            ("three cards queued", (*before, *after), [*((end, "queued") for end in ends), (639, "refused")], {
+                250: (0, healthy, "waits"), 291: (41, healthy, "waits"), 377: (127, healthy, "waits"),
+                378: (0, healthy, "waits"), 465: (0, healthy, "waits"), 552: (0, healthy, "waits"),
+                611: (59, healthy, "waits"), 638: (86, healthy, "waits"), 639: (0, healthy, "waits"),
+                681: (0, healthy, "served"),
+            }),
+            ("the second hangs", before, [(378, "queued"), (2000, "queued")], {
+                611: (233, healthy, "waits"), 738: (360, healthy, "waits"), 739: (361, stale, stale),
+            }),
+            ("one queued, the rest refused", before, [(378, "queued"), *((end, "refused") for end in (552, 720, 900))], {
+                738: (360, healthy, "waits"), 739: (361, stale, stale),
+            }),
+            ("all refused", (*before, *after), [(end, "refused") for end in (*ends, 639)], none_queued),
+            ("queue not writable", (*before, *after), [(end, "queue not writable") for end in (*ends, 639)], none_queued),
+            ("they are queued for over an hour", before, [(end, "queued") for end in range(550, 4000, 300)], {
+                3599: (49, healthy, "waits"), 3600: (50, too_long, too_long),
+            }),
+        )
+        for module in (sv, self._supervisor_as_main()):
+            for case, stages, wakes, probes in cases:
+                with self.subTest(case, module=module.__name__):
+                    ages, snapshots, final = self._run_stages(stages, probes=probes, wakes=wakes, module=module)
+                    # Every card came up, one after the other, and only what was queued is in the queue.
+                    self.assertEqual([name for name in ages if name.startswith("WAKE-")],
+                                     [f"WAKE-{number}" for number in range(len(wakes))])
+                    self.assertEqual(
+                        [event["task_id"] for event in runtime_state.load_event_queue(self.config)],
+                        [f"WAKE-{number}" for number, (_end, outcome) in enumerate(wakes) if outcome == "queued"],
+                    )
+                    self.assertEqual(final["supervisor"]["last_loop_duration_ms"], max(stages[-1][1], wakes[-1][0]) * 1000)
+                    for second, expected in probes.items():
+                        with self.subTest(second=second):
+                            self.state_path.write_bytes(snapshots[second])
+                            self.assertEqual(self._probe(second, stale_after=360, idle=300), expected)
+
+    def test_a_queue_publishes_each_worker_it_has_started(self):
         healthy, stale, too_long = "supervisor_healthy", "stale_heartbeat", "long_loop"
         before, after = (("sync_coordination_files", 250), ("poll_workers", 291)), (("sync_github_bus", 681),)
         started = [(378, True), (465, True), (552, True), (639, True)]
@@ -2794,7 +2905,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 3599: (49, healthy, "waits"), 3600: (50, too_long, too_long),
             }),
         )
-        for module in (sv, as_main):
+        for module in (sv, self._supervisor_as_main()):
             for case, stages, launches, probes in cases:
                 with self.subTest(case, module=module.__name__):
                     _ages, snapshots, final = self._run_stages(stages, probes=probes, launches=launches, module=module)
@@ -2837,10 +2948,15 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         )
         order = {end: name for name, end in stages} | {end: f"TASK-{number}" for number, (end, _starts) in enumerate(queue)}
         ends = sorted(order)
-        for fail_at in (*((end,) for end in ends), tuple(ends[3:6]), tuple(ends)):
-            with self.subTest(fail_at=fail_at):
+        for step, fail_at in product(
+            ("write", "fsync", "replace"), (*((end,) for end in ends), tuple(ends[3:6]), tuple(ends))
+        ):
+            with self.subTest(step, fail_at=fail_at):
                 logged = []
-                ages, _snapshots, final = self._run_stages(stages, launches=queue, fail_at=fail_at, logged_lines=logged)
+                ages, _snapshots, final = self._run_stages(
+                    stages, launches=queue, fail_at=fail_at, fail_step=step, logged_lines=logged,
+                )
+                self.assertEqual([path.name for path in self.tmp_dir.iterdir() if path.name.startswith("tmp")], [])
                 expected, published = {}, 0
                 for begins, ends_at in zip([0, *ends], ends, strict=False):
                     published = published if begins in fail_at else begins
@@ -2859,11 +2975,116 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 if warned:
                     self.assertIn(f"{silent:.1f}s > 240.0s", warned[0])
 
+    def test_a_failed_atomic_write_leaves_the_file_as_it_was_and_nothing_beside_it(self):
+        kept, added = ({"event_id": f"evt-{name}", "message": "工作"} for name in ("kept", "added"))
+        self._seed_running_state()
+        self.queue_path.write_text(json.dumps(kept) + "\n")
+
+        def save_state():
+            state = runtime_state.load_runtime_state(self.config)
+            state["supervisor"]["mode_status"] = "必要"
+            runtime_state.save_runtime_state(self.config, state)
+
+        def replace_queue():
+            runtime_state.replace_event_queue(self.config, original_events=[kept], retained_events=[kept, added])
+
+        for name, path, write in (("state", self.state_path, save_state), ("queue", self.queue_path, replace_queue)):
+            before = path.read_bytes()
+            for step, times in product(("write", "fsync", "replace"), (1, 3)):
+                with self.subTest(name, step=step, times=times):
+                    for _attempt in range(times):
+                        error = OSError(28, "No space left on device")
+                        with self._failing_disk(step, error), self.assertRaises(OSError) as raised:
+                            write()
+                        self.assertIs(raised.exception, error)
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual([left.name for left in self.tmp_dir.iterdir() if left.name.startswith("tmp")], [])
+                with self.subTest(name, step=step, cleanup="fails too"):
+                    error = OSError(28, "No space left on device")
+                    with (
+                        self._failing_disk(step, error, also=OSError(5, "Input/output error")),
+                        self.assertRaises(OSError) as raised,
+                    ):
+                        write()
+                    self.assertIs(raised.exception, error)
+                    self.assertEqual(path.read_bytes(), before)
+                    for left in self.tmp_dir.glob("tmp*"):
+                        left.unlink()
+            write()
+        state = json.loads(self.state_path.read_text())
+        self.assertEqual(state["supervisor"]["mode_status"], "必要")
+        self.assertEqual(self.state_path.read_text(), json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+        self.assertEqual(self.queue_path.read_text(), "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in (kept, added)))
+
+    def test_an_item_of_a_loop_over_many_is_reported_once_it_is_on_disk(self):
+        """Each stage that saves its items one by one in this file; what is refused or fails to be saved is not reported."""
+        card = {"id": "TASK-1", "status": "todo", "owner": "Codex", "reviewer": "Claude", "waiting_for": "Gone"}
+        status = {"tasks": [card]}
+        planning = {"session_id": "s", "status": "active", "readouts": {"Codex": {}, "Claude": {}}, "baton_owner": "Codex"}
+        self.config["agents"] = {name: {"display_name": name.title(), "provider": name} for name in ("codex", "claude")}
+        dead = {
+            f"run-{number}": {"run_id": f"run-{number}", "task_id": f"TASK-{number}", "status": "running", "pid": 0}
+            for number in range(3)
+        }
+
+        def boot():
+            sv.reconcile_runtime_on_boot(self.config, {"workers": deepcopy(dead), "queue": {"events": {}}})
+
+        def saved(result):
+            return lambda *_args, **_kwargs: result
+
+        reassign = {
+            "task_assignment_integrity_issues": saved(["reviewer_unavailable:x"]),
+            "get_agent_reassignment_candidates": saved(["Pi"]), "first_viable_agent": saved("Pi"),
+            "review_is_independent": saved(True), "task_review_source_identity": saved(
+                SimpleNamespace(pools=(), agents=(), error=None, pins_owner=lambda _owner: False)),
+        }
+        cases = (
+            ("planning wakes", lambda: sv.dispatch_discussion_planning(self.config, {}, planning, {}),
+             {}, (patch.object(sv, "enqueue_event", side_effect=OSError(28, "full")),), 2),
+            ("a card returned to its owner", lambda: sv.requeue_task_for_ci_repair(
+                self.config, status, card, message="m", clear_approval=True),
+             {"status_transition.requeue_task_for_ci_repair": saved(True)},
+             (patch("status_transition.requeue_task_for_ci_repair", saved(False)),), 1),
+            ("a card given to another reviewer", lambda: sv.normalize_task_assignment_integrity(
+                self.config, {}, deepcopy(status), deepcopy(card)),
+             {**{f"supervisor.{name}": value for name, value in reassign.items()},
+              "supervisor.persist_task_reassignment": saved(True)},
+             (patch.object(sv, "persist_task_reassignment", saved(False)),), 1),
+            ("a card taken from a lane that may not have it", lambda: sv.normalize_mainline_task_assignment(
+                self.config, card, status_snapshot=status),
+             {**{f"supervisor.{name}": value for name, value in reassign.items()},
+              "supervisor.blocked_task_auto_recovery_eligible": saved(False),
+              "supervisor.task_has_unresolved_decision_obligation": saved(False),
+              "supervisor.agent_can_take_task": lambda _config, name, *_args, **_kwargs: name != "Codex",
+              "supervisor.persist_task_reassignment": saved(True)},
+             (patch.object(sv, "persist_task_reassignment", saved(False)),), 1),
+            ("work kept of dead workers", boot, {"supervisor.preserve_dead_worker_worktree": saved(True)},
+             (patch.object(sv, "preserve_dead_worker_worktree", saved(False)),), 3),
+        )
+        for case, run, stands_in, not_saved, items in cases:
+            for fails in (False, True):
+                with self.subTest(case, fails=fails), ExitStack() as stack:
+                    reported = []
+                    self.queue_path.write_text("")
+                    stack.callback(runtime_state.LOOP_PROGRESS.reset,
+                                   runtime_state.LOOP_PROGRESS.set(lambda reported=reported: reported.append(1)))
+                    for name, value in stands_in.items():
+                        stack.enter_context(patch(name, value))
+                    for patched in not_saved if fails else ():
+                        stack.enter_context(patched)
+                    if fails and case == "planning wakes":
+                        with self.assertRaises(OSError):
+                            run()
+                    else:
+                        run()
+                    self.assertEqual(len(reported), 0 if fails else items)
+
     def test_other_failures_still_end_the_loop(self):
         def fail(*_args, **_kwargs):
             raise OSError(5, "stage failed")
 
-        write = runtime_state.write_json
+        write = runtime_state.write_runtime_state
 
         def lose_worker(path, payload):
             if payload.get("workers") and payload["supervisor"]["lifecycle"] == "running":
@@ -2872,7 +3093,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
 
         for case, patched, error in (
             ("a stage", patch.object(sv, "auto_materialize_discussion_planning", fail), "stage failed"),
-            ("the save of a started worker", patch.object(runtime_state, "write_json", lose_worker), "worker not saved"),
+            ("the save of a started worker", patch.object(runtime_state, "write_runtime_state", lose_worker), "worker not saved"),
         ):
             with self.subTest(case):
                 real = sv.bootstrap_supervisor_runtime_state
@@ -2934,11 +3155,14 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         late = ("process_queue", "sync_github_bus", "check_branch_drift", "prune_orphan_worktrees",
                 "maintain_worker_scratch", "maybe_auto_commit_archive")
         for case, names, how in (
-            ("dispatch", ("load_provider_report", "run_scan", "sync_coordination_files", "poll_workers",
-                          "reconcile_capacity_controller", "process_release_lease_issuance", "dispatch_ready_tasks", *late),
-             {"watch": True}),
+            ("dispatch", ("reconcile_runtime_on_boot", "load_provider_report", "run_scan", "sync_coordination_files",
+                          "poll_workers", "auto_materialize_discussion_planning", "reconcile_capacity_controller",
+                          "consume_human_continuation_approvals", "process_release_lease_issuance",
+                          "dispatch_ready_tasks", *late),
+             {"watch": True, "booting": True}),
             ("planning", ("load_provider_report", "sync_coordination_files", "poll_workers",
-                          "dispatch_discussion_planning", *late), {"planning": True}),
+                          "auto_materialize_discussion_planning", "dispatch_discussion_planning", *late),
+             {"planning": True}),
         ):
             with self.subTest(case):
                 stages = tuple((name, 70 * number) for number, name in enumerate(names, 1))
@@ -2954,7 +3178,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         """
         exits, booted = [], []
         clock, fake_utc_now, _fake_monotonic = self._v23_clock(600)
-        write = runtime_state.write_json
+        write = runtime_state.write_runtime_state
         faults = [fault] if fault else []
 
         def write_json(path, payload):
@@ -2984,7 +3208,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             ):
                 stack.enter_context(patch.object(sv, name, value))
             stack.enter_context(patch.object(sv.atexit, "register", lambda *call: exits.append(call)))
-            stack.enter_context(patch.object(runtime_state, "write_json", write_json))
+            stack.enter_context(patch.object(runtime_state, "write_runtime_state", write_json))
             try:
                 if fault:
                     with self.assertRaises(OSError):
@@ -3063,7 +3287,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 self.state_path.unlink(missing_ok=True)
                 self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
                 clock, fake_utc_now, fake_monotonic = self._v23_clock(0)
-                real_write_json = runtime_state.write_json
+                real_write_json = runtime_state.write_runtime_state
                 attempted = []
 
                 def advance_to_401(*_args, clock=clock, **_kwargs):
@@ -3088,7 +3312,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                         raise OSError(28, "No space left on device")
 
                 with ExitStack() as stack:
-                    stack.enter_context(patch.object(runtime_state, "write_json", side_effect=full_disk_write))
+                    stack.enter_context(patch.object(runtime_state, "write_runtime_state", side_effect=full_disk_write))
                     self._run_once_context(
                         stack, fake_utc_now=fake_utc_now, fake_monotonic=fake_monotonic, logged_lines=[],
                         stage_side_effects={"sync_coordination_files": advance_to_401, "poll_workers": fail_at_410},

@@ -586,6 +586,7 @@ from runtime_state import (
     runtime_state_transaction_lock,
     save_runtime_state,
     supervisor_process_record,
+    write_runtime_state,
 )
 from scratch_cleanup import maintain_worker_scratch
 from task_archive import TaskResolver, load_archived_task
@@ -2565,8 +2566,7 @@ def start_worker_for_request(
         },
     )
     # This worker is launched and saved: a queue of several is not one silent stage.
-    if (report_progress := LOOP_PROGRESS.get()) is not None:
-        report_progress(config, state)
+    report_item_on_disk()
     return True, worker_run_id, result.as_dict()
 
 
@@ -2932,6 +2932,7 @@ def queue_discussion_planning_event(
             "queue_event_id": queue_payload["event_id"],
         },
     )
+    report_item_on_disk()
     return queue_payload["event_key"]
 
 
@@ -3575,6 +3576,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                     trigger="boot_handoff_recovery",
                 ):
                     changed = True
+                    report_item_on_disk()
             continue
         if worker.get("status") not in active_statuses:
             continue
@@ -3629,13 +3631,14 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
         # writing to its worktree. Preservation used to wait for the next lease
         # attempt on this task, which is precisely the attempt that fails when
         # the worker died before publishing a branch.
-        preserve_dead_worker_worktree(
+        if preserve_dead_worker_worktree(
             config,
             state,
             worker,
             task=task_map.get(str(worker.get("task_id") or "")),
             trigger="expired_lease" if expired_lease else "missing_process",
-        )
+        ):
+            report_item_on_disk()
         reason = (
             "Worker lease expired during supervisor boot reconciliation."
             if expired_lease
@@ -4459,6 +4462,7 @@ def normalize_task_assignment_integrity(
                 "repaired_event_ts": recovery["repaired_event_ts"],
             },
         )
+        report_item_on_disk()
         return True
 
     # An undecided note or reopen asks who continues as well as how. The pair on
@@ -4630,6 +4634,7 @@ def normalize_task_assignment_integrity(
             "issues": issues,
         },
     )
+    report_item_on_disk()
     return True
 
 
@@ -5241,6 +5246,7 @@ def normalize_mainline_task_assignment(
         f"policy reassignment: task={task_id} owner={owner}->{new_owner} reviewer={reviewer}->{new_reviewer}",
         quiet=SUPERVISOR_LOG_QUIET,
     )
+    report_item_on_disk()
     return True
 
 
@@ -6193,7 +6199,7 @@ def requeue_task_for_ci_repair(
     allow_conflicted_review: bool = False,
     allow_failed_ci_review: bool = False,
 ) -> bool:
-    return status_transition.requeue_task_for_ci_repair(
+    requeued = status_transition.requeue_task_for_ci_repair(
         config,
         status,
         task,
@@ -6205,11 +6211,14 @@ def requeue_task_for_ci_repair(
         allow_conflicted_review=allow_conflicted_review,
         allow_failed_ci_review=allow_failed_ci_review,
     )
+    if requeued:
+        report_item_on_disk()
+    return requeued
 
 
 def queue_dispatch_event_safely(config: dict[str, Any], event: dict[str, Any]) -> bool:
     try:
-        return bool(queue_delivery_event(config, event))
+        queued = bool(queue_delivery_event(config, event))
     except Exception as exc:
         message = f"Dispatch event failed closed: {type(exc).__name__}: {exc}"
         write_activity_log(
@@ -6226,6 +6235,9 @@ def queue_dispatch_event_safely(config: dict[str, Any], event: dict[str, Any]) -
             quiet=SUPERVISOR_LOG_QUIET,
         )
         return False
+    if queued:
+        report_item_on_disk()
+    return queued
 
 
 def dispatch_discussion_planning(
@@ -6348,6 +6360,15 @@ def _save_supervisor_heartbeat_state(
     )
 
 
+def report_item_on_disk() -> None:
+    """Let the running loop, if there is one, publish that one item of a stage is finished and saved.
+
+    Not for an item that was refused, failed or only looked at: that leaves nothing to show for it.
+    """
+    if (publish := LOOP_PROGRESS.get()) is not None:
+        publish()
+
+
 def checkpoint_dispatch_progress(
     config: dict[str, Any], state: dict[str, Any], loop_pulses: list[HeartbeatPulse]
 ) -> None:
@@ -6393,7 +6414,7 @@ def _publish_dispatch_progress(
         if (heartbeat_lag_seconds(persisted.get("last_heartbeat_at"), published_at) or 0) < 60:
             return
         persisted["last_heartbeat_at"] = published_at
-        write_json(path, snapshot)
+        write_runtime_state(path, snapshot)
         visible_at = utc_now()
         published_dt = parse_runtime_timestamp(published_at)
         visible_dt = parse_runtime_timestamp(visible_at)
@@ -6429,9 +6450,7 @@ def run_once(
     changed = False
     # Scoped to this invocation only.  It deliberately is not runtime state.
     worker_base_cache: dict = {}
-    progress_token = LOOP_PROGRESS.set(
-        lambda item_config, item_state: checkpoint_dispatch_progress(item_config, item_state, loop_pulses)
-    )
+    progress_token = LOOP_PROGRESS.set(lambda: checkpoint_dispatch_progress(config, state, loop_pulses))
     try:
         stamp_supervisor_runtime_state(
             config,
@@ -6451,8 +6470,9 @@ def run_once(
             if not _BOOT_RECONCILED:
                 changed = reconcile_runtime_on_boot(config, state) or changed
                 _BOOT_RECONCILED = True
-            if changed:
-                save_runtime_state(config, state)
+                if changed:
+                    save_runtime_state(config, state)
+                checkpoint_dispatch_progress(config, state, loop_pulses)
             continue_or_skip_empty(THIS_DIR.parent)
             changed = expire_provider_dispatch_pauses(config, state) or changed
             pruned = prune_stale_approvals(config)
@@ -6498,6 +6518,7 @@ def run_once(
             stage_started = time.monotonic()
             planning_state = load_discussion_planning_state()
             changed = auto_materialize_discussion_planning(config, planning_state) or changed
+            checkpoint_dispatch_progress(config, state, loop_pulses)
             planning_state = load_discussion_planning_state()
             dispatch_suppressed_by_watchdog = watchdog_safe_mode_active(state)
             if dispatch_suppressed_by_watchdog:
@@ -6521,6 +6542,7 @@ def run_once(
                     # dispatcher. The dispatcher then re-reads canonical status and
                     # remains the only path that decides whether execution starts.
                     changed = consume_human_continuation_approvals(config, state) or changed
+                    checkpoint_dispatch_progress(config, state, loop_pulses)
                     # This is intentionally the only release-lease scheduler: the
                     # bridge remains disabled until its public configuration is
                     # explicitly enabled, and it can dispatch only the existing

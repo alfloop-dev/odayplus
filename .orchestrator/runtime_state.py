@@ -8,7 +8,7 @@ import os
 import sys
 import tempfile
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -142,10 +142,10 @@ RETIRED_STATE_KEYS: frozenset[str] = frozenset(
 READ_BASE_KEY = "_read_base"
 PUBLISH_HEARTBEAT_CLOCK_KEY = "_publish_heartbeat_clock"
 
-# What a running loop wants done when one item of a long stage is finished; None outside a loop.
+# What a running loop wants done when one item of a long stage is on disk; None outside a loop.
 # It lives here because the supervisor runs as ``__main__`` while ``worker_lifecycle`` calls the
 # copy imported as ``supervisor``: a variable of that module would be two.
-LOOP_PROGRESS: ContextVar[Callable[[dict[str, Any], dict[str, Any]], None] | None] = ContextVar(
+LOOP_PROGRESS: ContextVar[Callable[[], None] | None] = ContextVar(
     "loop_progress", default=None
 )
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
@@ -1636,6 +1636,30 @@ def runtime_state_transaction_lock(state_path: Path):
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
+def _replace_file(path: Path, text: str) -> None:
+    """Put ``text`` in place of ``path`` at once, or leave ``path`` as it is and nothing beside it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+        handle.close()
+        os.replace(handle.name, path)
+    except BaseException:
+        # Whatever goes wrong here as well must not take the place of the failure itself.
+        with suppress(OSError):
+            handle.close()
+        with suppress(OSError):
+            os.unlink(handle.name)
+        raise
+
+
+def write_runtime_state(path: Path, state: dict[str, Any]) -> None:
+    """Write the whole runtime state, for a caller that holds its transaction lock."""
+    _replace_file(path, json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+
+
 def save_runtime_state(
     config: dict[str, Any], state: dict[str, Any], *, enters_safe_mode: bool = False, takes_over: bool = False,
 ) -> None:
@@ -1707,7 +1731,7 @@ def save_runtime_state(
                 published_at = str(publish_clock())
                 persisted_sup["last_heartbeat_at"] = published_at
                 published_heartbeat = published_at
-        write_json(path, persisted)
+        write_runtime_state(path, persisted)
         if published_heartbeat is not None and isinstance(publish_receipt, dict):
             publish_receipt["published"] = True
             publish_receipt["written_at"] = published_heartbeat
@@ -1799,16 +1823,7 @@ def replace_event_queue(
             and str(event.get("event_id") or "") not in retained_ids
         ]
         payload = [*retained_events, *concurrent_events]
-        path.parent.mkdir(parents=True, exist_ok=True)
-        serialized = "".join(f"{json.dumps(event, ensure_ascii=False)}\n" for event in payload)
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=path.parent, delete=False
-        ) as handle:
-            handle.write(serialized)
-            handle.flush()
-            os.fsync(handle.fileno())
-            temp_path = Path(handle.name)
-        os.replace(temp_path, path)
+        _replace_file(path, "".join(f"{json.dumps(event, ensure_ascii=False)}\n" for event in payload))
 
 
 def queue_event_record(state: dict[str, Any], event_id: str) -> dict[str, Any]:
