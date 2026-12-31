@@ -199,12 +199,15 @@ export function AssistedIntakeSection({
   activeClient.current = client;
   // Object identity is an intent epoch: A -> B -> A creates a fresh scope.
   // A list omission or failed direct GET must not discard this exact draft.
+  // `observed` is the case last read for this scope; it keeps the open dialog
+  // mounted while the direct reader resolves a list that omits the case.
   const decisionScope = useMemo(() => ({
     client, activeRoleId, activeSubjectId, selectedId, decisionKind, dialog,
     command: null as {
       idempotencyKey: string; correlationId: string; ifMatch: string;
       payload: IntakeDecidePayload; record: AssistedIntake;
     } | null,
+    observed: null as AssistedIntake | null,
   }), [client, activeRoleId, activeSubjectId, selectedId, decisionKind, dialog]);
   const currentDecisionScope = useRef<typeof decisionScope | null>(decisionScope);
   currentDecisionScope.current = decisionScope;
@@ -242,6 +245,7 @@ export function AssistedIntakeSection({
   const resourceCommandPending = useRef(false);
   const retryKeys = useRef(new Map<string, string>());
   const refreshGeneration = useRef(0);
+  const recordsClient = useRef<typeof client>(null);
   const correctionKeyRef = useRef<string | null>(null);
   const assistedEntryKeyRef = useRef<string | null>(null);
 
@@ -269,10 +273,11 @@ export function AssistedIntakeSection({
     const result = await intakeApi.list(client, inboxQuery);
     if (generation !== refreshGeneration.current || client !== activeClient.current) return;
     if (result.ok) {
+      recordsClient.current = client;
       setRecords((current) => {
         // Only the detail view retains an off-page selection. Command dialogs
         // must resolve list omissions through the direct reader; the parent's
-        // decision scope retains the draft and same-key retry across unmounts.
+        // decision scope retains the open dialog, draft and same-key retry.
         if (dialog !== "detail" || !selectedId) return result.value.items;
         if (result.value.items.some((item) => item.id === selectedId)) {
           return result.value.items;
@@ -334,6 +339,14 @@ export function AssistedIntakeSection({
   }, [selectedId]);
 
   const selected = records.find((record) => record.id === selectedId) ?? null;
+  // Rows cached for an earlier principal are not evidence for this scope.
+  useEffect(() => {
+    if (selected && recordsClient.current === client) decisionScope.observed = selected;
+  }, [selected, client, decisionScope]);
+  // A refused or failed direct read closes the dialog: nothing can be sent for
+  // a case the backend no longer confirms. Its error panel is shown instead.
+  const decisionRecord = selected
+    ?? (dialog === "decide" && detailLoadState !== "error" ? decisionScope.observed : null);
 
   // A durable detail link may point to a record outside the current inbox
   // page. Resolve that record directly instead of depending on list pagination.
@@ -356,6 +369,7 @@ export function AssistedIntakeSection({
     void intakeApi.get(client, selectedId).then((result) => {
       if (cancelled) return;
       if (result.ok) {
+        recordsClient.current = client;
         setRecords((current) => {
           const index = current.findIndex((item) => item.id === result.value.id);
           if (index === -1) return [result.value, ...current];
@@ -566,21 +580,21 @@ export function AssistedIntakeSection({
     riskSummary: string;
     riskAcknowledged: boolean;
   }) {
-    if (!client || !selected || !decisionKind || busy) return;
+    if (!client || !decisionRecord || !decisionKind || busy) return;
     const scope = decisionScope;
     if (currentDecisionScope.current !== scope || client !== activeClient.current) return;
     if (!scope.command) {
-      const version = validResourceVersion(selected.version);
+      const version = validResourceVersion(decisionRecord.version);
       if (version === null) {
         setDecisionError({ scope, error: unavailableResourceError("RESOURCE_VERSION_UNAVAILABLE", "Intake resource version") });
         return;
       }
       scope.command = {
-        idempotencyKey: newIntakeActionIdempotencyKey(selected.id, `decide-${decisionKind}`),
+        idempotencyKey: newIntakeActionIdempotencyKey(decisionRecord.id, `decide-${decisionKind}`),
         correlationId: newCorrelationId(), ifMatch: `W/"${version}"`,
         payload: { action: DECISION_API_ACTION[decisionKind as IntakeDecisionKind],
           reason, riskSummary, riskAcknowledged },
-        record: structuredClone(selected),
+        record: structuredClone(decisionRecord),
       };
     }
     const command = scope.command;
@@ -1127,7 +1141,7 @@ export function AssistedIntakeSection({
         />
       ) : null}
 
-      {dialog === "decide" && selected && decisionKind && canDecide ? (
+      {dialog === "decide" && decisionRecord && decisionKind && canDecide ? (
         <IntakeDecisionDialog
           busy={busy}
           draft={currentDecisionDraft}
@@ -1147,7 +1161,7 @@ export function AssistedIntakeSection({
             setActionError(null);
           }}
           onSubmit={handleDecide}
-          record={decisionScope.command?.record ?? selected}
+          record={decisionScope.command?.record ?? decisionRecord}
         />
       ) : null}
 

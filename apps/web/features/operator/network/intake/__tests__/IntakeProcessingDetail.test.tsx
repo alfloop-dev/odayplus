@@ -1479,10 +1479,13 @@ describe("decision drafts belong to one client, principal, record and decision i
     listed = false;
     await act(async () => nav.replace(`/operator?selected=${record.id}&dialog=decide&decision=create&refresh=omitted`));
     await screen.findByTestId("intake-direct-detail-loading");
-    expect(screen.queryByTestId("intake-decide-dialog")).not.toBeInTheDocument();
+    // While the direct read is pending the unconfirmed command stays on screen.
+    expect(screen.getByTestId("intake-decide-reason")).toHaveValue("Recorded same-scope decision reason");
+    expect(screen.getByTestId("intake-decide-error")).toHaveTextContent("Decision temporarily unavailable");
     await waitFor(() => expect(finishGet).toBeDefined());
     await act(async () => finishGet(json({ detail: "Direct read temporarily unavailable" }, 503)));
     await screen.findByTestId("intake-direct-detail-error");
+    expect(screen.queryByTestId("intake-decide-submit")).not.toBeInTheDocument();
     expect(writes).toHaveLength(1);
     listed = true;
     await act(async () => nav.replace(`/operator?selected=${record.id}&dialog=decide&decision=create&refresh=restored`));
@@ -1494,6 +1497,140 @@ describe("decision drafts belong to one client, principal, record and decision i
     expect(writes).toHaveLength(2);
     expect(writes[0].key).toBeTruthy();
     expect(writes[1]).toEqual(writes[0]);
+  });
+
+  // A list scoped to another heat zone answers without the open case. The
+  // direct read of that case is held so every step below happens before it.
+  function stubOmittedDecision(record: AssistedIntake) {
+    const held = { lists: [] as Array<(items: AssistedIntake[]) => void>, reads: [] as Array<(response: Response) => void>,
+      decides: [] as Array<(response: Response) => void> };
+    const writes: Array<{ key: string | null; ifMatch: string | null; body: { reason: string; riskAcknowledged: boolean } }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path === "/api/v1/operator/network-listings/intake") return new Promise<Response>((resolve) => {
+        held.lists.push((items) => resolve(json({ items, total: items.length, page: 1, pageSize: 10,
+          counts: {}, evidenceState: "complete" })));
+      });
+      if (path === `/api/v1/operator/network-listings/intake/${record.id}`) {
+        return new Promise<Response>((resolve) => { held.reads.push(resolve); });
+      }
+      if (path.endsWith(`/${record.id}/decide`)) {
+        const headers = new Headers(init?.headers);
+        writes.push({ key: headers.get("idempotency-key"), ifMatch: headers.get("if-match"), body: JSON.parse(String(init?.body)) });
+        return new Promise<Response>((resolve) => { held.decides.push(resolve); });
+      }
+      return json({ code: "NOT_FOUND" }, 404);
+    }));
+    return { held, writes };
+  }
+  async function openDecisionFromDetail(record: AssistedIntake) {
+    const stub = stubOmittedDecision(record);
+    nav.reset(`selected=${record.id}&dialog=detail`);
+    const view = render(<AssistedIntakeSection activeRoleId="expansion-manager" activeSubjectId="draft-owner" />);
+    await waitFor(() => expect(stub.held.lists).toHaveLength(1));
+    await act(async () => stub.held.lists[0]!([record]));
+    await screen.findByTestId("intake-detail-dialog");
+    stub.held.reads.length = 0; // The list answered first; the opening direct read is superseded.
+    // Opening the decision reads the list again.
+    await act(async () => nav.replace(`/operator?selected=${record.id}&dialog=decide&decision=create`));
+    await waitFor(() => expect(stub.held.lists).toHaveLength(2));
+    return { ...stub, view, reason: await screen.findByTestId("intake-decide-reason") };
+  }
+
+  it("keeps the decision being typed when the delayed list omits the case, then writes it once", async () => {
+    const record = intake();
+    const { held, writes, reason } = await openDecisionFromDetail(record);
+    fireEvent.change(reason, { target: { value: "Typed before the list" } });
+    await act(async () => held.lists[1]!([]));
+    await waitFor(() => expect(held.reads).toHaveLength(1));
+    // The same control stays in the document: text typed into it is not lost.
+    expect(screen.getByTestId("intake-decide-reason")).toBe(reason);
+    expect(reason).toHaveValue("Typed before the list");
+    fireEvent.change(reason, { target: { value: "Typed while the direct read is pending" } });
+    fireEvent.click(screen.getByTestId("intake-decide-risk-ack"));
+    await act(async () => held.reads[0]!(json(record)));
+    expect(screen.getByTestId("intake-decide-reason")).toBe(reason);
+    expect(reason).toHaveValue("Typed while the direct read is pending");
+    expect(screen.getByTestId("intake-decide-risk-ack")).toBeChecked();
+    fireEvent.click(screen.getByTestId("intake-decide-submit"));
+    fireEvent.click(screen.getByTestId("intake-decide-submit"));
+    await waitFor(() => expect(held.decides).toHaveLength(1));
+    await act(async () => held.decides[0]!(json({ ...record, stage: "READY", version: 5 })));
+    await waitFor(() => expect(screen.queryByTestId("intake-decide-dialog")).not.toBeInTheDocument());
+    expect(screen.getByTestId("intake-detail-stage")).toHaveTextContent("可決策");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ ifMatch: 'W/"4"',
+      body: { reason: "Typed while the direct read is pending", riskAcknowledged: true } });
+  });
+
+  it("keeps a submitted decision on screen until its response when the list omits the case meanwhile", async () => {
+    const record = intake();
+    const { held, writes, reason } = await openDecisionFromDetail(record);
+    fireEvent.change(reason, { target: { value: "Submitted before the list" } });
+    fireEvent.click(screen.getByTestId("intake-decide-risk-ack"));
+    fireEvent.click(screen.getByTestId("intake-decide-submit"));
+    await waitFor(() => expect(held.decides).toHaveLength(1));
+    await act(async () => held.lists[1]!([]));
+    await waitFor(() => expect(held.reads).toHaveLength(1));
+    // A missing dialog would tell the operator that the decision is done.
+    expect(screen.getByTestId("intake-decide-reason")).toBe(reason);
+    expect(screen.getByTestId("intake-decide-submit")).toBeDisabled();
+    await act(async () => held.reads[0]!(json(record)));
+    expect(screen.getByTestId("intake-decide-submit")).toBeDisabled();
+    await act(async () => held.decides[0]!(json({ ...record, stage: "READY", version: 5 })));
+    await waitFor(() => expect(screen.queryByTestId("intake-decide-dialog")).not.toBeInTheDocument());
+    expect(screen.getByTestId("intake-detail-stage")).toHaveTextContent("可決策");
+    expect(writes).toHaveLength(1);
+  });
+
+  it("still applies the one submitted decision when the direct read fails before its response", async () => {
+    const record = intake();
+    const { held, writes, reason } = await openDecisionFromDetail(record);
+    fireEvent.change(reason, { target: { value: "Submitted before a failing read" } });
+    fireEvent.click(screen.getByTestId("intake-decide-risk-ack"));
+    fireEvent.click(screen.getByTestId("intake-decide-submit"));
+    await waitFor(() => expect(held.decides).toHaveLength(1));
+    await act(async () => held.lists[1]!([]));
+    await waitFor(() => expect(held.reads).toHaveLength(1));
+    await act(async () => held.reads[0]!(json({ detail: "Direct read unavailable" }, 503)));
+    await screen.findByTestId("intake-direct-detail-error");
+    expect(screen.queryByTestId("intake-decide-submit")).not.toBeInTheDocument();
+    await act(async () => held.decides[0]!(json({ ...record, stage: "READY", version: 5 })));
+    expect(await screen.findByTestId("intake-detail-stage")).toHaveTextContent("可決策");
+    expect(screen.queryByTestId("intake-direct-detail-error")).not.toBeInTheDocument();
+    expect(new URLSearchParams(nav.state.search).get("dialog")).toBe("detail");
+    expect(writes).toHaveLength(1);
+  });
+
+  it.each([403, 404, 503])("offers no submission after the direct read of an omitted case answers %s, and keeps the draft", async (status) => {
+    const record = intake();
+    const { held, writes, reason } = await openDecisionFromDetail(record);
+    fireEvent.change(reason, { target: { value: "Unconfirmed case reason" } });
+    fireEvent.click(screen.getByTestId("intake-decide-risk-ack"));
+    await act(async () => held.lists[1]!([]));
+    await waitFor(() => expect(held.reads).toHaveLength(1));
+    await act(async () => held.reads[0]!(json({ detail: "Direct read refused" }, status)));
+    expect(await screen.findByTestId("intake-direct-detail-error")).toHaveTextContent("ODP-INTAKE");
+    expect(screen.queryByTestId("intake-decide-submit")).not.toBeInTheDocument();
+    await act(async () => nav.replace(`/operator?selected=${record.id}&dialog=decide&decision=create&page=2`));
+    await waitFor(() => expect(held.lists).toHaveLength(3));
+    await act(async () => held.lists[2]!([record]));
+    expect(await screen.findByTestId("intake-decide-reason")).toHaveValue("Unconfirmed case reason");
+    expect(screen.getByTestId("intake-decide-risk-ack")).toBeChecked();
+    expect(writes).toHaveLength(0);
+  });
+
+  it("does not hold the previous principal's case open while the next principal's direct read is pending", async () => {
+    const record = intake();
+    const { held, view, reason } = await openDecisionFromDetail(record);
+    fireEvent.change(reason, { target: { value: "Previous principal reason" } });
+    view.rerender(<AssistedIntakeSection activeRoleId="expansion-manager" activeSubjectId="next-owner" />);
+    await waitFor(() => expect(held.lists).toHaveLength(3));
+    await act(async () => held.lists[2]!([]));
+    await waitFor(() => expect(held.reads).toHaveLength(1));
+    expect(screen.queryByTestId("intake-decide-dialog")).not.toBeInTheDocument();
+    await act(async () => held.reads[0]!(json(record)));
+    expect(await screen.findByTestId("intake-decide-reason")).toHaveValue("");
   });
 
   it.each(["principal", "role", "record", "kind", "cancel"])("does not carry a draft across a %s change or A-B-A navigation", async (change) => {

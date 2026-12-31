@@ -110,6 +110,31 @@ async function getIntakeApi(id: string, scenario?: PgScenario) {
   return data;
 }
 
+/**
+ * Submit the open decision and prove it from its own response, the page and a
+ * backend read. A dialog that is gone proves nothing: it also disappears when
+ * the page loses the case, so it is only checked after the write is confirmed.
+ */
+async function submitDecision(page: import("@playwright/test").Page, scenario: PgScenario,
+  expected: { stage: "READY" | "QUARANTINED"; version: number }) {
+  const id = scenario.intake_id;
+  const [decided] = await Promise.all([
+    page.waitForResponse((response) => response.request().method() === "POST"
+      && new URL(response.url()).pathname === `/api/v1/operator/network-listings/intake/${id}/decide`),
+    page.getByTestId("intake-decide-submit").click(),
+  ]);
+  expect(decided.status(), await decided.text()).toBe(200);
+  expect(decided.request().headers()["if-match"]).toBe(`W/"${expected.version - 1}"`);
+  expect(decided.request().headers()["idempotency-key"]).toBeTruthy();
+  expect(await decided.json()).toMatchObject({ id, ...expected });
+  await expect(page.getByTestId("intake-detail-header")).toContainText(`版本 v${expected.version}`, { timeout: 15_000 });
+  await expect(page.getByTestId("intake-detail-stage")).toHaveText(expected.stage === "READY" ? "可決策" : "已隔離");
+  await expect(page.getByTestId("intake-decide-dialog")).toHaveCount(0);
+  const saved = await getIntakeApi(id, scenario);
+  expect(saved).toMatchObject({ id, ...expected });
+  return saved;
+}
+
 test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
   test("canonical native: Package 10 inbox opens the same formal URL form and continuous detail", async ({ page }) => {
     const input = nativeBrowserInput();
@@ -223,12 +248,7 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
     await expect(page.getByTestId("intake-decide-dialog")).toBeVisible();
 
     await page.getByTestId("intake-decide-risk-ack").check();
-    await page.getByTestId("intake-decide-submit").click();
-
-    await expect(page.getByTestId("intake-decide-dialog")).toBeHidden({
-      timeout: 15_000,
-    });
-    await expect(page.getByTestId("intake-detail-stage")).toHaveText("可決策");
+    await submitDecision(page, scenario, { stage: "READY", version: 2 });
     // The decision is recorded in the audit trail.
     await expect(
       page.getByTestId("intake-timeline-audit-section"),
@@ -406,22 +426,11 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
       "實地確認樓層與提供者 ID 為不同物件，判定為新物件。",
     );
 
-    const [decided] = await Promise.all([
-      page.waitForResponse((response) => response.request().method() === "POST"
-        && new URL(response.url()).pathname === `/api/v1/operator/network-listings/intake/${scenario.intake_id}/decide`),
-      page.getByTestId("intake-decide-submit").click(),
-    ]);
-    expect(decided.status(), await decided.text()).toBe(200);
-    expect(decided.request().headers()["if-match"]).toBe('W/"2"');
-    await expect(page.getByTestId("intake-decide-dialog")).toBeHidden({
-      timeout: 15_000,
-    });
+    const saved = await submitDecision(page, scenario, { stage: "READY", version: 3 });
     expect(decideKeys).toHaveLength(2);
     expect(decideKeys[0]).toBe(decideKeys[1]);
     expect(decideKeys[0]).not.toBe("<none>");
     expect(decideKeys[0]).toContain("intake-decide-create-");
-    const saved = await getIntakeApi(scenario.intake_id, scenario);
-    expect(saved).toMatchObject({ stage: "READY", version: 3 });
     expect(saved.auditEvents.filter((event: any) => event.action === "intake.correct")).toHaveLength(1);
     expect(saved.auditEvents.filter((event: any) => event.action === "intake.decide.create")).toHaveLength(1);
     } finally { await api.dispose(); }
@@ -990,15 +999,7 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
       .getByTestId("intake-decide-reason")
       .fill("Durability test decision reason");
     await freshPage.getByTestId("intake-decide-risk-ack").check();
-    await freshPage.getByTestId("intake-decide-submit").click();
-    await expect(freshPage.getByTestId("intake-decide-dialog")).toBeHidden({
-      timeout: 15_000,
-    });
-
-    // Verify the record's stage is durably updated
-    await expect(freshPage.getByTestId("intake-detail-stage")).toHaveText(
-      "可決策",
-    );
+    await submitDecision(freshPage, scenario, { stage: "READY", version: 3 });
 
     await freshPage.close();
     await freshContext.close();
@@ -1060,21 +1061,9 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
       .getByTestId("intake-decide-reason")
       .fill("Audit test create reason");
     await page.getByTestId("intake-decide-risk-ack").check();
-    const [created] = await Promise.all([
-      page.waitForResponse((response) => response.request().method() === "POST"
-        && new URL(response.url()).pathname === `/api/v1/operator/network-listings/intake/${id1}/decide`),
-      page.getByTestId("intake-decide-submit").click(),
-    ]);
-    expect(created.status(), await created.text()).toBe(200);
-    expect(created.request().headers()["if-match"]).toBe(`W/"${beforeCreate.version}"`);
-    expect(created.request().headers()["idempotency-key"]).toBeTruthy();
-    expect(await created.json()).toMatchObject({ id: id1, stage: "READY", version: beforeCreate.version + 1 });
-    await expect(page.getByTestId("intake-decide-dialog")).toBeHidden({
-      timeout: 15_000,
-    });
+    const data1 = await submitDecision(page, retained.scenario, { stage: "READY", version: beforeCreate.version + 1 });
     await page.getByTestId("intake-return-button").click();
 
-    const data1 = await getIntakeApi(id1, retained.scenario);
     expect(data1).toMatchObject({ parserVersion: null, snapshotId: null, rawSnapshot: null, version: 2 });
     expect(data1.parsedFields).toEqual(beforeCreate.parsedFields);
     const auditCreate = data1.auditEvents.find(
@@ -1181,21 +1170,9 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
       .getByTestId("intake-decide-reason")
       .fill("Audit test revise reason");
     await page.getByTestId("intake-decide-risk-ack").check();
-    const [revised] = await Promise.all([
-      page.waitForResponse((response) => response.request().method() === "POST"
-        && new URL(response.url()).pathname === `/api/v1/operator/network-listings/intake/${id2}/decide`),
-      page.getByTestId("intake-decide-submit").click(),
-    ]);
-    expect(revised.status(), await revised.text()).toBe(200);
-    expect(revised.request().headers()["if-match"]).toBe(`W/"${beforeRevise.version}"`);
-    expect(revised.request().headers()["idempotency-key"]).toBeTruthy();
-    expect(await revised.json()).toMatchObject({ id: id2, stage: "READY", version: beforeRevise.version + 1 });
-    await expect(page.getByTestId("intake-decide-dialog")).toBeHidden({
-      timeout: 15_000,
-    });
+    const data2 = await submitDecision(page, scenario, { stage: "READY", version: beforeRevise.version + 1 });
     await page.getByTestId("intake-return-button").click();
 
-    const data2 = await getIntakeApi(id2, scenario);
     expect(data2).toMatchObject({ parserVersion: null, snapshotId: null, rawSnapshot: null, version: 2 });
     expect(data2.parsedFields).toEqual(beforeRevise.parsedFields);
     const auditRevise = data2.auditEvents.find(
@@ -1232,21 +1209,9 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
       .getByTestId("intake-decide-reason")
       .fill("Audit test duplicate reason");
     await page.getByTestId("intake-decide-risk-ack").check();
-    const [duplicated] = await Promise.all([
-      page.waitForResponse((response) => response.request().method() === "POST"
-        && new URL(response.url()).pathname === `/api/v1/operator/network-listings/intake/${id3}/decide`),
-      page.getByTestId("intake-decide-submit").click(),
-    ]);
-    expect(duplicated.status(), await duplicated.text()).toBe(200);
-    expect(duplicated.request().headers()["if-match"]).toBe(`W/"${beforeDuplicate.version}"`);
-    expect(duplicated.request().headers()["idempotency-key"]).toBeTruthy();
-    expect(await duplicated.json()).toMatchObject({ id: id3, stage: "READY", version: beforeDuplicate.version + 1 });
-    await expect(page.getByTestId("intake-decide-dialog")).toBeHidden({
-      timeout: 15_000,
-    });
+    const data3 = await submitDecision(page, scenario, { stage: "READY", version: beforeDuplicate.version + 1 });
     await page.getByTestId("intake-return-button").click();
 
-    const data3 = await getIntakeApi(id3, scenario);
     expect(data3).toMatchObject({ parserVersion: null, snapshotId: null, rawSnapshot: null, version: 2 });
     expect(data3.parsedFields).toEqual(beforeDuplicate.parsedFields);
     const auditDup = data3.auditEvents.find(
@@ -1281,21 +1246,9 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
       .getByTestId("intake-decide-reason")
       .fill("Audit test quarantine reason");
     await page.getByTestId("intake-decide-risk-ack").check();
-    const [quarantined] = await Promise.all([
-      page.waitForResponse((response) => response.request().method() === "POST"
-        && new URL(response.url()).pathname === `/api/v1/operator/network-listings/intake/${id4}/decide`),
-      page.getByTestId("intake-decide-submit").click(),
-    ]);
-    expect(quarantined.status(), await quarantined.text()).toBe(200);
-    expect(quarantined.request().headers()["if-match"]).toBe(`W/"${beforeQuarantine.version}"`);
-    expect(quarantined.request().headers()["idempotency-key"]).toBeTruthy();
-    expect(await quarantined.json()).toMatchObject({ id: id4, stage: "QUARANTINED", version: beforeQuarantine.version + 1 });
-    await expect(page.getByTestId("intake-decide-dialog")).toBeHidden({
-      timeout: 15_000,
-    });
+    const data4 = await submitDecision(page, scenario, { stage: "QUARANTINED", version: beforeQuarantine.version + 1 });
     await page.getByTestId("intake-return-button").click();
 
-    const data4 = await getIntakeApi(id4, scenario);
     expect(data4).toMatchObject({ parserVersion: null, snapshotId: null, rawSnapshot: null, version: 2 });
     expect(data4.parsedFields).toEqual(beforeQuarantine.parsedFields);
     const auditQuarantine = data4.auditEvents.find(
