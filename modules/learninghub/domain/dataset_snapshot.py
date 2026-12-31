@@ -47,7 +47,9 @@ class DatasetSnapshotError(ValueError):
 
 
 class DatasetQualityAdmissionError(DatasetSnapshotError):
-    pass
+    def __init__(self, message: str, *, issues: tuple[QualityAdmissionIssue, ...] = ()) -> None:
+        super().__init__(message)
+        self.issues = issues
 
 
 class PointInTimeViolation(DatasetSnapshotError):
@@ -462,7 +464,9 @@ def build_dataset_snapshot(
     quality_issues = validate_quality_admission(records)
     if quality_issues:
         detail = "; ".join(issue.message for issue in quality_issues)
-        raise DatasetQualityAdmissionError(f"dataset snapshot admission rejected: {detail}")
+        raise DatasetQualityAdmissionError(
+            f"dataset snapshot admission rejected: {detail}", issues=quality_issues
+        )
 
     issues = validate_point_in_time(records)
     if issues:
