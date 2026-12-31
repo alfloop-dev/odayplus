@@ -3661,8 +3661,7 @@ def test_default_entry_recovery_refuses_a_fingerprint_already_in_history(
         _lease_for(harness, request, later)
     _assert_settled(
         harness, default_entry, now=later, calls=[],
-        expected=[_NONCE_USED, _CONFLICT, _ALREADY_USED] if current_lease
-        else [_NO_ACTIVE_LEASE, _CONFLICT, _ALREADY_USED],
+        expected=[_NONCE_USED, *([] if current_lease else [_NO_ACTIVE_LEASE]), _CONFLICT, _ALREADY_USED],
     )
 
 

@@ -129,6 +129,8 @@ _RECONCILIATION_DIAGNOSTICS = frozenset({
     _AUTHORIZATION_CHANGED,
 })
 _RELEASE_ID_MISMATCH = "durable lease release_id does not match manifest"
+_REQUEST_LAPSED = "release_lease_request has expired"
+_LEASE_LAPSED = "lease expired before dispatch"
 
 
 def _is_known_lease_state(value: Any) -> bool:
@@ -325,18 +327,10 @@ def _parse_aware_timestamp(value: Any) -> datetime | None:
         return None
 
 
-def _recheck_expiry(
-    errors: list[str], cleanup_records: list[dict[str, Any]],
-    lease: dict[str, Any], request: dict[str, Any], now: datetime,
-) -> tuple[list[str], list[dict[str, Any]], bool]:
-    """Add an expiry reached by *now* to an admission's refusals, never instead of them.
-
-    Expiry is not a reason to revoke, so an expired round retires nothing.
-    """
-    expiries = [_parse_aware_timestamp(document.get("expires_at")) for document in (lease, request)]
-    if all(expiry is not None and expiry > now for expiry in expiries):
-        return errors, cleanup_records, False
-    return [*errors, "lease or request expired before dispatch"], [], True
+def _has_lapsed(lease: dict[str, Any], now: datetime) -> bool:
+    """Return True when the lease ran out by *now*; only a window that runs forward can."""
+    issued_at, expires_at = (_parse_aware_timestamp(lease.get(field)) for field in ("issued_at", "expires_at"))
+    return issued_at is not None and expires_at is not None and issued_at < expires_at <= now
 
 
 def _task_index(
@@ -438,7 +432,7 @@ def request_errors(
         if expires_at <= approved_at:
             errors.append("release_lease_request.expires_at must be after approved_at")
         elif expires_at <= now:
-            errors.append("release_lease_request has expired")
+            errors.append(_REQUEST_LAPSED)
     return errors
 
 
@@ -921,7 +915,9 @@ def _required_owned_lease_ids(record: dict[str, Any], receipt: dict[str, Any]) -
     Individual per-original receipts (carrying ``durable_record_digest``) are
     validated as leaf records and never embed ``owned_lease_receipts``.
     New-writer records (carrying ``request_digest``) and ``issuing`` records
-    must carry a complete per-original receipt for every owned lease id.
+    must carry a complete per-original receipt for every owned lease id. Every
+    writer of such receipts also writes ``request_digest``: a record that has
+    them without it is damaged, and must not be asked for less than before.
     """
     if "durable_record_digest" in receipt:
         return None
@@ -929,15 +925,12 @@ def _required_owned_lease_ids(record: dict[str, Any], receipt: dict[str, Any]) -
     lease_id = receipt.get("lease_id")
     related = receipt.get("related_lease_ids", [])
     related_list = related if isinstance(related, list) else []
-    if state == "issuing":
+    if "request_digest" not in record and state != "issuing":
+        return [lease_id, *related_list] if "owned_lease_receipts" in receipt else None
+    if state in ("issuing", "issued", "dispatched", "dispatch_unknown"):
         return [lease_id, *related_list]
-    if state in ("issued", "dispatched", "dispatch_unknown"):
-        if "request_digest" in record or "owned_lease_receipts" in receipt:
-            return [lease_id, *related_list]
-        return None
-    if state in ("blocked", "expired_before_dispatch") and "request_digest" in record and isinstance(lease_id, str):
-        return [lease_id]
-    return None
+    # A refusal may also name leases of other approvals; it owes no receipt for those.
+    return [lease_id] if isinstance(lease_id, str) else None
 
 
 def _validated_owned_lease_receipts(
@@ -1213,7 +1206,7 @@ def _checkpoint_before_write(
         reasons.append(_RELEASE_ID_MISMATCH)
     lease_exp = _parse_aware_timestamp(lease.get("expires_at"))
     if lease_exp is None or lease_exp <= current_time():
-        reasons.append("release_lease_request has expired")
+        reasons.append(_REQUEST_LAPSED)
     if reasons:
         if refusal_errors is not None:
             refusal_errors.extend(_sanitize_errors(reasons))
@@ -1670,7 +1663,8 @@ def _revalidate_reserved_admission(
       1. registry, manifest, ref
       2. archive nonce & archive dependencies
       3. enumerate & direct-read native durable store
-      4. final board read, authorization/eligibility evaluation & cleanup policy
+      4. final board read, eligibility evaluation, then the clock, authorization
+         and cleanup policy: a deadline passed during any read counts
     """
     before = _status_still_reserved(
         config,
@@ -1795,7 +1789,6 @@ def _revalidate_reserved_admission(
     if not json_values_equal(task.get(ISSUANCE_HISTORY_FIELD, []), reconciled_history):
         history_uncertain = True
         reconciliation_errors.append(_HISTORICAL_RECORD_CORRUPTED)
-    now = current_time()
     if state_store is not None and not reconciliation_errors:
         try:
             reconciliation = _classify_approval_leases(
@@ -1820,11 +1813,6 @@ def _revalidate_reserved_admission(
     # Each source names only the refusals it has proved. Everything else, git
     # relationships, the registry and expiry included, stays off this list.
     confirmed = [*archive_spent, *board_spent]
-    known_failures = [
-        *request_errors(status, task, request, now=now, confirmed=confirmed),
-        *_exact_binding_errors(request, registry, manifest),
-        *_build_run_binding_errors(request, registry),
-    ]
     eligibility_errors = issuance_errors(
         status=status,
         registry=registry,
@@ -1838,12 +1826,21 @@ def _revalidate_reserved_admission(
         confirmed_errors=confirmed,
         archived_states=archived_dep_states,
     )
+    now = current_time()
+    if reconciliation is not None and any(_has_lapsed(row["lease"], now) for row in reconciliation.owned):
+        for refused in (reconciliation.owned_errors, reconciliation_errors):
+            refused.append("an original of this approval has expired")
     errors = [
-        *known_failures, *input_errors, *ref_errors, *durable_errors,
+        *request_errors(status, task, request, now=now, confirmed=confirmed),
+        *_exact_binding_errors(request, registry, manifest),
+        *_build_run_binding_errors(request, registry),
+        *input_errors, *ref_errors, *durable_errors,
         *archive_spent, *archive_unknown, *board_spent, *board_unknown, *eligibility_errors,
     ]
     if not initial_admission or reconciliation is None:
         errors.extend(reconciliation_errors)
+    if durable_record is not None and _has_lapsed(durable_record["lease"], now):
+        errors.append(_LEASE_LAPSED)
 
     cleanup_records: list[dict[str, Any]] = []
     if reconciliation is not None:
@@ -2947,12 +2944,49 @@ def process_release_lease_issuance(
             continue
 
         recovery_uncertain = is_issuing_recovery and not owned_records and not confirmed_current_ids
-        durable_record: dict[str, Any] | None = None
+        # An existing issuing reservation with no provable exact durable lease
+        # (including consumed/revoked/absent) must terminate non-dispatchably without
+        # loading the key or re-signing.
+        reasons: list[str] = []
         if is_issuing_recovery:
-            # P1: An existing issuing reservation with no provable exact durable lease
-            # (including consumed/revoked/absent) must terminate non-dispatchably without
-            # loading the key or re-signing.
             if not durable_records:
+                reasons.append("issuing reservation has no durable lease record in state store; re-signing is prohibited without a new approval request")
+            elif not owned_records and active_unowned_count == 1:
+                reasons.append("durable lease payload does not match current request parameters or exact approval identity")
+            elif not owned_records and not active_unowned_count:
+                # Only lifecycle states reach here; unknown ones were refused above.
+                found_states = ", ".join(sorted({r["state"] for r in durable_records}))
+                reasons.append(f"issuing reservation has no active issued lease in durable state (found states: {found_states}); re-signing is prohibited without a new approval request")
+            elif not owned_records or (verified_owned and len(verified_owned) + active_unowned_count > 1):
+                reasons.append("multiple conflicting unconsumed leases in durable state")
+        refusals = [*errors, *owned_errors, *reasons, *unowned_conflicts]
+        if refusals:
+            # Uncertainty about another record refuses dispatch, but it is
+            # not a reason to revoke this approval's own verified lease.
+            for owned_record in cleanup_records:
+                _revoke_unused_lease(state_store, owned_record, reason="existing unconsumed lease failed reconciliation or preconditions")
+            changed = _record_blocked(
+                config,
+                status,
+                task,
+                request,
+                fingerprint,
+                settings,
+                refusals,
+                **refusal_context,
+                lease_state_uncertain=recovery_uncertain,
+                lease_ids=known_lease_ids,
+                commit_status=commit_status,
+                dispatch_ref_sha=ref_sha,
+            ) or changed
+            continue
+
+        # Only a fresh issuance may go on without a verified original, and sign one.
+        durable_record: dict[str, Any] | None = verified_owned[0] if verified_owned or is_issuing_recovery else None
+        if durable_record is None:
+            try:
+                private_key = private_key_loader(settings["secret_reference"])
+            except Exception:
                 changed = _record_blocked(
                     config,
                     status,
@@ -2960,48 +2994,7 @@ def process_release_lease_issuance(
                     request,
                     fingerprint,
                     settings,
-                    [
-                        "issuing reservation has no durable lease record in state store; re-signing is prohibited without a new approval request",
-                        *unowned_conflicts,
-                    ],
-                    lease_state_uncertain=True,
-                    commit_status=commit_status,
-                    **reservation_context,
-                    dispatch_ref_sha=ref_sha,
-                ) or changed
-                continue
-
-            if not owned_records:
-                if active_unowned_count == 1:
-                    reason = "durable lease payload does not match current request parameters or exact approval identity"
-                elif active_unowned_count > 1:
-                    reason = "multiple conflicting unconsumed leases in durable state"
-                else:
-                    # Only lifecycle states reach here; unknown ones were refused above.
-                    found_states = ", ".join(sorted({r["state"] for r in durable_records}))
-                    reason = f"issuing reservation has no active issued lease in durable state (found states: {found_states}); re-signing is prohibited without a new approval request"
-                changed = _record_blocked(
-                    config, status, task, request, fingerprint, settings,
-                    [reason, *unowned_conflicts],
-                    lease_state_uncertain=recovery_uncertain,
-                    lease_ids=known_lease_ids,
-                    **refusal_context,
-                    commit_status=commit_status,
-                    dispatch_ref_sha=ref_sha,
-                ) or changed
-                continue
-
-            if verified_owned and len(verified_owned) + active_unowned_count > 1:
-                for owned_record in cleanup_records:
-                    _revoke_unused_lease(state_store, owned_record, reason="multiple conflicting unconsumed leases in durable state")
-                changed = _record_blocked(
-                    config,
-                    status,
-                    task,
-                    request,
-                    fingerprint,
-                    settings,
-                    [*owned_errors, "multiple conflicting unconsumed leases in durable state", *unowned_conflicts],
+                    ["Secret Manager signing key is unavailable"],
                     **refusal_context,
                     lease_ids=known_lease_ids,
                     commit_status=commit_status,
@@ -3009,176 +3002,114 @@ def process_release_lease_issuance(
                 ) or changed
                 continue
 
-            if errors or owned_errors or unowned_conflicts:
-                # Uncertainty about another record refuses dispatch, but it is
-                # not a reason to revoke this approval's own verified lease.
-                for owned_record in cleanup_records:
-                    _revoke_unused_lease(state_store, owned_record, reason="orphan lease failed verification or preconditions failed")
-                changed = _record_blocked(
-                    config,
-                    status,
-                    task,
-                    request,
-                    fingerprint,
-                    settings,
-                    [*errors, *owned_errors, *unowned_conflicts],
-                    **refusal_context,
-                    lease_ids=known_lease_ids,
-                    commit_status=commit_status,
-                    dispatch_ref_sha=ref_sha,
-                ) or changed
-                continue
-
-            durable_record = verified_owned[0]
-
-        else:
-            if errors or owned_errors or unowned_conflicts:
-                for owned_record in cleanup_records:
-                    _revoke_unused_lease(state_store, owned_record, reason="existing unconsumed lease failed reconciliation on fresh issuance")
-                changed = _record_blocked(
-                    config,
-                    status,
-                    task,
-                    request,
-                    fingerprint,
-                    settings,
-                    [*errors, *owned_errors, *unowned_conflicts],
-                    **refusal_context,
-                    lease_ids=known_lease_ids,
-                    commit_status=commit_status,
-                    dispatch_ref_sha=ref_sha,
-                ) or changed
-                continue
-            if verified_owned:
-                durable_record = verified_owned[0]
-
-            if durable_record is None:
-                try:
-                    private_key = private_key_loader(settings["secret_reference"])
-                except Exception:
-                    changed = _record_blocked(
-                        config,
-                        status,
-                        task,
-                        request,
-                        fingerprint,
-                        settings,
-                        ["Secret Manager signing key is unavailable"],
-                        **refusal_context,
-                        lease_ids=known_lease_ids,
-                        commit_status=commit_status,
-                        dispatch_ref_sha=ref_sha,
-                    ) or changed
-                    continue
-
-                admission = _revalidate_reserved_admission(
-                    config, task_id=task_id, fingerprint=fingerprint, settings=settings,
-                    root=root, archive_dir=archive_dir, ref_resolver=ref_resolver,
-                    current_time=current_time, commit_status=commit_status,
-                    state_store=state_store, public_key=public_key,
-                    seen_originals=known_owned_records, **reservation_context,
-                )
-                if admission is None:
-                    del private_key
-                    changed = retire_replaced(status) or changed
-                    continue
-                status, task, request, ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = admission
-                known_lease_ids.extend(reconciled_ids)
-                if post_errors:
-                    del private_key
-                    for cleanup_record in cleanup_records:
-                        _revoke_unused_lease(state_store, cleanup_record, reason="existing leases failed pre-sign reconciliation")
-                    changed = _record_blocked(
-                        config,
-                        status,
-                        task,
-                        request,
-                        fingerprint,
-                        settings,
-                        post_errors,
-                        **refusal_context,
-                        lease_ids=known_lease_ids,
-                        commit_status=commit_status,
-                        dispatch_ref_sha=ref_sha,
-                    ) or changed
-                    continue
-
-                lease = None
-                before_write_unwritten_ids: list[str] = []
-                before_write_refusal_errors: list[str] = []
-                refusal_context["issuance_not_attempted"] = False
-                try:
-                    durable_record = issue_release_lease(
-                        before_write=lambda row, tid=task_id, fp=fingerprint, cfg_settings=settings, rr=ref_resolver, context=reservation_context, pk=public_key, store=state_store, unwritten=before_write_unwritten_ids, rerrors=before_write_refusal_errors, originals=known_owned_records, ids=known_lease_ids: _checkpoint_before_write(
-                            config, task_id=tid, fingerprint=fp, settings=cfg_settings,
-                            ref_resolver=rr, row=row,
-                            commit_status=commit_status, state_store=store,
-                            root=root, archive_dir=archive_dir, public_key=pk,
-                            current_time=current_time,
-                            unwritten_lease_ids=unwritten,
-                            refusal_errors=rerrors,
-                            seen_originals=originals, seen_lease_ids=ids,
-                            **context,
-                        ),
-                        task_id=task_id,
-                        target_environment=str(request["target_environment"]),
-                        status=status,
-                        registry=registry,
-                        manifest=manifest,
-                        manifest_errors=[],
-                        private_key=private_key,
-                        state_store=state_store,
-                        allowed_action=DEFAULT_ACTION,
-                        ttl_seconds=settings["ttl_seconds"],
-                        release_sha=str(request["candidate_sha"]),
-                        archive_dir=archive_dir,
-                        issued_at=current_time(),
-                        root=root,
-                        request_fingerprint=fingerprint,
-                        approval_id=str(request.get("approval_id") or ""),
-                        approval_nonce_digest=_safe_digest(request.get("nonce")),
-                        lineage_recovery=(
-                            deepcopy(request[LINEAGE_RECOVERY_FIELD])
-                            if isinstance(request.get(LINEAGE_RECOVERY_FIELD), dict)
-                            else request.get(LINEAGE_RECOVERY_FIELD)
-                        ),
-                    )
-                    lease = durable_record["lease"]
-                    lease_public_key = private_key.public_key()
-                    known_lease_ids.append(lease["lease_id"])
-                    known_owned_records.append(deepcopy(durable_record))
-                    # The first write's COMPLETE snapshot owns every later read
-                    # and cleanup CAS. A same-id A' cannot become our baseline.
-                    latest = state_store.get(lease["lease_id"])
-                    if not _is_unused_record(durable_record) or not json_values_equal(latest, durable_record):
-                        raise LeaseError("durable record does not hold the issued lease")
-                except Exception as exc:
-                    # The native issuer/build validation contract raises this
-                    # type BEFORE record_issued. All other failures, including
-                    # a lost persistence acknowledgement, remain unknown. A
-                    # readback failure after a returned lease is never no-write.
-                    not_attempted = lease is None and isinstance(exc, LeaseIssuanceError)
-                    refusal_context["issuance_not_attempted"] = not_attempted
-                    del private_key
-                    changed = _record_blocked(
-                        config,
-                        status,
-                        task,
-                        request,
-                        fingerprint,
-                        settings,
-                        (before_write_refusal_errors or exc.errors) if not_attempted else ["lease issuance or durable GCS CAS failed"],
-                        **refusal_context,
-                        lease_id=lease["lease_id"] if lease is not None else None,
-                        lease_ids=known_lease_ids,
-                        lease_state_uncertain=lease is None and not not_attempted,
-                        exclude_unwritten_lease_ids=before_write_unwritten_ids if not_attempted else None,
-                        retire_unwritten=not_attempted,
-                        commit_status=commit_status,
-                        dispatch_ref_sha=ref_sha,
-                    ) or changed
-                    continue
+            admission = _revalidate_reserved_admission(
+                config, task_id=task_id, fingerprint=fingerprint, settings=settings,
+                root=root, archive_dir=archive_dir, ref_resolver=ref_resolver,
+                current_time=current_time, commit_status=commit_status,
+                state_store=state_store, public_key=public_key,
+                seen_originals=known_owned_records, **reservation_context,
+            )
+            if admission is None:
                 del private_key
+                changed = retire_replaced(status) or changed
+                continue
+            status, task, request, ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = admission
+            known_lease_ids.extend(reconciled_ids)
+            if post_errors:
+                del private_key
+                for cleanup_record in cleanup_records:
+                    _revoke_unused_lease(state_store, cleanup_record, reason="existing leases failed pre-sign reconciliation")
+                changed = _record_blocked(
+                    config,
+                    status,
+                    task,
+                    request,
+                    fingerprint,
+                    settings,
+                    post_errors,
+                    **refusal_context,
+                    lease_ids=known_lease_ids,
+                    commit_status=commit_status,
+                    dispatch_ref_sha=ref_sha,
+                ) or changed
+                continue
+
+            lease = None
+            before_write_unwritten_ids: list[str] = []
+            before_write_refusal_errors: list[str] = []
+            refusal_context["issuance_not_attempted"] = False
+            try:
+                durable_record = issue_release_lease(
+                    before_write=lambda row, tid=task_id, fp=fingerprint, cfg_settings=settings, rr=ref_resolver, context=reservation_context, pk=public_key, store=state_store, unwritten=before_write_unwritten_ids, rerrors=before_write_refusal_errors, originals=known_owned_records, ids=known_lease_ids: _checkpoint_before_write(
+                        config, task_id=tid, fingerprint=fp, settings=cfg_settings,
+                        ref_resolver=rr, row=row,
+                        commit_status=commit_status, state_store=store,
+                        root=root, archive_dir=archive_dir, public_key=pk,
+                        current_time=current_time,
+                        unwritten_lease_ids=unwritten,
+                        refusal_errors=rerrors,
+                        seen_originals=originals, seen_lease_ids=ids,
+                        **context,
+                    ),
+                    task_id=task_id,
+                    target_environment=str(request["target_environment"]),
+                    status=status,
+                    registry=registry,
+                    manifest=manifest,
+                    manifest_errors=[],
+                    private_key=private_key,
+                    state_store=state_store,
+                    allowed_action=DEFAULT_ACTION,
+                    ttl_seconds=settings["ttl_seconds"],
+                    release_sha=str(request["candidate_sha"]),
+                    archive_dir=archive_dir,
+                    issued_at=current_time(),
+                    root=root,
+                    request_fingerprint=fingerprint,
+                    approval_id=str(request.get("approval_id") or ""),
+                    approval_nonce_digest=_safe_digest(request.get("nonce")),
+                    lineage_recovery=(
+                        deepcopy(request[LINEAGE_RECOVERY_FIELD])
+                        if isinstance(request.get(LINEAGE_RECOVERY_FIELD), dict)
+                        else request.get(LINEAGE_RECOVERY_FIELD)
+                    ),
+                )
+                lease = durable_record["lease"]
+                lease_public_key = private_key.public_key()
+                known_lease_ids.append(lease["lease_id"])
+                known_owned_records.append(deepcopy(durable_record))
+                # The first write's COMPLETE snapshot owns every later read
+                # and cleanup CAS. A same-id A' cannot become our baseline.
+                latest = state_store.get(lease["lease_id"])
+                if not _is_unused_record(durable_record) or not json_values_equal(latest, durable_record):
+                    raise LeaseError("durable record does not hold the issued lease")
+            except Exception as exc:
+                # The native issuer/build validation contract raises this
+                # type BEFORE record_issued. All other failures, including
+                # a lost persistence acknowledgement, remain unknown. A
+                # readback failure after a returned lease is never no-write.
+                not_attempted = lease is None and isinstance(exc, LeaseIssuanceError)
+                refusal_context["issuance_not_attempted"] = not_attempted
+                del private_key
+                changed = _record_blocked(
+                    config,
+                    status,
+                    task,
+                    request,
+                    fingerprint,
+                    settings,
+                    (before_write_refusal_errors or exc.errors) if not_attempted else ["lease issuance or durable GCS CAS failed"],
+                    **refusal_context,
+                    lease_id=lease["lease_id"] if lease is not None else None,
+                    lease_ids=known_lease_ids,
+                    lease_state_uncertain=lease is None and not not_attempted,
+                    exclude_unwritten_lease_ids=before_write_unwritten_ids if not_attempted else None,
+                    retire_unwritten=not_attempted,
+                    commit_status=commit_status,
+                    dispatch_ref_sha=ref_sha,
+                ) or changed
+                continue
+            del private_key
 
         refusal_context["issuance_not_attempted"] = False
         lease = durable_record["lease"]
@@ -3206,8 +3137,6 @@ def process_release_lease_issuance(
             continue
         status, task, request, final_ref_sha, final_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = admission
         known_lease_ids.extend(reconciled_ids)
-        # Re-read the clock after all input and ref callbacks before committing the receipt.
-        final_errors, cleanup_records, _ = _recheck_expiry(final_errors, cleanup_records, lease, request, current_time())
         if final_errors:
             for cleanup_record in cleanup_records:
                 _revoke_unused_lease(state_store, cleanup_record, reason="preconditions revoked or invalid before status receipt commit")
@@ -3265,7 +3194,6 @@ def process_release_lease_issuance(
                 continue
             status, task, request, retry_ref_sha, retry_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = retry_admission
             known_lease_ids.extend(reconciled_ids)
-            retry_errors, cleanup_records, _ = _recheck_expiry(retry_errors, cleanup_records, lease, request, current_time())
             if retry_errors:
                 for cleanup_record in cleanup_records:
                     _revoke_unused_lease(state_store, cleanup_record, reason="approval changed after receipt CAS rejection")
@@ -3344,7 +3272,7 @@ def process_release_lease_issuance(
         known_lease_ids.extend(reconciled_ids)
         # An expiry reached meanwhile only names the terminal state: whatever this
         # admission refused or found is kept by the same receipt.
-        post_errors, cleanup_records, lapsed = _recheck_expiry(post_errors, cleanup_records, lease, request, current_time())
+        lapsed = not {_REQUEST_LAPSED, _LEASE_LAPSED}.isdisjoint(post_errors)
         if post_errors:
             for cleanup_record in cleanup_records:
                 _revoke_unused_lease(state_store, cleanup_record, reason="approval or release preconditions changed before dispatch")

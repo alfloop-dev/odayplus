@@ -867,5 +867,92 @@
         "event": "lease_issue_blocked"
       }
     }
+  },
+  "v207_dev_c5bafc08": {
+    "provenance": {
+      "ref": "c5bafc08175c",
+      "method": "Executed the unmodified origin/dev integration writer through process_release_lease_issuance with the test harness request for approval \"a\", synthetic key bytes(range(32)) and the clock moved to the deadline by the issued-receipt commit; complete stored receipt and lease record, no field edited."
+    },
+    "expired": {
+      "schema_version": 1,
+      "state": "expired_before_dispatch",
+      "task_id": "ODP-RELEASE-DEPLOY-001",
+      "request_fingerprint": "sha256:ea190943ed81118cba63732bfaa813841f719a894e885b1160423bc399f47cbe",
+      "approval_id": "approval-a",
+      "approval_nonce_digest": "sha256:e0f5d528756fc4ff08935427ad65df76e4ebb9acd1f3057048fc2441c76a2296",
+      "candidate_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "manifest_digest": "sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca",
+      "target_environment": "dev",
+      "manifest_run_id": "33003734045",
+      "secret_reference": "projects/999999999999/secrets/test-release-lease-key",
+      "state_uri": "gs://unit-test-existing-bucket/release-leases",
+      "workflow": ".github/workflows/deploy-dev.yml",
+      "dispatch_ref": "dev",
+      "dispatch_ref_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "updated_at": "2026-09-04T12:05:00+00:00",
+      "receipt": {
+        "schema_version": 1,
+        "verifier": ".orchestrator/release_lease.py",
+        "verified_at": "2026-09-04T12:00:00+00:00",
+        "admitted": true,
+        "lease_id": "lease-259a325c7ebb4be65711998c7d99bd89",
+        "task_id": "ODP-RELEASE-DEPLOY-001",
+        "release_id": "odp-20260904-001",
+        "candidate_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "manifest_digest": "sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca",
+        "target_environment": "dev",
+        "allowed_action": "deploy",
+        "issued_at": "2026-09-04T12:00:00+00:00",
+        "expires_at": "2026-09-04T12:05:00+00:00",
+        "request_fingerprint": "sha256:ea190943ed81118cba63732bfaa813841f719a894e885b1160423bc399f47cbe",
+        "approval_id": "approval-a",
+        "approval_nonce_digest": "sha256:e0f5d528756fc4ff08935427ad65df76e4ebb9acd1f3057048fc2441c76a2296",
+        "lineage_recovery": null,
+        "signature_key_id": "ed25519:56475aa75463474c0285df5dbf2bcab7",
+        "nonce_digest": "sha256:5ff4b264c214edcb268ab6ea424bd5c46fb9c6b15ed9c5150aacb874324bf4cc",
+        "signature_digest": "sha256:b4aa86761c05d710285baca677220c01f64f177073f76c475520df03044d81f3",
+        "consumed_at": null,
+        "errors": [],
+        "event": "lease_issued",
+        "dispatch_ref": "dev",
+        "dispatch_ref_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "dispatch": "expired"
+    },
+    "expired_record": {
+      "lease_id": "lease-259a325c7ebb4be65711998c7d99bd89",
+      "state": "revoked",
+      "issued_at": "2026-09-04T12:00:00+00:00",
+      "issued_by": ".orchestrator/release_lease.py",
+      "expires_at": "2026-09-04T12:05:00+00:00",
+      "request_fingerprint": "sha256:ea190943ed81118cba63732bfaa813841f719a894e885b1160423bc399f47cbe",
+      "approval_id": "approval-a",
+      "approval_nonce_digest": "sha256:e0f5d528756fc4ff08935427ad65df76e4ebb9acd1f3057048fc2441c76a2296",
+      "consumed_at": null,
+      "consumed_by": null,
+      "revoked_at": "2026-09-04T12:05:00+00:00",
+      "revoked_reason": "lease or request expired after receipt commit before dispatch",
+      "lease": {
+        "schema_version": 1,
+        "lease_id": "lease-259a325c7ebb4be65711998c7d99bd89",
+        "task_id": "ODP-RELEASE-DEPLOY-001",
+        "release_id": "odp-20260904-001",
+        "candidate_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "manifest_digest": "sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca",
+        "target_environment": "dev",
+        "allowed_action": "deploy",
+        "issued_at": "2026-09-04T12:00:00+00:00",
+        "expires_at": "2026-09-04T12:05:00+00:00",
+        "nonce": "dec915240e7e8554f88a249a95f51b67",
+        "request_fingerprint": "sha256:ea190943ed81118cba63732bfaa813841f719a894e885b1160423bc399f47cbe",
+        "approval_id": "approval-a",
+        "approval_nonce_digest": "sha256:e0f5d528756fc4ff08935427ad65df76e4ebb9acd1f3057048fc2441c76a2296",
+        "signature": {
+          "algorithm": "ed25519",
+          "key_id": "ed25519:56475aa75463474c0285df5dbf2bcab7",
+          "value": "f2c54f83f0d3b6506e02a370927efc5b62ac75c20c1c273833c99d8844cff1dee9a0adb799b3ea704580bfcaa0c36f8d24d44ce9753e72b5be7436a851a2900d"
+        }
+      }
+    }
   }
 }
