@@ -1344,6 +1344,7 @@ offline uv run --frozen pytest -q tests/ops/test_assisted_listing_intake_migrati
 
 - **裁定**：Supervisor 對 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` 的裁定 v9（2026-12-31）。#2225 只交付收據程式與測試，沒有同步由本卡持有的這份說明，以致本檔仍把 v1 寫成現行行為。本輪只改本檔，不改產品程式、測試或 7 月收據；獨立審查 Codex。
 - **基準**：分支 `task/ODP-MODEL-READY-RECEIPT-ORIGIN-261227` 從 `origin/dev` `221e349431d9` 建立（含 #2225 合併 `92a7e340f3d9`、#2287 合併 `155c7d0fe3b3`），起始工作樹乾淨。
+- **接手與同步（Claude，2026-12-31）**：Antigravity 的候選 `fbc7d9f37c2c` 沒有通過的驗證收據（一次選到 CPython 3.14 而無法安裝 `pgserver`，一次逾時 3600 秒，一次只留下空白紀錄），現由 Claude 接手送審。已正常 merge `origin/dev` `4082ae5b032d`（#2271、#2289），這兩個 PR 沒有改收據程式、`model_ready_views.sql` 或收據測試，所以本檔以 `221e349431d9` 為準的收據敘述與行號不變。接手時抽查了安裝檔與 7 月收據的 SHA-256、`storage.py`／`model_ready_receipt.py`／`model_ready_views.sql` 的主要引用行段，以及 `receipt_release_refusal` 的呼叫端，均與程式相符。
 - **依據**：逐項對照實際程式與測試，不依舊報告：`models/model_ready/storage.py`（`ModelReadyInventory.measurement_status`／`to_dict`、`from_database_url`、`receipt_snapshot`、`inventory`）、`product_ops/modeling/model_ready_receipt.py`（`build_receipt`、`write_receipt`、`main`）、`models/shared_ml/model_ready_receipt.py`（`validate_model_ready_receipt`、`receipt_release_refusal`）、`models/shared_ml/production_contracts.py`、`production_runtime.py`、`current_model_admission.py`、`delivery_toolchain/e2e/check_live_e2e_gate.py` 的 `receiptEvidence` 核對（#2256），以及 `tests/models/test_model_ready_receipt.py`、`tests/models/test_model_ready_receipt_origin.py`。
 
 | 位置 | 原敘述 | 處理 |
