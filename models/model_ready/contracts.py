@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import gzip
+import hashlib
+import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+from uuid import UUID
 
+from models.shared_ml import ModelAlias, compute_content_digest, model_ready_receipt
 from models.shared_ml.output_contracts import (
     HEATZONE_OUTPUT_TRANSFORM,
     SITESCORE_OUTPUT_TRANSFORM,
@@ -336,9 +343,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         not_intended_use="Automatic site promotion, lease approval, or ambiguous identity merge",
         risk_level="R4",
         output_transform=SITESCORE_OUTPUT_TRANSFORM,
-        # Temporary fail-closed block until ODP-SITESCORE-LABEL-PROMOTION-GATE-261227
-        # binds verifiable real-label evidence and independent label approval in
-        # BoundedModelTrainingRelease.promote.
+        # Stays disabled until a named label authority and an approval format are
+        # decided. release_evidence_gaps checks what can be verified before that.
         production_release_enabled=False,
         production_block_reason=(
             "SITESCORE_REAL_LABEL_EVIDENCE_AND_INDEPENDENT_APPROVAL_REQUIRED"
@@ -608,6 +614,296 @@ def _reject_placeholder(value: str, field: str) -> None:
         raise ModelTrainingConfigurationError(f"{field} contains placeholder material")
 
 
+def canonical_json(payload: Any) -> bytes:
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=_json_default,
+        allow_nan=False,
+    ).encode()
+
+
+def _json_default(value: Any) -> str:
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, UUID):
+        return str(value)
+    raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+
+def snapshot_payload(rows: Sequence[Mapping[str, Any]]) -> bytes:
+    return b"\n".join(canonical_json(row) for row in rows) + b"\n"
+
+
+def content_snapshot_id(payload: bytes) -> str:
+    """Bind the snapshot id to every stored value, labels and features included.
+
+    The shared default id covers lineage and timestamps only, so a corrected or
+    broken reload of the same sources would overwrite the earlier snapshot.
+    """
+    return f"ds_{compute_content_digest(payload).removeprefix('sha256:')[:32]}"
+
+
+def compress_snapshot(payload: bytes) -> bytes:
+    """The stored form of a training snapshot; its digest is recorded with the candidate."""
+    return gzip.compress(payload, compresslevel=9, mtime=0)
+
+
+_MODEL_READY_SQL = (
+    Path(__file__).resolve().parents[2] / "product_ops/modeling/sql/model_ready_views.sql"
+)
+_RECORD_FIELDS = (
+    "view_name",
+    "view_version",
+    "entity_id",
+    "feature_snapshot_time",
+    "prediction_origin_time",
+    "source_snapshot_ids",
+    "data_quality_score",
+    "confidence",
+    "is_training_eligible",
+    "is_scoring_eligible",
+    "exclusion_reason",
+    "features",
+    "labels",
+    "label_maturity_time",
+    "training_as_of_time",
+)
+_ENTITY_DAY = re.compile(r":(\d{4}-\d{2}-\d{2})T00:00:00\+00:00$")
+# No candidate records these, and no approval format exists that could state them.
+_LABEL_APPROVAL_GAP = (
+    "SITESCORE_LABEL_AUTHORITY_APPROVAL_MISSING (would have to bind receipt_sha256, "
+    "installer_sha256, row content, selection bounds, max_rows and session time zone)"
+)
+
+
+def release_evidence_gaps(
+    spec: ModelSpec,
+    repository: Any,
+    *,
+    version: str,
+    release_type: str,
+    rollback_target: str | None,
+) -> tuple[str, ...]:
+    """What is missing or contradictory before a SiteScore version may be released.
+
+    The one rule for every release entry. It only reads, and only the persisted
+    candidate and the verified inventory receipt: claims in an approval document
+    are never an input. The receipt counts a whole view version while training
+    reads a bounded part of it, so equal scope is measured, never assumed.
+
+    The result is never empty for SiteScore, because no decision names a label
+    authority or an approval format. Other models have no label evidence rule.
+    """
+    if spec.key != "sitescore":
+        return ()
+    receipt, gaps = _receipt_gaps(spec)
+    gaps += _candidate_gaps(spec, repository, version, receipt)
+    if release_type != "SHADOW":
+        gaps += _rollback_gaps(repository, version, release_type, rollback_target)
+    return (*dict.fromkeys(gaps), _LABEL_APPROVAL_GAP)
+
+
+def blocked_release_message(spec: ModelSpec, gaps: Sequence[str] = ()) -> str:
+    reason = spec.production_block_reason or "PRODUCTION_RELEASE_NOT_ENABLED"
+    message = (
+        f"{spec.key} production release is BLOCKED: {reason}; "
+        "training and backtest artifacts may not receive release aliases"
+    )
+    return f"{message}; evidence gaps: {', '.join(gaps)}" if gaps else message
+
+
+def _compare(gaps: list[str], name: str, recorded: Any, expected: Any) -> None:
+    if recorded in (None, ""):
+        gaps.append(f"{name}_MISSING")
+    elif recorded != expected:
+        gaps.append(f"{name}_MISMATCH")
+
+
+def _receipt_gaps(spec: ModelSpec) -> tuple[Mapping[str, Any] | None, list[str]]:
+    """Judge the receipt itself; None when nothing in it can be compared."""
+    try:
+        receipt = model_ready_receipt.load_model_ready_receipt()
+    except model_ready_receipt.ModelReadyReceiptError:
+        return None, ["MODEL_READY_RECEIPT_UNVERIFIED"]
+    if receipt["schema_version"] != model_ready_receipt.RECEIPT_SCHEMA_VERSION:
+        return None, ["MODEL_READY_RECEIPT_NOT_V2"]
+    gaps = [
+        # The first refusal hides later ones, so the origin is always added.
+        model_ready_receipt.receipt_release_refusal(receipt, spec.key),
+        f"MODEL_READY_SOURCE_{receipt['source_origin']}",
+    ]
+    item = receipt["capabilities"][spec.key]
+    _compare(gaps, "RECEIPT_RELATION", item["relation"], spec.relation)
+    _compare(gaps, "RECEIPT_VIEW_VERSION", item["view_version"], spec.expected_view_version)
+    try:
+        installed = hashlib.sha256(_MODEL_READY_SQL.read_bytes()).hexdigest()
+    except OSError:
+        gaps.append("RELEASE_VIEW_SQL_UNREADABLE")
+    else:
+        _compare(gaps, "RECEIPT_INSTALLER_SHA256", item["installer_sha256"], installed)
+    for name in ("source_snapshot_sha256", "temporal_min", "temporal_max"):
+        if item[name] is None:
+            gaps.append(f"RECEIPT_{name.upper()}_MISSING")
+    for name in ("observed_count", "quality_measured_row_count"):
+        if item[name] is None:
+            gaps.append(f"RECEIPT_{name.upper()}_MISSING")
+        elif item[name] < spec.minimum_rows:
+            gaps.append(f"RECEIPT_{name.upper()}_BELOW_MINIMUM")
+    return receipt, [gap for gap in gaps if gap]
+
+
+def _candidate_gaps(
+    spec: ModelSpec, repository: Any, version: str, receipt: Mapping[str, Any] | None
+) -> list[str]:
+    candidate = repository.get_model_version(spec.model_name, version)
+    if candidate is None:
+        return ["CANDIDATE_NOT_REGISTERED"]
+    gaps: list[str] = []
+    snapshot_id = candidate.dataset_snapshot_id
+    card = repository.get_model_card(spec.model_name, version)
+    backtest = repository.get_backtest_receipt(spec.model_name, version)
+    _compare(
+        gaps, "CANDIDATE_CARD_DATASET_SNAPSHOT", card and card.dataset_snapshot_id, snapshot_id
+    )
+    _compare(
+        gaps,
+        "CANDIDATE_BACKTEST_DATASET_SNAPSHOT",
+        backtest and backtest.dataset_snapshot_id,
+        snapshot_id,
+    )
+    _compare(
+        gaps,
+        "CANDIDATE_FEATURE_SCHEMA_VERSION",
+        candidate.feature_schema_version,
+        spec.feature_schema_version,
+    )
+    _compare(gaps, "CANDIDATE_LABEL_VERSION", candidate.label_version, spec.label_version)
+
+    # REAL is the trainer's own declaration. It can only add a gap, never close one.
+    origin = candidate.monitoring_config.get("data_origin")
+    _compare(
+        gaps,
+        "CANDIDATE_BACKTEST_DATA_ORIGIN",
+        backtest and backtest.calibration_summary.get("data_origin"),
+        origin,
+    )
+    if origin not in ("REAL", "SIMULATED"):
+        gaps.append("CANDIDATE_DATA_ORIGIN_MISSING")
+    elif origin == "SIMULATED":
+        gaps.append("CANDIDATE_DATA_ORIGIN_SIMULATED_DEV_ONLY")
+    elif receipt is not None and receipt["source_origin"] == "SIMULATED":
+        gaps.append("CANDIDATE_DATA_ORIGIN_MISMATCH")
+
+    snapshot = repository.get_dataset_snapshot(snapshot_id)
+    if snapshot is None or not snapshot.records:
+        return [*gaps, "CANDIDATE_DATASET_SNAPSHOT_MISSING"]
+    records = snapshot.records
+    try:
+        payload = snapshot_payload(
+            [{name: getattr(record, name) for name in _RECORD_FIELDS} for record in records]
+        )
+    except (TypeError, ValueError):
+        gaps.append("CANDIDATE_DATASET_SNAPSHOT_UNREADABLE")
+    else:
+        _compare(
+            gaps, "CANDIDATE_DATASET_SNAPSHOT_CONTENT", snapshot_id, content_snapshot_id(payload)
+        )
+        _compare(
+            gaps,
+            "CANDIDATE_DATASET_SNAPSHOT_SHA256",
+            candidate.monitoring_config.get("dataset_snapshot_sha256"),
+            compute_content_digest(compress_snapshot(payload)),
+        )
+    if {(record.view_name, record.view_version) for record in records} != {
+        (spec.relation.rpartition(".")[2], spec.expected_view_version)
+    }:
+        gaps.append("CANDIDATE_VIEW_VERSION_MISMATCH")
+    if any(record.labels.get(spec.label_name) is None for record in records):
+        gaps.append("CANDIDATE_LABEL_MISSING")
+    if len({record.entity_id for record in records}) != len(records):
+        gaps.append("CANDIDATE_ROWS_DUPLICATED")
+
+    # Training adds one lineage id, naming its query, to the ids the view cited.
+    query_id = re.compile(rf"postgres:{re.escape(spec.relation)}:sha256:[0-9a-f]{{64}}")
+    cited = {source_id for record in records for source_id in record.source_snapshot_ids}
+    queries = {source_id for source_id in cited if query_id.fullmatch(source_id)}
+    if len(queries) != 1 or any(
+        queries.isdisjoint(record.source_snapshot_ids) for record in records
+    ):
+        gaps.append("CANDIDATE_QUERY_LINEAGE_MISSING")
+    if receipt is None:
+        return gaps
+
+    item = receipt["capabilities"][spec.key]
+    if item["source_snapshot_sha256"] is not None:
+        # The same encoding as the inventory SQL: JSON strings in "C" order.
+        encoded = ",".join(
+            json.dumps(source_id, ensure_ascii=False) for source_id in sorted(cited - queries)
+        )
+        _compare(
+            gaps,
+            "CANDIDATE_SOURCE_SNAPSHOT_SHA256",
+            hashlib.sha256(encoded.encode()).hexdigest() if encoded else None,
+            item["source_snapshot_sha256"],
+        )
+    if item["observed_count"] is not None:
+        _compare(gaps, "CANDIDATE_ROW_SCOPE", len(records), item["observed_count"])
+    days = [match and match[1] for match in (_ENTITY_DAY.search(r.entity_id) for r in records)]
+    if None in days:
+        gaps.append("CANDIDATE_DATA_PERIOD_MISSING")
+    elif None not in (item["temporal_min"], item["temporal_max"]):
+        _compare(
+            gaps,
+            "CANDIDATE_DATA_PERIOD",
+            (min(days), max(days)),
+            (item["temporal_min"], item["temporal_max"]),
+        )
+    observed_at = datetime.fromisoformat(receipt["observed_at"].replace("Z", "+00:00"))
+    cutoffs = {record.training_as_of_time for record in records}
+    if None in cutoffs:
+        gaps.append("CANDIDATE_TRAINING_CUTOFF_MISSING")
+    elif cutoffs != {observed_at}:
+        gaps.append("CANDIDATE_TRAINING_CUTOFF_MISMATCH")
+    maturities = [record.label_maturity_time for record in records]
+    if None in maturities:
+        gaps.append("CANDIDATE_LABEL_MATURITY_MISSING")
+    elif max(maturities) > observed_at:
+        gaps.append("CANDIDATE_LABEL_MATURITY_AFTER_RECEIPT")
+    return gaps
+
+
+def _rollback_gaps(
+    repository: Any, version: str, release_type: str, rollback_target: str | None
+) -> list[str]:
+    """Require another approved version that a later ROLLBACK can really restore.
+
+    ROLLBACK restores PREVIOUS_PRODUCTION. FULL moves the current PRODUCTION
+    there, so before a FULL or CANARY release that is the version to name.
+    """
+    model_name = PRODUCTION_MODEL_CONTRACTS["sitescore"].model_name or ""
+    is_rollback = release_type == "ROLLBACK"
+    restorable = repository.get_alias(
+        model_name, ModelAlias.PREVIOUS_PRODUCTION if is_rollback else ModelAlias.PRODUCTION
+    )
+    if rollback_target == version:
+        return ["ROLLBACK_TARGET_IS_THE_RELEASED_VERSION"]
+    if restorable is None or not (rollback_target or is_rollback):
+        return ["ROLLBACK_TARGET_MISSING"]
+    if restorable.version != (rollback_target or restorable.version):
+        return ["ROLLBACK_TARGET_NOT_PREVIOUS_PRODUCTION"]
+    if restorable.version == version:
+        return ["ROLLBACK_TARGET_IS_THE_RELEASED_VERSION"]
+    card = repository.get_model_card(model_name, restorable.version)
+    validation = card and repository.get_validation_run(card.validation_run_id)
+    if not (card and card.is_complete and card.is_approved and validation and validation.passed):
+        return ["ROLLBACK_TARGET_NOT_APPROVED"]
+    return []
+
+
 __all__ = [
     "MAX_TRAINING_ROWS",
     "MODEL_SPECS",
@@ -616,6 +912,12 @@ __all__ = [
     "ModelSpec",
     "ModelTrainingConfigurationError",
     "ProductionTrainingSettings",
+    "blocked_release_message",
+    "canonical_json",
+    "compress_snapshot",
+    "content_snapshot_id",
+    "release_evidence_gaps",
     "require_approval_document",
     "require_production_database_url",
+    "snapshot_payload",
 ]
