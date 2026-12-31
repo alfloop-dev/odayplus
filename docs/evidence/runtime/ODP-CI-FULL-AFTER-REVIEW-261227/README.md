@@ -69,6 +69,24 @@
 - **觸發入口**是 `dispatch_engine.py` 的審查派工。條件全部成立才呼叫 GitHub 重新執行全部工作：PR 仍開啟且 head 等於送審提交、`pre_review` 有效、`full-checks-requested` 為 pending、該 head 最新一次 `pull_request` 執行已完成且成功。同一 head 只啟動一次，先寫入紀錄再呼叫。
 - 只看檢查名稱不足以判斷是否要啟動。重新執行後，舊的 `(full checks not run)` 檢查可能仍列在 PR 上，所以要看狀態。
 
+## 本機測試
+
+2026-12-31 在 `66c6923e33` 的 `ci.yml` 與測試上執行，涵蓋讀取 `ci.yml` 的主要測試檔。
+反例測試先對舊版 `ci.yml` 執行：93 項中 92 項失敗；對新版 93 項全部通過。
+
+| 測試檔 | 執行 | 失敗 |
+|---|---:|---:|
+| `tests/tooling/test_ci_product_parallel.py` | 451 | 0 |
+| `tests/tooling/test_ci_orchestrator_parallel.py` | 56 | 0 |
+| 合併佇列政策、分片、staging IaC、變更範圍、相依稽核、基礎、發布安全，共 7 檔 | 263 | 11 |
+| 自動發布與部署流程，共 3 檔 | 579 | 0 |
+| E2E 啟動、發布門檻登錄、評分預設值，共 3 檔 | 336 | 0 |
+| `tests/security/test_supply_chain_security_gate.py` | 37 | 0 |
+
+- 11 項失敗都來自下方第 1 項的三個檔案。在獨立工作目錄套用 `out-of-scope-pins.patch` 後，三檔共 135 項全部通過。
+- 發布門檻登錄有 2 項、供應鏈有 1 項第一次執行失敗，原因是工作目錄沒有安裝 Node 套件。`npm ci` 後單獨重跑這 3 項，全部通過；表內是重跑後的結果。
+- `check_code_boundaries.py` 與 `check_config_wiring.py` 通過。
+
 ## 尚未完成
 
 1. **三個測試檔需要擴大可改範圍。** 它們逐字固定 `ci.yml` 的條件，不在第一階段允許的路徑內，目前在這個分支會失敗。所需修改在 [`out-of-scope-pins.patch`](out-of-scope-pins.patch)，尚未套用：
