@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import unquote, urlparse
 
+from models.shared_ml import production_contracts
 from models.shared_ml.oss_estimators import (
     EstimatorArtifactError,
     EstimatorUnavailableError,
@@ -27,7 +28,6 @@ from models.shared_ml.oss_estimators import (
     OSSEstimatorError,
     load_estimator_artifact,
 )
-from models.shared_ml.production_contracts import production_model_names
 from models.shared_ml.registry import ModelAlias, ModelStage, ModelVersion
 from models.shared_ml.scoring_binding import ModelBinding
 
@@ -41,8 +41,10 @@ class ProductionModelRuntimeError(RuntimeError):
 
     code = "PRODUCTION_MODEL_RUNTIME_UNAVAILABLE"
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, code: str | None = None) -> None:
         super().__init__(message)
+        if code is not None:
+            self.code = code
 
 
 class ProductionModelRegistryError(ProductionModelRuntimeError):
@@ -160,7 +162,9 @@ class MlflowProductionModelRuntime:
                 ) from exc
         self.client = client
         self.artifact_loader = artifact_loader or _download_artifact_bytes
-        self.model_names = dict(production_model_names() if model_names is None else model_names)
+        self.model_names = dict(
+            production_contracts.production_model_names() if model_names is None else model_names
+        )
         self._cache: dict[tuple[str, str, str], LoadedOSSEstimator] = {}
 
     @classmethod
@@ -235,7 +239,12 @@ class MlflowProductionModelRuntime:
         service: str,
         expected_feature_schema_version: str,
     ) -> _CurrentModelMetadata:
-        model_name = self.model_names.get(service, service)
+        require_production_receipt_release(service)
+        model_name = self.model_names.get(service)
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ProductionModelRegistryError(
+                f"{service}: service has no configured production model mapping"
+            )
         try:
             registered = self.client.get_model_version_by_alias(
                 model_name,
@@ -400,6 +409,16 @@ def production_execution_required(runtime_mode: str | None = None) -> bool:
     raise ProductionExecutionConfigurationError(
         f"unsupported production execution runtime mode {runtime_mode!r}"
     )
+
+
+def require_production_receipt_release(service: str) -> None:
+    """Fail closed before registry or artifact access when the bound receipt refuses release."""
+    refusal = production_contracts.production_receipt_release_refusal(service)
+    if refusal is not None:
+        raise ProductionModelApprovalError(
+            f"{service}: model-ready inventory receipt refuses production release ({refusal})",
+            code=refusal,
+        )
 
 
 def require_production_runtime(
@@ -575,5 +594,6 @@ __all__ = [
     "ProductionModelRuntime",
     "ProductionModelRuntimeError",
     "production_model_execution_required",
+    "require_production_receipt_release",
     "require_production_runtime",
 ]

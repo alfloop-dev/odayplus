@@ -1998,6 +1998,16 @@ def _check_authenticated_operator(
 
 
 WEB_LOGIN_REDIRECT_STATUSES = frozenset({302, 303, 307, 308})
+# One gateway error on the anonymous Web pages used to fail a whole staging
+# deployment (run 52387924212). Only these statuses are asked again, and only
+# for the two side-effect-free GETs of ``_check_web_login``. The recorded 502
+# was a single response among otherwise normal ones, so three more tries five
+# seconds apart outlast such a blip; an outage longer than that still fails.
+# The deadline covers both GETs together, waits and slow answers included.
+WEB_LOGIN_RETRY_STATUSES = frozenset({502, 503, 504})
+WEB_LOGIN_MAX_ATTEMPTS = 4
+WEB_LOGIN_RETRY_INTERVAL_SECONDS = 5.0
+WEB_LOGIN_DEADLINE_SECONDS = 60.0
 
 
 def _web_login_landing(location: str, *, web_url: str) -> tuple[str, str]:
@@ -2038,7 +2048,13 @@ def _web_login_landing(location: str, *, web_url: str) -> tuple[str, str]:
 
 
 def _check_web_login(
-    *, http: HttpClient, web_url: str, checks: list[CheckResult]
+    *,
+    http: HttpClient,
+    web_url: str,
+    checks: list[CheckResult],
+    attempts: list[dict[str, Any]] | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """Anonymous /operator must land on a working same-origin login page.
 
@@ -2047,11 +2063,57 @@ def _check_web_login(
     destination is requested, on the same client (and so with only its
     existing transport authentication), anonymously and without following
     redirects; it must answer 200.
+
+    A 502/503/504 answer is asked again within the ``WEB_LOGIN_*`` limits only
+    when the caller passes ``attempts``, the list that receives every try: a
+    retry nobody can see afterwards is not allowed. Any other answer, and any
+    transport failure, is judged at once, and nothing answered after the
+    deadline can pass. Without ``attempts`` each page is requested exactly once.
     """
 
-    response = http.request(
-        "GET", "/operator", authenticated=False, follow_redirects=False
-    )
+    started = monotonic()
+    tries: dict[str, int] = {}
+
+    def get(path: str) -> HttpResponse:
+        # The query is never recorded; it belongs to the redirect target.
+        page = urllib.parse.urlsplit(path).path
+        answer = HttpResponse(status=0, error=f"deadline reached before {page}")
+        while True:
+            options: dict[str, Any] = {}
+            if attempts is not None:
+                remaining = WEB_LOGIN_DEADLINE_SECONDS - (monotonic() - started)
+                if remaining <= 0:
+                    return answer
+                options["time_remaining"] = remaining
+                at = datetime.now(UTC).isoformat(timespec="milliseconds")
+                elapsed = round(monotonic() - started, 3)
+            answer = http.request(
+                "GET", path, authenticated=False, follow_redirects=False, **options
+            )
+            tries[page] = tries.get(page, 0) + 1
+            if attempts is None:
+                return answer
+            attempts.append(
+                {
+                    "path": page,
+                    "attempt": tries[page],
+                    "at": at,
+                    "elapsed_seconds": elapsed,
+                    "status": answer.status,
+                    "transport_failed": answer.failed,
+                }
+            )
+            if (
+                answer.failed
+                or answer.status not in WEB_LOGIN_RETRY_STATUSES
+                or tries[page] >= WEB_LOGIN_MAX_ATTEMPTS
+                or monotonic() - started + WEB_LOGIN_RETRY_INTERVAL_SECONDS
+                >= WEB_LOGIN_DEADLINE_SECONDS
+            ):
+                return answer
+            sleep(WEB_LOGIN_RETRY_INTERVAL_SECONDS)
+
+    response = get("/operator")
     passed = False
     if response.failed:
         detail = response.error
@@ -2063,15 +2125,22 @@ def _check_web_login(
         if reason:
             detail = f"{detail} redirect={reason}"
         else:
-            landing = http.request(
-                "GET", landing_path, authenticated=False, follow_redirects=False
-            )
+            landing = get(landing_path)
             passed = (not landing.failed) and landing.status == 200
-            detail = (
-                f"{detail} login="
-                + ("transport_failed" if landing.failed else f"status={landing.status}")
-                + ("" if passed else " (expected 200)")
-            )
+            if "/login" not in tries:
+                outcome = "not_requested_deadline_reached"
+            elif landing.failed:
+                outcome = "transport_failed"
+            else:
+                outcome = f"status={landing.status}"
+            detail = f"{detail} login={outcome}" + ("" if passed else " (expected 200)")
+    if passed and attempts is not None and monotonic() - started >= WEB_LOGIN_DEADLINE_SECONDS:
+        # The socket timeout bounds each read, not the whole answer.
+        passed = False
+        detail = f"{detail} answered_after_deadline"
+    if any(item["status"] in WEB_LOGIN_RETRY_STATUSES for item in attempts or ()):
+        counts = " ".join(f"{page}={count}" for page, count in tries.items())
+        detail = f"{detail} attempts: {counts}"
     _check(checks, passed, "auth:web_operator_requires_login", detail, "auth")
 
 
@@ -3648,7 +3717,16 @@ def evaluate_gate(
                 "config",
             )
         else:
-            _check_web_login(http=web_http, web_url=config.web_url, checks=checks)
+            web_login_attempts: list[dict[str, Any]] = []
+            report["web_login_attempts"] = web_login_attempts
+            _check_web_login(
+                http=web_http,
+                web_url=config.web_url,
+                checks=checks,
+                attempts=web_login_attempts,
+                monotonic=monotonic,
+                sleep=sleep,
+            )
         models_response = http.request("GET", "/api/v1/learninghub/models")
         runtime_models = _as_dict(runtime_details.get("models"))
         if _models_refused_in_scope(config, runtime_models):

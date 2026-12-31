@@ -19,6 +19,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -164,6 +165,31 @@ def test_evaluate_fails_closed_when_no_evidence_repository_is_wired() -> None:
 
     assert response.status_code == 503
     assert response.json()["detail"]["code"] == "HZ006_EVIDENCE_UNAVAILABLE"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["UNKNOWN", "SIMULATED", "NOT_QUERIED", "PARTIAL", "OBSERVATION_UNBOUND", "QUALITY_UNMEASURED"],
+)
+def test_evaluate_returns_evidence_unavailable_for_v2_receipts(case, tmp_path, monkeypatch) -> None:
+    from modules.heatzone.application import merge_split_evidence
+    from tests.models.test_model_ready_receipt_origin import _v2_refusal_case
+
+    _, refusal = _v2_refusal_case(case, tmp_path, service="heatzone")
+    path = tmp_path / f"receipt-{case.lower()}.json"
+    real_loader = merge_split_evidence.load_model_ready_receipt
+    monkeypatch.setattr(merge_split_evidence, "load_model_ready_receipt", lambda: real_loader(path))
+    bundle = _bundle_with_evidence()
+    client = TestClient(create_app(persistence=bundle))
+    response = _evaluate(client)
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "HZ006_EVIDENCE_UNAVAILABLE"
+    assert refusal in response.json()["detail"]["message"]
+    assert not bundle.heatzone_composition_repository.list_compositions(TENANT_ID)
+    assert not [
+        event for event in bundle.audit_log.list_events()
+        if event.event_type == "heatzone.composition.evaluated.v1"
+    ]
 
 
 def test_evaluate_fails_closed_on_an_unresolvable_policy_version() -> None:
