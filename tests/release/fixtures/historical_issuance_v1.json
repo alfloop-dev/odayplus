@@ -818,5 +818,54 @@
         "dispatch_ref": "dev"
       }
     }
+  },
+  "v202_dev_100ee4c2": {
+    "provenance": {
+      "ref": "100ee4c24352226c7dc6dc5145bca46b381dbe77",
+      "method": "Executed the unmodified origin/dev integration writer through process_release_lease_issuance with the test harness request for approval \"a\", interrupted at the signing key read; complete stored reservation, no field edited."
+    },
+    "issuing": {
+      "schema_version": 1,
+      "state": "issuing",
+      "task_id": "ODP-RELEASE-DEPLOY-001",
+      "request_fingerprint": "sha256:ea190943ed81118cba63732bfaa813841f719a894e885b1160423bc399f47cbe",
+      "approval_id": "approval-a",
+      "approval_nonce_digest": "sha256:e0f5d528756fc4ff08935427ad65df76e4ebb9acd1f3057048fc2441c76a2296",
+      "candidate_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "manifest_digest": "sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca",
+      "target_environment": "dev",
+      "manifest_run_id": "33003734045",
+      "secret_reference": "projects/999999999999/secrets/test-release-lease-key",
+      "state_uri": "gs://unit-test-existing-bucket/release-leases",
+      "workflow": ".github/workflows/deploy-dev.yml",
+      "dispatch_ref": "dev",
+      "dispatch_ref_sha": null,
+      "updated_at": "2026-09-04T12:00:00+00:00",
+      "receipt": {
+        "schema_version": 1,
+        "verifier": ".orchestrator/release_lease.py",
+        "verified_at": "2026-09-04T12:00:00+00:00",
+        "admitted": false,
+        "lease_id": null,
+        "task_id": null,
+        "release_id": null,
+        "candidate_sha": null,
+        "manifest_digest": null,
+        "target_environment": null,
+        "allowed_action": null,
+        "issued_at": null,
+        "expires_at": null,
+        "request_fingerprint": null,
+        "approval_id": null,
+        "approval_nonce_digest": null,
+        "lineage_recovery": null,
+        "signature_key_id": null,
+        "nonce_digest": null,
+        "signature_digest": null,
+        "consumed_at": null,
+        "errors": [],
+        "event": "lease_issue_blocked"
+      }
+    }
   }
 }

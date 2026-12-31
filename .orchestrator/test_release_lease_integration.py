@@ -1436,8 +1436,8 @@ def test_stale_cas_issuing_recovery_reconciles_gcs_lease_and_dispatches(
     assert harness["request"]["nonce"] not in activity
 
 
-def test_stale_cas_issuing_recovery_with_expired_lease_revokes_and_blocks(harness: dict) -> None:
-    """When an orphan lease in GCS has expired, recovery revokes it and marks task blocked."""
+def test_stale_cas_issuing_recovery_with_expired_lease_keeps_it_and_blocks(harness: dict) -> None:
+    """When an orphan lease in GCS has expired, recovery keeps it as it is and marks task blocked."""
     # Pre-populate an issued lease in state store with expired timestamp
     expired_time = datetime(2026, 9, 4, 11, 0, 0, tzinfo=UTC)
     expired_lease = build_lease(
@@ -1454,7 +1454,7 @@ def test_stale_cas_issuing_recovery_with_expired_lease_revokes_and_blocks(harnes
         approval_id=str(harness["request"].get("approval_id") or ""),
         approval_nonce_digest=bridge._safe_digest(harness["request"].get("nonce")),
     )
-    harness["store"].record_issued(expired_lease)
+    original = harness["store"].record_issued(expired_lease)
 
     # Set task to issuing state with current request fingerprint
     current_status = _read_status(harness)
@@ -1478,10 +1478,8 @@ def test_stale_cas_issuing_recovery_with_expired_lease_revokes_and_blocks(harnes
     )
     assert dispatches == []
 
-    # Verify lease was revoked in GCS
-    record = harness["store"].get(expired_lease["lease_id"])
-    assert record["state"] == "revoked"
-    assert "orphan lease expired" in (record.get("revoked_reason") or "")
+    # Expiry already ends the lease; nothing is written to GCS.
+    assert harness["store"].get(expired_lease["lease_id"]) == original
 
     # Verify task board state is blocked
     task_after = _read_status(harness)["tasks"][1]
@@ -1850,7 +1848,7 @@ def test_issuing_recovery_with_ttl_delay_blocks_and_does_not_dispatch(harness: d
         approval_id=str(harness["request"].get("approval_id") or ""),
         approval_nonce_digest=bridge._safe_digest(harness["request"].get("nonce")),
     )
-    harness["store"].record_issued(lease)
+    original = harness["store"].record_issued(lease)
 
     current_status = _read_status(harness)
     task = current_status["tasks"][1]
@@ -1878,8 +1876,8 @@ def test_issuing_recovery_with_ttl_delay_blocks_and_does_not_dispatch(harness: d
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
     assert any("expired" in err for err in record["receipt"]["errors"])
-    # Matching lease was revoked
-    assert harness["store"].get(lease["lease_id"])["state"] == "revoked"
+    # The expired lease is left exactly as it was.
+    assert harness["store"].get(lease["lease_id"]) == original
 
 
 def test_revision_checking_writer_preserves_newer_status_on_bounded_retry(harness: dict) -> None:
@@ -2347,7 +2345,7 @@ def test_revision_checking_writer_recovers_after_two_issued_cas_rejections(
 def test_release_inputs_are_reloaded_after_cas_and_sync_callbacks(
     harness: dict, phase: str, input_change: str
 ) -> None:
-    """Fresh inputs refuse stale retry/dispatch admission; only an explicit no-go revokes."""
+    """Fresh inputs refuse stale retry/dispatch admission; none of them revokes the lease."""
     initial_status = _read_status(harness)
     initial_status["_status_write_revision"] = "revision-before-input-change"
     harness["status_path"].write_text(json.dumps(initial_status), encoding="utf-8")
@@ -2405,9 +2403,7 @@ def test_release_inputs_are_reloaded_after_cas_and_sync_callbacks(
     final_status = _read_status(harness)
     record = final_status["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
-    assert harness["store"].find_leases_for_task(TASK_ID)[0]["state"] == (
-        "revoked" if input_change == "no_go" else "issued"
-    )
+    assert harness["store"].find_leases_for_task(TASK_ID)[0]["state"] == "issued"
     if phase == "cas":
         assert final_status["tasks"][0]["notes"] == ["preserve concurrent writer"]
         assert final_status["_status_write_revision"].startswith("revision-accepted-")
@@ -2434,7 +2430,7 @@ def test_request_expiry_during_final_ref_validation_blocks_without_dispatch(
         approval_id=str(harness["request"]["approval_id"]),
         approval_nonce_digest=bridge._safe_digest(harness["request"]["nonce"]),
     )
-    harness["store"].record_issued(lease)
+    original = harness["store"].record_issued(lease)
     status = _read_status(harness)
     status["tasks"][1][bridge.ISSUANCE_FIELD] = bridge._issuance_record(
         state="issuing",
@@ -2469,7 +2465,7 @@ def test_request_expiry_during_final_ref_validation_blocks_without_dispatch(
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
     assert any("expired" in error for error in record["receipt"]["errors"])
-    assert harness["store"].get(lease["lease_id"])["state"] == "revoked"
+    assert harness["store"].get(lease["lease_id"]) == original
 
 
 def test_request_expiry_during_commit_sync_blocks_dispatch(harness: dict) -> None:
@@ -2491,7 +2487,8 @@ def test_request_expiry_during_commit_sync_blocks_dispatch(harness: dict) -> Non
     assert dispatches == []
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "expired_before_dispatch"
-    assert harness["store"].get(record["receipt"]["lease_id"])["state"] == "revoked"
+    assert record["receipt"]["admitted"] is False and "release request or lease expired" in record["receipt"]["errors"]
+    assert harness["store"].get(record["receipt"]["lease_id"])["state"] == "issued"
 
 
 def test_unknown_diagnostic_maps_to_fixed_safe_message() -> None:
@@ -2996,7 +2993,7 @@ def test_default_entry_expired_request_is_not_a_current_lease_conflict(
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
     assert set(record["receipt"]["errors"]) == {"release request or lease expired"}
-    assert [r["state"] for r in harness["store"].list_records()] == ["revoked"]
+    assert [r["state"] for r in harness["store"].list_records()] == ["issued"]
     assert not default_entry["run"](now=later)
     assert default_entry["calls"] == ["secret"]
 
@@ -5028,7 +5025,7 @@ def test_default_entry_uncomparable_request_expiry_is_refused(
         _lease_for(harness, request, NOW)
     _assert_settled(
         harness, default_entry, now=NOW, calls=[],
-        expected=["lease validation failed", *(["release request or lease expired"] if recovery else [])],
+        expected=["release request timestamps cannot establish expiry"],
     )
 
 

@@ -50,9 +50,7 @@ from task_archive import (  # noqa: E402
     validate_archive_correction_record,
 )
 
-from delivery_toolchain.e2e.check_release_gate_registry import OPEN_STATUSES  # noqa: E402
 from delivery_toolchain.release.check_runtime_admission import (  # noqa: E402
-    _receipt_errors,
     registry_admission_errors,
 )
 from delivery_toolchain.release.release_lease import (  # noqa: E402
@@ -305,11 +303,10 @@ def issuance_errors(
     confirmed_errors: list[str] | None = None,
     archived_states: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Return every refusal; optionally collect the ones that are confirmed facts.
+    """Return every refusal; optionally collect the dependencies known to be incomplete.
 
-    A confirmed refusal is a known incomplete dependency, or a registry whose
-    every refusal the original document itself proves. The bridge may act on
-    those; every other refusal still refuses, but proves nothing.
+    Only those confirmed refusals let the bridge retire a lease. A registry
+    refusal of any kind still refuses, but it never retires anything.
     """
 
     errors: list[str] = []
@@ -334,47 +331,17 @@ def issuance_errors(
             candidate_sha = candidate
 
     expected_digest = manifest.get("manifest_digest") if manifest and not manifest_errors else None
-    release_sha = release_sha or candidate_sha or ""
-    registry_errors = registry_admission_errors(
-        registry,
-        release_sha=release_sha,
-        environment=target_environment,
-        expected_manifest_digest=expected_digest,
-        allowed_environments=TARGET_ENVIRONMENTS,
-        root=root,
+    errors.extend(
+        registry_admission_errors(
+            registry,
+            release_sha=release_sha or candidate_sha or "",
+            environment=target_environment,
+            expected_manifest_digest=expected_digest,
+            allowed_environments=TARGET_ENVIRONMENTS,
+            root=root,
+        )
     )
-    errors.extend(registry_errors)
-    if confirmed_errors is not None and sorted(registry_errors) == sorted(
-        _proven_registry_refusals(registry, target_environment, release_sha)
-    ):
-        confirmed_errors.extend(registry_errors)
     return errors
-
-
-def _proven_registry_refusals(registry: Any, environment: str, release_sha: str) -> list[str]:
-    """Return the native refusals this unmodified registry proves for *release_sha*.
-
-    Only an explicit no-go and an in-schema open target gate count, and only
-    while the registry, that gate and its receipts all name this candidate.
-    """
-    release = registry.get("release") if isinstance(registry, dict) else None
-    if not isinstance(release, dict) or release.get("candidate_sha") != release_sha:
-        return []
-    proven = ["registry decision is 'no-go', expected 'go'"] if release.get("decision") == "no-go" else []
-    gates = registry.get("gates")
-    for gate in gates if isinstance(gates, list) else []:
-        if not isinstance(gate, dict) or gate.get("admission_target") != environment:
-            continue
-        status, receipts = gate.get("status"), gate.get("receipts")
-        if status not in OPEN_STATUSES or gate.get("release_sha") != release_sha:
-            continue
-        gate_id = str(gate.get("id") or "unknown-gate")
-        proven.append(f"{gate_id} status is {status!r}, which does not clear the gate")
-        if isinstance(receipts, list) and all(
-            isinstance(receipt, dict) and receipt.get("release_sha") == release_sha for receipt in receipts
-        ):
-            proven.extend(_receipt_errors(gate, gate_id, release_sha))
-    return proven
 
 
 def issue_release_lease(
