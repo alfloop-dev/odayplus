@@ -205,6 +205,26 @@ def test_evidence_refuses_a_receipt_whose_counts_were_edited(tmp_path) -> None:
         load_inventory_snapshot_facts(receipt_path=receipt)
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["UNKNOWN", "SIMULATED", "NOT_QUERIED", "PARTIAL", "OBSERVATION_UNBOUND", "QUALITY_UNMEASURED"],
+)
+def test_merge_split_refuses_v2_before_reading_outcomes(case, tmp_path) -> None:
+    from tests.models.test_model_ready_receipt_origin import _v2_refusal_case
+
+    _, refusal = _v2_refusal_case(case, tmp_path, service="heatzone")
+    path = tmp_path / f"receipt-{case.lower()}.json"
+
+    class Repository:
+        def __getattr__(self, name):
+            pytest.fail(f"inadmissible receipt reached evidence repository: {name}")
+
+    with pytest.raises(EvidenceUnavailableError, match=refusal):
+        load_inventory_snapshot_facts(receipt_path=path)
+    with pytest.raises(EvidenceUnavailableError, match=refusal):
+        assemble_merge_split_evidence(Repository(), tenant_id=TENANT_ID, receipt_path=path)
+
+
 def test_evaluation_refuses_when_no_evidence_repository_is_wired() -> None:
     with pytest.raises(EvidenceUnavailableError, match="evidence repository"):
         assemble_merge_split_evidence(None, tenant_id=TENANT_ID)
