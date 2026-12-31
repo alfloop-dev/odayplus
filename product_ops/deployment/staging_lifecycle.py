@@ -228,6 +228,13 @@ STAGING_ADMIN_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$"
 STAGING_ADMIN_DENIED_ROLE = "cs-lead"
 STAGING_LIVE_E2E_WORKER_DEADLINE_SECONDS = 600.0
 STAGING_LIVE_E2E_POLL_INTERVAL_SECONDS = 10.0
+#: The only fields of the gate's ``web_login_attempts`` a receipt may carry.
+WEB_LOGIN_ATTEMPT_FIELDS = (
+    "path", "attempt", "at", "elapsed_seconds", "status", "transport_failed",
+)
+WEB_LOGIN_ATTEMPT_AT_PATTERN = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\+00:00"
+)
 
 
 def staging_smoke_token_audience(release_id: str) -> str:
@@ -284,11 +291,58 @@ def staging_live_gate_config(
     )
 
 
+def _web_login_attempts_proof(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The gate's anonymous Web login tries, admitted field by field.
+
+    Every value must be one the gate itself can record; anything else (a query
+    string, free text, an extra field, a gap in the numbering) refuses the whole
+    record, because a dropped row would hide a retry. The refusal never repeats
+    the value.
+    """
+
+    gate = _live_e2e_gate()
+    rows = report.get("web_login_attempts", [])
+    refused = ValueError("live gate web_login_attempts record is malformed")
+    if type(rows) is not list:
+        raise refused
+    tries = {"/operator": 0, "/login": 0}
+    proof: list[dict[str, Any]] = []
+    for row in rows:
+        if type(row) is not dict or set(row) != set(WEB_LOGIN_ATTEMPT_FIELDS):
+            raise refused
+        path, attempt, at, elapsed, status, transport_failed = (
+            row[name] for name in WEB_LOGIN_ATTEMPT_FIELDS
+        )
+        if type(path) is not str or path not in tries:
+            raise refused
+        tries[path] += 1
+        if type(at) is not str or not WEB_LOGIN_ATTEMPT_AT_PATTERN.fullmatch(at):
+            raise refused
+        try:
+            datetime.fromisoformat(at)
+        except ValueError:
+            raise refused from None
+        if (
+            type(attempt) is not int
+            or attempt != tries[path]
+            or attempt > gate.WEB_LOGIN_MAX_ATTEMPTS
+            or type(elapsed) not in (int, float)
+            or not 0 <= elapsed <= gate.WEB_LOGIN_DEADLINE_SECONDS
+            or type(status) is not int
+            or type(transport_failed) is not bool
+            or not (status == 0 if transport_failed else 100 <= status <= 599)
+        ):
+            raise refused
+        proof.append({name: row[name] for name in WEB_LOGIN_ATTEMPT_FIELDS})
+    return proof
+
+
 def staging_live_gate_proof(report: Mapping[str, Any]) -> dict[str, Any]:
     """Reduce a gate report to the secret-free proof a staging receipt carries.
 
-    Check names and outcomes only: no request detail, URL, token or account
-    data crosses into the publishable receipt.
+    Check names and outcomes, plus the validated anonymous Web login tries: no
+    request detail, URL, token or account data crosses into the publishable
+    receipt.
     """
 
     checks = report.get("checks")
@@ -308,6 +362,7 @@ def staging_live_gate_proof(report: Mapping[str, Any]) -> dict[str, Any]:
             {"name": str(check.get("name", "")), "ok": check.get("ok") is True}
             for check in checks
         ],
+        "web_login_attempts": _web_login_attempts_proof(report),
         "blocking_dependencies": [
             str(dependency) for dependency in report.get("blocking_dependencies") or []
         ],
