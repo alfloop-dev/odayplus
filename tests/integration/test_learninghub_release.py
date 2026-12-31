@@ -62,13 +62,13 @@ from tests.integration._learninghub_fixtures import (
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 
 
-@pytest.fixture
-def isolated_release_service(tmp_path, monkeypatch) -> LearningHubService:
+def _build_isolated_release_service(tmp_path, monkeypatch) -> LearningHubService:
     """Exercise real MLflow without ever inheriting a shared registry or artifact path."""
     from mlflow.tracking import MlflowClient
 
     from models.shared_ml import LocalModelArtifactStore
 
+    tmp_path.mkdir(parents=True, exist_ok=True)
     uri = f"sqlite:///{tmp_path / 'release-mlflow.db'}"
     mlflow_artifacts = tmp_path / "mlflow-artifacts"
     mlflow_artifacts.mkdir(parents=True, exist_ok=True)
@@ -94,6 +94,11 @@ def isolated_release_service(tmp_path, monkeypatch) -> LearningHubService:
     )
     enable_model_publish(service, tenant_id="tenant-modeling")
     return service
+
+
+@pytest.fixture
+def isolated_release_service(tmp_path, monkeypatch) -> LearningHubService:
+    return _build_isolated_release_service(tmp_path, monkeypatch)
 
 
 def _release_state(service: LearningHubService, model_name: str) -> dict:
@@ -1101,6 +1106,96 @@ def test_isolated_release_fixture_binds_tracking_registry_and_tmp_artifacts(
     exp = client.get_experiment_by_name("oday-plus-learninghub")
     assert exp is not None
     assert exp.artifact_location.startswith((tmp_path / "mlflow-artifacts").resolve().as_uri())
+
+
+def test_isolated_release_fixture_ignores_external_mlflow_registry_uri_and_shared_artifacts(
+    tmp_path, monkeypatch,
+) -> None:
+    from pathlib import Path
+
+    from mlflow.tracking import MlflowClient
+
+    from models.model_ready.contracts import MODEL_SPECS
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    shared_artifacts = Path("/tmp/model_artifacts")
+    before_shared = (
+        {
+            p.resolve(): (p.stat().st_mtime_ns, p.stat().st_size)
+            for p in shared_artifacts.rglob("*")
+            if p.is_file()
+        }
+        if shared_artifacts.exists()
+        else {}
+    )
+
+    external_registry = tmp_path / "external-registry.sqlite3"
+    external_uri = f"sqlite:///{external_registry}"
+    external_client = MlflowClient(tracking_uri=external_uri, registry_uri=external_uri)
+    assert external_client.search_registered_models() == []
+    assert external_client.search_model_versions("") == []
+
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", external_uri)
+    isolated_dir = tmp_path / "isolated"
+    service = _build_isolated_release_service(isolated_dir, monkeypatch)
+
+    spec = MODEL_SPECS["sitescore"]
+    name = spec.model_name
+    _prepare_candidate(service, "1.0.0", model_name=name, decision_policy=_policy_for_model(name))
+
+    api = _release_api_client(
+        service.repository,
+        service.registry,
+        publish_enabled=True,
+        artifact_store=service.artifact_store,
+        audit_log=service.audit_log,
+    )
+    approval_resp = api.post(
+        f"/learninghub/models/{name}/versions/1.0.0/approval",
+        json={"decision": "approved"},
+        headers=auth_headers(Role.RELEASE_OWNER, subject="reviewer-ext"),
+    )
+    assert approval_resp.status_code == 200, approval_resp.text
+    blocked_resp = api.post(
+        "/learninghub/releases",
+        json=_release_body(
+            model_name=name,
+            version="1.0.0",
+            release_type="FULL",
+            rollback_target="1.0.0",
+            idempotency_key="ext-guard-blocked",
+            expected_release_revision=service.repository.get_release_revision(name),
+        ),
+        headers=auth_headers(Role.MODEL_OWNER, subject="ml-owner"),
+    )
+    assert blocked_resp.status_code == 422, blocked_resp.text
+    assert spec.production_block_reason in blocked_resp.json()["detail"]
+
+    check_external = MlflowClient(tracking_uri=external_uri, registry_uri=external_uri)
+    assert check_external.search_registered_models() == []
+    assert check_external.search_model_versions("") == []
+
+    after_shared = (
+        {
+            p.resolve(): (p.stat().st_mtime_ns, p.stat().st_size)
+            for p in shared_artifacts.rglob("*")
+            if p.is_file()
+        }
+        if shared_artifacts.exists()
+        else {}
+    )
+    assert after_shared == before_shared
+
+    expected_artifacts = (isolated_dir / "model-artifacts").resolve()
+    assert Path(service.artifact_store.base_dir).resolve() == expected_artifacts
+    card_files = list(expected_artifacts.rglob("model_card.yaml"))
+    assert len(card_files) == 1
+    assert card_files[0].resolve().is_relative_to(expected_artifacts)
+
+    exp = service.registry._require_client().get_experiment_by_name("oday-plus-learninghub")
+    assert exp is not None
+    assert exp.artifact_location.startswith((isolated_dir / "mlflow-artifacts").resolve().as_uri())
 
 
 def _request_release(service: LearningHubService, **kwargs) -> ModelReleaseDecision:

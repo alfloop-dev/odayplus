@@ -799,3 +799,83 @@ def test_disabled_model_shadow_and_previous_repair_succeed_after_full_and_reappr
             )
             assert repaired.resolved_version == "1.0.0"
             assert _aliases(case, model_name=model_name, alias=alias) == ("1.0.0", "1.0.0")
+
+
+def test_alias_repair_fixture_ignores_external_mlflow_registry_uri_and_shared_artifacts(
+    tmp_path, monkeypatch,
+):
+    from pathlib import Path
+
+    shared_artifacts = Path("/tmp/model_artifacts")
+    before_shared = (
+        {
+            p.resolve(): (p.stat().st_mtime_ns, p.stat().st_size)
+            for p in shared_artifacts.rglob("*")
+            if p.is_file()
+        }
+        if shared_artifacts.exists()
+        else {}
+    )
+
+    external_registry = tmp_path / "external-registry.sqlite3"
+    external_uri = f"sqlite:///{external_registry}"
+    external_client = MlflowClient(tracking_uri=external_uri, registry_uri=external_uri)
+    assert external_client.search_registered_models() == []
+    assert external_client.search_model_versions("") == []
+
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", external_uri)
+    isolated_dir = tmp_path / "isolated"
+    model_name = MODEL_SPECS["sitescore"].model_name
+    with _case(isolated_dir, monkeypatch, model_name=model_name) as case:
+        _enable(case.client, MODEL_FLAG)
+        _historical_model_release(
+            case, monkeypatch, "sitescore", "1.0.0", kind="SHADOW", key="ext-shadow-1"
+        )
+        _disable(case.client, MODEL_FLAG)
+
+        approved = case.client.post(
+            f"/api/v1/learninghub/models/{model_name}/versions/1.0.0/approval",
+            json={"decision": "approved"},
+            headers=_headers("ml-owner"),
+        )
+        assert approved.status_code == 200, approved.text
+
+        case.registry._require_client().delete_registered_model_alias(
+            model_name, ModelAlias.SHADOW.value
+        )
+        repaired = _repair(
+            case,
+            "durable",
+            key="ext-repair-shadow",
+            model_name=model_name,
+            alias=ModelAlias.SHADOW,
+        )
+        assert repaired.resolved_version == "1.0.0"
+        assert _aliases(case, model_name=model_name, alias=ModelAlias.SHADOW) == ("1.0.0", "1.0.0")
+
+        expected_artifacts = (isolated_dir / "own-model-artifacts").resolve()
+        assert Path(case.service.artifact_store.base_dir).resolve() == expected_artifacts
+        card_files = list(expected_artifacts.rglob("model_card.yaml"))
+        assert len(card_files) == 3
+        assert all(p.resolve().is_relative_to(expected_artifacts) for p in card_files)
+
+        exp = case.registry._require_client().get_experiment_by_name("oday-plus-learninghub")
+        assert exp is not None
+        assert exp.artifact_location.startswith(
+            (isolated_dir / "own-alias-repair-mlflow-artifacts").resolve().as_uri()
+        )
+
+    check_external = MlflowClient(tracking_uri=external_uri, registry_uri=external_uri)
+    assert check_external.search_registered_models() == []
+    assert check_external.search_model_versions("") == []
+
+    after_shared = (
+        {
+            p.resolve(): (p.stat().st_mtime_ns, p.stat().st_size)
+            for p in shared_artifacts.rglob("*")
+            if p.is_file()
+        }
+        if shared_artifacts.exists()
+        else {}
+    )
+    assert after_shared == before_shared
