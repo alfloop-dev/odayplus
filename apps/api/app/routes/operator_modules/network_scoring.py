@@ -182,9 +182,12 @@ def create_network_scoring_sub_router(
         ],
     )
     def reset_network_scoring(request: Request) -> dict[str, Any]:
-        return resolve_service(request, service, service_resolver).reset(
-            read_principal=request.state.operator_principal,
-        )
+        try:
+            return resolve_service(request, service, service_resolver).reset(
+                read_principal=request.state.operator_principal,
+            )
+        except NetworkScoringRuntimeUnavailable as exc:
+            raise runtime_unavailable_http_error(exc, request, route="reset_network_scoring") from exc
 
     @router.post(
         "/candidates/{candidate_id}/score",

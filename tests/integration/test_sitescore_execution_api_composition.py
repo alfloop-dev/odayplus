@@ -144,6 +144,68 @@ def test_flagged_sqlite_keeps_stored_history_and_health_without_fresh_execution_
         bundle.engine.close()
 
 
+def test_reset_in_e2e_composition_without_model_is_a_coded_503(monkeypatch, tmp_path):
+    _unavailable_model_environment(monkeypatch)
+    monkeypatch.setenv("ODP_E2E_MODE", "true")  # the only composition where reset passes its own guard
+    bundle = _durable_bundle(tmp_path / "reset.sqlite3")
+    _seed_candidate(SimpleNamespace(listing=bundle.listing_repository_for_tenant), "tenant-a")
+    bundle.engine.is_production = True
+    bundle = replace(bundle, mode="postgresql", assisted_intake_store=SimpleNamespace())
+    try:
+        app = create_app(persistence=bundle, external_provider_validation=SimpleNamespace(ok=True, errors=(), mode="live"))
+        assert app.state.model_runtime is None
+        before = _sqlite_business_rows(bundle.engine)
+        with TestClient(app, headers=SITESCORE_HEADERS, raise_server_exceptions=False) as client:
+            reset = client.post(f"{SCORING}/reset", headers={"x-operator-role": "expansion-manager"})
+        assert reset.status_code == 503, reset.text
+        assert reset.json()["detail"]["code"] == "SITESCORE_CANONICAL_DEPENDENCY_UNAVAILABLE"
+        assert _sqlite_business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize(("fault", "code"), [
+    ("listing_repository", "OPERATOR_CANONICAL_DEPENDENCY_UNAVAILABLE"),
+    ("sitescore_repository", "OPERATOR_CANONICAL_DEPENDENCY_UNAVAILABLE"),
+    ("report_conflict", "SITESCORE_CANONICAL_REPORT_CONFLICT"),
+])
+def test_scoring_list_without_model_still_refuses_unusable_sources(monkeypatch, tmp_path, fault, code):
+    _unavailable_model_environment(monkeypatch)
+    bundle = _durable_bundle(tmp_path / "sources.sqlite3")
+    candidate = _seed_candidate(SimpleNamespace(listing=bundle.listing_repository_for_tenant), "tenant-a")
+    reports = bundle._scoped_repository("sitescore_repository", "tenant-a")
+    retained = reports.save_report(replace(_historical_report(), candidate_site_id=candidate))
+    bundle.engine.is_production = True
+    bundle = replace(bundle, mode="postgresql", assisted_intake_store=SimpleNamespace())
+    original, missing = operator.create_operator_router, set()
+
+    def create_router(**kwargs):
+        for name in ("listing_repository", "sitescore_repository"):
+            provider = kwargs[f"{name}_for_tenant"]
+            kwargs[f"{name}_for_tenant"] = lambda tenant_id, name=name, provider=provider: (
+                None if name in missing else provider(tenant_id))
+        return original(**kwargs)
+
+    monkeypatch.setattr(operator, "create_operator_router", create_router)
+    try:
+        app = create_app(persistence=bundle, external_provider_validation=SimpleNamespace(ok=True, errors=(), mode="live"))
+        assert app.state.model_runtime is None
+        operator_headers = {"x-operator-role": "expansion-manager"}
+        with TestClient(app, headers=SITESCORE_HEADERS) as client:
+            _assert_unverified_scoring_list(client.get(SCORING, headers=operator_headers), candidate, retained)
+            before = _sqlite_business_rows(bundle.engine)
+            missing.add(fault)
+            if fault == "report_conflict":
+                monkeypatch.setattr(type(reports), "list_latest", lambda _self: [retained, retained])
+            refused = client.get(SCORING, headers=operator_headers)
+        assert refused.status_code == 503, refused.text
+        assert refused.json()["detail"]["code"] == code
+        assert refused.json()["detail"].get("dependency") == (None if fault == "report_conflict" else fault)
+        assert _sqlite_business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
 @pytest.fixture
 def canonical_bundle(intake_blank_db, monkeypatch):
     from shared.infrastructure.persistence.assisted_listing_intake import apply_upgrade_to_database
