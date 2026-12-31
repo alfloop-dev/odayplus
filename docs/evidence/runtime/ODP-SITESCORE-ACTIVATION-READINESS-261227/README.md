@@ -80,7 +80,7 @@
 
 以下是基準 `221e349431d9` 的現行程式行為。#2201 與 #2225（合併 `92a7e340f3d9`）都已合併：**writer 只產生 schema v2；loader 接受 v2，也依原契約載入歷史 v1**。內附 2026-07-25 收據仍是 v1（blob `e97b9bbe86cd02054ed597ad1aab5ad0cf756205`，未改），所以 ForecastOps 照舊、其他三項照舊停用；唯一差別是沒有對應名稱的服務現在直接拒絕，不再拿服務名稱去查 registry（`test_runtime_rejects_unmapped_service_without_fallback_under_v1`）。本卡以測試或程式核對確認，沒有修改產品程式；這三個收據程式檔、`production_contracts.py` 與兩個收據測試檔在 `221e349431d9` 之後至 `100ee4c24352` 都沒有變更，行號沿用。§9 至 §19 中「writer／loader 仍是 v1」「#2225 未合併」「合併後須重寫」的敘述屬歷史，保留原文並加註，已由本節取代。
 
-**收據規則（R1–R14）**：本表是本檔唯一寫出收據規則的地方；其他各處（§2–§5、§27）的收據敘述都引用規則編號，摘述與規則有出入時以本表及驗證器為準。每條只寫交接時要做的判斷。標明「摘要」的列舉並不完整，**完整條件以該列所列的驗證器或函式為準**，未列出的條件不代表不檢查。行號以 `221e349431d9` 為準，至 `100ee4c24352` 未變。測試欄的 `origin` 指 `tests/models/test_model_ready_receipt_origin.py`，`receipt` 指 `tests/models/test_model_ready_receipt.py`，`gate` 指 `tests/e2e/test_live_e2e_gate_dev_admin.py`。
+**收據規則（R1–R14）**：本表是本檔唯一寫出收據規則的地方；其他段落只引用規則編號或摘述結論，摘述沒有列全時以本表及所列驗證器為準。每條只寫交接時要做的判斷。標明「摘要」的列舉並不完整，**完整條件以該列所列的驗證器或函式為準**，未列出的條件不代表不檢查。行號以 `221e349431d9` 為準，至 `100ee4c24352` 未變。測試欄的 `origin` 指 `tests/models/test_model_ready_receipt_origin.py`，`receipt` 指 `tests/models/test_model_ready_receipt.py`，`gate` 指 `tests/e2e/test_live_e2e_gate_dev_admin.py`。
 
 | 規則 | 結論（交接時的判斷） | 程式（函式與行號） | 測試 |
 | --- | --- | --- | --- |
