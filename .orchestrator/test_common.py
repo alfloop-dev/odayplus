@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import common
+import worker_runner
 
 
 class PlanningSharedFilesTests(unittest.TestCase):
@@ -893,6 +894,21 @@ class SupervisorProcessIdentityTests(unittest.TestCase):
 
         self.assertIs(supervisor.cmdline_is_supervisor_process, common.cmdline_is_supervisor_process)
 
+    def test_stop_does_not_escalate_to_a_supervisor_that_reused_the_pid(self) -> None:
+        # The successor has a valid supervisor argv and cwd too. Only its start
+        # time distinguishes it from the process judged before SIGTERM.
+        with (
+            mock.patch.object(common, "pid_is_supervisor_process", return_value=True),
+            mock.patch.object(common, "process_started", side_effect=[100, 200, 200, 200]),
+            mock.patch.object(common.os, "kill") as kill,
+            mock.patch.object(common, "iter_supervisor_pids") as scan,
+        ):
+            stopped = common.terminate_supervisor_processes(common.ROOT, only={123: 100})
+
+        scan.assert_not_called()
+        kill.assert_called_once_with(123, common.signal.SIGTERM)
+        self.assertEqual(stopped, {123: True})
+
 
 class TaskArchiveSharesHardenedJsonIoTests(unittest.TestCase):
     """The archive used to carry a weaker private copy of the JSON helpers.
@@ -964,6 +980,61 @@ class UtcTimestampParsingTests(unittest.TestCase):
         for module in (github_bus, branch_drift_alarms, supervisor_watchdog):
             with self.subTest(module=module.__name__):
                 self.assertIs(module.parse_utc_timestamp, common.parse_utc_timestamp)
+
+
+class WorkerRunnerActivityTests(unittest.TestCase):
+    @unittest.skipUnless(Path("/proc/self/task").is_dir(), "Linux procfs required")
+    def test_child_started_by_a_non_leader_thread_reports_progress(self) -> None:
+        import sys
+
+        # Keep the spawning thread alive while its child does all the work, like uv running pytest.
+        parent = """
+import subprocess, sys, threading
+def launch():
+    subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[1]], check=True, timeout=30)
+threading.Thread(target=launch).start()
+"""
+        child = """
+import os, sys
+print("ready", flush=True)
+if sys.stdin.readline():
+    with open(os.devnull, "wb") as out:
+        out.write(b"x" * 65536)
+    print("wrote", flush=True)
+    sys.stdin.readline()
+"""
+        with subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", parent, child],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as root:
+            self.assertEqual(root.stdout.readline(), "ready\n")
+            before = worker_runner.process_tree_activity(root.pid)
+            root.stdin.write("go\n")
+            root.stdin.flush()
+            self.assertEqual(root.stdout.readline(), "wrote\n")
+            after = worker_runner.process_tree_activity(root.pid)
+            self.assertEqual((before["processes"], after["processes"]), (2, 2))
+            self.assertGreaterEqual(after["wchar"] - before["wchar"], 65536)
+
+    def test_disappearing_threads_and_repeated_children_do_not_drop_or_inflate_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            for pid in (10, 20, 30, 40, 99):
+                root = proc / str(pid)
+                (root / "task" / str(pid)).mkdir(parents=True)
+                (root / "stat").write_text(f"{pid} (test job) S " + "0 " * 10 + f"{pid} 1")
+                (root / "io").write_text(f"write_bytes: {pid}\n")
+            (proc / "10/task/10/children").write_text("20")
+            (proc / "10/task/11").mkdir()  # Thread exited before its children could be read.
+            (proc / "10/task/12").mkdir()
+            (proc / "10/task/12/children").write_text("20 30")
+            (proc / "30/task/30/children").write_text("40")
+            with mock.patch.object(worker_runner, "Path", side_effect=lambda p: proc / Path(p).name):
+                self.assertEqual(worker_runner.process_tree_activity(10), {
+                    "processes": 4, "cpu_ticks": 104, "write_bytes": 100,
+                    "read_bytes": 0, "rchar": 0, "wchar": 0,
+                })
+                self.assertEqual(worker_runner.process_tree_activity(999), {})
 
 
 class ProtectedNativeLaunchTests(unittest.TestCase):

@@ -4135,6 +4135,7 @@ def _setup_publish_images_harness(tmp_path: Path):
         existing_components: tuple[str, ...] = (),
         faults: dict[str, dict[str, object]] | None = None,
         handoff: dict[str, str] | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]], str]:
         refs: dict[str, str] = {}
         digest_hex = _TAG_LOOKUP_DIGEST.split(":", 1)[1]
@@ -4155,7 +4156,7 @@ def _setup_publish_images_harness(tmp_path: Path):
             proc = subprocess.run(
                 ["/bin/bash", "-c", step["run"]],
                 cwd=tmp_path,
-                env={**base_env, **_step_env(step, outputs)},
+                env={**base_env, **(extra_env or {}), **_step_env(step, outputs)},
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -4670,3 +4671,90 @@ def test_tag_lookup_deploy_script_build_publish_sign_stops_on_lookup_error(
     assert image in proc.stderr
     assert f"category={expected_category}" in proc.stderr
     assert not any(c["tool"] in ("cosign", "sign_images.sh", "docker") for c in calls), calls
+
+
+_PUBLIC_MAP_BUILD_VARS = (
+    "NEXT_PUBLIC_ODP_MAP_TILE_URL",
+    "NEXT_PUBLIC_ODP_GEOCODER_URL",
+    "NEXT_PUBLIC_ODP_MAP_ATTRIBUTION",
+    "NEXT_PUBLIC_ODP_MAP_TERMS_URL",
+)
+
+
+def test_build_job_wires_public_map_vars_from_environment_only() -> None:
+    jobs = _release_jobs()
+    build_env = jobs["build"]["env"]
+    for name in _PUBLIC_MAP_BUILD_VARS:
+        assert build_env[name] == "${{ vars." + name + " }}"
+        assert name not in REQUIRED_VARIABLES["build"]
+        assert "secrets." not in build_env[name]
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "expected_values"),
+    [
+        (
+            {
+                "NEXT_PUBLIC_ODP_MAP_TILE_URL": "https://tiles.example.invalid/{z}/{x}/{y}.png",
+                "NEXT_PUBLIC_ODP_GEOCODER_URL": "https://geocoder.example.invalid/search",
+                "NEXT_PUBLIC_ODP_MAP_ATTRIBUTION": "Synthetic Map Tiles (Test)",
+                "NEXT_PUBLIC_ODP_MAP_TERMS_URL": "https://tiles.example.invalid/terms",
+            },
+            {
+                "NEXT_PUBLIC_ODP_MAP_TILE_URL": "https://tiles.example.invalid/{z}/{x}/{y}.png",
+                "NEXT_PUBLIC_ODP_GEOCODER_URL": "https://geocoder.example.invalid/search",
+                "NEXT_PUBLIC_ODP_MAP_ATTRIBUTION": "Synthetic Map Tiles (Test)",
+                "NEXT_PUBLIC_ODP_MAP_TERMS_URL": "https://tiles.example.invalid/terms",
+            },
+        ),
+        (
+            {},
+            {name: "" for name in _PUBLIC_MAP_BUILD_VARS},
+        ),
+    ],
+)
+def test_publish_images_passes_public_map_build_args_only_to_web(
+    tmp_path: Path,
+    extra_env: dict[str, str],
+    expected_values: dict[str, str],
+) -> None:
+    run_step = _setup_publish_images_harness(tmp_path)
+    proc, calls, _output = run_step(extra_env=extra_env)
+    assert proc.returncode == 0, proc.stderr
+    assert _steps_run(calls) == ["existing-images", "publish-images"]
+
+    docker_builds = [c["args"] for c in calls if c["tool"] == "docker" and c["args"][:1] == ["build"]]
+    assert len(docker_builds) == 4
+    for args in docker_builds:
+        dockerfile = args[args.index("-f") + 1]
+        build_args = [args[i + 1] for i, token in enumerate(args) if token == "--build-arg"]
+        if dockerfile == "infra/docker/web.Dockerfile":
+            for name, expected_val in expected_values.items():
+                assert f"{name}={expected_val}" in build_args
+        else:
+            assert build_args == []
+
+    for action in ("sign", "verify", "attest"):
+        seen = [c for c in calls if c["tool"] == "sign_images.sh" and c["args"][:1] == [action]]
+        assert len(seen) == 4
+
+
+def test_publish_images_reuse_skips_build_and_preserves_verify_with_map_vars_set(
+    tmp_path: Path,
+) -> None:
+    run_step = _setup_publish_images_harness(tmp_path)
+    proc, calls, _output = run_step(
+        existing_components=("api", "web", "worker", "scheduler"),
+        extra_env={
+            "NEXT_PUBLIC_ODP_MAP_TILE_URL": "https://tiles.example.invalid/{z}/{x}/{y}.png",
+            "NEXT_PUBLIC_ODP_GEOCODER_URL": "https://geocoder.example.invalid/search",
+            "NEXT_PUBLIC_ODP_MAP_ATTRIBUTION": "Synthetic Map Tiles (Test)",
+            "NEXT_PUBLIC_ODP_MAP_TERMS_URL": "https://tiles.example.invalid/terms",
+        },
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert _steps_run(calls) == ["existing-images", "publish-images"]
+    assert not any(c["tool"] == "docker" for c in calls)
+    assert not any(c["tool"] == "sign_images.sh" and c["args"][:1] in (["sign"], ["attest"]) for c in calls)
+    verifies = [c for c in calls if c["tool"] == "sign_images.sh" and c["args"][:1] == ["verify"]]
+    assert len(verifies) == 4

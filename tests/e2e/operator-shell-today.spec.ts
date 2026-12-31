@@ -43,6 +43,7 @@ const expectedCards: Record<string, string[]> = {
 test.describe.configure({ mode: "serial" });
 
 test("expansion contributor keeps the server persona, principal-derived navigation and decision denial", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 900 });
   await page.setExtraHTTPHeaders(roleHeaders("expansion-staff"));
   await page.addInitScript(() => sessionStorage.setItem("oday.operator.role", "expansion-staff"));
   await page.goto("/operator");
@@ -50,7 +51,12 @@ test("expansion contributor keeps the server persona, principal-derived navigati
   await expect(page.getByTitle("展店專員", { exact: true })).toBeVisible();
   // Expansion has operator_console VIEW, which protects these non-Network
   // reads. The persona label cannot remove its actual API grants.
-  await expect(page.getByRole("navigation", { name: "Operator workspaces" }).getByRole("button", { name: /門市營運/ })).toHaveAttribute("aria-disabled", "false");
+  const nav = page.getByRole("navigation", { name: "Operator workspaces" });
+  await expect(nav.getByRole("button", { name: /門市營運/ })).toHaveAttribute("aria-disabled", "false");
+  await page.evaluate(() => document.fonts.ready);
+  await expect(nav.getByRole("button")).toHaveCount(allWorkspaces.length);
+  await expect(nav.getByRole("button", { name: /治理稽核/ })).toBeInViewport({ ratio: 1 });
+  expect(await nav.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(0);
   const api = await playwrightRequest.newContext();
   const response = await api.get(`${API_BASE_URL}/api/v1/operator/bootstrap`, { headers: roleHeaders("expansion-staff") });
   expect(response.status()).toBe(200);
