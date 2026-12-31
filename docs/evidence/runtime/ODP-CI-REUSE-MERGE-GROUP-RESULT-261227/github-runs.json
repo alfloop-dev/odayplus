@@ -1,0 +1,215 @@
+{
+ "reusable": {
+  "push": {
+   "id": 52058835829,
+   "run_attempt": 1,
+   "event": "push",
+   "status": "completed",
+   "conclusion": "success",
+   "head_branch": "dev",
+   "head_sha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+   "path": ".github/workflows/ci.yml",
+   "created_at": "2026-12-27T04:48:24Z",
+   "updated_at": "2026-12-27T05:43:24Z",
+   "repository": {
+    "full_name": "alfloop-dev/odayplus"
+   },
+   "head_repository": {
+    "full_name": "alfloop-dev/odayplus"
+   }
+  },
+  "push_jobs": {
+   "total_count": 30,
+   "jobs": [
+    {"id": 160966874216, "run_id": 52058835829, "run_attempt": 1, "name": "freeze-policy / select", "conclusion": "success"},
+    {"id": 160967203836, "run_id": 52058835829, "run_attempt": 1, "name": "change-scope", "conclusion": "success"},
+    {"id": 160967204011, "run_id": 52058835829, "run_attempt": 1, "name": "orchestrator-shard (supervisor)", "conclusion": "success"},
+    {"id": 160967204012, "run_id": 52058835829, "run_attempt": 1, "name": "orchestrator-shard (watch-events)", "conclusion": "success"},
+    {"id": 160967204018, "run_id": 52058835829, "run_attempt": 1, "name": "orchestrator-shard (tooling)", "conclusion": "success"},
+    {"id": 160967204022, "run_id": 52058835829, "run_attempt": 1, "name": "orchestrator-shard (orchestrator-other)", "conclusion": "success"},
+    {"id": 160967204030, "run_id": 52058835829, "run_attempt": 1, "name": "orchestrator-shard (visual-audit-capture)", "conclusion": "success"},
+    {"id": 160967204033, "run_id": 52058835829, "run_attempt": 1, "name": "orchestrator-shard (rest)", "conclusion": "success"},
+    {"id": 160967204039, "run_id": 52058835829, "run_attempt": 1, "name": "orchestrator-shard (live-business-journeys)", "conclusion": "success"},
+    {"id": 160967204040, "run_id": 52058835829, "run_attempt": 1, "name": "orchestrator-shard (dispatch-policy)", "conclusion": "success"},
+    {"id": 160967204056, "run_id": 52058835829, "run_attempt": 1, "name": "orchestrator-shard (ai-status)", "conclusion": "success"},
+    {"id": 160967204085, "run_id": 52058835829, "run_attempt": 1, "name": "orchestrator-shard (worker-failure-policy)", "conclusion": "success"},
+    {"id": 160967204148, "run_id": 52058835829, "run_attempt": 1, "name": "orchestrator-shard (live-journey-evidence-coverage)", "conclusion": "success"},
+    {"id": 160967403554, "run_id": 52058835829, "run_attempt": 1, "name": "product-api-contract", "conclusion": "success"},
+    {"id": 160967403575, "run_id": 52058835829, "run_attempt": 1, "name": "product-e2e-acceptance", "conclusion": "success"},
+    {"id": 160967403580, "run_id": 52058835829, "run_attempt": 1, "name": "product-security", "conclusion": "success"},
+    {"id": 160967403586, "run_id": 52058835829, "run_attempt": 1, "name": "performance-gate", "conclusion": "success"},
+    {"id": 160967403603, "run_id": 52058835829, "run_attempt": 1, "name": "product-node", "conclusion": "success"},
+    {"id": 160967403609, "run_id": 52058835829, "run_attempt": 1, "name": "product-e2e-supplemental", "conclusion": "success"},
+    {"id": 160967403619, "run_id": 52058835829, "run_attempt": 1, "name": "product-lint-unit (lint)", "conclusion": "success"},
+    {"id": 160967403627, "run_id": 52058835829, "run_attempt": 1, "name": "product-lint-unit (1)", "conclusion": "success"},
+    {"id": 160967403633, "run_id": 52058835829, "run_attempt": 1, "name": "product-db (0)", "conclusion": "success"},
+    {"id": 160967403649, "run_id": 52058835829, "run_attempt": 1, "name": "product-lint-unit (2)", "conclusion": "success"},
+    {"id": 160967403655, "run_id": 52058835829, "run_attempt": 1, "name": "product-db (2)", "conclusion": "success"},
+    {"id": 160967403660, "run_id": 52058835829, "run_attempt": 1, "name": "product-db (1)", "conclusion": "success"},
+    {"id": 160967403668, "run_id": 52058835829, "run_attempt": 1, "name": "product-lint-unit (0)", "conclusion": "success"},
+    {"id": 160972521794, "run_id": 52058835829, "run_attempt": 1, "name": "orchestrator", "conclusion": "success"},
+    {"id": 160976066923, "run_id": 52058835829, "run_attempt": 1, "name": "product-e2e-gate", "conclusion": "success"},
+    {"id": 160983535672, "run_id": 52058835829, "run_attempt": 1, "name": "product", "conclusion": "success"},
+    {"id": 160984230401, "run_id": 52058835829, "run_attempt": 1, "name": "Request automatic dev release after checks", "conclusion": "success"}
+   ]
+  },
+  "merge_group": {
+   "id": 52049559613,
+   "run_attempt": 1,
+   "event": "merge_group",
+   "status": "completed",
+   "conclusion": "success",
+   "head_branch": "gh-readonly-queue/dev/pr-2199-4484d010f2725d5f3b37a1cf453d37c818ae9b44",
+   "head_sha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+   "path": ".github/workflows/ci.yml",
+   "created_at": "2026-12-27T03:17:31Z",
+   "updated_at": "2026-12-27T04:48:08Z",
+   "repository": {
+    "full_name": "alfloop-dev/odayplus"
+   },
+   "head_repository": {
+    "full_name": "alfloop-dev/odayplus"
+   }
+  },
+  "merge_group_jobs": {
+   "total_count": 30,
+   "jobs": [
+    {"id": 160937121278, "run_id": 52049559613, "run_attempt": 1, "name": "freeze-policy / select", "conclusion": "success"},
+    {"id": 160940236988, "run_id": 52049559613, "run_attempt": 1, "name": "change-scope", "conclusion": "success"},
+    {"id": 160940237152, "run_id": 52049559613, "run_attempt": 1, "name": "orchestrator-shard (ai-status)", "conclusion": "success"},
+    {"id": 160940237156, "run_id": 52049559613, "run_attempt": 1, "name": "orchestrator-shard (supervisor)", "conclusion": "success"},
+    {"id": 160940237177, "run_id": 52049559613, "run_attempt": 1, "name": "orchestrator-shard (orchestrator-other)", "conclusion": "success"},
+    {"id": 160940237178, "run_id": 52049559613, "run_attempt": 1, "name": "orchestrator-shard (watch-events)", "conclusion": "success"},
+    {"id": 160940237181, "run_id": 52049559613, "run_attempt": 1, "name": "orchestrator-shard (live-business-journeys)", "conclusion": "success"},
+    {"id": 160940237187, "run_id": 52049559613, "run_attempt": 1, "name": "orchestrator-shard (tooling)", "conclusion": "success"},
+    {"id": 160940237190, "run_id": 52049559613, "run_attempt": 1, "name": "orchestrator-shard (worker-failure-policy)", "conclusion": "success"},
+    {"id": 160940237194, "run_id": 52049559613, "run_attempt": 1, "name": "orchestrator-shard (rest)", "conclusion": "success"},
+    {"id": 160940237209, "run_id": 52049559613, "run_attempt": 1, "name": "orchestrator-shard (dispatch-policy)", "conclusion": "success"},
+    {"id": 160940237217, "run_id": 52049559613, "run_attempt": 1, "name": "orchestrator-shard (live-journey-evidence-coverage)", "conclusion": "success"},
+    {"id": 160940237222, "run_id": 52049559613, "run_attempt": 1, "name": "orchestrator-shard (visual-audit-capture)", "conclusion": "success"},
+    {"id": 160940854769, "run_id": 52049559613, "run_attempt": 1, "name": "performance-gate", "conclusion": "success"},
+    {"id": 160940854793, "run_id": 52049559613, "run_attempt": 1, "name": "product-e2e-supplemental", "conclusion": "success"},
+    {"id": 160940854803, "run_id": 52049559613, "run_attempt": 1, "name": "product-node", "conclusion": "success"},
+    {"id": 160940854824, "run_id": 52049559613, "run_attempt": 1, "name": "product-lint-unit (lint)", "conclusion": "success"},
+    {"id": 160940854828, "run_id": 52049559613, "run_attempt": 1, "name": "product-e2e-acceptance", "conclusion": "success"},
+    {"id": 160940854834, "run_id": 52049559613, "run_attempt": 1, "name": "product-lint-unit (0)", "conclusion": "success"},
+    {"id": 160940854836, "run_id": 52049559613, "run_attempt": 1, "name": "product-db (0)", "conclusion": "success"},
+    {"id": 160940854857, "run_id": 52049559613, "run_attempt": 1, "name": "product-lint-unit (1)", "conclusion": "success"},
+    {"id": 160940854876, "run_id": 52049559613, "run_attempt": 1, "name": "product-security", "conclusion": "success"},
+    {"id": 160940854909, "run_id": 52049559613, "run_attempt": 1, "name": "product-api-contract", "conclusion": "success"},
+    {"id": 160940854941, "run_id": 52049559613, "run_attempt": 1, "name": "product-db (2)", "conclusion": "success"},
+    {"id": 160940854977, "run_id": 52049559613, "run_attempt": 1, "name": "product-db (1)", "conclusion": "success"},
+    {"id": 160940855074, "run_id": 52049559613, "run_attempt": 1, "name": "product-lint-unit (2)", "conclusion": "success"},
+    {"id": 160950195506, "run_id": 52049559613, "run_attempt": 1, "name": "orchestrator", "conclusion": "success"},
+    {"id": 160955095490, "run_id": 52049559613, "run_attempt": 1, "name": "product-e2e-gate", "conclusion": "success"},
+    {"id": 160963472085, "run_id": 52049559613, "run_attempt": 1, "name": "product", "conclusion": "success"},
+    {"id": 160966783362, "run_id": 52049559613, "run_attempt": 1, "name": "Request automatic dev release after checks", "conclusion": "skipped"}
+   ]
+  },
+  "merge_group_total": 1
+ },
+ "queue_skipped_product": {
+  "push": {
+   "id": 52075069120,
+   "run_attempt": 1,
+   "event": "push",
+   "status": "completed",
+   "conclusion": "success",
+   "head_branch": "dev",
+   "head_sha": "841b717cb3fb8865fb2f5f7faf57355b0d42c2d6",
+   "path": ".github/workflows/ci.yml",
+   "created_at": "2026-12-27T07:27:32Z",
+   "updated_at": "2026-12-27T08:17:21Z",
+   "repository": {
+    "full_name": "alfloop-dev/odayplus"
+   },
+   "head_repository": {
+    "full_name": "alfloop-dev/odayplus"
+   }
+  },
+  "push_jobs": {
+   "total_count": 30,
+   "jobs": [
+    {"id": 161018471935, "run_id": 52075069120, "run_attempt": 1, "name": "freeze-policy / select", "conclusion": "success"},
+    {"id": 161018823856, "run_id": 52075069120, "run_attempt": 1, "name": "change-scope", "conclusion": "success"},
+    {"id": 161018823948, "run_id": 52075069120, "run_attempt": 1, "name": "orchestrator-shard (ai-status)", "conclusion": "success"},
+    {"id": 161018823971, "run_id": 52075069120, "run_attempt": 1, "name": "orchestrator-shard (live-business-journeys)", "conclusion": "success"},
+    {"id": 161018823986, "run_id": 52075069120, "run_attempt": 1, "name": "orchestrator-shard (dispatch-policy)", "conclusion": "success"},
+    {"id": 161018823992, "run_id": 52075069120, "run_attempt": 1, "name": "orchestrator-shard (worker-failure-policy)", "conclusion": "success"},
+    {"id": 161018823993, "run_id": 52075069120, "run_attempt": 1, "name": "orchestrator-shard (tooling)", "conclusion": "success"},
+    {"id": 161018823995, "run_id": 52075069120, "run_attempt": 1, "name": "orchestrator-shard (watch-events)", "conclusion": "success"},
+    {"id": 161018823997, "run_id": 52075069120, "run_attempt": 1, "name": "orchestrator-shard (visual-audit-capture)", "conclusion": "success"},
+    {"id": 161018823998, "run_id": 52075069120, "run_attempt": 1, "name": "orchestrator-shard (orchestrator-other)", "conclusion": "success"},
+    {"id": 161018824015, "run_id": 52075069120, "run_attempt": 1, "name": "orchestrator-shard (live-journey-evidence-coverage)", "conclusion": "success"},
+    {"id": 161018824050, "run_id": 52075069120, "run_attempt": 1, "name": "orchestrator-shard (supervisor)", "conclusion": "success"},
+    {"id": 161018824136, "run_id": 52075069120, "run_attempt": 1, "name": "orchestrator-shard (rest)", "conclusion": "success"},
+    {"id": 161019702162, "run_id": 52075069120, "run_attempt": 1, "name": "product-e2e-supplemental", "conclusion": "success"},
+    {"id": 161019702173, "run_id": 52075069120, "run_attempt": 1, "name": "product-e2e-acceptance", "conclusion": "success"},
+    {"id": 161019702183, "run_id": 52075069120, "run_attempt": 1, "name": "product-db (2)", "conclusion": "success"},
+    {"id": 161019702187, "run_id": 52075069120, "run_attempt": 1, "name": "product-node", "conclusion": "success"},
+    {"id": 161019702196, "run_id": 52075069120, "run_attempt": 1, "name": "product-db (0)", "conclusion": "success"},
+    {"id": 161019702212, "run_id": 52075069120, "run_attempt": 1, "name": "product-db (1)", "conclusion": "success"},
+    {"id": 161019702213, "run_id": 52075069120, "run_attempt": 1, "name": "performance-gate", "conclusion": "success"},
+    {"id": 161019702215, "run_id": 52075069120, "run_attempt": 1, "name": "product-security", "conclusion": "success"},
+    {"id": 161019702218, "run_id": 52075069120, "run_attempt": 1, "name": "product-lint-unit (lint)", "conclusion": "success"},
+    {"id": 161019702224, "run_id": 52075069120, "run_attempt": 1, "name": "product-lint-unit (2)", "conclusion": "success"},
+    {"id": 161019702230, "run_id": 52075069120, "run_attempt": 1, "name": "product-api-contract", "conclusion": "success"},
+    {"id": 161019702257, "run_id": 52075069120, "run_attempt": 1, "name": "product-lint-unit (1)", "conclusion": "success"},
+    {"id": 161019702289, "run_id": 52075069120, "run_attempt": 1, "name": "product-lint-unit (0)", "conclusion": "success"},
+    {"id": 161024866885, "run_id": 52075069120, "run_attempt": 1, "name": "orchestrator", "conclusion": "success"},
+    {"id": 161028169709, "run_id": 52075069120, "run_attempt": 1, "name": "product-e2e-gate", "conclusion": "success"},
+    {"id": 161034035309, "run_id": 52075069120, "run_attempt": 1, "name": "product", "conclusion": "success"},
+    {"id": 161034946031, "run_id": 52075069120, "run_attempt": 1, "name": "Request automatic dev release after checks", "conclusion": "success"}
+   ]
+  },
+  "merge_group": {
+   "id": 52071315814,
+   "run_attempt": 1,
+   "event": "merge_group",
+   "status": "completed",
+   "conclusion": "success",
+   "head_branch": "gh-readonly-queue/dev/pr-2203-30cc6d96d81ec0447178d97110d8897a5c86e542",
+   "head_sha": "841b717cb3fb8865fb2f5f7faf57355b0d42c2d6",
+   "path": ".github/workflows/ci.yml",
+   "created_at": "2026-12-27T06:51:21Z",
+   "updated_at": "2026-12-27T07:14:42Z",
+   "repository": {
+    "full_name": "alfloop-dev/odayplus"
+   },
+   "head_repository": {
+    "full_name": "alfloop-dev/odayplus"
+   }
+  },
+  "merge_group_jobs": {
+   "total_count": 25,
+   "jobs": [
+    {"id": 161006573159, "run_id": 52071315814, "run_attempt": 1, "name": "freeze-policy / select", "conclusion": "success"},
+    {"id": 161007825213, "run_id": 52071315814, "run_attempt": 1, "name": "change-scope", "conclusion": "success"},
+    {"id": 161007825367, "run_id": 52071315814, "run_attempt": 1, "name": "orchestrator-shard (visual-audit-capture)", "conclusion": "success"},
+    {"id": 161007825368, "run_id": 52071315814, "run_attempt": 1, "name": "orchestrator-shard (ai-status)", "conclusion": "success"},
+    {"id": 161007825376, "run_id": 52071315814, "run_attempt": 1, "name": "orchestrator-shard (supervisor)", "conclusion": "success"},
+    {"id": 161007825377, "run_id": 52071315814, "run_attempt": 1, "name": "orchestrator-shard (orchestrator-other)", "conclusion": "success"},
+    {"id": 161007825382, "run_id": 52071315814, "run_attempt": 1, "name": "orchestrator-shard (watch-events)", "conclusion": "success"},
+    {"id": 161007825385, "run_id": 52071315814, "run_attempt": 1, "name": "orchestrator-shard (rest)", "conclusion": "success"},
+    {"id": 161007825390, "run_id": 52071315814, "run_attempt": 1, "name": "orchestrator-shard (dispatch-policy)", "conclusion": "success"},
+    {"id": 161007825400, "run_id": 52071315814, "run_attempt": 1, "name": "orchestrator-shard (live-journey-evidence-coverage)", "conclusion": "success"},
+    {"id": 161007825407, "run_id": 52071315814, "run_attempt": 1, "name": "orchestrator-shard (live-business-journeys)", "conclusion": "success"},
+    {"id": 161007825429, "run_id": 52071315814, "run_attempt": 1, "name": "orchestrator-shard (worker-failure-policy)", "conclusion": "success"},
+    {"id": 161007825431, "run_id": 52071315814, "run_attempt": 1, "name": "orchestrator-shard (tooling)", "conclusion": "success"},
+    {"id": 161008011412, "run_id": 52071315814, "run_attempt": 1, "name": "product", "conclusion": "success"},
+    {"id": 161008012043, "run_id": 52071315814, "run_attempt": 1, "name": "product-security", "conclusion": "skipped"},
+    {"id": 161008012114, "run_id": 52071315814, "run_attempt": 1, "name": "performance-gate", "conclusion": "skipped"},
+    {"id": 161008012234, "run_id": 52071315814, "run_attempt": 1, "name": "product-e2e-supplemental", "conclusion": "skipped"},
+    {"id": 161008012344, "run_id": 52071315814, "run_attempt": 1, "name": "product-node", "conclusion": "skipped"},
+    {"id": 161008012581, "run_id": 52071315814, "run_attempt": 1, "name": "product-lint-unit", "conclusion": "skipped"},
+    {"id": 161008012644, "run_id": 52071315814, "run_attempt": 1, "name": "product-db", "conclusion": "skipped"},
+    {"id": 161008012738, "run_id": 52071315814, "run_attempt": 1, "name": "product-e2e-acceptance", "conclusion": "skipped"},
+    {"id": 161008012855, "run_id": 52071315814, "run_attempt": 1, "name": "product-api-contract", "conclusion": "skipped"},
+    {"id": 161008013190, "run_id": 52071315814, "run_attempt": 1, "name": "product-e2e-gate", "conclusion": "skipped"},
+    {"id": 161013314643, "run_id": 52071315814, "run_attempt": 1, "name": "orchestrator", "conclusion": "success"},
+    {"id": 161014190342, "run_id": 52071315814, "run_attempt": 1, "name": "Request automatic dev release after checks", "conclusion": "skipped"}
+   ]
+  },
+  "merge_group_total": 1
+ }
+}

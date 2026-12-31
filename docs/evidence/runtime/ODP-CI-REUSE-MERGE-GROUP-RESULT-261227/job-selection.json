@@ -1,0 +1,342 @@
+{
+ "base": "678bc1cbe8d2",
+ "jobs_started": {
+  "pull_request / product_or_mixed": {
+   "before": 24,
+   "after": 24,
+   "removed": [],
+   "added": []
+  },
+  "pull_request / development_tooling": {
+   "before": 11,
+   "after": 11,
+   "removed": [],
+   "added": []
+  },
+  "merge_group / product_or_mixed": {
+   "before": 24,
+   "after": 24,
+   "removed": [],
+   "added": []
+  },
+  "merge_group / development_tooling": {
+   "before": 11,
+   "after": 11,
+   "removed": [],
+   "added": []
+  },
+  "push main / product_or_mixed": {
+   "before": 24,
+   "after": 24,
+   "removed": [],
+   "added": []
+  },
+  "push main / development_tooling": {
+   "before": 11,
+   "after": 11,
+   "removed": [],
+   "added": []
+  },
+  "push dev, not proven / product_or_mixed": {
+   "before": 24,
+   "after": 24,
+   "removed": [],
+   "added": []
+  },
+  "push dev, not proven / development_tooling": {
+   "before": 11,
+   "after": 11,
+   "removed": [],
+   "added": []
+  },
+  "push dev, proven / product_or_mixed": {
+   "before": 24,
+   "after": 0,
+   "removed": [
+    "orchestrator-shard (ai-status)",
+    "orchestrator-shard (dispatch-policy)",
+    "orchestrator-shard (live-business-journeys)",
+    "orchestrator-shard (live-journey-evidence-coverage)",
+    "orchestrator-shard (orchestrator-other)",
+    "orchestrator-shard (rest)",
+    "orchestrator-shard (supervisor)",
+    "orchestrator-shard (tooling)",
+    "orchestrator-shard (visual-audit-capture)",
+    "orchestrator-shard (watch-events)",
+    "orchestrator-shard (worker-failure-policy)",
+    "performance-gate",
+    "product-api-contract",
+    "product-db (0)",
+    "product-db (1)",
+    "product-db (2)",
+    "product-e2e-acceptance",
+    "product-e2e-supplemental",
+    "product-lint-unit (0)",
+    "product-lint-unit (1)",
+    "product-lint-unit (2)",
+    "product-lint-unit (lint)",
+    "product-node",
+    "product-security"
+   ],
+   "added": []
+  },
+  "push dev, proven / development_tooling": {
+   "before": 11,
+   "after": 0,
+   "removed": [
+    "orchestrator-shard (ai-status)",
+    "orchestrator-shard (dispatch-policy)",
+    "orchestrator-shard (live-business-journeys)",
+    "orchestrator-shard (live-journey-evidence-coverage)",
+    "orchestrator-shard (orchestrator-other)",
+    "orchestrator-shard (rest)",
+    "orchestrator-shard (supervisor)",
+    "orchestrator-shard (tooling)",
+    "orchestrator-shard (visual-audit-capture)",
+    "orchestrator-shard (watch-events)",
+    "orchestrator-shard (worker-failure-policy)"
+   ],
+   "added": []
+  }
+ },
+ "test_jobs": {
+  "orchestrator-shard": {
+   "jobs": [
+    "orchestrator-shard (supervisor)",
+    "orchestrator-shard (worker-failure-policy)",
+    "orchestrator-shard (dispatch-policy)",
+    "orchestrator-shard (watch-events)",
+    "orchestrator-shard (ai-status)",
+    "orchestrator-shard (orchestrator-other)",
+    "orchestrator-shard (tooling)",
+    "orchestrator-shard (rest)",
+    "orchestrator-shard (live-business-journeys)",
+    "orchestrator-shard (live-journey-evidence-coverage)",
+    "orchestrator-shard (visual-audit-capture)"
+   ],
+   "timeout_minutes": 15,
+   "unchanged_except_if_and_needs": true,
+   "definition_sha256": "5b1bb04a89eb70e500822dc987a690b50ffd12afacf8faae0284a78891f37beb",
+   "steps": [
+    "Require sparse-capable Git before checkout",
+    "actions/checkout@v4",
+    "Prove protected path stayed out of checkout",
+    "Install uv",
+    "Set up Python",
+    "Set up Node",
+    "Set up Terraform",
+    "Install dependencies",
+    "Prepare local config",
+    "Enforce product and development code boundaries",
+    "Refuse bounded scores that default to perfect",
+    "Check set-valued requirements against their member lists",
+    "Check governed vocabularies for drift and new forks",
+    "Lint orchestrator and infrastructure code",
+    "Check config wiring",
+    "Install sandbox dependency",
+    "Install Chromium for the visual audit capture suite",
+    "Test orchestrator and infrastructure code"
+   ],
+   "test_commands": [
+    "npx playwright install --with-deps chromium",
+    "uv run pytest -m \"not requires_live_env\" ${{ matrix.tests }}"
+   ]
+  },
+  "product-lint-unit": {
+   "jobs": [
+    "product-lint-unit (lint)",
+    "product-lint-unit (0)",
+    "product-lint-unit (1)",
+    "product-lint-unit (2)"
+   ],
+   "timeout_minutes": 50,
+   "unchanged_except_if_and_needs": true,
+   "definition_sha256": "e3872e912d992c1e5d96dfb7e93278e5921249d18a3c4d0652488c356dc55494",
+   "steps": [
+    "Require sparse-capable Git before checkout",
+    "actions/checkout@v4",
+    "Prove protected path stayed out of checkout",
+    "Install uv",
+    "Set up Python",
+    "Set up Node",
+    "Install dependencies",
+    "Prepare local config",
+    "Lint product code",
+    "Test product code",
+    "Record unit coverage and timings"
+   ],
+   "test_commands": [
+    "uv run pytest -m \"not requires_live_env and not performance\" --ignore=tests/tooling --ignore=tests/security --ignore=tests/e2e/test_acceptance_coverage.py --ignore=tests/e2e/test_live_business_journeys.py --ignore=tests/e2e/test_live_journey_evidence_coverage.py --ignore=tests/e2e/test_visual_audit_capture.py tests modules apps shared models -n auto"
+   ]
+  },
+  "product-db": {
+   "jobs": [
+    "product-db (0)",
+    "product-db (1)",
+    "product-db (2)"
+   ],
+   "timeout_minutes": 70,
+   "unchanged_except_if_and_needs": true,
+   "definition_sha256": "403d507f649d3172117214800623891a58fc10e3c616a01316101526f512d48b",
+   "steps": [
+    "Require sparse-capable Git before checkout",
+    "actions/checkout@v4",
+    "Prove protected path stayed out of checkout",
+    "Install uv",
+    "Set up Python",
+    "Set up Node",
+    "Install product E2E dependencies",
+    "Build production Web for native SQL browser tests",
+    "Bind native review tests to the owned PostgreSQL service",
+    "Test database contracts, migrations and schema gates",
+    "Test model admission and delete propagation against PostgreSQL",
+    "Retain database, model and deletion PostgreSQL evidence",
+    "Stage the database report for the coverage check",
+    "Record db coverage and timings",
+    "Remove owned native review connection file"
+   ],
+   "test_commands": [
+    "npm run build --workspace=@oday-plus/web",
+    "uv run pytest -m \"requires_live_env\" tests/contract tests/ops tests/integration -x --tb=short -vv -n3 --dist=loadfile --max-worker-restart=0",
+    "uv run pytest -m \"requires_live_env and not requires_postgis\" tests/unit/test_current_model_admission.py --junitxml=.odp_data/ci/current-model-admission.xml",
+    "uv run pytest -m \"requires_live_env and not requires_postgis\" apps/data_platform/tests/test_delete_propagation.py --junitxml=.odp_data/ci/delete-propagation.xml"
+   ]
+  },
+  "product-api-contract": {
+   "jobs": [
+    "product-api-contract"
+   ],
+   "timeout_minutes": 15,
+   "unchanged_except_if_and_needs": true,
+   "definition_sha256": "f7f9295cbadcb75e00fae8a9565e52b239f5250bbe979c918337687d2ae9128a",
+   "steps": [
+    "Require sparse-capable Git before checkout",
+    "actions/checkout@v4",
+    "Prove protected path stayed out of checkout",
+    "Install uv",
+    "Set up Python",
+    "Install dependencies",
+    "Prepare local config",
+    "Check API contract drift"
+   ]
+  },
+  "product-security": {
+   "jobs": [
+    "product-security"
+   ],
+   "timeout_minutes": 15,
+   "unchanged_except_if_and_needs": true,
+   "definition_sha256": "5eff6a72f80b56615830efaabc3ea065ec94a54eb3856da91d734debf6b19b5a",
+   "steps": [
+    "Require sparse-capable Git before checkout",
+    "actions/checkout@v4",
+    "Prove protected path stayed out of checkout",
+    "Install uv",
+    "Set up Python",
+    "Set up Node",
+    "Install dependencies",
+    "Prepare local config",
+    "Run security checks"
+   ]
+  },
+  "product-node": {
+   "jobs": [
+    "product-node"
+   ],
+   "timeout_minutes": 15,
+   "unchanged_except_if_and_needs": true,
+   "definition_sha256": "88578c3ddee8d5110627969890868733220cb20ec2dbdcda931bc5647b401016",
+   "steps": [
+    "Require sparse-capable Git before checkout",
+    "actions/checkout@v4",
+    "Prove protected path stayed out of checkout",
+    "Install uv",
+    "Set up Python",
+    "Install Python dependencies for canonical frontend evidence",
+    "Set up Node",
+    "Run Node workspace checks"
+   ]
+  },
+  "performance-gate": {
+   "jobs": [
+    "performance-gate"
+   ],
+   "timeout_minutes": 20,
+   "unchanged_except_if_and_needs": true,
+   "definition_sha256": "d83d6709a72f87ce37e361d50723a263994ee175218b37439da0bd4bef4bd0c7",
+   "steps": [
+    "Require sparse-capable Git before checkout",
+    "actions/checkout@v4",
+    "Prove protected path stayed out of checkout",
+    "Install uv",
+    "Set up Python",
+    "Install dependencies",
+    "Prepare local config",
+    "Enforce load, soak and HeatZone latency budgets",
+    "Upload performance reports"
+   ],
+   "test_commands": [
+    "uv run pytest -m performance tests/performance || status=$?",
+    "uv run pytest -m performance tests/integration/test_heatzone_flow.py::test_heatzone_api_scores_batch_and_returns_map_results_within_fixture_target --junitxml=\"performance-reports/heatzone_fixture_attempt_${attempt}.xml\" || status=$?"
+   ]
+  },
+  "product-e2e-acceptance": {
+   "jobs": [
+    "product-e2e-acceptance"
+   ],
+   "timeout_minutes": 45,
+   "unchanged_except_if_and_needs": true,
+   "definition_sha256": "eca37fe469540728d2cca3314d426b0cda5270fe9cffedeb1996c7d30684e932",
+   "steps": [
+    "Require sparse-capable Git before checkout",
+    "actions/checkout@v4",
+    "Prove protected path stayed out of checkout",
+    "Install uv",
+    "Set up Python",
+    "Set up Node",
+    "Install product E2E dependencies",
+    "Build production Web for the native portion of the product packet",
+    "Run product E2E dev merge gate",
+    "Collect current-source product E2E evidence",
+    "Preserve product E2E execution evidence",
+    "Preserve product E2E startup diagnostics"
+   ],
+   "test_commands": [
+    "npm run build --workspace=@oday-plus/web"
+   ]
+  },
+  "product-e2e-supplemental": {
+   "jobs": [
+    "product-e2e-supplemental"
+   ],
+   "timeout_minutes": 45,
+   "unchanged_except_if_and_needs": true,
+   "definition_sha256": "dd1a6ec8a83dec895d8b7aee4610817d299227208e0507bdbc34ef69a1be85e3",
+   "steps": [
+    "Require sparse-capable Git before checkout",
+    "actions/checkout@v4",
+    "Prove protected path stayed out of checkout",
+    "Install uv",
+    "Set up Python",
+    "Set up Node",
+    "Install product E2E dependencies",
+    "Verify Store Ops Package 10 geometry and accessibility",
+    "Preserve supplemental geometry45 Playwright diagnostics",
+    "Verify Governance long-record geometry at 390 and 1024",
+    "Preserve supplemental Governance visual2 Playwright diagnostics",
+    "Build personal listing search supplemental fixture",
+    "Verify personal listing search with canonical API and PostgreSQL",
+    "Preserve supplemental personal listing search3 diagnostics",
+    "Verify area planning drafts with password session and PostgreSQL",
+    "Preserve supplemental area planning3 diagnostics"
+   ],
+   "test_commands": [
+    "npx playwright test --config tests/visual/operator-store-ops-parity.config.ts --output \"$RUNNER_TEMP/product-e2e-supplemental/geometry45/test-results\" --reporter=list,json,html",
+    "npx playwright test --config tests/visual/operator-governance-long-records.config.ts --output \"$RUNNER_TEMP/product-e2e-supplemental/governance-visual2/test-results\" --reporter=list,json,html",
+    "npm run build --workspace=@oday-plus/web",
+    "npx playwright test --config tests/visual/operator-personal-listing-search.config.ts --output \"$RUNNER_TEMP/product-e2e-supplemental/personal-search3/test-results\" --reporter=list,json,html",
+    "npx playwright test --config tests/visual/operator-area-planning-draft.config.ts --output \"$RUNNER_TEMP/product-e2e-supplemental/area-planning3/test-results\" --reporter=list,json,html"
+   ]
+  }
+ }
+}

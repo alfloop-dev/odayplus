@@ -67,6 +67,11 @@ REQUIRED_CONTEXTS = ("orchestrator", "product", "product-e2e-gate", "task-review
 
 GROUP_HEAD_EXPR = "${{ github.event.merge_group.head_sha }}"
 TOOLING_SKIP_IF = "${{ needs.change-scope.outputs.scope != 'development_tooling' }}"
+# Empty unless a dev push proved that a merge_group run already passed every job
+# it needs. The proof step cannot run on a merge group, so nothing is skipped there.
+REUSE_CLAUSE = "needs.change-scope.outputs.reuse_run == ''"
+LANE_IF = TOOLING_SKIP_IF.replace(" }}", f" && {REUSE_CLAUSE} }}}}")
+SHARD_IF = f"${{{{ {REUSE_CLAUSE} }}}}"
 
 # Distinct, obviously-fake SHAs so an assertion failure names which one leaked.
 GROUP_SHA = "b" * 40
@@ -922,7 +927,7 @@ def test_scenario_6_tooling_skip_stays_bounded_to_tooling_only_changes() -> None
     )
     e2e_lanes = ("product-e2e-acceptance", "product-e2e-supplemental")
     for context in (*product_lanes, *e2e_lanes):
-        assert jobs[context].get("if") == TOOLING_SKIP_IF, (
+        assert jobs[context].get("if") == LANE_IF, (
             f"job {context} carries an unexpected condition: {jobs[context].get('if')!r}"
         )
         assert jobs[context].get("needs") == ["freeze-policy", "change-scope"]
@@ -941,9 +946,15 @@ def test_scenario_6_tooling_skip_stays_bounded_to_tooling_only_changes() -> None
     assert jobs["product"].get("needs") == ["freeze-policy", "change-scope", *product_lanes]
 
     # `orchestrator` reports the delivery-tooling shards and, like `product`,
-    # always runs fail-closed; the shards themselves carry no condition.
+    # always runs fail-closed; the shards stop only for a proven dev push, and
+    # the step that proves it cannot start on a merge group or a pull request.
     assert jobs["orchestrator"].get("if") == "always()", "orchestrator must never be skipped"
-    assert jobs["orchestrator-shard"].get("if") is None, "orchestrator shards must never be skipped"
+    assert jobs["orchestrator-shard"].get("if") == SHARD_IF, "orchestrator shards must never be skipped"
+    assert jobs["change-scope"]["outputs"]["reuse_run"] == (
+        "${{ steps.reuse.outcome == 'success' && steps.reuse.outputs.reuse_run || '' }}")
+    (reuse,) = [step for step in jobs["change-scope"]["steps"] if step.get("id") == "reuse"]
+    assert reuse["if"].startswith("github.event_name == 'push' && github.ref == 'refs/heads/dev' && ")
+    assert "||" not in reuse["if"]
     assert jobs["change-scope"].get("if") is None, "the scope classifier must always run"
 
 
@@ -991,10 +1002,10 @@ def test_scenario_6_workflow_only_changes_are_tooling_scoped() -> None:
     assert workflow_only["non_tooling_paths"] == []
 
     # The orchestrator check is the coverage that does survive such a change:
-    # it always reports, and its shards are never skipped.
+    # it always reports, and its shards are never skipped on the way into dev.
     jobs = _load_yaml(CI_WORKFLOW_PATH)["jobs"]
     assert jobs["orchestrator"].get("if") == "always()"
-    assert jobs["orchestrator-shard"].get("if") is None
+    assert jobs["orchestrator-shard"].get("if") == SHARD_IF
 
 
 def test_scenario_6_scope_classifier_resolves_the_merge_group_diff() -> None:
