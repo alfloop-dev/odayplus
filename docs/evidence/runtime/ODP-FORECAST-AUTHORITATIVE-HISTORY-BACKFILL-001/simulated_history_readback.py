@@ -106,6 +106,7 @@ from models.model_ready.storage import (  # noqa: E402
     PostgresModelReadySource,
 )
 from modules.forecastops.model_contract import FORECASTOPS_HORIZON_WEEKS  # noqa: E402
+from modules.learninghub.domain import DatasetQualityAdmissionError  # noqa: E402
 from product_ops.data_platform import backfill  # noqa: E402
 from product_ops.modeling.forecast_training import (  # noqa: E402
     HistoricalCorrectionPolicy,
@@ -3829,6 +3830,79 @@ def _snapshot_content_sha256_excluding_clocks(rows: Sequence[Mapping[str, Any]])
     return digest.hexdigest()
 
 
+def _persist_forecast_snapshot(
+    snapshot_rows: list[Mapping[str, Any]],
+    snapshot_db_path: Path,
+    snapshot_run_id: str,
+    snapshot_as_of: datetime,
+    out_loaded_rows: dict[str, Any] | None,
+) -> dict[str, Any]:
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.model_ready import (
+        DatasetSnapshotMaterializer,
+        DocumentStoreLineageRecorder,
+    )
+    from shared.infrastructure.persistence.repositories import DurableLearningHubRepository
+
+    feature_times = [row["feature_snapshot_time"] for row in snapshot_rows]
+    engine = SqliteEngine(snapshot_db_path)
+    try:
+        doc_store = SqliteDocumentStore(engine)
+        materializer = DatasetSnapshotMaterializer(
+            DurableLearningHubRepository(doc_store),
+            DocumentStoreLineageRecorder(doc_store),
+        )
+        materialized = materializer.materialize(
+            snapshot_rows,
+            run_id=snapshot_run_id,
+            require_training_eligible=True,
+            materialized_at=snapshot_as_of,
+        )
+        lineage_count = len(DocumentStoreLineageRecorder(doc_store).list_all())
+    finally:
+        engine.close()
+
+    reopen_engine = SqliteEngine(snapshot_db_path)
+    try:
+        reopen_store = SqliteDocumentStore(reopen_engine)
+        reloaded = DatasetSnapshotMaterializer(
+            DurableLearningHubRepository(reopen_store),
+            DocumentStoreLineageRecorder(reopen_store),
+        ).get(materialized.snapshot.dataset_snapshot_id)
+    finally:
+        reopen_engine.close()
+
+    if reloaded is None:
+        raise SimulatedDataValidationError(
+            "SNAPSHOT_RELOAD_FAILED",
+            f"Failed to reload dataset snapshot {materialized.snapshot.dataset_snapshot_id}",
+        )
+    if out_loaded_rows is not None:
+        out_loaded_rows["dataset_snapshot"] = reloaded.snapshot
+    return {
+        "status": "materialized",
+        "dataset_snapshot_id": materialized.snapshot.dataset_snapshot_id,
+        "row_count": materialized.lineage.row_count,
+        "entity_count": materialized.lineage.entity_count,
+        "training_record_count": materialized.lineage.training_record_count,
+        "excluded_record_count": materialized.lineage.excluded_record_count,
+        "source_snapshot_count": len(materialized.lineage.source_snapshot_ids),
+        "view_versions": dict(materialized.lineage.view_versions),
+        "lineage_record_count": lineage_count,
+        "content_sha256_excluding_clocks": _snapshot_content_sha256_excluding_clocks(
+            snapshot_rows
+        ),
+        "min_feature_snapshot_time": min(feature_times).isoformat(),
+        "max_feature_snapshot_time": max(feature_times).isoformat(),
+        "reloaded_matches_original": (
+            reloaded.snapshot.dataset_snapshot_id == materialized.snapshot.dataset_snapshot_id
+            and reloaded.lineage.row_count == materialized.lineage.row_count
+            and reloaded.lineage.source_snapshot_ids == materialized.lineage.source_snapshot_ids
+        ),
+    }
+
+
 def _collect_readback_state(
     *,
     params: dict[str, Any],
@@ -3842,17 +3916,11 @@ def _collect_readback_state(
     snapshot_db_path: Path,
     snapshot_run_id: str,
     out_loaded_rows: dict[str, Any] | None = None,
+    report_quality_rejection: bool = False,
 ) -> dict[str, Any]:
     import psycopg
 
     from product_ops.modeling.release import prepare_model_rows
-    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
-    from shared.infrastructure.persistence.engine import SqliteEngine
-    from shared.infrastructure.persistence.model_ready import (
-        DatasetSnapshotMaterializer,
-        DocumentStoreLineageRecorder,
-    )
-    from shared.infrastructure.persistence.repositories import DurableLearningHubRepository
 
     with psycopg.connect(**params) as connection:
         client = _Client(connection)
@@ -4141,62 +4209,25 @@ def _collect_readback_state(
             )
         prepared = prepare_model_rows(model_spec, replace(loaded, as_of_time=snapshot_as_of))
         snapshot_rows = [row.mapping for row in prepared]
-        feature_times = [row["feature_snapshot_time"] for row in snapshot_rows]
-        engine = SqliteEngine(snapshot_db_path)
         try:
-            doc_store = SqliteDocumentStore(engine)
-            materializer = DatasetSnapshotMaterializer(
-                DurableLearningHubRepository(doc_store),
-                DocumentStoreLineageRecorder(doc_store),
+            dataset_snapshot_summary = _persist_forecast_snapshot(
+                snapshot_rows, snapshot_db_path, snapshot_run_id, snapshot_as_of, out_loaded_rows
             )
-            materialized = materializer.materialize(
-                snapshot_rows,
-                run_id=snapshot_run_id,
-                require_training_eligible=True,
-                materialized_at=snapshot_as_of,
-            )
-            lineage_count = len(DocumentStoreLineageRecorder(doc_store).list_all())
-        finally:
-            engine.close()
-
-        reopen_engine = SqliteEngine(snapshot_db_path)
-        try:
-            reopen_store = SqliteDocumentStore(reopen_engine)
-            reloaded = DatasetSnapshotMaterializer(
-                DurableLearningHubRepository(reopen_store),
-                DocumentStoreLineageRecorder(reopen_store),
-            ).get(materialized.snapshot.dataset_snapshot_id)
-        finally:
-            reopen_engine.close()
-
-        if reloaded is None:
-            raise SimulatedDataValidationError(
-                "SNAPSHOT_RELOAD_FAILED",
-                f"Failed to reload dataset snapshot {materialized.snapshot.dataset_snapshot_id}",
-            )
-        if out_loaded_rows is not None:
-            out_loaded_rows["dataset_snapshot"] = reloaded.snapshot
-        dataset_snapshot_summary = {
-            "status": "materialized",
-            "dataset_snapshot_id": materialized.snapshot.dataset_snapshot_id,
-            "row_count": materialized.lineage.row_count,
-            "entity_count": materialized.lineage.entity_count,
-            "training_record_count": materialized.lineage.training_record_count,
-            "excluded_record_count": materialized.lineage.excluded_record_count,
-            "source_snapshot_count": len(materialized.lineage.source_snapshot_ids),
-            "view_versions": dict(materialized.lineage.view_versions),
-            "lineage_record_count": lineage_count,
-            "content_sha256_excluding_clocks": _snapshot_content_sha256_excluding_clocks(
-                snapshot_rows
-            ),
-            "min_feature_snapshot_time": min(feature_times).isoformat(),
-            "max_feature_snapshot_time": max(feature_times).isoformat(),
-            "reloaded_matches_original": (
-                reloaded.snapshot.dataset_snapshot_id == materialized.snapshot.dataset_snapshot_id
-                and reloaded.lineage.row_count == materialized.lineage.row_count
-                and reloaded.lineage.source_snapshot_ids == materialized.lineage.source_snapshot_ids
-            ),
-        }
+        except DatasetQualityAdmissionError as exc:
+            if not report_quality_rejection or not exc.issues:
+                raise
+            # Use only the materializer's admission findings. Never serialize entity IDs
+            # or infer a measurement from lineage, row counts or the requested horizon.
+            dataset_snapshot_summary = {
+                "status": "rejected",
+                "reason": "DATASET_QUALITY_ADMISSION_REJECTED",
+                "candidate_rows": len(snapshot_rows),
+                "rows_with_missing_quality": len(exc.issues),
+                "missing_field_counts": dict(
+                    Counter(field for issue in exc.issues for field in issue.missing_fields)
+                ),
+                "admitted_horizon_rows": 0,
+            }
 
     segment_report = build_forecast_segment_quality_report(
         model_spec=model_spec,
@@ -4531,6 +4562,8 @@ def readback_receipt_failures(receipt: Mapping[str, Any], *, verify_rerun: bool)
     ):
         failures.append("FIRST_BACKFILL_PASS_NOT_RECONCILED")
     snapshot = receipt.get("dataset_snapshot", {})
+    if snapshot.get("status") == "rejected":
+        failures.append("DATASET_QUALITY_ADMISSION_REJECTED")
     if snapshot.get("status") != "materialized" or snapshot.get("reloaded_matches_original") is not True:
         failures.append("DATASET_SNAPSHOT_NOT_REPRODUCED")
     if "cross_module_reconciliation" in receipt:
@@ -4729,25 +4762,34 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             snapshot_db_path=snapshot_db_path,
             snapshot_run_id=f"sim-readback-{dbname}-1",
             out_loaded_rows=loaded_capture,
-        )
-        cross_module = build_cross_module_simulated_reconciliation(
-            spec=spec,
-            manifest=manifest,
-            forecast_loaded=loaded_capture.get("loaded"),
-            forecast_dataset_snapshot=loaded_capture.get("dataset_snapshot"),
-            canonical_batch_proof=loaded_capture.get("canonical_batch_proof"),
-            canonical_daily_ledger_sha256=state["canonical_daily_ledger"]["daily_ledger_sha256"],
-            forecast_as_of_time=loaded_capture.get("as_of_time"),
-            model_inventories=state["model_inventories"],
-        )
-        state["cross_module_reconciliation_sha256"] = cross_module["reconciliation_sha256"]
-        state["cross_module_forecast_snapshot_id"] = cross_module["forecast"].get(
-            "dataset_snapshot_id"
+            report_quality_rejection=True,
         )
 
+        def reconcile_pass(
+            observed: dict[str, Any], capture: dict[str, Any]
+        ) -> dict[str, Any] | None:
+            if observed["dataset_snapshot"]["status"] == "rejected":
+                return None
+            result = build_cross_module_simulated_reconciliation(
+                spec=spec,
+                manifest=manifest,
+                forecast_loaded=capture.get("loaded"),
+                forecast_dataset_snapshot=capture.get("dataset_snapshot"),
+                canonical_batch_proof=capture.get("canonical_batch_proof"),
+                canonical_daily_ledger_sha256=observed["canonical_daily_ledger"]["daily_ledger_sha256"],
+                forecast_as_of_time=capture.get("as_of_time"),
+                model_inventories=observed["model_inventories"],
+            )
+            observed["cross_module_reconciliation_sha256"] = result["reconciliation_sha256"]
+            observed["cross_module_forecast_snapshot_id"] = result["forecast"].get(
+                "dataset_snapshot_id"
+            )
+            return result
+
+        cross_module = reconcile_pass(state, loaded_capture)
         rerun_idempotency: dict[str, Any] | None = None
         second_pass: dict[str, Any] | None = None
-        if getattr(args, "verify_rerun", False):
+        if cross_module is not None and getattr(args, "verify_rerun", False):
             second_pass = summarize_backfill_cli_pass(
                 _run_backfill_cli_pass(resume=False), resume=False
             )
@@ -4764,29 +4806,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 snapshot_db_path=snapshot_db_path,
                 snapshot_run_id=f"sim-readback-{dbname}-2",
                 out_loaded_rows=rerun_loaded_capture,
+                report_quality_rejection=True,
             )
             try:
-                rerun_cross_module = build_cross_module_simulated_reconciliation(
-                    spec=spec,
-                    manifest=manifest,
-                    forecast_loaded=rerun_loaded_capture.get("loaded"),
-                    forecast_dataset_snapshot=rerun_loaded_capture.get("dataset_snapshot"),
-                    canonical_batch_proof=rerun_loaded_capture.get("canonical_batch_proof"),
-                    canonical_daily_ledger_sha256=rerun_state["canonical_daily_ledger"]["daily_ledger_sha256"],
-                    forecast_as_of_time=rerun_loaded_capture.get("as_of_time"),
-                    model_inventories=rerun_state["model_inventories"],
-                )
+                reconcile_pass(rerun_state, rerun_loaded_capture)
             except SimulatedDataValidationError as exc:
                 rerun_state["cross_module_reconciliation_sha256"] = None
                 rerun_state["cross_module_forecast_snapshot_id"] = None
                 rerun_state["cross_module_reconciliation_error"] = str(exc)
-            else:
-                rerun_state["cross_module_reconciliation_sha256"] = rerun_cross_module[
-                    "reconciliation_sha256"
-                ]
-                rerun_state["cross_module_forecast_snapshot_id"] = rerun_cross_module[
-                    "forecast"
-                ].get("dataset_snapshot_id")
             rerun_idempotency = evaluate_rerun_idempotency(
                 first_pass=first_pass,
                 second_pass=second_pass,
@@ -4843,13 +4870,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "training_contract": state["training_contract"],
             "dataset_snapshot": state["dataset_snapshot"],
             "model_inventories": state["model_inventories"],
-            "cross_module_reconciliation": cross_module,
-            "cohort_denominators": cross_module["cohort_denominators"],
             "scenario_isolation": scenario_isolation,
             "proves_training_or_model_quality": False,
         }
+        if cross_module is not None:
+            receipt["cross_module_reconciliation"] = cross_module
+            receipt["cohort_denominators"] = cross_module["cohort_denominators"]
         if rerun_idempotency is not None:
             receipt["rerun_idempotency"] = rerun_idempotency
+            if rerun_state["dataset_snapshot"]["status"] == "rejected":
+                rerun_idempotency["rejected_snapshot"] = rerun_state["dataset_snapshot"]
     finally:
         with psycopg.connect(autocommit=True, **admin) as connection:
             connection.execute(f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)')

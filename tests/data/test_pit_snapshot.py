@@ -566,6 +566,10 @@ def test_build_dataset_snapshot_rejects_multiple_records_with_missing_fields() -
     assert "data_quality_score" in err_msg
     assert "store-b" in err_msg
     assert "confidence" in err_msg
+    assert [(issue.row_index, issue.missing_fields) for issue in exc_info.value.issues] == [
+        (0, ("data_quality_score",)),
+        (1, ("confidence",)),
+    ]
 
 
 def test_dataset_snapshot_admission_complete_data_produces_immutable_receipt() -> None:
