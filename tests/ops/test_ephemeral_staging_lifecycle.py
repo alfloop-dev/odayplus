@@ -8469,14 +8469,23 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
         gate = lifecycle._live_e2e_gate()
         real_check_web_login = gate._check_web_login
         real_password_journey = gate._check_dev_admin_session
+        clock = self.fx.base.FakeClock()
+        self.gate_clock = clock
+        self.web_login_options = []
 
-        def check_web_login(*, http: Any, web_url: str, checks: Any) -> None:
+        def check_web_login(*, http: Any, web_url: str, checks: Any, **options: Any) -> None:
             # The direct-service smoke and the public preflight share this very
             # function, so a mutation is applied in the formal gate stage only.
+            self.web_login_options.append((edge.current_stage, frozenset(options)))
+            if edge.current_stage == "live_e2e_gate":
+                # The retry waits run on an injected clock, never in real time.
+                options.update(monotonic=clock.monotonic, sleep=clock.sleep)
             if formal_gate_mutation is None or edge.current_stage != "live_e2e_gate":
-                real_check_web_login(http=http, web_url=web_url, checks=checks)
+                real_check_web_login(http=http, web_url=web_url, checks=checks, **options)
             else:
-                formal_gate_mutation(real_check_web_login, http=http, web_url=web_url, checks=checks)
+                formal_gate_mutation(
+                    real_check_web_login, http=http, web_url=web_url, checks=checks, **options
+                )
 
         try:
             with patch.object(gate, "_check_web_login", check_web_login):
@@ -8499,6 +8508,13 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
             self.assertIs(lifecycle._live_gcloud, orig_gcloud)
             self.assertIs(gate._check_web_login, real_check_web_login)
             self.assertIs(gate._check_dev_admin_session, real_password_journey)
+        # Only the formal gate records tries, so only the formal gate retries.
+        for stage, options in self.web_login_options:
+            self.assertEqual(
+                options,
+                {"attempts", "monotonic", "sleep"} if stage == "live_e2e_gate" else frozenset(),
+                stage,
+            )
         return receipt, status_sink["status"], edge
 
     def _assert_web_probe_exchanges(
@@ -8564,6 +8580,7 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
                 "ok",
                 "release_profile",
                 "checks",
+                "web_login_attempts",
                 "blocking_dependencies",
                 "full_acceptance_status",
                 "secret_values_redacted",
@@ -8576,6 +8593,12 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
         )
         for check in proof["checks"]:
             self.assertEqual(set(check.keys()), {"name", "ok"})
+        self.assertTrue(proof["web_login_attempts"])
+        for row in proof["web_login_attempts"]:
+            self.assertEqual(
+                set(row), {"path", "attempt", "at", "elapsed_seconds", "status", "transport_failed"}
+            )
+        self.assertNotIn("returnTo", json.dumps(proof["web_login_attempts"]))
         self.assertTrue(receipt.metadata["secret_values_redacted"])
         serialized = json.dumps(receipt.to_dict())
         for secret in (
@@ -8590,14 +8613,60 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
         ):
             self.assertNotIn(secret, serialized)
 
+    def _receipt_tries(self, receipt: Any) -> list[tuple[str, int, float, int, bool]]:
+        proof = self._stage(receipt, "live_e2e_gate")["proof"]["live_e2e_gate"]
+        return [
+            (row["path"], row["attempt"], row["elapsed_seconds"], row["status"], row["transport_failed"])
+            for row in proof["web_login_attempts"]
+        ]
+
+    def test_formal_gate_502_then_307_verifies_release_and_receipt_keeps_every_try(self) -> None:
+        """Run 52387924212's sequence: it failed the whole release before the retry."""
+
+        from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
+
+        base = self.fx.base
+        login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
+        receipt, marker_status, edge = self._run_verify(
+            gate_operator_responses=[base.response(502), base.response(307, location=login_url)],
+            gate_login_responses=[base.response(200)],
+        )
+
+        self.assertTrue(receipt.success, receipt.errors)
+        self.assertEqual(marker_status, "verified")
+        self._assert_web_probe_exchanges(
+            edge,
+            expected_public_probes=[
+                ("web_custom_domain", "GET", "/operator", 307, login_url),
+                ("web_custom_domain", "GET", base.LOGIN_LANDING, 200, ""),
+                ("live_e2e_gate", "GET", "/operator", 502, ""),
+                ("live_e2e_gate", "GET", "/operator", 307, login_url),
+                ("live_e2e_gate", "GET", base.LOGIN_LANDING, 200, ""),
+            ],
+        )
+        gate_stage = self._stage(receipt, "live_e2e_gate")
+        proof = gate_stage["proof"]["live_e2e_gate"]
+        self.assertIn({"name": "auth:web_operator_requires_login", "ok": True}, proof["checks"])
+        self.assertEqual(
+            self._receipt_tries(receipt),
+            [
+                ("/operator", 1, 0.0, 502, False),
+                ("/operator", 2, 5.0, 307, False),
+                ("/login", 1, 5.0, 200, False),
+            ],
+        )
+        self.assertEqual(self.gate_clock.value, 5.0)
+        self._assert_deidentified_live_gate_receipt(receipt, gate_stage)
+
     def test_direct_307_and_public_preflight_pass_but_formal_gate_502_fails_and_blocks_verified(self) -> None:
         from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
 
         base = self.fx.base
         preflight_login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
+        # A fifth request would find the good redirect; it must never be sent.
         receipt, marker_status, edge = self._run_verify(
             gate_operator_responses=[
-                base.response(502),
+                *[base.response(502)] * 4,
                 base.response(307, location=preflight_login_url),
             ],
             gate_login_responses=[base.response(200)],
@@ -8609,9 +8678,14 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
             expected_public_probes=[
                 ("web_custom_domain", "GET", "/operator", 307, preflight_login_url),
                 ("web_custom_domain", "GET", base.LOGIN_LANDING, 200, ""),
-                ("live_e2e_gate", "GET", "/operator", 502, ""),
+                *[("live_e2e_gate", "GET", "/operator", 502, "")] * 4,
             ],
         )
+        self.assertEqual(
+            self._receipt_tries(receipt),
+            [("/operator", n, 5.0 * (n - 1), 502, False) for n in (1, 2, 3, 4)],
+        )
+        self.assertEqual(self.gate_clock.value, 15.0)
         domain_stage = self._stage(receipt, "web_custom_domain")
         self.assertEqual(domain_stage["status"], "passed")
         self.assertEqual(domain_stage["proof"]["custom_domain"]["host"], "console-staging.oday-plus.com.tw")
@@ -8631,7 +8705,10 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
         self.assertEqual(marker_status, "verification_failed")
         self.assertNotEqual(marker_status, "verified")
         self.assertTrue(
-            any("operator status=502 (expected redirect to /login)" in err for err in receipt.errors),
+            any(
+                "operator status=502 (expected redirect to /login) attempts: /operator=4" in err
+                for err in receipt.errors
+            ),
             receipt.errors,
         )
         self._assert_deidentified_live_gate_receipt(receipt, gate_stage)
@@ -8729,8 +8806,9 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
         base = self.fx.base
         login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
         cases = (
-            ("502", 502, [base.response(502)], ""),
-            ("503", 503, [base.response(503)], ""),
+            ("502", 502, [*[base.response(502)] * 4, base.response(200)], ""),
+            ("503", 503, [*[base.response(503)] * 4, base.response(200)], ""),
+            ("500", 500, [base.response(500), base.response(200)], ""),
             (
                 "307_loop",
                 307,
@@ -8745,6 +8823,8 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
             ),
         )
         for label, landing_status, gate_login_responses, landing_location in cases:
+            tries = 4 if landing_status in (502, 503) else 1
+            counted = f" attempts: /operator=1 /login={tries}" if tries > 1 else ""
             with self.subTest(case=label):
                 receipt, marker_status, edge = self._run_verify(
                     gate_operator_responses=[base.response(307, location=login_url)],
@@ -8756,7 +8836,9 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
                         ("web_custom_domain", "GET", "/operator", 307, login_url),
                         ("web_custom_domain", "GET", base.LOGIN_LANDING, 200, ""),
                         ("live_e2e_gate", "GET", "/operator", 307, login_url),
-                        ("live_e2e_gate", "GET", base.LOGIN_LANDING, landing_status, landing_location),
+                        *[
+                            ("live_e2e_gate", "GET", base.LOGIN_LANDING, landing_status, landing_location)
+                        ] * tries,
                     ],
                 )
                 self.assertFalse(receipt.success)
@@ -8767,7 +8849,7 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
                 self.assertIn("auth", proof["blocking_dependencies"])
                 self.assertTrue(
                     any(
-                        f"operator status=307 login=status={landing_status} (expected 200)" in err
+                        f"operator status=307 login=status={landing_status} (expected 200){counted}" in err
                         for err in receipt.errors
                     ),
                     receipt.errors,
@@ -8834,6 +8916,94 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
                 self._assert_deidentified_live_gate_receipt(
                     receipt, gate_stage, forbidden_literals=forbidden
                 )
+
+    def test_receipt_admits_only_the_gates_own_attempt_values(self) -> None:
+        from product_ops.deployment.staging_lifecycle import staging_live_gate_proof
+
+        good = {
+            "path": "/operator",
+            "attempt": 1,
+            "at": "2026-12-28T21:38:16.123+00:00",
+            "elapsed_seconds": 0.0,
+            "status": 502,
+            "transport_failed": False,
+        }
+        second = {**good, "attempt": 2, "elapsed_seconds": 5.0, "status": 0, "transport_failed": True}
+        login = {**good, "path": "/login", "status": 200, "elapsed_seconds": 60}
+
+        def proof(rows: Any) -> Any:
+            return staging_live_gate_proof({"ok": True, "web_login_attempts": rows})["web_login_attempts"]
+
+        self.assertEqual(proof([good, second, login]), [good, second, login])
+        self.assertEqual(proof([]), [])
+        # A gate that stopped before the Web check has no record at all.
+        self.assertEqual(staging_live_gate_proof({"ok": False})["web_login_attempts"], [])
+
+        def without(name: str) -> dict[str, Any]:
+            return {key: value for key, value in good.items() if key != name}
+
+        secret = "tok-secret"
+        cases: dict[str, Any] = {
+            "not_a_list": {"0": good},
+            "none": None,
+            "row_not_a_mapping": [secret],
+            "extra_field": [{**good, "cookie": secret}],
+            "missing_field": [without("status")],
+            "query_in_path": [{**good, "path": f"/login?returnTo=%2Foperator&code={secret}"}],
+            "other_path": [{**good, "path": f"/{secret}"}],
+            "path_type": [{**good, "path": ["/operator"]}],
+            "attempt_bool": [{**good, "attempt": True}],
+            "attempt_text": [{**good, "attempt": "1"}],
+            "attempt_zero": [{**good, "attempt": 0}],
+            "attempt_gap": [good, {**good, "attempt": 3}],
+            "attempt_repeated": [good, good],
+            "attempt_over_limit": [{**good, "attempt": n} for n in range(1, 6)],
+            "at_free_text": [{**good, "at": secret}],
+            "at_trailing_text": [{**good, "at": f"{good['at']} {secret}"}],
+            "at_trailing_newline": [{**good, "at": f"{good['at']}\n"}],
+            "at_other_zone": [{**good, "at": "2026-12-28T21:38:16.123+08:00"}],
+            "at_impossible": [{**good, "at": "2026-13-40T21:38:16.123+00:00"}],
+            "at_type": [{**good, "at": 1}],
+            "elapsed_negative": [{**good, "elapsed_seconds": -0.1}],
+            "elapsed_over_deadline": [{**good, "elapsed_seconds": 60.1}],
+            "elapsed_nan": [{**good, "elapsed_seconds": float("nan")}],
+            "elapsed_bool": [{**good, "elapsed_seconds": True}],
+            "elapsed_text": [{**good, "elapsed_seconds": secret}],
+            "status_text": [{**good, "status": secret}],
+            "status_bool": [{**good, "status": True}],
+            "status_out_of_range": [{**good, "status": 600}],
+            "status_zero_without_failure": [{**good, "status": 0}],
+            "failure_with_status": [{**good, "transport_failed": True}],
+            "failure_type": [{**good, "transport_failed": secret}],
+        }
+        for label, rows in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError) as caught:
+                    proof(rows)
+                self.assertEqual(
+                    str(caught.exception), "live gate web_login_attempts record is malformed"
+                )
+
+    def test_a_malformed_attempt_record_never_verifies_or_leaks(self) -> None:
+        from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
+
+        base = self.fx.base
+        login_url = f"{STAGING_WEB_PUBLIC_ORIGIN}{base.LOGIN_LANDING}"
+
+        def smuggle(real: Any, *, attempts: list[dict[str, Any]], **kwargs: Any) -> None:
+            real(attempts=attempts, **kwargs)
+            attempts[-1]["path"] = "/login?code=smuggled-secret"
+
+        receipt, marker_status, _edge = self._run_verify(
+            gate_operator_responses=[base.response(307, location=login_url)],
+            gate_login_responses=[base.response(200)],
+            formal_gate_mutation=smuggle,
+        )
+        self.assertFalse(receipt.success)
+        self.assertEqual(marker_status, "verification_failed")
+        self.assertEqual(self._stage(receipt, "live_e2e_gate")["status"], "failed")
+        self.assertIn("web_login_attempts record is malformed", json.dumps(receipt.errors))
+        self.assertNotIn("smuggled-secret", json.dumps(receipt.to_dict()))
 
     def test_executor_scope_restores_single_layer_patches_in_lifo_and_enforces_real_no_redirect(
         self,

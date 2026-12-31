@@ -41,6 +41,7 @@ from models.model_ready.contracts import MODEL_SPECS
 from models.shared_ml.model_ready_receipt import (
     ModelReadyReceiptError,
     load_model_ready_receipt,
+    receipt_release_refusal,
 )
 
 __all__ = [
@@ -249,6 +250,12 @@ def load_inventory_snapshot_facts(
         raise EvidenceUnavailableError(
             f"PG16 model-ready inventory receipt is not trustworthy: {exc}"
         ) from exc
+
+    refusal = receipt_release_refusal(payload, capability)
+    if refusal is not None:
+        raise EvidenceUnavailableError(
+            f"PG16 model-ready inventory receipt refuses '{capability}': {refusal}"
+        )
 
     capabilities = payload.get("capabilities", {})
     entry = capabilities.get(capability)

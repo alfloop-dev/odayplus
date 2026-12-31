@@ -46,7 +46,13 @@ from models.shared_ml import (
     build_model_registry_evidence,
     compute_content_digest,
 )
-from models.shared_ml.model_ready_receipt import load_model_ready_receipt
+from models.shared_ml.model_ready_receipt import (
+    PRODUCTION_CAPABILITIES,
+    RECEIPT_SCHEMA_VERSION,
+    ROW_SCOPE,
+    load_model_ready_receipt,
+    receipt_release_refusal,
+)
 from modules.avm.infrastructure import LifelinesLiquiditySurvivalAdapter
 from modules.learninghub import (
     LearningHubService,
@@ -100,6 +106,7 @@ from tests.integration.test_model_ready_geo_views import (
     _seed_point_in_time_history,
 )
 from tests.integration.test_model_ready_geo_views import inventory_source as inventory_source
+from tests.integration.test_model_ready_materialization import _inventory_adapter
 from tests.integration.test_model_training_release import _simulated_training_case
 
 MODEL_NAME = "forecast_revenue_interval"
@@ -759,35 +766,151 @@ def test_inventory_cli_exposes_scoped_counts_without_mutation(
 
 @pytest.mark.requires_live_env
 def test_installed_inventory_keeps_release_receipt_contract(intake_blank_db, tmp_path) -> None:
-    """Additional inventory fields must not redefine the version-1 receipt."""
+    """Installed PG16 inventory binds a version-2 receipt without rewriting version 1."""
     with intake_blank_db.connect() as connection:
         _install_minimal_authoritative_schema(connection)
         _seed_point_in_time_history(connection)
-        client = _PsycopgInstallationClient(connection)
-        ModelReadyViewInstaller(client).install()
-        receipt = build_receipt(
-            PostgresModelReadySource(client), inventory_version="SIMULATED-isolated-inventory",
-            observed_at=datetime(2026, 1, 1, tzinfo=UTC),
-        )
+        installer_client = _PsycopgInstallationClient(connection)
+        installed = ModelReadyViewInstaller(installer_client).install()
+    installed_sha = installed["sql_sha256"]
+
+    with _inventory_adapter(intake_blank_db, "engine") as (engine, _):
+        source = PostgresModelReadySource(engine)
+        with pytest.raises(ValueError, match="cannot replace"):
+            build_receipt(
+                source,
+                inventory_version="SIMULATED-isolated-inventory",
+                observed_at=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        before = datetime.fromisoformat(engine.query_one("SELECT clock_timestamp() AS t")["t"])
+        receipt = build_receipt(source, inventory_version="SIMULATED-isolated-inventory")
+        after = datetime.fromisoformat(engine.query_one("SELECT clock_timestamp() AS t")["t"])
         expected = {}
-        for model_key in ("sitescore", "heatzone"):
+        for model_key in ("forecastops", "sitescore", "heatzone"):
             spec = MODEL_SPECS[model_key]
-            expected[model_key] = client.query_one(
-                f"SELECT count(*) AS eligible, count({spec.label_column}) AS labeled "
-                f"FROM {spec.relation} WHERE view_name = ? AND view_version = ? "
-                f"AND is_training_eligible = true",
+            expected[model_key] = engine.query_one(
+                f"SELECT count(*) AS total, "
+                f"count(*) FILTER (WHERE is_training_eligible IS TRUE) AS eligible, "
+                f"count({spec.label_column}) FILTER (WHERE is_training_eligible IS TRUE) AS labeled, "
+                f"min({spec.temporal_column}) FILTER (WHERE is_training_eligible IS TRUE "
+                f"AND {spec.label_column} IS NOT NULL) AS temporal_min, "
+                f"max({spec.temporal_column}) FILTER (WHERE is_training_eligible IS TRUE "
+                f"AND {spec.label_column} IS NOT NULL) AS temporal_max "
+                f"FROM {spec.relation} WHERE view_name = ? AND view_version = ?",
                 (spec.relation.split(".")[1], spec.expected_view_version),
             )
+
+    assert receipt["schema_version"] == RECEIPT_SCHEMA_VERSION
+    assert before <= datetime.fromisoformat(receipt["observed_at"]) <= after
+    assert receipt["observation"]["clock"] == "DATABASE"
+    assert receipt["observation"]["isolation"] == "repeatable read"
+    assert isinstance(receipt["observation"]["snapshot"], str) and receipt["observation"]["snapshot"]
+    assert receipt["source_origin"] == "UNKNOWN"
+    assert receipt["row_scope"] == ROW_SCOPE
+    assert receipt["auto_seeded"] is False
+    assert set(receipt["capabilities"]) == set(PRODUCTION_CAPABILITIES)
+
+    expected_capability_keys = {
+        "relation",
+        "view_version",
+        "expected_view_version",
+        "installer_sha256",
+        "measurement_status",
+        "blocked_reason",
+        "observed_count",
+        "eligible_count",
+        "total_row_count",
+        "ineligible_row_count",
+        "unknown_eligibility_row_count",
+        "eligible_unlabeled_row_count",
+        "quality_measured_row_count",
+        "source_snapshot_count",
+        "source_snapshot_sha256",
+        "temporal_min",
+        "temporal_max",
+    }
     for model_key, capability in receipt["capabilities"].items():
-        assert set(capability) == {"relation", "view_version", "observed_count", "eligible_count"}
+        assert set(capability) == expected_capability_keys
+        assert capability["relation"] == MODEL_SPECS[model_key].relation
         assert capability["view_version"] == MODEL_SPECS[model_key].expected_view_version
-    for model_key in ("sitescore", "heatzone"):
+        assert capability["expected_view_version"] == MODEL_SPECS[model_key].expected_view_version
+        assert capability["installer_sha256"] == installed_sha
+        assert receipt_release_refusal(receipt, model_key) is not None
+
+    avm = receipt["capabilities"]["avm"]
+    assert avm["measurement_status"] == "NOT_QUERIED"
+    assert avm["blocked_reason"] == "MATURE_REALIZED_TRANSACTION_OUTCOME_RELATION_MISSING"
+    assert avm["observed_count"] is None
+    assert avm["eligible_count"] is None
+    assert avm["total_row_count"] is None
+    assert avm["temporal_min"] is None
+    assert avm["temporal_max"] is None
+    assert avm["source_snapshot_sha256"] is None
+    assert receipt_release_refusal(receipt, "avm") == "MODEL_READY_MEASUREMENT_NOT_QUERIED"
+
+    for model_key in ("forecastops", "sitescore", "heatzone"):
+        capability = receipt["capabilities"][model_key]
+        row = expected[model_key]
+        expected_min = (
+            None
+            if row["temporal_min"] is None
+            else (
+                row["temporal_min"].isoformat()
+                if isinstance(row["temporal_min"], datetime)
+                else str(row["temporal_min"])
+            )
+        )
+        expected_max = (
+            None
+            if row["temporal_max"] is None
+            else (
+                row["temporal_max"].isoformat()
+                if isinstance(row["temporal_max"], datetime)
+                else str(row["temporal_max"])
+            )
+        )
+        assert capability["measurement_status"] == "COMPLETE"
         # Inventory is unbounded: the three-row training fixture is not its denominator.
-        assert receipt["capabilities"][model_key]["observed_count"] == expected[model_key]["labeled"]
-        assert receipt["capabilities"][model_key]["eligible_count"] == expected[model_key]["eligible"]
+        assert capability["total_row_count"] == row["total"]
+        assert capability["eligible_count"] == row["eligible"]
+        assert capability["observed_count"] == row["labeled"]
+        assert capability["temporal_min"] == expected_min
+        assert capability["temporal_max"] == expected_max
+        expected_reason = (
+            "MODEL_READY_QUALITY_UNMEASURED"
+            if capability["observed_count"] and capability["quality_measured_row_count"] == 0
+            else None
+        )
+        assert capability["blocked_reason"] == expected_reason
+        assert receipt_release_refusal(receipt, model_key) == (
+            expected_reason or "MODEL_READY_SOURCE_UNKNOWN"
+        )
+        if row["labeled"] > 0:
+            assert capability["temporal_min"] is not None
+            assert capability["temporal_max"] is not None
+            assert capability["source_snapshot_count"] > 0
+            assert capability["source_snapshot_sha256"] is not None
+        else:
+            assert capability["temporal_min"] is None
+            assert capability["temporal_max"] is None
+            assert capability["source_snapshot_count"] == 0
+            assert capability["source_snapshot_sha256"] is None
+
+    for model_key in ("sitescore", "heatzone"):
+        assert expected[model_key]["eligible"] > 0
+        assert expected[model_key]["labeled"] > 0
+
     path = tmp_path / "inventory-receipt.json"
     path.write_text(json.dumps(receipt), encoding="utf-8")
     assert load_model_ready_receipt(path) == receipt
+
+    historical = load_model_ready_receipt()
+    assert historical["schema_version"] == 1
+    assert set(historical["capabilities"]) == set(PRODUCTION_CAPABILITIES)
+    assert all(
+        set(item) == {"relation", "view_version", "observed_count", "eligible_count"}
+        for item in historical["capabilities"].values()
+    )
 
 
 @pytest.fixture

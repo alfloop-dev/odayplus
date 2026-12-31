@@ -4,6 +4,10 @@ from datetime import UTC, datetime
 
 import pytest
 
+from models.shared_ml.model_ready_receipt import (
+    RECEIPT_KIND,
+    compute_receipt_sha256,
+)
 from models.shared_ml.production_contracts import PRODUCTION_MODEL_CONTRACTS
 from product_ops.modeling.heatzone_benchmark import (
     MINIMUM_REQUIRED_LABELS,
@@ -17,8 +21,10 @@ from product_ops.modeling.heatzone_benchmark import (
 )
 
 
-def _mock_inventory_receipt() -> dict:
-    return {
+def _mock_inventory_receipt(count: int = 0) -> dict:
+    receipt = {
+        "schema_version": 1,
+        "kind": RECEIPT_KIND,
         "inventory_version": "test-inventory-v1",
         "observed_at": "2026-07-30T12:00:00Z",
         "auto_seeded": False,
@@ -26,14 +32,13 @@ def _mock_inventory_receipt() -> dict:
             "heatzone": {
                 "relation": "model_ready.heatzone_training_view",
                 "view_version": "heatzone-training-view-v2",
-                "observed_count": 0,
-                "eligible_count": 0,
+                "observed_count": count,
+                "eligible_count": count,
             }
         },
-        "integrity": {
-            "content_sha256": "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
-        },
     }
+    receipt["integrity"] = {"content_sha256": compute_receipt_sha256(receipt)}
+    return receipt
 
 
 def _mock_valid_evidence() -> dict:
@@ -244,9 +249,7 @@ def test_gate1_receipt_validate_rejects_forged_passed_with_ndcg_below_baseline(t
     auth_file.write_text(json.dumps(evidence), encoding="utf-8")
     monkeypatch.setattr("product_ops.modeling.heatzone_benchmark.AUTHORITATIVE_EVIDENCE_PATH", auth_file)
 
-    inv = _mock_inventory_receipt()
-    inv["capabilities"]["heatzone"]["observed_count"] = 250
-    inv["capabilities"]["heatzone"]["eligible_count"] = 250
+    inv = _mock_inventory_receipt(250)
 
     receipt = generate_gate1_receipt(
         inv,
@@ -276,9 +279,7 @@ def test_gate1_receipt_validate_rejects_forged_passed_with_survey_rate_below_bas
     auth_file.write_text(json.dumps(evidence), encoding="utf-8")
     monkeypatch.setattr("product_ops.modeling.heatzone_benchmark.AUTHORITATIVE_EVIDENCE_PATH", auth_file)
 
-    inv = _mock_inventory_receipt()
-    inv["capabilities"]["heatzone"]["observed_count"] = 250
-    inv["capabilities"]["heatzone"]["eligible_count"] = 250
+    inv = _mock_inventory_receipt(250)
 
     receipt = generate_gate1_receipt(
         inv,
@@ -307,9 +308,7 @@ def test_gate1_receipt_validate_rejects_metric_and_baseline_drift(tmp_path, monk
     auth_file.write_text(json.dumps(evidence), encoding="utf-8")
     monkeypatch.setattr("product_ops.modeling.heatzone_benchmark.AUTHORITATIVE_EVIDENCE_PATH", auth_file)
 
-    inv = _mock_inventory_receipt()
-    inv["capabilities"]["heatzone"]["observed_count"] = 250
-    inv["capabilities"]["heatzone"]["eligible_count"] = 250
+    inv = _mock_inventory_receipt(250)
 
     # Receipt observed_ndcg (0.85) drifts from authoritative evidence (0.75)
     receipt = generate_gate1_receipt(
@@ -374,9 +373,7 @@ def test_regression_arbitrary_path_cannot_activate_passed_verdict(tmp_path) -> N
 
 
 def test_gate1_receipt_validate_rejects_forged_passed_with_invalid_hash_format(tmp_path) -> None:
-    inv = _mock_inventory_receipt()
-    inv["capabilities"]["heatzone"]["observed_count"] = 250
-    inv["capabilities"]["heatzone"]["eligible_count"] = 250
+    inv = _mock_inventory_receipt(250)
 
     bad_evidence = {
         "dataset_snapshot_hash": "not_a_64_hex_hash",
@@ -405,9 +402,7 @@ def test_gate1_receipt_validate_rejects_forged_passed_with_invalid_hash_format(t
 
 
 def test_gate1_receipt_validate_rejects_passed_without_benchmark_evidence() -> None:
-    inv = _mock_inventory_receipt()
-    inv["capabilities"]["heatzone"]["observed_count"] = 250
-    inv["capabilities"]["heatzone"]["eligible_count"] = 250
+    inv = _mock_inventory_receipt(250)
 
     now = datetime(2026, 7, 30, 12, 0, 0, tzinfo=UTC)
     receipt = generate_gate1_receipt(
@@ -469,9 +464,7 @@ def test_report_md_and_handback_json_verdict_aware_when_passed_and_fail_closed(t
     auth_file.write_text(json.dumps(evidence), encoding="utf-8")
     monkeypatch.setattr("product_ops.modeling.heatzone_benchmark.AUTHORITATIVE_EVIDENCE_PATH", auth_file)
 
-    inv = _mock_inventory_receipt()
-    inv["capabilities"]["heatzone"]["observed_count"] = 250
-    inv["capabilities"]["heatzone"]["eligible_count"] = 250
+    inv = _mock_inventory_receipt(250)
 
     passed_receipt = generate_gate1_receipt(
         inv,
@@ -506,6 +499,79 @@ def test_report_md_and_handback_json_verdict_aware_when_passed_and_fail_closed(t
     assert fail_handback_json["status"] == "GOVERNED_DISABLED"
     assert fail_handback_json["handback_type"] == "LABEL_INVENTORY_INSUFFICIENT"
     assert fail_handback_json["current_inventory"]["shortfall"] == 200
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["UNKNOWN", "SIMULATED", "NOT_QUERIED", "PARTIAL", "OBSERVATION_UNBOUND", "QUALITY_UNMEASURED"],
+)
+def test_gate1_refuses_v2_before_counts_or_successful_benchmark(case, tmp_path, monkeypatch) -> None:
+    import json
+
+    from tests.models.test_model_ready_receipt_origin import _v2_refusal_case
+
+    inventory, refusal = _v2_refusal_case(case, tmp_path, service="heatzone")
+    # Construct a previously valid PASSED Gate 1 with authoritative measured
+    # benchmark evidence, then try to rebind it to an inadmissible v2 inventory.
+    evidence = _mock_valid_evidence()
+    authority = tmp_path / "benchmark-evidence.json"
+    authority.write_text(json.dumps(evidence), encoding="utf-8")
+    monkeypatch.setattr("product_ops.modeling.heatzone_benchmark.AUTHORITATIVE_EVIDENCE_PATH", authority)
+    historical = _mock_inventory_receipt(200)
+    passed = generate_gate1_receipt(
+        historical, population_ranking_ndcg=0.75, top_k_survey_rate=0.60,
+        benchmark_evidence=evidence,
+    )
+    assert passed["verdict"] == "PASSED"
+    validate_gate1_receipt(passed, historical)
+
+    def must_not_evaluate(**kwargs):
+        pytest.fail("inadmissible receipt reached benchmark evaluation")
+
+    monkeypatch.setattr("product_ops.modeling.heatzone_benchmark.evaluate_heatzone_benchmark", must_not_evaluate)
+    with pytest.raises(ValueError, match=refusal):
+        generate_gate1_receipt(
+            inventory, observed_labels=10_000, eligible_labels=10_000,
+            population_ranking_ndcg=0.99, top_k_survey_rate=0.99,
+            benchmark_evidence=evidence,
+        )
+    # Even null counts must reach canonical refusal, not int(None)/count errors.
+    passed.update(
+        inventory_version=inventory["inventory_version"],
+        inventory_observed_at=inventory["observed_at"],
+        inventory_sha256=inventory["integrity"]["content_sha256"],
+        observed_labels=inventory["capabilities"]["heatzone"]["observed_count"],
+        eligible_labels=inventory["capabilities"]["heatzone"]["eligible_count"],
+    )
+    passed["integrity"] = {"content_sha256": compute_benchmark_receipt_sha256(passed)}
+    with pytest.raises(ValueError, match=refusal):
+        validate_gate1_receipt(passed, inventory)
+
+
+@pytest.mark.parametrize("version", [1, True, 1.0, "1", 3, None])
+def test_gate1_cannot_treat_relabelled_v2_as_historical_v1(version, tmp_path) -> None:
+    from tests.models.test_model_ready_receipt_origin import _v2_refusal_case
+
+    inventory, _ = _v2_refusal_case("UNKNOWN", tmp_path, service="heatzone")
+    inventory["schema_version"] = version
+    inventory["integrity"] = {"content_sha256": compute_receipt_sha256(inventory)}
+    gate = generate_gate1_receipt(_mock_inventory_receipt())
+    with pytest.raises(ValueError, match="not trustworthy"):
+        generate_gate1_receipt(inventory)
+    with pytest.raises(ValueError, match="not trustworthy"):
+        validate_gate1_receipt(gate, inventory)
+
+
+def test_gate1_checks_inventory_integrity_even_for_direct_inputs(tmp_path) -> None:
+    from tests.models.test_model_ready_receipt_origin import _v2_refusal_case
+
+    inventory, _ = _v2_refusal_case("UNKNOWN", tmp_path, service="heatzone")
+    gate = generate_gate1_receipt(_mock_inventory_receipt())
+    inventory["capabilities"]["heatzone"]["observed_count"] += 1
+    with pytest.raises(ValueError, match="integrity hash mismatch"):
+        generate_gate1_receipt(inventory)
+    with pytest.raises(ValueError, match="integrity hash mismatch"):
+        validate_gate1_receipt(gate, inventory)
 
 
 def test_heatzone_production_contract_remains_governed_disabled() -> None:
