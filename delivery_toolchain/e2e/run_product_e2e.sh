@@ -77,28 +77,35 @@ if [[ "${1:-}" != "--stages" ]]; then
   # dirs, generating a UUID, or touching the diagnostics path. A killed run may
   # also have left one it had not published yet.
   rm -f "$PRODUCT_RECEIPT" "$EVIDENCE_DIR"/.*PRODUCT_E2E_EXECUTION_RECEIPT.json.*
+
+  # Resolved once, here: these files may derive a value from the shell that reads
+  # them. The stages are handed the result, so what they start is what gets removed.
+  if [[ -f .env.e2e ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source .env.e2e
+    set +a
+  elif [[ -f .env.e2e.example ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source .env.e2e.example
+    set +a
+  fi
+  export ODP_E2E_PROJECT="${ODP_E2E_PROJECT:-oday-plus-e2e}"
+  export ODP_E2E_WEB_PORT="${ODP_E2E_WEB_PORT:-3100}"
+  export ODP_E2E_API_PORT="${ODP_E2E_API_PORT:-8099}"
+  export ODP_E2E_SOURCE_STUB_PORT="${ODP_E2E_SOURCE_STUB_PORT:-8077}"
+  export ODP_E2E_DIAGNOSTICS_DIR="${ODP_E2E_DIAGNOSTICS_DIR:-.odp_data/e2e-diagnostics}"
 fi
 
-if [[ -f .env.e2e ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source .env.e2e
-  set +a
-elif [[ -f .env.e2e.example ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source .env.e2e.example
-  set +a
-fi
-
-PROJECT="${ODP_E2E_PROJECT:-oday-plus-e2e}"
-WEB_PORT="${ODP_E2E_WEB_PORT:-3100}"
-API_PORT="${ODP_E2E_API_PORT:-8099}"
-SOURCE_STUB_PORT="${ODP_E2E_SOURCE_STUB_PORT:-8077}"
+PROJECT="${ODP_E2E_PROJECT:?Resolved by the supervising runner}"
+WEB_PORT="${ODP_E2E_WEB_PORT:?Resolved by the supervising runner}"
+API_PORT="${ODP_E2E_API_PORT:?Resolved by the supervising runner}"
+SOURCE_STUB_PORT="${ODP_E2E_SOURCE_STUB_PORT:?Resolved by the supervising runner}"
+DIAGNOSTICS_DIR="${ODP_E2E_DIAGNOSTICS_DIR:?Resolved by the supervising runner}"
 export ODP_SCORE_BROWSER_API_URL="http://127.0.0.1:${ODP_SCORE_BROWSER_API_PORT:-38299}"
 export ODP_SCORE_BROWSER_WEB_URL="http://127.0.0.1:${ODP_SCORE_BROWSER_WEB_PORT:-38300}"
 export ODP_SCORE_BROWSER_CONTROL_KEY="synthetic-browser-control-20261013-local-only"
-DIAGNOSTICS_DIR="${ODP_E2E_DIAGNOSTICS_DIR:-.odp_data/e2e-diagnostics}"
 NATIVE_WORKER_FAILURE_FILE="${DIAGNOSTICS_DIR}/native-worker-failure.json"
 NATIVE_VERIFICATION_FILE="${DIAGNOSTICS_DIR}/native-verification.json"
 COMPOSE=(docker compose -p "$PROJECT" -f infra/docker/docker-compose.e2e.yml)
@@ -130,6 +137,7 @@ save_log() {
 supervise() {
   # ``status`` is the first nonzero exit of this execution, whatever fails later.
   local status=0 runner_exit=0 cleanup_exit=0 stages_pid="" stages="" kept="" raw started_at staged
+  local stopped=0 code
 
   first_failure() {
     if [[ "$status" -eq 0 ]]; then
@@ -149,10 +157,15 @@ supervise() {
       first_failure "$code"
     fi
   }
+  # The stages answer a stop with the failure they already had, or with 130.
   on_stop() {
-    first_failure "$1"
     if [[ -n "$stages_pid" ]]; then
+      if [[ "$stopped" -eq 0 ]]; then
+        stopped="$1"
+      fi
       kill -INT -- "-$stages_pid" 2>/dev/null || true
+    else
+      first_failure "$1"
     fi
   }
 
@@ -180,14 +193,26 @@ supervise() {
   bash "$ROOT_DIR/delivery_toolchain/e2e/run_product_e2e.sh" --stages </dev/null &
   stages_pid=$!
   set +m
-  wait "$stages_pid" || runner_exit=$?
+  wait "$stages_pid" || true
   # A trapped signal ends that wait early; the stages may still be stopping.
   while kill -0 "$stages_pid" 2>/dev/null; do
-    wait "$stages_pid" || runner_exit=$?
+    wait "$stages_pid" || true
   done
+  wait "$stages_pid" || runner_exit=$?
   # Whatever the stages left behind must not write into the evidence any more.
   kill -TERM -- "-$stages_pid" 2>/dev/null || true
   stages_pid=""
+  # What a stage recorded came before a stop, and before whatever ended the stages.
+  if [[ -s "$ODP_E2E_RUN_DIR/stages" ]]; then
+    # An unreadable record completes no run: the writer below needs every stage.
+    stages="$(<"$ODP_E2E_RUN_DIR/stages")" || true
+  fi
+  while IFS='=' read -r _ code; do
+    first_failure "${code:-0}"
+  done <<<"$stages"
+  if [[ "$runner_exit" -eq 0 || "$runner_exit" -eq 130 ]]; then
+    first_failure "$stopped"
+  fi
   first_failure "$runner_exit"
 
   if [[ -e "$ODP_E2E_RUN_DIR/compose-started" ]]; then
@@ -201,9 +226,6 @@ supervise() {
     else
       after_stages "${COMPOSE[@]}" down --remove-orphans --volumes
     fi
-  fi
-  if [[ -s "$ODP_E2E_RUN_DIR/stages" ]]; then
-    stages="$(<"$ODP_E2E_RUN_DIR/stages")"
   fi
   # The raw results of a failed run are its diagnosis. Without a receipt they
   # prove nothing: only the receipt says that the whole run succeeded.
@@ -253,15 +275,14 @@ for error in receipt["validation_errors"]:
 raise SystemExit(receipt["exit_code"])
 PY
 
-  # A signal until here means no receipt. From here on none can interrupt, and the
-  # rename is the last thing that can fail.
+  # The run can be cancelled until this line, and then leaves no receipt. After it
+  # signals are ignored and this very process becomes the rename: there is no child
+  # that could still publish once the runner is gone, and its exit is the runner's.
   trap '' INT TERM HUP
   if [[ "$status" -ne 0 ]]; then
     exit "$status"
   fi
-  mv -fT "$staged" "$PRODUCT_RECEIPT" || exit "$?"
-  trap - EXIT
-  exit 0
+  exec mv -fT "$staged" "$PRODUCT_RECEIPT"
 }
 
 if [[ "${1:-}" != "--stages" ]]; then
@@ -269,6 +290,10 @@ if [[ "${1:-}" != "--stages" ]]; then
 fi
 
 # From here on: the stages of one execution, run by the supervisor above.
+# Whatever ends them, their exit is the first failure they had.
+failed=0
+unrecorded=0
+trap 'code=$?; if [[ "$failed" -ne 0 ]]; then code="$failed"; fi; exit "$code"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 PLAYWRIGHT_PAYLOAD="$ODP_E2E_RUN_DIR/playwright-payload.json"
@@ -277,7 +302,14 @@ NATIVE_VERIFICATION_RESULT="$ODP_E2E_RUN_DIR/native-verification"
 : >"$PLAYWRIGHT_PAYLOAD"
 
 stage_ended() {
-  printf '%s=%s\n' "$1" "$2" >>"$ODP_E2E_RUN_DIR/stages"
+  if [[ "$failed" -eq 0 ]]; then
+    failed="$2"
+  fi
+  # A run whose record is incomplete fails, but not in place of a stage or a stop.
+  if ! printf '%s=%s\n' "$1" "$2" >>"$ODP_E2E_RUN_DIR/stages"; then
+    printf 'Stage %s ended with %s, which could not be recorded\n' "$1" "$2" >&2 || true
+    unrecorded=1
+  fi
 }
 
 TESTED_SOURCE_SHA="$(git rev-parse HEAD)"
@@ -506,14 +538,4 @@ else
 fi
 stage_ended pytest "$pytest_status"
 
-for status in \
-  "$native_status" \
-  "$native_handoff_status" \
-  "$playwright_status" \
-  "$playwright_record_status" \
-  "$pytest_status"; do
-  if [[ "$status" -ne 0 ]]; then
-    exit "$status"
-  fi
-done
-exit 0
+exit "$((failed ? failed : unrecorded))"

@@ -149,16 +149,26 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    | `PRODUCT_E2E_EXECUTION_RECEIPT.json` | last, after the stages ended, the stack was removed and every other step succeeded | digests, source, tree and commands of both files, and `runner_completion`: run id, start, `environment`, the exit code of `native`, `native_handoff`, `playwright`, `recorder` and `pytest`, `runner_exit_code` and `cleanup_exit_code` |
 
    `run_product_e2e.sh` supervises: it starts itself again with `--stages` and waits
-   until that process has really ended. It then saves the container logs, removes the
+   until that process has really ended. It alone reads `.env.e2e` and hands the resolved
+   project, ports and diagnostics directory to the stages, so the stack they start is the
+   one it inspects and removes. It then saves the container logs, removes the
    stack, puts the two raw files in place and deletes its private directories. Only if
    the stages and all of these steps exited 0 does it write the receipt, under a hidden
-   name in the same directory, and give it its public name with one rename. Nothing
-   that could change the exit code follows. `generated_at` is therefore the end of the
-   whole packet.
+   name in the same directory. For the last step the runner process itself becomes the
+   `mv` that gives it its public name, so the exit code of the rename is the exit code of
+   the run, and no child can still publish once the runner is gone. `generated_at` is
+   therefore the end of the whole packet.
 
-   The exit code is that of the first failure. A later log, move, cleanup or signal
-   problem is printed ("Exit N after the stages: ...") and does not replace it; alone,
-   it fails the run.
+   **Cancelling.** `INT`, `TERM` and `HUP` cancel the run until that last step begins,
+   and then leave no receipt. The last step first ignores these signals; from there on
+   the run is no longer cancelled and ends with the result of the rename. `SIGKILL`
+   before the rename leaves no public receipt either.
+
+   The exit code is that of the first failure. A stage that failed before a stop keeps
+   its code; only without such a failure is it 130, 143 or 129. A later log, move,
+   cleanup or signal problem is printed ("Exit N after the stages: ...") and does not
+   replace it; alone, it fails the run. So does a stage whose exit could not be
+   recorded.
 
    One execution owns `docs/evidence/e2e` from its start until its last process has
    ended. It holds a lock on that directory; a second run started meanwhile changes
@@ -169,7 +179,8 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    |---|---|
    | everything exited 0, stack and private directories removed, receipt checks passed | published |
    | a stage or a later step failed, or the receipt was refused | none; the raw files stay as diagnosis, the reasons are on stderr |
-   | startup failed, the run or its receipt writer was killed, or `INT`/`TERM`/`HUP` arrived before the rename | none |
+   | startup failed, the run or its receipt writer was killed, or `INT`/`TERM`/`HUP` arrived before the last step | none |
+   | the rename failed, or the runner was killed just before it | none; a hidden `.PRODUCT_E2E_EXECUTION_RECEIPT.json.<run id>` stays, which no reader uses and the next run deletes first |
    | `ODP_E2E_KEEP_STACK=1` | none; keep the stack only for debugging |
 
    Because the receipt is a tracked file, `git status` shows it as deleted after a run
@@ -179,9 +190,12 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    Only that last step writes `runner_completion`, from the exit codes it observed
    itself. `generate_product_e2e_receipt.py --output <private file>` is a diagnosis of
    the two raw files: it takes no exit codes, writes no `runner_completion`, has no
-   default destination and refuses the three public files, however the path is spelled.
+   default destination, refuses the three public files, however the path is spelled, and
+   only creates a new file: a name that exists, a link included, is refused.
    UAT refuses a receipt without `runner_completion`, so the raw files of a failed run
-   cannot be sealed into a finished one afterwards.
+   cannot be sealed into a finished one afterwards. CI does the same after a green
+   run (`collect_ci_product_e2e_evidence.py --expect-complete`); collecting a failed run
+   and reading historical receipts do not need it.
 
    **After a forced stop.** `INT`, `TERM` and `HUP` let the native fixture stop its own
    processes first. `SIGKILL`, a lost host session or an out-of-memory kill does not:
@@ -215,7 +229,7 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    | Mode | Selection | Cases in the UAT spec | Accepted by cutover as UAT |
    |---|---|---|---|
    | product | all 18 specs, 130 tests, `ODP_OPERATOR_PRODUCT_GATE=1` | 8; the replay case also runs the identity, manual and no-URL confirmation | yes, with same-run native verification; cutover stays blocked for its formal conditions |
-   | standalone | only `operator-assisted-listing-intake.spec.ts` (no extra siblings) | 9; the confirmation is its own case | no; `blocked_reasons` says it is not the full packet |
+   | standalone | only `operator-assisted-listing-intake.spec.ts` (no extra siblings) | 9; the confirmation is its own case | no; no runner records how it ended, so `uat`, `all` and `cutover` fail. Its cases and counts are still reported |
 
    The maintained entry points produce either the full 18-spec/130-test product
    packet (`run_product_e2e.sh`) or the 3-spec filtered `native5` run (direct
@@ -229,12 +243,14 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    by `<spec>::<title>`. One missing case and one unrelated green case still total
    130 and are refused. The checkout therefore needs its Node modules
    (`make product-e2e-bootstrap` or `npm ci`); without them the phase fails and says
-   that the selection is unknown.
+   that the selection is unknown. The same holds for a listing that contradicts itself,
+   for example in its project ids or totals, even if it names 130 cases: `expected` is
+   then `null` with the reason.
 
    The phase reuses the shared parser and artifact checks in
    `delivery_toolchain/e2e/product_e2e_receipt.py` and fails closed when:
    - the report is missing, unreadable, not UTF-8, malformed or not sealed;
-   - in product mode, the pytest file or the receipt beside the report is missing
+   - the pytest file or the receipt beside the report is missing
      or malformed, the receipt does not match both files, a stage, the runner or its
      cleanup did not exit 0, the run ids of the browser record, the Python file and the
      receipt differ, or a time is out of runner order or in the future;
@@ -337,7 +353,7 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      ladder is never read as complete from a cached `canary.json`.
 
    `blocked_reasons` begins with the same list and adds what is wrong with this run:
-   an invalid or standalone UAT, an invalid shadow report, a failed drill, cached
+   an invalid UAT, an invalid shadow report, a failed drill, cached
    phases, stale canary evidence or a flag enabled too early.
 
    Two outcomes are possible:
@@ -536,7 +552,7 @@ python3 delivery_toolchain/e2e/check_product_grade_ci_gates.py --require-go --re
 git diff --check origin/dev...HEAD
 ```
 
-### DEV-14 record (2026-12-30)
+### DEV-14 record (2026-12-31)
 
 Parent: `ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221`; delivery: PR #2242.
 The records of the earlier rounds described mechanisms that no longer exist; they
@@ -549,6 +565,17 @@ constants in `drills.py`. They served the formal release path, which belongs to
 the parent task. The limits that `dev` already had are unchanged and tested with
 the new first condition switched off (`environment_shown` in the release tests).
 
+**What the review of `712ef171a5` changed.** The regressions fail on that commit:
+
+| Finding | Before | Now | Regression |
+|---|---|---|---|
+| nine-case report without a recorded end | `uat` and `all` passed, also from the cache | refused by `uat`, `all` and `cutover`; counts kept | `test_run_cli_refuses_every_mode_without_a_recorded_end_and_keeps_its_diagnosis` |
+| runner killed while its `mv` was running | receipt published afterwards | the runner is the `mv`; nothing is published | `test_runner_becomes_the_rename_that_publishes` |
+| `.env.e2e` that yields another project on each reading | another stack was "removed", cleanup 0 | read once, one project throughout | `test_runner_starts_diagnoses_and_removes_the_same_stack` |
+| stage failed, then a stop or a failed record of the exit | 143, 137 or 1 | the exit of the stage | `test_runner_keeps_the_first_failure_whatever_follows` |
+| `--output` on the file about to be published | overwritten; CI accepted a receipt without completion | exit 2; `--expect-complete` needs a valid completion | `test_generator_cannot_touch_what_a_running_product_runner_will_publish`, `test_a_successful_collection_needs_the_receipt_of_a_finished_run` |
+| listing of 130 cases with another project | used as the selection | expected `null` with the reason, UAT fails | `test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_nothing`, `test_product_case_listing_names_each_selected_case_or_fails` |
+
 **What the review of `5e40c63968` changed.** Each row was reproduced on
 that commit, through the release CLI, the generator command or the runner:
 
@@ -556,7 +583,7 @@ that commit, through the release CLI, the generator command or the runner:
 |---|---|---|---|
 | raw files of a failed run sealed again with claimed exit codes | UAT passed | the command line takes no exit codes; without `runner_completion` UAT is refused | `test_run_cli_uat_accepts_only_what_the_runner_itself_published`, `test_receipt_command_line_only_diagnoses_and_never_completes_a_run` |
 | generator writing a public receipt while a runner owns it | written | exit 2 | `test_generator_cannot_touch_what_a_running_product_runner_will_publish` |
-| private directory removed after publishing; a failed move hid the first exit code | nonzero exit with a green receipt possible | the rename is the last step, the first failure is the exit code | `test_runner_step_that_fails_after_the_stages_fails_the_run_but_hides_nothing`, `test_runner_publishes_with_its_very_last_step` |
+| private directory removed after publishing; a failed move hid the first exit code | nonzero exit with a green receipt possible | the rename is the last step, the first failure is the exit code | `test_runner_step_that_fails_after_the_stages_fails_the_run_but_hides_nothing`, `test_runner_becomes_the_rename_that_publishes` |
 | product commit after the UAT | raw report refused, cached one accepted | both refused for the same reason | `test_run_cli_judges_the_source_of_a_report_and_of_its_cached_receipt_alike` |
 | cached `canary.json` that claims a complete ladder | reported as complete | never complete, all formal conditions listed | `test_run_cli_cutover_never_reads_a_finished_ladder_from_the_canary_cache` |
 | passed rows without a start or worker | counted as executed | listed only | `test_uat_separates_listed_executed_and_passed_cases`, `test_run_cli_uat_checks_actual_execution_not_spec_ok` |
@@ -590,7 +617,7 @@ checkout: `uat` 130 of 130 and 8 of 8; `all` and `cutover` exit 0, BLOCKED, five
 conditions. This is drill evidence, not a staging UAT. The publishing step changed
 after that run; its first real run is the CI of the submitted commit.
 
-**Size.** Diff against `dev` over the nine files, added/removed lines: 6241/385 at
+**Size.** Diff against `dev` over the changed files, added/removed lines: 6241/385 at
 `9db50e46f1`, 4638/379 at `5e40c63968`. The final numbers, the test times and the CI
 state of the submitted commit are on PR #2242, because this file is part of that
 commit.
@@ -598,5 +625,5 @@ commit.
 Still open, and owned by the parent task: independent evidence of a staging
 environment and its acceptance, a governed staging run, migration reconciliation,
 production shadow and canary, rollback observation, the named cutover approval, and
-removal of the operator path. The year-end calendar failure of `product-db (1)` is
-PR #2292. No flag, governance register, deployment or data was changed.
+removal of the operator path. The year-end calendar failure of `product-db (1)`
+was fixed by PR #2292, which this branch contains. No flag, governance register, deployment or data was changed.

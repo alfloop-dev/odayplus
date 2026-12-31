@@ -390,6 +390,8 @@ _NATIVE_STAND_IN = """
 import json, os, sys
 from pathlib import Path
 plan = json.loads(Path(os.environ["PLAN_FILE"]).read_text())
+if plan["unrecorded"]:
+    Path(os.environ["ODP_E2E_RUN_DIR"], "stages").mkdir()  # no stage can append its exit to this
 if plan["playwright"] is not None:
     Path(os.environ["ODP_E2E_PLAYWRIGHT_EXIT_FILE"]).write_text(f"{plan['playwright']}\\n")
 if plan["worker_failure"]:
@@ -451,13 +453,24 @@ _FAULT = """() {
   if [[ -e "$PYTEST_SAW" && -n "${FAULT_AT:-}" && "$*" == $FAULT_AT ]]; then
     case "$FAULT" in
       stop) kill -TERM $$; "${@:2}";;
-      "done then "*) "${@:2}"; return "${FAULT##* }";;
       *) return "$FAULT";;
     esac
   else
     "${@:2}"
   fi
 }"""
+
+# The last step replaces the runner itself, which no shell function can stand in for.
+_PUBLISHING_STAND_IN = """#!/usr/bin/env bash
+if [[ "$*" == *PRODUCT_E2E_EXECUTION_RECEIPT* ]]; then
+  case "$PUBLISH" in
+    stop) for signal in INT TERM HUP; do kill -"$signal" $$; done;;
+    wait) echo $$ >"$PLAN_FILE.renaming"; for _ in {1..400}; do [[ -e "$PLAN_FILE.go-on" ]] && break; sleep 0.05; done;;
+    ?*) exit "$PUBLISH";;
+  esac
+fi
+exec "$REAL_MV" "$@"
+"""
 
 
 @pytest.fixture
@@ -476,6 +489,9 @@ def run_original_runner(tmp_path: Path):
     receipt.write_text('{"status": "passed"}')
     (scripts / "record_playwright_results.py").write_text(_RECORDER_STAND_IN)
     (tmp_path / "native.py").write_text(_NATIVE_STAND_IN)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "mv").write_text(_PUBLISHING_STAND_IN)
+    (tmp_path / "bin" / "mv").chmod(0o755)
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null"]
     for arguments in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "tested source"]):
         subprocess.run([*git, *arguments], cwd=checkout, check=True, capture_output=True)
@@ -498,13 +514,14 @@ def run_original_runner(tmp_path: Path):
     (diagnostics / "native-worker-failure.json").write_text('{"first_failure": {"kind": "stale"}}')
 
     def run(*, native=0, playwright=0, recorder=0, pytest=0, receipt=0, result=None, worker_failure=None,
-            docker=0, down=0, keep="0", fault_at="", fault=""):
+            unrecorded=False, docker=0, down=0, keep="0", fault_at="", fault="", publish="", meanwhile=None):
         (tmp_path / "plan.json").write_text(json.dumps({"native": native, "playwright": playwright, "recorder": recorder,
-            "pytest": pytest, "receipt": receipt, "result": result, "worker_failure": worker_failure}))
+            "pytest": pytest, "receipt": receipt, "result": result, "worker_failure": worker_failure, "unrecorded": unrecorded}))
         saw = tmp_path / "recorder-saw.json"
-        completed = subprocess.run(["bash", str(scripts / "run_product_e2e.sh")], cwd=checkout, capture_output=True, text=True,
-            timeout=60, env={
-                "PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path),
+        process = subprocess.Popen(["bash", str(scripts / "run_product_e2e.sh")], cwd=checkout, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={
+                "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}", "REAL_MV": shutil.which("mv"), "PUBLISH": publish,
+                "HOME": str(tmp_path), "TMPDIR": str(tmp_path),
                 "BASH_FUNC_docker%%": '() { faulty docker docker_stand_in "$@"; }',
                 "BASH_FUNC_docker_stand_in%%": '() { echo "$*" >>"$DOCKER_CALLS"; case " $* " in *" up "*) return "$DOCKER_UP";; '
                     '*" down "*) [[ ! -e "$PYTEST_SAW" ]] || return "$DOCKER_DOWN";; esac; }',
@@ -521,6 +538,13 @@ def run_original_runner(tmp_path: Path):
                 **{name: str(server.server_port) for name in ("ODP_E2E_WEB_PORT", "ODP_E2E_API_PORT",
                     "ODP_SCORE_BROWSER_API_PORT", "ODP_SCORE_BROWSER_WEB_PORT")},
             })
+        try:
+            if meanwhile is not None:
+                meanwhile(process)
+            stdout, stderr = process.communicate(timeout=60)
+        finally:
+            process.kill()
+        completed = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
         head = {key: subprocess.check_output(["git", "rev-parse", revision], cwd=checkout, text=True).strip()
             for key, revision in (("commit_sha", "HEAD"), ("tree_sha", "HEAD^{tree}"))}
         return completed, diagnostics / "native-verification.json", saw, head
@@ -652,15 +676,66 @@ def test_runner_step_that_fails_after_the_stages_fails_the_run_but_hides_nothing
     assert _published(handoff) is None
 
 
-@pytest.mark.parametrize(("fault", "code"), [(6, 6), ("done then 6", 6), ("done then 137", 137), ("stop", 0)])
-def test_runner_publishes_with_its_very_last_step(run_original_runner, tmp_path: Path, fault, code) -> None:
-    """The rename may fail, or be reported as failed; a signal that late changes nothing any more."""
-    completed, handoff, _, _ = run_original_runner(
-        result=_write_result(tmp_path / "result.json"), fault_at="mv *EXECUTION_RECEIPT*", fault=fault)
+@pytest.mark.parametrize(("publish", "code"), [("6", 6), ("stop", 0), ("killed", -9)])
+def test_runner_becomes_the_rename_that_publishes(run_original_runner, tmp_path: Path, publish: str, code: int) -> None:
+    """The exit of the rename is the exit of the run, and without the run there is no rename."""
+
+    def kill_before_the_rename(process: subprocess.Popen) -> None:
+        renaming = tmp_path / "plan.json.renaming"
+        while not renaming.exists():
+            assert process.poll() is None
+            time.sleep(0.05)
+        process.kill()
+        process.wait(timeout=10)
+        (tmp_path / "plan.json.go-on").touch()  # whatever is left of the run may now go on
+
+    killed = publish == "killed"
+    completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"),
+        publish="wait" if killed else publish, meanwhile=kill_before_the_rename if killed else None)
     assert completed.returncode == code, completed.stderr
-    assert (_published(handoff) is None) is (code != 0)
-    # Nothing follows the rename: no private directory was left for later.
+    # ``communicate`` has seen the end of every process that held the output of the run.
+    receipt = _evidence(handoff) / "PRODUCT_E2E_EXECUTION_RECEIPT.json"
+    assert receipt.exists() is (code == 0)
+    # Nothing follows the rename: no private directory was left for later, and only a
+    # rename that did not happen leaves its hidden source, which the next run deletes.
     assert not list(tmp_path.glob("odp-product-e2e.*")) and not list((tmp_path / "checkout" / ".odp_data").iterdir())
+    assert len(list(receipt.parent.glob(".*"))) == (0 if code == 0 else 1)
+    if code:
+        assert run_original_runner(docker=7)[0].returncode == 7
+        assert not receipt.exists() and not list(receipt.parent.glob(".*"))
+
+
+def test_runner_starts_diagnoses_and_removes_the_same_stack(run_original_runner, tmp_path: Path) -> None:
+    """Whoever reads this file gets another project; only one reading may decide."""
+    (tmp_path / "checkout" / ".env.e2e").write_text(
+        f'echo read >>"{tmp_path}/readings"\n'
+        'ODP_E2E_PROJECT="stack-$$-$RANDOM"\n'
+    )
+    completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"))
+    assert completed.returncode == 0, completed.stderr
+    calls = [call.split() for call in (tmp_path / "docker-calls").read_text().splitlines()]
+    assert len({call[call.index("-p") + 1] for call in calls}) == 1, calls
+    commands = [call[call.index("-f") + 2] for call in calls]
+    assert commands == ["down", "up", "ps", "logs", "logs", "down"]
+    assert (tmp_path / "readings").read_text() == "read\n"
+    assert _published(handoff)["cleanup_exit_code"] == 0
+
+
+@pytest.mark.parametrize(("then", "unrecorded"), [
+    ("", False), ("runner stopped", False), ("stages killed", False), ("", True), ("runner stopped", True)])
+@pytest.mark.parametrize(("stage", "code", "first"), [
+    ("native", 5, 5), ("playwright", 4, 1), ("recorder", 3, 3), (None, 0, 0)])  # a failed browser first fails the handoff
+def test_runner_keeps_the_first_failure_whatever_follows(
+    run_original_runner, tmp_path: Path, stage, code: int, first: int, then: str, unrecorded: bool
+) -> None:
+    completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"),
+        pytest=then or 0, unrecorded=unrecorded, **({stage: code} if stage else {}))
+    # A stage that cannot be recorded fails a run that had no failure, and replaces none.
+    expected = first or {"": 0, "runner stopped": 143, "stages killed": 137}[then] or int(unrecorded)
+    assert completed.returncode == expected, completed.stderr
+    assert ("could not be recorded" in completed.stderr) is unrecorded
+    assert (_published(handoff) is None) is (expected != 0)
+    assert (tmp_path / "docker-calls").read_text().splitlines()[-1].endswith("down --remove-orphans --volumes")
 
 
 @pytest.mark.parametrize(("stopped", "code"), [

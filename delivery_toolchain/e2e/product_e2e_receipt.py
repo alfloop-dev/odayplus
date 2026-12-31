@@ -1520,8 +1520,11 @@ def list_product_playwright_cases(root: Path) -> frozenset[str]:
         )
     except (OSError, subprocess.SubprocessError, RecursionError) as exc:
         raise ValueError(f"Playwright --list failed ({type(exc).__name__})") from exc
-    duplicates = [error for error in errors if "duplicate normalized" in error]
-    if duplicates or (counts["total_specs"], counts["total_tests"]) != (
+    # A listing starts no test, which the parser accepts; whatever else it finds wrong
+    # means that these are not reliably the selected cases, however many there are.
+    if errors:
+        raise ValueError(f"Playwright --list is contradictory ({len(errors)} errors): {errors[0]}")
+    if (counts["total_specs"], counts["total_tests"]) != (
         EXPECTED_CANONICAL_SPEC_COUNT,
         EXPECTED_PLAYWRIGHT_TEST_COUNT,
     ):
@@ -2476,6 +2479,7 @@ def validate_receipt_packet(
     root: Path,
     *,
     allow_worktree_evidence: bool = False,
+    require_completion: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     paths = {
@@ -2522,8 +2526,8 @@ def validate_receipt_packet(
                 )
             )
         errors.extend(reconcile_receipt(receipt, artifacts, artifact_hashes))
-        # Receipts of the original runner carry this; a rebuilt one proves no runner exit.
-        if "runner_completion" in receipt:
+        # Historical receipts have none. The packet of a run that just succeeded must.
+        if require_completion or "runner_completion" in receipt:
             errors.extend(validate_runner_completion(receipt, artifacts))
     return errors
 

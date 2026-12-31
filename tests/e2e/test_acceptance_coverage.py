@@ -6,6 +6,7 @@ import copy
 import functools
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -13,8 +14,9 @@ from typing import Any
 
 import pytest
 
-from delivery_toolchain.e2e.generate_product_e2e_receipt import generate_receipt, run_pytest_stage
+from delivery_toolchain.e2e import generate_product_e2e_receipt as receipt_generator
 from delivery_toolchain.e2e.generate_product_e2e_receipt import main as generate_receipt_main
+from delivery_toolchain.e2e.generate_product_e2e_receipt import run_pytest_stage
 from delivery_toolchain.e2e.product_e2e_receipt import (
     CANONICAL_SPEC_INVENTORY,
     DELETED_SPEC_REFERENCES,
@@ -52,6 +54,12 @@ from delivery_toolchain.e2e.run_python_e2e_tests import run_python_tests
 
 ROOT = Path(__file__).resolve().parents[2]
 _RENAME_BODY = "".join(f"harmless synthetic line {index}\n" for index in range(40))
+
+
+def generate_receipt(repo: Path, **kwargs: Any) -> dict[str, Any]:
+    """Seal a changed packet again; the generator itself never replaces a file."""
+    (repo / RECEIPT_PATH).unlink(missing_ok=True)
+    return receipt_generator.generate_receipt(repo, **kwargs)
 
 
 def _counts(results: list[dict[str, Any]], runner: str) -> dict[str, int]:
@@ -4852,13 +4860,10 @@ def test_python_results_of_another_execution_do_not_complete_a_run(
 def test_pytest_stage_seals_only_what_it_ran_itself(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int
 ) -> None:
-    earlier = b'{"run_id": "earlier", "marker": "earlier green result"}'
     published = tmp_path / RAW_PYTEST_PATH
-    published.parent.mkdir(parents=True)
-    published.write_bytes(earlier)
 
     def stage(*, output_path: Path) -> int:
-        assert output_path != published and published.read_bytes() == earlier
+        assert output_path != published
         output_path.write_text(json.dumps({"runner": "pytest", "marker": "this run"}), encoding="utf-8")
         return exit_code
 
@@ -4873,12 +4878,16 @@ def test_pytest_stage_seals_only_what_it_ran_itself(
     assert artifact["normalized_artifact_sha256"] == normalized_hash(artifact, "normalized_artifact_sha256")
     assert [path.name for path in published.parent.iterdir()] == [published.name]
 
-    # A stage that produced nothing leaves the earlier file with its own id.
-    published.write_bytes(earlier)
-    monkeypatch.setattr("delivery_toolchain.e2e.run_python_e2e_tests.run_python_tests", lambda *, output_path: 0)
-    with pytest.raises(FileNotFoundError):
-        run_pytest_stage("run-8", published)
-    assert published.read_bytes() == earlier
+    # Neither a later stage nor one that produced nothing touches what is there.
+    earlier = published.read_bytes()
+    published.unlink()
+    for run_id, refusal in (("run-8", FileExistsError), ("run-9", FileNotFoundError)):
+        published.write_bytes(earlier)
+        with pytest.raises(refusal):
+            run_pytest_stage(run_id, published)
+        assert published.read_bytes() == earlier
+        assert [path.name for path in published.parent.iterdir()] == [published.name]
+        monkeypatch.setattr("delivery_toolchain.e2e.run_python_e2e_tests.run_python_tests", lambda *, output_path: 0)
 
 
 def test_receipt_command_line_only_diagnoses_and_never_completes_a_run(
@@ -4890,12 +4899,25 @@ def test_receipt_command_line_only_diagnoses_and_never_completes_a_run(
     private = tmp_path / "diagnosis.json"
     monkeypatch.setattr(
         "delivery_toolchain.e2e.generate_product_e2e_receipt.generate_receipt",
-        functools.partial(generate_receipt, repo),
+        functools.partial(receipt_generator.generate_receipt, repo),
     )
     assert generate_receipt_main(["--output", str(private)]) == 0
     assert "Diagnosis only" in capsys.readouterr().out
     receipt = json.loads(private.read_text(encoding="utf-8"))
     assert receipt["status"] == "passed" and "runner_completion" not in receipt
+
+    # It only creates: whatever a name already stands for, a dangling link included, stays.
+    diagnosed = private.read_bytes()
+    (tmp_path / "link.json").symlink_to(private)
+    (tmp_path / "hard.json").hardlink_to(private)
+    (tmp_path / "nowhere.json").symlink_to(tmp_path / "missing.json")
+    for taken in ("diagnosis.json", "link.json", "hard.json", "nowhere.json", "../" + tmp_path.name + "/diagnosis.json"):
+        for stage in ([], ["--pytest-stage", "--run-id", "run-1"]):
+            with pytest.raises(SystemExit) as stopped:
+                generate_receipt_main(["--output", str(tmp_path / taken), *stage])
+            assert stopped.value.code == 2 and "already exists" in capsys.readouterr().err, taken
+    assert private.read_bytes() == diagnosed and not (tmp_path / "missing.json").exists()
+    (tmp_path / "hard.json").unlink()
     private.unlink()
 
     # How a run ended is not something a caller may state, nor may it choose a public file.
@@ -4942,19 +4964,46 @@ def test_packet_that_claims_staging_is_refused_however_consistent(tmp_path: Path
 def test_product_case_listing_names_each_selected_case_or_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    real, listings = subprocess.run, []
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: listings.append(real(*args, **kwargs)) or listings[-1])
     listed = list_product_playwright_cases(ROOT)
     assert len(listed) == 130 and {ref.split("::")[0] for ref in listed} == set(CANONICAL_SPEC_INVENTORY)
     assert {ref for scenario in E2E_SCENARIOS for ref in scenario.automation_refs if ".spec.ts::" in ref} <= listed
     with pytest.raises(ValueError, match="--list failed"):  # no Playwright there
         list_product_playwright_cases(tmp_path)
 
-    listing = {"suites": [{"title": "x", "file": spec.removeprefix("tests/e2e/"), "specs": [
-        {"title": "one", "ok": True, "tests": [{"projectName": "chromium", "results": []}]}
-    ]} for spec in CANONICAL_SPEC_INVENTORY]}
-    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(
-        args, 0, stdout=json.dumps(listing).encode()))
-    with pytest.raises(ValueError, match="gave 18 tests in 18 files, expected 130 in 18"):
-        list_product_playwright_cases(ROOT)
+    # The real output again, with one contradiction each. No case has an attempt, and that
+    # is not one of them; except for the lost case the totals stay 130 in 18.
+    original = listings[0].stdout
+
+    def specs(node: dict[str, Any]) -> list[dict[str, Any]]:
+        return node.get("specs", []) + [spec for child in node.get("suites", []) for spec in specs(child)]
+
+    def lose_a_case(listing: dict[str, Any]) -> None:
+        next(suite for suite in listing["suites"] if len(suite["specs"]) > 1)["specs"].pop()
+        listing["stats"]["skipped"] -= 1
+
+    for change, expected in (
+        (lambda listing: None, None),
+        (lambda listing: specs(listing)[0]["tests"][0].update(projectId="firefox"), "is not declared for project"),
+        (lambda listing: specs(listing)[0]["tests"][0].update(projectName="firefox"), "is not the recorded project"),
+        (lambda listing: listing["config"]["projects"][0].update(id="firefox"), "does not belong to project"),
+        (lambda listing: listing["config"].update(projects=[]), "is not in config.projects"),
+        (lambda listing: listing["errors"].append({"message": "no tests found"}), "top-level error"),
+        (lambda listing: listing["stats"].update(skipped=129), "contradicts parsed count 130"),
+        (lambda listing: specs(listing)[0].update(ok=False), "contradicts test statuses"),
+        (lambda listing: specs(listing)[0]["tests"][0].pop("results"), "test results is missing"),
+        (lose_a_case, "gave 129 tests in 18 files, expected 130 in 18"),
+    ):
+        listing = json.loads(original)
+        change(listing)
+        changed = subprocess.CompletedProcess([], 0, stdout=json.dumps(listing).encode())
+        monkeypatch.setattr(subprocess, "run", lambda *args, changed=changed, **kwargs: changed)
+        if expected is None:
+            assert list_product_playwright_cases(ROOT) == listed
+            continue
+        with pytest.raises(ValueError, match=re.escape(expected)):
+            list_product_playwright_cases(ROOT)
 
 
 def test_write_whole_concurrent_writers_and_single_read_generation(
@@ -4969,6 +5018,7 @@ def test_write_whole_concurrent_writers_and_single_read_generation(
     pub_dir.mkdir()
     target = pub_dir / "receipt.json"
     corrupt: list[str] = []
+    written: list[int] = []
     stop = threading.Event()
 
     def reader() -> None:
@@ -4982,7 +5032,11 @@ def test_write_whole_concurrent_writers_and_single_read_generation(
 
     def writer(wid: int) -> None:
         for index in range(30):
-            generator._write_whole(target, {"writer": wid, "index": index, "pad": "x" * 2048})
+            try:
+                generator._write_whole(target, {"writer": wid, "index": index, "pad": "x" * 2048})
+                written.append(wid)
+            except FileExistsError:
+                continue
 
     thread = threading.Thread(target=reader)
     thread.start()
@@ -4994,6 +5048,8 @@ def test_write_whole_concurrent_writers_and_single_read_generation(
         stop.set()
         thread.join()
     assert corrupt == []
+    # The first one created the file; none of the other 119 replaced it.
+    assert written == [json.loads(target.read_text(encoding="utf-8"))["writer"]]
     assert [path.name for path in pub_dir.iterdir()] == ["receipt.json"]
 
     # Swapping the raw file after the single read cannot mismatch digest and parsed content.

@@ -3640,10 +3640,10 @@ def run_uat(
     """Evaluate the sealed Playwright artifact of the role-based operator UAT.
 
     ``report_path`` is the artifact written by ``record_playwright_results.py``
-    (``run_product_e2e.sh`` does this). A product run also needs the pytest
-    artifact and the receipt its runner wrote last, in the same directory. A bare
-    reporter JSON is still parsed for diagnostics but never passes: it carries no
-    process exit or source identity.
+    (``run_product_e2e.sh`` does this). The pytest artifact and the receipt that its
+    runner wrote last must be in the same directory. A bare reporter JSON and a
+    standalone run of the nine-case spec are still read for diagnostics but never
+    pass: nothing states how the run around them ended.
     """
 
     started = _now()
@@ -3744,7 +3744,7 @@ def _evaluate_uat_artifact(
     )
     suite_info = _inspect_uat_suites(payload, root_dir)
     errors.extend([*config_errors, *suite_info["errors"]])
-    if sealed and mode != UAT_MODE_STANDALONE:
+    if sealed:
         evidence["runner_receipt"], receipt_errors = _read_runner_receipt(
             report_path, artifact, file_sha256
         )
@@ -3818,14 +3818,13 @@ def validate_uat_drill_result(uat_result: Any) -> tuple[bool, list[str]]:
     if uat_result.get("passed") is not True:
         reported = uat_result.get("validation_errors") or uat_result.get("error")
         return False, [f"uat result did not pass: {reported}"]
-    mode = uat_result.get("mode")
-    if not isinstance(mode, str) or mode not in (UAT_MODE_PRODUCT, UAT_MODE_STANDALONE):
-        return False, [f"mode is not recognised: {mode!r}"]
+    mode = UAT_MODE_PRODUCT  # the only one whose runner records how it ended
     spec, required = _load_expected_uat_cases(mode=mode)
 
     errors: list[str] = []
     expected_fields: dict[str, Any] = {
         "drill": "uat",
+        "mode": mode,
         "parser": UAT_PARSER_OWNER,
         "spec": spec,
         "error": None,
@@ -3861,8 +3860,7 @@ def validate_uat_drill_result(uat_result: Any) -> tuple[bool, list[str]]:
     if command[:3] != ["npx", "playwright", "test"] or _inspect_uat_selection(command[3:]) != (mode, []):
         errors.append(f"evidence.command is not the {mode} UAT command: {evidence.get('command')!r}")
     errors.extend(f"evidence {error}" for error in _uat_native_errors(evidence))
-    if mode == UAT_MODE_PRODUCT:
-        errors.extend(f"evidence {error}" for error in _uat_completion_errors(evidence))
+    errors.extend(f"evidence {error}" for error in _uat_completion_errors(evidence))
     windows, window_errors = _uat_windows(
         evidence.get("started_at"), evidence.get("ended_at"), uat_result.get("stats")
     )
@@ -3879,8 +3877,7 @@ def validate_uat_drill_result(uat_result: Any) -> tuple[bool, list[str]]:
         if len(ids) != len(required) or any(case not in ids for case in required):
             errors.append("case_results does not hold each required case exactly once")
 
-    total = EXPECTED_PLAYWRIGHT_TEST_COUNT if mode == UAT_MODE_PRODUCT else len(required)
-    specs = len(CANONICAL_SPEC_INVENTORY) if mode == UAT_MODE_PRODUCT else 1
+    total, specs = EXPECTED_PLAYWRIGHT_TEST_COUNT, len(CANONICAL_SPEC_INVENTORY)
     zeros = dict.fromkeys(UAT_NON_PASSING_COUNT_KEYS, 0)
     expected_counts = {
         "reported_counts": {"total_specs": specs, "total_tests": total, "passed": total, **zeros},

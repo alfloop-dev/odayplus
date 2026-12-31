@@ -94,7 +94,9 @@ def collect_evidence(root: Path, output: Path, *, expect_complete: bool = False)
             if not item["reason"].startswith("malformed JSON:")
         )
         if not omitted:
-            errors.extend(validate_receipt_packet(root, allow_worktree_evidence=True))
+            errors.extend(
+                validate_receipt_packet(root, allow_worktree_evidence=True, require_completion=True)
+            )
     manifest = {
         "kind": "odayplus.ci-product-e2e-evidence",
         "collected_at": iso_now(),

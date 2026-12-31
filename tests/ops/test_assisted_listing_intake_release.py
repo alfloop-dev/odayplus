@@ -1421,11 +1421,12 @@ def test_uat_fails_closed_without_report(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("mode,target,total,specs", [("product", 8, 130, 18), ("standalone", 9, 9, 1)])
-def test_uat_accepts_each_exact_runner_mode(
+def test_uat_diagnoses_each_runner_mode_and_accepts_the_one_that_records_its_end(
     tmp_path: Path, mode: str, target: int, total: int, specs: int
 ) -> None:
+    accepted = mode == "product"
     result = _run_uat(tmp_path, _seal_uat(_uat_payload(mode)))
-    assert result["passed"] is True, result["validation_errors"]
+    assert result["passed"] is accepted, result["validation_errors"]
     assert result["mode"] == mode
     titles = _UAT_PRODUCT_TITLES + ([_UAT_STANDALONE_TITLE] if mode == "standalone" else [])
     for key in ("required_cases", "listed_required_cases", "executed_required_cases", "passed_required_cases"):
@@ -1438,7 +1439,7 @@ def test_uat_accepts_each_exact_runner_mode(
     reported = result["reported_counts"]
     assert (reported["total_specs"], reported["total_tests"], reported["passed"]) == (specs, total, total)
     assert result["evidence"]["exit_code"] == 0
-    assert drills.validate_uat_drill_result(result) == (True, [])
+    assert drills.validate_uat_drill_result(result)[0] is accepted
 
 
 @pytest.mark.parametrize("mode", ["product", "standalone"])
@@ -1832,18 +1833,44 @@ def test_uat_product_packet_must_hold_exactly_the_selected_cases(tmp_path: Path,
         assert f"packet holds unselected cases: {unexpected}" in result["error"]
 
 
+@pytest.mark.parametrize("listing,reason", [
+    ("none", "Playwright --list failed (CalledProcessError)"),  # the tested checkout has no Playwright
+    ("other_project", "Playwright --list is contradictory (130 errors): "),
+    ("other_stats", "Playwright --list is contradictory (1 errors): Playwright stats.skipped=129 contradicts parsed count 130"),
+    ("real", None),
+])
 def test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_nothing(
-    uat_artifact: dict, tmp_path: Path, monkeypatch, capsys
+    uat_artifact: dict, tmp_path: Path, monkeypatch, capsys, listing: str, reason: str | None
 ) -> None:
     monkeypatch.setattr(drills, "list_product_playwright_cases", list_product_playwright_cases)
     report = _packet(tmp_path / "report.json", uat_artifact)
-    assert _cli("uat", tmp_path / "out", "--uat-report", str(report)) == 1  # its checkout has no Playwright
+    real = subprocess.run
+
+    def run(command, **kwargs):
+        """Playwright's own output for this repository: 130 cases in 18 files, whatever is changed."""
+        if listing == "none" or command[0] != "npx":
+            return real(command, **kwargs)
+        done = real(command, **{**kwargs, "cwd": REPO_ROOT})
+        output = json.loads(done.stdout)
+        if listing == "other_project":
+            output["config"]["projects"][0].update(id="firefox", name="firefox")
+        elif listing == "other_stats":
+            output["stats"]["skipped"] = 129
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(output).encode())
+
+    monkeypatch.setattr(subprocess, "run", run)
+    code = _cli("uat", tmp_path / "out", "--uat-report", str(report))
     capsys.readouterr()
     result = json.loads((tmp_path / "out/uat.json").read_text(encoding="utf-8"))
+    if reason is None:
+        assert (code, result["validation_errors"], result["packet_selection_unknown"]) == (0, [], None)
+        assert result["case_counts"]["packet"] == dict.fromkeys(drills.UAT_CASE_COLUMNS, 130)
+        return
+    assert code == 1
+    assert result["packet_selection_unknown"].startswith(reason), result["packet_selection_unknown"]
     assert result["validation_errors"] == [
-        "the product case selection of this checkout is unknown: Playwright --list failed (CalledProcessError)"
+        f"the product case selection of this checkout is unknown: {result['packet_selection_unknown']}"
     ]
-    assert result["packet_selection_unknown"] == "Playwright --list failed (CalledProcessError)"
     assert result["case_counts"]["packet"] == {"expected": None, "listed": 130, "executed": 130, "passed": 130}
     assert result["missing_packet_cases"] is result["unexpected_packet_cases"] is None
     # The intake cases are written down in the gate itself, so they are still compared.
@@ -2012,14 +2039,14 @@ def test_run_cli_uat_checks_actual_execution_not_spec_ok(
     """Exercise the original CLI, including the two historical false greens."""
     from delivery_toolchain.release.assisted_listing_intake import run as release_run
 
-    payload = _uat_payload("standalone")
+    payload = _uat_payload()
     suite = _uat_suite(payload)
     if case == "all_skipped":
         # Playwright considers skipped specs ok, with zero unexpected tests.
         for spec in suite["specs"]:
             spec["tests"][0].update(status="skipped", expectedStatus="skipped")
             spec["tests"][0]["results"][0]["status"] = "skipped"
-        payload["stats"].update(expected=0, skipped=9)
+        payload["stats"].update(expected=122, skipped=8)
     elif case == "never_started":
         # Every row and the totals say passed; no attempt has a start or a worker.
         for spec in suite["specs"]:
@@ -2032,18 +2059,18 @@ def test_run_cli_uat_checks_actual_execution_not_spec_ok(
         spec["ok"] = False
         spec["tests"][0]["status"] = "unexpected"
         spec["tests"][0]["results"][0]["status"] = "failed"
-        payload["stats"].update(expected=8, unexpected=1)
+        payload["stats"].update(expected=129, unexpected=1)
     elif case == "zero_suites":
         payload["suites"] = []
         payload["stats"]["expected"] = 0
     elif case == "zero_specs":
         suite["specs"] = []
-        payload["stats"]["expected"] = 0
+        payload["stats"]["expected"] = 122
     elif case == "no_projects":
         suite["specs"][0]["tests"] = []
-        payload["stats"]["expected"] = 8
+        payload["stats"]["expected"] = 129
     elif case == "stats":
-        payload["stats"]["expected"] = 8
+        payload["stats"]["expected"] = 129
     report = _packet(tmp_path / "report.json", _seal_uat(payload))
     rc = release_run.main([
         "--phase", "uat", "--uat-report", str(report),
@@ -2054,14 +2081,14 @@ def test_run_cli_uat_checks_actual_execution_not_spec_ok(
     valid = case == "valid"
     assert rc == (0 if valid else 1)
     assert summary["phase_status"]["uat"] is saved["passed"] is valid
-    assert saved["denominator"] == 9
+    assert saved["denominator"] == 8
     assert bool(saved["validation_errors"]) is not valid
     assert saved["report"] == str(report)
     if case in ("all_skipped", "never_started"):
-        assert len(saved["listed_required_cases"]) == 9
+        assert len(saved["listed_required_cases"]) == 8
         assert saved["executed_required_cases"] == saved["passed_required_cases"] == []
     elif case == "wrong_file":
-        assert saved["missing_cases"] == _uat_ids([*_UAT_PRODUCT_TITLES, _UAT_STANDALONE_TITLE])
+        assert saved["missing_cases"] == _uat_ids(_UAT_PRODUCT_TITLES)
 
 
 @pytest.mark.parametrize("field", ["skipped", "unexpected", "flaky"])
@@ -2261,15 +2288,39 @@ def test_run_cli_all_refuses_a_packet_that_claims_staging_in_every_field(
         assert f"{field} environment is 'live_staging', expected 'isolated_stack'" in error, error
 
 
-def test_run_cli_all_names_a_standalone_run_as_less_than_the_product_packet(tmp_path: Path, capsys) -> None:
-    report = _packet(tmp_path / "report.json", _seal_uat(_uat_payload("standalone")))
-    assert _cli("all", tmp_path / "out", "--uat-report", str(report)) == 0
+@pytest.mark.parametrize("mode", ["product", "standalone"])
+@pytest.mark.parametrize("receipt", ["none", "without_completion"])
+def test_run_cli_refuses_every_mode_without_a_recorded_end_and_keeps_its_diagnosis(
+    tmp_path: Path, capsys, mode: str, receipt: str
+) -> None:
+    """The browser report is green in full; nothing says how the run around it ended."""
+    total, target = (130, 8) if mode == "product" else (9, 9)
+    report = _packet(tmp_path / "report.json", _seal_uat(_uat_payload(mode)), completion=None)
+    if receipt == "none":
+        report.with_name(Path(RECEIPT_PATH).name).unlink()
+    out_dir = tmp_path / "out"
+    reason = "product runner completion is unknown" if receipt == "none" else "the product runner did not finish"
+    for phase in ("uat", "all"):
+        assert _cli(phase, out_dir, "--uat-report", str(report)) == 1
+        saved = json.loads((out_dir / "uat.json").read_text(encoding="utf-8"))
+        assert saved["passed"] is False and saved["mode"] == mode
+        assert reason in saved["error"]
+        assert saved["case_counts"] == {
+            "packet": dict.fromkeys(drills.UAT_CASE_COLUMNS, total),
+            "intake_spec": dict.fromkeys(drills.UAT_CASE_COLUMNS, target),
+        }
+        assert saved["non_passing_cases"] == saved["missing_cases"] == saved["missing_packet_cases"] == []
+
+    # The cached receipt, as it is and as an earlier version of this gate would have left it.
+    kept = saved["evidence"].get("runner_receipt")
+    green = {**saved, "passed": True, "validation_errors": [], "error": None}
+    for cached, expected in ((saved, reason), (green, "runner_receipt is missing" if kept is None else reason)):
+        _write_json(out_dir / "uat.json", cached)
+        assert _cli("cutover", out_dir) == 1
+        cutover = json.loads((out_dir / "cutover.json").read_text(encoding="utf-8"))
+        assert cutover["drill_gates"]["uat"] is cutover["cutover_authorized"] is False
+        assert expected in str(cutover["uat_validation_errors"])
     capsys.readouterr()
-    cutover = json.loads((tmp_path / "out/cutover.json").read_text(encoding="utf-8"))
-    assert cutover["cutover_authorized"] is False
-    assert set(cutover["blocked_reasons"]) - set(cutover["missing_formal_conditions"]) == {
-        "uat evidence is a standalone run, not the full product packet"
-    }
 
 
 @pytest.mark.parametrize(
@@ -2618,6 +2669,18 @@ def product_checkout(tmp_path: Path, monkeypatch):
     )
     _write_json(kept / "native", {key: native[key] for key in native.keys() - {"native_exit_code", "environment"}})
     (kept / "pytest.py").write_text(_PYTEST_STAND_IN)
+    # The runner ends by becoming the rename, so only a program can stand in for it.
+    (kept / "bin").mkdir()
+    (kept / "bin/mv").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$*" == *PRODUCT_E2E_EXECUTION_RECEIPT* ]]; then\n'
+        '  [[ -z "${PUBLISH:-}" ]] || exit "$PUBLISH"\n'
+        '  touch "$STAND_IN_DIR/renaming"\n'
+        '  while [[ -e "$STAND_IN_DIR/hold-rename" ]]; do sleep 0.05; done\n'
+        "fi\n"
+        f'exec {shutil.which("mv")} "$@"\n'
+    )
+    (kept / "bin/mv").chmod(0o755)
 
     class Ready(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -2636,13 +2699,12 @@ def product_checkout(tmp_path: Path, monkeypatch):
             ["bash", "delivery_toolchain/e2e/run_product_e2e.sh"], cwd=root, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={
-                "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+                "PATH": os.pathsep.join((str(kept / "bin"), str(Path(sys.executable).parent), os.environ["PATH"])),
                 "HOME": str(tmp_path), "TMPDIR": str(tmp_path), "PYTHONPATH": str(kept), "STAND_IN_DIR": str(kept),
                 "BASH_FUNC_docker%%": '() { case " $* " in *" down "*) [[ ! -e "$STAND_IN_DIR/python-stage" ]] || return "${DOWN:-0}";; esac; }',
                 "BASH_FUNC_npx%%": "() { echo 'Version 1.61.1'; }",
                 # The writer does its work and then ends the way ``WRITER`` says.
                 "BASH_FUNC_uv%%": '() { shift 3; python3 "$@" || return; if [[ "$1" == - ]]; then return "${WRITER:-0}"; fi; }',
-                "BASH_FUNC_mv%%": '() { if [[ "$*" == *PRODUCT_E2E_EXECUTION_RECEIPT* && -n "${PUBLISH:-}" ]]; then return "$PUBLISH"; fi; command mv "$@"; }',
                 "INTAKE_TEST_DATABASE_URL": "postgresql://unused.invalid/none",
                 **dict.fromkeys(("ODP_E2E_WEB_PORT", "ODP_E2E_API_PORT", "ODP_SCORE_BROWSER_API_PORT",
                     "ODP_SCORE_BROWSER_WEB_PORT"), port),
@@ -2692,7 +2754,10 @@ def test_run_cli_uat_accepts_only_what_the_runner_itself_published(
     assert process.returncode == code, stdout + stderr
     report, receipt = root / RAW_PLAYWRIGHT_PATH, root / RECEIPT_PATH
     assert receipt.exists() is (code == 0)
-    assert not list(receipt.parent.glob(".*")) and not list((root / ".odp_data").glob("product-e2e-packet.*"))
+    # Only the source of a failed rename stays, under a hidden name that no reader looks for.
+    left = list(receipt.parent.glob(".*"))
+    assert len(left) == int("PUBLISH" in fault)
+    assert not list((root / ".odp_data").glob("product-e2e-packet.*"))
     rc, uat, cutover = _judge(report, tmp_path / "out", capsys)
     assert rc == (0 if code == 0 else 1), uat["validation_errors"]
     assert uat["passed"] is cutover["drill_gates"]["uat"] is (code == 0)
@@ -2706,6 +2771,8 @@ def test_run_cli_uat_accepts_only_what_the_runner_itself_published(
         assert "product runner completion is unknown" in uat["error"]
 
     # Neither file of this run can be sealed into a finished one afterwards.
+    for hidden in left:
+        hidden.unlink()  # as the next run does; until then this checkout is not clean
     private = tmp_path / "private"
     shutil.copytree(receipt.parent, private)
     output = private / receipt.name
@@ -2724,12 +2791,17 @@ def test_generator_cannot_touch_what_a_running_product_runner_will_publish(
     product_checkout, tmp_path: Path, capsys
 ) -> None:
     root, kept, start = product_checkout
-    (kept / "hold").touch()
+    for hold in ("hold", "hold-rename"):
+        (kept / hold).touch()
     process = start()
-    deadline = time.monotonic() + 60
-    while not (kept / "python-stage").exists():
-        assert process.poll() is None and time.monotonic() < deadline
-        time.sleep(0.05)
+
+    def wait_for(name: str) -> None:
+        deadline = time.monotonic() + 60
+        while not (kept / name).exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+
+    wait_for("python-stage")
     public = root / RECEIPT_PATH
     (tmp_path / "link").symlink_to(public.parent)
     (tmp_path / "alias.json").symlink_to(public)
@@ -2743,7 +2815,20 @@ def test_generator_cannot_touch_what_a_running_product_runner_will_publish(
     assert _regenerate(root).returncode == 2  # there is no default destination
     assert not public.exists()
     (kept / "hold").unlink()
+    # The receipt is complete and waits for its public name.
+    wait_for("renaming")
+    (staged,) = public.parent.glob(f".{public.name}.*")
+    ready = staged.read_bytes()
+    assert "runner_completion" in json.loads(ready)
+    (tmp_path / "staged.json").symlink_to(staged)
+    os.link(staged, tmp_path / "staged-hard.json")
+    for spelled in (str(staged), str(staged.relative_to(root)), str(tmp_path / "staged.json"), str(tmp_path / "staged-hard.json")):
+        refused = _regenerate(root, "--output", spelled)
+        assert refused.returncode == 2 and "already exists" in refused.stderr, spelled
+    assert staged.read_bytes() == ready and not public.exists()
+    (kept / "hold-rename").unlink()
     _, stderr = process.communicate(timeout=60)
+    assert public.read_bytes() == ready
     assert process.returncode == 0, stderr
     rc, uat, _ = _judge(root / RAW_PLAYWRIGHT_PATH, tmp_path / "out", capsys)
     assert rc == 0, uat["validation_errors"]

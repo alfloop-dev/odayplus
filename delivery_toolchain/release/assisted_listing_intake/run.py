@@ -278,10 +278,6 @@ def run_cutover_gate(
         blocked_reasons.append(f"shadow evidence invalid or incomplete: {shadow_errors}")
     if not uat_valid:
         blocked_reasons.append(f"uat evidence invalid or incomplete: {uat_errors}")
-    elif uat_result.get("mode") != "product":
-        blocked_reasons.append(
-            f"uat evidence is a {uat_result.get('mode')} run, not the full product packet"
-        )
     if failed_drills:
         blocked_reasons.append(f"failed drill phases: {failed_drills}")
 

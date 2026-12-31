@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Diagnose the two raw product E2E artifacts of this checkout.
 
-This command writes a receipt without ``runner_completion`` to a private file: it
+This command writes a receipt without ``runner_completion`` to a new private file: it
 says what the two files hold, not that a run ended well. ``run_product_e2e.sh``
 alone observes that, and publishes the completed receipt itself.
 """
@@ -39,20 +39,17 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
 
 
 def _write_whole(path: Path, value: dict[str, Any]) -> None:
-    """Publish a complete file atomically using a per-call temp file."""
+    """Create ``path`` with its whole content, or fail because it is already there."""
     path.parent.mkdir(parents=True, exist_ok=True)
     encoded = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(encoded)
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+        # A link, unlike a rename, never replaces what another process put there.
+        os.link(tmp_name, path)
+    finally:
+        os.unlink(tmp_name)
 
 
 def run_pytest_stage(run_id: str, output_path: Path) -> int:
@@ -179,18 +176,14 @@ def generate_receipt(
 
 def _is_public_receipt(output: Path) -> bool:
     """Whether ``output``, however it is spelled, is one of the three files a runner publishes."""
-    named = {output.resolve(), output.parent.resolve() / output.name}
-    for public in (ROOT / RAW_PLAYWRIGHT_PATH, ROOT / RAW_PYTEST_PATH, ROOT / RECEIPT_PATH):
-        if named & {public.resolve(), public.parent.resolve() / public.name}:
-            return True
-        if output.exists() and public.exists() and output.samefile(public):
-            return True
-    return False
+    return output.resolve() in {
+        (ROOT / public).resolve() for public in (RAW_PLAYWRIGHT_PATH, RAW_PYTEST_PATH, RECEIPT_PATH)
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True, help="private file to write")
+    parser.add_argument("--output", type=Path, required=True, help="private file to create")
     parser.add_argument(
         "--pytest-stage", action="store_true", help="run the Python stage for --run-id and stop"
     )
@@ -200,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--pytest-stage and --run-id belong together")
     if _is_public_receipt(args.output):
         parser.error("--output is a public receipt file: only run_product_e2e.sh publishes those")
+    if os.path.lexists(args.output):
+        parser.error("--output already exists: this command only creates a new file")
     if args.pytest_stage:
         return run_pytest_stage(args.run_id, args.output)
     receipt = generate_receipt(output_path=args.output)

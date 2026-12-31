@@ -14,6 +14,8 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     CANONICAL_SPEC_INVENTORY,
     E2E_SCENARIOS,
     EXPECTED_PLAYWRIGHT_TEST_COUNT,
+    PRODUCT_ENVIRONMENT,
+    PRODUCT_RUNNER_STAGES,
     PYTEST_NODE_IDS,
     RAW_PLAYWRIGHT_PATH,
     RAW_PYTEST_PATH,
@@ -32,6 +34,7 @@ from delivery_toolchain.e2e.record_playwright_results import (
 from delivery_toolchain.e2e.record_playwright_results import (
     main as record_playwright_main,
 )
+from tests.e2e.test_acceptance_coverage import _valid_native_verification
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
@@ -158,8 +161,8 @@ def test_complete_collection_still_requires_canonical_packet_validation(tmp_path
         target.write_bytes((ROOT / relative).read_bytes())
     monkeypatch.setattr(collector, "source_identity", lambda _: source)
 
-    def refused(root, *, allow_worktree_evidence):
-        assert root == tmp_path and allow_worktree_evidence
+    def refused(root, *, allow_worktree_evidence, require_completion):
+        assert root == tmp_path and allow_worktree_evidence and require_completion
         return ["canonical generation proof refused"]
 
     monkeypatch.setattr(collector, "validate_receipt_packet", refused)
@@ -419,11 +422,58 @@ def _init_same_source_packet_repo(base: Path) -> tuple[Path, dict[str, str]]:
     return repo, source
 
 
+def _complete_the_packet(repo: Path, **changes) -> None:
+    """Seal the packet again the way the last step of ``run_product_e2e.sh`` does."""
+    playwright, python = (json.loads((repo / path).read_text()) for path in (RAW_PLAYWRIGHT_PATH, RAW_PYTEST_PATH))
+    playwright["native_verification"] = _valid_native_verification(run_id="run-1", source=playwright["source"])
+    python.update(run_id="run-1", environment=PRODUCT_ENVIRONMENT)
+    python["run"].update(started_at="2026-10-11T00:00:02Z", ended_at="2026-10-11T00:00:03Z")
+    for path, artifact in ((RAW_PLAYWRIGHT_PATH, playwright), (RAW_PYTEST_PATH, python)):
+        (repo / path).write_text(json.dumps(seal_normalized(artifact, "normalized_artifact_sha256")))
+    (repo / RECEIPT_PATH).unlink()
+    generate_receipt(repo, runner_completion={
+        "run_id": "run-1", "started_at": "2026-10-10T23:59:59Z", "environment": PRODUCT_ENVIRONMENT,
+        "stage_exit_codes": dict.fromkeys(PRODUCT_RUNNER_STAGES, 0), "runner_exit_code": 0, "cleanup_exit_code": 0,
+        **changes,
+    })
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_a_successful_collection_needs_the_receipt_of_a_finished_run(
+    tmp_path: Path, monkeypatch, capsys, completed: bool
+) -> None:
+    """A diagnosis put in place of the receipt is green in every other respect."""
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    if completed:
+        _complete_the_packet(repo)
+    assert ("runner_completion" in json.loads((repo / RECEIPT_PATH).read_text())) is completed
+    assert validate_receipt_packet(repo, allow_worktree_evidence=True) == []  # how history is read
+    monkeypatch.setattr(collector, "ROOT", repo)
+    for arguments, code in (([], 0), (["--expect-complete"], int(not completed))):
+        output = tmp_path / f"archive{len(arguments)}"
+        monkeypatch.setattr(collector.sys, "argv", ["collect", "--output", str(output), *arguments])
+        assert collector.main() == code
+        manifest = json.loads((output / "collection.json").read_text())
+        assert len(manifest["files"]) == 3 and manifest["omitted"] == []
+        assert manifest["validation_errors"] == ([] if code == 0 else [
+            "receipt runner_completion is missing or malformed: the product runner did not finish"])
+    capsys.readouterr()
+
+
+def test_a_successful_collection_refuses_an_invalid_completion(tmp_path: Path) -> None:
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    _complete_the_packet(repo, cleanup_exit_code=9)
+    manifest = collector.collect_evidence(repo, tmp_path / "archive", expect_complete=True)
+    assert any("cleanup_exit_code is 9, expected 0" in error for error in manifest["validation_errors"])
+
+
 @pytest.mark.parametrize("expect_complete", [False, True])
 def test_collector_normal_same_source_packet_writes_manifest(
     tmp_path: Path, monkeypatch, expect_complete: bool
 ) -> None:
     repo, _source = _init_same_source_packet_repo(tmp_path)
+    if expect_complete:
+        _complete_the_packet(repo)
     output = tmp_path / "archive"
     manifest = collector.collect_evidence(repo, output, expect_complete=expect_complete)
     assert (output / "collection.json").is_file()
@@ -582,6 +632,7 @@ def test_review_matrix_resealed_json_types_rejected_everywhere(tmp_path: Path, m
         seal_normalized(raw, "normalized_artifact_sha256")
         path.write_text(json.dumps(raw))
         raw_errors = validate_raw_artifact(raw, "playwright", require_success=False)
+        (repo / RECEIPT_PATH).unlink()
         generate_receipt(repo)
     else:
         raw_errors = None
