@@ -6391,7 +6391,8 @@ def checkpoint_dispatch_progress(
 def _publish_dispatch_progress(
     config: dict[str, Any], state: dict[str, Any], loop_pulses: list[HeartbeatPulse]
 ) -> None:
-    owner = state["supervisor"]
+    # A state that names no supervisor has no heartbeat to renew.
+    owner = state.get("supervisor") or {}
     if (heartbeat_lag_seconds(owner.get("last_heartbeat_at"), utc_now()) or 0) < 60:
         return
     path = config_path(config, "state_file")
