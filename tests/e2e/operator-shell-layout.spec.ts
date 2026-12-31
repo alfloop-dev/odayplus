@@ -1783,12 +1783,17 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     await expectGanttChartAxeClean(page, "gantt full axe 1440px");
     toggleFrames.push(...await switchGanttViewBothWays(page, 1440));
 
-    // 3. The same at 390px: a new document each time, first entry and re-entry.
-    // The route above also keeps Playwright's HTTP cache off, so each entry
-    // downloads the lazy panel chunk and its stylesheet again.
-    await page.setViewportSize({ width: 390, height: 844 });
-    for (const entry of ["390px initial entry", "390px re-entry"]) {
-      if (entry === "390px re-entry") {
+    // 3. Re-entry at 1440px, then first entry and re-entry at 390px: a new
+    // document each time. The route above also keeps Playwright's HTTP cache
+    // off, so each entry downloads the lazy panel chunk and its stylesheet again.
+    for (const [width, height, visit] of [
+      [1440, 900, "re-entry"], [390, 844, "initial entry"], [390, 844, "re-entry"],
+    ] as const) {
+      const entry = `${width}px ${visit}`;
+      await page.setViewportSize({ width, height });
+      if (visit === "re-entry") {
+        await page.goto("/operator?ws=network&tab=composition");
+        await expect(page.getByTestId("heatzone-merge-split-panel")).toBeVisible({ timeout: 30_000 });
         // The lazy stylesheet can land after the buttons mount; transitions then
         // start from the browser's own button colours. Make that order certain:
         // release the stylesheet only once an unstyled frame has been recorded.
@@ -1807,17 +1812,16 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
       await expect(page.getByTestId("netplan-gantt-chart")).toBeVisible({ timeout: 30_000 });
       await expect(page.getByTestId("view-toggle-gantt"), `${entry}: stylesheet applied`)
         .toHaveCSS("background-color", activeToggleBackground, { timeout: 30_000 });
-      expect(await page.evaluate(() => document.documentElement.scrollWidth), entry).toBeLessThanOrEqual(390);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), entry).toBeLessThanOrEqual(width);
       await expectGanttChartAxeClean(page, `${entry}: axe`);
       // Read after axe, so a stylesheet that lands during the audit is seen too.
       toggleFrames.push(await expectGanttToggleFrames(page, "gantt", entry));
-      if (entry === "390px initial entry") {
-        toggleFrames.push(...await switchGanttViewBothWays(page, 390));
-        await page.goto("/operator?ws=network&tab=composition");
-        await expect(page.getByTestId("heatzone-merge-split-panel")).toBeVisible({ timeout: 30_000 });
+      if (visit === "initial entry") {
+        toggleFrames.push(...await switchGanttViewBothWays(page, width));
       } else {
         expect(toggleFrames.at(-1)!.frameRuns[0].gantt.background, `${entry}: mounted before its stylesheet`)
           .not.toBe(activeToggleBackground);
+        await page.unroute(stylesheetPattern);
       }
     }
 
