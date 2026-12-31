@@ -502,7 +502,7 @@ def main() -> int:
             f"TRAIN {model} {version}",
             release.main,
             ["train", "--model", model, "--version", version,
-             "--start", start, "--end", end],
+             "--start", start, "--end", end, "--data-origin", "simulated"],
         )
         if rc != 0:
             print("TRAIN stderr:", err[-3000:], flush=True)
