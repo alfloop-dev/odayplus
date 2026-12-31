@@ -139,7 +139,7 @@ class FakeQueryClient:
         exists: bool = True,
         registry_exists: bool = True,
         contract_trainable: bool = True,
-        contract_version: str = "forecast-training-view-v3",
+        contract_version: str = "forecast-training-view-v4",
         blocked_reason: str | None = None,
     ) -> None:
         self.columns = columns
@@ -408,7 +408,7 @@ def _raw_forecast_rows(count: int = 120) -> list[dict[str, Any]]:
         rows.append(
             {
                 "view_name": "forecast_training_view",
-                "view_version": "forecast-training-view-v3",
+                "view_version": "forecast-training-view-v4",
                 "entity_id": store_id,
                 "tenant_id": "tenant-1",
                 "feature_snapshot_time": observed,
@@ -559,8 +559,8 @@ def test_model_ready_sql_is_real_causal_and_activates_supported_outcomes() -> No
     assert "is_training_eligible" in lowered
     assert "tenant_id" in lowered
     assert "store_id" in lowered
-    assert "forecast-training-view-v3" in lowered
-    assert "forecast-training-view-v2" not in lowered
+    assert "forecast-training-view-v4" in lowered
+    assert "forecast-training-view-v3" not in lowered
     assert "authoritative_order_partitions" in lowered
     assert "proof.run_id = ingestion.run_id" in lowered
     assert "predecessor.window_start = successor.window_start" in lowered
@@ -682,7 +682,7 @@ def test_model_ready_view_installer_preflights_and_applies_one_sql_transaction()
     )
     result = installer.install()
     assert result["status"] == "installed"
-    assert result["forecast"]["view_version"] == "forecast-training-view-v3"
+    assert result["forecast"]["view_version"] == "forecast-training-view-v4"
     assert result["listing_property_avm"]["view_version"] == "listing-property-valuation-view-v2"
     assert result["optional_outcome_models_trainable"]["listing_property_avm"] is False
     assert result["sql_sha256"] == hashlib.sha256(MODEL_READY_SQL_PATH.read_bytes()).hexdigest()
@@ -731,6 +731,10 @@ def test_model_ready_view_preflight_requires_opening_and_geo_columns() -> None:
         ("data_plane.ingestion_runs", "resumed_from"),
         ("data_plane.ingestion_runs", "window_start"),
         ("data_plane.ingestion_runs", "window_end"),
+        ("data_plane.ingestion_runs", "source_checksum"),
+        ("data_plane.ingestion_runs", "raw_checksum"),
+        ("data_plane.ingestion_runs", "canonical_checksum"),
+        ("data_plane.canonical_lineage", "content_sha256"),
         ("data_plane.quarantined_records", "run_id"),
     ),
 )
@@ -773,7 +777,7 @@ def test_model_ready_view_install_rejects_non_active_geo_contract() -> None:
     (
         (
             "model_ready.forecast_training_view",
-            "forecast-training-view-v2",
+            "forecast-training-view-v3",
             "model_ready.forecast_training_view: version mismatch",
         ),
         (

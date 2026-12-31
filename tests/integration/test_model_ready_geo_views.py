@@ -363,6 +363,8 @@ def _install_minimal_authoritative_schema(connection) -> None:
             resumed_from TEXT,
             final_cursor TEXT,
             source_checksum TEXT,
+            raw_checksum TEXT,
+            canonical_checksum TEXT,
             window_start TIMESTAMPTZ,
             window_end TIMESTAMPTZ,
             started_at TIMESTAMPTZ NOT NULL,
@@ -375,6 +377,7 @@ def _install_minimal_authoritative_schema(connection) -> None:
             source_snapshot_id UUID NOT NULL,
             source_kind TEXT NOT NULL,
             source_id TEXT NOT NULL,
+            content_sha256 TEXT NOT NULL DEFAULT repeat('0', 64),
             run_id UUID NOT NULL,
             tenant_id UUID NOT NULL,
             canonical_table TEXT NOT NULL,
@@ -3417,7 +3420,7 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
                         daily_runs=healthy_daily_runs,
                     )
                 healthy_inventory = source.inventory(spec)
-                # Loadable, but the canonical view measures no confidence.
+                # Loadable, but these runs recorded no digests to measure.
                 assert healthy_inventory.loadable is True
                 assert healthy_inventory.ready is False
                 assert healthy_inventory.quality_measured_row_count == 0
