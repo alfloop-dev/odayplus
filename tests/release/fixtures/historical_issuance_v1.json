@@ -719,5 +719,104 @@
         }
       }
     }
+  },
+  "v186_dev_ddc0ceb1": {
+    "provenance": {
+      "ref": "ddc0ceb1a7cb76269ddd5bf1328a4d192f5cbfd8",
+      "method": "Executed the unmodified origin/dev integration writer through process_release_lease_issuance with the test harness request and only its nonce replaced; complete stored receipts, no field edited."
+    },
+    "missing_nonce": {
+      "schema_version": 1,
+      "state": "blocked",
+      "task_id": "ODP-RELEASE-DEPLOY-001",
+      "request_fingerprint": "sha256:b5c27ad97ab976ffa315229ea66c062d180b20ba6d4fdfce0ff619e122b6ea81",
+      "approval_id": "approval-20260904-001",
+      "approval_nonce_digest": null,
+      "candidate_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "manifest_digest": "sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca",
+      "target_environment": "dev",
+      "manifest_run_id": "33003734045",
+      "secret_reference": "projects/999999999999/secrets/test-release-lease-key",
+      "state_uri": "gs://unit-test-existing-bucket/release-leases",
+      "workflow": ".github/workflows/deploy-dev.yml",
+      "dispatch_ref": "dev",
+      "dispatch_ref_sha": null,
+      "updated_at": "2026-12-31T08:40:40+00:00",
+      "receipt": {
+        "schema_version": 1,
+        "verifier": ".orchestrator/release_lease.py",
+        "verified_at": "2026-12-31T08:40:40+00:00",
+        "admitted": false,
+        "lease_id": null,
+        "task_id": null,
+        "release_id": null,
+        "candidate_sha": null,
+        "manifest_digest": null,
+        "target_environment": null,
+        "allowed_action": null,
+        "issued_at": null,
+        "expires_at": null,
+        "request_fingerprint": null,
+        "approval_id": null,
+        "approval_nonce_digest": null,
+        "lineage_recovery": null,
+        "signature_key_id": null,
+        "nonce_digest": null,
+        "signature_digest": null,
+        "consumed_at": null,
+        "errors": [
+          "lease validation failed",
+          "release approval nonce is unavailable or already used"
+        ],
+        "event": "lease_issue_blocked",
+        "dispatch_ref": "dev"
+      }
+    },
+    "non_text_nonce": {
+      "schema_version": 1,
+      "state": "blocked",
+      "task_id": "ODP-RELEASE-DEPLOY-001",
+      "request_fingerprint": "sha256:b5c27ad97ab976ffa315229ea66c062d180b20ba6d4fdfce0ff619e122b6ea81",
+      "approval_id": "approval-20260904-001",
+      "approval_nonce_digest": null,
+      "candidate_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "manifest_digest": "sha256:208a26e481cab14a44cbee57a65d3f31fd280e9a420e8be961f83979f14004ca",
+      "target_environment": "dev",
+      "manifest_run_id": "33003734045",
+      "secret_reference": "projects/999999999999/secrets/test-release-lease-key",
+      "state_uri": "gs://unit-test-existing-bucket/release-leases",
+      "workflow": ".github/workflows/deploy-dev.yml",
+      "dispatch_ref": "dev",
+      "dispatch_ref_sha": null,
+      "updated_at": "2026-12-31T08:40:40+00:00",
+      "receipt": {
+        "schema_version": 1,
+        "verifier": ".orchestrator/release_lease.py",
+        "verified_at": "2026-12-31T08:40:40+00:00",
+        "admitted": false,
+        "lease_id": null,
+        "task_id": null,
+        "release_id": null,
+        "candidate_sha": null,
+        "manifest_digest": null,
+        "target_environment": null,
+        "allowed_action": null,
+        "issued_at": null,
+        "expires_at": null,
+        "request_fingerprint": null,
+        "approval_id": null,
+        "approval_nonce_digest": null,
+        "lineage_recovery": null,
+        "signature_key_id": null,
+        "nonce_digest": null,
+        "signature_digest": null,
+        "consumed_at": null,
+        "errors": [
+          "release approval nonce is unavailable or already used"
+        ],
+        "event": "lease_issue_blocked",
+        "dispatch_ref": "dev"
+      }
+    }
   }
 }

@@ -215,19 +215,19 @@ def _archived_dependency_state(archive_dir: Path, dependency_id: str) -> str | N
     """Read an archived snapshot and its canonical correction without coercing types."""
     normalized = normalize_task_id(dependency_id)
     path = archive_dir / archive_task_path(dependency_id).name
+    corr_path = archive_dir.parent / "corrections" / archive_correction_path(dependency_id).name
     try:
-        archived = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        # Any I/O failure, exists() included, leaves the outcome unknown; it
+        # must neither read as "no correction" nor escape without a receipt.
+        snap_bytes = path.read_bytes()
+        archived = json.loads(snap_bytes.decode("utf-8"))
+        corrected = corr_path.exists()
+        corr_payload = json.loads(corr_path.read_bytes().decode("utf-8")) if corrected else None
+    except (OSError, ValueError):
         return None
     if not isinstance(archived, dict):
         return None
-    corr_path = archive_dir.parent / "corrections" / archive_correction_path(dependency_id).name
-    if corr_path.exists():
-        try:
-            snap_bytes = path.read_bytes()
-            corr_payload = json.loads(corr_path.read_bytes().decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return None
+    if corrected:
         if validate_archive_correction_record(corr_payload, normalized, snap_bytes):
             return None
         return "blocked"

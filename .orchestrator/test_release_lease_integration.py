@@ -1282,7 +1282,7 @@ def test_two_release_requests_preserve_history_and_nonce_audit(
     assert second_live.get(bridge.ISSUANCE_FIELD, {}).get("state") == "dispatched"
 
     # Nonce reuse of the old nonce must be rejected
-    reuse_errors, nonce_rejected = bridge._nonce_reuse_errors(
+    spent, unknown = bridge._nonce_reuse_errors(
         snapshot,
         "ODP-RELEASE-DEPLOY-003",
         "different-fingerprint",
@@ -1290,8 +1290,8 @@ def test_two_release_requests_preserve_history_and_nonce_audit(
         archive_dir=harness["root"] / "ai-task-archive/tasks",
         config=harness["config"],
     )
-    assert reuse_errors == ["release_lease_request nonce was already used by a different issuance"]
-    assert nonce_rejected is True
+    assert spent == ["release_lease_request nonce was already used by a different issuance"]
+    assert unknown == []
 
 
 @pytest.mark.parametrize("callback_kind", ["legacy", "current"])
@@ -1723,7 +1723,7 @@ def test_issuing_with_consumed_or_revoked_gcs_lease_terminates_blocked_without_l
 
 
 def test_issuing_recovery_with_invalid_signature_blocks_and_does_not_dispatch(harness: dict) -> None:
-    """When durable lease in GCS has an invalid signature, verify_lease catches it, revokes lease, and blocks."""
+    """An unverifiable signature blocks, and the unconfirmed lease is kept, not revoked."""
     lease = build_lease(
         task_id=TASK_ID,
         release_id=str(harness["manifest"]["release_id"]),
@@ -1762,6 +1762,7 @@ def test_issuing_recovery_with_invalid_signature_blocks_and_does_not_dispatch(ha
         loader=lambda _: pytest.fail("invalid signature recovery must NOT load signing key"),
     )
     assert dispatches == []
+    assert harness["store"].get(lease["lease_id"])["state"] == "issued"
 
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
@@ -3492,11 +3493,11 @@ def test_default_entry_fresh_current_lease_conflict(
     assert result["state"] == "blocked"
     assert result["receipt"]["errors"] == expected
     assert "lease validation failed" not in result["receipt"]["errors"]
-    if condition != "unencodable_field":
-        # Missing material leaves a possibly valid lease unknown, so it is kept.
-        assert harness["store"].get(lease["lease_id"])["state"] == (
-            "issued" if condition == "missing_key" else "revoked"
-        )
+    # Missing material or an unverifiable signature leaves the lease unknown, so
+    # it is kept. A verified original with only a known failure is still revoked.
+    assert harness["store"].get(lease["lease_id"])["state"] == (
+        "issued" if condition in ("missing_key", "unencodable_field") or "signature" in condition else "revoked"
+    )
     assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
     public_output = json.dumps(result) + harness["activity_path"].read_text()
     assert "test-only-" not in public_output
@@ -5027,9 +5028,11 @@ def test_default_entry_uncomparable_request_expiry_is_refused(
     )
 
 
-@pytest.mark.parametrize("message", sorted(bridge._RECONCILIATION_DIAGNOSTICS))
-def test_sanitize_reconciliation_categories_are_exact_and_payload_free(message: str) -> None:
+@pytest.mark.parametrize("message", sorted(bridge._FIXED_DIAGNOSTICS))
+def test_sanitize_categories_are_stable_exact_and_payload_free(message: str) -> None:
     assert bridge._sanitize_errors([message]) == [message]
+    if message not in bridge._RECONCILIATION_DIAGNOSTICS:
+        return
     extended = bridge._sanitize_errors([message + " test-only-provider-payload"])
     assert extended != [message]
     assert "test-only-provider-payload" not in json.dumps(extended)
@@ -5074,6 +5077,7 @@ def test_sanitize_errors_state_store_sentinel_mapping() -> None:
         result = bridge._sanitize_errors([raw])
         assert len(result) == 1, f"Expected 1 result for {raw!r}, got {result}"
         assert result[0] == expected_sentinel, f"For {raw!r}: expected {expected_sentinel!r}, got {result[0]!r}"
+        assert bridge._sanitize_errors(result) == result
         assert "2099-01-01T00:00:00+00:00" not in result[0]
     assert bridge._sanitize_errors([
         "lease.issued_at must be an RFC3339 timestamp with a timezone",
@@ -5999,10 +6003,24 @@ def test_v63_original_reservation_preserves_competing_writer(
             return harness["commit"](config, status)
 
     default_entry["run"](commit=commit)
-    assert competing and _read_status(harness) == competing[0]
+    settled_own = path == "fresh" and during == "reconciliation" and change in ("history", "request")
+    after = _read_status(harness)
+    if settled_own:
+        # Our reservation is untouched and nothing was signed for it. Settle it
+        # without losing the original, the newer request or the newer history.
+        own = after["tasks"][1][bridge.ISSUANCE_FIELD]
+        assert own["state"] == "blocked" and own["receipt"]["issuance_not_attempted"] is True
+        assert own["receipt"]["errors"] == [bridge._AUTHORIZATION_CHANGED]
+        assert [row["lease_id"] for row in own["receipt"]["owned_lease_receipts"]] == [before[0]["lease_id"]]
+        after["tasks"][1][bridge.ISSUANCE_FIELD] = competing[0]["tasks"][1][bridge.ISSUANCE_FIELD]
+        after.pop(supervisor.STATUS_WRITE_REVISION_FIELD, None)
+        competing[0].pop(supervisor.STATUS_WRITE_REVISION_FIELD, None)
+    assert competing and after == competing[0]
     assert default_entry["calls"] == []
     assert store.list_records() == before
-    if change != "request":
+    if settled_own:
+        assert not default_entry["run"]()
+    elif change != "request":
         # An uncertain competing issuing record can be refused next round,
         # never silently adopted for a dispatch.
         default_entry["run"](commit=commit)

@@ -969,3 +969,15 @@ def test_malformed_superseded_leases_refuses_issuance(keys, case) -> None:
     with pytest.raises(LeaseIssuanceError) as excinfo:
         make_lease(private_key, target_environment="production", lineage_recovery=binding)
     assert any(fragment in error for error in excinfo.value.errors), excinfo.value.errors
+
+
+def test_unreadable_state_directory_is_not_an_empty_history(tmp_path, monkeypatch) -> None:
+    store = LeaseStateStore(tmp_path)
+
+    def denied(path=".", *args):
+        raise PermissionError(13, "test-only-denied")
+
+    monkeypatch.setattr("os.scandir", denied)
+    monkeypatch.setattr("os.listdir", denied)
+    with pytest.raises(LeaseStateError, match="incomplete lease history"):
+        store.list_records()

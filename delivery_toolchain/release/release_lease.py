@@ -636,7 +636,8 @@ class LeaseStateStore:
             return self._remote.list_records()
         records: list[dict[str, Any]] = []
         try:
-            for path in sorted(self._dir.glob("*.json")):
+            # Path.glob() reports an unreadable directory as an empty one.
+            for path in sorted(p for p in self._dir.iterdir() if p.name.endswith(".json")):
                 lease_id = path.stem
                 if not LEASE_ID_PATTERN.fullmatch(lease_id):
                     continue
