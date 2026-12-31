@@ -80,6 +80,7 @@ from common import (
     provider_launcher_missing_cli,
     PROVIDER_LAUNCHER_MISSING_PATTERN,
     BLANK_JSONL_LINE,
+    exact_utc_timestamp,
     parse_jsonl_line,
     read_jsonl_lines,
     relpath,
@@ -3751,6 +3752,11 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
         ]
         if related_active:
             continue
+        if wake_up_is_held(config, event) and _watcher_wake_up_is_wanted(config, event, task_map):
+            _reset_queue_record_for_redispatch(record, reason="started queue record waits until its target is proven")
+            counts["started_queue_records_requeued"] += 1
+            changed = True
+            continue
         skip_message = stale_dispatch_skip_message(config, event, task_map)
         if skip_message:
             record["status"] = "completed"
@@ -4037,7 +4043,7 @@ def _recoverable_mismatched_management_waiting_for(
         return None
     if open_blocker.get("retargeted_at"):
         return None
-    blocker_created_at = _parse_utc_datetime(open_blocker.get("created_at"))
+    blocker_created_at = exact_utc_timestamp(open_blocker.get("created_at"))
     blocker_message = str(open_blocker.get("message") or "").strip()
     if blocker_created_at is None or not blocker_message:
         return None
@@ -4110,7 +4116,7 @@ def _recoverable_mismatched_management_waiting_for(
         idx
         for idx, entry in enumerate(task_entries)
         if entry.get("type") == "blocker"
-        and _parse_utc_datetime(entry.get("ts")) == blocker_created_at
+        and exact_utc_timestamp(entry.get("ts")) == blocker_created_at
         and str(entry.get("agent") or "").strip() == owner
         and str(entry.get("message") or "").strip() == expected_blocker_message
     ]
@@ -4122,7 +4128,7 @@ def _recoverable_mismatched_management_waiting_for(
     for idx, entry in enumerate(task_entries):
         if entry.get("type") != "task_assignment_integrity_repaired":
             continue
-        entry_ts = _parse_utc_datetime(entry.get("ts"))
+        entry_ts = exact_utc_timestamp(entry.get("ts"))
         if idx > blocker_idx or (entry_ts is not None and entry_ts >= blocker_created_at and idx >= blocker_idx):
             repair_matches.append(idx)
         elif entry_ts is not None and entry_ts > blocker_created_at:
@@ -4131,7 +4137,7 @@ def _recoverable_mismatched_management_waiting_for(
         return None
     repair_idx = repair_matches[0]
     repair_event = task_entries[repair_idx]
-    repair_ts = _parse_utc_datetime(repair_event.get("ts"))
+    repair_ts = exact_utc_timestamp(repair_event.get("ts"))
     if repair_ts is None or repair_ts < blocker_created_at:
         return None
     if str(repair_event.get("agent") or "").strip() != "Orchestrator":
@@ -4153,7 +4159,7 @@ def _recoverable_mismatched_management_waiting_for(
     for idx, entry in enumerate(task_entries):
         if idx in {blocker_idx, repair_idx}:
             continue
-        entry_ts = _parse_utc_datetime(entry.get("ts"))
+        entry_ts = exact_utc_timestamp(entry.get("ts"))
         if idx <= blocker_idx and (entry_ts is None or entry_ts <= blocker_created_at):
             continue
         if entry_ts is None or entry_ts < blocker_created_at:
@@ -5583,10 +5589,50 @@ def wake_up_is_held(config: dict[str, Any], event: dict[str, Any]) -> bool:
     return is_watcher_wake_up(event) and queued_target_block_reason(config, event) is not None
 
 
+def _wake_up_waits_for_its_target(
+    config: dict[str, Any], event: dict[str, Any], record: dict[str, Any], workers: list[dict[str, Any]]
+) -> bool:
+    """Whether a held wake-up is still to be delivered, whatever it was waiting for before.
+
+    Queued, waiting for a slot, for a model to cool down or for a failed launch to be
+    decided: none of them started anybody. One that did start and has no run left counts
+    for as long as it would be queued again.
+    """
+    active_statuses = active_worker_statuses(config)
+    if any(worker.get("status") in active_statuses for worker in workers) or not wake_up_is_held(config, event):
+        return False
+    status = str(record.get("status") or "queued").lower()
+    if status in {"started", "manual_pending", "stalled"}:
+        age_seconds = queue_event_age_seconds(event)
+        return not workers and (age_seconds is None or age_seconds <= orphaned_queue_event_grace_seconds(config))
+    return status in {"queued", "pending", "retry_backoff"}
+
+
 def _watcher_wake_up_is_wanted(
     config: dict[str, Any], event: dict[str, Any], task_map: dict[str, dict[str, Any]]
 ) -> bool:
     return stale_role_notification_reason(config, event, task_map, getattr(task_map, "pending_handoff_keys", frozenset())) is None
+
+
+# A process reads its configuration before it records its start, and says nowhere how long before.
+CONFIG_LOAD_ALLOWANCE = timedelta(minutes=5)
+
+
+def _overlay_is_unchanged_since(config_file: Path, started_at: datetime) -> bool:
+    """Whether a process that recorded its start then has loaded the `config.local.json` of now, or none if there is none.
+
+    A file that is not there cannot say since when. Its directory can: adding or removing
+    a name changes it. If anything else has changed it since, nothing is proven.
+    """
+    overlay = config_file.with_name("config.local.json")
+    try:
+        seen = [overlay.stat(), overlay.lstat()]
+    except FileNotFoundError:
+        if os.path.lexists(overlay):
+            return False
+        seen = [overlay.parent.stat()]
+    loaded_after = (started_at - CONFIG_LOAD_ALLOWANCE).timestamp()
+    return all(max(found.st_mtime, found.st_ctime) < loaded_after for found in seen)
 
 
 def adopt_watcher_wake_ups(config: dict[str, Any], state: dict[str, Any]) -> bool:
@@ -5603,12 +5649,8 @@ def adopt_watcher_wake_ups(config: dict[str, Any], state: dict[str, Any]) -> boo
     selected = os.environ.get(CONFIG_PATH_ENV_VAR)
     if since is None or not selected or not digest or previous.get("loaded_config_digest") != digest:
         return False
-    try:  # The digest does not cover the overlay.
-        overlay = Path(selected).with_name("config.local.json").stat()
-        if max(overlay.st_mtime, overlay.st_ctime) >= since.timestamp():
-            return False
-    except FileNotFoundError:
-        pass
+    if not _overlay_is_unchanged_since(Path(selected), since):  # The digest does not cover it.
+        return False
     try:
         events = load_event_queue(config)
     except KeyError:
@@ -5644,6 +5686,8 @@ def queue_event_is_orphaned(
     record: dict[str, Any],
     related_workers: list[dict[str, Any]],
 ) -> bool:
+    if _wake_up_waits_for_its_target(config, event, record, related_workers):
+        return True  # Whatever its age: no worker is to come for it. `prune_event_queue` keeps it.
     if related_workers:
         return False
     status = str(record.get("status") or "").lower()
@@ -5653,11 +5697,11 @@ def queue_event_is_orphaned(
         # A pre-launch wait intentionally has no worker. Keep it through the
         # reset tick so normal dispatch eligibility can decide its next step.
         return False
-    if status in {"", "queued", "pending"}:
-        if wake_up_is_held(config, event):
-            return True  # Whatever its age: no worker is to come for it. `prune_event_queue` keeps it.
-        if event.get("adopted_at") and is_watcher_wake_up(event):
-            return not _watcher_wake_up_is_wanted(config, event, task_index_from_status(config, load_status(config)))
+    if (
+        status in {"", "queued", "pending", "retry_backoff"} and is_watcher_wake_up(event)
+        and (event.get("adopted_at") or record.get("held_at"))
+    ):  # It has waited for its target, so its age says nothing.
+        return not _watcher_wake_up_is_wanted(config, event, task_index_from_status(config, load_status(config)))
     age_seconds = queue_event_age_seconds(event)
     if age_seconds is None or age_seconds <= orphaned_queue_event_grace_seconds(config):
         return False
@@ -5776,16 +5820,20 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
         holders = queue_event_holders(state, event_id)
         has_active_worker = any(worker.get("status") in active_statuses for worker in holders)
         if (
-            not related_workers and str(record.get("status") or "queued") in {"queued", "pending"}
-            and wake_up_is_held(config, event) and _watcher_wake_up_is_wanted(config, event, task_map)
+            _wake_up_waits_for_its_target(config, event, record, holders)
+            and _watcher_wake_up_is_wanted(config, event, task_map)
             and not any(
                 event.get("event_key") and other.get("event_key") == event["event_key"] and not wake_up_is_held(config, other)
                 for other in events)
         ):
             reason = f"Held until its target is proven: {queued_target_block_reason(config, event)}"
             record = queue_event_record(state, event_id)
-            if record.get("last_wait_reason") != reason:
-                record["last_wait_reason"] = reason
+            if record.get("status") in {"started", "manual_pending", "stalled"}:
+                _reset_queue_record_for_redispatch(record, reason="queue record had no worker holding it")
+                changed = True
+            if record.get("held_for") != reason:
+                record["held_for"] = reason
+                record.setdefault("held_at", utc_now())
                 write_activity_log(
                     config,
                     {

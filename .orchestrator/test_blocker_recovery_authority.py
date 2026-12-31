@@ -12,7 +12,7 @@ import os
 import sys
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -1864,6 +1864,28 @@ def test_supervisor_wait_recovery_still_refuses_a_damaged_log(board, damage):
     assert (path.read_bytes(), log_path.read_bytes()) == (board_bytes, log)
 
 
+@pytest.mark.parametrize("filed,logged,restored", [
+    ("2026-12-27T21:26:00Z", "2026-12-28T05:26:00+08:00", True), ("2026-12-27T21:26:00Z", "2026-12-27T21:26Z", False),
+    ("2026-12-27T21:26Z", "2026-12-27T21:26:00Z", False), ("2026-12-27T21:26Z", "2026-12-27T21:26Z", False),
+])
+def test_supervisor_wait_recovery_needs_the_same_instant_in_full(board, filed, logged, restored):
+    """The rule of the exact decision holds for the Supervisor that looks up the same record."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    seed_misrepaired_wait(config, status, path)
+    status["blockers"][0]["created_at"] = filed
+    save(path, status)
+    rows = [json.loads(line) for line in log_path.read_text().split("\n") if line]
+    for row in rows:
+        if row["type"] == "blocker":
+            row["ts"] = logged
+    log_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    board_bytes, log = path.read_bytes(), log_path.read_bytes()
+    assert bool(restore_wait(config, path)) is restored
+    if not restored:
+        assert (path.read_bytes(), log_path.read_bytes()) == (board_bytes, log)
+
+
 def test_supervisor_wait_recovery_needs_the_record_of_the_reassignment_on_the_card(board):
     """The logged repair says the same words, but the card names another reassignment."""
     config, status, path = board
@@ -2151,6 +2173,12 @@ def test_persist_task_reassignment_receipt_survives_same_text_race_and_failure(b
         ("2026-12-27T21:26:29Z", "2026-12-27T21:26:29.500000Z", True, True),
         ("2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:28Z", False, True),
         ("2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:30Z", False, False),
+        # A time to the minute or to the hour does not say that it was before a second within that.
+        ("2026-12-27T21:26:29Z", "2026-12-27T21:26Z", False, False),
+        ("2026-12-27T21:26:29Z", "2026-12-27T21:26Z", True, True),
+        ("2026-12-27T21:26:29Z", "2026-12-28T05:26+08:00", False, False),
+        ("2026-12-27T21:26:29Z", "2026-12-27T21Z", False, False),
+        ("2026-12-27T21:26:29Z", "2026-12-27T21:25Z", False, True),
     ],
 )
 def test_reviewer_only_reassignment_mixed_timestamp_precision_dispatch(board, blocked_at, event_at, log_before, allowed):
@@ -3810,6 +3838,8 @@ def test_a_watcher_wake_up_for_a_display_name_starts_that_agent_once(board, monk
             mock.patch.object(ai_status, "resolve_task_sha", return_value="a" * 40),
             mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
         ):
+            if change in REMAPPED:  # However long it takes, that is longer than a missing worker is waited for.
+                monkeypatch.setattr(supervisor, "queue_event_age_seconds", lambda _event: 3600.0)
             for worker in ("writer", "spare", "writer"):
                 supervisor.prune_event_queue(config, runtime)
                 supervisor.process_queue(config, runtime, {}, agent_ids_override=[worker])
@@ -3836,18 +3866,31 @@ def queued_by_the_earlier_release(event, agent, *, by_name):
             "provider": target if by_name else agent["provider"]}
 
 
+OWN = {"account_pool": "owner"}
 UPGRADE = {
-    None: {}, "another configuration": {"digest": "0" * 16}, "no digest stored": {"digest": None},
-    "queued before that process": {"started_at": "2026-12-31T00:00:00Z"}, "overlay changed since": {"overlay": True},
+    # What proves the target: nothing that says who it is has changed since the process that queued it had started.
+    None: {}, "an overlay as old as that process": {"overlay": OWN, "overlay_now": OWN},
+    # And what does not.
+    "another configuration": {"digest": "0" * 16}, "no digest stored": {"digest": None}, "queued before that process": {"queued": -1},
+    "overlay written since": {"overlay": OWN, "overlay_now": OWN, "changed": True},
+    "overlay removed": {"overlay": {"account_pool": "spare"}, "changed": True},
+    "overlay that chose the adapter removed": {"overlay": {"adapter": "claude"}, "changed": True},
+    "overlay added": {"overlay_now": {"account_pool": "spare"}, "changed": True},
+    "overlay chooses another pool": {"overlay": OWN, "overlay_now": {"account_pool": "spare"}, "changed": True},
+    "overlay chooses another adapter": {"overlay": OWN, "overlay_now": {"adapter": "claude"}, "changed": True},
     "pool changed": {"agents": {"writer": {"account_pool": "spare"}}}, "adapter changed": {"agents": {"writer": {"adapter": "claude"}}},
     "name moved": {"agents": REMAPPED["name moved to another agent"]},
 }
+PROVEN = (None, "an overlay as old as that process")
+WAITING = ("queued", "pending", "model cools down", "failed launch", "started and lost", "lost by its run")
 
 
-@pytest.mark.parametrize("by_name", [True, False])
-@pytest.mark.parametrize("kind", ["handoff", "review"])
-@pytest.mark.parametrize("upgrade", UPGRADE)
-def test_a_wake_up_of_the_earlier_watcher_is_delivered_once_or_kept(board, monkeypatch, upgrade, kind, by_name):
+@pytest.mark.parametrize("upgrade,kind,by_name,waiting", [
+    *[(upgrade, kind, by_name, "queued") for upgrade in UPGRADE for kind in ("handoff", "review") for by_name in (True, False)],
+    *[(upgrade, "handoff", False, waiting) for waiting in WAITING[1:]
+      for upgrade in (None, "another configuration", "overlay removed", "overlay chooses another adapter", "pool changed")],
+])
+def test_a_wake_up_of_the_earlier_watcher_is_delivered_once_or_kept(board, monkeypatch, upgrade, kind, by_name, waiting):
     """It is marked as seen, so it never comes again. It starts what it was queued for if that is proven, or it waits."""
     config, status, path = board
     config["schema"] = json.loads((THIS_DIR / "config.example.json").read_text())["schema"]
@@ -3864,8 +3907,24 @@ def test_a_wake_up_of_the_earlier_watcher_is_delivered_once_or_kept(board, monke
                    "message": "Please review", "created_at": "2026-12-27T21:00:00Z"}
         status["handoffs"] = [handoff] if kind == "handoff" else []
         save(path, status)
-        cfg_path = path.with_name("config.json")
-        cfg_path.write_text(json.dumps(config))
+        # The canonical configuration of this status root, so its overlay is loaded by the same rules as in the fleet.
+        cfg_path = path.parent / ".orchestrator" / "config.json"
+        overlay_path = cfg_path.with_name("config.local.json")
+        base = deepcopy(config)
+
+        def load(overlay):
+            cfg_path.write_text(json.dumps(base))
+            overlay_path.unlink(missing_ok=True)
+            if overlay is not None:
+                overlay_path.write_text(json.dumps({"agents": {agent_id: overlay}}))
+            loaded = common.load_config(cfg_path)
+            assert overlay is None or overlay.items() <= loaded["agents"][agent_id].items()
+            config.clear()
+            config.update(loaded)
+
+        for name in ("ORCH_CONFIG_PATH", "PANTHEON_CONFIG_PATH"):
+            monkeypatch.setenv(name, str(cfg_path))
+        load(change.get("overlay"))
         monkeypatch.setattr(supervisor, "_LOADED_PROVENANCE", None)
         monkeypatch.setattr(supervisor, "_TREE_PROVENANCE_CACHE", None)
         digest = hashlib.sha256(cfg_path.read_bytes()).hexdigest()[:16]
@@ -3873,19 +3932,35 @@ def test_a_wake_up_of_the_earlier_watcher_is_delivered_once_or_kept(board, monke
         watch_events.run_scan(config, state, replay=True)
         (whole,) = supervisor.load_event_queue(config)
         queued = queued_by_the_earlier_release(whole, config["agents"][agent_id], by_name=by_name)
-        queued["created_at"] = "2026-12-30T00:10:00Z"  # Longer ago than a missing worker is waited for.
-        queue = Path(config["paths"]["event_queue"])
-        queue.write_text(json.dumps(queued) + "\n")
+
+        def at(minutes):
+            return common.isoformat_utc(datetime.now(UTC).replace(microsecond=0) + timedelta(minutes=minutes))
+
+        # No clock of a file can be set back, so what is older than that process was written now, and it starts later.
+        started = 1 if change.get("changed") else 60
+        queued["created_at"] = at(started + change.get("queued", 1))
+        Path(config["paths"]["event_queue"]).write_text(json.dumps(queued) + "\n")
+        due = {"at": at(120)}
+        record = {
+            "queued": {"status": "queued"}, "pending": {"status": "pending", "last_wait_reason": "All worker slots are busy."},
+            "model cools down": {"status": "retry_backoff", "next_retry_at": due["at"], supervisor.model_rotation.DISPATCH_WAIT_KEY: {
+                "kind": "model_cooldown", "model": "some-model", "pool": "claude", "retry_at": due["at"]}},
+            "failed launch": {"status": "retry_backoff", "next_retry_at": at(-1), "attempt_count": 1, "error": "it failed"},
+            "started and lost": {"status": "started", "run_id": "run-gone", "lease_owner": "run-gone"},
+            "lost by its run": {"status": "queued", "requeued_at": at(0), "requeue_reason": "its run was fenced"},
+        }[waiting]
+        state["queue"]["events"][queued["event_id"]] = {"attempt_count": 0, **record}
+        gone = {"run-old": {
+            "run_id": "run-old", "queue_event_id": queued["event_id"], "status": "failed", "task_id": "AUTHORITY-001",
+            "agent_id": agent_id, "logical_agent_id": agent_id, "provider": "codex", "account_pool": "owner"}}
+        state["workers"] = gone if waiting == "lost by its run" else {}
         state["supervisor"].update(
-            pid=1, started_at=change.get("started_at", "2026-12-30T00:00:00Z"), loaded_code_sha="8" * 40,
-            loaded_config_digest=change.get("digest", digest))
+            pid=1, started_at=at(started), loaded_code_sha="8" * 40, loaded_config_digest=change.get("digest", digest))
         supervisor.save_runtime_state(config, state)
-        if change.get("overlay"):
-            path.with_name("config.local.json").write_text("{}")
-        if "agents" in change:  # The new process loads what the configuration says by now.
-            for changed, fields in change["agents"].items():
-                config["agents"][agent_id if changed == "writer" else changed].update(fields)
-            cfg_path.write_text(json.dumps(config))
+        for changed, fields in change.get("agents", {}).items():  # The new process loads what the files say by now.
+            base["agents"][agent_id if changed == "writer" else changed].update(fields)
+        if upgrade not in PROVEN and "digest" not in change and "queued" not in change:
+            load(change.get("overlay_now"))
         state = supervisor.bootstrap_supervisor_runtime_state(config)
 
         def loop():
@@ -3899,22 +3974,39 @@ def test_a_wake_up_of_the_earlier_watcher_is_delivered_once_or_kept(board, monke
             mock.patch.object(supervisor, "review_source_block_reason", return_value=None),
             mock.patch.object(ai_status, "resolve_task_sha", return_value="a" * 40),
             mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+            # Longer ago than a missing worker is waited for; the boot comes before that for one that was started.
+            mock.patch.object(supervisor, "queue_event_age_seconds", side_effect=lambda event: 3600.0 * (event["event_id"] == queued["event_id"])),
         ):
+            supervisor.reconcile_runtime_on_boot(config, state)
             for _ in range(3):
                 loop()
-            if upgrade is None:
+            kept = state["queue"]["events"].get(queued["event_id"], {})
+            if waiting == "model cools down":  # Nobody is started before it is due, and it is not forgotten either.
+                assert (adapter.requests, len(supervisor.load_event_queue(config))) == ([], 1)
+                assert (kept["status"], kept["next_retry_at"]) == ("retry_backoff", due["at"])
+                past = at(-1)
+                kept["next_retry_at"] = kept[supervisor.model_rotation.DISPATCH_WAIT_KEY]["retry_at"] = past
+                for _ in range(3):
+                    loop()
+            if upgrade in PROVEN and waiting == "failed launch":  # That is the Supervisor's to decide, and it is told so once.
+                assert (adapter.requests, supervisor.load_event_queue(config)) == ([], [])
+                assert len(list(supervisor.worker_failure_policy._assignment_failures(state, status["tasks"][0], agent_id, config))) == 1
+                assert json.loads(path.read_text())["handoffs"] == status["handoffs"]
+                return
+            if upgrade in PROVEN:
                 (request,) = adapter.requests
-                (run,) = state["workers"].values()
+                (run,) = [worker for run_id, worker in state["workers"].items() if run_id not in gone]
                 assert (request.agent_id, request.task_id, request.delivery_mode) == (agent_id, "AUTHORITY-001", "codex")
                 assert (run["logical_agent_id"], run["account_pool"]) == (agent_id, "owner")
                 assert request.metadata["handoff"] == (handoff if kind == "handoff" else None)
                 return
-            assert (adapter.requests, state["workers"]) == ([], {})
+            assert (adapter.requests, set(state["workers"]) - set(gone)) == ([], set())
             assert supervisor.load_event_queue(config) == [queued], "it is still there, as it was queued"
             assert supervisor.outstanding_delivery_indexes(config, state) == (set(), set(), set())
             assert supervisor.queued_quota_group_counts(config, state) == {}, "and is in nobody's way"
-            log = [json.loads(line) for line in common.read_jsonl_lines(activity_log_path(path))]
+            log = [json.loads(line) for line in common.read_jsonl_lines(activity_log_path(path)) if line]
             assert [row["queue_event_id"] for row in log if row["type"] == "wake_held"] == [queued["event_id"]]
+            assert not [row for row in log if row["type"] in {"wake_skipped", "queue_event_pruned"}]
             assert json.loads(path.read_text())["handoffs"] == status["handoffs"]
             if "agents" in change:
                 return

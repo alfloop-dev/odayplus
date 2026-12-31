@@ -1877,9 +1877,15 @@ def _may_share_legacy_blocker_source(task_id: str, row: dict[str, Any], blocker:
         known = [value for item in values if (value := normalize(item))]
         return bool(known) and normalize(expected) not in known
 
+    created, filed = orchestrator_common.exact_utc_timestamp(row.get("created_at")), _parse_utc_time_interval(row.get("created_at"))
+    if created is not None:
+        other_time = created != orchestrator_common.exact_utc_timestamp(blocker["created_at"])
+    else:  # What it leaves out could be what the blocker says.
+        wait = _parse_utc_time_interval(blocker["created_at"])
+        other_time = filed is not None and wait is not None and not filed.overlaps(wait)
     was_retargeted = any(field in row for field in _BLOCKER_RETARGET_MARKERS)
     return not (
-        distinct([row.get("created_at")], blocker["created_at"], _parse_utc_timestamp)
+        other_time
         or distinct([row.get("original_message" if was_retargeted else "message")], blocker["message"], _raw_legacy_blocker_message)
         or distinct([row.get("owner")], blocker["owner"], _legacy_actor_name)
         # retarget_blocker overwrites original_waiting_for on each hop, so
@@ -1932,7 +1938,6 @@ def _legacy_worker_role_error(
 
 _ASSIGNMENT_EVENT_ROLE_FIELDS = ("from_owner", "to_owner", "from_reviewer", "to_reviewer")
 _FILE_CLOCK_TOLERANCE = timedelta(seconds=1)  # The clock of the file system runs behind.
-_FRACTIONAL_SECONDS_RE = re.compile(r"\.(\d+)(?:Z|[+-]\d{2}:?\d{2})?$")
 _WAITING_FOR_ONLY_REPAIR_MSG_RE = re.compile(
     r"^Auto-reconciled task assignment integrity: waiting_for (?P<old>[^\s,]+) -> (?P<new>[^\s,.]+)\.$"
 )
@@ -1962,13 +1967,15 @@ def _parse_utc_time_interval(value: Any) -> _UtcTimeInterval | None:
     start = _parse_utc_timestamp(value)
     if start is None:
         return None
-    text = str(value).strip()
-    match = _FRACTIONAL_SECONDS_RE.search(text)
-    if not match:
-        return _UtcTimeInterval(start, start + timedelta(seconds=1))
-    digits = len(match.group(1))
-    step_us = 10 ** max(0, 6 - min(digits, 6))
-    return _UtcTimeInterval(start, start + timedelta(microseconds=step_us))
+    clock = orchestrator_common.CLOCK_TIME_RE.search(str(value).strip())
+    if clock is None:
+        return _UtcTimeInterval(start, start + timedelta(days=1))
+    minute, second, fraction, _zone = clock.groups()
+    if fraction:
+        step = timedelta(microseconds=10 ** max(0, 6 - len(fraction)))
+    else:
+        step = timedelta(seconds=1) if second else timedelta(minutes=1) if minute else timedelta(hours=1)
+    return _UtcTimeInterval(start, start + step)
 
 
 def _assignment_note_digest(note: str) -> str:
@@ -2081,7 +2088,7 @@ def _is_proven_waiting_for_only_repair(
         for item in issues
     ):
         return False
-    repair_ts = _parse_utc_timestamp(entry.get("ts"))
+    repair_ts = orchestrator_common.exact_utc_timestamp(entry.get("ts"))
     repair_iv = _parse_utc_time_interval(entry.get("ts"))
     if repair_ts is None or repair_iv is None or repair_iv.strictly_before(created_iv):
         return False
@@ -2091,7 +2098,7 @@ def _is_proven_waiting_for_only_repair(
         if positions[entry_idx].written_before(positions[idx])
         and item.get("type") == "task_assignment_waiting_for_restored"
         and item.get("task_id") == task_id
-        and _parse_utc_timestamp(item.get("repaired_event_ts")) == repair_ts
+        and orchestrator_common.exact_utc_timestamp(item.get("repaired_event_ts")) == repair_ts
     ]
     if not restorations:
         return False
@@ -2099,7 +2106,7 @@ def _is_proven_waiting_for_only_repair(
         canonical_agent_name(item.get("agent")) == "Orchestrator"
         and _legacy_actor_name(item.get("from_waiting_for")) == _legacy_actor_name(new_target)
         and _legacy_actor_name(item.get("to_waiting_for")) == "Orchestrator"
-        and _parse_utc_timestamp(item.get("blocker_created_at")) == created_at
+        and orchestrator_common.exact_utc_timestamp(item.get("blocker_created_at")) == created_at
         for item in restorations
     )
 
@@ -2410,7 +2417,7 @@ def _verify_legacy_native_blocker_source(
         blocker = matches[0]
         blocker_owner = active_agent_name(blocker["owner"]) if isinstance(blocker.get("owner"), str) else ""
         blocker_waiting_for = _legacy_actor_name(blocker.get("waiting_for"))
-        blocker_created_at = _parse_utc_timestamp(blocker.get("created_at"))
+        blocker_created_at = orchestrator_common.exact_utc_timestamp(blocker.get("created_at"))
         blocker_created_iv = _parse_utc_time_interval(blocker.get("created_at"))
         now_iv = _parse_utc_time_interval(iso_now())
         blocker_message = _raw_legacy_blocker_message(blocker.get("message"))
@@ -2469,7 +2476,7 @@ def _verify_legacy_native_blocker_source(
                       or blocker_created_iv is None
                       or (now_iv is not None and blocker_created_iv.strictly_after(now_iv))
                       or blocker_message is None):
-                    error = "blocker lacks a valid creation time or message"
+                    error = "blocker lacks a valid creation time, to the second and with its zone, or message"
                 elif any(row is not blocker and _may_share_legacy_blocker_source(task_id, row, blocker)
                          for row in _dict_entries(state.get("blockers"))):
                     error = "another blocker row could come from the same original activity record"
@@ -2487,7 +2494,7 @@ def _verify_legacy_native_blocker_source(
         return (
             entry.get("task_id") == task_id
             and entry.get("type") == "blocker"
-            and _parse_utc_timestamp(entry.get("ts")) == blocker_created_at
+            and orchestrator_common.exact_utc_timestamp(entry.get("ts")) == blocker_created_at
             and _legacy_actor_name(entry.get("agent")) == blocker_owner
             and entry.get("message") == expected_message
         )

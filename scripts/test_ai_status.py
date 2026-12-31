@@ -9678,6 +9678,39 @@ class TaskEventPersistenceTests(unittest.TestCase):
                 self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
                 self.assertEqual(ai_status.LOG_FILE.read_bytes() if ai_status.LOG_FILE.exists() else None, log)
 
+    def test_legacy_native_blocker_source_has_to_name_the_same_instant_in_full(self) -> None:
+        """What a time leaves out proves nothing, on either side; another zone or spelling of all of it is the same."""
+        initial, _ = self.seed_legacy_blocker()
+        logs = ai_status.load_logs()
+        whole = "2026-12-27T21:26:00Z"
+        same = [whole, "2026-12-27T21:26:00+00:00", "2026-12-28T05:26:00+08:00", "2026-12-28T02:56:00+0530",
+                "2026-12-27 21:26:00Z", "20261227T212600Z", "2026-12-27T21:26:00.000Z", "2026-12-27T21:26:00.0000000Z"]
+        partial = ["2026-12-27T21:26Z", "2026-12-28T05:26+08:00", "20261227T2126Z", "2026-12-27T21:26:00",
+                   "2026-12-27T21:26", "2026-12-27T21:26:00.0000001Z"]
+        other = ["2026-12-27T21:26:01Z", "2026-12-27T21:26:00.5Z", "2026-12-27T21:26:00+08:00"]
+        hour = ["2026-12-27T21Z", "2026-12-28T05+08:00"]
+        cases = [(filed, logged, True) for filed, logged in {*((whole, at) for at in same), *((at, whole) for at in same)}]
+        cases += [(filed, logged, False) for filed in partial for logged in (whole, filed)]
+        cases += [(whole, logged, False) for logged in (*partial, *other)]
+        cases += [(filed, logged, False) for filed in ("2026-12-27T21:00:00Z", *hour) for logged in hour]
+        cases += [("2026-12-27T00:00:00Z", "2026-12-27", False), ("2026-12-27", "2026-12-27", False)]
+        for filed, logged, accepted in cases:
+            with self.subTest(filed=filed, logged=logged):
+                state = copy.deepcopy(initial)
+                state["blockers"][-1]["created_at"] = filed
+                ai_status.save_state(state)
+                ai_status.LOG_FILE.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in [
+                    *logs[:-1], {**logs[-1], "ts": logged}]), encoding="utf-8")
+                legacy_id = ai_status._legacy_native_blocker_ref(self.TASK_ID, state["blockers"][-1])[1]
+                decide = ("Orchestrator", "note", self.TASK_ID, "Exact engineering decision", f"--legacy-event-id={legacy_id}")
+                if accepted:
+                    self.assertEqual(self.task(self.run_command(*decide))["status"], "in_progress")
+                    continue
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                with self.assertRaisesRegex(SystemExit, "original unversioned activity record|valid creation time"):
+                    self.run_command(*decide)
+                self.assertEqual((ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()), (board, log))
+
     def test_legacy_native_blocker_source_claimed_by_two_rows_is_refused(self) -> None:
         """One activity record proves one blocker, whichever row names it.
 
@@ -9702,6 +9735,8 @@ class TaskEventPersistenceTests(unittest.TestCase):
                                "created_at": "2026-12-27T21:26:29+00:00"},
             "no owner": {"owner": None},
             "no time": {"created_at": ""},
+            "time to the minute": {"created_at": "2026-12-27T21:26Z"},
+            "date alone": {"created_at": "2026-12-27"},
         }
         for label, update in copies.items():
             for copy_first in (False, True):
@@ -15326,12 +15361,208 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                     self.settle("supervisor")
                 live = self.log_path.read_bytes()
                 self.assertTrue(raw.endswith(b"\n") and live.startswith(b"".join(raw[:-1].splitlines(keepends=True)[-keep:]) if keep else b""))
+                self.assert_whole_lines(live)
                 added = self.rotations("supervisor", "0")
-                self.assert_archived_once("new")
-                self.assertEqual(self.stored_ids().count(next(
-                    row["append_id"] for path in self.root.rglob("*.gz") for row in map(json.loads, filter(
-                        bytes.strip, gzip.decompress(path.read_bytes()).split(b"\n"))) if row["message"] == "new")), 1)
+                ids = [row["append_id"] for path in self.root.rglob("*.gz") for row in map(json.loads, filter(
+                    bytes.strip, gzip.decompress(path.read_bytes()).split(b"\n"))) if row["message"] == "new"]
+                self.assertEqual(len(set(ids)), 1, "one record, if in the archive of the log it was mended in as well")
                 self.assert_everything_kept("last", "new", *added)
+
+    def assert_whole_lines(self, data: bytes) -> None:
+        """As a release that knows nothing of any of this reads it: each line is one record."""
+        self.assertNotIn(b"\0", data)
+        for line in filter(bytes.strip, data.split(b"\n")):
+            self.assertIsInstance(json.loads(line), dict)
+
+    @contextlib.contextmanager
+    def cut_in(self, *actions: tuple[int, Any]) -> Any:
+        """Run each action just before the given step of an append: any of its looks at the log and any of its writes."""
+        steps: list[str] = []
+        pending, busy = sorted(actions, key=lambda item: item[0]), []
+
+        def step(name: str) -> None:
+            if busy:
+                return
+            steps.append(name)
+            busy.append(1)
+            while pending and pending[0][0] <= len(steps):
+                pending.pop(0)[1]()
+            busy.clear()
+
+        def stepped(name: str, function: Any) -> Any:
+            def call(*args: Any, **kwargs: Any) -> Any:
+                step(name)
+                return function(*args, **kwargs)
+            return call
+
+        class Handle:
+            def __init__(self, handle: Any) -> None:
+                self._handle = handle
+
+            def __getattr__(self, name: str) -> Any:
+                found = getattr(self._handle, name)
+                return stepped(name, found) if name in {"seek", "read", "write", "flush"} else found
+
+        real_open, log_path = Path.open, self.log_path
+
+        def opened(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            handle = real_open(path, mode, *args, **kwargs)
+            return Handle(handle) if path == log_path and mode == "a+b" and not busy else handle
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(Path, "open", opened))
+            for name in ("pread", "lseek"):
+                stack.enter_context(mock.patch.object(self.common.os, name, stepped(name, getattr(os, name))))
+            for name in ("_has_name", "_copy_append", "_rotation_lock", "_exchange_names"):
+                stack.enter_context(mock.patch.object(self.common, name, stepped(name, getattr(self.common, name))))
+            yield steps
+        busy.append(1)
+        for _at, action in pending:  # What is left comes after the append has returned.
+            action()
+
+    def older_cli(self, stamp: str, keep: int) -> tuple[Any, Any]:
+        """The two halves of what an older CLI does to the log after it has read and archived it: O_TRUNC, then the write."""
+        read = self.log_path.read_bytes()
+        archive = self.root / "archive" / "logs" / f"ai-activity-log.jsonl-2026-12-30T{stamp}Z.gz"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(gzip.compress(read))
+        opened: list[int] = []
+
+        def truncate() -> None:
+            opened.append(os.open(self.log_path, os.O_WRONLY | os.O_TRUNC))
+
+        def put_back() -> None:
+            os.write(opened[0], b"".join(read.splitlines(keepends=True)[-keep:]) if keep else b"")
+            os.close(opened.pop())
+
+        return truncate, put_back
+
+    def test_a_cut_in_two_steps_at_any_point_of_an_append_damages_nothing(self) -> None:
+        self.cut_at_every_step("in two steps")
+
+    def test_two_cuts_at_any_points_of_an_append_damage_nothing(self) -> None:
+        self.cut_at_every_step("twice")
+
+    def test_two_cuts_at_once_at_any_points_of_an_append_damage_nothing(self) -> None:
+        self.cut_at_every_step("twice, both at once")
+
+    def cut_at_every_step(self, how: str) -> None:
+        """Two older CLIs cut the log, or one does in two steps, anywhere between the first look and after the return."""
+        rows = [json.dumps({"type": "note", "message": m}) for m in ("a", "b" * 400, "c")]
+        contents = {"short": rows[:1], "long": rows[1:2], "long, then short": rows[1:]}
+        # One appends for both entry points, so the second only shows that it gets there.
+        seeds = [("supervisor", "short", True), ("supervisor", "short", False), ("supervisor", "long", True),
+                 ("supervisor", "long, then short", False), ("cli", "short", False)]
+        for entry, content, ended in seeds:
+            seeded = contents[content]
+            if how == "twice, both at once" and len(seeded) > 1:
+                continue  # Then the two write over each other, whether anybody appends or not.
+
+            def append(message: str, _entry: str = entry) -> None:
+                if _entry == "supervisor":
+                    self.supervisor_append(message)
+                else:
+                    with mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9):
+                        ai_status.append_log({"type": "note", "message": message})
+
+            def run(first: int, second: int, _ended: bool = ended, _seeded: Any = seeded, _how: str = how) -> list[str]:
+                self.seed()
+                self.log_path.write_text("\n".join(_seeded) + ("\n" if _ended else ""), encoding="utf-8")
+                truncate, put_back = self.older_cli("0100", 1000)
+                again, put_again = self.older_cli("0101", 1)
+                if not _ended:
+                    with self.log_path.open("ab") as other_writer:
+                        other_writer.write(b"\n")
+                actions = [(first, truncate), (second, put_back)]
+                if _how != "in two steps":
+                    actions = [(first, truncate), (first, put_back), (second, again), (second, put_again)]
+                if _how == "twice, both at once":
+                    actions = [(first, truncate), (first, again), (second, put_back), (second, put_again)]
+                with self.cut_in(*actions) as steps:
+                    append("new")
+                return steps
+
+            last = len(run(10**6, 10**6)) + 1
+            self.assertGreater(last, 8)
+            for first in range(1, last + 1):
+                for second in range(first, last + 1):
+                    with self.subTest(entry=entry, content=content, ended=ended, how=how, first=first, second=second):
+                        steps = run(first, second)
+                        old = [json.loads(row)["message"] for row in seeded]
+                        for path in (self.log_path, *self.raw_logs()):
+                            self.assertNotIn(b"\0", path.read_bytes())
+                        if second < max(n for n, name in enumerate(steps, 1) if name == "pread"):
+                            self.assert_whole_lines(self.log_path.read_bytes())
+                        for _ in range(2):
+                            read = self.live()
+                            self.assertEqual((read.count("new"), read[-1:]), (1, ["new"]))
+                            self.assertEqual(read[:-1], old[len(old) - len(read) + 1:])
+                            self.assertEqual(len(read), 2 if how == "twice" else len(old) + 1)
+                        append("later")
+                        self.assertCountEqual(self.live(), [*read, "later"])
+                        self.settle("supervisor")
+                        self.assertCountEqual(self.live(), [*read, "later"])
+                        self.rotate("supervisor")
+                        self.settle("supervisor")
+                        stored = [entry["message"] for entry in self.archived()]
+                        self.assertTrue({*old, "new", "later"} <= set(stored), stored)
+
+    def test_an_append_that_fails_halfway_leaves_nothing_that_is_read(self) -> None:
+        """No space for the rest: the start of its record is no record, whoever writes or rotates next."""
+        real_open, log_path = Path.open, self.log_path
+        for entry, written, follows in itertools.product(
+            ("supervisor", "cli"), (0, 1, 2, 9, 40, -2, -1),
+            ("nothing", "this release", "an older writer", "an older rotation", "an older rotation and this release"),
+        ):
+            with self.subTest(entry=entry, written=written, follows=follows):
+                self.seed_ended(with_ids=True)
+                old = [e["message"] for e in self.OLD]
+
+                class Full:
+                    def __init__(self, handle: Any) -> None:
+                        self._handle = handle
+
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(self._handle, name)
+
+                    def write(self, data: bytes, _written: int = written) -> int:
+                        os.write(self._handle.fileno(), data[:_written])
+                        raise OSError(28, "No space left on device")
+
+                def opened(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                    handle = real_open(path, mode, *args, **kwargs)
+                    return Full(handle) if path == log_path and mode == "a+b" else handle
+
+                def append(message: str, _entry: str = entry) -> None:
+                    if _entry == "supervisor":
+                        self.supervisor_append(message)
+                    else:
+                        with mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 10**9):
+                            ai_status.append_log({"type": "note", "message": message})
+
+                with self.log_path.open("ab", buffering=0) as older_writer:
+                    with mock.patch.object(Path, "open", opened), self.assertRaisesRegex(OSError, "No space"):
+                        append("failed")
+                    expected = [*old]
+                    if follows == "an older writer":
+                        older_writer.write((json.dumps({"type": "note", "message": "older"}) + "\n").encode())
+                        expected += ["older"]
+                    if follows.startswith("an older rotation"):
+                        for step in self.older_cli("0100", 2):
+                            step()
+                        expected = old[-(1 if written else 2):]
+                    if follows.endswith("this release"):
+                        append("new")
+                        expected += ["new"]
+                if written == -1:  # All of it but the LF is a whole record, whatever its writer was told.
+                    expected.insert(expected.index("new") if "new" in expected else len(expected), "failed")
+                    if follows == "an older writer":  # Which that release glued to it, as it always did.
+                        with self.assertRaises(ValueError):
+                            self.live()
+                        continue
+                for _ in range(2):
+                    self.assertEqual(self.live(), expected)
+                    self.settle("supervisor")
 
     def test_record_that_follows_a_truncated_one_without_a_newline_is_a_record_of_its_own(self) -> None:
         """An older CLI kept the last record, which nobody had ended, and an older writer went straight on after it."""
