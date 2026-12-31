@@ -67,6 +67,10 @@ class _IndependentSearchLimit(ValueError):
     pass
 
 
+class _OptionDomainRefused(ValueError):
+    """The problem hash was refused by ``_validate_option_domain`` alone."""
+
+
 @dataclass(frozen=True)
 class NetworkPlanCandidate:
     actions: tuple[ActionOption, ...]
@@ -89,6 +93,19 @@ class NetworkPlanCandidate:
     # context comparison below and must be re-solved, never inferred from a
     # possibly truncated selection.
     is_multiperiod: bool = False
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Reload an alternative persisted before it declared constraint classes.
+
+        Both sets reload empty, exactly as ``NetworkPlanSolveResult`` already
+        reloads: nothing was declared. They are never inferred from the current
+        constraints, so the approval gate still refuses such an alternative as
+        an undisclosed solve until the scenario is solved again.
+        """
+        restored = dict(state)
+        restored.setdefault("modelled_constraint_classes", ())
+        restored.setdefault("unmodelled_constraint_classes", ())
+        self.__dict__.update(restored)
 
     @property
     def action_signature(self) -> tuple[tuple[str, str], ...]:
@@ -3164,7 +3181,10 @@ def compute_solver_problem_hash(
     if alternative_limit < 0:
         raise ValueError("alternative_limit must be non-negative")
     canonical = _canonical_options_by_entity(options_by_entity)
-    _validate_option_domain(canonical)
+    try:
+        _validate_option_domain(canonical)
+    except ValueError as exc:
+        raise _OptionDomainRefused(str(exc)) from exc
     payload = {
         "entities": list(canonical.keys()),
         "options": {
