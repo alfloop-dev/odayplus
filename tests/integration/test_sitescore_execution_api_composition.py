@@ -5,6 +5,7 @@ a model, grant a live role, or execute a business job. The live-marked cases
 use a fresh migrated PostgreSQL database and the unmodified persistence factory.
 """
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -21,8 +22,12 @@ from modules.sitescore.application.score_execution import SiteScoreExecutionServ
 from modules.sitescore.domain.scoring import Interval, SiteScoreRecommendation, SiteScoreReport
 from shared.infrastructure.persistence.factory import _durable_bundle, build_persistence
 from shared.infrastructure.persistence.postgresql import PostgresEngine
+from tests.intake_registry_fixture import MANAGER, TENANT
 from tests.integration._authz import SITESCORE_HEADERS
 from tests.integration.test_operator_canonical_wiring import _seed_candidate
+from tests.integration.test_operator_intake_workflow_postgresql import (
+    bridge_database as bridge_database,
+)
 
 
 def _capture_owner(monkeypatch):
@@ -65,6 +70,34 @@ def _sqlite_business_rows(engine):
     }
 
 
+SCORING = "/api/v1/operator/network-scoring"
+
+
+def _assert_unverified_scoring_list(response, candidate, report):
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["source"] == "canonical"
+    assert [row["id"] for row in body["candidates"]] == [candidate]
+    assert body["candidates"][0]["currentAdmission"]["model"]["state"] == "unverified"
+    assert [(card["reportId"], card["reportVersion"], card["modelVersion"]) for card in body["scorecards"]] == [
+        (report.report_id, report.report_version, report.model_version)]
+    assert body["scorecards"][0]["revenuePath"] == {
+        key: getattr(report, key).to_dict() for key in ("m1", "m3", "m6", "m12")}
+    return body
+
+
+def _assert_board_commands_need_model(client, candidate, headers=None):
+    """Batch and compare reach the service; only it can refuse a missing model."""
+    for path in ("score", "compare"):
+        refused = client.post(f"{SCORING}/{path}", headers=headers, json={"candidateIds": [candidate]})
+        assert refused.status_code == 503, refused.text
+        assert refused.json()["detail"]["code"] == "SITESCORE_CANONICAL_DEPENDENCY_UNAVAILABLE"
+        assert "model_runtime" in refused.json()["detail"]["message"]
+    reset = client.post(f"{SCORING}/reset", headers=headers)
+    assert reset.status_code == 403, reset.text
+    assert reset.json()["detail"]["code"] == "PRODUCTION_RESET_DENIED"
+
+
 def test_flagged_sqlite_keeps_stored_history_and_health_without_fresh_execution_authority(monkeypatch, tmp_path):
     _unavailable_model_environment(monkeypatch)
     bundle = _durable_bundle(tmp_path / "composition.sqlite3")
@@ -105,9 +138,77 @@ def test_flagged_sqlite_keeps_stored_history_and_health_without_fresh_execution_
                 json={"expectedReportId": retained.report_id, "expectedReportVersion": 1, "reason": "synthetic refusal"},
             )
             assert command.status_code == 503
+            assert command.json()["detail"]["code"] == "SITESCORE_CANONICAL_DEPENDENCY_UNAVAILABLE"
+            assert "model_runtime" in command.json()["detail"]["message"]
+            operator_headers = {"x-operator-role": "expansion-manager"}
+            _assert_unverified_scoring_list(client.get(SCORING, headers=operator_headers), candidate, retained)
+            _assert_board_commands_need_model(client, candidate, operator_headers)
         assert _sqlite_business_rows(bundle.engine) == before
         assert reports.get_report(retained.report_id).to_dict() == retained.to_dict()
         assert [report.to_dict() for report in reports.history(retained.candidate_site_id)] == [retained.to_dict()]
+    finally:
+        bundle.engine.close()
+
+
+def test_reset_in_e2e_composition_without_model_is_a_coded_503(monkeypatch, tmp_path):
+    _unavailable_model_environment(monkeypatch)
+    monkeypatch.setenv("ODP_E2E_MODE", "true")  # the only composition where reset passes its own guard
+    bundle = _durable_bundle(tmp_path / "reset.sqlite3")
+    _seed_candidate(SimpleNamespace(listing=bundle.listing_repository_for_tenant), "tenant-a")
+    bundle.engine.is_production = True
+    bundle = replace(bundle, mode="postgresql", assisted_intake_store=SimpleNamespace())
+    try:
+        app = create_app(persistence=bundle, external_provider_validation=SimpleNamespace(ok=True, errors=(), mode="live"))
+        assert app.state.model_runtime is None
+        before = _sqlite_business_rows(bundle.engine)
+        with TestClient(app, headers=SITESCORE_HEADERS, raise_server_exceptions=False) as client:
+            reset = client.post(f"{SCORING}/reset", headers={"x-operator-role": "expansion-manager"})
+        assert reset.status_code == 503, reset.text
+        assert reset.json()["detail"]["code"] == "SITESCORE_CANONICAL_DEPENDENCY_UNAVAILABLE"
+        assert "model_runtime" in reset.json()["detail"]["message"]
+        assert _sqlite_business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize(("fault", "code"), [
+    ("listing_repository", "OPERATOR_CANONICAL_DEPENDENCY_UNAVAILABLE"),
+    ("sitescore_repository", "OPERATOR_CANONICAL_DEPENDENCY_UNAVAILABLE"),
+    ("report_conflict", "SITESCORE_CANONICAL_REPORT_CONFLICT"),
+])
+def test_scoring_list_without_model_still_refuses_unusable_sources(monkeypatch, tmp_path, fault, code):
+    _unavailable_model_environment(monkeypatch)
+    bundle = _durable_bundle(tmp_path / "sources.sqlite3")
+    candidate = _seed_candidate(SimpleNamespace(listing=bundle.listing_repository_for_tenant), "tenant-a")
+    reports = bundle._scoped_repository("sitescore_repository", "tenant-a")
+    retained = reports.save_report(replace(_historical_report(), candidate_site_id=candidate))
+    bundle.engine.is_production = True
+    bundle = replace(bundle, mode="postgresql", assisted_intake_store=SimpleNamespace())
+    original, missing = operator.create_operator_router, set()
+
+    def create_router(**kwargs):
+        for name in ("listing_repository", "sitescore_repository"):
+            provider = kwargs[f"{name}_for_tenant"]
+            kwargs[f"{name}_for_tenant"] = lambda tenant_id, name=name, provider=provider: (
+                None if name in missing else provider(tenant_id))
+        return original(**kwargs)
+
+    monkeypatch.setattr(operator, "create_operator_router", create_router)
+    try:
+        app = create_app(persistence=bundle, external_provider_validation=SimpleNamespace(ok=True, errors=(), mode="live"))
+        assert app.state.model_runtime is None
+        operator_headers = {"x-operator-role": "expansion-manager"}
+        with TestClient(app, headers=SITESCORE_HEADERS) as client:
+            _assert_unverified_scoring_list(client.get(SCORING, headers=operator_headers), candidate, retained)
+            before = _sqlite_business_rows(bundle.engine)
+            missing.add(fault)
+            if fault == "report_conflict":
+                monkeypatch.setattr(type(reports), "list_latest", lambda _self: [retained, retained])
+            refused = client.get(SCORING, headers=operator_headers)
+        assert refused.status_code == 503, refused.text
+        assert refused.json()["detail"]["code"] == code
+        assert refused.json()["detail"].get("dependency") == (None if fault == "report_conflict" else fault)
+        assert _sqlite_business_rows(bundle.engine) == before
     finally:
         bundle.engine.close()
 
@@ -235,8 +336,9 @@ def _signed_sql_headers(bundle, monkeypatch):
 
 
 def _pg_business_rows(bundle):
+    # Score events are saved to durable_outbox_events; workflow.outbox_events is the native graph's.
     return {table: bundle.engine.query(f"SELECT * FROM {table} ORDER BY 1")
-            for table in ("durable_documents", "durable_jobs", "workflow.jobs", "workflow.outbox_events")}
+            for table in ("durable_documents", "durable_jobs", "durable_outbox_events", "workflow.jobs", "workflow.outbox_events")}
 
 
 @pytest.mark.requires_live_env
@@ -261,7 +363,9 @@ def test_saved_report_history_without_model_uses_actual_sql_tenant_and_native_on
                 _assert_tenant_intervals(recorded, tenant)
             # Native-only scope does not grant the Operator module.
             assert client.get("/api/v1/operator/network-reviews", headers=authorization).status_code == 403
-            assert client.post("/api/v1/sitescore/score-jobs", headers=authorization, json={"features": []}).status_code == 503
+            native = client.post("/api/v1/sitescore/score-jobs", headers=authorization, json={"features": []})
+            assert native.status_code == 503, native.text
+            assert native.json()["detail"]["code"] == "SITESCORE_PRODUCTION_BINDING_REQUIRED"
         assert client.get("/api/v1/sitescore/reports").status_code == 401
         tenant, actor, candidate, *_ = records[0]
         for field, value in (("modules", '["operator_console"]'), ("assigned_area_ids", '["foreign-area"]'), ("clearance", "INTERNAL")):
@@ -277,6 +381,141 @@ def test_saved_report_history_without_model_uses_actual_sql_tenant_and_native_on
     assert app.state.model_runtime is None
     assert app.state.production_model_capabilities["sitescore"]["available"] is False
     assert _pg_business_rows(canonical_bundle) == before
+
+
+@pytest.mark.requires_live_env
+def test_operator_scoring_list_without_model_reads_own_tenant_and_refuses_commands(canonical_bundle, monkeypatch):
+    records = _saved_sql_read_domain(canonical_bundle)
+    for _tenant, actor, *_ in records:
+        canonical_bundle.engine.execute(
+            "INSERT INTO identity.account_roles(account_id,role,granted_by) VALUES(?,'expansion_manager','isolated-read-composition')", (actor,))
+        canonical_bundle.engine.execute("UPDATE identity.account_scopes SET modules=? WHERE account_id=?",
+                                        ('["sitescore","operator_console"]', actor))
+    app = create_app(persistence=canonical_bundle, external_provider_validation=SimpleNamespace(ok=True, errors=(), mode="live"))
+    assert app.state.model_runtime is None
+    headers = _signed_sql_headers(canonical_bundle, monkeypatch)
+    signed = [headers(tenant, actor) for tenant, actor, *_ in records]
+    before = _pg_business_rows(canonical_bundle)
+    with TestClient(app) as client:
+        for (tenant, _actor, candidate, _first, latest), authorization in zip(records, signed, strict=True):
+            body = _assert_unverified_scoring_list(client.get(SCORING, headers=authorization), candidate, latest)
+            _assert_tenant_intervals(body["scorecards"][0]["revenuePath"], tenant)
+        tenant, actor, candidate, _first, latest = records[0]
+        assert client.get(SCORING).status_code == 401
+        # The signed tenant decides the read; a foreign header cannot switch it.
+        _assert_unverified_scoring_list(
+            client.get(SCORING, headers={**signed[0], "x-tenant-id": READ_TENANTS[1]}), candidate, latest)
+        # These saved reports have no scoring job behind them, so a single score is
+        # refused for its parent, not its model. The succeeded-job case follows below.
+        _assert_board_commands_need_model(client, candidate, signed[0])
+        canonical_bundle.engine.execute("UPDATE identity.account_scopes SET modules=? WHERE account_id=?", ('["sitescore"]', actor))
+        assert client.get(SCORING, headers=signed[0]).status_code == 403
+    assert _pg_business_rows(canonical_bundle) == before
+
+
+@pytest.fixture
+def scored_without_model(bridge_database, monkeypatch):
+    """One really SUCCEEDED score job, then the formal app composed with no model.
+
+    The recording runtime only writes that history; it never reaches the app.
+    """
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from modules.sitescore.tests.test_sitescore_production_runtime import RecordingRuntime
+    from tests.integration.test_intake_registry_calendar_postgresql import _bundle
+    from tests.integration.test_intake_score_delivery_postgresql import (
+        _approved_score,
+        _claim,
+        _physical,
+    )
+    from tests.integration.test_operator_intake_promotion_postgresql import _promotion_client
+
+    _unavailable_model_environment(monkeypatch)
+    # Non-secret local material and mechanism policy; the host environment must not decide the refusal.
+    monkeypatch.setenv("ODP_INTAKE_SCORE_ATTEMPT_SIGNING_KEY", "synthetic-local-composition-signing-key-20261231")
+    monkeypatch.setenv("ODP_INTAKE_SCORE_RETRY_POLICY_JSON", json.dumps({
+        "policy_id": "synthetic-local-composition-retry-v1", "version": 1, "max_attempts": 1, "backoff_seconds": []}))
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        _, _, promotion = _approved_score(bridge_database, bundle, _promotion_client(bundle))
+        runtime = RecordingRuntime()
+        handle_intake_score(_claim(bundle, promotion["site_score_job_id"]), bundle, model_runtime=runtime)
+        assert _physical(bridge_database, promotion["site_score_job_id"])["status"] == "SUCCEEDED"
+        bundle.assisted_intake_store.refresh(TENANT)
+        bundle.engine.execute("INSERT INTO identity.account_roles(account_id,role,granted_by) "
+                              "VALUES(?,'expansion_manager','isolated-read-composition')", (MANAGER,))
+        bundle.engine.execute("UPDATE identity.account_scopes SET modules=? WHERE account_id=?",
+                              ('["sitescore","operator_console"]', MANAGER))
+        yield bundle, promotion["candidate_site_id"], runtime
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.requires_live_env
+def test_single_score_without_model_is_refused_at_the_model_check_with_zero_writes(scored_without_model, monkeypatch):
+    from models.shared_ml.production_runtime import ProductionModelApprovalError
+    from tests.integration.test_sitescore_execution_postgresql import SyntheticModelAuthority
+
+    bundle, candidate, runtime = scored_without_model
+    captured = _capture_owner(monkeypatch)
+    app = create_app(persistence=bundle, external_provider_validation=SimpleNamespace(ok=True, errors=(), mode="live"))
+    assert app.state.model_runtime is None
+    assert bundle.current_model_admission is None
+    owner = captured[0].repository
+    assert owner.model_admission.runtime is None
+    headers = _signed_sql_headers(bundle, monkeypatch)(TENANT, MANAGER)
+    report = bundle._scoped_repository("sitescore_repository", TENANT).latest(candidate)
+
+    def board(client):
+        body = _assert_unverified_scoring_list(client.get(SCORING, headers=headers), candidate, report)
+        for row in body["candidates"]:  # each read stamps its own observation time
+            assert row["currentAdmission"].pop("checkedAt")
+        return body
+
+    with TestClient(app) as client:
+        context = client.get(f"{SCORING}/candidates/{candidate}/execution-context", headers=headers)
+        assert context.status_code == 200, context.text
+        context = context.json()
+        shown, before = board(client), _pg_business_rows(bundle)
+
+        def score():
+            return client.post(
+                f"{SCORING}/candidates/{candidate}/score", headers={**headers, "Idempotency-Key": "fresh-no-model"},
+                json={"expectedReportId": context["reportId"], "expectedReportVersion": context["reportVersion"],
+                      "expectedJobVersion": context["jobVersion"], "reason": "synthetic refusal"})
+
+        def refused_unchanged(code):
+            refused = score()
+            assert refused.status_code == 503, refused.text
+            assert refused.json()["detail"] == {"code": code}
+            assert _pg_business_rows(bundle) == before
+
+        # The factory always supplies the admission port, so a missing model is refused by
+        # its registry reader rather than as SITESCORE_CURRENT_MODEL_UNVERIFIED (no port).
+        refused_unchanged("PRODUCTION_MODEL_REGISTRY_UNAVAILABLE")
+        _assert_board_commands_need_model(client, candidate, headers)
+        assert _pg_business_rows(bundle) == before
+        assert board(client) == shown
+
+        # Controls: the identical request, changing only the model side. A reader with no
+        # approval moves the refusal on, so the absent runtime alone caused the first one.
+        def unapproved(**_kwargs):
+            raise ProductionModelApprovalError("synthetic-reader-without-approval")
+
+        with monkeypatch.context() as reader:
+            reader.setattr(owner.model_admission, "runtime", SimpleNamespace(
+                model_names={"sitescore": "sitescore"}, read_admission=unapproved))
+            refused_unchanged("PRODUCTION_MODEL_NOT_APPROVED")
+        with monkeypatch.context() as approval:
+            approval.setattr(owner, "model_admission", SyntheticModelAuthority(bundle, runtime))
+            accepted = score()
+        assert accepted.status_code == 202, accepted.text
+        assert accepted.json()["executionRequest"]["status"] == "QUEUED"
+        after = _pg_business_rows(bundle)
+        added = {table: len(after[table]) - len(before[table]) for table in before}
+        assert added["workflow.jobs"] == 1, added
+        # The compared tables are the ones an accepted request really writes.
+        assert all(added[table] > 0 for table in ("durable_documents", "durable_jobs", "durable_outbox_events")), added
+        assert len(runtime.calls) == 1  # only the saved history was ever inferred
 
 
 @pytest.mark.requires_live_env
