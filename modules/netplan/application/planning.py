@@ -37,6 +37,7 @@ from modules.netplan.domain.planning import (
     _is_candidate_option,
     _strip_lease_from_options,
     _validate_evaluation_date,
+    _validate_stored_option_domain,
     apply_lease_admissibility_to_options,
     build_outcome_record,
     build_scenario_options,
@@ -79,6 +80,7 @@ from solver.netplan.optimizer import (
     _action_signature_for_actions,
     _action_slot_key_pairs,
     _is_multiperiod_domain,
+    _validate_option_domain,
 )
 
 
@@ -628,8 +630,15 @@ class NetPlanService:
         occurred_at: datetime | None = None,
         selected_candidate_id: str | None = None,
     ) -> NetPlanScenario:
-        scenario = self._require_scenario(scenario_id)
-        solve = self.repository.get_solve(scenario_id)
+        try:
+            scenario = self._require_scenario(scenario_id)
+            solve = self.repository.get_solve(scenario_id)
+            if solve is None:
+                # With a solve, is_stale below puts the options through this
+                # same check; without one nothing else would.
+                _validate_option_domain(scenario.options_by_entity)
+        except ValueError as exc:
+            raise NetPlanApprovalError(str(exc)) from exc
         if solve is not None and solve.is_stale(scenario):
             raise NetPlanApprovalError(
                 "stale solve result cannot be submitted for approval: scenario parameters have changed since last solve"
@@ -1178,6 +1187,7 @@ class NetPlanService:
         scenario = self.repository.get_scenario(scenario_id)
         if scenario is None:
             raise NetPlanNotFoundError(f"scenario {scenario_id} not found")
+        _validate_stored_option_domain(scenario.options_by_entity)
         return scenario
 
     def _require_solve(self, scenario_id: str) -> ScenarioSolveRecord:
