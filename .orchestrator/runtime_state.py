@@ -7,7 +7,9 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
@@ -139,6 +141,13 @@ RETIRED_STATE_KEYS: frozenset[str] = frozenset(
 # read it", nor "I dropped this run" from "someone else created it".
 READ_BASE_KEY = "_read_base"
 PUBLISH_HEARTBEAT_CLOCK_KEY = "_publish_heartbeat_clock"
+
+# What a running loop wants done when one item of a long stage is finished; None outside a loop.
+# It lives here because the supervisor runs as ``__main__`` while ``worker_lifecycle`` calls the
+# copy imported as ``supervisor``: a variable of that module would be two.
+LOOP_PROGRESS: ContextVar[Callable[[dict[str, Any], dict[str, Any]], None] | None] = ContextVar(
+    "loop_progress", default=None
+)
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 
 

@@ -567,6 +567,7 @@ from provider_runtime import (
 from rebase_helper import continue_or_skip_empty
 from runtime_state import (
     ACTIVE_WORKER_STATUSES,
+    LOOP_PROGRESS,
     PUBLISH_HEARTBEAT_CLOCK_KEY,
     active_worker_statuses,
     compact_worker_history,
@@ -2563,6 +2564,9 @@ def start_worker_for_request(
             "base_relation": request.metadata.get("base_relation"),
         },
     )
+    # This worker is launched and saved: a queue of several is not one silent stage.
+    if (report_progress := LOOP_PROGRESS.get()) is not None:
+        report_progress(config, state)
     return True, worker_run_id, result.as_dict()
 
 
@@ -6347,7 +6351,25 @@ def _save_supervisor_heartbeat_state(
 def checkpoint_dispatch_progress(
     config: dict[str, Any], state: dict[str, Any], loop_pulses: list[HeartbeatPulse]
 ) -> None:
-    """Publish only completed, synchronous progress. Never flush in-flight worker changes."""
+    """Publish only completed, synchronous progress. Never flush in-flight worker changes.
+
+    The loop does not depend on it: when the state cannot be read or written now, nothing counts
+    as published and the next checkpoint tries again. The saves the loop needs still raise.
+    """
+    try:
+        _publish_dispatch_progress(config, state, loop_pulses)
+    except OSError as exc:
+        # The log may be on the same full disk.
+        with contextlib.suppress(OSError):
+            console_log(
+                f"WARNING heartbeat checkpoint not published: {type(exc).__name__}: {exc}",
+                quiet=SUPERVISOR_LOG_QUIET,
+            )
+
+
+def _publish_dispatch_progress(
+    config: dict[str, Any], state: dict[str, Any], loop_pulses: list[HeartbeatPulse]
+) -> None:
     owner = state["supervisor"]
     if (heartbeat_lag_seconds(owner.get("last_heartbeat_at"), utc_now()) or 0) < 60:
         return
@@ -6407,6 +6429,9 @@ def run_once(
     changed = False
     # Scoped to this invocation only.  It deliberately is not runtime state.
     worker_base_cache: dict = {}
+    progress_token = LOOP_PROGRESS.set(
+        lambda item_config, item_state: checkpoint_dispatch_progress(item_config, item_state, loop_pulses)
+    )
     try:
         stamp_supervisor_runtime_state(
             config,
@@ -6591,6 +6616,7 @@ def run_once(
         loop_failed = True
         raise
     finally:
+        LOOP_PROGRESS.reset(progress_token)
         try:
             emit_heartbeat_lag_warning(
                 peak_heartbeat_gap([previous_heartbeat, *loop_pulses]),

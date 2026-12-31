@@ -1,9 +1,10 @@
+import importlib.util
 import json
 import os
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,6 +16,7 @@ import runtime_state
 import supervisor as sv
 import supervisor_watchdog
 import watch_events
+from adapters.base import DeliveryResult
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "scripts" / "orchestrator"))
 import rollout_supervisor_runtime as rollout  # noqa: E402
@@ -347,6 +349,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 "approval_queue": str(self.approval_path),
                 "status_file": str(self.status_path),
                 "activity_log": str(self.tmp_dir / "activity.jsonl"),
+                "evidence_dir": str(self.tmp_dir / "evidence"),
             },
             "supervisor": {
                 "poll_interval_seconds": 180.0,
@@ -932,40 +935,41 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         self.assertEqual(after["queue"]["events"]["evt-race"]["status"], "started")
         self.assertEqual(pulses, [self.h1, self.h2])
 
-    def _run_once_context(self, stack, *, fake_utc_now, fake_monotonic, logged_lines, stage_side_effects=None, watch=False):
-        stack.enter_context(patch.object(sv, "_BOOT_RECONCILED", True))
-        stack.enter_context(patch.object(sv, "utc_now", side_effect=fake_utc_now))
-        stack.enter_context(patch.object(sv.time, "monotonic", side_effect=fake_monotonic))
-        stack.enter_context(patch.object(sv, "write_supervisor_pid"))
-        stack.enter_context(patch.object(sv, "load_discussion_planning_state", return_value={}))
-        stack.enter_context(patch.object(sv, "loaded_runtime_provenance", return_value={}))
-        stack.enter_context(patch.object(sv, "compute_mode_occupancy", return_value={}))
-        stack.enter_context(patch.object(sv, "continue_or_skip_empty"))
-        stack.enter_context(patch.object(sv, "expire_provider_dispatch_pauses", return_value=False))
-        stack.enter_context(patch.object(sv, "prune_stale_approvals", return_value=False))
-        stack.enter_context(patch.object(sv, "load_provider_report", return_value={}))
-        stack.enter_context(patch.object(sv, "auto_materialize_discussion_planning", return_value=False))
-        stack.enter_context(patch.object(sv, "check_control_plane", return_value=False))
-        stack.enter_context(patch.object(sv, "consume_human_continuation_approvals", return_value=False))
+    def _run_once_context(self, stack, *, fake_utc_now, fake_monotonic, logged_lines, stage_side_effects=None, watch=False,
+                          module=sv):
+        stack.enter_context(patch.object(module, "_BOOT_RECONCILED", True))
+        stack.enter_context(patch.object(module, "utc_now", side_effect=fake_utc_now))
+        stack.enter_context(patch.object(module.time, "monotonic", side_effect=fake_monotonic))
+        stack.enter_context(patch.object(module, "write_supervisor_pid"))
+        stack.enter_context(patch.object(module, "load_discussion_planning_state", return_value={}))
+        stack.enter_context(patch.object(module, "loaded_runtime_provenance", return_value={}))
+        stack.enter_context(patch.object(module, "compute_mode_occupancy", return_value={}))
+        stack.enter_context(patch.object(module, "continue_or_skip_empty"))
+        stack.enter_context(patch.object(module, "expire_provider_dispatch_pauses", return_value=False))
+        stack.enter_context(patch.object(module, "prune_stale_approvals", return_value=False))
+        stack.enter_context(patch.object(module, "load_provider_report", return_value={}))
+        stack.enter_context(patch.object(module, "auto_materialize_discussion_planning", return_value=False))
+        stack.enter_context(patch.object(module, "check_control_plane", return_value=False))
+        stack.enter_context(patch.object(module, "consume_human_continuation_approvals", return_value=False))
         stack.enter_context(
-            patch.object(sv.release_lease_integration, "process_release_lease_issuance", return_value=False)
+            patch.object(module.release_lease_integration, "process_release_lease_issuance", return_value=False)
         )
-        stack.enter_context(patch.object(sv, "reconcile_queue_records", return_value=False))
-        stack.enter_context(patch.object(sv, "prune_event_queue", return_value=False))
-        stack.enter_context(patch.object(sv, "check_branch_drift", return_value=False))
-        stack.enter_context(patch.object(sv, "trim_worker_history"))
-        stack.enter_context(patch.object(sv, "trim_seen_events"))
-        stack.enter_context(patch.object(sv, "prune_orphan_worktrees", return_value=False))
-        stack.enter_context(patch.object(sv, "maintain_worker_scratch", return_value=False))
-        stack.enter_context(patch.object(sv, "maybe_auto_commit_archive", return_value=False))
-        stack.enter_context(patch.object(sv, "refresh_dashboard_runtime_artifacts"))
-        stack.enter_context(patch.object(sv, "safe_load_approval_state", return_value={}))
+        stack.enter_context(patch.object(module, "reconcile_queue_records", return_value=False))
+        stack.enter_context(patch.object(module, "prune_event_queue", return_value=False))
+        stack.enter_context(patch.object(module, "check_branch_drift", return_value=False))
+        stack.enter_context(patch.object(module, "trim_worker_history"))
+        stack.enter_context(patch.object(module, "trim_seen_events"))
+        stack.enter_context(patch.object(module, "prune_orphan_worktrees", return_value=False))
+        stack.enter_context(patch.object(module, "maintain_worker_scratch", return_value=False))
+        stack.enter_context(patch.object(module, "maybe_auto_commit_archive", return_value=False))
+        stack.enter_context(patch.object(module, "refresh_dashboard_runtime_artifacts"))
+        stack.enter_context(patch.object(module, "safe_load_approval_state", return_value={}))
         stack.enter_context(
-            patch.object(sv, "console_log", side_effect=lambda msg, **_kw: logged_lines.append(msg))
+            patch.object(module, "console_log", side_effect=lambda msg, **_kw: logged_lines.append(msg))
         )
         if watch:
-            stack.enter_context(patch.object(sv, "enqueue_runtime_events_enabled", return_value=True))
-            stack.enter_context(patch.object(sv, "run_scan", return_value=False))
+            stack.enter_context(patch.object(module, "enqueue_runtime_events_enabled", return_value=True))
+            stack.enter_context(patch.object(module, "run_scan", return_value=False))
         side_effects = stage_side_effects or {}
         for name in (
             "sync_coordination_files",
@@ -977,9 +981,9 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             "check_branch_drift",
         ):
             if name in side_effects:
-                stack.enter_context(patch.object(sv, name, side_effect=side_effects[name]))
+                stack.enter_context(patch.object(module, name, side_effect=side_effects[name]))
             elif name != "check_branch_drift":
-                stack.enter_context(patch.object(sv, name, return_value=False))
+                stack.enter_context(patch.object(module, name, return_value=False))
 
     def test_run_once_start_lock_wait_t0_t200_t401_warns_and_preserves_timestamps(self):
         base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
@@ -1658,7 +1662,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             self.assertEqual(len(warnings), 1, next_logged)
             self.assertIn("401.0s > 240.0s", warnings[0])
 
-        # Case 2: Checkpoint write fails at t=200 -> owner and pulses stay at H0 -> degraded end at t=401 warns 401.0s.
+        # Case 2: Checkpoint write fails at t=200 -> owner and pulses stay at H0 -> the loop goes on and its end at t=401 warns 401.0s.
         with self.subTest(case="checkpoint_write_failure"):
             self.state_path.unlink(missing_ok=True)
             self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
@@ -1677,8 +1681,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 patch.object(sv, "utc_now", side_effect=fake_utc_now),
                 patch.object(sv, "write_json", side_effect=OSError("fsync failed")),
             ):
-                with self.assertRaisesRegex(OSError, "fsync failed"):
-                    sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
+                sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
             self.assertEqual(owner_state["supervisor"]["last_heartbeat_at"], "2026-01-01T00:00:00Z")
             self.assertEqual(pulses, [])
 
@@ -1690,7 +1693,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 return False
 
             def fail_cp_write(_path, _payload):
-                # Stall before failing atomic replace until t=401; degraded end must see 401.0s gap.
+                # Stall before failing atomic replace until t=401; the end must see a 401.0s gap.
                 clock[0] = 401.0
                 raise OSError("cp fail")
 
@@ -1703,8 +1706,8 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                     logged_lines=logged_lines,
                     stage_side_effects={"sync_coordination_files": advance_sync},
                 )
-                with self.assertRaisesRegex(OSError, "cp fail"):
-                    sv.run_once(self.config, watch=False, once=True)
+                sv.run_once(self.config, watch=False, once=True)
+            self.assertTrue(any("not published: OSError: cp fail" in line for line in logged_lines), logged_lines)
             warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
             self.assertEqual(len(warnings), 1, logged_lines)
             self.assertIn("401.0s > 240.0s", warnings[0])
@@ -2167,7 +2170,9 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                     stage_side_effects=stage_effects,
                 )
                 expected_cls = RuntimeError if point == "degraded_end" else OSError
-                with self.assertRaisesRegex(expected_cls, expected_err):
+                # The loop goes on without a checkpoint that could not be written.
+                goes_on = (point, phase) == ("checkpoint", "before")
+                with nullcontext() if goes_on else self.assertRaisesRegex(expected_cls, expected_err):
                     sv.run_once(self.config, watch=False, once=True)
 
             self.assertTrue(injected[0])
@@ -2686,9 +2691,12 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                         age, watchdog, serving = self._probe(second, stale_after=stale_after, idle=idle)
                         self.assertEqual((age, watchdog, serving), probes[(second, idle)])
 
-    def _run_stages(self, stages, *, probes=(), watch=False, planning=False):
+    def _run_stages(self, stages, *, probes=(), watch=False, planning=False, launches=None, module=sv, fail_at=(),
+                    logged_lines=None):
         """Run bootstrap and one loop whose ``stages`` (name, second it ends at) take all the time.
 
+        ``launches`` (second it ends at, whether a worker starts) are events for the real queue. The
+        optional heartbeat writes fail at the seconds in ``fail_at``. ``module`` runs the loop.
         Returns the age of the heartbeat on disk as each stage begins, the state on disk
         at each second of ``probes``, and the state the loop leaves.
         """
@@ -2697,32 +2705,189 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         clock, fake_utc_now, fake_monotonic = self._v23_clock(0)
         pending, snapshots, ages = sorted(probes), {}, {}
 
+        def pass_time(name, end):
+            on_disk = json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"]
+            ages[name] = sv.heartbeat_lag_seconds(on_disk, fake_utc_now())
+            # The disk as the probes see it that come before this stage is done.
+            while pending and pending[0] < end:
+                snapshots[pending.pop(0)] = self.state_path.read_bytes()
+            clock[0] = end
+
         def stage(name, end):
             def run(*_args, **_kwargs):
-                on_disk = json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"]
-                ages[name] = sv.heartbeat_lag_seconds(on_disk, fake_utc_now())
-                # The disk as the probes see it that come before this stage is done.
-                while pending and pending[0] < end:
-                    snapshots[pending.pop(0)] = self.state_path.read_bytes()
-                clock[0] = end
+                pass_time(name, end)
                 return False
             return run
 
+        def write_heartbeat(path, payload):
+            if clock[0] in fail_at:
+                raise OSError(28, "No space left on device")
+            common.write_json(path, payload)
+
+        def deliver(request):
+            number = int(request.task_id.rpartition("-")[2])
+            end, starts = launches[number]
+            pass_time(request.task_id, end)
+            return DeliveryResult(
+                ok=starts, adapter="codex", mode="codex", target="codex", auto_delivered=starts,
+                manual_confirmation_required=False, run_id=f"run-{number}", error=None if starts else "refused",
+            )
+
+        effects = {"process_queue": module.process_queue} if launches else {}
+        self.queue_path.write_text("".join(
+            json.dumps({"event_id": f"evt-{number}", "task_id": f"TASK-{number}", "target_agent": "codex",
+                        "provider": "codex", "reason": "owned_ready_dispatch", "message": "work"}) + "\n"
+            for number in range(len(launches or ()))
+        ))
         with ExitStack() as stack:
             self._run_once_context(
-                stack, fake_utc_now=fake_utc_now, fake_monotonic=fake_monotonic, logged_lines=[], watch=watch,
+                stack, fake_utc_now=fake_utc_now, fake_monotonic=fake_monotonic,
+                logged_lines=[] if logged_lines is None else logged_lines, watch=watch, module=module,
+                stage_side_effects=effects,
             )
-            stack.enter_context(patch.object(sv, "loaded_runtime_provenance", return_value=PROVENANCE))
-            stack.enter_context(patch.object(sv, "_PROCESS_LOOP_SEQ_BY_PID", {}))
-            stack.enter_context(patch.object(sv, "discussion_planning_is_active", return_value=planning))
-            sv.bootstrap_supervisor_runtime_state(self.config)
+            stack.enter_context(patch.object(module, "loaded_runtime_provenance", return_value=PROVENANCE))
+            stack.enter_context(patch.object(module, "_PROCESS_LOOP_SEQ_BY_PID", {}))
+            stack.enter_context(patch.object(module, "discussion_planning_is_active", return_value=planning))
+            stack.enter_context(patch.object(module, "write_json", write_heartbeat))
+            # The queue calls the module imported as ``supervisor``, whichever one runs the loop.
+            for name, value in (
+                ("utc_now", fake_utc_now), ("prepare_worker_workspace", lambda *_args, **_kwargs: (True, None)),
+                ("stale_dispatch_skip_message", lambda *_args: None),
+                ("agent_auto_dispatch_block_reason", lambda *_args: None),
+                ("launch_protection_refusal", lambda *_args: None),
+                ("select_dispatch_agent_id", lambda _config, _state, agent_id, *_args: agent_id),
+                ("build_adapter", lambda *_args, **_kwargs: SimpleNamespace(deliver=deliver)),
+                ("sync_dispatched_task_status", lambda *_args: True),
+            ) if launches else ():
+                stack.enter_context(patch.object(sv, name, value))
+            module.bootstrap_supervisor_runtime_state(self.config)
             for name, end in stages:
-                target = sv.release_lease_integration if name == "process_release_lease_issuance" else sv
+                target = module.release_lease_integration if name == "process_release_lease_issuance" else module
                 stack.enter_context(patch.object(target, name, side_effect=stage(name, end)))
-            sv.run_once(self.config, watch=watch, once=True)
+            module.run_once(self.config, watch=watch, once=True)
+        self.assertIsNone(runtime_state.LOOP_PROGRESS.get())
         final = self.state_path.read_bytes()
         snapshots.update(dict.fromkeys(pending, final))
         return ages, snapshots, json.loads(final)
+
+    def test_a_queue_publishes_each_worker_it_has_started(self):
+        # In production the loop runs in ``__main__`` and the queue calls the copy imported as ``supervisor``.
+        spec = importlib.util.spec_from_file_location("supervisor_as_main", sv.__file__)
+        as_main = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(as_main)
+        healthy, stale, too_long = "supervisor_healthy", "stale_heartbeat", "long_loop"
+        before, after = (("sync_coordination_files", 250), ("poll_workers", 291)), (("sync_github_bus", 681),)
+        started = [(378, True), (465, True), (552, True), (639, True)]
+        cases = (
+            ("four workers start", (*before, *after), started, {
+                250: (0, healthy, "waits"), 291: (41, healthy, "waits"), 377: (127, healthy, "waits"),
+                378: (0, healthy, "waits"), 465: (0, healthy, "waits"), 552: (0, healthy, "waits"),
+                611: (59, healthy, "waits"), 639: (0, healthy, "waits"), 681: (0, healthy, "served"),
+            }),
+            ("the second hangs", before, [(378, True), (2000, True)], {
+                611: (233, healthy, "waits"), 738: (360, healthy, "waits"), 739: (361, stale, stale),
+            }),
+            ("none starts", (*before, *after), [(end, False) for end, _starts in started], {
+                378: (128, healthy, "waits"), 610: (360, healthy, "waits"), 611: (361, stale, stale),
+            }),
+            ("they start for over an hour", before, [(end, True) for end in range(550, 4000, 300)], {
+                3599: (49, healthy, "waits"), 3600: (50, too_long, too_long),
+            }),
+        )
+        for module in (sv, as_main):
+            for case, stages, launches, probes in cases:
+                with self.subTest(case, module=module.__name__):
+                    _ages, snapshots, final = self._run_stages(stages, probes=probes, launches=launches, module=module)
+                    runs = {f"run-{number}" for number, (_end, starts) in enumerate(launches) if starts}
+                    self.assertEqual(set(final["workers"]), runs)
+                    self.assertEqual(
+                        [final["queue"]["events"][f"evt-{number}"]["status"] for number in range(len(launches))],
+                        ["started" if starts else "failed" for _end, starts in launches],
+                    )
+                    self.assertEqual(final["supervisor"]["last_loop_duration_ms"], max(stages[-1][1], launches[-1][0]) * 1000)
+                    for second, expected in probes.items():
+                        with self.subTest(second=second):
+                            self.state_path.write_bytes(snapshots[second])
+                            self.assertEqual(self._probe(second, stale_after=360, idle=300), expected)
+
+    def test_a_worker_started_outside_a_loop_publishes_nothing(self):
+        self._seed_running_state()
+        state = runtime_state.load_runtime_state(self.config)
+        result = DeliveryResult(ok=True, adapter="codex", mode="codex", target="codex", auto_delivered=True,
+                                manual_confirmation_required=False, run_id="run-0")
+        with (
+            patch.object(sv, "utc_now", lambda: at(200)),
+            patch.object(sv, "build_adapter", lambda *_args, **_kwargs: SimpleNamespace(deliver=lambda _request: result)),
+        ):
+            self.assertTrue(sv.start_worker_for_request(
+                self.config, state, {}, sv.build_request(self.config, {"target_agent": "codex", "task_id": "TASK-0", "message": "work"}),
+                queue_event_id=None, attempt_count=1, event_id_for_log=None,
+            )[0])
+        disk = json.loads(self.state_path.read_text())
+        self.assertIn("run-0", disk["workers"])
+        self.assertEqual(disk["supervisor"]["last_heartbeat_at"], self.h0)
+
+    def test_a_checkpoint_that_cannot_be_written_does_not_stop_the_loop(self):
+        queue = [(490, True), (560, True), (630, True)]
+        stages = (
+            ("load_provider_report", 70), ("sync_coordination_files", 140), ("poll_workers", 210),
+            ("reconcile_capacity_controller", 280), ("process_release_lease_issuance", 350), ("dispatch_ready_tasks", 420),
+            ("sync_github_bus", 700), ("check_branch_drift", 770), ("prune_orphan_worktrees", 840),
+            ("maintain_worker_scratch", 910), ("maybe_auto_commit_archive", 980),
+        )
+        order = {end: name for name, end in stages} | {end: f"TASK-{number}" for number, (end, _starts) in enumerate(queue)}
+        ends = sorted(order)
+        for fail_at in (*((end,) for end in ends), tuple(ends[3:6]), tuple(ends)):
+            with self.subTest(fail_at=fail_at):
+                logged = []
+                ages, _snapshots, final = self._run_stages(stages, launches=queue, fail_at=fail_at, logged_lines=logged)
+                expected, published = {}, 0
+                for begins, ends_at in zip([0, *ends], ends, strict=False):
+                    published = published if begins in fail_at else begins
+                    expected[order[ends_at]] = begins - published
+                # Every stage ran, every worker started; only what reached the disk counts as published.
+                self.assertEqual(ages, expected)
+                self.assertEqual(set(final["workers"]), {"run-0", "run-1", "run-2"})
+                sup = final["supervisor"]
+                self.assertEqual((sup["lifecycle"], sup["last_successful_loop_at"], sup["last_heartbeat_at"]),
+                                 ("running", at(980), at(980)))
+                failures = sum("checkpoint not published: OSError" in line for line in logged)
+                self.assertGreaterEqual(failures, len(fail_at), logged)
+                silent = max(expected.values()) + 70
+                warned = [line for line in logged if "heartbeat lag exceeded threshold" in line]
+                self.assertEqual(len(warned), int(silent > 240), logged)
+                if warned:
+                    self.assertIn(f"{silent:.1f}s > 240.0s", warned[0])
+
+    def test_other_failures_still_end_the_loop(self):
+        def fail(*_args, **_kwargs):
+            raise OSError(5, "stage failed")
+
+        write = runtime_state.write_json
+
+        def lose_worker(path, payload):
+            if payload.get("workers") and payload["supervisor"]["lifecycle"] == "running":
+                raise OSError(28, "worker not saved")
+            write(path, payload)
+
+        for case, patched, error in (
+            ("a stage", patch.object(sv, "auto_materialize_discussion_planning", fail), "stage failed"),
+            ("the save of a started worker", patch.object(runtime_state, "write_json", lose_worker), "worker not saved"),
+        ):
+            with self.subTest(case):
+                real = sv.bootstrap_supervisor_runtime_state
+
+                def bootstrap(config, real=real, patched=patched):
+                    real(config)
+                    patched.start()
+                    self.addCleanup(patched.stop)
+
+                with patch.object(sv, "bootstrap_supervisor_runtime_state", bootstrap):
+                    with self.assertRaisesRegex(OSError, error):
+                        self._run_stages((("sync_coordination_files", 250),), launches=[(378, True)])
+                patched.stop()
+                sup = json.loads(self.state_path.read_text())["supervisor"]
+                self.assertEqual((sup["lifecycle"], sup["last_successful_loop_at"]), ("degraded", None))
 
     def test_late_stages_publish_what_they_have_finished(self):
         healthy, stale = "supervisor_healthy", "stale_heartbeat"
