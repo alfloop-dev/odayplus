@@ -652,7 +652,7 @@ def test_malformed_archive_blocks_before_key_or_dispatch(harness: dict) -> None:
     assert dispatched == []
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
-    assert any("unreadable task snapshot" in error for error in record["receipt"]["errors"])
+    assert bridge.ARCHIVE_UNREADABLE in record["receipt"]["errors"]
 
 
 def test_gh_dispatch_uses_stdin_json_and_static_workflow_identifier(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2043,8 +2043,11 @@ def test_eligibility_revoked_during_storage_revokes_lease_and_blocks(harness: di
     assert harness["store"].get(lease["lease_id"])["state"] == "revoked"
 
 
-def test_cas_retry_revalidates_revoked_approval_and_preserves_newer_state(harness: dict) -> None:
-    """A CAS rejection that concurrently revokes approval cannot reach retry dispatch."""
+@pytest.mark.parametrize("changed_to, lease_state", [("revoked", "revoked"), ("withdrawn", "revoked"), ("on-hold", "issued"), (None, "issued")])
+def test_cas_retry_revalidates_changed_approval_and_preserves_newer_state(
+    harness: dict, changed_to: str | None, lease_state: str,
+) -> None:
+    """A CAS rejection cannot reach retry dispatch, and only a recorded withdrawal retires the lease."""
     initial = _read_status(harness)
     initial["_status_write_revision"] = "revision-before-race"
     harness["status_path"].write_text(json.dumps(initial), encoding="utf-8")
@@ -2060,7 +2063,7 @@ def test_cas_retry_revalidates_revoked_approval_and_preserves_newer_state(harnes
         candidate_issuance = candidate_task.get(bridge.ISSUANCE_FIELD, {})
         if candidate_issuance.get("state") == "issued" and issued_attempts == 0:
             issued_attempts += 1
-            disk["tasks"][1][bridge.REQUEST_FIELD]["status"] = "revoked"
+            disk["tasks"][1][bridge.REQUEST_FIELD]["status"] = changed_to
             disk["tasks"][0]["notes"] = ["concurrent canonical update"]
             disk["_status_write_revision"] = "revision-after-revocation"
             harness["status_path"].write_text(json.dumps(disk), encoding="utf-8")
@@ -2086,13 +2089,13 @@ def test_cas_retry_revalidates_revoked_approval_and_preserves_newer_state(harnes
     assert dispatches == []
     assert issued_attempts == 1
     assert len(loader_calls) == 1
-    assert final_status["tasks"][1][bridge.REQUEST_FIELD]["status"] == "revoked"
+    assert final_status["tasks"][1][bridge.REQUEST_FIELD]["status"] == changed_to
     assert final_status["tasks"][0]["notes"] == ["concurrent canonical update"]
     assert final_status["_status_write_revision"] == current_revision["value"]
     assert record["state"] == "blocked"
     leases = harness["store"].find_leases_for_task(TASK_ID)
     assert len(leases) == 1
-    assert leases[0]["state"] == "revoked"
+    assert leases[0]["state"] == lease_state
 
 
 def test_state_store_list_or_read_failure_records_blocked_without_crashing_or_signing(
@@ -5950,7 +5953,7 @@ def test_v63_non_utf8_archive_is_a_safe_refusal(
     archive.mkdir(parents=True)
     (archive / "unreadable.json").write_bytes(b"\xff\xfe")
     _assert_settled(harness, default_entry, now=NOW,
-                    expected=["release archive contains an unreadable task snapshot"], calls=[])
+                    expected=[bridge.ARCHIVE_UNREADABLE], calls=[])
 
 
 @pytest.mark.parametrize("path", _PATHS)

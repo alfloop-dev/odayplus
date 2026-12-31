@@ -14,7 +14,13 @@ from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
-from release_lease import dependency_errors, issue_release_lease, main
+from release_lease import (
+    ARCHIVE_UNREADABLE,
+    dependency_errors,
+    issue_release_lease,
+    main,
+    resolve_archived_dependency_states,
+)
 from task_archive import archive_task_path
 
 from delivery_toolchain.release.release_lease import (
@@ -308,12 +314,27 @@ def test_superseded_and_invalidated_dependencies_follow_canonical_archive_rules(
     assert any("is 'blocked', expected 'done'" in e for e in errors)
     assert confirmed == errors
 
-    corrupt_path = write_archive_snapshot(archive, "CORR-ARCH", "done")
-    corrupt_path.read_bytes()
-    (corr_dir / archive_correction_path("CORR-ARCH").name).write_text("{bad-json", encoding="utf-8")
-    confirmed = []
-    errors = dependency_errors(build_status(depends_on=["CORR-ARCH"]), TASK_ID, archive_dir=archive, confirmed_errors=confirmed)
-    assert errors and confirmed == []
+    # Evidence that exists but cannot be read is told apart from an unarchived id.
+    write_archive_snapshot(archive, "CORR-TEXT", "done")
+    (corr_dir / archive_correction_path("CORR-TEXT").name).write_text("{bad-json", encoding="utf-8")
+    write_archive_snapshot(archive, "CORR-DIR", "done")
+    (corr_dir / archive_correction_path("CORR-DIR").name).mkdir()
+    (archive / archive_task_path("SNAP-TEXT").name).write_text("{bad-json", encoding="utf-8")
+    (archive / archive_task_path("SNAP-DIR").name).mkdir()
+    loop = archive / archive_task_path("SNAP-LOOP").name
+    loop.symlink_to(loop)
+    for dependency, unreadable in [
+        ("CORR-TEXT", True), ("CORR-DIR", True), ("SNAP-TEXT", True), ("SNAP-DIR", True), ("SNAP-LOOP", True), ("ABSENT", False),
+    ]:
+        status, confirmed = build_status(depends_on=[dependency]), []
+        for kwargs in (
+            {"archive_dir": archive},
+            {"archived_states": resolve_archived_dependency_states(status, TASK_ID, archive)},
+        ):
+            errors = dependency_errors(status, TASK_ID, confirmed_errors=confirmed, **kwargs)
+            assert len(errors) == 1 and (ARCHIVE_UNREADABLE in errors[0]) is unreadable, dependency
+            assert ("cannot be resolved" in errors[0]) is not unreadable
+        assert confirmed == []
 
 
 @pytest.mark.parametrize("bad_release", ["bad-str", ["list"], 123, True])

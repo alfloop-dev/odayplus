@@ -33,7 +33,6 @@ import json
 import sys
 from collections.abc import Callable
 from datetime import datetime
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +52,7 @@ from task_archive import (  # noqa: E402
 
 from delivery_toolchain.e2e.check_release_gate_registry import OPEN_STATUSES  # noqa: E402
 from delivery_toolchain.release.check_runtime_admission import (  # noqa: E402
-    NOT_APPLICABLE_STATUS,
+    _receipt_errors,
     registry_admission_errors,
 )
 from delivery_toolchain.release.release_lease import (  # noqa: E402
@@ -88,6 +87,9 @@ KNOWN_INCOMPLETE_DEPENDENCY_STATUSES = frozenset({
     "superseded",
 })
 ISSUER_NAME = ".orchestrator/release_lease.py"
+# The one public class for archive evidence that exists but cannot be read. It is
+# also the dependency state then, so it never reads as a known incomplete one.
+ARCHIVE_UNREADABLE = "release archive evidence cannot be read"
 
 
 def dependency_errors(
@@ -148,6 +150,8 @@ def dependency_errors(
             )
         elif state == DONE_STATUS:
             continue
+        elif state == ARCHIVE_UNREADABLE:
+            errors.append(f"dependency {dependency_id} of {task_id}: {ARCHIVE_UNREADABLE}")
         elif state in KNOWN_INCOMPLETE_DEPENDENCY_STATUSES:
             error = f"dependency {dependency_id} of {task_id} is {state!r}, expected {DONE_STATUS!r}"
             errors.append(error)
@@ -206,17 +210,20 @@ def _archived_dependency_state(archive_dir: Path, dependency_id: str) -> str | N
     path = archive_dir / archive_task_path(dependency_id).name
     corr_path = archive_dir.parent / "corrections" / archive_correction_path(dependency_id).name
     try:
-        snap_bytes = path.read_bytes()
+        # Only a missing file means "not archived" or "no correction". Any other
+        # failure leaves the outcome unknown, and exists() would hide some of them.
+        try:
+            snap_bytes = path.read_bytes()
+        except FileNotFoundError:
+            return None
         archived = json.loads(snap_bytes.decode("utf-8"))
-        # Only a missing file means "no correction". Any other I/O failure
-        # leaves the outcome unknown, and exists() would hide some of them.
         try:
             correction = corr_path.read_bytes()
         except FileNotFoundError:
             correction = None
         corr_payload = json.loads(correction.decode("utf-8")) if correction is not None else None
     except (OSError, ValueError):
-        return None
+        return ARCHIVE_UNREADABLE
     if not isinstance(archived, dict):
         return None
     if correction is not None:
@@ -300,9 +307,9 @@ def issuance_errors(
 ) -> list[str]:
     """Return every refusal; optionally collect the ones that are confirmed facts.
 
-    A confirmed refusal is a known incomplete dependency, or a registry that
-    refuses only for an explicit no-go or an open target gate. The bridge may
-    act on those; every other refusal still refuses, but proves nothing.
+    A confirmed refusal is a known incomplete dependency, or a registry whose
+    every refusal the original document itself proves. The bridge may act on
+    those; every other refusal still refuses, but proves nothing.
     """
 
     errors: list[str] = []
@@ -327,45 +334,47 @@ def issuance_errors(
             candidate_sha = candidate
 
     expected_digest = manifest.get("manifest_digest") if manifest and not manifest_errors else None
-    check_registry = partial(
-        registry_admission_errors,
-        release_sha=release_sha or candidate_sha or "",
+    release_sha = release_sha or candidate_sha or ""
+    registry_errors = registry_admission_errors(
+        registry,
+        release_sha=release_sha,
         environment=target_environment,
         expected_manifest_digest=expected_digest,
         allowed_environments=TARGET_ENVIRONMENTS,
         root=root,
     )
-    registry_errors = check_registry(registry)
     errors.extend(registry_errors)
-    if (
-        registry_errors and confirmed_errors is not None
-        and not check_registry(_without_confirmed_registry_refusals(registry, target_environment))
+    if confirmed_errors is not None and sorted(registry_errors) == sorted(
+        _proven_registry_refusals(registry, target_environment, release_sha)
     ):
         confirmed_errors.extend(registry_errors)
     return errors
 
 
-def _without_confirmed_registry_refusals(registry: Any, environment: str) -> Any:
-    """Lift only an explicit no-go and in-schema open target gates.
+def _proven_registry_refusals(registry: Any, environment: str, release_sha: str) -> list[str]:
+    """Return the native refusals this unmodified registry proves for *release_sha*.
 
-    Whatever the native check still refuses afterwards (null or out-of-schema
-    values, damaged bindings, git relationships) was never a confirmed refusal.
+    Only an explicit no-go and an in-schema open target gate count, and only
+    while the registry, that gate and its receipts all name this candidate.
     """
-    if not isinstance(registry, dict):
-        return registry
-    release, gates = registry.get("release"), registry.get("gates")
-    if not isinstance(release, dict) or not isinstance(gates, list):
-        return registry
-    return dict(
-        registry,
-        release=dict(release, decision="go") if release.get("decision") == "no-go" else release,
-        gates=[
-            dict(gate, status=NOT_APPLICABLE_STATUS, release_sha=release.get("candidate_sha"))
-            if isinstance(gate, dict) and gate.get("admission_target") == environment
-            and gate.get("status") in OPEN_STATUSES else gate
-            for gate in gates
-        ],
-    )
+    release = registry.get("release") if isinstance(registry, dict) else None
+    if not isinstance(release, dict) or release.get("candidate_sha") != release_sha:
+        return []
+    proven = ["registry decision is 'no-go', expected 'go'"] if release.get("decision") == "no-go" else []
+    gates = registry.get("gates")
+    for gate in gates if isinstance(gates, list) else []:
+        if not isinstance(gate, dict) or gate.get("admission_target") != environment:
+            continue
+        status, receipts = gate.get("status"), gate.get("receipts")
+        if status not in OPEN_STATUSES or gate.get("release_sha") != release_sha:
+            continue
+        gate_id = str(gate.get("id") or "unknown-gate")
+        proven.append(f"{gate_id} status is {status!r}, which does not clear the gate")
+        if isinstance(receipts, list) and all(
+            isinstance(receipt, dict) and receipt.get("release_sha") == release_sha for receipt in receipts
+        ):
+            proven.extend(_receipt_errors(gate, gate_id, release_sha))
+    return proven
 
 
 def issue_release_lease(

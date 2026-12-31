@@ -619,7 +619,7 @@ def test_final_durable_read_reconciles_history_without_speculative_cleanup(
     task = _read_status(harness)["tasks"][1]
     assert task[bridge.ISSUANCE_FIELD]["state"] == "blocked"
     errors = task[bridge.ISSUANCE_FIELD]["receipt"]["errors"]
-    assert ("release archive contains an unreadable task snapshot" if change == "unreadable_archive"
+    assert (bridge.ARCHIVE_UNREADABLE if change == "unreadable_archive"
             else "required dependency expected 'done'" if change in ("unknown_dependency", "missing_dependency_status", "null_dependency_status", "failed_dependency")
             else _UNKNOWN_STATE if change in ("unknown_history", "own_unknown")
             else bridge._OTHER_APPROVAL_ACTIVE if change.startswith("active_history")
@@ -893,10 +893,7 @@ def test_non_utf8_required_archived_dependency_is_terminally_refused(
     archive = harness["root"] / "ai-task-archive/tasks"
     archive.mkdir(parents=True)
     (archive / archive_task_path(DEPENDENCY_ID).name).write_bytes(b"\xff\xfe")
-    expected = ["release archive contains an unreadable task snapshot"]
-    if path == "recovery":
-        expected.append("required dependency expected 'done'")
-    _assert_settled(harness, default_entry, now=NOW, expected=expected, calls=[])
+    _assert_settled(harness, default_entry, now=NOW, expected=[bridge.ARCHIVE_UNREADABLE], calls=[])
 
 
 @pytest.mark.parametrize("path", _PATHS)
@@ -2620,7 +2617,8 @@ def test_v178_item3_canonical_dependency_outcomes(
             lease = _lease_for(harness, req, NOW)
             before_own = store.get(lease["lease_id"])
             _interrupt_issuance(harness, req, NOW)
-        _assert_settled(harness, default_entry, now=NOW, expected=["required dependency expected 'done'"], calls=[])
+        expected = bridge.ARCHIVE_UNREADABLE if case == "corrupt_correction_archive" else "required dependency expected 'done'"
+        _assert_settled(harness, default_entry, now=NOW, expected=[expected], calls=[])
         if case == "corrupt_correction_archive":
             assert store.get(lease["lease_id"]) == before_own
     assert not revoked
@@ -2634,7 +2632,7 @@ _NOT_ANCESTOR = "dispatch ref is not an ancestor of the candidate"
 _REVOKES = {
     "dependency_failed": _DEPENDENCY_REFUSED,
     "nonce_reused": "release approval nonce was used by an archived issuance",
-    "request_withdrawn": _UNCLASSIFIED,
+    "request_withdrawn": _UNCLASSIFIED, "request_revoked": _UNCLASSIFIED,
     "request_expired": "release request or lease expired",
     "registry_no_go": _UNCLASSIFIED,
     "gate_not_started": _UNCLASSIFIED, "gate_in_progress": _UNCLASSIFIED,
@@ -2644,49 +2642,69 @@ _REVOKES = {
     "own_duplicate": bridge._CURRENT_LEASE_CONFLICT,
     "other_active": bridge._OTHER_APPROVAL_ACTIVE,
 }
+# Request statuses nobody recorded as a withdrawal.
+_UNPROVEN_STATUS = {"request_status_null": None, "request_status_text": "on-hold", "request_status_case": "Withdrawn",
+                    "request_status_list": ["withdrawn"], "request_status_number": 0}
 _KEEPS = {
-    "request_status_null": _UNCLASSIFIED, "task_blocked": _UNCLASSIFIED, "task_left_progress": _UNCLASSIFIED,
+    **dict.fromkeys(_UNPROVEN_STATUS, _UNCLASSIFIED), "task_blocked": _UNCLASSIFIED, "task_left_progress": _UNCLASSIFIED,
     "missing_key": bridge._VERIFICATION_MATERIAL_UNAVAILABLE,
     "own_signature": "lease signature does not verify against the configured public key",
     "history_signature": bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE,
     "store_listing": bridge._LEASE_LOOKUP_FAILED,
-    "archive_snapshot": "release archive contains an unreadable task snapshot",
-    "archive_not_a_directory": _UNCLASSIFIED, "archive_symlink_loop": _UNCLASSIFIED,
-    "correction_not_a_directory": _DEPENDENCY_REFUSED, "correction_symlink_loop": _DEPENDENCY_REFUSED,
+    "archive_snapshot": bridge.ARCHIVE_UNREADABLE,
+    "archive_not_a_directory": bridge.ARCHIVE_UNREADABLE, "archive_symlink_loop": bridge.ARCHIVE_UNREADABLE,
+    "correction_not_a_directory": bridge.ARCHIVE_UNREADABLE, "correction_symlink_loop": bridge.ARCHIVE_UNREADABLE,
+    "dependency_absent": _DEPENDENCY_REFUSED,
     "ref_unreadable": "dispatch ref does not resolve to exactly one commit",
     "git_not_ancestor": _NOT_ANCESTOR, "git_merge_base_failed": _NOT_ANCESTOR,
     "git_diff_failed": _UNCLASSIFIED, "git_log_failed": _UNCLASSIFIED,
     "git_other_paths": "release manifest contains non-evidence paths",
     "manifest_damaged": _UNCLASSIFIED,
 }
-# Damaged registries, each next to an explicit no-go as well as alone.
+_BAD_SHA = {"missing": ..., "null": None, "other": "f" * 40}
+_OPEN_GATE = {"status": "blocked", "release_sha": CANDIDATE_SHA, "receipts": []}
+# Registries that prove nothing about this candidate. `...` drops the field.
 _REGISTRY_DAMAGE = {
     "release_list": {"release": ["bad"]}, "release_text": {"release": "bad"}, "release_number": {"release": 123},
     "rebind_list": {"candidate_rebind": ["bad"]}, "gates_text": {"gates": "bad"}, "schema_null": {"schema_version": None},
     **{f"decision_{name}": {"decision": value} for name, value in (("null", None), ("list", ["no-go"]), ("text", "hold"))},
-    **{f"gate_{name}": {"gate_status": value} for name, value in (("null", None), ("list", ["blocked"]), ("text", "waived"))},
+    **{f"gate_{name}": {"gate": {"status": value}} for name, value in (("null", None), ("list", ["blocked"]), ("text", "waived"))},
+    **{f"candidate_{name}": {"candidate_sha": sha} for name, sha in _BAD_SHA.items()},
+    **{f"gate_sha_{name}": {"gate": {"release_sha": sha}} for name, sha in _BAD_SHA.items()},
+    **{f"open_sha_{name}": {"gate": dict(_OPEN_GATE, release_sha=sha)} for name, sha in _BAD_SHA.items()},
+    **{f"open_receipts_{name}": {"gate": dict(_OPEN_GATE, receipts=value)} for name, value in (
+        ("null", None), ("stale", [{"result": "pass", "release_sha": "f" * 40}]))},
+    # A proven open gate cannot vouch for another gate that reports the same id.
+    "open_twin": {"gate": _OPEN_GATE, "twin": {"status": "passed", "receipts": None}},
     "stage_text": {"stage": "bad"}, "digest_changed": {"manifest_digest": "sha256:" + "f" * 64}, "build_run": {"run_id": 7},
 }
 _KEEPS.update((f"registry_{name}", _UNCLASSIFIED) for name in _REGISTRY_DAMAGE)
 _KEEPS.update(registry_schema_null="lease schema_version does not match expected version",
               registry_build_run="manifest_run_id does not match candidate_rebind.build_run.run_id")
 # The nonce scan of a fresh request refuses these before it reserves or reads any lease.
-_PRECHECKED = {"nonce_reused", "request_withdrawn", "request_expired", "request_status_null", "task_blocked", "task_left_progress",
+_PRECHECKED = {"nonce_reused", "request_withdrawn", "request_revoked", "request_expired", *_UNPROVEN_STATUS, "task_blocked", "task_left_progress",
                "archive_snapshot", "archive_not_a_directory", "archive_symlink_loop"}
 
 
-def _damage_registry(harness: dict, *, gate: dict | None = None, no_go: bool = False, **change) -> None:
+def _drop_fields(value):
+    if isinstance(value, dict):
+        return {key: _drop_fields(each) for key, each in value.items() if each is not ...}
+    return [_drop_fields(each) for each in value] if isinstance(value, list) else value
+
+
+def _damage_registry(harness: dict, *, gate: dict | None = None, twin: dict | None = None, no_go: bool = False, **change) -> None:
     registry = copy.deepcopy(harness["registry"])
     if no_go:
         registry["release"]["decision"] = "no-go"
-    if "gate_status" in change:
-        gate = {"status": change.pop("gate_status")}
     registry["gates"][3].update(gate or {})
+    if twin is not None:
+        registry["gates"][4] = dict(registry["gates"][3], **twin)
     if "run_id" in change:
         registry["candidate_rebind"]["build_run"].update(change)
     else:
         target = registry if set(change) <= set(registry) else registry["release"]
         target.update(change)
+    registry = _drop_fields(registry)
     (harness["root"] / "docs/evidence/gates/RELEASE_GATE_REGISTRY.json").write_text(json.dumps(registry))
 
 
@@ -2747,8 +2765,10 @@ def _install_refusal(harness: dict, monkeypatch: pytest.MonkeyPatch, native_stor
         )
         archive.mkdir(parents=True, exist_ok=True)
         (archive / "A-SPENT.json").write_text(json.dumps({"task": {"id": "A-SPENT", bridge.ISSUANCE_FIELD: spent}}))
-    elif reason in ("request_withdrawn", "request_status_null"):
-        task[bridge.REQUEST_FIELD]["status"] = "revoked" if reason == "request_withdrawn" else None
+    elif reason in ("request_withdrawn", "request_revoked", *_UNPROVEN_STATUS):
+        task[bridge.REQUEST_FIELD]["status"] = _UNPROVEN_STATUS.get(reason, detail)
+    elif reason == "dependency_absent":
+        task["depends_on"].append("NEVER-ARCHIVED")
     elif reason == "task_blocked":
         status["blockers"] = [{"task_id": TASK_ID, "status": "open"}]
     elif reason == "task_left_progress":
@@ -2791,8 +2811,8 @@ def _install_refusal(harness: dict, monkeypatch: pytest.MonkeyPatch, native_stor
     elif kind in ("git", "ref"):
         _fail_git(monkeypatch, reason)
     elif kind == "gate":
-        # An open gate has no receipt yet, exactly as the registry records it.
-        _damage_registry(harness, gate={"status": detail.replace("_", "-"), "release_sha": None, "receipts": []})
+        # An open gate names its candidate but has no receipt yet, exactly as the registry records it.
+        _damage_registry(harness, gate=dict(_OPEN_GATE, status=detail.replace("_", "-")))
     elif kind == "registry":
         _damage_registry(harness, **({"no_go": True} if detail == "no_go" else copy.deepcopy(_REGISTRY_DAMAGE[detail])))
     else:
@@ -2807,7 +2827,7 @@ def _install_refusal(harness: dict, monkeypatch: pytest.MonkeyPatch, native_stor
     # A listed reason next to another refusal: only listed company may revoke.
     *((reason, "dependency_failed") for reason in ["registry_no_go", "own_expired", "history_expired", *_KEEPS]),
     *((reason, "nonce_reused") for reason in ("history_expired", "archive_snapshot", "correction_symlink_loop", "own_signature")),
-    *((f"registry_{name}", "registry_no_go") for name in ("gate_null", "gate_list", "gate_text", "schema_null", "gates_text")),
+    *((f"registry_{name}", "registry_no_go") for name in _REGISTRY_DAMAGE if not name.startswith(("decision", "release"))),
 ])
 def test_only_the_fixed_list_revokes_a_confirmed_original(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
@@ -2822,6 +2842,8 @@ def test_only_the_fixed_list_revokes_a_confirmed_original(
                      **({"release_id": "test-only-other-release"} if reason == "own_other_release" else {}))
     if path == "recovery":
         _interrupt_issuance(harness, request, NOW)
+    if reason == "registry_candidate_other":
+        _fail_git(monkeypatch, reason)  # Git confirms the ancestry; only the binding differs.
     if known == "registry_no_go":
         _damage_registry(harness, no_go=True, **copy.deepcopy(_REGISTRY_DAMAGE[reason.removeprefix("registry_")]))
     else:
@@ -2875,7 +2897,8 @@ def test_failed_native_listing_never_authorizes_over_an_active_history(
 
 @pytest.mark.parametrize("later_state", ["missing", "expired"])
 @pytest.mark.parametrize("conflict", ["other_active", "bad_signature_history", "current_conflict", "current_unread",
-                                      "current_signature_format", "current_timestamp", "initial_unread"])
+                                      "current_signature_format", "current_timestamp", "initial_unread",
+                                      "current_absent", "initial_absent", "recovery_unread", "recovery_absent"])
 def test_checkpoint_refusal_keeps_its_diagnostic_and_the_original_it_found(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
     conflict: str, later_state: str,
@@ -2888,8 +2911,10 @@ def test_checkpoint_refusal_keeps_its_diagnostic_and_the_original_it_found(
     listing: list[bool] = []
 
     def unread(lease_id):
-        # The listing returned the original; only its later direct read fails.
+        # The listing returned the original; only its later direct read fails or finds nothing.
         if not listing and lease_id == fired[0]["lease_id"]:
+            if conflict.endswith("_absent"):
+                return None
             raise native_lease.LeaseStateError("test-only-denied")
         return orig_get(lease_id)
 
@@ -2918,7 +2943,7 @@ def test_checkpoint_refusal_keeps_its_diagnostic_and_the_original_it_found(
             damaged["lease"].update(naive)
             damaged["lease"]["signature"] = native_lease.sign_lease(damaged["lease"], private_key=harness["private_key"])
             damaged.update(naive)
-        elif conflict.endswith("_unread"):
+        elif conflict.endswith(("_unread", "_absent")):
             monkeypatch.setattr(store, "find_leases_for_task", find)
             monkeypatch.setattr(store, "get", unread)
         replace(found["lease_id"], damaged)
@@ -2930,14 +2955,17 @@ def test_checkpoint_refusal_keeps_its_diagnostic_and_the_original_it_found(
             introduce()
         return ok
 
-    if conflict == "initial_unread":
+    if conflict.startswith(("initial", "recovery")):
         introduce()
+    recovery = conflict.startswith("recovery")
+    if recovery:
+        _interrupt_issuance(harness, _read_status(harness)["tasks"][1][bridge.REQUEST_FIELD], NOW)
     monkeypatch.setattr(supervisor, "sync_status_pipeline", sync)
     revoked = _count_revocations(harness, monkeypatch)
     assert default_entry["run"]()
     assert len(fired) == 1 and not revoked
     rec = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
-    assert rec["state"] == "blocked" and rec["receipt"].get("issuance_not_attempted") is True
+    assert rec["state"] == "blocked" and rec["receipt"].get("issuance_not_attempted") is (None if recovery else True)
     assert "lease validation failed" not in rec["receipt"]["errors"]
     assert {
         "other_active": bridge._OTHER_APPROVAL_ACTIVE,
@@ -2945,12 +2973,14 @@ def test_checkpoint_refusal_keeps_its_diagnostic_and_the_original_it_found(
         "current_conflict": bridge._CURRENT_LEASE_CONFLICT,
         "current_signature_format": "lease signature format is invalid",
         "current_timestamp": "lease timestamp must be RFC3339 with a timezone",
-    }.get(conflict, bridge._LEASE_LOOKUP_FAILED) in rec["receipt"]["errors"]
+    }.get(conflict, _HISTORICAL_CORRUPTED if conflict.endswith("_absent") else bridge._LEASE_LOOKUP_FAILED) in rec["receipt"]["errors"]
     # Only the lease that exists is named: never the id that was not written.
     lease_id = fired[0]["lease_id"]
     assert rec["receipt"]["lease_id"] is None and rec["receipt"]["related_lease_ids"] == [lease_id]
     if not conflict.startswith(("other", "bad")):
-        assert [row["lease_id"] for row in rec["receipt"]["owned_lease_receipts"]] == [lease_id]
+        kept, = rec["receipt"]["owned_lease_receipts"]
+        assert (kept["lease_id"], kept["durable_record_digest"]) == (lease_id, bridge._stable_digest(
+            bridge._immutable_record(orig_get(lease_id)), ensure_ascii=True))
     monkeypatch.setattr(store, "find_leases_for_task", orig_list)
     monkeypatch.setattr(store, "get", orig_get)
     pinned = harness["status_path"].read_bytes(), store.list_records()
@@ -2970,6 +3000,64 @@ def test_checkpoint_refusal_keeps_its_diagnostic_and_the_original_it_found(
     }.get(conflict) if later_state == "expired" else [_HISTORICAL_CORRUPTED]
     _assert_settled(harness, default_entry, now=later, expected=expected,
                     calls=["secret", "dispatch"] if expected is None else [])
+    assert not revoked and store.get(other["lease_id"]) == other_row
+
+
+@pytest.mark.parametrize("later_state", ["missing", "expired"])
+@pytest.mark.parametrize("read", ["failed", "absent"])
+@pytest.mark.parametrize("path", _PATHS)
+def test_final_admission_keeps_a_second_original_it_only_listed(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    path: str, read: str, later_state: str,
+) -> None:
+    """A duplicate appears after the first admission; its own direct read never confirms it."""
+    store, replace, _ = isolated_native_store
+    other, other_row = integration_tests._record_other_task_lease(harness)
+    request = _approve(harness, "a", NOW)
+    if path == "recovery":
+        first = _lease_for(harness, request, NOW)
+        _interrupt_issuance(harness, request, NOW)
+    native_get, native_find, twins, lookups = store.get, store.find_leases_for_task, [], []
+
+    def get(lease_id):
+        if twins and not lookups and lease_id == twins[0]["lease_id"]:
+            if read == "absent":
+                return None
+            raise native_lease.LeaseStateError("test-only-denied")
+        return native_get(lease_id)
+
+    def find(task_id):
+        lookups.append(True)
+        try:
+            rows = native_find(task_id)
+            if not twins and _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"].get("owned_lease_receipts") and rows:
+                twins.append(_lease_for(harness, request, NOW))
+                rows = native_find(task_id)
+            return rows
+        finally:
+            lookups.clear()
+
+    monkeypatch.setattr(store, "get", get)
+    monkeypatch.setattr(store, "find_leases_for_task", find)
+    revoked = _count_revocations(harness, monkeypatch)
+    assert default_entry["run"]()
+    monkeypatch.setattr(store, "get", native_get)
+    monkeypatch.setattr(store, "find_leases_for_task", native_find)
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert record["state"] == "blocked" and "dispatch" not in default_entry["calls"] and not revoked
+    originals = {row["lease_id"]: row for row in native_find(TASK_ID)}
+    assert len(originals) == 2 and twins[0]["lease_id"] in originals and (path == "fresh" or first["lease_id"] in originals)
+    assert {row["lease_id"]: row["durable_record_digest"] for row in record["receipt"]["owned_lease_receipts"]} == {
+        lease_id: bridge._stable_digest(bridge._immutable_record(row), ensure_ascii=True) for lease_id, row in originals.items()}
+    settled = harness["status_path"].read_bytes()
+    assert not default_entry["run"]() and harness["status_path"].read_bytes() == settled
+
+    if later_state == "missing":
+        replace(twins[0]["lease_id"], None)
+    later = NOW + timedelta(minutes=6)
+    _approve(harness, "next", later)
+    _assert_settled(harness, default_entry, now=later, expected=None if later_state == "expired" else [_HISTORICAL_CORRUPTED],
+                    calls=["secret", "dispatch"] if later_state == "expired" else [])
     assert not revoked and store.get(other["lease_id"]) == other_row
 
 

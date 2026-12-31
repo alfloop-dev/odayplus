@@ -35,6 +35,7 @@ from typing import Any
 
 from common import config_path, load_status, parse_iso_timestamp, write_activity_log
 from release_lease import (
+    ARCHIVE_UNREADABLE,
     ISSUER_NAME,
     issuance_errors,
     issue_release_lease,
@@ -93,6 +94,8 @@ _SECRET_REFERENCE = re.compile(
 _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _MANIFEST_RUN_ID = re.compile(r"^[1-9][0-9]{0,18}$")
 _REF_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
+# The only withdrawal values Human/Ops has recorded; any other status just refuses.
+_WITHDRAWN_REQUEST_STATUSES = ("revoked", "withdrawn")
 _NO_RETRY_STATES = ("issued", "dispatched", "dispatch_unknown", "expired_before_dispatch", "blocked")
 # Refusals that had no receipt to live in, so that each is logged once per process.
 _REPORTED_KEPT_EVIDENCE: set[tuple[str, str, str]] = set()
@@ -322,6 +325,12 @@ def _parse_aware_timestamp(value: Any) -> datetime | None:
         return None
 
 
+def _expiry_refusal(lease: dict[str, Any], request: dict[str, Any], now: datetime) -> tuple[bool, bool]:
+    """Return ``(refused, proven)``: an unreadable expiry refuses but proves nothing."""
+    expiries = [_parse_aware_timestamp(document.get("expires_at")) for document in (lease, request)]
+    return any(expiry is None or expiry <= now for expiry in expiries), None not in expiries
+
+
 def _task_index(
     status: dict[str, Any],
     task_id: str,
@@ -376,7 +385,7 @@ def request_errors(
         errors.append(f"release_lease_request.kind must be {REQUEST_KIND!r}")
     if str(request.get("status") or "").strip() != "approved":
         errors.append("release_lease_request.status must be approved")
-        if confirmed is not None and isinstance(request.get("status"), str) and request["status"].strip():
+        if confirmed is not None and request.get("status") in _WITHDRAWN_REQUEST_STATUSES:
             confirmed.append(errors[-1])
     if str(request.get("task_id") or "").strip() != task_id:
         errors.append("release_lease_request.task_id must exactly match the task")
@@ -440,7 +449,7 @@ def _nonce_reuse_errors(
     archive stays unknown even when another record already proves reuse.
     """
     if not nonce_digest:
-        return ["release_lease_request nonce is unavailable"], []
+        return [], ["release_lease_request nonce is unavailable"]
     spent: list[str] = []
     unknown: list[str] = []
 
@@ -489,16 +498,15 @@ def _nonce_reuse_errors(
     except FileNotFoundError:
         pass  # No task was archived yet.
     except OSError:
-        unknown.append("release lease archive cannot be scanned")
+        unknown.append(ARCHIVE_UNREADABLE)
     for snapshot in snapshots:
         try:
             envelope = json.loads(snapshot.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            unknown.append("release lease archive contains an unreadable task snapshot")
-            continue
+            envelope = None
         archived_task = envelope.get("task") if isinstance(envelope, dict) else None
         if not isinstance(archived_task, dict):
-            unknown.append("release lease archive contains a malformed task snapshot")
+            unknown.append(ARCHIVE_UNREADABLE)
             continue
         history = _issuance_history(archived_task)
         if history is None or (
@@ -764,6 +772,7 @@ _SENTINEL_MAP: list[tuple[Callable[[str], bool], str]] = [
     # Bearer / key material sentinels
     (lambda t: "BEGIN PRIVATE KEY" in t or "BEGIN ED25519 PRIVATE KEY" in t,
      "private key error"),
+    (lambda t: ARCHIVE_UNREADABLE in t, ARCHIVE_UNREADABLE),
     # Signature format sentinel (must precede algorithm/key_id because
     # "lease.signature must be an object with algorithm, key_id, and value"
     # mentions both words).
@@ -813,8 +822,6 @@ _SENTINEL_MAP: list[tuple[Callable[[str], bool], str]] = [
      "release approval nonce was used by an archived issuance"),
     (lambda t: "nonce" in t.lower() and ("already used" in t.lower() or "unavailable" in t.lower()),
      "release approval nonce is unavailable or already used"),
-    (lambda t: "unreadable task snapshot" in t.lower(),
-     "release archive contains an unreadable task snapshot"),
     (lambda t: "manifest_run_id does not match candidate_rebind.build_run.run_id" in t,
      "manifest_run_id does not match candidate_rebind.build_run.run_id"),
     (lambda t: "secret manager signing key is unavailable" in t.lower(),
@@ -1721,8 +1728,9 @@ def _revalidate_reserved_admission(
                 durable_errors.append(_LEASE_LOOKUP_FAILED)
         # What was seen before a failed lookup is still evidence to keep.
         reconciled_ids = [value for row in snapshots for value in _claimed_lease_ids(row)]
+        # A listed original stays evidence whether its direct read failed or found nothing.
         originals = [
-            row for row in (snapshots if reconciliation_errors else [row for row, _ in records])
+            row for row in snapshots
             if isinstance(row.get("lease"), dict)
             and _record_envelope_matches(row, row["lease"])
             and _has_exact_lease_ownership(row["lease"], task_id, request_before)
@@ -2919,7 +2927,6 @@ def process_release_lease_issuance(
         unowned_conflicts = reconciliation.unowned_errors
         active_unowned_count = reconciliation.active_unowned_count
         confirmed_current_ids = reconciliation.confirmed_current_ids
-        known_owned_records.extend(owned_records)
         refusal_context = dict(reservation_context, owned_records=known_owned_records,
                                issuance_not_attempted=not is_issuing_recovery)
         if any(not _is_known_lease_state(row.get("state")) for row in durable_records):
@@ -3075,8 +3082,6 @@ def process_release_lease_issuance(
                     continue
                 status, task, request, ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = admission
                 known_lease_ids.extend(reconciled_ids)
-                if reconciliation is not None:
-                    known_owned_records.extend(reconciliation.owned)
                 if post_errors:
                     del private_key
                     for cleanup_record in cleanup_records:
@@ -3192,15 +3197,13 @@ def process_release_lease_issuance(
             current_time=current_time, commit_status=commit_status,
             **reservation_context,
             state_store=state_store, durable_record=durable_record, public_key=public_key or lease_public_key,
-            is_issuing_recovery=is_issuing_recovery,
+            is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
         )
         if admission is None:
             # A competing reservation is not ours to replace or clean up.
             continue
         status, task, request, final_ref_sha, final_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = admission
         known_lease_ids.extend(reconciled_ids)
-        if reconciliation is not None:
-            known_owned_records.extend(reconciliation.owned)
         if final_errors:
             for cleanup_record in cleanup_records:
                 _revoke_unused_lease(state_store, cleanup_record, reason="preconditions revoked or invalid before status receipt commit")
@@ -3221,18 +3224,11 @@ def process_release_lease_issuance(
         ref_sha = final_ref_sha
 
         # Re-read the clock after all input and ref callbacks before committing the receipt.
-        pre_commit_lease_exp = _parse_aware_timestamp(lease.get("expires_at"))
-        pre_commit_req_exp = _parse_aware_timestamp(request.get("expires_at"))
-        pre_commit_now = current_time()
-        if (
-            pre_commit_lease_exp is None
-            or pre_commit_req_exp is None
-            or pre_commit_lease_exp <= pre_commit_now
-            or pre_commit_req_exp <= pre_commit_now
-        ):
+        lapsed, proven = _expiry_refusal(lease, request, current_time())
+        if lapsed:
             final_errors = ["lease or request expired after validation before receipt commit; re-signing prohibited without new approval"]
             for cleanup_record in reconciliation.cleanup_candidates(
-                final_errors, final_errors, is_issuing_recovery=is_issuing_recovery, expected_record=durable_record,
+                final_errors, final_errors if proven else [], is_issuing_recovery=is_issuing_recovery, expected_record=durable_record,
             ):
                 _revoke_unused_lease(state_store, cleanup_record, reason="lease or request expired after slow validation before receipt commit")
             changed = _record_blocked(
@@ -3282,28 +3278,19 @@ def process_release_lease_issuance(
                 current_time=current_time, commit_status=commit_status,
                 **reservation_context,
                 state_store=state_store, durable_record=durable_record, public_key=public_key or lease_public_key,
-                is_issuing_recovery=is_issuing_recovery,
+                is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
             )
             if retry_admission is None:
                 continue
             status, task, request, retry_ref_sha, retry_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = retry_admission
             known_lease_ids.extend(reconciled_ids)
-            if reconciliation is not None:
-                known_owned_records.extend(reconciliation.owned)
-            retry_lease_exp = _parse_aware_timestamp(lease.get("expires_at"))
-            retry_req_exp = _parse_aware_timestamp(request.get("expires_at"))
-            retry_now = current_time()
-            if (
-                retry_errors
-                or retry_lease_exp is None
-                or retry_req_exp is None
-                or retry_lease_exp <= retry_now
-                or retry_req_exp <= retry_now
-            ):
+            lapsed, proven = _expiry_refusal(lease, request, current_time())
+            if retry_errors or lapsed:
                 if not retry_errors:
                     retry_errors = ["lease or request expired before receipt CAS retry"]
                     cleanup_records = reconciliation.cleanup_candidates(
-                        retry_errors, retry_errors, is_issuing_recovery=is_issuing_recovery, expected_record=durable_record,
+                        retry_errors, retry_errors if proven else [],
+                        is_issuing_recovery=is_issuing_recovery, expected_record=durable_record,
                     )
                 for cleanup_record in cleanup_records:
                     _revoke_unused_lease(state_store, cleanup_record, reason="approval changed or expired after receipt CAS rejection")
@@ -3370,7 +3357,7 @@ def process_release_lease_issuance(
             state_store=state_store,
             durable_record=durable_record,
             public_key=public_key or lease_public_key,
-            is_issuing_recovery=is_issuing_recovery,
+            is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
         )
         if post_admission is None:
             # A competing canonical writer is not a completed admission check.
@@ -3380,17 +3367,7 @@ def process_release_lease_issuance(
         status, task, request, post_ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = post_admission
         issued_record = deepcopy(expected_issuance)
         known_lease_ids.extend(reconciled_ids)
-        if reconciliation is not None:
-            known_owned_records.extend(reconciliation.owned)
-        post_commit_lease_exp = _parse_aware_timestamp(lease.get("expires_at"))
-        post_commit_req_exp = _parse_aware_timestamp(request.get("expires_at"))
-        post_commit_now = current_time()
-        if (
-            post_commit_lease_exp is None
-            or post_commit_req_exp is None
-            or post_commit_lease_exp <= post_commit_now
-            or post_commit_req_exp <= post_commit_now
-        ):
+        if _expiry_refusal(lease, request, current_time())[0]:
             expired_record = dict(issued_record)
             expired_record["state"] = "expired_before_dispatch"
             expired_record["updated_at"] = current_time().replace(microsecond=0).isoformat()
