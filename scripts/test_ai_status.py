@@ -5745,6 +5745,32 @@ class ArchiveWorkflowTests(unittest.TestCase):
         self.assertEqual(self.state["handoffs"], [])
         self.assertEqual(self.state["blockers"], [])
 
+    def test_an_archived_card_neither_removes_nor_is_replaced_by_the_card_whose_id_differs_by_blanks(self) -> None:
+        for archived_id, other_id in (("REG-100", " REG-100 "), (" REG-100 ", "REG-100")):
+            with self.subTest(archived=archived_id), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                first, second = ({**self.state["tasks"][0], "id": card, "next": card} for card in (archived_id, other_id))
+                state = {
+                    "tasks": [first, second], "blockers": [],
+                    "handoffs": [{**self.state["handoffs"][0], "task_id": card} for card in (archived_id, other_id)]}
+                with (
+                    mock.patch.object(task_archive, "ARCHIVE_DIR", root),
+                    mock.patch.object(task_archive, "ARCHIVE_TASKS_DIR", root / "tasks"),
+                    mock.patch.object(task_archive, "ARCHIVE_INDEX_FILE", root / "index.json"),
+                ):
+                    ai_status.archive_terminal_task_from_state(state, first)
+                    (archive,) = (root / "tasks").iterdir()
+                    stored = archive.read_bytes()
+                    with self.assertRaisesRegex(SystemExit, "its archive file holds"):
+                        ai_status.archive_terminal_task_from_state(state, second)
+                    self.assertEqual(archive.read_bytes(), stored)
+                    state["tasks"].append(first)
+                    self.assertEqual(ai_status.prune_archived_active_tasks(state), [archived_id])
+
+                self.assertEqual(json.loads(stored)["task"]["next"], archived_id)
+                self.assertEqual([task["id"] for task in state["tasks"]], [other_id])
+                self.assertEqual([handoff["task_id"] for handoff in state["handoffs"]], [other_id])
+
     def test_reopen_rejects_archived_task(self) -> None:
         self.state["tasks"] = []
         with mock.patch.object(ai_status, "archived_task_snapshot", return_value={"task_id": "REG-100"}):

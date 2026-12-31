@@ -4002,18 +4002,19 @@ def task_archive_recent_limit() -> int:
     return DEFAULT_ARCHIVE_RECENT_LIMIT
 
 
-def _is_archive_of(task_id: str, snapshot: dict[str, Any] | None) -> bool:
-    """Whether a snapshot is of the card with this id. Its file is named without the blanks that can tell two cards apart."""
+def _archived_other_card(task_id: str, snapshot: dict[str, Any] | None) -> str | None:
+    """The id of the other card that a snapshot is of. Its file is named without the blanks that can tell two cards apart."""
     task = snapshot.get("task") if isinstance(snapshot, dict) else None
-    return isinstance(task, dict) and task.get("id", task_id) == task_id
+    archived_id = task.get("id") if isinstance(task, dict) else None
+    return archived_id if archived_id and archived_id != task_id else None
 
 
 def archive_terminal_task_from_state(state: dict[str, Any], task: dict[str, Any], *, archived_at: str | None = None) -> dict[str, Any]:
     task_id = str(task.get("id") or "")
     if not task_id.strip():
         raise SystemExit("Cannot archive a task without an id")
-    if not _is_archive_of(task_id, archived := archived_task_snapshot(task_id)) and archived:
-        raise SystemExit(f"Cannot archive {task_id!r}: its archive file holds {archived['task']['id']!r}")
+    if other_id := _archived_other_card(task_id, archived_task_snapshot(task_id)):
+        raise SystemExit(f"Cannot archive {task_id!r}: its archive file holds {other_id!r}")
     related_handoffs = [deepcopy(handoff) for handoff in state.get("handoffs", []) if handoff.get("task_id") == task_id]
     related_blockers = [deepcopy(blocker) for blocker in state.get("blockers", []) if blocker.get("task_id") == task_id]
     snapshot = archive_task_snapshot(
@@ -4048,7 +4049,8 @@ def prune_archived_active_tasks(state: dict[str, Any]) -> list[str]:
     remaining_tasks: list[dict[str, Any]] = []
     for task in state.get("tasks", []):
         task_id = str(task.get("id") or "")
-        if task_id and _is_archive_of(task_id, archived_task_snapshot(task_id)):
+        archived = archived_task_snapshot(task_id) if task_id else None
+        if archived and not _archived_other_card(task_id, archived):
             pruned_ids.append(task_id)
             continue
         remaining_tasks.append(task)
