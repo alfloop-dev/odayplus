@@ -758,21 +758,27 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
                 result = self.run_watchdog()
                 self.assertEqual((result["decision"], result["reason"]), expected)
 
-    def test_stage_heartbeats_do_not_restart_the_clock_of_an_unfinished_loop(self) -> None:
-        # (loop started, last heartbeat, loop finished, last command progress) seconds ago.
-        # A stage of the loop publishes the heartbeat; what decides is the age of the loop.
+    def test_heartbeat_shows_progress_and_the_loop_start_only_how_long_it_takes(self) -> None:
+        # (loop started, last heartbeat, loop finished, last command progress) seconds ago, and the
+        # number of the loop started last and of the one finished last, if the version numbers them.
+        healthy, busy = ("observe_only", "supervisor_healthy"), ("observe_only", "supervisor_busy")
+        stale, too_long = ("restart_supervisor", "stale_heartbeat"), ("restart_supervisor", "long_loop")
         cases = (
-            ("681s loop that gets on", (681, 30, None, 30), ("observe_only", "supervisor_healthy")),
-            ("checkpoint at 3400, probe at 3700", (3700, 300, None, 10), ("restart_supervisor", "long_loop")),
-            ("long loop with recent progress", (1200, 300, None, 100), ("observe_only", "supervisor_busy")),
-            ("long loop without progress", (1200, 300, None, 300), ("restart_supervisor", "long_loop")),
-            ("stalled after its last checkpoint", (1300, 1000, None, 300), ("restart_supervisor", "stale_heartbeat")),
-            ("stalled, long loop past the cap", (3700, 1000, None, 10), ("restart_supervisor", "stale_heartbeat")),
-            ("finished loop, idle between loops", (4000, 30, 30, 30), ("observe_only", "supervisor_healthy")),
-            ("began in the second the last ended", (3700, 300, 3700, 10), ("restart_supervisor", "long_loop")),
-            ("ended in the second it began", (3700, 3700, 3700, 10), ("restart_supervisor", "stale_heartbeat")),
+            ("681s loop that gets on", (681, 30, None, 30), (2, 1), healthy),
+            ("heartbeat at 3400, probe at 3700", (3700, 300, None, 10), (2, 1), too_long),
+            ("older than a heartbeat may be, but gets on", (1200, 300, None, 300), (2, 1), healthy),
+            ("long stage with recent commands", (1300, 1000, None, 10), (2, 1), busy),
+            ("stalled after its last stage", (1300, 1000, None, 300), (2, 1), stale),
+            ("long stage past the cap", (3700, 1000, None, 10), (2, 1), stale),
+            ("finished loop, idle between loops", (4000, 30, 30, 30), (2, 2), healthy),
+            ("began in the second the last one ended", (3700, 300, 3700, 10), (2, 1), too_long),
+            ("ended in the second it began, recorded late", (3700, 300, 3700, 300), (2, 2), healthy),
+            ("ended in the second it began, silent since", (3700, 3700, 3700, 10), (2, 2), stale),
+            ("no loop numbers, fresh heartbeat", (3700, 300, None, 300), None, healthy),
+            ("no loop numbers, recent commands", (3500, 3500, None, 10), None, busy),
+            ("no loop numbers, past the cap", (3700, 3700, None, 10), None, stale),
         )
-        for case, (started_ago, heartbeat_ago, finished_ago, idle), expected in cases:
+        for case, (started_ago, heartbeat_ago, finished_ago, idle), numbers, expected in cases:
             with self.subTest(case):
                 old = self.spawn_old_supervisor()
                 now = datetime.now(UTC)
@@ -783,6 +789,8 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
                         else supervisor_watchdog.isoformat_utc(now - timedelta(seconds=finished_ago))
                     ),
                 }
+                if numbers is not None:
+                    recorded["last_loop_seq"], recorded["last_finished_loop_seq"] = numbers
                 self.write_heartbeat(heartbeat_ago, **recorded)
                 mark, started = common.finished_commands_mark(old.pid), common.process_started(old.pid)
                 at = supervisor_watchdog.isoformat_utc(now - timedelta(seconds=idle))
@@ -799,6 +807,27 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
                     # Each case starts with the lock free, whatever the one before decided.
                     self.kill_and_reap(result["new_pid"])
                     self.kill_and_reap(old.pid)
+
+    def test_a_recorded_start_names_the_process_whatever_the_clock_says(self) -> None:
+        old = self.spawn_old_supervisor()
+        started = common.process_started(old.pid)
+        # The pid is the same. A heartbeat from before a clock set back lies ahead of the holder's start.
+        for case, recorded_start, age, expected in (
+            ("its own heartbeat", started, 1200, "stale_heartbeat"),
+            ("predecessor's, stale", started - 1, 1200, "supervisor_healthy"),
+            ("predecessor's, ahead of the clock", started - 1, -3600, "supervisor_healthy"),
+        ):
+            with self.subTest(case):
+                self.write_heartbeat(age, pid=old.pid, process={"pid": old.pid, "started": recorded_start})
+                recorded = json.loads(self.state_file.read_text(encoding="utf-8"))
+                now = datetime.now(UTC).replace(microsecond=0)
+                holder = supervisor_watchdog.lock_holder(self.config)
+                settings = supervisor_watchdog.watchdog_settings(self.config)
+                judged = supervisor_watchdog.state_of_holder(recorded, holder, now)
+                health = supervisor_watchdog.evaluate_supervisor_health(judged, old.pid, True, now, settings)
+                self.assertEqual("supervisor_healthy" if health["healthy"] else health["reason"], expected)
+                # A predecessor's record does not hide that this one never gets to record its own.
+                self.assertEqual(judged is recorded, recorded_start == started)
 
     def test_progress_of_another_process_is_none_of_this_one(self) -> None:
         old = self.spawn_old_supervisor()

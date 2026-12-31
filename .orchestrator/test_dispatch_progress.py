@@ -1,16 +1,29 @@
 import json
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import common
 import runtime_state
 import supervisor as sv
 import supervisor_watchdog
 import watch_events
+
+sys.path.append(str(Path(__file__).resolve().parents[1] / "scripts" / "orchestrator"))
+import rollout_supervisor_runtime as rollout  # noqa: E402
+
+PROVENANCE = {"code_sha": "1" * 40, "config_digest": "d" * 16}
+
+
+def at(seconds):
+    return (datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=int(seconds))).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class DispatchProgressTest(unittest.TestCase):
@@ -740,7 +753,9 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 "last_successful_loop_at": None,
             }
         )
-        merged_takeover = runtime_state.merge_runtime_states(disk, takeover)
+        # Only who has just taken the singleton lock may do so.
+        self.assertEqual(runtime_state.merge_runtime_states(disk, deepcopy(takeover))["supervisor"]["pid"], 200)
+        merged_takeover = runtime_state.merge_runtime_states(disk, takeover, takes_over=True)
         self.assertEqual(merged_takeover["supervisor"]["pid"], 300)
         self.assertEqual(merged_takeover["supervisor"]["lifecycle"], "starting")
 
@@ -752,6 +767,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 "started_at": "2025-12-31T23:50:00Z",
                 "lifecycle": "running",
                 "last_loop_started_at": "2026-01-01T00:10:00Z",
+                "last_loop_seq": 2,
                 "last_heartbeat_at": "2026-01-01T00:11:00Z",
                 "last_successful_loop_at": "2026-01-01T00:09:50Z",
             }
@@ -763,6 +779,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 "started_at": "2025-12-31T23:50:00Z",
                 "lifecycle": "running",
                 "last_loop_started_at": "2026-01-01T00:00:00Z",
+                "last_loop_seq": 1,
                 "last_heartbeat_at": "2026-01-01T00:12:00Z",
                 "last_successful_loop_at": "2025-12-31T23:55:00Z",
             }
@@ -785,6 +802,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 "started_at": "2025-12-31T23:50:00Z",
                 "lifecycle": "running",
                 "last_loop_started_at": "2026-01-01T00:15:00Z",
+                "last_loop_seq": 3,
                 "last_heartbeat_at": "2026-01-01T00:15:00Z",
                 "last_successful_loop_at": "2026-01-01T00:14:50Z",
             }
@@ -801,6 +819,8 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 "lifecycle": "running",
                 "last_loop_started_at": "2026-01-01T00:00:00Z",
                 "last_loop_finished_at": "2026-01-01T00:05:00Z",
+                "last_loop_seq": 2,
+                "last_finished_loop_seq": 2,
                 "last_heartbeat_at": "2026-01-01T00:05:00Z",
                 "last_successful_loop_at": "2026-01-01T00:05:00Z",
                 "last_loop_duration_ms": 300000,
@@ -813,6 +833,8 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 "lifecycle": "running",
                 "last_loop_started_at": "2026-01-01T00:00:00Z",
                 "last_loop_finished_at": None,
+                "last_loop_seq": 2,
+                "last_finished_loop_seq": 1,
                 "last_heartbeat_at": "2026-01-01T00:03:00Z",
                 "last_successful_loop_at": "2025-12-31T23:55:00Z",
             }
@@ -2395,6 +2417,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 "lifecycle": "running",
                 "last_loop_started_at": "2026-01-01T00:00:00Z",
                 "last_loop_seq": 2,
+                "last_finished_loop_seq": 2,
                 "last_loop_finished_at": "2026-01-01T00:00:00Z",
                 "last_successful_loop_at": "2026-01-01T00:00:00Z",
                 "last_heartbeat_at": "2026-01-01T00:00:00Z",
@@ -2407,6 +2430,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 "lifecycle": "running",
                 "last_loop_started_at": "2026-01-01T00:00:00Z",
                 "last_loop_seq": 2,
+                "last_finished_loop_seq": 1,
                 "last_loop_finished_at": None,
                 "last_successful_loop_at": "2025-12-31T23:59:59Z",
                 "last_heartbeat_at": "2026-01-01T00:00:00Z",
@@ -2489,6 +2513,176 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 before = json.loads(self.state_path.read_text())["supervisor"]
                 runtime_state.save_runtime_state(self.config, stale_old_round)
                 self.assertEqual(json.loads(self.state_path.read_text())["supervisor"], before)
+
+    def test_reused_pid_takes_over_whatever_the_clock_says(self):
+        # The predecessor started at -600 and stopped with a heartbeat of 60, and had this very pid.
+        own_start = common.process_started(self.pid)
+        for case, boot in (("later", 600), ("second it stopped in", 60), ("second it started in", -600), ("set back", -4200)):
+            for recorded in ({"pid": self.pid, "started": own_start - 1}, None):
+                with self.subTest(case, recorded=recorded):
+                    self.state_path.unlink(missing_ok=True)
+                    self._v23_seed_exited_incarnation()
+                    disk = json.loads(self.state_path.read_text())
+                    disk["supervisor"].update(process=recorded, last_loop_started_at=at(boot))
+                    self.state_path.write_text(json.dumps(disk))
+                    late = runtime_state.load_runtime_state(self.config)
+                    late["supervisor"].update(lifecycle="running", last_heartbeat_at=at(9000))
+                    clock, fake_utc_now, fake_monotonic = self._v23_clock(boot)
+                    published = []
+
+                    def stage_120s(*_args, clock=clock, published=published, **_kwargs):
+                        published.append(json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"])
+                        clock[0] += 120
+                        return False
+
+                    with ExitStack() as stack:
+                        self._run_once_context(
+                            stack, fake_utc_now=fake_utc_now, fake_monotonic=fake_monotonic, logged_lines=[],
+                            stage_side_effects={"sync_coordination_files": stage_120s, "poll_workers": stage_120s},
+                        )
+                        stack.enter_context(patch.object(sv, "_PROCESS_LOOP_SEQ_BY_PID", {}))
+                        sv.bootstrap_supervisor_runtime_state(self.config)
+                        booted = json.loads(self.state_path.read_text())["supervisor"]
+                        # Nothing of the predecessor is left to hide that this one gets no further.
+                        self.assertEqual(
+                            (booted["lifecycle"], booted["started_at"], booted["last_heartbeat_at"], booted["last_loop_seq"],
+                             booted["last_loop_started_at"], booted["last_successful_loop_at"]),
+                            ("starting", at(boot), at(boot), 0, None, None),
+                        )
+                        # What the predecessor still held in memory changes nothing.
+                        for save in (runtime_state.save_runtime_state, sv._save_supervisor_heartbeat_state):
+                            save(self.config, deepcopy(late))
+                            self.assertEqual(json.loads(self.state_path.read_text())["supervisor"], booted)
+                        sv.run_once(self.config, watch=False, once=True)
+                    done = json.loads(self.state_path.read_text())["supervisor"]
+                    self.assertEqual(published, [at(boot), at(boot + 120)])
+                    self.assertEqual(
+                        (done["lifecycle"], done["last_heartbeat_at"], done["last_successful_loop_at"], done["last_loop_seq"]),
+                        ("running", at(boot + 240), at(boot + 240), 1),
+                    )
+                    runtime_state.save_runtime_state(self.config, late)
+                    self.assertEqual(json.loads(self.state_path.read_text())["supervisor"], done)
+
+    def _probe(self, seconds, *, stale_after, idle):
+        """What the watchdog and a rollout that waits for this supervisor each decide by the state on disk."""
+        self.config["watchdog"] = {
+            "state_file": str(self.tmp_dir / "watchdog-state.json"), "metrics_file": str(self.tmp_dir / "metrics.jsonl"),
+            "heartbeat_stale_seconds": stale_after, "backoff_schedule_seconds": [0], "max_restarts_per_window": 99,
+            "max_restarts_per_hour": 99,
+        }
+        before = json.loads(self.state_path.read_text())
+        now = SimpleNamespace(now=lambda _zone: datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=seconds))
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        resource = {"disk_free_gb": 10.0, "disk_used_percent": 50.0, "memory_available_mb": 4096, "load_1m": 1.0,
+                    "active_worker_count": 0, "state_parent_writable": True}
+        with ExitStack() as stack:
+            for target, name, value in (
+                (supervisor_watchdog, "datetime", now), (rollout, "datetime", now),
+                (supervisor_watchdog, "lock_holder", lambda _config: None),
+                (supervisor_watchdog, "supervisor_lock_held", lambda _config: True),
+                (supervisor_watchdog, "observe_loop_progress", lambda *_args: idle),
+                (supervisor_watchdog, "resource_snapshot", lambda *_args: resource),
+                (supervisor_watchdog, "stop_live_supervisor", lambda *_args: ({}, True)),
+                (supervisor_watchdog, "start_supervisor", lambda *_args: (4242, None)),
+                (rollout.common, "iter_supervisor_pids", lambda _runtime: [self.pid]),
+            ):
+                stack.enter_context(patch.object(target, name, value))
+            serving = rollout.loaded_runtime_failure(
+                SimpleNamespace(config=self.config, settings=settings), self.tmp_dir,
+                PROVENANCE["code_sha"], PROVENANCE["config_digest"], self.pid,
+            )
+            decision = supervisor_watchdog.run_watchdog(self.config, restart=True)
+        after = json.loads(self.state_path.read_text())
+        restarts = decision["decision"] == "restart_supervisor"
+        self.assertEqual(bool(after["watchdog"].get("safe_mode_until")), restarts)
+        self.assertEqual({**after, "watchdog": None}, {**before, "watchdog": None})
+        waits = isinstance(serving, rollout.FirstLoopUnfinished)
+        return (decision["heartbeat_age_seconds"], decision["reason"],
+                "served" if serving is None else "waits" if waits else serving.partition(": ")[2])
+
+    def test_native_decisions_on_the_recorded_loop(self):
+        healthy, busy, stale, too_long = "supervisor_healthy", "supervisor_busy", "stale_heartbeat", "long_loop"
+        # The loop starts at 0; stages end at the given seconds, of which the last one ends the loop. A probe is
+        # (second, seconds since a command finished) -> (heartbeat age, watchdog, rollout), with the state as it was then.
+        self.config["paths"]["activity_log"] = str(self.tmp_dir / "activity.jsonl")
+        advancing = (120, 291, 402, 529, 639, 681)
+        cases = (
+            ("first loop of 681s", False, 400, advancing, None, {
+                (401, 10): (110, healthy, "waits"), (638, 10): (109, healthy, "waits"),
+                (681, 10): (0, healthy, "served"),
+            }),
+            ("later loop of 681s", True, 360, advancing, None, {
+                (401, 10): (110, healthy, "served"), (681, 10): (0, healthy, "served"),
+            }),
+            ("stage that hangs", False, 400, (120, 291, 2000), None, {
+                (691, 300): (400, healthy, "waits"), (692, 300): (401, stale, stale), (692, 10): (401, busy, stale),
+            }),
+            ("first loop that never ends", False, 900, (900, 1700, 2500, 3400, 4000), None, {
+                (3399, 10): (899, healthy, "waits"), (3599, 10): (199, healthy, "waits"),
+                (3600, 10): (200, too_long, too_long), (3700, 10): (300, too_long, too_long),
+            }),
+            ("begun in the second the last one ended", True, 900, (900, 1700, 2500, 3400, 4000), None, {
+                (3399, 10): (899, healthy, "served"), (3700, 10): (300, too_long, too_long),
+            }),
+            ("ended in the second it began, recorded at 901", True, 900, (0,), 901, {
+                (901, 300): (0, healthy, "served"), (1801, 300): (900, healthy, "served"),
+                (1802, 300): (901, stale, stale), (4000, 10): (3099, busy, stale),
+            }),
+        )
+        for case, after_another, stale_after, ends, recorded_at, probes in cases:
+            with self.subTest(case):
+                for leftover in self.tmp_dir.glob("*state.json*"):
+                    leftover.unlink()
+                clock, fake_utc_now, fake_monotonic = self._v23_clock(0)
+                pending, snapshots = sorted(probes), []
+                names = ("sync_coordination_files", "poll_workers", "reconcile_capacity_controller",
+                         "dispatch_ready_tasks", "process_queue", "check_branch_drift")
+
+                def stage(end, pending=pending, snapshots=snapshots, clock=clock):
+                    def run(*_args, **_kwargs):
+                        # The disk as the probes see it that come before this stage is done.
+                        while pending and pending[0][0] < end:
+                            snapshots.append((pending.pop(0), self.state_path.read_bytes()))
+                        clock[0] = end
+                        return False
+                    return run
+
+                real_lock = runtime_state.runtime_state_transaction_lock
+                over = []
+
+                @contextmanager
+                def slow_lock(path, clock=clock, over=over, recorded_at=recorded_at, real_lock=real_lock):
+                    with real_lock(path):
+                        if over and recorded_at:
+                            clock[0] = recorded_at
+                        yield
+
+                stages = dict(zip(names, map(stage, ends), strict=False))
+                last = stages.pop(names[len(ends) - 1])
+
+                def last_stage(*args, last=last, over=over, **kwargs):
+                    over.append(True)
+                    return last(*args, **kwargs)
+
+                with ExitStack() as stack:
+                    self._run_once_context(
+                        stack, fake_utc_now=fake_utc_now, fake_monotonic=fake_monotonic, logged_lines=[],
+                    )
+                    stack.enter_context(patch.object(sv, "loaded_runtime_provenance", return_value=PROVENANCE))
+                    stack.enter_context(patch.object(sv, "_PROCESS_LOOP_SEQ_BY_PID", {}))
+                    sv.bootstrap_supervisor_runtime_state(self.config)
+                    if after_another:
+                        sv.run_once(self.config, watch=False, once=True)
+                    for name, effect in {**stages, names[len(ends) - 1]: last_stage}.items():
+                        stack.enter_context(patch.object(sv, name, side_effect=effect))
+                    stack.enter_context(patch.object(runtime_state, "runtime_state_transaction_lock", slow_lock))
+                    sv.run_once(self.config, watch=False, once=True)
+                snapshots += [(probe, self.state_path.read_bytes()) for probe in pending]
+                for (second, idle), disk in snapshots:
+                    with self.subTest(case, second=second, idle=idle):
+                        self.state_path.write_bytes(disk)
+                        age, watchdog, serving = self._probe(second, stale_after=stale_after, idle=idle)
+                        self.assertEqual((age, watchdog, serving), probes[(second, idle)])
 
     def test_v23_log_sinks_failing_with_the_disk_keep_the_loop_error(self):
         # H0 -> t=401 checkpoint H401 lands -> t=410 the stage raises -> the degraded write fails (ENOSPC)
@@ -2653,6 +2847,47 @@ class ClearProviderPauseLateWriteTest(unittest.TestCase):
         reread = runtime_state.load_runtime_state(self.config)
         self.assertEqual(reread["workers"]["run-1"]["status"], "waiting_approval")
         self.assertEqual(reread["queue"]["events"]["evt-1"]["status"], "manual_pending")
+
+    def test_watchdog_entering_safe_mode_late_writes_nothing_else(self):
+        self.config["watchdog"] = {
+            "state_file": str(self.repo / "watchdog-state.json"), "metrics_file": str(self.repo / "metrics.jsonl"),
+        }
+        resource = {"disk_free_gb": 10.0, "disk_used_percent": 50.0, "memory_available_mb": 4096, "load_1m": 1.0,
+                    "active_worker_count": 0, "state_parent_writable": True}
+        on_disk = []
+
+        def main_process_goes_on(*_args):
+            # The watchdog has read its snapshot and has not decided yet.
+            self.main_process_waits_for_approval()
+            state = runtime_state.load_runtime_state(self.config)
+            state["workers"].pop("run-2")
+            state["workers"]["run-3"] = {"run_id": "run-3", "status": "completed", "last_event_at": at(0)}
+            state["supervisor"].update(pid=77, lifecycle="running", last_heartbeat_at=at(60), last_loop_seq=3)
+            state["ready_dispatcher"] = {"dispatch_cursor": 5, "dispatch_cursor_revision": 9}
+            self.assertTrue(sv.clear_provider_dispatch_pause(self.config, state, "codex"))
+            runtime_state.save_runtime_state(self.config, state)
+            on_disk.append(json.loads(self.state_path.read_text(encoding="utf-8")))
+            return resource
+
+        approvals = []
+        with (
+            patch.object(supervisor_watchdog, "resource_snapshot", main_process_goes_on),
+            patch.object(supervisor_watchdog, "start_supervisor", lambda *_args: (4242, None)),
+            patch.object(sv, "provider_auth_identity_hash", return_value="auth-hash"),
+        ):
+            result = supervisor_watchdog.run_watchdog(self.config, restart=True)
+            approvals.append(self.approvals_path.read_bytes())
+        self.assertEqual((result["decision"], result["new_pid"]), ("restart_supervisor", 4242))
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        before = on_disk[0]
+        self.assertEqual((saved["workers"]["run-1"]["status"], saved["workers"]["run-1"]["deferred_action"]),
+                         ("waiting_approval", "appr-1"))
+        self.assertEqual(saved["queue"]["events"]["evt-1"]["status"], "manual_pending")
+        decided = {name: saved["watchdog"][name] for name in (*runtime_state.SAFE_MODE_FIELDS, "last_decision")}
+        self.assertTrue(all(decided.values()), decided)
+        before["watchdog"].update(decided)
+        self.assertEqual(saved, before)
+        self.assertEqual([entry["approval_id"] for entry in json.loads(approvals[0])["pending"]], ["appr-1"])
 
     def test_a_writer_that_changed_the_record_still_merges_as_before(self):
         # The digest only decides for a record left as read; a changed one keeps the existing merge.

@@ -39,7 +39,13 @@ from common import (
     write_activity_log,
     write_json,
 )
-from runtime_state import ACTIVE_WORKER_STATUSES, runtime_state_transaction_lock, save_runtime_state
+from runtime_state import (
+    ACTIVE_WORKER_STATUSES,
+    loop_position,
+    runtime_state_transaction_lock,
+    save_runtime_state,
+    supervisor_process,
+)
 
 
 def resolve_repo_path(value: str | Path | None, default: str) -> Path:
@@ -71,9 +77,9 @@ def watchdog_settings(config: dict[str, Any]) -> dict[str, Any]:
     settings = dict(config.get("watchdog", {}) if isinstance(config.get("watchdog"), dict) else {})
     settings.setdefault("enabled", True)
     settings.setdefault("heartbeat_stale_seconds", max(900, int(float(supervisor_settings.get("stall_after_seconds", 300))) * 3))
-    # A loop stamps its heartbeat only when it starts and ends. In between it is
-    # under way while the commands it runs keep finishing, one of which may take
-    # up to its own limit.
+    # A loop stamps its heartbeat when it starts, ends and has finished a stage. In
+    # between it is under way while the commands it runs keep finishing, one of
+    # which may take up to its own limit.
     settings.setdefault("loop_stall_seconds", longest_command_seconds(config) + 60)
     settings.setdefault("max_loop_seconds", 3600)
     settings.setdefault("state_file", ".orchestrator/watchdog-state.json")
@@ -412,24 +418,18 @@ def heartbeat_age_seconds(runtime_state: dict[str, Any], now: datetime) -> float
 
 
 def unfinished_loop_age_seconds(runtime_state: dict[str, Any], now: datetime) -> float | None:
-    """Seconds the loop that the supervisor has started but not yet finished has run, or None.
+    """How long the loop that the supervisor is in has run, or None if it is in none.
 
-    A loop also publishes its heartbeat when one of its stages finishes, so the
-    heartbeat says how fresh its progress is, not how long the loop has run.
-    Start and end times are whole seconds: a loop that starts in the second the
-    one before it ended counts as begun once something stamped after that end.
+    The heartbeat says how fresh its progress is, this only how long it takes. A
+    loop is over once its own number is recorded as finished. A version that does
+    not number its loops is judged by its heartbeat alone.
     """
     supervisor_state = runtime_state.get("supervisor", {}) if isinstance(runtime_state.get("supervisor"), dict) else {}
-    if str(supervisor_state.get("lifecycle") or "") != "running":
+    if supervisor_state.get("lifecycle") != "running" or supervisor_state.get("last_finished_loop_seq") is None:
         return None
+    started_seq, finished_seq = loop_position(supervisor_state)
     started = parse_utc_timestamp(str(supervisor_state.get("last_loop_started_at") or ""))
-    if started is None:
-        return None
-    finished = parse_utc_timestamp(str(supervisor_state.get("last_loop_finished_at") or ""))
-    heartbeat = parse_utc_timestamp(str(supervisor_state.get("last_heartbeat_at") or ""))
-    if finished is not None and (
-        finished > started or (finished == started and (heartbeat is None or heartbeat <= finished))
-    ):
+    if started_seq == finished_seq or started is None:
         return None
     return max(0.0, (now - started).total_seconds())
 
@@ -457,9 +457,8 @@ def evaluate_supervisor_health(runtime_state: dict[str, Any], pid: int | None, a
             "healthy": False, "reason": "stale_heartbeat",
             "heartbeat_age_seconds": heartbeat_age, "loop_age_seconds": loop_age,
         }
-    if loop_age is not None and loop_age > stale_after:
-        # A fresh heartbeat from a stage of this loop does not restart its clock:
-        # past the age at which its heartbeat once went stale, it is judged as before.
+    if loop_age is not None and loop_age >= float(settings.get("max_loop_seconds")):
+        # A fresh heartbeat proves progress, but no loop may go on forever.
         return {
             "healthy": False, "reason": "long_loop",
             "heartbeat_age_seconds": heartbeat_age, "loop_age_seconds": loop_age,
@@ -467,7 +466,9 @@ def evaluate_supervisor_health(runtime_state: dict[str, Any], pid: int | None, a
     lifecycle = str(supervisor_state.get("lifecycle") or "")
     if lifecycle == "degraded" and supervisor_state.get("last_loop_error") and heartbeat_age > stale_after / 2:
         return {"healthy": False, "reason": "degraded_loop_error", "heartbeat_age_seconds": heartbeat_age}
-    return {"healthy": True, "reason": "healthy", "heartbeat_age_seconds": heartbeat_age}
+    return {
+        "healthy": True, "reason": "healthy", "heartbeat_age_seconds": heartbeat_age, "loop_age_seconds": loop_age,
+    }
 
 
 def state_of_holder(runtime_state: dict[str, Any], holder: tuple[int, int] | None, now: datetime) -> dict[str, Any]:
@@ -481,11 +482,14 @@ def state_of_holder(runtime_state: dict[str, Any], holder: tuple[int, int] | Non
     if holder is None or not isinstance(recorded, dict) or not recorded.get("pid"):
         return runtime_state
     pid, started = holder
+    recorded_process = supervisor_process(recorded)
+    if recorded_process == holder:
+        return runtime_state
     running_for = time.clock_gettime(time.CLOCK_BOOTTIME) - started / os.sysconf("SC_CLK_TCK")
     started_at = (now - timedelta(seconds=max(0.0, running_for))).replace(microsecond=0)
     heartbeat = parse_utc_timestamp(str(recorded.get("last_heartbeat_at") or ""))
-    # Both times are whole seconds, each rounded on its own.
-    if recorded.get("pid") == pid and heartbeat is not None and heartbeat >= started_at - timedelta(seconds=2):
+    # Without a recorded start only the times tell. Both are whole seconds, each rounded on its own.
+    if recorded_process == (pid, None) and heartbeat is not None and heartbeat >= started_at - timedelta(seconds=2):
         return runtime_state
     return {**runtime_state, "supervisor": {"last_heartbeat_at": isoformat_utc(started_at)}}
 
@@ -514,13 +518,13 @@ def observe_loop_progress(
 
 
 def loop_is_under_way(health: dict[str, Any], idle_seconds: float | None, settings: dict[str, Any]) -> bool:
-    """Whether a stale heartbeat or a long loop only means that the loop still gets on with its work."""
+    """Whether a stale heartbeat only means that a long loop still gets on with its work."""
+    loop_age = health.get("loop_age_seconds")
     return (
-        health.get("reason") in ("stale_heartbeat", "long_loop")
+        health.get("reason") == "stale_heartbeat"
         and idle_seconds is not None
         and idle_seconds < float(settings.get("loop_stall_seconds"))
-        and max(health["heartbeat_age_seconds"], health.get("loop_age_seconds") or 0.0)
-        < float(settings.get("max_loop_seconds"))
+        and (health["heartbeat_age_seconds"] if loop_age is None else loop_age) < float(settings.get("max_loop_seconds"))
     )
 
 

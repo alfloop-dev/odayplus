@@ -142,6 +142,8 @@ record = {
     "started_at": now,
     "last_heartbeat_at": now,
     "last_loop_started_at": now,
+    "last_loop_seq": 1,
+    "last_finished_loop_seq": 0 if orders else 1,
     "last_loop_finished_at": None if orders else now,
     "last_loop_error": None,
     "last_successful_loop_at": None if orders else now,
@@ -150,11 +152,12 @@ record = {
 }
 import common, runtime_state
 config = common.load_config_for_status_root(common.authoritative_status_root())
-def save():
+record["process"] = {"pid": os.getpid(), "started": common.process_started(os.getpid())}
+def save(**how):
     state = json.loads(state_file.read_text()) if state_file.exists() else {}
     state["supervisor"] = record
-    runtime_state.save_runtime_state(config, state)
-save()
+    runtime_state.save_runtime_state(config, state, **how)
+save(takes_over=True)
 while orders:
     time.sleep(0.005)
     if orders.exists():
@@ -2639,7 +2642,9 @@ class SlowFirstLoopTests(SwitchOrderHarness):
 
     def finish(self, runtime: Path) -> None:
         now = rollout.common.utc_now()
-        self.order(runtime, record={"last_loop_finished_at": now, "last_successful_loop_at": now})
+        self.order(runtime, record={
+            "last_finished_loop_seq": 1, "last_loop_finished_at": now, "last_successful_loop_at": now,
+        })
 
     def commands(self, runtime: Path, *, first: int = 30, last: int) -> list[tuple[int, Callable[[], None]]]:
         return [(at, partial(self.order, runtime, command=True)) for at in range(first, last + 1, 60)]
@@ -2798,7 +2803,7 @@ class SlowFirstLoopTests(SwitchOrderHarness):
         self.order(self.target, flock=fcntl.LOCK_EX | fcntl.LOCK_NB, record={
             "loaded_code_sha": SHA, "loaded_config_digest": rollout.config_digest(self.config_file),
             "lifecycle": "running", "last_heartbeat_at": now, "last_loop_error": None,
-            "last_loop_finished_at": now, "last_successful_loop_at": now,
+            "last_finished_loop_seq": 1, "last_loop_finished_at": now, "last_successful_loop_at": now,
         })
 
     def assert_ends_the_longer_wait(self, *cases: tuple[str, int, Callable[[], object] | dict[str, object], str]) -> None:
@@ -2867,6 +2872,28 @@ class SlowFirstLoopTests(SwitchOrderHarness):
         self.assert_rolled_back(self.roll_out_slowly({self.target: plan}), "stale_heartbeat")
         # The heartbeat is as old as the supervisor, which started a little before the wait.
         self.assertTrue(395 <= self.waited[self.target] <= 402, self.waited)
+
+    def test_first_loop_whose_stages_report_outlasts_the_heartbeat_limit(self) -> None:
+        self.write_config(max_restarts_per_window=100, max_restarts_per_hour=100, heartbeat_stale_seconds=400)
+
+        def stage_done() -> None:
+            now = rollout.supervisor_watchdog.isoformat_utc(self._simulated_now())
+            self.order(self.target, record={"last_heartbeat_at": now})
+
+        for case, stages, waited in (("681s", (110, 291, 401, 529, 639), 681), ("none since 291", (110, 291), None)):
+            with self.subTest(case):
+                self.start_over()
+                plan = [*self.commands(self.target, last=2000 if waited is None else 680), *((at, stage_done) for at in stages)]
+                plan += [(at, lambda: None) for at in ((401, 402) if waited else range(685, 700))]
+                if waited:
+                    plan.append((waited, partial(self.finish, self.target)))
+                message = self.roll_out_slowly({self.target: plan})
+                if waited:
+                    self.assertIsNone(message)
+                    self.assert_served_by_target(waited)
+                else:
+                    self.assert_rolled_back(message, "stale_heartbeat")
+                    self.assertTrue(690 <= self.waited[self.target] <= 693, self.waited)
 
     def test_supervisor_that_is_only_starting_gets_no_longer(self) -> None:
         starting = {"lifecycle": "starting", "last_loop_started_at": None}

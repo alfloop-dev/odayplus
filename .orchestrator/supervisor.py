@@ -77,6 +77,7 @@ from common import (
     normalize_agent_id,
     parse_iso_timestamp,
     pid_is_alive,
+    process_started,
     PROVIDER_CLI_FAMILY,
     provider_launcher_missing_cli,
     PROVIDER_LAUNCHER_MISSING_PATTERN,
@@ -570,6 +571,7 @@ from runtime_state import (
     active_worker_statuses,
     compact_worker_history,
     enqueue_event,
+    is_supervisor_record_of,
     load_approval_state,
     load_event_queue,
     load_runtime_state,
@@ -1260,11 +1262,11 @@ def stamp_supervisor_runtime_state(
     """
     supervisor_state = state.setdefault("supervisor", {})
     current_pid = os.getpid()
-    previous_pid = supervisor_state.get("pid")
-    new_identity = new_process or previous_pid != current_pid
+    this_process = {"pid": current_pid, "process": {"pid": current_pid, "started": process_started(current_pid)}}
+    new_identity = new_process or not is_supervisor_record_of(supervisor_state, this_process)
     previous_focus = str(supervisor_state.get("focus_mode") or "").strip()
 
-    supervisor_state["pid"] = current_pid
+    supervisor_state.update(this_process)
     supervisor_state["last_heartbeat_at"] = heartbeat_at
     provenance = loaded_runtime_provenance()
     supervisor_state.update(provenance)
@@ -1290,6 +1292,7 @@ def stamp_supervisor_runtime_state(
         supervisor_state["last_successful_loop_at"] = None
         supervisor_state["last_loop_started_at"] = None
         supervisor_state["last_loop_seq"] = 0
+        supervisor_state["last_finished_loop_seq"] = 0
         supervisor_state["last_loop_finished_at"] = None
         supervisor_state["last_loop_duration_ms"] = None
         supervisor_state["last_loop_error"] = None
@@ -1302,6 +1305,7 @@ def stamp_supervisor_runtime_state(
         supervisor_state["last_loop_seq"] = normalize_loop_seq(loop_seq)
     if loop_finished_at is not _UNSET:
         supervisor_state["last_loop_finished_at"] = loop_finished_at
+        supervisor_state["last_finished_loop_seq"] = supervisor_state.get("last_loop_seq")
     if loop_error is not _UNSET:
         supervisor_state["last_loop_error"] = loop_error
     effective_loop_started_at = (
@@ -1362,7 +1366,7 @@ def bootstrap_supervisor_runtime_state(config: dict[str, Any], *, lifecycle: str
         lifecycle=lifecycle,
         new_process=True,
     )
-    _save_supervisor_heartbeat_state(config, state)
+    _save_supervisor_heartbeat_state(config, state, takes_over=True)
     return state
 
 
@@ -6302,12 +6306,17 @@ def _save_supervisor_heartbeat_state(
     config: dict[str, Any],
     state: dict[str, Any],
     loop_pulses: list[HeartbeatPulse] | None = None,
+    *,
+    takes_over: bool = False,
 ) -> _HeartbeatPublishReceipt:
     """Persist state through the native transaction and stamp last_heartbeat_at inside the lock."""
     receipt: dict[str, Any] = {}
     state[PUBLISH_HEARTBEAT_CLOCK_KEY] = {"clock": utc_now, "receipt": receipt}
     try:
-        save_runtime_state(config, state)
+        if takes_over:
+            save_runtime_state(config, state, takes_over=True)
+        else:
+            save_runtime_state(config, state)
     finally:
         state.pop(PUBLISH_HEARTBEAT_CLOCK_KEY, None)
         if receipt.get("published") and loop_pulses is not None:
@@ -6340,8 +6349,8 @@ def checkpoint_dispatch_progress(
         snapshot = load_json(path, default={})
         persisted = snapshot.get("supervisor") or {}
         if (
-            persisted.get("pid") != os.getpid()
-            or owner.get("pid") != os.getpid()
+            owner.get("pid") != os.getpid()
+            or not is_supervisor_record_of(persisted, owner)
             or persisted.get("lifecycle") != "running"
             or owner.get("lifecycle") != "running"
             or not owner.get("last_loop_started_at")

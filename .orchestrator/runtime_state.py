@@ -100,6 +100,7 @@ def default_state() -> dict[str, Any]:
             "last_successful_loop_at": None,
             "last_loop_started_at": None,
             "last_loop_seq": 0,
+            "last_finished_loop_seq": None,
             "last_loop_finished_at": None,
             "last_loop_duration_ms": None,
             "last_loop_error": None,
@@ -306,6 +307,8 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     state["supervisor"]["last_loop_seq"] = normalize_loop_seq(
         state["supervisor"].get("last_loop_seq", 0)
     )
+    # None: recorded by a version that does not number its loops.
+    state["supervisor"].setdefault("last_finished_loop_seq", None)
     state["supervisor"].setdefault("last_loop_finished_at", None)
     state["supervisor"].setdefault("last_loop_duration_ms", None)
     state["supervisor"].setdefault("last_loop_error", None)
@@ -1397,149 +1400,75 @@ def _merge_handoff_blocks(
 SAFE_MODE_FIELDS = ("safe_mode_until", "safe_mode_reason", "safe_mode_started_at", "safe_mode_start_id")
 
 
-def _compare_same_pid_loop(
-    base_sup: dict[str, Any] | None,
-    disk_sup: dict[str, Any],
-    mem_sup: dict[str, Any],
-) -> str:
-    """Compare two supervisor snapshots from the same PID; return 'disk', 'mem', or 'same'."""
-    disk_loop_raw = disk_sup.get("last_loop_started_at")
-    mem_loop_raw = mem_sup.get("last_loop_started_at")
-    disk_seq = normalize_loop_seq(disk_sup.get("last_loop_seq", 0))
-    mem_seq = normalize_loop_seq(mem_sup.get("last_loop_seq", 0))
+def supervisor_process(supervisor_state: dict[str, Any]) -> tuple[Any, Any]:
+    """The pid of the process that recorded ``supervisor_state`` and when it started, which together name it.
 
-    if isinstance(base_sup, dict):
-        base_loop_raw = base_sup.get("last_loop_started_at")
-        base_seq = normalize_loop_seq(base_sup.get("last_loop_seq", 0))
-        if (
-            (base_loop_raw != disk_loop_raw or base_seq != disk_seq)
-            and mem_loop_raw == base_loop_raw
-            and mem_seq == base_seq
-        ):
-            return "disk"
+    The start is ``common.process_started``, or None if it was not recorded. It
+    counts only beside its own pid: an older version leaves its predecessor's.
+    """
+    pid, process = supervisor_state.get("pid"), supervisor_state.get("process")
+    started = process.get("started") if isinstance(process, dict) and process.get("pid") == pid else None
+    return pid, started
 
-    if disk_loop_raw != mem_loop_raw:
-        if disk_seq > 0 and mem_seq > 0 and disk_seq != mem_seq:
-            return "disk" if disk_seq > mem_seq else "mem"
-        disk_loop = _proven_time(disk_loop_raw)
-        mem_loop = _proven_time(mem_loop_raw)
-        if disk_loop is not None and mem_loop is not None:
-            if disk_loop > mem_loop:
-                return "disk"
-            if mem_loop > disk_loop:
-                return "mem"
-        elif disk_loop is not None and mem_loop is None:
-            return "disk" if str(mem_sup.get("lifecycle") or "") != "starting" else "mem"
-        elif disk_loop is None and mem_loop is not None:
-            return "mem"
-        if disk_seq != mem_seq:
-            return "disk" if disk_seq > mem_seq else "mem"
-        return "mem"
 
-    if disk_seq != mem_seq:
-        return "disk" if disk_seq > mem_seq else "mem"
-    if bool(disk_loop_raw) or disk_seq > 0:
-        return "same"
-    return "mem"
+def is_supervisor_record_of(recorded: dict[str, Any], writer: dict[str, Any]) -> bool:
+    """Whether ``recorded`` is from the process that ``writer`` names, as far as it says from which."""
+    (pid, started), (writer_pid, writer_started) = supervisor_process(recorded), supervisor_process(writer)
+    return pid == writer_pid and started in (None, writer_started)
+
+
+def loop_position(supervisor_state: dict[str, Any]) -> tuple[int, int]:
+    """How far a supervisor process has got: the loop it started last and the one it finished last."""
+    return (
+        normalize_loop_seq(supervisor_state.get("last_loop_seq")),
+        normalize_loop_seq(supervisor_state.get("last_finished_loop_seq")),
+    )
 
 
 def _merge_supervisor_state(
     base_sup: dict[str, Any] | None,
     disk_sup: dict[str, Any],
     mem_sup: dict[str, Any],
-    *,
-    enters_safe_mode: bool = False,
 ) -> dict[str, Any]:
-    """Merge supervisor lifecycle and heartbeat fields without regressing progress or ownership."""
-    if enters_safe_mode:
-        # The watchdog never owns supervisor fields and saves an unmarked snapshot.
-        return deepcopy(disk_sup)
+    """The supervisor record after a save: only the process that recorded it may change it, and only forward.
+
+    Neither the owner nor the order of two records is told from the wall clock,
+    which has whole seconds and can be set back.
+    """
     if isinstance(base_sup, dict) and mem_sup == base_sup:
         # Auxiliary writers (watcher, --clear-provider-pause) did not touch supervisor.
         return deepcopy(disk_sup)
-
-    disk_pid = disk_sup.get("pid")
-    mem_pid = mem_sup.get("pid")
-    disk_hb = _proven_time(disk_sup.get("last_heartbeat_at"))
-    mem_hb = _proven_time(mem_sup.get("last_heartbeat_at"))
-
-    if disk_pid is not None and mem_pid != disk_pid:
-        if mem_pid is None:
-            return deepcopy(disk_sup)
-        if isinstance(base_sup, dict):
-            if base_sup.get("pid") != disk_pid and mem_pid == base_sup.get("pid"):
-                return deepcopy(disk_sup)
-            if base_sup.get("pid") == disk_pid:
-                return deepcopy(mem_sup)
-        disk_started = _proven_time(disk_sup.get("started_at"))
-        mem_started = _proven_time(mem_sup.get("started_at"))
-        if disk_started is not None and mem_started is not None:
-            if disk_started > mem_started:
-                return deepcopy(disk_sup)
-            if mem_started > disk_started:
-                return deepcopy(mem_sup)
-        if disk_hb is not None and (mem_hb is None or disk_hb > mem_hb):
-            return deepcopy(disk_sup)
+    if disk_sup.get("pid") is None:
         return deepcopy(mem_sup)
-
-    if disk_pid is not None and mem_pid == disk_pid:
-        disk_started = _proven_time(disk_sup.get("started_at"))
-        mem_started = _proven_time(mem_sup.get("started_at"))
-        if disk_started is not None and mem_started is not None and disk_started != mem_started:
-            # The same number, another process: one process keeps the start it
-            # stamped, and only one that took the singleton lock after the other
-            # had exited can have started later.
-            return deepcopy(mem_sup if mem_started > disk_started else disk_sup)
-        disk_lifecycle = str(disk_sup.get("lifecycle") or "")
-        mem_lifecycle = str(mem_sup.get("lifecycle") or "")
-        if disk_lifecycle == "stopping" and mem_lifecycle != "stopping":
-            return deepcopy(disk_sup)
-        if mem_lifecycle == "stopping":
-            merged_sup = deepcopy(mem_sup)
-            if disk_hb is not None and (mem_hb is None or disk_hb > mem_hb):
-                merged_sup["last_heartbeat_at"] = disk_sup["last_heartbeat_at"]
-            return merged_sup
-
-        relation = _compare_same_pid_loop(base_sup, disk_sup, mem_sup)
-        if relation == "disk":
-            return deepcopy(disk_sup)
-        if relation == "mem":
-            return deepcopy(mem_sup)
-
-        if disk_lifecycle == "degraded" and mem_lifecycle == "running":
-            return deepcopy(disk_sup)
-        if disk_lifecycle == "running" and mem_lifecycle == "running":
-            disk_finished = _proven_time(disk_sup.get("last_loop_finished_at"))
-            mem_finished = _proven_time(mem_sup.get("last_loop_finished_at"))
-            loop_start = _proven_time(disk_sup.get("last_loop_started_at"))
-            if (
-                disk_finished is not None
-                and (loop_start is None or disk_finished >= loop_start)
-                and (mem_finished is None or disk_finished > mem_finished)
-            ):
-                return deepcopy(disk_sup)
-            disk_ok = _proven_time(disk_sup.get("last_successful_loop_at"))
-            mem_ok = _proven_time(mem_sup.get("last_successful_loop_at"))
-            if (
-                disk_ok is not None
-                and (loop_start is None or disk_ok >= loop_start)
-                and (mem_ok is None or disk_ok > mem_ok)
-            ):
-                return deepcopy(disk_sup)
-            merged_sup = deepcopy(mem_sup)
-            if disk_hb is not None and (mem_hb is None or disk_hb > mem_hb):
-                merged_sup["last_heartbeat_at"] = disk_sup["last_heartbeat_at"]
-            return merged_sup
-
-    return deepcopy(mem_sup)
+    if not is_supervisor_record_of(disk_sup, mem_sup):
+        return deepcopy(disk_sup)
+    if mem_sup.get("lifecycle") != "stopping" and (
+        disk_sup.get("lifecycle") == "stopping" or loop_position(disk_sup) > loop_position(mem_sup)
+    ):
+        return deepcopy(disk_sup)
+    merged_sup = deepcopy(mem_sup)
+    disk_hb, mem_hb = _proven_time(disk_sup.get("last_heartbeat_at")), _proven_time(mem_sup.get("last_heartbeat_at"))
+    if disk_hb is not None and (mem_hb is None or disk_hb > mem_hb):
+        merged_sup["last_heartbeat_at"] = disk_sup["last_heartbeat_at"]
+    return merged_sup
 
 
 def merge_runtime_states(
-    disk_state: dict[str, Any], in_mem_state: dict[str, Any], *, enters_safe_mode: bool = False,
+    disk_state: dict[str, Any],
+    in_mem_state: dict[str, Any],
+    *,
+    enters_safe_mode: bool = False,
+    takes_over: bool = False,
 ) -> dict[str, Any]:
     if not isinstance(disk_state, dict):
         return migrate_state(in_mem_state)
     disk_state = migrate_state(disk_state)
+    if enters_safe_mode:
+        # The watchdog owns these fields and nothing else. What its snapshot says
+        # of all the rest was read before it judged, and may be out of date.
+        decided = in_mem_state["watchdog"]
+        disk_state["watchdog"].update({name: decided.get(name) for name in (*SAFE_MODE_FIELDS, "last_decision")})
+        return disk_state
     merged = migrate_state(in_mem_state)
 
     # The singleton loop owns the round-robin cursor. A monotonic revision,
@@ -1564,22 +1493,17 @@ def merge_runtime_states(
     # Only the watchdog enters safe mode or takes it back. Everyone else saves
     # what they read earlier, which may be neither: a safe mode withdrawn since
     # would return, and one entered since would be lost.
-    if not enters_safe_mode:
-        merged["watchdog"].update({name: disk_state["watchdog"].get(name) for name in SAFE_MODE_FIELDS})
+    merged["watchdog"].update({name: disk_state["watchdog"].get(name) for name in SAFE_MODE_FIELDS})
 
     read_base = in_mem_state.get(READ_BASE_KEY) or {}
-    raw_base_sup = read_base.get("supervisor")
-    base_sup = migrate_state({"supervisor": raw_base_sup})["supervisor"] if isinstance(raw_base_sup, dict) else None
-    merged["supervisor"] = _merge_supervisor_state(
-        base_sup,
-        disk_state["supervisor"],
-        merged["supervisor"],
-        enters_safe_mode=enters_safe_mode,
-    )
+    # Who has just taken the singleton lock replaces the record of its predecessor.
+    if not takes_over:
+        raw_base_sup = read_base.get("supervisor")
+        base_sup = migrate_state({"supervisor": raw_base_sup})["supervisor"] if isinstance(raw_base_sup, dict) else None
+        merged["supervisor"] = _merge_supervisor_state(base_sup, disk_state["supervisor"], merged["supervisor"])
     mem_blocks = merged["worker_worktrees"]["handoff_blocks"]
     merged["worker_worktrees"]["handoff_blocks"] = _merge_handoff_blocks(
-        # The watchdog saves an unmarked snapshot and never touches a block.
-        mem_blocks if enters_safe_mode else read_base.get("handoff_blocks") or {},
+        read_base.get("handoff_blocks") or {},
         disk_state["worker_worktrees"]["handoff_blocks"],
         mem_blocks,
     )
@@ -1677,7 +1601,13 @@ def runtime_state_transaction_lock(state_path: Path):
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
-def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_safe_mode: bool = False) -> None:
+def save_runtime_state(
+    config: dict[str, Any], state: dict[str, Any], *, enters_safe_mode: bool = False, takes_over: bool = False,
+) -> None:
+    """Merge ``state`` into the state on disk, under its lock.
+
+    ``takes_over`` is for the supervisor that has just taken the singleton lock.
+    """
     path = config_path(config, "state_file")
     publish_spec = state.pop(PUBLISH_HEARTBEAT_CLOCK_KEY, None)
     publish_clock = publish_spec.get("clock") if isinstance(publish_spec, dict) else publish_spec
@@ -1689,13 +1619,10 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
     intended_loop_seq = normalize_loop_seq(intended_sup.get("last_loop_seq", 0))
     with runtime_state_transaction_lock(path):
         disk_state = load_json(path, default={})
-        disk_sup_before = (
-            disk_state.get("supervisor")
-            if isinstance(disk_state, dict) and isinstance(disk_state.get("supervisor"), dict)
-            else {}
-        )
         if disk_state and isinstance(disk_state, dict):
-            merged = merge_runtime_states(disk_state, state, enters_safe_mode=enters_safe_mode)
+            merged = merge_runtime_states(
+                disk_state, state, enters_safe_mode=enters_safe_mode, takes_over=takes_over
+            )
         else:
             merged = migrate_state(state)
 
@@ -1713,7 +1640,8 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
             queued_events = None
         pending_approval_runs = _pending_approval_run_ids(config)
         evidence = _current_handoff_evidence(config, merged, pending_approval_runs)
-        if queued_events is not None:
+        # Entering safe mode leaves the workers and the queue as they are on disk.
+        if queued_events is not None and not enters_safe_mode:
             _rebuild_queue_records(merged, queued_events)
             # Re-apply the same authoritative-anchor pruning after the locked
             # union.  Otherwise a stale record present only on disk can be
@@ -1722,11 +1650,12 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
                 merged, pending_approval_runs=pending_approval_runs, evidence=evidence
             )
 
-        compact_worker_history(
-            merged,
-            int(config.get("supervisor", {}).get("max_worker_history", 200)),
-            evidence=evidence,
-        )
+        if not enters_safe_mode:
+            compact_worker_history(
+                merged,
+                int(config.get("supervisor", {}).get("max_worker_history", 200)),
+                evidence=evidence,
+            )
 
         persisted = migrate_state(merged)
         published_heartbeat: str | None = None
@@ -1735,18 +1664,12 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
             if (
                 isinstance(persisted_sup, dict)
                 and intended_pid == os.getpid()
-                and persisted_sup.get("pid") == os.getpid()
+                and is_supervisor_record_of(persisted_sup, intended_sup)
                 and persisted_sup.get("lifecycle") == intended_lifecycle
                 and persisted_sup.get("last_loop_started_at") == intended_loop_started_at
                 and normalize_loop_seq(persisted_sup.get("last_loop_seq", 0)) == intended_loop_seq
             ):
                 published_at = str(publish_clock())
-                if disk_sup_before.get("pid") == os.getpid():
-                    disk_hb_raw = disk_sup_before.get("last_heartbeat_at")
-                    disk_hb = _proven_time(disk_hb_raw)
-                    published_dt = _proven_time(published_at)
-                    if disk_hb is not None and (published_dt is None or disk_hb > published_dt):
-                        published_at = str(disk_hb_raw)
                 persisted_sup["last_heartbeat_at"] = published_at
                 published_heartbeat = published_at
         write_json(path, persisted)
