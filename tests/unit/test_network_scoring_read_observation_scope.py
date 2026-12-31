@@ -215,7 +215,20 @@ def test_lazy_commands_preserve_conflicting_report_refusal_before_owner_is_calle
     assert owner_calls == []
 
 
-@pytest.mark.parametrize("missing", ["listing_repository", "sitescore_repository", "model_runtime"])
+COMMANDS = {
+    "single": lambda service, candidate_id: service.score_candidate(
+        candidate_id=candidate_id, actor_role_id="local-only", actor_name=None,
+        idempotency_key="cached", correlation_id=None),
+    "batch": lambda service, candidate_id: service.score_batch(
+        candidate_ids=[candidate_id], actor_role_id="local-only", actor_name=None,
+        idempotency_key="cached", correlation_id=None),
+    "compare": lambda service, candidate_id: service.set_compare_set(
+        candidate_ids=[candidate_id], actor_role_id="local-only", actor_name=None, correlation_id=None),
+    "reset": lambda service, _candidate_id: service.reset(),
+}
+
+
+@pytest.mark.parametrize("missing", ["listing_repository", "sitescore_repository"])
 def test_lazy_observation_does_not_defer_required_runtime_wiring_guard(missing):
     dependencies = {"listing_repository": Listings(1),
                     "sitescore_repository": SimpleNamespace(list_latest=lambda: []),
@@ -225,6 +238,64 @@ def test_lazy_observation_does_not_defer_required_runtime_wiring_guard(missing):
         NetworkScoringService(seed_fixtures=False, require_canonical=True, tenant_id=TENANT,
             defer_canonical_refresh=True, **dependencies)
     assert failure.value.code == "SITESCORE_CANONICAL_DEPENDENCY_UNAVAILABLE"
+    assert missing in str(failure.value)
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_missing_model_runtime_keeps_reads_and_refuses_each_command_before_any_effect(tmp_path, command):
+    engine = SqliteEngine(tmp_path / "owned-no-model.sqlite3")
+    store = TenantScopedDocumentStore(SqliteDocumentStore(engine), TENANT)
+    listings, reports = DurableListingRepository(store), DurableSiteScoreRepository(store)
+    def rows():
+        return [dict(row) for row in engine.query("SELECT * FROM durable_documents ORDER BY collection,doc_id")]
+    try:
+        record = _draft("owned-no-model")
+        candidate_id = record.candidate_site.candidate_site_id
+        listings.save_listing(record.listing, record.address, ListingDedupKey(
+            "source", "property", record.address.normalized_address, 40000, 24))
+        listings.save_candidate(record)
+        report = reports.save_report(_report(candidate_id, "recorded-v1"))
+        port = CurrentModelAdmissionPort(runtime=None, engine=engine, tenant_id=TENANT,
+            registry_repository=SimpleNamespace(_store=store))
+        context = CandidateScoreContextReader(tenant_id=TENANT, repository=listings,
+            engine=engine, store=SimpleNamespace(_engine=engine))
+        owner = SimpleNamespace(create=lambda *_args, **_kwargs: pytest.fail("owner reached without a model"))
+        # A cached success must not answer a command that can no longer run.
+        state = {"auditEvents": [{"id": "saved-audit"}], "compareSet": [candidate_id],
+                 "idempotencyCache": {("score", "cached"): {"cached": True}, ("batch", "cached"): {"cached": True}}}
+        service = NetworkScoringService(initial_state=state, seed_fixtures=False, require_canonical=True,
+            tenant_id=TENANT, listing_repository=listings, sitescore_repository=reports, model_runtime=None,
+            current_context_reader=context, current_model_admission=port, execution_service=owner,
+            defer_canonical_refresh=True)
+        before = rows()
+        sql = []
+        engine._conn.set_trace_callback(sql.append)
+        with pytest.raises(NetworkScoringRuntimeUnavailable) as failure:
+            COMMANDS[command](service, candidate_id)
+        engine._conn.set_trace_callback(None)
+        assert failure.value.code == "SITESCORE_CANONICAL_DEPENDENCY_UNAVAILABLE"
+        assert "model_runtime" in str(failure.value)
+        assert sql == []  # refused before the refresh, not after it
+        result = service.snapshot()
+        assert [row["id"] for row in result["candidates"]] == [candidate_id]
+        assert [card["reportId"] for card in result["scorecards"]] == [report.report_id]
+        assert result["candidates"][0]["currentAdmission"]["model"]["state"] == "unverified"
+        exported = service.export_state()
+        assert {key: exported[key] for key in state} == state
+        assert rows() == before
+    finally:
+        engine.close()
+
+
+def test_missing_model_runtime_does_not_hide_a_conflicting_report_read():
+    listings = Listings(1)
+    report = _report(listings.records[0].candidate_site.candidate_site_id, "local-recorded-model")
+    service = NetworkScoringService(seed_fixtures=False, require_canonical=True, tenant_id=TENANT,
+        listing_repository=listings, sitescore_repository=SimpleNamespace(list_latest=lambda: [report, report]),
+        model_runtime=None, defer_canonical_refresh=True)
+    with pytest.raises(NetworkScoringRuntimeUnavailable) as failure:
+        service.snapshot()
+    assert failure.value.code == "SITESCORE_CANONICAL_REPORT_CONFLICT"
 
 
 def test_empty_snapshot_does_not_contact_model_and_reset_observes_only_once():
