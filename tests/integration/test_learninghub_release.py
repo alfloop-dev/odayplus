@@ -272,7 +272,9 @@ def test_disabled_model_keeps_api_identity_scope_and_version_checks(isolated_rel
 
 
 @pytest.mark.parametrize("release_type", [ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL])
-@pytest.mark.parametrize("disable_at", ["intent", "model_state"])
+@pytest.mark.parametrize(
+    "disable_at", ["intent", "model_state", "aliases_applied", "audit_recorded"]
+)
 def test_disabled_model_contract_is_rechecked_before_release_effects(
     isolated_release_service, monkeypatch, release_type, disable_at,
 ) -> None:
@@ -283,25 +285,32 @@ def test_disabled_model_contract_is_rechecked_before_release_effects(
     _prepare_candidate(service, "1.0.0", model_name=spec.model_name)
     before = _release_state(service, spec.model_name)
     # Simulate an intent admitted just before the canonical contract disabled
-    # releases. The real execution path must recheck before each fenced effect.
+    # releases. The real execution path must recheck before each fenced effect
+    # and before committing audit/receipt.
     monkeypatch.setitem(MODEL_SPECS, spec.key, replace(spec, production_release_enabled=True))
     execute = service._execute_release_saga
     save = service._save_saga
+
+    target_state = {
+        "model_state": ReleaseSagaState.MODEL_STATE_APPLIED,
+        "aliases_applied": ReleaseSagaState.ALIASES_APPLIED,
+        "audit_recorded": ReleaseSagaState.AUDIT_RECORDED,
+    }.get(disable_at)
 
     def disable_before_execution(saga):
         monkeypatch.setitem(MODEL_SPECS, spec.key, spec)
         return execute(saga)
 
-    def disable_after_staging(saga, **changes):
+    def disable_after_state(saga, **changes):
         saved = save(saga, **changes)
-        if changes.get("state") is ReleaseSagaState.MODEL_STATE_APPLIED:
+        if target_state is not None and changes.get("state") is target_state:
             monkeypatch.setitem(MODEL_SPECS, spec.key, spec)
         return saved
 
     if disable_at == "intent":
         monkeypatch.setattr(service, "_execute_release_saga", disable_before_execution)
     else:
-        monkeypatch.setattr(service, "_save_saga", disable_after_staging)
+        monkeypatch.setattr(service, "_save_saga", disable_after_state)
     with pytest.raises(LearningHubError, match="compensated"):
         service.request_release(**{
             **_release_body(model_name=spec.model_name),
@@ -314,6 +323,362 @@ def test_disabled_model_contract_is_rechecked_before_release_effects(
     saga, = service.repository.list_release_sagas(spec.model_name)
     assert saga.state is ReleaseSagaState.COMPENSATED
     assert spec.production_block_reason in saga.last_error
+    release_events = [
+        event for event in service.audit_log.list_events()
+        if event.event_type == "learninghub.model_release.v1"
+    ]
+    if disable_at in {"intent", "model_state", "aliases_applied"}:
+        assert release_events == []
+    else:
+        compensation_events = [
+            event for event in service.audit_log.list_events()
+            if event.event_type == "learninghub.model_release_compensation.v1"
+        ]
+        assert len(compensation_events) == 1
+        assert compensation_events[0].metadata["failed_audit_event_id"] == saga.audit_event_id
+
+
+def test_disabled_model_rollback_rejects_drifted_previous_production_via_reconcile_api_and_service(
+    isolated_release_service, monkeypatch,
+) -> None:
+    from models.model_ready.contracts import MODEL_SPECS
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    service = isolated_release_service
+    spec = MODEL_SPECS["sitescore"]
+    name = spec.model_name
+    for version in ("1.0.0", "2.0.0", "3.0.0"):
+        _prepare_candidate(
+            service, version, model_name=name, decision_policy=_policy_for_model(name)
+        )
+    client = _release_api_client(
+        service.repository, service.registry, publish_enabled=True, audit_log=service.audit_log,
+    )
+    headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
+
+    with monkeypatch.context() as history:
+        history.setitem(MODEL_SPECS, spec.key, replace(spec, production_release_enabled=True))
+        for version in ("1.0.0", "2.0.0"):
+            service.request_release(**{
+                **_release_body(
+                    model_name=name, version=version, release_type="FULL",
+                    idempotency_key=f"hist-full-{version}",
+                    expected_release_revision=service.repository.get_release_revision(name),
+                ),
+                "release_type": ReleaseType.FULL, "requested_by": "ml-owner",
+            })
+    assert MODEL_SPECS[spec.key].production_release_enabled is False
+
+    def assert_rollback_rejected(version: str, target: str | None, tag: str) -> None:
+        before = _release_state(service, name)
+        body = _release_body(
+            model_name=name, version=version, release_type="ROLLBACK",
+            rollback_target=target,
+            idempotency_key=f"rb-api-{tag}",
+            expected_release_revision=service.repository.get_release_revision(name),
+        )
+        response = client.post("/learninghub/releases", json=body, headers=headers)
+        assert response.status_code == 422, response.text
+        assert spec.production_block_reason in response.json()["detail"]
+        assert _release_state(service, name) == before
+
+        with pytest.raises(LearningHubError, match=spec.production_block_reason):
+            service.request_release(**{
+                **_release_body(
+                    model_name=name, version=version, release_type="ROLLBACK",
+                    rollback_target=target,
+                    idempotency_key=f"rb-svc-{tag}",
+                    expected_release_revision=service.repository.get_release_revision(name),
+                ),
+                "release_type": ReleaseType.ROLLBACK, "requested_by": "ml-owner",
+            })
+        assert _release_state(service, name) == before
+
+    # 1. Remote PREVIOUS_PRODUCTION drifted to unreleased 3.0.0.
+    raw_v3 = service.registry._require_model_version(name, "3.0.0")
+    service.registry._require_client().set_registered_model_alias(
+        name, ModelAlias.PREVIOUS_PRODUCTION.value, str(raw_v3.version),
+    )
+    before = _release_state(service, name)
+    with pytest.raises(LearningHubError, match="ALIAS_REPAIR_CURRENT_RELEASE_TARGET_REQUIRED"):
+        service.reconcile_alias(
+            model_name=name, alias=ModelAlias.PREVIOUS_PRODUCTION, authority="remote",
+            reason="drifted remote previous_production", requested_by="ml-owner",
+            expected_release_revision=service.repository.get_release_revision(name),
+            idempotency_key="reconcile-drifted-remote-prev",
+        )
+    assert _release_state(service, name) == before
+
+    # 2. Durable PREVIOUS_PRODUCTION drifted to unreleased 3.0.0 (and both drifted).
+    service.repository.set_alias(name, ModelAlias.PREVIOUS_PRODUCTION, "3.0.0")
+    before = _release_state(service, name)
+    with pytest.raises(LearningHubError, match="ALIAS_REPAIR_CURRENT_RELEASE_TARGET_REQUIRED"):
+        service.reconcile_alias(
+            model_name=name, alias=ModelAlias.PREVIOUS_PRODUCTION, authority="durable",
+            reason="drifted durable previous_production", requested_by="ml-owner",
+            expected_release_revision=service.repository.get_release_revision(name),
+            idempotency_key="reconcile-drifted-durable-prev",
+        )
+    assert _release_state(service, name) == before
+    assert_rollback_rejected("2.0.0", None, "drifted-none")
+    assert_rollback_rejected("2.0.0", "3.0.0", "drifted-3")
+
+    # 3. Corrupted/missing historical FULL receipt for 1.0.0 rejects rollback even if alias matches 1.0.0.
+    service.repository.set_alias(name, ModelAlias.PREVIOUS_PRODUCTION, "1.0.0")
+    raw_v1 = service.registry._require_model_version(name, "1.0.0")
+    service.registry._require_client().set_registered_model_alias(
+        name, ModelAlias.PREVIOUS_PRODUCTION.value, str(raw_v1.version),
+    )
+    v1_receipt = next(
+        row for row in service.repository.list_release_decisions()
+        if isinstance(row, ModelReleaseDecision)
+        and row.model_name == name and row.to_version == "1.0.0"
+    )
+    service.repository.delete_release_decision(v1_receipt.release_id)
+    assert_rollback_rejected("2.0.0", None, "missing-v1-receipt-none")
+    assert_rollback_rejected("2.0.0", "1.0.0", "missing-v1-receipt-1")
+
+    # 4. Single-release model with drifted durable PREVIOUS_PRODUCTION rejects rollback.
+    single_name = MODEL_SPECS["listing_property_avm"].model_name
+    single_spec = MODEL_SPECS["listing_property_avm"]
+    for version in ("1.0.0", "2.0.0"):
+        _prepare_candidate(
+            service, version, model_name=single_name, decision_policy=_policy_for_model(single_name)
+        )
+    with monkeypatch.context() as history:
+        history.setitem(
+            MODEL_SPECS, single_spec.key, replace(single_spec, production_release_enabled=True)
+        )
+        service.request_release(**{
+            **_release_body(
+                model_name=single_name, version="1.0.0", release_type="FULL",
+                idempotency_key="single-hist-full-1",
+                expected_release_revision=service.repository.get_release_revision(single_name),
+            ),
+            "release_type": ReleaseType.FULL, "requested_by": "ml-owner",
+        })
+    service.repository.set_alias(single_name, ModelAlias.PREVIOUS_PRODUCTION, "2.0.0")
+    single_before = _release_state(service, single_name)
+    response = client.post(
+        "/learninghub/releases",
+        json=_release_body(
+            model_name=single_name, version="1.0.0", release_type="ROLLBACK",
+            rollback_target=None, idempotency_key="single-rb-api",
+            expected_release_revision=service.repository.get_release_revision(single_name),
+        ),
+        headers=headers,
+    )
+    assert response.status_code == 422, response.text
+    assert single_spec.production_block_reason in response.json()["detail"]
+    assert _release_state(service, single_name) == single_before
+    with pytest.raises(LearningHubError, match=single_spec.production_block_reason):
+        service.request_release(**{
+            **_release_body(
+                model_name=single_name, version="1.0.0", release_type="ROLLBACK",
+                rollback_target="2.0.0", idempotency_key="single-rb-svc",
+                expected_release_revision=service.repository.get_release_revision(single_name),
+            ),
+            "release_type": ReleaseType.ROLLBACK, "requested_by": "ml-owner",
+        })
+    assert _release_state(service, single_name) == single_before
+
+
+class _DisabledReceiptInterrupted(BaseException):
+    pass
+
+
+def test_disabled_model_positive_consecutive_rollbacks_repeat_full_and_receipt_recorded_recovery(
+    isolated_release_service, tmp_path, monkeypatch,
+) -> None:
+    from mlflow.tracking import MlflowClient
+
+    from models.model_ready.contracts import MODEL_SPECS
+    from models.shared_ml import LocalModelArtifactStore
+
+    service = isolated_release_service
+    spec = MODEL_SPECS["sitescore"]
+    name = spec.model_name
+    for version in ("1.0.0", "2.0.0"):
+        _prepare_candidate(service, version, model_name=name, decision_policy=_policy_for_model(name))
+
+    # Subcase A & B: 1.0.0 FULL -> 2.0.0 FULL -> repeat 2.0.0 FULL, then two consecutive rollbacks.
+    with monkeypatch.context() as history:
+        history.setitem(MODEL_SPECS, spec.key, replace(spec, production_release_enabled=True))
+        for key, version in (
+            ("pos-full-1", "1.0.0"),
+            ("pos-full-2", "2.0.0"),
+            ("pos-full-2-repeat", "2.0.0"),
+        ):
+            service.request_release(**{
+                **_release_body(
+                    model_name=name, version=version, release_type="FULL",
+                    rollback_target="1.0.0", idempotency_key=key,
+                    expected_release_revision=service.repository.get_release_revision(name),
+                ),
+                "release_type": ReleaseType.FULL, "requested_by": "ml-owner",
+            })
+    assert MODEL_SPECS[spec.key].production_release_enabled is False
+
+    rb1_cmd = {
+        **_release_body(
+            model_name=name, version="2.0.0", release_type="ROLLBACK",
+            rollback_target=None, idempotency_key="pos-rb-1",
+            expected_release_revision=service.repository.get_release_revision(name),
+        ),
+        "release_type": ReleaseType.ROLLBACK, "requested_by": "ml-owner",
+    }
+    rb1 = service.request_release(**rb1_cmd)
+    assert rb1.to_version == "1.0.0"
+    assert service.repository.get_alias(name, ModelAlias.PRODUCTION).version == "1.0.0"
+    assert service.repository.get_alias(name, ModelAlias.PREVIOUS_PRODUCTION).version == "2.0.0"
+
+    rb2_cmd = {
+        **_release_body(
+            model_name=name, version="1.0.0", release_type="ROLLBACK",
+            rollback_target=None, idempotency_key="pos-rb-2",
+            expected_release_revision=service.repository.get_release_revision(name),
+        ),
+        "release_type": ReleaseType.ROLLBACK, "requested_by": "ml-owner",
+    }
+    rb2 = service.request_release(**rb2_cmd)
+    assert rb2.to_version == "2.0.0"
+    assert service.repository.get_alias(name, ModelAlias.PRODUCTION).version == "2.0.0"
+    assert service.repository.get_alias(name, ModelAlias.PREVIOUS_PRODUCTION).version == "1.0.0"
+
+    before_replay = _release_state(service, name)
+    assert service.request_release(**rb1_cmd) == rb1
+    assert service.request_release(**rb2_cmd) == rb2
+    assert _release_state(service, name) == before_replay
+
+    # Subcase C: durable SQLite release interrupted at RECEIPT_RECORDED recovers/replays/repairs.
+    database = tmp_path / "disabled-receipt-recovery.sqlite3"
+    tracking_uri = f"sqlite:///{tmp_path / 'disabled-receipt-mlflow.sqlite3'}"
+    artifacts = LocalModelArtifactStore(tmp_path / "disabled-receipt-artifacts")
+    worm_root = tmp_path / "disabled-receipt-worm"
+    engine = SqliteEngine(database)
+    repository = DurableLearningHubRepository(SqliteDocumentStore(engine))
+    registry = MlflowRegistryAdapter(
+        repository, tracking_uri=tracking_uri,
+        client=MlflowClient(tracking_uri=tracking_uri, registry_uri=tracking_uri),
+    )
+    durable_service = LearningHubService(
+        repository=repository, registry=registry, artifact_store=artifacts,
+        audit_log=DurableAuditLog(engine, worm_sink=LocalAppendOnlyWormSink(worm_root)),
+        runtime_mode="poc", worker_id="original-disabled-worker",
+        release_lease_seconds=0.0, recover_on_startup=False,
+    )
+    try:
+        enable_model_publish(durable_service, tenant_id="tenant-modeling")
+        _prepare_candidate(
+            durable_service, "1.0.0", model_name=name, decision_policy=_policy_for_model(name)
+        )
+        cmd = {
+            **_release_body(
+                model_name=name, version="1.0.0", release_type="FULL",
+                rollback_target="1.0.0", idempotency_key="durable-hist-receipt-1",
+                expected_release_revision=repository.get_release_revision(name),
+            ),
+            "release_type": ReleaseType.FULL, "requested_by": "ml-owner",
+        }
+        save_saga = repository.save_release_saga
+        interrupted = False
+
+        def crash_at_receipt(saga):
+            nonlocal interrupted
+            saved = save_saga(saga)
+            if saga.state is ReleaseSagaState.RECEIPT_RECORDED and not interrupted:
+                interrupted = True
+                raise _DisabledReceiptInterrupted("RECEIPT_RECORDED")
+            return saved
+
+        with monkeypatch.context() as history:
+            history.setitem(MODEL_SPECS, spec.key, replace(spec, production_release_enabled=True))
+            history.setattr(repository, "save_release_saga", crash_at_receipt)
+            with pytest.raises(_DisabledReceiptInterrupted):
+                durable_service.request_release(**cmd)
+        assert interrupted
+        assert MODEL_SPECS[spec.key].production_release_enabled is False
+        orphaned, = repository.list_release_sagas(name, include_terminal=False)
+        assert orphaned.state is ReleaseSagaState.RECEIPT_RECORDED
+        recorded = repository.get_release_decision(orphaned.release_id)
+        assert recorded is not None
+    finally:
+        engine.close()
+
+    reopened_engine = SqliteEngine(database)
+    reopened_repo = DurableLearningHubRepository(SqliteDocumentStore(reopened_engine))
+    reopened_audit = DurableAuditLog(reopened_engine, worm_sink=LocalAppendOnlyWormSink(worm_root))
+    recovering = LearningHubService(
+        repository=reopened_repo,
+        registry=MlflowRegistryAdapter(
+            reopened_repo, tracking_uri=tracking_uri,
+            client=MlflowClient(tracking_uri=tracking_uri, registry_uri=tracking_uri),
+        ),
+        artifact_store=artifacts, audit_log=reopened_audit,
+        runtime_mode="poc", worker_id="recovery-disabled-worker",
+        release_lease_seconds=0.0, recover_on_startup=False,
+    )
+    try:
+        recovered = recovering.recover_incomplete_releases(
+            release_id=orphaned.release_id, requested_by="recovery-operator"
+        )
+        assert [s.state for s in recovered] == [ReleaseSagaState.COMPLETED]
+        assert recovering.request_release(**cmd) == recorded
+        recovering.registry._require_client().delete_registered_model_alias(
+            name, ModelAlias.PRODUCTION.value
+        )
+        repaired = recovering.reconcile_alias(
+            model_name=name, alias=ModelAlias.PRODUCTION, authority="durable",
+            reason="repair committed historical release after recovery",
+            requested_by="recovery-operator",
+            expected_release_revision=reopened_repo.get_release_revision(name),
+            idempotency_key="repair-after-receipt-recovery",
+        )
+        assert repaired.resolved_version == "1.0.0"
+        assert recovering.registry.get_by_alias(
+            model_name=name, alias=ModelAlias.PRODUCTION
+        ).version == "1.0.0"
+    finally:
+        reopened_engine.close()
+
+
+def test_non_disabled_model_rollback_behavior_unchanged(isolated_release_service) -> None:
+    service = isolated_release_service
+    name = DEFAULT_MODEL_NAME
+    for version in ("1.0.0", "2.0.0"):
+        _prepare_candidate(service, version, model_name=name, decision_policy=_policy_for_model(name))
+    for key, version in (
+        ("en-full-1", "1.0.0"),
+        ("en-full-2", "2.0.0"),
+        ("en-full-2-repeat", "2.0.0"),
+    ):
+        service.request_release(**{
+            **_release_body(
+                model_name=name, version=version, release_type="FULL",
+                rollback_target="1.0.0", idempotency_key=key,
+                expected_release_revision=service.repository.get_release_revision(name),
+            ),
+            "release_type": ReleaseType.FULL, "requested_by": "ml-owner",
+        })
+    rb1 = service.request_release(**{
+        **_release_body(
+            model_name=name, version="2.0.0", release_type="ROLLBACK",
+            rollback_target=None, idempotency_key="en-rb-1",
+            expected_release_revision=service.repository.get_release_revision(name),
+        ),
+        "release_type": ReleaseType.ROLLBACK, "requested_by": "ml-owner",
+    })
+    assert rb1.to_version == "1.0.0"
+    rb2 = service.request_release(**{
+        **_release_body(
+            model_name=name, version="1.0.0", release_type="ROLLBACK",
+            rollback_target=None, idempotency_key="en-rb-2",
+            expected_release_revision=service.repository.get_release_revision(name),
+        ),
+        "release_type": ReleaseType.ROLLBACK, "requested_by": "ml-owner",
+    })
+    assert rb2.to_version == "2.0.0"
 
 
 def _request_release(service: LearningHubService, **kwargs) -> ModelReleaseDecision:

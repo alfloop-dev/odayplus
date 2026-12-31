@@ -1010,6 +1010,13 @@ class LearningHubService:
                 validation_run=rollback_validation,
                 release_type=release_type,
             )
+            self._assert_model_release_enabled(
+                model_name=model_name,
+                release_type=release_type,
+                current_production_version=version,
+                rollback_target=rollback_target,
+                check_live_aliases=True,
+            )
         else:
             rollback_version = None
 
@@ -1158,7 +1165,9 @@ class LearningHubService:
             return self._execute_guarded_release_saga(saga)
 
     @contextmanager
-    def _release_effects(self, saga: ModelReleaseSaga) -> Iterator[None]:
+    def _release_effects(
+        self, saga: ModelReleaseSaga, *, aliases_applied: bool = False
+    ) -> Iterator[None]:
         """Run one step of release effects under the durable model writer key.
 
         The key is released between steps, so another process may have fenced
@@ -1174,9 +1183,21 @@ class LearningHubService:
             # admission: an intent reserved before a disable must not publish.
             # Snapshot compensation and committed alias repair are separate
             # paths and must remain available for historical releases.
+            release_type = ReleaseType(saga.command["release_type"])
             self._assert_model_release_enabled(
                 model_name=saga.model_name,
-                release_type=ReleaseType(saga.command["release_type"]),
+                release_type=release_type,
+                current_production_version=(
+                    str(saga.command["version"])
+                    if release_type is ReleaseType.ROLLBACK
+                    else None
+                ),
+                rollback_target=(
+                    str(saga.command["rollback_target"])
+                    if saga.command.get("rollback_target") is not None
+                    else None
+                ),
+                check_live_aliases=not aliases_applied,
             )
             yield
 
@@ -1357,22 +1378,26 @@ class LearningHubService:
                 )
             saga = self._save_saga(saga, state=ReleaseSagaState.ALIASES_APPLIED)
             audit_event = command["audit_event"]
-            self.audit_log.record(audit_event)
+            with self._release_effects(saga, aliases_applied=True):
+                self.audit_log.record(audit_event)
             saga = self._save_saga(
                 saga,
                 state=ReleaseSagaState.AUDIT_RECORDED,
                 audit_event_id=audit_event.event_id,
             )
             decision = command["decision"]
-            recorded = self.repository.get_release_decision(decision.release_id)
-            if recorded is not None and (
-                not isinstance(recorded, ModelReleaseDecision)
-                or replace(recorded, executed_at=None) != decision
-            ):
-                raise LearningHubConflictError("release receipt differs from the executed command")
-            anchor = getattr(recorded, "executed_at", None) or datetime.now(UTC)
-            decision = replace(decision, executed_at=anchor)
-            self.repository.save_release_decision(decision)
+            with self._release_effects(saga, aliases_applied=True):
+                recorded = self.repository.get_release_decision(decision.release_id)
+                if recorded is not None and (
+                    not isinstance(recorded, ModelReleaseDecision)
+                    or replace(recorded, executed_at=None) != decision
+                ):
+                    raise LearningHubConflictError(
+                        "release receipt differs from the executed command"
+                    )
+                anchor = getattr(recorded, "executed_at", None) or datetime.now(UTC)
+                decision = replace(decision, executed_at=anchor)
+                self.repository.save_release_decision(decision)
             saga = self._save_saga(
                 saga,
                 state=ReleaseSagaState.RECEIPT_RECORDED,
@@ -1863,6 +1888,119 @@ class LearningHubService:
             )
         )
 
+    def _assert_committed_release_receipt(
+        self,
+        *,
+        model_name: str,
+        receipt: ModelReleaseDecision,
+        missing_error: str = "ALIAS_REPAIR_COMMITTED_RELEASE_REQUIRED",
+        conflict_error: str = "ALIAS_REPAIR_RELEASE_EVIDENCE_CONFLICT",
+    ) -> ModelReleaseSaga:
+        """Verify that a release receipt matches its completed saga and evidence."""
+        if (
+            not isinstance(receipt, ModelReleaseDecision)
+            or receipt.model_name != model_name
+            or receipt.scope != "global"
+            or type(receipt.release_revision) is not int
+            or receipt.release_revision < 1
+        ):
+            raise LearningHubError(missing_error)
+        saga = self.repository.get_release_saga(receipt.release_id)
+        if (
+            saga is None
+            or saga.operation != "MODEL_RELEASE"
+            or saga.scope != "global"
+            or saga.state is not ReleaseSagaState.COMPLETED
+            or saga.decision != receipt
+            or saga.model_name != model_name
+            or saga.release_revision != receipt.release_revision
+            or saga.command.get("decision") != receipt
+            or saga.idempotency_key != receipt.idempotency_key
+            or saga.audit_event_id != receipt.audit_event_id
+            or saga.command.get("approval_id") != receipt.approval_id
+            or saga.command.get("release_type") != receipt.release_type.value
+            or saga.command.get("requested_by") != receipt.requested_by
+            or saga.command.get("approved_by") != receipt.approved_by
+        ):
+            raise LearningHubError(missing_error)
+        canonical = self._require_model_version(model_name, receipt.to_version)
+        card = self._require_model_card(model_name, receipt.to_version)
+        if (
+            not card.is_approved
+            or not receipt.model_card_checksum
+            or _model_card_checksum(card) != receipt.model_card_checksum
+            or canonical.dataset_snapshot_id != receipt.dataset_snapshot_id
+            or canonical.artifact_uri != receipt.model_artifact_uri
+        ):
+            raise LearningHubError(conflict_error)
+        return saga
+
+    def _resolve_committed_previous_production(
+        self,
+        *,
+        model_name: str,
+        current_production_version: str | None,
+        missing_error: str,
+        mismatch_error: str,
+        conflict_error: str,
+    ) -> str:
+        """Derive the prior production version solely from committed FULL/ROLLBACK receipts."""
+        if not current_production_version:
+            raise LearningHubError(missing_error)
+        receipts = [
+            row
+            for row in self.repository.list_release_decisions()
+            if isinstance(row, ModelReleaseDecision)
+            and row.model_name == model_name
+            and row.release_type in {ReleaseType.FULL, ReleaseType.ROLLBACK}
+        ]
+        if (
+            not receipts
+            or any(
+                type(row.release_revision) is not int or row.release_revision < 1
+                for row in receipts
+            )
+            or len({row.release_revision for row in receipts}) != len(receipts)
+        ):
+            raise LearningHubError(missing_error)
+        ordered = sorted(receipts, key=lambda row: row.release_revision, reverse=True)
+        transition: ModelReleaseDecision | None = None
+        for receipt in ordered:
+            self._assert_committed_release_receipt(
+                model_name=model_name,
+                receipt=receipt,
+                missing_error=missing_error,
+                conflict_error=conflict_error,
+            )
+            if receipt.to_version != current_production_version:
+                raise LearningHubError(mismatch_error)
+            if receipt.from_version is None:
+                raise LearningHubError(missing_error)
+            if receipt.from_version != receipt.to_version:
+                transition = receipt
+                break
+        if transition is None or transition.from_version is None:
+            raise LearningHubError(missing_error)
+        target_version = transition.from_version
+        target_receipt = next(
+            (
+                row
+                for row in ordered
+                if row.release_revision < transition.release_revision
+                and row.to_version == target_version
+            ),
+            None,
+        )
+        if target_receipt is None:
+            raise LearningHubError(missing_error)
+        self._assert_committed_release_receipt(
+            model_name=model_name,
+            receipt=target_receipt,
+            missing_error=missing_error,
+            conflict_error=conflict_error,
+        )
+        return target_version
+
     def _assert_committed_alias_repair(
         self, *, model_name: str, alias: ModelAlias, target: ModelVersion | None,
         remote_before: ModelVersion | None, durable_before: ModelVersion | None,
@@ -1875,14 +2013,37 @@ class LearningHubService:
         its separate snapshot-restore primitive and is intentionally unaffected.
         """
         target_version = target.version if target is not None else None
-        if alias not in {ModelAlias.PRODUCTION, ModelAlias.CHAMPION, ModelAlias.CANARY}:
+        protected = {ModelAlias.PRODUCTION, ModelAlias.CHAMPION, ModelAlias.CANARY}
+        if self._disabled_model_spec(model_name) is not None:
+            protected |= {ModelAlias.SHADOW, ModelAlias.PREVIOUS_PRODUCTION}
+        if alias not in protected:
             return target_version
         if target is None:
             if remote_before is None and durable_before is None:
                 return None
             raise LearningHubError("ALIAS_REPAIR_COMMITTED_RELEASE_REQUIRED")
-        kinds = ({ReleaseType.CANARY} if alias is ModelAlias.CANARY
-                 else {ReleaseType.FULL, ReleaseType.ROLLBACK})
+        if alias is ModelAlias.PREVIOUS_PRODUCTION:
+            current_production = self.repository.get_alias(
+                model_name, ModelAlias.PRODUCTION
+            )
+            expected_previous = self._resolve_committed_previous_production(
+                model_name=model_name,
+                current_production_version=(
+                    current_production.version if current_production is not None else None
+                ),
+                missing_error="ALIAS_REPAIR_COMMITTED_RELEASE_REQUIRED",
+                mismatch_error="ALIAS_REPAIR_CURRENT_RELEASE_TARGET_REQUIRED",
+                conflict_error="ALIAS_REPAIR_RELEASE_EVIDENCE_CONFLICT",
+            )
+            if target_version != expected_previous:
+                raise LearningHubError("ALIAS_REPAIR_CURRENT_RELEASE_TARGET_REQUIRED")
+            return target_version
+        if alias is ModelAlias.CANARY:
+            kinds = {ReleaseType.CANARY}
+        elif alias is ModelAlias.SHADOW:
+            kinds = {ReleaseType.SHADOW}
+        else:
+            kinds = {ReleaseType.FULL, ReleaseType.ROLLBACK}
         receipts = [row for row in self.repository.list_release_decisions()
                     if isinstance(row, ModelReleaseDecision)
                     and row.model_name == model_name and row.release_type in kinds]
@@ -1893,25 +2054,11 @@ class LearningHubService:
         if (sum(row.release_revision == receipt.release_revision for row in receipts) != 1
                 or receipt.to_version != target_version or receipt.scope != "global"):
             raise LearningHubError("ALIAS_REPAIR_CURRENT_RELEASE_TARGET_REQUIRED")
-        saga = self.repository.get_release_saga(receipt.release_id)
-        if (saga is None or saga.operation != "MODEL_RELEASE" or saga.scope != "global"
-                or saga.state is not ReleaseSagaState.COMPLETED or saga.decision != receipt
-                or saga.model_name != model_name or saga.release_revision != receipt.release_revision
-                or saga.command.get("decision") != receipt
-                or saga.idempotency_key != receipt.idempotency_key
-                or saga.audit_event_id != receipt.audit_event_id
-                or saga.command.get("approval_id") != receipt.approval_id
-                or saga.command.get("release_type") != receipt.release_type.value
-                or saga.command.get("requested_by") != receipt.requested_by
-                or saga.command.get("approved_by") != receipt.approved_by):
-            raise LearningHubError("ALIAS_REPAIR_COMMITTED_RELEASE_REQUIRED")
-        canonical = self._require_model_version(model_name, target_version)
-        card = self._require_model_card(model_name, target_version)
-        if (not card.is_approved or not receipt.model_card_checksum
-                or _model_card_checksum(card) != receipt.model_card_checksum
-                or canonical.dataset_snapshot_id != receipt.dataset_snapshot_id
-                or canonical.artifact_uri != receipt.model_artifact_uri):
-            raise LearningHubError("ALIAS_REPAIR_RELEASE_EVIDENCE_CONFLICT")
+        saga = self._assert_committed_release_receipt(
+            model_name=model_name, receipt=receipt
+        )
+        if alias is ModelAlias.SHADOW:
+            return target_version
         expected = self._release_governance_metadata(model_name=model_name,
             version=target_version, saga=saga, command=saga.command)
         self.registry.assert_release_governance(model_name=model_name,
@@ -2615,18 +2762,77 @@ class LearningHubService:
         )
 
     @staticmethod
-    def _assert_model_release_enabled(*, model_name: str, release_type: ReleaseType) -> None:
-        # ROLLBACK restores the approved previous production version under its
-        # existing identity/evidence gates; it is not admission of a candidate.
-        if release_type is ReleaseType.ROLLBACK:
-            return
+    def _disabled_model_spec(model_name: str):
         for spec in MODEL_SPECS.values():
             if spec.model_name == model_name and not spec.production_release_enabled:
-                reason = spec.production_block_reason or "PRODUCTION_RELEASE_NOT_ENABLED"
+                return spec
+        return None
+
+    def _assert_model_release_enabled(
+        self,
+        *,
+        model_name: str,
+        release_type: ReleaseType,
+        current_production_version: str | None = None,
+        rollback_target: str | None = None,
+        check_live_aliases: bool = True,
+    ) -> None:
+        spec = self._disabled_model_spec(model_name)
+        if spec is None:
+            return
+        reason = spec.production_block_reason or "PRODUCTION_RELEASE_NOT_ENABLED"
+        blocked_message = (
+            f"{spec.key} production release is BLOCKED: {reason}; "
+            "training and backtest artifacts may not receive release aliases"
+        )
+        # ROLLBACK may restore only the committed previous production version
+        # proven by completed FULL/ROLLBACK receipts; never trust an alias alone.
+        if release_type is not ReleaseType.ROLLBACK:
+            raise LearningHubError(blocked_message)
+        if check_live_aliases:
+            live_production = self.repository.get_alias(model_name, ModelAlias.PRODUCTION)
+            if live_production is None or (
+                current_production_version is not None
+                and live_production.version != current_production_version
+            ):
                 raise LearningHubError(
-                    f"{spec.key} production release is BLOCKED: {reason}; "
-                    "training and backtest artifacts may not receive release aliases"
+                    f"{blocked_message} (rollback requires current production version)"
                 )
+            live_previous = self.repository.get_alias(
+                model_name, ModelAlias.PREVIOUS_PRODUCTION
+            )
+            effective_target = (
+                rollback_target
+                if rollback_target is not None
+                else (live_previous.version if live_previous is not None else None)
+            )
+            if (
+                live_previous is None
+                or effective_target is None
+                or live_previous.version != effective_target
+            ):
+                raise LearningHubError(
+                    f"{blocked_message} (rollback target does not match previous production alias)"
+                )
+            production_version = live_production.version
+        else:
+            production_version = current_production_version
+            effective_target = rollback_target
+            if not production_version or not effective_target:
+                raise LearningHubError(
+                    f"{blocked_message} (rollback target evidence missing)"
+                )
+        expected_target = self._resolve_committed_previous_production(
+            model_name=model_name,
+            current_production_version=production_version,
+            missing_error=f"{blocked_message} (committed production history missing)",
+            mismatch_error=f"{blocked_message} (production history does not match current version)",
+            conflict_error=f"{blocked_message} (committed production evidence conflict)",
+        )
+        if effective_target != expected_target:
+            raise LearningHubError(
+                f"{blocked_message} (rollback target does not match committed production history)"
+            )
 
     def _assert_release_gate(
         self,
@@ -2660,7 +2866,13 @@ class LearningHubService:
         if not model_card.is_approved:
             raise LearningHubError("release requires approved model card")
         self._assert_model_release_enabled(
-            model_name=model_version.model_name, release_type=release_type,
+            model_name=model_version.model_name,
+            release_type=release_type,
+            current_production_version=(
+                model_version.version if release_type is ReleaseType.ROLLBACK else None
+            ),
+            rollback_target=rollback_target,
+            check_live_aliases=True,
         )
         if release_type in {ReleaseType.FULL, ReleaseType.CANARY}:
             if not rollback_target:

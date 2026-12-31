@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from mlflow.tracking import MlflowClient
 
 from apps.api.app.routes.learninghub import create_learninghub_router
+from models.model_ready.contracts import MODEL_SPECS
 from models.shared_ml import LocalModelArtifactStore, ModelAlias
 from modules.learninghub import (
     InMemoryLearningHubRepository,
@@ -36,7 +37,10 @@ from shared.infrastructure.persistence import (
     SqliteDocumentStore,
     SqliteEngine,
 )
-from tests.integration._learninghub_fixtures import prepare_candidate
+from tests.integration._learninghub_fixtures import (
+    model_performance_policy_for_model,
+    prepare_candidate,
+)
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 from tests.integration._operation_flag_fixtures import new_operation_flags
 from tests.integration.test_real_domain_operation_feature_flags import (
@@ -52,7 +56,7 @@ MODEL = "forecast_revenue_interval"
 
 
 @contextmanager
-def _case(tmp_path, monkeypatch):
+def _case(tmp_path, monkeypatch, *, model_name=MODEL):
     owner = FeatureFlagRegistry(dict(DEFAULT_FLAGS))
     repository = InMemoryLearningHubRepository()
     audit = InMemoryAuditLog()
@@ -61,8 +65,9 @@ def _case(tmp_path, monkeypatch):
     service = LearningHubService(repository=repository, registry=registry, audit_log=audit,
         artifact_store=LocalModelArtifactStore(tmp_path / "own-model-artifacts"),
         runtime_mode="poc", feature_flags=owner)
+    policy = model_performance_policy_for_model(model_name)
     for version in ("1.0.0", "1.1.0", "1.2.0"):
-        prepare_candidate(service, version)
+        prepare_candidate(service, version, model_name=model_name, decision_policy=policy)
     app = _app(owner, audit, None, monkeypatch, tenant="synthetic-model-repair-tenant")
     app.include_router(create_learninghub_router(repository=repository, registry=registry,
         audit_log=audit, artifact_store=service.artifact_store,
@@ -72,15 +77,15 @@ def _case(tmp_path, monkeypatch):
                               service=service, audit=audit, client=client)
 
 
-def _raw_remote(case, version):
-    registered = case.registry._require_model_version(MODEL, version)
+def _raw_remote(case, version, *, model_name=MODEL, alias=ModelAlias.PRODUCTION):
+    registered = case.registry._require_model_version(model_name, version)
     case.registry._require_client().set_registered_model_alias(
-        MODEL, ModelAlias.PRODUCTION.value, str(registered.version))
+        model_name, alias.value, str(registered.version))
 
 
-def _aliases(case):
-    remote = case.registry.get_by_alias(model_name=MODEL, alias=ModelAlias.PRODUCTION)
-    durable = case.repository.get_alias(MODEL, ModelAlias.PRODUCTION)
+def _aliases(case, *, model_name=MODEL, alias=ModelAlias.PRODUCTION):
+    remote = case.registry.get_by_alias(model_name=model_name, alias=alias)
+    durable = case.repository.get_alias(model_name, alias)
     return (remote.version if remote else None, durable.version if durable else None)
 
 
@@ -95,11 +100,12 @@ def _complete_two_releases(case):
     assert _aliases(case) == ("1.1.0", "1.1.0")
 
 
-def _repair(case, authority, *, key="synthetic-repair", revision=None):
-    return case.service.reconcile_alias(model_name=MODEL, alias=ModelAlias.PRODUCTION,
+def _repair(case, authority, *, key="synthetic-repair", revision=None,
+            model_name=MODEL, alias=ModelAlias.PRODUCTION):
+    return case.service.reconcile_alias(model_name=model_name, alias=alias,
         authority=authority, reason="Restore already committed canonical release projection",
         requested_by="synthetic-registry-operator", idempotency_key=key,
-        expected_release_revision=case.repository.get_release_revision(MODEL) if revision is None else revision)
+        expected_release_revision=case.repository.get_release_revision(model_name) if revision is None else revision)
 
 
 @pytest.mark.parametrize("authority", ["remote", "durable"])
@@ -450,3 +456,193 @@ def test_real_persisted_release_recovery_preserves_requester_and_records_distinc
         assert list(worm_root.rglob("*.json"))
     finally:
         reopened_engine.close()
+
+
+def _historical_model_release(case, monkeypatch, model_key, version, *, kind="FULL", key, rollback=None):
+    spec = MODEL_SPECS[model_key]
+    body = {
+        **_release_body(
+            version,
+            case.repository.get_release_revision(spec.model_name),
+            key,
+            kind=kind,
+            rollback=rollback or version,
+        ),
+        "model_name": spec.model_name,
+    }
+    if spec.production_release_enabled:
+        response = case.client.post("/api/v1/learninghub/releases", json=body, headers=_headers("ml-owner"))
+        assert response.status_code == 201, response.text
+        return response.json()
+    with monkeypatch.context() as history:
+        history.setitem(MODEL_SPECS, spec.key, replace(spec, production_release_enabled=True))
+        response = case.client.post("/api/v1/learninghub/releases", json=body, headers=_headers("ml-owner"))
+        assert response.status_code == 201, response.text
+        payload = response.json()
+    assert MODEL_SPECS[spec.key].production_release_enabled is False
+    return payload
+
+
+def _repair_state(case, model_name, alias):
+    return (
+        _aliases(case, model_name=model_name, alias=alias),
+        case.repository.get_release_revision(model_name),
+        tuple(case.repository.list_release_sagas(model_name)),
+        tuple(case.repository.list_release_decisions()),
+        tuple(case.audit.list_events()),
+    )
+
+
+@pytest.mark.parametrize("authority", ["remote", "durable"])
+def test_disabled_model_previous_production_drift_cannot_be_repaired_to_unreleased_candidate(
+    tmp_path, monkeypatch, authority,
+):
+    spec = MODEL_SPECS["sitescore"]
+    model_name = spec.model_name
+    alias = ModelAlias.PREVIOUS_PRODUCTION
+
+    # Subcase A: single FULL release has no committed previous production version.
+    with _case(tmp_path / "single", monkeypatch, model_name=model_name) as case:
+        _enable(case.client, MODEL_FLAG)
+        _historical_model_release(case, monkeypatch, "sitescore", "1.0.0", key="hist-single-full-1")
+        _disable(case.client, MODEL_FLAG)
+        if authority == "remote":
+            _raw_remote(case, "1.1.0", model_name=model_name, alias=alias)
+        else:
+            case.repository.set_alias(model_name, alias, "1.1.0")
+        before = _repair_state(case, model_name, alias)
+        with pytest.raises(LearningHubError, match="ALIAS_REPAIR_COMMITTED_RELEASE_REQUIRED"):
+            _repair(case, authority, key="prev-single-drift", model_name=model_name, alias=alias)
+        assert _repair_state(case, model_name, alias) == before
+
+    # Subcase B & C: 1.0.0 -> 1.1.0 -> repeated 1.1.0 FULL; previous production stays 1.0.0.
+    with _case(tmp_path / "repeat", monkeypatch, model_name=model_name) as case:
+        _enable(case.client, MODEL_FLAG)
+        _historical_model_release(case, monkeypatch, "sitescore", "1.0.0", key="hist-full-1")
+        _historical_model_release(
+            case, monkeypatch, "sitescore", "1.1.0", key="hist-full-2", rollback="1.0.0"
+        )
+        _historical_model_release(
+            case, monkeypatch, "sitescore", "1.1.0", key="hist-full-2-repeat", rollback="1.0.0"
+        )
+        _disable(case.client, MODEL_FLAG)
+        assert _aliases(case, model_name=model_name, alias=alias) == ("1.0.0", "1.0.0")
+
+        for drifted_version in ("1.2.0", "1.1.0"):
+            if authority == "remote":
+                _raw_remote(case, drifted_version, model_name=model_name, alias=alias)
+            else:
+                case.repository.set_alias(model_name, alias, drifted_version)
+            before = _repair_state(case, model_name, alias)
+            with pytest.raises(LearningHubError, match="ALIAS_REPAIR_CURRENT_RELEASE_TARGET_REQUIRED"):
+                _repair(
+                    case, authority,
+                    key=f"prev-drift-{drifted_version}",
+                    model_name=model_name, alias=alias,
+                )
+            assert _repair_state(case, model_name, alias) == before
+
+        # Valid authority still holding 1.0.0 restores both projections and replays idempotently.
+        valid_authority = "durable" if authority == "remote" else "remote"
+        if authority == "remote":
+            _raw_remote(case, "1.2.0", model_name=model_name, alias=alias)
+            case.repository.set_alias(model_name, alias, "1.0.0")
+        else:
+            case.repository.set_alias(model_name, alias, "1.2.0")
+            _raw_remote(case, "1.0.0", model_name=model_name, alias=alias)
+        before_revision = case.repository.get_release_revision(model_name)
+        repaired = _repair(
+            case, valid_authority,
+            key="prev-valid-repair", revision=before_revision,
+            model_name=model_name, alias=alias,
+        )
+        assert repaired.resolved_version == "1.0.0"
+        assert _aliases(case, model_name=model_name, alias=alias) == ("1.0.0", "1.0.0")
+        after_repair = _repair_state(case, model_name, alias)
+        replay = _repair(
+            case, valid_authority,
+            key="prev-valid-repair", revision=before_revision,
+            model_name=model_name, alias=alias,
+        )
+        assert replay == repaired
+        assert _repair_state(case, model_name, alias) == after_repair
+
+
+@pytest.mark.parametrize("authority", ["remote", "durable"])
+def test_disabled_model_shadow_alias_repair_requires_latest_committed_shadow_receipt(
+    tmp_path, monkeypatch, authority,
+):
+    spec = MODEL_SPECS["sitescore"]
+    model_name = spec.model_name
+    alias = ModelAlias.SHADOW
+
+    # Subcase A: no SHADOW receipt exists at all.
+    with _case(tmp_path / "no-shadow", monkeypatch, model_name=model_name) as case:
+        if authority == "remote":
+            _raw_remote(case, "1.0.0", model_name=model_name, alias=alias)
+        else:
+            case.repository.set_alias(model_name, alias, "1.0.0")
+        before = _repair_state(case, model_name, alias)
+        with pytest.raises(LearningHubError, match="ALIAS_REPAIR_COMMITTED_RELEASE_REQUIRED"):
+            _repair(case, authority, key="shadow-no-receipt", model_name=model_name, alias=alias)
+        assert _repair_state(case, model_name, alias) == before
+
+    # Subcase B: historical SHADOW receipt for 1.0.0 followed by FULL promotion of 1.0.0.
+    with _case(tmp_path / "with-shadow", monkeypatch, model_name=model_name) as case:
+        _enable(case.client, MODEL_FLAG)
+        _historical_model_release(case, monkeypatch, "sitescore", "1.0.0", kind="SHADOW", key="hist-shadow-1")
+        _historical_model_release(case, monkeypatch, "sitescore", "1.0.0", kind="FULL", key="hist-full-1")
+        _disable(case.client, MODEL_FLAG)
+        assert _aliases(case, model_name=model_name, alias=alias) == ("1.0.0", "1.0.0")
+
+        if authority == "remote":
+            _raw_remote(case, "1.1.0", model_name=model_name, alias=alias)
+        else:
+            case.repository.set_alias(model_name, alias, "1.1.0")
+        before = _repair_state(case, model_name, alias)
+        with pytest.raises(LearningHubError, match="ALIAS_REPAIR_CURRENT_RELEASE_TARGET_REQUIRED"):
+            _repair(case, authority, key="shadow-wrong-candidate", model_name=model_name, alias=alias)
+        assert _repair_state(case, model_name, alias) == before
+
+        valid_authority = "durable" if authority == "remote" else "remote"
+        before_revision = case.repository.get_release_revision(model_name)
+        repaired = _repair(
+            case, valid_authority,
+            key="shadow-valid-repair", revision=before_revision,
+            model_name=model_name, alias=alias,
+        )
+        assert repaired.resolved_version == "1.0.0"
+        assert _aliases(case, model_name=model_name, alias=alias) == ("1.0.0", "1.0.0")
+        after_repair = _repair_state(case, model_name, alias)
+        replay = _repair(
+            case, valid_authority,
+            key="shadow-valid-repair", revision=before_revision,
+            model_name=model_name, alias=alias,
+        )
+        assert replay == repaired
+        assert _repair_state(case, model_name, alias) == after_repair
+
+
+@pytest.mark.parametrize("authority", ["remote", "durable"])
+def test_non_disabled_model_shadow_and_previous_production_alias_repair_unchanged(
+    tmp_path, monkeypatch, authority,
+):
+    with _case(tmp_path, monkeypatch, model_name=MODEL) as case:
+        _complete_two_releases(case)
+        for alias, candidate in (
+            (ModelAlias.SHADOW, "1.2.0"),
+            (ModelAlias.PREVIOUS_PRODUCTION, "1.2.0"),
+        ):
+            if authority == "remote":
+                _raw_remote(case, candidate, model_name=MODEL, alias=alias)
+                case.repository.set_alias(MODEL, alias, "1.0.0")
+            else:
+                case.repository.set_alias(MODEL, alias, candidate)
+                _raw_remote(case, "1.0.0", model_name=MODEL, alias=alias)
+            repaired = _repair(
+                case, authority,
+                key=f"enabled-{alias.value}-{authority}",
+                model_name=MODEL, alias=alias,
+            )
+            assert repaired.resolved_version == candidate
+            assert _aliases(case, model_name=MODEL, alias=alias) == (candidate, candidate)
