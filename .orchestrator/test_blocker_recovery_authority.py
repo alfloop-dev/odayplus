@@ -868,8 +868,9 @@ def test_engineering_and_handed_over_decisions_settle_separately_then_dispatch_o
         def rows(decision):
             ref = ai_status._normalized_task_event_ref(
                 task["id"], {**decision, **({"event_schema_version": 1} if "event_id" in decision else {})})
+            matches = {"blockers": ai_status._blocker_matches_decision_ref, "handoffs": ai_status._record_matches_task_event_ref}
             return [row for name in ("blockers", "handoffs") for row in status[name]
-                    if ai_status._record_matches_task_event_ref(row, ref)
+                    if matches[name](row, ref)
                     and "Orchestrator" in (row.get("waiting_for"), row.get("to"))]
 
         assert len(rows(handover)) == 2  # The scheduler's blocker and its handoff.
@@ -1239,6 +1240,90 @@ def test_wait_is_decided_by_its_exact_text_and_dispatched_once(board, message):
     with clock("2026-12-27T21:26:29Z"):
         decision = native_blocker(status, path, message, versioned=False)
     assert_settles_and_dispatches_once(config, path, decision)
+
+
+OBLIGATIONS = {
+    "ordinary": {}, "production": {"production_gate": True}, "security": {"security_gate": True},
+    "independent review": {"independent_review_gate": True}, "human approval": {"requires_human_approval": True},
+    "person": {"to": "Human/Ops", "human_gate": True},
+}
+
+
+def row_with_the_blockers_fields(blocker, **fields):
+    """Another record of the card that repeats every field a blocker's derived identity is made of."""
+    row = {key: value for key, value in blocker.items() if key in {"task_id", "owner", "waiting_for", "kind", "created_at", "message"}}
+    return {**row, **fields}
+
+
+@pytest.mark.parametrize("obligation", OBLIGATIONS)
+def test_a_decided_blocker_never_settles_a_handoff_that_repeats_its_fields(board, obligation):
+    """The derived identity names one proven blocker; a handoff owes its own decision, whatever its fields say."""
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    task, blocker = status["tasks"][0], status["blockers"][-1]
+    status["handoffs"].append(row_with_the_blockers_fields(
+        blocker, **{"from": "Codex", "to": "Orchestrator", "status": "pending", **OBLIGATIONS[obligation]}))
+    save(path, status)
+    protected = {key: deepcopy(task.get(key)) for key in ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
+    handoffs = deepcopy(status["handoffs"])
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config, mock_churn=False) as (events, _audit, launch):
+        dispatch(config, state=runtime)
+        orchestrator_note(status, path, "Exact decision", **decision)
+        assert blocker["status"] == "resolved"
+        assert status["handoffs"] == handoffs
+        for _ in range(3):
+            dispatch(config, state=runtime)
+        status = json.loads(path.read_text())
+        assert_refused_without_change(status, path, decision, "resolved")
+        orchestrator_note(status, path, "Approved, resume (ordinary note only)")
+        dispatch(config, state=runtime)
+    latest = json.loads(path.read_text())
+    assert (latest["tasks"][0]["status"], latest["tasks"][0]["waiting_for"]) == (
+        "blocked", OBLIGATIONS[obligation].get("to", "Orchestrator"))
+    assert latest["handoffs"] == handoffs
+    assert {key: latest["tasks"][0].get(key) for key in protected} == protected
+    assert events == []
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize("obligation", OBLIGATIONS)
+def test_a_second_blocker_that_repeats_the_fields_keeps_both_undecided(board, obligation):
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    gate = {key: value for key, value in OBLIGATIONS[obligation].items() if key != "to"}
+    status["blockers"].append(row_with_the_blockers_fields(status["blockers"][-1], status="open", **gate))
+    save(path, status)
+    assert_refused_without_change(status, path, decision, "exactly one unversioned blocker")
+    assert_never_dispatches(config, path)
+
+
+@pytest.mark.parametrize("borrower", ["handoff", "blocker", "note", "reopen", "handover"])
+def test_a_derived_identity_written_on_another_record_decides_nothing(board, borrower):
+    """Whoever wrote it there, one decision would answer for two records, so it answers for none."""
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    task = status["tasks"][0]
+    row = {**decision, "task_id": task["id"], "message": "Something else to decide", "created_at": "2026-12-27T21:00:00Z"}
+    if borrower == "handoff":
+        status["handoffs"].append({**row, "from": "Codex", "to": "Orchestrator", "status": "pending", "production_gate": True})
+    elif borrower == "blocker":
+        status["blockers"].append({**row, "owner": "Codex", "waiting_for": "Orchestrator", "status": "open"})
+    elif borrower == "note":
+        task["note_history"] = [{**row, "agent": "Codex", "ts": row["created_at"]}]
+    elif borrower == "reopen":
+        task["review_reopen_history"] = [{**row, "by": "Claude", "at": row["created_at"], "count": 1}]
+    else:
+        task["review_churn_decision_event"] = {**row, "kind": "note", "at": row["created_at"]}
+    save(path, status)
+    assert_refused_without_change(status, path, decision, "another record of the card carries this identity")
+    assert_never_dispatches(config, path)
 
 
 @pytest.mark.parametrize("handed_back_by", ["assign", "scheduler"])

@@ -11229,6 +11229,23 @@ class TaskEventPersistenceTests(unittest.TestCase):
                 state = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact", f"--legacy-event-id={legacy_id}")
                 self.assertEqual(self.task(state)["status"], "in_progress")
 
+    def test_legacy_native_blocker_decision_leaves_a_handoff_that_repeats_its_fields(self) -> None:
+        """The derived identity is a blocker's; the same six fields on a handoff are still a separate obligation."""
+        initial, legacy_id = self.seed_legacy_blocker()
+        blocker = initial["blockers"][-1]
+        same = {key: blocker.get(key) for key in ("task_id", "owner", "waiting_for", "kind", "created_at", "message")}
+        for gate in ({}, {"production_gate": True}, {"independent_review_gate": True}, {"requires_human_approval": True}):
+            with self.subTest(gate=gate):
+                state = copy.deepcopy(initial)
+                handoff = {**same, "from": "Pi", "to": "Orchestrator", "status": "pending", **gate}
+                state["handoffs"].append(handoff)
+                ai_status.save_state(state)
+                state = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact", f"--legacy-event-id={legacy_id}")
+                self.assertEqual(state["blockers"][-1]["status"], "resolved")
+                self.assertEqual(state["handoffs"][-1], handoff)
+                self.assertEqual((self.task(state)["status"], self.task(state)["waiting_for"]), ("blocked", "Orchestrator"))
+                self.assert_legacy_decision_refused(legacy_id, "resolved")
+
     def test_invalidation_retains_evidence_through_notes_rotation_and_reverification(self) -> None:
         initial = self.task(self.run_command("Pi", "note", self.TASK_ID, "keep the first note"))
         notes = initial["note_history"]

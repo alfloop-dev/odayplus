@@ -1181,8 +1181,6 @@ def _record_matches_task_event_ref(record: Any, ref: tuple[str, str, int] | None
             and type(record.get("event_version")) is int
             and record.get("event_version") == ref[2]
         )
-    if ref[1].startswith("legacy:blocker:"):
-        return _legacy_native_blocker_ref(ref[0], record) == ref
     if ref[1].startswith("legacy:"):
         is_v1 = (
             record.get("event_schema_version") == 1
@@ -1830,6 +1828,17 @@ def _legacy_native_blocker_ref(task_id: str, blocker: dict[str, Any]) -> tuple[s
     return (task_id, f"legacy:blocker:{fingerprint}", 0)
 
 
+def _blocker_matches_decision_ref(blocker: dict[str, Any], ref: tuple[str, str, int]) -> bool:
+    """Whether a row of `state.blockers` is the one an exact decision names.
+
+    Only here is a derived identity recomputed. The shared matcher reads recorded
+    ones alone: a handoff can repeat a blocker's fields and still owe its own decision.
+    """
+    if ref[2] == 0 and ref[1].startswith("legacy:blocker:"):
+        return _legacy_native_blocker_ref(ref[0], blocker) == ref
+    return _record_matches_task_event_ref(blocker, ref)
+
+
 def _names_other_card(task_id: str, value: Any) -> bool:
     """Whether a recorded card id is certainly another card's; a missing or padded one is not."""
     return isinstance(value, str) and bool(value.strip()) and value.strip() != task_id
@@ -2388,6 +2397,11 @@ def _legacy_blocker_board_error(
     blocker = matches[0]
     if str(blocker.get("status") or "").strip().lower() != "open":
         return blocker, {}, "blocker is resolved or not open"
+    recorded = [task.get("review_churn_decision_event"), *rows, *_dict_entries(state.get("handoffs"))]
+    recorded += [*_dict_entries(task.get("note_history")), *_dict_entries(task.get("review_reopen_history"))]
+    if any(_normalized_task_event_ref(task_id, record) == ref for record in recorded):
+        # A derived identity is never written on an undecided record; one that has it would be decided along.
+        return blocker, {}, "another record of the card carries this identity"
     if (str(task.get("status") or "").lower() != "blocked"
             or canonical_agent_name(task.get("waiting_for")) != "Orchestrator"):
         return blocker, {}, "task no longer has the blocked Orchestrator wait"
@@ -11663,7 +11677,7 @@ def _settle_orchestrator_decision_wait(
         # different event's obligation while deciding a new note.
         native_blockers = [
             blocker for blocker in _dict_entries(state.get("blockers"))
-            if _record_matches_task_event_ref(blocker, bound_ref)
+            if _blocker_matches_decision_ref(blocker, bound_ref)
             and str(blocker.get("status") or "").lower() != "resolved"
             and canonical_agent_name(blocker.get("waiting_for")) == "Orchestrator"
             and not str(blocker.get("kind") or "").strip()
@@ -11702,7 +11716,7 @@ def _settle_orchestrator_decision_wait(
             and canonical_agent_name(blocker.get("waiting_for")) == "Orchestrator"
             and not str(blocker.get("kind") or "").strip()
             and not task_unresolved_human_or_independent_gate_reason(blocker)
-            and _record_matches_task_event_ref(blocker, decision_ref)
+            and _blocker_matches_decision_ref(blocker, decision_ref)
         ]
         matching_handoffs = [
             handoff
