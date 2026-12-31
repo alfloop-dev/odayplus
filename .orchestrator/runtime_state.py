@@ -23,7 +23,6 @@ from common import (
     approval_tool_input_signature,
     config_path,
     load_json,
-    load_jsonl,
     load_status,
     new_runtime_id,
     normalize_agent_id,
@@ -878,7 +877,7 @@ def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     state = migrate_state(load_json(config_path(config, "state_file"), default=default_state()))
     # As read from disk: what loading derives below is a change of this writer's own.
     record_digests = _read_record_digests(state)
-    queued_events = load_jsonl(config_path(config, "event_queue"))
+    queued_events = load_event_queue(config)
     _rebuild_queue_records(state, queued_events)
 
     pending_approval_runs = _pending_approval_run_ids(config)
@@ -1822,7 +1821,7 @@ def save_runtime_state(
         # concurrently appended event remains present because it is read from
         # the canonical queue at the latest point in the transaction.
         try:
-            queued_events = load_jsonl(config_path(config, "event_queue"))
+            queued_events = load_event_queue(config)
         except KeyError:
             queued_events = None
         pending_approval_runs = _pending_approval_run_ids(config)
@@ -1879,50 +1878,49 @@ def save_runtime_state(
     return None
 
 
+EVENT_QUEUE_READ_ATTEMPTS = 10
+
+
 def load_event_queue(config: dict[str, Any], *, deadline: float | None = None) -> list[dict[str, Any]]:
+    """Every event on the queue, by the one set of rules all its readers share.
+
+    A row ends at a line break in the file and nowhere else: the writer leaves
+    U+2028, U+2029 and U+0085 as they are inside a string, so ``str.splitlines``
+    would cut a valid row in two. A row that does not parse may still be being
+    written, and is read again a few times before its error is raised.
+
+    ``deadline`` is a ``time.monotonic`` value that reading, parsing and waiting
+    share. Once it is reached this raises ``TimeoutError``, never a part of the
+    queue; until then the outcome is what it would be without one.
+    """
     path = config_path(config, "event_queue")
-    if deadline is None:
-        return load_jsonl(path)
-    # NOTE: `.orchestrator/common.py` is currently held by #2248. Once released,
-    # move `deadline: float | None = None` streaming into `common.load_jsonl` so
-    # this delegates in one line instead of maintaining a bounded copy here.
-    if time.monotonic() >= deadline:
-        raise TimeoutError("event queue read deadline exceeded")
-    last_error: json.JSONDecodeError | None = None
-    for attempt in range(10):
+
+    def check_deadline() -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("event queue read deadline exceeded")
+
+    attempt = 0
+    while True:
+        check_deadline()
         rows: list[dict[str, Any]] = []
         try:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("event queue read deadline exceeded")
-            try:
-                handle = path.open("r", encoding="utf-8")
-            except FileNotFoundError:
-                return []
-            with handle:
+            with path.open("r", encoding="utf-8") as handle:
                 for raw_line in handle:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("event queue read deadline exceeded")
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    rows.append(json.loads(line))
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("event queue read deadline exceeded")
-            if time.monotonic() >= deadline:
-                raise TimeoutError("event queue read deadline exceeded")
+                    check_deadline()
+                    if line := raw_line.strip():
+                        rows.append(json.loads(line))
+            check_deadline()
             return rows
-        except json.JSONDecodeError as exc:
-            last_error = exc
-            if attempt < 9:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("event queue read deadline exceeded") from exc
-                time.sleep(min(0.05 * (attempt + 1), remaining))
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("event queue read deadline exceeded") from exc
-    if last_error is not None:
-        raise last_error
-    return []
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        except json.JSONDecodeError:
+            attempt += 1
+            if attempt >= EVENT_QUEUE_READ_ATTEMPTS:
+                raise
+        pause = 0.05 * attempt
+        if deadline is not None:
+            pause = max(0.0, min(pause, deadline - time.monotonic()))
+        time.sleep(pause)
 
 
 EVENT_REQUIRED_FIELDS = ("target_agent", "provider", "reason", "message")
@@ -1998,7 +1996,7 @@ def replace_event_queue(
     original_ids = {str(event.get("event_id") or "") for event in original_events}
     retained_ids = {str(event.get("event_id") or "") for event in retained_events}
     with event_queue_transaction_lock(path):
-        current_events = load_jsonl(path)
+        current_events = load_event_queue(config)
         concurrent_events = [
             event
             for event in current_events

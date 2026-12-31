@@ -15,7 +15,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-import common
 import pytest
 import runtime_state
 import supervisor
@@ -203,24 +202,6 @@ class LoadRuntimeStateTests(unittest.TestCase):
         unbounded_rows = runtime_state.load_event_queue(self.config)
         self.assertEqual(len(bounded_rows), 500)
         self.assertEqual(bounded_rows, unbounded_rows)
-
-        # Parity across common.append_jsonl writer, blank/whitespace lines, and corrupt lines.
-        writer_path = self.root / "event-queue.jsonl"
-        writer_path.write_text("", encoding="utf-8")
-        common.append_jsonl(writer_path, {"event_id": "evt-1", "message": "alpha"})
-        with writer_path.open("a", encoding="utf-8") as fh:
-            fh.write("\n   \n")
-        common.append_jsonl(writer_path, {"event_id": "evt-2", "message": "beta"})
-        self.assertEqual(
-            runtime_state.load_event_queue(self.config, deadline=real_monotonic() + 5.0),
-            runtime_state.load_event_queue(self.config),
-        )
-        with writer_path.open("a", encoding="utf-8") as fh:
-            fh.write("{corrupt\n")
-        with self.assertRaises(TimeoutError):
-            runtime_state.load_event_queue(self.config, deadline=real_monotonic() + 0.15)
-        with self.assertRaises(json.JSONDecodeError):
-            runtime_state.load_event_queue(self.config)
 
     def test_task_reality_pr_cursor_revision_prevents_stale_writer_rollback(self) -> None:
         (self.root / "event-queue.jsonl").write_text("", encoding="utf-8")
@@ -3386,3 +3367,107 @@ def test_provider_expiry_does_not_allow_pre_failure_healthy_to_bypass_canary(tmp
     ):
         capacity = supervisor.account_pool_effective_concurrency(config, restored, 'codex')
     assert capacity <= 1, restored['account_pool_runtime']['pool_a']
+
+
+# U+2028, U+2029 and U+0085 end a line for str.splitlines but not for a file.
+UNICODE_LINE_BREAKS = ("\u2028", "\u2029", "\x85")
+
+
+def _queue_config(tmp_path):
+    return {"paths": {"state_file": str(tmp_path / "state.json"), "event_queue": str(tmp_path / "event-queue.jsonl")}}
+
+
+def _rows(*messages):
+    return [{"event_id": f"evt-{index}", "message": message} for index, message in enumerate(messages)]
+
+
+def _jsonl(rows, end="\n"):
+    return end.join(json.dumps(row, ensure_ascii=False) for row in rows) + end
+
+
+QUEUE_FILES = {
+    "missing file": (None, []),
+    "empty file": ("", []),
+    "blank lines": ("\n" + _jsonl(_rows("a", "b"), end="\n   \n\n"), _rows("a", "b")),
+    "crlf": (_jsonl(_rows("a", "b"), end="\r\n"), _rows("a", "b")),
+    "no final line break": (_jsonl(_rows("a", "b")).rstrip("\n"), _rows("a", "b")),
+    "U+2028": (_jsonl(_rows("a\u2028b", "c")), _rows("a\u2028b", "c")),
+    "U+2029": (_jsonl(_rows("a\u2029b", "c")), _rows("a\u2029b", "c")),
+    "U+0085": (_jsonl(_rows("a\x85b", "c")), _rows("a\x85b", "c")),
+    "bad row": (_jsonl(_rows("a")) + "{bad\n" + _jsonl(_rows("b")), json.JSONDecodeError),
+    "not utf-8": (b'{"event_id": "\xff"}\n', UnicodeDecodeError),
+}
+
+
+@pytest.mark.parametrize("content,expected", QUEUE_FILES.values(), ids=QUEUE_FILES.keys())
+def test_queue_reads_the_same_with_and_without_a_deadline(tmp_path, content, expected):
+    config = _queue_config(tmp_path)
+    if content is not None:
+        (tmp_path / "event-queue.jsonl").write_bytes(content if isinstance(content, bytes) else content.encode())
+
+    def outcome(deadline):
+        with mock.patch.object(runtime_state.time, "sleep") as sleep:
+            try:
+                result = runtime_state.load_event_queue(config, deadline=deadline)
+            except Exception as exc:
+                result = type(exc)
+        return result, sleep.call_count
+
+    retries = 9 if expected is json.JSONDecodeError else 0
+    assert outcome(None) == (expected, retries)
+    assert outcome(time.monotonic() + 60) == (expected, retries)
+    # Out of time, no file has an answer: not even one that is missing or empty.
+    assert outcome(time.monotonic() - 1) == (TimeoutError, 0)
+
+
+@pytest.mark.parametrize("budget", [None, 60])
+def test_queue_row_still_being_written_is_read_again(tmp_path, budget):
+    config, path, rows = _queue_config(tmp_path), tmp_path / "event-queue.jsonl", _rows("a", "b\u2028c")
+    whole = _jsonl(rows)
+    path.write_text(whole[:-5], encoding="utf-8")
+    with mock.patch.object(
+        runtime_state.time, "sleep", side_effect=lambda _: path.write_text(whole, encoding="utf-8")
+    ) as sleep:
+        deadline = None if budget is None else time.monotonic() + budget
+        assert runtime_state.load_event_queue(config, deadline=deadline) == rows
+    sleep.assert_called_once()
+
+
+def test_every_queue_reader_finds_an_event_with_unicode_line_breaks(tmp_path):
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+
+    def enqueue(task_id):
+        return runtime_state.enqueue_event(config, {
+            "task_id": task_id, "target_agent": "codex", "provider": "codex", "reason": "test",
+            "message": "x".join(["", *UNICODE_LINE_BREAKS, ""]),
+        })
+
+    first = enqueue("QUEUE-FIRST")
+    assert all(char in path.read_text(encoding="utf-8") for char in UNICODE_LINE_BREAKS)
+    state = runtime_state.load_runtime_state(config)
+    assert list(state["queue"]["events"]) == [first["event_id"]]
+    # Appended after this writer read the queue: only the save can have found it.
+    second = enqueue("QUEUE-SECOND")
+    runtime_state.queue_event_record(state, first["event_id"])["status"] = "started"
+    runtime_state.save_runtime_state(config, state)
+    assert {key: record["status"] for key, record in state["queue"]["events"].items()} == {
+        first["event_id"]: "started", second["event_id"]: "queued",
+    }
+    runtime_state.replace_event_queue(config, original_events=[first], retained_events=[])
+    assert runtime_state.load_event_queue(config) == [second]
+
+
+@pytest.mark.parametrize("entry", ["load_runtime_state", "save_runtime_state", "load_event_queue", "replace_event_queue"])
+def test_every_queue_reader_refuses_a_bad_row(tmp_path, entry):
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    call = {
+        "load_runtime_state": lambda: runtime_state.load_runtime_state(config),
+        "save_runtime_state": lambda: runtime_state.save_runtime_state(config, runtime_state.default_state()),
+        "load_event_queue": lambda: runtime_state.load_event_queue(config),
+        "replace_event_queue": lambda: runtime_state.replace_event_queue(config, original_events=[], retained_events=[]),
+    }[entry]
+    path.write_text("{bad\n", encoding="utf-8")
+    with mock.patch.object(runtime_state.time, "sleep"), pytest.raises(json.JSONDecodeError):
+        call()
+    assert path.read_text(encoding="utf-8") == "{bad\n"
+    assert not (tmp_path / "state.json").exists()

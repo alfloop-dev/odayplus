@@ -2031,7 +2031,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         return next(t for t in self.read_board()["tasks"] if t["id"] == task_id)
 
     def read_events(self) -> list[dict[str, Any]]:
-        lines = self.event_queue_path.read_text(encoding="utf-8").splitlines()
+        lines = self.event_queue_path.read_text(encoding="utf-8").split("\n")
         return [json.loads(line) for line in lines if line.strip()]
 
     def read_logs(self) -> list[dict[str, Any]]:
@@ -2326,6 +2326,43 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         )
         self._terminate_tracked_worker(ctrl_worker["pid"], ctrl_child_pid, timeout=5.0)
         self._terminate_tracked_worker(pid, child_pid, timeout=5.0)
+        self._assert_no_checkout_leakage()
+
+    def test_event_with_unicode_line_breaks_is_dispatched_once(self) -> None:
+        task_id, title = "T-UNICODE-BREAKS", "one\u2028two\u2029three\x85four"
+        self._seed_tasks(self._make_task(task_id, status="todo", title=title))
+        state = runtime_state.load_runtime_state(self.config)
+        self.assertTrue(
+            supervisor.dispatch_ready_tasks(self.config, state, provider_report=self.PROVIDER_REPORT)
+        )
+        [event] = [e for e in self.read_events() if e.get("task_id") == task_id]
+        # The characters are in the file as they are, not escaped.
+        self.assertIn(title, self.event_queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(runtime_state.load_event_queue(self.config), [event])
+
+        # Saved, compacted and read back, the queue still holds the same event.
+        runtime_state.save_runtime_state(self.config, state)
+        runtime_state.replace_event_queue(self.config, original_events=[event], retained_events=[event])
+        state = runtime_state.load_runtime_state(self.config)
+        self.assertEqual(state["queue"]["events"][event["event_id"]]["status"], "queued")
+
+        self.assertTrue(
+            worker_lifecycle.process_queue(self.config, state, provider_report=self.PROVIDER_REPORT)
+        )
+        [run] = state["workers"].values()
+        self._wait_for_worker_ready(run, timeout=30.0)
+        note = "Working before the first push"
+        self.run_ai_status("Codex", "note", task_id, note)
+        for _ in range(2):
+            self.run_dispatch_round(state)
+            runtime_state.save_runtime_state(self.config, state)
+            state = runtime_state.load_runtime_state(self.config)
+            self.assertEqual(runtime_state.load_event_queue(self.config), [event])
+            self.assertEqual(list(state["workers"]), [run["run_id"]])
+            self.assertEqual(state["queue"]["events"][event["event_id"]]["run_id"], run["run_id"])
+            self.assertTrue(supervisor.pid_is_alive(run["pid"]))
+            self.assertEqual(self.task_record(task_id)["next"], note)
+        self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
 
     def test_every_first_execution_fact_is_required_to_keep_unpublished_progress(self) -> None:
