@@ -1493,7 +1493,10 @@ def test_storage_unknown_statistics_never_become_measured_zero(missing, monkeypa
             }
 
         def query(self, sql, params=()):
-            return [{"column_name": name} for name in SITESCORE.required_columns]
+            return [
+                {"column_name": name}
+                for name in (*SITESCORE.required_columns, "exclusion_reason")
+            ]
 
     source = PostgresModelReadySource(Client())
     monkeypatch.setattr(source, "_run_bounded", lambda spec, call: call())
@@ -1503,15 +1506,16 @@ def test_storage_unknown_statistics_never_become_measured_zero(missing, monkeypa
             "train_count", "validation_count", "test_count", "tenant_count",
             "source_snapshot_count", "total_count", "ineligible_count",
             "unknown_eligibility_count", "eligible_unlabeled_count", "quality_measured_count",
+            "exclusion_reason_counts",
         ]))
     monkeypatch.setattr(source, "_query_inventory_stats", lambda *args, **kwargs: stats)
     inventory = source.inventory(SITESCORE)
     assert inventory.measurement_status == "PARTIAL"
     for name in (
         "train_row_count", "validation_row_count", "test_row_count", "tenant_count",
-        "source_snapshot_count", *UNMEASURED,
+        "source_snapshot_count", *UNMEASURED, "exclusion_reason_counts",
     ):
-        assert getattr(inventory, name) is None
+        assert inventory.to_dict()[name] is None
 
     # A measured zero from the very same parser must not be lost either.
     stats.update(dict.fromkeys([
@@ -1521,6 +1525,19 @@ def test_storage_unknown_statistics_never_become_measured_zero(missing, monkeypa
     inventory = source.inventory(SITESCORE)
     assert inventory.measurement_status == "COMPLETE"
     assert inventory.source_snapshot_count == 0
+    # Unread reasons neither look like "none" nor change what was measured.
+    assert inventory.to_dict()["exclusion_reason_counts"] is None
+    stats["exclusion_reason_counts"] = "{}"
+    counted = source.inventory(SITESCORE)
+    assert counted.to_dict()["exclusion_reason_counts"] == {}
+    assert replace(counted, exclusion_reason_counts=None) == inventory
+
+
+def test_exclusion_reasons_do_not_enter_the_receipt() -> None:
+    changes = {"total_row_count": 203, "ineligible_row_count": 3}
+    assert _receipt(200, **changes) == _receipt(
+        200, **changes, exclusion_reason_counts=(("LABEL_NOT_MATURE", 3),)
+    )
 
 
 def _write_in_child(target: Path, receipt: dict[str, Any], *, umask: int, setup: str = "") -> int:

@@ -1562,6 +1562,7 @@ def test_postgresql_inventory_keeps_installer_digest_and_count_state(
                 assert item["installer_sha256"] == digest
                 assert item["contract_version"] == version
                 assert {item[name] for name in _MEASURED_COUNTS} == {None}
+                assert item["exclusion_reason_counts"] is None
                 assert item["temporal_min"] is item["temporal_max"] is None
                 assert item["ready"] is False
                 with pytest.raises(ModelReadyDataError, match=reason):
