@@ -549,8 +549,10 @@ def test_model_ready_sql_is_real_causal_and_activates_supported_outcomes() -> No
         ("'7 days' preceding", "'7 days' preceding"),
     ]
     assert "rows between" not in forecast_view
+    # Both unnest calls unpack snapshot IDs the row already carries: mismatched, then all.
     assert re.findall(r"(?:from|join) (?!lateral)([\w.]+)", forecast_view) == [
-        "model_ready.forecast_store_days", "mature_daily", "causal_window", "unnest", "point_in_time",
+        "model_ready.forecast_store_days", "mature_daily",
+        "unnest", "causal_window", "unnest", "point_in_time",
     ]
     assert "daily_net_revenue" in lowered
     assert "feature_snapshot_time" in lowered

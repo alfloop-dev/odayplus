@@ -441,6 +441,8 @@ One absent digest makes its run unknown even when the other two differ.
 
 **What does not count as evidence**: `SUCCEEDED`, `reconciled`, `valid_loaded = processed_count`, how often a snapshot was read, and `data_quality_score`. A quarantined record makes the canonical digest differ from the raw one, so its run disagrees. An unfinished page or an empty batch can agree with its own digests; the row still stays ineligible through `source_run_complete`, `source_scope_settled` and the 28-day history rule. Days without rows are not in the denominator; `INSUFFICIENT_28_DAY_HISTORY` reports them.
 
+**Versions**: a loader and a view of different versions refuse each other (`MODEL_READY_CONTRACT_VERSION_MISMATCH`). To reinstall SQL from before v4, first drop `model_ready.forecast_training_view` and `model_ready.forecast_store_days`: PostgreSQL cannot replace a view by one with fewer columns, and v4 adds two to `forecast_store_days`. An attempt without the drop rolls back and leaves v4 in place.
+
 #### `model_ready.listing_property_valuation_view`
 - **Grain**: Official sale transaction outcome (`source_id:authority_partition:source_record_id:source_variant_id`)
 - **Consumer**: DealRoom Real Estate Research Models
