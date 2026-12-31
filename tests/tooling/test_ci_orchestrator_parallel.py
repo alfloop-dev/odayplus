@@ -39,6 +39,13 @@ ORCHESTRATOR_CHECK = "orchestrator"
 ORCHESTRATOR_SHARD_JOB = "orchestrator-shard"
 ORCHESTRATOR_TEST_STEP = "Test orchestrator and infrastructure code"
 SHARD_VERIFY_STEP = "Verify every orchestrator shard succeeded"
+# The only condition the shards may carry: a dev push that proved a merge_group
+# run already passed all of them. The output is empty on every other run.
+SHARD_IF = "${{ needs.change-scope.outputs.reuse_run == '' }}"
+REUSED_RUN = (
+    "${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.change-scope.result == 'success' "
+    "&& needs.change-scope.outputs.reuse_run || '' }}"
+)
 GOVERNANCE_SHARD_CONDITION = "matrix.shard == 'rest'"
 SANDBOX_STEP = "Install sandbox dependency"
 # The one shard that drives a real browser, and the one step it alone runs.
@@ -148,7 +155,7 @@ def test_orchestrator_tests_run_in_at_least_three_bounded_shards(ci_workflow: di
     assert isinstance(timeout, int) and 0 < timeout <= MAX_SHARD_TIMEOUT_MINUTES
     # Every shard reports its own result rather than being cancelled by a sibling.
     assert job["strategy"].get("fail-fast") is False
-    assert job.get("if") is None, "a shard condition could skip tooling tests"
+    assert job.get("if") == SHARD_IF, "another shard condition could skip tooling tests"
     assert job.get("continue-on-error", False) is False
 
 
@@ -156,7 +163,7 @@ def test_every_shard_keeps_the_former_runner_contract(ci_workflow: dict[str, Any
     jobs = ci_workflow["jobs"]
     job = jobs[ORCHESTRATOR_SHARD_JOB]
     assert job.get("runs-on") == "ubuntu-24.04"
-    assert job.get("needs") == "freeze-policy"
+    assert job.get("needs") == ["freeze-policy", "change-scope"]
     assert job["env"]["ODP_FROZEN_REVIEW_PATH"] == "${{ needs.freeze-policy.outputs.path }}"
     shards = set(orchestrator_shard_argvs(jobs))
     # Steps without a condition run in every shard: the protected checkout, the
@@ -417,21 +424,23 @@ def test_orchestrator_check_always_reports_the_shards(ci_workflow: dict[str, Any
     check = jobs[ORCHESTRATOR_CHECK]
     # A skipped required job counts as passing, so this job may never be skipped.
     assert check.get("if") == "always()"
-    assert check.get("needs") == ["freeze-policy", ORCHESTRATOR_SHARD_JOB]
+    assert check.get("needs") == ["freeze-policy", "change-scope", ORCHESTRATOR_SHARD_JOB]
     assert check.get("continue-on-error", False) is False
     assert "strategy" not in check, "the required check must be one job with one name"
     timeout = check.get("timeout-minutes")
     assert isinstance(timeout, int) and 0 < timeout <= MAX_SHARD_TIMEOUT_MINUTES
     verify = _named_step(check, SHARD_VERIFY_STEP)
-    assert verify.get("env") == {"SHARD_RESULT": f"${{{{ needs.{ORCHESTRATOR_SHARD_JOB}.result }}}}"}
+    assert verify.get("env") == {
+        "SHARD_RESULT": f"${{{{ needs.{ORCHESTRATOR_SHARD_JOB}.result }}}}", "REUSED_RUN": REUSED_RUN,
+    }
     assert set(verify) == {"name", "env", "run"}, "the verification may not be skipped or softened"
     assert check["steps"][-1] is verify, "nothing may run after the verdict"
     # No step of the check job runs tests; the shards are the only test owner.
     assert not any("pytest" in str(step.get("run", "")) for step in check["steps"])
 
 
-def _run_verify(script: str, result: str | None) -> subprocess.CompletedProcess[str]:
-    env = {key: value for key, value in os.environ.items() if key != "SHARD_RESULT"}
+def _run_verify(script: str, result: str | None, reused: str = "") -> subprocess.CompletedProcess[str]:
+    env = {key: value for key, value in os.environ.items() if key != "SHARD_RESULT"} | {"REUSED_RUN": reused}
     if result is not None:
         env["SHARD_RESULT"] = result
     # GitHub runs a `run:` block with `bash -e {0}`.
@@ -456,6 +465,16 @@ def test_orchestrator_check_fails_unless_every_shard_succeeded(
     assert (completed.returncode == 0) is passes, completed.stdout + completed.stderr
     if not passes:
         assert "::error::" in completed.stdout
+
+
+@pytest.mark.parametrize("shard_result", ["skipped", "success", "failure", "cancelled", "", None])
+def test_reused_run_only_replaces_shards_that_were_all_skipped(
+    ci_workflow: dict[str, Any], shard_result: str | None,
+) -> None:
+    script = _named_step(ci_workflow["jobs"][ORCHESTRATOR_CHECK], SHARD_VERIFY_STEP)["run"]
+    completed = _run_verify(script, shard_result, reused="52049559613/1")
+    assert (completed.returncode == 0) is (shard_result == "skipped"), completed.stdout + completed.stderr
+    assert "merge_group run 52049559613/1" in completed.stdout
 
 
 def test_required_check_and_release_gate_keep_their_names(ci_workflow: dict[str, Any]) -> None:
@@ -486,7 +505,7 @@ def test_orchestrator_check_rejects_each_weakening(ci_workflow: dict[str, Any], 
     elif damage == "verdict softened":
         verify["continue-on-error"] = True
     elif damage == "verdict tolerates skip":
-        verify["run"] = verify["run"].replace('!= success ]', '!= success ] && [ "$SHARD_RESULT" != skipped ]')
+        verify["run"] = verify["run"].replace('!= "$expected" ]', '!= "$expected" ] && [ "$SHARD_RESULT" != skipped ]')
         assert _run_verify(verify["run"], "skipped").returncode == 0
         with pytest.raises(AssertionError):
             test_orchestrator_check_fails_unless_every_shard_succeeded(workflow, "skipped", False)

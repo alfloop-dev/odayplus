@@ -775,8 +775,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "select-queue-ci":
             try:
                 print(select_queue_ci(dict(os.environ)))
-            except Refused as exc:
-                print(f"Merge queue CI not reused: {exc}")
+            except (Refused, OSError, subprocess.TimeoutExpired) as exc:
+                reason = exc if isinstance(exc, Refused) else type(exc).__name__
+                print(f"Merge queue CI not reused: {reason}")
                 return 1
             return 0
         if args.action == "scheduler-baseline":

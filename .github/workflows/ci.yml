@@ -203,7 +203,7 @@ jobs:
       # `reuse_run` empty and every job below runs as usual.
       - name: Look for a complete merge group run of this commit
         id: reuse
-        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && github.run_attempt == 1
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && github.run_attempt == '1'
         env:
           GH_TOKEN: ${{ github.token }}
           CI_SCOPE: ${{ steps.classify.outputs.scope }}
