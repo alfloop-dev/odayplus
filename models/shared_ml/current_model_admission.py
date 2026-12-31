@@ -20,6 +20,7 @@ from models.shared_ml.production_runtime import (
     ProductionModelLineageError,
     ProductionModelRegistryError,
     _normalize_sha256,
+    require_production_receipt_release,
 )
 from models.shared_ml.registry import ModelAlias, ModelStage
 
@@ -89,6 +90,7 @@ class CurrentModelAdmissionPort:
         expected_feature_schema_version: str,
     ) -> dict[str, Any]:
         self._authority()
+        require_production_receipt_release(service)
         model_names = getattr(self.runtime, "model_names", None)
         if not isinstance(model_names, Mapping):
             raise ProductionModelRegistryError(
