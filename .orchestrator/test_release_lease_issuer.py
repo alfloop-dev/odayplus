@@ -269,6 +269,83 @@ def test_a_dependency_completed_before_archival_still_resolves(tmp_path: Path) -
     assert dependency_errors(status, TASK_ID, archive_dir=archive) == []
 
 
+def test_superseded_and_invalidated_dependencies_follow_canonical_archive_rules(tmp_path: Path) -> None:
+    import hashlib
+
+    from task_archive import archive_correction_path
+
+    board_sup = build_status(depends_on=["SUP-BOARD"])
+    board_sup["tasks"].append({"id": "SUP-BOARD", "status": "done", "terminal_outcome": "superseded"})
+    uncertain: list[str] = []
+    errors = dependency_errors(board_sup, TASK_ID, uncertain_errors=uncertain)
+    assert any("is 'superseded', expected 'done'" in e for e in errors)
+    assert uncertain == []
+
+    archive = tmp_path / "tasks"
+    corr_dir = tmp_path / "corrections"
+    archive.mkdir()
+    corr_dir.mkdir()
+
+    sup_path = archive / archive_task_path("SUP-ARCH").name
+    sup_path.write_text(
+        json.dumps({
+            "version": 1,
+            "task_id": "SUP-ARCH",
+            "terminal_status": "done",
+            "terminal_outcome": "superseded",
+            "task": {"id": "SUP-ARCH", "status": "done", "terminal_outcome": "superseded"},
+        }),
+        encoding="utf-8",
+    )
+    uncertain = []
+    errors = dependency_errors(build_status(depends_on=["SUP-ARCH"]), TASK_ID, archive_dir=archive, uncertain_errors=uncertain)
+    assert any("is 'superseded', expected 'done'" in e for e in errors)
+    assert uncertain == []
+
+    inv_path = write_archive_snapshot(archive, "INV-ARCH", "done")
+    inv_bytes = inv_path.read_bytes()
+    (corr_dir / archive_correction_path("INV-ARCH").name).write_text(
+        json.dumps({
+            "schema_version": 1,
+            "type": "archive_recovery_invalidation",
+            "task_id": "INV-ARCH",
+            "actor": "test-actor",
+            "coordination_task_id": "COORD-001",
+            "reason": "invalidated in test",
+            "evidence_ref": "test-ref",
+            "invalidated_at": "2026-09-04T12:00:00Z",
+            "snapshot_sha256": hashlib.sha256(inv_bytes).hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    uncertain = []
+    errors = dependency_errors(build_status(depends_on=["INV-ARCH"]), TASK_ID, archive_dir=archive, uncertain_errors=uncertain)
+    assert any("is 'blocked', expected 'done'" in e for e in errors)
+    assert uncertain == []
+
+    corrupt_path = write_archive_snapshot(archive, "CORR-ARCH", "done")
+    corrupt_path.read_bytes()
+    (corr_dir / archive_correction_path("CORR-ARCH").name).write_text("{bad-json", encoding="utf-8")
+    uncertain = []
+    errors = dependency_errors(build_status(depends_on=["CORR-ARCH"]), TASK_ID, archive_dir=archive, uncertain_errors=uncertain)
+    assert errors and uncertain
+
+
+@pytest.mark.parametrize("bad_release", ["bad-str", ["list"], 123, True])
+def test_issuance_errors_handles_non_object_registry_release(bad_release: object) -> None:
+    from release_lease import issuance_errors
+
+    errors = issuance_errors(
+        status=build_status(),
+        registry={"schema_version": "2.0.0", "release": bad_release},
+        manifest=None,
+        manifest_errors=["manifest unavailable"],
+        task_id=TASK_ID,
+        target_environment="dev",
+    )
+    assert isinstance(errors, list) and errors
+
+
 def test_an_archived_dependency_that_never_finished_still_blocks(tmp_path: Path) -> None:
     archive = tmp_path / "tasks"
     archive.mkdir()

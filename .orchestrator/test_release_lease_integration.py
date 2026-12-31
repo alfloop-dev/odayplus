@@ -3167,9 +3167,9 @@ def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
     assert "rel-test-only-wrong-manifest" not in json.dumps(record) + harness["activity_path"].read_text()
     assert harness["store"].get(old_lease["lease_id"]) == other
     assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
-    # This approval's undispatched lease is revoked only for a confirmed active
-    # conflict or its own failure. Uncertain history refuses but revokes nothing.
-    revoke_current = not changed_original and (_MULTIPLE in expected or _CONFLICT in expected)
+    # Only lifecycle states reach here; unknown ones were refused above.
+    # Unknown historical evidence vetoes revocation even beside a confirmed failure.
+    revoke_current = condition in {"active", "active_and_duplicate"}
     assert harness["store"].get(current["lease_id"])["state"] == ("revoked" if revoke_current else "issued")
     expected_records = (
         4 if condition == "active_and_duplicate"
@@ -3954,13 +3954,14 @@ def test_default_entry_issued_record_with_transition_data_is_inconsistent(
     (("finished", "finished"), 1, None, False),
     (("finished",), 0, [_NO_ACTIVE_LEASE], False),
     (("active",), 0, [_REQUEST_MISMATCH, _OTHER_ACTIVE], False),
+    (("active",), 1, [_MULTIPLE, _OTHER_ACTIVE], True),
     (("active", "active"), 0, [_MULTIPLE, _OTHER_ACTIVE], False),
     (("active", "damaged"), 0, [_REQUEST_MISMATCH, _OTHER_ACTIVE, _HISTORICAL_BAD_SIGNATURE], False),
     (("damaged", "damaged"), 0, [_NO_ACTIVE_LEASE, _HISTORICAL_BAD_SIGNATURE], False),
     (("damaged",), 1, [_HISTORICAL_BAD_SIGNATURE], False),
     (("damaged", "damaged"), 1, [_HISTORICAL_BAD_SIGNATURE], False),
-    (("active", "damaged"), 1, [_MULTIPLE, _OTHER_ACTIVE, _HISTORICAL_BAD_SIGNATURE], True),
-    (("damaged",), 2, [_CONFLICT, _MULTIPLE, _HISTORICAL_BAD_SIGNATURE], True),
+    (("active", "damaged"), 1, [_MULTIPLE, _OTHER_ACTIVE, _HISTORICAL_BAD_SIGNATURE], False),
+    (("damaged",), 2, [_CONFLICT, _MULTIPLE, _HISTORICAL_BAD_SIGNATURE], False),
 ])
 def test_default_entry_recovery_counts_only_confirmed_leases(
     harness: dict, default_entry: dict, others: tuple[str, ...], own: int,
@@ -4074,7 +4075,7 @@ def test_default_entry_confirmed_duplicates_are_revoked_and_only_those(
         expected=[
             _CONFLICT, *([] if damaged_at is None else [_BAD_SIGNATURE]), *([_MULTIPLE] if recovery else []),
         ],
-        revoked={lease_id for lease_id, kind in zip(ids, kinds, strict=True) if kind == "valid"},
+        revoked=set(ids) if damaged_at is None else set(),
     )
 
 
@@ -4903,7 +4904,7 @@ def test_default_entry_active_count_keeps_confirmed_and_unknown_apart(
     errors = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["errors"]
     assert sorted(errors) == sorted([*([_MULTIPLE] if own else []), *record_errors])
     after = _store_snapshot(harness)
-    assert {k for k in durable if durable[k] != after[k]} == ({own["lease_id"]} if own else set())
+    assert {k for k in durable if durable[k] != after[k]} == ({own["lease_id"]} if (own and second == "active") else set())
     assert not default_entry["run"]()
     assert _store_snapshot(harness) == after and default_entry["calls"] == []
 
@@ -5817,12 +5818,12 @@ def test_v63_final_durable_read_reloads_release_inputs(
     if path == "recovery":
         _lease_for(harness, request, NOW)
         _interrupt_issuance(harness, request, NOW)
-    original = store.get
+    original_commit = harness["commit"]
     fired = []
 
-    def get(lease_id):
-        row = original(lease_id)
-        if not fired and _read_status(harness)["tasks"][1].get(bridge.ISSUANCE_FIELD, {}).get("state") == "issued":
+    def commit_after_issued(config, cand):
+        ok = original_commit(config, cand)
+        if ok and not fired and cand["tasks"][1].get(bridge.ISSUANCE_FIELD, {}).get("state") == "issued":
             fired.append(True)
             if change == "manifest":
                 filename, data = "RELEASE_MANIFEST.json", dict(harness["manifest"], release_id="changed-after-read")
@@ -5834,10 +5835,9 @@ def test_v63_final_durable_read_reloads_release_inputs(
                     data["candidate_rebind"]["build_run"]["run_id"] = int(RUN_ID) + 1
                 filename = "RELEASE_GATE_REGISTRY.json"
             (harness["root"] / "docs/evidence/gates" / filename).write_text(json.dumps(data))
-        return row
+        return ok
 
-    monkeypatch.setattr(store, "get", get)
-    assert default_entry["run"]()
+    assert default_entry["run"](commit=commit_after_issued)
     assert fired and "dispatch" not in default_entry["calls"]
     assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "blocked"
     assert not default_entry["run"]()
