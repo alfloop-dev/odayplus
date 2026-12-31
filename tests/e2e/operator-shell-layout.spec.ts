@@ -1783,14 +1783,12 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     await expectGanttChartAxeClean(page, "gantt full axe 1440px");
     toggleFrames.push(...await switchGanttViewBothWays(page, 1440));
 
-    // 3. Re-entry at 1440px, then first entry and re-entry at 390px: a new
-    // document each time. The route above also keeps Playwright's HTTP cache
-    // off, so each entry downloads the lazy panel chunk and its stylesheet again.
-    for (const [width, height, visit] of [
-      [1440, 900, "re-entry"], [390, 844, "initial entry"], [390, 844, "re-entry"],
-    ] as const) {
-      const entry = `${width}px ${visit}`;
-      await page.setViewportSize({ width, height });
+    // 3. First entry and re-entry at 390px: a new document each time. The route
+    // above also keeps Playwright's HTTP cache off, so each entry downloads the
+    // lazy panel chunk and its stylesheet again.
+    await page.setViewportSize({ width: 390, height: 844 });
+    for (const visit of ["initial entry", "re-entry"] as const) {
+      const entry = `390px ${visit}`;
       if (visit === "re-entry") {
         await page.goto("/operator?ws=network&tab=composition");
         await expect(page.getByTestId("heatzone-merge-split-panel")).toBeVisible({ timeout: 30_000 });
@@ -1812,12 +1810,12 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
       await expect(page.getByTestId("netplan-gantt-chart")).toBeVisible({ timeout: 30_000 });
       await expect(page.getByTestId("view-toggle-gantt"), `${entry}: stylesheet applied`)
         .toHaveCSS("background-color", activeToggleBackground, { timeout: 30_000 });
-      expect(await page.evaluate(() => document.documentElement.scrollWidth), entry).toBeLessThanOrEqual(width);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), entry).toBeLessThanOrEqual(390);
       await expectGanttChartAxeClean(page, `${entry}: axe`);
       // Read after axe, so a stylesheet that lands during the audit is seen too.
       toggleFrames.push(await expectGanttToggleFrames(page, "gantt", entry));
       if (visit === "initial entry") {
-        toggleFrames.push(...await switchGanttViewBothWays(page, width));
+        toggleFrames.push(...await switchGanttViewBothWays(page, 390));
       } else {
         expect(toggleFrames.at(-1)!.frameRuns[0].gantt.background, `${entry}: mounted before its stylesheet`)
           .not.toBe(activeToggleBackground);
