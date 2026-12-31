@@ -20,20 +20,21 @@ import sqlite3
 import sys
 import uuid
 from collections.abc import Iterator, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 from mlflow.tracking import MlflowClient
 
 from apps.api.oday_api.main import create_app
+from apps.data_platform import source as data_platform_source
 from apps.data_platform.config import DataPlaneConfig
 from apps.data_platform.contracts import (
     BackfillWindow,
@@ -65,6 +66,7 @@ from apps.data_platform.store_opening import (
 )
 from models.shared_ml.registry import ModelStage
 from modules.external_data.connectors.store_opening import StoreOpeningAuthorityConnector
+from modules.heatzone.domain import scoring as heatzone_scoring
 from modules.learninghub import (
     InMemoryLearningHubRepository,
     LearningHubService,
@@ -2125,6 +2127,119 @@ def test_geographic_lineage_types_are_refused_by_real_callers_without_traces(
     assert persisted() == dict.fromkeys(admitted, 1)
 
 
+@contextmanager
+def _readback_clock_at(moment: datetime) -> Iterator[None]:
+    """Hold every clock that can change a simulated readback result at one moment.
+
+    ``MongoSource`` stamps ``observed_at`` with it, and HeatZone scoring compares the
+    cutoff with it to decide on ``future_feature_snapshot_time``, which is part of the
+    reconciliation hash. Everything else in the readback runs unmodified.
+    """
+
+    class _HeldClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment.astimezone(tz)
+
+    with (
+        patch.object(data_platform_source, "datetime", _HeldClock),
+        patch.object(heatzone_scoring, "datetime", _HeldClock),
+    ):
+        yield
+
+
+def _next_utc_midnight(moment: datetime) -> str:
+    return (moment.date() + timedelta(days=1)).isoformat()
+
+
+_UTC_MIDNIGHT = datetime(2026, 12, 21, tzinfo=UTC)
+_CLOCK_TICK = timedelta(microseconds=1)
+
+
+def _small_simulated_batch(tmp_path: Path, as_of: str):
+    """One store with enough history for the 90-day HeatZone window; returns a readback call."""
+    from tests.site_economics_fixtures import synthetic_g2_format
+
+    readback = _load_readback_module()
+    synthetic, seeder, digests = readback._load_generator(tmp_path / "gen")
+    spec = readback.forecast_simulated_spec(
+        as_of=as_of, store_count=1, order_history_days=100, seed=20261111
+    )
+    documents = seeder.bson_documents(
+        synthetic.SyntheticDataset(synthetic.SyntheticConfig(**spec.to_synthetic_config_kwargs()))
+    )
+    events = readback.default_simulated_scenario_events(
+        spec,
+        [readback._native_source_id(SourceKind.PLACE, doc) for doc in documents[SourceKind.PLACE]],
+    )
+
+    def reconcile() -> dict:
+        manifest, proof = readback._build_simulated_manifest_receipt_with_proof(
+            spec,
+            documents,
+            generator_digests=digests,
+            scenario_events=events,
+            filter_future=True,
+            replay=True,
+        )
+        return readback.build_cross_module_simulated_reconciliation(
+            spec=spec,
+            manifest=manifest,
+            format_spec=synthetic_g2_format(),
+            canonical_batch_proof=proof,
+        )
+
+    return reconcile
+
+
+@pytest.mark.parametrize(
+    ("started_at", "wall_clock_at_rerun"),
+    [
+        (_UTC_MIDNIGHT - 2 * _CLOCK_TICK, _UTC_MIDNIGHT - _CLOCK_TICK),
+        (_UTC_MIDNIGHT - _CLOCK_TICK, _UTC_MIDNIGHT + _CLOCK_TICK),
+        (_UTC_MIDNIGHT, _UTC_MIDNIGHT + _CLOCK_TICK),
+    ],
+    ids=["before-midnight", "crossing-midnight", "after-midnight"],
+)
+def test_simulated_readback_with_held_clock_is_scored_on_either_side_of_utc_midnight(
+    tmp_path: Path, started_at: datetime, wall_clock_at_rerun: datetime
+) -> None:
+    reconcile = _small_simulated_batch(tmp_path, _next_utc_midnight(started_at))
+    # The outer clock is the wall clock moving on between the runs; the inner one is what the
+    # readback must use, so leaving either module on the wall clock fails the crossing case.
+    with _readback_clock_at(started_at), _readback_clock_at(started_at):
+        first = reconcile()
+    with _readback_clock_at(wall_clock_at_rerun), _readback_clock_at(started_at):
+        second = reconcile()
+
+    assert first["heatzone"]["status"] == "scored"
+    assert first["heatzone"]["exclusion_reasons"] == []
+    assert first["heatzone"]["prior_90d_transaction_days"] == 90
+    assert first["heatzone"] == second["heatzone"]
+    assert first["reconciliation_sha256"] == second["reconciliation_sha256"]
+
+
+@pytest.mark.parametrize(
+    "observed_at",
+    [_UTC_MIDNIGHT, _UTC_MIDNIGHT + _CLOCK_TICK],
+    ids=["at-cutoff", "after-cutoff"],
+)
+def test_simulated_readback_observed_at_or_after_cutoff_stays_unmeasured(
+    tmp_path: Path, observed_at: datetime
+) -> None:
+    reconcile = _small_simulated_batch(tmp_path, _UTC_MIDNIGHT.date().isoformat())
+    with _readback_clock_at(observed_at):
+        heatzone = reconcile()["heatzone"]
+    assert data_platform_source.datetime is datetime
+    assert heatzone_scoring.datetime is datetime
+
+    assert heatzone["status"] == "unknown_unmeasured"
+    assert heatzone["prior_revenue_measured"] is False
+    assert heatzone["score"] is None
+    assert heatzone["window_90d_covered_days"] == 90
+    assert heatzone["exclusion_reasons"] == ["SOURCE_AVAILABLE_AFTER_CUTOFF"]
+
+
 def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denominators(
     tmp_path: Path,
 ) -> None:
@@ -2455,9 +2570,13 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
         rec_1["run_artifacts"]["opsboard_document_digest"]
     )
 
-    # Timely-observed batch (as_of = tomorrow 00:00Z, real unmodified MongoSource observation < cutoff):
-    # all 90d transactions and geography valid_from are available strictly before cutoff -> scored.
-    timely_as_of = (datetime.now(UTC).date() + timedelta(days=1)).isoformat()
+    # Timely-observed batch (as_of = next 00:00Z after the held clock, so the real MongoSource observes
+    # before the cutoff whatever time this test runs): all 90d transactions and geography valid_from
+    # are available strictly before cutoff -> scored. The two runs observe one second apart, so they
+    # carry different availability receipts and must still reconcile to the same hash.
+    timely_observed_at = _UTC_MIDNIGHT - timedelta(hours=12)
+    timely_rerun_observed_at = timely_observed_at + timedelta(seconds=1)
+    timely_as_of = _next_utc_midnight(timely_observed_at)
     timely_spec = readback.forecast_simulated_spec(
         as_of=timely_as_of,
         store_count=3,
@@ -2473,34 +2592,37 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
         for doc in timely_documents.get(SourceKind.PLACE, [])
     ]
     timely_events = readback.default_simulated_scenario_events(timely_spec, timely_place_ids)
-    timely_manifest_1, timely_proof_1 = readback._build_simulated_manifest_receipt_with_proof(
-        timely_spec,
-        timely_documents,
-        generator_digests=digests,
-        scenario_events=timely_events,
-        filter_future=True,
-        replay=True,
-    )
-    timely_manifest_2, timely_proof_2 = readback._build_simulated_manifest_receipt_with_proof(
-        timely_spec,
-        timely_documents,
-        generator_digests=digests,
-        scenario_events=timely_events,
-        filter_future=True,
-        replay=True,
-    )
-    timely_rec_1 = readback.build_cross_module_simulated_reconciliation(
-        spec=timely_spec,
-        manifest=timely_manifest_1,
-        format_spec=format_spec,
-        canonical_batch_proof=timely_proof_1,
-    )
-    timely_rec_2 = readback.build_cross_module_simulated_reconciliation(
-        spec=timely_spec,
-        manifest=timely_manifest_2,
-        format_spec=format_spec,
-        canonical_batch_proof=timely_proof_2,
-    )
+    with _readback_clock_at(timely_observed_at):
+        timely_manifest_1, timely_proof_1 = readback._build_simulated_manifest_receipt_with_proof(
+            timely_spec,
+            timely_documents,
+            generator_digests=digests,
+            scenario_events=timely_events,
+            filter_future=True,
+            replay=True,
+        )
+        timely_rec_1 = readback.build_cross_module_simulated_reconciliation(
+            spec=timely_spec,
+            manifest=timely_manifest_1,
+            format_spec=format_spec,
+            canonical_batch_proof=timely_proof_1,
+        )
+    with _readback_clock_at(timely_rerun_observed_at):
+        timely_manifest_2, timely_proof_2 = readback._build_simulated_manifest_receipt_with_proof(
+            timely_spec,
+            timely_documents,
+            generator_digests=digests,
+            scenario_events=timely_events,
+            filter_future=True,
+            replay=True,
+        )
+        timely_rec_2 = readback.build_cross_module_simulated_reconciliation(
+            spec=timely_spec,
+            manifest=timely_manifest_2,
+            format_spec=format_spec,
+            canonical_batch_proof=timely_proof_2,
+        )
+    assert timely_proof_1.daily_ledger_sha256 != timely_proof_2.daily_ledger_sha256
     assert timely_rec_1["reconciliation_sha256"] == timely_rec_2["reconciliation_sha256"]
     assert timely_rec_1["heatzone"]["status"] == "scored"
     assert timely_rec_1["heatzone"]["prior_revenue_measured"] is True
@@ -2603,9 +2725,7 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
             manifest=timely_manifest_1,
             format_spec=format_spec,
             canonical_batch_proof=timely_proof_1,
-            canonical_daily_ledger_sha256=timely_proof_2.daily_ledger_sha256
-            if timely_proof_2.daily_ledger_sha256 != timely_proof_1.daily_ledger_sha256
-            else "0" * 64,
+            canonical_daily_ledger_sha256=timely_proof_2.daily_ledger_sha256,
         )
 
     # Missing geography valid_from also keeps HeatZone unknown_unmeasured.
