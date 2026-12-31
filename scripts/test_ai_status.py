@@ -11119,51 +11119,64 @@ class TaskEventPersistenceTests(unittest.TestCase):
             with self.subTest(one=one, other=other):
                 self.assertEqual((at(one).same_instant(at(other)), at(one).may_be_same_instant(at(other))), (same, same))
 
-    def test_legacy_native_blocker_is_decided_beside_activity_at_the_ends_of_the_calendar(self) -> None:
-        """A row that is certainly another time, card or kind is passed over; one that could be the source refuses."""
-        initial, legacy_id, lines = self.seed_ambiguity_table()
-        *earlier, line = lines
-        source, blocker = json.loads(line), initial["blockers"][-1]
+    def decide_beside(self, seeded: tuple[dict[str, Any], str, list[str]], blockers: list[dict[str, Any]],
+                      beside: list[dict[str, Any]], refusal: str | None) -> None:
+        """The exact decision with `beside` logged before the source: only the named wait settles, or no byte changes."""
+        initial, legacy_id, (*earlier, line) = seeded
+        ai_status.save_state({**copy.deepcopy(initial), "blockers": copy.deepcopy(blockers)})
+        ai_status.LOG_FILE.write_text(
+            "".join([*earlier, *(json.dumps(row) + "\n" for row in beside), line]), encoding="utf-8")
         files = (ai_status.STATUS_FILE, ai_status.LOG_FILE)
+        before = [path.read_bytes() for path in files]
+        decide = ("Orchestrator", "note", self.TASK_ID, "Which?", f"--legacy-event-id={legacy_id}")
+        if refusal:
+            with self.assertRaisesRegex(SystemExit, refusal):
+                self.run_command(*decide)
+            self.assertEqual([path.read_bytes() for path in files], before)
+            return
+        state = self.run_command(*decide)
+        self.assertEqual([row["status"] for row in state["blockers"]], [*["open"] * (len(blockers) - 1), "resolved"])
+        self.assertTrue(ai_status.LOG_FILE.read_bytes().startswith(before[1]))
+
+    def assigned_at(self, value: str) -> dict[str, Any]:
+        return {"ts": value, "agent": "Orchestrator", "type": "assign", "task_id": self.TASK_ID,
+                "message": f"Assigned {self.TASK_ID} to Pi with reviewer Codex"}
+
+    def test_legacy_native_blocker_passes_over_unrelated_activity_at_the_ends_of_the_calendar(self) -> None:
+        """What is certainly another time, card, kind, author or text says nothing about the wait."""
+        seeded = self.seed_ambiguity_table()
+        source, blocker = json.loads(seeded[2][-1]), seeded[0]["blockers"][-1]
         elsewhere = ({"task_id": self.OTHER_ID}, {"type": "note"}, {"agent": "Codex"}, {"message": "Another text"})
-        # (label, blocker rows, log rows beside the source, refusal or None)
-        table: list[tuple[str, list[dict[str, Any]], list[dict[str, Any]], str | None]] = []
-        for value in (*self.EDGE_TIMES, *self.UNREADABLE_TIMES):
-            readable = value in self.EDGE_TIMES
-            table += [
-                (f"{value}, otherwise the source", [blocker], [{**source, "ts": value}],
-                 None if readable else "original unversioned activity record"),
-                (f"{value}, something else", [blocker], [{**source, "ts": value, **other} for other in elsewhere], None),
-                (f"{value}, another wait on the card", [{**blocker, "created_at": value}, blocker], [],
-                 None if readable else "could come from the same original activity record"),
-                (f"{value}, assigned", [blocker], [
-                    {"ts": value, "agent": "Orchestrator", "type": "assign", "task_id": self.TASK_ID,
-                     "message": f"Assigned {self.TASK_ID} to Pi with reviewer Codex"}],
-                 None if value.startswith("0001") else "roles changed after"),
-            ]
-        for label, blockers, beside, refusal in table:
+        for label, blockers, beside in (
+            ("another time", [blocker], [{**source, "ts": value} for value in self.EDGE_TIMES]),
+            ("something else", [blocker], [{**source, "ts": value, **other} for other in elsewhere
+                                           for value in (*self.EDGE_TIMES, *self.UNREADABLE_TIMES)]),
+            ("other waits on the card", [*({**blocker, "created_at": value} for value in self.EDGE_TIMES), blocker], []),
+            ("assigned long before", [blocker], [self.assigned_at(value) for value in self.EDGE_TIMES if value < "1"]),
+        ):
             with self.subTest(case=label):
-                ai_status.save_state({**copy.deepcopy(initial), "blockers": copy.deepcopy(blockers)})
-                ai_status.LOG_FILE.write_text(
-                    "".join([*earlier, *(json.dumps(row) + "\n" for row in beside), line]), encoding="utf-8")
-                before = [path.read_bytes() for path in files]
-                decide = ("Orchestrator", "note", self.TASK_ID, "Which?", f"--legacy-event-id={legacy_id}")
-                if refusal:
-                    with self.assertRaisesRegex(SystemExit, refusal):
-                        self.run_command(*decide)
-                    self.assertEqual([path.read_bytes() for path in files], before)
-                    continue
-                state = self.run_command(*decide)
-                self.assertEqual([row["status"] for row in state["blockers"]], [*["open"] * (len(blockers) - 1), "resolved"])
-                self.assertTrue(ai_status.LOG_FILE.read_bytes().startswith(before[1]))
-        # The wait itself is filed there: the source is found or not, and the order to the assignment decides.
-        for value, refusal in [(value, "valid creation time|roles changed after") for value in (
-                *self.EDGE_TIMES, *self.UNREADABLE_TIMES)]:
+                self.decide_beside(seeded, blockers, beside, None)
+
+    def test_legacy_native_blocker_refuses_activity_whose_time_leaves_it_open(self) -> None:
+        seeded = self.seed_ambiguity_table()
+        source, blocker = json.loads(seeded[2][-1]), seeded[0]["blockers"][-1]
+        for value in self.UNREADABLE_TIMES:
+            with self.subTest(second_source=value):
+                self.decide_beside(seeded, [blocker], [{**source, "ts": value}], "original unversioned activity record")
+            with self.subTest(second_wait=value):
+                self.decide_beside(seeded, [{**blocker, "created_at": value}, blocker], [], "same original activity record")
+        for value in (*(value for value in self.EDGE_TIMES if value > "1"), *self.UNREADABLE_TIMES):
+            with self.subTest(assigned=value):
+                self.decide_beside(seeded, [blocker], [self.assigned_at(value)], "roles changed after")
+
+    def test_legacy_native_blocker_filed_at_the_ends_of_the_calendar_is_refused(self) -> None:
+        initial, _legacy_id, (*earlier, line) = self.seed_ambiguity_table()
+        for value in (*self.EDGE_TIMES, *self.UNREADABLE_TIMES):
             with self.subTest(filed=value):
-                wait = {**blocker, "created_at": value}
-                ai_status.save_state({**copy.deepcopy(initial), "blockers": [wait]})
-                ai_status.LOG_FILE.write_text("".join([*earlier, json.dumps({**source, "ts": value}) + "\n"]), encoding="utf-8")
-                self.assert_legacy_decision_refused(ai_status._legacy_native_blocker_ref(self.TASK_ID, wait)[1], refusal)
+                wait = {**initial["blockers"][-1], "created_at": value}
+                source = json.dumps({**json.loads(line), "ts": value}) + "\n"
+                decision = ai_status._legacy_native_blocker_ref(self.TASK_ID, wait)[1]
+                self.decide_beside((initial, decision, [*earlier, source]), [wait], [], "valid creation time|roles changed after")
 
     def test_exact_decision_refuses_a_card_id_that_is_not_unique_or_differs_only_by_blanks(self) -> None:
         """The board readers strip card ids, so whose record is decided would be open; both event forms refuse."""

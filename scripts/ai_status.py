@@ -2175,11 +2175,15 @@ def _kept_handoff_replaced_at(
         last > source_idx or settled is not None and not settled.strictly_before(filed)
     ):
         return None, f"the handoff to {target} can have been reused after the original blocker record"
-    if not closed and (
-        live_handoff_holder(task, canonical_agent_name(target))
-        or any(merge_group_route_recovery_hold({**task, "reviewer": reviewer}, state.get("handoffs"))
-               for reviewer in (task.get("reviewer"), target))
-    ):
+    try:
+        held = not closed and (
+            live_handoff_holder(task, canonical_agent_name(target))
+            or any(merge_group_route_recovery_hold({**task, "reviewer": reviewer}, state.get("handoffs"))
+                   for reviewer in (task.get("reviewer"), target))
+        )
+    except OverflowError:  # The end of a lease, or the time of a route, that `datetime` cannot turn into UTC.
+        held = True
+    if held:
         return None, f"the replaced handoff to {target} is still held by a live run, lease, approval or merge recovery"
     return moved, None
 
@@ -3224,7 +3228,10 @@ def format_display_timestamp(value: Any) -> str:
     parsed = parse_timestamp(value)
     if parsed is None:
         return "-" if value is None or value == "" else str(value)
-    return parsed.astimezone(DISPLAY_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        return parsed.astimezone(DISPLAY_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
+    except OverflowError:  # Next to the first or the last year. The board is saved by now, so show it as written.
+        return str(value)
 
 
 def localize_embedded_timestamps(text: Any) -> str:

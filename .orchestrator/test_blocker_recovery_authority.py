@@ -1717,12 +1717,13 @@ class KeptHandoff:
     def hold(self, kind="running"):
         worker = {"task_id": "AUTHORITY-001", "logical_agent_id": FORMER.lower(), "provider": FORMER.lower(), "status": kind}
         self.task.pop("helper_execution_lease", None)
-        if kind == "lease":
+        if kind in {"lease", "lease without a UTC end"}:
             self.task["helper_execution_lease"] = {
-                "claimed_by": FORMER, "original_owner": "Codex2", "generation": 1, "lease_expires_at": "2099-01-01T00:00:00Z"}
+                "claimed_by": FORMER, "original_owner": "Codex2", "generation": 1,
+                "lease_expires_at": "2099-01-01T00:00:00Z" if kind == "lease" else "9999-12-31T23:59:59-12:00"}
         ai_status.ORCHESTRATOR_STATE_FILE.write_text(
             "{unreadable" if kind == "unreadable"
-            else json.dumps({"workers": {} if kind in {None, "lease"} else {"r": {**worker, "pid": os.getpid()}}}))
+            else json.dumps({"workers": {} if kind is None or kind.startswith("lease") else {"r": {**worker, "pid": os.getpid()}}}))
         save(self.path, self.status)
 
     def replace(self, name=None, *, at="20:20:00"):
@@ -1799,7 +1800,7 @@ def test_a_handoff_kept_for_a_former_holder_is_dated_by_the_assign_that_kept_it(
 
 
 @pytest.mark.parametrize("role", ["owner", "reviewer"])
-@pytest.mark.parametrize("kind", ["running", "waiting_approval", "suspended_approval", "lease", "unreadable"])
+@pytest.mark.parametrize("kind", ["running", "waiting_approval", "suspended_approval", "lease", "lease without a UTC end", "unreadable"])
 def test_a_replaced_handoff_that_is_still_held_keeps_the_wait_until_the_hold_ends(board, role, kind):
     card = KeptHandoff(board, role)
     card.replace()
@@ -1829,6 +1830,10 @@ def test_a_replaced_handoff_that_a_merge_recovery_is_judged_by_keeps_the_wait(bo
     decision = card.file_wait()
     with mock.patch.object(dispatch_policy, "immutable_review_source_authors", return_value=(("Codex",), None)):
         card.refused(decision, "still held by .* merge recovery")
+        routed_at, card.task["merge_route"]["at"] = card.task["merge_route"]["at"], "0001-01-01T00:00:00+14:00"
+        save(card.path, card.status)
+        assert_refused_without_change(card.status, card.path, decision, "still held by .* merge recovery")
+        card.task["merge_route"]["at"] = routed_at
         del card.task["merge_route"]  # As the release of the route leaves it.
         save(card.path, card.status)
         assert_settles_and_dispatches_once(card.config, card.path, decision)
