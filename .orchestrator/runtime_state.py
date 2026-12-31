@@ -1589,7 +1589,9 @@ def runtime_state_transaction_lock(state_path: Path):
 
 def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_safe_mode: bool = False) -> None:
     path = config_path(config, "state_file")
-    publish_clock = state.pop(PUBLISH_HEARTBEAT_CLOCK_KEY, None)
+    publish_spec = state.pop(PUBLISH_HEARTBEAT_CLOCK_KEY, None)
+    publish_clock = publish_spec.get("clock") if isinstance(publish_spec, dict) else publish_spec
+    publish_receipt = publish_spec.get("receipt") if isinstance(publish_spec, dict) else None
     intended_sup = state.get("supervisor") if isinstance(state.get("supervisor"), dict) else {}
     intended_pid = intended_sup.get("pid")
     intended_lifecycle = intended_sup.get("lifecycle")
@@ -1636,6 +1638,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
         )
 
         persisted = migrate_state(merged)
+        published_heartbeat: str | None = None
         if callable(publish_clock) and not enters_safe_mode:
             persisted_sup = persisted.get("supervisor")
             if (
@@ -1653,7 +1656,17 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
                     if disk_hb is not None and (published_dt is None or disk_hb > published_dt):
                         published_at = str(disk_hb_raw)
                 persisted_sup["last_heartbeat_at"] = published_at
+                published_heartbeat = published_at
         write_json(path, persisted)
+        if published_heartbeat is not None and isinstance(publish_receipt, dict):
+            visible_at = str(publish_clock())
+            published_dt = _proven_time(published_heartbeat)
+            visible_dt = _proven_time(visible_at)
+            if published_dt is not None and (visible_dt is None or published_dt > visible_dt):
+                visible_at = published_heartbeat
+            publish_receipt["published"] = True
+            publish_receipt["written_at"] = published_heartbeat
+            publish_receipt["visible_at"] = visible_at
 
     # Keep the caller's live view aligned with concurrent data incorporated
     # under the transaction lock.

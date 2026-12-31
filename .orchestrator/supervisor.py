@@ -18,7 +18,7 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple, Sequence
 from zoneinfo import ZoneInfo
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -1350,6 +1350,19 @@ def bootstrap_supervisor_runtime_state(config: dict[str, Any], *, lifecycle: str
     return state
 
 
+def emit_heartbeat_lag_warning(
+    lag_seconds: float | None,
+    *,
+    warn_after_seconds: float,
+    quiet: bool = False,
+) -> None:
+    if lag_seconds is not None and lag_seconds > warn_after_seconds:
+        console_log(
+            f"WARNING heartbeat lag exceeded threshold: {lag_seconds:.1f}s > {warn_after_seconds:.1f}s",
+            quiet=quiet,
+        )
+
+
 def log_runtime_summary(
     state: dict[str, Any],
     approval_state: dict[str, Any],
@@ -1358,7 +1371,8 @@ def log_runtime_summary(
     quiet: bool,
     verbose: bool,
     previous_heartbeat: str | None = None,
-    loop_pulses: tuple[str, ...] = (),
+    loop_pulses: Sequence[HeartbeatPulse] = (),
+    current_heartbeat_visible_at: str | None = None,
     warn_after_seconds: float = (
         CONFIG_DEFAULT_POLL_INTERVAL_SECONDS + DEFAULT_HEARTBEAT_WARN_GRACE_SECONDS
     ),
@@ -1368,7 +1382,8 @@ def log_runtime_summary(
     supervisor_state = state.get("supervisor", {}) or {}
     heartbeat = supervisor_state.get("last_heartbeat_at") or "-"
     heartbeat_local = format_runtime_timestamp_local(heartbeat if heartbeat != "-" else None)
-    lag_seconds = peak_heartbeat_gap([previous_heartbeat, *loop_pulses, heartbeat])
+    current_stamp = _current_heartbeat_stamp(state, current_heartbeat_visible_at)
+    lag_seconds = peak_heartbeat_gap([previous_heartbeat, *loop_pulses, current_stamp])
     lag_summary = f"{lag_seconds:.1f}s" if lag_seconds is not None else "-"
     lifecycle = str(supervisor_state.get("lifecycle") or "idle")
     mode_status = str(supervisor_state.get("mode_status") or "idle")
@@ -1383,11 +1398,11 @@ def log_runtime_summary(
         ),
         quiet=quiet,
     )
-    if lag_seconds is not None and lag_seconds > warn_after_seconds:
-        console_log(
-            f"WARNING heartbeat lag exceeded threshold: {lag_seconds:.1f}s > {warn_after_seconds:.1f}s",
-            quiet=quiet,
-        )
+    emit_heartbeat_lag_warning(
+        lag_seconds,
+        warn_after_seconds=warn_after_seconds,
+        quiet=quiet,
+    )
     if not verbose or quiet:
         return
     console_log(f"heartbeat: {heartbeat_local} (utc={heartbeat}, lag={lag_summary})", quiet=quiet)
@@ -6202,24 +6217,76 @@ def dispatch_ready_tasks(
     )
 
 
-def peak_heartbeat_gap(stamps: list[str | None]) -> float | None:
-    gaps = (heartbeat_lag_seconds(a, b) for a, b in zip(stamps, stamps[1:], strict=False))
+HeartbeatPulse = str | tuple[str, str]
+
+
+def _heartbeat_stamp(written_at: str | None, visible_at: str | None = None) -> HeartbeatPulse | None:
+    if not written_at:
+        return None
+    if visible_at and visible_at != written_at:
+        return (written_at, visible_at)
+    return written_at
+
+
+def _stamp_pair(entry: HeartbeatPulse | None) -> tuple[str | None, str | None]:
+    if isinstance(entry, tuple):
+        return entry[0], entry[1]
+    return entry, entry
+
+
+def _current_heartbeat_stamp(
+    state: dict[str, Any], visible_at: str | None = None
+) -> HeartbeatPulse | None:
+    raw = (state.get("supervisor") or {}).get("last_heartbeat_at")
+    written = raw if isinstance(raw, str) and raw and raw != "-" else None
+    return _heartbeat_stamp(written, visible_at)
+
+
+class _HeartbeatPublishReceipt(NamedTuple):
+    written_at: str | None
+    visible_at: str | None
+    published: bool
+
+    def pulse(self) -> HeartbeatPulse | None:
+        if not self.published or not self.written_at:
+            return None
+        return _heartbeat_stamp(self.written_at, self.visible_at)
+
+
+def peak_heartbeat_gap(stamps: Sequence[HeartbeatPulse | None]) -> float | None:
+    gaps = (
+        heartbeat_lag_seconds(_stamp_pair(prev)[0], _stamp_pair(nxt)[1])
+        for prev, nxt in zip(stamps, stamps[1:], strict=False)
+    )
     return max((gap for gap in gaps if gap is not None), default=None)
 
 
-def _save_supervisor_heartbeat_state(config: dict[str, Any], state: dict[str, Any]) -> str | None:
+def _save_supervisor_heartbeat_state(
+    config: dict[str, Any], state: dict[str, Any]
+) -> _HeartbeatPublishReceipt:
     """Persist state through the native transaction and stamp last_heartbeat_at inside the lock."""
-    state[PUBLISH_HEARTBEAT_CLOCK_KEY] = utc_now
+    receipt: dict[str, Any] = {}
+    state[PUBLISH_HEARTBEAT_CLOCK_KEY] = {"clock": utc_now, "receipt": receipt}
     try:
         save_runtime_state(config, state)
     finally:
         state.pop(PUBLISH_HEARTBEAT_CLOCK_KEY, None)
+    if receipt.get("published"):
+        return _HeartbeatPublishReceipt(
+            written_at=receipt.get("written_at"),
+            visible_at=receipt.get("visible_at"),
+            published=True,
+        )
     published = (state.get("supervisor") or {}).get("last_heartbeat_at")
-    return published if isinstance(published, str) and published else None
+    return _HeartbeatPublishReceipt(
+        written_at=published if isinstance(published, str) and published else None,
+        visible_at=None,
+        published=False,
+    )
 
 
 def checkpoint_dispatch_progress(
-    config: dict[str, Any], state: dict[str, Any], loop_pulses: list[str]
+    config: dict[str, Any], state: dict[str, Any], loop_pulses: list[HeartbeatPulse]
 ) -> None:
     """Publish only completed, synchronous progress. Never flush in-flight worker changes."""
     owner = state["supervisor"]
@@ -6244,8 +6311,15 @@ def checkpoint_dispatch_progress(
             return
         persisted["last_heartbeat_at"] = published_at
         write_json(path, snapshot)
+        visible_at = utc_now()
+        published_dt = parse_runtime_timestamp(published_at)
+        visible_dt = parse_runtime_timestamp(visible_at)
+        if published_dt is not None and (visible_dt is None or published_dt > visible_dt):
+            visible_at = published_at
         owner["last_heartbeat_at"] = published_at
-        loop_pulses.append(published_at)
+        pulse = _heartbeat_stamp(published_at, visible_at)
+        if pulse is not None:
+            loop_pulses.append(pulse)
 
 
 def run_once(
@@ -6261,7 +6335,7 @@ def run_once(
     write_supervisor_pid(config)
     loop_started_at = utc_now()
     state = load_runtime_state(config)
-    loop_pulses: list[str] = []
+    loop_pulses: list[HeartbeatPulse] = []
     previous_heartbeat = state.get("supervisor", {}).get("last_heartbeat_at")
     planning_state = load_discussion_planning_state()
     stamp_supervisor_runtime_state(
@@ -6272,15 +6346,17 @@ def run_once(
         lifecycle="running",
         loop_started_at=loop_started_at,
     )
-    start_heartbeat_at = _save_supervisor_heartbeat_state(config, state)
+    start_publish = _save_supervisor_heartbeat_state(config, state)
+    start_heartbeat_at = start_publish.written_at
+    start_pulse = start_publish.pulse()
     published_sup = state.get("supervisor") or {}
     if (
-        start_heartbeat_at
+        start_pulse is not None
         and published_sup.get("pid") == os.getpid()
         and published_sup.get("lifecycle") == "running"
         and published_sup.get("last_loop_started_at") == loop_started_at
     ):
-        loop_pulses.append(start_heartbeat_at)
+        loop_pulses.append(start_pulse)
     changed = False
     # Scoped to this invocation only.  It deliberately is not runtime state.
     worker_base_cache: dict = {}
@@ -6402,7 +6478,7 @@ def run_once(
             loop_finished_at=loop_finished_at,
             loop_error=None,
         )
-        _save_supervisor_heartbeat_state(config, state)
+        end_publish = _save_supervisor_heartbeat_state(config, state)
         refresh_dashboard_runtime_artifacts(config)
         log_runtime_summary(
             state,
@@ -6412,6 +6488,7 @@ def run_once(
             verbose=verbose,
             previous_heartbeat=previous_heartbeat,
             loop_pulses=tuple(loop_pulses),
+            current_heartbeat_visible_at=end_publish.visible_at if end_publish.published else None,
             warn_after_seconds=resolve_heartbeat_warn_after_seconds(
                 config, poll_interval=poll_interval
             ),
@@ -6429,8 +6506,19 @@ def run_once(
             loop_finished_at=loop_finished_at,
             loop_error=f"{type(exc).__name__}: {exc}",
         )
-        _save_supervisor_heartbeat_state(config, state)
+        end_publish = _save_supervisor_heartbeat_state(config, state)
         refresh_dashboard_runtime_artifacts(config)
+        current_stamp = _current_heartbeat_stamp(
+            state,
+            end_publish.visible_at if end_publish.published else None,
+        )
+        emit_heartbeat_lag_warning(
+            peak_heartbeat_gap([previous_heartbeat, *loop_pulses, current_stamp]),
+            warn_after_seconds=resolve_heartbeat_warn_after_seconds(
+                config, poll_interval=poll_interval
+            ),
+            quiet=quiet,
+        )
         raise
 
 

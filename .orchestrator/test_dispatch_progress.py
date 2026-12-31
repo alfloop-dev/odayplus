@@ -1224,12 +1224,582 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 sv.run_once(self.config, watch=False, once=True)
 
         self.assertTrue(delayed_once[0])
+        warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(warnings), 1, logged_lines)
+        self.assertIn("401.0s > 240.0s", warnings[0])
         final_sup = json.loads(self.state_path.read_text())["supervisor"]
         self.assertEqual(final_sup["lifecycle"], "degraded")
+        self.assertEqual(final_sup["last_loop_started_at"], "2026-01-01T00:00:00Z")
         self.assertEqual(final_sup["last_loop_finished_at"], "2026-01-01T00:03:20Z")
         self.assertEqual(final_sup["last_loop_duration_ms"], 200000)
         self.assertEqual(final_sup["last_heartbeat_at"], "2026-01-01T00:06:41Z")
         self.assertEqual(final_sup["last_successful_loop_at"], self.prior_ok)
+
+        # Recovery loop 180s later at t=581 sees 180.0s lag, emits no duplicate warning,
+        # restores lifecycle to running, and updates last_successful_loop_at.
+        clock[0] = 581.0
+        recovery_logged = []
+        with ExitStack() as stack:
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=recovery_logged,
+            )
+            sv.run_once(self.config, watch=False, once=True)
+        self.assertTrue(any("lag=180.0s" in line for line in recovery_logged), recovery_logged)
+        self.assertFalse(
+            any("WARNING heartbeat lag exceeded threshold" in line for line in recovery_logged),
+            recovery_logged,
+        )
+        recovered_sup = json.loads(self.state_path.read_text())["supervisor"]
+        self.assertEqual(recovered_sup["lifecycle"], "running")
+        self.assertEqual(recovered_sup["last_successful_loop_at"], "2026-01-01T00:09:41Z")
+
+    def test_run_once_start_write_delay_before_atomic_replace_warns_401s(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [200.0]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_monotonic():
+            return 1000.0 + clock[0]
+
+        self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        disk = json.loads(self.state_path.read_text())
+        disk["supervisor"]["last_loop_started_at"] = "2025-12-31T23:55:00Z"
+        self.state_path.write_text(json.dumps(disk))
+
+        real_write_json = runtime_state.write_json
+        delayed_once = [False]
+        write_count = [0]
+        observed_stale = {}
+        logged_lines = []
+
+        def delayed_start_write(path, payload):
+            if Path(path) == self.state_path:
+                write_count[0] += 1
+            if not delayed_once[0] and Path(path) == self.state_path and clock[0] == 200.0:
+                delayed_once[0] = True
+                # Stall before atomic replace until t=401; readers still see H0.
+                clock[0] = 401.0
+                snap = json.loads(self.state_path.read_text())
+                now_iso = fake_utc_now()
+                observed_stale["disk_hb"] = snap["supervisor"]["last_heartbeat_at"]
+                observed_stale["age"] = sv.heartbeat_lag_seconds(
+                    snap["supervisor"]["last_heartbeat_at"], now_iso
+                )
+                observed_stale["health"] = supervisor_watchdog.evaluate_supervisor_health(
+                    snap,
+                    self.pid,
+                    True,
+                    datetime.fromisoformat(now_iso.replace("Z", "+00:00")),
+                    {"heartbeat_stale_seconds": 360.0},
+                )
+            return real_write_json(path, payload)
+
+        def advance_to_410(*_args, **_kwargs):
+            clock[0] = 410.0
+            return False
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(runtime_state, "write_json", side_effect=delayed_start_write)
+            )
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=logged_lines,
+                stage_side_effects={"sync_coordination_files": advance_to_410},
+            )
+            sv.run_once(self.config, watch=False, once=True)
+
+        self.assertTrue(delayed_once[0])
+        self.assertEqual(write_count[0], 2)
+        self.assertEqual(observed_stale["disk_hb"], "2026-01-01T00:00:00Z")
+        self.assertEqual(observed_stale["age"], 401.0)
+        self.assertFalse(observed_stale["health"]["healthy"])
+        self.assertEqual(observed_stale["health"]["reason"], "stale_heartbeat")
+        warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(warnings), 1, logged_lines)
+        self.assertIn("401.0s > 240.0s", warnings[0])
+        final_sup = json.loads(self.state_path.read_text())["supervisor"]
+        self.assertEqual(final_sup["last_loop_started_at"], "2026-01-01T00:03:20Z")
+        self.assertEqual(final_sup["last_loop_finished_at"], "2026-01-01T00:06:50Z")
+        self.assertEqual(final_sup["last_successful_loop_at"], "2026-01-01T00:06:50Z")
+        self.assertEqual(final_sup["last_loop_duration_ms"], 210000)
+
+    def test_run_once_start_write_delay_second_half_exceeds_threshold(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [200.0]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_monotonic():
+            return 1000.0 + clock[0]
+
+        # Previous heartbeat H150; write stamps H200 but replace only completes at t=350; loop ends at t=500.
+        self._seed_running_state(heartbeat="2026-01-01T00:02:30Z")
+        disk = json.loads(self.state_path.read_text())
+        disk["supervisor"]["last_loop_started_at"] = "2025-12-31T23:55:00Z"
+        self.state_path.write_text(json.dumps(disk))
+
+        real_write_json = runtime_state.write_json
+        delayed_once = [False]
+        logged_lines = []
+
+        def delayed_start_write(path, payload):
+            if not delayed_once[0] and Path(path) == self.state_path and clock[0] == 200.0:
+                delayed_once[0] = True
+                clock[0] = 350.0
+            return real_write_json(path, payload)
+
+        def advance_to_500(*_args, **_kwargs):
+            clock[0] = 500.0
+            return False
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(runtime_state, "write_json", side_effect=delayed_start_write)
+            )
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=logged_lines,
+                stage_side_effects={"sync_coordination_files": advance_to_500},
+            )
+            sv.run_once(self.config, watch=False, once=True)
+
+        self.assertTrue(delayed_once[0])
+        warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(warnings), 1, logged_lines)
+        # First half: V350 - H150 = 200s; second half: V500 - H200 = 300s.
+        self.assertIn("300.0s > 240.0s", warnings[0])
+
+    def test_checkpoint_write_delay_before_atomic_replace_warns_and_allows_next_checkpoint(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [0.0]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_monotonic():
+            return 1000.0 + clock[0]
+
+        self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        real_write_json = sv.write_json
+        delayed_once = [False]
+        write_count = [0]
+        observed_stale = {}
+        next_cp_disk_hb = []
+        logged_lines = []
+
+        def delayed_cp_write(path, payload):
+            if Path(path) == self.state_path:
+                write_count[0] += 1
+            if not delayed_once[0] and Path(path) == self.state_path and clock[0] == 200.0:
+                delayed_once[0] = True
+                clock[0] = 401.0
+                snap = json.loads(self.state_path.read_text())
+                now_iso = fake_utc_now()
+                observed_stale["disk_hb"] = snap["supervisor"]["last_heartbeat_at"]
+                observed_stale["age"] = sv.heartbeat_lag_seconds(
+                    snap["supervisor"]["last_heartbeat_at"], now_iso
+                )
+                observed_stale["health"] = supervisor_watchdog.evaluate_supervisor_health(
+                    snap,
+                    self.pid,
+                    True,
+                    datetime.fromisoformat(now_iso.replace("Z", "+00:00")),
+                    {"heartbeat_stale_seconds": 360.0},
+                )
+            return real_write_json(path, payload)
+
+        def advance_sync(*_args, **_kwargs):
+            clock[0] = 200.0
+            return False
+
+        def advance_poll(*_args, **_kwargs):
+            # After first checkpoint stamped H200 (visible at t=401), advance to t=471 so next checkpoint fires.
+            clock[0] = 471.0
+            return False
+
+        def record_after_poll(*_args, **_kwargs):
+            next_cp_disk_hb.append(json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"])
+            clock[0] = 480.0
+            return False
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sv, "write_json", side_effect=delayed_cp_write))
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=logged_lines,
+                stage_side_effects={
+                    "sync_coordination_files": advance_sync,
+                    "poll_workers": advance_poll,
+                    "reconcile_capacity_controller": record_after_poll,
+                },
+            )
+            sv.run_once(self.config, watch=False, once=True)
+
+        self.assertTrue(delayed_once[0])
+        self.assertEqual(write_count[0], 2)
+        self.assertEqual(observed_stale["disk_hb"], "2026-01-01T00:00:00Z")
+        self.assertEqual(observed_stale["age"], 401.0)
+        self.assertFalse(observed_stale["health"]["healthy"])
+        self.assertEqual(observed_stale["health"]["reason"], "stale_heartbeat")
+        # Subsequent checkpoint in the same loop succeeded because owner matched disk H200.
+        self.assertEqual(next_cp_disk_hb, ["2026-01-01T00:07:51Z"])
+        warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(warnings), 1, logged_lines)
+        self.assertIn("401.0s > 240.0s", warnings[0])
+
+    def test_run_once_success_end_write_delay_warns_and_chains_cross_loop(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [0.0]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_monotonic():
+            return 1000.0 + clock[0]
+
+        self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        real_write_json = runtime_state.write_json
+        delayed_once = [False]
+        write_count = [0]
+        logged_lines = []
+
+        def delayed_end_write(path, payload):
+            if Path(path) == self.state_path:
+                write_count[0] += 1
+            if not delayed_once[0] and Path(path) == self.state_path and clock[0] == 200.0:
+                delayed_once[0] = True
+                clock[0] = 401.0
+            return real_write_json(path, payload)
+
+        def advance_post_checkpoint(*_args, **_kwargs):
+            clock[0] = 200.0
+            return False
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(runtime_state, "write_json", side_effect=delayed_end_write)
+            )
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=logged_lines,
+                stage_side_effects={"check_branch_drift": advance_post_checkpoint},
+            )
+            sv.run_once(self.config, watch=False, once=True)
+
+        self.assertTrue(delayed_once[0])
+        self.assertEqual(write_count[0], 2)
+        warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(warnings), 1, logged_lines)
+        self.assertIn("401.0s > 240.0s", warnings[0])
+        final_sup = json.loads(self.state_path.read_text())["supervisor"]
+        self.assertEqual(final_sup["last_loop_duration_ms"], 200000)
+        self.assertEqual(final_sup["last_successful_loop_at"], "2026-01-01T00:03:20Z")
+        # No second blind write: disk honestly retains H200.
+        self.assertEqual(final_sup["last_heartbeat_at"], "2026-01-01T00:03:20Z")
+
+        # Next loop at t=581 warns 381.0s because disk genuinely held H200.
+        clock[0] = 581.0
+        next_logged = []
+        with ExitStack() as stack:
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=next_logged,
+            )
+            sv.run_once(self.config, watch=False, once=True)
+        next_warnings = [line for line in next_logged if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(next_warnings), 1, next_logged)
+        self.assertIn("381.0s > 240.0s", next_warnings[0])
+
+    def test_run_once_degraded_end_write_delay_warns_and_chains_cross_loop(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [0.0]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_monotonic():
+            return 1000.0 + clock[0]
+
+        self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        real_write_json = runtime_state.write_json
+        delayed_once = [False]
+        write_count = [0]
+        logged_lines = []
+
+        def delayed_end_write(path, payload):
+            if Path(path) == self.state_path:
+                write_count[0] += 1
+            if not delayed_once[0] and Path(path) == self.state_path and clock[0] == 200.0:
+                delayed_once[0] = True
+                clock[0] = 401.0
+            return real_write_json(path, payload)
+
+        def fail_post_checkpoint(*_args, **_kwargs):
+            clock[0] = 200.0
+            raise RuntimeError("boom")
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(runtime_state, "write_json", side_effect=delayed_end_write)
+            )
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=logged_lines,
+                stage_side_effects={"check_branch_drift": fail_post_checkpoint},
+            )
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                sv.run_once(self.config, watch=False, once=True)
+
+        self.assertTrue(delayed_once[0])
+        self.assertEqual(write_count[0], 2)
+        warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(warnings), 1, logged_lines)
+        self.assertIn("401.0s > 240.0s", warnings[0])
+        final_sup = json.loads(self.state_path.read_text())["supervisor"]
+        self.assertEqual(final_sup["lifecycle"], "degraded")
+        self.assertEqual(final_sup["last_loop_finished_at"], "2026-01-01T00:03:20Z")
+        self.assertEqual(final_sup["last_loop_duration_ms"], 200000)
+        self.assertEqual(final_sup["last_successful_loop_at"], self.prior_ok)
+        self.assertEqual(final_sup["last_heartbeat_at"], "2026-01-01T00:03:20Z")
+
+        clock[0] = 581.0
+        recovery_logged = []
+        with ExitStack() as stack:
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=recovery_logged,
+            )
+            sv.run_once(self.config, watch=False, once=True)
+        recovery_warnings = [line for line in recovery_logged if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(recovery_warnings), 1, recovery_logged)
+        self.assertIn("381.0s > 240.0s", recovery_warnings[0])
+
+    def test_write_failures_do_not_cut_heartbeat_gap(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+
+        # Case 1: Start write fails at t=200 -> disk stays H0 -> next loop at t=401 warns 401.0s.
+        with self.subTest(case="start_write_failure"):
+            self.state_path.unlink(missing_ok=True)
+            self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+            clock = [200.0]
+
+            def fake_utc_now():
+                return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            def fake_monotonic():
+                return 1000.0 + clock[0]
+
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch.object(runtime_state, "write_json", side_effect=OSError("disk full"))
+                )
+                self._run_once_context(
+                    stack, fake_utc_now=fake_utc_now, fake_monotonic=fake_monotonic, logged_lines=[]
+                )
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    sv.run_once(self.config, watch=False, once=True)
+            self.assertEqual(
+                json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"],
+                "2026-01-01T00:00:00Z",
+            )
+            clock[0] = 401.0
+            next_logged = []
+            with ExitStack() as stack:
+                self._run_once_context(
+                    stack, fake_utc_now=fake_utc_now, fake_monotonic=fake_monotonic, logged_lines=next_logged
+                )
+                sv.run_once(self.config, watch=False, once=True)
+            warnings = [line for line in next_logged if "WARNING heartbeat lag exceeded threshold" in line]
+            self.assertEqual(len(warnings), 1, next_logged)
+            self.assertIn("401.0s > 240.0s", warnings[0])
+
+        # Case 2: Checkpoint write fails at t=200 -> owner and pulses stay at H0 -> degraded end at t=401 warns 401.0s.
+        with self.subTest(case="checkpoint_write_failure"):
+            self.state_path.unlink(missing_ok=True)
+            self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+            clock = [0.0]
+
+            def fake_utc_now():
+                return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            def fake_monotonic():
+                return 1000.0 + clock[0]
+
+            owner_state = runtime_state.load_runtime_state(self.config)
+            pulses = []
+            clock[0] = 200.0
+            with (
+                patch.object(sv, "utc_now", side_effect=fake_utc_now),
+                patch.object(sv, "write_json", side_effect=OSError("fsync failed")),
+            ):
+                with self.assertRaisesRegex(OSError, "fsync failed"):
+                    sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
+            self.assertEqual(owner_state["supervisor"]["last_heartbeat_at"], "2026-01-01T00:00:00Z")
+            self.assertEqual(pulses, [])
+
+            clock[0] = 0.0
+            logged_lines = []
+
+            def advance_sync(*_args, **_kwargs):
+                clock[0] = 200.0
+                return False
+
+            def fail_cp_write(_path, _payload):
+                # Stall before failing atomic replace until t=401; degraded end must see 401.0s gap.
+                clock[0] = 401.0
+                raise OSError("cp fail")
+
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(sv, "write_json", side_effect=fail_cp_write))
+                self._run_once_context(
+                    stack,
+                    fake_utc_now=fake_utc_now,
+                    fake_monotonic=fake_monotonic,
+                    logged_lines=logged_lines,
+                    stage_side_effects={"sync_coordination_files": advance_sync},
+                )
+                with self.assertRaisesRegex(OSError, "cp fail"):
+                    sv.run_once(self.config, watch=False, once=True)
+            warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+            self.assertEqual(len(warnings), 1, logged_lines)
+            self.assertIn("401.0s > 240.0s", warnings[0])
+
+        # Case 3: Success end write fails at t=200 -> falls into degraded endpoint at t=401 and warns 401.0s.
+        with self.subTest(case="success_end_write_failure"):
+            self.state_path.unlink(missing_ok=True)
+            self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+            clock = [0.0]
+
+            def fake_utc_now():
+                return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            def fake_monotonic():
+                return 1000.0 + clock[0]
+
+            real_write_json = runtime_state.write_json
+            failed_once = [False]
+            logged_lines = []
+
+            def fail_success_end(path, payload):
+                if not failed_once[0] and Path(path) == self.state_path and clock[0] == 200.0:
+                    failed_once[0] = True
+                    clock[0] = 401.0
+                    raise OSError("replace failed")
+                return real_write_json(path, payload)
+
+            def advance_to_200(*_args, **_kwargs):
+                clock[0] = 200.0
+                return False
+
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch.object(runtime_state, "write_json", side_effect=fail_success_end)
+                )
+                self._run_once_context(
+                    stack,
+                    fake_utc_now=fake_utc_now,
+                    fake_monotonic=fake_monotonic,
+                    logged_lines=logged_lines,
+                    stage_side_effects={"check_branch_drift": advance_to_200},
+                )
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    sv.run_once(self.config, watch=False, once=True)
+
+            self.assertTrue(failed_once[0])
+            warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+            self.assertEqual(len(warnings), 1, logged_lines)
+            self.assertIn("401.0s > 240.0s", warnings[0])
+
+    def test_write_delay_exact_240_and_360_threshold_boundaries(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        cases = (
+            (240.0, False, True, "healthy"),
+            (241.0, True, True, "healthy"),
+            (360.0, True, True, "healthy"),
+            (361.0, True, False, "stale_heartbeat"),
+        )
+        for delay_seconds, expect_warn, expect_healthy, expect_reason in cases:
+            with self.subTest(delay_seconds=delay_seconds):
+                self.state_path.unlink(missing_ok=True)
+                self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+                disk = json.loads(self.state_path.read_text())
+                disk["supervisor"]["last_loop_started_at"] = "2025-12-31T23:55:00Z"
+                self.state_path.write_text(json.dumps(disk))
+                clock = [200.0]
+
+                def fake_utc_now():
+                    return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+                def fake_monotonic():
+                    return 1000.0 + clock[0]
+
+                real_write_json = runtime_state.write_json
+                delayed_once = [False]
+                observed_health = {}
+                logged_lines = []
+
+                def delayed_start_write(path, payload):
+                    if not delayed_once[0] and Path(path) == self.state_path and clock[0] == 200.0:
+                        delayed_once[0] = True
+                        clock[0] = delay_seconds
+                        snap = json.loads(self.state_path.read_text())
+                        now_iso = fake_utc_now()
+                        observed_health["result"] = supervisor_watchdog.evaluate_supervisor_health(
+                            snap,
+                            self.pid,
+                            True,
+                            datetime.fromisoformat(now_iso.replace("Z", "+00:00")),
+                            {"heartbeat_stale_seconds": 360.0},
+                        )
+                    return real_write_json(path, payload)
+
+                def advance_finish(*_args, **_kwargs):
+                    clock[0] = delay_seconds + 10.0
+                    return False
+
+                with ExitStack() as stack:
+                    stack.enter_context(
+                        patch.object(runtime_state, "write_json", side_effect=delayed_start_write)
+                    )
+                    self._run_once_context(
+                        stack,
+                        fake_utc_now=fake_utc_now,
+                        fake_monotonic=fake_monotonic,
+                        logged_lines=logged_lines,
+                        stage_side_effects={"sync_coordination_files": advance_finish},
+                    )
+                    sv.run_once(self.config, watch=False, once=True)
+
+                self.assertTrue(delayed_once[0])
+                self.assertEqual(observed_health["result"]["healthy"], expect_healthy)
+                self.assertEqual(observed_health["result"]["reason"], expect_reason)
+                warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+                if expect_warn:
+                    self.assertEqual(len(warnings), 1, logged_lines)
+                    self.assertIn(f"{delay_seconds:.1f}s > 240.0s", warnings[0])
+                else:
+                    self.assertEqual(warnings, [], logged_lines)
 
     def test_save_supervisor_heartbeat_state_does_not_overwrite_stopping_or_new_pid(self):
         cases = (
@@ -1267,5 +1837,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 self.assertEqual(after_sup["last_heartbeat_at"], self.h1)
                 self.assertEqual(after_sup["lifecycle"], change.get("lifecycle", "running"))
                 self.assertEqual(after_sup["pid"], change.get("pid", self.pid))
-                self.assertEqual(published, self.h1)
+                self.assertEqual(published.written_at, self.h1)
+                self.assertFalse(published.published)
+                self.assertIsNone(published.visible_at)
                 self.assertNotIn(runtime_state.PUBLISH_HEARTBEAT_CLOCK_KEY, owner_state)

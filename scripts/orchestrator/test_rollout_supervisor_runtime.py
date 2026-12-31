@@ -1160,15 +1160,20 @@ class SwitchOrderHarness(WatchdogRolloutHarness):
             self.assertLess(time.monotonic(), deadline, f"{path.name} not reached")
             time.sleep(0.02)
 
-    def fire_watchdog(self, *, serves: bool = True) -> dict[str, object]:
+    def fire_watchdog(
+        self, *, serves: bool = True, env_extra: dict[str, str] | None = None,
+    ) -> dict[str, object]:
         """One scheduled run, exactly as the installed cron entry makes it.
 
         Without ``serves`` what it starts is held before it can say so.
         """
+        env = rollout.watchdog_env(self.status_root, self.config_file)
+        if env_extra:
+            env.update(env_extra)
         result = subprocess.run(
             ["bash", "scripts/run-supervisor-watchdog.sh", "--config", str(self.config_file), "--restart", "--json"],
             cwd=self.link,
-            env=rollout.watchdog_env(self.status_root, self.config_file),
+            env=env,
             stdout=subprocess.PIPE,
             text=True,
             check=True,
@@ -2942,22 +2947,60 @@ class SlowFirstLoopTests(SwitchOrderHarness):
         self.assertEqual(odd, [])
         self.assert_served_by_target(380)
 
+    def fire_watchdog_at_simulated_clock(self) -> dict[str, object]:
+        """Run the real scheduled watchdog subprocess with its clock shifted to ``self._simulated_now()``."""
+        self.assertIsNotNone(self._simulated_now)
+        offset_seconds = max(0.0, (self._simulated_now() - datetime.now(UTC)).total_seconds())
+        clock_dir = self.root / "watchdog-clock"
+        clock_dir.mkdir(exist_ok=True)
+        (clock_dir / "sitecustomize.py").write_text(
+            "import datetime as _dt, os as _os, time as _time\n"
+            "_offset = float(_os.environ.get('ODP_TEST_WATCHDOG_CLOCK_OFFSET_SECONDS', '0'))\n"
+            "if _offset:\n"
+            "    _real_dt = _dt.datetime\n"
+            "    _delta = _dt.timedelta(seconds=_offset)\n"
+            "    class _ShiftedDatetime(_real_dt):\n"
+            "        @classmethod\n"
+            "        def now(cls, tz=None):\n"
+            "            return _real_dt.now(tz) + _delta\n"
+            "    _dt.datetime = _ShiftedDatetime\n"
+            "    _real_clock_gettime = _time.clock_gettime\n"
+            "    _boottime = getattr(_time, 'CLOCK_BOOTTIME', None)\n"
+            "    def _shifted_clock_gettime(clk_id):\n"
+            "        value = _real_clock_gettime(clk_id)\n"
+            "        return value + _offset if _boottime is not None and clk_id == _boottime else value\n"
+            "    _time.clock_gettime = _shifted_clock_gettime\n",
+            encoding="utf-8",
+        )
+        existing_pythonpath = os.environ.get("PYTHONPATH", "")
+        pythonpath = f"{clock_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(clock_dir)
+        return self.fire_watchdog(
+            env_extra={
+                "PYTHONPATH": pythonpath,
+                "ODP_TEST_WATCHDOG_CLOCK_OFFSET_SECONDS": f"{offset_seconds:.6f}",
+            }
+        )
+
     def test_scheduled_run_leaves_a_slow_first_loop_alone(self) -> None:
         decisions: list[dict[str, object]] = []
 
         def scheduled_run() -> None:
-            # It goes by the real clock, so the heartbeat has to be as old as it is on the simulated one.
-            stamped = json.loads(self.state_file.read_text())["supervisor"]["last_heartbeat_at"]
-            aged = rollout.supervisor_watchdog.isoformat_utc(datetime.now(UTC) - timedelta(seconds=340))
-            self.order(self.target, record={"last_heartbeat_at": aged})
-            decisions.append(self.fire_watchdog())
-            self.order(self.target, record={"last_heartbeat_at": stamped})
+            stamped_before = json.loads(self.state_file.read_text())["supervisor"]["last_heartbeat_at"]
+            decisions.append(self.fire_watchdog_at_simulated_clock())
+            self.assertEqual(
+                json.loads(self.state_file.read_text())["supervisor"]["last_heartbeat_at"],
+                stamped_before,
+            )
 
         plan = [
             *self.commands(self.target, last=379), (340, scheduled_run), (380, partial(self.finish, self.target)),
         ]
         self.assertIsNone(self.roll_out_slowly({self.target: plan}))
         self.assertEqual([(decision["reason"], decision["new_pid"]) for decision in decisions], [("supervisor_healthy", None)])
+        age = decisions[0]["heartbeat_age_seconds"]
+        self.assertIsNotNone(age)
+        self.assertGreaterEqual(age, 338.0)
+        self.assertLessEqual(age, 345.0)
         self.assert_served_by_target(380)
 
     def test_scheduled_start_that_takes_over_early_is_given_its_first_loop(self) -> None:
