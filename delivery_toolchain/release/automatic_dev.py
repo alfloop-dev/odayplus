@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from delivery_toolchain.governance import verify_ci_product_jobs
 from delivery_toolchain.release.release_manifest import (
     component_binding_errors,
     load_manifest,
@@ -165,6 +166,9 @@ def ci_errors(run: dict[str, Any], branch: dict[str, Any], *, candidate: str,
 def verify_ci(candidate: str, target: str, run_id: str, *, wait: bool = False) -> bool:
     """Refuse unless the exact candidate passed dev push CI and is on dev history.
 
+    A push that reused a merge_group run is green without running its checks, so
+    that run is looked up and verified again here.
+
     Returns whether newer dev commits exist. Such a candidate may still release,
     but its caller must also prove it is newer than what dev already runs.
     """
@@ -186,7 +190,29 @@ def verify_ci(candidate: str, target: str, run_id: str, *, wait: bool = False) -
                        tip_follows=follows(tip, candidate))
     if errors:
         raise Refused(" ".join(errors))
+    try:
+        if run["id"] != int(run_id):
+            raise ValueError("GitHub returned a different CI run.")
+        reused = verify_ci_product_jobs.check_push_run(api, run, repository())
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        detail = str(exc) if type(exc) is ValueError else f"unreadable job facts ({type(exc).__name__})"
+        raise Refused(f"The dev push CI is not proven: {detail}") from exc
+    if reused:
+        print(f"dev push CI {run_id} reused merge_group CI run {reused} (run id/attempt).")
     return tip != candidate
+
+
+def select_queue_ci(env: dict[str, str]) -> str:
+    """The merge_group run this dev push may reuse. Any doubt refuses, and CI runs in full."""
+    if (env.get("GITHUB_EVENT_NAME") != "push" or env.get("GITHUB_REF") != "refs/heads/dev"
+            or env.get("GITHUB_RUN_ATTEMPT") != "1"):
+        raise Refused("Only the first attempt of a dev push may reuse merge_group CI.")
+    try:
+        return verify_ci_product_jobs.find_queue_run(
+            api, sha=env.get("GITHUB_SHA", ""), repo=repository(), scope=env.get("CI_SCOPE", ""))
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        detail = str(exc) if type(exc) is ValueError else f"unreadable run facts ({type(exc).__name__})"
+        raise Refused(detail) from exc
 
 
 def refuse_older_than_deployed(candidate: str, previous: tuple[dict[str, Any], dict[str, Any]] | None) -> None:
@@ -735,7 +761,7 @@ def automatic_admission(manifest_path: Path, *, candidate: str, digest: str,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["dispatch", "preflight", "recovery", "admit", "deploy-check",
-                                           "live-readback", "scheduler-baseline"])
+                                           "live-readback", "scheduler-baseline", "select-queue-ci"])
     parser.add_argument("--candidate", default=os.environ.get("ODAY_RELEASE_SHA", ""))
     parser.add_argument("--environment", default=os.environ.get("RELEASE_ENVIRONMENT", ""))
     parser.add_argument("--ci-run-id", default=os.environ.get("AUTO_CI_RUN_ID", ""))
@@ -746,6 +772,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline", type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.action == "select-queue-ci":
+            try:
+                print(select_queue_ci(dict(os.environ)))
+            except Refused as exc:
+                print(f"Merge queue CI not reused: {exc}")
+                return 1
+            return 0
         if args.action == "scheduler-baseline":
             from delivery_toolchain.release import scheduler_restore_proof
             if args.output is None:

@@ -12,6 +12,9 @@ on:
   # queued PR times out and is ejected, and the queue silently blocks all merges.
   merge_group:
     types: [checks_requested]
+  # Runs every check by hand on a chosen branch. It never reuses a merge queue
+  # result; see docs/runbooks/dev-merge-queue.md.
+  workflow_dispatch:
 
 # The queue rebuilds a PR's group whenever an entry ahead of it leaves, and the
 # old group's run would otherwise keep its runners until it finishes. A newer
@@ -38,10 +41,15 @@ jobs:
     uses: ./.github/workflows/frozen-review-policy.yml
   change-scope:
     needs: freeze-policy
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       scope: ${{ steps.classify.outputs.scope }}
+      # `<run id>/<attempt>` of the merge_group run a dev push reuses, else empty.
+      reuse_run: ${{ steps.reuse.outputs.reuse_run }}
     env:
       ODP_FROZEN_REVIEW_PATH: ${{ needs.freeze-policy.outputs.path }}
     steps:
@@ -87,8 +95,8 @@ jobs:
           GIT_CONFIG_GLOBAL: /dev/null
           PROTECTED_FROZEN_PATH: ${{ env.ODP_FROZEN_REVIEW_PATH }}
           PROTECTED_COMPARE_SHAS: >-
-            ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-            ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.event.after }}
+            ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || github.sha }}
+            ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.event.after || github.sha }}
         run: |
           python3 -I - <<'PY'
           import os
@@ -188,6 +196,28 @@ jobs:
           scope="$(python3 -c "import json; print(json.load(open('scope.json'))['scope'])")"
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
 
+      # The one reuse decision of a run. The merge queue has usually just run
+      # every check on the commit a `dev` push delivers. Only the first attempt
+      # of that push may reuse it, and only when each job this push needs ran
+      # and passed there. Anything else, including a failed lookup, leaves
+      # `reuse_run` empty and every job below runs as usual.
+      - name: Look for a complete merge group run of this commit
+        id: reuse
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && github.run_attempt == 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_SCOPE: ${{ steps.classify.outputs.scope }}
+        run: |
+          if found="$(timeout 60 python3 -m delivery_toolchain.release.automatic_dev select-queue-ci)" &&
+              [[ "$found" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
+            echo "reuse_run=$found" >> "$GITHUB_OUTPUT"
+            echo "Reusing merge_group CI run $found (run id/attempt) for $GITHUB_SHA, scope $CI_SCOPE." |
+              tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "$found"
+            echo "No merge_group run is reused. Every check runs." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
   # The delivery-tooling suite, split by test file into parallel runners. The
   # single required check stays `orchestrator`: the aggregate job below reports
   # these shards, so branch protection and automatic-dev-release keep their
@@ -214,7 +244,8 @@ jobs:
   # only selection that drives a real browser, so only it installs Chromium.
   orchestrator-shard:
     name: orchestrator-shard (${{ matrix.shard }})
-    needs: freeze-policy
+    needs: [freeze-policy, change-scope]
+    if: ${{ needs.change-scope.outputs.reuse_run == '' }}
     # Pinned to Ubuntu 24.04, the release whose AppArmor policy matches the
     # host contract: the reviewed .orchestrator/profiles/bwrap is the only
     # profile attaching to /usr/bin/bwrap (the rollout preflight requires it
@@ -517,8 +548,10 @@ jobs:
   # every shard succeeded. A failed, cancelled or skipped shard (including one
   # skipped because freeze-policy failed) therefore fails this job, and
   # automatic-dev-release, which needs `orchestrator` to be `success`, waits.
+  # The one exception is a `dev` push whose change-scope proved that a
+  # merge_group run already passed every shard; then all of them must be skipped.
   orchestrator:
-    needs: [freeze-policy, orchestrator-shard]
+    needs: [freeze-policy, change-scope, orchestrator-shard]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -635,15 +668,21 @@ jobs:
       - name: Verify every orchestrator shard succeeded
         env:
           SHARD_RESULT: ${{ needs.orchestrator-shard.result }}
+          REUSED_RUN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.change-scope.result == 'success' && needs.change-scope.outputs.reuse_run || '' }}
         run: |
-          if [ "$SHARD_RESULT" != success ]; then
-            echo "::error::orchestrator shards did not all succeed (result: ${SHARD_RESULT:-missing})."
+          expected=success
+          if [ -n "$REUSED_RUN" ]; then
+            expected=skipped
+            echo "Shards passed in merge_group run $REUSED_RUN (run id/attempt) on this commit."
+          fi
+          if [ "$SHARD_RESULT" != "$expected" ]; then
+            echo "::error::orchestrator shards: expected $expected (result: ${SHARD_RESULT:-missing})."
             exit 1
           fi
 
   product-lint-unit:
     needs: [freeze-policy, change-scope]
-    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' }}
+    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -858,7 +897,7 @@ jobs:
 
   product-db:
     needs: [freeze-policy, change-scope]
-    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' }}
+    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -1156,7 +1195,7 @@ jobs:
 
   product-api-contract:
     needs: [freeze-policy, change-scope]
-    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' }}
+    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -1291,7 +1330,7 @@ jobs:
 
   product-security:
     needs: [freeze-policy, change-scope]
-    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' }}
+    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -1422,7 +1461,7 @@ jobs:
 
   product-node:
     needs: [freeze-policy, change-scope]
-    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' }}
+    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -1686,14 +1725,14 @@ jobs:
         run: python3 delivery_toolchain/security/secret_scan.py
 
       - name: Collect product test receipts
-        if: needs.change-scope.outputs.scope != 'development_tooling'
+        if: needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == ''
         uses: actions/download-artifact@v4
         with:
           pattern: ci-partition-*
           path: ${{ runner.temp }}/partitions
 
       - name: Verify complete product selection and report slow tests
-        if: needs.change-scope.outputs.scope != 'development_tooling'
+        if: needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == ''
         run: python3 delivery_toolchain/governance/verify_ci_shards.py "$RUNNER_TEMP/partitions"
 
   # ODP-CI-PERFORMANCE-GATE-ISOLATION-001.
@@ -1711,7 +1750,7 @@ jobs:
   # times in separate processes so a single pass cannot be a lucky sample.
   performance-gate:
     needs: [freeze-policy, change-scope]
-    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' }}
+    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -1890,7 +1929,7 @@ jobs:
   # apps/web/.next, so a check must never start on the other lane's build.
   product-e2e-acceptance:
     needs: [freeze-policy, change-scope]
-    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' }}
+    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}
     runs-on: ubuntu-latest
     # Budget covers dependency setup, the fixed130 gate, evidence upload and
     # cleanup; individual test/service deadlines stay unchanged.
@@ -2095,7 +2134,7 @@ jobs:
   # receipt, so this lane needs neither Git history nor the production build.
   product-e2e-supplemental:
     needs: [freeze-policy, change-scope]
-    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' }}
+    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}
     runs-on: ubuntu-latest
     # Budget covers dependency setup, all supplemental checks, diagnostics upload
     # and cleanup; individual test/service deadlines stay unchanged.
@@ -2471,11 +2510,17 @@ jobs:
         env:
           ACCEPTANCE_RESULT: ${{ needs.product-e2e-acceptance.result }}
           SUPPLEMENTAL_RESULT: ${{ needs.product-e2e-supplemental.result }}
+          REUSED_RUN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.change-scope.result == 'success' && needs.change-scope.outputs.reuse_run || '' }}
         run: |
           verdict=0
+          expected=success
+          if [ -n "$REUSED_RUN" ]; then
+            expected=skipped
+            echo "Product E2E passed in merge_group run $REUSED_RUN (run id/attempt) on this commit."
+          fi
           for lane in "product-e2e-acceptance=$ACCEPTANCE_RESULT" "product-e2e-supplemental=$SUPPLEMENTAL_RESULT"; do
-            if [ "${lane#*=}" != success ]; then
-              echo "::error::${lane%%=*} did not succeed (result: ${lane#*=})."
+            if [ "${lane#*=}" != "$expected" ]; then
+              echo "::error::${lane%%=*} is not $expected (result: ${lane#*=})."
               verdict=1
             fi
           done
@@ -2483,12 +2528,14 @@ jobs:
 
   automatic-dev-release:
     name: Request automatic dev release after checks
-    needs: [freeze-policy, orchestrator, product, performance-gate, product-e2e-gate]
+    needs: [freeze-policy, change-scope, orchestrator, product, performance-gate, product-e2e-gate]
     if: >-
       ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/dev'
           && needs.orchestrator.result == 'success' && needs.product.result == 'success'
-          && (needs.performance-gate.result == 'success' || needs.performance-gate.result == 'skipped')
-          && (needs.product-e2e-gate.result == 'success' || needs.product-e2e-gate.result == 'skipped') }}
+          && (needs.performance-gate.result == 'success' || needs.performance-gate.result == 'skipped'
+              && (needs.change-scope.outputs.scope == 'development_tooling' || needs.change-scope.outputs.reuse_run != ''))
+          && (needs.product-e2e-gate.result == 'success' || needs.product-e2e-gate.result == 'skipped'
+              && needs.change-scope.outputs.scope == 'development_tooling') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
