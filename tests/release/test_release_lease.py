@@ -444,7 +444,8 @@ def test_gcs_state_store_uses_generation_cas(gcs_store, keys) -> None:
 
 @pytest.mark.parametrize("backend", ["local", "gcs"])
 @pytest.mark.parametrize("field", ["signature", "issued_by", "approval_id", "revoked_reason",
-                                   "bool_int", "float_int", "nested_bool_int", "nested_float_int"])
+                                   "bool_int", "float_int", "nested_bool_int", "nested_float_int",
+                                   "signed_zero", "nested_signed_zero"])
 def test_revoke_compares_complete_observation_at_native_write_boundary(
     keys, store, gcs_store, monkeypatch, backend, field,
 ) -> None:
@@ -453,8 +454,10 @@ def test_revoke_compares_complete_observation_at_native_write_boundary(
         store = gcs_store[0]
     lease = issued(keys[0], store)
     expected = copy.deepcopy(store.get(lease["lease_id"]))
-    if field.endswith("_int"):
-        expected["audit_counter"] = {"count": [1]} if field.startswith("nested_") else 1
+    is_signed_zero = field in ("signed_zero", "nested_signed_zero")
+    if field.endswith("_int") or is_signed_zero:
+        base_value = 0.0 if is_signed_zero else 1
+        expected["audit_counter"] = {"count": [base_value]} if field.startswith("nested_") else base_value
         if backend == "local":
             store._path(lease["lease_id"]).write_text(json.dumps(expected))
         else:
@@ -463,8 +466,8 @@ def test_revoke_compares_complete_observation_at_native_write_boundary(
             blob.upload_from_string(json.dumps(expected), if_generation_match=blob.generation)
         expected = store.get(lease["lease_id"])
     twin = copy.deepcopy(expected)
-    if field.endswith("_int"):
-        value = True if "bool" in field else 1.0
+    if field.endswith("_int") or is_signed_zero:
+        value = -0.0 if is_signed_zero else (True if "bool" in field else 1.0)
         twin["audit_counter"] = {"count": [value]} if field.startswith("nested_") else value
     elif field == "signature":
         twin["lease"]["signature"]["value"] = "00" * 64
@@ -503,6 +506,15 @@ def test_revoke_compares_complete_observation_at_native_write_boundary(
         assert store.get(lease["lease_id"]) == twin
     if backend == "local":
         assert len(locks) == 2
+
+
+def test_json_values_equal_distinguishes_signed_zero() -> None:
+    from delivery_toolchain.release.release_lease import json_values_equal
+
+    assert not json_values_equal(0.0, -0.0)
+    assert not json_values_equal({"audit": [0.0]}, {"audit": [-0.0]})
+    assert json_values_equal(-0.0, -0.0)
+    assert json_values_equal(0.0, 0.0)
 
 
 @pytest.mark.parametrize("encoding", ["utf-16", "utf-32", "utf-8-sig"])

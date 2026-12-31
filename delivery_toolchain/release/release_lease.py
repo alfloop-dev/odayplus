@@ -207,7 +207,12 @@ def json_values_equal(left: Any, right: Any) -> bool:
             json_values_equal(a, b) for a, b in zip(left, right, strict=True)
         )
     if isinstance(left, float):
-        return math.isfinite(left) and left == right
+        return (
+            math.isfinite(left)
+            and math.isfinite(right)
+            and left == right
+            and math.copysign(1.0, left) == math.copysign(1.0, right)
+        )
     return left == right and (left is None or type(left) in (str, bool, int))
 
 

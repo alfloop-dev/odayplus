@@ -350,7 +350,9 @@ def _record_other_task_lease(harness: dict, *, issued_at: datetime = NOW) -> tup
     return lease, copy.deepcopy(record)
 
 
-def _sync_prior_issuance_receipt(harness: dict, prior_lease: dict) -> dict:
+def _sync_prior_issuance_receipt(
+    harness: dict, prior_lease: dict, *, prior_record: dict | None = None
+) -> dict:
     """Update the simulated prior issuance receipt after intentionally re-signing its window."""
     status = _read_status(harness)
     task = status["tasks"][1]
@@ -359,6 +361,8 @@ def _sync_prior_issuance_receipt(harness: dict, prior_lease: dict) -> dict:
         errors=[],
         issued_at=bridge._parse_aware_timestamp(prior_lease.get("issued_at")) or NOW,
     )
+    if prior_record is not None:
+        bridge._retain_owned_receipts(updated_receipt, [prior_record])
     updated_entry: dict | None = None
     issuance = task.get(bridge.ISSUANCE_FIELD)
     if isinstance(issuance, dict) and (issuance.get("receipt") or {}).get("lease_id") == prior_lease["lease_id"]:
@@ -2833,7 +2837,7 @@ def test_default_entry_new_approval_after_dispatched_history(
         if condition in resigned_window_conditions:
             prior["issued_at"] = prior["lease"]["issued_at"]
             prior["expires_at"] = prior["lease"]["expires_at"]
-            old_issuance = _sync_prior_issuance_receipt(harness, prior["lease"])
+            old_issuance = _sync_prior_issuance_receipt(harness, prior["lease"], prior_record=prior)
         harness["store"]._path(old_lease["lease_id"]).write_text(json.dumps(prior), encoding="utf-8")
         prior_snapshot = copy.deepcopy(prior)
 
@@ -3138,7 +3142,7 @@ def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
         if condition in resigned_window_conditions:
             other["issued_at"] = other["lease"]["issued_at"]
             other["expires_at"] = other["lease"]["expires_at"]
-            _sync_prior_issuance_receipt(harness, other["lease"])
+            _sync_prior_issuance_receipt(harness, other["lease"], prior_record=other)
         harness["store"]._path(old_lease["lease_id"]).write_text(json.dumps(other), encoding="utf-8")
 
     current_before = harness["store"].get(current["lease_id"])

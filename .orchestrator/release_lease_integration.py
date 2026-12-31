@@ -642,10 +642,14 @@ def _recognizable_issuance(record: Any) -> bool:
         and SHA256_DIGEST_PATTERN.fullmatch(record["request_digest"])
     ):
         return False
-    if "owned_lease_receipts" in receipt:
-        known_ids = [lease_id, *receipt.get("related_lease_ids", [])]
-        if _validated_owned_lease_receipts(record, receipt, known_ids=known_ids) is None:
-            return False
+    known_ids = [lease_id, *receipt.get("related_lease_ids", [])]
+    if _validated_owned_lease_receipts(
+        record,
+        receipt,
+        known_ids=known_ids,
+        required_ids=_required_owned_lease_ids(record, receipt),
+    ) is None:
+        return False
     return (
         isinstance(lease_id, str) and LEASE_ID_PATTERN.fullmatch(lease_id) is not None
     ) or (lease_id is None and record["state"] in ("issuing", "blocked"))
@@ -871,20 +875,51 @@ def _receipt(
     return document
 
 
+def _required_owned_lease_ids(record: dict[str, Any], receipt: dict[str, Any]) -> list[Any] | None:
+    """Return lease ids that MUST have an explicit per-original receipt row.
+
+    Individual per-original receipts (carrying ``durable_record_digest``) are
+    validated as leaf records and never embed ``owned_lease_receipts``.
+    New-writer records (carrying ``request_digest``) and ``issuing`` records
+    must carry a complete per-original receipt for every owned lease id.
+    """
+    if "durable_record_digest" in receipt:
+        return None
+    state = record.get("state")
+    lease_id = receipt.get("lease_id")
+    related = receipt.get("related_lease_ids", [])
+    related_list = related if isinstance(related, list) else []
+    if state == "issuing":
+        return [lease_id, *related_list]
+    if state in ("issued", "dispatched", "dispatch_unknown", "expired_before_dispatch"):
+        if "request_digest" in record or "owned_lease_receipts" in receipt:
+            return [lease_id, *related_list]
+        return None
+    if state == "blocked" and "request_digest" in record and isinstance(lease_id, str):
+        return [lease_id]
+    return None
+
+
 def _validated_owned_lease_receipts(
     record: dict[str, Any],
     receipt: dict[str, Any],
     *,
     known_ids: list[Any] | None = None,
+    required_ids: list[Any] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Strictly validate explicit per-original receipts; never downgrade damage.
 
-    Returns ``[]`` only when the field is absent (legacy generic pointers).
-    An explicitly present field must carry distinct, digest-bound native
-    refusal originals with no nested or uncertain wrapper flags.
+    Returns ``[]`` only when the field is absent and no ids are required
+    (legacy generic pointers). An explicitly present field must carry distinct,
+    digest-bound native refusal originals with no nested or uncertain wrapper
+    flags, and must cover every id in ``required_ids``.
     """
+    required_set = {
+        value for value in (required_ids or [])
+        if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value)
+    }
     if "owned_lease_receipts" not in receipt:
-        return []
+        return None if required_set else []
     originals = receipt["owned_lease_receipts"]
     if not isinstance(originals, list) or not originals:
         return None
@@ -921,6 +956,8 @@ def _validated_owned_lease_receipts(
             return None
         seen.add(lease_id)
         validated.append(original)
+    if not (required_set <= seen):
+        return None
     return validated
 
 
@@ -1020,6 +1057,8 @@ def _checkpoint_before_write(
     archive_dir: Path,
     public_key: Any,
     current_time: Callable[[], datetime],
+    unwritten_lease_ids: list[str] | None = None,
+    refusal_errors: list[str] | None = None,
 ) -> bool:
     """Commit the owned-original checkpoint and revalidate everything post-sync.
 
@@ -1040,6 +1079,14 @@ def _checkpoint_before_write(
     if reserved is None:
         return False
     status, task, _ = reserved
+    prev_receipt = expected_issuance.get("receipt") if isinstance(expected_issuance.get("receipt"), dict) else {}
+    pre_checkpoint_ids = {
+        value for value in [
+            prev_receipt.get("lease_id"),
+            *(prev_receipt.get("related_lease_ids") if isinstance(prev_receipt.get("related_lease_ids"), list) else []),
+        ]
+        if isinstance(value, str)
+    }
     checkpoint = deepcopy(expected_issuance)
     _retain_owned_receipts(checkpoint["receipt"], [row])
     if not json_values_equal(checkpoint, expected_issuance):
@@ -1049,6 +1096,17 @@ def _checkpoint_before_write(
             expected_history=expected_history,
         ):
             return False
+        # Advance the caller's CAS baseline as soon as the checkpoint is durable
+        # so a confirmed pre-write refusal can record blocked/issuance_not_attempted
+        # instead of leaving a stale pending_lease_id reservation behind.
+        expected_issuance.clear()
+        expected_issuance.update(deepcopy(checkpoint))
+        if (
+            unwritten_lease_ids is not None
+            and pending_lease_id not in pre_checkpoint_ids
+            and pending_lease_id not in unwritten_lease_ids
+        ):
+            unwritten_lease_ids.append(pending_lease_id)
 
     post_reserved = _status_still_reserved(
         config, task_id=task_id, fingerprint=fingerprint,
@@ -1069,6 +1127,8 @@ def _checkpoint_before_write(
         root, str(post_request.get("candidate_sha") or ""),
     )
     if input_errors or not isinstance(manifest, dict) or lease.get("release_id") != manifest.get("release_id"):
+        if refusal_errors is not None and input_errors:
+            refusal_errors.extend(input_errors)
         return False
     post_reserved = _status_still_reserved(
         config, task_id=task_id, fingerprint=fingerprint,
@@ -1110,6 +1170,8 @@ def _checkpoint_before_write(
         release_sha=str(post_request.get("candidate_sha") or ""), archive_dir=archive_dir, root=root,
     ))
     if pre_write_errors:
+        if refusal_errors is not None:
+            refusal_errors.extend(pre_write_errors)
         return False
 
     # Final stability confirmation after the post-sync archive/eligibility reads.
@@ -1123,6 +1185,14 @@ def _checkpoint_before_write(
         {item["lease_id"]: item for item, _ in final_records},
         {item["lease_id"]: item for item, _ in records},
     ):
+        return False
+    final_archive_nonce_errors, _ = _nonce_reuse_errors(
+        {}, task_id, fingerprint, _safe_digest(post_request.get("nonce")),
+        archive_dir=archive_dir, config=config,
+    )
+    if final_archive_nonce_errors:
+        if refusal_errors is not None:
+            refusal_errors.extend(final_archive_nonce_errors)
         return False
     final_registry, final_manifest, final_input_errors = _read_release_inputs(
         root, str(post_request.get("candidate_sha") or ""),
@@ -1141,6 +1211,8 @@ def _checkpoint_before_write(
         and json_values_equal(final_manifest, manifest)
         and final_input_errors == input_errors
     ):
+        if refusal_errors is not None and final_input_errors:
+            refusal_errors.extend(final_input_errors)
         return False
     final_now = current_time()
     if lease_exp <= final_now:
@@ -1151,18 +1223,74 @@ def _checkpoint_before_write(
         archive_dir=None, config=config,
     )
     final_errors.extend(final_nonce_errors)
+    final_archived_dep_states: dict[str, Any] = {}
     final_errors.extend(issuance_errors(
         status=final_status, registry=final_registry, manifest=final_manifest,
         manifest_errors=final_input_errors, task_id=task_id,
         target_environment=str(final_request.get("target_environment") or ""),
         release_sha=str(final_request.get("candidate_sha") or ""),
-        archive_dir=archive_dir, root=root,
+        archive_dir=archive_dir, root=root, archived_states=final_archived_dep_states,
     ))
     if final_errors:
+        if refusal_errors is not None:
+            refusal_errors.extend(final_errors)
         return False
 
-    expected_issuance.clear()
-    expected_issuance.update(deepcopy(checkpoint))
+    # Post-last-external-read confirmation with ZERO archive I/O.
+    try:
+        if state_store.get(pending_lease_id) is not None:
+            return False
+        if not all(
+            json_values_equal(state_store.get(item["lease_id"]), item)
+            for item, _ in records
+        ):
+            return False
+    except Exception:
+        return False
+    confirmed_registry, confirmed_manifest, confirmed_input_errors = _read_release_inputs(
+        root, str(final_request.get("candidate_sha") or ""),
+    )
+    confirmed_reserved = _status_still_reserved(
+        config, task_id=task_id, fingerprint=fingerprint,
+        expected_state="issuing", expected_issuance=checkpoint,
+        expected_request=expected_request, expected_history=expected_history,
+        allow_withdrawn=False,
+    )
+    if confirmed_reserved is None:
+        return False
+    confirmed_status, confirmed_task, confirmed_request = confirmed_reserved
+    if not (
+        json_values_equal(confirmed_registry, registry)
+        and json_values_equal(confirmed_manifest, manifest)
+        and confirmed_input_errors == input_errors
+        and json_values_equal(confirmed_task.get("depends_on"), post_task.get("depends_on"))
+    ):
+        if refusal_errors is not None and confirmed_input_errors:
+            refusal_errors.extend(confirmed_input_errors)
+        return False
+    confirmed_now = current_time()
+    if lease_exp <= confirmed_now:
+        return False
+    confirmed_errors = request_errors(confirmed_status, confirmed_task, confirmed_request, now=confirmed_now)
+    confirmed_nonce_errors, _ = _nonce_reuse_errors(
+        confirmed_status, task_id, fingerprint, _safe_digest(confirmed_request.get("nonce")),
+        archive_dir=None, config=config,
+    )
+    confirmed_errors.extend(confirmed_nonce_errors)
+    confirmed_errors.extend(issuance_errors(
+        status=confirmed_status, registry=confirmed_registry, manifest=confirmed_manifest,
+        manifest_errors=confirmed_input_errors, task_id=task_id,
+        target_environment=str(confirmed_request.get("target_environment") or ""),
+        release_sha=str(confirmed_request.get("candidate_sha") or ""),
+        archive_dir=None, root=root, archived_states=final_archived_dep_states,
+    ))
+    if confirmed_errors:
+        if refusal_errors is not None:
+            refusal_errors.extend(confirmed_errors)
+        return False
+
+    if unwritten_lease_ids is not None:
+        unwritten_lease_ids.clear()
     return True
 
 
@@ -1748,12 +1876,8 @@ def _revalidate_reserved_admission(
         status, task_id, fingerprint, _safe_digest(request.get("nonce")),
         archive_dir=None, config=config,
     )
-    nonce_errors, nonce_rejected = _nonce_reuse_errors(
-        status, task_id, fingerprint, _safe_digest(request.get("nonce")),
-        archive_dir=archive_dir, config=config,
-    )
-    nonce_errors = [*archive_nonce_errors, *nonce_errors]
-    nonce_rejected = archive_nonce_rejected or nonce_rejected
+    nonce_errors = [*archive_nonce_errors, *board_nonce_errors]
+    nonce_rejected = archive_nonce_rejected or board_nonce_rejected
     errors.extend(nonce_errors)
     uncertain_eligibility: list[str] = []
     eligibility_errors = issuance_errors(
@@ -1792,6 +1916,10 @@ def _revalidate_reserved_admission(
             originals_changed = True
         if originals_changed and not history_uncertain:
             errors.append(_HISTORICAL_RECORD_CORRUPTED)
+    final_archive_nonce_errors, final_archive_nonce_rejected = _nonce_reuse_errors(
+        {}, task_id, fingerprint, _safe_digest(request.get("nonce")),
+        archive_dir=archive_dir, config=config,
+    )
     final_registry, final_manifest, final_input_errors = _read_release_inputs(root, str(request.get("candidate_sha") or ""))
     final_reserved = _status_still_reserved(
         config, task_id=task_id, fingerprint=fingerprint, expected_state=expected_state,
@@ -1801,11 +1929,7 @@ def _revalidate_reserved_admission(
     if final_reserved is None:
         return None
     final_status, final_task, final_request = final_reserved
-    final_req_errors = request_errors(final_status, final_task, final_request, now=now)
-    final_board_nonce_errors, final_board_nonce_rejected = _nonce_reuse_errors(
-        final_status, task_id, fingerprint, _safe_digest(final_request.get("nonce")),
-        archive_dir=None, config=config,
-    )
+    final_archived_dep_states: dict[str, Any] = {}
     final_uncertain_eligibility: list[str] = []
     final_eligibility_errors = issuance_errors(
         status=final_status,
@@ -1818,17 +1942,73 @@ def _revalidate_reserved_admission(
         archive_dir=archive_dir,
         root=root,
         uncertain_errors=final_uncertain_eligibility,
+        archived_states=final_archived_dep_states,
     )
-    evidence_changed = not (
+    # Post-last-external-read confirmation with ZERO archive I/O.
+    if state_store is not None and reconciliation is not None and not originals_changed:
+        try:
+            if not all(
+                json_values_equal(state_store.get(row["lease_id"]), row)
+                for row, _ in records
+            ):
+                originals_changed = True
+        except Exception:
+            originals_changed = True
+        if originals_changed and not history_uncertain and _HISTORICAL_RECORD_CORRUPTED not in errors:
+            errors.append(_HISTORICAL_RECORD_CORRUPTED)
+    confirmed_registry, confirmed_manifest, confirmed_input_errors = _read_release_inputs(
+        root, str(final_request.get("candidate_sha") or ""),
+    )
+    confirmed_reserved = _status_still_reserved(
+        config, task_id=task_id, fingerprint=fingerprint, expected_state=expected_state,
+        expected_issuance=expected_issuance, expected_request=expected_request,
+        expected_history=expected_history,
+    )
+    if confirmed_reserved is None:
+        return None
+    confirmed_status, confirmed_task, confirmed_request = confirmed_reserved
+    confirmed_now = current_time()
+    confirmed_req_errors = request_errors(confirmed_status, confirmed_task, confirmed_request, now=confirmed_now)
+    confirmed_board_nonce_errors, confirmed_board_nonce_rejected = _nonce_reuse_errors(
+        confirmed_status, task_id, fingerprint, _safe_digest(confirmed_request.get("nonce")),
+        archive_dir=None, config=config,
+    )
+    confirmed_uncertain_eligibility: list[str] = []
+    confirmed_eligibility_errors = issuance_errors(
+        status=confirmed_status,
+        registry=confirmed_registry,
+        manifest=confirmed_manifest,
+        manifest_errors=confirmed_input_errors,
+        task_id=task_id,
+        target_environment=str(confirmed_request.get("target_environment") or ""),
+        release_sha=str(confirmed_request.get("candidate_sha") or ""),
+        archive_dir=None,
+        root=root,
+        uncertain_errors=confirmed_uncertain_eligibility,
+        archived_states=final_archived_dep_states,
+    )
+    other_evidence_changed = not (
         json_values_equal(final_registry, registry)
+        and json_values_equal(confirmed_registry, registry)
         and json_values_equal(final_manifest, manifest)
+        and json_values_equal(confirmed_manifest, manifest)
         and final_input_errors == input_errors
-        and final_req_errors == req_errors
-        and final_board_nonce_errors == board_nonce_errors
-        and final_board_nonce_rejected == board_nonce_rejected
+        and confirmed_input_errors == input_errors
+        and confirmed_req_errors == req_errors
+        and confirmed_board_nonce_errors == board_nonce_errors
+        and confirmed_board_nonce_rejected == board_nonce_rejected
+        and json_values_equal(final_task.get("depends_on"), task.get("depends_on"))
+        and json_values_equal(confirmed_task.get("depends_on"), task.get("depends_on"))
         and final_eligibility_errors == eligibility_errors
         and final_uncertain_eligibility == uncertain_eligibility
+        and confirmed_eligibility_errors == eligibility_errors
+        and confirmed_uncertain_eligibility == uncertain_eligibility
     )
+    archive_nonce_changed = not (
+        final_archive_nonce_errors == archive_nonce_errors
+        and final_archive_nonce_rejected == archive_nonce_rejected
+    )
+    evidence_changed = other_evidence_changed or archive_nonce_changed
     if evidence_changed:
         # Before any lease is minted for a fresh approval, retain the explicit
         # pre-issuance refusal and any unrelated board updates instead of
@@ -1836,19 +2016,31 @@ def _revalidate_reserved_admission(
         if expected_state == "issuing" and not is_issuing_recovery and durable_record is None:
             merged_errors = [
                 *errors,
-                *final_req_errors,
-                *final_input_errors,
-                *final_board_nonce_errors,
-                *final_eligibility_errors,
+                *final_archive_nonce_errors,
+                *confirmed_req_errors,
+                *confirmed_input_errors,
+                *confirmed_board_nonce_errors,
+                *confirmed_eligibility_errors,
             ]
             if not merged_errors:
                 merged_errors.append(_HISTORICAL_RECORD_CORRUPTED)
             return (
-                final_status, final_task, final_request, ref_sha, merged_errors,
-                final_registry, final_manifest, [], reconciled_ids, reconciliation, False,
+                confirmed_status, confirmed_task, confirmed_request, ref_sha, merged_errors,
+                confirmed_registry, confirmed_manifest, [], reconciled_ids, reconciliation, False,
+            )
+        if (
+            expected_state == "issued"
+            and not other_evidence_changed
+            and final_archive_nonce_errors
+            and not final_archive_nonce_rejected
+        ):
+            return (
+                confirmed_status, confirmed_task, confirmed_request, ref_sha,
+                [*errors, *final_archive_nonce_errors],
+                confirmed_registry, confirmed_manifest, [], reconciled_ids, reconciliation, False,
             )
         return None
-    status, task, request = final_status, final_task, final_request
+    status, task, request = confirmed_status, confirmed_task, confirmed_request
     errors.extend(eligibility_errors)
     precondition_failed = precondition_failed or (
         not nonce_errors and len(eligibility_errors) > len(uncertain_eligibility)
@@ -1892,6 +2084,8 @@ def _record_blocked(
     expected_issuance: dict[str, Any] | None = None,
     expected_request: dict[str, Any] | None = None,
     expected_history: list[Any] | None = None,
+    exclude_unwritten_lease_ids: list[str] | None = None,
+    allow_withdrawn: bool = True,
 ) -> bool:
     schema = (config.get("schema", {}) or {}) if isinstance(config, dict) else {}
     task_id_field = schema.get("task_id_field", "id")
@@ -1900,7 +2094,7 @@ def _record_blocked(
         reserved = _status_still_reserved(
             config, task_id=task_id, fingerprint=fingerprint,
             expected_issuance=expected_issuance, expected_request=expected_request,
-            expected_history=expected_history,
+            expected_history=expected_history, allow_withdrawn=allow_withdrawn,
         )
         if reserved is None:
             return False
@@ -1920,15 +2114,33 @@ def _record_blocked(
         ),
         updated_at=_utc(),
     )
+    owned_record_ids = {
+        row.get("lease_id") for row in (owned_records or [])
+        if isinstance(row, dict) and isinstance(row.get("lease_id"), str)
+    }
+    excluded_unwritten = (
+        {
+            value for value in (exclude_unwritten_lease_ids or [])
+            if isinstance(value, str) and value not in owned_record_ids
+        }
+        if issuance_not_attempted and not lease_state_uncertain
+        else set()
+    )
     previous = task.get(ISSUANCE_FIELD)
     previous_originals: list[dict[str, Any]] = []
     if isinstance(previous, dict) and previous.get("request_fingerprint") == fingerprint:
         previous_receipt = previous.get("receipt")
         if isinstance(previous_receipt, dict):
-            lease_id = lease_id or previous_receipt.get("lease_id")
+            prev_lease_id = previous_receipt.get("lease_id")
+            if prev_lease_id in excluded_unwritten:
+                prev_lease_id = None
+            lease_id = lease_id or prev_lease_id
             previous_ids = previous_receipt.get("related_lease_ids", [])
             if isinstance(previous_ids, list):
-                lease_ids = [*(lease_ids or []), *previous_ids]
+                lease_ids = [
+                    *(lease_ids or []),
+                    *[value for value in previous_ids if value not in excluded_unwritten],
+                ]
             else:
                 lease_state_uncertain = True
             lease_state_uncertain = lease_state_uncertain or previous_receipt.get("lease_state_uncertain") is True
@@ -1936,11 +2148,18 @@ def _record_blocked(
                 previous_receipt.get("lease_id"),
                 *(previous_ids if isinstance(previous_ids, list) else []),
             ]
-            validated = _validated_owned_lease_receipts(previous, previous_receipt, known_ids=known_ids)
+            validated = _validated_owned_lease_receipts(
+                previous,
+                previous_receipt,
+                known_ids=known_ids,
+                required_ids=_required_owned_lease_ids(previous, previous_receipt),
+            )
             if validated is None:
                 lease_state_uncertain = True
             else:
-                previous_originals = validated
+                previous_originals = [
+                    row for row in validated if row["lease_id"] not in excluded_unwritten
+                ]
         else:
             lease_state_uncertain = True
     safe_ids = sorted({
@@ -1985,7 +2204,7 @@ def _record_blocked(
         reserved = _status_still_reserved(
             config, task_id=task_id, fingerprint=fingerprint,
             expected_issuance=expected_issuance, expected_request=expected_request,
-            expected_history=expected_history,
+            expected_history=expected_history, allow_withdrawn=allow_withdrawn,
         )
         if reserved is None:
             return False
@@ -2087,7 +2306,10 @@ def _history_receipts(
         else:
             related_list = raw_related
         validated_originals = _validated_owned_lease_receipts(
-            entry, receipt, known_ids=[lease_id, *related_list],
+            entry,
+            receipt,
+            known_ids=[lease_id, *related_list],
+            required_ids=_required_owned_lease_ids(entry, receipt),
         )
         if validated_originals is None:
             malformed = True
@@ -2096,9 +2318,18 @@ def _history_receipts(
             originals = {original["lease_id"]: original for original in validated_originals}
         for related_id in related_list:
             # Preserve each confirmed original's own native receipt. Genuine
-            # other-approval pointers require a read but inherit no attribution.
-            pointer = (dict(entry, receipt=originals[related_id]) if related_id in originals
-                       else {"receipt": {"lease_id": related_id}})
+            # other-approval pointers require a read but inherit no attribution;
+            # new-writer terminal records must never downgrade their own lease
+            # to a bare lookup pointer by dropping owned_lease_receipts.
+            if related_id in originals:
+                pointer = dict(entry, receipt=originals[related_id])
+            elif "request_digest" in entry and entry.get("state") != "issuing":
+                pointer = {
+                    "receipt": {"lease_id": related_id},
+                    "_disallow_owner_fingerprint": entry["request_fingerprint"],
+                }
+            else:
+                pointer = {"receipt": {"lease_id": related_id}}
             by_lease_id.setdefault(related_id, []).append(pointer)
         if isinstance(lease_id, str):
             by_lease_id.setdefault(lease_id, []).append(entry)
@@ -2266,7 +2497,10 @@ def _reconciled_durable_records(
         else:
             related_list = raw_related
         validated_originals = _validated_owned_lease_receipts(
-            current, receipt, known_ids=[receipt.get("lease_id"), *related_list],
+            current,
+            receipt,
+            known_ids=[receipt.get("lease_id"), *related_list],
+            required_ids=_required_owned_lease_ids(current, receipt),
         )
         if validated_originals is None:
             uncertain = True
@@ -2397,6 +2631,9 @@ def _historical_record_identity_matches(
     if stored_lease.get("lease_id") != expected_lease_id:
         return False
     if str(stored_lease.get("task_id") or "").strip() != task_id:
+        return False
+    disallowed_fp = history_entry.get("_disallow_owner_fingerprint")
+    if disallowed_fp is not None and stored_lease.get("request_fingerprint") == disallowed_fp:
         return False
     receipt = history_entry.get("receipt") if isinstance(history_entry.get("receipt"), dict) else {}
     if require_durable_digest and "durable_record_digest" not in receipt:
@@ -3096,14 +3333,19 @@ def process_release_lease_issuance(
                     continue
 
                 lease = None
+                before_write_unwritten_ids: list[str] = []
+                before_write_refusal_errors: list[str] = []
                 refusal_context["issuance_not_attempted"] = False
                 try:
                     durable_record = issue_release_lease(
-                        before_write=lambda row, tid=task_id, fp=fingerprint, context=reservation_context, pk=public_key, store=state_store: _checkpoint_before_write(
+                        before_write=lambda row, tid=task_id, fp=fingerprint, context=reservation_context, pk=public_key, store=state_store, unwritten=before_write_unwritten_ids, rerrors=before_write_refusal_errors: _checkpoint_before_write(
                             config, task_id=tid, fingerprint=fp, row=row,
                             commit_status=commit_status, state_store=store,
                             root=root, archive_dir=archive_dir, public_key=pk,
-                            current_time=current_time, **context,
+                            current_time=current_time,
+                            unwritten_lease_ids=unwritten,
+                            refusal_errors=rerrors,
+                            **context,
                         ),
                         task_id=task_id,
                         target_environment=str(request["target_environment"]),
@@ -3152,11 +3394,13 @@ def process_release_lease_issuance(
                         request,
                         fingerprint,
                         settings,
-                        exc.errors if not_attempted else ["lease issuance or durable GCS CAS failed"],
+                        (before_write_refusal_errors or exc.errors) if not_attempted else ["lease issuance or durable GCS CAS failed"],
                         **refusal_context,
                         lease_id=lease["lease_id"] if lease is not None else None,
                         lease_ids=known_lease_ids,
                         lease_state_uncertain=lease is None and not not_attempted,
+                        exclude_unwritten_lease_ids=before_write_unwritten_ids if not_attempted else None,
+                        allow_withdrawn=not (not_attempted and before_write_unwritten_ids),
                         commit_status=commit_status,
                         dispatch_ref_sha=ref_sha,
                     ) or changed
@@ -3434,6 +3678,7 @@ def process_release_lease_issuance(
                         else []
                     ),
                 ],
+                required_ids=_required_owned_lease_ids(issued_record, issued_record["receipt"]),
             )
             if validated_originals:
                 blocked_record["receipt"]["owned_lease_receipts"] = deepcopy(validated_originals)

@@ -173,6 +173,34 @@ def test_an_unfinished_dependency_blocks_issuance() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "status",
+    ["todo", "in_progress", "review", "review_approved", "blocked", "cancelled", "superseded"],
+)
+def test_known_incomplete_dependency_statuses_are_not_marked_uncertain(status: str) -> None:
+    uncertain: list[str] = []
+    errors = dependency_errors(
+        build_status(dependency_status=status),
+        TASK_ID,
+        uncertain_errors=uncertain,
+    )
+    assert errors == [f"dependency {DEPENDENCY_ID} of {TASK_ID} is {status!r}, expected 'done'"]
+    assert uncertain == []
+
+
+@pytest.mark.parametrize("status", ["unknown_status", "completed", "archived", "pending_review"])
+def test_unrecognized_dependency_statuses_are_marked_uncertain(status: str) -> None:
+    uncertain: list[str] = []
+    errors = dependency_errors(
+        build_status(dependency_status=status),
+        TASK_ID,
+        uncertain_errors=uncertain,
+    )
+    assert len(errors) == 1
+    assert uncertain == errors
+    assert "dependency" in errors[0]
+
+
 def test_an_unresolvable_dependency_is_a_blocker_not_a_pass() -> None:
     errors = dependency_errors(build_status(depends_on=["ODP-GHOST-001"]), TASK_ID)
     assert any("cannot be resolved" in error for error in errors)

@@ -67,6 +67,15 @@ DEFAULT_STATE_DIR = ROOT / ".orchestrator/state/release-leases"
 DEFAULT_ARCHIVE_DIR = ROOT / "ai-task-archive/tasks"
 
 DONE_STATUS = "done"
+KNOWN_INCOMPLETE_DEPENDENCY_STATUSES = frozenset({
+    "todo",
+    "in_progress",
+    "review",
+    "review_approved",
+    "blocked",
+    "cancelled",
+    "superseded",
+})
 ISSUER_NAME = ".orchestrator/release_lease.py"
 
 
@@ -76,6 +85,7 @@ def dependency_errors(
     *,
     archive_dir: Path | None = None,
     uncertain_errors: list[str] | None = None,
+    archived_states: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return why *task_id*'s dependency graph does not authorise a release yet.
 
@@ -108,15 +118,21 @@ def dependency_errors(
     if depends_on is None:
         depends_on = []
     if not isinstance(depends_on, list):
-        return [f"task {task_id} has a malformed depends_on field"]
+        error = f"task {task_id} has a malformed depends_on field"
+        if uncertain_errors is not None:
+            uncertain_errors.append(error)
+        return [error]
 
     errors: list[str] = []
     for raw in depends_on:
         dependency_id = str(raw).strip()
         if not dependency_id:
-            errors.append(f"task {task_id} declares an empty dependency id")
+            error = f"task {task_id} declares an empty dependency id"
+            errors.append(error)
+            if uncertain_errors is not None:
+                uncertain_errors.append(error)
             continue
-        state = _dependency_state(index, dependency_id, archive_dir)
+        state = _dependency_state(index, dependency_id, archive_dir, archived_states=archived_states)
         if state is None:
             error = (
                 f"dependency {dependency_id} of {task_id} cannot be resolved in the status "
@@ -125,24 +141,43 @@ def dependency_errors(
             errors.append(error)
             if uncertain_errors is not None:
                 uncertain_errors.append(error)
-        elif state != DONE_STATUS:
+        elif state == DONE_STATUS:
+            continue
+        elif state in KNOWN_INCOMPLETE_DEPENDENCY_STATUSES:
             errors.append(
                 f"dependency {dependency_id} of {task_id} is {state!r}, expected {DONE_STATUS!r}"
             )
+        else:
+            error = (
+                f"dependency {dependency_id} of {task_id} has unrecognized status {state!r}; "
+                "refusing to assume its completion state"
+            )
+            errors.append(error)
+            if uncertain_errors is not None:
+                uncertain_errors.append(error)
     return errors
 
 
 def _dependency_state(
-    index: dict[str, Any], dependency_id: str, archive_dir: Path | None
+    index: dict[str, Any],
+    dependency_id: str,
+    archive_dir: Path | None,
+    *,
+    archived_states: dict[str, Any] | None = None,
 ) -> str | None:
-    task = index.get(normalize_task_id(dependency_id))
+    normalized = normalize_task_id(dependency_id)
+    task = index.get(normalized)
     if isinstance(task, dict):
         # Board and archive evidence use the same type rule below.
         state = task.get("status")
-    elif archive_dir is None:
-        return None
-    else:
+    elif archive_dir is not None:
         state = _archived_dependency_state(archive_dir, dependency_id)
+        if archived_states is not None:
+            archived_states[normalized] = state
+    elif archived_states is not None:
+        state = archived_states.get(normalized)
+    else:
+        return None
     return state.strip().lower() if isinstance(state, str) and state.strip() else None
 
 
@@ -184,6 +219,7 @@ def issuance_errors(
     archive_dir: Path | None = None,
     root: Path = ROOT,
     uncertain_errors: list[str] | None = None,
+    archived_states: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return every refusal; optionally identify unresolved native evidence.
 
@@ -198,7 +234,11 @@ def issuance_errors(
             f"target_environment {target_environment!r} must be one of {list(TARGET_ENVIRONMENTS)}"
         )
     errors.extend(dependency_errors(
-        status, task_id, archive_dir=archive_dir, uncertain_errors=uncertain_errors,
+        status,
+        task_id,
+        archive_dir=archive_dir,
+        uncertain_errors=uncertain_errors,
+        archived_states=archived_states,
     ))
     errors.extend(manifest_errors)
 
