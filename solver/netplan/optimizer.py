@@ -34,7 +34,6 @@ from solver.netplan.model import (
     ManagementBaselineInput,
     NetPlanConstraints,
     NetworkAction,
-    OptionDomainContractError,
     _validate_period_key_delimiter,
     canonical_sha256,
 )
@@ -272,10 +271,14 @@ def _option_is_lease_admissible(
         if not expected_dest or result.entity_id.strip() != expected_dest:
             return False
     elif option.action is NetworkAction.MOVE:
-        if not _occupied_destination_site_id(option) or _lease_source_site_id(option) is None:
+        expected_dest = _occupied_destination_site_id(option)
+        if not expected_dest or " -> " not in result.entity_id:
+            return False
+        src_part, dest_part = result.entity_id.split(" -> ", 1)
+        if not src_part.strip() or dest_part.strip() != expected_dest:
             return False
     elif not _is_candidate_defer_option(option):
-        if _lease_source_site_id(option) is None:
+        if not result.entity_id.strip() or " -> " in result.entity_id:
             return False
     return True
 
@@ -689,21 +692,6 @@ def _requires_prior_open_for_candidate(
     )
 
 
-_UNASSIGNED_MOVE_DESTINATIONS = ("unassigned-destination", "missing-dest")
-
-
-def _extract_move_lease_source(entity_id: str, expected_dest: str) -> str | None:
-    """Return the full MOVE source site ID when ``entity_id`` ends with `` -> <expected_dest>``."""
-    trimmed = entity_id.strip()
-    if not expected_dest or not trimmed.endswith(expected_dest):
-        return None
-    prefix, sep, trailing = trimmed[: len(trimmed) - len(expected_dest)].rpartition(" -> ")
-    if not sep or trailing.strip():
-        return None
-    source = prefix.strip()
-    return source or None
-
-
 def _lease_source_site_id(option: ActionOption) -> str | None:
     if (
         option.lease_admissibility is None
@@ -712,15 +700,10 @@ def _lease_source_site_id(option: ActionOption) -> str | None:
     ):
         return None
     if option.action is NetworkAction.MOVE:
-        entity_id = option.lease_admissibility.entity_id
-        expected_dest = _occupied_destination_site_id(option)
-        if expected_dest is not None:
-            return _extract_move_lease_source(entity_id, expected_dest)
-        for placeholder in _UNASSIGNED_MOVE_DESTINATIONS:
-            source = _extract_move_lease_source(entity_id, placeholder)
-            if source is not None:
-                return source
-        return None
+        if " -> " not in option.lease_admissibility.entity_id:
+            return None
+        source = option.lease_admissibility.entity_id.split(" -> ", 1)[0].strip()
+        return source or None
     source = option.lease_admissibility.entity_id.strip()
     return source or None
 
@@ -3212,42 +3195,66 @@ def compute_solver_problem_hash(
 def _validate_option_domain(
     options_by_entity: dict[str, tuple[ActionOption, ...]],
 ) -> None:
-    """Reject action-only identities, whitespace ambiguity, or inconsistent period_key declarations.
-
-    Every entity's identity is checked before any rule that postdates persisted
-    scenarios, so ``OptionDomainContractError`` always means "consistent, but
-    under an earlier contract" and never stands in for a corrupt domain.
-    """
-    repeats_action = _validate_option_identities(options_by_entity)
-    try:
-        _validate_current_domain_rules(options_by_entity)
-    except OptionDomainContractError as exc:
-        if repeats_action:
-            # The contract before these rules allowed one option per action,
-            # whatever its period or lease, so it refused this domain too.
-            raise ValueError(str(exc)) from exc
-        raise
-
-
-def _validate_option_identities(
-    options_by_entity: dict[str, tuple[ActionOption, ...]],
-) -> bool:
-    """Reject mismatched or duplicate options; report whether an entity repeats an action."""
-    repeats_action = False
+    """Reject action-only identities, whitespace ambiguity, or inconsistent period_key declarations."""
+    has_blank_period = False
+    has_non_blank_period = False
+    interval_keys: dict[tuple[Any, Any], str] = {}
+    opaque_keys: set[str] = set()
+    normalized_entities: dict[str, str] = {}
     for entity_id, options in options_by_entity.items():
+        if not isinstance(entity_id, str) or not entity_id.strip():
+            raise ValueError("entity_id must be a non-empty string")
+        if entity_id != entity_id.strip():
+            raise ValueError(
+                f"entity_id {entity_id!r} cannot have leading or trailing whitespace"
+            )
+        norm_entity = entity_id.strip()
+        prior_entity = normalized_entities.setdefault(norm_entity, entity_id)
+        if prior_entity != entity_id:
+            raise ValueError(
+                f"entity_id keys {prior_entity!r} and {entity_id!r} collide after normalization"
+            )
         seen_by_action: defaultdict[tuple[str, NetworkAction], list[str | None]] = defaultdict(list)
         for option in options:
             if option.entity_id != entity_id:
                 raise ValueError(
                     f"option entity_id {option.entity_id!r} does not match domain {entity_id!r}"
                 )
+            if (
+                option.destination_site_id is not None
+                and option.destination_site_id != option.destination_site_id.strip()
+            ):
+                raise ValueError(
+                    f"destination_site_id {option.destination_site_id!r} cannot have leading or trailing whitespace"
+                )
+            if option.period_key != "" and not _normalized_period_key(option.period_key):
+                raise ValueError(
+                    f"option period_key for {entity_id!r}:{option.action.value!r} cannot be whitespace-only"
+                )
             period = _normalized_period_key(option.period_key)
+            if period:
+                _validate_period_key_delimiter(period)
+                has_non_blank_period = True
+                try:
+                    interval = parse_planning_horizon(period)
+                except ValueError:
+                    opaque_keys.add(period)  # Opaque period labels retain lexical contract.
+                else:
+                    prior_key = interval_keys.setdefault(interval, period)
+                    if prior_key != period:
+                        raise ValueError(
+                            f"period_key aliases {prior_key!r} and {period!r} describe the same interval; "
+                            "use one period_key consistently across options and caps"
+                        )
+            else:
+                has_blank_period = True
+            identity = (period, option.action)
             lease_source = (
                 _lease_source_site_id(option)
                 if option.lease_admissibility is not None
                 else None
             )
-            prior_sources = seen_by_action[(period, option.action)]
+            prior_sources = seen_by_action[identity]
             if prior_sources and (
                 lease_source is None
                 or any(src is None for src in prior_sources)
@@ -3263,68 +3270,12 @@ def _validate_option_identities(
                     f"({entity_id!r}, {period!r}, {option.action.value!r})"
                 )
             prior_sources.append(lease_source)
-        if len({option.action for option in options}) < len(options):
-            repeats_action = True
-    return repeats_action
-
-
-def _validate_current_domain_rules(
-    options_by_entity: dict[str, tuple[ActionOption, ...]],
-) -> None:
-    """Apply the id and period rules added after scenarios had been persisted."""
-    has_blank_period = False
-    has_non_blank_period = False
-    interval_keys: dict[tuple[Any, Any], str] = {}
-    opaque_keys: set[str] = set()
-    normalized_entities: dict[str, str] = {}
-    for entity_id, options in options_by_entity.items():
-        if not isinstance(entity_id, str) or not entity_id.strip():
-            raise OptionDomainContractError("entity_id must be a non-empty string")
-        if entity_id != entity_id.strip():
-            raise OptionDomainContractError(
-                f"entity_id {entity_id!r} cannot have leading or trailing whitespace"
-            )
-        norm_entity = entity_id.strip()
-        prior_entity = normalized_entities.setdefault(norm_entity, entity_id)
-        if prior_entity != entity_id:
-            raise OptionDomainContractError(
-                f"entity_id keys {prior_entity!r} and {entity_id!r} collide after normalization"
-            )
-        for option in options:
-            if (
-                option.destination_site_id is not None
-                and option.destination_site_id != option.destination_site_id.strip()
-            ):
-                raise OptionDomainContractError(
-                    f"destination_site_id {option.destination_site_id!r} cannot have leading or trailing whitespace"
-                )
-            if option.period_key != "" and not _normalized_period_key(option.period_key):
-                raise OptionDomainContractError(
-                    f"option period_key for {entity_id!r}:{option.action.value!r} cannot be whitespace-only"
-                )
-            period = _normalized_period_key(option.period_key)
-            if period:
-                _validate_period_key_delimiter(period)
-                has_non_blank_period = True
-                try:
-                    interval = parse_planning_horizon(period)
-                except ValueError:
-                    opaque_keys.add(period)  # Opaque period labels retain lexical contract.
-                else:
-                    prior_key = interval_keys.setdefault(interval, period)
-                    if prior_key != period:
-                        raise OptionDomainContractError(
-                            f"period_key aliases {prior_key!r} and {period!r} describe the same interval; "
-                            "use one period_key consistently across options and caps"
-                        )
-            else:
-                has_blank_period = True
     if has_blank_period and has_non_blank_period:
-        raise OptionDomainContractError(
+        raise ValueError(
             "mixed blank and non-blank period_key values in scenario options; declare period_key consistently"
         )
     if interval_keys and opaque_keys:
-        raise OptionDomainContractError(
+        raise ValueError(
             "mixed calendar and opaque period_key values in scenario options; declare period_key consistently"
         )
     ordered_intervals = sorted(interval_keys.items(), key=lambda item: item[0])
@@ -3332,7 +3283,7 @@ def _validate_current_domain_rules(
         ordered_intervals, ordered_intervals[1:], strict=False
     ):
         if curr_start <= prev_end:
-            raise OptionDomainContractError(
+            raise ValueError(
                 f"overlapping period_key intervals {prev_key!r} "
                 f"({prev_start.isoformat()}..{prev_end.isoformat()}) and {curr_key!r} "
                 f"({curr_start.isoformat()}..{curr_end.isoformat()}); "

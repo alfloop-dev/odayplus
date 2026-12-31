@@ -18,12 +18,10 @@ from modules.netplan import (
     ConstraintClass,
     ExistingStoreInput,
     InMemoryNetPlanRepository,
-    InvalidNetPlanTransitionError,
     LandlordConsentStatus,
     LeaseAdmissibilityStatus,
     ManagementApprovalReceipt,
     ManagementBaselineInput,
-    NetPlanApprovalError,
     NetPlanProductionExecutionError,
     NetPlanScenario,
     NetPlanScenarioStatus,
@@ -33,7 +31,6 @@ from modules.netplan import (
     load_lease_dataset,
 )
 from modules.netplan.domain.planning import (
-    OptionDomainContractError,
     ScenarioSolveRecord,
     apply_lease_admissibility_to_options,
 )
@@ -46,7 +43,6 @@ from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.repositories import DurableNetPlanRepository
 from solver.netplan import (
     BUSINESS_UAT_VERIFIED,
-    STATUS_OPTIMAL,
     CandidateSiteLeaseTerms,
     FixedManagementApprovalReceiptVerifier,
     LeaseAdmissibilityChecker,
@@ -5357,7 +5353,6 @@ _REFUSED_BY_LATER_RULES = {
     "destination": {"store-a": (_keep("store-a", destination_site_id=" site-1 "),)},
     "blank-period": {"store-a": (_keep("store-a", "  "),)},
     "delimiter": {"store-a": (_keep("store-a", "2026Q4@x"),)},
-    "mixed-blank": {"store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b"),)},
     "mixed-opaque": {
         "store-a": (_keep("store-a", "2026Q4"),), "store-b": (_keep("store-b", "wave-1"),)
     },
@@ -5368,6 +5363,11 @@ _REFUSED_BY_LATER_RULES = {
         "store-a": (_keep("store-a", "2026Q4"),),
         "store-b": (_keep("store-b", "2026-11-01..2027-01-31"),),
     },
+    # An action repeated across periods says nothing about a row being corrupt.
+    "repeated-padded": {" a ": (_keep(" a ", "2026Q4"), _keep(" a ", "2027Q1"))},
+    "repeated-alias": {"a": (_keep("a", "2026Q4"), _keep("a", "2026-Q4"))},
+    "repeated-mixed-opaque": {"a": (_keep("a", "2026Q4"), _keep("a", "wave-1"))},
+    "repeated-delimiter": {"a": (_keep("a", "2026Q4@x"), _keep("a", "2027Q1"))},
 }
 
 
@@ -5403,19 +5403,22 @@ def test_solve_is_stale_when_later_domain_rules_refuse_its_stored_options(option
     [
         ({"store-a": (_keep("store-b"),)}, "does not match domain"),
         ({"store-a": (_keep("store-a"), _keep("store-a"))}, "duplicate"),
+        ({"a": (_keep("a"), _keep("a", "2026Q4"))}, "mixed blank"),
+        ({"a": (_keep("a", "2026Q4"),), "b": (_keep("b"),)}, "mixed blank"),
+        ({"a": (_keep("a", "2026Q4"),), "b": (_keep("b", "  "),)}, "mixed blank"),
+        ({" a ": (_keep(" a "),), "b": (_keep("b"), _keep("b", "2026Q4"))}, "mixed blank"),
+        (
+            {"a": (_keep("a", "2026Q4"), replace(_keep("a"), action=NetworkAction.IMPROVE))},
+            "mixed blank",
+        ),
+    ],
+    ids=[
+        "mismatch", "duplicate", "mixed-entity", "mixed-domain", "mixed-whitespace",
+        "mixed-padded", "mixed-actions",
     ],
 )
 def test_staleness_does_not_hide_an_inconsistent_stored_domain(options, message) -> None:
-    scenario, solve = _solved_before_domain_rules(options)
-    for check, args in (
-        (scenario.to_dict, ()),
-        (solve.is_stale, (scenario,)),
-        (replace(solve, problem_hash="").is_stale, (scenario,)),
-        (replace(solve, model_version="netplan-network-baseline-v0").is_stale, (scenario,)),
-    ):
-        with pytest.raises(ValueError, match=message) as refused:
-            check(*args)
-        assert not isinstance(refused.value, OptionDomainContractError)
+    _assert_corrupt_not_stale(options, message)
 
 
 def _in_every_order(options):
@@ -5436,11 +5439,11 @@ def _assert_corrupt_not_stale(options, message) -> None:
             (solve.is_stale, (scenario,)),
             (replace(solve, problem_hash="").is_stale, (scenario,)),
             (replace(solve, model_version="netplan-network-baseline-v0").is_stale, (scenario,)),
-            (optimizer._validate_option_domain, (ordered,)),
         ):
-            with pytest.raises(ValueError, match=message) as refused:
+            with pytest.raises(ValueError, match=message):
                 check(*args)
-            assert not isinstance(refused.value, OptionDomainContractError)
+        with pytest.raises(ValueError):
+            optimizer._validate_option_domain(ordered)
 
 
 @pytest.mark.parametrize("rule", _REFUSED_BY_LATER_RULES)
@@ -5449,31 +5452,13 @@ def test_a_later_rule_never_hides_an_inconsistent_stored_domain(rule) -> None:
     stray = _keep("store-z")
     # The defect sits in the entity that breaks the later rule, or in a clean
     # entity checked before or after it.
-    for entity, (kept,) in options.items():
+    for entity, (kept, *_) in options.items():
         _assert_corrupt_not_stale({**options, entity: (kept, stray)}, "does not match domain")
         _assert_corrupt_not_stale({**options, entity: (kept, kept)}, "duplicate")
     for entity in ("", "zz"):
         clean = replace(kept, entity_id=entity, destination_site_id=None)
         _assert_corrupt_not_stale({**options, entity: (clean, stray)}, "does not match domain")
         _assert_corrupt_not_stale({**options, entity: (clean, clean)}, "duplicate")
-
-
-@pytest.mark.parametrize(
-    ("options", "message"),
-    [
-        ({" a ": (_keep(" a ", "2026Q4"), _keep(" a ", "2027Q1"))}, "whitespace"),
-        ({"a": (_keep("a"), _keep("a", "2026Q4"))}, "mixed blank"),
-        ({"a": (_keep("a", "2026Q4"), _keep("a", "2026-Q4"))}, "aliases"),
-        ({"a": (_keep("a", "2026Q4"), _keep("a", "wave-1"))}, "mixed calendar"),
-        ({"a": (_keep("a", "2026Q4@x"), _keep("a", "2027Q1"))}, "reserved delimiter"),
-        ({" a ": (_keep(" a "),), "b": (_keep("b"), _keep("b", "2026Q4"))}, "whitespace"),
-    ],
-    ids=["padded", "mixed-blank", "alias", "mixed-opaque", "delimiter", "other-entity"],
-)
-def test_an_action_repeated_across_periods_was_never_an_earlier_contract(options, message) -> None:
-    # Before the period rules an entity had one option per action, whatever its
-    # period: no release accepted these, so they are corrupt rather than old.
-    _assert_corrupt_not_stale(options, message)
 
 
 def test_an_action_repeated_across_valid_periods_still_solves_and_replays() -> None:
@@ -5507,16 +5492,75 @@ def test_an_action_repeated_across_valid_periods_still_solves_and_replays() -> N
     )
 
 
-def _arrow_store_lease(
-    site_id: str,
-    snap: str,
-    expiry: date,
-) -> StoreLeaseContract:
+def _move(entity_id: str, destination: str, lease_entity_id: str | None, period_key: str = ""):
+    option = ActionOption(
+        entity_id,
+        NetworkAction.MOVE,
+        100_000.0,
+        10_000.0,
+        0.1,
+        destination_site_id=destination,
+        period_key=period_key,
+        source_snapshot_ids=("snap-move",),
+    )
+    if lease_entity_id is None:
+        return option
+    return replace(
+        option,
+        lease_admissibility=LeaseAdmissibilityResult(
+            entity_id=lease_entity_id,
+            action=NetworkAction.MOVE,
+            status=LeaseAdmissibilityStatus.UNMEASURED,
+            fail_closed_triggered=True,
+            adjusted_budget_cost=None,
+            overlap_window_days=None,
+            reason="missing lease data",
+            evidence_snapshot_id="missing-source+missing-dest",
+            is_simulated=False,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "readable"),
+    [
+        ("A -> C", "B -> C", True),
+        ("A -> C", "A -> B -> C", True),
+        ("A -> C", "A  -> C", True),
+        ("A -> C", "A -> C", False),
+        ("A -> B -> C", "A -> B -> C", False),
+        ("A -> C", None, False),
+        (None, "A -> C", False),
+        (None, None, False),
+    ],
+)
+def test_stored_duplicates_compare_the_recorded_lease_id_without_parsing_it(
+    first, second, readable
+) -> None:
+    options = {"A": (_move("A", "C", first), _move("A", "C", second))}
+    if not readable:
+        _assert_corrupt_not_stale(options, "duplicate")
+        return
+    scenario, solve = _solved_before_domain_rules(options)
+    assert [
+        item["lease_admissibility"]["entity_id"]
+        for item in scenario.to_dict()["options_by_entity"]["A"]
+    ] == [first, second]
+    assert solve.is_stale(scenario) is True
+    if first.split(" -> ", 1)[0].strip() == second.split(" -> ", 1)[0].strip():
+        # Readable is not solvable: both ids name the same source to the solver.
+        with pytest.raises(ValueError, match="duplicate"):
+            optimizer.solve_network_plan(
+                options_by_entity=options, constraints=scenario.constraints, isolate_process=False
+            )
+
+
+def _store_lease(store_id: str) -> StoreLeaseContract:
     return StoreLeaseContract(
-        store_id=site_id,
-        lease_contract_id=f"LC-{snap}",
+        store_id=store_id,
+        lease_contract_id="LC-1",
         lease_start_date=date(2024, 1, 1),
-        lease_expiry_date=expiry,
+        lease_expiry_date=date(2027, 6, 30),
         monthly_rent=10_000.0,
         deposit_amount=0.0,
         break_clause_allowed=True,
@@ -5526,424 +5570,121 @@ def _arrow_store_lease(
         landlord_consent_status=LandlordConsentStatus.APPROVED,
         alteration_permitted=True,
         source_system="MANUAL_VERIFIED_EXPORT",
-        source_snapshot_id=snap,
+        source_snapshot_id="store-lease-1",
         is_simulated=False,
     )
 
 
-def _arrow_candidate_lease(
-    site_id: str,
-    snap: str,
-    available_from: date,
-    signing_deadline: date,
-) -> CandidateSiteLeaseTerms:
+def _site_lease(site_id: str) -> CandidateSiteLeaseTerms:
     return CandidateSiteLeaseTerms(
         candidate_site_id=site_id,
-        listing_id=f"LST-{snap}",
-        available_from=available_from,
+        listing_id="LST-1",
+        available_from=date(2026, 10, 1),
         available_to=None,
-        signing_deadline=signing_deadline,
+        signing_deadline=date(2026, 12, 31),
         expected_monthly_rent=10_000.0,
         security_deposit=0.0,
         fitout_grace_days=30,
         zoning_commercial_permitted=True,
         source_feed_id="PARTNER_FEED_EXPANSION",
-        source_snapshot_id=snap,
+        source_snapshot_id="site-lease-1",
         is_simulated=False,
     )
 
 
-def _arrow_lease_bundle() -> tuple[dict[str, StoreLeaseContract], dict[str, CandidateSiteLeaseTerms]]:
-    return (
-        {
-            "A": _arrow_store_lease("A", "sl-a", date(2027, 6, 30)),
-            "A -> B": _arrow_store_lease("A -> B", "sl-ab", date(2027, 6, 30)),
-        },
-        {
-            "A -> B": _arrow_candidate_lease("A -> B", "cl-ab", date(2026, 10, 1), date(2026, 12, 31)),
-            "C -> D": _arrow_candidate_lease("C -> D", "cl-cd", date(2027, 1, 1), date(2027, 3, 31)),
-        },
+_MOVE_WINDOW = {"evaluation_date": date(2026, 10, 1), "horizon_end": date(2026, 12, 31)}
+
+
+def _solve_with(solver: str, options, constraints):
+    if solver == "mip":
+        return optimizer.solve_network_plan(
+            options_by_entity=options,
+            constraints=constraints,
+            alternative_limit=1,
+            isolate_process=False,
+        )
+    scenario = replace(
+        _multiperiod_scenario(options, constraints), planning_horizon="2026-10-01..2027-03-31"
     )
+    return production._solve_ortools_cp_sat(scenario)
 
 
-def _arrow_period_stores(
-    *,
-    p2_action: NetworkAction = NetworkAction.MOVE,
-    p2_dest: str | None = "C -> D",
-) -> list[dict[str, object]]:
-    # Tune margins so P1 selects MOVE (A -> "A -> B") and P2 selects the requested action.
-    p2_store: dict[str, object] = {
-        "store_id": "A",
-        "period_key": "2027Q1",
-        "baseline_gross_margin": 1_000.0 if p2_action is NetworkAction.KEEP else 100.0,
-        "improve_gross_margin_uplift": 1_000.0 if p2_action is NetworkAction.IMPROVE else 10.0,
-        "improve_cost": 10.0,
-        "move_gross_margin_uplift": 1_000.0 if p2_action is NetworkAction.MOVE else 10.0,
-        "move_cost": 20.0,
-        "exit_cost": 0.0,
-        "keep_risk": 0.1,
-        "improve_risk": 0.1,
-        "move_risk": 0.1,
-        "exit_risk": 0.1,
-        "source_snapshot_ids": ["snap-p2"],
-    }
-    if p2_dest is not None:
-        p2_store["move_destination_site_id"] = p2_dest
-    return [
-        {
-            "store_id": "A",
-            "period_key": "2026Q4",
-            "baseline_gross_margin": 100.0,
-            "improve_gross_margin_uplift": 10.0,
-            "improve_cost": 10.0,
-            "move_gross_margin_uplift": 1_000.0,
-            "move_cost": 20.0,
-            "move_destination_site_id": "A -> B",
-            "exit_cost": 0.0,
-            "keep_risk": 0.1,
-            "improve_risk": 0.1,
-            "move_risk": 0.1,
-            "exit_risk": 0.1,
-            "source_snapshot_ids": ["snap-p1"],
-        },
-        p2_store,
-    ]
-
-
-def test_evaluate_move_binds_explicit_arrow_endpoints_and_rejects_ambiguous_legacy() -> None:
-    checker = LeaseAdmissibilityChecker()
-    store_leases, cand_leases = _arrow_lease_bundle()
-    s_a, s_ab = store_leases["A"], store_leases["A -> B"]
-    c_cd = cand_leases["C -> D"]
-    window = dict(evaluation_date=date(2027, 1, 1), horizon_end=date(2027, 3, 31))
-
-    dual = checker.evaluate_move(
-        s_ab, c_cd, source_entity_id="A -> B", destination_entity_id="C -> D", **window
-    )
-    assert dual.is_admissible is True
-    assert dual.entity_id == "A -> B -> C -> D"
-
-    for label, src, dst, dest_id in (
-        ("source-only", s_ab, None, "C -> D"),
-        ("dest-only", None, c_cd, "C -> D"),
-        ("neither", None, None, "C -> D"),
-        ("unassigned", s_ab, None, "unassigned-destination"),
-    ):
-        missing = checker.evaluate_move(
-            src, dst, source_entity_id="A -> B", destination_entity_id=dest_id, **window
-        )
-        assert missing.status is LeaseAdmissibilityStatus.UNMEASURED, label
-        assert missing.is_admissible is False, label
-        assert missing.entity_id == f"A -> B -> {dest_id}", label
-
-    with pytest.raises(ValueError, match="does not match expected source"):
-        checker.evaluate_move(
-            s_a, c_cd, source_entity_id="A -> B", destination_entity_id="C -> D", **window
-        )
-    with pytest.raises(ValueError, match="does not match expected destination"):
-        checker.evaluate_move(
-            s_ab,
-            cand_leases["A -> B"],
-            source_entity_id="A -> B",
-            destination_entity_id="C -> D",
-            **window,
-        )
-    with pytest.raises(ValueError, match="does not match expected endpoints"):
-        checker.evaluate_move(
-            s_ab,
-            c_cd,
-            entity_id="A -> B -> WRONG",
-            source_entity_id="A -> B",
-            destination_entity_id="C -> D",
-            **window,
-        )
-    with pytest.raises(ValueError, match="non-empty"):
-        checker.evaluate_move(s_ab, c_cd, source_entity_id="   ", **window)
-
-    # Legacy entity_id-only callers: unambiguous single-arrow and concrete dual-side match pass;
-    # ambiguous multi-arrow with mismatch or missing lease fails closed instead of first-splitting.
-    single = checker.evaluate_move(s_a, c_cd, entity_id="A -> C -> D", **window)
-    assert single.is_admissible is True
-    assert single.entity_id == "A -> C -> D"
-    concrete_multi = checker.evaluate_move(s_ab, c_cd, entity_id="A -> B -> C -> D", **window)
-    assert concrete_multi.is_admissible is True
-    assert concrete_multi.entity_id == "A -> B -> C -> D"
-    with pytest.raises(ValueError, match="do not match expected entity_id"):
-        checker.evaluate_move(s_a, c_cd, entity_id="A -> B -> C -> D", **window)
-    with pytest.raises(ValueError, match="does not match expected destination"):
-        checker.evaluate_move(
-            s_a, cand_leases["A -> B"], entity_id="A -> B -> C -> D", **window
-        )
-    with pytest.raises(ValueError, match="does not match expected source"):
-        checker.evaluate_move(
-            _arrow_store_lease("WRONG", "sl-wrong", date(2027, 6, 30)),
-            c_cd,
-            entity_id="A -> B -> C -> D",
-            **window,
-        )
-    with pytest.raises(ValueError, match="multiple ' -> ' delimiters"):
-        checker.evaluate_move(s_ab, None, entity_id="A -> B -> C -> D", **window)
-    with pytest.raises(ValueError, match="multiple ' -> ' delimiters"):
-        checker.evaluate_move(None, c_cd, entity_id="A -> B -> C -> D", **window)
-
-
-@pytest.mark.parametrize(
-    "p2_action",
-    [NetworkAction.MOVE, NetworkAction.KEEP, NetworkAction.IMPROVE, NetworkAction.EXIT],
-)
-def test_formal_multiperiod_arrow_move_with_real_leases_solves_and_replays_both_solvers(
-    p2_action: NetworkAction,
+@pytest.mark.parametrize("solver", ["mip", "cpsat"])
+@pytest.mark.parametrize("period_key", ["", "2026Q4"])
+def test_move_evidence_for_other_endpoints_never_satisfies_a_colliding_pair(
+    solver, period_key
 ) -> None:
-    repo = InMemoryNetPlanRepository()
-    service = NetPlanService(repository=repo)
-    store_leases, cand_leases = _arrow_lease_bundle()
-    # Pin P1=MOVE and P2=p2_action via explicit action counts so margins never tie-break unexpectedly.
-    min_counts = (
-        {NetworkAction.MOVE: 2}
-        if p2_action is NetworkAction.MOVE
-        else {NetworkAction.MOVE: 1, p2_action: 1}
+    # A moving to "B -> C" and "A -> B" moving to C both print "A -> B -> C".
+    evidence = LeaseAdmissibilityChecker().evaluate_move(
+        _store_lease("A"),
+        _site_lease("B -> C"),
+        entity_id="A -> B -> C",
+        base_move_cost=10_000.0,
+        **_MOVE_WINDOW,
     )
-    constraints = NetPlanConstraints(
-        max_budget=500_000.0,
-        enforce_lease_admissibility=True,
-        min_action_counts=min_counts,
-    )
-    scenario = service.create_scenario(
-        tenant_id="tenant-arrow",
-        scenario_name=f"arrow-move-{p2_action.value}",
-        planning_horizon="2026-10-01..2027-03-31",
-        constraints=constraints,
-        existing_stores=_arrow_period_stores(p2_action=p2_action),
-        store_leases=store_leases,
-        candidate_leases=cand_leases,
-        scenario_id=f"arrow-move-{p2_action.value}",
-        correlation_id=f"corr-arrow-{p2_action.value}",
-    )
+    assert evidence.is_admissible is True
+    assert evidence.entity_id == "A -> B -> C"
 
-    p2_target = next(
-        opt
-        for opt in scenario.options_by_entity["A"]
-        if opt.period_key == "2027Q1"
-        and opt.action is p2_action
-        and optimizer._lease_source_site_id(opt) == "A -> B"
-    )
-    assert p2_target.lease_admissibility is not None
-    assert p2_target.lease_admissibility.is_admissible is True
-    assert optimizer._option_is_lease_admissible(p2_target, constraints) is True
-    expected_entity_id = "A -> B -> C -> D" if p2_action is NetworkAction.MOVE else "A -> B"
-    assert p2_target.lease_admissibility.entity_id == expected_entity_id
-
-    mip_result = optimizer.solve_network_plan(
-        options_by_entity=scenario.options_by_entity,
-        constraints=constraints,
-        alternative_limit=2,
-        isolate_process=False,
-    )
-    cpsat_result = production.NetPlanProductionExecutor().execute(
-        scenario, alternative_limit=2
-    ).result
-    for solver_name, result in (("mip", mip_result), ("cpsat", cpsat_result)):
-        assert result.solver_status == STATUS_OPTIMAL, solver_name
-        assert result.infeasible is False, solver_name
-        by_period = {opt.period_key: opt for opt in result.selected_actions}
-        assert by_period["2026Q4"].action is NetworkAction.MOVE, solver_name
-        assert by_period["2026Q4"].destination_site_id == "A -> B", solver_name
-        assert by_period["2027Q1"].action is p2_action, solver_name
-        assert optimizer._lease_source_site_id(by_period["2027Q1"]) == "A -> B", solver_name
-        assert (
-            validate_network_plan_solve_result(
-                options_by_entity=scenario.options_by_entity,
-                constraints=constraints,
-                solve_result=result,
-                alternative_limit=2,
-                expected_solver_version=result.solver_version,
+    def domain(entity_id: str, destination: str):
+        move = _move(entity_id, destination, None, period_key)
+        return {
+            entity_id: (
+                replace(
+                    move,
+                    budget_cost=evidence.adjusted_budget_cost,
+                    lease_admissibility=replace(evidence, base_budget_cost=move.budget_cost),
+                ),
             )
-            == ()
-        ), solver_name
+        }
+
+    free = NetPlanConstraints(max_budget=500_000.0)
+    enforced = replace(free, enforce_lease_admissibility=True)
+    own, colliding = domain("A", "B -> C"), domain("A -> B", "C")
+
+    def replay(options, result):
+        return validate_network_plan_solve_result(
+            options_by_entity=options,
+            constraints=enforced,
+            solve_result=result,
+            alternative_limit=len(result.alternatives),
+            expected_solver_version=result.solver_version,
+        )
+
+    # The evidence does support the move it was measured for.
+    accepted = _solve_with(solver, own, enforced)
+    assert accepted.infeasible is False
+    assert replay(own, accepted) == ()
+
+    refused = _solve_with(solver, colliding, enforced)
+    assert refused.infeasible is True
+    assert refused.selected_actions == ()
+    # A recorded plan that selects the wrongly bound move does not replay either.
+    forged = _solve_with(solver, colliding, free)
+    assert forged.infeasible is False
+    assert replay(colliding, forged)
 
 
 @pytest.mark.parametrize(
-    ("evidence_mode", "p2_dest"),
+    ("source", "destination", "entity_id", "recorded_as"),
     [
-        ("none", "C -> D"),
-        ("source_only", "C -> D"),
-        ("dest_only", "C -> D"),
-        ("none", None),
-        ("dual_unassigned_p2", None),
+        ("A", None, "A -> ", "A -> missing-dest"),
+        ("A", None, "A -> C", "A -> C"),
+        ("A", None, "A -> B -> C", "A -> B -> C"),
+        (None, "C", " -> C", "missing-source -> C"),
+        (None, "C", "A -> C", "A -> C"),
+        (None, None, "A -> ", "A -> missing-dest"),
     ],
 )
-def test_formal_multiperiod_arrow_move_missing_evidence_stays_readable_and_infeasible(
-    evidence_mode: str,
-    p2_dest: str | None,
+def test_one_sided_move_evidence_is_unmeasured_instead_of_an_error(
+    source, destination, entity_id, recorded_as
 ) -> None:
-    store_leases_all, cand_leases_all = _arrow_lease_bundle()
-    if evidence_mode == "none":
-        store_leases, cand_leases = {}, {}
-    elif evidence_mode == "source_only":
-        store_leases, cand_leases = {"A -> B": store_leases_all["A -> B"]}, {}
-    elif evidence_mode == "dest_only":
-        store_leases, cand_leases = {}, {"C -> D": cand_leases_all["C -> D"]}
-    else:
-        store_leases, cand_leases = store_leases_all, {"A -> B": cand_leases_all["A -> B"]}
-
-    repo = InMemoryNetPlanRepository()
-    service = NetPlanService(repository=repo)
-    constraints = NetPlanConstraints(max_budget=500_000.0, enforce_lease_admissibility=True)
-    scenario = service.create_scenario(
-        tenant_id="tenant-arrow-missing",
-        scenario_name=f"arrow-missing-{evidence_mode}",
-        planning_horizon="2026-10-01..2027-03-31",
-        constraints=constraints,
-        existing_stores=_arrow_period_stores(p2_action=NetworkAction.MOVE, p2_dest=p2_dest),
-        store_leases=store_leases,
-        candidate_leases=cand_leases,
-        scenario_id=f"arrow-missing-{evidence_mode}-{p2_dest is None}",
-        correlation_id="corr-arrow-missing",
+    result = LeaseAdmissibilityChecker().evaluate_move(
+        _store_lease(source) if source else None,
+        _site_lease(destination) if destination else None,
+        entity_id=entity_id,
+        **_MOVE_WINDOW,
     )
-
-    p2_moves = [
-        opt
-        for opt in scenario.options_by_entity["A"]
-        if opt.period_key == "2027Q1" and opt.action is NetworkAction.MOVE
-    ]
-    expected_label = p2_dest if p2_dest is not None else "unassigned-destination"
-    expected_move_ids = [f"A -> {expected_label}", f"A -> B -> {expected_label}"]
-    assert [opt.lease_admissibility.entity_id for opt in p2_moves] == expected_move_ids
-    assert [optimizer._lease_source_site_id(opt) for opt in p2_moves] == ["A", "A -> B"]
-    assert all(not optimizer._option_is_lease_admissible(opt, constraints) for opt in p2_moves)
-    assert scenario.to_dict()["options_by_entity"]["A"]
-
-    solved = service.solve(scenario.scenario_id, alternative_limit=2)
-    assert (
-        validate_network_plan_solve_result(
-            options_by_entity=scenario.options_by_entity,
-            constraints=constraints,
-            solve_result=solved.result,
-            alternative_limit=2,
-            expected_solver_version=solved.result.solver_version,
-        )
-        == ()
-    )
-    if evidence_mode == "dual_unassigned_p2":
-        assert solved.result.infeasible is False
-        assert all(
-            not (opt.period_key == "2027Q1" and opt.action is NetworkAction.MOVE)
-            for opt in solved.result.selected_actions
-        )
-    else:
-        assert solved.result.infeasible is True
-        with pytest.raises((InvalidNetPlanTransitionError, NetPlanApprovalError)):
-            service.decide(
-                scenario.scenario_id,
-                actor_id="approver",
-                reason="cannot approve infeasible unmeasured draft",
-            )
-
-
-def test_arrow_move_rejects_wrong_binding_duplicates_and_illegal_transitions() -> None:
-    store_leases, cand_leases = _arrow_lease_bundle()
-    constraints = NetPlanConstraints(max_budget=500_000.0, enforce_lease_admissibility=True)
-    repo = InMemoryNetPlanRepository()
-    service = NetPlanService(repository=repo)
-    base = service.create_scenario(
-        tenant_id="tenant-arrow-reject",
-        scenario_name="arrow-reject",
-        planning_horizon="2026-10-01..2027-03-31",
-        constraints=constraints,
-        existing_stores=_arrow_period_stores(p2_action=NetworkAction.MOVE),
-        store_leases=store_leases,
-        candidate_leases=cand_leases,
-        scenario_id="arrow-reject",
-        correlation_id="corr-arrow-reject",
-    )
-    opts = base.options_by_entity["A"]
-    p2_move_ab = next(
-        opt
-        for opt in opts
-        if opt.period_key == "2027Q1"
-        and opt.action is NetworkAction.MOVE
-        and optimizer._lease_source_site_id(opt) == "A -> B"
-    )
-    p2_move_a = next(
-        opt
-        for opt in opts
-        if opt.period_key == "2027Q1"
-        and opt.action is NetworkAction.MOVE
-        and optimizer._lease_source_site_id(opt) == "A"
-    )
-    p2_keep_ab = next(
-        opt
-        for opt in opts
-        if opt.period_key == "2027Q1"
-        and opt.action is NetworkAction.KEEP
-        and optimizer._lease_source_site_id(opt) == "A -> B"
-    )
-    p1_move_ab = next(
-        opt for opt in opts if opt.period_key == "2026Q4" and opt.action is NetworkAction.MOVE
-    )
-    p1_exit_a = next(
-        opt for opt in opts if opt.period_key == "2026Q4" and opt.action is NetworkAction.EXIT
-    )
-
-    # Wrong binding on MOVE (mismatched destination, non-exact suffix, empty source, unassigned dest)
-    for bad_id, bad_dest, expected_src in (
-        ("A -> B -> WRONG", "C -> D", None),
-        ("A -> BC", "C", None),
-        (" -> C -> D", "C -> D", None),
-        ("A -> B -> unassigned-destination", None, "A -> B"),
-    ):
-        bad_opt = replace(
-            p2_move_ab,
-            destination_site_id=bad_dest,
-            lease_admissibility=replace(p2_move_ab.lease_admissibility, entity_id=bad_id),
-        )
-        assert optimizer._lease_source_site_id(bad_opt) == expected_src
-        assert optimizer._option_is_lease_admissible(bad_opt, constraints) is False
-
-    # Empty lease entity_id on KEEP/IMPROVE/EXIT stays inadmissible
-    empty_keep = replace(
-        p2_keep_ab,
-        lease_admissibility=replace(p2_keep_ab.lease_admissibility, entity_id="   "),
-    )
-    assert optimizer._option_is_lease_admissible(empty_keep, constraints) is False
-
-    # Wrong-source KEEP after MOVE (A -> B carrying A) and illegal post-EXIT transition are infeasible
-    wrong_src_domain = {
-        "A": (
-            p1_move_ab,
-            replace(
-                p2_keep_ab,
-                lease_admissibility=replace(p2_keep_ab.lease_admissibility, entity_id="A"),
-            ),
-        )
-    }
-    wrong_src_solve = optimizer.solve_network_plan(
-        options_by_entity=wrong_src_domain,
-        constraints=constraints,
-        alternative_limit=1,
-        isolate_process=False,
-    )
-    assert wrong_src_solve.infeasible is True
-    assert validate_network_plan_solve_result(
-        options_by_entity=wrong_src_domain,
-        constraints=constraints,
-        solve_result=wrong_src_solve,
-        alternative_limit=1,
-    ) == ()
-
-    post_exit_domain = {"A": (p1_exit_a, p2_keep_ab)}
-    assert optimizer._has_state_continuity_violation(
-        (p1_exit_a, p2_keep_ab), post_exit_domain, constraints=constraints
-    ) is True
-
-    # True duplicates (plain and arrow-prefixed) and corrupt-under-legacy-rule raise plain ValueError
-    _assert_corrupt_not_stale({"A": (p2_move_a, p2_move_a)}, "duplicate")
-    _assert_corrupt_not_stale({"A": (p2_move_ab, p2_move_ab)}, "duplicate")
-    _assert_corrupt_not_stale(
-        {" P ": (_keep(" P ", "2027Q1"),), "A": (p2_move_a, p2_move_ab, _keep("Z", "2027Q1"))},
-        "does not match domain",
-    )
-    _assert_corrupt_not_stale(
-        {" P ": (_keep(" P ", "2027Q1"),), "A": (p2_move_a, p2_move_ab, p2_move_ab)},
-        "duplicate",
-    )
+    assert result.status is LeaseAdmissibilityStatus.UNMEASURED
+    assert result.is_admissible is False
+    assert result.fail_closed_triggered is True
+    assert result.entity_id == recorded_as

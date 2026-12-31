@@ -11,7 +11,7 @@ Acceptance focus:
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -55,21 +55,12 @@ from solver.netplan import (
     STATUS_INFEASIBLE,
     STATUS_OPTIMAL,
     ActionOption,
-    CandidateSiteLeaseTerms,
     InfeasibilityDiagnosis,
-    LandlordConsentStatus,
     NetPlanConstraints,
     NetworkAction,
     NetworkPlanSolveResult,
-    StoreLeaseContract,
     canonical_sha256,
     solve_network_plan,
-    validate_network_plan_solve_result,
-)
-from solver.netplan.model import (
-    LeaseAdmissibilityResult,
-    LeaseAdmissibilityStatus,
-    OptionDomainContractError,
 )
 from tests.integration._authz import auth_headers
 from tests.integration._operation_flag_fixtures import (
@@ -2565,10 +2556,9 @@ def _save_for_solve_state(repository, scenario, solve, scenario_id: str, solve_o
         repository.save_solve(replace(solve, scenario_id=scenario_id, **solve_overrides))
 
 
-def _assert_plain_value_error(fn, message: str) -> None:
-    with pytest.raises(ValueError, match=message) as refused:
+def _assert_value_error(fn, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
         fn()
-    assert not isinstance(refused.value, OptionDomainContractError)
 
 
 def test_corrupt_solved_history_is_refused_even_when_its_ids_are_also_old(native_owner) -> None:  # noqa: F811
@@ -2608,23 +2598,20 @@ def test_corrupt_solved_history_is_refused_even_when_its_ids_are_also_old(native
                             scenario_id,
                             solve_overrides,
                         )
-    # A repeated action combined with a later-rule violation was never valid.
+    # So is a row that declares a period for only some of its options.
     base_scenario, base_solve = _recorded_solve("old-padded-store")
     padded_key = next(iter(base_scenario.options_by_entity))
     kept = base_scenario.options_by_entity[padded_key][0]
-    repeated_periods = (
-        replace(kept, period_key="2026Q4"),
-        replace(kept, period_key="2027Q1"),
-    )
+    mixed_periods = (replace(kept, period_key="2026Q4"), replace(kept, period_key=""))
     for order in (1, -1):
         for state_name, solve_overrides in _SOLVE_STATES:
-            scenario_id = f"old-padded-store-repeated-periods-{order}-{state_name}"
-            corrupt[scenario_id] = ("whitespace", solve_overrides is not None)
+            scenario_id = f"old-padded-store-mixed-periods-{order}-{state_name}"
+            corrupt[scenario_id] = ("mixed blank", solve_overrides is not None)
             _save_for_solve_state(
                 repository,
                 replace(
                     base_scenario,
-                    options_by_entity={padded_key: repeated_periods[::order]},
+                    options_by_entity={padded_key: mixed_periods[::order]},
                 ),
                 base_solve,
                 scenario_id,
@@ -2640,9 +2627,9 @@ def test_corrupt_solved_history_is_refused_even_when_its_ids_are_also_old(native
 
     for scenario_id, (message, has_solve) in corrupt.items():
         stored = repository.get_scenario(scenario_id)
-        _assert_plain_value_error(stored.to_dict, message)
+        _assert_value_error(stored.to_dict, message)
         if has_solve:
-            _assert_plain_value_error(
+            _assert_value_error(
                 lambda s=stored, sid=scenario_id: repository.get_solve(sid).is_stale(s),
                 message,
             )
@@ -2667,7 +2654,7 @@ def test_corrupt_solved_history_is_refused_even_when_its_ids_are_also_old(native
     repository.save_scenario(
         replace(sample_stored, status=NetPlanScenarioStatus.PENDING_APPROVAL)
     )
-    _assert_plain_value_error(
+    _assert_value_error(
         lambda: NetPlanService(repository=repository).decide(
             sample_id, actor_id="creator", reason="approve corrupt history"
         ),
@@ -2786,9 +2773,9 @@ def test_restricted_operator_corrupt_list_and_detail_vs_out_of_scope_corrupt(nat
     assert client.get(path, headers=owner_headers("finance")).status_code == 500
     for scenario_id, (message, has_solve) in in_scope_ids.items():
         stored = repository.get_scenario(scenario_id)
-        _assert_plain_value_error(stored.to_dict, message)
+        _assert_value_error(stored.to_dict, message)
         if has_solve:
-            _assert_plain_value_error(
+            _assert_value_error(
                 lambda s=stored, sid=scenario_id: repository.get_solve(sid).is_stale(s),
                 message,
             )
@@ -2801,278 +2788,96 @@ def test_restricted_operator_corrupt_list_and_detail_vs_out_of_scope_corrupt(nat
             )
 
 
-def _seed_arrow_leases(repository, *, store_id: str, p1_dest: str, p2_dest: str) -> None:
-    def _sl(sid: str, snap: str) -> StoreLeaseContract:
-        return StoreLeaseContract(
-            store_id=sid,
-            lease_contract_id=f"LC-{snap}",
-            lease_start_date=date(2024, 1, 1),
-            lease_expiry_date=date(2027, 6, 30),
-            monthly_rent=10_000.0,
-            deposit_amount=0.0,
-            break_clause_allowed=True,
-            break_notice_months=0,
-            early_termination_penalty=0.0,
-            restoration_cost_estimate=0.0,
-            landlord_consent_status=LandlordConsentStatus.APPROVED,
-            alteration_permitted=True,
-            source_system="MANUAL_VERIFIED_EXPORT",
-            source_snapshot_id=snap,
-            is_simulated=False,
-        )
-
-    def _cl(sid: str, snap: str, avail: date, sign_by: date) -> CandidateSiteLeaseTerms:
-        return CandidateSiteLeaseTerms(
-            candidate_site_id=sid,
-            listing_id=f"LST-{snap}",
-            available_from=avail,
-            available_to=None,
-            signing_deadline=sign_by,
-            expected_monthly_rent=10_000.0,
-            security_deposit=0.0,
-            fitout_grace_days=30,
-            zoning_commercial_permitted=True,
-            source_feed_id="PARTNER_FEED_EXPANSION",
-            source_snapshot_id=snap,
-            is_simulated=False,
-        )
-
-    repository.save_store_lease(OWNER_TENANT, _sl(store_id, "sl-origin"))
-    repository.save_store_lease(OWNER_TENANT, _sl(p1_dest, "sl-p1-dest"))
-    repository.save_candidate_lease_terms(
-        OWNER_TENANT, _cl(p1_dest, "cl-p1-dest", date(2026, 10, 1), date(2026, 12, 31))
-    )
-    repository.save_candidate_lease_terms(
-        OWNER_TENANT, _cl(p2_dest, "cl-p2-dest", date(2027, 1, 1), date(2027, 3, 31))
-    )
-
-
-def test_multiperiod_arrow_move_api_roundtrip_mixed_history_and_corrupt_rejection(
+@pytest.mark.parametrize("p2_dest", ["C -> D", "site-c", None])
+def test_multiperiod_move_draft_without_leases_reads_back_but_is_not_solved(
     native_owner,  # noqa: F811
+    p2_dest: str | None,
 ) -> None:
     _register_recorded_ids(native_owner)
     repository = native_owner.netplan(OWNER_TENANT)
-    plain_scenario, plain_solve = _recorded_solve("old-plain")
-    padded_scenario, padded_solve = _recorded_solve("old-padded-store")
-    historical_ids = []
-    for state_name, solve_overrides in _SOLVE_STATES:
-        scenario_id = f"hist-plain-{state_name}"
-        historical_ids.append(scenario_id)
-        _save_for_solve_state(repository, plain_scenario, plain_solve, scenario_id, solve_overrides)
-    repository.save_scenario(padded_scenario)
-    repository.save_solve(replace(padded_solve, scenario_id="old-padded-store"))
-    historical_ids.append("old-padded-store")
+    historical, solve = _recorded_solve("old-padded-store")
+    repository.save_scenario(historical)
+    repository.save_solve(solve)
 
     path = "/api/v1/netplan/scenarios"
     client = native_owner.client
     p1_dest = f"{OWNED_STORE} -> B"
-    p2_dest = "C -> D"
-    _seed_arrow_leases(repository, store_id=OWNED_STORE, p1_dest=p1_dest, p2_dest=p2_dest)
 
-    def _stores_for(p2_action: str, dest: str | None = p2_dest) -> list[dict[str, object]]:
-        p2: dict[str, object] = {
+    def store(period_key: str, destination: str | None) -> dict[str, object]:
+        payload: dict[str, object] = {
             "store_id": OWNED_STORE,
-            "period_key": "2027Q1",
-            "baseline_gross_margin": 1_000.0 if p2_action == "KEEP" else 100.0,
-            "improve_gross_margin_uplift": 1_000.0 if p2_action == "IMPROVE" else 10.0,
+            "period_key": period_key,
+            "baseline_gross_margin": 100.0,
+            "improve_gross_margin_uplift": 10.0,
             "improve_cost": 10.0,
-            "move_gross_margin_uplift": 1_000.0 if p2_action == "MOVE" else 10.0,
+            "move_gross_margin_uplift": 1_000.0,
             "move_cost": 20.0,
             "exit_cost": 0.0,
-            "keep_risk": 0.1,
-            "improve_risk": 0.1,
-            "move_risk": 0.1,
-            "exit_risk": 0.1,
-            "source_snapshot_ids": ["snap-p2"],
+            "source_snapshot_ids": [f"snap-{period_key}"],
         }
-        if dest is not None:
-            p2["move_destination_site_id"] = dest
-        return [
-            {
-                "store_id": OWNED_STORE,
-                "period_key": "2026Q4",
-                "baseline_gross_margin": 100.0,
-                "improve_gross_margin_uplift": 10.0,
-                "improve_cost": 10.0,
-                "move_gross_margin_uplift": 1_000.0,
-                "move_cost": 20.0,
-                "move_destination_site_id": p1_dest,
-                "exit_cost": 0.0,
-                "keep_risk": 0.1,
-                "improve_risk": 0.1,
-                "move_risk": 0.1,
-                "exit_risk": 0.1,
-                "source_snapshot_ids": ["snap-p1"],
-            },
-            p2,
-        ]
+        if destination is not None:
+            payload["move_destination_site_id"] = destination
+        return payload
 
-    # Formal POST -> GET list/detail (mixed with history) -> POST solve -> replay for all 4 P2 actions.
-    created_ids = []
-    for p2_action in ("MOVE", "KEEP", "IMPROVE", "EXIT"):
-        scenario_id = f"arrow-move-api-{p2_action.lower()}"
-        created_ids.append(scenario_id)
-        min_counts = {"MOVE": 2} if p2_action == "MOVE" else {"MOVE": 1, p2_action: 1}
-        constraints_payload: dict[str, object] = {
-            "max_budget": 500_000.0,
-            "enforce_lease_admissibility": True,
-            "min_action_counts": min_counts,
-        }
-        create_resp = client.post(
-            path,
-            headers=owner_headers("creator", key=f"create-{scenario_id}"),
-            json={
-                "tenant_id": OWNER_TENANT,
-                "scenario_name": scenario_id,
-                "scenario_id": scenario_id,
-                "planning_horizon": "2026-10-01..2027-03-31",
-                "constraints": constraints_payload,
-                "existing_stores": _stores_for(p2_action),
-            },
-        )
-        assert create_resp.status_code == 201, (p2_action, create_resp.text)
-        expected_move_ids = [f"{OWNED_STORE} -> {p2_dest}", f"{p1_dest} -> {p2_dest}"]
-        created_p2_moves = [
-            opt
-            for opt in create_resp.json()["options_by_entity"][OWNED_STORE]
-            if opt["period_key"] == "2027Q1" and opt["action"] == "MOVE"
-        ]
-        assert [opt["lease_admissibility"]["entity_id"] for opt in created_p2_moves] == (
-            expected_move_ids
-        )
-        assert all(
-            opt["lease_admissibility"]["fail_closed_triggered"] is False
-            for opt in created_p2_moves
-        )
+    created = client.post(
+        path,
+        headers=owner_headers(key="create-move-draft"),
+        json={
+            "tenant_id": OWNER_TENANT,
+            "scenario_name": "move-draft",
+            "scenario_id": "move-draft",
+            "planning_horizon": "2026-10-01..2027-03-31",
+            "constraints": {"max_budget": 500_000.0, "enforce_lease_admissibility": True},
+            "existing_stores": [store("2026Q4", p1_dest), store("2027Q1", p2_dest)],
+        },
+    )
+    assert created.status_code == 201, created.text
+    label = p2_dest or "unassigned-destination"
+    moves = [
+        option["lease_admissibility"]
+        for option in created.json()["options_by_entity"][OWNED_STORE]
+        if option["period_key"] == "2027Q1" and option["action"] == "MOVE"
+    ]
+    # Both possible origins keep their own full id.
+    assert [move["entity_id"] for move in moves] == [
+        f"{OWNED_STORE} -> {label}",
+        f"{p1_dest} -> {label}",
+    ]
+    assert {move["status"] for move in moves} == {"UNMEASURED"}
 
-        solve_resp = client.post(
-            f"{path}/{scenario_id}/solve",
-            headers=owner_headers("creator", key=f"solve-{scenario_id}"),
-            json={"actor": "creator", "reason": f"verify {p2_action} after arrow move"},
-        )
-        assert solve_resp.status_code == 200, (p2_action, solve_resp.text)
-        assert solve_resp.json()["result"]["solver_status"] == STATUS_OPTIMAL
-        assert solve_resp.json()["result"]["infeasible"] is False
-        by_period = {
-            item["period_key"]: item
-            for item in solve_resp.json()["result"]["selected_actions"]
-        }
-        assert by_period["2026Q4"]["action"] == "MOVE"
-        assert by_period["2026Q4"]["destination_site_id"] == p1_dest
-        assert by_period["2027Q1"]["action"] == p2_action
-        expected_lease_id = f"{p1_dest} -> {p2_dest}" if p2_action == "MOVE" else p1_dest
-        assert by_period["2027Q1"]["lease_admissibility"]["entity_id"] == expected_lease_id
-        stored_scenario = repository.get_scenario(scenario_id)
-        stored_solve = repository.get_solve(scenario_id)
+    def assert_reads_back() -> None:
+        listed = client.get(path, headers=owner_headers())
+        assert listed.status_code == 200, listed.text
+        items = {item["scenario_id"]: item for item in listed.json()["items"]}
+        assert list(items) == ["old-padded-store", "move-draft"]
+        detail = client.get(f"{path}/move-draft", headers=owner_headers())
+        assert detail.status_code == 200, detail.text
         assert (
-            validate_network_plan_solve_result(
-                options_by_entity=stored_scenario.options_by_entity,
-                constraints=stored_scenario.constraints,
-                solve_result=stored_solve.result,
-                alternative_limit=stored_solve.alternative_limit,
-                expected_solver_version=stored_solve.result.solver_version,
-            )
-            == ()
+            created.json()["options_by_entity"]
+            == items["move-draft"]["options_by_entity"]
+            == detail.json()["options_by_entity"]
         )
 
-    listed = client.get(path, headers=owner_headers("creator"))
-    assert listed.status_code == 200, listed.text
-    assert set(historical_ids + created_ids) <= {item["scenario_id"] for item in listed.json()["items"]}
+    assert_reads_back()
+    for actor, status in (("foreign", 404), ("outside", 404), ("viewer", 403)):
+        refused = client.get(f"{path}/move-draft", headers=owner_headers(actor))
+        assert refused.status_code == status, refused.text
 
-    # Single-side missing-lease P2 dest ("E -> F") and unassigned P2 dest (None):
-    # formally readable (201, UNMEASURED, fail_closed_triggered=True) and never selected by solve.
-    for variant, missing_dest in (("unleased-dest", "E -> F"), ("unassigned-dest", None)):
-        variant_id = f"arrow-move-api-{variant}"
-        expected_label = missing_dest if missing_dest is not None else "unassigned-destination"
-        create_resp = client.post(
-            path,
-            headers=owner_headers("creator", key=f"create-{variant_id}"),
-            json={
-                "tenant_id": OWNER_TENANT,
-                "scenario_name": variant_id,
-                "scenario_id": variant_id,
-                "planning_horizon": "2026-10-01..2027-03-31",
-                "constraints": {"max_budget": 500_000.0, "enforce_lease_admissibility": True},
-                "existing_stores": _stores_for("MOVE", dest=missing_dest),
-            },
-        )
-        assert create_resp.status_code == 201, (variant, create_resp.text)
-        p2_moves = [
-            opt
-            for opt in create_resp.json()["options_by_entity"][OWNED_STORE]
-            if opt["period_key"] == "2027Q1" and opt["action"] == "MOVE"
-        ]
-        assert [opt["lease_admissibility"]["entity_id"] for opt in p2_moves] == [
-            f"{OWNED_STORE} -> {expected_label}",
-            f"{p1_dest} -> {expected_label}",
-        ]
-        assert all(
-            opt["lease_admissibility"]["status"] == "UNMEASURED"
-            and opt["lease_admissibility"]["fail_closed_triggered"] is True
-            for opt in p2_moves
-        )
-        solve_resp = client.post(
-            f"{path}/{variant_id}/solve",
-            headers=owner_headers("creator", key=f"solve-{variant_id}"),
-            json={"actor": "creator", "reason": f"verify {variant} stays unselected"},
-        )
-        assert solve_resp.status_code == 200, (variant, solve_resp.text)
-        assert all(
-            not (item["period_key"] == "2027Q1" and item["action"] == "MOVE")
-            for item in solve_resp.json()["result"]["selected_actions"]
-        )
-
-    arrow_id = created_ids[0]
-    detail = client.get(f"{path}/{arrow_id}", headers=owner_headers("creator"))
-    assert detail.status_code == 200, detail.text
-    assert detail.json()["solve"]["is_stale"] is False
-    for actor, expected_status in (("foreign", 404), ("outside", 404), ("viewer", 403)):
-        assert (
-            client.get(f"{path}/{arrow_id}", headers=owner_headers(actor)).status_code
-            == expected_status
-        )
-    assert client.get(f"{path}/does-not-exist", headers=owner_headers("creator")).status_code == 404
-    assert client.get(f"{path}/{arrow_id}").status_code == 401
-
-    # Corrupt true-duplicate MOVE persisted in scope must still return 500 on both GETs.
-    dup_move = ActionOption(
-        entity_id=OWNED_STORE,
-        action=NetworkAction.MOVE,
-        expected_gross_margin=100.0,
-        budget_cost=10.0,
-        risk_score=0.1,
-        destination_site_id=p2_dest,
-        period_key="2027Q1",
-        source_snapshot_ids=("snap-dup",),
-        lease_admissibility=LeaseAdmissibilityResult(
-            entity_id=f"{OWNED_STORE} -> {p2_dest}",
-            action=NetworkAction.MOVE,
-            status=LeaseAdmissibilityStatus.UNMEASURED,
-            fail_closed_triggered=True,
-            adjusted_budget_cost=None,
-            overlap_window_days=None,
-            reason="dup",
-            evidence_snapshot_id="missing-source+missing-dest",
-            is_simulated=False,
-        ),
+    # Both origins parse to one source for the solver, which refuses the domain.
+    before = repository.get_scenario("move-draft")
+    solved = client.post(
+        f"{path}/move-draft/solve",
+        headers=owner_headers(key="solve-move-draft"),
+        json={"reason": "solve draft without leases"},
     )
-    corrupt_dup = replace(
-        repository.get_scenario(arrow_id),
-        scenario_id="corrupt-dup-arrow-move",
-        options_by_entity={OWNED_STORE: (dup_move, dup_move)},
-    )
-    repository.save_scenario(corrupt_dup)
-    assert client.get(path, headers=owner_headers("finance")).status_code == 500
-    assert (
-        client.get(f"{path}/corrupt-dup-arrow-move", headers=owner_headers("finance")).status_code
-        == 500
-    )
-    _assert_plain_value_error(
-        repository.get_scenario("corrupt-dup-arrow-move").to_dict, "duplicate"
-    )
+    assert solved.status_code == 422, solved.text
+    assert "duplicate" in solved.json()["detail"]
+    assert repository.get_scenario("move-draft") == before
+    assert repository.get_solve("move-draft") is None
+    assert_reads_back()
 
 
-@pytest.mark.parametrize("defect", ["mismatch", "duplicate"])
+@pytest.mark.parametrize("defect", ["mismatch", "duplicate", "mixed-periods"])
 def test_corrupt_scenario_without_solve_refuses_commands_before_save_or_audit(
     native_owner,  # noqa: F811
     defect: str,
@@ -3087,6 +2892,11 @@ def test_corrupt_scenario_without_solve_refuses_commands_before_save_or_audit(
     if defect == "mismatch":
         bad_opts = (replace(opts[0], entity_id="WRONG-STORE"), *opts[1:])
         expected_msg = "does not match domain"
+    elif defect == "mixed-periods":
+        kept = next(option for option in opts if option.action is NetworkAction.KEEP)
+        improved = next(option for option in opts if option.action is NetworkAction.IMPROVE)
+        bad_opts = (replace(kept, period_key="2026Q4"), replace(improved, period_key=""))
+        expected_msg = "mixed blank"
     else:
         bad_opts = (*opts, opts[0])
         expected_msg = "duplicate"
@@ -3106,6 +2916,8 @@ def test_corrupt_scenario_without_solve_refuses_commands_before_save_or_audit(
     repository.save_scenario(corrupt_solved)
     assert repository.get_solve(submit_id) is None
     before_submit = repository.get_scenario(submit_id)
+    for read_path in (path, f"{path}/{submit_id}"):
+        assert client.get(read_path, headers=owner_headers("creator")).status_code == 500
     before_audit_ids = {event.event_id for event in native_owner.audit.list_events()}
 
     resp = client.post(
@@ -3125,7 +2937,7 @@ def test_corrupt_scenario_without_solve_refuses_commands_before_save_or_audit(
         event.event_type == "netplan.submitted.v1" or event.outcome == "accepted"
         for event in new_events
     )
-    _assert_plain_value_error(lambda: service.submit_for_approval(submit_id), expected_msg)
+    _assert_value_error(lambda: service.submit_for_approval(submit_id), expected_msg)
     assert repository.get_scenario(submit_id) == before_submit
 
     # (b) PENDING_APPROVAL corrupt scenario with NO solve record: reject decision -> 422, unchanged.

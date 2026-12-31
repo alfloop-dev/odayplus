@@ -34,7 +34,6 @@ from solver.netplan import (
     parse_planning_horizon,
 )
 from solver.netplan.model import (
-    OptionDomainContractError,
     _optional_float,
     _parse_finite_float,
     _validate_period_key_delimiter,
@@ -454,18 +453,39 @@ def _validate_evaluation_date(value: date | None) -> date | None:
 def _validate_stored_option_domain(
     options_by_entity: dict[str, tuple[ActionOption, ...]],
 ) -> None:
-    """Enforce option-domain identity integrity while allowing legacy rule drift.
+    """Refuse a stored option domain that contradicts itself.
 
-    Reuses ``_validate_option_domain`` (the single validator) so list/detail
-    serialization and staleness checks enforce the same integrity rules.
-    Domains that violate only rules added after scenarios had already been
-    persisted raise ``OptionDomainContractError`` and stay readable under
-    their original keys; inconsistent domains propagate as plain ``ValueError``.
+    Reading and commands share this check. It covers integrity only: an option
+    filed under another entity, periods declared for some options but not all,
+    and one option stored twice. Lease evidence is compared exactly as recorded,
+    never parsed. ``_validate_option_domain`` still decides what may be solved.
     """
-    try:
-        _validate_option_domain(options_by_entity)
-    except OptionDomainContractError:
-        return
+    declares_period: set[bool] = set()
+    for entity_id, options in options_by_entity.items():
+        recorded: dict[tuple[str, NetworkAction], list[str | None]] = {}
+        for option in options:
+            if option.entity_id != entity_id:
+                raise ValueError(
+                    f"option entity_id {option.entity_id!r} does not match domain {entity_id!r}"
+                )
+            period = _normalized_period_key(option.period_key)
+            declares_period.add(bool(period))
+            lease = option.lease_admissibility
+            lease_entity_id = lease.entity_id if lease is not None else None
+            prior = recorded.setdefault((period, option.action), [])
+            if prior and (
+                lease_entity_id is None or None in prior or lease_entity_id in prior
+            ):
+                raise ValueError(
+                    "duplicate (entity_id, period_key, action) option identity: "
+                    f"({entity_id!r}, {period!r}, {option.action.value!r})"
+                )
+            prior.append(lease_entity_id)
+    if len(declares_period) > 1:
+        raise ValueError(
+            "mixed blank and non-blank period_key values in scenario options; "
+            "declare period_key consistently"
+        )
 
 
 @dataclass(frozen=True)
@@ -597,23 +617,23 @@ class ScenarioSolveRecord:
         self.__dict__.update(restored)
 
     def is_stale(self, scenario: NetPlanScenario, risk_penalty: float = 100_000.0) -> bool:
+        _validate_stored_option_domain(scenario.options_by_entity)
         if not self.problem_hash or self.model_version != scenario.model_version:
-            _validate_stored_option_domain(scenario.options_by_entity)
             return True
         try:
-            current_hash = compute_solver_problem_hash(
-                scenario.options_by_entity,
-                scenario.constraints,
-                risk_penalty,
-                self.alternative_limit,
-                scenario.model_version,
-            )
-        except OptionDomainContractError:
-            # An earlier release solved identities the current rules refuse, so
-            # no current hash exists to match. The record stays readable under
-            # its original ids but can never count as the latest solve. Any
-            # other hashing failure is a real defect and still propagates.
+            _validate_option_domain(scenario.options_by_entity)
+        except ValueError:
+            # An earlier release solved identities the solver now refuses, so no
+            # current hash exists to match. The record stays readable under its
+            # original ids but can never count as the latest solve.
             return True
+        current_hash = compute_solver_problem_hash(
+            scenario.options_by_entity,
+            scenario.constraints,
+            risk_penalty,
+            self.alternative_limit,
+            scenario.model_version,
+        )
         return self.problem_hash != current_hash
 
     def to_dict(self) -> dict[str, Any]:
@@ -1425,14 +1445,17 @@ def apply_lease_admissibility_to_options(
                                 else None
                             )
                             source_label = active_site or entity_id
-                            dest_label = dest_site_id or "unassigned-destination"
+                            move_pair_id = (
+                                f"{source_label} -> {dest_site_id}"
+                                if dest_site_id
+                                else f"{source_label} -> unassigned-destination"
+                            )
                             lease_eval = resolved_checker.evaluate_move(
                                 active_store_lease,
                                 dest_lease,
                                 evaluation_date=opt_eval_date,
                                 horizon_end=opt_horizon_end,
-                                source_entity_id=source_label,
-                                destination_entity_id=dest_label,
+                                entity_id=move_pair_id,
                                 base_move_cost=opt.budget_cost,
                                 max_overlap_days=max_overlap_days,
                             )
