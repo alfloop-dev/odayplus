@@ -2127,6 +2127,18 @@ def test_geographic_lineage_types_are_refused_by_real_callers_without_traces(
     assert persisted() == dict.fromkeys(admitted, 1)
 
 
+def _held_clock(moment: datetime) -> type[datetime]:
+    """A ``datetime`` whose ``now`` is always ``moment``, naive local time without a tz."""
+
+    class _HeldClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            held = moment.astimezone(tz)
+            return held if tz is not None else held.replace(tzinfo=None)
+
+    return _HeldClock
+
+
 @contextmanager
 def _readback_clock_at(moment: datetime) -> Iterator[None]:
     """Hold every clock that can change a simulated readback result at one moment.
@@ -2136,20 +2148,32 @@ def _readback_clock_at(moment: datetime) -> Iterator[None]:
     reconciliation hash. Everything else in the readback runs unmodified.
     """
 
-    class _HeldClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return moment.astimezone(tz)
-
+    held_clock = _held_clock(moment)
     with (
-        patch.object(data_platform_source, "datetime", _HeldClock),
-        patch.object(heatzone_scoring, "datetime", _HeldClock),
+        patch.object(data_platform_source, "datetime", held_clock),
+        patch.object(heatzone_scoring, "datetime", held_clock),
+    ):
+        yield
+
+
+@contextmanager
+def _wall_clock_at(moment: datetime) -> Iterator[None]:
+    """Stand in for the host clock under ``_readback_clock_at``.
+
+    It names both modules itself instead of calling ``_readback_clock_at``: a module missing
+    there must fall back to this clock, not to the real host time.
+    """
+
+    wall_clock = _held_clock(moment)
+    with (
+        patch.object(data_platform_source, "datetime", wall_clock),
+        patch.object(heatzone_scoring, "datetime", wall_clock),
     ):
         yield
 
 
 def _next_utc_midnight(moment: datetime) -> str:
-    return (moment.date() + timedelta(days=1)).isoformat()
+    return (moment.astimezone(UTC).date() + timedelta(days=1)).isoformat()
 
 
 _UTC_MIDNIGHT = datetime(2026, 12, 21, tzinfo=UTC)
@@ -2205,11 +2229,11 @@ def test_simulated_readback_with_held_clock_is_scored_on_either_side_of_utc_midn
     tmp_path: Path, started_at: datetime, wall_clock_at_rerun: datetime
 ) -> None:
     reconcile = _small_simulated_batch(tmp_path, _next_utc_midnight(started_at))
-    # The outer clock is the wall clock moving on between the runs; the inner one is what the
-    # readback must use, so leaving either module on the wall clock fails the crossing case.
-    with _readback_clock_at(started_at), _readback_clock_at(started_at):
+    # The wall clock moves on between the runs while the readback clock stays held, so leaving
+    # either module out of _readback_clock_at fails the crossing case.
+    with _wall_clock_at(started_at), _readback_clock_at(started_at):
         first = reconcile()
-    with _readback_clock_at(wall_clock_at_rerun), _readback_clock_at(started_at):
+    with _wall_clock_at(wall_clock_at_rerun), _readback_clock_at(started_at):
         second = reconcile()
 
     assert first["heatzone"]["status"] == "scored"
