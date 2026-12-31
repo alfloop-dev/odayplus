@@ -1855,8 +1855,31 @@ def _sibling(name: str) -> str:
     return next(Path(spec).name for spec in CANONICAL_SPEC_INVENTORY if Path(spec).name != name)
 
 
+def _lift_files(listing: dict, wrap: bool) -> None:
+    """Take the file from every suite, and with ``wrap`` give it to a suite around it."""
+    for index, suite in enumerate(listing["suites"]):
+        file = suite.pop("file")
+        for spec in suite["specs"]:
+            spec["file"] = file
+        if wrap:
+            listing["suites"][index] = {"title": "", "file": file, "specs": [], "suites": [suite]}
+
+
+def _wrap_without_file(listing: dict) -> None:
+    listing["suites"] = [{"title": "", "specs": [], "suites": listing["suites"]}]
+
+
+_NO_FILE = "suite names no file and no suite around it does"
+# The specs, or the suites below, still name each file, so the parser misses nothing.
+_NAMELESS_SOURCES = {
+    "suites_without_file": lambda listing: _lift_files(listing, wrap=False),
+    "outer_suite_without_file": _wrap_without_file,
+    "extra_suite_without_file": lambda listing: listing["suites"].append({"title": "", "specs": []}),
+}
+
 # Each still names 130 cases in 18 files, and the parser alone accepts all but the last.
 _FOREIGN_LISTINGS = {
+    **{name: (change, _NO_FILE) for name, change in _NAMELESS_SOURCES.items()},
     "other_checkout_rows": (
         lambda listing: _refile(listing, _in_another_checkout, "suite", "spec"), "is not a canonical spec under the reporter root"),
     "other_checkout_suite": (
@@ -1878,6 +1901,7 @@ _FOREIGN_LISTINGS = {
     *((name, "Playwright --list is contradictory (") for name in _FOREIGN_LISTINGS),
     ("other_stats", "Playwright --list is contradictory (1 errors): Playwright stats.skipped=129 contradicts parsed count 130"),
     ("real", None),
+    ("nested", None),  # each suite takes its file from the one around it
 ])
 def test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_nothing(
     uat_artifact: dict, tmp_path: Path, monkeypatch, capsys, listing: str, reason: str | None
@@ -1900,6 +1924,8 @@ def test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_no
             output["config"]["projects"][0].update(id="firefox", name="firefox")
         elif listing == "other_stats":
             output["stats"]["skipped"] = 129
+        elif listing == "nested":
+            _lift_files(output, wrap=True)
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(output).encode())
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -1929,6 +1955,23 @@ def test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_no
     result = json.loads((tmp_path / "none/uat.json").read_text(encoding="utf-8"))
     assert result["case_counts"]["packet"] == {"expected": None, "listed": 0, "executed": 0, "passed": 0}
     assert result["packet_selection_unknown"] == "no packet was compared with it"
+
+
+@pytest.mark.parametrize("shape", [*_NAMELESS_SOURCES, "nested"])
+def test_run_cli_uat_judges_a_nameless_source_in_the_report_like_one_in_the_listing(
+    uat_source, tmp_path: Path, capsys, shape: str
+) -> None:
+    payload = _uat_payload()
+    if shape == "nested":
+        _lift_files(payload, wrap=True)
+    else:
+        _NAMELESS_SOURCES[shape](payload)
+    report = _packet(tmp_path / "report.json", _seal_uat(payload))
+    code = _cli("uat", tmp_path / "out", "--uat-report", str(report))
+    capsys.readouterr()
+    result = json.loads((tmp_path / "out/uat.json").read_text(encoding="utf-8"))
+    assert code == int(shape != "nested"), result["validation_errors"]
+    assert (_NO_FILE in result["validation_errors"]) is (shape != "nested")
 
 
 def test_uat_requires_a_successful_sealed_run_of_the_current_source(
@@ -2742,7 +2785,7 @@ def product_checkout(tmp_path: Path, monkeypatch):
 
     def start(**fault: str) -> subprocess.Popen:
         return subprocess.Popen(
-            ["bash", "delivery_toolchain/e2e/run_product_e2e.sh"], cwd=root, text=True,
+            ["env", "--default-signal=INT", "bash", "delivery_toolchain/e2e/run_product_e2e.sh"], cwd=root, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={
                 "PATH": os.pathsep.join((str(kept / "bin"), str(Path(sys.executable).parent), os.environ["PATH"])),
@@ -2750,7 +2793,7 @@ def product_checkout(tmp_path: Path, monkeypatch):
                 "BASH_FUNC_docker%%": '() { case " $* " in *" down "*) [[ ! -e "$STAND_IN_DIR/python-stage" ]] || return "${DOWN:-0}";; esac; }',
                 "BASH_FUNC_npx%%": "() { echo 'Version 1.61.1'; }",
                 # The writer does its work and then ends the way ``WRITER`` says.
-                "BASH_FUNC_uv%%": '() { shift 3; python3 "$@" || return; if [[ "$1" == - ]]; then return "${WRITER:-0}"; fi; }',
+                "BASH_FUNC_uv%%": '() { shift 3; [[ -z "${INTERRUPT:-}" || "$*" != *--pytest-stage* ]] || kill -INT $$; python3 "$@" || return; if [[ "$1" == - ]]; then return "${WRITER:-0}"; fi; }',
                 "INTAKE_TEST_DATABASE_URL": "postgresql://unused.invalid/none",
                 **dict.fromkeys(("ODP_E2E_WEB_PORT", "ODP_E2E_API_PORT", "ODP_SCORE_BROWSER_API_PORT",
                     "ODP_SCORE_BROWSER_WEB_PORT"), port),
@@ -2814,6 +2857,16 @@ def _judge(report: Path, out_dir: Path, capsys) -> tuple[int, dict, dict]:
     _cli("cutover", out_dir)
     capsys.readouterr()
     return code, *(json.loads((out_dir / f"{name}.json").read_text(encoding="utf-8")) for name in ("uat", "cutover"))
+
+
+def test_stages_that_someone_else_interrupts_never_complete_a_run(product_checkout) -> None:
+    """They had no failure, and the runner did not stop them; but one stage is missing."""
+    root, _, start = product_checkout
+    process = start(INTERRUPT="1")
+    stdout, stderr = process.communicate(timeout=90)
+    assert "native=0 native_handoff=0 playwright=0 recorder=0 runner=0 cleanup=0" in stdout, stdout + stderr
+    assert process.returncode == 1 and "raw pytest artifact missing" in stderr
+    assert not (root / RECEIPT_PATH).exists() and not list((root / RECEIPT_PATH).parent.glob(".*"))
 
 
 # The arguments that once let a caller state how a run had ended.

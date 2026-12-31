@@ -160,16 +160,19 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    therefore the end of the whole packet.
 
    **Cancelling.** `INT`, `TERM` and `HUP` cancel the run until that last step begins,
-   and then leave no receipt. The last step first ignores these signals; from there on
+   and then leave no receipt. That includes the moment in which the stages are being
+   started: they are stopped as soon as the runner knows their process id, not run to
+   their end. The last step first ignores these signals; from there on
    the run is no longer cancelled and ends with the result of the rename. `SIGKILL`
    before the rename leaves no public receipt either.
 
-   The exit code is that of the first failure. The stages end with their own first
-   failure and the runner takes over that code, also when a stop arrives while it does.
-   Only stages that were stopped or killed have no result of their own; then the first
-   failure they recorded counts, and without one it is 130, 143 or 129. A later log, move,
-   cleanup or signal problem is printed ("Exit N after the stages: ...") and does not
-   replace it; alone, it fails the run. So does a stage whose exit could not be
+   The exit code is that of the first failure, and is decided once, in the last step. It
+   is the first failure the stages recorded or ended with, whatever its number: a stage
+   that itself exits 130 is a failed stage, not a cancelled run. Without one it is the first
+   log, move, cleanup or receipt step that failed; a later problem is only printed
+   ("Exit N after the stages: ..."). A signal is only noted when it arrives and gives the
+   exit code, 130, 143 or 129, when nothing has failed. A stage that the signal itself
+   interrupts has no result. The run also fails because of a stage whose exit could not be
    recorded; the stages after it are then printed only, so that a later failure is
    never recorded as if it were the first.
 
@@ -198,7 +201,12 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    UAT refuses a receipt without `runner_completion`, so the raw files of a failed run
    cannot be sealed into a finished one afterwards. CI does the same after a green
    run (`collect_ci_product_e2e_evidence.py --expect-complete`), and judges the files it
-   has archived, not the workspace they were copied from. Collecting a failed run and
+   has archived: their digests, the recorded end, the source it captured at its start and
+   the generation proof inside the receipt. It does not look at the working tree again, so
+   the next run of the same checkout cannot change the verdict. A file that disappears
+   while it is collected is named under `omitted` in `collection.json`, which is written
+   in any case; with `--expect-complete` the collection then fails. `check_product_release_gate.py`
+   and UAT read the files in the checkout and keep their working tree limits. Collecting a failed run and
    reading historical receipts do not need it; native records from before the runner
    wrote `environment` stay readable there, but never pass UAT or `--expect-complete`.
 
@@ -253,6 +261,8 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    then `null` with the reason. Listing and report go through one source check
    (`inspect_playwright_sources`: `rootDir`, `configFile`, project `testDir`, and the file
    of each suite and spec), and the listing must also come from the checkout it was asked of.
+   A suite may take its file from a suite around it; one that has none from either is a
+   contradiction in both, even if its specs name their files.
 
    The phase reuses the shared parser and artifact checks in
    `delivery_toolchain/e2e/product_e2e_receipt.py` and fails closed when:
@@ -580,6 +590,20 @@ object, and the `live_staging` value a caller could declare: 28 functions and
 constants in `drills.py`. They served the formal release path, which belongs to
 the parent task. The limits that `dev` already had are unchanged and tested with
 the new first condition switched off (`environment_shown` in the release tests).
+
+**What the review of `dc9b2446c7` changed.** The regressions fail on that commit:
+
+| Finding | Before | Now | Regression |
+|---|---|---|---|
+| listing with a suite that names no file, nor does one around it | used as the selection | expected `null` with the reason, nothing compared; the report is refused for the same reason | `test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_nothing`, `test_run_cli_uat_judges_a_nameless_source_in_the_report_like_one_in_the_listing` |
+| `native` itself exits 130, its record is lost, then a stop | 143 | 130 | `test_runner_keeps_the_first_failure_whatever_follows` |
+| a cleanup or receipt step has failed, then a stop | 143 | the exit of that step | `test_runner_that_is_cancelled_keeps_the_failure_of_a_step_after_the_stages` |
+| stop between starting the stages and knowing their process id | the whole suite ran first | stopped at once | `test_runner_that_is_cancelled_at_any_moment_stops_and_leaves_no_receipt` |
+| another run starts or is about to publish while CI judges its archive | a good archive was refused | the verdict stays the same | `test_the_verdict_on_an_archive_does_not_depend_on_what_the_checkout_does_next` |
+| a file disappears between the check and the read | collection aborted without `collection.json` | named under `omitted` | `test_a_file_that_disappears_while_it_is_collected_is_named_in_the_manifest` |
+
+Removed for it: every comparison of an exit with 128 or 130, the second exit code of a
+stopped stage, and the working tree scan of an archive.
 
 **What the review of `af04c375ba` changed.** The regressions fail on that commit:
 

@@ -4992,6 +4992,7 @@ def test_product_case_listing_names_each_selected_case_or_fails(
         (lambda listing: listing["errors"].append({"message": "no tests found"}), "top-level error"),
         (lambda listing: listing["stats"].update(skipped=129), "contradicts parsed count 130"),
         (lambda listing: specs(listing)[0].update(ok=False), "contradicts test statuses"),
+        (lambda listing: listing["suites"][0].pop("file"), "suite names no file and no suite around it does"),
         (lambda listing: specs(listing)[0]["tests"][0].pop("results"), "test results is missing"),
         (lose_a_case, "gave 129 tests in 18 files, expected 130 in 18"),
     ):

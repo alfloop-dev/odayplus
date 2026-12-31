@@ -161,8 +161,8 @@ def test_complete_collection_still_requires_canonical_packet_validation(tmp_path
         target.write_bytes((ROOT / relative).read_bytes())
     monkeypatch.setattr(collector, "source_identity", lambda _: source)
 
-    def refused(root, *, allow_worktree_evidence, require_completion, packet_dir):
-        assert root == tmp_path and allow_worktree_evidence and require_completion
+    def refused(root, *, require_completion, packet_dir):
+        assert root == tmp_path and require_completion
         assert packet_dir == tmp_path / "archive"
         return ["canonical generation proof refused"]
 
@@ -511,6 +511,88 @@ def test_a_successful_collection_judges_only_what_it_archived(
         assert expected in errors
     else:
         assert errors == ""  # a collection for diagnosis compares no files with each other
+
+
+def _another_run(repo: Path, state: str) -> None:
+    """What the next run of the same checkout has done to it by the time ``state`` names."""
+    receipt = repo / RECEIPT_PATH
+    receipt.unlink()  # the first thing it does
+    if state == "stopped before its rename":
+        for path in (RAW_PLAYWRIGHT_PATH, RAW_PYTEST_PATH):
+            (repo / path).write_text("results of the next run")
+        receipt.with_name(f".{receipt.name}.run-2").write_text("not published yet")
+    elif state == "after another commit":
+        (repo / "product.txt").write_text("changed")
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null"]
+        subprocess.run([*git, "add", "product.txt"], cwd=repo, check=True)
+        subprocess.run([*git, "commit", "-qm", "later"], cwd=repo, check=True)
+
+
+@pytest.mark.parametrize("cleanup_exit_code", [0, 9])
+@pytest.mark.parametrize("state", ["receipt withdrawn", "stopped before its rename", "after another commit"])
+def test_the_verdict_on_an_archive_does_not_depend_on_what_the_checkout_does_next(
+    tmp_path: Path, monkeypatch, state: str, cleanup_exit_code: int
+) -> None:
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    _complete_the_packet(repo, cleanup_exit_code=cleanup_exit_code)
+    quiet = collector.collect_evidence(repo, tmp_path / "quiet", expect_complete=True)
+    assert (quiet["validation_errors"] == []) is (cleanup_exit_code == 0)
+
+    write = Path.write_bytes
+
+    def copy_then_run(path: Path, data: bytes) -> int:
+        written = write(path, data)
+        if path == tmp_path / "archive" / Path(RECEIPT_PATH).name:
+            _another_run(repo, state)
+        return written
+
+    monkeypatch.setattr(Path, "write_bytes", copy_then_run)
+    manifest = collector.collect_evidence(repo, tmp_path / "archive", expect_complete=True)
+    for key in ("files", "omitted", "validation_errors", "checkout_source"):
+        assert manifest[key] == quiet[key], key
+    for _again in range(2):
+        assert (validate_receipt_packet(repo, require_completion=True, packet_dir=tmp_path / "archive") == []) is (
+            cleanup_exit_code == 0)
+
+
+def test_the_files_of_a_checkout_are_still_judged_with_its_working_tree(tmp_path: Path) -> None:
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    _complete_the_packet(repo)
+    assert validate_receipt_packet(repo, allow_worktree_evidence=True) == []
+    assert "evidence validation requires a clean working tree" in validate_receipt_packet(repo)
+    (repo / RECEIPT_PATH).with_name("not-evidence").touch()
+    assert any("working tree contains non-evidence changes" in error
+        for error in validate_receipt_packet(repo, allow_worktree_evidence=True))
+
+
+@pytest.mark.parametrize("expect_complete", [False, True])
+@pytest.mark.parametrize("lost", [RAW_PLAYWRIGHT_PATH, RAW_PYTEST_PATH, RECEIPT_PATH])
+def test_a_file_that_disappears_while_it_is_collected_is_named_in_the_manifest(
+    tmp_path: Path, monkeypatch, capsys, lost: str, expect_complete: bool
+) -> None:
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    _complete_the_packet(repo)
+    read = Path.read_bytes
+
+    def withdraw_then_read(path: Path) -> bytes:
+        if path == repo / lost:
+            path.unlink()  # it was there when the collector looked
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", withdraw_then_read)
+    monkeypatch.setattr(collector, "ROOT", repo)
+    output = tmp_path / "archive"
+    monkeypatch.setattr(collector.sys, "argv",
+        ["collect", "--output", str(output), *["--expect-complete"] * expect_complete])
+    assert collector.main() == int(expect_complete)
+    capsys.readouterr()
+    manifest = json.loads((output / "collection.json").read_text())
+    reason = "output cannot be read: No such file or directory"
+    assert manifest["omitted"] == [{"path": lost, "reason": reason}]
+    assert manifest["validation_errors"] == [f"{lost}: {reason}"] * expect_complete
+    kept = {RAW_PLAYWRIGHT_PATH, RAW_PYTEST_PATH, RECEIPT_PATH} - {lost}
+    assert {item["path"] for item in manifest["files"]} == kept
+    assert {path.name for path in output.iterdir()} == {Path(path).name for path in kept} | {"collection.json"}
 
 
 @pytest.mark.parametrize("expect_complete", [False, True])

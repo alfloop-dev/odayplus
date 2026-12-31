@@ -567,6 +567,8 @@ def inspect_playwright_sources(
         """Resolve one reporter path once: absolute under rootDir, else relative to it."""
         raw = node.get("file")
         if raw is None:
+            if not inherited:
+                errors.append(f"{label} names no file and no suite around it does")
             return inherited, not inherited
         relative = raw if isinstance(raw, str) else ""
         if _ABSOLUTE_PATH_RE.match(relative):
@@ -2571,7 +2573,12 @@ def validate_receipt_packet(
     require_completion: bool = False,
     packet_dir: Path | None = None,
 ) -> list[str]:
-    """Check the packet of ``root``, or the copy of it in ``packet_dir``, against its Git history."""
+    """Check the packet of ``root`` and the working tree it lies in, or a copy of it.
+
+    A copy in ``packet_dir`` is judged by itself: by its three files, the generation
+    proof among them, and the immutable commits that proof names. What the checkout
+    holds by then, for example the files of the next run, says nothing about it.
+    """
     errors: list[str] = []
 
     def located(relative: str) -> Path:
@@ -2609,10 +2616,11 @@ def validate_receipt_packet(
     if len(artifacts) == 2:
         source = receipt.get("tested_source")
         if isinstance(source, dict):
-            _proof, proof_errors = verify_evidence_relationship(
-                root, source, allow_worktree_evidence=allow_worktree_evidence
-            )
-            errors.extend(proof_errors)
+            if packet_dir is None:
+                _proof, proof_errors = verify_evidence_relationship(
+                    root, source, allow_worktree_evidence=allow_worktree_evidence
+                )
+                errors.extend(proof_errors)
             errors.extend(
                 validate_evidence_proof_at_generation(
                     root, source, receipt.get("evidence_proof_at_generation")

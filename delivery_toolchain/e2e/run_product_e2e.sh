@@ -139,7 +139,6 @@ supervise() {
   local status=0 runner_exit=0 cleanup_exit=0 stages_pid="" stages="" kept="" raw started_at staged
   local stopped=0 code
 
-  # A signal may come between the two steps: only a failure is ever assigned.
   first_failure() {
     if [[ "$status" -eq 0 && "$1" -ne 0 ]]; then
       status="$1"
@@ -158,16 +157,14 @@ supervise() {
       first_failure "$code"
     fi
   }
-  # The stages answer a stop with the failure they already had, or with 130. Until
-  # their result is applied a stop is only noted: it came after that result.
+  # A stop is only noted here and passed on to the stages. What it means for the exit
+  # code is decided once, at the end: it never replaces a result that is there.
   on_stop() {
+    if [[ "$stopped" -eq 0 ]]; then
+      stopped="$1"
+    fi
     if [[ -n "$stages_pid" ]]; then
-      if [[ "$stopped" -eq 0 ]]; then
-        stopped="$1"
-      fi
       kill -INT -- "-$stages_pid" 2>/dev/null || true
-    else
-      first_failure "$1"
     fi
   }
 
@@ -195,34 +192,33 @@ supervise() {
   bash "$ROOT_DIR/delivery_toolchain/e2e/run_product_e2e.sh" --stages </dev/null &
   stages_pid=$!
   set +m
+  # A stop that came before their process id was known could not be passed on then.
+  if [[ "$stopped" -ne 0 ]]; then
+    kill -INT -- "-$stages_pid" 2>/dev/null || true
+  fi
   wait "$stages_pid" || true
   # A trapped signal ends that wait early; the stages may still be stopping.
   while kill -0 "$stages_pid" 2>/dev/null; do
     wait "$stages_pid" || true
   done
   wait "$stages_pid" || runner_exit=$?
-  # The stages end with their own first failure, so nothing is derived again here.
-  # Only stages that were stopped or killed can end without a result of their own.
-  if [[ "$runner_exit" -le 128 || ( "$runner_exit" -eq 130 && "$stopped" -eq 0 ) ]]; then
-    first_failure "$runner_exit"
-  fi
   if [[ -s "$ODP_E2E_RUN_DIR/stages" ]]; then
     # An unreadable record completes no run: the writer below needs every stage.
     stages="$(<"$ODP_E2E_RUN_DIR/stages")" || true
   fi
-  if [[ "$runner_exit" -gt 128 ]]; then
-    while IFS='=' read -r _ code; do
-      first_failure "${code:-0}"
-    done <<<"$stages"
-    if [[ "$runner_exit" -ne 130 ]]; then
-      first_failure "$runner_exit"
-    fi
+  # The record ends at its first gap, so a failure in it is the first one, also of
+  # stages that were killed. Otherwise it is their exit: they return their own first
+  # failure, and 0 when a stop found none. Only stages that were stopped before they
+  # opened their payload, and so before they could answer, have no result at all.
+  while IFS='=' read -r _ code; do
+    first_failure "${code:-0}"
+  done <<<"$stages"
+  if [[ "$stopped" -eq 0 || -e "$ODP_E2E_RUN_DIR/playwright-payload.json" ]]; then
+    first_failure "$runner_exit"
   fi
   # Whatever the stages left behind must not write into the evidence any more.
   kill -TERM -- "-$stages_pid" 2>/dev/null || true
-  # From here a stop counts at once; one that was noted until now comes last.
   stages_pid=""
-  first_failure "$stopped"
 
   if [[ -e "$ODP_E2E_RUN_DIR/compose-started" ]]; then
     # Startup, fixture seeding and readiness failures must retain their logs
@@ -249,16 +245,12 @@ supervise() {
   after_stages printf 'Runner status: %s runner=%s cleanup=%s%s\n' \
     "${stages//$'\n'/ }" "$runner_exit" "$cleanup_exit" "$kept"
 
-  if [[ "$status" -ne 0 || -n "$kept" ]]; then
-    printf 'No completion receipt: only a run that ended well and removed its stack has one\n' >&2 || true
-    exit "$status"
-  fi
-
   # The only producer of ``runner_completion``. It states what this process, which
   # still owns the evidence directory, has observed, and nothing a caller can pass.
   # The file is prepared next to its public name, so that publishing is one rename.
   staged="$EVIDENCE_DIR/.PRODUCT_E2E_EXECUTION_RECEIPT.json.$ODP_E2E_RUN_ID"
-  "${PYTHON_COMMAND[@]}" - "$staged" "$started_at" "$runner_exit" "$cleanup_exit" "$stages" <<'PY' || first_failure "$?"
+  if [[ "$status" -eq 0 && "$stopped" -eq 0 && -z "$kept" ]]; then
+    "${PYTHON_COMMAND[@]}" - "$staged" "$started_at" "$runner_exit" "$cleanup_exit" "$stages" <<'PY' || first_failure "$?"
 import os
 import sys
 from pathlib import Path
@@ -283,12 +275,17 @@ for error in receipt["validation_errors"]:
     print("Receipt refused: " + error, file=sys.stderr)
 raise SystemExit(receipt["exit_code"])
 PY
+  fi
 
   # The run can be cancelled until this line, and then leaves no receipt. After it
   # signals are ignored and this very process becomes the rename: there is no child
   # that could still publish once the runner is gone, and its exit is the runner's.
   trap '' INT TERM HUP
-  if [[ "$status" -ne 0 ]]; then
+  # The exit code: the first failure of the stages or of a step after them, and only
+  # without one the stop.
+  first_failure "$stopped"
+  if [[ "$status" -ne 0 || -n "$kept" ]]; then
+    printf 'No completion receipt: only a run that ended well and removed its stack has one\n' >&2 || true
     exit "$status"
   fi
   exec mv -fT "$staged" "$PRODUCT_RECEIPT"
@@ -299,11 +296,12 @@ if [[ "${1:-}" != "--stages" ]]; then
 fi
 
 # From here on: the stages of one execution, run by the supervisor above.
-# Whatever ends them, their exit is the first failure they had.
+# Whatever ends them, their exit is the first failure they had. The supervisor stops
+# them with INT and knows that it did, so a stop is no failure of theirs and adds none.
 failed=0
 unrecorded=0
-trap 'code=$?; if [[ "$failed" -ne 0 ]]; then code="$failed"; fi; exit "$code"' EXIT
-trap 'exit 130' INT
+trap 'failed="$((failed ? failed : $?))"; exit "$failed"' EXIT
+trap 'exit "$failed"' INT
 trap 'exit 143' TERM
 PLAYWRIGHT_PAYLOAD="$ODP_E2E_RUN_DIR/playwright-payload.json"
 export ODP_E2E_PLAYWRIGHT_EXIT_FILE="$ODP_E2E_RUN_DIR/playwright-exit"
