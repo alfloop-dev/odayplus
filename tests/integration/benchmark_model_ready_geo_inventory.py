@@ -1,7 +1,8 @@
 """Exclusive 180 s A/B of the official geo inventories: baseline view against shipped view.
 
-Two baselines: the pre-#2230/#2277 views, and the SQL of #2277 itself on data with
-the totals DEV reported when that SQL still timed out (RECEIPT_CASES).
+Three baselines: the pre-#2230/#2277 views, the SQL of #2277 itself on data with
+the totals DEV reported when that SQL still timed out (RECEIPT_CASES), and the last
+SQL before Forecast confidence was measured, for the Forecast and HeatZone inventories.
 
 The file name keeps this out of every ordinary run: `python_files = ["test_*.py"]`
 means pytest only collects it when the path is given explicitly. Run it alone,
@@ -19,11 +20,13 @@ other clients instead of reporting a number they distorted.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
 import subprocess
 import time
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID
@@ -522,18 +525,40 @@ def _seed_receipt_totals(
     return {"order_runs": len(runs), "lineage_rows": len(lineage), "approved_runs": len(approvals)}
 
 
-@pytest.fixture(scope="module")
-def post_2277_sql(tmp_path_factory) -> Path:
-    """The exact installer file of #2277, from this repository's history."""
+def _sql_at(commit: str, directory: Path) -> Path:
+    """The exact installer file of one commit, from this repository's history."""
     shown = subprocess.run(
-        ["git", "show", f"{POST_2277_COMMIT}:product_ops/modeling/sql/model_ready_views.sql"],
+        ["git", "show", f"{commit}:product_ops/modeling/sql/model_ready_views.sql"],
         cwd=REPOSITORY, capture_output=True, check=False,
     )
     if shown.returncode:
-        pytest.fail(f"The baseline needs commit {POST_2277_COMMIT} (git fetch origin dev)")
-    path = tmp_path_factory.mktemp("post-2277") / "model_ready_views.sql"
+        pytest.fail(f"The baseline needs commit {commit} (git fetch origin dev)")
+    path = directory / "model_ready_views.sql"
     path.write_bytes(shown.stdout)
     return path
+
+
+@pytest.fixture(scope="module")
+def post_2277_sql(tmp_path_factory) -> Path:
+    return _sql_at(POST_2277_COMMIT, tmp_path_factory.mktemp("post-2277"))
+
+
+def _install_older_sql(client: _PsycopgInstallationClient, path: Path) -> str:
+    """Install earlier SQL over the shipped views, as a rollback has to.
+
+    PostgreSQL cannot replace a view by one with fewer columns, and the shipped
+    forecast_store_days has two more. The installer itself refuses SQL without
+    the current view versions, so the file is applied directly.
+    """
+    sql = path.read_bytes()
+    digest = hashlib.sha256(sql).hexdigest()
+    with client.transaction():
+        client.execute(
+            "DROP VIEW model_ready.forecast_training_view, model_ready.forecast_store_days"
+        )
+        client.execute(sql.decode("utf-8"))
+        client.execute("UPDATE model_ready.view_contracts SET installer_sha256 = ?", (digest,))
+    return digest
 
 
 def _view_digest(connection) -> tuple:
@@ -635,8 +660,10 @@ def test_heatzone_inventory_with_receipt_totals_against_post_2277_sql(
 
         with _fixed_clock(connection):
             for version, path in (("post_2277", post_2277_sql), ("shipped", None)):
-                installer = ModelReadyViewInstaller(client, **({"sql_path": path} if path else {}))
-                digest = installer.install()["sql_sha256"]
+                digest = (
+                    _install_older_sql(client, path) if path
+                    else ModelReadyViewInstaller(client).install()["sql_sha256"]
+                )
                 assert (digest == POST_2277_SHA256) == (version == "post_2277")
                 assert _pin_pg16_benchmark_settings(connection) == setup["settings"]
                 run = _run_instrumented_inventory(client, spec, via_release=True)
@@ -704,7 +731,7 @@ def test_no_receipt_case_accepts_an_unexpected_inventory_error(
     """A real error must fail every case, including the one whose baseline is cancelled."""
     with exclusive_pg16_db.connect() as connection:
         client, _ = _install_receipt_case(connection, "days_60")
-        ModelReadyViewInstaller(client, sql_path=post_2277_sql).install()
+        _install_older_sql(client, post_2277_sql)
         connection.execute(f"SET {setting}")
         run = _run_instrumented_inventory(client, MODEL_SPECS["heatzone"], via_release=True)
     assert run["result"] is None
@@ -714,3 +741,75 @@ def test_no_receipt_case_accepts_an_unexpected_inventory_error(
         for version in ("post_2277", "shipped"):
             with pytest.raises(AssertionError):
                 _assert_expected_outcome(case, version, run)
+
+
+# The last SQL that reported Forecast confidence as a constant NULL.
+UNMEASURED_COMMIT = "ddc0ceb1a7cb76269ddd5bf1328a4d192f5cbfd8"
+UNMEASURED_SHA256 = "5699546cb65154bad9ef5f641535be24532a5bc7fc903da79506784f3a16c9fa"
+UNMEASURED_VIEW_VERSION = "forecast-training-view-v3"
+
+
+@pytest.mark.performance
+@pytest.mark.parametrize("case", ("days_294", "orders_concentrated", "recorded_runs"))
+def test_measuring_forecast_confidence_keeps_inventory_times(
+    exclusive_pg16_db, tmp_path, record_property, case
+) -> None:
+    """The same data and server, before and after confidence is measured.
+
+    Every run carries the digests of the lineage it owns, so the shipped view
+    also recomputes them. Each version is timed twice, in the order A B B A.
+    """
+    baseline_sql = _sql_at(UNMEASURED_COMMIT, tmp_path)
+    timings: dict[str, dict[str, list[float]]] = {}
+    counts: dict[str, dict[str, dict]] = {}
+    with exclusive_pg16_db.connect() as connection:
+        client, setup = _install_receipt_case(connection, case)
+        connection.execute(
+            """
+            UPDATE data_plane.ingestion_runs AS run
+            SET source_checksum = owned.digest, raw_checksum = owned.digest,
+                canonical_checksum = owned.digest
+            FROM (
+                SELECT run_id, encode(sha256(convert_to(string_agg(
+                    source_snapshot_id::text || ':' || content_sha256, E'\\n'
+                    ORDER BY (source_snapshot_id::text || ':' || content_sha256) COLLATE "C"
+                ), 'UTF8')), 'hex') AS digest
+                FROM data_plane.canonical_lineage WHERE source_kind = 'orders' GROUP BY run_id
+            ) AS owned
+            WHERE owned.run_id = run.run_id AND run.status = 'SUCCEEDED'
+            """
+        )
+        connection.execute("ANALYZE data_plane.ingestion_runs")
+        with _fixed_clock(connection):
+            for version in ("unmeasured", "shipped", "shipped", "unmeasured"):
+                if version == "shipped":
+                    digest = ModelReadyViewInstaller(client).install()["sql_sha256"]
+                else:
+                    digest = _install_older_sql(client, baseline_sql)
+                assert (digest == UNMEASURED_SHA256) == (version == "unmeasured")
+                assert _pin_pg16_benchmark_settings(connection) == setup["settings"]
+                for key in ("forecastops", "heatzone"):
+                    spec = MODEL_SPECS[key]
+                    if key == "forecastops" and version == "unmeasured":
+                        spec = replace(spec, expected_view_version=UNMEASURED_VIEW_VERSION)
+                    run = _run_instrumented_inventory(client, spec)
+                    _assert_completed_within_ceiling(run)
+                    timings.setdefault(key, {}).setdefault(version, []).append(
+                        round(run["total_inventory_ms"], 1)
+                    )
+                    counts.setdefault(key, {})[version] = run["result"].to_dict()
+    record_property(
+        f"forecast_confidence_{case}",
+        json.dumps({**setup, "inventory_ms": timings, "inventories": counts}, default=str),
+    )
+    changed = {"installer_sha256", "contract_version", "quality_measured_row_count", "ready",
+               "blocked_reason"}
+    for key, versions in counts.items():
+        before, after = versions["unmeasured"], versions["shipped"]
+        ignored = changed if key == "forecastops" else {"installer_sha256"}
+        assert {k: v for k, v in before.items() if k not in ignored} == {
+            k: v for k, v in after.items() if k not in ignored
+        }
+        # Best of two on each side; the allowance covers a shared host's noise.
+        assert min(timings[key]["shipped"]) <= 1.5 * min(timings[key]["unmeasured"]), timings
+    assert counts["forecastops"]["unmeasured"]["quality_measured_row_count"] == 0

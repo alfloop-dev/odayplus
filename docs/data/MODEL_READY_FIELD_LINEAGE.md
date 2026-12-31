@@ -70,7 +70,7 @@ Every occurrence of `1.0`, `1.00`, `coalesce(..., 1.0)`, and score constants acr
 | View | Column | Expression | Classification | Nullable? | Rationale & Evidence |
 |---|---|---|---|---|---|
 | `model_ready.forecast_training_view` | `data_quality_score` | `CASE WHEN lineage_complete AND source_run_complete THEN 1.0 ELSE 0.0 END::double precision` | **Derived Rule** | No (0.0/1.0) | Full data-plane canonical lineage and ingestion completion audit. |
-| `model_ready.forecast_training_view` | `confidence` | `NULL::double precision AS confidence` | **Measurement** | **Yes (NULL)** | `forecast-training-view-v3`: source-run completeness is scored by `data_quality_score`; predictive confidence is not measured and stays unknown. |
+| `model_ready.forecast_training_view` | `confidence` | `(window_snapshot_count - window_mismatched_snapshot_count)::double precision / window_snapshot_count`, only when `window_digest_evidence_complete` | **Measurement** | **Yes (NULL)** | `forecast-training-view-v4`: source reconciliation coverage of the label day and prior 28 days, measured from persisted digests. It is not predictive confidence. NULL when any digest is absent. See [§3.11](#model_readyforecast_training_view-confidence). |
 | `model_ready.candidate_site_view` | `data_quality_score` | `CASE WHEN identity_lineage_complete AND prior_lineage_complete AND label_lineage_complete AND prior_covered_days = 90 AND label_covered_days = 90 THEN 1.0 ELSE 0.0 END::double precision` | **Derived Rule** | No (0.0/1.0) | Full 90-day prior/label partition completeness and point-in-time sanity. |
 | `model_ready.candidate_site_view` | `confidence` | `CASE WHEN geocode_confidence IS NOT NULL THEN least(geocode_confidence, 1.0)::double precision ELSE NULL END` | **Measurement** | **Yes (NULL)** | Empirical geocode confidence from `data_plane.place_geography`. Propagates NULL when unmeasured. |
 | `model_ready.heatzone_training_view` | `data_quality_score` | `CASE WHEN identity_lineage_complete AND prior_lineage_complete AND label_lineage_complete AND prior_covered_days = 90 AND label_covered_days = 28 THEN 1.0 ELSE 0.0 END::double precision` | **Derived Rule** | No (0.0/1.0) | 90-day prior and 28-day forward partition coverage audit. |
@@ -406,6 +406,42 @@ Every occurrence of `1.0`, `1.00`, `coalesce(..., 1.0)`, and score constants acr
 ---
 
 ### 3.11 PostgreSQL Production Views (`product_ops/modeling/sql/model_ready_views.sql`)
+
+#### `model_ready.forecast_training_view` confidence
+
+View version `forecast-training-view-v4`, installer contract `2026-12-31.1`.
+
+`confidence` is **source reconciliation coverage**: how much of the source data behind a row is backed by digests that agree. It says nothing about how accurate a prediction will be.
+
+| Part | Definition |
+|---|---|
+| Window | The label day and the 28 calendar days before it, for the row's own tenant and store. |
+| Denominator | Distinct `canonical_lineage.source_snapshot_id` values of every transaction on those days, including non-revenue ones: exactly the row's `source_snapshot_ids`. A snapshot counts once, however many runs read it. |
+| Numerator | The denominator minus the snapshots whose evidence run has digests that disagree. |
+| Evidence run | The run that owns the snapshot in `canonical_lineage`. If that run did not succeed and `model_ready.order_run_settlements` settles it by approval, the evidence is the settlement's `eof_run_id` (the settlement with the earliest `finished_at`, the same one that sets the row's clock). |
+| Agreement | `source_checksum`, `raw_checksum` and `canonical_checksum` of the evidence run are all present and equal, and the recomputation below, where it is possible, gives the same value. |
+
+**Source columns**: `data_plane.ingestion_runs.source_checksum`, `raw_checksum`, `canonical_checksum`, `processed_count`, `status`; `data_plane.canonical_lineage.content_sha256`, `source_snapshot_id`, `run_id`; `model_ready.order_run_settlements.eof_run_id`. `forecast_store_days` carries the daily result as `digest_evidence_complete` and `digest_mismatched_snapshot_ids`.
+
+**Outcomes**:
+
+| State of the window | `confidence` | `is_training_eligible` | Result |
+|---|---|---|---|
+| Every snapshot has evidence that agrees | `1.0` | Unchanged by this rule | Can be admitted |
+| Every snapshot has evidence, some of it disagrees | Below `1.0`; `0.0` if all of it disagrees | `FALSE` | `SOURCE_DIGEST_MISMATCH`, unless an earlier source defect already names the reason |
+| A digest or `content_sha256` is absent or empty, or a transaction has no lineage | `NULL` | Unchanged by this rule; still `FALSE` if another snapshot disagrees | `MODEL_READY_QUALITY_UNMEASURED` when no eligible labelled row is measured; snapshot admission refuses each unmeasured row |
+
+One absent digest makes its run unknown even when the other two differ.
+
+**Recomputation.** The view applies the `aggregate_checksum` rule of `apps/data_platform/serialization.py` (distinct `source_snapshot_id:content_sha256` values, sorted by code point, joined by line feeds, SHA-256) to the lineage rows the evidence run owns.
+
+- It is used only when the run owns at least `processed_count` distinct records, so lineage still holds everything the run read. A changed `content_sha256` then makes every snapshot of that run disagree, because a run digest cannot say which record changed.
+- Lineage keeps one owner per snapshot, the first run that projected it. A run that reads a snapshot again owns fewer records than it read. Its digests are then compared with each other but **not recomputed**, and the missing members are not treated as a mismatch.
+- The limit that follows: a later change to `content_sha256` is not detected for records of such a run, nor for records of an approved run whose EOF reread does not own them. Those rows are measured from recorded digests only.
+
+**What does not count as evidence**: `SUCCEEDED`, `reconciled`, `valid_loaded = processed_count`, how often a snapshot was read, and `data_quality_score`. A quarantined record makes the canonical digest differ from the raw one, so its run disagrees. An unfinished page or an empty batch can agree with its own digests; the row still stays ineligible through `source_run_complete`, `source_scope_settled` and the 28-day history rule. Days without rows are not in the denominator; `INSUFFICIENT_28_DAY_HISTORY` reports them.
+
+**Versions**: a loader and a view of different versions refuse each other (`MODEL_READY_CONTRACT_VERSION_MISMATCH`). To reinstall SQL from before v4, first drop `model_ready.forecast_training_view` and `model_ready.forecast_store_days`: PostgreSQL cannot replace a view by one with fewer columns, and v4 adds two to `forecast_store_days`. An attempt without the drop rolls back and leaves v4 in place.
 
 #### `model_ready.listing_property_valuation_view`
 - **Grain**: Official sale transaction outcome (`source_id:authority_partition:source_record_id:source_variant_id`)
