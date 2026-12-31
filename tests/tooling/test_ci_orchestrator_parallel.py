@@ -39,9 +39,19 @@ ORCHESTRATOR_CHECK = "orchestrator"
 ORCHESTRATOR_SHARD_JOB = "orchestrator-shard"
 ORCHESTRATOR_TEST_STEP = "Test orchestrator and infrastructure code"
 SHARD_VERIFY_STEP = "Verify every orchestrator shard succeeded"
-# The only condition the shards may carry: a dev push that proved a merge_group
-# run already passed all of them. The output is empty on every other run.
-SHARD_IF = "${{ needs.change-scope.outputs.reuse_run == '' }}"
+# The only two conditions the shards may carry: a dev push that proved a
+# merge_group run already passed all of them, and the first run of a task PR,
+# which reports quick checks under other names (see test_ci_product_parallel.py).
+NOT_QUICK = "needs.change-scope.outputs.level != 'quick'"
+SHARD_IF = "${{ needs.change-scope.outputs.reuse_run == '' && " + NOT_QUICK + " }}"
+QUICK_IF = "needs.change-scope.outputs.level == 'quick'"
+QUICK_ONLY = "${{ needs.change-scope.result == 'success' && needs.change-scope.outputs.level == 'quick' }}"
+# A quick run gives each required check another name, so the required one stays
+# missing. A `name:` could not do it: GitHub lists a skipped job by its raw text.
+GATE_STRATEGY = (
+    "${{ fromJSON(needs.change-scope.outputs.level == 'quick' "
+    "&& '{\"matrix\":{\"level\":[\"full checks not run\"]}}' || '{\"fail-fast\":false}') }}"
+)
 REUSED_RUN = (
     "${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.change-scope.result == 'success' "
     "&& needs.change-scope.outputs.reuse_run || '' }}"
@@ -426,12 +436,14 @@ def test_orchestrator_check_always_reports_the_shards(ci_workflow: dict[str, Any
     assert check.get("if") == "always()"
     assert check.get("needs") == ["freeze-policy", "change-scope", ORCHESTRATOR_SHARD_JOB]
     assert check.get("continue-on-error", False) is False
-    assert "strategy" not in check, "the required check must be one job with one name"
+    assert "name" not in check and check.get("strategy") == GATE_STRATEGY, (
+        "the required check must be one job, under its own name except in a quick run")
     timeout = check.get("timeout-minutes")
     assert isinstance(timeout, int) and 0 < timeout <= MAX_SHARD_TIMEOUT_MINUTES
     verify = _named_step(check, SHARD_VERIFY_STEP)
     assert verify.get("env") == {
         "SHARD_RESULT": f"${{{{ needs.{ORCHESTRATOR_SHARD_JOB}.result }}}}", "REUSED_RUN": REUSED_RUN,
+        "QUICK_ONLY": QUICK_ONLY,
     }
     assert set(verify) == {"name", "env", "run"}, "the verification may not be skipped or softened"
     assert check["steps"][-1] is verify, "nothing may run after the verdict"
@@ -439,8 +451,11 @@ def test_orchestrator_check_always_reports_the_shards(ci_workflow: dict[str, Any
     assert not any("pytest" in str(step.get("run", "")) for step in check["steps"])
 
 
-def _run_verify(script: str, result: str | None, reused: str = "") -> subprocess.CompletedProcess[str]:
-    env = {key: value for key, value in os.environ.items() if key != "SHARD_RESULT"} | {"REUSED_RUN": reused}
+def _run_verify(
+    script: str, result: str | None, reused: str = "", quick: str = "false",
+) -> subprocess.CompletedProcess[str]:
+    env = {key: value for key, value in os.environ.items() if key != "SHARD_RESULT"} | {
+        "REUSED_RUN": reused, "QUICK_ONLY": quick}
     if result is not None:
         env["SHARD_RESULT"] = result
     # GitHub runs a `run:` block with `bash -e {0}`.
@@ -475,6 +490,66 @@ def test_reused_run_only_replaces_shards_that_were_all_skipped(
     completed = _run_verify(script, shard_result, reused="52049559613/1")
     assert (completed.returncode == 0) is (shard_result == "skipped"), completed.stdout + completed.stderr
     assert "merge_group run 52049559613/1" in completed.stdout
+
+
+@pytest.mark.parametrize("shard_result", ["skipped", "success", "failure", "cancelled", "", None])
+def test_quick_run_accepts_only_shards_that_were_all_skipped(
+    ci_workflow: dict[str, Any], shard_result: str | None,
+) -> None:
+    script = _named_step(ci_workflow["jobs"][ORCHESTRATOR_CHECK], SHARD_VERIFY_STEP)["run"]
+    completed = _run_verify(script, shard_result, quick="true")
+    assert (completed.returncode == 0) is (shard_result == "skipped"), completed.stdout + completed.stderr
+    assert "full checks have not run" in completed.stdout
+
+
+# A quick run repeats these checks of a full lane, in the orchestrator check itself.
+QUICK_CHECK_OWNERS = {
+    "Enforce product and development code boundaries": ORCHESTRATOR_SHARD_JOB,
+    "Refuse bounded scores that default to perfect": ORCHESTRATOR_SHARD_JOB,
+    "Check set-valued requirements against their member lists": ORCHESTRATOR_SHARD_JOB,
+    "Check governed vocabularies for drift and new forks": ORCHESTRATOR_SHARD_JOB,
+    "Lint orchestrator and infrastructure code": ORCHESTRATOR_SHARD_JOB,
+    "Check config wiring": ORCHESTRATOR_SHARD_JOB,
+    "Lint product code": "product-lint-unit",
+}
+QUICK_SETUP_STEPS = ["Install uv", "Set up Python", "Install Python dependencies", "Prepare local config"]
+
+
+def assert_quick_checks_are_the_full_lanes_own(jobs: dict[str, Any]) -> None:
+    steps = jobs[ORCHESTRATOR_CHECK]["steps"]
+    # Preflight, checkout and denial proof come first and the verdict last, in every run.
+    assert [step.get("name") for step in steps[3:-1]] == [*QUICK_SETUP_STEPS, *QUICK_CHECK_OWNERS]
+    for step in steps[3:-1]:
+        assert step.get("if") == QUICK_IF, f"{step['name']}: a full run leaves this to its own lane"
+        assert set(step) <= {"name", "if", "uses", "with", "run"}, f"{step['name']}: softened or overridden"
+    assert "if" not in steps[-1]
+    for name, owner in QUICK_CHECK_OWNERS.items():
+        assert _named_step(jobs[ORCHESTRATOR_CHECK], name)["run"] == _named_step(jobs[owner], name)["run"], name
+    assert {step["name"] for step in jobs[ORCHESTRATOR_SHARD_JOB]["steps"]
+            if step.get("if") == GOVERNANCE_SHARD_CONDITION} < set(QUICK_CHECK_OWNERS)
+
+
+def test_quick_checks_are_the_full_lanes_own(ci_workflow: dict[str, Any]) -> None:
+    assert_quick_checks_are_the_full_lanes_own(ci_workflow["jobs"])
+
+
+@pytest.mark.parametrize("damage", ["dropped", "changed", "softened", "in every run", "left out of the full lane"])
+def test_quick_checks_reject_each_weakening(ci_workflow: dict[str, Any], damage: str) -> None:
+    jobs = deepcopy(ci_workflow["jobs"])
+    step = _named_step(jobs[ORCHESTRATOR_CHECK], "Check config wiring")
+    if damage == "dropped":
+        jobs[ORCHESTRATOR_CHECK]["steps"].remove(step)
+    elif damage == "changed":
+        step["run"] = "true"
+    elif damage == "softened":
+        step["continue-on-error"] = True
+    elif damage == "in every run":
+        step.pop("if")
+    else:
+        full = jobs[ORCHESTRATOR_SHARD_JOB]
+        full["steps"].remove(_named_step(full, "Check config wiring"))
+    with pytest.raises((AssertionError, ValueError)):
+        assert_quick_checks_are_the_full_lanes_own(jobs)
 
 
 def test_required_check_and_release_gate_keep_their_names(ci_workflow: dict[str, Any]) -> None:

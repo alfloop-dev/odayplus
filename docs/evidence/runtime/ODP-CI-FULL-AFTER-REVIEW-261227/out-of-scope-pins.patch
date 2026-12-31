@@ -1,0 +1,75 @@
+--- a/delivery_toolchain/governance/test_classify_change_review_scope.py
++++ b/delivery_toolchain/governance/test_classify_change_review_scope.py
+@@ -10,7 +10,9 @@
+ CI_JOBS = yaml.safe_load((scope.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
+ # `reuse_run` is set only for a dev push whose commit already passed these jobs.
+ NOT_REUSED = "needs.change-scope.outputs.reuse_run == ''"
+-PRODUCT_ONLY = f"${{{{ needs.change-scope.outputs.scope != 'development_tooling' && {NOT_REUSED} }}}}"
++# Only the first run of a task PR is quick, and it leaves the required checks unreported.
++FULL_RUN = "needs.change-scope.outputs.level != 'quick'"
++PRODUCT_ONLY = f"${{{{ needs.change-scope.outputs.scope != 'development_tooling' && {NOT_REUSED} && {FULL_RUN} }}}}"
+ 
+ 
+ def orchestrator_shard_files(prefix: str) -> list[str]:
+@@ -177,7 +179,7 @@
+     """A tooling-only change skips every product lane, so only shard-owned files may qualify."""
+     manifest = scope.load_manifest()
+     shard_files = orchestrator_shard_files("tests/e2e/")
+-    assert CI_JOBS["orchestrator-shard"].get("if") == f"${{{{ {NOT_REUSED} }}}}"
++    assert CI_JOBS["orchestrator-shard"].get("if") == f"${{{{ {NOT_REUSED} && {FULL_RUN} }}}}"
+     assert shard_files and len(shard_files) == len(set(shard_files))
+ 
+     tooling = [
+--- a/tests/contract/test_merge_queue_batch_policy.py
++++ b/tests/contract/test_merge_queue_batch_policy.py
+@@ -70,8 +70,13 @@
+ # Empty unless a dev push proved that a merge_group run already passed every job
+ # it needs. The proof step cannot run on a merge group, so nothing is skipped there.
+ REUSE_CLAUSE = "needs.change-scope.outputs.reuse_run == ''"
++# `quick` is only ever the first run of a task PR, whose required checks stay
++# unreported. tests/tooling/test_ci_product_parallel.py proves a merge group is never quick.
++FULL_CLAUSE = "needs.change-scope.outputs.level != 'quick'"
+ LANE_IF = TOOLING_SKIP_IF.replace(" }}", f" && {REUSE_CLAUSE} }}}}")
+-SHARD_IF = f"${{{{ {REUSE_CLAUSE} }}}}"
++FULL_LANE_IF = LANE_IF.replace(" }}", f" && {FULL_CLAUSE} }}}}")
++QUICK_LANES = ("product-api-contract", "product-node")
++SHARD_IF = f"${{{{ {REUSE_CLAUSE} && {FULL_CLAUSE} }}}}"
+ 
+ # Distinct, obviously-fake SHAs so an assertion failure names which one leaked.
+ GROUP_SHA = "b" * 40
+@@ -927,7 +932,7 @@
+     )
+     e2e_lanes = ("product-e2e-acceptance", "product-e2e-supplemental")
+     for context in (*product_lanes, *e2e_lanes):
+-        assert jobs[context].get("if") == LANE_IF, (
++        assert jobs[context].get("if") == (LANE_IF if context in QUICK_LANES else FULL_LANE_IF), (
+             f"job {context} carries an unexpected condition: {jobs[context].get('if')!r}"
+         )
+         assert jobs[context].get("needs") == ["freeze-policy", "change-scope"]
+@@ -935,7 +940,9 @@
+     # `product-e2e-gate` aggregates the E2E lanes. It keeps the same tooling-only
+     # skip and otherwise always runs, because a check skipped behind a failed
+     # lane would count as passing in the queue.
+-    assert jobs["product-e2e-gate"].get("if") == TOOLING_SKIP_IF.replace("${{ ", "${{ always() && ")
++    assert jobs["product-e2e-gate"].get("if") == (
++        "${{ always() && (needs.change-scope.outputs.scope != 'development_tooling' "
++        "|| needs.change-scope.outputs.level == 'quick') }}")
+     assert jobs["product-e2e-gate"].get("needs") == ["freeze-policy", "change-scope", *e2e_lanes]
+ 
+     # `product` aggregates the five parallel product lanes and always runs
+--- a/tests/tooling/test_staging_iac_ci_collection.py
++++ b/tests/tooling/test_staging_iac_ci_collection.py
+@@ -207,10 +207,11 @@
+         # The orchestrator shards must run on every PR, merge group and push so development_tooling
+         # (including infra/terraform/) changes are never skipped. The one exception is a dev push
+         # whose exact commit already passed all of them in the merge queue; the output is empty
+-        # everywhere else, and the change scope never appears in the condition.
++        # everywhere else. The first run of a task PR is quick: it leaves the required check
++        # unreported, so the PR cannot merge until a full run. The change scope never appears.
+         self.assertEqual(
+             orchestrator.get("if"),
+-            "${{ needs.change-scope.outputs.reuse_run == '' }}",
++            "${{ needs.change-scope.outputs.reuse_run == '' && needs.change-scope.outputs.level != 'quick' }}",
+             "orchestrator job must not have an 'if' skip condition that bypasses development tooling",
+         )
+ 

@@ -1,0 +1,263 @@
+{
+ "base": "819c16e9bf",
+ "started_test_jobs": {
+  "product_or_mixed": {
+   "pull_request, first run of a task PR": {
+    "before": 24,
+    "after": 2,
+    "after_jobs": [
+     "product-api-contract",
+     "product-node"
+    ]
+   },
+   "pull_request, after Re-run all jobs": {
+    "before": 24,
+    "after": 24,
+    "after_jobs": "same as before"
+   },
+   "pull_request, main / no task / archive / fork": {
+    "before": 24,
+    "after": 24,
+    "after_jobs": "same as before"
+   },
+   "merge_group": {
+    "before": 24,
+    "after": 24,
+    "after_jobs": "same as before"
+   },
+   "workflow_dispatch": {
+    "before": 24,
+    "after": 24,
+    "after_jobs": "same as before"
+   },
+   "push": {
+    "before": 24,
+    "after": 24,
+    "after_jobs": "same as before"
+   },
+   "full_run_jobs": [
+    "orchestrator-shard (supervisor)",
+    "orchestrator-shard (worker-failure-policy)",
+    "orchestrator-shard (dispatch-policy)",
+    "orchestrator-shard (watch-events)",
+    "orchestrator-shard (ai-status)",
+    "orchestrator-shard (orchestrator-other)",
+    "orchestrator-shard (tooling)",
+    "orchestrator-shard (rest)",
+    "orchestrator-shard (live-business-journeys)",
+    "orchestrator-shard (live-journey-evidence-coverage)",
+    "orchestrator-shard (visual-audit-capture)",
+    "product-lint-unit (lint)",
+    "product-lint-unit (0)",
+    "product-lint-unit (1)",
+    "product-lint-unit (2)",
+    "product-db (0)",
+    "product-db (1)",
+    "product-db (2)",
+    "product-api-contract",
+    "product-security",
+    "product-node",
+    "performance-gate",
+    "product-e2e-acceptance",
+    "product-e2e-supplemental"
+   ]
+  },
+  "development_tooling": {
+   "pull_request, first run of a task PR": {
+    "before": 11,
+    "after": 0,
+    "after_jobs": []
+   },
+   "pull_request, after Re-run all jobs": {
+    "before": 11,
+    "after": 11,
+    "after_jobs": "same as before"
+   },
+   "pull_request, main / no task / archive / fork": {
+    "before": 11,
+    "after": 11,
+    "after_jobs": "same as before"
+   },
+   "merge_group": {
+    "before": 11,
+    "after": 11,
+    "after_jobs": "same as before"
+   },
+   "workflow_dispatch": {
+    "before": 11,
+    "after": 11,
+    "after_jobs": "same as before"
+   },
+   "push": {
+    "before": 11,
+    "after": 11,
+    "after_jobs": "same as before"
+   },
+   "full_run_jobs": [
+    "orchestrator-shard (supervisor)",
+    "orchestrator-shard (worker-failure-policy)",
+    "orchestrator-shard (dispatch-policy)",
+    "orchestrator-shard (watch-events)",
+    "orchestrator-shard (ai-status)",
+    "orchestrator-shard (orchestrator-other)",
+    "orchestrator-shard (tooling)",
+    "orchestrator-shard (rest)",
+    "orchestrator-shard (live-business-journeys)",
+    "orchestrator-shard (live-journey-evidence-coverage)",
+    "orchestrator-shard (visual-audit-capture)"
+   ]
+  }
+ },
+ "test_jobs": {
+  "orchestrator-shard": {
+   "identical_except_job_if": true,
+   "timeout_minutes": 15,
+   "if_before": "${{ needs.change-scope.outputs.reuse_run == '' }}",
+   "if_after": "${{ needs.change-scope.outputs.reuse_run == '' && needs.change-scope.outputs.level != 'quick' }}",
+   "commands": [
+    "make bootstrap",
+    "uv run python delivery_toolchain/governance/check_measurement_defaults.py",
+    "uv run python delivery_toolchain/governance/check_requirement_members.py",
+    "uv run python delivery_toolchain/governance/generate_vocabularies.py --check",
+    "uv run ruff check .orchestrator delivery_toolchain scripts infra",
+    "uv run python delivery_toolchain/governance/check_orchestrator_config.py\nuv run python delivery_toolchain/governance/check_config_wiring.py",
+    "uv run pytest -m \"not requires_live_env\" ${{ matrix.tests }}"
+   ]
+  },
+  "product-lint-unit": {
+   "identical_except_job_if": true,
+   "timeout_minutes": 50,
+   "if_before": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}",
+   "if_after": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' && needs.change-scope.outputs.level != 'quick' }}",
+   "commands": [
+    "make bootstrap",
+    "uv run ruff check tests modules apps shared models solver pipelines infra",
+    "uv run pytest -m \"not requires_live_env and not performance\" --ignore=tests/tooling --ignore=tests/security --ignore=tests/e2e/test_acceptance_coverage.py --ignore=tests/e2e/test_live_business_journeys.py --ignore=tests/e2e/test_live_journey_evidence_coverage.py --ignore=tests/e2e/test_visual_audit_capture.py tests modules apps shared models -n auto"
+   ]
+  },
+  "product-db": {
+   "identical_except_job_if": true,
+   "timeout_minutes": 70,
+   "if_before": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}",
+   "if_after": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' && needs.change-scope.outputs.level != 'quick' }}",
+   "commands": [
+    "make product-e2e-bootstrap",
+    "# Qualify the original product path; SQL profiling remains opt-in.\n# Preserve the first failure and JUnit report before the job deadline.\n# The product gate verifies the complete selection across all three runs.\n# Scratch databases isolate file groups. Keep each file on one worker\n# so its stateful fixtures and browser composition stay serialized.\n# Overlap real lease waits without shortening root or IO budgets.\n# Official real-estate outcomes are included here, once per case.\nuv run pytest -m \"requires_live_env\" \\\n  tests/contract tests/ops tests/integration -x --tb=short -vv \\\n  -n3 --dist=loadfile --max-worker-restart=0"
+   ]
+  },
+  "product-api-contract": {
+   "identical_except_job_if": true,
+   "timeout_minutes": 15,
+   "if_before": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}",
+   "if_after": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}",
+   "commands": [
+    "make bootstrap",
+    "make api-contract"
+   ]
+  },
+  "product-security": {
+   "identical_except_job_if": true,
+   "timeout_minutes": 15,
+   "if_before": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}",
+   "if_after": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' && needs.change-scope.outputs.level != 'quick' }}",
+   "commands": [
+    "make bootstrap",
+    "make security"
+   ]
+  },
+  "product-node": {
+   "identical_except_job_if": true,
+   "timeout_minutes": 15,
+   "if_before": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}",
+   "if_after": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}",
+   "commands": [
+    "make node-check"
+   ]
+  },
+  "performance-gate": {
+   "identical_except_job_if": true,
+   "timeout_minutes": 20,
+   "if_before": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}",
+   "if_after": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' && needs.change-scope.outputs.level != 'quick' }}",
+   "commands": [
+    "make bootstrap"
+   ]
+  },
+  "product-e2e-acceptance": {
+   "identical_except_job_if": true,
+   "timeout_minutes": 45,
+   "if_before": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}",
+   "if_after": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' && needs.change-scope.outputs.level != 'quick' }}",
+   "commands": [
+    "make product-e2e-bootstrap",
+    "make product-e2e-gate"
+   ]
+  },
+  "product-e2e-supplemental": {
+   "identical_except_job_if": true,
+   "timeout_minutes": 45,
+   "if_before": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' }}",
+   "if_after": "${{ needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == '' && needs.change-scope.outputs.level != 'quick' }}",
+   "commands": [
+    "make product-e2e-bootstrap",
+    "npx playwright test --config tests/visual/operator-store-ops-parity.config.ts --output \"$RUNNER_TEMP/product-e2e-supplemental/geometry45/test-results\" --reporter=list,json,html",
+    "npx playwright test --config tests/visual/operator-governance-long-records.config.ts --output \"$RUNNER_TEMP/product-e2e-supplemental/governance-visual2/test-results\" --reporter=list,json,html",
+    "npx playwright test --config tests/visual/operator-personal-listing-search.config.ts --output \"$RUNNER_TEMP/product-e2e-supplemental/personal-search3/test-results\" --reporter=list,json,html",
+    ".venv/bin/python - <<'PY'\nimport os\nimport psycopg\nfrom psycopg.conninfo import conninfo_to_dict\noptions = conninfo_to_dict(os.environ[\"ODP_SCORE_BROWSER_DATABASE_URL\"])\nassert options[\"host\"] == \"127.0.0.1\" and options[\"dbname\"] == \"odp_score_browser_quarterly_ci\"\noptions[\"dbname\"] = \"postgres\"\nwith psycopg.connect(**options, autocommit=True) as connection:\n    connection.execute(\"CREATE DATABASE odp_score_browser_quarterly_ci\")\nPY\nnpx playwright test --config tests/visual/operator-area-planning-draft.config.ts \\\n  --output \"$RUNNER_TEMP/product-e2e-supplemental/area-planning3/test-results\" \\\n  --reporter=list,json,html"
+   ]
+  }
+ },
+ "required_jobs": {
+  "change-scope": {
+   "steps_removed": [],
+   "steps_added": {
+    "Decide between quick and full checks": null,
+    "Report whether the full checks were requested": "steps.level.outputs.level == 'quick' || github.event_name == 'pull_request' && github.run_attempt != '1' || github.event_name == 'workflow_dispatch'"
+   },
+   "steps_changed": [],
+   "timeout_same": true
+  },
+  "orchestrator": {
+   "steps_removed": [],
+   "steps_added": {
+    "Install uv": "needs.change-scope.outputs.level == 'quick'",
+    "Set up Python": "needs.change-scope.outputs.level == 'quick'",
+    "Install Python dependencies": "needs.change-scope.outputs.level == 'quick'",
+    "Prepare local config": "needs.change-scope.outputs.level == 'quick'",
+    "Enforce product and development code boundaries": "needs.change-scope.outputs.level == 'quick'",
+    "Refuse bounded scores that default to perfect": "needs.change-scope.outputs.level == 'quick'",
+    "Check set-valued requirements against their member lists": "needs.change-scope.outputs.level == 'quick'",
+    "Check governed vocabularies for drift and new forks": "needs.change-scope.outputs.level == 'quick'",
+    "Lint orchestrator and infrastructure code": "needs.change-scope.outputs.level == 'quick'",
+    "Check config wiring": "needs.change-scope.outputs.level == 'quick'",
+    "Lint product code": "needs.change-scope.outputs.level == 'quick'"
+   },
+   "steps_changed": [
+    "Verify every orchestrator shard succeeded",
+    "actions/checkout@v4"
+   ],
+   "timeout_same": true
+  },
+  "product": {
+   "steps_removed": [],
+   "steps_added": {
+    "Verify the quick product lanes": "needs.change-scope.outputs.level == 'quick'"
+   },
+   "steps_changed": [
+    "Collect product test receipts",
+    "Scan repository secrets for tooling-only changes",
+    "Verify complete product selection and report slow tests",
+    "Verify parallel product lanes"
+   ],
+   "timeout_same": true
+  },
+  "product-e2e-gate": {
+   "steps_removed": [],
+   "steps_added": {},
+   "steps_changed": [
+    "Verify every product E2E lane succeeded"
+   ],
+   "timeout_same": true
+  }
+ }
+}

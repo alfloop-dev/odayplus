@@ -71,6 +71,8 @@ contexts have to report against it:
 * `orchestrator`, `product`, `product-e2e-gate` — `.github/workflows/ci.yml`
   carries a `merge_group: [checks_requested]` trigger and none of these jobs
   are gated on the event type, so all three are eligible on a merge group.
+  They have no `name:`; their `strategy` adds a suffix in a quick run only, which
+  a merge group never is.
   `product` and `product-e2e-gate` are, however, skipped when `change-scope`
   classifies the whole change as `development_tooling` (`ci.yml:145`,
   `ci.yml:337`); GitHub counts a skipped required job as satisfied. That skip
@@ -87,6 +89,56 @@ contexts have to report against it:
 
 If any of those stop reporting on `merge_group`, every queued PR times out and
 is ejected — a queue that blocks all merges instead of speeding them up.
+
+### Quick and full checks on a task PR
+
+The first run of a task PR into `dev` runs quick checks only. **Re-run all jobs**
+on that run runs every check. Both the PR's full run and the merge group's full
+run are required, because they test different commits: the PR run tests the PR
+merged into the `dev` of the moment it was pushed, the group tests it on the
+current `dev` plus the PRs ahead of it. For PR #2185 the same head ran 16404 unit
+tests on the PR and 16481 in the group.
+
+| Run | Level |
+|---|---|
+| First attempt of a PR from `task/*` in this repository into `dev` | quick |
+| The same run after **Re-run all jobs** | full |
+| `task/OPS-ARCHIVE-AUTO-COMMIT-*`, any other branch, a fork, a PR into `main` | full |
+| `merge_group`, `push`, `workflow_dispatch` | full, whatever the review state |
+
+A quick run does this and nothing else:
+
+* `orchestrator`: code boundaries, measurement defaults, requirement members,
+  vocabularies, `ruff` over tooling and product code, config wiring;
+* `product`: the repository secret scan, and the result of the two lanes below;
+* product or mixed changes only: `product-api-contract` and `product-node`.
+
+It runs no pytest suite, database, browser, dependency audit or performance check.
+
+| What the PR shows | Meaning |
+|---|---|
+| `full-checks-requested` pending; `orchestrator (full checks not run)`, `product (full checks not run)` and `product-e2e-gate (full checks not run)` green | quick checks passed, the full checks are still owed. GitHub also lists the three required checks as expected, so the PR cannot enter the queue, approved or not |
+| `full-checks-requested` green | the full checks were **started**. Only `orchestrator`, `product` and `product-e2e-gate` say how they ended |
+
+A push is a new head: it has no status, no result and no approval, and starts with
+a quick run again. The rule is the step `Decide between quick and full checks` in
+`change-scope`; an unknown level runs everything.
+
+To run the full checks of a PR by hand, use the newest `pull_request` run of its head:
+
+```bash
+gh api 'repos/alfloop-dev/odayplus/actions/workflows/ci.yml/runs?event=pull_request&head_sha=<head>&per_page=1' \
+  --jq '.workflow_runs[0] | [.id, .run_attempt, .status, .conclusion] | @tsv'
+gh run rerun <run id> --repo alfloop-dev/odayplus
+```
+
+* **Do not add `--failed` for this.** It keeps the level of the run: after a failed
+  quick check it repeats the quick checks, after a failed full check it repeats
+  only what failed.
+* The run must have finished, and GitHub accepts a re-run for 30 days. After that,
+  push a new version.
+* A re-run tests the same merge commit as before, not a newer `dev`. The merge
+  group covers the newer one.
 
 ### Superseded groups are cancelled
 
@@ -168,7 +220,8 @@ until both agree.
 
 ### Run every check by hand
 
-Two ways, and neither ever reuses a result:
+For a PR, see "Quick and full checks on a task PR". Otherwise there are two ways,
+and neither ever reuses a result:
 
 * **A `dev` commit that already has a push run:** open that run and choose
   **Re-run all jobs**, or `gh run rerun <run id>`. This is also the way out when
@@ -357,4 +410,5 @@ is `false`.
 | `gh pr merge` fails with a merge-queue error | a caller is still merging directly | that caller needs the `--auto` enqueue path |
 | Queue merges nothing while PRs sit "ready to merge" | nothing is enqueueing them | check the task's `merge_route` and `next`: `blocked` / `unknown` / `stalled` say why; the dispatcher stage (`dispatch_ready_tasks`) must be running - it is skipped while watchdog safe mode, discussion planning, or a dirty control plane holds dispatch |
 | PRs still report `BEHIND` | `strict` is still on for `dev` | re-apply the policy; see "`strict` must be off on `dev`" above |
+| An approved PR waits on `orchestrator`, `product` and `product-e2e-gate` "expected" | only its quick checks ran | re-run all jobs of its `pull_request` run; see "Quick and full checks on a task PR" |
 | Queue must go away now | any of the above, unresolved | run the rollback above |

@@ -40,10 +40,14 @@ from delivery_toolchain.governance.verify_ci_product_jobs import (
 )
 from tests.contract.test_runtime_release_workflow import _actions_expression
 from tests.tooling.test_ci_orchestrator_parallel import (
+    GATE_STRATEGY,
     MARKER_FILTER,
+    NOT_QUICK,
     ORCHESTRATOR_CHECK,
     ORCHESTRATOR_SHARD_JOB,
     ORCHESTRATOR_TEST_STEP,
+    QUICK_IF,
+    QUICK_ONLY,
     REUSED_RUN,
     SHARD_IF,
     SHARD_VERIFY_STEP,
@@ -364,8 +368,13 @@ def test_ci_workflow_product_aggregate_job(ci_workflow: dict[str, Any]) -> None:
 
 
 def test_ci_workflow_command_exact_single_ownership(ci_workflow: dict[str, Any]) -> None:
-    """Assert each required acceptance command is present in exactly one lane."""
-    jobs = ci_workflow["jobs"]
+    """Assert each required acceptance command is present in exactly one lane of a full run.
+
+    A quick run repeats some of them in steps no full run starts;
+    test_quick_checks_are_the_full_lanes_own holds those to the owner's text.
+    """
+    jobs = {name: {**job, "steps": [step for step in job.get("steps", []) if step.get("if") != QUICK_IF]}
+            for name, job in ci_workflow["jobs"].items()}
 
     # Required acceptance selections, each with one owning lane. Official
     # real-estate PostgreSQL cases belong to the complete database selection.
@@ -615,8 +624,12 @@ SUPPLY_CHAIN_TEST = "tests/security/test_supply_chain_security_gate.py"
 # each runs. Any other expression is refused rather than guessed. A reused run
 # scanned the same commit itself; `find_queue_run` requires its scan owner's success.
 LANE_IF = "needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == ''"
+FULL_LANE_IF = f"{LANE_IF} && {NOT_QUICK}"
+SCAN_IF = f"needs.change-scope.outputs.scope == 'development_tooling' || {QUICK_IF}"
 SCOPE_CONDITIONS = {
     LANE_IF: {"product_or_mixed"},
+    FULL_LANE_IF: {"product_or_mixed"},
+    SCAN_IF: {"development_tooling"},
     None: {"development_tooling", "product_or_mixed"},
     "always()": {"development_tooling", "product_or_mixed"},
     "needs.change-scope.outputs.scope == 'development_tooling'": {"development_tooling"},
@@ -638,15 +651,17 @@ PR_1965_PATHS = [
 ]
 
 
-def runs_in_scope(condition: str | None, scope: str) -> bool:
+def runs_in_scope(condition: str | None, scope: str, level: str = "full") -> bool:
     if condition is not None:
         condition = re.sub(r"^\$\{\{\s*(.*?)\s*\}\}$", r"\1", condition.strip())
     assert condition in SCOPE_CONDITIONS, f"unreviewed condition on a secret scan owner: {condition!r}"
+    if level == "quick" and condition in (FULL_LANE_IF, SCAN_IF):
+        return condition == SCAN_IF
     return scope in SCOPE_CONDITIONS[condition]
 
 
-def secret_scan_owners(jobs: dict[str, Any], scope: str) -> list[str]:
-    """Name the job of every secret scan execution CI performs for one change scope."""
+def secret_scan_owners(jobs: dict[str, Any], scope: str, level: str = "full") -> list[str]:
+    """Name the job of every secret scan execution CI performs for one change scope and level."""
     # `make security` runs all of tests/security, whose gate runs the scanner once.
     security_lane_pytest_argv(jobs, (ROOT / "Makefile").read_text(encoding="utf-8"))
     gate = (ROOT / SUPPLY_CHAIN_TEST).read_text(encoding="utf-8")
@@ -662,7 +677,7 @@ def secret_scan_owners(jobs: dict[str, Any], scope: str) -> list[str]:
             assert script.strip() in (SECRET_SCAN_COMMAND, "make security"), f"{job_name}: {script!r}"
             assert set(step) <= {"name", "if", "run"}, f"{job_name}: scan step overrides execution: {step}"
             assert job.get("continue-on-error", False) is False, f"{job_name}: scan failure is ignored"
-            if runs_in_scope(job.get("if"), scope) and runs_in_scope(step.get("if"), scope):
+            if runs_in_scope(job.get("if"), scope, level) and runs_in_scope(step.get("if"), scope, level):
                 owners.append(job_name)
     return owners
 
@@ -670,6 +685,9 @@ def secret_scan_owners(jobs: dict[str, Any], scope: str) -> list[str]:
 def assert_secret_scan_runs_once_in_every_scope(jobs: dict[str, Any]) -> None:
     assert secret_scan_owners(jobs, "development_tooling") == ["product"]
     assert secret_scan_owners(jobs, "product_or_mixed") == ["product-security"]
+    # A quick run leaves out `make security`, so the required job scans for it.
+    for scope in ("development_tooling", "product_or_mixed"):
+        assert secret_scan_owners(jobs, scope, "quick") == ["product"]
 
 
 @pytest.mark.parametrize(("paths", "scope", "owner"), [
@@ -1336,8 +1354,9 @@ E2E_ACCEPTANCE_LANE = "product-e2e-acceptance"
 E2E_SUPPLEMENTAL_LANE = "product-e2e-supplemental"
 E2E_LANES = (E2E_ACCEPTANCE_LANE, E2E_SUPPLEMENTAL_LANE)
 E2E_VERDICT_STEP = "Verify every product E2E lane succeeded"
-E2E_LANE_IF = "${{ " + LANE_IF + " }}"
-E2E_CHECK_IF = "${{ always() && needs.change-scope.outputs.scope != 'development_tooling' }}"
+E2E_LANE_IF = "${{ " + FULL_LANE_IF + " }}"
+# Never skipped in a quick run: GitHub counts a skipped required check as passed.
+E2E_CHECK_IF = f"${{{{ always() && (needs.change-scope.outputs.scope != 'development_tooling' || {QUICK_IF}) }}}}"
 E2E_BOOTSTRAP_STEP = "Install product E2E dependencies"
 WEB_BUILD_COMMAND = "npm run build --workspace=@oday-plus/web"
 E2E_FIXTURE_BUILD = "Build personal listing search supplemental fixture"
@@ -1394,12 +1413,13 @@ def assert_e2e_check_reports_every_lane(jobs: dict[str, Any]) -> None:
     assert check.get("if") == E2E_CHECK_IF
     assert check.get("needs") == ["freeze-policy", "change-scope", *E2E_LANES]
     assert check.get("continue-on-error", False) is False
-    assert "strategy" not in check and "name" not in check, "the required check must be one job with one name"
+    assert check.get("strategy") == GATE_STRATEGY and "name" not in check, (
+        "the required check must be one job, under its own name except in a quick run")
     verdict = check["steps"][-1]
     assert set(verdict) == {"name", "env", "run"}, "the verdict may not be skipped or softened"
     assert verdict["name"] == E2E_VERDICT_STEP
     assert sorted(verdict["env"].values()) == sorted(
-        [*(f"${{{{ needs.{lane}.result }}}}" for lane in E2E_LANES), REUSED_RUN])
+        [*(f"${{{{ needs.{lane}.result }}}}" for lane in E2E_LANES), REUSED_RUN, QUICK_ONLY])
     for lane in E2E_LANES:
         job = jobs[lane]
         assert job.get("if") == E2E_LANE_IF
@@ -1410,14 +1430,14 @@ def assert_e2e_check_reports_every_lane(jobs: dict[str, Any]) -> None:
 
 
 def run_e2e_verdict(
-    jobs: dict[str, Any], results: dict[str, str], reused: str = "",
+    jobs: dict[str, Any], results: dict[str, str], reused: str = "", quick: str = "false",
 ) -> subprocess.CompletedProcess[str]:
     """Execute the check's own script with the results GitHub would substitute."""
     verdict = jobs[E2E_CHECK]["steps"][-1]
     env = {key: value for key, value in os.environ.items() if key not in verdict["env"]}
     for key, expression in verdict["env"].items():
-        if expression == REUSED_RUN:
-            env[key] = reused
+        if expression in (REUSED_RUN, QUICK_ONLY):
+            env[key] = reused if expression == REUSED_RUN else quick
             continue
         lane = re.fullmatch(r"\$\{\{ needs\.([a-z0-9-]+)\.result \}\}", expression).group(1)
         # GitHub substitutes an empty string for a lane absent from `needs`.
@@ -1486,6 +1506,9 @@ def test_e2e_check_fails_when_the_scope_was_never_decided(ci_workflow: dict[str,
     ("lane result unread", lambda jobs: jobs[E2E_CHECK]["steps"][-1]["env"].pop("SUPPLEMENTAL_RESULT")),
     ("reuse believed on any event", lambda jobs: jobs[E2E_CHECK]["steps"][-1]["env"].update(
         {"REUSED_RUN": "${{ needs.change-scope.outputs.reuse_run }}"})),
+    ("quick run believed without its scope", lambda jobs: jobs[E2E_CHECK]["steps"][-1]["env"].update(
+        {"QUICK_ONLY": "${{ needs.change-scope.outputs.level == 'quick' }}"})),
+    ("required name kept in a quick run", lambda jobs: jobs[E2E_CHECK].pop("strategy")),
     ("verdict softened", lambda jobs: jobs[E2E_CHECK]["steps"][-1].update({"continue-on-error": True})),
     ("verdict skipped", lambda jobs: jobs[E2E_CHECK]["steps"][-1].update({"if": "success()"})),
     ("check failure ignored", lambda jobs: jobs[E2E_CHECK].update({"continue-on-error": True})),
@@ -2763,43 +2786,53 @@ def test_runtime_release_frozen_path_stays_out_of_checkout(checkout_fixture: _Ch
 QUEUE_RUN = "52049559613/1"
 REUSE_STEP = "Look for a complete merge group run of this commit"
 GATES = ("orchestrator", "product", "product-e2e-gate")
+# Exactly one of these judges the product lanes in any run.
+PRODUCT_VERDICT_STEPS = ("Verify parallel product lanes", "Verify the quick product lanes")
 
 
 def ci_outcome(
     jobs: dict[str, Any], *, event: str, ref: str, scope: str, reuse_run: str,
-    scope_result: str = "success", skipped: tuple[str, ...] = (),
+    scope_result: str = "success", skipped: tuple[str, ...] = (), level: str = "full",
+    lanes: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Job results when every job that starts passes, using ci.yml's own conditions and gate scripts.
 
-    ``skipped`` names lanes that did not run whatever their condition says.
+    ``skipped`` names lanes that did not run whatever their condition says;
+    ``lanes`` gives a started lane another result than success.
     """
     context = {
         "github.event_name": event, "github.ref": ref,
         "needs.change-scope.result": scope_result, "needs.freeze-policy.result": "success",
         "needs.change-scope.outputs.scope": scope, "needs.change-scope.outputs.reuse_run": reuse_run,
+        "needs.change-scope.outputs.level": level,
     }
+    quick = "true" if _actions_expression(QUICK_ONLY, context) else "false"
 
     def holds(condition: str) -> bool:
         return bool(_actions_expression(condition if "${{" in condition else "${{ " + condition + " }}", context))
 
     results = {"freeze-policy": "success", "change-scope": scope_result}
     for name in (*product_jobs.REUSABLE_LANES, *GATES, "automatic-dev-release"):
-        started = name not in skipped and holds(jobs[name]["if"])
-        results[name] = "success" if started else "skipped"
+        # Without always(), a job also waits for every job it needs to succeed.
+        ready = "always()" in jobs[name]["if"] or scope_result == "success"
+        started = name not in skipped and ready and holds(jobs[name]["if"])
+        results[name] = (lanes or {}).get(name, "success") if started else "skipped"
         if started and name == "orchestrator":
             step = _named_step(jobs[name], SHARD_VERIFY_STEP)
             reused = _actions_expression(step["env"]["REUSED_RUN"], context)
-            results[name] = _verdict(_run_verify(step["run"], results[ORCHESTRATOR_SHARD_JOB], reused))
+            results[name] = _verdict(_run_verify(step["run"], results[ORCHESTRATOR_SHARD_JOB], reused, quick))
         elif started and name == "product":
             needs = {key: {"result": results[key], "outputs": {}} for key in jobs[name]["needs"]}
-            needs["change-scope"]["outputs"] = {"scope": scope, "reuse_run": reuse_run}
+            needs["change-scope"]["outputs"] = {"scope": scope, "reuse_run": reuse_run, "level": level}
+            verdict, = [step for step in jobs[name]["steps"]
+                        if step.get("name") in PRODUCT_VERDICT_STEPS and holds(step["if"])]
             results[name] = _verdict(subprocess.run(
-                [sys.executable, str(VERIFY_SCRIPT_PATH), "--needs", json.dumps(needs)],
-                env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref},
+                ["bash", "-e", "-c", verdict["run"]], cwd=ROOT,
+                env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref, "NEEDS_JSON": json.dumps(needs)},
                 capture_output=True, text=True, check=False))
         elif started and name == "product-e2e-gate":
             reused = _actions_expression(jobs[name]["steps"][-1]["env"]["REUSED_RUN"], context)
-            results[name] = _verdict(run_e2e_verdict(jobs, results, reused))
+            results[name] = _verdict(run_e2e_verdict(jobs, results, reused, quick))
         context[f"needs.{name}.result"] = results[name]
     return results
 
@@ -2921,7 +2954,9 @@ def test_reuse_is_decided_once_with_read_only_access(ci_workflow: dict[str, Any]
     owners = [name for name, job in jobs.items() for step in job.get("steps", [])
               if "select-queue-ci" in str(step.get("run", ""))]
     assert owners == ["change-scope"]
-    assert jobs["change-scope"]["permissions"] == {"contents": "read", "actions": "read"}
+    # The one write is the commit status that says whether the full checks ran.
+    assert jobs["change-scope"]["permissions"] == {"contents": "read", "actions": "read", "statuses": "write"}
+    assert "statuses" not in _named_step(jobs["change-scope"], REUSE_STEP)["run"]
     # YAML 1.1 reads the `on` key as true. A manual run takes no option that could narrow it.
     assert ci_workflow[True]["workflow_dispatch"] is None
 
@@ -2932,6 +2967,9 @@ def test_required_queue_jobs_are_the_whole_ci_matrix(ci_workflow: dict[str, Any]
     for key, job in ci_workflow["jobs"].items():
         if key == "freeze-policy":
             names["freeze-policy / select"] = key
+        elif job.get("strategy") == GATE_STRATEGY:
+            assert key in GATES and "name" not in job
+            names[key] = key
         elif "strategy" in job:
             matrix = job["strategy"]["matrix"]
             parts = matrix["part"] if "part" in matrix else [entry["shard"] for entry in matrix["include"]]
@@ -2957,3 +2995,224 @@ def test_reused_product_check_refuses_a_lane_that_ran(result: str) -> None:
     needs["product-db"]["result"] = result
     ok, errors = verify_product_lanes(needs, reuse_allowed=True)
     assert not ok and "product-db" in errors[0]
+
+
+# --- a task PR's first run is quick; the full checks need Re-run all jobs --------
+
+LEVEL_STEP = "Decide between quick and full checks"
+REPORT_STEP = "Report whether the full checks were requested"
+FULL_CHECKS_STATUS = "full-checks-requested"
+PULL = {"event": "pull_request", "ref": "refs/pull/2204/merge", "reuse_run": ""}
+QUEUE = {"event": "merge_group", "ref": "refs/heads/gh-readonly-queue/dev/pr-2204-" + "a" * 40, "reuse_run": ""}
+SCOPES = ("product_or_mixed", "development_tooling")
+TASK_PR = {
+    "EVENT_NAME": "pull_request", "BASE_REF": "dev", "HEAD_REF": "task/ODP-X-1",
+    "HEAD_REPO": "alfloop-dev/odayplus", "GITHUB_REPOSITORY": "alfloop-dev/odayplus", "GITHUB_RUN_ATTEMPT": "1",
+}
+
+
+def reported_checks(jobs: dict[str, Any], results: dict[str, str], level: str) -> dict[str, str]:
+    """The three gates under the names GitHub gives them.
+
+    An unnamed job is listed by its id, a matrix run of it as `id (value)`, and
+    a skipped one by its id again, because GitHub never expands its strategy.
+    """
+    checks = {}
+    for gate in GATES:
+        choice = re.fullmatch(r"\$\{\{ fromJSON\((.*)\) \}\}", jobs[gate]["strategy"]).group(1)
+        strategy = json.loads(_actions_expression(
+            "${{ " + choice + " }}", {"needs.change-scope.outputs.level": level}))
+        values = [] if results[gate] == "skipped" else strategy.get("matrix", {}).get("level", [])
+        checks |= {f"{gate} ({value})": results[gate] for value in values} or {gate: results[gate]}
+    return checks
+
+
+def may_enter_dev(checks: dict[str, str]) -> bool:
+    """GitHub's rule: every required check is reported, and a skipped one counts as passed."""
+    required = json.loads((ROOT / ".github/branch-protection/policy.json").read_text())["required_status_checks"]
+    assert set(required) == {*GATES, "task-review-gate"}
+    # The reviewer's gate is taken as passed: approval alone must never be enough.
+    return all(checks.get(name) in ("success", "skipped", "neutral") for name in GATES)
+
+
+def decide_level(jobs: dict[str, Any], tmp_path: Path, **facts: str) -> str:
+    output = tmp_path / "level-output"
+    output.write_text("")
+    step = _named_step(jobs["change-scope"], LEVEL_STEP)
+    completed = subprocess.run(["bash", "-e", "-c", step["run"]], capture_output=True, text=True, check=False, env={
+        "PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(output),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "level-summary"), "HEAD_SHA": "a" * 40, **TASK_PR, **facts})
+    assert completed.returncode == 0, completed.stderr
+    name, _, value = output.read_text().strip().partition("=")
+    assert name == "level"
+    return value
+
+
+@pytest.mark.parametrize("scope", SCOPES)
+def test_quick_run_cannot_enter_dev_however_green(ci_workflow: dict[str, Any], scope: str) -> None:
+    """Counterexample: everything a quick run starts passes, and the required checks are still missing."""
+    jobs = ci_workflow["jobs"]
+    quick = ci_outcome(jobs, **PULL, scope=scope, level="quick")
+    checks = reported_checks(jobs, quick, "quick")
+    # Green for the reviewer, but none of them under a required name.
+    assert checks == {f"{gate} (full checks not run)": "success" for gate in GATES}
+    assert not may_enter_dev(checks)
+    full = ci_outcome(jobs, **PULL, scope=scope)
+    assert may_enter_dev(reported_checks(jobs, full, "full"))
+    assert reported_checks(jobs, full, "full").keys() == set(GATES)
+
+
+@pytest.mark.parametrize("scope", SCOPES)
+def test_quick_run_starts_only_the_listed_lanes(ci_workflow: dict[str, Any], scope: str) -> None:
+    jobs = ci_workflow["jobs"]
+    quick, full = (ci_outcome(jobs, **PULL, scope=scope, level=level) for level in ("quick", "full"))
+    started = {lane for lane in product_jobs.REUSABLE_LANES if quick[lane] == "success"}
+    assert started == ({"product-api-contract", "product-node"} if scope == "product_or_mixed" else set())
+    assert {lane for lane in product_jobs.REUSABLE_LANES if full[lane] == "success"} == {ORCHESTRATOR_SHARD_JOB} | (
+        set(product_jobs.PRODUCT_SCOPE_LANES) if scope == "product_or_mixed" else set())
+
+
+@pytest.mark.parametrize("scope", SCOPES)
+def test_full_checks_on_the_merge_group_never_depend_on_the_level(ci_workflow: dict[str, Any], scope: str) -> None:
+    """A stray quick output holds the group: it renames the checks, it cannot pass them."""
+    jobs = ci_workflow["jobs"]
+    assert may_enter_dev(reported_checks(jobs, ci_outcome(jobs, **QUEUE, scope=scope), "full"))
+    stray = ci_outcome(jobs, **QUEUE, scope=scope, level="quick")
+    assert not may_enter_dev(reported_checks(jobs, stray, "quick"))
+
+
+@pytest.mark.parametrize("level", ["quick", "full", ""])
+@pytest.mark.parametrize("scope_result", ["failure", "cancelled", "skipped"])
+@pytest.mark.parametrize("scope", [*SCOPES, ""])
+def test_no_level_hides_a_change_scope_that_did_not_succeed(
+    ci_workflow: dict[str, Any], level: str, scope_result: str, scope: str,
+) -> None:
+    jobs = ci_workflow["jobs"]
+    results = ci_outcome(jobs, **PULL, scope=scope, scope_result=scope_result, level=level)
+    assert results["orchestrator"] == results["product"] == "failure"
+    assert not may_enter_dev(reported_checks(jobs, results, level))
+
+
+@pytest.mark.parametrize("lane", ["product-api-contract", "product-node"])
+@pytest.mark.parametrize("result", ["failure", "cancelled"])
+def test_a_failed_quick_lane_turns_the_quick_check_red(
+    ci_workflow: dict[str, Any], lane: str, result: str,
+) -> None:
+    jobs = ci_workflow["jobs"]
+    results = ci_outcome(jobs, **PULL, scope="product_or_mixed", level="quick", lanes={lane: result})
+    assert reported_checks(jobs, results, "quick")["product (full checks not run)"] == "failure"
+
+
+@pytest.mark.parametrize(("lane", "gate"), [
+    (ORCHESTRATOR_SHARD_JOB, "orchestrator"), *((lane, "product") for lane in REQUIRED_PRODUCT_LANES),
+    *((lane, "product-e2e-gate") for lane in E2E_LANES),
+])
+@pytest.mark.parametrize("result", ["failure", "cancelled"])
+def test_a_failed_full_lane_fails_its_required_check(
+    ci_workflow: dict[str, Any], lane: str, gate: str, result: str,
+) -> None:
+    """The dispatcher returns a PR to its owner on exactly this: a failed check under its required name."""
+    jobs = ci_workflow["jobs"]
+    checks = reported_checks(
+        jobs, ci_outcome(jobs, **PULL, scope="product_or_mixed", lanes={lane: result}), "full")
+    assert {name for name, value in checks.items() if value != "success"} == {gate}
+    assert checks[gate] == "failure" and not may_enter_dev(checks)
+
+
+@pytest.mark.parametrize("scope", SCOPES)
+def test_a_new_version_inherits_neither_the_result_nor_the_approval(
+    ci_workflow: dict[str, Any], tmp_path: Path, scope: str,
+) -> None:
+    """Counterexample: approve and fully check one head, then push another."""
+    jobs = ci_workflow["jobs"]
+    by_head: dict[str, dict[str, str]] = {}
+
+    def run(head: str, attempt: str) -> None:
+        level = decide_level(jobs, tmp_path, HEAD_SHA=head, GITHUB_RUN_ATTEMPT=attempt)
+        results = ci_outcome(jobs, **PULL, scope=scope, level=level)
+        by_head.setdefault(head, {}).update(reported_checks(jobs, results, level))
+
+    old, new = "a" * 40, "b" * 40
+    run(old, "1")
+    assert not may_enter_dev(by_head[old])
+    run(old, "2")
+    assert may_enter_dev(by_head[old])
+    # A push is a new head and a new run, whose first attempt is quick again.
+    run(new, "1")
+    assert not may_enter_dev(by_head[new])
+    run(new, "2")
+    assert may_enter_dev(by_head[new])
+
+
+@pytest.mark.parametrize(("facts", "level"), [
+    pytest.param({}, "quick", id="first run of a task PR"),
+    pytest.param({"GITHUB_RUN_ATTEMPT": "2"}, "full", id="re-run all jobs"),
+    pytest.param({"GITHUB_RUN_ATTEMPT": ""}, "full", id="unknown attempt"),
+    pytest.param({"EVENT_NAME": "merge_group", "BASE_REF": "", "HEAD_REF": "", "HEAD_REPO": ""}, "full", id="queue"),
+    pytest.param({"EVENT_NAME": "merge_group"}, "full", id="queue with stray PR facts"),
+    pytest.param({"EVENT_NAME": "push", "BASE_REF": "", "HEAD_REF": "", "HEAD_REPO": ""}, "full", id="push"),
+    pytest.param({"EVENT_NAME": "workflow_dispatch", "BASE_REF": "", "HEAD_REF": ""}, "full", id="manual"),
+    pytest.param({"BASE_REF": "main"}, "full", id="PR into main"),
+    pytest.param({"HEAD_REF": "promote/dev-to-main"}, "full", id="PR without a task"),
+    pytest.param({"HEAD_REF": "task/OPS-ARCHIVE-AUTO-COMMIT-20261231T000000Z"}, "full", id="archive, never reviewed"),
+    pytest.param({"HEAD_REPO": "someone/odayplus"}, "full", id="fork, read-only token"),
+])
+def test_only_the_first_run_of_a_task_pr_is_quick(
+    ci_workflow: dict[str, Any], tmp_path: Path, facts: dict[str, str], level: str,
+) -> None:
+    jobs = ci_workflow["jobs"]
+    assert decide_level(jobs, tmp_path, **facts) == level
+    assert ("full checks have not run" in (tmp_path / "level-summary").read_text()) is (level == "quick")
+    step = _named_step(jobs["change-scope"], LEVEL_STEP)
+    assert set(step) == {"name", "id", "env", "run"}
+    assert step["env"] == {
+        "EVENT_NAME": "${{ github.event_name }}", "BASE_REF": "${{ github.base_ref }}",
+        "HEAD_REF": "${{ github.head_ref }}", "HEAD_REPO": "${{ github.event.pull_request.head.repo.full_name }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha || github.sha }}",
+    }
+    assert jobs["change-scope"]["outputs"]["level"] == "${{ steps." + step["id"] + ".outputs.level }}"
+
+
+@pytest.mark.parametrize(("facts", "state"), [
+    pytest.param({"level": "quick", "event": "pull_request", "attempt": "1"}, "pending", id="quick"),
+    pytest.param({"level": "full", "event": "pull_request", "attempt": "2"}, "success", id="rerun"),
+    pytest.param({"level": "full", "event": "workflow_dispatch", "attempt": "1"}, "success", id="manual"),
+    pytest.param({"level": "full", "event": "pull_request", "attempt": "1"}, None, id="PR that starts full"),
+    pytest.param({"level": "full", "event": "merge_group", "attempt": "1"}, None, id="queue"),
+    pytest.param({"level": "full", "event": "push", "attempt": "2"}, None, id="push"),
+])
+@pytest.mark.parametrize("api_works", [True, False])
+def test_commit_status_says_whether_the_full_checks_were_requested(
+    ci_workflow: dict[str, Any], tmp_path: Path, facts: dict[str, str], state: str | None, api_works: bool,
+) -> None:
+    step = _named_step(ci_workflow["jobs"]["change-scope"], REPORT_STEP)
+    assert "continue-on-error" not in step
+    reports = bool(_actions_expression("${{ " + step["if"] + " }}", {
+        "steps.level.outputs.level": facts["level"], "github.event_name": facts["event"],
+        "github.run_attempt": facts["attempt"]}))
+    assert reports is (state is not None)
+    if state is None:
+        return
+    assert step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha || github.sha }}"
+    calls = tmp_path / "calls"
+    for name, body in (("gh", f'printf "%s\\n" "$*" >> {calls}\nexit {0 if api_works else 1}'), ("sleep", "")):
+        (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tmp_path / name).chmod(0o755)
+    completed = subprocess.run(["bash", "-e", "-c", step["run"]], capture_output=True, text=True, check=False, env={
+        "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "alfloop-dev/odayplus", "HEAD_SHA": "a" * 40,
+        "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "7", "LEVEL": facts["level"]})
+    posted = calls.read_text().splitlines()
+    assert len(posted) == (1 if api_works else 3) and len(set(posted)) == 1
+    assert f"repos/alfloop-dev/odayplus/statuses/{'a' * 40}" in posted[0]
+    assert f"context={FULL_CHECKS_STATUS}" in posted[0] and f"state={state}" in posted[0]
+    # Without the pending status a quick run reads as an unexplained gap, so that
+    # failure is a failure. A full run explains itself under the required names.
+    assert (completed.returncode == 0) is (api_works or facts["level"] == "full"), completed.stderr
+
+
+def test_no_required_check_has_the_status_name(ci_workflow: dict[str, Any]) -> None:
+    policy = json.loads((ROOT / ".github/branch-protection/policy.json").read_text())
+    assert FULL_CHECKS_STATUS not in policy["required_status_checks"]
+    assert FULL_CHECKS_STATUS not in ci_workflow["jobs"]
+    assert [name for name, job in ci_workflow["jobs"].items() for step in job.get("steps", [])
+            if FULL_CHECKS_STATUS in str(step.get("run", ""))] == ["change-scope"]
