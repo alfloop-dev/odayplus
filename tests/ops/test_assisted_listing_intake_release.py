@@ -34,6 +34,7 @@ from unittest import mock
 import pytest
 import yaml
 
+from delivery_toolchain.e2e import collect_ci_product_e2e_evidence as evidence_collector
 from delivery_toolchain.e2e import generate_product_e2e_receipt as receipt_generator
 from delivery_toolchain.e2e.product_e2e_receipt import (
     CANONICAL_SPEC_INVENTORY,
@@ -45,12 +46,14 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     RECEIPT_PATH,
     SCHEMA_VERSION,
     canonical_json_bytes,
+    inspect_playwright_sources,
     list_product_playwright_cases,
     parse_playwright_payload,
     parse_pytest_payload,
     seal_normalized,
     sha256_bytes,
     source_identity,
+    validate_receipt_packet,
 )
 from delivery_toolchain.e2e.record_playwright_results import build_artifact
 from delivery_toolchain.release.assisted_listing_intake import drills
@@ -1482,12 +1485,13 @@ def test_uat_reads_the_real_recorded_reporter_shape(added: int) -> None:
         suite["specs"].append(extra)
         payload["stats"]["expected"] += 1
     results, counts, parser_errors = parse_playwright_payload(payload, expected_project="chromium")
-    root_dir, mode, errors = drills._inspect_uat_config(
+    mode, errors = drills._inspect_uat_config(
         payload, artifact["run"]["command"], run_version=artifact["run"]["version"]
     )
     assert (mode, errors, parser_errors) == ("product", [], [])
-    suite_info = drills._inspect_uat_suites(payload, root_dir)
-    assert (suite_info["errors"], suite_info["reasons"], suite_info["conflicting"]) == ([], {}, set())
+    _, source_errors, rows = inspect_playwright_sources(payload, "chromium")
+    suite_info = drills._inspect_uat_rows(rows)
+    assert (source_errors, suite_info["reasons"], suite_info["conflicting"]) == ([], {}, set())
     windows, window_errors = drills._uat_windows(
         artifact["run"]["started_at"], artifact["run"]["ended_at"], payload["stats"]
     )
@@ -1833,9 +1837,45 @@ def test_uat_product_packet_must_hold_exactly_the_selected_cases(tmp_path: Path,
         assert f"packet holds unselected cases: {unexpected}" in result["error"]
 
 
+_ELSEWHERE = "/other/checkout"
+
+
+def _refile(listing: dict, change: Any, *levels: str) -> None:
+    """Give the file of one suite, of its specs, or of both another value."""
+    suite = next(suite for suite in listing["suites"] if suite["specs"])
+    for node in [suite] * ("suite" in levels) + suite["specs"] * ("spec" in levels):
+        node["file"] = change(node["file"])
+
+
+def _in_another_checkout(name: str) -> str:
+    return f"{_ELSEWHERE}/tests/e2e/{name}"
+
+
+def _sibling(name: str) -> str:
+    return next(Path(spec).name for spec in CANONICAL_SPEC_INVENTORY if Path(spec).name != name)
+
+
+# Each still names 130 cases in 18 files, and the parser alone accepts all but the last.
+_FOREIGN_LISTINGS = {
+    "other_checkout_rows": (
+        lambda listing: _refile(listing, _in_another_checkout, "suite", "spec"), "is not a canonical spec under the reporter root"),
+    "other_checkout_suite": (
+        lambda listing: _refile(listing, _in_another_checkout, "suite"), "is not a canonical spec under the reporter root"),
+    "other_checkout_spec": (
+        lambda listing: _refile(listing, _in_another_checkout, "spec"), "is not a canonical spec under the reporter root"),
+    "sibling_spec": (lambda listing: _refile(listing, _sibling, "spec"), "contradicts its parent suite"),
+    "other_test_dir": (
+        lambda listing: listing["config"]["projects"][0].update(testDir=f"{_ELSEWHERE}/tests/e2e"), "with testDir = rootDir"),
+    "other_config_file": (
+        lambda listing: listing["config"].update(configFile=f"{_ELSEWHERE}/playwright.config.ts"), "config.configFile"),
+    "other_checkout_whole": (None, "is not in the listed checkout"),
+}
+
+
 @pytest.mark.parametrize("listing,reason", [
     ("none", "Playwright --list failed (CalledProcessError)"),  # the tested checkout has no Playwright
-    ("other_project", "Playwright --list is contradictory (130 errors): "),
+    ("other_project", "Playwright --list is contradictory (131 errors): "),
+    *((name, "Playwright --list is contradictory (") for name in _FOREIGN_LISTINGS),
     ("other_stats", "Playwright --list is contradictory (1 errors): Playwright stats.skipped=129 contradicts parsed count 130"),
     ("real", None),
 ])
@@ -1851,8 +1891,12 @@ def test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_no
         if listing == "none" or command[0] != "npx":
             return real(command, **kwargs)
         done = real(command, **{**kwargs, "cwd": REPO_ROOT})
-        output = json.loads(done.stdout)
-        if listing == "other_project":
+        # Its files are those of the tested checkout, or in one case of another one.
+        home = _ELSEWHERE if listing == "other_checkout_whole" else str(kwargs["cwd"].resolve())
+        output = json.loads(done.stdout.replace(str(REPO_ROOT).encode(), home.encode()))
+        if listing in _FOREIGN_LISTINGS and _FOREIGN_LISTINGS[listing][0] is not None:
+            _FOREIGN_LISTINGS[listing][0](output)
+        elif listing == "other_project":
             output["config"]["projects"][0].update(id="firefox", name="firefox")
         elif listing == "other_stats":
             output["stats"]["skipped"] = 129
@@ -1868,6 +1912,8 @@ def test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_no
         return
     assert code == 1
     assert result["packet_selection_unknown"].startswith(reason), result["packet_selection_unknown"]
+    if listing in _FOREIGN_LISTINGS:
+        assert _FOREIGN_LISTINGS[listing][1] in result["packet_selection_unknown"]
     assert result["validation_errors"] == [
         f"the product case selection of this checkout is unknown: {result['packet_selection_unknown']}"
     ]
@@ -2715,6 +2761,44 @@ def product_checkout(tmp_path: Path, monkeypatch):
     yield root, kept, start
     server.shutdown()
     server.server_close()
+
+
+# The last runner on dev that sealed native records without ``environment``.
+_DEV_RUNNER = "155c7d0fe3b361c70207ac00d42e7d76daf1ce5a"
+
+
+@pytest.mark.parametrize("generation", ["dev", "current"])
+def test_packets_of_both_runner_generations_stay_readable_but_only_a_finished_run_passes(
+    product_checkout, tmp_path: Path, capsys, generation: str
+) -> None:
+    """Each packet is written by the runner of its own generation, not by this test."""
+    root, _, start = product_checkout
+    if generation == "dev":
+        stand_ins = ("seed_product_e2e_data.py", "check_chromium_prerequisites.py")
+        folder = "delivery_toolchain/e2e"
+        for name in _git(REPO_ROOT, "ls-tree", "--name-only", _DEV_RUNNER, f"{folder}/").splitlines():
+            if name.endswith((".py", ".sh")) and Path(name).name not in stand_ins:
+                (root / name).write_text(_git(REPO_ROOT, "show", f"{_DEV_RUNNER}:{name}") + "\n", encoding="utf-8")
+        _git(root, "commit", "-qam", "the runner of dev")
+    process = start()
+    stdout, stderr = process.communicate(timeout=90)
+    assert process.returncode == 0, stdout + stderr
+    report = root / RAW_PLAYWRIGHT_PATH
+    native = json.loads(report.read_text(encoding="utf-8"))["native_verification"]
+    assert native["native_exit_code"] == 0 and ("environment" in native) is (generation == "current")
+
+    current = generation == "current"
+    refused = "the product runner did not finish"
+    assert validate_receipt_packet(root, allow_worktree_evidence=True) == []
+    errors = validate_receipt_packet(root, allow_worktree_evidence=True, require_completion=True)
+    assert (errors == []) is current and (current or refused in "; ".join(errors))
+    collected = evidence_collector.collect_evidence(root, tmp_path / "archive")
+    assert len(collected["files"]) == 3 and collected["validation_errors"] == []
+    collected = evidence_collector.collect_evidence(root, tmp_path / "complete", expect_complete=True)
+    assert (collected["validation_errors"] == []) is current
+    rc, uat, _ = _judge(report, tmp_path / "out", capsys)
+    assert rc == int(not current), uat["validation_errors"]
+    assert current or refused in uat["error"]
 
 
 def _regenerate(root: Path, *arguments: str) -> subprocess.CompletedProcess:

@@ -391,7 +391,10 @@ import json, os, sys
 from pathlib import Path
 plan = json.loads(Path(os.environ["PLAN_FILE"]).read_text())
 if plan["unrecorded"]:
-    Path(os.environ["ODP_E2E_RUN_DIR"], "stages").mkdir()  # no stage can append its exit to this
+    record = Path(os.environ["ODP_E2E_RUN_DIR"], "stages")
+    record.mkdir()  # no stage can append its exit to this
+    if plan["unrecorded"] == "first":
+        (record / "until-the-next-python").touch()
 if plan["playwright"] is not None:
     Path(os.environ["ODP_E2E_PLAYWRIGHT_EXIT_FILE"]).write_text(f"{plan['playwright']}\\n")
 if plan["worker_failure"]:
@@ -460,6 +463,24 @@ _FAULT = """() {
   fi
 }"""
 
+# Sends TERM to the supervisor before its Nth command after the final ``wait``, in
+# which it has just taken over the result of the stages.
+_STOP_AFTER_THE_LAST_WAIT = """
+if [[ "$0" == */run_product_e2e.sh && "$#" -eq 0 ]]; then
+  handed_over=0
+  before_each_command() {
+    if [[ "$handed_over" -gt 0 ]]; then
+      if [[ "$handed_over" -eq "$STOP_AFTER_WAIT" ]]; then echo "stopped before: $1" >&2; kill -TERM $$; fi
+      handed_over=$((handed_over + 1))
+    elif [[ "$1" == 'wait "$stages_pid"' ]] && ! kill -0 "$stages_pid" 2>/dev/null; then
+      handed_over=1
+    fi
+  }
+  set -T
+  trap '[[ "$BASH_SUBSHELL" -ne 0 || "${FUNCNAME[0]:-}" == before_each_command ]] || before_each_command "$BASH_COMMAND"' DEBUG
+fi
+"""
+
 # The last step replaces the runner itself, which no shell function can stand in for.
 _PUBLISHING_STAND_IN = """#!/usr/bin/env bash
 if [[ "$*" == *PRODUCT_E2E_EXECUTION_RECEIPT* ]]; then
@@ -514,10 +535,11 @@ def run_original_runner(tmp_path: Path):
     (diagnostics / "native-worker-failure.json").write_text('{"first_failure": {"kind": "stale"}}')
 
     def run(*, native=0, playwright=0, recorder=0, pytest=0, receipt=0, result=None, worker_failure=None,
-            unrecorded=False, docker=0, down=0, keep="0", fault_at="", fault="", publish="", meanwhile=None):
+            unrecorded=False, docker=0, down=0, keep="0", fault_at="", fault="", publish="", meanwhile=None, stop_after_wait=0):
         (tmp_path / "plan.json").write_text(json.dumps({"native": native, "playwright": playwright, "recorder": recorder,
             "pytest": pytest, "receipt": receipt, "result": result, "worker_failure": worker_failure, "unrecorded": unrecorded}))
         saw = tmp_path / "recorder-saw.json"
+        (tmp_path / "stop.sh").write_text(_STOP_AFTER_THE_LAST_WAIT)
         process = subprocess.Popen(["bash", str(scripts / "run_product_e2e.sh")], cwd=checkout, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={
                 "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}", "REAL_MV": shutil.which("mv"), "PUBLISH": publish,
@@ -528,6 +550,9 @@ def run_original_runner(tmp_path: Path):
                 "BASH_FUNC_mv%%": '() { faulty mv command mv "$@"; }', "BASH_FUNC_rm%%": '() { faulty rm command rm "$@"; }',
                 "BASH_FUNC_faulty%%": _FAULT, "FAULT_AT": fault_at, "FAULT": str(fault),
                 "BASH_FUNC_npx%%": "() { echo 'Version 1.61.1'; }",
+                "BASH_FUNC_python3%%": '() { local lost="${ODP_E2E_RUN_DIR:-}/stages"; '
+                    '[[ ! -e "$lost/until-the-next-python" ]] || command rm -r "$lost"; command python3 "$@"; }',
+                **({"BASH_ENV": str(tmp_path / "stop.sh"), "STOP_AFTER_WAIT": str(stop_after_wait)} if stop_after_wait else {}),
                 "BASH_FUNC_uv%%": '() { export ODP_CALLER_PID=$$ ODP_CALLER_PARENT=$PPID; if [[ "$4" == -m ]]; then python3 "$NATIVE_STAND_IN"; else python3 "${@:4}"; fi; }',
                 "DOCKER_UP": str(docker), "DOCKER_DOWN": str(down), "DOCKER_CALLS": str(tmp_path / "docker-calls"),
                 "PYTEST_SAW": str(tmp_path / "pytest-saw"), "ODP_E2E_KEEP_STACK": keep,
@@ -722,19 +747,34 @@ def test_runner_starts_diagnoses_and_removes_the_same_stack(run_original_runner,
 
 
 @pytest.mark.parametrize(("then", "unrecorded"), [
-    ("", False), ("runner stopped", False), ("stages killed", False), ("", True), ("runner stopped", True)])
+    ("", False), ("runner stopped", False), ("stages killed", False), ("", True), ("runner stopped", True),
+    ("", "first"), ("runner stopped", "first")])
 @pytest.mark.parametrize(("stage", "code", "first"), [
     ("native", 5, 5), ("playwright", 4, 1), ("recorder", 3, 3), (None, 0, 0)])  # a failed browser first fails the handoff
 def test_runner_keeps_the_first_failure_whatever_follows(
-    run_original_runner, tmp_path: Path, stage, code: int, first: int, then: str, unrecorded: bool
+    run_original_runner, tmp_path: Path, stage, code: int, first: int, then: str, unrecorded: bool | str
 ) -> None:
     completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"),
         pytest=then or 0, unrecorded=unrecorded, **({stage: code} if stage else {}))
     # A stage that cannot be recorded fails a run that had no failure, and replaces none.
-    expected = first or {"": 0, "runner stopped": 143, "stages killed": 137}[then] or int(unrecorded)
+    # A later one that could be recorded again, here the handoff after ``native``, is not the first.
+    expected = first or {"": 0, "runner stopped": 143, "stages killed": 137}[then] or int(bool(unrecorded))
     assert completed.returncode == expected, completed.stderr
-    assert ("could not be recorded" in completed.stderr) is unrecorded
+    assert ("could not be recorded" in completed.stderr) is bool(unrecorded)
     assert (_published(handoff) is None) is (expected != 0)
+    assert (tmp_path / "docker-calls").read_text().splitlines()[-1].endswith("down --remove-orphans --volumes")
+
+
+@pytest.mark.parametrize(("native", "unrecorded"), [(5, False), (5, "first"), (0, False)])
+@pytest.mark.parametrize("commands", [1, 4, 8, 12])
+def test_runner_stopped_while_it_takes_over_the_stages_result_keeps_it(
+    run_original_runner, tmp_path: Path, commands: int, native: int, unrecorded
+) -> None:
+    completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"),
+        native=native, unrecorded=unrecorded, stop_after_wait=commands)
+    assert completed.stderr.count("stopped before: ") == 1, completed.stderr
+    assert completed.returncode == (native or 143), completed.stderr
+    assert _published(handoff) is None
     assert (tmp_path / "docker-calls").read_text().splitlines()[-1].endswith("down --remove-orphans --volumes")
 
 

@@ -93,9 +93,13 @@ def collect_evidence(root: Path, output: Path, *, expect_complete: bool = False)
             for item in omitted
             if not item["reason"].startswith("malformed JSON:")
         )
+        # The archived copy, never the workspace again: another run may publish there
+        # after the copy was made, and only these files are what CI keeps.
         if not omitted:
             errors.extend(
-                validate_receipt_packet(root, allow_worktree_evidence=True, require_completion=True)
+                validate_receipt_packet(
+                    root, allow_worktree_evidence=True, require_completion=True, packet_dir=output
+                )
             )
     manifest = {
         "kind": "odayplus.ci-product-e2e-evidence",

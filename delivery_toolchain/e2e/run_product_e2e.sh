@@ -139,8 +139,9 @@ supervise() {
   local status=0 runner_exit=0 cleanup_exit=0 stages_pid="" stages="" kept="" raw started_at staged
   local stopped=0 code
 
+  # A signal may come between the two steps: only a failure is ever assigned.
   first_failure() {
-    if [[ "$status" -eq 0 ]]; then
+    if [[ "$status" -eq 0 && "$1" -ne 0 ]]; then
       status="$1"
     fi
   }
@@ -157,7 +158,8 @@ supervise() {
       first_failure "$code"
     fi
   }
-  # The stages answer a stop with the failure they already had, or with 130.
+  # The stages answer a stop with the failure they already had, or with 130. Until
+  # their result is applied a stop is only noted: it came after that result.
   on_stop() {
     if [[ -n "$stages_pid" ]]; then
       if [[ "$stopped" -eq 0 ]]; then
@@ -199,21 +201,28 @@ supervise() {
     wait "$stages_pid" || true
   done
   wait "$stages_pid" || runner_exit=$?
-  # Whatever the stages left behind must not write into the evidence any more.
-  kill -TERM -- "-$stages_pid" 2>/dev/null || true
-  stages_pid=""
-  # What a stage recorded came before a stop, and before whatever ended the stages.
+  # The stages end with their own first failure, so nothing is derived again here.
+  # Only stages that were stopped or killed can end without a result of their own.
+  if [[ "$runner_exit" -le 128 || ( "$runner_exit" -eq 130 && "$stopped" -eq 0 ) ]]; then
+    first_failure "$runner_exit"
+  fi
   if [[ -s "$ODP_E2E_RUN_DIR/stages" ]]; then
     # An unreadable record completes no run: the writer below needs every stage.
     stages="$(<"$ODP_E2E_RUN_DIR/stages")" || true
   fi
-  while IFS='=' read -r _ code; do
-    first_failure "${code:-0}"
-  done <<<"$stages"
-  if [[ "$runner_exit" -eq 0 || "$runner_exit" -eq 130 ]]; then
-    first_failure "$stopped"
+  if [[ "$runner_exit" -gt 128 ]]; then
+    while IFS='=' read -r _ code; do
+      first_failure "${code:-0}"
+    done <<<"$stages"
+    if [[ "$runner_exit" -ne 130 ]]; then
+      first_failure "$runner_exit"
+    fi
   fi
-  first_failure "$runner_exit"
+  # Whatever the stages left behind must not write into the evidence any more.
+  kill -TERM -- "-$stages_pid" 2>/dev/null || true
+  # From here a stop counts at once; one that was noted until now comes last.
+  stages_pid=""
+  first_failure "$stopped"
 
   if [[ -e "$ODP_E2E_RUN_DIR/compose-started" ]]; then
     # Startup, fixture seeding and readiness failures must retain their logs
@@ -306,7 +315,8 @@ stage_ended() {
     failed="$2"
   fi
   # A run whose record is incomplete fails, but not in place of a stage or a stop.
-  if ! printf '%s=%s\n' "$1" "$2" >>"$ODP_E2E_RUN_DIR/stages"; then
+  # Nothing is recorded after a gap: a later failure must not look like the first.
+  if [[ "$unrecorded" -ne 0 ]] || ! printf '%s=%s\n' "$1" "$2" >>"$ODP_E2E_RUN_DIR/stages"; then
     printf 'Stage %s ended with %s, which could not be recorded\n' "$1" "$2" >&2 || true
     unrecorded=1
   fi

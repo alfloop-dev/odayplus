@@ -161,8 +161,9 @@ def test_complete_collection_still_requires_canonical_packet_validation(tmp_path
         target.write_bytes((ROOT / relative).read_bytes())
     monkeypatch.setattr(collector, "source_identity", lambda _: source)
 
-    def refused(root, *, allow_worktree_evidence, require_completion):
+    def refused(root, *, allow_worktree_evidence, require_completion, packet_dir):
         assert root == tmp_path and allow_worktree_evidence and require_completion
+        assert packet_dir == tmp_path / "archive"
         return ["canonical generation proof refused"]
 
     monkeypatch.setattr(collector, "validate_receipt_packet", refused)
@@ -422,17 +423,17 @@ def _init_same_source_packet_repo(base: Path) -> tuple[Path, dict[str, str]]:
     return repo, source
 
 
-def _complete_the_packet(repo: Path, **changes) -> None:
+def _complete_the_packet(repo: Path, run_id: str = "run-1", **changes) -> None:
     """Seal the packet again the way the last step of ``run_product_e2e.sh`` does."""
     playwright, python = (json.loads((repo / path).read_text()) for path in (RAW_PLAYWRIGHT_PATH, RAW_PYTEST_PATH))
-    playwright["native_verification"] = _valid_native_verification(run_id="run-1", source=playwright["source"])
-    python.update(run_id="run-1", environment=PRODUCT_ENVIRONMENT)
+    playwright["native_verification"] = _valid_native_verification(run_id=run_id, source=playwright["source"])
+    python.update(run_id=run_id, environment=PRODUCT_ENVIRONMENT)
     python["run"].update(started_at="2026-10-11T00:00:02Z", ended_at="2026-10-11T00:00:03Z")
     for path, artifact in ((RAW_PLAYWRIGHT_PATH, playwright), (RAW_PYTEST_PATH, python)):
         (repo / path).write_text(json.dumps(seal_normalized(artifact, "normalized_artifact_sha256")))
     (repo / RECEIPT_PATH).unlink()
     generate_receipt(repo, runner_completion={
-        "run_id": "run-1", "started_at": "2026-10-10T23:59:59Z", "environment": PRODUCT_ENVIRONMENT,
+        "run_id": run_id, "started_at": "2026-10-10T23:59:59Z", "environment": PRODUCT_ENVIRONMENT,
         "stage_exit_codes": dict.fromkeys(PRODUCT_RUNNER_STAGES, 0), "runner_exit_code": 0, "cleanup_exit_code": 0,
         **changes,
     })
@@ -465,6 +466,51 @@ def test_a_successful_collection_refuses_an_invalid_completion(tmp_path: Path) -
     _complete_the_packet(repo, cleanup_exit_code=9)
     manifest = collector.collect_evidence(repo, tmp_path / "archive", expect_complete=True)
     assert any("cleanup_exit_code is 9, expected 0" in error for error in manifest["validation_errors"])
+
+
+@pytest.mark.parametrize("expect_complete", [False, True])
+@pytest.mark.parametrize(("archived", "published_after", "expected"), [
+    ("whole", 3, None),
+    ("unfinished", 3, "cleanup_exit_code is 9, expected 0"),
+    ("whole", 1, "is not the native_verification run_id"),
+    ("whole", 2, "is not the native_verification run_id"),
+])
+def test_a_successful_collection_judges_only_what_it_archived(
+    tmp_path: Path, monkeypatch, archived: str, published_after: int, expected: str | None, expect_complete: bool
+) -> None:
+    """Another run of the same commit publishes after the Nth file has been copied."""
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    names = (RAW_PLAYWRIGHT_PATH, RAW_PYTEST_PATH, RECEIPT_PATH)
+    _complete_the_packet(repo, "run-2", cleanup_exit_code=0 if archived == "unfinished" else 9)
+    if published_after < 3:  # either run alone would pass; only the mixture is wrong
+        _complete_the_packet(repo, "run-2")
+    later = {name: (repo / name).read_bytes() for name in names}
+    _complete_the_packet(repo, "run-1", cleanup_exit_code=9 if archived == "unfinished" else 0)
+    first = {name: (repo / name).read_bytes() for name in names}
+    copied: list[str] = []
+    write = Path.write_bytes
+
+    def copy_then_publish(path: Path, data: bytes) -> int:
+        written = write(path, data)
+        if path.parent.name == "archive":
+            copied.append(path.name)
+            if len(copied) == published_after:
+                for name, raw in later.items():
+                    write(repo / name, raw)
+        return written
+
+    monkeypatch.setattr(Path, "write_bytes", copy_then_publish)
+    manifest = collector.collect_evidence(repo, tmp_path / "archive", expect_complete=expect_complete)
+    assert len(manifest["files"]) == len(copied) == 3
+    for index, name in enumerate(names):
+        kept = (tmp_path / "archive" / Path(name).name).read_bytes()
+        assert kept == (first if index < published_after else later)[name]
+        assert manifest["files"][index]["sha256"] == sha256_bytes(kept)
+    errors = "; ".join(manifest["validation_errors"])
+    if expect_complete and expected:
+        assert expected in errors
+    else:
+        assert errors == ""  # a collection for diagnosis compares no files with each other
 
 
 @pytest.mark.parametrize("expect_complete", [False, True])

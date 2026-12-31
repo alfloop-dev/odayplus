@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -41,6 +42,7 @@ PLAYWRIGHT_ATTEMPT_STATUSES = frozenset(
     {"passed", "failed", "timedOut", "skipped", "interrupted"}
 )
 UTC_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+_ABSOLUTE_PATH_RE = re.compile(r"^(?:/|[A-Za-z]:/)")
 _ANSI_ESCAPE_RE = re.compile(
     r"[\x1b\x9b][\[\]()#?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?\x07)|(?:(?:\d{0,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-ntqry=><~]))"
 )
@@ -522,6 +524,87 @@ def normalize_reporter_path(value: str, root_dir: Any) -> str:
     if root.endswith("/tests/e2e") and path.startswith(f"{root}/"):
         return f"tests/e2e/{path[len(root) + 1 :]}"
     return normalize_repo_path(value)
+
+
+def _clean_reporter_path(value: Any) -> str:
+    return value.replace("\\", "/").strip() if isinstance(value, str) else ""
+
+
+def inspect_playwright_sources(
+    payload: dict[str, Any], project: str
+) -> tuple[str, list[str], list[tuple[dict[str, Any], str | None, bool]]]:
+    """Prove which canonical spec file each row of a report or listing belongs to.
+
+    ``parse_playwright_payload`` also accepts abbreviated and moved paths, so its ids
+    alone do not say which checkout the files are from. Returns the reporter root,
+    every contradiction, and per spec row the id the parser gives it (``None`` when
+    it cannot be named) and whether its path, or that of a suite around it, is wrong.
+    """
+    config = payload.get("config")
+    if not isinstance(config, dict):
+        config, errors, root_dir = {}, ["Playwright payload is missing the reporter config"], ""
+    else:
+        errors, root_dir = [], _clean_reporter_path(config.get("rootDir"))
+        if not _ABSOLUTE_PATH_RE.match(root_dir) or not root_dir.endswith("/tests/e2e"):
+            errors.append(f"config.rootDir is not a checkout's tests/e2e: {config.get('rootDir')!r}")
+            root_dir = ""
+        checkout = root_dir.removesuffix("/tests/e2e")
+        if _clean_reporter_path(config.get("configFile")) != f"{checkout}/playwright.config.ts":
+            errors.append("config.configFile is not the checkout's playwright.config.ts")
+        projects = config.get("projects")
+        if (
+            not isinstance(projects, list)
+            or len(projects) != 1
+            or not isinstance(projects[0], dict)
+            or projects[0].get("id") != project
+            or projects[0].get("name") != project
+            or _clean_reporter_path(projects[0].get("testDir")) != root_dir
+        ):
+            errors.append(f"config.projects must be exactly {project!r} with testDir = rootDir")
+    rows: list[tuple[dict[str, Any], str | None, bool]] = []
+
+    def resolve(node: dict[str, Any], inherited: str, label: str) -> tuple[str, bool]:
+        """Resolve one reporter path once: absolute under rootDir, else relative to it."""
+        raw = node.get("file")
+        if raw is None:
+            return inherited, not inherited
+        relative = raw if isinstance(raw, str) else ""
+        if _ABSOLUTE_PATH_RE.match(relative):
+            under_root = bool(root_dir) and relative.startswith(f"{root_dir}/")
+            relative = relative[len(root_dir) + 1 :] if under_root else ""
+        resolved = f"tests/e2e/{relative}"
+        if resolved not in CANONICAL_SPEC_INVENTORY:
+            errors.append(f"{label} file {raw!r} is not a canonical spec under the reporter root")
+            return resolved, True
+        if inherited and resolved != inherited:
+            errors.append(f"{label} file {raw!r} contradicts its parent suite {inherited!r}")
+            return resolved, True
+        return resolved, False
+
+    def walk(suite: Any, inherited: str, inherited_raw: Any, parent_conflict: bool) -> None:
+        if not isinstance(suite, dict):
+            return
+        suite_file, suite_bad = resolve(suite, inherited, "suite")
+        suite_raw = suite.get("file") or inherited_raw
+        suite_conflict = parent_conflict or suite_bad
+        for spec in suite.get("specs") if isinstance(suite.get("specs"), list) else []:
+            if not isinstance(spec, dict):
+                continue
+            _, spec_bad = resolve(spec, suite_file, "spec")
+            title = spec.get("title")
+            test_id = None
+            with contextlib.suppress(AttributeError, ValueError):
+                test_id = normalize_test_id(
+                    normalize_reporter_path(spec.get("file") or suite_raw, root_dir),
+                    title if isinstance(title, str) else "",
+                )
+            rows.append((spec, test_id, suite_conflict or spec_bad))
+        for child in suite.get("suites") if isinstance(suite.get("suites"), list) else []:
+            walk(child, suite_file, suite_raw, suite_conflict)
+
+    for suite in payload.get("suites") if isinstance(payload.get("suites"), list) else []:
+        walk(suite, "", None, False)
+    return root_dir, errors, rows
 
 
 def normalize_test_id(file_name: str, title: str) -> str:
@@ -1209,16 +1292,18 @@ def validate_native_verification(
             errors.append(f"native_verification failed: {msg}")
         return errors
 
-    if set(native) != NATIVE_VERIFICATION_SUCCESS_KEYS:
+    # Records sealed before the runner wrote ``environment`` stay readable. A finished
+    # run needs it: ``validate_runner_completion`` compares it for UAT and CI.
+    if set(native) | {"environment"} != NATIVE_VERIFICATION_SUCCESS_KEYS:
         errors.append("native_verification result has missing or unexpected fields")
     run_id = native.get("run_id")
     if not _is_non_empty_str(run_id):
         errors.append("native_verification run_id must be a non-empty string")
     elif expected_run_id is not None and run_id != expected_run_id:
         errors.append("native_verification run_id does not match ODP_E2E_RUN_ID")
-    if native.get("environment") != PRODUCT_ENVIRONMENT:
+    if native.get("environment", PRODUCT_ENVIRONMENT) != PRODUCT_ENVIRONMENT:
         errors.append(
-            f"native_verification environment is {native.get('environment')!r}, "
+            f"native_verification environment is {native['environment']!r}, "
             f"expected {PRODUCT_ENVIRONMENT!r}"
         )
     native_exit = native.get("native_exit_code")
@@ -1515,13 +1600,17 @@ def list_product_playwright_cases(root: Path) -> frozenset[str]:
         proc = subprocess.run(
             command, cwd=root, env=env, check=True, capture_output=True, timeout=120
         )
-        results, counts, errors = parse_playwright_payload(
-            decode_strict_json_bytes(proc.stdout), expected_project="chromium"
-        )
+        listing = decode_strict_json_bytes(proc.stdout)
+        results, counts, errors = parse_playwright_payload(listing, expected_project="chromium")
     except (OSError, subprocess.SubprocessError, RecursionError) as exc:
         raise ValueError(f"Playwright --list failed ({type(exc).__name__})") from exc
     # A listing starts no test, which the parser accepts; whatever else it finds wrong
     # means that these are not reliably the selected cases, however many there are.
+    if isinstance(listing, dict):
+        root_dir, source_errors, _ = inspect_playwright_sources(listing, "chromium")
+        errors.extend(source_errors)
+        if root_dir != f"{root.resolve().as_posix()}/tests/e2e":
+            errors.append(f"config.rootDir {root_dir!r} is not in the listed checkout")
     if errors:
         raise ValueError(f"Playwright --list is contradictory ({len(errors)} errors): {errors[0]}")
     if (counts["total_specs"], counts["total_tests"]) != (
@@ -2480,17 +2569,21 @@ def validate_receipt_packet(
     *,
     allow_worktree_evidence: bool = False,
     require_completion: bool = False,
+    packet_dir: Path | None = None,
 ) -> list[str]:
+    """Check the packet of ``root``, or the copy of it in ``packet_dir``, against its Git history."""
     errors: list[str] = []
-    paths = {
-        "playwright": root / RAW_PLAYWRIGHT_PATH,
-        "pytest": root / RAW_PYTEST_PATH,
-    }
+
+    def located(relative: str) -> Path:
+        return root / relative if packet_dir is None else packet_dir / Path(relative).name
+
+    paths = {"playwright": RAW_PLAYWRIGHT_PATH, "pytest": RAW_PYTEST_PATH}
     artifacts: dict[str, dict[str, Any]] = {}
     artifact_hashes: dict[str, str] = {}
-    for runner, path in paths.items():
+    for runner, relative in paths.items():
+        path = located(relative)
         if not path.is_file():
-            errors.append(f"missing raw {runner} artifact: {path.relative_to(root)}")
+            errors.append(f"missing raw {runner} artifact: {relative}")
             continue
         try:
             raw_bytes = path.read_bytes()
@@ -2501,7 +2594,7 @@ def validate_receipt_packet(
                 artifacts[runner] = artifact
         except (OSError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             errors.append(f"raw {runner} artifact is malformed: {exc}")
-    receipt_path = root / RECEIPT_PATH
+    receipt_path = located(RECEIPT_PATH)
     if not receipt_path.is_file():
         errors.append(f"missing execution receipt: {RECEIPT_PATH}")
         return errors

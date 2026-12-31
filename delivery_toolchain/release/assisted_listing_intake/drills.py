@@ -39,8 +39,8 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     _format_playwright_error,
     _strict_utc_timestamp,
     decode_strict_json_bytes,
+    inspect_playwright_sources,
     list_product_playwright_cases,
-    normalize_reporter_path,
     normalize_test_id,
     parse_playwright_payload,
     reconcile_receipt,
@@ -3030,7 +3030,6 @@ UAT_NON_PASSING_COUNT_KEYS = (
 )
 UAT_CASE_COLUMNS = ("expected", "listed", "executed", "passed")
 UAT_STATS_KEYS = ("expected", "skipped", "unexpected", "flaky")
-_UAT_ABSOLUTE_RE = re.compile(r"^(?:/|[A-Za-z]:/)")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _UAT_ROLES_NOTE = (
     "Spec exercises operator/manager role flows against the running product "
@@ -3050,10 +3049,6 @@ def _load_expected_uat_cases(
     if mode == UAT_MODE_STANDALONE:
         titles.append(UAT_STANDALONE_CASE_TITLE)
     return spec, [normalize_test_id(spec, title) for title in titles]
-
-
-def _clean_path(value: Any) -> str:
-    return value.replace("\\", "/").strip() if isinstance(value, str) else ""
 
 
 def _inspect_uat_selection(selection: list[str]) -> tuple[str | None, list[str]]:
@@ -3085,31 +3080,16 @@ def _split_command(command: Any) -> list[str]:
 
 def _inspect_uat_config(
     payload: dict[str, Any], command: Any, *, run_version: Any = None
-) -> tuple[str, str | None, list[str]]:
-    """Return the reporter root, the selected mode and every config error."""
+) -> tuple[str | None, list[str]]:
+    """Return the selected mode and every error of the run settings."""
 
     errors: list[str] = []
     config = payload.get("config")
     if not isinstance(config, dict):
-        return "", None, ["Playwright payload is missing the reporter config"]
-    root_dir = _clean_path(config.get("rootDir"))
-    if not _UAT_ABSOLUTE_RE.match(root_dir) or not root_dir.endswith("/tests/e2e"):
-        errors.append(f"config.rootDir is not a checkout's tests/e2e: {config.get('rootDir')!r}")
-        root_dir = ""
-    checkout = root_dir.removesuffix("/tests/e2e")
-    if _clean_path(config.get("configFile")) != f"{checkout}/playwright.config.ts":
-        errors.append("config.configFile is not the checkout's playwright.config.ts")
+        return None, []
+    # ``inspect_playwright_sources`` owns the root, the config file and the project itself.
     projects = config.get("projects")
-    if (
-        not isinstance(projects, list)
-        or len(projects) != 1
-        or not isinstance(projects[0], dict)
-        or projects[0].get("id") != UAT_PROJECT
-        or projects[0].get("name") != UAT_PROJECT
-        or _clean_path(projects[0].get("testDir")) != root_dir
-    ):
-        errors.append(f"config.projects must be exactly {UAT_PROJECT!r} with testDir = rootDir")
-    else:
+    if isinstance(projects, list) and len(projects) == 1 and isinstance(projects[0], dict):
         project = projects[0]
         if not _is_strict_int(project.get("retries")) or project["retries"] != 0:
             errors.append(
@@ -3160,124 +3140,83 @@ def _inspect_uat_config(
 
     argv = config.get("argv")
     if not isinstance(argv, list) or any(not isinstance(item, str) for item in argv) or argv[2:3] != ["test"]:
-        return root_dir, None, [*errors, "config.argv does not record a 'playwright test' command"]
+        return None, [*errors, "config.argv does not record a 'playwright test' command"]
     selection = argv[3:]
     if command is not None and _split_command(command) != ["npx", "playwright", "test", *selection]:
         errors.append("run.command does not match the command recorded by Playwright")
     mode, selection_errors = _inspect_uat_selection(selection)
-    return root_dir, mode, [*errors, *selection_errors]
+    return mode, [*errors, *selection_errors]
 
 
-def _inspect_uat_suites(payload: dict[str, Any], root_dir: str) -> dict[str, Any]:
-    """Check file identity and attribute each rejected row to its case.
+def _inspect_uat_rows(rows: list[tuple[dict[str, Any], str | None, bool]]) -> dict[str, Any]:
+    """Attribute each rejected row of ``inspect_playwright_sources`` to its case.
 
     ``parse_playwright_payload`` owns the report rules. This pass adds the
-    canonical path and single-worker rules, keeps attempt errors as diagnosis,
-    and says which cases may count as listed or executed. Rows are keyed
-    by the id the shared parser gives them.
+    single-worker rule, keeps attempt errors as diagnosis, and says which cases
+    may count as listed or executed.
     """
 
-    errors: list[str] = []
     reasons: dict[str, list[str]] = {}
     conflicting: set[str] = set()
     listed: Counter[str] = Counter()
     executed: set[str] = set()
 
-    def resolve(node: dict[str, Any], inherited: str, label: str) -> tuple[str, bool]:
-        """Resolve one reporter path once: absolute under rootDir, else relative to it."""
-        raw = node.get("file")
-        if raw is None:
-            return inherited, not inherited
-        relative = raw if isinstance(raw, str) else ""
-        if _UAT_ABSOLUTE_RE.match(relative):
-            under_root = bool(root_dir) and relative.startswith(f"{root_dir}/")
-            relative = relative[len(root_dir) + 1 :] if under_root else ""
-        resolved = f"tests/e2e/{relative}"
-        if resolved not in CANONICAL_SPEC_INVENTORY:
-            errors.append(f"{label} file {raw!r} is not a canonical spec under the reporter root")
-            return resolved, True
-        if inherited and resolved != inherited:
-            errors.append(f"{label} file {raw!r} contradicts its parent suite {inherited!r}")
-            return resolved, True
-        return resolved, False
-
-    def walk(suite: Any, inherited: str, inherited_raw: Any, parent_conflict: bool) -> None:
-        if not isinstance(suite, dict):
-            return
-        suite_file, suite_bad = resolve(suite, inherited, "suite")
-        suite_raw = suite.get("file") or inherited_raw
-        suite_conflict = parent_conflict or suite_bad
-        for spec in suite.get("specs") if isinstance(suite.get("specs"), list) else []:
-            if not isinstance(spec, dict):
-                continue
-            _, spec_bad = resolve(spec, suite_file, "spec")
-            raw_file, title = spec.get("file") or suite_raw, spec.get("title")
-            try:
-                test_id = normalize_test_id(
-                    normalize_reporter_path(raw_file, root_dir),
-                    title if isinstance(title, str) else "",
-                )
-            except (AttributeError, ValueError):
-                continue  # the shared parser reports a row it cannot name
-            row: list[str] = []
-            if suite_conflict or spec_bad:
-                conflicting.add(test_id)
-                row.append("suite/spec path invalid or contradicts parent suite")
-            else:
-                listed[test_id] += 1
-                if listed[test_id] > 1:
-                    row.append("duplicate normalized test id")
-            if spec.get("ok") is not True:
-                row.append("spec.ok is not true")
-            tests = spec.get("tests")
-            tests = tests if isinstance(tests, list) else []
-            if not tests:
-                row.append("spec has zero project results")
-            elif len(tests) != 1 or any(
-                not isinstance(test, dict)
-                or test.get("projectName") != UAT_PROJECT
-                or test.get("projectId") != UAT_PROJECT
-                for test in tests
-            ):
-                row.append(f"expected exactly 1 {UAT_PROJECT!r} project entry")
-            attributable = not row or row == ["spec.ok is not true"]
-            for test in tests:
-                attempts = test.get("results") if isinstance(test, dict) else None
-                for index, attempt in enumerate(attempts if isinstance(attempts, list) else []):
-                    if not isinstance(attempt, dict):
-                        continue
-                    status = attempt.get("status")
-                    if isinstance(status, str) and status in UAT_EXECUTED_ATTEMPT_STATUSES:
-                        worker = (attempt.get("workerIndex"), attempt.get("parallelIndex"))
-                        on_worker = _is_strict_int(worker[0]) and worker[0] >= 0
-                        # Playwright gives a start and a worker only to an attempt it
-                        # really began; a claimed status alone is no execution.
-                        if attributable and on_worker and _strict_utc_timestamp(attempt.get("startTime")):
-                            executed.add(test_id)
-                        if not on_worker or not _is_strict_int(worker[1]) or worker[1] != 0:
-                            row.append(
-                                f"attempt {index} did not run on the single worker: "
-                                f"workerIndex={worker[0]!r}, parallelIndex={worker[1]!r}"
-                            )
-                    # The shared parser rejects these attempts but keeps no error text.
-                    attempt_errors = attempt.get("errors")
-                    if isinstance(attempt_errors, list) and attempt_errors:
-                        formatted = ", ".join(map(_format_playwright_error, attempt_errors))
-                        row.append(f"attempt {index} reported errors: {formatted}")
-                    if attempt.get("error") is not None:
+    for spec, test_id, conflict in rows:
+        if test_id is None:
+            continue  # the shared parser reports a row it cannot name
+        row: list[str] = []
+        if conflict:
+            conflicting.add(test_id)
+            row.append("suite/spec path invalid or contradicts parent suite")
+        else:
+            listed[test_id] += 1
+            if listed[test_id] > 1:
+                row.append("duplicate normalized test id")
+        if spec.get("ok") is not True:
+            row.append("spec.ok is not true")
+        tests = spec.get("tests")
+        tests = tests if isinstance(tests, list) else []
+        if not tests:
+            row.append("spec has zero project results")
+        elif len(tests) != 1 or any(
+            not isinstance(test, dict)
+            or test.get("projectName") != UAT_PROJECT
+            or test.get("projectId") != UAT_PROJECT
+            for test in tests
+        ):
+            row.append(f"expected exactly 1 {UAT_PROJECT!r} project entry")
+        attributable = not row or row == ["spec.ok is not true"]
+        for test in tests:
+            attempts = test.get("results") if isinstance(test, dict) else None
+            for index, attempt in enumerate(attempts if isinstance(attempts, list) else []):
+                if not isinstance(attempt, dict):
+                    continue
+                status = attempt.get("status")
+                if isinstance(status, str) and status in UAT_EXECUTED_ATTEMPT_STATUSES:
+                    worker = (attempt.get("workerIndex"), attempt.get("parallelIndex"))
+                    on_worker = _is_strict_int(worker[0]) and worker[0] >= 0
+                    # Playwright gives a start and a worker only to an attempt it
+                    # really began; a claimed status alone is no execution.
+                    if attributable and on_worker and _strict_utc_timestamp(attempt.get("startTime")):
+                        executed.add(test_id)
+                    if not on_worker or not _is_strict_int(worker[1]) or worker[1] != 0:
                         row.append(
-                            f"attempt {index} reported error: "
-                            f"{_format_playwright_error(attempt.get('error'))}"
+                            f"attempt {index} did not run on the single worker: "
+                            f"workerIndex={worker[0]!r}, parallelIndex={worker[1]!r}"
                         )
-            if row:
-                reasons.setdefault(test_id, []).extend(row)
-        for child in suite.get("suites") if isinstance(suite.get("suites"), list) else []:
-            walk(child, suite_file, suite_raw, suite_conflict)
-
-    for suite in payload.get("suites") if isinstance(payload.get("suites"), list) else []:
-        walk(suite, "", None, False)
+                # The shared parser rejects these attempts but keeps no error text.
+                attempt_errors = attempt.get("errors")
+                if isinstance(attempt_errors, list) and attempt_errors:
+                    formatted = ", ".join(map(_format_playwright_error, attempt_errors))
+                    row.append(f"attempt {index} reported errors: {formatted}")
+                if attempt.get("error") is not None:
+                    row.append(
+                        f"attempt {index} reported error: "
+                        f"{_format_playwright_error(attempt.get('error'))}"
+                    )
+        if row:
+            reasons.setdefault(test_id, []).extend(row)
     return {
-        "errors": errors,
         "reasons": reasons,
         "conflicting": conflicting,
         "listed": set(listed),
@@ -3737,13 +3676,14 @@ def _evaluate_uat_artifact(
     errors.extend(window_errors)
     if payload.get("errors") != []:
         errors.append(f"Playwright runner errors: {str(payload.get('errors'))[:500]}")
-    root_dir, mode, config_errors = _inspect_uat_config(
+    _, source_errors, rows = inspect_playwright_sources(payload, UAT_PROJECT)
+    mode, config_errors = _inspect_uat_config(
         payload,
         run.get("command") if sealed else None,
         run_version=run.get("version") if sealed else None,
     )
-    suite_info = _inspect_uat_suites(payload, root_dir)
-    errors.extend([*config_errors, *suite_info["errors"]])
+    suite_info = _inspect_uat_rows(rows)
+    errors.extend([*source_errors, *config_errors])
     if sealed:
         evidence["runner_receipt"], receipt_errors = _read_runner_receipt(
             report_path, artifact, file_sha256

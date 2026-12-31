@@ -164,11 +164,14 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    the run is no longer cancelled and ends with the result of the rename. `SIGKILL`
    before the rename leaves no public receipt either.
 
-   The exit code is that of the first failure. A stage that failed before a stop keeps
-   its code; only without such a failure is it 130, 143 or 129. A later log, move,
+   The exit code is that of the first failure. The stages end with their own first
+   failure and the runner takes over that code, also when a stop arrives while it does.
+   Only stages that were stopped or killed have no result of their own; then the first
+   failure they recorded counts, and without one it is 130, 143 or 129. A later log, move,
    cleanup or signal problem is printed ("Exit N after the stages: ...") and does not
    replace it; alone, it fails the run. So does a stage whose exit could not be
-   recorded.
+   recorded; the stages after it are then printed only, so that a later failure is
+   never recorded as if it were the first.
 
    One execution owns `docs/evidence/e2e` from its start until its last process has
    ended. It holds a lock on that directory; a second run started meanwhile changes
@@ -194,8 +197,10 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    only creates a new file: a name that exists, a link included, is refused.
    UAT refuses a receipt without `runner_completion`, so the raw files of a failed run
    cannot be sealed into a finished one afterwards. CI does the same after a green
-   run (`collect_ci_product_e2e_evidence.py --expect-complete`); collecting a failed run
-   and reading historical receipts do not need it.
+   run (`collect_ci_product_e2e_evidence.py --expect-complete`), and judges the files it
+   has archived, not the workspace they were copied from. Collecting a failed run and
+   reading historical receipts do not need it; native records from before the runner
+   wrote `environment` stay readable there, but never pass UAT or `--expect-complete`.
 
    **After a forced stop.** `INT`, `TERM` and `HUP` let the native fixture stop its own
    processes first. `SIGKILL`, a lost host session or an out-of-memory kill does not:
@@ -245,7 +250,9 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    (`make product-e2e-bootstrap` or `npm ci`); without them the phase fails and says
    that the selection is unknown. The same holds for a listing that contradicts itself,
    for example in its project ids or totals, even if it names 130 cases: `expected` is
-   then `null` with the reason.
+   then `null` with the reason. Listing and report go through one source check
+   (`inspect_playwright_sources`: `rootDir`, `configFile`, project `testDir`, and the file
+   of each suite and spec), and the listing must also come from the checkout it was asked of.
 
    The phase reuses the shared parser and artifact checks in
    `delivery_toolchain/e2e/product_e2e_receipt.py` and fails closed when:
@@ -437,10 +444,19 @@ approvers, and the manifest loader rejects `enabled: true` without them.
 **Only `assisted_intake_v1_read` can be enabled today.** The runtime registry
 (`DurableFeatureFlagRegistry` in
 `shared/infrastructure/persistence/feature_flags.py`) refuses `enable` for every
-other Intake flag with `INTAKE_FLAG_CONSUMER_NOT_INTEGRATED`, because no product
-code reads them yet. The `shadow`, `write`, `events` and `promotion` steps below
-are the planned order, not commands that work now; each needs its consumer wired
-and accepted first. Do not work around the refusal.
+other Intake flag with `INTAKE_FLAG_CONSUMER_NOT_INTEGRATED`. The reasons differ:
+
+- `write` is partly wired. The Operator and worker writers already ask
+  `NetworkListingService._refuse_cut_over_write`, which reads
+  `assisted_intake_v1_write` and would refuse a legacy write to a source that has
+  moved. Enabling it stays refused until the open writers are decided and the release
+  authority approves; "Legacy writer wiring status" in
+  `docs/operations/ODAY_PLUS_ASSISTED_LISTING_INTAKE_MIGRATION_ROLLOUT_RUNBOOK.md`
+  lists each writer.
+- No product code reads `shadow`, `events` or `promotion` yet.
+
+The `shadow`, `write`, `events` and `promotion` steps below are therefore the planned
+order, not commands that work now. Do not work around the refusal.
 
 Planned canary ladder order: `shadow` → `write` (per tenant/source unit) →
 `events` → `promotion`. Never enable out of order, and re-run the harness after
@@ -565,6 +581,16 @@ constants in `drills.py`. They served the formal release path, which belongs to
 the parent task. The limits that `dev` already had are unchanged and tested with
 the new first condition switched off (`environment_shown` in the release tests).
 
+**What the review of `af04c375ba` changed.** The regressions fail on that commit:
+
+| Finding | Before | Now | Regression |
+|---|---|---|---|
+| only the first failed stage could not be recorded, a later one could | the later exit code | the exit of the stages, which is the first failure | `test_runner_keeps_the_first_failure_whatever_follows` |
+| stop while the runner takes over the result of the stages | 143 | the failure the stages ended with | `test_runner_stopped_while_it_takes_over_the_stages_result_keeps_it` |
+| listing with files, `testDir` or root of another checkout, or a spec under another suite | used as the selection, or false missing and extra cases | expected `null` with the reason, nothing compared | `test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_nothing` |
+| another run publishes while CI archives | an unfinished or mixed archive was reported complete | the archived files decide | `test_a_successful_collection_judges_only_what_it_archived` |
+| packet of the runner on `dev`, whose native record has no `environment` | refused even as history | readable; still refused by UAT and `--expect-complete` | `test_packets_of_both_runner_generations_stay_readable_but_only_a_finished_run_passes` |
+
 **What the review of `712ef171a5` changed.** The regressions fail on that commit:
 
 | Finding | Before | Now | Regression |
@@ -593,8 +619,8 @@ that commit, through the release CLI, the generator command or the runner:
 
 | Item | Names |
 |---|---|
-| 1. refuse skipped, unexecuted, misnamed, contradictory and incomplete runs | `_evaluate_uat_artifact`, `_inspect_uat_config`, `_inspect_uat_selection`, `_inspect_uat_suites`, `_uat_failure_reasons`, `_uat_windows`, `_end_time`, `_within`, `_uat_source_errors`, `_uat_product_paths`, `_uat_native_errors`, `_uat_completion_errors`, `_read_runner_receipt`, `validate_uat_drill_result` |
-| 2. shared parser, designated cases, denominators, diagnosis | `_uat_receipt`, `_load_expected_uat_cases`, `_clean_path`, `_split_command`; the parsing, path, native-record and selection rules stay in `product_e2e_receipt.py` (`parse_playwright_payload`, `normalize_reporter_path`, `validate_native_verification`, `list_product_playwright_cases`) |
+| 1. refuse skipped, unexecuted, misnamed, contradictory and incomplete runs | `_evaluate_uat_artifact`, `_inspect_uat_config`, `_inspect_uat_selection`, `_inspect_uat_rows`, `_uat_failure_reasons`, `_uat_windows`, `_end_time`, `_within`, `_uat_source_errors`, `_uat_product_paths`, `_uat_native_errors`, `_uat_completion_errors`, `_read_runner_receipt`, `validate_uat_drill_result` |
+| 2. shared parser, designated cases, denominators, diagnosis | `_uat_receipt`, `_load_expected_uat_cases`, `_split_command`; the parsing, path, native-record and selection rules stay in `product_e2e_receipt.py` (`parse_playwright_payload`, `inspect_playwright_sources`, `validate_native_verification`, `list_product_playwright_cases`) |
 | 3. no stale or partial verdict | `run.py`: `_write`, `_refused`, `_refuse_all`, `_load_existing` |
 | 4. keep every release limit | `independent_environment_errors`, used by `run_write_canary` and `run_cutover_gate` |
 
