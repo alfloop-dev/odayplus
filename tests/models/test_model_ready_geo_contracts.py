@@ -232,7 +232,7 @@ def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days()
     assert "split_part(completion.partition_key, '__'" not in body
     # A per-chunk completion flag would reject legitimately resumed partitions.
     assert "bool_and(ingestion.partition_complete" not in body
-    assert "'forecast-training-view-v3'::text AS view_version" in training_view
+    assert "'forecast-training-view-v4'::text AS view_version" in training_view
 
 
 def test_sitescore_sql_has_fixed_mature_horizon_and_strict_prior_features() -> None:
@@ -493,7 +493,7 @@ AUDITED_LITERALS: list[LiteralAuditEntry] = [
     LiteralAuditEntry("dbt", "matched_control_view", "match_score", "Benchmark Constant", False, "Synthetic matching similarity benchmark baseline."),
     # PostgreSQL product views
     LiteralAuditEntry("postgresql", "model_ready.forecast_store_days", "data_quality_score", "Derived Rule", False, "Full canonical lineage and ingestion completion audit rule."),
-    LiteralAuditEntry("postgresql", "model_ready.forecast_training_view", "confidence", "Derived Contract", False, "The production view filters succeeded TWD transactions and requires canonical lineage and completed ingestion runs before the contract score is emitted."),
+    LiteralAuditEntry("postgresql", "model_ready.forecast_training_view", "confidence", "Measurement", True, "Share of distinct source snapshots in the label day and prior 28 days whose run digests agree; NULL when any digest is absent."),
     LiteralAuditEntry("postgresql", "model_ready.candidate_site_view", "data_quality_score", "Derived Rule", False, "90-day prior/label partition completeness audit rule."),
     LiteralAuditEntry("postgresql", "model_ready.candidate_site_view", "confidence", "Measurement", True, "Empirical geocode confidence bounded by 1.0 max; NULL when unmeasured."),
     LiteralAuditEntry("postgresql", "model_ready.heatzone_training_view", "data_quality_score", "Derived Rule", False, "90-day prior and 28-day forward partition completeness audit rule."),
