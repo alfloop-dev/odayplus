@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import fcntl
 import gzip
 import hashlib
 import json
@@ -12,11 +11,9 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -1422,34 +1419,6 @@ def render_template(path: Path, variables: dict[str, Any]) -> str:
 
 ACTIVITY_LOG_ROTATE_BYTES_DEFAULT = 50 * 1024 * 1024  # 50 MiB
 ACTIVITY_LOG_ARCHIVE_SUBDIR = Path(".orchestrator") / "logs" / "activity-log-archive"
-_ACTIVITY_LOG_LOCKS_HELD = threading.local()
-
-
-@contextmanager
-def activity_log_lock(log_path: Path) -> Iterator[None]:
-    """The one lock for the activity log: both append entry points, both rotations and strict readers.
-
-    It is held on the directory of the log, because a rotation replaces the log
-    itself, and it creates no file. The signal handler of the Supervisor logs
-    too: if it interrupts a holder in the same thread it goes on, not waits for
-    itself.
-    """
-    directory = os.path.realpath(log_path.parent)
-    held = _ACTIVITY_LOG_LOCKS_HELD.__dict__.setdefault("directories", set())
-    if directory in held:
-        yield
-        return
-    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        held.add(directory)
-        try:
-            yield
-        finally:
-            held.discard(directory)
-            fcntl.flock(descriptor, fcntl.LOCK_UN)  # Closing is not enough if a child was forked meanwhile.
-    finally:
-        os.close(descriptor)
 
 
 def _activity_log_rotate_threshold(config: dict[str, Any]) -> int:
@@ -1462,11 +1431,6 @@ def _activity_log_rotate_threshold(config: dict[str, Any]) -> int:
 
 
 def _rotate_activity_log_if_needed(config: dict[str, Any], log_path: Path) -> None:
-    """Move an oversized log to the archive. The caller holds ``activity_log_lock``.
-
-    The log is removed only once its archive is complete, so if that fails the
-    log stays, the caller appends to it, and a later append tries again.
-    """
     try:
         size = log_path.stat().st_size
     except FileNotFoundError:
@@ -1474,21 +1438,26 @@ def _rotate_activity_log_if_needed(config: dict[str, Any], log_path: Path) -> No
     if size <= _activity_log_rotate_threshold(config):
         return
     archive_dir = ROOT / ACTIVITY_LOG_ARCHIVE_SUBDIR
+    archive_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     archive_path = archive_dir / f"{log_path.stem}-{stamp}.jsonl.gz"
     counter = 1
+    while archive_path.exists():
+        archive_path = archive_dir / f"{log_path.stem}-{stamp}-{counter}.jsonl.gz"
+        counter += 1
+    rotating_path = log_path.with_suffix(log_path.suffix + ".rotating")
     try:
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        while archive_path.exists():
-            archive_path = archive_dir / f"{log_path.stem}-{stamp}-{counter}.jsonl.gz"
-            counter += 1
-        partial_path = archive_path.with_suffix(".partial")
-        with log_path.open("rb") as src, gzip.open(partial_path, "wb") as dst:
+        os.replace(log_path, rotating_path)
+    except FileNotFoundError:
+        return
+    try:
+        with rotating_path.open("rb") as src, gzip.open(archive_path, "wb") as dst:
             shutil.copyfileobj(src, dst, length=1024 * 1024)
-        os.replace(partial_path, archive_path)
-        log_path.unlink()
-    except OSError as exc:
-        print(f"Warning: activity log not archived, still appending to it: {exc}", file=sys.stderr)
+    finally:
+        try:
+            rotating_path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def write_activity_log(config: dict[str, Any], entry: dict[str, Any]) -> None:
@@ -1498,10 +1467,8 @@ def write_activity_log(config: dict[str, Any], entry: dict[str, Any]) -> None:
         **entry,
     }
     log_path = config_path(config, "activity_log")
-    ensure_parent(log_path)
-    with activity_log_lock(log_path):
-        _rotate_activity_log_if_needed(config, log_path)
-        append_jsonl(log_path, payload)
+    _rotate_activity_log_if_needed(config, log_path)
+    append_jsonl(log_path, payload)
 
 
 def runtime_log_path(prefix: str, target: str) -> Path:

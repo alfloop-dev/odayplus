@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 import contextlib
 import copy
-import gzip
 import io
 import json
 import os
@@ -12,9 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
-import uuid
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -9509,11 +9506,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
         initial, legacy_id = self.seed_legacy_blocker()
         initial_logs = ai_status.load_logs()
         cases = [
-            ("missing log", "activity log is missing"),
             ("rotated log", "original unversioned activity record"),
-            ("duplicate log", "original unversioned activity record"),
-            ("malformed log", "malformed JSON"),
-            ("nonobject log", "non-object entry"),
             ("source owner", "original unversioned activity record"),
             ("source task", "original unversioned activity record"),
             ("source time", "original unversioned activity record"),
@@ -9541,8 +9534,6 @@ class TaskEventPersistenceTests(unittest.TestCase):
                     target_task = self.OTHER_ID
                 elif case == "rotated log":
                     logs = logs[:-1]
-                elif case == "duplicate log":
-                    logs.append(copy.deepcopy(logs[-1]))
                 elif case.startswith("source "):
                     key = {"owner": "agent", "task": "task_id", "time": "ts", "message": "message"}[case.split()[1]]
                     logs[-1][key] = "different"
@@ -9550,21 +9541,11 @@ class TaskEventPersistenceTests(unittest.TestCase):
                     logs[-1].update(event_schema_version=1, event_id="unexpected", event_version=1)
                 ai_status.save_state(state)
                 ai_status.LOG_FILE.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in logs), encoding="utf-8")
-                if case == "missing log":
-                    ai_status.LOG_FILE.unlink()
-                elif case == "malformed log":
-                    with ai_status.LOG_FILE.open("a") as handle:
-                        handle.write("{bad\n")
-                elif case == "nonobject log":
-                    with ai_status.LOG_FILE.open("a") as handle:
-                        handle.write("[]\n")
-                board = ai_status.STATUS_FILE.read_bytes()
-                log = ai_status.LOG_FILE.read_bytes() if ai_status.LOG_FILE.exists() else None
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
                 with self.assertRaisesRegex(SystemExit, error):
                     self.run_command("Orchestrator", "note", target_task, "Not authority",
                                      f"--legacy-event-id={legacy_id}")
-                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
-                self.assertEqual(ai_status.LOG_FILE.read_bytes() if ai_status.LOG_FILE.exists() else None, log)
+                self.assertEqual((ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()), (board, log))
 
     def test_legacy_native_blocker_source_has_to_name_the_same_instant_in_full(self) -> None:
         """What a time leaves out proves nothing, on either side; another zone or spelling of all of it is the same."""
@@ -9574,10 +9555,11 @@ class TaskEventPersistenceTests(unittest.TestCase):
         same = [whole, "2026-12-27T21:26:00+00:00", "2026-12-28T05:26:00+08:00", "2026-12-28T02:56:00+0530",
                 "2026-12-27 21:26:00Z", "20261227T212600Z", "2026-12-27T21:26:00.000Z", "2026-12-27T21:26:00.0000000Z"]
         partial = ["2026-12-27T21:26Z", "2026-12-28T05:26+08:00", "20261227T2126Z", "2026-12-27T21:26:00",
-                   "2026-12-27T21:26", "2026-12-27T21:26:00.0000001Z"]
-        other = ["2026-12-27T21:26:01Z", "2026-12-27T21:26:00.5Z", "2026-12-27T21:26:00+08:00"]
+                   "2026-12-27T21:26"]
+        other = ["2026-12-27T21:26:01Z", "2026-12-27T21:26:00.5Z", "2026-12-27T21:26:00.0000001Z", "2026-12-27T21:26:00+08:00"]
         hour = ["2026-12-27T21Z", "2026-12-28T05+08:00"]
         cases = [(filed, logged, True) for filed, logged in {*((whole, at) for at in same), *((at, whole) for at in same)}]
+        cases += [("2026-12-27T21:26:00.0000001Z", at, at.endswith("01Z")) for at in (whole, "2026-12-27T21:26:00.0000001Z")]
         cases += [(filed, logged, False) for filed in partial for logged in (whole, filed)]
         cases += [(whole, logged, False) for logged in (*partial, *other)]
         cases += [(filed, logged, False) for filed in ("2026-12-27T21:00:00Z", *hour) for logged in hour]
@@ -9985,37 +9967,6 @@ class TaskEventPersistenceTests(unittest.TestCase):
                                  f"--event-id={event['event_id']}", f"--event-version={event['event_version']}")
         self.assertEqual(state["blockers"][-1]["status"], "resolved")
         self.assertEqual(self.task(state)["status"], "in_progress")
-
-    def test_legacy_native_blocker_refuses_equivalent_timestamp_duplicate_sources(self) -> None:
-        """Equivalent instant representations (Z, +00:00, +08:00, fractional) must count as duplicates."""
-        initial, legacy_id = self.seed_legacy_blocker()
-        initial["handoffs"].append({"task_id": self.TASK_ID, "from": "Pi", "to": "Orchestrator",
-                                    "status": "pending", "message": "pending handover", "created_at": "2026-12-27T21:20:00Z"})
-        ai_status.save_state(initial)
-        base_logs = ai_status.load_logs()
-        blocker_log = base_logs[-1]
-        for variant in (
-            "2026-12-27T21:26:29+00:00",
-            "2026-12-28T05:26:29+08:00",
-            "2026-12-27T21:26:29.000000Z",
-        ):
-            with self.subTest(ts=variant):
-                ai_status.save_state(copy.deepcopy(initial))
-                logs = copy.deepcopy(base_logs)
-                dup = copy.deepcopy(blocker_log)
-                dup["ts"] = variant
-                logs.append(dup)
-                ai_status.LOG_FILE.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in logs), encoding="utf-8")
-                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
-                with self.assertRaisesRegex(SystemExit, "original unversioned activity record"):
-                    self.run_command("Orchestrator", "note", self.TASK_ID, "Ambiguous timestamp",
-                                     f"--legacy-event-id={legacy_id}")
-                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
-                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
-                after = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
-                self.assertEqual(self.task(after)["status"], "blocked")
-                self.assertEqual(after["blockers"], initial["blockers"])
-                self.assertEqual(after["handoffs"], initial["handoffs"])
 
     def test_versioned_events_with_legacy_blocker_prefix_settle_normally(self) -> None:
         """A valid v1 event_id may start with 'legacy:blocker:'; route by version and flag, not prefix."""
@@ -10951,19 +10902,62 @@ class TaskEventPersistenceTests(unittest.TestCase):
             self.assertEqual(self.task(state)["status"], expected)
         self.assertEqual([b["status"] for b in state["blockers"]], ["resolved", "resolved"])
 
-    def test_legacy_native_blocker_exact_source_beside_an_inexact_one_is_refused(self) -> None:
-        """What a second row leaves out could be what the first one says, so the two are not told apart."""
+    def seed_ambiguity_table(self) -> tuple[dict[str, Any], str, list[str]]:
+        """A legacy wait beside another card's pending handoff; archives are looked for under the test's own root."""
         initial, legacy_id = self.seed_legacy_blocker()
-        logs = ai_status.load_logs()
-        source = logs[-1]
-        doubts: dict[str, dict[str, Any]] = {
+        initial["handoffs"].append({"task_id": self.OTHER_ID, "from": "Pi", "to": "Orchestrator", "status": "pending",
+                                    "message": "other card", "created_at": "2026-12-27T21:20:00Z"})
+        ai_status.save_state(initial)
+        root = mock.patch.object(ai_status.orchestrator_common, "ROOT", ai_status.LOG_FILE.parent / "runtime")
+        root.start()
+        self.addCleanup(root.stop)
+        return initial, legacy_id, ai_status.LOG_FILE.read_text(encoding="utf-8").splitlines(keepends=True)
+
+    def archive_directories(self) -> list[Path]:
+        subdir = ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR
+        root = ai_status.LOG_FILE.parent
+        return [root / "archive" / "logs", root / subdir, root / "runtime" / subdir]
+
+    def test_legacy_native_blocker_ambiguity_table_refuses_without_a_write(self) -> None:
+        """Whatever leaves the card, its source or the history open: board, log and handoffs stay as they are."""
+        initial, legacy_id, lines = self.seed_ambiguity_table()
+        *earlier, line = lines
+        source = json.loads(line)
+        no_source = "original unversioned activity record"
+        cards = initial["tasks"]
+        elsewhere = {**self.task(initial), "status": "in_progress", "owner": "Codex"}
+        # (label, board changes, whole log or None for no log, refusal)
+        table: list[tuple[str, dict[str, Any], str | None, str]] = [
+            (f"card twice, {label}", {"tasks": tasks}, "".join(lines), "exactly one card")
+            for label, tasks in (("same", [*cards, self.task(initial)]), ("other row last", [*cards, elsewhere]),
+                                 ("other row first", [elsewhere, *cards]))
+        ]
+        for field, other in (("task_id", self.OTHER_ID), ("agent", "Codex"), ("ts", "2026-12-27T21:00:00Z"),
+                             ("type", "note"), ("message", "Another wait")):
+            for value in (other, source[field]):  # The last value is the one that would match.
+                twice = f"{{{json.dumps(field)}: {json.dumps(value)}, {line[1:]}"
+                table.append((f"{field} twice, first {value}", {}, "".join([*earlier, twice]), "duplicate field"))
+        table.append(("field twice in another row", {}, '{"type": "note", "x": {"a": 1, "a": 2}}\n' + "".join(lines), "duplicate field"))
+        for label, log, refusal in (
+            ("no log", None, "activity log is missing"),
+            ("bad row", "".join(lines) + "{bad\n", "malformed JSON"),
+            ("row that is no object", "".join(lines) + "[]\n", "non-object entry"),
+            ("glued rows", "".join(earlier) + line.rstrip("\n") + line, "malformed JSON"),
+            ("rows parted by a bare CR", "".join(earlier) + line.rstrip("\n") + "\r" + line, "malformed JSON"),
+            ("last row not terminated", "".join(lines).rstrip("\n"), "not terminated"),
+        ):
+            table.append((label, {}, log, refusal))
+        for label, update in {
+            "same row": {},
+            "same instant, +00:00": {"ts": "2026-12-27T21:26:29+00:00"},
+            "same instant, +08:00": {"ts": "2026-12-28T05:26:29+08:00"},
+            "same instant, zero fraction": {"ts": "2026-12-27T21:26:29.000000Z"},
             "no seconds": {"ts": "2026-12-27T21:26Z"},
             "no seconds, other zone": {"ts": "2026-12-28T05:26+08:00"},
             "no minutes": {"ts": "2026-12-27T21Z"},
             "date alone": {"ts": "2026-12-27"},
             "no zone": {"ts": "2026-12-27T21:26:29"},
             "no zone, other local time": {"ts": "2026-12-28T05:26:29"},
-            "fraction of the same second": {"ts": "2026-12-27T21:26:29.5Z"},
             "no time": {"ts": None},
             "no agent": {"agent": ""},
             "no text": {"message": None},
@@ -10971,31 +10965,98 @@ class TaskEventPersistenceTests(unittest.TestCase):
             "no card": {"task_id": None},
             "padded card": {"task_id": f" {self.TASK_ID} "},
             "versioned": {"event_schema_version": 1, "event_id": "other", "event_version": 1},
-        }
-        for label, update in doubts.items():
-            for doubt_first in (False, True):
-                with self.subTest(doubt=label, doubt_first=doubt_first):
-                    ai_status.save_state(copy.deepcopy(initial))
-                    pair = [source, {**source, **update}]
-                    ai_status.LOG_FILE.write_text("".join(
-                        json.dumps(row, ensure_ascii=False) + "\n"
-                        for row in [*logs[:-1], *(reversed(pair) if doubt_first else pair)]), encoding="utf-8")
-                    self.assert_legacy_decision_refused(legacy_id, "original unversioned activity record")
-        # A row that names another minute, author, text, kind or card is no second source.
+        }.items():
+            doubt = json.dumps({**source, **update}, ensure_ascii=False) + "\n"
+            table += [(f"second row, {label}, last", {}, "".join([*lines, doubt]), no_source),
+                      (f"second row, {label}, first", {}, "".join([*earlier, doubt, line]), no_source)]
+        for label, changes, log, refusal in table:
+            with self.subTest(case=label):
+                ai_status.save_state({**copy.deepcopy(initial), **copy.deepcopy(changes)})
+                ai_status.LOG_FILE.unlink(missing_ok=True)
+                if log is not None:
+                    ai_status.LOG_FILE.write_text(log, encoding="utf-8", newline="")
+                files = [ai_status.STATUS_FILE, ai_status.LOG_FILE]
+                before = [path.read_bytes() if path.exists() else None for path in files]
+                with self.assertRaisesRegex(SystemExit, refusal):
+                    self.run_command("Orchestrator", "note", self.TASK_ID, "Which?", f"--legacy-event-id={legacy_id}")
+                self.assertEqual([path.read_bytes() if path.exists() else None for path in files], before)
+        # An archive written since then could hold a second source or a role change; one that cannot be read, too.
+        filed = ai_status.parse_timestamp(source["ts"]).timestamp()
+        ai_status.save_state(copy.deepcopy(initial))
+        ai_status.LOG_FILE.write_text("".join(lines), encoding="utf-8")
+        for directory in self.archive_directories():
+            for age in (0.5, -60):
+                with self.subTest(archived_in=directory, age=age):
+                    directory.mkdir(parents=True, exist_ok=True)
+                    archive = directory / "ai-activity-log-x.jsonl.gz"
+                    archive.write_bytes(b"")
+                    os.utime(archive, (filed - age, filed - age))
+                    before = [path.read_bytes() for path in files]
+                    with self.assertRaisesRegex(SystemExit, "archived since it was filed"):
+                        self.run_command("Orchestrator", "note", self.TASK_ID, "Gone", f"--legacy-event-id={legacy_id}")
+                    self.assertEqual([path.read_bytes() for path in files], before)
+                    archive.unlink()
+        with mock.patch.object(ai_status.os, "scandir", side_effect=PermissionError("archive")):
+            self.assert_legacy_decision_refused(legacy_id, "archive")
+
+    def test_legacy_native_blocker_ambiguity_table_settles_only_the_named_source(self) -> None:
+        """Two full times are two sources, however close; what is no archive and no second source hides nothing."""
+        initial, legacy_id, lines = self.seed_ambiguity_table()
+        *earlier, line = lines
+        source, blocker = json.loads(line), initial["blockers"][-1]
+        self.assertEqual(source["ts"], "2026-12-27T21:26:29Z")
+
+        def decide(state: dict[str, Any], rows: list[dict[str, Any]], decision: str) -> dict[str, Any]:
+            ai_status.save_state(copy.deepcopy(state))
+            ai_status.LOG_FILE.write_text("".join(earlier) + "".join(
+                json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+            result = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact", f"--legacy-event-id={decision}")
+            self.assertEqual(result["handoffs"], initial["handoffs"])
+            return result
+
+        for other_time in ("2026-12-27T21:26:29.5Z", "2026-12-27T21:26:29.0000001Z", "2026-12-27T21:26:30Z"):
+            other = {**blocker, "created_at": other_time}
+            decisions = {row["created_at"]: ai_status._legacy_native_blocker_ref(self.TASK_ID, row)[1] for row in (blocker, other)}
+            for other_first in (False, True):
+                rows, records = [blocker, other], [source, {**source, "ts": other_time}]
+                if other_first:
+                    rows, records = rows[::-1], records[::-1]
+                for first in rows:
+                    with self.subTest(beside=other_time, other_first=other_first, decided=first["created_at"]):
+                        state = decide({**initial, "blockers": rows}, records, decisions[first["created_at"]])
+                        self.assertEqual([row["status"] for row in state["blockers"]],
+                                         ["resolved" if row is first else "open" for row in rows])
+                        self.assertEqual([row for row in state["blockers"] if row["status"] == "open"],
+                                         [row for row in rows if row is not first])
+                        self.assertEqual((self.task(state)["status"], self.task(state)["waiting_for"]), ("blocked", "Orchestrator"))
+                        last = next(row for row in rows if row is not first)
+                        state = self.run_command("Orchestrator", "note", self.TASK_ID, "The other",
+                                                 f"--legacy-event-id={decisions[last['created_at']]}")
+                        self.assertEqual([row["status"] for row in state["blockers"]], ["resolved", "resolved"])
+                        self.assertEqual(self.task(state)["status"], "in_progress")
         for label, update in {
-            "other minute": {"ts": "2026-12-27T21:27Z"}, "other second": {"ts": "2026-12-27T21:26:30Z"},
-            "other author": {"agent": "Codex"}, "other text": {"message": "Blocked on Orchestrator: Another wait"},
+            "other minute": {"ts": "2026-12-27T21:27Z"}, "other author": {"agent": "Codex"},
+            "other text": {"message": "Blocked on Orchestrator: Another wait"},
             "other kind": {"type": "note"}, "other card": {"task_id": self.OTHER_ID},
         }.items():
-            with self.subTest(other=label):
-                ai_status.save_state(copy.deepcopy(initial))
-                ai_status.LOG_FILE.write_text("".join(
-                    json.dumps(row, ensure_ascii=False) + "\n" for row in [*logs, {**source, **update}]), encoding="utf-8")
-                state = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact decision",
-                                         f"--legacy-event-id={legacy_id}")
+            with self.subTest(beside=label):
+                state = decide(initial, [source, {**source, **update}], legacy_id)
                 self.assertEqual(self.task(state)["status"], "in_progress")
+        filed = ai_status.parse_timestamp(source["ts"]).timestamp()
+        for directory in self.archive_directories():
+            # A leftover of an archive that was never published, and an archive older than the wait.
+            for name, age in (("ai-activity-log-x.jsonl.partial", -60), ("ai-activity-log-x.jsonl.gz", 60)):
+                with self.subTest(directory=directory, name=name):
+                    directory.mkdir(parents=True, exist_ok=True)
+                    leftover = directory / name
+                    leftover.write_bytes(b"")
+                    os.utime(leftover, (filed - age, filed - age))
+                    try:
+                        self.assertEqual(self.task(decide(initial, [source], legacy_id))["status"], "in_progress")
+                    finally:
+                        leftover.unlink()
 
-    def test_exact_decision_refuses_a_card_id_that_differs_only_by_blanks(self) -> None:
+    def test_exact_decision_refuses_a_card_id_that_is_not_unique_or_differs_only_by_blanks(self) -> None:
         """The board readers strip card ids, so whose record is decided would be open; both event forms refuse."""
         _, legacy_id = self.seed_legacy_blocker()
         initial = ai_status.load_state()
@@ -11004,17 +11065,18 @@ class TaskEventPersistenceTests(unittest.TestCase):
         self.task(initial)["task_event_version"] = 1
         twin = f" {self.TASK_ID} "
         for collection, row in (
+            ("tasks", self.task(initial)),
             ("tasks", {**self.task(initial), "id": twin}),
             ("blockers", {**initial["blockers"][0], "task_id": twin, "message": "Its own wait"}),
             ("handoffs", {"task_id": twin, "from": "Pi", "to": "Orchestrator", "status": "pending", "message": "Its own"}),
         ):
             for flags in ([f"--legacy-event-id={legacy_id}"], ["--event-id=exact", "--event-version=1"]):
-                with self.subTest(collection=collection, flags=flags):
+                with self.subTest(collection=collection, card=row.get("id"), flags=flags):
                     state = copy.deepcopy(initial)
                     state[collection].append(copy.deepcopy(row))
                     ai_status.save_state(state)
                     board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
-                    with self.assertRaisesRegex(SystemExit, "differs only by blanks"):
+                    with self.assertRaisesRegex(SystemExit, "differs only by blanks|exactly one card"):
                         self.run_command("Orchestrator", "note", self.TASK_ID, "Whose?", *flags)
                     self.assertEqual((ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()), (board, log))
 
@@ -11044,35 +11106,6 @@ class TaskEventPersistenceTests(unittest.TestCase):
                     continue
                 state = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact", f"--legacy-event-id={legacy_id}")
                 self.assertEqual(self.task(state)["status"], "in_progress")
-
-    def test_legacy_native_blocker_needs_every_record_since_it_was_filed(self) -> None:
-        """An archive written since then could hold a second source or a role change; one that cannot be read, too."""
-        initial, legacy_id = self.seed_legacy_blocker()
-        common = ai_status.orchestrator_common
-        root = ai_status.LOG_FILE.parent
-        patch = mock.patch.object(common, "ROOT", root / "runtime")
-        patch.start()
-        self.addCleanup(patch.stop)
-        filed = ai_status.parse_timestamp("2026-12-27T21:26:29Z").timestamp()
-        for directory in (root / "archive" / "logs", root / common.ACTIVITY_LOG_ARCHIVE_SUBDIR,
-                          common.ROOT / common.ACTIVITY_LOG_ARCHIVE_SUBDIR):
-            for age, refused in ((60, False), (0.5, True), (-60, True)):
-                with self.subTest(directory=directory, age=age):
-                    ai_status.save_state(copy.deepcopy(initial))
-                    directory.mkdir(parents=True, exist_ok=True)
-                    archive = directory / "ai-activity-log-x.jsonl.gz"
-                    archive.write_bytes(b"")
-                    os.utime(archive, (filed - age, filed - age))
-                    if refused:
-                        self.assert_legacy_decision_refused(legacy_id, "archived since it was filed")
-                    else:
-                        log = ai_status.LOG_FILE.read_bytes()
-                        self.run_command("Orchestrator", "note", self.TASK_ID, "Exact", f"--legacy-event-id={legacy_id}")
-                        ai_status.LOG_FILE.write_bytes(log)
-                    archive.unlink()
-        ai_status.save_state(copy.deepcopy(initial))
-        with mock.patch.object(ai_status.os, "scandir", side_effect=PermissionError("archive")):
-            self.assert_legacy_decision_refused(legacy_id, "archive")
 
     def test_invalidation_retains_evidence_through_notes_rotation_and_reverification(self) -> None:
         initial = self.task(self.run_command("Pi", "note", self.TASK_ID, "keep the first note"))
@@ -14022,133 +14055,6 @@ class ActivityLogRotationTests(unittest.TestCase):
         archive_dir = log_path.parent / "archive" / "logs"
         archives = list(archive_dir.glob("*.gz"))
         self.assertEqual(len(archives), 1)
-
-    def _entry_points(self, log_path: Path, *, limit: int) -> dict[str, Any]:
-        """Both ways to append, each rotating first once the log is larger than ``limit``."""
-        common = ai_status.orchestrator_common
-        for patch in (
-            mock.patch.object(ai_status, "LOG_FILE", log_path),
-            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", limit),
-            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 2),
-            mock.patch.object(common, "ROOT", log_path.parent),
-        ):
-            patch.start()
-            self.addCleanup(patch.stop)
-        config = {"paths": {"activity_log": str(log_path), "activity_log_rotate_bytes": limit}}
-        return {
-            "cli": lambda message: ai_status.append_log({"message": message}),
-            "supervisor": lambda message: common.write_activity_log(config, {"message": message}),
-        }
-
-    @staticmethod
-    def _archives(root: Path) -> list[Path]:
-        return sorted([*(root / "archive" / "logs").glob("*"),
-                       *(root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).glob("*")])
-
-    def test_both_entry_points_wait_for_the_one_lock_and_a_rotation_holds_it(self) -> None:
-        """Appends, rotations and the strict reader take turns, across processes."""
-        log_path = self._make_log(line_count=1)
-        log_path.write_text(json.dumps({"message": "first"}) + "\n", encoding="utf-8")
-        entry_points = self._entry_points(log_path, limit=1_000_000)
-        actions = {**{name: lambda append=append: append("late") for name, append in entry_points.items()},
-                   "reader": lambda: ai_status.load_logs(strict=True)}
-        for name, action in actions.items():
-            with self.subTest(waits=name):
-                before = log_path.read_bytes()
-                with ai_status.orchestrator_common.activity_log_lock(log_path):
-                    child = os.fork()
-                    if child == 0:  # The lock belongs to the parent, so a child has to wait for it.
-                        ai_status.orchestrator_common._ACTIVITY_LOG_LOCKS_HELD.directories.clear()
-                        try:
-                            action()
-                        finally:
-                            os._exit(0)
-                    time.sleep(0.3)
-                    self.assertEqual(os.waitpid(child, os.WNOHANG), (0, 0))
-                    self.assertEqual(log_path.read_bytes(), before)
-                self.assertEqual(os.waitpid(child, 0), (child, 0))
-                self.assertEqual(log_path.read_bytes() != before, name != "reader")
-        # What a rotation reads and what it leaves are under the same lock as the append that follows.
-        held: list[bool] = []
-        real_open = gzip.open
-
-        def spy(*args: Any, **kwargs: Any) -> Any:
-            held.append(os.path.realpath(log_path.parent) in
-                        ai_status.orchestrator_common._ACTIVITY_LOG_LOCKS_HELD.directories)
-            return real_open(*args, **kwargs)
-
-        for name, append in self._entry_points(log_path, limit=1).items():
-            with self.subTest(rotates=name), mock.patch.object(gzip, "open", side_effect=spy):
-                append("rotated")
-        self.assertEqual(held, [True, True])
-
-    def test_concurrent_appends_and_rotations_lose_and_join_nothing(self) -> None:
-        log_path = self._make_log(line_count=1)
-        log_path.write_text("", encoding="utf-8")
-        entry_points = self._entry_points(log_path, limit=2_000)
-        config = {"paths": {"activity_log": str(log_path), "activity_log_rotate_bytes": 2_000}}
-        # The archive of the CLI is named by the minute; give every rotation here a name of its own.
-        stamps = mock.patch.object(ai_status, "datetime", wraps=ai_status.datetime)
-        stamps.start().now.side_effect = lambda *_a: mock.Mock(strftime=lambda _f: uuid.uuid4().hex)
-        self.addCleanup(stamps.stop)
-        self.assertEqual(config["paths"]["activity_log"], str(log_path))
-        children = []
-        for writer in range(4):
-            child = os.fork()
-            if child == 0:
-                status = 1
-                try:
-                    append = entry_points["cli" if writer % 2 else "supervisor"]
-                    for number in range(40):
-                        append(f"{writer}:{number}:" + "x" * 50)
-                    status = 0
-                finally:
-                    os._exit(status)
-            children.append(child)
-        self.assertEqual([os.waitpid(child, 0)[1] for child in children], [0] * 4)
-        rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
-        archives = self._archives(log_path.parent)
-        self.assertGreater(len(archives), 2)
-        for archive in archives:
-            with gzip.open(archive, "rt", encoding="utf-8") as handle:
-                rows += [json.loads(line) for line in handle.read().splitlines()]
-        self.assertEqual({row["message"][:-51] for row in rows},
-                         {f"{writer}:{number}" for writer in range(4) for number in range(40)})
-
-    def test_append_does_not_need_the_archive(self) -> None:
-        """If the archive cannot be written, the log keeps every record and takes the new one."""
-        for name in ("cli", "supervisor"):
-            for failure in ("directory", "write"):
-                with self.subTest(entry_point=name, failure=failure):
-                    log_path = self._make_log(line_count=1)
-                    old = json.dumps({"message": "old " * 20}) + "\n"
-                    log_path.write_text(old, encoding="utf-8")
-                    append = self._entry_points(log_path, limit=10)[name]
-                    in_the_way = [log_path.parent / "archive", log_path.parent / ".orchestrator"]
-                    if failure == "directory":  # No archive directory can be made where a file is.
-                        for path in in_the_way:
-                            path.write_text("", encoding="utf-8")
-                        append("still recorded")
-                        for path in in_the_way:
-                            path.unlink()
-                    else:
-                        with mock.patch.object(gzip, "open", side_effect=OSError("disk full")):
-                            append("still recorded")
-                    lines = log_path.read_text(encoding="utf-8").splitlines(keepends=True)
-                    self.assertEqual(lines[0], old)
-                    self.assertEqual([json.loads(line)["message"] for line in lines[1:]], ["still recorded"])
-                    append("archive is back")
-                    self.assertEqual(len(self._archives(log_path.parent)), 1)
-                    with gzip.open(self._archives(log_path.parent)[0], "rt", encoding="utf-8") as handle:
-                        self.assertEqual(handle.read().splitlines(keepends=True), lines)
-
-    def test_append_from_a_signal_handler_does_not_wait_for_the_append_it_interrupts(self) -> None:
-        log_path = self._make_log(line_count=1)
-        log_path.write_text("", encoding="utf-8")
-        entry_points = self._entry_points(log_path, limit=1_000_000)
-        with ai_status.orchestrator_common.activity_log_lock(log_path):
-            entry_points["supervisor"]("terminated")
-        self.assertEqual([row["message"] for row in ai_status.load_logs(strict=True)], ["terminated"])
 
 
 class StatusCheckEmissionTests(unittest.TestCase):

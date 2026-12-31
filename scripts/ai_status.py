@@ -1836,12 +1836,14 @@ def _names_other_card(task_id: str, value: Any) -> bool:
 
 
 def _refuse_ambiguous_card_id(state: dict[str, Any], task_id: str) -> None:
-    """Refuse an exact decision when blanks around a card id leave open whose record it is.
+    """Refuse an exact decision when the board leaves open whose record it is.
 
-    The board readers strip card ids, so the records of `T` and ` T ` would be
-    settled as one card's.
+    `get_task` takes the first card with an id, and the board readers strip ids,
+    so the records of two cards `T`, or of `T` and ` T `, would be settled as one's.
     """
     recorded = [task.get("id") for task in _dict_entries(state.get("tasks"))]
+    if recorded.count(task_id) != 1:
+        raise SystemExit(f"Cannot bind a decision for {task_id!r}: the board must have exactly one card with that id")
     recorded += [row.get("task_id") for key in ("blockers", "handoffs") for row in _dict_entries(state.get(key))]
     if task_id != task_id.strip() or any(
         isinstance(value, str) and value != task_id and value.strip() == task_id for value in recorded
@@ -1850,20 +1852,28 @@ def _refuse_ambiguous_card_id(state: dict[str, Any], task_id: str) -> None:
 
 
 class _UtcInterval(NamedTuple):
-    """Every instant that a recorded time can mean: from ``start`` up to, not including, ``end``."""
+    """Every instant that a recorded time can mean: from ``start`` up to, not including, ``end``.
+
+    A time written to the second at least, with its zone, also names one
+    ``instant``: its whole second and the digits after it.
+    """
 
     start: datetime
     end: datetime
-    exact: bool  # Written to the second at least, with its zone and no digits that parsing drops.
+    instant: tuple[datetime, str] | None
 
     def strictly_before(self, other: _UtcInterval) -> bool:
+        """Whether the order is proven. Writers cut the fraction off, so within one second it may not be."""
         return self.end <= other.start
 
-    def overlaps(self, other: _UtcInterval) -> bool:
-        return self.start < other.end and other.start < self.end
-
     def same_instant(self, other: _UtcInterval | None) -> bool:
-        return other is not None and self.exact and other.exact and self.start == other.start
+        return other is not None and self.instant is not None and self.instant == other.instant
+
+    def may_be_same_instant(self, other: _UtcInterval) -> bool:
+        """Two full times are compared as written; what an incomplete one leaves out could be the other."""
+        if self.instant is not None and other.instant is not None:
+            return self.instant == other.instant
+        return self.start < other.end and other.start < self.end
 
 
 # The time of day as it is written: minute, second, fraction and zone, each if it is there.
@@ -1891,8 +1901,9 @@ def _utc_interval(value: Any) -> _UtcInterval | None:
     else:
         step = timedelta(seconds=1) if second else timedelta(minutes=1) if minute else timedelta(hours=1)
     if zone is None:
-        return _UtcInterval(start - _WIDEST_ZONE, start + step + _WIDEST_ZONE, False)
-    return _UtcInterval(start, start + step, second is not None and not (fraction or "")[6:].strip("0"))
+        return _UtcInterval(start - _WIDEST_ZONE, start + step + _WIDEST_ZONE, None)
+    instant = (start.replace(microsecond=0), (fraction or "").rstrip("0")) if second else None
+    return _UtcInterval(start, start + step, instant)
 
 
 def _legacy_actor_name(value: Any) -> str:
@@ -1913,7 +1924,7 @@ def _may_share_legacy_blocker_source(task_id: str, row: dict[str, Any], blocker:
     if _names_other_card(task_id, row.get("task_id")):
         return False
     filed, other = _utc_interval(blocker["created_at"]), _utc_interval(row.get("created_at"))
-    if filed is not None and other is not None and not filed.overlaps(other):
+    if filed is not None and other is not None and not filed.may_be_same_instant(other):
         return False
     if _legacy_actor_name(row.get("owner")) not in {"", _legacy_actor_name(blocker["owner"])}:
         return False
@@ -2145,13 +2156,17 @@ def _assignment_note_is_accounted_for(
 
 
 def _activity_log_archived_at(log_path: Path) -> datetime | None:
-    """When the newest archive of the activity log was written, by either rotation; None if there is none."""
+    """When the newest archive of the activity log was written, by either rotation; None if there is none.
+
+    Only a `.gz` is one: a leftover of an archive that was never published took nothing out of the log.
+    """
     subdir = orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR
     newest: float | None = None
     for directory in {log_path.parent / "archive" / "logs", log_path.parent / subdir, orchestrator_common.ROOT / subdir}:
         try:
             with os.scandir(directory) as found:
-                times = [item.stat().st_mtime for item in found if item.name.startswith(log_path.stem)]
+                times = [item.stat().st_mtime for item in found
+                         if item.name.startswith(log_path.stem) and item.name.endswith(".gz")]
         except FileNotFoundError:
             continue
         newest = max([*times, *([] if newest is None else [newest])], default=None)
@@ -2199,7 +2214,7 @@ def _legacy_blocker_board_error(
         return blocker, roles, "blocker owner does not match current task owner"
     filed, now = _utc_interval(blocker.get("created_at")), _utc_interval(iso_now())
     message = blocker.get("message")
-    if (filed is None or not filed.exact or now is None or now.strictly_before(filed)
+    if (filed is None or filed.instant is None or now is None or now.strictly_before(filed)
             or not isinstance(message, str) or not message.strip()):
         return blocker, roles, "blocker lacks a valid creation time, to the second and with its zone, or message"
     if any(row is not blocker and _may_share_legacy_blocker_source(task_id, row, blocker) for row in rows):
@@ -2227,13 +2242,13 @@ def _verify_legacy_native_blocker_source(
     filed = _utc_interval(blocker["created_at"])
     assert filed is not None
     try:
-        with orchestrator_common.activity_log_lock(LOG_FILE):
-            logs = load_logs(strict=True)
-            with LOG_FILE.open("rb") as handle:
-                handle.seek(-1, os.SEEK_END)
-                if handle.read(1) != b"\n":  # The decision would be appended to that record and spoil both.
-                    raise ValueError("the last activity record is not terminated")
-            archived_at = _activity_log_archived_at(LOG_FILE)
+        # Nothing locks the log, so the order matters: a rotation of the CLI writes its archive before it
+        # shortens the log, and one of the Supervisor moves the whole log away, the source with it.
+        # A decision would be glued to a record without its newline and spoil both.
+        if LOG_FILE.exists() and not LOG_FILE.read_bytes().endswith(b"\n"):
+            raise ValueError("the last activity record is not terminated")
+        logs = load_logs(strict=True)
+        archived_at = _activity_log_archived_at(LOG_FILE)
     except (OSError, ValueError) as exc:
         raise refuse(exc) from exc
     # What was archived since could hold a second source or a role change, and nothing in the
@@ -2256,7 +2271,7 @@ def _verify_legacy_native_blocker_source(
             or isinstance(kind, str) and kind.strip() not in {"", "blocker"}
             or isinstance(agent, str) and agent.strip() and active_agent_name(agent) != owner
             or isinstance(message, str) and message.strip() and message != text
-            or at is not None and not at.overlaps(filed)
+            or at is not None and not filed.may_be_same_instant(at)
         )
 
     candidates = [idx for idx, entry in enumerate(logs) if may_be_source(entry)]
@@ -3463,16 +3478,23 @@ def load_state() -> dict[str, Any]:
     return state
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Refuse an object that gives one field twice; parsing would keep the last value without a word."""
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("an object has a duplicate field")
+    return record
+
+
 def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
-    try:
-        with orchestrator_common.activity_log_lock(LOG_FILE):
-            text = LOG_FILE.read_text(encoding="utf-8")
-    except FileNotFoundError as exc:
+    if not LOG_FILE.exists():
         if strict:
             raise ValueError(
                 "canonical activity log is missing; original assigning actor cannot be proven."
-            ) from exc
+            )
         return []
+    try:
+        text = LOG_FILE.read_bytes().decode("utf-8")  # `read_text` would also end a record at a bare "\r".
     except (OSError, UnicodeDecodeError) as exc:
         if strict:
             raise ValueError(f"canonical activity log is unreadable: {exc}") from exc
@@ -3480,12 +3502,12 @@ def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
     logs: list[dict[str, Any]] = []
     # Only a newline ends a record: `splitlines` also cuts at U+2028 and others that a message may hold.
     for line_no, line in enumerate(text.split("\n"), start=1):
-        line = line.strip(" \t")
+        line = line.strip(" \t\r")
         if not line:
             continue
         try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError as exc:
+            parsed = json.loads(line, object_pairs_hook=_unique_fields if strict else None)
+        except ValueError as exc:
             if strict:
                 raise ValueError(
                     f"malformed JSON in canonical activity log line {line_no}: {exc}"
@@ -4203,7 +4225,6 @@ def guard_cross_repo_delivery_gate(
 def maybe_rotate_activity_log(path: Path | None = None) -> Path | None:
     """Archive + truncate ai-activity-log.jsonl when it exceeds LOG_ROTATE_MAX_BYTES.
 
-    The caller holds ``activity_log_lock``.
     Returns the gzipped archive path on rotation, None when no rotation happened.
     The active log file is rewritten in place (same inode), so concurrent
     append-mode writers see the truncated file rather than a stale handle.
@@ -4250,10 +4271,9 @@ def maybe_rotate_activity_log(path: Path | None = None) -> Path | None:
 
 
 def append_log(entry: dict[str, Any]) -> None:
-    with orchestrator_common.activity_log_lock(LOG_FILE):
-        maybe_rotate_activity_log()
-        with LOG_FILE.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    maybe_rotate_activity_log()
+    with LOG_FILE.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def ensure_agent(name: str) -> dict[str, Any]:
