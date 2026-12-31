@@ -378,8 +378,8 @@ class NetworkScoringService:
             or getattr(sitescore_repository, "tenant_id", "")
         )
         if self._require_canonical:
-            # Lazy observation cannot let a command run with missing canonical
-            # wiring and discover that failure only after its owner commits.
+            # Lazy observation cannot defer missing canonical sources. The model
+            # runtime is a command dependency: reads stay available without it.
             self._require_canonical_dependencies()
         if initial_state is not None:
             self._candidates = _copy(initial_state.get("candidates", []))
@@ -412,6 +412,7 @@ class NetworkScoringService:
     # -- public API ----------------------------------------------------
 
     def reset(self, *, read_principal: Principal | None = None) -> dict[str, Any]:
+        self._require_command_model_runtime()
         if self._require_canonical:
             self._audit_events = []
             self._idempotency_cache = {}
@@ -490,6 +491,7 @@ class NetworkScoringService:
         execution_command: Any = None,
         principal: Principal | None = None,
     ) -> dict[str, Any]:
+        self._require_command_model_runtime()
         self._refresh_canonical_if_pending()
         if self._require_canonical and self._execution_service is not None:
             if execution_command is None or principal is None:
@@ -545,6 +547,7 @@ class NetworkScoringService:
         idempotency_key: str | None,
         correlation_id: str | None,
     ) -> dict[str, Any]:
+        self._require_command_model_runtime()
         self._refresh_canonical_if_pending()
         if self._require_canonical:
             raise NetworkScoringRuntimeUnavailable("SITESCORE_EXECUTION_BATCH_CONTEXT_REQUIRED")
@@ -596,6 +599,7 @@ class NetworkScoringService:
         actor_name: str | None,
         correlation_id: str | None,
     ) -> dict[str, Any]:
+        self._require_command_model_runtime()
         self._refresh_canonical_if_pending()
         ordered: list[str] = []
         for candidate_id in candidate_ids:
@@ -687,15 +691,19 @@ class NetworkScoringService:
             ) from exc
 
     def _require_canonical_dependencies(self) -> None:
-        missing = [
-            name
-            for name, value in (
-                ("listing_repository", self._listing_repository),
-                ("sitescore_repository", self._sitescore_repository),
-                ("model_runtime", self._model_runtime),
-            )
-            if value is None
-        ]
+        self._refuse_missing_dependencies(
+            listing_repository=self._listing_repository,
+            sitescore_repository=self._sitescore_repository,
+        )
+
+    def _require_command_model_runtime(self) -> None:
+        """Refuse a canonical command before it refreshes or changes any state."""
+        if self._require_canonical:
+            self._refuse_missing_dependencies(model_runtime=self._model_runtime)
+
+    @staticmethod
+    def _refuse_missing_dependencies(**dependencies: Any) -> None:
+        missing = [name for name, value in dependencies.items() if value is None]
         if missing:
             raise NetworkScoringRuntimeUnavailable(
                 "canonical SiteScore dependencies are unavailable: "

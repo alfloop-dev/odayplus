@@ -65,6 +65,34 @@ def _sqlite_business_rows(engine):
     }
 
 
+SCORING = "/api/v1/operator/network-scoring"
+
+
+def _assert_unverified_scoring_list(response, candidate, report):
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["source"] == "canonical"
+    assert [row["id"] for row in body["candidates"]] == [candidate]
+    assert body["candidates"][0]["currentAdmission"]["model"]["state"] == "unverified"
+    assert [(card["reportId"], card["reportVersion"], card["modelVersion"]) for card in body["scorecards"]] == [
+        (report.report_id, report.report_version, report.model_version)]
+    assert body["scorecards"][0]["revenuePath"] == {
+        key: getattr(report, key).to_dict() for key in ("m1", "m3", "m6", "m12")}
+    return body
+
+
+def _assert_board_commands_need_model(client, candidate, headers=None):
+    """Batch and compare reach the service; only it can refuse a missing model."""
+    for path in ("score", "compare"):
+        refused = client.post(f"{SCORING}/{path}", headers=headers, json={"candidateIds": [candidate]})
+        assert refused.status_code == 503, refused.text
+        assert refused.json()["detail"]["code"] == "SITESCORE_CANONICAL_DEPENDENCY_UNAVAILABLE"
+        assert "model_runtime" in refused.json()["detail"]["message"]
+    reset = client.post(f"{SCORING}/reset", headers=headers)
+    assert reset.status_code == 403, reset.text
+    assert reset.json()["detail"]["code"] == "PRODUCTION_RESET_DENIED"
+
+
 def test_flagged_sqlite_keeps_stored_history_and_health_without_fresh_execution_authority(monkeypatch, tmp_path):
     _unavailable_model_environment(monkeypatch)
     bundle = _durable_bundle(tmp_path / "composition.sqlite3")
@@ -105,6 +133,10 @@ def test_flagged_sqlite_keeps_stored_history_and_health_without_fresh_execution_
                 json={"expectedReportId": retained.report_id, "expectedReportVersion": 1, "reason": "synthetic refusal"},
             )
             assert command.status_code == 503
+            assert command.json()["detail"]["code"] == "SITESCORE_CANONICAL_DEPENDENCY_UNAVAILABLE"
+            operator_headers = {"x-operator-role": "expansion-manager"}
+            _assert_unverified_scoring_list(client.get(SCORING, headers=operator_headers), candidate, retained)
+            _assert_board_commands_need_model(client, candidate, operator_headers)
         assert _sqlite_business_rows(bundle.engine) == before
         assert reports.get_report(retained.report_id).to_dict() == retained.to_dict()
         assert [report.to_dict() for report in reports.history(retained.candidate_site_id)] == [retained.to_dict()]
@@ -276,6 +308,40 @@ def test_saved_report_history_without_model_uses_actual_sql_tenant_and_native_on
         assert missing.status_code == 404
     assert app.state.model_runtime is None
     assert app.state.production_model_capabilities["sitescore"]["available"] is False
+    assert _pg_business_rows(canonical_bundle) == before
+
+
+@pytest.mark.requires_live_env
+def test_operator_scoring_list_without_model_reads_own_tenant_and_refuses_commands(canonical_bundle, monkeypatch):
+    records = _saved_sql_read_domain(canonical_bundle)
+    for _tenant, actor, *_ in records:
+        canonical_bundle.engine.execute(
+            "INSERT INTO identity.account_roles(account_id,role,granted_by) VALUES(?,'expansion_manager','isolated-read-composition')", (actor,))
+        canonical_bundle.engine.execute("UPDATE identity.account_scopes SET modules=? WHERE account_id=?",
+                                        ('["sitescore","operator_console"]', actor))
+    app = create_app(persistence=canonical_bundle, external_provider_validation=SimpleNamespace(ok=True, errors=(), mode="live"))
+    assert app.state.model_runtime is None
+    headers = _signed_sql_headers(canonical_bundle, monkeypatch)
+    signed = [headers(tenant, actor) for tenant, actor, *_ in records]
+    before = _pg_business_rows(canonical_bundle)
+    with TestClient(app) as client:
+        for (tenant, _actor, candidate, _first, latest), authorization in zip(records, signed, strict=True):
+            body = _assert_unverified_scoring_list(client.get(SCORING, headers=authorization), candidate, latest)
+            _assert_tenant_intervals(body["scorecards"][0]["revenuePath"], tenant)
+        tenant, actor, candidate, _first, latest = records[0]
+        assert client.get(SCORING).status_code == 401
+        # The signed tenant decides the read; a foreign header cannot switch it.
+        _assert_unverified_scoring_list(
+            client.get(SCORING, headers={**signed[0], "x-tenant-id": READ_TENANTS[1]}), candidate, latest)
+        # The execution owner answers a single score itself, before the board service.
+        single = client.post(f"{SCORING}/candidates/{candidate}/score", headers={**signed[0], "Idempotency-Key": "no-model"},
+                             json={"expectedReportId": latest.report_id, "expectedReportVersion": latest.report_version,
+                                   "expectedJobVersion": 1, "reason": "synthetic refusal"})
+        assert single.status_code == 503, single.text
+        assert single.json()["detail"]["code"] == "SITESCORE_ATTEMPT_SIGNING_UNAVAILABLE"
+        _assert_board_commands_need_model(client, candidate, signed[0])
+        canonical_bundle.engine.execute("UPDATE identity.account_scopes SET modules=? WHERE account_id=?", ('["sitescore"]', actor))
+        assert client.get(SCORING, headers=signed[0]).status_code == 403
     assert _pg_business_rows(canonical_bundle) == before
 
 
