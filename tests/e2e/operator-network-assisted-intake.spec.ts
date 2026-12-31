@@ -118,14 +118,17 @@ async function getIntakeApi(id: string, scenario?: PgScenario) {
 async function submitDecision(page: import("@playwright/test").Page, scenario: PgScenario,
   expected: { stage: "READY" | "QUARANTINED"; version: number }) {
   const id = scenario.intake_id;
-  const [decided] = await Promise.all([
-    page.waitForResponse((response) => response.request().method() === "POST"
-      && new URL(response.url()).pathname === `/api/v1/operator/network-listings/intake/${id}/decide`),
+  const [request] = await Promise.all([
+    page.waitForRequest((candidate) => candidate.method() === "POST"
+      && new URL(candidate.url()).pathname === `/api/v1/operator/network-listings/intake/${id}/decide`),
     page.getByTestId("intake-decide-submit").click(),
   ]);
+  // Null when the client gave up on the request: fail here with its reason.
+  const decided = await request.response();
+  if (!decided) throw new Error(`The decide request ended without a response: ${request.failure()?.errorText}`);
   expect(decided.status(), await decided.text()).toBe(200);
-  expect(decided.request().headers()["if-match"]).toBe(`W/"${expected.version - 1}"`);
-  expect(decided.request().headers()["idempotency-key"]).toBeTruthy();
+  expect(request.headers()["if-match"]).toBe(`W/"${expected.version - 1}"`);
+  expect(request.headers()["idempotency-key"]).toBeTruthy();
   expect(await decided.json()).toMatchObject({ id, ...expected });
   await expect(page.getByTestId("intake-detail-header")).toContainText(`版本 v${expected.version}`, { timeout: 15_000 });
   await expect(page.getByTestId("intake-detail-stage")).toHaveText(expected.stage === "READY" ? "可決策" : "已隔離");
