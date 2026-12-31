@@ -1344,20 +1344,19 @@ def test_directory_incomplete_history_refuses_normal_admission_unspent(
     tmp_path: Path, staging_manifest: dict, monkeypatch: pytest.MonkeyPatch,
     environment: str, fault: str,
 ) -> None:
-    original_glob, original_stat = Path.glob, Path.stat
-    original_exists, original_read = Path.exists, Path.read_text
+    original_list, original_stat, original_read = os.listdir, Path.stat, Path.read_text
     observed: dict[Path, bytes] = {}
     pending: set[Path] = set()
 
-    def enumerate_records(directory, pattern):
-        paths = list(original_glob(directory, pattern))
-        if directory not in {tmp_path / "leases", tmp_path / "production-leases"} or pattern != "*.json":
-            return iter(paths)
-        for path in paths:
+    def enumerate_records(directory="."):
+        names = original_list(directory)
+        if Path(directory) not in {tmp_path / "leases", tmp_path / "production-leases"}:
+            return names
+        for path in (Path(directory) / name for name in names):
             if path.is_file() and json.loads(original_read(path))["state"] == STATE_CONSUMED:
                 observed[path] = path.read_bytes()
                 pending.add(path)
-        return iter(paths)
+        return names
 
     def metadata(path, *args, **kwargs):
         if path in pending and fault in {"stat-missing", "stat-denied"}:
@@ -1366,21 +1365,15 @@ def test_directory_incomplete_history_refuses_normal_admission_unspent(
             raise error("synthetic metadata unavailable")
         return original_stat(path, *args, **kwargs)
 
-    def exists(path):
-        if path in pending and fault == "get-missing":
-            pending.remove(path)
-            return False
-        return original_exists(path)
-
     def read(path, *args, **kwargs):
-        if path in pending and fault == "read-denied":
+        if path in pending and fault in {"get-missing", "read-denied"}:
             pending.remove(path)
-            raise PermissionError("synthetic record unavailable")
+            error = FileNotFoundError if fault == "get-missing" else PermissionError
+            raise error("synthetic record unavailable")
         return original_read(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "glob", enumerate_records)
+    monkeypatch.setattr(os, "listdir", enumerate_records)
     monkeypatch.setattr(Path, "stat", metadata)
-    monkeypatch.setattr(Path, "exists", exists)
     monkeypatch.setattr(Path, "read_text", read)
     code, result, lease, store = _admit(
         tmp_path, staging_manifest, environment=environment,
