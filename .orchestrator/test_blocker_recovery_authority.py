@@ -1233,6 +1233,32 @@ def test_refused_legacy_source_never_dispatches(board, case):
     assert_never_dispatches(config, path)
 
 
+@pytest.mark.parametrize("second", ["activity record", "blocker"])
+@pytest.mark.parametrize(("recorded", "proven"), [
+    ("2026-12-28T20:26:29", False), ("2026-12-26T22:26:29", False),  # With +23:00 and -23:00, the wait itself.
+    ("2026-12-28T21:26:30", True), ("2026-12-26T21:26:28", True),  # More than any offset away.
+])
+def test_a_second_row_without_a_zone_keeps_the_wait_if_an_offset_makes_it_the_source(board, second, recorded, proven):
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    if second == "blocker":
+        # An open one would hold the card by itself; beside a resolved one, a wrong decision releases it.
+        status["blockers"].append({**deepcopy(status["blockers"][-1]), "created_at": recorded, "status": "resolved"})
+        match = "another blocker row could come from the same original activity record"
+    else:
+        log_path = activity_log_path(path)
+        common.append_jsonl(log_path, {**json.loads(log_path.read_text(encoding="utf-8").splitlines()[-1]), "ts": recorded})
+        match = "original unversioned activity record"
+    save(path, status)
+    if proven:
+        assert_settles_and_dispatches_once(config, path, decision)
+        return
+    assert_refused_without_change(status, path, decision, match)
+    assert_never_dispatches(config, path)
+
+
 @pytest.mark.parametrize("message", ["  原因", "原因  ", "\nline1\n  line2\n", "a  b\tc"])
 def test_wait_is_decided_by_its_exact_text_and_dispatched_once(board, message):
     config, status, path = board

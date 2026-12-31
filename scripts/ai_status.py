@@ -1890,7 +1890,7 @@ class _UtcInterval(NamedTuple):
 # The time of day as it is written: minute, second, fraction and zone, each if it is there.
 _CLOCK_TIME_RE = re.compile(r"[T ]\d{2}(?::?(\d{2})(?::?(\d{2})(?:[.,](\d+))?)?)?(Z|[+-]\d{2}(?::?\d{2}){0,2})?$")
 _UTC_ORIGIN = datetime(1970, 1, 1, tzinfo=UTC)
-_WIDEST_ZONE = timedelta(hours=14)
+_WIDEST_ZONE = timedelta(days=1) - timedelta.resolution  # `parse_timestamp` takes every offset below a whole day.
 _FILE_CLOCK_TOLERANCE = timedelta(seconds=1)  # The clock of the file system runs behind.
 
 
@@ -2229,14 +2229,17 @@ def _legacy_blocker_role_change(
         if entry_type != "assign" and entry_type not in ROLE_TRANSFER_LOG_TYPES | {ASSIGNMENT_REPAIR_LOG_TYPE}:
             continue
         logged = _utc_interval(entry.get("ts"))
-        if idx > source_idx or logged is None or filed.strictly_before(logged):
+        # A full time beside that of the wait is ordered by the log; what an incomplete one leaves out could contradict it.
+        unordered = logged is None or logged.instant is None and not (
+            logged.strictly_before(filed) or filed.strictly_before(logged))
+        if idx > source_idx or unordered or filed.strictly_before(logged):
             if (
                 entry_type == ASSIGNMENT_REPAIR_LOG_TYPE and idx > source_idx and not wait_repaired
                 and _is_proven_waiting_for_only_repair(entry, entries[idx + 1:], filed, current["owner"])
             ):
                 wait_repaired = True
                 continue
-            if entry_type != "assign" or idx < source_idx or logged is None or logged.strictly_before(filed):
+            if entry_type != "assign" or idx < source_idx or unordered or logged.strictly_before(filed):
                 return changed
         if entry_type == "assign":
             named = re.match(
@@ -2318,7 +2321,13 @@ def _legacy_blocker_role_change(
         known = [item for item in seen if role in item[3]]
         proven = [item for item in known if item[4]]
         for records in (known, proven):
-            if records and max(records, key=lambda item: (item[0].start, not item[1], item[2]))[3][role] != name:
+            if not records:
+                continue
+            latest = max(records, key=lambda item: (item[0].start, not item[1], item[2]))
+            if latest[3][role] != name or any(
+                # An incomplete time sorts by the earliest that it can be, and it can be later than that.
+                item[3][role] != name and item[0].instant is None and not item[0].strictly_before(latest[0]) for item in records
+            ):
                 return "task roles no longer match the assignment active at the original blocker record"
         if assigned_again and not proven:
             return f"{changed}: a later assign names the same {role}, but no earlier record does"

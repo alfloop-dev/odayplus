@@ -11138,9 +11138,90 @@ class TaskEventPersistenceTests(unittest.TestCase):
         self.assertEqual([row["status"] for row in state["blockers"]], [*["open"] * (len(blockers) - 1), "resolved"])
         self.assertTrue(ai_status.LOG_FILE.read_bytes().startswith(before[1]))
 
-    def assigned_at(self, value: str) -> dict[str, Any]:
+    def test_a_time_without_a_zone_can_be_any_instant_that_the_offsets_of_the_parser_make_it(self) -> None:
+        """One range for both: what is comparable with its zone can never be another time without it."""
+        from datetime import datetime, timedelta
+
+        at = ai_status._utc_interval
+        widest = ai_status._WIDEST_ZONE
+        self.assertEqual([ai_status.parse_timestamp(f"2026-12-27T21:26:29{sign}23:59:59.999999").utcoffset() for sign in "+-"],
+                         [widest, -widest])
+        self.assertIsNone(ai_status.parse_timestamp("2026-12-27T21:26:29+24:00"))
+        offsets = [f"{sign}{offset}" for sign in "+-" for offset in (
+            "00:00", "00:00:01", "05:30", "12:00", "14:00", "14:00:01", "15:00", "23", "2300", "23:59", "23:59:59", "23:59:59.999999")]
+        for local in ("2026-12-28T20:26:29", "2027-01-01T00:00:00", "2026-12-31T23:59:59.9999999", "2028-02-29 12:00:00.5",
+                      "20261228T202629", "0001-01-01T00:00:00", "9999-12-31T23:59:59", "9999-12-31T23:59:59.999999"):
+            for offset in offsets:
+                with self.subTest(local=local, offset=offset):
+                    bare, full = at(local), at(local + offset)
+                    self.assertTrue(bare.may_be_same_instant(full) and full.may_be_same_instant(bare))
+                    self.assertFalse(bare.strictly_before(full) or full.strictly_before(bare))
+                    self.assertFalse(bare.same_instant(full) or full.same_instant(bare))
+        # Both ends, to the microsecond: a whole day away is no offset any more.
+        for wait, first, last in (
+            ("2026-12-27T21:26:29.000000Z", "2026-12-26T21:26:29.000001", "2026-12-28T21:26:28.999999"),
+            ("2027-01-01T00:00:00.000000Z", "2026-12-31T00:00:00.000001", "2027-01-01T23:59:59.999999"),
+        ):
+            for bare, step in ((first, -1), (last, 1)):
+                beyond = (datetime.fromisoformat(bare) + step * timedelta.resolution).isoformat(timespec="microseconds")
+                with self.subTest(wait=wait, bare=bare, beyond=beyond):
+                    self.assertTrue(at(wait).may_be_same_instant(at(bare)) and at(bare).may_be_same_instant(at(wait)))
+                    self.assertFalse(at(wait).may_be_same_instant(at(beyond)) or at(beyond).may_be_same_instant(at(wait)))
+                    self.assertEqual((at(beyond).strictly_before(at(wait)), at(wait).strictly_before(at(beyond))),
+                                     (step < 0, step > 0))
+
+    # Beside a wait of 2026-12-27T21:26:29Z: some offset makes each of the first that time, and none any of the second.
+    ZONELESS_TIMES_OF_THE_WAIT = (
+        "2026-12-28T20:26:29", "2026-12-26T22:26:29", "2026-12-28T11:26:30", "2026-12-27T07:26:28",
+        "2026-12-28T21:26:28", "2026-12-26T21:26:30", "2026-12-28T21:26:28.999999", "2026-12-26T21:26:29.000001",
+        "2026-12-28T20:26:29.0000001", "2026-12-28 20:26:29", "20261228T202629", "2026-12-28T21:26", "2026-12-26T21:26",
+        "2026-12-28T21", "2026-12-26T21", "2026-12-28", "2026-12-26",
+    )
+    ZONELESS_TIMES_OF_ANOTHER_DAY = (
+        "2026-12-28T21:26:30", "2026-12-26T21:26:28", "2026-12-28T21:26:30.000000", "2026-12-26T21:26:28.999999",
+        "2026-12-28T21:27", "2026-12-26T21:25", "2026-12-28T22", "2026-12-26T20", "2026-12-29", "2026-12-25",
+    )
+
+    def test_legacy_native_blocker_refuses_a_second_row_whose_missing_zone_could_make_it_the_source(self) -> None:
+        seeded = self.seed_ambiguity_table()
+        source, blocker = json.loads(seeded[2][-1]), seeded[0]["blockers"][-1]
+        for value in self.ZONELESS_TIMES_OF_THE_WAIT:
+            with self.subTest(second_source=value):
+                self.decide_beside(seeded, [blocker], [{**source, "ts": value}], "original unversioned activity record")
+            with self.subTest(second_wait=value):
+                self.decide_beside(seeded, [{**blocker, "created_at": value}, blocker], [], "same original activity record")
+
+    def test_legacy_native_blocker_refuses_an_assignment_whose_missing_zone_leaves_its_order_open(self) -> None:
+        """The same range the other way round: what it can no longer place before or after the wait proves no role."""
+        seeded = self.seed_ambiguity_table()
+        blocker, given = seeded[0]["blockers"][-1], self.assigned_at("2026-12-27T20:00:00Z")
+        for value in ("2026-12-27T07:00:00", "2026-12-26T21:26:30", "2026-12-26", "2026-12-28T20:26:29",
+                      "2026-12-28T11:26:30", "2026-12-28T21:26:30"):
+            with self.subTest(assigned=value):
+                self.decide_beside(seeded, [blocker], [given, self.assigned_at(value)], "roles changed after")
+        # Before the wait in any zone, but in some of them after the assignment of the present pair.
+        for value, refusal in (("2026-12-26T21:26:28", "no longer match"), ("2026-12-26T20:00:01", "no longer match"),
+                               ("2026-12-26T19:59:59", None), ("2026-12-27T19:59:59Z", None)):
+            for other_first in (True, False):
+                rows = [self.assigned_at(value, "Claude"), given]
+                with self.subTest(other_pair=value, other_first=other_first):
+                    self.decide_beside(seeded, [blocker], rows if other_first else rows[::-1], refusal)
+
+    def test_legacy_native_blocker_passes_over_a_second_row_that_no_zone_makes_the_source(self) -> None:
+        seeded = self.seed_ambiguity_table()
+        source, blocker = json.loads(seeded[2][-1]), seeded[0]["blockers"][-1]
+        for value in (*self.ZONELESS_TIMES_OF_ANOTHER_DAY, "2026-12-28T20:26:29+22:59", "2026-12-28T20:26:29Z"):
+            with self.subTest(second_source=value):
+                self.decide_beside(seeded, [blocker], [{**source, "ts": value}], None)
+            with self.subTest(second_wait=value):
+                self.decide_beside(seeded, [{**blocker, "created_at": value}, blocker], [], None)
+        for value in ("2026-12-26T21:26:28", "2026-12-25"):
+            with self.subTest(assigned=value):
+                self.decide_beside(seeded, [blocker], [self.assigned_at(value)], None)
+
+    def assigned_at(self, value: str, reviewer: str = "Codex") -> dict[str, Any]:
         return {"ts": value, "agent": "Orchestrator", "type": "assign", "task_id": self.TASK_ID,
-                "message": f"Assigned {self.TASK_ID} to Pi with reviewer Codex"}
+                "message": f"Assigned {self.TASK_ID} to Pi with reviewer {reviewer}"}
 
     def test_legacy_native_blocker_passes_over_unrelated_activity_at_the_ends_of_the_calendar(self) -> None:
         """What is certainly another time, card, kind, author or text says nothing about the wait."""
