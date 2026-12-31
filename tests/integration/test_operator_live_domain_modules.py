@@ -39,6 +39,7 @@ from shared.infrastructure.persistence.operator_domains import (
 from shared.infrastructure.persistence.repositories import DurableDecisionStore
 from tests.intake_registry_fixture import (
     APPROVER,
+    AT,
     MANAGER,
     OWNER,
     TENANT,
@@ -326,7 +327,7 @@ def _second_workflow_tenant(database):
             conn.execute("""INSERT INTO identity.account_roles(account_id,role,granted_by)
                 SELECT %s,role,granted_by FROM identity.account_roles WHERE account_id=%s""", (target, source))
             conn.execute("INSERT INTO identity.account_scopes(account_id) VALUES (%s)", (target,))
-        for row in (_workflow_row(), _calendar_row(), _audit_retention_row()):
+        for row in (_workflow_row(), _calendar_row(at=AT), _audit_retention_row()):
             parameters = deepcopy(row.parameters)
             if "calendar_version_id" in parameters:
                 parameters["calendar_version_id"] = parameters["calendar_version_id"].replace(TENANT, tenant)
