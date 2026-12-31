@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -39,7 +40,16 @@ from common import (
     write_activity_log,
     write_json,
 )
-from runtime_state import ACTIVE_WORKER_STATUSES, runtime_state_transaction_lock, save_runtime_state
+from runtime_state import (
+    ACTIVE_WORKER_STATUSES,
+    current_boot_id,
+    is_proven_supervisor_record_of,
+    is_supervisor_record_of,
+    loop_position,
+    runtime_state_transaction_lock,
+    save_runtime_state,
+    supervisor_process_record,
+)
 
 
 def resolve_repo_path(value: str | Path | None, default: str) -> Path:
@@ -71,9 +81,9 @@ def watchdog_settings(config: dict[str, Any]) -> dict[str, Any]:
     settings = dict(config.get("watchdog", {}) if isinstance(config.get("watchdog"), dict) else {})
     settings.setdefault("enabled", True)
     settings.setdefault("heartbeat_stale_seconds", max(900, int(float(supervisor_settings.get("stall_after_seconds", 300))) * 3))
-    # A loop stamps its heartbeat only when it starts and ends. In between it is
-    # under way while the commands it runs keep finishing, one of which may take
-    # up to its own limit.
+    # A loop stamps its heartbeat when it starts, ends and has finished a stage. In
+    # between it is under way while the commands it runs keep finishing, one of
+    # which may take up to its own limit.
     settings.setdefault("loop_stall_seconds", longest_command_seconds(config) + 60)
     settings.setdefault("max_loop_seconds", 3600)
     settings.setdefault("state_file", ".orchestrator/watchdog-state.json")
@@ -411,9 +421,27 @@ def heartbeat_age_seconds(runtime_state: dict[str, Any], now: datetime) -> float
     return max(0.0, (now - heartbeat).total_seconds())
 
 
+def unfinished_loop_age_seconds(runtime_state: dict[str, Any], now: datetime) -> float | None:
+    """How long the loop that the supervisor is in has run, or None if it is in none.
+
+    The heartbeat says how fresh its progress is, this only how long it takes. A
+    loop is over once its own number is recorded as finished. A version that does
+    not number its loops is judged by its heartbeat alone.
+    """
+    supervisor_state = runtime_state.get("supervisor", {}) if isinstance(runtime_state.get("supervisor"), dict) else {}
+    if supervisor_state.get("lifecycle") != "running" or supervisor_state.get("last_finished_loop_seq") is None:
+        return None
+    started_seq, finished_seq = loop_position(supervisor_state)
+    started = parse_utc_timestamp(str(supervisor_state.get("last_loop_started_at") or ""))
+    if started_seq == finished_seq or started is None:
+        return None
+    return max(0.0, (now - started).total_seconds())
+
+
 def evaluate_supervisor_health(runtime_state: dict[str, Any], pid: int | None, alive: bool, now: datetime, settings: dict[str, Any]) -> dict[str, Any]:
     supervisor_state = runtime_state.get("supervisor", {}) if isinstance(runtime_state.get("supervisor"), dict) else {}
     heartbeat_age = heartbeat_age_seconds(runtime_state, now)
+    loop_age = unfinished_loop_age_seconds(runtime_state, now)
     stale_after = float(settings.get("heartbeat_stale_seconds"))
     # Liveness is authoritative via the singleton flock (folded into `alive` by the
     # caller as lock_held or pid_is_alive). The pid file is only a hint: it is
@@ -429,11 +457,22 @@ def evaluate_supervisor_health(runtime_state: dict[str, Any], pid: int | None, a
     if heartbeat_age is None:
         return {"healthy": False, "reason": "missing_heartbeat", "heartbeat_age_seconds": None}
     if heartbeat_age > stale_after:
-        return {"healthy": False, "reason": "stale_heartbeat", "heartbeat_age_seconds": heartbeat_age}
+        return {
+            "healthy": False, "reason": "stale_heartbeat",
+            "heartbeat_age_seconds": heartbeat_age, "loop_age_seconds": loop_age,
+        }
+    if loop_age is not None and loop_age >= float(settings.get("max_loop_seconds")):
+        # A fresh heartbeat proves progress, but no loop may go on forever.
+        return {
+            "healthy": False, "reason": "long_loop",
+            "heartbeat_age_seconds": heartbeat_age, "loop_age_seconds": loop_age,
+        }
     lifecycle = str(supervisor_state.get("lifecycle") or "")
     if lifecycle == "degraded" and supervisor_state.get("last_loop_error") and heartbeat_age > stale_after / 2:
         return {"healthy": False, "reason": "degraded_loop_error", "heartbeat_age_seconds": heartbeat_age}
-    return {"healthy": True, "reason": "healthy", "heartbeat_age_seconds": heartbeat_age}
+    return {
+        "healthy": True, "reason": "healthy", "heartbeat_age_seconds": heartbeat_age, "loop_age_seconds": loop_age,
+    }
 
 
 def state_of_holder(runtime_state: dict[str, Any], holder: tuple[int, int] | None, now: datetime) -> dict[str, Any]:
@@ -447,11 +486,18 @@ def state_of_holder(runtime_state: dict[str, Any], holder: tuple[int, int] | Non
     if holder is None or not isinstance(recorded, dict) or not recorded.get("pid"):
         return runtime_state
     pid, started = holder
+    holder_record = supervisor_process_record(pid, started)
+    if is_proven_supervisor_record_of(recorded, holder_record):
+        return runtime_state
     running_for = time.clock_gettime(time.CLOCK_BOOTTIME) - started / os.sysconf("SC_CLK_TCK")
     started_at = (now - timedelta(seconds=max(0.0, running_for))).replace(microsecond=0)
     heartbeat = parse_utc_timestamp(str(recorded.get("last_heartbeat_at") or ""))
-    # Both times are whole seconds, each rounded on its own.
-    if recorded.get("pid") == pid and heartbeat is not None and heartbeat >= started_at - timedelta(seconds=2):
+    # Without a recorded start and boot only the times tell. Both are whole seconds, each rounded on its own.
+    if (
+        is_supervisor_record_of(recorded, holder_record)
+        and heartbeat is not None
+        and heartbeat >= started_at - timedelta(seconds=2)
+    ):
         return runtime_state
     return {**runtime_state, "supervisor": {"last_heartbeat_at": isoformat_utc(started_at)}}
 
@@ -470,26 +516,80 @@ def observe_loop_progress(
         watchdog_state["loop_progress"] = None
         return None
     seen = watchdog_state.get("loop_progress")
+    boot_id = current_boot_id()
     progressed_at = None
-    if isinstance(seen, dict) and (seen.get("pid"), seen.get("started")) == (pid, started):
+    if (
+        isinstance(seen, dict)
+        and (seen.get("pid"), seen.get("started")) == (pid, started)
+        # An older version records no boot.
+        and (seen.get("boot_id") == boot_id or None in (seen.get("boot_id"), boot_id))
+    ):
         progressed_at = parse_utc_timestamp(str(seen.get("at") or "")) if seen.get("mark") == mark else now
     watchdog_state["loop_progress"] = {
-        "pid": pid, "started": started, "mark": mark, "at": isoformat_utc(progressed_at) if progressed_at else None,
+        "pid": pid, "started": started, "boot_id": boot_id, "mark": mark,
+        "at": isoformat_utc(progressed_at) if progressed_at else None,
     }
     return max(0.0, (now - progressed_at).total_seconds()) if progressed_at else None
 
 
 def loop_is_under_way(health: dict[str, Any], idle_seconds: float | None, settings: dict[str, Any]) -> bool:
     """Whether a stale heartbeat only means that a long loop still gets on with its work."""
+    loop_age = health.get("loop_age_seconds")
     return (
         health.get("reason") == "stale_heartbeat"
         and idle_seconds is not None
         and idle_seconds < float(settings.get("loop_stall_seconds"))
-        and health["heartbeat_age_seconds"] < float(settings.get("max_loop_seconds"))
+        and (health["heartbeat_age_seconds"] if loop_age is None else loop_age) < float(settings.get("max_loop_seconds"))
     )
 
 
-def enter_watchdog_safe_mode(config: dict[str, Any], runtime_state: dict[str, Any], now: datetime, settings: dict[str, Any], reason: str, start_id: str | None = None) -> None:
+def verdict_outdated(
+    config: dict[str, Any],
+    judged: dict[str, Any],
+    holder: tuple[int, int] | None,
+    pid: int | None,
+    alive: bool,
+    now: datetime,
+    settings: dict[str, Any],
+) -> str | None:
+    """Why the unhealthy verdict on ``holder`` in the state ``judged`` does not hold now, or None.
+
+    It is on the process that held the singleton lock, and by its times on one
+    loop of it. Once that loop is finished or another has begun it says nothing
+    any more, and a newer heartbeat may refute it.
+    """
+    current_holder = lock_holder(config)
+    if current_holder != holder:
+        return "supervisor_stopped" if current_holder is None else "supervisor_changed"
+    if not alive:
+        return None
+    latest, error = load_runtime_state_file(config)
+    if error:
+        return "state_unreadable"
+    before, after = state_of_holder(judged, holder, now), state_of_holder(latest, holder, now)
+    if (
+        loop_position(after.get("supervisor") or {}) != loop_position(before.get("supervisor") or {})
+        or evaluate_supervisor_health(after, pid, True, now, settings)["healthy"]
+    ):
+        return "supervisor_got_on"
+    return None
+
+
+def enter_watchdog_safe_mode(
+    config: dict[str, Any],
+    runtime_state: dict[str, Any],
+    now: datetime,
+    settings: dict[str, Any],
+    reason: str,
+    start_id: str | None = None,
+    *,
+    outdated: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Enter safe mode, unless ``outdated`` says why the decision to do so does not hold any more: then return that.
+
+    It is asked inside the transaction that writes. The supervisor may hold the
+    lock to record that it got on, and whoever waits for it decided before that.
+    """
     safe_for = max(30, int(settings.get("safe_mode_seconds")))
     watchdog = runtime_state.setdefault("watchdog", {})
     watchdog["safe_mode_until"] = isoformat_utc(now + timedelta(seconds=safe_for))
@@ -501,7 +601,7 @@ def enter_watchdog_safe_mode(config: dict[str, Any], runtime_state: dict[str, An
     # approval broker and watchdog).  Always use its locked merge writer so a
     # restart decision cannot overwrite worker/queue updates made after the
     # watchdog loaded its snapshot.
-    save_runtime_state(config, runtime_state, enters_safe_mode=True)
+    return save_runtime_state(config, runtime_state, enters_safe_mode=True, refusal=outdated)
 
 
 def new_start_id(now: datetime) -> str:
@@ -621,6 +721,7 @@ def summarize_decision(
         "pid": pid,
         "new_pid": new_pid,
         "heartbeat_age_seconds": health.get("heartbeat_age_seconds"),
+        "loop_age_seconds": health.get("loop_age_seconds"),
         "resource": resource,
         "restart_count_window": restart_counts.get("window", 0),
         "restart_count_hour": restart_counts.get("hour", 0),
@@ -679,6 +780,7 @@ def probe_supervisor(
     new_pid: int | None = None
     log_path: Path | None = None
     stopped: dict[int, bool] = {}
+    start_id = new_start_id(now)
     attempt: dict[str, Any] | None = None
     if not pressure_reasons:
         early_close_cleared_pressure_circuit(watchdog_state, now)
@@ -716,15 +818,16 @@ def probe_supervisor(
         elif selection_lost := runtime_selection_refusal():
             decision = "suppress_restart"
             reason = f"selection_lost:{selection_lost}"
-        elif lock_holder(config) not in (holder, None):
-            # Someone else has the lock by now, and the next probe judges that one.
+        elif outdated := enter_watchdog_safe_mode(
+            config, runtime_state, now, settings, str(health["reason"]), start_id,
+            outdated=lambda: verdict_outdated(config, runtime_state, holder, pid, alive, now, settings),
+        ):
+            # Nothing was written. The next probe judges anew whoever has the lock by then.
             decision = "observe_only"
-            reason = f"supervisor_changed:{health.get('reason')}"
+            reason = f"{outdated}:{health['reason']}"
         else:
             decision = "restart_supervisor"
-            reason = str(health.get("reason") or "unhealthy")
-            start_id = new_start_id(now)
-            enter_watchdog_safe_mode(config, runtime_state, now, settings, reason, start_id)
+            reason = str(health["reason"])
             lock_free = True
             if alive:
                 # Alive but unhealthy (stale/missing heartbeat, degraded): the old

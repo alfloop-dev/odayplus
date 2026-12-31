@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Generate a product E2E receipt from two sealed, exact-source raw artifacts."""
+"""Diagnose the two raw product E2E artifacts of this checkout.
+
+This command writes a receipt without ``runner_completion`` to a new private file: it
+says what the two files hold, not that a run ended well. ``run_product_e2e.sh``
+alone observes that, and publishes the completed receipt itself.
+"""
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import sys
+import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -13,22 +22,69 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from delivery_toolchain.e2e.product_e2e_receipt import (
+    PRODUCT_ENVIRONMENT,
     RAW_PLAYWRIGHT_PATH,
     RAW_PYTEST_PATH,
     RECEIPT_PATH,
     SCHEMA_VERSION,
     bind_scenarios,
+    decode_strict_json_bytes,
     expected_aggregate_counts,
     iso_now,
-    read_json,
     seal_normalized,
     sha256_bytes,
     validate_raw_artifact,
+    validate_runner_completion,
     verify_evidence_relationship,
 )
 
 
-def generate_receipt(root: Path = ROOT) -> dict[str, Any]:
+def _write_whole(path: Path, value: dict[str, Any]) -> None:
+    """Create ``path`` with its whole content, or fail because it is already there."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    # Opened like any new file, so that the result has the permissions of one.
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4()}.tmp")
+    try:
+        with temporary.open("xb") as handle:
+            handle.write(encoded)
+        # A link, unlike a rename, never replaces what another process put there.
+        os.link(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def run_pytest_stage(run_id: str, output_path: Path) -> int:
+    """Run the Python stage into a private file and seal it with this run's id.
+
+    Only output this very call produced gets the id. An earlier file at
+    ``output_path`` is never read, so its result cannot be relabelled as this one.
+    """
+    from delivery_toolchain.e2e.run_python_e2e_tests import run_python_tests
+
+    with tempfile.TemporaryDirectory(prefix="odp-pytest-stage-") as scratch:
+        private = Path(scratch) / Path(RAW_PYTEST_PATH).name
+        exit_code = run_python_tests(output_path=private)
+        artifact = decode_strict_json_bytes(private.read_bytes())
+        if not isinstance(artifact, dict):
+            raise ValueError(f"{private} must contain a JSON object")
+    artifact["run_id"] = run_id
+    artifact["environment"] = PRODUCT_ENVIRONMENT
+    _write_whole(output_path, seal_normalized(artifact, "normalized_artifact_sha256"))
+    return exit_code
+
+
+def generate_receipt(
+    root: Path = ROOT,
+    *,
+    runner_completion: dict[str, Any] | None = None,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Build the receipt of the two raw artifacts in ``root``.
+
+    Only the last step of ``run_product_e2e.sh`` supplies ``runner_completion``; the
+    command line below cannot. That runner also publishes the file itself.
+    """
     paths = {
         "playwright": root / RAW_PLAYWRIGHT_PATH,
         "pytest": root / RAW_PYTEST_PATH,
@@ -41,7 +97,9 @@ def generate_receipt(root: Path = ROOT) -> dict[str, Any]:
             raise FileNotFoundError(f"raw {runner} artifact missing: {path}")
         raw_bytes = path.read_bytes()
         artifact_hashes[runner] = sha256_bytes(raw_bytes)
-        artifact = read_json(path)
+        artifact = decode_strict_json_bytes(raw_bytes)
+        if not isinstance(artifact, dict):
+            raise ValueError(f"{path} must contain a JSON object")
         artifacts[runner] = artifact
         validation_errors.extend(validate_raw_artifact(artifact, runner))
 
@@ -64,12 +122,19 @@ def generate_receipt(root: Path = ROOT) -> dict[str, Any]:
     scenario_results, binding_errors = bind_scenarios(artifacts, artifact_hashes)
     validation_errors.extend(binding_errors)
     runner_counts = {runner: artifact.get("counts") for runner, artifact in artifacts.items()}
+    generated_at = iso_now()
+    completion = {} if runner_completion is None else {"runner_completion": runner_completion}
+    if completion:
+        validation_errors.extend(
+            validate_runner_completion({"generated_at": generated_at, **completion}, artifacts)
+        )
     receipt: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "receipt_id": "ODP-PRODUCT-E2E-RECEIPT-002",
         "task_id": "ODP-PLAN-ACCEPTANCE-REAL-EXEC-001",
-        "run_id": f"product-e2e-{iso_now()}",
-        "generated_at": iso_now(),
+        "run_id": f"product-e2e-{generated_at}",
+        "generated_at": generated_at,
+        **completion,
         "tested_source": tested_source,
         "evidence_proof_at_generation": evidence_proof,
         "artifacts": [
@@ -100,19 +165,44 @@ def generate_receipt(root: Path = ROOT) -> dict[str, Any]:
         "status": "passed" if not validation_errors else "failed",
     }
     seal_normalized(receipt, "normalized_receipt_sha256")
-    output_path = root / RECEIPT_PATH
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        json.dumps(receipt, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    output_path = output_path or root / RECEIPT_PATH
+    # Publishing is the last step: a closed output must fail before it, not after.
     print(
-        f"Receipt written to {output_path} "
-        f"(status={receipt['status']}, errors={len(validation_errors)})"
+        f"Writing receipt to {output_path} "
+        f"(status={receipt['status']}, errors={len(validation_errors)})",
+        flush=True,
     )
+    _write_whole(output_path, receipt)
     return receipt
 
 
+def _is_public_receipt(output: Path) -> bool:
+    """Whether ``output``, however it is spelled, is one of the three files a runner publishes."""
+    return output.resolve() in {
+        (ROOT / public).resolve() for public in (RAW_PLAYWRIGHT_PATH, RAW_PYTEST_PATH, RECEIPT_PATH)
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True, help="private file to create")
+    parser.add_argument(
+        "--pytest-stage", action="store_true", help="run the Python stage for --run-id and stop"
+    )
+    parser.add_argument("--run-id", help="with --pytest-stage: ODP_E2E_RUN_ID of the runner calling this")
+    args = parser.parse_args(argv)
+    if args.pytest_stage != bool(args.run_id):
+        parser.error("--pytest-stage and --run-id belong together")
+    if _is_public_receipt(args.output):
+        parser.error("--output is a public receipt file: only run_product_e2e.sh publishes those")
+    if os.path.lexists(args.output):
+        parser.error("--output already exists: this command only creates a new file")
+    if args.pytest_stage:
+        return run_pytest_stage(args.run_id, args.output)
+    receipt = generate_receipt(output_path=args.output)
+    print("Diagnosis only: without runner_completion this is no evidence of a finished run")
+    return int(receipt["exit_code"])
+
+
 if __name__ == "__main__":
-    generated = generate_receipt()
-    raise SystemExit(int(generated["exit_code"]))
+    raise SystemExit(main())

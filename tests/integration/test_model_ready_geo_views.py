@@ -7398,7 +7398,7 @@ def _seed_heatzone_edge_cases(connection, *, start_day: date, num_days: int) -> 
     origin = start_day + timedelta(days=91)
     cutoff = _at(origin, 0)
     cells = {name: f"89263064e{index:02x}ffff" for index, name in enumerate(
-        ("bounds", "zero", "moved", "unopened", "late", "unproven", "nowhere")
+        ("bounds", "zero", "moved", "unopened", "late", "unproven", "nowhere", "settled", "unsettled")
     )}
     daily_runs = {
         start_day + timedelta(days=offset): _id(
@@ -7492,6 +7492,52 @@ def _seed_heatzone_edge_cases(connection, *, start_day: date, num_days: int) -> 
             "geocode_confidence = NULL WHERE store_id = %s",
             (nowhere,),
         )
+        # Store lineage written by an order run that never succeeded proves the
+        # store's sales only once that run is settled.
+        for name in ("settled", "unsettled"):
+            open_store(f"{name}-peer", name, early)
+            seller = open_store(name, name, None)
+            sell(seller, name, cutoff - timedelta(days=8), 31.0)
+            connection.execute(
+                "UPDATE data_plane.canonical_lineage SET run_id = %s, source_kind = 'orders' "
+                "WHERE canonical_table = 'core.stores' AND canonical_id = %s",
+                (_id(f"run:hz-{name}"), seller),
+            )
+    for name, day in (("settled", start_day + timedelta(days=3)), ("unsettled", date(2099, 3, 1))):
+        _insert_run(
+            connection, name=f"hz-{name}", source_kind="orders", partition_key=day.isoformat(),
+            status="RUNNING", started_at=_at(day - timedelta(days=3), 0), finished_at=None,
+            reconciled=False, partition_complete=False,
+        )
+    connection.execute(
+        """
+        INSERT INTO model_ready.order_run_settlement_approvals (
+            run_id, completion_run_id, run_status, run_processed_count, run_finished_at,
+            completion_finished_at, reread_snapshot_ids, reason, evidence_ref,
+            approved_by, approved_at, recorded_by
+        )
+        SELECT chunk.run_id, reread.run_id, chunk.status, chunk.processed_count, NULL,
+               reread.finished_at,
+               owned.ids || ARRAY(
+                   SELECT gen_random_uuid()
+                   FROM generate_series(1, reread.processed_count - cardinality(owned.ids))
+               ),
+               'SIMULATED', 'SIMULATED', 'approver', now() - interval '1 minute', 'operator'
+        FROM data_plane.ingestion_runs AS chunk
+        CROSS JOIN data_plane.ingestion_runs AS reread
+        CROSS JOIN LATERAL (
+            SELECT array_agg(source_snapshot_id) AS ids
+            FROM data_plane.canonical_lineage WHERE run_id = chunk.run_id
+        ) AS owned
+        WHERE chunk.run_id = %s AND reread.run_id = %s
+        """,
+        (_id("run:hz-settled"), daily_runs[start_day + timedelta(days=3)]),
+    )
+    # The reread replaced what the stopped run had projected before it began.
+    connection.execute(
+        "UPDATE data_plane.canonical_lineage SET projected_at = %s WHERE run_id = %s",
+        (_at(start_day, 0), _id("run:hz-settled")),
+    )
     connection.execute("ANALYZE")
     return {"origin": origin, "cells": cells}
 
@@ -7598,6 +7644,12 @@ def test_heatzone_training_view_matches_legacy_oracle_and_shares_every_scan(
             nowhere = at_origin("nowhere")
             assert nowhere["exclusion_reason"] == "GEO_IDENTITY_MISSING"
             assert nowhere["confidence"] is None
+            for tenant in ("0", "1"):
+                assert at_origin("settled", tenant)["is_training_eligible"] is True
+                assert (
+                    at_origin("unsettled", tenant)["exclusion_reason"]
+                    == "PRIOR_FEATURE_LINEAGE_NOT_POINT_IN_TIME"
+                )
 
             runs: dict[str, dict[str, Any]] = {}
             for version in ("legacy", "shipped"):
@@ -7667,6 +7719,45 @@ def _assert_heatzone_sets_are_shared(explained: dict[str, Any]) -> None:
     ]
     assert len(full_joins) == 2
     assert set(full_joins) <= {"Hash Join", "Merge Join"}
+
+
+def test_order_day_proofs_scan_rereads_only_for_runs_a_reread_covers(intake_blank_db) -> None:
+    """Pairs of runs whose bounds do not match must not scan the reread chain.
+
+    Every geographic and forecast inventory reads these proofs, HeatZone three
+    times, so a scan per pair of runs grew with the cube of the run count.
+    """
+    first_day, num_days, num_legacy = date(2025, 1, 1), 80, 30
+    with intake_blank_db.connect() as connection:
+        _pin_pg16_benchmark_settings(connection)
+        _install_minimal_authoritative_schema(connection)
+        client = _PsycopgInstallationClient(connection)
+        ModelReadyViewInstaller(client).install()
+        for offset in range(num_days):
+            day = first_day + timedelta(days=offset)
+            # Runs without recorded bounds, each settled by the later daily read.
+            if offset < num_legacy:
+                _insert_run(
+                    connection, name=f"legacy:{day}", source_kind="orders",
+                    partition_key=day.isoformat(), legacy_window=True,
+                    finished_at=_at(day + timedelta(days=1), 0),
+                )
+            _insert_run(
+                connection, name=f"daily:{day}", source_kind="orders",
+                partition_key=day.isoformat(), finished_at=_at(day + timedelta(days=1), 2),
+            )
+        connection.execute("ANALYZE")
+        explained = client.query_one(
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM model_ready.geographic_order_utc_days"
+        )["QUERY PLAN"][0]
+        assert explained["Plan"]["Actual Rows"] == num_days
+        settled = connection.execute(
+            "SELECT count(DISTINCT run_id) FROM model_ready.order_run_settlements"
+        ).fetchone()[0]
+        assert settled == num_days + num_legacy
+        # The day proofs read the settlements twice.
+        scans = _summarize_explain_plan(explained)["cte_scans"]["reread"]["total_scans"]
+        assert 2 * num_legacy <= scans <= 2 * 2 * (num_days + num_legacy)
 
 
 HEATZONE_DST_CASES = (
@@ -7936,7 +8027,7 @@ def test_geo_view_inventory_timeout_fails_closed_without_zeroing_counts(
                 "stats_sql_error",
             ]
             assert run["phase_events"][1]["sqlstate"] == "57014"
-            assert run["timeout_settings"] == ["25"]
+            assert run["timeout_settings"] == ["25", "0", "25"]
 
         # A stricter caller limit wins over the 180000 ms ceiling and still refuses.
         connection.execute("SET statement_timeout = '40ms'")
@@ -7946,4 +8037,4 @@ def test_geo_view_inventory_timeout_fails_closed_without_zeroing_counts(
         assert "no counts are known" in str(run["error"])
         assert run["phase_events"][-1]["phase"] == "stats_sql_error"
         assert run["phase_events"][-1]["sqlstate"] == "57014"
-        assert run["timeout_settings"] == ["40"]
+        assert run["timeout_settings"] == ["40", "40", "40"]
