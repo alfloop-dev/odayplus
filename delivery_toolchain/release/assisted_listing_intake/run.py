@@ -12,8 +12,10 @@ evidence per phase plus a summary report:
     canary      tenant/source write canary ladder (units 3+ BLOCKED until
                 their exact entry gates — §12 approvals + live evidence —
                 pass; passed only via recorded live results)
-    uat         role-based operator UAT (Playwright report ingestion)
-    cutover     governed cutover gate — BLOCKED while any §12 row is
+    uat         role-based operator UAT (sealed Playwright artifact)
+    cutover     governed cutover gate — always BLOCKED until independent
+                evidence of the staging environment can be supplied; also
+                BLOCKED while any §12 row is
                 pending, live runtime evidence is unrecorded, or production
                 canary units 3-7 lack current passing evidence; AUTHORIZED
                 only during a fresh --phase all run after every approval and
@@ -27,7 +29,8 @@ infra/assisted-listing-intake/live_runtime_evidence.yaml (human-recorded
 via task PR — there is no CLI override).
 
 Usage:
-    python3 delivery_toolchain/release/assisted_listing_intake/run.py --phase all \
+    uv run --frozen --python 3.12 python \
+        delivery_toolchain/release/assisted_listing_intake/run.py --phase all \
         --output-dir docs/evidence/completion/ODP-INTAKE-RELEASE-001
 """
 
@@ -35,8 +38,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -44,8 +49,12 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
+from delivery_toolchain.e2e.product_e2e_receipt import (  # noqa: E402
+    decode_strict_json_bytes,
+    packet_files,
+    read_regular_file,
+)
 from modules.listing.application.intake_release_governance import (  # noqa: E402
-    ReleaseConfigError,
     check_live_runtime_evidence,
     check_release_authority,
     load_release_config,
@@ -68,31 +77,65 @@ def _now() -> str:
 
 
 def _write(output_dir: Path, name: str, payload: dict[str, Any]) -> None:
+    """Replace one report atomically using a per-call temp file."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / f"{name}.json").write_text(
-        json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
-    )
+    encoded = (
+        json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n"
+    ).encode("utf-8")
+    # Opened like any new file, so that the report has the permissions of one.
+    temporary = output_dir / f".{name}.json.{uuid.uuid4()}.tmp"
+    try:
+        with temporary.open("xb") as handle:
+            handle.write(encoded)
+        os.replace(temporary, output_dir / f"{name}.json")
+    except BaseException:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _refused(phase: str, reason: str) -> dict[str, Any]:
+    """What a phase leaves behind until it has a verdict of its own."""
+    result = {"phase": phase, "passed": False, "invalid_receipt": True, "error": reason}
+    if phase in ("cutover", "release-drill-report"):
+        result.update(cutover_blocked=True, cutover_authorized=False, blocked_reasons=[reason])
+    return result
+
+
+def _refuse_all(output_dir: Path, names: tuple[str, ...], reason: str) -> list[str]:
+    """Replace every earlier verdict, the ones that can authorize first.
+
+    Each file is tried even if another one failed. What is returned still holds
+    whatever an earlier run left there and is not a verdict of this run.
+    """
+    stale: list[str] = []
+    for name in reversed(names):
+        try:
+            _write(output_dir, name, _refused(name, reason))
+        except OSError as exc:
+            stale.append(f"{name}.json ({type(exc).__name__})")
+    return stale
+
+
+def _is_same_file(output: Path, source: Path) -> bool:
+    try:
+        return os.path.samefile(output, source)
+    except OSError:  # one of them does not exist or cannot be reached
+        return os.path.realpath(output) == os.path.realpath(source)
 
 
 def _load_existing(output_dir: Path, name: str) -> dict[str, Any] | None:
-    path = output_dir / f"{name}.json"
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            return {
-                "passed": False,
-                "invalid_receipt": True,
-                "error": f"malformed existing {name}.json: {exc}",
-            }
-        if not isinstance(data, dict):
-            return {
-                "passed": False,
-                "invalid_receipt": True,
-                "error": f"malformed existing {name}.json: expected JSON object",
-            }
-        return data
-    return None
+    try:
+        data = decode_strict_json_bytes(read_regular_file(output_dir / f"{name}.json"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError) as exc:
+        return _refused(name, f"malformed existing {name}.json: {exc}")
+    if not isinstance(data, dict):
+        return _refused(name, f"malformed existing {name}.json: expected JSON object")
+    return data
 
 
 def run_readiness(config, output_dir: Path) -> dict[str, Any]:
@@ -128,7 +171,9 @@ def run_cutover_gate(
 ) -> dict[str, Any]:
     from delivery_toolchain.release.assisted_listing_intake.drills import (
         _extract_not_executed_targets,
+        independent_environment_errors,
         validate_shadow_drill_result,
+        validate_uat_drill_result,
     )
     from delivery_toolchain.release.assisted_listing_intake.gates import (
         check_feature_flags,
@@ -137,16 +182,35 @@ def run_cutover_gate(
     authority = check_release_authority(config)
     flags = check_feature_flags(config)
     live = check_live_runtime_evidence(config)
+    fresh_phases = fresh_phase_names or set()
 
     shadow_result = phase_results.get("shadow")
     shadow_valid, shadow_errors = validate_shadow_drill_result(shadow_result, config)
+    uat_result = phase_results.get("uat")
+    if "uat" in fresh_phases:
+        # run_uat checked this receipt when it built it in this process.
+        uat_valid = uat_result["passed"] is True
+        uat_errors = list(uat_result["validation_errors"])
+    else:
+        uat_valid, uat_errors = validate_uat_drill_result(uat_result)
+    # The first thing decided: no runner here can show which environment it tested.
+    environment_missing = independent_environment_errors()
+
     drill_gates = {
-        name: (shadow_valid if name == "shadow" else bool(result.get("passed")))
+        name: (
+            shadow_valid
+            if name == "shadow"
+            else uat_valid
+            if name == "uat"
+            else bool(result.get("passed"))
+        )
         for name, result in phase_results.items()
         if name not in ("cutover",)
     }
     if "shadow" not in drill_gates:
         drill_gates["shadow"] = shadow_valid
+    if "uat" not in drill_gates:
+        drill_gates["uat"] = uat_valid
     failed_drills = [name for name, ok in drill_gates.items() if not ok]
     required_fresh_phases = {
         "readiness",
@@ -157,10 +221,15 @@ def run_cutover_gate(
         "canary",
         "uat",
     }
-    fresh_phases = fresh_phase_names or set()
     missing_fresh_phases = sorted(required_fresh_phases - fresh_phases)
     canary = phase_results.get("canary") or {}
-    canary_drill_complete = canary.get("production_ladder_complete") is True
+    # Without evidence of the environment no production unit can have been cleared,
+    # and a cached canary.json is only what an earlier run said about itself.
+    canary_drill_complete = (
+        not environment_missing
+        and "canary" in fresh_phases
+        and canary.get("production_ladder_complete") is True
+    )
     live_register_complete = live["production_canary_complete"] is True
     production_ladder_complete = canary_drill_complete and live_register_complete
     canary_evidence_current = (
@@ -170,8 +239,9 @@ def run_cutover_gate(
     # Runbook §4: cutover unblocks only when every §12 row is approved AND
     # live staging runtime evidence is recorded in the governed register AND
     # the current evidence proves every production canary unit through unit 7.
-    # Each blocker below is a real unmet gate — none is unconditional.
-    blocked_reasons = []
+    # These are the formal release conditions. Everything that is merely wrong
+    # with this run is added to blocked_reasons after them.
+    blocked_reasons = list(environment_missing)
     if authority["pending_owners"]:
         blocked_reasons.append(f"§12 approvals pending: {authority['pending_owners']}")
     if not live["recorded"]:
@@ -180,17 +250,19 @@ def run_cutover_gate(
             "infra/assisted-listing-intake/live_runtime_evidence.yaml "
             f"(missing targets: {live['missing_targets']})"
         )
-    if live["recorded"] and not live_register_complete:
+    if not live_register_complete:
         blocked_reasons.append(
             "production canary register incomplete: current governed evidence does "
             "not prove an intact error budget and recorded passing results for "
             f"units 3-7 (missing={live['missing_canary_units']}, "
             f"failed={live['failed_canary_units']})"
         )
-    if live["recorded"] and live_register_complete and not canary_drill_complete:
+    if not canary_drill_complete:
         blocked_reasons.append(
-            "production canary drill incomplete: rerun --phase canary through unit 7"
+            "production canary drill incomplete: this run's canary phase accepted no "
+            "complete ladder through unit 7"
         )
+    missing_formal_conditions = list(blocked_reasons)
     if live["recorded"] and live_register_complete and not canary_evidence_current:
         blocked_reasons.append(
             "production canary evidence is stale: rerun --phase canary against "
@@ -204,7 +276,8 @@ def run_cutover_gate(
     # Flags may only be enabled (via dual approval) once every §12 row is
     # approved and live evidence exists; earlier than that is drift.
     release_prerequisites_incomplete = (
-        bool(authority["pending_owners"])
+        bool(environment_missing)
+        or bool(authority["pending_owners"])
         or not live["recorded"]
         or not production_ladder_complete
         or not canary_evidence_current
@@ -217,6 +290,8 @@ def run_cutover_gate(
         blocked_reasons.append(f"production flags enabled prematurely: {premature_flags}")
     if not shadow_valid:
         blocked_reasons.append(f"shadow evidence invalid or incomplete: {shadow_errors}")
+    if not uat_valid:
+        blocked_reasons.append(f"uat evidence invalid or incomplete: {uat_errors}")
     if failed_drills:
         blocked_reasons.append(f"failed drill phases: {failed_drills}")
 
@@ -225,10 +300,9 @@ def run_cutover_gate(
     cutover_blocked = bool(blocked_reasons)
     cutover_authorized = not cutover_blocked
 
-    # Two valid passing states: (a) BLOCKED fail-closed with flags off and
-    # every drill green while gates are pending; (b) AUTHORIZED when every
-    # §12 row is approved, live runtime evidence is recorded, and every
-    # drill is green. Drift (a premature flag, an "approved" row without
+    # The passing state is BLOCKED fail-closed with flags off and every drill
+    # green. AUTHORIZED also needs evidence of the environment itself, which
+    # nothing here can supply. Drift (a premature flag, an "approved" row without
     # evidence, a failed drill) fails the phase in either state.
     result = {
         "phase": "cutover",
@@ -236,9 +310,11 @@ def run_cutover_gate(
         "cutover_blocked": cutover_blocked,
         "cutover_authorized": cutover_authorized,
         "blocked_reasons": blocked_reasons,
+        "missing_formal_conditions": missing_formal_conditions,
         "drill_gates": drill_gates,
         "failed_drills": failed_drills,
         "shadow_validation_errors": shadow_errors,
+        "uat_validation_errors": uat_errors,
         "not_executed_targets": shadow_not_executed,
         "fresh_phase_evidence": {
             "required": sorted(required_fresh_phases),
@@ -294,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
         "--uat-report",
         type=Path,
         default=None,
-        help="Playwright JSON report for the UAT phase",
+        help="Sealed Playwright artifact from record_playwright_results.py for the UAT phase",
     )
     parser.add_argument(
         "--infra-dir",
@@ -304,14 +380,37 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    try:
-        config = load_release_config(args.infra_dir)
-    except ReleaseConfigError as exc:
-        print(f"RELEASE CONFIG DRIFT (fail closed): {exc}", file=sys.stderr)
-        return 2
-
     output_dir = args.output_dir
     phases = PHASE_ORDER if args.phase == "all" else (args.phase,)
+    verdicts = (*phases, "release-drill-report") if args.phase == "all" else phases
+    # An output that is one of the files --uat-report stands for would destroy the
+    # evidence and then be read in its place.
+    evidence = packet_files(args.uat_report).values() if args.uat_report is not None else ()
+    kept = [name for name in verdicts if any(_is_same_file(output_dir / f"{name}.json", path) for path in evidence)]
+    overlap = (
+        f"{[f'{name}.json' for name in kept]} in {output_dir} is evidence given with --uat-report "
+        "and was left as it is: pass another --output-dir"
+    )
+    # Replace every other verdict this run is about to give, so that whatever stops it,
+    # no earlier green one is left behind.
+    stale = _refuse_all(
+        output_dir,
+        tuple(name for name in verdicts if name not in kept),
+        overlap if kept else "this run stopped before it reached a verdict",
+    )
+    if kept or stale:
+        problems = [overlap] * bool(kept) + [f"{output_dir} still holds earlier files {stale}"] * bool(stale)
+        reason = f"this run gave no verdict: {'; '.join(problems)}"
+        print(f"OUTPUT NOT WRITABLE (fail closed): {reason}", file=sys.stderr)
+        print(json.dumps(_refused("release-drill-report", reason), indent=2, sort_keys=True))
+        return 2
+
+    try:
+        config = load_release_config(args.infra_dir)
+    except (OSError, ValueError) as exc:  # drift, or a file that cannot be read or decoded
+        print(f"RELEASE CONFIG DRIFT (fail closed): {exc}", file=sys.stderr)
+        _refuse_all(output_dir, verdicts, f"release config drift: {exc}")
+        return 2
 
     scratch_ctx = None
     if args.work_dir is None:
@@ -456,6 +555,11 @@ def main(argv: list[str] | None = None) -> int:
     if "shadow" in results:
         summary["shadow_environment"] = results["shadow"].get("environment")
         summary["shadow_unmeasured_metrics"] = results["shadow"].get("unmeasured_metrics", [])
+    if "uat" in results:
+        summary["uat_spec"] = results["uat"].get("spec")
+        summary["uat_validation_errors"] = results["uat"].get("validation_errors", [])
+    if "cutover" in results:
+        summary["missing_formal_conditions"] = results["cutover"]["missing_formal_conditions"]
     if args.phase == "all":
         _write(output_dir, "release-drill-report", summary)
     print(json.dumps(summary, indent=2, sort_keys=True))

@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import math
 import os
 import re
+import stat
 import subprocess
 import urllib.parse
 from dataclasses import dataclass
@@ -41,6 +44,7 @@ PLAYWRIGHT_ATTEMPT_STATUSES = frozenset(
     {"passed", "failed", "timedOut", "skipped", "interrupted"}
 )
 UTC_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+_ABSOLUTE_PATH_RE = re.compile(r"^(?:/|[A-Za-z]:/)")
 _ANSI_ESCAPE_RE = re.compile(
     r"[\x1b\x9b][\[\]()#?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?\x07)|(?:(?:\d{0,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-ntqry=><~]))"
 )
@@ -51,12 +55,22 @@ _STACK_FRAME_RE = re.compile(
 )
 NATIVE_VERIFICATION_REQUIRED_PROFILE = "URL_MANUAL"
 NATIVE_VERIFICATION_REQUIRED_WEB_MODE = "production"
+# The producer accepts a match only when the confirmed URL case is a new listing.
+NATIVE_VERIFICATION_REQUIRED_OUTCOME = "NEW"
 # Fields the native producer always hands over for each row of a passing run.
 NATIVE_VERIFICATION_REQUIRED_ROW_KEYS = {
     "new_url_manual_admissions": ("intake_id", "job_id"),
     "pure_manual_admissions": ("intake_id", "job_id"),
     "new_url_parser_admissions": ("intake_id", "job_id", "parser_run_id"),
     "new_url_matches": ("intake_id", "match_case_id", "outcome"),
+}
+# A passing URL_MANUAL run finishes start, identity, source policy and assisted
+# entry once for each of its two Intakes, then one parser run and one match.
+NATIVE_VERIFICATION_ROW_COUNTS = {
+    "new_url_manual_admissions": 4,
+    "pure_manual_admissions": 4,
+    "new_url_parser_admissions": 1,
+    "new_url_matches": 1,
 }
 NATIVE_VERIFICATION_ROW_KEYS = frozenset(
     {"intake_id", "job_id", "parser_run_id", "match_case_id", "outcome"}
@@ -66,6 +80,7 @@ NATIVE_VERIFICATION_SUCCESS_KEYS = frozenset(
     {
         "run_id",
         "source",
+        "environment",
         "native_exit_code",
         "browser_returncode",
         "profile",
@@ -86,6 +101,16 @@ NATIVE_VERIFICATION_FAILURE_KEYS = frozenset(
         "failure",
     }
 )
+# The one group whose rows own each identity. Another group may only refer to it.
+NATIVE_VERIFICATION_IDENTITY_OWNERS = {
+    "parser_run_id": "new_url_parser_admissions",
+    "match_case_id": "new_url_matches",
+}
+# Stages run_product_e2e.sh must finish before its supervisor writes the receipt.
+PRODUCT_RUNNER_STAGES = ("native", "native_handoff", "playwright", "recorder", "pytest")
+# The only runner starts its own disposable stack. This says what it did; a packet
+# that claims anything else was not made by it and is refused.
+PRODUCT_ENVIRONMENT = "isolated_stack"
 
 
 @dataclass(frozen=True)
@@ -388,6 +413,25 @@ def decode_strict_json_bytes(raw: bytes) -> Any:
     )
 
 
+def read_regular_file(path: Path) -> bytes:
+    """Read a regular file, or a link to one. Anything else is refused unopened.
+
+    Opening a FIFO waits for a writer that may never come, and a device may never end.
+    """
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise OSError(errno.EINVAL, "not a regular file", str(path))
+    return path.read_bytes()
+
+
+def packet_files(report: Path) -> dict[str, Path]:
+    """The three files of one product run, which lie in the directory of its report."""
+    return {
+        "playwright": report,
+        "pytest": report.parent / Path(RAW_PYTEST_PATH).name,
+        "receipt": report.parent / Path(RECEIPT_PATH).name,
+    }
+
+
 def read_json(path: Path) -> dict[str, Any]:
     """Read a JSON object from disk using the shared strict decoder."""
     value = decode_strict_json_bytes(path.read_bytes())
@@ -488,6 +532,102 @@ def normalize_repo_path(value: str) -> str:
     if normalized.endswith(".spec.ts") and "/" not in normalized:
         return f"tests/e2e/{normalized}"
     return normalized
+
+
+def normalize_reporter_path(value: str, root_dir: Any) -> str:
+    """Resolve a reporter path once, against the report's own ``config.rootDir``.
+
+    The checkout may itself live below a directory called ``tests/e2e``, so the
+    first marker in an absolute path is not always the repository's.
+    """
+    root = root_dir.replace("\\", "/").strip() if isinstance(root_dir, str) else ""
+    path = value.replace("\\", "/").strip()
+    if root.endswith("/tests/e2e") and path.startswith(f"{root}/"):
+        return f"tests/e2e/{path[len(root) + 1 :]}"
+    return normalize_repo_path(value)
+
+
+def _clean_reporter_path(value: Any) -> str:
+    return value.replace("\\", "/").strip() if isinstance(value, str) else ""
+
+
+def inspect_playwright_sources(
+    payload: dict[str, Any], project: str
+) -> tuple[str, list[str], list[tuple[dict[str, Any], str | None, bool]]]:
+    """Prove which canonical spec file each row of a report or listing belongs to.
+
+    ``parse_playwright_payload`` also accepts abbreviated and moved paths, so its ids
+    alone do not say which checkout the files are from. Returns the reporter root,
+    every contradiction, and per spec row the id the parser gives it (``None`` when
+    it cannot be named) and whether its path, or that of a suite around it, is wrong.
+    """
+    config = payload.get("config")
+    if not isinstance(config, dict):
+        config, errors, root_dir = {}, ["Playwright payload is missing the reporter config"], ""
+    else:
+        errors, root_dir = [], _clean_reporter_path(config.get("rootDir"))
+        if not _ABSOLUTE_PATH_RE.match(root_dir) or not root_dir.endswith("/tests/e2e"):
+            errors.append(f"config.rootDir is not a checkout's tests/e2e: {config.get('rootDir')!r}")
+            root_dir = ""
+        checkout = root_dir.removesuffix("/tests/e2e")
+        if _clean_reporter_path(config.get("configFile")) != f"{checkout}/playwright.config.ts":
+            errors.append("config.configFile is not the checkout's playwright.config.ts")
+        projects = config.get("projects")
+        if (
+            not isinstance(projects, list)
+            or len(projects) != 1
+            or not isinstance(projects[0], dict)
+            or projects[0].get("id") != project
+            or projects[0].get("name") != project
+            or _clean_reporter_path(projects[0].get("testDir")) != root_dir
+        ):
+            errors.append(f"config.projects must be exactly {project!r} with testDir = rootDir")
+    rows: list[tuple[dict[str, Any], str | None, bool]] = []
+
+    def resolve(node: dict[str, Any], inherited: str, label: str) -> tuple[str, bool]:
+        """Resolve one reporter path once: absolute under rootDir, else relative to it."""
+        raw = node.get("file")
+        if raw is None:
+            if not inherited:
+                errors.append(f"{label} names no file and no suite around it does")
+            return inherited, not inherited
+        relative = raw if isinstance(raw, str) else ""
+        if _ABSOLUTE_PATH_RE.match(relative):
+            under_root = bool(root_dir) and relative.startswith(f"{root_dir}/")
+            relative = relative[len(root_dir) + 1 :] if under_root else ""
+        resolved = f"tests/e2e/{relative}"
+        if resolved not in CANONICAL_SPEC_INVENTORY:
+            errors.append(f"{label} file {raw!r} is not a canonical spec under the reporter root")
+            return resolved, True
+        if inherited and resolved != inherited:
+            errors.append(f"{label} file {raw!r} contradicts its parent suite {inherited!r}")
+            return resolved, True
+        return resolved, False
+
+    def walk(suite: Any, inherited: str, inherited_raw: Any, parent_conflict: bool) -> None:
+        if not isinstance(suite, dict):
+            return
+        suite_file, suite_bad = resolve(suite, inherited, "suite")
+        suite_raw = suite.get("file") or inherited_raw
+        suite_conflict = parent_conflict or suite_bad
+        for spec in suite.get("specs") if isinstance(suite.get("specs"), list) else []:
+            if not isinstance(spec, dict):
+                continue
+            _, spec_bad = resolve(spec, suite_file, "spec")
+            title = spec.get("title")
+            test_id = None
+            with contextlib.suppress(AttributeError, ValueError):
+                test_id = normalize_test_id(
+                    normalize_reporter_path(spec.get("file") or suite_raw, root_dir),
+                    title if isinstance(title, str) else "",
+                )
+            rows.append((spec, test_id, suite_conflict or spec_bad))
+        for child in suite.get("suites") if isinstance(suite.get("suites"), list) else []:
+            walk(child, suite_file, suite_raw, suite_conflict)
+
+    for suite in payload.get("suites") if isinstance(payload.get("suites"), list) else []:
+        walk(suite, "", None, False)
+    return root_dir, errors, rows
 
 
 def normalize_test_id(file_name: str, title: str) -> str:
@@ -1175,13 +1315,20 @@ def validate_native_verification(
             errors.append(f"native_verification failed: {msg}")
         return errors
 
-    if set(native) != NATIVE_VERIFICATION_SUCCESS_KEYS:
+    # Records sealed before the runner wrote ``environment`` stay readable. A finished
+    # run needs it: ``validate_runner_completion`` compares it for UAT and CI.
+    if set(native) | {"environment"} != NATIVE_VERIFICATION_SUCCESS_KEYS:
         errors.append("native_verification result has missing or unexpected fields")
     run_id = native.get("run_id")
     if not _is_non_empty_str(run_id):
         errors.append("native_verification run_id must be a non-empty string")
     elif expected_run_id is not None and run_id != expected_run_id:
         errors.append("native_verification run_id does not match ODP_E2E_RUN_ID")
+    if native.get("environment", PRODUCT_ENVIRONMENT) != PRODUCT_ENVIRONMENT:
+        errors.append(
+            f"native_verification environment is {native['environment']!r}, "
+            f"expected {PRODUCT_ENVIRONMENT!r}"
+        )
     native_exit = native.get("native_exit_code")
     if not _is_strict_int(native_exit) or native_exit != 0:
         errors.append(f"native_verification native_exit_code is {native_exit!r}, expected 0")
@@ -1203,11 +1350,19 @@ def validate_native_verification(
     if not isinstance(worker_errors, list) or worker_errors != []:
         errors.append("native_verification worker_errors must be empty for a passing run")
     confirmed_intake_id = native.get("confirmed_intake_id")
+    # (field, value) -> (first owning row label, owning row intake_id).
+    first_rows: dict[tuple[str, str], tuple[str, str | None]] = {}
+    references: list[tuple[str, str, str, str | None]] = []
     for key, required in NATIVE_VERIFICATION_REQUIRED_ROW_KEYS.items():
         rows = native.get(key)
         if not isinstance(rows, list) or not rows:
             errors.append(f"native_verification {key} must be a non-empty list")
             continue
+        if len(rows) != NATIVE_VERIFICATION_ROW_COUNTS[key]:
+            errors.append(
+                f"native_verification {key} holds {len(rows)} rows, "
+                f"a complete run has {NATIVE_VERIFICATION_ROW_COUNTS[key]}"
+            )
         intake_ids: set[str] = set()
         for index, row in enumerate(rows):
             if (
@@ -1224,6 +1379,28 @@ def validate_native_verification(
                 errors.append(
                     f"native_verification {key}[{index}] is missing {', '.join(missing)}"
                 )
+            if row.get("outcome", NATIVE_VERIFICATION_REQUIRED_OUTCOME) != (
+                NATIVE_VERIFICATION_REQUIRED_OUTCOME
+            ):
+                errors.append(
+                    f"native_verification {key}[{index}] outcome is {row['outcome']!r}, "
+                    f"expected {NATIVE_VERIFICATION_REQUIRED_OUTCOME!r}"
+                )
+            # Every admission queues its own job, every parser row is its own run and
+            # every match row its own case, so no two rows can share one.
+            for field in ("job_id", *NATIVE_VERIFICATION_IDENTITY_OWNERS):
+                if field not in row:
+                    continue
+                if NATIVE_VERIFICATION_IDENTITY_OWNERS.get(field, key) != key:
+                    references.append((f"{key}[{index}]", field, row[field], row.get("intake_id")))
+                    continue
+                first_row, _ = first_rows.setdefault(
+                    (field, row[field]), (f"{key}[{index}]", row.get("intake_id"))
+                )
+                if first_row != f"{key}[{index}]":
+                    errors.append(
+                        f"native_verification {key}[{index}] {field} is already used by {first_row}"
+                    )
             if "intake_id" not in row:
                 continue
             intake_ids.add(row["intake_id"])
@@ -1239,6 +1416,16 @@ def validate_native_verification(
                 )
         if key == "pure_manual_admissions" and len(intake_ids) > 1:
             errors.append(f"native_verification {key} rows belong to more than one intake_id")
+    for label, field, value, intake_id in references:
+        owner = first_rows.get((field, value))
+        if owner is None:
+            errors.append(
+                f"native_verification {label} {field} is not in {NATIVE_VERIFICATION_IDENTITY_OWNERS[field]}"
+            )
+        elif intake_id is not None and owner[1] is not None and owner[1] != intake_id:
+            errors.append(
+                f"native_verification {label} {field} belongs to another intake_id ({owner[0]})"
+            )
     return errors
 
 
@@ -1279,6 +1466,8 @@ def parse_playwright_payload(
     )
     errors.extend(config_errors)
 
+    config = payload.get("config")
+    root_dir = config.get("rootDir") if isinstance(config, dict) else None
     suites = payload.get("suites")
     if not isinstance(suites, list):
         errors.append("Playwright payload suites must be a list")
@@ -1318,7 +1507,7 @@ def parse_playwright_payload(
                     f"Playwright spec file must be a string, got {type(raw_spec_file).__name__}"
                 )
                 file_name = ""
-            normalized_file = normalize_repo_path(file_name)
+            normalized_file = normalize_reporter_path(file_name, root_dir)
             raw_title = spec.get("title")
             if isinstance(raw_title, str):
                 title = raw_title
@@ -1413,6 +1602,49 @@ def parse_playwright_payload(
     if counts["total_tests"] == 0:
         errors.append("Playwright payload has zero tests")
     return results, counts, errors
+
+
+def list_product_playwright_cases(root: Path) -> frozenset[str]:
+    """Ids of every case the product run selects, asked of Playwright in ``root``.
+
+    This is the listing the acceptance inventory counts; here each case keeps its
+    own id, so one case cannot stand in for another. Raises ``ValueError`` when the
+    checkout cannot give the complete selection.
+    """
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("PLAYWRIGHT_JSON_OUTPUT")
+    }
+    env["ODP_OPERATOR_PRODUCT_GATE"] = "1"
+    command = [
+        "npx", "--no-install", "playwright", "test", *CANONICAL_SPEC_INVENTORY,
+        "--list", "--project=chromium", "--reporter=json",
+    ]
+    try:
+        proc = subprocess.run(
+            command, cwd=root, env=env, check=True, capture_output=True, timeout=120
+        )
+        listing = decode_strict_json_bytes(proc.stdout)
+        results, counts, errors = parse_playwright_payload(listing, expected_project="chromium")
+    except (OSError, subprocess.SubprocessError, RecursionError) as exc:
+        raise ValueError(f"Playwright --list failed ({type(exc).__name__})") from exc
+    # A listing starts no test, which the parser accepts; whatever else it finds wrong
+    # means that these are not reliably the selected cases, however many there are.
+    if isinstance(listing, dict):
+        root_dir, source_errors, _ = inspect_playwright_sources(listing, "chromium")
+        errors.extend(source_errors)
+        if root_dir != f"{root.resolve().as_posix()}/tests/e2e":
+            errors.append(f"config.rootDir {root_dir!r} is not in the listed checkout")
+    if errors:
+        raise ValueError(f"Playwright --list is contradictory ({len(errors)} errors): {errors[0]}")
+    if (counts["total_specs"], counts["total_tests"]) != (
+        EXPECTED_CANONICAL_SPEC_COUNT,
+        EXPECTED_PLAYWRIGHT_TEST_COUNT,
+    ):
+        raise ValueError(
+            f"Playwright --list gave {counts['total_tests']} tests in {counts['total_specs']} files, "
+            f"expected {EXPECTED_PLAYWRIGHT_TEST_COUNT} in {EXPECTED_CANONICAL_SPEC_COUNT}"
+        )
+    return frozenset(result["test_id"] for result in results)
 
 
 def _empty_counts() -> dict[str, int]:
@@ -2170,21 +2402,216 @@ def validate_aggregate_receipt(receipt: dict[str, Any], *, require_success: bool
     return errors
 
 
+def reconcile_receipt(
+    receipt: dict[str, Any],
+    artifacts: dict[str, dict[str, Any]],
+    artifact_hashes: dict[str, str],
+) -> list[str]:
+    """Compare an aggregate receipt with the two raw artifacts it was built from."""
+    errors: list[str] = []
+    sources = [artifact.get("source") for artifact in artifacts.values()]
+    if sources[0] != sources[1]:
+        errors.append("raw runner artifacts do not share the exact tested source/tree")
+    if receipt.get("tested_source") != sources[0]:
+        errors.append("receipt tested_source does not match both raw runner artifacts")
+    receipt_artifacts = receipt.get("artifacts")
+    if not isinstance(receipt_artifacts, list):
+        errors.append("receipt artifacts must be a list")
+    else:
+        expected_runners = set(artifacts)
+        artifact_runners = [
+            item.get("runner")
+            for item in receipt_artifacts
+            if isinstance(item, dict) and isinstance(item.get("runner"), str)
+        ]
+        if len(artifact_runners) != len(receipt_artifacts):
+            errors.append("receipt artifact reconciliation entries must be objects")
+        if (
+            len(artifact_runners) != len(expected_runners)
+            or len(artifact_runners) != len(set(artifact_runners))
+            or set(artifact_runners) != expected_runners
+        ):
+            errors.append(
+                "receipt artifact reconciliations must contain each runner exactly once"
+            )
+        receipt_index = {
+            item["runner"]: item
+            for item in receipt_artifacts
+            if isinstance(item, dict)
+            and isinstance(item.get("runner"), str)
+            and item.get("runner") in expected_runners
+        }
+        for runner, artifact in artifacts.items():
+            entry = receipt_index.get(runner)
+            if not isinstance(entry, dict):
+                errors.append(f"receipt missing {runner} artifact reconciliation")
+                continue
+            expected_path = RAW_PLAYWRIGHT_PATH if runner == "playwright" else RAW_PYTEST_PATH
+            if entry.get("path") != expected_path:
+                errors.append(f"receipt {runner} artifact path mismatch")
+            if entry.get("sha256") != artifact_hashes[runner]:
+                errors.append(f"receipt {runner} artifact hash mismatch")
+            if entry.get("normalized_artifact_sha256") != artifact.get(
+                "normalized_artifact_sha256"
+            ):
+                errors.append(f"receipt {runner} normalized artifact hash mismatch")
+            raw_run = artifact.get("run")
+            run = raw_run if isinstance(raw_run, dict) else {}
+            for field in (
+                "command",
+                "version",
+                "started_at",
+                "ended_at",
+                "exit_code",
+                "environment",
+            ):
+                if not _json_exactly_equal(entry.get(field), run.get(field)):
+                    errors.append(f"receipt {runner} metadata mismatch for {field}")
+
+    expected_results, binding_errors = bind_scenarios(artifacts, artifact_hashes)
+    errors.extend(binding_errors)
+    actual_results = receipt.get("scenario_results")
+    if not _json_exactly_equal(actual_results, expected_results):
+        errors.append("receipt scenario bindings do not exactly match raw results")
+    ids = (
+        [
+            item.get("scenario_id")
+            for item in actual_results
+            if isinstance(item, dict) and isinstance(item.get("scenario_id"), str)
+        ]
+        if isinstance(actual_results, list)
+        else []
+    )
+    if len(ids) != len(E2E_SCENARIOS) or len(ids) != len(set(ids)):
+        errors.append("receipt has missing or duplicate scenario results")
+
+    raw_playwright_counts = artifacts["playwright"].get("counts")
+    playwright_counts = (
+        raw_playwright_counts if isinstance(raw_playwright_counts, dict) else {}
+    )
+    if (
+        playwright_counts.get("total_specs") != EXPECTED_CANONICAL_SPEC_COUNT
+        or playwright_counts.get("total_tests") != EXPECTED_PLAYWRIGHT_TEST_COUNT
+        or playwright_counts.get("passed") != EXPECTED_PLAYWRIGHT_TEST_COUNT
+    ):
+        errors.append(
+            "Playwright receipt counts do not prove "
+            f"{EXPECTED_CANONICAL_SPEC_COUNT} specs / "
+            f"{EXPECTED_PLAYWRIGHT_TEST_COUNT} passes"
+        )
+    raw_pytest_counts = artifacts["pytest"].get("counts")
+    pytest_counts = raw_pytest_counts if isinstance(raw_pytest_counts, dict) else {}
+    expected_pytest_count = len(PYTEST_NODE_IDS)
+    if (
+        pytest_counts.get("total_tests") != expected_pytest_count
+        or pytest_counts.get("passed") != expected_pytest_count
+    ):
+        errors.append(
+            f"Pytest receipt counts do not prove {expected_pytest_count} passes"
+        )
+    if not _json_exactly_equal(receipt.get("runner_counts"), {
+        runner: artifact.get("counts") for runner, artifact in artifacts.items()
+    }):
+        errors.append("receipt runner_counts do not match raw artifacts")
+    if not _json_exactly_equal(receipt.get("aggregate_counts"), expected_aggregate_counts(artifacts)):
+        errors.append("receipt aggregate_counts do not match raw artifacts")
+    return errors
+
+
+def validate_runner_completion(
+    receipt: dict[str, Any], artifacts: dict[str, dict[str, Any]]
+) -> list[str]:
+    """Prove one ``run_product_e2e.sh`` execution produced this packet and ended well.
+
+    The process that ran the stages cannot say how it ended. Its supervisor can: it
+    waits for that process, removes the stack, and only then writes the receipt, so
+    ``generated_at`` is when the whole packet was finished.
+    """
+    label = "receipt runner_completion"
+    completion = receipt.get("runner_completion")
+    if not isinstance(completion, dict) or set(completion) != {
+        "run_id",
+        "started_at",
+        "environment",
+        "stage_exit_codes",
+        "runner_exit_code",
+        "cleanup_exit_code",
+    }:
+        return [f"{label} is missing or malformed: the product runner did not finish"]
+    errors: list[str] = []
+    native = artifacts["playwright"].get("native_verification")
+    run_id = completion["run_id"]
+    for owner, observed in (
+        ("native_verification", native.get("run_id") if isinstance(native, dict) else None),
+        ("pytest artifact", artifacts["pytest"].get("run_id")),
+    ):
+        if not _is_non_empty_str(run_id) or run_id != observed:
+            errors.append(f"{label} run_id {run_id!r} is not the {owner} run_id {observed!r}")
+    for owner, observed in (
+        (label, completion["environment"]),
+        ("native_verification", native.get("environment") if isinstance(native, dict) else None),
+        ("pytest artifact", artifacts["pytest"].get("environment")),
+    ):
+        if observed != PRODUCT_ENVIRONMENT:
+            errors.append(f"{owner} environment is {observed!r}, expected {PRODUCT_ENVIRONMENT!r}")
+    for field in ("runner_exit_code", "cleanup_exit_code"):
+        if not _is_strict_int(completion[field]) or completion[field] != 0:
+            errors.append(f"{label} {field} is {completion[field]!r}, expected 0")
+    codes = completion["stage_exit_codes"]
+    if not isinstance(codes, dict) or set(codes) != set(PRODUCT_RUNNER_STAGES):
+        errors.append(f"{label} must hold exactly the stages {', '.join(PRODUCT_RUNNER_STAGES)}")
+    else:
+        errors.extend(
+            f"{label} stage {stage} exited {codes[stage]!r}"
+            for stage in PRODUCT_RUNNER_STAGES
+            if not _is_strict_int(codes[stage]) or codes[stage] != 0
+        )
+    moments: list[tuple[str, Any]] = [("runner start", completion["started_at"])]
+    for runner in ("playwright", "pytest"):
+        run = artifacts[runner].get("run")
+        run = run if isinstance(run, dict) else {}
+        moments += [(f"{runner} {field}", run.get(field)) for field in ("started_at", "ended_at")]
+    moments.append(("receipt generated_at", receipt.get("generated_at")))
+    previous: tuple[str, datetime] | None = None
+    now = datetime.now(UTC)
+    for name, value in moments:
+        moment = _strict_utc_timestamp(value)
+        if moment is None:
+            errors.append(f"{label} {name} must be a strict UTC timestamp, got {value!r}")
+            continue
+        if moment > now:
+            errors.append(f"{label} {name} is in the future: {value!r}")
+        if previous is not None and moment < previous[1]:
+            errors.append(f"{label} {name} precedes {previous[0]}: artifacts of different runs")
+        previous = (name, moment)
+    return errors
+
+
 def validate_receipt_packet(
     root: Path,
     *,
     allow_worktree_evidence: bool = False,
+    require_completion: bool = False,
+    packet_dir: Path | None = None,
 ) -> list[str]:
+    """Check the packet of ``root`` and the working tree it lies in, or a copy of it.
+
+    A copy in ``packet_dir`` is judged by itself: by its three files, the generation
+    proof among them, and the immutable commits that proof names. What the checkout
+    holds by then, for example the files of the next run, says nothing about it.
+    """
     errors: list[str] = []
-    paths = {
-        "playwright": root / RAW_PLAYWRIGHT_PATH,
-        "pytest": root / RAW_PYTEST_PATH,
-    }
+
+    def located(relative: str) -> Path:
+        return root / relative if packet_dir is None else packet_dir / Path(relative).name
+
+    paths = {"playwright": RAW_PLAYWRIGHT_PATH, "pytest": RAW_PYTEST_PATH}
     artifacts: dict[str, dict[str, Any]] = {}
     artifact_hashes: dict[str, str] = {}
-    for runner, path in paths.items():
+    for runner, relative in paths.items():
+        path = located(relative)
         if not path.is_file():
-            errors.append(f"missing raw {runner} artifact: {path.relative_to(root)}")
+            errors.append(f"missing raw {runner} artifact: {relative}")
             continue
         try:
             raw_bytes = path.read_bytes()
@@ -2195,7 +2622,7 @@ def validate_receipt_packet(
                 artifacts[runner] = artifact
         except (OSError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             errors.append(f"raw {runner} artifact is malformed: {exc}")
-    receipt_path = root / RECEIPT_PATH
+    receipt_path = located(RECEIPT_PATH)
     if not receipt_path.is_file():
         errors.append(f"missing execution receipt: {RECEIPT_PATH}")
         return errors
@@ -2208,124 +2635,22 @@ def validate_receipt_packet(
     errors.extend(validate_aggregate_receipt(receipt))
 
     if len(artifacts) == 2:
-        sources = [artifact.get("source") for artifact in artifacts.values()]
-        if sources[0] != sources[1]:
-            errors.append("raw runner artifacts do not share the exact tested source/tree")
         source = receipt.get("tested_source")
-        if source != sources[0]:
-            errors.append("receipt tested_source does not match both raw runner artifacts")
         if isinstance(source, dict):
-            _proof, proof_errors = verify_evidence_relationship(
-                root, source, allow_worktree_evidence=allow_worktree_evidence
-            )
-            errors.extend(proof_errors)
+            if packet_dir is None:
+                _proof, proof_errors = verify_evidence_relationship(
+                    root, source, allow_worktree_evidence=allow_worktree_evidence
+                )
+                errors.extend(proof_errors)
             errors.extend(
                 validate_evidence_proof_at_generation(
                     root, source, receipt.get("evidence_proof_at_generation")
                 )
             )
-
-        receipt_artifacts = receipt.get("artifacts")
-        if not isinstance(receipt_artifacts, list):
-            errors.append("receipt artifacts must be a list")
-        else:
-            expected_runners = set(paths)
-            artifact_runners = [
-                item.get("runner")
-                for item in receipt_artifacts
-                if isinstance(item, dict) and isinstance(item.get("runner"), str)
-            ]
-            if len(artifact_runners) != len(receipt_artifacts):
-                errors.append("receipt artifact reconciliation entries must be objects")
-            if (
-                len(artifact_runners) != len(expected_runners)
-                or len(artifact_runners) != len(set(artifact_runners))
-                or set(artifact_runners) != expected_runners
-            ):
-                errors.append(
-                    "receipt artifact reconciliations must contain each runner exactly once"
-                )
-            receipt_index = {
-                item["runner"]: item
-                for item in receipt_artifacts
-                if isinstance(item, dict)
-                and isinstance(item.get("runner"), str)
-                and item.get("runner") in expected_runners
-            }
-            for runner, artifact in artifacts.items():
-                entry = receipt_index.get(runner)
-                if not isinstance(entry, dict):
-                    errors.append(f"receipt missing {runner} artifact reconciliation")
-                    continue
-                expected_path = RAW_PLAYWRIGHT_PATH if runner == "playwright" else RAW_PYTEST_PATH
-                if entry.get("path") != expected_path:
-                    errors.append(f"receipt {runner} artifact path mismatch")
-                if entry.get("sha256") != artifact_hashes[runner]:
-                    errors.append(f"receipt {runner} artifact hash mismatch")
-                if entry.get("normalized_artifact_sha256") != artifact.get(
-                    "normalized_artifact_sha256"
-                ):
-                    errors.append(f"receipt {runner} normalized artifact hash mismatch")
-                raw_run = artifact.get("run")
-                run = raw_run if isinstance(raw_run, dict) else {}
-                for field in (
-                    "command",
-                    "version",
-                    "started_at",
-                    "ended_at",
-                    "exit_code",
-                    "environment",
-                ):
-                    if not _json_exactly_equal(entry.get(field), run.get(field)):
-                        errors.append(f"receipt {runner} metadata mismatch for {field}")
-
-        expected_results, binding_errors = bind_scenarios(artifacts, artifact_hashes)
-        errors.extend(binding_errors)
-        actual_results = receipt.get("scenario_results")
-        if not _json_exactly_equal(actual_results, expected_results):
-            errors.append("receipt scenario bindings do not exactly match raw results")
-        ids = (
-            [
-                item.get("scenario_id")
-                for item in actual_results
-                if isinstance(item, dict) and isinstance(item.get("scenario_id"), str)
-            ]
-            if isinstance(actual_results, list)
-            else []
-        )
-        if len(ids) != len(E2E_SCENARIOS) or len(ids) != len(set(ids)):
-            errors.append("receipt has missing or duplicate scenario results")
-
-        raw_playwright_counts = artifacts["playwright"].get("counts")
-        playwright_counts = (
-            raw_playwright_counts if isinstance(raw_playwright_counts, dict) else {}
-        )
-        if (
-            playwright_counts.get("total_specs") != EXPECTED_CANONICAL_SPEC_COUNT
-            or playwright_counts.get("total_tests") != EXPECTED_PLAYWRIGHT_TEST_COUNT
-            or playwright_counts.get("passed") != EXPECTED_PLAYWRIGHT_TEST_COUNT
-        ):
-            errors.append(
-                "Playwright receipt counts do not prove "
-                f"{EXPECTED_CANONICAL_SPEC_COUNT} specs / "
-                f"{EXPECTED_PLAYWRIGHT_TEST_COUNT} passes"
-            )
-        raw_pytest_counts = artifacts["pytest"].get("counts")
-        pytest_counts = raw_pytest_counts if isinstance(raw_pytest_counts, dict) else {}
-        expected_pytest_count = len(PYTEST_NODE_IDS)
-        if (
-            pytest_counts.get("total_tests") != expected_pytest_count
-            or pytest_counts.get("passed") != expected_pytest_count
-        ):
-            errors.append(
-                f"Pytest receipt counts do not prove {expected_pytest_count} passes"
-            )
-        if not _json_exactly_equal(receipt.get("runner_counts"), {
-            runner: artifact.get("counts") for runner, artifact in artifacts.items()
-        }):
-            errors.append("receipt runner_counts do not match raw artifacts")
-        if not _json_exactly_equal(receipt.get("aggregate_counts"), expected_aggregate_counts(artifacts)):
-            errors.append("receipt aggregate_counts do not match raw artifacts")
+        errors.extend(reconcile_receipt(receipt, artifacts, artifact_hashes))
+        # Historical receipts have none. The packet of a run that just succeeded must.
+        if require_completion or "runner_completion" in receipt:
+            errors.extend(validate_runner_completion(receipt, artifacts))
     return errors
 
 
