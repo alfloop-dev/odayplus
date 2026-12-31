@@ -1845,3 +1845,571 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 self.assertFalse(published.published)
                 self.assertIsNone(published.visible_at)
                 self.assertNotIn(runtime_state.PUBLISH_HEARTBEAT_CLOCK_KEY, owner_state)
+
+    def test_v18_checkpoint_h401_then_stage_error_and_degraded_write_failure_warns_once(self):
+        # H0 -> t=401 checkpoint succeeds (H401) -> t=410 stage raises RuntimeError ->
+        # degraded write fails with OSError -> t=590 recovery loop.
+        # Loop 1 must propagate RuntimeError (not OSError), emit exactly one 401.0s warning,
+        # and leave disk at H401. Loop 2 at t=590 sees 189.0s lag, 0 warnings, and recovers.
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [0.0]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_monotonic():
+            return 1000.0 + clock[0]
+
+        self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        real_write_json = runtime_state.write_json
+        logged_lines = []
+        degraded_write_attempted = [False]
+
+        def advance_to_401(*_args, **_kwargs):
+            clock[0] = 401.0
+            return False
+
+        def fail_at_410(*_args, **_kwargs):
+            # Confirm checkpoint H401 is already on disk before raising.
+            snap = json.loads(self.state_path.read_text())["supervisor"]
+            self.assertEqual(snap["last_heartbeat_at"], "2026-01-01T00:06:41Z")
+            clock[0] = 410.0
+            raise RuntimeError("stage boom at 410")
+
+        def fail_degraded_write(path, payload):
+            if Path(path) == self.state_path and payload.get("supervisor", {}).get("lifecycle") == "degraded":
+                degraded_write_attempted[0] = True
+                raise OSError("degraded disk full")
+            return real_write_json(path, payload)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(runtime_state, "write_json", side_effect=fail_degraded_write))
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=logged_lines,
+                stage_side_effects={
+                    "sync_coordination_files": advance_to_401,
+                    "poll_workers": fail_at_410,
+                },
+            )
+            with self.assertRaisesRegex(RuntimeError, "stage boom at 410"):
+                sv.run_once(self.config, watch=False, once=True)
+
+        self.assertTrue(degraded_write_attempted[0])
+        warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+        self.assertEqual(len(warnings), 1, logged_lines)
+        self.assertIn("401.0s > 240.0s", warnings[0])
+        disk_sup = json.loads(self.state_path.read_text())["supervisor"]
+        self.assertEqual(disk_sup["last_heartbeat_at"], "2026-01-01T00:06:41Z")
+        self.assertEqual(disk_sup["lifecycle"], "running")
+
+        # Recovery loop at t=590 sees 189.0s lag, emits no warning, restores running & success timestamp.
+        clock[0] = 590.0
+        recovery_logged = []
+        with ExitStack() as stack:
+            self._run_once_context(
+                stack,
+                fake_utc_now=fake_utc_now,
+                fake_monotonic=fake_monotonic,
+                logged_lines=recovery_logged,
+            )
+            sv.run_once(self.config, watch=False, once=True)
+        self.assertTrue(any("lag=189.0s" in line for line in recovery_logged), recovery_logged)
+        self.assertFalse(
+            any("WARNING heartbeat lag exceeded threshold" in line for line in recovery_logged),
+            recovery_logged,
+        )
+        recovered_sup = json.loads(self.state_path.read_text())["supervisor"]
+        self.assertEqual(recovered_sup["lifecycle"], "running")
+        self.assertEqual(recovered_sup["last_successful_loop_at"], "2026-01-01T00:09:50Z")
+
+    def test_v18_success_end_published_then_post_end_error_preserves_published_receipt(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        cases = (
+            ("approval_read_242_degraded_ok", "safe_load_approval_state", 242.0, False, None, None),
+            ("dashboard_refresh_242_degraded_ok", "refresh_dashboard_runtime_artifacts", 242.0, False, None, None),
+            ("approval_read_242_degraded_fail", "safe_load_approval_state", 242.0, True, None, None),
+            ("approval_read_500_degraded_ok", "safe_load_approval_state", 500.0, False, "261.0s > 240.0s", None),
+            ("approval_read_500_degraded_fail", "safe_load_approval_state", 500.0, True, None, "361.0s > 240.0s"),
+        )
+
+        def run_case(failing_hook, fail_at, fail_degraded, expect_warn_1, expect_warn_2):
+            self.state_path.unlink(missing_ok=True)
+            self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+            clock = [0.0]
+
+            def fake_utc_now():
+                return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            def fake_monotonic():
+                return 1000.0 + clock[0]
+
+            real_write_json = runtime_state.write_json
+            logged_lines = []
+            hook_called = [False]
+            degraded_failed = [False]
+
+            def advance_to_239(*_args, **_kwargs):
+                clock[0] = 239.0
+                return False
+
+            def fail_after_publish(*_args, **_kwargs):
+                if (
+                    not hook_called[0]
+                    and json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"]
+                    == "2026-01-01T00:03:59Z"
+                ):
+                    hook_called[0] = True
+                    clock[0] = fail_at
+                    raise OSError(f"{failing_hook} transient io error")
+                return {} if failing_hook == "safe_load_approval_state" else None
+
+            def maybe_fail_degraded(path, payload):
+                if (
+                    fail_degraded
+                    and Path(path) == self.state_path
+                    and payload.get("supervisor", {}).get("lifecycle") == "degraded"
+                ):
+                    degraded_failed[0] = True
+                    raise OSError("degraded write boom")
+                return real_write_json(path, payload)
+
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(runtime_state, "write_json", side_effect=maybe_fail_degraded))
+                self._run_once_context(
+                    stack,
+                    fake_utc_now=fake_utc_now,
+                    fake_monotonic=fake_monotonic,
+                    logged_lines=logged_lines,
+                    stage_side_effects={"check_branch_drift": advance_to_239},
+                )
+                stack.enter_context(patch.object(sv, failing_hook, side_effect=fail_after_publish))
+                with self.assertRaisesRegex(OSError, f"{failing_hook} transient io error"):
+                    sv.run_once(self.config, watch=False, once=True)
+
+            self.assertTrue(hook_called[0])
+            if fail_degraded:
+                self.assertTrue(degraded_failed[0])
+                self.assertEqual(
+                    json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"],
+                    "2026-01-01T00:03:59Z",
+                )
+            warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+            if expect_warn_1 is None:
+                self.assertEqual(warnings, [], logged_lines)
+            else:
+                self.assertEqual(len(warnings), 1, logged_lines)
+                self.assertIn(expect_warn_1, warnings[0])
+
+            if expect_warn_2 is not None:
+                clock[0] = 600.0
+                next_logged = []
+                with ExitStack() as stack:
+                    self._run_once_context(
+                        stack,
+                        fake_utc_now=fake_utc_now,
+                        fake_monotonic=fake_monotonic,
+                        logged_lines=next_logged,
+                    )
+                    sv.run_once(self.config, watch=False, once=True)
+                next_warnings = [
+                    line for line in next_logged if "WARNING heartbeat lag exceeded threshold" in line
+                ]
+                self.assertEqual(len(next_warnings), 1, next_logged)
+                self.assertIn(expect_warn_2, next_warnings[0])
+
+        for label, failing_hook, fail_at, fail_degraded, expect_warn_1, expect_warn_2 in cases:
+            with self.subTest(case=label):
+                run_case(failing_hook, fail_at, fail_degraded, expect_warn_1, expect_warn_2)
+
+    def test_v18_publish_point_before_and_after_failure_matrix(self):
+        # Verify every publish point (start, checkpoint, success_end, degraded_end)
+        # failing BEFORE atomic replace vs AFTER atomic replace returns (post-write step).
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        matrix = (
+            ("start", "before", "2026-01-01T00:00:00Z", None, "401.0s > 240.0s"),
+            ("start", "after", "2026-01-01T00:03:20Z", "401.0s > 240.0s", None),
+            ("checkpoint", "before", "2026-01-01T00:06:41Z", "401.0s > 240.0s", None),
+            ("checkpoint", "after", "2026-01-01T00:06:41Z", "401.0s > 240.0s", None),
+            ("success_end", "before", "2026-01-01T00:06:41Z", "401.0s > 240.0s", None),
+            ("success_end", "after", "2026-01-01T00:06:41Z", "401.0s > 240.0s", None),
+            ("degraded_end", "before", "2026-01-01T00:00:00Z", None, "401.0s > 240.0s"),
+            ("degraded_end", "after", "2026-01-01T00:03:20Z", "401.0s > 240.0s", None),
+        )
+
+        def run_case(point, phase, expected_disk_hb, expect_warn_1, expect_warn_2):
+            self.state_path.unlink(missing_ok=True)
+            self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+            clock = [0.0 if point in {"checkpoint", "success_end", "degraded_end"} else 200.0]
+
+            def fake_utc_now():
+                return (base_dt + timedelta(seconds=clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            def fake_monotonic():
+                return 1000.0 + clock[0]
+
+            real_write_json = runtime_state.write_json
+            real_remember = runtime_state._remember_read_base
+            logged_lines = []
+            injected = [False]
+            post_write_armed = [False]
+            expected_err = "stage failure" if point == "degraded_end" else f"{point} {phase} error"
+
+            def inject_write(path, payload):
+                if Path(path) != self.state_path:
+                    return real_write_json(path, payload)
+                sup = payload.get("supervisor", {})
+                is_target = (
+                    (
+                        point == "start"
+                        and sup.get("lifecycle") == "running"
+                        and sup.get("last_loop_finished_at") is None
+                        and clock[0] == 200.0
+                    )
+                    or (
+                        point == "success_end"
+                        and sup.get("lifecycle") == "running"
+                        and sup.get("last_loop_finished_at") is not None
+                    )
+                    or (point == "degraded_end" and sup.get("lifecycle") == "degraded")
+                )
+                if is_target and not injected[0]:
+                    injected[0] = True
+                    clock[0] = 401.0
+                    if phase == "before":
+                        raise OSError(expected_err)
+                    real_write_json(path, payload)
+                    post_write_armed[0] = True
+                    return None
+                return real_write_json(path, payload)
+
+            def inject_post_save(*args, **kwargs):
+                if phase == "after" and post_write_armed[0]:
+                    post_write_armed[0] = False
+                    raise OSError(expected_err)
+                return real_remember(*args, **kwargs)
+
+            def inject_cp_write(path, payload):
+                if point == "checkpoint" and not injected[0]:
+                    injected[0] = True
+                    clock[0] = 401.0
+                    if phase == "before":
+                        raise OSError(expected_err)
+                    real_write_json(path, payload)
+                    post_write_armed[0] = True
+                    return None
+                return real_write_json(path, payload)
+
+            def maybe_fail_after_cp(*_args, **_kwargs):
+                if point == "checkpoint" and phase == "after" and post_write_armed[0]:
+                    post_write_armed[0] = False
+                    raise OSError(expected_err)
+                return False
+
+            stage_effects = {}
+            if point == "checkpoint":
+                stage_effects["sync_coordination_files"] = lambda *_a, **_kw: (
+                    clock.__setitem__(0, 200.0) or False
+                )
+                stage_effects["poll_workers"] = maybe_fail_after_cp
+            elif point == "success_end":
+                stage_effects["check_branch_drift"] = lambda *_a, **_kw: (
+                    clock.__setitem__(0, 200.0) or False
+                )
+            elif point == "degraded_end":
+
+                def raise_stage(*_a, **_kw):
+                    clock[0] = 200.0
+                    raise RuntimeError("stage failure")
+
+                stage_effects["check_branch_drift"] = raise_stage
+
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(runtime_state, "write_json", side_effect=inject_write))
+                stack.enter_context(
+                    patch.object(runtime_state, "_remember_read_base", side_effect=inject_post_save)
+                )
+                stack.enter_context(patch.object(sv, "write_json", side_effect=inject_cp_write))
+                self._run_once_context(
+                    stack,
+                    fake_utc_now=fake_utc_now,
+                    fake_monotonic=fake_monotonic,
+                    logged_lines=logged_lines,
+                    stage_side_effects=stage_effects,
+                )
+                expected_cls = RuntimeError if point == "degraded_end" else OSError
+                with self.assertRaisesRegex(expected_cls, expected_err):
+                    sv.run_once(self.config, watch=False, once=True)
+
+            self.assertTrue(injected[0])
+            self.assertFalse(post_write_armed[0])
+            actual_disk_hb = json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"]
+            self.assertEqual(actual_disk_hb, expected_disk_hb)
+            warnings = [line for line in logged_lines if "WARNING heartbeat lag exceeded threshold" in line]
+            if expect_warn_1 is None:
+                self.assertEqual(warnings, [], logged_lines)
+            else:
+                self.assertEqual(len(warnings), 1, logged_lines)
+                self.assertIn(expect_warn_1, warnings[0])
+
+            if expect_warn_2 is not None:
+                clock[0] = 401.0
+                next_logged = []
+                with ExitStack() as stack:
+                    self._run_once_context(
+                        stack,
+                        fake_utc_now=fake_utc_now,
+                        fake_monotonic=fake_monotonic,
+                        logged_lines=next_logged,
+                    )
+                    sv.run_once(self.config, watch=False, once=True)
+                next_warnings = [
+                    line for line in next_logged if "WARNING heartbeat lag exceeded threshold" in line
+                ]
+                self.assertEqual(len(next_warnings), 1, next_logged)
+                self.assertIn(expect_warn_2, next_warnings[0])
+
+        for point, phase, expected_disk_hb, expect_warn_1, expect_warn_2 in matrix:
+            with self.subTest(point=point, phase=phase):
+                run_case(point, phase, expected_disk_hb, expect_warn_1, expect_warn_2)
+
+    def test_v18_same_second_fast_poll_handoff_and_cross_second_matrix(self):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        # Same-second fast-poll replay: loop 1 starts at 0.1, fails degraded at 0.2;
+        # loop 2 starts at 0.3 and succeeds (both same-second finish and cross-second with checkpoint).
+
+        def run_fast_poll(mode):
+            self.state_path.unlink(missing_ok=True)
+            self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+            clock = [0.0]
+
+            def fake_utc_now():
+                return (base_dt + timedelta(seconds=int(clock[0]))).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            def fake_monotonic():
+                return 1000.0 + clock[0]
+
+            def fail_loop_1(*_args, **_kwargs):
+                clock[0] = 0.2
+                raise RuntimeError("fast poll fail")
+
+            logged_1 = []
+            clock[0] = 0.1
+            with ExitStack() as stack:
+                self._run_once_context(
+                    stack,
+                    fake_utc_now=fake_utc_now,
+                    fake_monotonic=fake_monotonic,
+                    logged_lines=logged_1,
+                    stage_side_effects={"check_branch_drift": fail_loop_1},
+                )
+                with self.assertRaisesRegex(RuntimeError, "fast poll fail"):
+                    sv.run_once(self.config, watch=False, once=True, poll_interval=0.1)
+
+            after_1 = json.loads(self.state_path.read_text())["supervisor"]
+            self.assertEqual(after_1["lifecycle"], "degraded")
+            self.assertEqual(after_1["last_loop_started_at"], "2026-01-01T00:00:00Z")
+            seq_1 = after_1["last_loop_seq"]
+            self.assertGreater(seq_1, 0)
+
+            cp_seen = []
+
+            def advance_and_check_cp(*_args, **_kwargs):
+                clock[0] = 70.0
+                return False
+
+            def verify_cp(*_args, **_kwargs):
+                cp_seen.append(json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"])
+                clock[0] = 120.0
+                return False
+
+            logged_2 = []
+            clock[0] = 0.3
+            stage_effects = (
+                {
+                    "sync_coordination_files": advance_and_check_cp,
+                    "poll_workers": verify_cp,
+                }
+                if mode == "cross_second_with_checkpoint"
+                else {}
+            )
+            with ExitStack() as stack:
+                self._run_once_context(
+                    stack,
+                    fake_utc_now=fake_utc_now,
+                    fake_monotonic=fake_monotonic,
+                    logged_lines=logged_2,
+                    stage_side_effects=stage_effects,
+                )
+                sv.run_once(self.config, watch=False, once=True, poll_interval=0.1)
+
+            after_2 = json.loads(self.state_path.read_text())["supervisor"]
+            self.assertGreater(after_2["last_loop_seq"], seq_1)
+            self.assertEqual(after_2["lifecycle"], "running")
+            self.assertIsNone(after_2["last_loop_error"])
+            self.assertEqual(after_2["last_loop_started_at"], "2026-01-01T00:00:00Z")
+            if mode == "same_second_finish":
+                self.assertEqual(after_2["last_loop_duration_ms"], 0)
+                self.assertEqual(after_2["last_successful_loop_at"], "2026-01-01T00:00:00Z")
+                self.assertEqual(after_2["last_loop_finished_at"], "2026-01-01T00:00:00Z")
+            else:
+                self.assertEqual(cp_seen, ["2026-01-01T00:01:10Z"])
+                self.assertEqual(after_2["last_loop_duration_ms"], 120000)
+                self.assertEqual(after_2["last_successful_loop_at"], "2026-01-01T00:02:00Z")
+                self.assertEqual(after_2["last_loop_finished_at"], "2026-01-01T00:02:00Z")
+
+        for mode in ("same_second_finish", "cross_second_with_checkpoint"):
+            with self.subTest(mode=mode):
+                run_fast_poll(mode)
+
+        # Parameterized merge/protection matrix across same_second vs cross_second
+        # x legacy_disk vs sequenced x (degraded_recovery, stale_writer_blocked, stopping_protected).
+        for timing in ("same_second", "cross_second"):
+            loop1_ts = "2026-01-01T00:00:00Z"
+            loop2_ts = "2026-01-01T00:00:00Z" if timing == "same_second" else "2026-01-01T00:00:01Z"
+            for disk_mode in ("legacy_disk", "sequenced"):
+                seq1 = 0 if disk_mode == "legacy_disk" else 5
+                seq2 = seq1 + 1
+
+                with self.subTest(timing=timing, disk_mode=disk_mode, scenario="degraded_recovery"):
+                    disk = runtime_state.default_state()
+                    disk["supervisor"].update(
+                        {
+                            "pid": self.pid,
+                            "lifecycle": "degraded",
+                            "last_loop_started_at": loop1_ts,
+                            "last_loop_seq": seq1,
+                            "last_heartbeat_at": loop1_ts,
+                            "last_loop_error": "RuntimeError: old",
+                        }
+                    )
+                    if disk_mode == "legacy_disk":
+                        disk["supervisor"].pop("last_loop_seq", None)
+                    mem = runtime_state.default_state()
+                    mem[runtime_state.READ_BASE_KEY] = {
+                        "supervisor": dict(disk["supervisor"]),
+                        "handoff_blocks": {},
+                        "open_workers": [],
+                    }
+                    mem["supervisor"].update(
+                        {
+                            "pid": self.pid,
+                            "lifecycle": "running",
+                            "last_loop_started_at": loop2_ts,
+                            "last_loop_seq": seq2,
+                            "last_heartbeat_at": loop2_ts,
+                            "last_loop_finished_at": loop2_ts,
+                            "last_successful_loop_at": loop2_ts,
+                            "last_loop_error": None,
+                        }
+                    )
+                    merged = runtime_state.merge_runtime_states(disk, mem)
+                    self.assertEqual(merged["supervisor"]["lifecycle"], "running")
+                    self.assertEqual(merged["supervisor"]["last_loop_seq"], seq2)
+                    self.assertIsNone(merged["supervisor"]["last_loop_error"])
+                    self.assertEqual(merged["supervisor"]["last_successful_loop_at"], loop2_ts)
+
+                with self.subTest(timing=timing, disk_mode=disk_mode, scenario="stale_writer_blocked"):
+                    disk = runtime_state.default_state()
+                    disk["supervisor"].update(
+                        {
+                            "pid": self.pid,
+                            "lifecycle": "running",
+                            "last_loop_started_at": loop2_ts,
+                            "last_loop_seq": seq2,
+                            "last_heartbeat_at": loop2_ts,
+                            "last_successful_loop_at": loop2_ts,
+                        }
+                    )
+                    stale = runtime_state.default_state()
+                    stale["supervisor"].update(
+                        {
+                            "pid": self.pid,
+                            "lifecycle": "degraded",
+                            "last_loop_started_at": loop1_ts,
+                            "last_loop_seq": seq1,
+                            "last_heartbeat_at": loop1_ts,
+                            "last_loop_error": "stale",
+                        }
+                    )
+                    if disk_mode == "legacy_disk":
+                        stale["supervisor"].pop("last_loop_seq", None)
+                    merged = runtime_state.merge_runtime_states(disk, stale)
+                    self.assertEqual(merged["supervisor"]["lifecycle"], "running")
+                    self.assertEqual(merged["supervisor"]["last_loop_seq"], seq2)
+                    self.assertIsNone(merged["supervisor"]["last_loop_error"])
+
+                with self.subTest(timing=timing, disk_mode=disk_mode, scenario="stopping_protected"):
+                    disk = runtime_state.default_state()
+                    disk["supervisor"].update(
+                        {
+                            "pid": self.pid,
+                            "lifecycle": "stopping",
+                            "last_loop_started_at": loop1_ts,
+                            "last_loop_seq": seq1,
+                            "last_heartbeat_at": loop1_ts,
+                        }
+                    )
+                    if disk_mode == "legacy_disk":
+                        disk["supervisor"].pop("last_loop_seq", None)
+                    mem = runtime_state.default_state()
+                    mem["supervisor"].update(
+                        {
+                            "pid": self.pid,
+                            "lifecycle": "running",
+                            "last_loop_started_at": loop2_ts,
+                            "last_loop_seq": seq2,
+                            "last_heartbeat_at": loop2_ts,
+                        }
+                    )
+                    merged = runtime_state.merge_runtime_states(disk, mem)
+                    self.assertEqual(merged["supervisor"]["lifecycle"], "stopping")
+                    self.assertEqual(merged["supervisor"]["last_loop_seq"], seq1)
+
+        # Stale loop-1 checkpoint (same second, lower seq) must abort without touching disk or owner.
+        self.state_path.unlink(missing_ok=True)
+        owner_state = self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        owner_state["supervisor"]["last_loop_started_at"] = "2026-01-01T00:00:00Z"
+        owner_state["supervisor"]["last_loop_seq"] = 1
+        disk = json.loads(self.state_path.read_text())
+        disk["supervisor"]["last_loop_started_at"] = "2026-01-01T00:00:00Z"
+        disk["supervisor"]["last_loop_seq"] = 2
+        disk["supervisor"]["last_heartbeat_at"] = "2026-01-01T00:00:00Z"
+        self.state_path.write_text(json.dumps(disk))
+        pulses = []
+        with patch.object(sv, "utc_now", return_value="2026-01-01T00:02:00Z"):
+            sv.checkpoint_dispatch_progress(self.config, owner_state, pulses)
+        self.assertEqual(pulses, [])
+        self.assertEqual(owner_state["supervisor"]["last_heartbeat_at"], "2026-01-01T00:00:00Z")
+        self.assertEqual(json.loads(self.state_path.read_text())["supervisor"]["last_loop_seq"], 2)
+
+        # Stale loop-2 start snapshot cannot erase same-second last_successful_loop_at.
+        disk_done = runtime_state.default_state()
+        disk_done["supervisor"].update(
+            {
+                "pid": self.pid,
+                "lifecycle": "running",
+                "last_loop_started_at": "2026-01-01T00:00:00Z",
+                "last_loop_seq": 2,
+                "last_loop_finished_at": "2026-01-01T00:00:00Z",
+                "last_successful_loop_at": "2026-01-01T00:00:00Z",
+                "last_heartbeat_at": "2026-01-01T00:00:00Z",
+            }
+        )
+        stale_start = runtime_state.default_state()
+        stale_start["supervisor"].update(
+            {
+                "pid": self.pid,
+                "lifecycle": "running",
+                "last_loop_started_at": "2026-01-01T00:00:00Z",
+                "last_loop_seq": 2,
+                "last_loop_finished_at": None,
+                "last_successful_loop_at": "2025-12-31T23:59:59Z",
+                "last_heartbeat_at": "2026-01-01T00:00:00Z",
+            }
+        )
+        merged_ok = runtime_state.merge_runtime_states(disk_done, stale_start)
+        self.assertEqual(merged_ok["supervisor"]["last_successful_loop_at"], "2026-01-01T00:00:00Z")
+        self.assertEqual(merged_ok["supervisor"]["last_loop_finished_at"], "2026-01-01T00:00:00Z")

@@ -572,6 +572,7 @@ from runtime_state import (
     load_approval_state,
     load_event_queue,
     load_runtime_state,
+    normalize_loop_seq,
     _reset_queue_record_for_redispatch,
     queue_event_holders,
     queue_event_moved_from_worker,
@@ -1245,6 +1246,7 @@ def stamp_supervisor_runtime_state(
     heartbeat_at: str,
     lifecycle: str | None = None,
     loop_started_at: str | object = _UNSET,
+    loop_seq: int | object = _UNSET,
     loop_finished_at: str | object = _UNSET,
     loop_error: str | None | object = _UNSET,
 ) -> None:
@@ -1278,6 +1280,7 @@ def stamp_supervisor_runtime_state(
         supervisor_state["started_at"] = heartbeat_at
         supervisor_state["last_successful_loop_at"] = None
         supervisor_state["last_loop_started_at"] = None
+        supervisor_state["last_loop_seq"] = 0
         supervisor_state["last_loop_finished_at"] = None
         supervisor_state["last_loop_duration_ms"] = None
         supervisor_state["last_loop_error"] = None
@@ -1286,6 +1289,8 @@ def stamp_supervisor_runtime_state(
         supervisor_state["lifecycle"] = lifecycle
     if loop_started_at is not _UNSET:
         supervisor_state["last_loop_started_at"] = loop_started_at
+    if loop_seq is not _UNSET:
+        supervisor_state["last_loop_seq"] = normalize_loop_seq(loop_seq)
     if loop_finished_at is not _UNSET:
         supervisor_state["last_loop_finished_at"] = loop_finished_at
     if loop_error is not _UNSET:
@@ -1378,13 +1383,17 @@ def log_runtime_summary(
         CONFIG_DEFAULT_POLL_INTERVAL_SECONDS + DEFAULT_HEARTBEAT_WARN_GRACE_SECONDS
     ),
     once: bool = False,
+    include_current_heartbeat: bool = True,
+    emit_warning: bool = True,
 ) -> None:
     summary = summarize_runtime(state, approval_state)
     supervisor_state = state.get("supervisor", {}) or {}
     heartbeat = supervisor_state.get("last_heartbeat_at") or "-"
     heartbeat_local = format_runtime_timestamp_local(heartbeat if heartbeat != "-" else None)
-    current_stamp = _current_heartbeat_stamp(state, current_heartbeat_visible_at)
-    lag_seconds = peak_heartbeat_gap([previous_heartbeat, *loop_pulses, current_stamp])
+    stamps: list[HeartbeatPulse | None] = [previous_heartbeat, *loop_pulses]
+    if include_current_heartbeat:
+        stamps.append(_current_heartbeat_stamp(state, current_heartbeat_visible_at))
+    lag_seconds = peak_heartbeat_gap(stamps)
     lag_summary = f"{lag_seconds:.1f}s" if lag_seconds is not None else "-"
     lifecycle = str(supervisor_state.get("lifecycle") or "idle")
     mode_status = str(supervisor_state.get("mode_status") or "idle")
@@ -1399,11 +1408,12 @@ def log_runtime_summary(
         ),
         quiet=quiet,
     )
-    emit_heartbeat_lag_warning(
-        lag_seconds,
-        warn_after_seconds=warn_after_seconds,
-        quiet=quiet,
-    )
+    if emit_warning:
+        emit_heartbeat_lag_warning(
+            lag_seconds,
+            warn_after_seconds=warn_after_seconds,
+            quiet=quiet,
+        )
     if not verbose or quiet:
         return
     console_log(f"heartbeat: {heartbeat_local} (utc={heartbeat}, lag={lag_summary})", quiet=quiet)
@@ -6262,8 +6272,26 @@ def peak_heartbeat_gap(stamps: Sequence[HeartbeatPulse | None]) -> float | None:
     return max((gap for gap in gaps if gap is not None), default=None)
 
 
+_PROCESS_LOOP_SEQ_BY_PID: dict[int, int] = {}
+
+
+def _allocate_loop_seq(state: dict[str, Any]) -> int:
+    current_pid = os.getpid()
+    sup = state.get("supervisor") if isinstance(state.get("supervisor"), dict) else {}
+    disk_seq = (
+        normalize_loop_seq(sup.get("last_loop_seq", 0))
+        if sup.get("pid") == current_pid
+        else 0
+    )
+    next_seq = max(disk_seq, _PROCESS_LOOP_SEQ_BY_PID.get(current_pid, 0)) + 1
+    _PROCESS_LOOP_SEQ_BY_PID[current_pid] = next_seq
+    return next_seq
+
+
 def _save_supervisor_heartbeat_state(
-    config: dict[str, Any], state: dict[str, Any]
+    config: dict[str, Any],
+    state: dict[str, Any],
+    loop_pulses: list[HeartbeatPulse] | None = None,
 ) -> _HeartbeatPublishReceipt:
     """Persist state through the native transaction and stamp last_heartbeat_at inside the lock."""
     receipt: dict[str, Any] = {}
@@ -6272,6 +6300,10 @@ def _save_supervisor_heartbeat_state(
         save_runtime_state(config, state)
     finally:
         state.pop(PUBLISH_HEARTBEAT_CLOCK_KEY, None)
+        if receipt.get("published") and loop_pulses is not None:
+            pulse = _heartbeat_stamp(receipt.get("written_at"), receipt.get("visible_at"))
+            if pulse is not None:
+                loop_pulses.append(pulse)
     if receipt.get("published"):
         return _HeartbeatPublishReceipt(
             written_at=receipt.get("written_at"),
@@ -6304,6 +6336,8 @@ def checkpoint_dispatch_progress(
             or owner.get("lifecycle") != "running"
             or not owner.get("last_loop_started_at")
             or persisted.get("last_loop_started_at") != owner["last_loop_started_at"]
+            or normalize_loop_seq(persisted.get("last_loop_seq", 0))
+            != normalize_loop_seq(owner.get("last_loop_seq", 0))
             or persisted.get("last_heartbeat_at") != owner.get("last_heartbeat_at")
         ):
             return
@@ -6336,191 +6370,191 @@ def run_once(
     write_supervisor_pid(config)
     loop_started_at = utc_now()
     state = load_runtime_state(config)
+    loop_seq = _allocate_loop_seq(state)
     loop_pulses: list[HeartbeatPulse] = []
     previous_heartbeat = state.get("supervisor", {}).get("last_heartbeat_at")
-    planning_state = load_discussion_planning_state()
-    stamp_supervisor_runtime_state(
-        config,
-        state,
-        planning_state=planning_state,
-        heartbeat_at=loop_started_at,
-        lifecycle="running",
-        loop_started_at=loop_started_at,
+    warn_after_seconds = resolve_heartbeat_warn_after_seconds(
+        config, poll_interval=poll_interval
     )
-    start_publish = _save_supervisor_heartbeat_state(config, state)
-    start_heartbeat_at = start_publish.written_at
-    start_pulse = start_publish.pulse()
-    published_sup = state.get("supervisor") or {}
-    if (
-        start_pulse is not None
-        and published_sup.get("pid") == os.getpid()
-        and published_sup.get("lifecycle") == "running"
-        and published_sup.get("last_loop_started_at") == loop_started_at
-    ):
-        loop_pulses.append(start_pulse)
+    planning_state = load_discussion_planning_state()
     changed = False
     # Scoped to this invocation only.  It deliberately is not runtime state.
     worker_base_cache: dict = {}
     try:
-        stage_started = time.monotonic()
-        # Settle previous process state once. Normal ticks belong to poll_workers.
-        global _BOOT_RECONCILED
-        if not _BOOT_RECONCILED:
-            changed = reconcile_runtime_on_boot(config, state) or changed
-            _BOOT_RECONCILED = True
-        if changed:
-            save_runtime_state(config, state)
-        continue_or_skip_empty(THIS_DIR.parent)
-        changed = expire_provider_dispatch_pauses(config, state) or changed
-        pruned = prune_stale_approvals(config)
-        if pruned:
-            changed = True
-        provider_report = load_provider_report(config)
-        finish_loop_stage_timing(state, "boot_and_provider", stage_started)
-        boot_and_provider_ms = state.get("supervisor", {}).get("last_stage_timings_ms", {}).get("boot_and_provider")
+        stamp_supervisor_runtime_state(
+            config,
+            state,
+            planning_state=planning_state,
+            heartbeat_at=loop_started_at,
+            lifecycle="running",
+            loop_started_at=loop_started_at,
+            loop_seq=loop_seq,
+        )
+        start_publish = _save_supervisor_heartbeat_state(config, state, loop_pulses)
+        start_heartbeat_at = start_publish.written_at
+        try:
+            stage_started = time.monotonic()
+            # Settle previous process state once. Normal ticks belong to poll_workers.
+            global _BOOT_RECONCILED
+            if not _BOOT_RECONCILED:
+                changed = reconcile_runtime_on_boot(config, state) or changed
+                _BOOT_RECONCILED = True
+            if changed:
+                save_runtime_state(config, state)
+            continue_or_skip_empty(THIS_DIR.parent)
+            changed = expire_provider_dispatch_pauses(config, state) or changed
+            pruned = prune_stale_approvals(config)
+            if pruned:
+                changed = True
+            provider_report = load_provider_report(config)
+            finish_loop_stage_timing(state, "boot_and_provider", stage_started)
+            boot_and_provider_ms = state.get("supervisor", {}).get("last_stage_timings_ms", {}).get("boot_and_provider")
 
-        stage_started = time.monotonic()
-        # The canonical task store is the scheduler's source of truth.  The
-        # legacy watcher only maintained a second task snapshot when runtime
-        # delivery events were disabled, which made every loop write stale
-        # state without producing work.  Do not scan unless it can enqueue an
-        # event that the queue will actually consume.
-        if watch and enqueue_runtime_events_enabled(config):
-            changed = run_scan(config, state, replay=replay) or changed
-            state = load_runtime_state(config)
-            if boot_and_provider_ms is not None:
-                state.setdefault("supervisor", {}).setdefault("last_stage_timings_ms", {})["boot_and_provider"] = boot_and_provider_ms
+            stage_started = time.monotonic()
+            # The canonical task store is the scheduler's source of truth.  The
+            # legacy watcher only maintained a second task snapshot when runtime
+            # delivery events were disabled, which made every loop write stale
+            # state without producing work.  Do not scan unless it can enqueue an
+            # event that the queue will actually consume.
+            if watch and enqueue_runtime_events_enabled(config):
+                changed = run_scan(config, state, replay=replay) or changed
+                state = load_runtime_state(config)
+                if boot_and_provider_ms is not None:
+                    state.setdefault("supervisor", {}).setdefault("last_stage_timings_ms", {})["boot_and_provider"] = boot_and_provider_ms
+                stamp_supervisor_runtime_state(
+                    config,
+                    state,
+                    planning_state=planning_state,
+                    heartbeat_at=state.get("supervisor", {}).get("last_heartbeat_at")
+                    or start_heartbeat_at
+                    or loop_started_at,
+                    lifecycle="running",
+                    loop_started_at=loop_started_at,
+                    loop_seq=loop_seq,
+                )
+            changed = sync_coordination_files(config, state) or changed
+            checkpoint_dispatch_progress(config, state, loop_pulses)
+            changed = poll_workers(config, state, provider_report=provider_report) or changed
+            checkpoint_dispatch_progress(config, state, loop_pulses)
+            changed = reconcile_queue_records(config, state) or changed
+            changed = prune_event_queue(config, state) or changed
+            finish_loop_stage_timing(state, "scan_coordination_and_poll", stage_started)
+            checkpoint_dispatch_progress(config, state, loop_pulses)
+
+            stage_started = time.monotonic()
+            planning_state = load_discussion_planning_state()
+            changed = auto_materialize_discussion_planning(config, planning_state) or changed
+            planning_state = load_discussion_planning_state()
+            dispatch_suppressed_by_watchdog = watchdog_safe_mode_active(state)
+            if dispatch_suppressed_by_watchdog:
+                changed = record_watchdog_safe_mode_observed(config, state, loop_started_at) or changed
+            elif discussion_planning_is_active(planning_state):
+                changed = dispatch_discussion_planning(config, state, planning_state, provider_report=provider_report) or changed
+            else:
+                changed = reconcile_capacity_controller(config, state, provider_report=provider_report) or changed
+                checkpoint_dispatch_progress(config, state, loop_pulses)
+                # The Capacity Chair may create only bounded diagnostic sidecars;
+                # canonical product work remains owned by the task board.
+                if check_control_plane(config, state):
+                    console_log(
+                        "control plane is dirty and control_plane_guard.mode is `block`; "
+                        "skipping dispatch this tick",
+                        quiet=SUPERVISOR_LOG_QUIET,
+                    )
+                else:
+                    # Consume the approval immediately before the existing ready
+                    # dispatcher. The dispatcher then re-reads canonical status and
+                    # remains the only path that decides whether execution starts.
+                    changed = consume_human_continuation_approvals(config, state) or changed
+                    # This is intentionally the only release-lease scheduler: the
+                    # bridge remains disabled until its public configuration is
+                    # explicitly enabled, and it can dispatch only the existing
+                    # Runtime Release after signed GCS-CAS issuance and a
+                    # secret-free canonical receipt have both committed.
+                    changed = release_lease_integration.process_release_lease_issuance(
+                        config, commit_status=commit_canonical_task_transition
+                    ) or changed
+                    changed = dispatch_ready_tasks(config, state, provider_report=provider_report) or changed
+                    checkpoint_dispatch_progress(config, state, loop_pulses)
+            if not dispatch_suppressed_by_watchdog:
+                # An in-memory cycle cache fixes every repository base to exactly
+                # one freshly fetched remote SHA without creating runtime state or
+                # touching a developer's local branch.
+                changed = process_queue(config, state, provider_report, base_cache=worker_base_cache) or changed
+            finish_loop_stage_timing(state, "dispatch_and_queue", stage_started)
+            checkpoint_dispatch_progress(config, state, loop_pulses)
+
+            stage_started = time.monotonic()
+            changed = sync_github_bus(config, state) or changed
+            finish_loop_stage_timing(state, "github_bus", stage_started)
+            checkpoint_dispatch_progress(config, state, loop_pulses)
+            # After the bus sync, so PR state is as fresh as this cycle can make it.
+            stage_started = time.monotonic()
+            changed = check_branch_drift(config, state) or changed
+            finish_loop_stage_timing(state, "branch_drift", stage_started)
+
+            stage_started = time.monotonic()
+            trim_worker_history(state, int(config.get("supervisor", {}).get("max_worker_history", 200)))
+            trim_seen_events(state, int(config.get("watcher", {}).get("max_seen_events", 2000)))
+            changed = prune_orphan_worktrees(config, state, base_cache=worker_base_cache) or changed
+            changed = maintain_worker_scratch(config, state) or changed
+            changed = maybe_auto_commit_archive(config, state, base_cache=worker_base_cache) or changed
+            finish_loop_stage_timing(state, "retention_and_maintenance", stage_started)
+
+            loop_finished_at = utc_now()
             stamp_supervisor_runtime_state(
                 config,
                 state,
                 planning_state=planning_state,
-                heartbeat_at=state.get("supervisor", {}).get("last_heartbeat_at")
-                or start_heartbeat_at
-                or loop_started_at,
+                heartbeat_at=loop_finished_at,
                 lifecycle="running",
-                loop_started_at=loop_started_at,
+                loop_finished_at=loop_finished_at,
+                loop_error=None,
+                loop_seq=loop_seq,
             )
-        changed = sync_coordination_files(config, state) or changed
-        checkpoint_dispatch_progress(config, state, loop_pulses)
-        changed = poll_workers(config, state, provider_report=provider_report) or changed
-        checkpoint_dispatch_progress(config, state, loop_pulses)
-        changed = reconcile_queue_records(config, state) or changed
-        changed = prune_event_queue(config, state) or changed
-        finish_loop_stage_timing(state, "scan_coordination_and_poll", stage_started)
-        checkpoint_dispatch_progress(config, state, loop_pulses)
-
-        stage_started = time.monotonic()
-        planning_state = load_discussion_planning_state()
-        changed = auto_materialize_discussion_planning(config, planning_state) or changed
-        planning_state = load_discussion_planning_state()
-        dispatch_suppressed_by_watchdog = watchdog_safe_mode_active(state)
-        if dispatch_suppressed_by_watchdog:
-            changed = record_watchdog_safe_mode_observed(config, state, loop_started_at) or changed
-        elif discussion_planning_is_active(planning_state):
-            changed = dispatch_discussion_planning(config, state, planning_state, provider_report=provider_report) or changed
-        else:
-            changed = reconcile_capacity_controller(config, state, provider_report=provider_report) or changed
-            checkpoint_dispatch_progress(config, state, loop_pulses)
-            # The Capacity Chair may create only bounded diagnostic sidecars;
-            # canonical product work remains owned by the task board.
-            if check_control_plane(config, state):
-                console_log(
-                    "control plane is dirty and control_plane_guard.mode is `block`; "
-                    "skipping dispatch this tick",
-                    quiet=SUPERVISOR_LOG_QUIET,
+            _save_supervisor_heartbeat_state(config, state, loop_pulses)
+            refresh_dashboard_runtime_artifacts(config)
+            log_runtime_summary(
+                state,
+                safe_load_approval_state(config),
+                changed=changed,
+                quiet=quiet,
+                verbose=verbose,
+                previous_heartbeat=previous_heartbeat,
+                loop_pulses=tuple(loop_pulses),
+                warn_after_seconds=warn_after_seconds,
+                once=once,
+                include_current_heartbeat=False,
+                emit_warning=False,
+            )
+            return changed
+        except Exception as exc:
+            try:
+                loop_finished_at = utc_now()
+                stamp_supervisor_runtime_state(
+                    config,
+                    state,
+                    planning_state=planning_state,
+                    heartbeat_at=loop_finished_at,
+                    lifecycle="degraded",
+                    loop_finished_at=loop_finished_at,
+                    loop_error=f"{type(exc).__name__}: {exc}",
+                    loop_seq=loop_seq,
                 )
-            else:
-                # Consume the approval immediately before the existing ready
-                # dispatcher. The dispatcher then re-reads canonical status and
-                # remains the only path that decides whether execution starts.
-                changed = consume_human_continuation_approvals(config, state) or changed
-                # This is intentionally the only release-lease scheduler: the
-                # bridge remains disabled until its public configuration is
-                # explicitly enabled, and it can dispatch only the existing
-                # Runtime Release after signed GCS-CAS issuance and a
-                # secret-free canonical receipt have both committed.
-                changed = release_lease_integration.process_release_lease_issuance(
-                    config, commit_status=commit_canonical_task_transition
-                ) or changed
-                changed = dispatch_ready_tasks(config, state, provider_report=provider_report) or changed
-                checkpoint_dispatch_progress(config, state, loop_pulses)
-        if not dispatch_suppressed_by_watchdog:
-            # An in-memory cycle cache fixes every repository base to exactly
-            # one freshly fetched remote SHA without creating runtime state or
-            # touching a developer's local branch.
-            changed = process_queue(config, state, provider_report, base_cache=worker_base_cache) or changed
-        finish_loop_stage_timing(state, "dispatch_and_queue", stage_started)
-        checkpoint_dispatch_progress(config, state, loop_pulses)
-
-        stage_started = time.monotonic()
-        changed = sync_github_bus(config, state) or changed
-        finish_loop_stage_timing(state, "github_bus", stage_started)
-        checkpoint_dispatch_progress(config, state, loop_pulses)
-        # After the bus sync, so PR state is as fresh as this cycle can make it.
-        stage_started = time.monotonic()
-        changed = check_branch_drift(config, state) or changed
-        finish_loop_stage_timing(state, "branch_drift", stage_started)
-
-        stage_started = time.monotonic()
-        trim_worker_history(state, int(config.get("supervisor", {}).get("max_worker_history", 200)))
-        trim_seen_events(state, int(config.get("watcher", {}).get("max_seen_events", 2000)))
-        changed = prune_orphan_worktrees(config, state, base_cache=worker_base_cache) or changed
-        changed = maintain_worker_scratch(config, state) or changed
-        changed = maybe_auto_commit_archive(config, state, base_cache=worker_base_cache) or changed
-        finish_loop_stage_timing(state, "retention_and_maintenance", stage_started)
-
-        loop_finished_at = utc_now()
-        stamp_supervisor_runtime_state(
-            config,
-            state,
-            planning_state=planning_state,
-            heartbeat_at=loop_finished_at,
-            lifecycle="running",
-            loop_finished_at=loop_finished_at,
-            loop_error=None,
-        )
-        end_publish = _save_supervisor_heartbeat_state(config, state)
-        refresh_dashboard_runtime_artifacts(config)
-        log_runtime_summary(
-            state,
-            safe_load_approval_state(config),
-            changed=changed,
-            quiet=quiet,
-            verbose=verbose,
-            previous_heartbeat=previous_heartbeat,
-            loop_pulses=tuple(loop_pulses),
-            current_heartbeat_visible_at=end_publish.visible_at if end_publish.published else None,
-            warn_after_seconds=resolve_heartbeat_warn_after_seconds(
-                config, poll_interval=poll_interval
-            ),
-            once=once,
-        )
-        return changed
-    except Exception as exc:
-        loop_finished_at = utc_now()
-        stamp_supervisor_runtime_state(
-            config,
-            state,
-            planning_state=planning_state,
-            heartbeat_at=loop_finished_at,
-            lifecycle="degraded",
-            loop_finished_at=loop_finished_at,
-            loop_error=f"{type(exc).__name__}: {exc}",
-        )
-        end_publish = _save_supervisor_heartbeat_state(config, state)
-        refresh_dashboard_runtime_artifacts(config)
-        current_stamp = _current_heartbeat_stamp(
-            state,
-            end_publish.visible_at if end_publish.published else None,
-        )
+                _save_supervisor_heartbeat_state(config, state, loop_pulses)
+                refresh_dashboard_runtime_artifacts(config)
+            except Exception as degraded_exc:
+                console_log(
+                    f"degraded state persistence failed: {type(degraded_exc).__name__}: {degraded_exc}",
+                    quiet=quiet,
+                )
+            raise
+    finally:
         emit_heartbeat_lag_warning(
-            peak_heartbeat_gap([previous_heartbeat, *loop_pulses, current_stamp]),
-            warn_after_seconds=resolve_heartbeat_warn_after_seconds(
-                config, poll_interval=poll_interval
-            ),
+            peak_heartbeat_gap([previous_heartbeat, *loop_pulses]),
+            warn_after_seconds=warn_after_seconds,
             quiet=quiet,
         )
-        raise
 
 
 def run_supervisor_cycle(

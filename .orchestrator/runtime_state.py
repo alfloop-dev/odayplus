@@ -98,6 +98,7 @@ def default_state() -> dict[str, Any]:
             "lifecycle": "idle",
             "last_successful_loop_at": None,
             "last_loop_started_at": None,
+            "last_loop_seq": 0,
             "last_loop_finished_at": None,
             "last_loop_duration_ms": None,
             "last_loop_error": None,
@@ -154,6 +155,15 @@ def _remember_read_base(state: dict[str, Any], evidence: set[str]) -> None:
 
 def _nonnegative_cursor_revision(value: Any) -> int:
     if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def normalize_loop_seq(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
         return 0
     try:
         return max(0, int(value))
@@ -272,6 +282,9 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     state["supervisor"].setdefault("lifecycle", "idle")
     state["supervisor"].setdefault("last_successful_loop_at", None)
     state["supervisor"].setdefault("last_loop_started_at", None)
+    state["supervisor"]["last_loop_seq"] = normalize_loop_seq(
+        state["supervisor"].get("last_loop_seq", 0)
+    )
     state["supervisor"].setdefault("last_loop_finished_at", None)
     state["supervisor"].setdefault("last_loop_duration_ms", None)
     state["supervisor"].setdefault("last_loop_error", None)
@@ -1361,6 +1374,52 @@ def _merge_handoff_blocks(
 SAFE_MODE_FIELDS = ("safe_mode_until", "safe_mode_reason", "safe_mode_started_at", "safe_mode_start_id")
 
 
+def _compare_same_pid_loop(
+    base_sup: dict[str, Any] | None,
+    disk_sup: dict[str, Any],
+    mem_sup: dict[str, Any],
+) -> str:
+    """Compare two supervisor snapshots from the same PID; return 'disk', 'mem', or 'same'."""
+    disk_loop_raw = disk_sup.get("last_loop_started_at")
+    mem_loop_raw = mem_sup.get("last_loop_started_at")
+    disk_seq = normalize_loop_seq(disk_sup.get("last_loop_seq", 0))
+    mem_seq = normalize_loop_seq(mem_sup.get("last_loop_seq", 0))
+
+    if isinstance(base_sup, dict):
+        base_loop_raw = base_sup.get("last_loop_started_at")
+        base_seq = normalize_loop_seq(base_sup.get("last_loop_seq", 0))
+        if (
+            (base_loop_raw != disk_loop_raw or base_seq != disk_seq)
+            and mem_loop_raw == base_loop_raw
+            and mem_seq == base_seq
+        ):
+            return "disk"
+
+    if disk_loop_raw != mem_loop_raw:
+        if disk_seq > 0 and mem_seq > 0 and disk_seq != mem_seq:
+            return "disk" if disk_seq > mem_seq else "mem"
+        disk_loop = _proven_time(disk_loop_raw)
+        mem_loop = _proven_time(mem_loop_raw)
+        if disk_loop is not None and mem_loop is not None:
+            if disk_loop > mem_loop:
+                return "disk"
+            if mem_loop > disk_loop:
+                return "mem"
+        elif disk_loop is not None and mem_loop is None:
+            return "disk" if str(mem_sup.get("lifecycle") or "") != "starting" else "mem"
+        elif disk_loop is None and mem_loop is not None:
+            return "mem"
+        if disk_seq != mem_seq:
+            return "disk" if disk_seq > mem_seq else "mem"
+        return "mem"
+
+    if disk_seq != mem_seq:
+        return "disk" if disk_seq > mem_seq else "mem"
+    if bool(disk_loop_raw) or disk_seq > 0:
+        return "same"
+    return "mem"
+
+
 def _merge_supervisor_state(
     base_sup: dict[str, Any] | None,
     disk_sup: dict[str, Any],
@@ -1380,8 +1439,6 @@ def _merge_supervisor_state(
     mem_pid = mem_sup.get("pid")
     disk_hb = _proven_time(disk_sup.get("last_heartbeat_at"))
     mem_hb = _proven_time(mem_sup.get("last_heartbeat_at"))
-    disk_loop_raw = disk_sup.get("last_loop_started_at")
-    mem_loop_raw = mem_sup.get("last_loop_started_at")
 
     if disk_pid is not None and mem_pid != disk_pid:
         if mem_pid is None:
@@ -1402,44 +1459,41 @@ def _merge_supervisor_state(
             return deepcopy(disk_sup)
         return deepcopy(mem_sup)
 
-    if disk_pid is not None and mem_pid == disk_pid and disk_loop_raw != mem_loop_raw:
-        if str(mem_sup.get("lifecycle") or "") == "stopping":
-            merged_sup = deepcopy(mem_sup)
-            if disk_hb is not None and (mem_hb is None or disk_hb > mem_hb):
-                merged_sup["last_heartbeat_at"] = disk_sup["last_heartbeat_at"]
-            return merged_sup
-        if (
-            isinstance(base_sup, dict)
-            and base_sup.get("last_loop_started_at") != disk_loop_raw
-            and mem_loop_raw == base_sup.get("last_loop_started_at")
-        ):
-            return deepcopy(disk_sup)
-        disk_loop = _proven_time(disk_loop_raw)
-        mem_loop = _proven_time(mem_loop_raw)
-        if disk_loop is not None and mem_loop is not None and disk_loop > mem_loop:
-            return deepcopy(disk_sup)
-        if disk_loop is not None and mem_loop is None and str(mem_sup.get("lifecycle") or "") != "starting":
-            return deepcopy(disk_sup)
-        return deepcopy(mem_sup)
-
-    if disk_pid is not None and mem_pid == disk_pid and bool(disk_loop_raw) and disk_loop_raw == mem_loop_raw:
+    if disk_pid is not None and mem_pid == disk_pid:
         disk_lifecycle = str(disk_sup.get("lifecycle") or "")
         mem_lifecycle = str(mem_sup.get("lifecycle") or "")
-        if disk_lifecycle in {"stopping", "degraded"} and mem_lifecycle == "running":
+        if disk_lifecycle == "stopping" and mem_lifecycle != "stopping":
             return deepcopy(disk_sup)
         if mem_lifecycle == "stopping":
             merged_sup = deepcopy(mem_sup)
             if disk_hb is not None and (mem_hb is None or disk_hb > mem_hb):
                 merged_sup["last_heartbeat_at"] = disk_sup["last_heartbeat_at"]
             return merged_sup
+
+        relation = _compare_same_pid_loop(base_sup, disk_sup, mem_sup)
+        if relation == "disk":
+            return deepcopy(disk_sup)
+        if relation == "mem":
+            return deepcopy(mem_sup)
+
+        if disk_lifecycle == "degraded" and mem_lifecycle == "running":
+            return deepcopy(disk_sup)
         if disk_lifecycle == "running" and mem_lifecycle == "running":
             disk_finished = _proven_time(disk_sup.get("last_loop_finished_at"))
             mem_finished = _proven_time(mem_sup.get("last_loop_finished_at"))
-            loop_start = _proven_time(disk_loop_raw)
+            loop_start = _proven_time(disk_sup.get("last_loop_started_at"))
             if (
                 disk_finished is not None
                 and (loop_start is None or disk_finished >= loop_start)
                 and (mem_finished is None or disk_finished > mem_finished)
+            ):
+                return deepcopy(disk_sup)
+            disk_ok = _proven_time(disk_sup.get("last_successful_loop_at"))
+            mem_ok = _proven_time(mem_sup.get("last_successful_loop_at"))
+            if (
+                disk_ok is not None
+                and (loop_start is None or disk_ok >= loop_start)
+                and (mem_ok is None or disk_ok > mem_ok)
             ):
                 return deepcopy(disk_sup)
             merged_sup = deepcopy(mem_sup)
@@ -1596,6 +1650,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
     intended_pid = intended_sup.get("pid")
     intended_lifecycle = intended_sup.get("lifecycle")
     intended_loop_started_at = intended_sup.get("last_loop_started_at")
+    intended_loop_seq = normalize_loop_seq(intended_sup.get("last_loop_seq", 0))
     with runtime_state_transaction_lock(path):
         disk_state = load_json(path, default={})
         disk_sup_before = (
@@ -1647,6 +1702,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
                 and persisted_sup.get("pid") == os.getpid()
                 and persisted_sup.get("lifecycle") == intended_lifecycle
                 and persisted_sup.get("last_loop_started_at") == intended_loop_started_at
+                and normalize_loop_seq(persisted_sup.get("last_loop_seq", 0)) == intended_loop_seq
             ):
                 published_at = str(publish_clock())
                 if disk_sup_before.get("pid") == os.getpid():
@@ -1659,13 +1715,14 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
                 published_heartbeat = published_at
         write_json(path, persisted)
         if published_heartbeat is not None and isinstance(publish_receipt, dict):
+            publish_receipt["published"] = True
+            publish_receipt["written_at"] = published_heartbeat
+            publish_receipt["visible_at"] = published_heartbeat
             visible_at = str(publish_clock())
             published_dt = _proven_time(published_heartbeat)
             visible_dt = _proven_time(visible_at)
             if published_dt is not None and (visible_dt is None or published_dt > visible_dt):
                 visible_at = published_heartbeat
-            publish_receipt["published"] = True
-            publish_receipt["written_at"] = published_heartbeat
             publish_receipt["visible_at"] = visible_at
 
     # Keep the caller's live view aligned with concurrent data incorporated
