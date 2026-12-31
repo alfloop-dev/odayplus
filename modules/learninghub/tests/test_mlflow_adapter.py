@@ -81,7 +81,7 @@ def test_register_model_version_persists_run_tags_artifact_and_registry_lineage(
 
     assert registered.to_dict() == model_version.to_dict()
 
-    client = MlflowClient(tracking_uri=tracking_uri)
+    client = MlflowClient(tracking_uri=tracking_uri, registry_uri=tracking_uri)
     stored_versions = client.search_model_versions("name = 'site_revenue_path'")
     assert len(stored_versions) == 1
     stored = client.get_model_version("site_revenue_path", stored_versions[0].version)
@@ -216,7 +216,7 @@ def test_stage_and_alias_round_trip_from_mlflow_with_a_fresh_repository(
     assert restored.metrics == model_version.metrics
     assert restored.monitoring_config == model_version.monitoring_config
 
-    client = MlflowClient(tracking_uri=tracking_uri)
+    client = MlflowClient(tracking_uri=tracking_uri, registry_uri=tracking_uri)
     mlflow_version = client.get_model_version_by_alias(
         model_version.model_name,
         ModelAlias.PRODUCTION.value,
@@ -234,7 +234,7 @@ def test_registration_is_idempotent_but_rejects_lineage_rewrites(
     adapter.register_model_version(model_version)
     adapter.register_model_version(model_version)
 
-    client = MlflowClient(tracking_uri=tracking_uri)
+    client = MlflowClient(tracking_uri=tracking_uri, registry_uri=tracking_uri)
     assert len(client.search_model_versions("name = 'site_revenue_path'")) == 1
 
     conflicting_artifact = tmp_path / "other-model.pkl"
