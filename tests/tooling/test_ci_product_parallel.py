@@ -2765,20 +2765,26 @@ REUSE_STEP = "Look for a complete merge group run of this commit"
 GATES = ("orchestrator", "product", "product-e2e-gate")
 
 
-def ci_outcome(jobs: dict[str, Any], *, event: str, ref: str, scope: str, reuse_run: str) -> dict[str, str]:
-    """Job results when every job that starts passes, using ci.yml's own conditions and gate scripts."""
+def ci_outcome(
+    jobs: dict[str, Any], *, event: str, ref: str, scope: str, reuse_run: str,
+    scope_result: str = "success", skipped: tuple[str, ...] = (),
+) -> dict[str, str]:
+    """Job results when every job that starts passes, using ci.yml's own conditions and gate scripts.
+
+    ``skipped`` names lanes that did not run whatever their condition says.
+    """
     context = {
         "github.event_name": event, "github.ref": ref,
-        "needs.change-scope.result": "success", "needs.freeze-policy.result": "success",
+        "needs.change-scope.result": scope_result, "needs.freeze-policy.result": "success",
         "needs.change-scope.outputs.scope": scope, "needs.change-scope.outputs.reuse_run": reuse_run,
     }
 
     def holds(condition: str) -> bool:
         return bool(_actions_expression(condition if "${{" in condition else "${{ " + condition + " }}", context))
 
-    results = {"freeze-policy": "success", "change-scope": "success"}
+    results = {"freeze-policy": "success", "change-scope": scope_result}
     for name in (*product_jobs.REUSABLE_LANES, *GATES, "automatic-dev-release"):
-        started = holds(jobs[name]["if"])
+        started = name not in skipped and holds(jobs[name]["if"])
         results[name] = "success" if started else "skipped"
         if started and name == "orchestrator":
             step = _named_step(jobs[name], SHARD_VERIFY_STEP)
@@ -2840,6 +2846,40 @@ def test_nothing_enters_dev_on_a_reused_run(ci_workflow: dict[str, Any], event: 
     assert ordinary["orchestrator"] == ordinary["product"] == "success"
     assert {name for name, result in ordinary.items() if result == "skipped"} == {"automatic-dev-release"} | (
         set() if scope == "product_or_mixed" else {*product_jobs.PRODUCT_SCOPE_LANES, "product-e2e-gate"})
+
+
+@pytest.mark.parametrize(("outcome", "output", "reused"), [
+    ("success", QUEUE_RUN, QUEUE_RUN), ("success", "", ""), ("skipped", "", ""), ("failure", "", ""),
+    ("failure", QUEUE_RUN, ""), ("cancelled", QUEUE_RUN, ""),
+])
+@pytest.mark.parametrize("scope", ["product_or_mixed", "development_tooling"])
+def test_dev_push_runs_everything_unless_the_proof_step_succeeded(
+    ci_workflow: dict[str, Any], outcome: str, output: str, reused: str, scope: str,
+) -> None:
+    jobs = ci_workflow["jobs"]
+    # A failed proof step must not fail change-scope: that would skip the lanes it should start.
+    assert _named_step(jobs["change-scope"], REUSE_STEP)["continue-on-error"] is True
+    published = _actions_expression(jobs["change-scope"]["outputs"]["reuse_run"], {
+        "steps.reuse.outcome": outcome, "steps.reuse.outputs.reuse_run": output})
+    assert published == reused
+    results = ci_outcome(jobs, event="push", ref="refs/heads/dev", scope=scope, reuse_run=published)
+    wanted = {ORCHESTRATOR_SHARD_JOB} if scope == "development_tooling" else set(product_jobs.REUSABLE_LANES)
+    assert {lane for lane in product_jobs.REUSABLE_LANES if results[lane] == "success"} == (
+        set() if reused else wanted)
+
+
+@pytest.mark.parametrize(("scope_result", "reuse_run", "green"), [
+    ("success", QUEUE_RUN, True), ("success", "", False),
+    ("failure", QUEUE_RUN, False), ("skipped", "", False), ("cancelled", QUEUE_RUN, False),
+])
+def test_required_checks_fail_when_lanes_were_skipped_without_proof(
+    ci_workflow: dict[str, Any], scope_result: str, reuse_run: str, green: bool,
+) -> None:
+    """GitHub counts a skipped required check as passed, so each gate must judge the skips itself."""
+    results = ci_outcome(ci_workflow["jobs"], event="push", ref="refs/heads/dev", scope="product_or_mixed",
+                         reuse_run=reuse_run, scope_result=scope_result, skipped=product_jobs.REUSABLE_LANES)
+    assert [results[gate] for gate in GATES] == ["success" if green else "failure"] * len(GATES)
+    assert results["automatic-dev-release"] == ("success" if green else "skipped")
 
 
 @pytest.mark.parametrize(("attempt", "runs"), [("1", True), ("2", False)])

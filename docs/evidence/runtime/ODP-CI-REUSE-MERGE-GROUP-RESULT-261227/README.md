@@ -13,6 +13,7 @@
 - `orchestrator-shard` 有自訂名稱，被略過時 GitHub 可能列出未展開的名稱，因此兩種寫法都接受。
 - 手動觸發沒有 `before` 可比對，原本會在保護路徑檢查失敗，已補上。
 - 紀錄同時寫明 run id 與 attempt。
+- 證明步驟本身失敗時不會讓 `change-scope` 變紅，也不採用它的輸出，所以會跑完整檢查，而不是略過分片。
 
 ## 以真實資料重播
 
@@ -31,6 +32,9 @@
 | `2d6dc668` | 52058835829 | 52049559613/1 | 可沿用 |
 | `841b717c`（#2204） | 52075069120 | 52071315814/1，結論成功但略過產品工作 | 退回完整檢查 |
 
+2026-12-31T17:31Z 又以目前的程式直接向 GitHub 查這兩個提交，結果與上表相同。
+`841b717c` 的拒絕訊息列出被略過的九項產品工作與 `product-e2e-gate`。
+
 ## 修改前後的工作數
 
 以兩版 `ci.yml` 自己的條件計算會啟動的測試工作（含分片）。每個工作的測試指令、分片與逾時設定都沒有改變。
@@ -43,6 +47,23 @@
 | push 到 dev，不可沿用 | 24 → 24 | 11 → 11 |
 | push 到 dev，沿用 | 24 → 0 | 11 → 0 |
 
+[`job-selection.json`](job-selection.json) 是完整清單，比較對象是 `origin/dev` 的 `678bc1cbe8d2`。
+內容包括各事件啟動的工作與分片，以及每個測試工作的步驟、測試指令與逾時。
+除了 `if` 與 `needs`，九個測試工作的定義與修改前完全相同。
+
+## 本機測試
+
+2026-12-31T17:31Z 開始，六檔一次執行，已包含 `origin/dev` `678bc1cbe8d2`。實跑 781、略過 0、失敗 0，結束碼 0。
+
+| 測試檔 | 實跑數 |
+|---|---:|
+| `tests/release/test_automatic_dev_deployment.py` | 232 |
+| `tests/tooling/test_ci_product_parallel.py` | 370 |
+| `tests/tooling/test_ci_orchestrator_parallel.py` | 44 |
+| `tests/contract/test_merge_queue_batch_policy.py` | 93 |
+| `delivery_toolchain/governance/test_classify_change_review_scope.py` | 18 |
+| `tests/tooling/test_staging_iac_ci_collection.py` | 24 |
+
 ## 分鐘數（修改前的實測）
 
 | push | 範圍 | 執行機合計 | 其中沿用後仍會執行的工作 | 從開始到結束 |
@@ -52,10 +73,18 @@
 
 沿用後的實際分鐘數要等合併後才量得到。
 
-## 合併時機
+## 合併時機（驗收 7，尚待 Supervisor 在合併前處理）
 
-2026-12-31 查得 staging 部署 run 52926530398 使用固定發行分支 `release/odp-b1a6430c0ab1`，不是從 dev 派送。
-當時沒有進行中的 staging 部署。合併前要再查一次。
+使用者同意的原紀錄是看板 2026-12-31T16:24:36Z 的 `dependency_update`，由 Claude 互動工作階段轉登，紀錄本身註明「是轉述，不是使用者簽章」：
+
+> 使用者在 odayplus 主機的對話看過說明後回覆「都做」，包含讓本卡提前開工、解除對 ODP-STAGING-ADMISSION-P10-20261226 的等待。
+
+> 原「等 #2180 候選」一項改為：合併前確認進行中的 staging 部署使用固定發行分支，不依賴 dev 直接派送。
+
+這段紀錄寫的是提前開工與解除等待，**沒有寫明同意提前合併**，因此不把它當成合併同意。
+
+2026-12-31T17:31Z 查得最近一次 staging 部署 run 52926530398 使用固定發行分支 `release/odp-b1a6430c0ab1`，已取消，當時沒有進行中的 staging 部署。
+ODP-STAGING-ADMISSION-P10-20261226 仍是 `blocked`，等待使用者決定是否再發。合併前要重新查一次。
 
 ## 合併後待補
 

@@ -950,7 +950,8 @@ def test_scenario_6_tooling_skip_stays_bounded_to_tooling_only_changes() -> None
     # the step that proves it cannot start on a merge group or a pull request.
     assert jobs["orchestrator"].get("if") == "always()", "orchestrator must never be skipped"
     assert jobs["orchestrator-shard"].get("if") == SHARD_IF, "orchestrator shards must never be skipped"
-    assert jobs["change-scope"]["outputs"]["reuse_run"] == "${{ steps.reuse.outputs.reuse_run }}"
+    assert jobs["change-scope"]["outputs"]["reuse_run"] == (
+        "${{ steps.reuse.outcome == 'success' && steps.reuse.outputs.reuse_run || '' }}")
     (reuse,) = [step for step in jobs["change-scope"]["steps"] if step.get("id") == "reuse"]
     assert reuse["if"].startswith("github.event_name == 'push' && github.ref == 'refs/heads/dev' && ")
     assert "||" not in reuse["if"]

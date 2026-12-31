@@ -49,7 +49,7 @@ jobs:
     outputs:
       scope: ${{ steps.classify.outputs.scope }}
       # `<run id>/<attempt>` of the merge_group run a dev push reuses, else empty.
-      reuse_run: ${{ steps.reuse.outputs.reuse_run }}
+      reuse_run: ${{ steps.reuse.outcome == 'success' && steps.reuse.outputs.reuse_run || '' }}
     env:
       ODP_FROZEN_REVIEW_PATH: ${{ needs.freeze-policy.outputs.path }}
     steps:
@@ -199,11 +199,12 @@ jobs:
       # The one reuse decision of a run. The merge queue has usually just run
       # every check on the commit a `dev` push delivers. Only the first attempt
       # of that push may reuse it, and only when each job this push needs ran
-      # and passed there. Anything else, including a failed lookup, leaves
-      # `reuse_run` empty and every job below runs as usual.
+      # and passed there. Anything else, including a failed lookup or a failure
+      # of this step itself, leaves `reuse_run` empty and every job below runs.
       - name: Look for a complete merge group run of this commit
         id: reuse
         if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && github.run_attempt == '1'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           CI_SCOPE: ${{ steps.classify.outputs.scope }}
