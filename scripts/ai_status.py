@@ -1854,13 +1854,15 @@ def _refuse_ambiguous_card_id(state: dict[str, Any], task_id: str) -> None:
 class _UtcInterval(NamedTuple):
     """Every instant that a recorded time can mean: from ``start`` up to, not including, ``end``.
 
-    A time written to the second at least, with its zone, also names one
-    ``instant``: its whole second and the digits after it.
+    Both are counted from ``_UTC_ORIGIN``: next to the first and the last year,
+    the zone or the width takes a time out of the range of ``datetime``. A time
+    written to the second at least, with its zone, also names one ``instant``:
+    its whole second and the digits after it.
     """
 
-    start: datetime
-    end: datetime
-    instant: tuple[datetime, str] | None
+    start: timedelta
+    end: timedelta
+    instant: tuple[timedelta, str] | None
 
     def strictly_before(self, other: _UtcInterval) -> bool:
         """Whether the order is proven. Writers cut the fraction off, so within one second it may not be."""
@@ -1878,6 +1880,7 @@ class _UtcInterval(NamedTuple):
 
 # The time of day as it is written: minute, second, fraction and zone, each if it is there.
 _CLOCK_TIME_RE = re.compile(r"[T ]\d{2}(?::?(\d{2})(?::?(\d{2})(?:[.,](\d+))?)?)?(Z|[+-]\d{2}(?::?\d{2}){0,2})?$")
+_UTC_ORIGIN = datetime(1970, 1, 1, tzinfo=UTC)
 _WIDEST_ZONE = timedelta(hours=14)
 _FILE_CLOCK_TOLERANCE = timedelta(seconds=1)  # The clock of the file system runs behind.
 
@@ -1888,10 +1891,10 @@ def _utc_interval(value: Any) -> _UtcInterval | None:
     Parsing turns `21:26Z` into 21:26:00. Two times that are equal only that way
     prove nothing, and two that could be equal cannot be told apart.
     """
-    start = parse_timestamp(value) if isinstance(value, str) else None
-    if start is None:
+    parsed = parse_timestamp(value) if isinstance(value, str) else None
+    if parsed is None:
         return None
-    start = start.astimezone(UTC)
+    start = parsed.replace(tzinfo=UTC) - _UTC_ORIGIN - (parsed.utcoffset() or timedelta())
     clock = _CLOCK_TIME_RE.search(value.strip())
     minute, second, fraction, zone = clock.groups() if clock else (None, None, None, None)
     if clock is None:
@@ -1902,7 +1905,7 @@ def _utc_interval(value: Any) -> _UtcInterval | None:
         step = timedelta(seconds=1) if second else timedelta(minutes=1) if minute else timedelta(hours=1)
     if zone is None:
         return _UtcInterval(start - _WIDEST_ZONE, start + step + _WIDEST_ZONE, None)
-    instant = (start.replace(microsecond=0), (fraction or "").rstrip("0")) if second else None
+    instant = (start - timedelta(microseconds=start.microseconds), (fraction or "").rstrip("0")) if second else None
     return _UtcInterval(start, start + step, instant)
 
 
@@ -2122,6 +2125,65 @@ def _is_ordinary_handoff(
     ) or bool(_matching_review_submission_events(str(handoff.get("task_id")), handoff, entries))
 
 
+def _kept_handoff_replaced_at(
+    state: dict[str, Any], task: dict[str, Any], handoff: dict[str, Any], entries: list[dict[str, Any]],
+    assigned: dict[int, dict[str, str]], source_idx: int, filed: _UtcInterval,
+) -> tuple[_UtcInterval | None, str | None]:
+    """When an `assign` took the role of a handoff that it kept for a live holder, or why that is not proven.
+
+    Such a handoff has no `resolved_at`, and what closes it later says when the
+    hold ended, not when the role moved. Only the `protected_handoffs` of the
+    `assign` tell. Both are None if no `assign` in the log kept this handoff.
+    ``assigned`` has the pair that each logged `assign` gave, by its row.
+    """
+    marker, target = handoff["superseded_by_assignment"], handoff.get("to")
+    role = marker["role"]
+
+    def same(record: dict[str, Any]) -> bool:
+        return all(record.get(field) == handoff.get(field) for field in ("from", "to", "created_at"))
+
+    kept, closed = (
+        [(idx, record) for idx in sorted(assigned) for record in _dict_entries(entries[idx].get(field)) if same(record)]
+        for field in ("protected_handoffs", "superseded_handoffs")
+    )
+    if not kept:
+        return None, None
+    listed = [*kept, *closed]
+    first, last = kept[0][0], listed[-1][0]
+    # While the handoff is kept, its marker stays as the first `assign` wrote it; the one that closes it writes it anew.
+    marked = last if closed else first
+    settled = _utc_interval(handoff.get("resolved_at"))
+    if (
+        sum(same(other) for other in _dict_entries(state.get("handoffs")) if other.get("task_id") == task["id"]) != 1
+        or any(record.get("role") != role for _, record in listed)
+        or [idx for idx, _ in listed] != sorted({idx for idx, _ in listed})
+        or len(closed) > 1
+        or handoff.get("status") != ("done" if settled else HANDOFF_SUPERSEDED)
+        or not settled and handoff.get("resolved_at") is not None
+        or closed and handoff.get("resolved_at") != entries[last].get("ts")
+        or assigned[marked][role] != active_agent_name(marker.get("replaced_by"))
+        or _legacy_actor_name(marker.get("by")) != _legacy_actor_name(entries[marked].get("agent"))
+    ):
+        return None, f"the records of the assignment that replaced the handoff to {target} contradict each other"
+    moved = _utc_interval(entries[first].get("ts"))
+    if first > source_idx:
+        return None, f"task assignment or roles changed after the original blocker record: the handoff to {target} was replaced"
+    if moved is None or not moved.strictly_before(filed):
+        return None, f"the assignment that replaced the handoff to {target} is not proven to precede the original blocker record"
+    # The scheduler reopens a closed handoff of the same event and leaves its marker, so the role could have gone back.
+    if any(handoff.get(field) for field in ("event_id", "legacy_event_id")) and (
+        last > source_idx or settled is not None and not settled.strictly_before(filed)
+    ):
+        return None, f"the handoff to {target} can have been reused after the original blocker record"
+    if not closed and (
+        live_handoff_holder(task, canonical_agent_name(target))
+        or any(merge_group_route_recovery_hold({**task, "reviewer": reviewer}, state.get("handoffs"))
+               for reviewer in (task.get("reviewer"), target))
+    ):
+        return None, f"the replaced handoff to {target} is still held by a live run, lease, approval or merge recovery"
+    return moved, None
+
+
 def _legacy_blocker_role_change(
     state: dict[str, Any], task: dict[str, Any], entries: list[dict[str, Any]],
     source_idx: int, filed: _UtcInterval, current: dict[str, str],
@@ -2134,7 +2196,8 @@ def _legacy_blocker_role_change(
     be missing or can follow a blocker it preceded. ``entries`` holds everything
     logged for the card since the blocker; none of it may be a role change. An
     `assign` of the current pair is none if a record from before the blocker
-    already gives that pair; alone, it does not say whom it replaced.
+    already gives that pair; alone, it does not say whom it replaced. One that
+    kept a replaced handoff for its live holder is itself the record of when.
     What was recorded earlier can otherwise only contradict the current roles.
     """
     task_id = str(task.get("id") or "")
@@ -2147,6 +2210,7 @@ def _legacy_blocker_role_change(
     # to whom, and whether a native record proves it: words alone can contradict but not support.
     seen: list[tuple[_UtcInterval, bool, int, dict[str, str], bool]] = []
     wait_repaired = assigned_again = False
+    assigned: dict[int, dict[str, str]] = {}
     for idx, entry in enumerate(entries):
         entry_type = str(entry.get("type") or "").strip()
         if entry_type != "assign" and entry_type not in ROLE_TRANSFER_LOG_TYPES | {ASSIGNMENT_REPAIR_LOG_TYPE}:
@@ -2167,6 +2231,7 @@ def _legacy_blocker_role_change(
             if named is None:
                 return changed
             given = {"owner": active_agent_name(named[1]), "reviewer": active_agent_name(named[2])}
+            assigned[idx] = given
             if idx > source_idx:
                 if given != current:
                     return changed
@@ -2182,6 +2247,17 @@ def _legacy_blocker_role_change(
         seen.append((logged, False, idx, given, True))
 
     handoffs = [item for item in _dict_entries(state.get("handoffs")) if item.get("task_id") == task_id]
+    # Handoffs that an `assign` replaced, and when, if it kept them for their holder.
+    replaced: list[tuple[dict[str, Any], _UtcInterval | None]] = []
+    for handoff in handoffs:
+        marker = handoff.get("superseded_by_assignment")
+        if isinstance(marker, dict) and marker.get("role") in tuple(current):
+            replaced_at, problem = _kept_handoff_replaced_at(state, task, handoff, entries, assigned, source_idx, filed)
+            if problem is None and replaced_at is None and _utc_interval(handoff.get("resolved_at")) is None:
+                problem = f"no activity record says when an assignment replaced the handoff to {handoff.get('to')}"
+            if problem:
+                return problem
+            replaced.append((handoff, replaced_at))
     transfers = [item for item in handoffs if not _is_ordinary_handoff(task, item, handoffs, entries)]
     for handoff in transfers:
         message = handoff.get("message")
@@ -2194,7 +2270,10 @@ def _legacy_blocker_role_change(
         if not role:
             continue
         sent, settled = _utc_interval(handoff.get("created_at")), _utc_interval(handoff.get("resolved_at"))
-        settled_before = handoff.get("status") == "done" and settled is not None and settled.strictly_before(filed)
+        settled_before = (
+            handoff.get("status") == "done" and settled is not None and settled.strictly_before(filed)
+            or any(item is handoff and replaced_at is not None for item, replaced_at in replaced)
+        )
         # The scheduler reuses the handoff of an event and leaves its `created_at`.
         reusable = any(handoff.get(field) for field in ("event_id", "legacy_event_id"))
         if sent is None or not sent.strictly_before(filed) or (reusable and not settled_before):
@@ -2205,13 +2284,20 @@ def _legacy_blocker_role_change(
         seen.append((sent, False, -1, {**(_roles_moved_by(message) or {}), **given}, bool(recorded)))
         if settled_before and not isinstance(handoff.get("superseded_by_assignment"), dict):
             seen.append((settled, True, -1, given, bool(recorded)))
-    for handoff in handoffs:
+    for handoff, replaced_at in replaced:
         # A handoff that an `assign` settled says who got its role instead.
-        superseded, settled = handoff.get("superseded_by_assignment"), _utc_interval(handoff.get("resolved_at"))
-        if isinstance(superseded, dict) and superseded.get("role") in current:
-            if settled is None or not settled.strictly_before(filed):
-                return changed
-            seen.append((settled, False, -1, {superseded["role"]: active_agent_name(superseded.get("replaced_by"))}, True))
+        superseded, settled = handoff["superseded_by_assignment"], _utc_interval(handoff.get("resolved_at"))
+        if replaced_at is not None:
+            continue  # That `assign` is in ``seen`` with its own time.
+        if settled is None or not settled.strictly_before(filed):
+            return changed
+        seen.append((settled, False, -1, {superseded["role"]: active_agent_name(superseded.get("replaced_by"))}, True))
+    for handoff, replaced_at in replaced:
+        role, target = handoff["superseded_by_assignment"]["role"], active_agent_name(handoff.get("to"))
+        if replaced_at is not None and any(
+            item[3].get(role) == target and not item[0].strictly_before(replaced_at) for item in seen
+        ):
+            return f"the {role} role is recorded with {target} again after an assignment replaced its handoff"
     if not _assignment_note_is_accounted_for(task, transfers, entries[:source_idx], entries[source_idx:], filed):
         return unproven
 
@@ -2369,7 +2455,7 @@ def _verify_legacy_native_blocker_source(
         raise refuse(exc) from exc
     # What was archived since could hold a second source or a role change, and nothing in the
     # rows that are left tells: `ts` is taken before the wait for the log, so it orders nothing.
-    if archived_at is not None and archived_at >= filed.start - _FILE_CLOCK_TOLERANCE:
+    if archived_at is not None and archived_at - _UTC_ORIGIN >= filed.start - _FILE_CLOCK_TOLERANCE:
         raise refuse(
             f"activity records were archived since it was filed (at {archived_at.isoformat()}); "
             "missing/rotated source evidence is not authority"

@@ -43,6 +43,8 @@ def board(tmp_path, monkeypatch):
     monkeypatch.setenv("PANTHEON_CONFIG_PATH", str(THIS_DIR / "config.example.json"))
     monkeypatch.delenv("AI_STATUS_EXTRA_AGENTS", raising=False)
     monkeypatch.setattr(common, "ROOT", tmp_path)
+    monkeypatch.setattr(ai_status, "ORCHESTRATOR_STATE_FILE", tmp_path / "runtime-state.json")
+    monkeypatch.setattr(ai_status, "APPROVAL_QUEUE_FILE", tmp_path / "approval-queue.json")
     ai_status.clear_ai_status_caches()
     config = {
         "paths": {
@@ -1648,8 +1650,288 @@ def test_a_superseded_handoff_says_who_got_the_role_and_when(board, settled_at, 
     if proven:
         assert_settles_and_dispatches_once(config, path, decision)
     else:
-        assert_refused_without_change(status, path, decision, "assignment or roles changed|roles no longer match")
+        assert_refused_without_change(status, path, decision, "assignment or roles changed|roles no longer match|no activity record says when")
         assert_never_dispatches(config, path)
+
+
+FORMER = "Antigravity"  # Loses the role under test while it still holds a run or a lease.
+
+
+class KeptHandoff:
+    """A card whose `owner` or `reviewer` was replaced while the former one still held it, by the writers themselves.
+
+    The scheduler sent the handoff, the real `assign` replaced it, and every
+    save normalizes the handoffs as the canonical one does.
+    """
+
+    def __init__(self, board, role):
+        self.config, _status, self.path = board
+        self.role = role
+        add_third_agent(self.config)
+        self.config["agents"]["codex2"] = {
+            "id": "codex2", "display_name": "Codex2", "provider": "codex", "account_pool": "fourth"}
+        self.status = {"agents": [], "tasks": [], "blockers": [], "handoffs": [], "_status_write_revision": "initial"}
+        self.assign("Codex2", at="20:00:00")
+        self.task.update(status="in_progress", priority="P1", branch="task/AUTHORITY-001")
+        save(self.path, self.status)
+        self.transfer("Codex2", FORMER, at="20:10:00")
+
+    @property
+    def task(self):
+        return self.status["tasks"][0]
+
+    @property
+    def handoff(self):
+        return next(row for row in self.status["handoffs"] if row["to"] == FORMER)
+
+    def pair(self, name):
+        return (name, "Claude") if self.role == "owner" else ("Codex", name)
+
+    def save(self):
+        ai_status.normalize_handoffs(self.status)
+        save(self.path, self.status)
+
+    def assign(self, name=None, *, at):
+        """Give the role to `name`; by default to who holds it when the wait is filed."""
+        pair = ("Codex", "Claude") if name is None else self.pair(name)
+        with (clock(f"2026-12-27T{at}Z"), mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
+              mock.patch.object(ai_status, "LOG_FILE", activity_log_path(self.path))):
+            ai_status.command_assign(self.status, ["AUTHORITY-001", *pair])
+            self.save()
+
+    def transfer(self, old, new, *, at, logged=True, event=None):
+        """The scheduler's own reassignment, and the record its caller logs after it."""
+        title = "ownership" if self.role == "owner" else "review"
+        message = f"Auto-reassigned {title} from {old} to {new} after repeated {old} quota terminal: 402"
+        owner, reviewer = self.pair(new)
+        with clock(f"2026-12-27T{at}Z"), mock.patch.object(supervisor, "sync_status_pipeline", return_value=True):
+            assert worker_failure_policy.persist_task_reassignment(
+                self.config, task_id="AUTHORITY-001", new_owner=owner, new_reviewer=reviewer, message=message,
+                handoff_to=new, handoff_from=old, event_reference=event)
+            if logged:
+                supervisor.write_activity_log(self.config, {
+                    "type": f"task_{self.role}_reassigned", "task_id": "AUTHORITY-001", "message": message,
+                    f"from_{self.role}": old, f"to_{self.role}": new})
+        self.status = json.loads(self.path.read_text())
+
+    def hold(self, kind="running"):
+        worker = {"task_id": "AUTHORITY-001", "logical_agent_id": FORMER.lower(), "provider": FORMER.lower(), "status": kind}
+        self.task.pop("helper_execution_lease", None)
+        if kind == "lease":
+            self.task["helper_execution_lease"] = {
+                "claimed_by": FORMER, "original_owner": "Codex2", "generation": 1, "lease_expires_at": "2099-01-01T00:00:00Z"}
+        ai_status.ORCHESTRATOR_STATE_FILE.write_text(
+            "{unreadable" if kind == "unreadable"
+            else json.dumps({"workers": {} if kind in {None, "lease"} else {"r": {**worker, "pid": os.getpid()}}}))
+        save(self.path, self.status)
+
+    def replace(self, name=None, *, at="20:20:00"):
+        self.hold()
+        self.assign(name, at=at)
+        assert (self.handoff["status"], "resolved_at" in self.handoff) == ("superseded", False)
+        (record,) = json.loads(activity_log_path(self.path).read_text().splitlines()[-1])["protected_handoffs"]
+        assert (record["to"], record["role"]) == (FORMER, self.role)
+
+    def approve_and_reopen(self, *, at):
+        """An approval closes every other handoff of the card, a kept one too."""
+        with (clock(f"2026-12-27T{at}Z"), mock.patch.object(ai_status, "LOG_FILE", activity_log_path(self.path))):
+            self.task["status"] = "review_approved"
+            self.save()
+            assert (self.handoff["status"], self.handoff["resolved_at"]) == ("done", f"2026-12-27T{at}Z")
+            with mock.patch.object(ai_status, "current_actor_validated", return_value="Claude"):
+                ai_status.command_reopen(self.status, ["AUTHORITY-001", "Superseded base"])
+            self.save()
+        reopened = self.task["review_reopen_history"][-1]
+        with (clock(f"2026-12-27T{at}Z"), mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
+              mock.patch.object(ai_status, "LOG_FILE", activity_log_path(self.path))):
+            ai_status.command_note(self.status, ["AUTHORITY-001", "Fix it", f"--event-id={reopened['event_id']}",
+                                                 f"--event-version={reopened['event_version']}"])
+            self.save()
+
+    def file_wait(self):
+        with clock("2026-12-27T21:26:29Z"):
+            return native_blocker(self.status, self.path, "Engineering wait", versioned=False)
+
+    def refused(self, decision, match):
+        save(self.path, self.status)
+        assert_refused_without_change(self.status, self.path, decision, match)
+        assert_never_dispatches(self.config, self.path)
+
+
+@pytest.mark.parametrize("role", ["owner", "reviewer"])
+@pytest.mark.parametrize("case, closed_at", [
+    ("kept", None), ("kept again", None), ("next one replaced while it was kept", None),
+    ("next one replaced by the scheduler", None),
+    ("closed by the next assign", "21:00:00"), ("closed by an approval", "21:00:00"),
+    ("next one replaced, closed by an approval", "21:00:00"),
+    ("kept again after the wait", None), ("closed by an assign after the wait", "21:30:00"),
+])
+def test_a_handoff_kept_for_a_former_holder_is_dated_by_the_assign_that_kept_it(board, role, case, closed_at):
+    """Every state the writers leave it in. Its `resolved_at` is missing, or says when the hold ended."""
+    card = KeptHandoff(board, role)
+    if "next one replaced" in case:
+        card.replace("Codex2")
+        if case.endswith("scheduler"):
+            card.transfer("Codex2", "Codex" if role == "owner" else "Claude", at="20:30:00")
+        else:
+            card.assign(at="20:30:00")
+        assert card.handoff["superseded_by_assignment"]["replaced_by"] == "Codex2"
+    else:
+        card.replace()
+    if case == "kept again":
+        card.assign(at="20:30:00")
+    if "after the wait" not in case:
+        card.hold(None)
+    if case == "closed by the next assign":
+        card.assign(at="21:00:00")
+    elif case.endswith("by an approval"):
+        card.approve_and_reopen(at="21:00:00")
+    decision = card.file_wait()
+    if case == "kept again after the wait":
+        card.assign(at="21:30:00")
+        card.hold(None)
+    elif case == "closed by an assign after the wait":
+        card.hold(None)
+        card.assign(at="21:30:00")
+    assert (card.handoff["status"], card.handoff.get("resolved_at")) == (
+        ("done", f"2026-12-27T{closed_at}Z") if closed_at else ("superseded", None))
+    assert_settles_and_dispatches_once(card.config, card.path, decision)
+
+
+@pytest.mark.parametrize("role", ["owner", "reviewer"])
+@pytest.mark.parametrize("kind", ["running", "waiting_approval", "suspended_approval", "lease", "unreadable"])
+def test_a_replaced_handoff_that_is_still_held_keeps_the_wait_until_the_hold_ends(board, role, kind):
+    card = KeptHandoff(board, role)
+    card.replace()
+    decision = card.file_wait()
+    card.hold(kind)
+    assert_refused_without_change(card.status, card.path, decision, "still held by a live run, lease, approval")
+    card.hold(None)
+    assert_settles_and_dispatches_once(card.config, card.path, decision)
+
+
+def test_a_replaced_handoff_that_a_merge_recovery_is_judged_by_keeps_the_wait(board):
+    """The recovery holds the route by the reviewer it was sent to, who is no longer the card's."""
+    card = KeptHandoff(board, "reviewer")
+    source, group = "a" * 40, "c" * 40
+    card.task.update(pr_number=7, review_submission={
+        "submitted_by": "Codex", "source_authors": ["Codex"], "source_base": "d" * 40, "source_head": source,
+        "remote_sha": source, "branch": "task/AUTHORITY-001", "pr_number": 7},
+                     merge_route={"head": source, "pr_number": 7, "at": "2026-12-27T20:11:00Z"})
+    card.handoff.update(status="done", resolved_at="2026-12-27T20:12:00Z")
+    card.status["handoffs"].append({
+        "task_id": "AUTHORITY-001", "from": "Codex", "to": FORMER, "message": "The merge group failed", "status": "pending",
+        "reason": ai_status.MERGE_GROUP_FAILURE_HANDOFF_REASON, "created_at": "2026-12-27T20:12:00Z", "pr_number": 7,
+        "head_sha": group, "source_head": source, "run_id": 1, "queue_ref": f"gh-readonly-queue/dev/pr-7-{'b' * 40}"})
+    card.assign(at="20:20:00")
+    assert (card.status["handoffs"][-1]["status"], card.status["handoffs"][-1]["superseded_by_assignment"]["source"]) == (
+        "superseded", "merge_group_failure")
+    decision = card.file_wait()
+    with mock.patch.object(dispatch_policy, "immutable_review_source_authors", return_value=(("Codex",), None)):
+        card.refused(decision, "still held by .* merge recovery")
+        del card.task["merge_route"]  # As the release of the route leaves it.
+        save(card.path, card.status)
+        assert_settles_and_dispatches_once(card.config, card.path, decision)
+
+
+@pytest.mark.parametrize("case, refusal", [
+    ("replaced after the wait", "roles changed after"),
+    ("replaced in the second of the wait", "not proven to precede"),
+    ("record rotated away", "no activity record says when"),
+    ("record of another card", "no activity record says when"),
+    ("record of another handoff", "no activity record says when"),
+    ("record without its handoffs", "no activity record says when"),
+    ("record names another role", "contradict"),
+    ("record lists it twice", "contradict"),
+    ("record by somebody else", "contradict"),
+    ("record names another successor", "contradict|no longer match"),
+    ("record without a time", "roles changed after"),
+    ("two handoffs match the record", "contradict"),
+    ("marker names another successor", "contradict"),
+    ("marker names another author", "contradict"),
+    ("open again with its marker", "contradict"),
+    ("closed without a time", "contradict"),
+    ("given back and taken again", "again after an assignment replaced"),
+    ("given back by the scheduler and taken again", "again after an assignment replaced"),
+])
+def test_a_kept_handoff_without_one_consistent_record_from_before_the_wait_keeps_it(board, case, refusal):
+    card = KeptHandoff(board, "reviewer")
+    if case == "replaced after the wait":
+        decision = card.file_wait()
+        card.replace(at="21:30:00")
+        card.hold(None)
+        card.refused(decision, refusal)
+        return
+    card.replace(at="21:26:29" if case == "replaced in the second of the wait" else "20:20:00")
+    if case.startswith("given back"):
+        card.task["status"] = "todo"  # A card in progress has the handoff closed once the role is back.
+        save(card.path, card.status)
+        if case.startswith("given back by the scheduler"):
+            card.transfer("Claude", FORMER, at="20:30:00")
+        else:
+            card.assign(FORMER, at="20:30:00")
+        card.assign(at="20:40:00")
+        assert card.handoff["status"] == "superseded"
+        card.task["status"] = "in_progress"
+    card.hold(None)
+    if case == "record rotated away":
+        rotate_away(activity_log_path(card.path))
+    decision = card.file_wait()
+
+    def change(rows):
+        idx = max(idx for idx, row in enumerate(rows) if row.get("protected_handoffs"))
+        row = rows[idx]
+        (kept,) = row["protected_handoffs"]
+        row.update({
+            "record of another card": {"task_id": "OTHER-1"},
+            "record of another handoff": {"protected_handoffs": [{**kept, "created_at": "2026-12-27T20:09:00Z"}]},
+            "record without its handoffs": {"protected_handoffs": []},
+            "record names another role": {"protected_handoffs": [{**kept, "role": "owner"}]},
+            "record lists it twice": {"protected_handoffs": [kept, kept]},
+            "record by somebody else": {"agent": "Claude"},
+            "record names another successor": {"message": "Assigned AUTHORITY-001 to Codex with reviewer Codex2"},
+            "record without a time": {"ts": None},
+        }[case])
+        return rows
+
+    handoff = card.handoff
+    if case == "two handoffs match the record":
+        card.status["handoffs"].append({**handoff, "message": "Another one", "status": "done"})
+    elif case.startswith("marker names"):
+        handoff["superseded_by_assignment"]["replaced_by" if case.endswith("successor") else "by"] = "Codex2"
+    elif case == "open again with its marker":
+        handoff["status"] = "pending"
+    elif case == "closed without a time":
+        handoff["status"] = "done"
+    elif case.startswith("record") and case != "record rotated away":
+        rewrite_log(card.path, change)
+    card.refused(decision, refusal)
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_a_closed_handoff_that_the_scheduler_can_reuse_is_not_dated_by_its_first_assign(board, reused):
+    """It reopens the closed handoff of an event in place, marker and all, and its log record can be missing."""
+    card = KeptHandoff(board, "reviewer")
+    event = {"event_schema_version": 1, "event_id": "reopen-1", "event_version": 1}
+    card.status["handoffs"][:] = []
+    card.save()
+    card.transfer("Codex2", FORMER, at="20:15:00", event=event)
+    card.replace()
+    card.hold(None)
+    card.assign(at="20:30:00")
+    assert (len(card.status["handoffs"]), card.handoff["status"]) == (1, "done")
+    decision = card.file_wait()
+    if not reused:
+        orchestrator_note(card.status, card.path, "Exact decision", **decision)
+        assert card.status["blockers"][-1]["status"] == "resolved"
+        assert card.task["status"] == "blocked"  # Nobody has decided the event of that handoff.
+        return
+    card.transfer("Claude", FORMER, at="21:30:00", logged=False, event=event)
+    assert (len(card.status["handoffs"]), card.handoff["created_at"]) == (1, "2026-12-27T20:15:00Z")
+    card.hold()
+    card.assign(at="21:40:00")
+    card.hold(None)
+    card.refused(decision, "contradict|reused after|not proven unchanged")
 
 
 def test_a_reused_handoff_does_not_date_the_reassignment_it_was_sent_for_again(board):

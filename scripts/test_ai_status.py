@@ -11088,6 +11088,83 @@ class TaskEventPersistenceTests(unittest.TestCase):
                     finally:
                         leftover.unlink()
 
+    # In UTC, or with the width of what they leave out, these leave the years that `datetime` has.
+    EDGE_TIMES = (
+        "0001-01-01T00:00:00+14:00", "0001-01-01T00:00:00.0000001+00:01", "0001-01-01T00:00:00", "0001-01-01",
+        "9999-12-31T23:59:59-12:00", "9999-12-31T23:59:59Z", "9999-12-31T23:59:59.9999999Z", "9999-12-31T23:59Z",
+        "9999-12-31T23Z", "9999-12-31T23:59:59", "9999-12-31",
+    )
+    # The first two would be 10000-01-01; no reader here has that year, so nothing says that they are another time.
+    UNREADABLE_TIMES = ("9999-12-31T24:00:00Z", "+10000-01-01T00:00:00Z", "2026-12-27T21:26:29+24:00")
+
+    def test_times_at_the_ends_of_the_calendar_are_compared_and_never_overflow(self) -> None:
+        at = ai_status._utc_interval
+        wait = at("2026-12-27T21:26:29Z")
+        for value in self.EDGE_TIMES:
+            with self.subTest(value=value):
+                edge = at(value)
+                self.assertLess(edge.start, edge.end)
+                self.assertFalse(wait.may_be_same_instant(edge) or edge.may_be_same_instant(wait))
+                early = value.startswith("0001")
+                self.assertEqual((edge.strictly_before(wait), wait.strictly_before(edge)), (early, not early))
+        for value in self.UNREADABLE_TIMES:
+            self.assertIsNone(at(value))
+        for one, other, same in (
+            ("0001-01-01T00:00:00+14:00", "0001-01-01T01:00:00+15:00", True),
+            ("0001-01-01T00:00:00+14:00", "0001-01-01T00:00:00+13:59", False),
+            ("9999-12-31T23:59:59-12:00", "9999-12-31T12:59:59-23:00", True),
+            ("9999-12-31T23:59:59.9999999Z", "9999-12-31T23:59:59.9999998Z", False),
+            ("9999-12-31T23:59:59.9999990Z", "9999-12-31T23:59:59.999999Z", True),
+        ):
+            with self.subTest(one=one, other=other):
+                self.assertEqual((at(one).same_instant(at(other)), at(one).may_be_same_instant(at(other))), (same, same))
+
+    def test_legacy_native_blocker_is_decided_beside_activity_at_the_ends_of_the_calendar(self) -> None:
+        """A row that is certainly another time, card or kind is passed over; one that could be the source refuses."""
+        initial, legacy_id, lines = self.seed_ambiguity_table()
+        *earlier, line = lines
+        source, blocker = json.loads(line), initial["blockers"][-1]
+        files = (ai_status.STATUS_FILE, ai_status.LOG_FILE)
+        elsewhere = ({"task_id": self.OTHER_ID}, {"type": "note"}, {"agent": "Codex"}, {"message": "Another text"})
+        # (label, blocker rows, log rows beside the source, refusal or None)
+        table: list[tuple[str, list[dict[str, Any]], list[dict[str, Any]], str | None]] = []
+        for value in (*self.EDGE_TIMES, *self.UNREADABLE_TIMES):
+            readable = value in self.EDGE_TIMES
+            table += [
+                (f"{value}, otherwise the source", [blocker], [{**source, "ts": value}],
+                 None if readable else "original unversioned activity record"),
+                (f"{value}, something else", [blocker], [{**source, "ts": value, **other} for other in elsewhere], None),
+                (f"{value}, another wait on the card", [{**blocker, "created_at": value}, blocker], [],
+                 None if readable else "could come from the same original activity record"),
+                (f"{value}, assigned", [blocker], [
+                    {"ts": value, "agent": "Orchestrator", "type": "assign", "task_id": self.TASK_ID,
+                     "message": f"Assigned {self.TASK_ID} to Pi with reviewer Codex"}],
+                 None if value.startswith("0001") else "roles changed after"),
+            ]
+        for label, blockers, beside, refusal in table:
+            with self.subTest(case=label):
+                ai_status.save_state({**copy.deepcopy(initial), "blockers": copy.deepcopy(blockers)})
+                ai_status.LOG_FILE.write_text(
+                    "".join([*earlier, *(json.dumps(row) + "\n" for row in beside), line]), encoding="utf-8")
+                before = [path.read_bytes() for path in files]
+                decide = ("Orchestrator", "note", self.TASK_ID, "Which?", f"--legacy-event-id={legacy_id}")
+                if refusal:
+                    with self.assertRaisesRegex(SystemExit, refusal):
+                        self.run_command(*decide)
+                    self.assertEqual([path.read_bytes() for path in files], before)
+                    continue
+                state = self.run_command(*decide)
+                self.assertEqual([row["status"] for row in state["blockers"]], [*["open"] * (len(blockers) - 1), "resolved"])
+                self.assertTrue(ai_status.LOG_FILE.read_bytes().startswith(before[1]))
+        # The wait itself is filed there: the source is found or not, and the order to the assignment decides.
+        for value, refusal in [(value, "valid creation time|roles changed after") for value in (
+                *self.EDGE_TIMES, *self.UNREADABLE_TIMES)]:
+            with self.subTest(filed=value):
+                wait = {**blocker, "created_at": value}
+                ai_status.save_state({**copy.deepcopy(initial), "blockers": [wait]})
+                ai_status.LOG_FILE.write_text("".join([*earlier, json.dumps({**source, "ts": value}) + "\n"]), encoding="utf-8")
+                self.assert_legacy_decision_refused(ai_status._legacy_native_blocker_ref(self.TASK_ID, wait)[1], refusal)
+
     def test_exact_decision_refuses_a_card_id_that_is_not_unique_or_differs_only_by_blanks(self) -> None:
         """The board readers strip card ids, so whose record is decided would be open; both event forms refuse."""
         _, legacy_id = self.seed_legacy_blocker()
@@ -12307,6 +12384,87 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 self.older_assign("Claude", earlier)
                 state = self.assign(*pair)
                 self.assertEqual(self.subject_handoffs(state), [self.settled(sent, pair[1])])
+
+    def test_a_wait_filed_after_a_submitted_handoff_was_kept_is_decided_once(self) -> None:
+        self.decide_wait_beside_a_kept_submission([
+            ("kept", "superseded", None), ("closed by the next assign", "done", None)])
+
+    def test_a_kept_submission_that_was_left_behind_or_lost_its_proof_still_dates_the_reassignment(self) -> None:
+        self.decide_wait_beside_a_kept_submission([
+            ("kept, left behind by an older assign", "superseded", None),
+            ("kept, its candidate not provable since", "superseded", None)])
+
+    def test_a_submission_still_held_or_replaced_after_the_wait_keeps_it(self) -> None:
+        self.decide_wait_beside_a_kept_submission([
+            ("still held", "superseded", "still held by a live run"),
+            ("replaced after the wait", "done", "roles changed after|no longer match")])
+
+    def decide_wait_beside_a_kept_submission(self, cases: list[tuple[str, str, str | None]]) -> None:
+        """Only native commands: the submission, the assignment that replaced its reviewer, the wait and the decision."""
+        run = {"task_id": self.TASK_ID, "logical_agent_id": self.FORMER.lower(), "provider": self.FORMER.lower(),
+               "status": "running", "pid": os.getpid()}
+
+        def at(minute: str) -> Any:
+            return mock.patch.object(ai_status, "iso_now", return_value=f"2026-12-14T{minute}:00Z")
+
+        def file_wait() -> str:
+            with at("15:00"):
+                state = self.run_as("Claude", "blocker", self.TASK_ID, "Engineering wait", "Orchestrator")
+            blocker = state["blockers"][-1]
+            for field in ("event_schema_version", "event_id", "event_version"):
+                blocker.pop(field)
+            for field in ("task_event_version", "last_task_event"):
+                self.task(state).pop(field)
+            ai_status.save_state(state)
+            logs = ai_status.load_logs()
+            for field in ("event_schema_version", "event_id", "event_version"):
+                logs[-1].pop(field)
+            ai_status.LOG_FILE.write_text("".join(json.dumps(row) + "\n" for row in logs), encoding="utf-8")
+            return ai_status._legacy_native_blocker_ref(self.TASK_ID, blocker)[1]
+
+        for case, status, refusal in cases:
+            with self.subTest(case=case):
+                self.fresh()
+                sent = self.left_behind() if "left behind" in case else self.submitted()
+                late = case == "replaced after the wait"
+                decision = file_wait() if late else ""
+                self.write_workers({"r": run})
+                with at("15:30" if late else "14:30"):
+                    state = self.assign("Claude", self.CURRENT)
+                if not late:  # The blocked card's save has already closed what its reviewer was sent.
+                    self.assertEqual(self.subject_handoffs(state), [self.held(sent, "reviewer", self.CURRENT)])
+                if case != "still held":
+                    self.write_workers({})
+                if "not provable" in case:
+                    with at("14:40"), mock.patch.object(ai_status, "resolve_task_sha", return_value="2" * 40), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        self.assign("Claude", self.CURRENT)
+                    self.assertIn("unproven_handoffs", ai_status.load_logs()[-1])
+                elif case.startswith("closed"):
+                    with at("14:40"):
+                        self.assign("Claude", self.CURRENT)
+                decision = decision or file_wait()
+                (handoff,) = before = self.subject_handoffs(ai_status.load_state())
+                self.assertEqual((handoff["status"], "resolved_at" in handoff), (status, status == "done"))
+                files = [ai_status.STATUS_FILE, ai_status.LOG_FILE]
+                content = [path.read_bytes() for path in files]
+                decide = ("Orchestrator", "note", self.TASK_ID, "Exact decision", f"--legacy-event-id={decision}")
+                with at("16:00"):
+                    if refusal:
+                        with self.assertRaisesRegex(SystemExit, refusal):
+                            self.run_as(*decide)
+                        self.assertEqual([path.read_bytes() for path in files], content)
+                        continue
+                    state = self.run_as(*decide)
+                self.assertEqual(self.subject_handoffs(state), before)
+                self.assertEqual((self.task(state)["status"], state["blockers"][-1]["status"]), ("in_progress", "resolved"))
+                config = self.scan_config()
+                config["events"]["enqueue_runtime_events"] = False
+                runtime, launched = self.runtime_state.load_runtime_state(config), []
+                for _round in range(3):
+                    self.tick(config, runtime, launched)
+                self.assertEqual(self.launched_agents(launched), ["Claude"])
+                self.assertEqual(self.task()["review_submission"]["remote_sha"], self.head)
 
     def test_owner_role_alternation_preserves_former_review_provenance_and_verification(self) -> None:
         """Role alternation through `owner` must not mask or overwrite a `submit_review` handoff's reviewer origin."""
