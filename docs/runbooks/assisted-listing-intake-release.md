@@ -640,8 +640,9 @@ separate clone:
 `5e40c63968`, tested commit `0411b07d15`; the first real run of the supervising
 runner, exit 0) were read by the phases above with a clone of that commit as the
 checkout: `uat` 130 of 130 and 8 of 8; `all` and `cutover` exit 0, BLOCKED, five formal
-conditions. This is drill evidence, not a staging UAT. The publishing step changed
-after that run; its first real run is the CI of the submitted commit.
+conditions. This is drill evidence, not a staging UAT. The publishing rename first ran
+for real in CI run 52873140619 of `af04c375ba`, with the same result. How the exit code
+is taken over changed after that; its first real run is the CI of the submitted commit.
 
 **Size.** Diff against `dev` over the changed files, added/removed lines: 6241/385 at
 `9db50e46f1`, 4638/379 at `5e40c63968`. The final numbers, the test times and the CI
