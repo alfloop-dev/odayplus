@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
@@ -127,10 +128,22 @@ def _registered_runtime(
     artifact_bytes = trained.estimator.to_artifact_bytes()
     artifact_path.write_bytes(artifact_bytes)
     tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
+    mlflow_artifacts = tmp_path / "mlflow-artifacts"
+    mlflow_artifacts.mkdir(parents=True, exist_ok=True)
+    from mlflow.tracking import MlflowClient
+
+    client = MlflowClient(tracking_uri=tracking_uri, registry_uri=tracking_uri)
+    experiment_name = "production-model-runtime-tests"
+    if client.get_experiment_by_name(experiment_name) is None:
+        client.create_experiment(
+            experiment_name,
+            artifact_location=mlflow_artifacts.as_uri(),
+        )
     adapter = MlflowRegistryAdapter(
         repository if repository is not None else InMemoryLearningHubRepository(),
         tracking_uri=tracking_uri,
-        experiment_name="production-model-runtime-tests",
+        experiment_name=experiment_name,
+        client=client,
     )
     adapter.register_model_version(
         ModelVersion(
@@ -156,6 +169,7 @@ def _registered_runtime(
     return (
         MlflowProductionModelRuntime(
             tracking_uri=tracking_uri,
+            client=client,
             # Explicitly declare the sitescore name mapping for this integration
             # test. Since sitescore is governed-disabled in production, the default
             # production_model_names() no longer includes it; the test exercises the
@@ -172,8 +186,12 @@ def _registered_governed_runtime(
 ) -> tuple[MlflowProductionModelRuntime, Path]:
     """Actual artifact + actual release records, using only synthetic local data.
 
-    This acceptance fixture never enables the governed-disabled service or
-    provides a production business approval. The injected registry must be the
+    Temporarily replaces ``MODEL_SPECS["sitescore"]`` with a
+    ``production_release_enabled=True`` copy ONLY while creating the synthetic
+    local release record inside ``service.request_release(...)``, and restores
+    the canonical disabled contract automatically on return or exception. This
+    never enables the governed-disabled service in production or represents
+    real-label evidence or business approval. The injected registry must be the
     score worker's actual same-engine durable repository.
     """
     from models.shared_ml import MetricThreshold
@@ -191,7 +209,10 @@ def _registered_governed_runtime(
         aliases=frozenset(),
     )
     adapter = MlflowRegistryAdapter(
-        repository, tracking_uri=runtime.tracking_uri, client=runtime.client
+        repository,
+        tracking_uri=runtime.tracking_uri,
+        experiment_name="production-model-runtime-tests",
+        client=runtime.client,
     )
     service = LearningHubService(
         repository=repository,
@@ -279,22 +300,27 @@ def _registered_governed_runtime(
         metrics_summary=metrics,
     )
     service.register_model_version(model_version=model, model_card=card, validation_run=validation)
-    service.request_release(
-        model_name=model.model_name,
-        version=model.version,
-        release_type=ReleaseType.FULL,
-        reason="synthetic local acceptance fixture",
-        approval_id="synthetic-local-approval",
-        rollback_target=model.version,
-        monitoring_window="48h",
-        success_criteria=("local test inference succeeds",),
-        fail_criteria=("local test regression",),
-        requested_by="ml-owner",
-        approved_by="reviewer-a",
-        correlation_id="synthetic-local-release",
-        expected_release_revision=repository.get_release_revision(model.model_name),
-        idempotency_key="synthetic-local-governed-release",
-    )
+    sitescore_spec = MODEL_SPECS["sitescore"]
+    with patch.dict(
+        MODEL_SPECS,
+        {"sitescore": replace(sitescore_spec, production_release_enabled=True)},
+    ):
+        service.request_release(
+            model_name=model.model_name,
+            version=model.version,
+            release_type=ReleaseType.FULL,
+            reason="synthetic local acceptance fixture",
+            approval_id="synthetic-local-approval",
+            rollback_target=model.version,
+            monitoring_window="48h",
+            success_criteria=("local test inference succeeds",),
+            fail_criteria=("local test regression",),
+            requested_by="ml-owner",
+            approved_by="reviewer-a",
+            correlation_id="synthetic-local-release",
+            expected_release_revision=repository.get_release_revision(model.model_name),
+            idempotency_key="synthetic-local-governed-release",
+        )
     return runtime, artifact
 
 
@@ -609,3 +635,257 @@ def _request() -> Request:
     )
     request.state.correlation_id = "corr-production-runtime"
     return request
+
+
+def _governed_sitescore_state(repository: Any, client: Any) -> dict[str, Any]:
+    return {
+        "versions": tuple(repository.list_model_versions(SITESCORE_MODEL_NAME)),
+        "aliases": {
+            alias: repository.get_alias(SITESCORE_MODEL_NAME, alias) for alias in ModelAlias
+        },
+        "revision": repository.get_release_revision(SITESCORE_MODEL_NAME),
+        "sagas": tuple(repository.list_release_sagas(SITESCORE_MODEL_NAME)),
+        "decisions": tuple(repository.list_release_decisions()),
+        "remote_aliases": dict(client.get_registered_model(SITESCORE_MODEL_NAME).aliases),
+        "remote_versions": tuple(
+            sorted(
+                (raw.version, raw.current_stage, dict(raw.tags), tuple(raw.aliases))
+                for raw in client.search_model_versions(f"name='{SITESCORE_MODEL_NAME}'")
+            )
+        ),
+    }
+
+
+def _assert_sitescore_still_blocked(
+    service: Any,
+    repository: Any,
+    client: Any,
+    *,
+    version: str,
+    rollback_target: str | None,
+) -> None:
+    from models.model_ready.contracts import MODEL_SPECS as CANONICAL_MODEL_SPECS
+    from modules.learninghub import LearningHubError, ReleaseType
+
+    reason = "SITESCORE_REAL_LABEL_EVIDENCE_AND_INDEPENDENT_APPROVAL_REQUIRED"
+    assert MODEL_SPECS["sitescore"].production_release_enabled is False
+    assert MODEL_SPECS["sitescore"].production_block_reason == reason
+    assert CANONICAL_MODEL_SPECS["sitescore"].production_release_enabled is False
+    assert CANONICAL_MODEL_SPECS["sitescore"].production_block_reason == reason
+
+    before = _governed_sitescore_state(repository, client)
+    for release_type in (ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL):
+        with pytest.raises(LearningHubError, match=reason):
+            service.request_release(
+                model_name=SITESCORE_MODEL_NAME,
+                version=version,
+                release_type=release_type,
+                reason=f"post-fixture blocked {release_type.value}",
+                approval_id=f"post-fixture-approval-{release_type.value}",
+                rollback_target=(
+                    rollback_target
+                    if release_type in {ReleaseType.CANARY, ReleaseType.FULL}
+                    else None
+                ),
+                monitoring_window="48h",
+                success_criteria=("blocked",),
+                fail_criteria=("unexpected write",),
+                requested_by="ml-owner",
+                approved_by="reviewer-a",
+                correlation_id=f"post-fixture-corr-{release_type.value}",
+                expected_release_revision=repository.get_release_revision(SITESCORE_MODEL_NAME),
+                idempotency_key=f"post-fixture-key-{version}-{release_type.value}",
+            )
+        assert _governed_sitescore_state(repository, client) == before
+
+
+def test_registered_governed_runtime_restores_disabled_sitescore_contract_after_return(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mlflow.tracking import MlflowClient
+
+    from models.shared_ml import MetricThreshold
+    from modules.learninghub import LearningHubService
+    from shared.audit.worm import LocalAppendOnlyWormSink
+    from shared.governance import default_model_performance_drift_policy
+    from shared.infrastructure.persistence import (
+        DurableArtifactStore,
+        DurableAuditLog,
+        DurableLearningHubRepository,
+        SqliteDocumentStore,
+        SqliteEngine,
+    )
+    from tests.integration._learninghub_fixtures import model_card
+
+    external_uri = f"sqlite:///{tmp_path / 'external-registry.db'}"
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", external_uri)
+    engine = SqliteEngine(str(tmp_path / "durable.db"))
+    try:
+        repository = DurableLearningHubRepository(SqliteDocumentStore(engine))
+        runtime, artifact = _registered_governed_runtime(tmp_path / "fixture", repository)
+        adapter = MlflowRegistryAdapter(
+            repository,
+            tracking_uri=runtime.tracking_uri,
+            experiment_name="production-model-runtime-tests",
+            client=runtime.client,
+        )
+        service = LearningHubService(
+            repository=repository,
+            registry=adapter,
+            audit_log=DurableAuditLog(
+                engine,
+                worm_sink=LocalAppendOnlyWormSink(tmp_path / "post-return-worm"),
+            ),
+            artifact_store=DurableArtifactStore(repository._store),
+            runtime_mode="test",
+        )
+        enable_model_publish(service, tenant_id="tenant-a")
+
+        # Register a second validated/backtested/approved candidate and verify
+        # new SHADOW/CANARY/FULL releases remain blocked after fixture return.
+        existing = repository.get_model_version(SITESCORE_MODEL_NAME, "2026.07.24")
+        artifact_v2 = tmp_path / "fixture" / "sitescore-lightgbm-v2.zip"
+        artifact_bytes = artifact.read_bytes()
+        artifact_v2.write_bytes(artifact_bytes)
+        candidate = ModelVersion(
+            model_name=SITESCORE_MODEL_NAME,
+            version="2026.07.25",
+            artifact_uri=artifact_v2.as_uri(),
+            dataset_snapshot_id=existing.dataset_snapshot_id,
+            feature_schema_version=existing.feature_schema_version,
+            label_version=existing.label_version,
+            metrics=existing.metrics,
+            stage=ModelStage.DEV,
+            aliases=frozenset(),
+            run_id="training-sitescore-20260725",
+            git_sha=existing.git_sha,
+            monitoring_config={
+                "artifact_sha256": compute_content_digest(artifact_bytes),
+                "output_transform": dict(SITESCORE_OUTPUT_TRANSFORM),
+            },
+        )
+        adapter.register_model_version(candidate)
+        policy = default_model_performance_drift_policy()
+        metrics = {"normalized_mae": 0.11, "p80_coverage": 0.82}
+        baseline = {"normalized_mae": 0.15, "p80_coverage": 0.78}
+        thresholds = (
+            MetricThreshold("normalized_mae", max_value=0.25),
+            MetricThreshold("p80_coverage", min_value=0.70),
+        )
+        validation = service.validate_candidate(
+            model_name=candidate.model_name,
+            model_version=candidate.version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            metrics=metrics,
+            baseline_metrics=baseline,
+            thresholds=thresholds,
+            calibration_summary={"p80_coverage": 0.82},
+            decision_policy=policy,
+        )
+        service.evaluate_backtest(
+            model_name=candidate.model_name,
+            model_version=candidate.version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            metrics=metrics,
+            baseline_metrics=baseline,
+            thresholds=thresholds,
+            decision_policy=policy,
+            calibration_summary={"p80_coverage": 0.82},
+        )
+        card = replace(
+            model_card(
+                candidate.version,
+                candidate.dataset_snapshot_id,
+                validation.validation_run_id,
+                model_name=candidate.model_name,
+            ),
+            intended_use="Synthetic local SiteScore acceptance fixture",
+            not_intended_use="Production scoring or business approval",
+            feature_set_id="synthetic-sitescore-features",
+            label_set_id="synthetic-sitescore-labels",
+            algorithm="lightgbm_regressor",
+            metrics_summary=metrics,
+        )
+        service.register_model_version(
+            model_version=candidate,
+            model_card=card,
+            validation_run=validation,
+        )
+        _assert_sitescore_still_blocked(
+            service,
+            repository,
+            runtime.client,
+            version="2026.07.25",
+            rollback_target="2026.07.24",
+        )
+        external_client = MlflowClient(tracking_uri=external_uri, registry_uri=external_uri)
+        assert external_client.search_registered_models() == []
+    finally:
+        engine.close()
+
+
+def test_registered_governed_runtime_restores_disabled_sitescore_contract_after_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mlflow.tracking import MlflowClient
+
+    from modules.learninghub import LearningHubService
+    from shared.audit.worm import LocalAppendOnlyWormSink
+    from shared.infrastructure.persistence import (
+        DurableArtifactStore,
+        DurableAuditLog,
+        DurableLearningHubRepository,
+        SqliteDocumentStore,
+        SqliteEngine,
+    )
+
+    engine = SqliteEngine(str(tmp_path / "durable-failed.db"))
+    try:
+        repository = DurableLearningHubRepository(SqliteDocumentStore(engine))
+        fixture_dir = tmp_path / "failed-fixture"
+        with monkeypatch.context() as failing:
+
+            def fail_release(self, **kwargs):
+                assert MODEL_SPECS["sitescore"].production_release_enabled is True
+                raise RuntimeError("injected mid-release failure")
+
+            failing.setattr(LearningHubService, "request_release", fail_release)
+            with pytest.raises(RuntimeError, match="injected mid-release failure"):
+                _registered_governed_runtime(fixture_dir, repository)
+
+        tracking_uri = f"sqlite:///{fixture_dir / 'mlflow.db'}"
+        client = MlflowClient(tracking_uri=tracking_uri, registry_uri=tracking_uri)
+        adapter = MlflowRegistryAdapter(
+            repository,
+            tracking_uri=tracking_uri,
+            experiment_name="production-model-runtime-tests",
+            client=client,
+        )
+        service = LearningHubService(
+            repository=repository,
+            registry=adapter,
+            audit_log=DurableAuditLog(
+                engine,
+                worm_sink=LocalAppendOnlyWormSink(tmp_path / "post-exception-worm"),
+            ),
+            artifact_store=DurableArtifactStore(repository._store),
+            runtime_mode="test",
+        )
+        enable_model_publish(service, tenant_id="tenant-a")
+        state = _governed_sitescore_state(repository, client)
+        assert state["sagas"] == ()
+        assert state["decisions"] == ()
+        assert state["remote_aliases"] == {}
+        assert all(alias is None for alias in state["aliases"].values())
+        _assert_sitescore_still_blocked(
+            service,
+            repository,
+            client,
+            version="2026.07.24",
+            rollback_target="2026.07.24",
+        )
+    finally:
+        engine.close()

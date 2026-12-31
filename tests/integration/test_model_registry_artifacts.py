@@ -61,6 +61,7 @@ from modules.learninghub import (
     run_learninghub_release,
 )
 from modules.learninghub.application.release import (
+    LearningHubError,
     ModelReleaseDecision,
     _model_card_checksum,
 )
@@ -308,6 +309,92 @@ def _release(service: LearningHubService, **kwargs):
     kwargs.setdefault("requested_by", "ml-owner")
     kwargs.setdefault("approved_by", "reviewer-a")
     return service.request_release(**kwargs)
+
+
+def _historical_release(
+    service: LearningHubService,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    model_key: str,
+    **kwargs,
+):
+    """Create a pre-disable historical release in this isolated test only.
+
+    This is not real-label evidence or a current release approval. For disabled
+    models, the canonical MODEL_SPECS entry is restored immediately after the
+    historical release completes (or raises).
+    """
+    spec = MODEL_SPECS[model_key]
+    if spec.production_release_enabled:
+        return _release(service, **kwargs)
+    with monkeypatch.context() as history:
+        history.setitem(MODEL_SPECS, spec.key, replace(spec, production_release_enabled=True))
+        decision = _release(service, **kwargs)
+    assert MODEL_SPECS[model_key].production_release_enabled is False
+    return decision
+
+
+def _release_side_effect_snapshot(service: LearningHubService, model_name: str) -> dict[str, object]:
+    repository = service.repository
+    client = service.registry._require_client()
+    return {
+        "versions": tuple(repository.list_model_versions(model_name)),
+        "aliases": {alias: repository.get_alias(model_name, alias) for alias in ModelAlias},
+        "revision": repository.get_release_revision(model_name),
+        "sagas": tuple(repository.list_release_sagas(model_name)),
+        "decisions": tuple(repository.list_release_decisions()),
+        "audit": tuple(service.audit_log.list_events()),
+        "remote_aliases": dict(client.get_registered_model(model_name).aliases),
+        "remote_versions": tuple(
+            sorted(
+                (raw.version, raw.current_stage, dict(raw.tags), tuple(raw.aliases))
+                for raw in client.search_model_versions(f"name='{model_name}'")
+            )
+        ),
+    }
+
+
+def _assert_disabled_model_rejects_new_releases(
+    service: LearningHubService,
+    *,
+    model_key: str,
+    version: str,
+    rollback_target: str,
+) -> None:
+    """After contract restoration, new SHADOW/CANARY/FULL must fail with zero side effects."""
+    spec = MODEL_SPECS[model_key]
+    if spec.production_release_enabled:
+        return
+    assert spec.production_release_enabled is False
+    if model_key == "sitescore":
+        assert (
+            spec.production_block_reason
+            == "SITESCORE_REAL_LABEL_EVIDENCE_AND_INDEPENDENT_APPROVAL_REQUIRED"
+        )
+    before = _release_side_effect_snapshot(service, spec.model_name)
+    for release_type in (ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL):
+        with pytest.raises(
+            LearningHubError,
+            match=f"{spec.key} production release is BLOCKED: {spec.production_block_reason}",
+        ):
+            _release(
+                service,
+                model_name=spec.model_name,
+                version=version,
+                release_type=release_type,
+                reason=f"blocked {release_type.value} after restore",
+                approval_id=f"approval-{model_key}-blocked-{release_type.value}",
+                rollback_target=(
+                    rollback_target
+                    if release_type in {ReleaseType.CANARY, ReleaseType.FULL}
+                    else None
+                ),
+                monitoring_window="24h",
+                success_criteria=("mae within threshold",),
+                fail_criteria=("mae regresses",),
+                correlation_id=f"corr-{model_key}-blocked-{release_type.value}",
+            )
+        assert _release_side_effect_snapshot(service, spec.model_name) == before
 
 
 # -- 1. lifecycle persistence across restart ----------------------------------
@@ -1470,7 +1557,7 @@ def test_real_geographic_rows_reject_ten_admission_counterexamples_without_trace
 @pytest.mark.requires_live_env
 @pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
 def test_released_readback_rejects_cross_version_validation_on_shared_snapshot(
-    geographic_source, db_path: str, model_key: str,
+    geographic_source, db_path: str, monkeypatch: pytest.MonkeyPatch, model_key: str,
 ) -> None:
     spec = MODEL_SPECS[model_key]
     engine, service, artifacts = _build_durable(db_path)
@@ -1488,12 +1575,19 @@ def test_released_readback_rejects_cross_version_validation_on_shared_snapshot(
         assert snapshot1.dataset_snapshot_id == snapshot2.dataset_snapshot_id
         assert validation1.passed and validation2.passed
         assert validation1.validation_run_id != validation2.validation_run_id
-        release_v1 = _release(
-            service, model_name=spec.model_name, version=v1.version,
+        release_v1 = _historical_release(
+            service, monkeypatch, model_key=model_key,
+            model_name=spec.model_name, version=v1.version,
             release_type=ReleaseType.FULL, reason="promote validated v1",
             approval_id=f"approval-{model_key}-shared-v1", rollback_target=v1.version,
             monitoring_window="48h", success_criteria=("mae within threshold",),
             fail_criteria=("mae regresses",), correlation_id=f"corr-{model_key}-shared-v1",
+        )
+        _assert_disabled_model_rejects_new_releases(
+            service,
+            model_key=model_key,
+            version=v2.version,
+            rollback_target=v1.version,
         )
     finally:
         engine.close()
@@ -1677,8 +1771,10 @@ def test_alias_pointing_to_wrong_version_and_governance_drift_fail_closed(
             version="sim-202612-v2",
             rows=rows,
         )
-        release_v1 = _release(
+        release_v1 = _historical_release(
             service,
+            monkeypatch,
+            model_key=model_key,
             model_name=spec.model_name,
             version=v1.version,
             release_type=ReleaseType.FULL,
@@ -1732,8 +1828,10 @@ def test_alias_pointing_to_wrong_version_and_governance_drift_fail_closed(
             )
 
         # Shadow-promote v2 (still not PRODUCTION); asserting alias=PRODUCTION against v2 must fail.
-        _release(
+        _historical_release(
             service,
+            monkeypatch,
+            model_key=model_key,
             model_name=spec.model_name,
             version=v2.version,
             release_type=ReleaseType.SHADOW,
@@ -1754,6 +1852,13 @@ def test_alias_pointing_to_wrong_version_and_governance_drift_fail_closed(
                 expected=release_governance_values(shadow_v2),
                 alias=ModelAlias.PRODUCTION,
             )
+
+        _assert_disabled_model_rejects_new_releases(
+            service,
+            model_key=model_key,
+            version=v2.version,
+            rollback_target=v1.version,
+        )
 
         # Negative 2: MLflow alias drifted to wrong version (v2) while durable points to v1.
         client = registry._require_client()
