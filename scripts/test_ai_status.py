@@ -10943,7 +10943,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
             ("bad row", "".join(lines) + "{bad\n", "malformed JSON"),
             ("row that is no object", "".join(lines) + "[]\n", "non-object entry"),
             ("glued rows", "".join(earlier) + line.rstrip("\n") + line, "malformed JSON"),
-            ("rows parted by a bare CR", "".join(earlier) + line.rstrip("\n") + "\r" + line, "malformed JSON"),
+            ("rows parted by a bare CR", "".join(earlier) + line.rstrip("\n") + "\r" + line, "bare carriage return"),
             ("last row not terminated", "".join(lines).rstrip("\n"), "not terminated"),
         ):
             table.append((label, {}, log, refusal))

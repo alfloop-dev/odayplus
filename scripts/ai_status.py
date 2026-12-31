@@ -2244,9 +2244,11 @@ def _verify_legacy_native_blocker_source(
     try:
         # Nothing locks the log, so the order matters: a rotation of the CLI writes its archive before it
         # shortens the log, and one of the Supervisor moves the whole log away, the source with it.
-        # A decision would be glued to a record without its newline and spoil both.
-        if LOG_FILE.exists() and not LOG_FILE.read_bytes().endswith(b"\n"):
+        raw = LOG_FILE.read_bytes() if LOG_FILE.exists() else b"\n"
+        if not raw.endswith(b"\n"):  # The decision would be glued to that record and spoil both.
             raise ValueError("the last activity record is not terminated")
+        if re.search(rb"\r(?!\n)", raw):  # Reading as text would make two records of that line.
+            raise ValueError("an activity record holds a bare carriage return")
         logs = load_logs(strict=True)
         archived_at = _activity_log_archived_at(LOG_FILE)
     except (OSError, ValueError) as exc:
@@ -3494,7 +3496,7 @@ def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
             )
         return []
     try:
-        text = LOG_FILE.read_bytes().decode("utf-8")  # `read_text` would also end a record at a bare "\r".
+        text = LOG_FILE.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         if strict:
             raise ValueError(f"canonical activity log is unreadable: {exc}") from exc
@@ -3502,7 +3504,7 @@ def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
     logs: list[dict[str, Any]] = []
     # Only a newline ends a record: `splitlines` also cuts at U+2028 and others that a message may hold.
     for line_no, line in enumerate(text.split("\n"), start=1):
-        line = line.strip(" \t\r")
+        line = line.strip(" \t")
         if not line:
             continue
         try:
