@@ -2967,6 +2967,8 @@ def test_a_kept_original_yields_only_after_it_expires(
 _ADMISSIONS = {
     ("fresh", "initial"): 1, ("fresh", "pre_sign"): 2, ("fresh", "issuing"): 4, ("fresh", "issued"): 5,
     ("recovery", "initial"): 1, ("recovery", "issuing"): 2, ("recovery", "issued"): 3,
+    # The board rejects the issued receipt once, and the admission runs again.
+    ("fresh", "retry"): 5, ("recovery", "retry"): 3,
 }
 
 
@@ -3013,10 +3015,19 @@ def test_expiry_during_any_admission_keeps_its_refusal_and_the_original(
         find_originals(len(admissions) + 1)
         return errors
 
+    rejected = []
+
+    def commit(config, candidate):
+        if stage == "retry" and not rejected and candidate["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issued":
+            rejected.append(True)
+            return False
+        return harness["commit"](config, candidate)
+
     find_originals(1)
     monkeypatch.setattr(bridge, "issuance_errors", evaluate)
     revoked = _count_revocations(harness, monkeypatch)
-    assert default_entry["run"](clock=lambda: clock[0])
+    assert default_entry["run"](commit=commit, clock=lambda: clock[0])
+    assert bool(rejected) is (stage == "retry")
     assert len(admissions) == target and admissions[-1] == ("issued" if stage == "issued" else "issuing")
     assert len(fired) == 1 + duplicated
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
