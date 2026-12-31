@@ -75,18 +75,9 @@ DEFAULT_STATE_DIR = ROOT / ".orchestrator/state/release-leases"
 DEFAULT_ARCHIVE_DIR = ROOT / "ai-task-archive/tasks"
 
 DONE_STATUS = "done"
-KNOWN_INCOMPLETE_DEPENDENCY_STATUSES = frozenset({
-    "todo",
-    "in_progress",
-    "review",
-    "review_approved",
-    "blocked",
-    "cancelled",
-    "superseded",
-})
 ISSUER_NAME = ".orchestrator/release_lease.py"
-# The one public class for archive evidence that exists but cannot be read. It is
-# also the dependency state then, so it never reads as a known incomplete one.
+# The one public class, and dependency state, for archive evidence that exists but
+# cannot be read or contradicts itself.
 ARCHIVE_UNREADABLE = "release archive evidence cannot be read"
 
 
@@ -95,7 +86,6 @@ def dependency_errors(
     task_id: str,
     *,
     archive_dir: Path | None = None,
-    confirmed_errors: list[str] | None = None,
     archived_states: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return why *task_id*'s dependency graph does not authorise a release yet.
@@ -150,15 +140,9 @@ def dependency_errors(
             continue
         elif state == ARCHIVE_UNREADABLE:
             errors.append(f"dependency {dependency_id} of {task_id}: {ARCHIVE_UNREADABLE}")
-        elif state in KNOWN_INCOMPLETE_DEPENDENCY_STATUSES:
-            error = f"dependency {dependency_id} of {task_id} is {state!r}, expected {DONE_STATUS!r}"
-            errors.append(error)
-            if confirmed_errors is not None:
-                confirmed_errors.append(error)
         else:
             errors.append(
-                f"dependency {dependency_id} of {task_id} has unrecognized status {state!r}; "
-                "refusing to assume its completion state"
+                f"dependency {dependency_id} of {task_id} is {state!r}, expected {DONE_STATUS!r}"
             )
     return errors
 
@@ -202,6 +186,36 @@ def _dependency_state(
     return None
 
 
+def archive_contradicts_itself(archived: dict[str, Any], task_id: str | None = None) -> bool:
+    """Return True when an archive names another task, or two terminal states.
+
+    Older writers left some fields out, so only a field that is present counts.
+    """
+    snapshot = archived.get("task")
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    ids = {normalize_task_id(doc[key]) for doc, key in ((archived, "task_id"), (snapshot, "id")) if key in doc}
+    states = {
+        str(doc[key]).strip().lower()
+        for doc, key in ((archived, "terminal_status"), (snapshot, "status")) if key in doc
+    }
+    return len(ids | ({task_id} if task_id is not None else set())) > 1 or len(states) > 1
+
+
+def _is_typed_correction(record: Any) -> bool:
+    """Return True for the field types the canonical correction writer uses.
+
+    The shared validator compares and converts loosely, so it would take True for
+    version 1 and an object for a timestamp.
+    """
+    return isinstance(record, dict) and type(record.get("schema_version")) is int and all(
+        isinstance(record.get(field), str)
+        for field in (
+            "type", "task_id", "actor", "coordination_task_id", "reason",
+            "evidence_ref", "invalidated_at", "snapshot_sha256",
+        )
+    )
+
+
 def _archived_dependency_state(archive_dir: Path, dependency_id: str) -> str | None:
     """Read an archived snapshot and its canonical correction without coercing types."""
     normalized = normalize_task_id(dependency_id)
@@ -224,9 +238,13 @@ def _archived_dependency_state(archive_dir: Path, dependency_id: str) -> str | N
         return ARCHIVE_UNREADABLE
     if not isinstance(archived, dict):
         return None
+    if archive_contradicts_itself(archived, normalized):
+        return ARCHIVE_UNREADABLE
     if correction is not None:
-        if validate_archive_correction_record(corr_payload, normalized, snap_bytes):
-            return None
+        if not _is_typed_correction(corr_payload) or validate_archive_correction_record(
+            corr_payload, normalized, snap_bytes
+        ):
+            return ARCHIVE_UNREADABLE
         return "blocked"
     env_outcome = archived.get("terminal_outcome")
     if env_outcome is not None and not isinstance(env_outcome, str):
@@ -300,14 +318,9 @@ def issuance_errors(
     release_sha: str | None = None,
     archive_dir: Path | None = None,
     root: Path = ROOT,
-    confirmed_errors: list[str] | None = None,
     archived_states: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Return every refusal; optionally collect the dependencies known to be incomplete.
-
-    Only those confirmed refusals let the bridge retire a lease. A registry
-    refusal of any kind still refuses, but it never retires anything.
-    """
+    """Return every precondition that blocks issuing a lease for this request."""
 
     errors: list[str] = []
     if not isinstance(target_environment, str) or target_environment not in TARGET_ENVIRONMENTS:
@@ -318,7 +331,6 @@ def issuance_errors(
         status,
         task_id,
         archive_dir=archive_dir,
-        confirmed_errors=confirmed_errors,
         archived_states=archived_states,
     ))
     errors.extend(manifest_errors)

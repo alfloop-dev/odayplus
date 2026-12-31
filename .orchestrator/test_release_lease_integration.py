@@ -223,6 +223,13 @@ def _set_task_status(harness: dict, task_id: str, status: str) -> None:
     raise AssertionError(f"missing task {task_id}")
 
 
+def _withdraw(harness: dict) -> None:
+    """Record the Human/Ops withdrawal, the refusal that retires this approval's own lease."""
+    current = _read_status(harness)
+    current["tasks"][1][bridge.REQUEST_FIELD]["status"] = "withdrawn"
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+
 def _run(harness: dict, dispatch, *, loader=None, public_loader=None, ref_resolver=None, now=NOW, clock=None) -> bool:
     harness["store_clock"][0] = now
     return bridge.process_release_lease_issuance(
@@ -1600,8 +1607,8 @@ def test_stale_cas_issuing_recovery_with_multiple_issued_leases_revokes_matching
     assert any("multiple conflicting" in err for err in task_after[bridge.ISSUANCE_FIELD]["receipt"]["errors"])
 
 
-def test_stale_cas_issuing_recovery_with_failed_preconditions_revokes_and_blocks(harness: dict) -> None:
-    """When an issuing task's dependencies become incomplete, recovery revokes GCS lease and blocks."""
+def test_stale_cas_issuing_recovery_with_a_failed_dependency_keeps_the_lease_and_blocks(harness: dict) -> None:
+    """When an issuing task's dependencies become incomplete, recovery blocks and leaves the lease to expire."""
     lease = build_lease(
         task_id=TASK_ID,
         release_id=str(harness["manifest"]["release_id"]),
@@ -1616,7 +1623,7 @@ def test_stale_cas_issuing_recovery_with_failed_preconditions_revokes_and_blocks
         approval_id=str(harness["request"].get("approval_id") or ""),
         approval_nonce_digest=bridge._safe_digest(harness["request"].get("nonce")),
     )
-    harness["store"].record_issued(lease)
+    before = harness["store"].record_issued(lease)
 
     # Set dependency to in_progress (not done)
     _set_task_status(harness, DEPENDENCY_ID, "in_progress")
@@ -1641,7 +1648,7 @@ def test_stale_cas_issuing_recovery_with_failed_preconditions_revokes_and_blocks
     )
     assert dispatches == []
 
-    assert harness["store"].get(lease["lease_id"])["state"] == "revoked"
+    assert harness["store"].get(lease["lease_id"]) == before
     task_after = _read_status(harness)["tasks"][1]
     assert task_after[bridge.ISSUANCE_FIELD]["state"] == "blocked"
     assert any("required dependency expected 'done'" in err for err in task_after[bridge.ISSUANCE_FIELD]["receipt"]["errors"])
@@ -4253,7 +4260,7 @@ def _count_revocations(harness: dict, monkeypatch: pytest.MonkeyPatch) -> list[s
     ("consumed", [_CONFLICT, _ALREADY_USED]),
     ("revoked", [_CONFLICT, _ALREADY_USED]),
     ("deleted", [_HISTORICAL_CORRUPTED]),
-    ("unknown_state", ["durable lease state is unknown"]),
+    ("unknown_state", ["durable lease state is unknown", _HISTORICAL_CORRUPTED]),
     ("lookup_failed", [_LOOKUP_FAILED]),
 ])
 def test_default_entry_current_lease_leaves_issued_between_reads(
@@ -4491,18 +4498,18 @@ def test_default_entry_cleanup_compares_the_complete_record_inside_native_transi
     store, replace, _ = isolated_native_store
     request = _approve(harness, "a", NOW)
     lease = _lease_for(harness, request, NOW)
-    # A verified lease with a failed prerequisite is eligible for cleanup on
+    # A verified lease of a withdrawn approval is eligible for cleanup on
     # recovery. Fresh issuance reaches the same cleanup after final admission.
     if path == "recovery":
         _interrupt_issuance(harness, request, NOW)
-        _set_task_status(harness, DEPENDENCY_ID, "in_progress")
+        _withdraw(harness)
     else:
-        # Mutate prerequisite after lease reconciliation but before final admission.
+        # Withdraw after lease reconciliation but before final admission.
         native_key = bridge._resolve_public_key
 
         def key(*args, **kwargs):
             result = native_key(*args, **kwargs)
-            _set_task_status(harness, DEPENDENCY_ID, "in_progress")
+            _withdraw(harness)
             return result
 
         monkeypatch.setattr(bridge, "_resolve_public_key", key)
@@ -4783,11 +4790,11 @@ def test_default_entry_failed_issuance_keeps_a_pointer_or_uncertainty(
 def test_default_entry_cleanup_reads_the_lease_again(
     harness: dict, default_entry: dict, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
-    """A failed precondition retires this approval's lease only while its record is still the same."""
+    """A withdrawal retires this approval's lease only while its record is still the same."""
     request = _approve(harness, "a", NOW)
     lease = _lease_for(harness, request, NOW)
     _interrupt_issuance(harness, request, NOW)
-    _set_task_status(harness, DEPENDENCY_ID, "in_progress")
+    _withdraw(harness)
     twin = _unread_twin(harness, lease, change)
     native_resolve = bridge._resolve_public_key
 
@@ -4797,12 +4804,19 @@ def test_default_entry_cleanup_reads_the_lease_again(
         return native_resolve(*args, **kwargs)
 
     monkeypatch.setattr(bridge, "_resolve_public_key", resolve)
-    revocations = _count_revocations(harness, monkeypatch)
+    revocations, asked = _count_revocations(harness, monkeypatch), []
+    counted = harness["store"].revoke
+
+    def revoke(presented, **kwargs):
+        asked.append(presented["lease_id"])
+        return counted(presented, **kwargs)
+
+    monkeypatch.setattr(harness["store"], "revoke", revoke)
     assert default_entry["run"]()
     assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "blocked"
     assert json.loads(harness["store"]._path(lease["lease_id"]).read_text()) == twin
     assert not default_entry["run"]()
-    assert default_entry["calls"] == [] and revocations == []
+    assert default_entry["calls"] == [] and revocations == [] and asked == [lease["lease_id"]]
 
 
 @pytest.mark.parametrize("path", _PATHS)
@@ -5866,19 +5880,20 @@ def test_v63_complete_snapshots_preserve_json_types(
     if at == "cleanup":
         changed["audit_version"] = value
         if path == "recovery":
-            _set_task_status(harness, DEPENDENCY_ID, "in_progress")
+            _withdraw(harness)
         original_resolve = bridge._resolve_public_key
 
         def resolve(*args, **kwargs):
             result = original_resolve(*args, **kwargs)
             if path == "fresh":
-                _set_task_status(harness, DEPENDENCY_ID, "in_progress")
+                _withdraw(harness)
             return result
 
         monkeypatch.setattr(bridge, "_resolve_public_key", resolve)
-        revoke = store.revoke
+        revoke, raced = store.revoke, []
 
         def racing_revoke(lease, **kwargs):
+            raced.append(lease["lease_id"])
             replace(lease["lease_id"], changed)
             return revoke(lease, **kwargs)
 
@@ -5899,6 +5914,7 @@ def test_v63_complete_snapshots_preserve_json_types(
         monkeypatch.setattr(store, "get", get)
     assert default_entry["run"]()
     assert default_entry["calls"] == []
+    assert at != "cleanup" or raced == [own["lease_id"]]
     assert store.get(own["lease_id"]) == changed
     assert store.get(own["lease_id"])["state"] == "issued"
     assert not default_entry["run"]()
@@ -6103,7 +6119,7 @@ def test_v63_known_finished_recovery_is_not_permanent_uncertainty(
 
 
 @pytest.mark.parametrize("path", _PATHS)
-@pytest.mark.parametrize("failure", ["bad_signature", "failed_dependency"])
+@pytest.mark.parametrize("failure", ["bad_signature", "duplicate"])
 def test_v63_refusal_cannot_cleanup_a_competing_reservation(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
     path: str, failure: str,
@@ -6118,7 +6134,7 @@ def test_v63_refusal_cannot_cleanup_a_competing_reservation(
         row["lease"]["signature"]["value"] = "00" * 64
         replace(own["lease_id"], row)
     else:
-        _set_task_status(harness, DEPENDENCY_ID, "in_progress")
+        _lease_for(harness, request, NOW)
     before = store.list_records()
     original = bridge._resolve_public_key
     competing = []
