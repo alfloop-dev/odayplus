@@ -77,7 +77,7 @@ def prepare_database(database_url):
             for role in roles:
                 conn.execute("INSERT INTO identity.account_roles(account_id,role,granted_by) VALUES(%s,%s,'isolated-browser-fixture')", (actor, role.value))
             conn.execute("INSERT INTO identity.account_scopes(account_id) VALUES(%s)", (actor,))
-        workflow, calendar, retention = _workflow_row(), _calendar_row(), _audit_retention_row()
+        workflow, calendar, retention = _workflow_row(), _calendar_row(at=now), _audit_retention_row()
         workflow.parameters["assignee_role_bindings"]["site-reviewer"] = Role.SITE_REVIEWER.value
         calendar.parameters.update({"coverage_from": f"{now.year - 1}-01-01", "coverage_through": f"{now.year + 1}-12-31", "date_overrides": {}})
         for row in (workflow, calendar, retention):
@@ -353,7 +353,7 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
         connection.execute("INSERT INTO identity.account_roles(account_id,role,granted_by) VALUES(%s,'records_manager','isolated-browser-fixture')",
             (ids["actor"],))
         rows = [replace(row, policy_version_id=row.policy_label + ":" + ids["tenant"], tenant_id=ids["tenant"],
-            approved_by=ids["actor"]) for row in (_workflow_row(), _calendar_row(), _audit_retention_row())]
+            approved_by=ids["actor"]) for row in (_workflow_row(), _calendar_row(at=now), _audit_retention_row())]
         rows[0].parameters["calendar_version_id"] = rows[1].policy_version_id
         rows[0].parameters["assignee_role_bindings"]["site-reviewer"] = Role.SITE_REVIEWER.value
         rows[1].parameters.update(coverage_from=f"{now.year-1}-01-01", coverage_through=f"{now.year+1}-12-31", date_overrides={})
