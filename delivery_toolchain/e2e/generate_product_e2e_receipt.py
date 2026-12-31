@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -42,14 +43,15 @@ def _write_whole(path: Path, value: dict[str, Any]) -> None:
     """Create ``path`` with its whole content, or fail because it is already there."""
     path.parent.mkdir(parents=True, exist_ok=True)
     encoded = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    # Opened like any new file, so that the result has the permissions of one.
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4()}.tmp")
     try:
-        with os.fdopen(fd, "wb") as handle:
+        with temporary.open("xb") as handle:
             handle.write(encoded)
         # A link, unlike a rename, never replaces what another process put there.
-        os.link(tmp_name, path)
+        os.link(temporary, path)
     finally:
-        os.unlink(tmp_name)
+        temporary.unlink(missing_ok=True)
 
 
 def run_pytest_stage(run_id: str, output_path: Path) -> int:

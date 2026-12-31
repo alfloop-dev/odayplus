@@ -24,7 +24,8 @@ fail-closed cutover gate.
 ## 2. The release harness
 
 ```bash
-python3 delivery_toolchain/release/assisted_listing_intake/run.py --phase all \
+uv run --frozen --python 3.12 python \
+  delivery_toolchain/release/assisted_listing_intake/run.py --phase all \
   --output-dir docs/evidence/completion/ODP-INTAKE-RELEASE-001 \
   --uat-report docs/evidence/e2e/raw_playwright_results.json
 ```
@@ -166,15 +167,15 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    the run is no longer cancelled and ends with the result of the rename. `SIGKILL`
    before the rename leaves no public receipt either.
 
-   The exit code is that of the first failure, and is decided once, in the last step. It
-   is the first failure the stages recorded or ended with, whatever its number: a stage
-   that itself exits 130 is a failed stage, not a cancelled run. Without one it is the first
-   log, move, cleanup or receipt step that failed; a later problem is only printed
-   ("Exit N after the stages: ..."). A signal is only noted when it arrives and gives the
-   exit code, 130, 143 or 129, when nothing has failed. A stage that the signal itself
-   interrupts has no result. The run also fails because of a stage whose exit could not be
-   recorded; the stages after it are then printed only, so that a later failure is
-   never recorded as if it were the first.
+   A run that failed or was cancelled always exits nonzero, publishes no receipt and
+   keeps the failures its stages had recorded on the "Runner status" line. The stages end
+   with 0 only if they came to their end without a failure and without a signal, also
+   one that somebody sent to them and not to the runner. The runner's exit code is that
+   of the stages; if it is 0, that of the first log, move, cleanup or receipt step that
+   failed ("Exit N after the stages: ..."); and without any failure 130, 143 or 129 for the
+   signal. With several failures and signals at once, do not read more into the number
+   than that the run failed. A stage whose exit could not be recorded fails the run too;
+   the stages after it are then printed only.
 
    One execution owns `docs/evidence/e2e` from its start until its last process has
    ended. It holds a lock on that directory; a second run started meanwhile changes
@@ -340,6 +341,15 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    never leaves an earlier green one. If any of them cannot be replaced, no phase
    runs: the command exits 2, prints a refused verdict and names the files that are
    still from an earlier run. Do not use those files.
+
+   `uat.json`, the `--uat-report` file and the two files beside it must be regular files
+   or links to one. A FIFO, a device, a directory or a file without read permission is
+   refused at once, and the verdict names it.
+
+   None of the three evidence files may also be an output of the same run, whether by
+   path, symbolic link or hard link. The command then leaves that file as it is, writes a
+   refused verdict to every other output, prints the reason and exits 2. Keep the
+   evidence outside `--output-dir`, or under names that are not `<phase>.json`.
 
    `uat.json` keeps three things apart. `case_counts` counts expected cases only, for
    the whole `packet` (130) and for the `intake_spec` (8), in the columns `expected`,
@@ -571,7 +581,7 @@ then every source reads `UNKNOWN`. 000042 refuses to run without 000041's column
 ## 8. Verification commands (release gate)
 
 ```bash
-python3 -m pytest tests/ops/test_assisted_listing_intake_release.py -q
+uv run --frozen --python 3.12 python -m pytest tests/ops/test_assisted_listing_intake_release.py -q
 delivery_toolchain/e2e/run_product_e2e.sh  # needs INTAKE_TEST_DATABASE_URL, see §2 uat
 python3 delivery_toolchain/e2e/check_product_release_gate.py
 python3 delivery_toolchain/e2e/check_product_grade_ci_gates.py --require-go --report
@@ -591,26 +601,32 @@ constants in `drills.py`. They served the formal release path, which belongs to
 the parent task. The limits that `dev` already had are unchanged and tested with
 the new first condition switched off (`environment_shown` in the release tests).
 
+**What the review of `19424a200d` changed.** The regressions fail on that commit:
+
+| Finding | Before | Now | Regression |
+|---|---|---|---|
+| `INT` sent to the stages themselves after the last one was recorded as 0 | exit 0, receipt published | nonzero, no receipt | `test_stages_that_are_cancelled_never_complete_a_run`, `test_stages_that_someone_else_interrupts_never_complete_a_run` |
+| `uat.json`, the report or a file beside it is a FIFO or a link to one | waited for ever | refused at once and named, as are directories and unreadable files | `test_run_cli_refuses_an_input_that_is_no_readable_file_at_once_and_names_it` |
+| an evidence file is also an output of the run | overwritten, then read as the report | left as it is; the other outputs say why; exit 2 | `test_run_cli_never_replaces_the_evidence_it_was_given` |
+| permissions of new reports, receipts and the native record | owner only | those of any new file, as on `dev` | `test_run_write_concurrent_writers_publish_complete_json`, `test_runner_hands_same_run_native_result_to_the_recorder` |
+
+Removed for it: inferring from `playwright-payload.json` whether the stages had a result,
+reading a failure back from their record to choose the exit code, and their exit 0
+after an interrupt. Which of several failures gives the exit code is no longer promised.
+
 **What the review of `dc9b2446c7` changed.** The regressions fail on that commit:
 
 | Finding | Before | Now | Regression |
 |---|---|---|---|
 | listing with a suite that names no file, nor does one around it | used as the selection | expected `null` with the reason, nothing compared; the report is refused for the same reason | `test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_nothing`, `test_run_cli_uat_judges_a_nameless_source_in_the_report_like_one_in_the_listing` |
-| `native` itself exits 130, its record is lost, then a stop | 143 | 130 | `test_runner_keeps_the_first_failure_whatever_follows` |
-| a cleanup or receipt step has failed, then a stop | 143 | the exit of that step | `test_runner_that_is_cancelled_keeps_the_failure_of_a_step_after_the_stages` |
 | stop between starting the stages and knowing their process id | the whole suite ran first | stopped at once | `test_runner_that_is_cancelled_at_any_moment_stops_and_leaves_no_receipt` |
 | another run starts or is about to publish while CI judges its archive | a good archive was refused | the verdict stays the same | `test_the_verdict_on_an_archive_does_not_depend_on_what_the_checkout_does_next` |
 | a file disappears between the check and the read | collection aborted without `collection.json` | named under `omitted` | `test_a_file_that_disappears_while_it_is_collected_is_named_in_the_manifest` |
-
-Removed for it: every comparison of an exit with 128 or 130, the second exit code of a
-stopped stage, and the working tree scan of an archive.
 
 **What the review of `af04c375ba` changed.** The regressions fail on that commit:
 
 | Finding | Before | Now | Regression |
 |---|---|---|---|
-| only the first failed stage could not be recorded, a later one could | the later exit code | the exit of the stages, which is the first failure | `test_runner_keeps_the_first_failure_whatever_follows` |
-| stop while the runner takes over the result of the stages | 143 | the failure the stages ended with | `test_runner_stopped_while_it_takes_over_the_stages_result_keeps_it` |
 | listing with files, `testDir` or root of another checkout, or a spec under another suite | used as the selection, or false missing and extra cases | expected `null` with the reason, nothing compared | `test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_nothing` |
 | another run publishes while CI archives | an unfinished or mixed archive was reported complete | the archived files decide | `test_a_successful_collection_judges_only_what_it_archived` |
 | packet of the runner on `dev`, whose native record has no `environment` | refused even as history | readable; still refused by UAT and `--expect-complete` | `test_packets_of_both_runner_generations_stay_readable_but_only_a_finished_run_passes` |
@@ -622,7 +638,6 @@ stopped stage, and the working tree scan of an archive.
 | nine-case report without a recorded end | `uat` and `all` passed, also from the cache | refused by `uat`, `all` and `cutover`; counts kept | `test_run_cli_refuses_every_mode_without_a_recorded_end_and_keeps_its_diagnosis` |
 | runner killed while its `mv` was running | receipt published afterwards | the runner is the `mv`; nothing is published | `test_runner_becomes_the_rename_that_publishes` |
 | `.env.e2e` that yields another project on each reading | another stack was "removed", cleanup 0 | read once, one project throughout | `test_runner_starts_diagnoses_and_removes_the_same_stack` |
-| stage failed, then a stop or a failed record of the exit | 143, 137 or 1 | the exit of the stage | `test_runner_keeps_the_first_failure_whatever_follows` |
 | `--output` on the file about to be published | overwritten; CI accepted a receipt without completion | exit 2; `--expect-complete` needs a valid completion | `test_generator_cannot_touch_what_a_running_product_runner_will_publish`, `test_a_successful_collection_needs_the_receipt_of_a_finished_run` |
 | listing of 130 cases with another project | used as the selection | expected `null` with the reason, UAT fails | `test_run_cli_uat_with_an_unknown_selection_keeps_what_it_saw_and_compares_nothing`, `test_product_case_listing_names_each_selected_case_or_fails` |
 
@@ -633,7 +648,7 @@ that commit, through the release CLI, the generator command or the runner:
 |---|---|---|---|
 | raw files of a failed run sealed again with claimed exit codes | UAT passed | the command line takes no exit codes; without `runner_completion` UAT is refused | `test_run_cli_uat_accepts_only_what_the_runner_itself_published`, `test_receipt_command_line_only_diagnoses_and_never_completes_a_run` |
 | generator writing a public receipt while a runner owns it | written | exit 2 | `test_generator_cannot_touch_what_a_running_product_runner_will_publish` |
-| private directory removed after publishing; a failed move hid the first exit code | nonzero exit with a green receipt possible | the rename is the last step, the first failure is the exit code | `test_runner_step_that_fails_after_the_stages_fails_the_run_but_hides_nothing`, `test_runner_becomes_the_rename_that_publishes` |
+| private directory removed after publishing; a failed move hid the first exit code | nonzero exit with a green receipt possible | the rename is the last step, and a later failure hides no earlier one | `test_runner_step_that_fails_after_the_stages_fails_the_run_but_hides_nothing`, `test_runner_becomes_the_rename_that_publishes` |
 | product commit after the UAT | raw report refused, cached one accepted | both refused for the same reason | `test_run_cli_judges_the_source_of_a_report_and_of_its_cached_receipt_alike` |
 | cached `canary.json` that claims a complete ladder | reported as complete | never complete, all formal conditions listed | `test_run_cli_cutover_never_reads_a_finished_ladder_from_the_canary_cache` |
 | passed rows without a start or worker | counted as executed | listed only | `test_uat_separates_listed_executed_and_passed_cases`, `test_run_cli_uat_checks_actual_execution_not_spec_ok` |
@@ -645,7 +660,7 @@ that commit, through the release CLI, the generator command or the runner:
 |---|---|
 | 1. refuse skipped, unexecuted, misnamed, contradictory and incomplete runs | `_evaluate_uat_artifact`, `_inspect_uat_config`, `_inspect_uat_selection`, `_inspect_uat_rows`, `_uat_failure_reasons`, `_uat_windows`, `_end_time`, `_within`, `_uat_source_errors`, `_uat_product_paths`, `_uat_native_errors`, `_uat_completion_errors`, `_read_runner_receipt`, `validate_uat_drill_result` |
 | 2. shared parser, designated cases, denominators, diagnosis | `_uat_receipt`, `_load_expected_uat_cases`, `_split_command`; the parsing, path, native-record and selection rules stay in `product_e2e_receipt.py` (`parse_playwright_payload`, `inspect_playwright_sources`, `validate_native_verification`, `list_product_playwright_cases`) |
-| 3. no stale or partial verdict | `run.py`: `_write`, `_refused`, `_refuse_all`, `_load_existing` |
+| 3. no stale or partial verdict | `run.py`: `_write`, `_refused`, `_refuse_all`, `_is_same_file`, `_load_existing`; `packet_files` and `read_regular_file` in `product_e2e_receipt.py` |
 | 4. keep every release limit | `independent_environment_errors`, used by `run_write_canary` and `run_cutover_gate` |
 
 **The round before.** "Before" ran the public functions of `9db50e46f1` in a
@@ -665,8 +680,8 @@ separate clone:
 runner, exit 0) were read by the phases above with a clone of that commit as the
 checkout: `uat` 130 of 130 and 8 of 8; `all` and `cutover` exit 0, BLOCKED, five formal
 conditions. This is drill evidence, not a staging UAT. The publishing rename first ran
-for real in CI run 52873140619 of `af04c375ba`, with the same result. How the exit code
-is taken over changed after that; its first real run is the CI of the submitted commit.
+for real in CI run 52873140619 of `af04c375ba`, with the same result. How the end of the
+stages is taken over changed after that; its first real run is the CI of the submitted commit.
 
 **Size.** Diff against `dev` over the changed files, added/removed lines: 6241/385 at
 `9db50e46f1`, 4638/379 at `5e40c63968`. The final numbers, the test times and the CI

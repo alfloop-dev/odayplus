@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import math
 import os
 import re
+import stat
 import subprocess
 import urllib.parse
 from dataclasses import dataclass
@@ -409,6 +411,25 @@ def decode_strict_json_bytes(raw: bytes) -> Any:
         parse_constant=_reject_json_constant,
         parse_float=_parse_finite_float,
     )
+
+
+def read_regular_file(path: Path) -> bytes:
+    """Read a regular file, or a link to one. Anything else is refused unopened.
+
+    Opening a FIFO waits for a writer that may never come, and a device may never end.
+    """
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise OSError(errno.EINVAL, "not a regular file", str(path))
+    return path.read_bytes()
+
+
+def packet_files(report: Path) -> dict[str, Path]:
+    """The three files of one product run, which lie in the directory of its report."""
+    return {
+        "playwright": report,
+        "pytest": report.parent / Path(RAW_PYTEST_PATH).name,
+        "receipt": report.parent / Path(RECEIPT_PATH).name,
+    }
 
 
 def read_json(path: Path) -> dict[str, Any]:

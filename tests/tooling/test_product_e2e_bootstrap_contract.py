@@ -465,13 +465,19 @@ _FAULT = """() {
 
 # Stops the supervisor before its first command that reads STOP_BEFORE, or before its
 # STOP_AFTER_WAITth command after the final ``wait``, in which it has just taken over
-# the result of the stages.
+# the result of the stages. With IN_STAGES the command is one of the stages, and the
+# signal goes to them ("themselves") or to their supervisor ("parent").
 _STOP_AT_A_COMMAND = """
-if [[ "$0" == */run_product_e2e.sh && "$#" -eq 0 ]]; then
+if [[ "$0" == */run_product_e2e.sh && "$*" == --stages ]]; then
+  [[ -z "$NO_PAYLOAD" ]] || mkdir "$ODP_E2E_RUN_DIR/playwright-payload.json"
+fi
+if [[ "$0" == */run_product_e2e.sh && "$*" == "${IN_STAGES:+--stages}" ]]; then
+  target=$$
+  [[ "$IN_STAGES" != parent ]] || target=$PPID
   handed_over=0
   before_each_command() {
     if [[ -n "$STOP_BEFORE" ]]; then
-      if [[ "$1" == "$STOP_BEFORE" ]]; then STOP_BEFORE=""; echo "stopped before: $1" >&2; kill -"$STOP_SIGNAL" $$; fi
+      if [[ "$1" == "$STOP_BEFORE" ]]; then STOP_BEFORE=""; echo "stopped before: $1" >&2; kill -"$STOP_SIGNAL" "$target"; fi
     elif [[ "$handed_over" -gt 0 ]]; then
       if [[ "$handed_over" -eq "$STOP_AFTER_WAIT" ]]; then echo "stopped before: $1" >&2; kill -"$STOP_SIGNAL" $$; fi
       handed_over=$((handed_over + 1))
@@ -539,7 +545,7 @@ def run_original_runner(tmp_path: Path):
 
     def run(*, native=0, playwright=0, recorder=0, pytest=0, receipt=0, result=None, worker_failure=None,
             unrecorded=False, docker=0, down=0, keep="0", fault_at="", fault="", publish="", meanwhile=None,
-            stop_after_wait=0, stop_before="", stop_signal="TERM"):
+            stop_after_wait=0, stop_before="", in_stages="", no_payload=False, stop_signal="TERM"):
         (tmp_path / "plan.json").write_text(json.dumps({"native": native, "playwright": playwright, "recorder": recorder,
             "pytest": pytest, "receipt": receipt, "result": result, "worker_failure": worker_failure, "unrecorded": unrecorded}))
         saw = tmp_path / "recorder-saw.json"
@@ -559,7 +565,8 @@ def run_original_runner(tmp_path: Path):
                 "BASH_FUNC_python3%%": '() { local lost="${ODP_E2E_RUN_DIR:-}/stages"; '
                     '[[ ! -e "$lost/until-the-next-python" ]] || command rm -r "$lost"; command python3 "$@"; }',
                 "STOP_SIGNAL": stop_signal, "STOP_AFTER_WAIT": str(stop_after_wait), "STOP_BEFORE": stop_before,
-                **({"BASH_ENV": str(tmp_path / "stop.sh")} if stop_after_wait or stop_before else {}),
+                "IN_STAGES": in_stages, "NO_PAYLOAD": "1" if no_payload else "",
+                **({"BASH_ENV": str(tmp_path / "stop.sh")} if stop_after_wait or stop_before or no_payload else {}),
                 "BASH_FUNC_uv%%": '() { export ODP_CALLER_PID=$$ ODP_CALLER_PARENT=$PPID; if [[ "$4" == -m ]]; then python3 "$NATIVE_STAND_IN"; else python3 "${@:4}"; fi; }',
                 "DOCKER_UP": str(docker), "DOCKER_DOWN": str(down), "DOCKER_CALLS": str(tmp_path / "docker-calls"),
                 "PYTEST_SAW": str(tmp_path / "pytest-saw"), "ODP_E2E_KEEP_STACK": keep,
@@ -591,6 +598,7 @@ def test_runner_hands_same_run_native_result_to_the_recorder(run_original_runner
     completed, handoff, saw, head = run_original_runner(result=result)
     assert completed.returncode == 0, completed.stderr
     record = json.loads(handoff.read_text())
+    assert handoff.stat().st_mode == (tmp_path / "plan.json").stat().st_mode  # that of any new file
     assert json.loads(saw.read_text()) == record
     assert record["source"] == head and record["run_id"] != "@run"
     assert record["environment"] == PRODUCT_ENVIRONMENT
@@ -650,6 +658,22 @@ def _published(handoff: Path) -> dict | None:
     return None
 
 
+def _stage_codes(completed: subprocess.CompletedProcess) -> dict[str, str]:
+    (line,) = [line for line in completed.stdout.splitlines() if line.startswith("Runner status: ")]
+    return dict(item.split("=") for item in line.removeprefix("Runner status: ").split())
+
+
+def _assert_refused(completed: subprocess.CompletedProcess, handoff: Path, **recorded: int) -> None:
+    """What every run that failed or was stopped owes, in whatever order that happened.
+
+    Which of several failures and signals gives the exit code is not part of it.
+    """
+    assert completed.returncode != 0, completed.stderr
+    assert _published(handoff) is None
+    codes = _stage_codes(completed)
+    assert {stage: codes.get(stage) for stage in recorded} == {stage: str(code) for stage, code in recorded.items()}
+
+
 @pytest.mark.parametrize("failed", [{}, {"pytest": 5}, {"recorder": 3}, {"native": 1}, {"playwright": 1}, {"down": 9},
     {"pytest": 5, "down": 9}])
 def test_runner_records_how_the_stages_and_the_cleanup_really_ended(run_original_runner, tmp_path: Path, failed) -> None:
@@ -666,8 +690,7 @@ def test_runner_records_how_the_stages_and_the_cleanup_really_ended(run_original
     stages = {**dict.fromkeys(PRODUCT_RUNNER_STAGES, 0), "native_handoff": handed_over, **stages}
     runner_exit, cleanup_exit = next(filter(None, stages.values()), 0), failed.get("down", 0)
     codes = {**stages, "runner": runner_exit, "cleanup": cleanup_exit}
-    line = next(line for line in completed.stdout.splitlines() if line.startswith("Runner status: "))
-    assert dict(item.split("=") for item in line.split()[2:]) == {name: str(code) for name, code in codes.items()}
+    assert _stage_codes(completed) == {name: str(code) for name, code in codes.items()}
     # The first failure is the exit of the whole command; a teardown error alone also fails it.
     assert completed.returncode == (runner_exit or cleanup_exit), completed.stderr
     completion = _published(handoff)
@@ -756,37 +779,71 @@ def test_runner_starts_diagnoses_and_removes_the_same_stack(run_original_runner,
 @pytest.mark.parametrize(("then", "unrecorded"), [
     ("", False), ("runner stopped", False), ("stages killed", False), ("", True), ("runner stopped", True),
     ("", "first"), ("runner stopped", "first")])
-@pytest.mark.parametrize(("stage", "code", "first"), [
-    ("native", 5, 5), ("native", 130, 130), ("native", 137, 137),  # its own exits, not signs of a signal
-    ("playwright", 4, 1), ("recorder", 3, 3), (None, 0, 0)])  # a failed browser first fails the handoff
-def test_runner_keeps_the_first_failure_whatever_follows(
-    run_original_runner, tmp_path: Path, stage, code: int, first: int, then: str, unrecorded: bool | str
+@pytest.mark.parametrize(("stage", "code"), [
+    ("native", 5), ("native", 130), ("native", 137),  # its own exits, not signs of a signal
+    ("playwright", 4), ("recorder", 3), (None, 0)])
+def test_runner_keeps_a_recorded_failure_whatever_follows(
+    run_original_runner, tmp_path: Path, stage, code: int, then: str, unrecorded: bool | str
 ) -> None:
     completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"),
         pytest=then or 0, unrecorded=unrecorded, **({stage: code} if stage else {}))
-    # A stage that cannot be recorded fails a run that had no failure, and replaces none.
-    # A later one that could be recorded again, here the handoff after ``native``, is not the first.
-    expected = first or {"": 0, "runner stopped": 143, "stages killed": 137}[then] or int(bool(unrecorded))
-    assert completed.returncode == expected, completed.stderr
     assert ("could not be recorded" in completed.stderr) is bool(unrecorded)
-    assert (_published(handoff) is None) is (expected != 0)
+    if stage or then or unrecorded:
+        _assert_refused(completed, handoff, **({stage: code} if stage and not unrecorded else {}))
+        if unrecorded and stage:
+            assert f"Stage {stage} ended with {code}, which could not be recorded" in completed.stderr
+    else:
+        assert completed.returncode == 0 and _published(handoff) is not None, completed.stderr
     assert (tmp_path / "docker-calls").read_text().splitlines()[-1].endswith("down --remove-orphans --volumes")
 
 
-@pytest.mark.parametrize(("native", "unrecorded"), [(5, False), (5, "first"), (0, False)])
-@pytest.mark.parametrize("commands", [1, 4, 8, 12])
-def test_runner_stopped_while_it_takes_over_the_stages_result_keeps_it(
-    run_original_runner, tmp_path: Path, commands: int, native: int, unrecorded
+@pytest.mark.parametrize("plan", [
+    {"native": 5}, {"native": 130}, {"native": 5, "unrecorded": "first"}, {},
+    {"docker": 7}, {"no_payload": True},  # the stages ended before the first of them could start
+], ids=lambda plan: "-".join(plan) or "green")
+@pytest.mark.parametrize("commands", [1, 3, 6, 9])
+def test_runner_stopped_while_it_takes_over_the_stages_result_refuses_the_run(
+    run_original_runner, tmp_path: Path, commands: int, plan: dict
+) -> None:
+    completed, handoff, saw, _ = run_original_runner(
+        result=_write_result(tmp_path / "result.json"), stop_after_wait=commands, **plan)
+    assert completed.stderr.count("stopped before: ") == 1, completed.stderr
+    _assert_refused(completed, handoff, **{key: code for key, code in plan.items() if key == "native" and len(plan) == 1})
+    startup_failed = not {"docker", "no_payload"}.isdisjoint(plan)
+    assert saw.exists() is not startup_failed
+    if "no_payload" in plan:  # the stack was never touched, so there is none to remove
+        assert not (tmp_path / "docker-calls").exists() and "playwright-payload.json" in completed.stderr
+    else:
+        assert (tmp_path / "docker-calls").read_text().splitlines()[-1].endswith("down --remove-orphans --volumes")
+
+
+@pytest.mark.parametrize("stop_signal", ["INT", "TERM", "HUP"])
+@pytest.mark.parametrize("target", ["themselves", "parent"])
+@pytest.mark.parametrize(("moment", "plan", "recorded"), [
+    # Everything a receipt needs is there: five recorded zeros and both raw files.
+    ('exit "$((failed ? failed : unrecorded))"', {}, dict.fromkeys(PRODUCT_RUNNER_STAGES, 0)),
+    ('exit "$((failed ? failed : unrecorded))"', {"native": 5}, {"native": 5, "pytest": 0}),
+    # The program has ended, but its exit is not recorded yet.
+    ('stage_ended pytest "$pytest_status"', {}, {"native": 0, "recorder": 0}),
+    ('stage_ended recorder "$playwright_record_status"', {"recorder": 3}, {"native": 0, "playwright": 0}),
+    ('stage_ended native_handoff "$native_handoff_status"', {"native": 5}, {"native": 5}),
+    ('stage_ended native "$native_status"', {"native": 5}, {}),
+])
+def test_stages_that_are_cancelled_never_complete_a_run(
+    run_original_runner, tmp_path: Path, moment: str, plan: dict, recorded: dict, target: str, stop_signal: str
 ) -> None:
     completed, handoff, _, _ = run_original_runner(result=_write_result(tmp_path / "result.json"),
-        native=native, unrecorded=unrecorded, stop_after_wait=commands)
+        stop_before=moment, in_stages=target, stop_signal=stop_signal, **plan)
     assert completed.stderr.count("stopped before: ") == 1, completed.stderr
-    assert completed.returncode == (native or 143), completed.stderr
-    assert _published(handoff) is None
+    _assert_refused(completed, handoff, **recorded)
+    if "pytest" in recorded:
+        assert (_evidence(handoff) / "raw_playwright_results.json").exists()
+        assert (_evidence(handoff) / "raw_pytest_results.json").exists()
+    if target == "themselves":
+        assert _stage_codes(completed)["runner"] != "0"  # they say so themselves; nobody else noticed
     assert (tmp_path / "docker-calls").read_text().splitlines()[-1].endswith("down --remove-orphans --volumes")
 
 
-_STOP_CODES = {"INT": 130, "TERM": 143, "HUP": 129}
 # From the start of the stages to the last step, in order; and whether one could end.
 _MOMENTS_OF_A_STOP = {
     "before the stages are started": ({"stop_before": "set -m"}, False),
@@ -800,7 +857,7 @@ _MOMENTS_OF_A_STOP = {
 }
 
 
-@pytest.mark.parametrize("stop_signal", _STOP_CODES)
+@pytest.mark.parametrize("stop_signal", ["INT", "TERM", "HUP"])
 @pytest.mark.parametrize("moment", _MOMENTS_OF_A_STOP)
 def test_runner_that_is_cancelled_at_any_moment_stops_and_leaves_no_receipt(
     run_original_runner, tmp_path: Path, moment: str, stop_signal: str
@@ -808,8 +865,7 @@ def test_runner_that_is_cancelled_at_any_moment_stops_and_leaves_no_receipt(
     how, a_stage_ended = _MOMENTS_OF_A_STOP[moment]
     completed, handoff, saw, _ = run_original_runner(
         result=_write_result(tmp_path / "result.json"), stop_signal=stop_signal, **how)
-    assert completed.returncode == _STOP_CODES[stop_signal], completed.stderr
-    assert _published(handoff) is None
+    _assert_refused(completed, handoff)
     assert (handoff.exists(), saw.exists()) == (a_stage_ended, a_stage_ended)  # the suite was not run to its end
     calls = tmp_path / "docker-calls"
     if calls.exists():
@@ -817,30 +873,29 @@ def test_runner_that_is_cancelled_at_any_moment_stops_and_leaves_no_receipt(
     assert not list(tmp_path.glob("odp-product-e2e.*")) and not list((tmp_path / "checkout" / ".odp_data").iterdir())
 
 
-@pytest.mark.parametrize("stop_signal", _STOP_CODES)
-@pytest.mark.parametrize(("failed", "code"), [
+@pytest.mark.parametrize("stop_signal", ["INT", "TERM", "HUP"])
+@pytest.mark.parametrize("failed", [
     # The step has returned its exit, which the runner has not yet applied.
-    ({"down": 6, "stop_before": 'first_failure "$code"'}, 6),
-    ({"down": 6, "pytest": 5, "stop_before": 'first_failure "$code"'}, 5),
-    ({"receipt": 1, "stop_before": 'first_failure "$?"'}, 1),
-    ({"receipt": "writer killed", "stop_before": 'first_failure "$?"'}, 137),
-    # A stop is no result: the first step that fails after it gives the exit.
-    ({"down": 6, "stop_after_wait": 4}, 6),
+    {"down": 6, "stop_before": 'first_failure "$code"'},
+    {"down": 6, "pytest": 5, "stop_before": 'first_failure "$code"'},
+    {"receipt": 1, "stop_before": 'first_failure "$?"'},
+    {"receipt": "writer killed", "stop_before": 'first_failure "$?"'},
+    {"down": 6, "stop_after_wait": 4},
 ])
-def test_runner_that_is_cancelled_keeps_the_failure_of_a_step_after_the_stages(
-    run_original_runner, tmp_path: Path, failed: dict, code: int, stop_signal: str
+def test_runner_that_is_cancelled_after_a_failed_step_refuses_the_run(
+    run_original_runner, tmp_path: Path, failed: dict, stop_signal: str
 ) -> None:
     completed, handoff, _, _ = run_original_runner(
         result=_write_result(tmp_path / "result.json"), stop_signal=stop_signal, **failed)
     assert completed.stderr.count("stopped before: ") == 1, completed.stderr
-    assert completed.returncode == code, completed.stderr
-    assert _published(handoff) is None
+    _assert_refused(completed, handoff, native=0, pytest=failed.get("pytest", 0))
+    if "down" in failed:
+        assert "Exit 6 after the stages: " in completed.stderr and _stage_codes(completed)["cleanup"] == "6"
 
 
 @pytest.mark.parametrize(("stopped", "code"), [
     ({"docker": 7}, 7),                      # startup failed
     ({"pytest": "stages killed"}, 137),      # the process running the stages disappeared
-    ({"fault_at": "docker * down *", "fault": "stop", "pytest": 5}, 5),    # the stage had failed before that
     ({"receipt": "writer killed"}, 137),     # the writer disappeared after writing it
     ({"receipt": "writer raises"}, 1),
     ({"receipt": 1}, 1),                     # the writer refused the packet

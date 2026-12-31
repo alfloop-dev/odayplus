@@ -2793,7 +2793,10 @@ def product_checkout(tmp_path: Path, monkeypatch):
                 "BASH_FUNC_docker%%": '() { case " $* " in *" down "*) [[ ! -e "$STAND_IN_DIR/python-stage" ]] || return "${DOWN:-0}";; esac; }',
                 "BASH_FUNC_npx%%": "() { echo 'Version 1.61.1'; }",
                 # The writer does its work and then ends the way ``WRITER`` says.
-                "BASH_FUNC_uv%%": '() { shift 3; [[ -z "${INTERRUPT:-}" || "$*" != *--pytest-stage* ]] || kill -INT $$; python3 "$@" || return; if [[ "$1" == - ]]; then return "${WRITER:-0}"; fi; }',
+                "BASH_FUNC_uv%%": '() { shift 3; [[ "${INTERRUPT:-}" != before || "$*" != *--pytest-stage* ]] || kill -INT $$; python3 "$@" || return; if [[ "$1" == - ]]; then return "${WRITER:-0}"; fi; }',
+                # The stages record an exit with this; the signal follows the last record.
+                **({"BASH_FUNC_printf%%": '() { builtin printf "$@" || return; [[ "${2:-}" != pytest ]] || kill -INT $$; }'}
+                   if fault.get("INTERRUPT") == "after" else {}),
                 "INTAKE_TEST_DATABASE_URL": "postgresql://unused.invalid/none",
                 **dict.fromkeys(("ODP_E2E_WEB_PORT", "ODP_E2E_API_PORT", "ODP_SCORE_BROWSER_API_PORT",
                     "ODP_SCORE_BROWSER_WEB_PORT"), port),
@@ -2859,14 +2862,22 @@ def _judge(report: Path, out_dir: Path, capsys) -> tuple[int, dict, dict]:
     return code, *(json.loads((out_dir / f"{name}.json").read_text(encoding="utf-8")) for name in ("uat", "cutover"))
 
 
-def test_stages_that_someone_else_interrupts_never_complete_a_run(product_checkout) -> None:
-    """They had no failure, and the runner did not stop them; but one stage is missing."""
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_stages_that_someone_else_interrupts_never_complete_a_run(
+    product_checkout, tmp_path: Path, capsys, when: str
+) -> None:
+    """They had no failure and the runner did not stop them. ``after`` the last record nothing is missing."""
     root, _, start = product_checkout
-    process = start(INTERRUPT="1")
+    process = start(INTERRUPT=when)
     stdout, stderr = process.communicate(timeout=90)
-    assert "native=0 native_handoff=0 playwright=0 recorder=0 runner=0 cleanup=0" in stdout, stdout + stderr
-    assert process.returncode == 1 and "raw pytest artifact missing" in stderr
+    assert process.returncode != 0, stdout + stderr
+    last = "" if when == "before" else "pytest=0 "
+    assert f"native=0 native_handoff=0 playwright=0 recorder=0 {last}runner=" in stdout, stdout + stderr
     assert not (root / RECEIPT_PATH).exists() and not list((root / RECEIPT_PATH).parent.glob(".*"))
+    assert (root / RAW_PYTEST_PATH).exists() is (when == "after")
+    rc, uat, cutover = _judge(root / RAW_PLAYWRIGHT_PATH, tmp_path / "out", capsys)
+    assert rc == 1 and cutover["drill_gates"]["uat"] is False
+    assert "product runner completion is unknown" in uat["error"]
 
 
 # The arguments that once let a caller state how a run had ended.
@@ -2904,6 +2915,8 @@ def test_run_cli_uat_accepts_only_what_the_runner_itself_published(
         completion = json.loads(receipt.read_text(encoding="utf-8"))["runner_completion"]
         assert completion["run_id"] == run_id and completion["stage_exit_codes"] == dict.fromkeys(PRODUCT_RUNNER_STAGES, 0)
         assert (completion["runner_exit_code"], completion["cleanup_exit_code"]) == (0, 0)
+        ordinary = _write_json(tmp_path / "ordinary.json", {}).stat().st_mode  # that of any new file
+        assert receipt.stat().st_mode == (root / RAW_PYTEST_PATH).stat().st_mode == ordinary
     else:
         assert "product runner completion is unknown" in uat["error"]
 
@@ -3156,6 +3169,163 @@ def test_run_cli_leaves_no_green_verdict_when_an_input_cannot_be_trusted_or_read
     assert "stale_marker" not in saved and saved["passed"] is saved["cutover_authorized"] is False
     assert summary["cutover_authorized"] is False
     assert saved["drill_gates"]["uat"] is False and saved["uat_validation_errors"]
+
+
+def _make_unusable(path: Path, kind: str) -> None:
+    """Put something in the place of ``path`` that no reader may open, or not as a file."""
+    path.unlink(missing_ok=True)
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "no_permission":
+        path.write_text("{}", encoding="utf-8")
+        path.chmod(0)
+    else:
+        fifo = path if kind == "fifo" else path.with_name(f"{path.name}.fifo")
+        os.mkfifo(fifo)
+        if kind == "link_to_fifo":
+            path.symlink_to(fifo)
+
+
+def _cli_within_seconds(phase: str, out_dir: Path, *extra: str) -> subprocess.CompletedProcess:
+    """The command as an operator starts it: a read that waits for a writer cannot be interrupted here."""
+    return subprocess.run(
+        [sys.executable, "-c", _CLI_WITH_SOURCE_ROOT, str(drills.UAT_SOURCE_ROOT), "--phase", phase,
+         "--output-dir", str(out_dir), "--work-dir", str(out_dir.parent / f"work-{phase}"), *extra],
+        cwd=REPO_ROOT, capture_output=True, text=True, timeout=180,
+    )
+
+
+_CLI_WITH_SOURCE_ROOT = """
+import sys
+from pathlib import Path
+sys.path.insert(0, "")
+from delivery_toolchain.release.assisted_listing_intake import drills, run
+drills.UAT_SOURCE_ROOT = Path(sys.argv[1])
+raise SystemExit(run.main(sys.argv[2:]))
+"""
+
+
+_UNUSABLE = ("fifo", "link_to_fifo", "directory", "no_permission")
+
+
+@pytest.mark.parametrize("phase,name,kind", [
+    *((phase, name, kind) for phase, name in (
+        ("uat", "report.json"), ("uat", Path(RECEIPT_PATH).name), ("uat", Path(RAW_PYTEST_PATH).name),
+        ("all", "report.json"), ("cutover", "uat.json"),
+    ) for kind in _UNUSABLE),
+    # ``all`` reads the other two through the same call; it runs every drill, so once each.
+    ("all", Path(RECEIPT_PATH).name, "fifo"), ("all", Path(RAW_PYTEST_PATH).name, "fifo"),
+])
+def test_run_cli_refuses_an_input_that_is_no_readable_file_at_once_and_names_it(
+    uat_artifact: dict, passing_uat: dict, tmp_path: Path, phase: str, name: str, kind: str
+) -> None:
+    out_dir = tmp_path / "out"
+    report = _packet(tmp_path / "packet" / "report.json", uat_artifact)
+    for old in ("uat", "cutover"):
+        _write_json(out_dir / f"{old}.json", {**passing_uat, "cutover_authorized": True, "stale_marker": "old-green"})
+    unusable = out_dir / name if phase == "cutover" else report.with_name(name)
+    _make_unusable(unusable, kind)
+    extra = () if phase == "cutover" else ("--uat-report", str(report))
+    completed = _cli_within_seconds(phase, out_dir, *extra)
+    assert completed.returncode == 1, completed.stderr
+    summary = json.loads(completed.stdout)
+    verdicts = {"uat": ["uat"], "all": ["uat", "cutover"], "cutover": ["cutover"]}[phase]
+    for verdict in verdicts:
+        saved = json.loads((out_dir / f"{verdict}.json").read_text(encoding="utf-8"))
+        assert saved["passed"] is False and "stale_marker" not in saved
+        reason = saved["error"] if verdict == "uat" else "; ".join(saved["uat_validation_errors"])
+        assert name in reason, reason
+        assert ("not a regular file" if kind != "no_permission" else "Permission denied") in reason, reason
+    assert summary["passed"] is False and not summary["cutover_authorized"]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_run_cli_reads_regular_files_and_links_to_them(
+    uat_artifact: dict, tmp_path: Path, capsys, linked: bool
+) -> None:
+    report = _packet(tmp_path / "packet" / "report.json", uat_artifact)
+    out_dir = tmp_path / "out"
+    if linked:
+        packet, report = report.parent, tmp_path / "links" / report.name
+        report.parent.mkdir()
+        for path in packet.iterdir():
+            report.with_name(path.name).symlink_to(path)
+    assert _cli("uat", out_dir, "--uat-report", str(report)) == 0
+    if linked:
+        cached = out_dir / "uat.json"
+        cached.rename(tmp_path / "archived-uat.json")
+        cached.symlink_to(tmp_path / "archived-uat.json")
+    assert _cli("cutover", out_dir) == 1  # the other phases have no result yet
+    capsys.readouterr()
+    cutover = json.loads((out_dir / "cutover.json").read_text(encoding="utf-8"))
+    assert cutover["drill_gates"]["uat"] is True and cutover["uat_validation_errors"] == []
+
+
+def _overlap(how: str, output: Path, source: Path) -> None:
+    """Make ``output`` and ``source`` two spellings of one file; ``output`` is free."""
+    if how == "hard_link":
+        os.link(source, output)
+    elif how == "output_links_to_source":
+        output.symlink_to(source)
+    else:
+        source.rename(output)
+        if how == "source_links_to_output":
+            source.symlink_to(output)
+
+
+@pytest.mark.parametrize("phase", ["uat", "all"])
+@pytest.mark.parametrize("source,how", [
+    *((source, how) for source in ("report.json", Path(RECEIPT_PATH).name, Path(RAW_PYTEST_PATH).name)
+      for how in ("hard_link", "output_links_to_source", "source_links_to_output")),
+    # The other two files have fixed names, so only a link makes them an output.
+    ("report.json", "same_path"), ("report.json", "relative_path"),
+])
+def test_run_cli_never_replaces_the_evidence_it_was_given(
+    uat_artifact: dict, passing_uat: dict, tmp_path: Path, monkeypatch, capsys, phase: str, source: str, how: str
+) -> None:
+    """The packet is a valid one: only the place of the output is wrong."""
+    packet, out_dir = tmp_path / "packet", tmp_path / "out"
+    others = () if phase == "uat" else ("canary", "cutover", "release-drill-report")
+    for name in others:
+        _write_json(out_dir / f"{name}.json", {**passing_uat, "cutover_authorized": True, "stale_marker": "old-green"})
+    report = _packet(packet / "report.json", uat_artifact)
+    original = (packet / source).read_bytes()
+    out_dir.mkdir(exist_ok=True)
+    output = out_dir / "uat.json"
+    if how in ("same_path", "relative_path"):
+        out_dir, output = packet, packet / "uat.json"
+        for name in others:
+            shutil.move(tmp_path / "out" / f"{name}.json", packet)
+        report = output
+    _overlap(how, output, packet / source)
+    if how == "relative_path":
+        monkeypatch.chdir(tmp_path / "out")
+        report = Path("../out/../packet/uat.json")
+    assert _cli(phase, out_dir, "--uat-report", str(report)) == 2
+    printed = capsys.readouterr()
+    assert output.read_bytes() == original
+    assert how in ("same_path", "relative_path") or (packet / source).read_bytes() == original
+    verdict = json.loads(printed.out)
+    assert verdict["passed"] is verdict["cutover_authorized"] is False
+    assert "uat.json" in verdict["error"] and "--uat-report" in verdict["error"]
+    for name in others:  # every other output of this run says so too
+        saved = json.loads((out_dir / f"{name}.json").read_text(encoding="utf-8"))
+        assert saved["passed"] is False and "stale_marker" not in saved
+        assert "--uat-report" in saved["error"]
+
+
+@pytest.mark.parametrize("phase", ["uat", "all"])
+def test_run_cli_may_write_beside_the_evidence_it_was_given(
+    uat_artifact: dict, tmp_path: Path, capsys, phase: str
+) -> None:
+    out_dir = tmp_path / "out"
+    report = _packet(out_dir / "report.json", uat_artifact)
+    before = {path: path.read_bytes() for path in out_dir.iterdir()}
+    os.link(report, tmp_path / "another-name.json")  # a second name alone is no overlap
+    assert _cli(phase, out_dir, "--uat-report", str(report)) == 0
+    capsys.readouterr()
+    assert len(before) == 3 and {path: path.read_bytes() for path in before} == before
+    assert json.loads((out_dir / "uat.json").read_text(encoding="utf-8"))["passed"] is True
 
 
 @pytest.mark.parametrize("case", ["drift", "unreadable", "bad_utf8", "crash"])
@@ -4670,6 +4840,8 @@ def test_run_write_concurrent_writers_publish_complete_json(tmp_path: Path) -> N
         thread.join()
     assert corrupt == []
     assert [path.name for path in out_dir.iterdir()] == ["canary.json"]
+    ordinary = _write_json(tmp_path / "ordinary.json", {})
+    assert target.stat().st_mode == ordinary.stat().st_mode  # whoever may read other new files may read it
 
 
 @pytest.mark.parametrize("bad_dep", ["killswitch", "migration"])

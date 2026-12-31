@@ -33,8 +33,6 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     EVIDENCE_COMMIT_ALLOWLIST,
     EXPECTED_PLAYWRIGHT_TEST_COUNT,
     RAW_PLAYWRIGHT_PATH,
-    RAW_PYTEST_PATH,
-    RECEIPT_PATH,
     _counts_from_results,
     _format_playwright_error,
     _strict_utc_timestamp,
@@ -42,7 +40,9 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     inspect_playwright_sources,
     list_product_playwright_cases,
     normalize_test_id,
+    packet_files,
     parse_playwright_payload,
+    read_regular_file,
     reconcile_receipt,
     sha256_bytes,
     validate_aggregate_receipt,
@@ -3533,12 +3533,13 @@ def _read_runner_receipt(
     ``run_product_e2e.sh`` writes the three files of one packet into one directory.
     """
 
-    names = {key: Path(path).name for key, path in (("receipt", RECEIPT_PATH), ("pytest", RAW_PYTEST_PATH))}
     files: dict[str, Any] = {}
     digests = {"playwright": file_sha256}
-    for key, name in names.items():
+    paths = packet_files(report_path)
+    for key in ("receipt", "pytest"):
+        name = paths[key].name
         try:
-            raw = report_path.with_name(name).read_bytes()
+            raw = read_regular_file(paths[key])
             files[key] = decode_strict_json_bytes(raw)
         except (OSError, ValueError, RecursionError) as exc:
             return None, [
@@ -3605,10 +3606,10 @@ def run_uat(
     if report_path is None:
         return fail(f"no Playwright artifact supplied; {how}")
     try:
-        raw = Path(report_path).read_bytes()
+        raw = read_regular_file(Path(report_path))
         artifact = decode_strict_json_bytes(raw)
     except OSError as exc:
-        return fail(f"Playwright artifact cannot be read ({type(exc).__name__}); {how}")
+        return fail(f"Playwright artifact cannot be read ({type(exc).__name__}: {exc}); {how}")
     except (ValueError, RecursionError) as exc:
         return fail(f"malformed Playwright artifact: {exc}")
     if not isinstance(artifact, dict):

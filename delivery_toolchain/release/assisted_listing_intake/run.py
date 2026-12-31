@@ -29,7 +29,8 @@ infra/assisted-listing-intake/live_runtime_evidence.yaml (human-recorded
 via task PR — there is no CLI override).
 
 Usage:
-    python3 delivery_toolchain/release/assisted_listing_intake/run.py --phase all \
+    uv run --frozen --python 3.12 python \
+        delivery_toolchain/release/assisted_listing_intake/run.py --phase all \
         --output-dir docs/evidence/completion/ODP-INTAKE-RELEASE-001
 """
 
@@ -40,6 +41,7 @@ import json
 import os
 import sys
 import tempfile
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -47,7 +49,11 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
-from delivery_toolchain.e2e.product_e2e_receipt import decode_strict_json_bytes  # noqa: E402
+from delivery_toolchain.e2e.product_e2e_receipt import (  # noqa: E402
+    decode_strict_json_bytes,
+    packet_files,
+    read_regular_file,
+)
 from modules.listing.application.intake_release_governance import (  # noqa: E402
     check_live_runtime_evidence,
     check_release_authority,
@@ -76,14 +82,15 @@ def _write(output_dir: Path, name: str, payload: dict[str, Any]) -> None:
     encoded = (
         json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n"
     ).encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(dir=output_dir, prefix=f".{name}.json.", suffix=".tmp")
+    # Opened like any new file, so that the report has the permissions of one.
+    temporary = output_dir / f".{name}.json.{uuid.uuid4()}.tmp"
     try:
-        with os.fdopen(fd, "wb") as handle:
+        with temporary.open("xb") as handle:
             handle.write(encoded)
-        os.replace(tmp_name, output_dir / f"{name}.json")
+        os.replace(temporary, output_dir / f"{name}.json")
     except BaseException:
         try:
-            os.unlink(tmp_name)
+            temporary.unlink()
         except OSError:
             pass
         raise
@@ -112,9 +119,16 @@ def _refuse_all(output_dir: Path, names: tuple[str, ...], reason: str) -> list[s
     return stale
 
 
+def _is_same_file(output: Path, source: Path) -> bool:
+    try:
+        return os.path.samefile(output, source)
+    except OSError:  # one of them does not exist or cannot be reached
+        return os.path.realpath(output) == os.path.realpath(source)
+
+
 def _load_existing(output_dir: Path, name: str) -> dict[str, Any] | None:
     try:
-        data = decode_strict_json_bytes((output_dir / f"{name}.json").read_bytes())
+        data = decode_strict_json_bytes(read_regular_file(output_dir / f"{name}.json"))
     except FileNotFoundError:
         return None
     except (OSError, ValueError, RecursionError) as exc:
@@ -369,10 +383,24 @@ def main(argv: list[str] | None = None) -> int:
     output_dir = args.output_dir
     phases = PHASE_ORDER if args.phase == "all" else (args.phase,)
     verdicts = (*phases, "release-drill-report") if args.phase == "all" else phases
-    # Replace every verdict this run is about to give, so that whatever stops it,
+    # An output that is one of the files --uat-report stands for would destroy the
+    # evidence and then be read in its place.
+    evidence = packet_files(args.uat_report).values() if args.uat_report is not None else ()
+    kept = [name for name in verdicts if any(_is_same_file(output_dir / f"{name}.json", path) for path in evidence)]
+    overlap = (
+        f"{[f'{name}.json' for name in kept]} in {output_dir} is evidence given with --uat-report "
+        "and was left as it is: pass another --output-dir"
+    )
+    # Replace every other verdict this run is about to give, so that whatever stops it,
     # no earlier green one is left behind.
-    if stale := _refuse_all(output_dir, verdicts, "this run stopped before it reached a verdict"):
-        reason = f"this run gave no verdict: {output_dir} still holds earlier files {stale}"
+    stale = _refuse_all(
+        output_dir,
+        tuple(name for name in verdicts if name not in kept),
+        overlap if kept else "this run stopped before it reached a verdict",
+    )
+    if kept or stale:
+        problems = [overlap] * bool(kept) + [f"{output_dir} still holds earlier files {stale}"] * bool(stale)
+        reason = f"this run gave no verdict: {'; '.join(problems)}"
         print(f"OUTPUT NOT WRITABLE (fail closed): {reason}", file=sys.stderr)
         print(json.dumps(_refused("release-drill-report", reason), indent=2, sort_keys=True))
         return 2

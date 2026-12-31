@@ -135,9 +135,9 @@ save_log() {
 }
 
 supervise() {
-  # ``status`` is the first nonzero exit of this execution, whatever fails later.
+  # ``status`` is the exit of the stages, or of the first step after them that failed.
   local status=0 runner_exit=0 cleanup_exit=0 stages_pid="" stages="" kept="" raw started_at staged
-  local stopped=0 code
+  local stopped=0
 
   first_failure() {
     if [[ "$status" -eq 0 && "$1" -ne 0 ]]; then
@@ -157,8 +157,8 @@ supervise() {
       first_failure "$code"
     fi
   }
-  # A stop is only noted here and passed on to the stages. What it means for the exit
-  # code is decided once, at the end: it never replaces a result that is there.
+  # A stop is only noted here and passed on to the stages. From then on the run cannot
+  # succeed any more, whatever the stages still return.
   on_stop() {
     if [[ "$stopped" -eq 0 ]]; then
       stopped="$1"
@@ -206,16 +206,8 @@ supervise() {
     # An unreadable record completes no run: the writer below needs every stage.
     stages="$(<"$ODP_E2E_RUN_DIR/stages")" || true
   fi
-  # The record ends at its first gap, so a failure in it is the first one, also of
-  # stages that were killed. Otherwise it is their exit: they return their own first
-  # failure, and 0 when a stop found none. Only stages that were stopped before they
-  # opened their payload, and so before they could answer, have no result at all.
-  while IFS='=' read -r _ code; do
-    first_failure "${code:-0}"
-  done <<<"$stages"
-  if [[ "$stopped" -eq 0 || -e "$ODP_E2E_RUN_DIR/playwright-payload.json" ]]; then
-    first_failure "$runner_exit"
-  fi
+  # They end with 0 only if they came to their end, had no failure and were not stopped.
+  first_failure "$runner_exit"
   # Whatever the stages left behind must not write into the evidence any more.
   kill -TERM -- "-$stages_pid" 2>/dev/null || true
   stages_pid=""
@@ -281,8 +273,6 @@ PY
   # signals are ignored and this very process becomes the rename: there is no child
   # that could still publish once the runner is gone, and its exit is the runner's.
   trap '' INT TERM HUP
-  # The exit code: the first failure of the stages or of a step after them, and only
-  # without one the stop.
   first_failure "$stopped"
   if [[ "$status" -ne 0 || -n "$kept" ]]; then
     printf 'No completion receipt: only a run that ended well and removed its stack has one\n' >&2 || true
@@ -296,12 +286,12 @@ if [[ "${1:-}" != "--stages" ]]; then
 fi
 
 # From here on: the stages of one execution, run by the supervisor above.
-# Whatever ends them, their exit is the first failure they had. The supervisor stops
-# them with INT and knows that it did, so a stop is no failure of theirs and adds none.
+# Whatever ends them early, a stop included, they never end with 0: the supervisor
+# does not know of a signal that somebody else sent to them.
 failed=0
 unrecorded=0
 trap 'failed="$((failed ? failed : $?))"; exit "$failed"' EXIT
-trap 'exit "$failed"' INT
+trap 'exit 130' INT
 trap 'exit 143' TERM
 PLAYWRIGHT_PAYLOAD="$ODP_E2E_RUN_DIR/playwright-payload.json"
 export ODP_E2E_PLAYWRIGHT_EXIT_FILE="$ODP_E2E_RUN_DIR/playwright-exit"
@@ -441,7 +431,6 @@ if python3 - "$NATIVE_VERIFICATION_RESULT" "$NATIVE_WORKER_FAILURE_FILE" "$NATIV
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 result_path, failure_path, output_path = map(Path, sys.argv[1:4])
@@ -492,18 +481,9 @@ else:
     record = {**identity, "native_exit_code": native_exit, "browser_returncode": playwright_exit,
               "worker_errors": [kept] if kept else [], "failure": problem}
 output_path.parent.mkdir(parents=True, exist_ok=True)
-encoded = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
-fd, tmp_name = tempfile.mkstemp(dir=output_path.parent, prefix=f".{output_path.name}.", suffix=".tmp")
-try:
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(encoded)
-    os.replace(tmp_name, output_path)
-except BaseException:
-    try:
-        os.unlink(tmp_name)
-    except OSError:
-        pass
-    raise
+temporary = output_path.with_name(output_path.name + ".tmp")
+temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+temporary.replace(output_path)
 if problem is not None:
     raise SystemExit("Native verification not established: " + problem)
 PY
