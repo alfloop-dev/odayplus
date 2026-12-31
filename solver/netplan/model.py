@@ -374,6 +374,14 @@ class ActionOption:
         return payload
 
 
+_PERIOD_CAP_FIELDS = (
+    "max_budget_by_period",
+    "max_construction_days_by_period",
+    "max_equipment_units_by_period",
+    "max_labour_headcount_by_period",
+)
+
+
 @dataclass(frozen=True)
 class NetPlanConstraints:
     max_budget: float
@@ -421,16 +429,25 @@ class NetPlanConstraints:
             self.enforce_multiperiod_sequencing,
             field_name="enforce_multiperiod_sequencing",
         )
-        for field_name in (
-            "max_budget_by_period",
-            "max_construction_days_by_period",
-            "max_equipment_units_by_period",
-            "max_labour_headcount_by_period",
-        ):
+        for field_name in _PERIOD_CAP_FIELDS:
             normalized = _period_cap_mapping(
                 getattr(self, field_name), field_name=field_name
             )
             object.__setattr__(self, field_name, normalized)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Reload constraints persisted before the per-period caps existed.
+
+        Durable scenarios are pickles, so an earlier one has none of these keys.
+        The scalar fields added since fall back to their class defaults, but a
+        ``default_factory`` leaves no class attribute to fall back to. An absent
+        cap means none was declared -- the single-period contract -- so it
+        reloads empty; a cap that was recorded is kept exactly as stored.
+        """
+        restored = dict(state)
+        for field_name in _PERIOD_CAP_FIELDS:
+            restored.setdefault(field_name, {})
+        self.__dict__.update(restored)
 
     @property
     def lease_constraint_active(self) -> bool:
