@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import common
+import runtime_state
 import supervisor_watchdog
 
 
@@ -808,26 +809,89 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
                     self.kill_and_reap(result["new_pid"])
                     self.kill_and_reap(old.pid)
 
-    def test_a_recorded_start_names_the_process_whatever_the_clock_says(self) -> None:
-        old = self.spawn_old_supervisor()
-        started = common.process_started(old.pid)
-        # The pid is the same. A heartbeat from before a clock set back lies ahead of the holder's start.
-        for case, recorded_start, age, expected in (
-            ("its own heartbeat", started, 1200, "stale_heartbeat"),
-            ("predecessor's, stale", started - 1, 1200, "supervisor_healthy"),
-            ("predecessor's, ahead of the clock", started - 1, -3600, "supervisor_healthy"),
-        ):
+    def test_a_recorded_process_is_named_whatever_the_clock_says(self) -> None:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        kept, replaced = ("observe_only", "supervisor_healthy"), ("restart_supervisor", "stale_heartbeat")
+        too_long = ("restart_supervisor", "long_loop")
+        loop = {"last_loop_seq": 2, "last_finished_loop_seq": 1}
+        # The pid is the holder's in every case, and so is the start unless it says otherwise. The holder has just
+        # started. (recorded beside the pid, heartbeat age, loop age or None between loops) -> decision.
+        own, other_boot = {"boot_id": boot_id}, {"boot_id": "an-earlier-boot"}
+        cases = (
+            ("own, stale", own, 1200, None, replaced),
+            ("own, in a fast loop", own, 5, 5, kept),
+            ("own, past the cap", own, 5, 3700, too_long),
+            ("own, clock set back since", own, -3600, None, kept),
+            ("earlier boot, stale", other_boot, 1200, None, kept),
+            ("earlier boot, past the cap", other_boot, 5, 3700, kept),
+            ("earlier boot, ahead of the clock", other_boot, -3600, -3600, kept),
+            ("earlier start, stale", {**own, "earlier": 1}, 1200, None, kept),
+            ("earlier start, ahead of the clock", {**own, "earlier": 1}, -3600, None, kept),
+            ("no boot recorded, before the holder", {}, 1200, None, kept),
+            ("no boot recorded, the holder's", {}, 0, 0, kept),
+            ("nothing recorded, before the holder", None, 1200, None, kept),
+        )
+        for case, recorded, age, loop_age, expected in cases:
             with self.subTest(case):
-                self.write_heartbeat(age, pid=old.pid, process={"pid": old.pid, "started": recorded_start})
-                recorded = json.loads(self.state_file.read_text(encoding="utf-8"))
-                now = datetime.now(UTC).replace(microsecond=0)
-                holder = supervisor_watchdog.lock_holder(self.config)
-                settings = supervisor_watchdog.watchdog_settings(self.config)
-                judged = supervisor_watchdog.state_of_holder(recorded, holder, now)
-                health = supervisor_watchdog.evaluate_supervisor_health(judged, old.pid, True, now, settings)
-                self.assertEqual("supervisor_healthy" if health["healthy"] else health["reason"], expected)
-                # A predecessor's record does not hide that this one never gets to record its own.
-                self.assertEqual(judged is recorded, recorded_start == started)
+                old = self.spawn_old_supervisor()
+                (self.root / "watchdog-state.json").write_text("{}", encoding="utf-8")
+                fields: dict[str, object] = {"pid": old.pid}
+                if recorded is not None:
+                    earlier = recorded.get("earlier", 0)
+                    fields["process"] = {
+                        "pid": old.pid, "started": common.process_started(old.pid) - earlier,
+                        **{name: value for name, value in recorded.items() if name != "earlier"},
+                    }
+                if loop_age is not None:
+                    fields.update(loop, last_loop_started_at=supervisor_watchdog.isoformat_utc(
+                        datetime.now(UTC) - timedelta(seconds=loop_age)
+                    ))
+                self.write_heartbeat(age, **fields)
+                result = {"new_pid": None}
+                try:
+                    result = self.run_watchdog()
+                    self.assertEqual((result["decision"], result["reason"]), expected)
+                    self.assertEqual(result["stopped_pids"], [old.pid] if expected[0] == "restart_supervisor" else [])
+                    self.assertEqual(old.poll() is None, expected == kept)
+                finally:
+                    self.kill_and_reap(result["new_pid"])
+                    self.kill_and_reap(old.pid)
+
+    def test_an_earlier_record_does_not_hide_that_this_one_never_records_its_own(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        ticks, pid = os.sysconf("SC_CLK_TCK"), 4242
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        for running_for, healthy in ((600, True), (1200, False)):
+            started = int((time.clock_gettime(time.CLOCK_BOOTTIME) - running_for) * ticks)
+            for case, process, age in (
+                ("earlier boot, fresh", {"started": started, "boot_id": "an-earlier-boot"}, 0),
+                ("earlier boot, ahead of the clock", {"started": started, "boot_id": "an-earlier-boot"}, -3600),
+                ("earlier start, fresh", {"started": started - 1, "boot_id": boot_id}, 0),
+                ("no boot, before it started", {"started": started}, 9000),
+            ):
+                with self.subTest(case, running_for=running_for):
+                    recorded = {"supervisor": {
+                        "pid": pid, "process": {"pid": pid, **process}, "lifecycle": "running",
+                        "last_heartbeat_at": supervisor_watchdog.isoformat_utc(now - timedelta(seconds=age)),
+                    }}
+                    judged = supervisor_watchdog.state_of_holder(recorded, (pid, started), now)
+                    health = supervisor_watchdog.evaluate_supervisor_health(judged, pid, True, now, settings)
+                    self.assertEqual(health["healthy"], healthy, health)
+            # Its own heartbeat counts whatever else the record leaves out, or the watchdog cannot read.
+            for unread, process in (
+                (False, {"started": started, "boot_id": boot_id}), (False, {"started": started}), (False, {}),
+                (True, {"started": started, "boot_id": boot_id}),
+            ):
+                with self.subTest("own", running_for=running_for, unread=unread, process=process):
+                    recorded = {"supervisor": {
+                        "pid": pid, "process": {"pid": pid, **process}, "last_heartbeat_at": supervisor_watchdog.isoformat_utc(now),
+                    }}
+                    missing = self.root / ("no-such-file" if unread else "boot_id")
+                    if not unread:
+                        missing.write_text(boot_id + "\n", encoding="ascii")
+                    with mock.patch.object(runtime_state, "BOOT_ID_PATH", missing):
+                        self.assertIs(supervisor_watchdog.state_of_holder(recorded, (pid, started), now), recorded)
 
     def test_progress_of_another_process_is_none_of_this_one(self) -> None:
         old = self.spawn_old_supervisor()
@@ -835,11 +899,12 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
         holder = supervisor_watchdog.lock_holder(self.config)
         pid, started = old.pid, common.process_started(old.pid)
         self.assertEqual(holder, (pid, started))
-        for case, other in (("another pid", (pid + 1, started)), ("the same pid, reused", (pid, started - 1))):
+        for case, other in (
+            ("another pid", {"pid": pid + 1, "started": started}), ("the same pid, reused", {"pid": pid, "started": started - 1}),
+            ("the same pid and start, earlier boot", {"pid": pid, "started": started, "boot_id": "an-earlier-boot"}),
+        ):
             with self.subTest(case):
-                state = {"loop_progress": {
-                    "pid": other[0], "started": other[1], "mark": -1, "at": supervisor_watchdog.isoformat_utc(now),
-                }}
+                state = {"loop_progress": {**other, "mark": -1, "at": supervisor_watchdog.isoformat_utc(now)}}
                 self.assertIsNone(supervisor_watchdog.observe_loop_progress(state, holder, now))
                 self.assertIsNone(supervisor_watchdog.observe_loop_progress(state, holder, now))
         self.assertIsNone(supervisor_watchdog.observe_loop_progress(state, None, now))

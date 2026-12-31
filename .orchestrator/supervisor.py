@@ -571,6 +571,7 @@ from runtime_state import (
     active_worker_statuses,
     compact_worker_history,
     enqueue_event,
+    is_proven_supervisor_record_of,
     is_supervisor_record_of,
     load_approval_state,
     load_event_queue,
@@ -583,6 +584,7 @@ from runtime_state import (
     replace_event_queue,
     runtime_state_transaction_lock,
     save_runtime_state,
+    supervisor_process_record,
 )
 from scratch_cleanup import maintain_worker_scratch
 from task_archive import TaskResolver, load_archived_task
@@ -741,6 +743,10 @@ def write_supervisor_pid(config: dict[str, Any]) -> None:
     path.write_text(f"{os.getpid()}\n", encoding="utf-8")
 
 
+def _this_supervisor_process() -> dict[str, Any]:
+    return supervisor_process_record(os.getpid(), process_started(os.getpid()))
+
+
 def clear_supervisor_pid(config: dict[str, Any]) -> None:
     path = supervisor_pid_path(config)
     if not path.exists():
@@ -752,11 +758,13 @@ def clear_supervisor_pid(config: dict[str, Any]) -> None:
     if current == str(os.getpid()):
         try:
             state = load_runtime_state(config)
-            supervisor_state = state.setdefault("supervisor", {})
-            supervisor_state["pid"] = os.getpid()
-            supervisor_state["lifecycle"] = "stopping"
-            supervisor_state["last_heartbeat_at"] = utc_now()
-            _save_supervisor_heartbeat_state(config, state)
+            supervisor_state = state["supervisor"]
+            # One that failed before its first record was saved finds that of its
+            # predecessor, which may have had this very pid, and leaves it alone.
+            if is_proven_supervisor_record_of(supervisor_state, _this_supervisor_process()):
+                supervisor_state["lifecycle"] = "stopping"
+                supervisor_state["last_heartbeat_at"] = utc_now()
+                _save_supervisor_heartbeat_state(config, state)
         except Exception:
             pass
         path.unlink(missing_ok=True)
@@ -1261,8 +1269,7 @@ def stamp_supervisor_runtime_state(
     what that one recorded is not its own.
     """
     supervisor_state = state.setdefault("supervisor", {})
-    current_pid = os.getpid()
-    this_process = {"pid": current_pid, "process": {"pid": current_pid, "started": process_started(current_pid)}}
+    this_process = _this_supervisor_process()
     new_identity = new_process or not is_supervisor_record_of(supervisor_state, this_process)
     previous_focus = str(supervisor_state.get("focus_mode") or "").strip()
 
@@ -6428,6 +6435,7 @@ def run_once(
                 changed = True
             provider_report = load_provider_report(config)
             finish_loop_stage_timing(state, "boot_and_provider", stage_started)
+            checkpoint_dispatch_progress(config, state, loop_pulses)
             boot_and_provider_ms = state.get("supervisor", {}).get("last_stage_timings_ms", {}).get("boot_and_provider")
 
             stage_started = time.monotonic()
@@ -6452,6 +6460,7 @@ def run_once(
                     loop_started_at=loop_started_at,
                     loop_seq=loop_seq,
                 )
+                checkpoint_dispatch_progress(config, state, loop_pulses)
             changed = sync_coordination_files(config, state) or changed
             checkpoint_dispatch_progress(config, state, loop_pulses)
             changed = poll_workers(config, state, provider_report=provider_report) or changed
@@ -6470,6 +6479,7 @@ def run_once(
                 changed = record_watchdog_safe_mode_observed(config, state, loop_started_at) or changed
             elif discussion_planning_is_active(planning_state):
                 changed = dispatch_discussion_planning(config, state, planning_state, provider_report=provider_report) or changed
+                checkpoint_dispatch_progress(config, state, loop_pulses)
             else:
                 changed = reconcile_capacity_controller(config, state, provider_report=provider_report) or changed
                 checkpoint_dispatch_progress(config, state, loop_pulses)
@@ -6494,6 +6504,7 @@ def run_once(
                     changed = release_lease_integration.process_release_lease_issuance(
                         config, commit_status=commit_canonical_task_transition
                     ) or changed
+                    checkpoint_dispatch_progress(config, state, loop_pulses)
                     changed = dispatch_ready_tasks(config, state, provider_report=provider_report) or changed
                     checkpoint_dispatch_progress(config, state, loop_pulses)
             if not dispatch_suppressed_by_watchdog:
@@ -6512,14 +6523,18 @@ def run_once(
             stage_started = time.monotonic()
             changed = check_branch_drift(config, state) or changed
             finish_loop_stage_timing(state, "branch_drift", stage_started)
+            checkpoint_dispatch_progress(config, state, loop_pulses)
 
             stage_started = time.monotonic()
             trim_worker_history(state, int(config.get("supervisor", {}).get("max_worker_history", 200)))
             trim_seen_events(state, int(config.get("watcher", {}).get("max_seen_events", 2000)))
             changed = prune_orphan_worktrees(config, state, base_cache=worker_base_cache) or changed
+            checkpoint_dispatch_progress(config, state, loop_pulses)
             changed = maintain_worker_scratch(config, state) or changed
+            checkpoint_dispatch_progress(config, state, loop_pulses)
             changed = maybe_auto_commit_archive(config, state, base_cache=worker_base_cache) or changed
             finish_loop_stage_timing(state, "retention_and_maintenance", stage_started)
+            checkpoint_dispatch_progress(config, state, loop_pulses)
 
             loop_finished_at = utc_now()
             stamp_supervisor_runtime_state(

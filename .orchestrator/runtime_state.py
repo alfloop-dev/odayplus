@@ -139,6 +139,7 @@ RETIRED_STATE_KEYS: frozenset[str] = frozenset(
 # read it", nor "I dropped this run" from "someone else created it".
 READ_BASE_KEY = "_read_base"
 PUBLISH_HEARTBEAT_CLOCK_KEY = "_publish_heartbeat_clock"
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 
 
 def _record_digest(record: Any) -> str:
@@ -1400,21 +1401,46 @@ def _merge_handoff_blocks(
 SAFE_MODE_FIELDS = ("safe_mode_until", "safe_mode_reason", "safe_mode_started_at", "safe_mode_start_id")
 
 
-def supervisor_process(supervisor_state: dict[str, Any]) -> tuple[Any, Any]:
-    """The pid of the process that recorded ``supervisor_state`` and when it started, which together name it.
+def current_boot_id() -> str | None:
+    """What the kernel calls the time since the host booted, or None: a start in clock ticks names a process only in it."""
+    try:
+        return BOOT_ID_PATH.read_text(encoding="ascii").strip() or None
+    except (OSError, ValueError):
+        return None
 
-    The start is ``common.process_started``, or None if it was not recorded. It
-    counts only beside its own pid: an older version leaves its predecessor's.
+
+def supervisor_process_record(pid: int, started: int | None) -> dict[str, Any]:
+    """What a supervisor records of itself: the process ``pid`` of this boot that began at ``started``."""
+    return {"pid": pid, "process": {"pid": pid, "started": started, "boot_id": current_boot_id()}}
+
+
+def supervisor_process(supervisor_state: dict[str, Any]) -> tuple[Any, Any, Any]:
+    """The pid of the process that recorded ``supervisor_state``, when it started and in which boot: together its name.
+
+    The start is ``common.process_started``. It and the boot are None if they
+    were not recorded, and count only beside their own pid: an older version
+    leaves those of its predecessor.
     """
     pid, process = supervisor_state.get("pid"), supervisor_state.get("process")
-    started = process.get("started") if isinstance(process, dict) and process.get("pid") == pid else None
-    return pid, started
+    named = process if isinstance(process, dict) and process.get("pid") == pid else {}
+    return pid, named.get("started"), named.get("boot_id")
 
 
 def is_supervisor_record_of(recorded: dict[str, Any], writer: dict[str, Any]) -> bool:
     """Whether ``recorded`` is from the process that ``writer`` names, as far as it says from which."""
-    (pid, started), (writer_pid, writer_started) = supervisor_process(recorded), supervisor_process(writer)
-    return pid == writer_pid and started in (None, writer_started)
+    pid, started, boot_id = supervisor_process(recorded)
+    writer_pid, writer_started, writer_boot_id = supervisor_process(writer)
+    return (
+        pid == writer_pid
+        and started in (None, writer_started)
+        and (boot_id == writer_boot_id or None in (boot_id, writer_boot_id))
+    )
+
+
+def is_proven_supervisor_record_of(recorded: dict[str, Any], writer: dict[str, Any]) -> bool:
+    """Whether ``recorded`` says in full that it is from the process that ``writer`` names."""
+    process = supervisor_process(recorded)
+    return None not in process and process == supervisor_process(writer)
 
 
 def loop_position(supervisor_state: dict[str, Any]) -> tuple[int, int]:

@@ -152,7 +152,7 @@ record = {
 }
 import common, runtime_state
 config = common.load_config_for_status_root(common.authoritative_status_root())
-record["process"] = {"pid": os.getpid(), "started": common.process_started(os.getpid())}
+record.update(runtime_state.supervisor_process_record(os.getpid(), common.process_started(os.getpid())))
 def save(**how):
     state = json.loads(state_file.read_text()) if state_file.exists() else {}
     state["supervisor"] = record

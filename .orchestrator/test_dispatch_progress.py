@@ -346,6 +346,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 "event_queue": str(self.queue_path),
                 "approval_queue": str(self.approval_path),
                 "status_file": str(self.status_path),
+                "activity_log": str(self.tmp_dir / "activity.jsonl"),
             },
             "supervisor": {
                 "poll_interval_seconds": 180.0,
@@ -1056,7 +1057,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         self.assertEqual(final_sup["last_loop_duration_ms"], 210000)
         self.assertEqual(final_sup["last_heartbeat_at"], "2026-01-01T00:06:50Z")
 
-    def test_run_once_end_lock_wait_t0_t200_t401_warns_preserves_duration_and_chains_next_loop(self):
+    def test_run_once_end_lock_wait_t200_t601_warns_preserves_duration_and_chains_next_loop(self):
         base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
         clock = [0.0]
 
@@ -1076,7 +1077,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         def delayed_end_lock(lock_path):
             if not delayed_once[0] and clock[0] == 200.0:
                 delayed_once[0] = True
-                clock[0] = 401.0
+                clock[0] = 601.0
                 with real_lock(lock_path):
                     snap = json.loads(self.state_path.read_text())
                     now_iso = fake_utc_now()
@@ -1114,7 +1115,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             sv.run_once(self.config, watch=False, once=True)
 
         self.assertTrue(delayed_once[0])
-        self.assertEqual(observed_stale["disk_hb"], "2026-01-01T00:00:00Z")
+        self.assertEqual(observed_stale["disk_hb"], "2026-01-01T00:03:20Z")
         self.assertEqual(observed_stale["age"], 401.0)
         self.assertFalse(observed_stale["health"]["healthy"])
         self.assertEqual(observed_stale["health"]["reason"], "stale_heartbeat")
@@ -1126,9 +1127,9 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         self.assertEqual(final_sup["last_loop_finished_at"], "2026-01-01T00:03:20Z")
         self.assertEqual(final_sup["last_successful_loop_at"], "2026-01-01T00:03:20Z")
         self.assertEqual(final_sup["last_loop_duration_ms"], 200000)
-        self.assertEqual(final_sup["last_heartbeat_at"], "2026-01-01T00:06:41Z")
+        self.assertEqual(final_sup["last_heartbeat_at"], "2026-01-01T00:10:01Z")
 
-        # Next loop immediately starting at t=401 sees 0.0s lag and no warning.
+        # Next loop immediately starting at t=601 sees 0.0s lag and no warning.
         next_logged = []
         with ExitStack() as stack:
             self._run_once_context(
@@ -1392,8 +1393,9 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 fake_utc_now=fake_utc_now,
                 fake_monotonic=fake_monotonic,
                 logged_lines=logged_lines,
-                stage_side_effects={"sync_coordination_files": advance_to_500},
             )
+            # The first stage that is followed by a checkpoint.
+            stack.enter_context(patch.object(sv, "load_provider_report", side_effect=advance_to_500))
             sv.run_once(self.config, watch=False, once=True)
 
         self.assertTrue(delayed_once[0])
@@ -1503,7 +1505,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 write_count[0] += 1
             if not delayed_once[0] and Path(path) == self.state_path and clock[0] == 200.0:
                 delayed_once[0] = True
-                clock[0] = 401.0
+                clock[0] = 601.0
             return real_write_json(path, payload)
 
         def advance_post_checkpoint(*_args, **_kwargs):
@@ -1534,8 +1536,8 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         # No second blind write: disk honestly retains H200.
         self.assertEqual(final_sup["last_heartbeat_at"], "2026-01-01T00:03:20Z")
 
-        # Next loop at t=581 warns 381.0s because disk genuinely held H200.
-        clock[0] = 581.0
+        # Next loop at t=781 warns 581.0s because disk genuinely held H200.
+        clock[0] = 781.0
         next_logged = []
         with ExitStack() as stack:
             self._run_once_context(
@@ -1547,7 +1549,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             sv.run_once(self.config, watch=False, once=True)
         next_warnings = [line for line in next_logged if "WARNING heartbeat lag exceeded threshold" in line]
         self.assertEqual(len(next_warnings), 1, next_logged)
-        self.assertIn("381.0s > 240.0s", next_warnings[0])
+        self.assertIn("581.0s > 240.0s", next_warnings[0])
 
     def test_run_once_degraded_end_write_delay_warns_and_chains_cross_loop(self):
         base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
@@ -1707,7 +1709,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             self.assertEqual(len(warnings), 1, logged_lines)
             self.assertIn("401.0s > 240.0s", warnings[0])
 
-        # Case 3: Success end write fails at t=200 -> falls into degraded endpoint at t=401 and warns 401.0s.
+        # Case 3: Success end write fails at t=200 -> falls into degraded endpoint at t=601 and warns 401.0s.
         with self.subTest(case="success_end_write_failure"):
             self.state_path.unlink(missing_ok=True)
             self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
@@ -1726,7 +1728,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             def fail_success_end(path, payload):
                 if not failed_once[0] and Path(path) == self.state_path and clock[0] == 200.0:
                     failed_once[0] = True
-                    clock[0] = 401.0
+                    clock[0] = 601.0
                     raise OSError("replace failed")
                 return real_write_json(path, payload)
 
@@ -2057,8 +2059,8 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             ("start", "after", "2026-01-01T00:03:20Z", "401.0s > 240.0s", None),
             ("checkpoint", "before", "2026-01-01T00:06:41Z", "401.0s > 240.0s", None),
             ("checkpoint", "after", "2026-01-01T00:06:41Z", "401.0s > 240.0s", None),
-            ("success_end", "before", "2026-01-01T00:06:41Z", "401.0s > 240.0s", None),
-            ("success_end", "after", "2026-01-01T00:06:41Z", "401.0s > 240.0s", None),
+            ("success_end", "before", "2026-01-01T00:10:01Z", "401.0s > 240.0s", None),
+            ("success_end", "after", "2026-01-01T00:10:01Z", "401.0s > 240.0s", None),
             ("degraded_end", "before", "2026-01-01T00:00:00Z", None, "401.0s > 240.0s"),
             ("degraded_end", "after", "2026-01-01T00:03:20Z", "401.0s > 240.0s", None),
         )
@@ -2101,7 +2103,8 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                 )
                 if is_target and not injected[0]:
                     injected[0] = True
-                    clock[0] = 401.0
+                    # The last stage has published H200 before the end is saved.
+                    clock[0] = 601.0 if point == "success_end" else 401.0
                     if phase == "before":
                         raise OSError(expected_err)
                     real_write_json(path, payload)
@@ -2604,7 +2607,6 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         healthy, busy, stale, too_long = "supervisor_healthy", "supervisor_busy", "stale_heartbeat", "long_loop"
         # The loop starts at 0; stages end at the given seconds, of which the last one ends the loop. A probe is
         # (second, seconds since a command finished) -> (heartbeat age, watchdog, rollout), with the state as it was then.
-        self.config["paths"]["activity_log"] = str(self.tmp_dir / "activity.jsonl")
         advancing = (120, 291, 402, 529, 639, 681)
         cases = (
             ("first loop of 681s", False, 400, advancing, None, {
@@ -2683,6 +2685,210 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
                         self.state_path.write_bytes(disk)
                         age, watchdog, serving = self._probe(second, stale_after=stale_after, idle=idle)
                         self.assertEqual((age, watchdog, serving), probes[(second, idle)])
+
+    def _run_stages(self, stages, *, probes=(), watch=False, planning=False):
+        """Run bootstrap and one loop whose ``stages`` (name, second it ends at) take all the time.
+
+        Returns the age of the heartbeat on disk as each stage begins, the state on disk
+        at each second of ``probes``, and the state the loop leaves.
+        """
+        for leftover in self.tmp_dir.glob("*state.json*"):
+            leftover.unlink()
+        clock, fake_utc_now, fake_monotonic = self._v23_clock(0)
+        pending, snapshots, ages = sorted(probes), {}, {}
+
+        def stage(name, end):
+            def run(*_args, **_kwargs):
+                on_disk = json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"]
+                ages[name] = sv.heartbeat_lag_seconds(on_disk, fake_utc_now())
+                # The disk as the probes see it that come before this stage is done.
+                while pending and pending[0] < end:
+                    snapshots[pending.pop(0)] = self.state_path.read_bytes()
+                clock[0] = end
+                return False
+            return run
+
+        with ExitStack() as stack:
+            self._run_once_context(
+                stack, fake_utc_now=fake_utc_now, fake_monotonic=fake_monotonic, logged_lines=[], watch=watch,
+            )
+            stack.enter_context(patch.object(sv, "loaded_runtime_provenance", return_value=PROVENANCE))
+            stack.enter_context(patch.object(sv, "_PROCESS_LOOP_SEQ_BY_PID", {}))
+            stack.enter_context(patch.object(sv, "discussion_planning_is_active", return_value=planning))
+            sv.bootstrap_supervisor_runtime_state(self.config)
+            for name, end in stages:
+                target = sv.release_lease_integration if name == "process_release_lease_issuance" else sv
+                stack.enter_context(patch.object(target, name, side_effect=stage(name, end)))
+            sv.run_once(self.config, watch=watch, once=True)
+        final = self.state_path.read_bytes()
+        snapshots.update(dict.fromkeys(pending, final))
+        return ages, snapshots, json.loads(final)
+
+    def test_late_stages_publish_what_they_have_finished(self):
+        healthy, stale = "supervisor_healthy", "stale_heartbeat"
+        early = (("poll_workers", 291), ("process_queue", 300), ("sync_github_bus", 350))
+        # A heartbeat may be 360s old. (second) -> (heartbeat age, watchdog, rollout), with the state as it was then.
+        cases = (
+            ("gets on", (*early, ("check_branch_drift", 405), ("prune_orphan_worktrees", 550),
+                         ("maybe_auto_commit_archive", 681)), {
+                291: (0, healthy, "waits"), 300: (9, healthy, "waits"), 350: (59, healthy, "waits"),
+                404: (113, healthy, "waits"), 405: (0, healthy, "waits"), 549: (144, healthy, "waits"),
+                550: (0, healthy, "waits"), 652: (102, healthy, "waits"), 680: (130, healthy, "waits"),
+                681: (0, healthy, "served"),
+            }),
+            ("scratch cleanup gets on", (*early, ("check_branch_drift", 405), ("prune_orphan_worktrees", 460),
+                                         ("maintain_worker_scratch", 550), ("maybe_auto_commit_archive", 681)), {
+                549: (144, healthy, "waits"), 652: (102, healthy, "waits"),
+            }),
+            ("branch drift hangs", (*early, ("check_branch_drift", 2000)), {
+                651: (360, healthy, "waits"), 652: (361, stale, stale), 681: (390, stale, stale),
+            }),
+            ("worktree cleanup hangs", (*early, ("check_branch_drift", 405), ("prune_orphan_worktrees", 2000)), {
+                550: (145, healthy, "waits"), 765: (360, healthy, "waits"), 766: (361, stale, stale),
+            }),
+            ("archive hangs", (*early, ("check_branch_drift", 405), ("prune_orphan_worktrees", 550),
+                               ("maybe_auto_commit_archive", 2000)), {
+                652: (102, healthy, "waits"), 910: (360, healthy, "waits"), 911: (361, stale, stale),
+            }),
+        )
+        for case, stages, probes in cases:
+            _ages, snapshots, final = self._run_stages(stages, probes=probes)
+            sup = final["supervisor"]
+            with self.subTest(case):
+                # What is published on the way changes nothing of what the loop is recorded to have taken.
+                self.assertEqual(sup["last_loop_duration_ms"], stages[-1][1] * 1000)
+                timings = sup["last_stage_timings_ms"]
+                self.assertEqual(sum(timings.values()), stages[-1][1] * 1000)
+                self.assertEqual(sup["last_successful_loop_at"], at(stages[-1][1]))
+            for second, expected in probes.items():
+                with self.subTest(case, second=second):
+                    self.state_path.write_bytes(snapshots[second])
+                    self.assertEqual(self._probe(second, stale_after=360, idle=300), expected)
+
+    def test_every_stage_that_may_take_long_is_followed_by_a_checkpoint(self):
+        late = ("process_queue", "sync_github_bus", "check_branch_drift", "prune_orphan_worktrees",
+                "maintain_worker_scratch", "maybe_auto_commit_archive")
+        for case, names, how in (
+            ("dispatch", ("load_provider_report", "run_scan", "sync_coordination_files", "poll_workers",
+                          "reconcile_capacity_controller", "process_release_lease_issuance", "dispatch_ready_tasks", *late),
+             {"watch": True}),
+            ("planning", ("load_provider_report", "sync_coordination_files", "poll_workers",
+                          "dispatch_discussion_planning", *late), {"planning": True}),
+        ):
+            with self.subTest(case):
+                stages = tuple((name, 70 * number) for number, name in enumerate(names, 1))
+                ages, _snapshots, final = self._run_stages(stages, **how)
+                # Each begins with the heartbeat that the one before published when it had finished.
+                self.assertEqual(ages, dict.fromkeys(names, 0))
+                self.assertEqual(final["supervisor"]["last_heartbeat_at"], at(stages[-1][1]))
+
+    def _start_and_exit(self, fault):
+        """The real ``main`` from the singleton lock to the exit cleanup; the state is on disk after each.
+
+        ``fault`` says at which side of the atomic replace the save of the bootstrap fails, once.
+        """
+        exits, booted = [], []
+        clock, fake_utc_now, _fake_monotonic = self._v23_clock(600)
+        write = runtime_state.write_json
+        faults = [fault] if fault else []
+
+        def write_json(path, payload):
+            now = faults.pop() if faults else None
+            if now == "before the replace":
+                raise OSError(28, "No space left on device")
+            write(path, payload)
+            if now == "after the replace":
+                raise OSError(5, "Input/output error")
+
+        def loop(*_args, **_kwargs):
+            booted.append(json.loads(self.state_path.read_text())["supervisor"]["lifecycle"])
+
+        args = SimpleNamespace(
+            quiet=True, verbose=False, config=str(self.tmp_dir / "config.json"), clear_provider_pause=None,
+            poll_interval=None, allow_fast_poll=False, once=True, no_watch=True, replay=False,
+        )
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ))
+            for name, value in (
+                ("parse_args", lambda: args), ("authoritative_status_root", lambda: self.tmp_dir),
+                ("load_config_for_status_root", lambda _root: self.config), ("runtime_selection_refusal", lambda: None),
+                ("terminate_other_supervisors", lambda _config: None), ("install_termination_logging", lambda _config: None),
+                ("load_discussion_planning_state", dict), ("loaded_runtime_provenance", lambda: PROVENANCE),
+                ("compute_mode_occupancy", lambda *_args: {}), ("utc_now", fake_utc_now), ("run_once", loop),
+                ("_SINGLETON_LOCK_HANDLE", None), ("SUPERVISOR_LOG_QUIET", True),
+            ):
+                stack.enter_context(patch.object(sv, name, value))
+            stack.enter_context(patch.object(sv.atexit, "register", lambda *call: exits.append(call)))
+            stack.enter_context(patch.object(runtime_state, "write_json", write_json))
+            try:
+                if fault:
+                    with self.assertRaises(OSError):
+                        sv.main()
+                else:
+                    self.assertEqual(sv.main(), 0)
+                self.assertTrue((self.tmp_dir / "supervisor.pid").exists())
+                clock[0] = 660
+                ((cleanup, *cleanup_args),) = exits
+                cleanup(*cleanup_args)
+            finally:
+                if sv._SINGLETON_LOCK_HANDLE is not None:
+                    sv._SINGLETON_LOCK_HANDLE.close()
+        self.assertFalse((self.tmp_dir / "supervisor.pid").exists())
+        self.assertEqual(booted, [] if fault else ["starting"])
+
+    def test_exit_cleanup_stops_only_the_record_of_its_own_process(self):
+        start, boot_id = common.process_started(self.pid), Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        predecessors = {
+            "same pid, started earlier": {"pid": self.pid, "started": start - 1, "boot_id": boot_id},
+            "same pid and start, earlier boot": {"pid": self.pid, "started": start, "boot_id": "an-earlier-boot"},
+            "same pid and start, boot not recorded": {"pid": self.pid, "started": start},
+            "same pid, nothing recorded": None,
+            "another pid": {"pid": self.pid + 1, "started": start - 1, "boot_id": boot_id},
+            "no state yet": None,
+        }
+        for case, process in predecessors.items():
+            for lifecycle in ("running", "stopping"):
+                for fault in ("before the replace", "after the replace", None):
+                    with self.subTest(case, lifecycle=lifecycle, fault=fault):
+                        self.state_path.unlink(missing_ok=True)
+                        if case != "no state yet":
+                            self._seed_running_state()
+                            disk = json.loads(self.state_path.read_text())
+                            disk["supervisor"].update(
+                                pid=process["pid"] if process else self.pid, process=process, lifecycle=lifecycle, last_loop_seq=7,
+                            )
+                            self.state_path.write_text(json.dumps(disk))
+                        before = self.state_path.read_bytes() if self.state_path.exists() else None
+                        self._start_and_exit(fault)
+                        if fault == "before the replace":
+                            # It never got to record itself: what is there is its predecessor's, or nothing.
+                            self.assertEqual(self.state_path.read_bytes() if self.state_path.exists() else None, before)
+                            continue
+                        sup = json.loads(self.state_path.read_text())["supervisor"]
+                        self.assertEqual(
+                            (sup["pid"], sup["process"]["started"], sup["lifecycle"], sup["started_at"], sup["last_heartbeat_at"],
+                             sup["last_loop_seq"]),
+                            (self.pid, start, "stopping", at(600), at(660), 0),
+                        )
+
+    def test_a_record_of_an_earlier_boot_is_no_ones_now(self):
+        self._seed_running_state()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sv, "load_discussion_planning_state", return_value={}))
+            stack.enter_context(patch.object(sv, "loaded_runtime_provenance", return_value=PROVENANCE))
+            sv.bootstrap_supervisor_runtime_state(self.config)
+        own = runtime_state.load_runtime_state(self.config)
+        late = deepcopy(own)
+        late["supervisor"]["process"]["boot_id"] = "an-earlier-boot"
+        late["supervisor"].update(lifecycle="stopping", last_heartbeat_at=at(9000), last_loop_seq=9)
+        before = json.loads(self.state_path.read_text())["supervisor"]
+        for save in (runtime_state.save_runtime_state, sv._save_supervisor_heartbeat_state):
+            save(self.config, deepcopy(late))
+            self.assertEqual(json.loads(self.state_path.read_text())["supervisor"], before)
+        # Its own save goes through.
+        own["supervisor"]["last_loop_seq"] = 1
+        runtime_state.save_runtime_state(self.config, own)
+        self.assertEqual(json.loads(self.state_path.read_text())["supervisor"]["last_loop_seq"], 1)
 
     def test_v23_log_sinks_failing_with_the_disk_keep_the_loop_error(self):
         # H0 -> t=401 checkpoint H401 lands -> t=410 the stage raises -> the degraded write fails (ENOSPC)

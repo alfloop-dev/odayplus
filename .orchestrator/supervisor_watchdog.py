@@ -41,10 +41,13 @@ from common import (
 )
 from runtime_state import (
     ACTIVE_WORKER_STATUSES,
+    current_boot_id,
+    is_proven_supervisor_record_of,
+    is_supervisor_record_of,
     loop_position,
     runtime_state_transaction_lock,
     save_runtime_state,
-    supervisor_process,
+    supervisor_process_record,
 )
 
 
@@ -482,14 +485,18 @@ def state_of_holder(runtime_state: dict[str, Any], holder: tuple[int, int] | Non
     if holder is None or not isinstance(recorded, dict) or not recorded.get("pid"):
         return runtime_state
     pid, started = holder
-    recorded_process = supervisor_process(recorded)
-    if recorded_process == holder:
+    holder_record = supervisor_process_record(pid, started)
+    if is_proven_supervisor_record_of(recorded, holder_record):
         return runtime_state
     running_for = time.clock_gettime(time.CLOCK_BOOTTIME) - started / os.sysconf("SC_CLK_TCK")
     started_at = (now - timedelta(seconds=max(0.0, running_for))).replace(microsecond=0)
     heartbeat = parse_utc_timestamp(str(recorded.get("last_heartbeat_at") or ""))
-    # Without a recorded start only the times tell. Both are whole seconds, each rounded on its own.
-    if recorded_process == (pid, None) and heartbeat is not None and heartbeat >= started_at - timedelta(seconds=2):
+    # Without a recorded start and boot only the times tell. Both are whole seconds, each rounded on its own.
+    if (
+        is_supervisor_record_of(recorded, holder_record)
+        and heartbeat is not None
+        and heartbeat >= started_at - timedelta(seconds=2)
+    ):
         return runtime_state
     return {**runtime_state, "supervisor": {"last_heartbeat_at": isoformat_utc(started_at)}}
 
@@ -508,11 +515,18 @@ def observe_loop_progress(
         watchdog_state["loop_progress"] = None
         return None
     seen = watchdog_state.get("loop_progress")
+    boot_id = current_boot_id()
     progressed_at = None
-    if isinstance(seen, dict) and (seen.get("pid"), seen.get("started")) == (pid, started):
+    if (
+        isinstance(seen, dict)
+        and (seen.get("pid"), seen.get("started")) == (pid, started)
+        # An older version records no boot.
+        and (seen.get("boot_id") == boot_id or None in (seen.get("boot_id"), boot_id))
+    ):
         progressed_at = parse_utc_timestamp(str(seen.get("at") or "")) if seen.get("mark") == mark else now
     watchdog_state["loop_progress"] = {
-        "pid": pid, "started": started, "mark": mark, "at": isoformat_utc(progressed_at) if progressed_at else None,
+        "pid": pid, "started": started, "boot_id": boot_id, "mark": mark,
+        "at": isoformat_utc(progressed_at) if progressed_at else None,
     }
     return max(0.0, (now - progressed_at).total_seconds()) if progressed_at else None
 
