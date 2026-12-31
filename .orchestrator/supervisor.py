@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -1249,10 +1250,18 @@ def stamp_supervisor_runtime_state(
     loop_seq: int | object = _UNSET,
     loop_finished_at: str | object = _UNSET,
     loop_error: str | None | object = _UNSET,
+    new_process: bool = False,
 ) -> None:
+    """Stamp this supervisor's heartbeat and lifecycle into ``state``.
+
+    ``new_process`` is passed once, by the process that has just taken the
+    singleton lock: the OS may have given it the number of the one recorded, and
+    what that one recorded is not its own.
+    """
     supervisor_state = state.setdefault("supervisor", {})
     current_pid = os.getpid()
     previous_pid = supervisor_state.get("pid")
+    new_identity = new_process or previous_pid != current_pid
     previous_focus = str(supervisor_state.get("focus_mode") or "").strip()
 
     supervisor_state["pid"] = current_pid
@@ -1262,7 +1271,7 @@ def stamp_supervisor_runtime_state(
     # Stamped once, at the first heartbeat of this pid: what this process
     # actually loaded. Everything after compares against it rather than
     # overwriting it, which is what makes drift observable at all.
-    if previous_pid != current_pid or not supervisor_state.get("loaded_code_sha"):
+    if new_identity or not supervisor_state.get("loaded_code_sha"):
         supervisor_state["loaded_code_sha"] = provenance.get("code_sha")
         supervisor_state["loaded_config_digest"] = provenance.get("config_digest")
         supervisor_state.pop("runtime_stale_reported", None)
@@ -1276,7 +1285,7 @@ def stamp_supervisor_runtime_state(
             )
     else:
         supervisor_state.pop("runtime_stale_reported", None)
-    if not supervisor_state.get("started_at") or previous_pid != current_pid:
+    if not supervisor_state.get("started_at") or new_identity:
         supervisor_state["started_at"] = heartbeat_at
         supervisor_state["last_successful_loop_at"] = None
         supervisor_state["last_loop_started_at"] = None
@@ -1351,6 +1360,7 @@ def bootstrap_supervisor_runtime_state(config: dict[str, Any], *, lifecycle: str
         planning_state=load_discussion_planning_state(),
         heartbeat_at=heartbeat_at,
         lifecycle=lifecycle,
+        new_process=True,
     )
     _save_supervisor_heartbeat_state(config, state)
     return state
@@ -6372,6 +6382,7 @@ def run_once(
     state = load_runtime_state(config)
     loop_seq = _allocate_loop_seq(state)
     loop_pulses: list[HeartbeatPulse] = []
+    loop_failed = False
     previous_heartbeat = state.get("supervisor", {}).get("last_heartbeat_at")
     warn_after_seconds = resolve_heartbeat_warn_after_seconds(
         config, poll_interval=poll_interval
@@ -6544,17 +6555,28 @@ def run_once(
                 _save_supervisor_heartbeat_state(config, state, loop_pulses)
                 refresh_dashboard_runtime_artifacts(config)
             except Exception as degraded_exc:
-                console_log(
-                    f"degraded state persistence failed: {type(degraded_exc).__name__}: {degraded_exc}",
-                    quiet=quiet,
-                )
+                # The loop's own error is what is raised; a log that cannot be
+                # written (the same full disk) must not take its place.
+                with contextlib.suppress(Exception):
+                    console_log(
+                        f"degraded state persistence failed: {type(degraded_exc).__name__}: {degraded_exc}",
+                        quiet=quiet,
+                    )
             raise
+    except BaseException:
+        loop_failed = True
+        raise
     finally:
-        emit_heartbeat_lag_warning(
-            peak_heartbeat_gap([previous_heartbeat, *loop_pulses]),
-            warn_after_seconds=warn_after_seconds,
-            quiet=quiet,
-        )
+        try:
+            emit_heartbeat_lag_warning(
+                peak_heartbeat_gap([previous_heartbeat, *loop_pulses]),
+                warn_after_seconds=warn_after_seconds,
+                quiet=quiet,
+            )
+        except Exception:
+            # Tried all the same. Only a loop that succeeded has nothing else to raise.
+            if not loop_failed:
+                raise
 
 
 def run_supervisor_cycle(

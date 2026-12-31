@@ -2413,3 +2413,253 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
         merged_ok = runtime_state.merge_runtime_states(disk_done, stale_start)
         self.assertEqual(merged_ok["supervisor"]["last_successful_loop_at"], "2026-01-01T00:00:00Z")
         self.assertEqual(merged_ok["supervisor"]["last_loop_finished_at"], "2026-01-01T00:00:00Z")
+
+    def _v23_clock(self, start_seconds):
+        base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+        clock = [float(start_seconds)]
+
+        def fake_utc_now():
+            return (base_dt + timedelta(seconds=int(clock[0]))).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_monotonic():
+            return 1000.0 + clock[0]
+
+        return clock, fake_utc_now, fake_monotonic
+
+    def _v23_seed_exited_incarnation(self):
+        """A former supervisor with this very PID exited normally: stopping, its own start and loop number."""
+        state = self._seed_running_state(heartbeat=self.h0)
+        state["supervisor"].update(
+            {"lifecycle": "stopping", "last_loop_seq": 7, "last_heartbeat_at": "2026-01-01T00:01:00Z"}
+        )
+        runtime_state.save_runtime_state(self.config, state)
+        disk = json.loads(self.state_path.read_text())["supervisor"]
+        self.assertEqual((disk["lifecycle"], disk["last_loop_seq"]), ("stopping", 7))
+
+    def test_v23_pid_reuse_takeover_publishes_and_old_rounds_stay_dead(self):
+        # (case, takes the singleton lock and bootstraps first) -> what the loop after it may publish.
+        for case, bootstraps in (("new process reusing the pid", True), ("old round of the exited one", False)):
+            with self.subTest(case):
+                self.state_path.unlink(missing_ok=True)
+                self._v23_seed_exited_incarnation()
+                stale_old_round = runtime_state.load_runtime_state(self.config)
+                stale_old_round["supervisor"].update({"lifecycle": "running", "last_heartbeat_at": "2026-01-01T00:20:00Z"})
+                clock, fake_utc_now, fake_monotonic = self._v23_clock(600)
+
+                def stage_120s(*_args, clock=clock, **_kwargs):
+                    clock[0] += 120
+                    return False
+
+                logged = []
+                with ExitStack() as stack:
+                    self._run_once_context(
+                        stack, fake_utc_now=fake_utc_now, fake_monotonic=fake_monotonic, logged_lines=logged,
+                        stage_side_effects={"sync_coordination_files": stage_120s, "poll_workers": stage_120s},
+                    )
+                    # A new process remembers no loop of its own.
+                    stack.enter_context(patch.object(sv, "_PROCESS_LOOP_SEQ_BY_PID", {} if bootstraps else {self.pid: 7}))
+                    if bootstraps:
+                        sv.bootstrap_supervisor_runtime_state(self.config, lifecycle="starting")
+                        booted = json.loads(self.state_path.read_text())["supervisor"]
+                        self.assertEqual(
+                            (booted["lifecycle"], booted["started_at"], booted["last_loop_seq"],
+                             booted["last_successful_loop_at"]),
+                            ("starting", "2026-01-01T00:10:00Z", 0, None),
+                        )
+                    sv.run_once(self.config, watch=False, once=True)
+
+                disk = json.loads(self.state_path.read_text())["supervisor"]
+                if bootstraps:
+                    # Start, the checkpoint after 240s and the end are all published.
+                    self.assertEqual(
+                        (disk["lifecycle"], disk["started_at"], disk["last_loop_seq"], disk["last_loop_started_at"],
+                         disk["last_successful_loop_at"], disk["last_heartbeat_at"]),
+                        ("running", "2026-01-01T00:10:00Z", 1, "2026-01-01T00:10:00Z",
+                         "2026-01-01T00:14:00Z", "2026-01-01T00:14:00Z"),
+                    )
+                    self.assertEqual(disk["last_loop_duration_ms"], 240000)
+                else:
+                    self.assertEqual(
+                        (disk["lifecycle"], disk["started_at"], disk["last_loop_seq"], disk["last_heartbeat_at"]),
+                        ("stopping", "2025-12-31T23:50:00Z", 7, "2026-01-01T00:01:00Z"),
+                    )
+                # A snapshot of the exited process saved late changes nothing of what is on disk now.
+                before = json.loads(self.state_path.read_text())["supervisor"]
+                runtime_state.save_runtime_state(self.config, stale_old_round)
+                self.assertEqual(json.loads(self.state_path.read_text())["supervisor"], before)
+
+    def test_v23_log_sinks_failing_with_the_disk_keep_the_loop_error(self):
+        # H0 -> t=401 checkpoint H401 lands -> t=410 the stage raises -> the degraded write fails (ENOSPC)
+        # and so does every console line, the 401s warning included.
+        for case, failing_sinks in (("log writable", False), ("log on the same full disk", True)):
+            with self.subTest(case):
+                self.state_path.unlink(missing_ok=True)
+                self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+                clock, fake_utc_now, fake_monotonic = self._v23_clock(0)
+                real_write_json = runtime_state.write_json
+                attempted = []
+
+                def advance_to_401(*_args, clock=clock, **_kwargs):
+                    clock[0] = 401.0
+                    return False
+
+                def fail_at_410(*_args, clock=clock, **_kwargs):
+                    self.assertEqual(
+                        json.loads(self.state_path.read_text())["supervisor"]["last_heartbeat_at"], "2026-01-01T00:06:41Z"
+                    )
+                    clock[0] = 410.0
+                    raise RuntimeError("stage boom at 410")
+
+                def full_disk_write(path, payload, real_write_json=real_write_json):
+                    if Path(path) == self.state_path and payload.get("supervisor", {}).get("lifecycle") == "degraded":
+                        raise OSError(28, "No space left on device")
+                    return real_write_json(path, payload)
+
+                def console(msg, attempted=attempted, failing_sinks=failing_sinks, **_kw):
+                    attempted.append(msg)
+                    if failing_sinks:
+                        raise OSError(28, "No space left on device")
+
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(runtime_state, "write_json", side_effect=full_disk_write))
+                    self._run_once_context(
+                        stack, fake_utc_now=fake_utc_now, fake_monotonic=fake_monotonic, logged_lines=[],
+                        stage_side_effects={"sync_coordination_files": advance_to_401, "poll_workers": fail_at_410},
+                    )
+                    stack.enter_context(patch.object(sv, "console_log", side_effect=console))
+                    with self.assertRaisesRegex(RuntimeError, "stage boom at 410"):
+                        sv.run_once(self.config, watch=False, once=True)
+
+                self.assertTrue(any("degraded state persistence failed: OSError" in line for line in attempted), attempted)
+                warnings = [line for line in attempted if "WARNING heartbeat lag exceeded threshold" in line]
+                self.assertEqual(len(warnings), 1, attempted)
+                self.assertIn("401.0s > 240.0s", warnings[0])
+                disk = json.loads(self.state_path.read_text())["supervisor"]
+                self.assertEqual((disk["lifecycle"], disk["last_heartbeat_at"]), ("running", "2026-01-01T00:06:41Z"))
+
+    def test_v23_warning_sink_failure_after_a_good_loop_is_not_hidden(self):
+        self._seed_running_state(heartbeat="2026-01-01T00:00:00Z")
+        clock, fake_utc_now, fake_monotonic = self._v23_clock(0)
+
+        def advance_to_401(*_args, **_kwargs):
+            clock[0] = 401.0
+            return False
+
+        def console(msg, **_kw):
+            if "WARNING heartbeat lag" in msg:
+                raise OSError(28, "No space left on device")
+
+        with ExitStack() as stack:
+            self._run_once_context(
+                stack, fake_utc_now=fake_utc_now, fake_monotonic=fake_monotonic, logged_lines=[],
+                stage_side_effects={"sync_coordination_files": advance_to_401},
+            )
+            stack.enter_context(patch.object(sv, "console_log", side_effect=console))
+            with self.assertRaises(OSError):
+                sv.run_once(self.config, watch=False, once=True)
+        disk = json.loads(self.state_path.read_text())["supervisor"]
+        self.assertEqual(disk["last_successful_loop_at"], "2026-01-01T00:06:41Z")
+
+
+class ClearProviderPauseLateWriteTest(unittest.TestCase):
+    """v23 item 2: the real --clear-provider-pause caller saves after the main process changed the same records."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "repo"
+        orch = self.repo / ".orchestrator"
+        orch.mkdir(parents=True)
+        self.cfg_path = orch / "config.json"
+        self.cfg_path.write_text(json.dumps({
+            "paths": {
+                "state_file": ".orchestrator/state.json",
+                "event_queue": ".orchestrator/event-queue.jsonl",
+                "activity_log": ".orchestrator/ai-activity-log.jsonl",
+                "approval_queue": ".orchestrator/approvals.json",
+            },
+            "providers": {"codex": {"delivery_mode": "codex", "quota_group": "codex"}},
+            "agents": {"codex": {"id": "codex", "provider": "codex"}},
+        }), encoding="utf-8")
+        self.config = sv.anchor_config_paths(sv.load_config(self.cfg_path), self.repo)
+        self.state_path = orch / "state.json"
+        self.approvals_path = orch / "approvals.json"
+        events = [{"event_id": eid, "task_id": tid, "target_agent": "codex", "provider": "codex",
+                   "reason": "owned_in_progress_dispatch", "message": "m"}
+                  for eid, tid in (("evt-1", "TASK-1"), ("evt-2", "TASK-2"))]
+        (orch / "event-queue.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        self.approvals_path.write_text(json.dumps({"pending": [], "history": []}), encoding="utf-8")
+        state = runtime_state.default_state()
+        state["provider_guardrails"]["dispatch_pauses"]["codex"] = {
+            "provider": "codex", "paused_at": "2026-09-11T01:37:15Z",
+            "blocked_until": "2026-09-11T02:37:15Z", "failure_kind": "quota_terminal",
+        }
+        for run_id, evt, task in (("run-1", "evt-1", "TASK-1"), ("run-2", "evt-2", "TASK-2")):
+            state["workers"][run_id] = {
+                "run_id": run_id, "status": "running", "provider": "codex", "task_id": task,
+                "queue_event_id": evt, "deferred_action": None, "last_event_at": "2026-09-11T01:30:00Z",
+            }
+            state["queue"]["events"][evt] = {"status": "started", "run_id": run_id, "attempt_count": 1}
+        self.state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    def main_process_waits_for_approval(self):
+        """What poll_workers does for run-1 once its approval is pending (worker_lifecycle)."""
+        self.approvals_path.write_text(json.dumps({"pending": [{
+            "approval_id": "appr-1", "worker_run_id": "run-1", "created_at": "2026-09-11T01:40:00Z",
+            "status": "pending", "task_id": "TASK-1", "provider": "codex",
+        }], "history": []}), encoding="utf-8")
+        state = runtime_state.load_runtime_state(self.config)
+        worker = state["workers"]["run-1"]
+        worker["status"] = "waiting_approval"
+        worker["deferred_action"] = "appr-1"
+        worker["last_event_at"] = "2026-09-11T01:40:00Z"
+        runtime_state.queue_event_record(state, "evt-1")["status"] = "manual_pending"
+        runtime_state.save_runtime_state(self.config, state)
+
+    def run_cli(self):
+        real_clear = sv.clear_provider_dispatch_pause
+
+        def clear_after_main_process_wrote(config, state, provider):
+            # The CLI has read its snapshot; the main process writes before the CLI saves.
+            self.main_process_waits_for_approval()
+            return real_clear(config, state, provider)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, {}, clear=True))
+            stack.enter_context(patch("sys.argv", ["supervisor.py", "--config", str(self.cfg_path),
+                                                   "--clear-provider-pause", "codex", "--quiet"]))
+            stack.enter_context(patch.object(sv, "authoritative_status_root", return_value=None))
+            stack.enter_context(patch.object(sv, "provider_auth_identity_hash", return_value="auth-hash"))
+            stack.enter_context(patch.object(sv, "clear_provider_dispatch_pause", clear_after_main_process_wrote))
+            self.assertEqual(sv.main(), 0)
+        return json.loads(self.state_path.read_text(encoding="utf-8"))
+
+    def test_late_cli_write_keeps_approval_queue_and_clearance(self):
+        saved = self.run_cli()
+        worker = saved["workers"]["run-1"]
+        self.assertEqual((worker["status"], worker["deferred_action"], worker["last_event_at"]),
+                         ("waiting_approval", "appr-1", "2026-09-11T01:40:00Z"))
+        self.assertEqual(saved["queue"]["events"]["evt-1"]["status"], "manual_pending")
+        self.assertEqual(saved["queue"]["events"]["evt-1"]["run_id"], "run-1")
+        guardrails = saved["provider_guardrails"]
+        self.assertNotIn("codex", guardrails["dispatch_pauses"])
+        self.assertIn("codex", guardrails["cleared_pauses"])
+        # What neither writer touched stays as it was.
+        self.assertEqual(saved["workers"]["run-2"]["status"], "running")
+        self.assertEqual(saved["queue"]["events"]["evt-2"]["status"], "started")
+        # And the next native read sees the same.
+        reread = runtime_state.load_runtime_state(self.config)
+        self.assertEqual(reread["workers"]["run-1"]["status"], "waiting_approval")
+        self.assertEqual(reread["queue"]["events"]["evt-1"]["status"], "manual_pending")
+
+    def test_a_writer_that_changed_the_record_still_merges_as_before(self):
+        # The digest only decides for a record left as read; a changed one keeps the existing merge.
+        disk = runtime_state.load_runtime_state(self.config)
+        mine = runtime_state.load_runtime_state(self.config)
+        disk["workers"]["run-2"]["status"] = "completed"
+        runtime_state.save_runtime_state(self.config, disk)
+        mine["workers"]["run-2"]["note"] = "mine"
+        runtime_state.save_runtime_state(self.config, mine)
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["workers"]["run-2"]["status"], "completed")
+        self.assertEqual(saved["workers"]["run-2"]["note"], "mine")

@@ -758,6 +758,48 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
                 result = self.run_watchdog()
                 self.assertEqual((result["decision"], result["reason"]), expected)
 
+    def test_stage_heartbeats_do_not_restart_the_clock_of_an_unfinished_loop(self) -> None:
+        # (loop started, last heartbeat, loop finished, last command progress) seconds ago.
+        # A stage of the loop publishes the heartbeat; what decides is the age of the loop.
+        cases = (
+            ("681s loop that gets on", (681, 30, None, 30), ("observe_only", "supervisor_healthy")),
+            ("checkpoint at 3400, probe at 3700", (3700, 300, None, 10), ("restart_supervisor", "long_loop")),
+            ("long loop with recent progress", (1200, 300, None, 100), ("observe_only", "supervisor_busy")),
+            ("long loop without progress", (1200, 300, None, 300), ("restart_supervisor", "long_loop")),
+            ("stalled after its last checkpoint", (1300, 1000, None, 300), ("restart_supervisor", "stale_heartbeat")),
+            ("stalled, long loop past the cap", (3700, 1000, None, 10), ("restart_supervisor", "stale_heartbeat")),
+            ("finished loop, idle between loops", (4000, 30, 30, 30), ("observe_only", "supervisor_healthy")),
+            ("began in the second the last ended", (3700, 300, 3700, 10), ("restart_supervisor", "long_loop")),
+            ("ended in the second it began", (3700, 3700, 3700, 10), ("restart_supervisor", "stale_heartbeat")),
+        )
+        for case, (started_ago, heartbeat_ago, finished_ago, idle), expected in cases:
+            with self.subTest(case):
+                old = self.spawn_old_supervisor()
+                now = datetime.now(UTC)
+                recorded: dict[str, object] = {
+                    "last_loop_started_at": supervisor_watchdog.isoformat_utc(now - timedelta(seconds=started_ago)),
+                    "last_loop_finished_at": (
+                        None if finished_ago is None
+                        else supervisor_watchdog.isoformat_utc(now - timedelta(seconds=finished_ago))
+                    ),
+                }
+                self.write_heartbeat(heartbeat_ago, **recorded)
+                mark, started = common.finished_commands_mark(old.pid), common.process_started(old.pid)
+                at = supervisor_watchdog.isoformat_utc(now - timedelta(seconds=idle))
+                (self.root / "watchdog-state.json").write_text(
+                    json.dumps({"loop_progress": {"pid": old.pid, "started": started, "mark": mark, "at": at}}),
+                    encoding="utf-8",
+                )
+                result = {"new_pid": None}
+                try:
+                    result = self.run_watchdog()
+                    self.assertEqual((result["decision"], result["reason"]), expected)
+                    self.assertEqual(result["stopped_pids"], [old.pid] if expected[0] == "restart_supervisor" else [])
+                finally:
+                    # Each case starts with the lock free, whatever the one before decided.
+                    self.kill_and_reap(result["new_pid"])
+                    self.kill_and_reap(old.pid)
+
     def test_progress_of_another_process_is_none_of_this_one(self) -> None:
         old = self.spawn_old_supervisor()
         now = datetime.now(UTC).replace(microsecond=0)

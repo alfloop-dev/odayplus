@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import sys
@@ -139,8 +140,28 @@ READ_BASE_KEY = "_read_base"
 PUBLISH_HEARTBEAT_CLOCK_KEY = "_publish_heartbeat_clock"
 
 
-def _remember_read_base(state: dict[str, Any], evidence: set[str]) -> None:
+def _record_digest(record: Any) -> str:
+    return hashlib.sha256(json.dumps(record, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _read_record_digests(state: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """What each worker run and queue record was when read, to tell later whether this writer changed it."""
+    workers = state.get("workers") if isinstance(state.get("workers"), dict) else {}
+    events = (state.get("queue") or {}).get("events") if isinstance(state.get("queue"), dict) else {}
+    return {
+        "workers": {str(k): _record_digest(v) for k, v in workers.items() if isinstance(v, dict)},
+        "queue_events": {
+            str(k): _record_digest(v) for k, v in (events if isinstance(events, dict) else {}).items()
+            if isinstance(v, dict)
+        },
+    }
+
+
+def _remember_read_base(
+    state: dict[str, Any], evidence: set[str], record_digests: dict[str, dict[str, str]] | None = None,
+) -> None:
     state[READ_BASE_KEY] = {
+        **(record_digests if record_digests is not None else _read_record_digests(state)),
         "supervisor": deepcopy(state["supervisor"]),
         "handoff_blocks": deepcopy(state["worker_worktrees"]["handoff_blocks"]),
         # The runs that had no final outcome yet when they were read.
@@ -797,6 +818,8 @@ def prune_worker_records(
 
 def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     state = migrate_state(load_json(config_path(config, "state_file"), default=default_state()))
+    # As read from disk: what loading derives below is a change of this writer's own.
+    record_digests = _read_record_digests(state)
     queued_events = load_jsonl(config_path(config, "event_queue"))
     _rebuild_queue_records(state, queued_events)
 
@@ -804,7 +827,7 @@ def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     evidence = _current_handoff_evidence(config, state, pending_approval_runs)
     prune_orphaned_active_workers(state, pending_approval_runs=pending_approval_runs, evidence=evidence)
     prune_worker_records(state, evidence=evidence)
-    _remember_read_base(state, evidence)
+    _remember_read_base(state, evidence, record_digests)
     return state
 
 
@@ -1460,6 +1483,13 @@ def _merge_supervisor_state(
         return deepcopy(mem_sup)
 
     if disk_pid is not None and mem_pid == disk_pid:
+        disk_started = _proven_time(disk_sup.get("started_at"))
+        mem_started = _proven_time(mem_sup.get("started_at"))
+        if disk_started is not None and mem_started is not None and disk_started != mem_started:
+            # The same number, another process: one process keeps the start it
+            # stamped, and only one that took the singleton lock after the other
+            # had exited can have started later.
+            return deepcopy(mem_sup if mem_started > disk_started else disk_sup)
         disk_lifecycle = str(disk_sup.get("lifecycle") or "")
         mem_lifecycle = str(mem_sup.get("lifecycle") or "")
         if disk_lifecycle == "stopping" and mem_lifecycle != "stopping":
@@ -1555,6 +1585,10 @@ def merge_runtime_states(
     )
 
     read_as_open = set(read_base.get("open_workers") or ())
+    # A record this writer left as it read it says nothing against what was
+    # written since: the record on disk stands, whole.
+    read_workers = read_base.get("workers") if isinstance(read_base.get("workers"), dict) else {}
+    read_events = read_base.get("queue_events") if isinstance(read_base.get("queue_events"), dict) else {}
     disk_workers = disk_state.get("workers", {})
     if isinstance(disk_workers, dict):
         in_mem_workers = merged.setdefault("workers", {})
@@ -1576,6 +1610,8 @@ def merge_runtime_states(
                     # A wrapper can be reaped before its child exits, though, and
                     # until then the run still occupies its slot.
                     in_mem_workers[run_id]["status"] = "superseded"
+            elif read_workers.get(run_id) == _record_digest(in_mem_workers[run_id]):
+                in_mem_workers[run_id] = deepcopy(disk_worker)
             else:
                 in_mem_workers[run_id] = _merge_worker_record(
                     disk_worker,
@@ -1589,7 +1625,7 @@ def merge_runtime_states(
         for evt_id, disk_evt in disk_events.items():
             if not isinstance(disk_evt, dict):
                 continue
-            if evt_id not in mem_events:
+            if evt_id not in mem_events or read_events.get(evt_id) == _record_digest(mem_events[evt_id]):
                 mem_events[evt_id] = deepcopy(disk_evt)
             else:
                 mem_events[evt_id] = _merge_queue_record(

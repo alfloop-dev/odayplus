@@ -411,9 +411,33 @@ def heartbeat_age_seconds(runtime_state: dict[str, Any], now: datetime) -> float
     return max(0.0, (now - heartbeat).total_seconds())
 
 
+def unfinished_loop_age_seconds(runtime_state: dict[str, Any], now: datetime) -> float | None:
+    """Seconds the loop that the supervisor has started but not yet finished has run, or None.
+
+    A loop also publishes its heartbeat when one of its stages finishes, so the
+    heartbeat says how fresh its progress is, not how long the loop has run.
+    Start and end times are whole seconds: a loop that starts in the second the
+    one before it ended counts as begun once something stamped after that end.
+    """
+    supervisor_state = runtime_state.get("supervisor", {}) if isinstance(runtime_state.get("supervisor"), dict) else {}
+    if str(supervisor_state.get("lifecycle") or "") != "running":
+        return None
+    started = parse_utc_timestamp(str(supervisor_state.get("last_loop_started_at") or ""))
+    if started is None:
+        return None
+    finished = parse_utc_timestamp(str(supervisor_state.get("last_loop_finished_at") or ""))
+    heartbeat = parse_utc_timestamp(str(supervisor_state.get("last_heartbeat_at") or ""))
+    if finished is not None and (
+        finished > started or (finished == started and (heartbeat is None or heartbeat <= finished))
+    ):
+        return None
+    return max(0.0, (now - started).total_seconds())
+
+
 def evaluate_supervisor_health(runtime_state: dict[str, Any], pid: int | None, alive: bool, now: datetime, settings: dict[str, Any]) -> dict[str, Any]:
     supervisor_state = runtime_state.get("supervisor", {}) if isinstance(runtime_state.get("supervisor"), dict) else {}
     heartbeat_age = heartbeat_age_seconds(runtime_state, now)
+    loop_age = unfinished_loop_age_seconds(runtime_state, now)
     stale_after = float(settings.get("heartbeat_stale_seconds"))
     # Liveness is authoritative via the singleton flock (folded into `alive` by the
     # caller as lock_held or pid_is_alive). The pid file is only a hint: it is
@@ -429,7 +453,17 @@ def evaluate_supervisor_health(runtime_state: dict[str, Any], pid: int | None, a
     if heartbeat_age is None:
         return {"healthy": False, "reason": "missing_heartbeat", "heartbeat_age_seconds": None}
     if heartbeat_age > stale_after:
-        return {"healthy": False, "reason": "stale_heartbeat", "heartbeat_age_seconds": heartbeat_age}
+        return {
+            "healthy": False, "reason": "stale_heartbeat",
+            "heartbeat_age_seconds": heartbeat_age, "loop_age_seconds": loop_age,
+        }
+    if loop_age is not None and loop_age > stale_after:
+        # A fresh heartbeat from a stage of this loop does not restart its clock:
+        # past the age at which its heartbeat once went stale, it is judged as before.
+        return {
+            "healthy": False, "reason": "long_loop",
+            "heartbeat_age_seconds": heartbeat_age, "loop_age_seconds": loop_age,
+        }
     lifecycle = str(supervisor_state.get("lifecycle") or "")
     if lifecycle == "degraded" and supervisor_state.get("last_loop_error") and heartbeat_age > stale_after / 2:
         return {"healthy": False, "reason": "degraded_loop_error", "heartbeat_age_seconds": heartbeat_age}
@@ -480,12 +514,13 @@ def observe_loop_progress(
 
 
 def loop_is_under_way(health: dict[str, Any], idle_seconds: float | None, settings: dict[str, Any]) -> bool:
-    """Whether a stale heartbeat only means that a long loop still gets on with its work."""
+    """Whether a stale heartbeat or a long loop only means that the loop still gets on with its work."""
     return (
-        health.get("reason") == "stale_heartbeat"
+        health.get("reason") in ("stale_heartbeat", "long_loop")
         and idle_seconds is not None
         and idle_seconds < float(settings.get("loop_stall_seconds"))
-        and health["heartbeat_age_seconds"] < float(settings.get("max_loop_seconds"))
+        and max(health["heartbeat_age_seconds"], health.get("loop_age_seconds") or 0.0)
+        < float(settings.get("max_loop_seconds"))
     )
 
 
@@ -621,6 +656,7 @@ def summarize_decision(
         "pid": pid,
         "new_pid": new_pid,
         "heartbeat_age_seconds": health.get("heartbeat_age_seconds"),
+        "loop_age_seconds": health.get("loop_age_seconds"),
         "resource": resource,
         "restart_count_window": restart_counts.get("window", 0),
         "restart_count_hour": restart_counts.get("hour", 0),
