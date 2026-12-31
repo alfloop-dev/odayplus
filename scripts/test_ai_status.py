@@ -15411,7 +15411,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(Path, "open", opened))
-            for name in ("pread", "lseek"):
+            for name in ("pread", "pwrite", "lseek"):
                 stack.enter_context(mock.patch.object(self.common.os, name, stepped(name, getattr(os, name))))
             for name in ("_has_name", "_copy_append", "_rotation_lock", "_exchange_names"):
                 stack.enter_context(mock.patch.object(self.common, name, stepped(name, getattr(self.common, name))))
