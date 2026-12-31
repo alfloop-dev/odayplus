@@ -179,6 +179,13 @@ class RetryableBootstrapStatus extends Error {
   }
 }
 
+class SessionCheckFailure extends Error {
+  constructor(readonly reason: unknown, readonly httpStatus?: number) {
+    super(reason instanceof Error ? reason.message : String(reason ?? "Operator session check failed"));
+    this.name = "SessionCheckFailure";
+  }
+}
+
 /**
  * Transport failures worth one more attempt: a timeout or network error while
  * fetching *or* while streaming the body (the BFF streams the upstream body,
@@ -314,6 +321,28 @@ function newCorrelationId(scope: string): string {
       ? crypto.randomUUID()
       : Math.random().toString(36).slice(2, 14);
   return `corr-${scope}-${random}`;
+}
+
+/**
+ * These status lines alone say that no session exists, so an unreadable body
+ * cannot change the answer. Any other status is judged after its body is read.
+ */
+function isExplicitNoSession(status: number): boolean {
+  return status === 401 || status === 404;
+}
+
+function canKeepAnonymousFixtureSession(
+  expectedSubject: string | null,
+  fixturesAllowed: boolean,
+  hasObservedSession200: boolean,
+  currentAccount: string | null,
+  status: number,
+): boolean {
+  return expectedSubject === null
+    && fixturesAllowed
+    && !hasObservedSession200
+    && currentAccount === null
+    && isExplicitNoSession(status);
 }
 
 function dataModeBannerCopy(
@@ -665,20 +694,25 @@ export function OperatorConsole({
       response = await fetch("/auth/session", { cache: "no-store", headers: { accept: "application/json" },
         signal: AbortSignal.timeout(operatorBootstrapTimeoutMs) });
       if (!current()) return false;
-      if (response.status === 200) {
-        bootstrapHasAuthenticatedSession.current = true;
+      if (response.status === 200) bootstrapHasAuthenticatedSession.current = true;
+      if (!isExplicitNoSession(response.status)) {
+        const session: unknown = await response.json();
+        if (!current()) return false;
+        if (response.status === 200 && hasCanonicalScoreSession(session)) actual = session.subject;
+        if (expected !== null && actual === expected) return true;
+      } else if (canKeepAnonymousFixtureSession(
+        expected,
+        fixturesAllowed,
+        bootstrapHasAuthenticatedSession.current,
+        bootstrapAccount.current,
+        response.status,
+      )) {
+        // Legacy isolated POC may explicitly lack the session endpoint. Neither
+        // 401 nor 404 establishes a subject, persona, or authenticated API grant.
+        return true;
       }
-      const session: unknown = await response.json();
-      if (!current()) return false;
-      if (response.status === 200 && hasCanonicalScoreSession(session)) actual = session.subject;
-      if (expected !== null && actual === expected) return true;
-      // Legacy isolated POC may explicitly lack the session endpoint. Neither
-      // 401 nor 404 establishes a subject, persona, or authenticated API grant.
-      if (expected === null && fixturesAllowed && !bootstrapHasAuthenticatedSession.current
-        && [401, 404].includes(response.status)) return true;
     } catch {
       if (!current()) return false;
-      if (expected === null && fixturesAllowed && !bootstrapHasAuthenticatedSession.current && response?.status === 404) return true;
     }
     if (expected === null && actual === null && !bootstrapHasAuthenticatedSession.current) {
       ++bootstrapSequence.current;
@@ -745,6 +779,8 @@ export function OperatorConsole({
       if (!fixturesAllowed || bootstrapAuthMode === "authenticated") {
         setShellDataStatus("loading");
         clearAuthenticatedRows();
+      } else if (bootstrapAuthMode === "unknown") {
+        setShellDataStatus("loading");
       }
       setShellLoadFailure(null);
       setShellWarmingUp(false);
@@ -761,6 +797,7 @@ export function OperatorConsole({
         });
       };
       let session200Observed = false;
+      let anonymousSessionConfirmed = false;
       async function sessionSubject(): Promise<string | null> {
         let response: Response | null = null;
         try {
@@ -771,15 +808,26 @@ export function OperatorConsole({
             session200Observed = true; bootstrapHasAuthenticatedSession.current = true;
             setBootstrapAuthMode("authenticated"); setShellDataStatus("loading"); clearAuthenticatedRows();
           }
-          const session: unknown = await response.json();
-          if (!current()) throw accountChanged;
-          if (response.status === 200 && hasCanonicalScoreSession(session)) return session.subject;
-          if (fixturesAllowed && !bootstrapHasAuthenticatedSession.current && bootstrapAccount.current === null && [401, 404].includes(response.status)) return null;
+          if (!isExplicitNoSession(response.status)) {
+            const session: unknown = await response.json();
+            if (!current()) throw accountChanged;
+            if (response.status === 200 && hasCanonicalScoreSession(session)) return session.subject;
+          } else if (canKeepAnonymousFixtureSession(
+            null,
+            fixturesAllowed,
+            bootstrapHasAuthenticatedSession.current || session200Observed,
+            bootstrapAccount.current,
+            response.status,
+          )) return null;
           throw Object.assign(new Error("Operator session is missing, expired or invalid"), { httpStatus: response.status === 200 ? 401 : response.status });
         } catch (error) {
-          if (error === accountChanged) throw error;
-          if (fixturesAllowed && !bootstrapHasAuthenticatedSession.current && bootstrapAccount.current === null && (response === null || response.status === 404)) return null;
-          throw error;
+          if (error === accountChanged || !current()) throw accountChanged;
+          // An interrupted body keeps its own error, which decides the retry,
+          // and the refusal status received before it. A 200 is no refusal.
+          const httpStatus = typeof (error as { httpStatus?: unknown })?.httpStatus === "number"
+            ? (error as { httpStatus: number }).httpStatus
+            : response !== null && response.status !== 200 ? response.status : undefined;
+          throw new SessionCheckFailure(error, httpStatus);
         }
       }
       async function pinAccount(expected: string | null) {
@@ -816,8 +864,11 @@ export function OperatorConsole({
           // Chromium before 154 rejects a body read cut off by this timeout
           // with AbortError instead of TimeoutError; report the signal's own
           // timeout reason so the failure is classified (and retried) as one.
-          if (error instanceof Error && error.name === "AbortError" && signal.aborted) {
-            throw signal.reason instanceof Error ? signal.reason : error;
+          // A session recheck carries that same cause inside its own wrapper.
+          const cause = error instanceof SessionCheckFailure ? error.reason : error;
+          if (cause instanceof Error && cause.name === "AbortError" && signal.aborted && signal.reason instanceof Error) {
+            throw error instanceof SessionCheckFailure
+              ? new SessionCheckFailure(signal.reason, error.httpStatus) : signal.reason;
           }
           throw error;
         }
@@ -850,6 +901,7 @@ export function OperatorConsole({
             setShellDataStatus((status) => status === "loading" ? "fixture" : status);
           }
           setBootstrapAuthMode("fixture");
+          anonymousSessionConfirmed = true;
         }
         headers = { ...operatorSecurityHeaders(activeRoleId), "X-Correlation-Id": correlationId };
         const roleIntent = bootstrapRoleIntent.current;
@@ -862,7 +914,8 @@ export function OperatorConsole({
           try {
             attempt = await attemptBootstrap(finalAttempt);
           } catch (error) {
-            if (error === accountChanged || finalAttempt || !isRetryableBootstrapFailure(error)) throw error;
+            const failure = error instanceof SessionCheckFailure && subject !== null ? error.reason : error;
+            if (error === accountChanged || finalAttempt || !isRetryableBootstrapFailure(failure)) throw error;
             if (cancelled) return;
             console.warn(`Retrying operator bootstrap (${retry + 1}/${delays.length}):`, error);
             setShellWarmingUp(true);
@@ -886,7 +939,7 @@ export function OperatorConsole({
             window.location.assign(PASSWORD_CHANGE_PATH);
             return;
           }
-          if (fixturesAllowed && subject === null) {
+          if (anonymousSessionConfirmed && fixturesAllowed && subject === null) {
             setShellDataStatus("fixture");
             return;
           }
@@ -946,9 +999,29 @@ export function OperatorConsole({
       } catch (err) {
         if (err === accountChanged || !current()) return;
         console.error("Error loading operator shell envelope:", err);
-        if (fixturesAllowed && !bootstrapHasAuthenticatedSession.current && !session200Observed && subject === null && bootstrapAccount.current === null) {
+        if (err instanceof SessionCheckFailure) {
+          setBootstrapAuthMode(
+            bootstrapHasAuthenticatedSession.current || session200Observed ? "authenticated" : "unknown",
+          );
+          clearAuthenticatedRows();
+          failWith(err.reason, err.httpStatus);
+          return;
+        }
+        if (
+          anonymousSessionConfirmed
+          && fixturesAllowed
+          && !bootstrapHasAuthenticatedSession.current
+          && !session200Observed
+          && subject === null
+          && bootstrapAccount.current === null
+        ) {
+          setShellWarmingUp(false);
           setShellDataStatus("fixture");
         } else {
+          setBootstrapAuthMode(
+            bootstrapHasAuthenticatedSession.current || session200Observed ? "authenticated" : "unknown",
+          );
+          clearAuthenticatedRows();
           failWith(err, typeof (err as { httpStatus?: unknown })?.httpStatus === "number"
             ? (err as { httpStatus: number }).httpStatus : undefined);
         }
