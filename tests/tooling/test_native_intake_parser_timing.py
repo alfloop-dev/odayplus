@@ -28,8 +28,11 @@ bound (provably one execution), single_only (an older receipt without these fiel
 or a group without the probe: readable alone, never paired) or untrusted (the files
 contradict each other, or there is no valid exit code or timing file). An untrusted
 group keeps its exit receipt's own result and the reasons; everything a timing file
-would show is "unknown". SQLSTATE 57014/55P03 is reported as observed and never
-proves by itself that the 750ms root expired.
+would show is "unknown". Only a single final session record matching the exit code
+shows that the timing file is the whole of that execution.
+
+SQLSTATE 57014/55P03, a 409 or a conflict is reported as observed and never proves
+by itself that the 750ms root expired: see _expiry for what does.
 """
 from __future__ import annotations
 
@@ -1652,8 +1655,10 @@ PERSISTED_STATE_ASSERTIONS = {
     _LOCK_WAIT_NODE: _ADMISSION_STATE_ASSERTION,
     **dict.fromkeys(ROOT_REGRESSION_NODES, _ADMISSION_STATE_ASSERTION),
 }
-# Original tests which compare the conflict's message: does a pass mean the root's own conflict?
-ROOT_CONFLICT_ASSERTIONS = {**dict.fromkeys(ROOT_REGRESSION_NODES[:4], True), ROOT_REGRESSION_NODES[4]: False}
+# Original tests which compare the conflict's message: does a pass mean the 750ms root expired?
+# [2] and [3] assert that the root was still running when an earlier source approval ran out.
+ROOT_CONFLICT_ASSERTIONS = {**dict.fromkeys(ROOT_REGRESSION_NODES[:2], True),
+    **dict.fromkeys(ROOT_REGRESSION_NODES[2:5], False)}
 BUDGET_CLASS_BY_KIND = {"parser_admit": "NativeParserCommandBudget", "http": "NativeIntakeCommandBudget"}
 
 
@@ -2073,6 +2078,17 @@ def _case_identity(classname: str, name: str) -> tuple[str, str]:
     return "unlisted", "test_unlisted_" + _node_ref(classname + "::" + name)[:16]
 
 
+_JUNIT_OUTCOMES = (("error", "setup_error"), ("failure", "failure"), ("skipped", "skipped"))
+# The element pytest writes for a phase which did not pass.
+_PHASE_ELEMENTS = {("setup", "failed"): "error", ("call", "failed"): "failure", ("teardown", "failed"): "error",
+    **{(phase, "skipped"): "skipped" for phase in ("setup", "call", "teardown")}}
+
+
+def _junit_outcome(elements) -> tuple[str | None, str]:
+    """The one outcome of a testcase holding these elements, and the element which decides it."""
+    return next(((tag, outcome) for tag, outcome in _JUNIT_OUTCOMES if tag in elements), (None, "passed"))
+
+
 def _parse_junit(raw: bytes) -> tuple[list[dict], dict[str, int], dict[str, str]] | None:
     """Reduce in-memory JUnit to allow-listed cases; also return values the audit must not find."""
     try:
@@ -2089,22 +2105,17 @@ def _parse_junit(raw: bytes) -> tuple[list[dict], dict[str, int], dict[str, str]
         if database:
             sensitive[f"engineering_database_{len(sensitive)}"] = database
         classname, name = _case_identity(item.attrib.get("classname") or "", item.attrib.get("name") or "")
-        case = {"classname": classname, "name": name, "outcome": "passed",
+        tag, outcome = _junit_outcome({child.tag for child in item})
+        case = {"classname": classname, "name": name, "outcome": outcome,
             "properties": _filter_allowlisted_properties(props)}
-        for tag, outcome in (("error", "setup_error"), ("failure", "failure"), ("skipped", "skipped")):
-            detail = item.find(tag)
-            if detail is None:
-                continue
-            message = detail.attrib.get("message") or ""
-            case["outcome"] = outcome
-            if outcome == "skipped":
-                case["skip_category"] = "database_unreachable" if "unreachable" in message else "other"
-            else:
-                case["error_class"] = _error_class(message)
-            if outcome == "setup_error":
-                phase = re.match(r"failed on (setup|teardown) with", message)
-                case["error_phase"] = phase[1] if phase else "unknown"
-            break
+        message = item.find(tag).attrib.get("message") or "" if tag else ""
+        if outcome == "skipped":
+            case["skip_category"] = "database_unreachable" if "unreachable" in message else "other"
+        elif tag:
+            case["error_class"] = _error_class(message)
+        if outcome == "setup_error":
+            phase = re.match(r"failed on (setup|teardown) with", message)
+            case["error_phase"] = phase[1] if phase else "unknown"
         cases.append(case)
     return cases, {k: sum(c["outcome"] == k for c in cases) for k in _OUTCOMES}, sensitive
 
@@ -2292,55 +2303,41 @@ def _close(left: float, right: float, tolerance: float = 0.01) -> bool:
     return abs(left - right) <= tolerance
 
 
-def _expiry(op: dict, *, root_conflict_received: bool | None = None) -> dict:
-    """Which deadline, if any, this operation's own evidence proves ended it.
-
-    cause is root_deadline (the 750ms root), earlier_source_deadline (a source approval
-    which expires before the root), unknown, or None if no deadline-like refusal ended it.
-
-    Each guard installs floor(remaining)-1 ms, counted from the root, as both SQL timeouts
-    and refuses when that is below 1 ms. So a SQL which ran out its timeout, like a check
-    which refused, ends with less than 2 ms of the root left. Anything earlier is unknown.
-    root_conflict_received: whether the test itself compared the conflict's message, if it did.
-    """
-    failed = [q for q in op["queries"] if q["error"] and q["error"]["sqlstate"] in DEADLINE_SQLSTATES]
-    observed = [e["sqlstate"] for e in (*(q["error"] for q in failed), op["error"], *(s["error"] for s in op["stages"]))
-        if e and e["sqlstate"] in DEADLINE_SQLSTATES]
-    found = {"cause": None, "evidence": None, "sqlstate": observed[0] if observed else None}
+def _sql_ended_past_root(op: dict, query: dict) -> bool:
+    """This SQL was refused the way an expiry looks, and no root budget was left when it ended."""
     budget = (op.get("budgets") or [None])[0]
-    shortened = (budget["sql_deadline_shortened_ms"] or 0) if budget else 0
+    return (budget is not None and query["execute_end_ms"] is not None and query["error"] is not None
+        and query["error"]["sqlstate"] in DEADLINE_SQLSTATES
+        and budget["monotonic_deadline_ms"] - query["execute_end_ms"] <= 0)
 
-    def expired_at(moment):
-        if budget is None or moment is None:
-            return None
-        remaining = budget["monotonic_deadline_ms"] - moment
-        return ("root_deadline" if remaining < 2.0 else
-            "earlier_source_deadline" if remaining - shortened < 2.0 else None)
 
+def _expiry(op: dict, *, root_conflict_received: bool | None = None) -> dict:
+    """Whether this operation's own evidence proves that the 750ms root ended it.
+
+    cause is root_deadline, unknown, or None if nothing which can look like a deadline ended it.
+    Only direct evidence counts: a refused SQL which itself ended with no root budget left, or a
+    test which compared the message of the conflict it received (root_conflict_received). A SQL
+    which used up its own root timeout would count too, but the probe does not record the timeout
+    in force, so that is never claimed. Everything else is unknown, however late it was.
+    """
+    cancelled = [e["sqlstate"] for e in (*(q["error"] for q in op["queries"]), op["error"], *(s["error"] for s in op["stages"]))
+        if e and e["sqlstate"] in DEADLINE_SQLSTATES]
+    found = {"cause": None, "evidence": None, "sqlstate": cancelled[0] if cancelled else None}
+    raised = op["error"]["class"] if op["error"] else None
     if op["end_ms"] is None:
         return {**found, "cause": UNKNOWN}
-    if op["error"] is None and (op.get("http_status") or 0) < 400:
+    if raised is None and (op.get("http_status") or 0) < 400:
         return found  # it succeeded, however late
-    if observed:
-        moment, evidence = failed[-1]["execute_end_ms"] if failed else None, "failed_sql_ended_at_deadline"
-    elif root_conflict_received is False:
-        return found  # a conflict about something else, however late
-    elif op.get("http_status") == 409 or (op["error"] and op["error"]["class"] in REFUSAL_CLASSES):
-        # The refusal left the innermost failed stage first; without one, the last SQL is the
-        # latest moment known to precede it. The operation's own end includes its rollback.
-        last = max((q["execute_end_ms"] for q in op["queries"] if q["execute_end_ms"] is not None), default=None)
-        left = [s["end_ms"] for s in op["stages"] if s["error"] and s["end_ms"] is not None
-            and (last is None or s["end_ms"] >= last)]
-        moment, evidence = min(left, default=last), "refused_after_deadline"
-    else:
+    if any(_sql_ended_past_root(op, q) for q in op["queries"]):
+        return {**found, "cause": "root_deadline", "evidence": "failed_sql_ended_at_deadline"}
+    # An earlier source approval raises the same message, so this budget must never have been shortened.
+    shortened = op["budgets"][0]["sql_deadline_shortened_ms"] if op.get("budgets") else None
+    if root_conflict_received and raised == "NativeParserConflict" and shortened is not None and shortened < 0.001:
+        return {**found, "cause": "root_deadline", "evidence": "root_conflict_received_by_test"}
+    refused = cancelled or op.get("http_status") == 409 or raised in REFUSAL_CLASSES
+    if not refused or (root_conflict_received is False and not cancelled):
         return found
-    cause = expired_at(moment)
-    if cause is None and not observed and root_conflict_received and shortened < 0.001:
-        cause, evidence = "root_deadline", "root_conflict_received_by_test"
-    if cause is not None:
-        return {**found, "cause": cause, "evidence": evidence}
-    late = budget is None or expired_at(op["end_ms"]) is not None
-    return {**found, "cause": UNKNOWN if observed or late else None}
+    return {**found, "cause": UNKNOWN}
 
 
 def _audit_operation(op: dict, delay_ms: float, audit: dict) -> list[str]:
@@ -2440,10 +2437,11 @@ def _assess_control(
     passed = node["call_outcome"] == "passed"
     missing = []
     if control == "lock_wait":
-        if not any(q["wait"]["status"] == "sampled_lock" and q["error"]
-                and q["error"]["sqlstate"] in DEADLINE_SQLSTATES for op in ops for q in op["queries"]):
+        locked = [(op, q) for op in ops for q in op["queries"] if q["wait"]["status"] == "sampled_lock" and q["error"]
+            and q["error"]["sqlstate"] in DEADLINE_SQLSTATES]
+        if not locked:
             missing.append("no_lock_sample_on_the_refused_sql")
-        if node["expiry"]["cause"] != "root_deadline":
+        elif not any(_sql_ended_past_root(op, q) for op, q in locked):
             missing.append("refused_sql_not_proven_at_the_root_deadline")
         if not passed:  # the original assertion compares persisted state after the wait
             missing.append("original_rollback_assertion_not_passed")
@@ -2598,25 +2596,22 @@ def _read_timing_file(path: Path, reasons: list[str]) -> list[dict]:
 def _junit_contradictions(rows: list[dict], raw: dict, cases: dict[str, dict], junit_counts: dict[str, int]) -> list[str]:
     """Where the exit receipt's JUnit and the timing file's phases cannot be the same execution."""
     if raw.get("counts") is None or raw.get("cases") is None:
-        return []  # absent (a killed process writes none), which contradicts nothing
+        return []  # absent, which contradicts nothing; missing_junit_* already says so
     phases: dict[str, dict[str, str]] = {}
     for row in rows:
         if row["type"] == "phase":
             phases.setdefault(row["node_ref"], {})[row["phase"]] = row["outcome"]
     expected = {}
     for ref, seen in phases.items():
-        failed_ends = ["setup_error"] * (seen.get("setup") == "failed") + ["setup_error"] * (seen.get("teardown") == "failed")
-        if seen.get("call") == "failed":
-            expected[ref] = ["failure", *failed_ends]
-        elif "skipped" in (seen.get("setup"), seen.get("call")):
-            expected[ref] = ["skipped", *failed_ends]
-        else:  # pytest reports a passed call with a failed teardown as one error
-            expected[ref] = failed_ends or ["passed"] * (seen.get("call") == "passed")
+        written = [{_PHASE_ELEMENTS[end] for end in seen.items() if end in _PHASE_ELEMENTS}]
+        if (seen.get("call"), seen.get("teardown")) == ("failed", "failed"):
+            written = [{"failure"}, {"error"}]  # pytest closes the failed call and opens a second testcase
+        expected[ref] = [_junit_outcome(elements)[1] for elements in written]
     found = []
     totals = Counter(outcome for outcomes in expected.values() for outcome in outcomes)
     if any(totals[k] != junit_counts[k] for k in _OUTCOMES):
         found.append("junit_phase_counts_mismatch")
-    if any(ref in cases and cases[ref]["outcome"] not in outcomes for ref, outcomes in expected.items()):
+    if any(ref in cases and [cases[ref]["outcome"]] != outcomes for ref, outcomes in expected.items()):
         found.append("junit_phase_outcome_mismatch")
     return found
 
@@ -2628,8 +2623,8 @@ def _judge_receipts(path: Path, raw: dict, spec: dict, exit_code: int | None, ex
     bound: timing file, PostgreSQL version and exit code are provably one execution's.
     single_only: nothing contradicts, but proof is missing (an older receipt, or no probe).
         Readable alone, never paired.
-    untrusted: contradictory, or without a valid exit code or timing file. No timing row is
-        returned, so nothing from it can reach the summary.
+    untrusted: contradictory, or without an integer exit code or a timing file which ends in its
+        one session record. No timing row is returned, so nothing from it can reach the summary.
     """
     plugin, present = spec["expects_plugin_receipt"], path.exists()
     missing: list[str] = []
@@ -2656,23 +2651,29 @@ def _judge_receipts(path: Path, raw: dict, spec: dict, exit_code: int | None, ex
             refused.append("receipt_sha256_mismatch")
         if rows and not missing and raw["pg_server_version_num"] != _single_pg_version(_receipt_pg_versions(rows)):
             refused.append("exit_pg_version_mismatch")
-        if exit_status != UNKNOWN and any(r["exitstatus"] != exit_code for r in rows if r["type"] == "session"):
+        # Only one session record, written last, shows that this file is the whole execution.
+        sessions = [row for row in rows if row["type"] == "session"]
+        if rows and len(sessions) != 1:
+            refused.append("duplicate_session_record" if sessions else "missing_session_record")
+        elif rows and rows[-1] is not sessions[0]:
+            refused.append("session_not_last_record")
+        elif rows and exit_code is not None and sessions[0]["exitstatus"] != exit_code:
             refused.append("session_exit_mismatch")
         refused += _junit_contradictions(rows, raw, cases, junit_counts) if rows else []
     for reason in refused:
         _add_unique_reason(reasons, reason)
     # Both already have their own reason in the summary.
-    refused += ["exit_code_unknown"] * (exit_status == UNKNOWN) + ["identity_mismatch"] * identity_mismatch
+    refused += ["process_timeout" if exit_status == "timeout" else "exit_code_unknown"] * (exit_code is None)
+    refused += ["identity_mismatch"] * identity_mismatch
     trust = "untrusted" if refused else "single_only" if missing else "bound"
     return {"expected": plugin, "trust": trust, "proven": trust == "bound", "reasons": [*missing, *refused]}, \
         [] if refused else rows
 
 
-def _check_tooling(raw: dict, exit_code: int | None, exit_status: str, actual: Counter, valid: list[dict],
-        reasons: list[str]) -> None:
+def _check_tooling(raw: dict, exit_code: int | None, actual: Counter, valid: list[dict], reasons: list[str]) -> None:
     """The tool's own tests count only as one whole passing file, 6ms PostgreSQL control included."""
-    if exit_code != 0:
-        _add_unique_reason(reasons, f"tooling_exit_not_zero:{exit_status if exit_code is None else exit_code}")
+    if exit_code not in (0, None):  # a missing code already has its own reason
+        _add_unique_reason(reasons, f"tooling_exit_not_zero:{exit_code}")
     collected = raw.get("collected_cases")
     if not collected or None in collected:
         _add_unique_reason(reasons, "tooling_collection_unknown")
@@ -2686,8 +2687,7 @@ def _check_tooling(raw: dict, exit_code: int | None, exit_status: str, actual: C
         _add_unique_reason(reasons, "tooling_6ms_control_not_passed")
 
 
-def _check_junit(raw: dict, spec: dict, exit_code: int | None, exit_status: str,
-        reasons: list[str]) -> tuple[dict[str, dict], dict[str, int]]:
+def _check_junit(raw: dict, spec: dict, exit_code: int | None, reasons: list[str]) -> tuple[dict[str, dict], dict[str, int]]:
     """Validate JUnit identity/counts; return {node_ref: case} only for an exact node match."""
     counts, cases = raw.get("counts"), raw.get("cases")
     if counts is None:
@@ -2707,7 +2707,7 @@ def _check_junit(raw: dict, spec: dict, exit_code: int | None, exit_status: str,
     if any(count > 1 for count in actual.values()):
         _add_unique_reason(reasons, "junit_duplicate_nodes")
     if spec["expected_nodes"] is None:
-        _check_tooling(raw, exit_code, exit_status, actual, valid, reasons)
+        _check_tooling(raw, exit_code, actual, valid, reasons)
         return {}, recomputed
     expected = {(_expected_junit_classname(n), n.split("::", 1)[-1]): _node_ref(n) for n in spec["expected_nodes"]}
     if set(expected) - set(actual):
@@ -2719,10 +2719,10 @@ def _check_junit(raw: dict, spec: dict, exit_code: int | None, exit_status: str,
     return {expected[c["classname"], c["name"]]: c for c in valid}, recomputed
 
 
-def _check_phases(rows: list[dict], session: dict | None, refs: dict[str, str],
+def _check_phases(rows: list[dict], session: dict, refs: dict[str, str],
         reasons: list[str]) -> tuple[Counter, dict[str, str]]:
     totals = Counter(f"{r['phase']}:{r['outcome']}" for r in rows)
-    if session is not None and session["phase_counts"] != dict(totals):
+    if session["phase_counts"] != dict(totals):
         _add_unique_reason(reasons, "phase_counts_mismatch")
     observed = Counter((r["node_ref"], r["phase"]) for r in rows)
     seen = {ref for ref, _ in observed}
@@ -2774,7 +2774,7 @@ def _assess_node(spec: dict, nodeid: str, outcome: str | None, record: dict | No
     if raised_class is not None and raised_class not in CANCELLED_SQL_CLASSES:  # older harnesses judged those by SQLSTATE
         root_conflict = {"True": True, "False": False}.get(properties.get("baseline_raised_is_deadline"))
     expiries = [_expiry(op, root_conflict_received=root_conflict) for op in own]
-    ended = any(e["cause"] in ("root_deadline", "earlier_source_deadline") for e in expiries)
+    ended = any(e["cause"] == "root_deadline" for e in expiries)
     # The last refusal is what ended the node; without an observed operation there is no answer.
     expiry = next((e for e in reversed(expiries) if e["cause"]),
         expiries[-1] if expiries else {"cause": UNKNOWN, "evidence": None, "sqlstate": None})
@@ -2818,8 +2818,7 @@ def _assess_node(spec: dict, nodeid: str, outcome: str | None, record: dict | No
         "call_outcome": outcome,
         "case_error_class": (case or {}).get("error_class"),
         "raised_class": raised_class,
-        "raised_is_deadline": (True if expiry["cause"] == "root_deadline" and expiry["sqlstate"] else UNKNOWN)
-            if raised_class in CANCELLED_SQL_CLASSES else root_conflict if raised_class is not None else None,
+        "raised_is_deadline": None if raised_class is None else True if ended else False if root_conflict is False else UNKNOWN,
         "measurement_reasons": problems,
         "operations_expected": contract["operations"],
         "operations_observed": len(own) if record else UNKNOWN,
@@ -2915,7 +2914,7 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
         _add_unique_reason(reasons, "process_timeout" if exit_status == "timeout" else "exit_code_unknown")
     elif exit_code not in (0, 1):
         _add_unique_reason(reasons, f"abnormal_exit_code:{exit_code}")
-    cases, counts = _check_junit(raw, spec, exit_code, exit_status, reasons)
+    cases, counts = _check_junit(raw, spec, exit_code, reasons)
     junit_known = raw.get("counts") is not None and raw.get("cases") is not None
 
     receipt_path = output_dir / f"{label}.jsonl"
@@ -2928,15 +2927,7 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
     session, records, calls = None, {}, {}
     timed = plugin and not untrusted
     if timed:
-        sessions = [r for r in rows if r["type"] == "session"]
-        if not sessions:
-            _add_unique_reason(reasons, "missing_session_record")
-        elif len(sessions) > 1:
-            _add_unique_reason(reasons, "duplicate_session_record")
-        else:
-            session = sessions[0]
-        if rows and rows[-1]["type"] != "session":
-            _add_unique_reason(reasons, "session_not_last_record")
+        session = rows[-1]  # judged above: the only one
         phase_totals, calls = _check_phases([r for r in rows if r["type"] == "phase"], session, refs, reasons)
         tests = [r for r in rows if r["type"] == "test"]
         for ref, count in Counter(r["node_ref"] for r in tests).items():
@@ -3127,7 +3118,9 @@ def summarize_matrix_run(
         "host_pressure_abort": _project(_load_json(abort_path), ABORT_SCHEMA, []) if abort_path.exists() else None,
         "test_exit_summary": {
             "all_zero": bool(runs) and all(code == 0 for code in exits.values()),
-            "nonzero_labels": [label for label, code in exits.items() if code != 0],
+            "nonzero_labels": [label for label, code in exits.items() if _is_strict_int(code) and code != 0],
+            "timeout_labels": [label for label, code in exits.items() if code == "timeout"],
+            "unknown_labels": [label for label, code in exits.items() if code == UNKNOWN],
             "by_label": exits,
         },
         "sampling_completeness": {
@@ -3486,10 +3479,10 @@ SYNTHETIC_TREES = {"tree_submission": "1" * 40, "tree_baseline": "2" * 40, "tree
 
 def _make_synthetic_operation(op_id: int, kind: str, phase: str = "call", parent: int | None = None, *,
         delay_ms: float = 0, sampler: str = "live", stages=(), lock: bool = False,
-        enqueued: bool = False, expired: bool = False, sqlstate: str = "57014", until_ms: float = 759.5) -> dict:
+        enqueued: bool = False, expired: bool = False, sqlstate: str = "57014", until_ms: float = 760.0) -> dict:
     """One internally consistent measured operation: a deadline SQL, then one SQL per stage.
 
-    The root ends at 760. lock: a SQL waits for a lock and is cancelled at until_ms.
+    The root ends at 760. lock: a last SQL waits for a lock and is cancelled at until_ms.
     expired: the product refuses after a guard SQL which ended past the root.
     """
     clock = 11.0
@@ -3514,9 +3507,6 @@ def _make_synthetic_operation(op_id: int, kind: str, phase: str = "call", parent
 
     add_query(None, "deadline", "sampled_no_lock" if sampler == "live" and not lock else "unknown")
     error = None
-    if lock:
-        error = {"class": {"57014": "QueryCanceled", "55P03": "LockNotAvailable"}[sqlstate], "sqlstate": sqlstate}
-        add_query(None, "other", "sampled_lock" if sampler == "live" else "unknown", until_ms, error)
     stage_rows = []
     for index, name in enumerate(sorted(stages), start=1):
         start = clock
@@ -3525,6 +3515,9 @@ def _make_synthetic_operation(op_id: int, kind: str, phase: str = "call", parent
         stage_rows.append({"id": index, "name": name, "parent": None, "start_ms": start, "end_ms": clock,
             "root_remaining_start_ms": 760.0 - start, "root_remaining_end_ms": 760.0 - clock, "error": None,
             "sql_count": 1, "incomplete_sql_count": 0, "deadline_sql_count": 0, **{f: own[f] for f in totals}})
+    if lock:
+        error = {"class": {"57014": "QueryCanceled", "55P03": "LockNotAvailable"}[sqlstate], "sqlstate": sqlstate}
+        add_query(None, "other", "sampled_lock" if sampler == "live" else "unknown", until_ms, error)
     if expired:
         add_query(None, "deadline", until=761.0)
         error = {"class": "NativeParserConflict", "sqlstate": None}
@@ -3909,7 +3902,16 @@ def test_matrix_sources_are_fresh_exact_commits_and_reject_substitution(tmp_path
 STAND_IN_PRODUCT_TESTS = '''
 import json, pytest
 @pytest.fixture
-def case(record_property):
+def outer(request):  # ends last, whatever became of the setup or call after it
+    yield
+    if MODE == "mixed_ends" and "disabled" in request.node.name:
+        pytest.skip("raw exception detail")
+    assert MODE not in ("mixed_ends", "call_and_teardown_failure"), "raw exception detail"
+@pytest.fixture
+def case(record_property, outer, request):
+    if MODE == "mixed_ends" and "key_after" in request.node.name:
+        pytest.skip("raw exception detail")
+    assert MODE != "mixed_ends" or "disabled" in request.node.name, "raw exception detail"
     record_property("parser_engineering_database", json.dumps({"name": "oday_native_parser_p_123", "oid": 99}))
     if MODE == "connection_failure":
         pytest.skip("INTAKE_TEST_DATABASE_URL unreachable: raw exception detail db-host.internal hunter2-password")
@@ -3922,13 +3924,18 @@ def test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lo
     record_property("parser_admission_fault_reached", json.dumps([fault]))
     record_property("parser_admission_fault_rollback_unchanged", True)
 @pytest.mark.parametrize("defect", ["changed_replay"])
-def test_closed_human_input_and_exact_replay_intent(case, defect): pass
+def test_closed_human_input_and_exact_replay_intent(case, defect):
+    assert MODE != "call_and_teardown_failure", "raw exception detail"
 @pytest.mark.parametrize("value", [None], ids=["disabled-True"])
 def test_request_and_replay_require_both_current_human_and_current_manual_source(case, value): pass
 '''
 
 
 @pytest.mark.parametrize("mode,exit_code,counts,reason", [
+    # With the probe: skipped setup and failed teardown, both failed, passed call and skipped teardown.
+    ("mixed_ends", 1, {"passed": 0, "failure": 0, "setup_error": 2, "skipped": 1}, "teardown_errors:2"),
+    # A failed call whose teardown fails too is two testcases.
+    ("call_and_teardown_failure", 1, {"passed": 0, "failure": 1, "setup_error": 3, "skipped": 0}, "teardown_errors:3"),
     ("normal", 0, {"passed": 3, "failure": 0, "setup_error": 0, "skipped": 0}, None),
     ("teardown_failure", 1, {"passed": 0, "failure": 0, "setup_error": 3, "skipped": 0}, "teardown_errors:3"),
     ("connection_failure", 0, {"passed": 0, "failure": 0, "setup_error": 0, "skipped": 3}, "skipped_cases:3"),
@@ -3936,19 +3943,21 @@ def test_request_and_replay_require_both_current_human_and_current_manual_source
 def test_matrix_cli_runs_real_pytest_from_relative_paths_without_raw_output(
         tmp_path, monkeypatch, capsys, mode, exit_code, counts, reason):
     repo, caller = tmp_path / "repo", tmp_path / "caller"
-    _commit_matrix_repository(repo, monkeypatch, f"MODE = {mode!r}\n" + STAND_IN_PRODUCT_TESTS)
+    probed = mode in ("mixed_ends", "call_and_teardown_failure")
+    label = "candidate-sampler-off" if probed else "candidate-unloaded"
+    _commit_matrix_repository(repo, monkeypatch, f"MODE = {mode!r}\n" + STAND_IN_PRODUCT_TESTS, _stand_in_product_classes())
     caller.mkdir()
     monkeypatch.chdir(caller)
     monkeypatch.setenv("PYTEST_ADDOPTS", "--collect-only")  # ambient options must not alter a group
     monkeypatch.setattr(sys.modules[__name__], "_postgresql_preflight", lambda *_: {"server_version_num": 160009})
     rc = run_matrix_cli(["--output-dir", "out", "--archive-root", "archives", "--repo", "../repo",
-        "--dsn", "postgresql://u:hunter2-password@db-host.internal/x", "candidate-unloaded"])
+        "--dsn", "postgresql://u:hunter2-password@db-host.internal/x", label])
     out = caller / "out"
     assert sorted(p.name for p in out.iterdir()) == [
-        "candidate-unloaded-exit.json", "deidentified-summary.json", "run-meta.json"]
+        f"{label}-exit.json", *[f"{label}.jsonl"] * probed, "deidentified-summary.json", "run-meta.json"]
     persisted = "".join(p.read_text(encoding="utf-8") for p in out.iterdir()) + capsys.readouterr().out
     assert not any(leak in persisted for leak in (*RAW_LEAKS, str(tmp_path), os.uname().nodename))
-    record = json.loads((out / "candidate-unloaded-exit.json").read_text(encoding="utf-8"))
+    record = json.loads((out / f"{label}-exit.json").read_text(encoding="utf-8"))
     summary = json.loads((out / SUMMARY_NAME).read_text(encoding="utf-8"))
     assert (record["exit_code"], record["counts"], record["source"]) == (exit_code, counts, CANDIDATE_SHA)
     assert record["source_verified_before"] is record["source_verified_after"] is True
@@ -3956,6 +3965,8 @@ def test_matrix_cli_runs_real_pytest_from_relative_paths_without_raw_output(
     assert rc == (0 if reason is None else 1)
     reasons = summary["runs"][0]["sampling"]["reasons"]
     assert reasons == [] if reason is None else reason in reasons
+    # What pytest itself wrote for one execution never contradicts that execution's phases.
+    assert summary["runs"][0]["run_binding"]["trust"] == ("bound" if probed else "single_only")
     assert not list(caller.rglob("*.xml")) and not list(caller.rglob("*.log"))
 
 
@@ -4025,28 +4036,46 @@ def test_matrix_summary_audits_both_deadlines(tmp_path, change, counter):
     assert summary["sampling_completeness"]["selected_scope_complete"] is False
 
 
-def test_matrix_summary_lists_unreached_stages_only_with_deadline_evidence(tmp_path):
-    node = MATRIX_NODES[0]
-    early = [_make_synthetic_operation(1, "parser_admit", delay_ms=4, expired=True,
-        stages={"NativeParserAdmissionPrerequisites.verify"})]
-    summary = _summarize_one(tmp_path, "baseline-4ms", exit_code=1, passed=0, failed=3,
-        operations_by_node={node: early})
-    run = summary["runs"][0]
-    assert run["sampling"]["complete"] is True and run["exit_code"] == 1
-    cell = next(c for c in summary["matrix_cells"] if c["node"] == node.split("::")[-1])
-    assert cell["deadline_reached"] is True and cell["parser_enqueue_completed"] is False
-    assert "NativeIntakeParserOwner._confirm" in cell["not_reached"]
+@pytest.mark.parametrize("nodeid,change,proven", [
+    (MATRIX_NODES[0], {"lock": True}, True),
+    (MATRIX_NODES[0], {"lock": True, "until_ms": 759.0}, False),
+    (MATRIX_NODES[0], {"expired": True}, False),  # a conflict nobody read, after a SQL which ended late
+    (MATRIX_NODES[1], {"http_status": 409}, False),  # as kept: a 409, its last SQL late, and no failed SQL
+], ids=["cancelled-past-the-root", "cancelled-1ms-early", "unread-conflict", "late-409"])
+def test_matrix_summary_excuses_unreached_stages_only_with_direct_deadline_evidence(tmp_path, nodeid, change, proven):
+    kind, status = NODE_CONTRACTS[nodeid]["kind"], change.get("http_status")
+    early = _make_synthetic_operation(1, kind, delay_ms=4, stages=_CLEARANCE_STAGES,
+        **({"expired": True} if status else change))
+    if status:
+        early.update(http_status=status, error=None)
+    summary = _summarize_one(tmp_path, "baseline-4ms", exit_code=1, passed=0, failed=3, operations_by_node={nodeid: [early]})
+    run, name = summary["runs"][0], nodeid.split("::")[-1]
+    cell = next(c for c in summary["matrix_cells"] if c["node"] == name)
+    assert cell["deadline_reached"] is True if proven else cell["deadline_reached"] == UNKNOWN
+    assert cell["expiry"]["sqlstate"] == ("57014" if change.get("lock") else None)
+    assert ("operation_2" if status else "NativeIntakeParserOwner._confirm") in cell["not_reached"]  # listed either way
+    assert run["sampling"]["reasons"] == ([] if proven else [f"missing_stage_without_deadline_evidence:{name}"])
+    assert run["exit_code"] == 1 and cell["parser_enqueue_completed"] is False
     assert cell["rollback"] == "not_observed"  # the b0c38536 node stops before its own comparison
-    assert cell["waits"] == {"sampled_no_lock": 1, "unknown": 2}
+
+
+def _lock_and_expiry_on_two_sqls() -> dict:
+    """The SQL with the Lock sample was cancelled early; another one, without it, ended past the root."""
+    op = _make_synthetic_operation(1, "parser_admit", lock=True)
+    first, last = op["queries"]
+    first["error"], first["wait"], last["wait"] = last["error"], last["wait"], first["wait"]
+    return op
 
 
 @pytest.mark.parametrize("label,group,control,reason", [
     ("candidate-controls", _edited("sampling-failure", _LOCK_WAIT_NODE, lambda ops: None), "lock_wait",
         "no_lock_sample_on_the_refused_sql"),
-    # A real lock and SQLSTATE, but 740 ms of the root were left: some other limit ended that SQL.
-    *(("candidate-controls", {"operations_by_node": {_LOCK_WAIT_NODE: [
-        _make_synthetic_operation(1, "parser_admit", lock=True, sqlstate=sqlstate, until_ms=20.0)]}}, "lock_wait",
-        "refused_sql_not_proven_at_the_root_deadline") for sqlstate in ("57014", "55P03")),
+    # A real lock and SQLSTATE, but 1 ms of the root was left, or it was another SQL which outlived it.
+    *(("candidate-controls", {"operations_by_node": {_LOCK_WAIT_NODE: [op]}}, "lock_wait",
+        "refused_sql_not_proven_at_the_root_deadline") for op in (
+            _make_synthetic_operation(1, "parser_admit", lock=True, until_ms=759.0),
+            _make_synthetic_operation(1, "parser_admit", lock=True, sqlstate="55P03", until_ms=759.0),
+            _lock_and_expiry_on_two_sqls())),
     ("sampling-failure", {"sampler_errors": []}, "sampling_failure", "no_actual_sampling_failure"),
     ("candidate-unloaded", {"exit_code": 1, "passed": 2, "failed": 1}, "unloaded",
         "original_test_not_passed_without_probe"),
@@ -4339,7 +4368,7 @@ def test_matrix_summary_rejects_invalid_rollback_control_and_pg_version_pair_mis
 
     # PostgreSQL may cancel the SQL first. That SQL's own timing decides, not its SQLSTATE and
     # not an older harness's "True" for it; the observed code and state comparison stay either way.
-    for name, until_ms, established in (("at-the-root", 759.5, True), ("budget-left", 300.0, False)):
+    for name, until_ms, established in (("past-the-root", 761.4, True), ("budget-left", 759.0, False)):
         cancelled = _make_synthetic_operation(1, "parser_admit", delay_ms=4, stages=(), lock=True, until_ms=until_ms)
         summary = _summarize_one(tmp_path / name, "baseline-4ms-rollback", exit_code=1, passed=0, failed=1,
             properties_by_node={BASELINE_4MS_ROLLBACK_NODE: {**valid_props, "baseline_raised_class": "QueryCanceled"}},
@@ -4377,38 +4406,33 @@ def _summarize_cli(directory: Path, *labels: str) -> tuple[int, dict]:
 
 @pytest.mark.parametrize("change,received,cause,evidence", [
     ({"lock": True}, None, "root_deadline", "failed_sql_ended_at_deadline"),
-    ({"lock": True, "sqlstate": "55P03"}, None, "root_deadline", "failed_sql_ended_at_deadline"),
-    ({"expired": True}, None, "root_deadline", "refused_after_deadline"),
-    # The same SQLSTATEs with budget left: another cancellation, or a lock nobody waited for.
+    ({"lock": True, "sqlstate": "55P03", "until_ms": 761.4}, None, "root_deadline", "failed_sql_ended_at_deadline"),
+    # The same SQLSTATEs with any budget left: near the root is not at it, and a slow rollback adds nothing.
+    ({"lock": True, "until_ms": 759.0}, None, UNKNOWN, None),
+    ({"lock": True, "until_ms": 759.0, "sqlstate": "55P03", "end_ms": 900.0}, None, UNKNOWN, None),
     ({"lock": True, "until_ms": 300.0}, None, UNKNOWN, None),
-    ({"lock": True, "until_ms": 13.0, "sqlstate": "55P03"}, None, UNKNOWN, None),
-    ({"lock": True, "until_ms": 758.0}, None, UNKNOWN, None),  # exactly 2 ms left: the guard still installs 1 ms
-    # A slow rollback after such a cancellation does not turn it into an expiry.
-    ({"lock": True, "until_ms": 300.0, "end_ms": 900.0}, None, UNKNOWN, None),
-    # A source approval which expired 500 ms before the root is not the root.
-    ({"lock": True, "until_ms": 259.0, "shortened": 500.0}, None, "earlier_source_deadline", "failed_sql_ended_at_deadline"),
-    ({"lock": True, "until_ms": 200.0, "shortened": 500.0}, None, UNKNOWN, None),
-    # Refused by the product with budget left: about something else, unless the test read the message.
-    ({"error": "NativeParserConflict"}, None, None, None),
-    ({"error": "NativeParserConflict", "end_ms": 900.0}, None, UNKNOWN, None),
-    ({"error": "NativeParserConflict", "end_ms": 900.0}, True, "root_deadline", "root_conflict_received_by_test"),
-    ({"error": "NativeParserConflict", "end_ms": 900.0, "shortened": 500.0}, True, "earlier_source_deadline",
-        "refused_after_deadline"),
-    ({"expired": True}, False, None, None),
-    ({"error": "NativeParserUnavailable", "end_ms": 900.0}, None, None, None),
-    ({"end_ms": 900.0}, None, None, None),  # late, but it succeeded
     ({"error": "QueryCanceled", "end_ms": 900.0}, None, UNKNOWN, None),  # no SQL of its own shows the cancellation
     ({"lock": True, "budgets": []}, None, UNKNOWN, None),
+    # A conflict or a 409 after a late, successful SQL: only a test which read the message knows.
+    ({"expired": True}, None, UNKNOWN, None),
+    ({"expired": True, "error": None, "http_status": 409}, None, UNKNOWN, None),
+    ({"error": "NativeParserConflict"}, None, UNKNOWN, None),
+    ({"expired": True}, True, "root_deadline", "root_conflict_received_by_test"),
+    ({"expired": True}, False, None, None),
+    # An earlier source approval raises the same message.
+    ({"expired": True, "shortened": 500.0}, True, UNKNOWN, None),
+    ({"expired": True, "shortened": None}, True, UNKNOWN, None),
+    ({"error": "NativeParserUnavailable", "end_ms": 900.0}, None, None, None),
+    ({"end_ms": 900.0}, True, None, None),  # late, but it succeeded
 ])
-def test_only_the_refused_sqls_own_timing_proves_the_root_deadline(change, received, cause, evidence):
+def test_only_direct_evidence_proves_the_root_deadline(change, received, cause, evidence):
     made = {key: change[key] for key in ("lock", "expired", "sqlstate", "until_ms") if key in change}
     op = _make_synthetic_operation(1, "parser_admit", **made)
     op["budgets"][0]["sql_deadline_shortened_ms"] = change.get("shortened", 0.0)
-    if change.get("shortened") and not made.get("lock"):
-        op["queries"][-1]["execute_end_ms"] = 260.0  # the guard which saw the source deadline pass
     if "error" in change:
-        op["error"] = {"class": change["error"], "sqlstate": "57014" if change["error"] == "QueryCanceled" else None}
-    op.update({key: change[key] for key in ("end_ms", "budgets") if key in change})
+        op["error"] = change["error"] and {"class": change["error"],
+            "sqlstate": "57014" if change["error"] == "QueryCanceled" else None}
+    op.update({key: change[key] for key in ("end_ms", "budgets", "http_status") if key in change})
     expiry = _expiry(op, root_conflict_received=received)
     assert (expiry["cause"], expiry["evidence"]) == (cause, evidence)
     assert expiry["sqlstate"] == (op["error"] or {"sqlstate": None})["sqlstate"]  # observed is kept, whatever the cause
@@ -4514,6 +4538,10 @@ def _assert_unread(summary: dict, label: str) -> None:
     ({"exit_fields": {"receipt_sha256": "0" * 64}}, "untrusted", "nonzero", "receipt_sha256_mismatch"),
     ({"exit_fields": {"pg_server_version_num": 160015}}, "untrusted", "nonzero", "exit_pg_version_mismatch"),
     ({"session_exitstatus": 0}, "untrusted", "nonzero", "session_exit_mismatch"),
+    ({"write_session": False}, "untrusted", "nonzero", "missing_session_record"),
+    ({"write_session": False, "legacy": True}, "untrusted", "nonzero", "missing_session_record"),
+    ({"extra_session": True}, "untrusted", "nonzero", "duplicate_session_record"),
+    ({"trailing_after_session": True}, "untrusted", "nonzero", "session_not_last_record"),
     ({"exit_fields": {"probe_sha256": "f" * 64}}, "untrusted", "nonzero", "identity_mismatch"),
     ({"write_receipt": False}, "untrusted", "nonzero", "missing_probe_receipt"),
     ({"extra_jsonl_field": {"unlisted": 1}}, "untrusted", "nonzero", "unreadable_probe_receipt"),
@@ -4523,10 +4551,10 @@ def _assert_unread(summary: dict, label: str) -> None:
     ({"exit_fields": {"exit_code": None, "timed_out": False}}, "untrusted", UNKNOWN, "exit_code_unknown"),
     ({"exit_fields": {"exit_code": ..., "timed_out": True}}, "untrusted", UNKNOWN, "exit_code_unknown"),
     ({"exit_fields": {"timed_out": True}}, "untrusted", UNKNOWN, "exit_code_unknown"),
-    ({"exit_fields": {"exit_code": None, "timed_out": True}}, "untrusted", "timeout", "session_exit_mismatch"),
-    # A killed run: no session, no JUnit, one of three nodes finished. What it measured is still its own.
+    ({"exit_fields": {"exit_code": None, "timed_out": True}}, "untrusted", "timeout", "process_timeout"),
+    # A killed run: no session, no JUnit, one of three nodes finished.
     ({"exit_fields": {"exit_code": None, "timed_out": True, "counts": None, "cases": None}, "write_session": False,
-        "nodes": MATRIX_NODES[:1], "failed": 1}, "bound", "timeout", None),
+        "nodes": MATRIX_NODES[:1], "failed": 1}, "untrusted", "timeout", "missing_session_record"),
 ])
 def test_matrix_trust_in_a_receipt_decides_every_field_below_it(tmp_path, group, trust, status, reason):
     label = "candidate-4ms"
@@ -4544,21 +4572,21 @@ def test_matrix_trust_in_a_receipt_decides_every_field_below_it(tmp_path, group,
     known = status in ("passed", "nonzero")
     assert (run["test_exit"]["status"], run["test_exit"]["exit_code"]) == (status, written["exit_code"] if known else None)
     shown = written["exit_code"] if known else status
-    assert summary["test_exit_summary"]["by_label"][label] == shown
+    exits = summary["test_exit_summary"]
+    assert exits["by_label"][label] == shown
+    # Only a real non-zero integer is a non-zero exit.
+    assert (exits["nonzero_labels"], exits["timeout_labels"], exits["unknown_labels"]) == (
+        ["baseline-4ms", *[label] * (status == "nonzero")], [label] * (status == "timeout"), [label] * (status == UNKNOWN))
     assert {c["exit_code"] for c in summary["matrix_cells"] if c["label"] == label} == {shown}
     junit = (run["test_exit"]["passed"], run["test_exit"]["failed"])
     assert junit == ((UNKNOWN, UNKNOWN) if written["counts"] is None else (group.get("passed", 0), group["failed"]))
-    complete = trust != "untrusted" and known
-    assert run["sampling"]["complete"] is complete and rc == (0 if trust == "bound" and known else 1)
+    assert run["sampling"]["complete"] is (trust != "untrusted") and rc == (0 if trust == "bound" else 1)
     if trust == "untrusted":
         _assert_unread(summary, label)
         return
     cells = [c for c in summary["matrix_cells"] if c["label"] == label]
-    assert [c["sql_counts"] for c in cells] == ([[[8, 1]], [[3, 1]] * 2, [[3, 1]] * 2] if complete else [[[8, 1]], [], []])
+    assert [c["sql_counts"] for c in cells] == [[[8, 1]], [[3, 1]] * 2, [[3, 1]] * 2]
     assert {c["pg_server_version_num"] for c in cells} == {160009 if trust == "bound" else None}
-    if not complete:
-        assert "process_timeout" in run["sampling"]["reasons"]
-        assert [c["waits"] == UNKNOWN for c in cells] == [False, True, True]
 
 
 @pytest.mark.parametrize("label", ["candidate-controls", "sampling-failure", "candidate-sampler-off", "baseline-4ms-rollback",
@@ -4652,6 +4680,13 @@ STAND_IN_PRODUCT_CLASSES = {
         "NativeIntakePendingCommands": ("require_clear", "terminal_closure")},
     "shared/infrastructure/persistence/job_queue.py": {"DurableJobQueue": ("enqueue",)},
 }
+
+
+def _stand_in_product_classes() -> dict[str, str]:
+    return {path: "".join(f"class {name}:\n" + "".join(f"    def {method}(self, *a, **k): pass\n" for method in methods)
+        for name, methods in classes.items()) for path, classes in STAND_IN_PRODUCT_CLASSES.items()}
+
+
 # Versions per connection, by group: the preflight in this test always answers 160009.
 STAND_IN_SERVER_VERSIONS = {
     "baseline-0": [160015], "candidate-0": [160016],  # all three differ
@@ -4678,8 +4713,7 @@ def test_matrix_runner_binds_each_group_to_its_own_run_and_measured_version(tmp_
     repo = tmp_path / "repo"
     _commit_matrix_repository(repo, monkeypatch,
         f"MODE = 'normal'\nVERSIONS = {STAND_IN_SERVER_VERSIONS!r}\n" + STAND_IN_PRODUCT_TESTS + STAND_IN_OBSERVED_TESTS,
-        {path: "".join(f"class {name}:\n" + "".join(f"    def {method}(self, *a, **k): pass\n" for method in methods)
-            for name, methods in classes.items()) for path, classes in STAND_IN_PRODUCT_CLASSES.items()})
+        _stand_in_product_classes())
     monkeypatch.setattr(sys.modules[__name__], "_postgresql_preflight", lambda *_: {"server_version_num": 160009})
 
     def run(name, *labels):
@@ -4738,9 +4772,8 @@ def test_matrix_tooling_group_is_complete_only_as_the_whole_passing_file(tmp_pat
     control = "tooling_6ms_control_not_passed"
     counterexamples = {
         "exit-one": ({"exit_code": 1, "failed": 1}, {"tooling_exit_not_zero:1"}),
-        "timeout": ({"exit_code": None, "exit_fields": {"timed_out": True}},
-            {"tooling_exit_not_zero:timeout", "process_timeout"}),
-        "no-exit-code": ({"exit_code": None}, {"tooling_exit_not_zero:unknown", "exit_code_unknown"}),
+        "timeout": ({"exit_code": None, "exit_fields": {"timed_out": True}}, {"process_timeout"}),
+        "no-exit-code": ({"exit_code": None}, {"exit_code_unknown"}),
         "missing-node": (_tooling_receipt(drop_run=this_test), {"tooling_missing_nodes:1"}),
         "missing-6ms": (_tooling_receipt(drop_run=TOOLING_6MS_CONTROL), {"tooling_missing_nodes:1", control}),
         # The file no longer defining the control is not a reason to stop requiring it.
@@ -4868,22 +4901,6 @@ def test_matrix_summary_rejects_excess_calls_and_records(tmp_path):
     excess_summary = json.loads((excess_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
     assert "excess_calls:4/3" in excess_summary["runs"][0]["sampling"]["reasons"]
 
-    # Duplicate session record.
-    dup_sess_dir = tmp_path / "dup-session"
-    _write_synthetic_meta(dup_sess_dir, run_scope="partial", selected_labels=["candidate-0ms"])
-    _write_synthetic_group(dup_sess_dir, "candidate-0ms", exit_code=0, passed=3, extra_session=True)
-    assert run_matrix_cli(["--summarize-only", "--output-dir", str(dup_sess_dir)]) == 1
-    dup_sess_summary = json.loads((dup_sess_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
-    assert "duplicate_session_record" in dup_sess_summary["runs"][0]["sampling"]["reasons"]
-
-    # Trailing record after session.
-    trail_dir = tmp_path / "trailing"
-    _write_synthetic_meta(trail_dir, run_scope="partial", selected_labels=["candidate-0ms"])
-    _write_synthetic_group(trail_dir, "candidate-0ms", exit_code=0, passed=3, trailing_after_session=True)
-    assert run_matrix_cli(["--summarize-only", "--output-dir", str(trail_dir)]) == 1
-    trail_summary = json.loads((trail_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
-    assert "session_not_last_record" in trail_summary["runs"][0]["sampling"]["reasons"]
-
     # Unexpected plugin receipt on candidate-unloaded.
     unexp_dir = tmp_path / "unexpected-receipt"
     _write_synthetic_meta(unexp_dir, run_scope="partial", selected_labels=["candidate-unloaded"])
@@ -4973,7 +4990,6 @@ def test_matrix_summary_enforces_operation_attribution_by_group_contract(tmp_pat
 
 def test_matrix_summary_rejects_missing_receipt_and_contract_mismatches(tmp_path):
     cases = [
-        ("missing-session", {"write_session": False, "exit_code": 0, "passed": 3}, "missing_session_record"),
         (
             "phase-counts-mismatch",
             {"exit_code": 0, "passed": 3, "session_phase_counts": {"call:passed": 2}},
@@ -5000,72 +5016,23 @@ def test_matrix_summary_rejects_missing_receipt_and_contract_mismatches(tmp_path
         assert expected_reason in summary["runs"][0]["sampling"]["reasons"], (name, summary["runs"][0]["sampling"])
 
     # JUnit vs phase per-node outcome mismatch (same aggregate counts).
-    swap_dir = tmp_path / "junit-phase-swap"
-    _write_synthetic_meta(swap_dir, run_scope="partial", selected_labels=["candidate-0ms"])
-    swapped_cases = [
-        {
-            "classname": _expected_junit_classname(MATRIX_NODES[0]),
-            "name": MATRIX_NODES[0].split("::", 1)[-1],
-            "outcome": "failure",
-            "properties": {},
-        },
-        {
-            "classname": _expected_junit_classname(MATRIX_NODES[1]),
-            "name": MATRIX_NODES[1].split("::", 1)[-1],
-            "outcome": "passed",
-            "properties": {},
-        },
-        {
-            "classname": _expected_junit_classname(MATRIX_NODES[2]),
-            "name": MATRIX_NODES[2].split("::", 1)[-1],
-            "outcome": "passed",
-            "properties": {},
-        },
-    ]
-    _write_synthetic_group(
-        swap_dir,
-        "candidate-0ms",
-        exit_code=1,
-        passed=2,
-        failed=1,
-        cases_override=swapped_cases,
-    )
-    assert run_matrix_cli(["--summarize-only", "--output-dir", str(swap_dir)]) == 1
-    swap_summary = json.loads((swap_dir / "deidentified-summary.json").read_text(encoding="utf-8"))
+    swapped_cases = [{"classname": _expected_junit_classname(node), "name": node.split("::", 1)[-1], "outcome": outcome,
+        "properties": {}} for node, outcome in zip(MATRIX_NODES, ("failure", "passed", "passed"), strict=True)]
+    swap_summary = _summarize_one(tmp_path / "junit-phase-swap", "candidate-0ms", exit_code=1, passed=2, failed=1,
+        cases_override=swapped_cases)
     assert "junit_phase_outcome_mismatch" in swap_summary["runs"][0]["sampling"]["reasons"]
 
 
 def test_matrix_summary_detects_missing_group_in_full_run(tmp_path):
-    run_dir = tmp_path / "missing-one"
-    _write_synthetic_meta(run_dir, run_scope="full", selected_labels=list(SUMMARY_ORDER))
-    for spec in MATRIX_GROUP_SPECS:
-        label = spec["label"]
-        if label == "root-regressions":
-            continue
-        expected = spec["expected_calls"] or 1
-        if label == "baseline-4ms-rollback":
-            _write_synthetic_group(run_dir, label, exit_code=1, passed=0, failed=expected)
-        else:
-            _write_synthetic_group(run_dir, label, exit_code=0, passed=expected)
-    summary = summarize_matrix_run(run_dir)
-    assert summary["run_scope"] == "full"
+    _populate_full_synthetic_matrix(tmp_path)
+    for name in ("root-regressions-exit.json", "root-regressions.jsonl"):
+        (tmp_path / name).unlink()
+    rc, summary = _summarize_cli(tmp_path)
+    assert rc == 1 and summary["run_scope"] == "full"
     assert summary["missing_labels"] == ["root-regressions"]
     assert summary["sampling_completeness"]["missing_labels"] == ["root-regressions"]
     assert summary["sampling_completeness"]["full_matrix_complete"] is False
     assert summary["sampling_completeness"]["selected_scope_complete"] is False
-
-    cli_dir = tmp_path / "missing-one-cli"
-    _write_synthetic_meta(cli_dir, run_scope="full", selected_labels=list(SUMMARY_ORDER))
-    for spec in MATRIX_GROUP_SPECS:
-        label = spec["label"]
-        if label == "root-regressions":
-            continue
-        expected = spec["expected_calls"] or 1
-        if label == "baseline-4ms-rollback":
-            _write_synthetic_group(cli_dir, label, exit_code=1, passed=0, failed=expected)
-        else:
-            _write_synthetic_group(cli_dir, label, exit_code=0, passed=expected)
-    assert run_matrix_cli(["--summarize-only", "--output-dir", str(cli_dir)]) == 1
 
 
 def test_matrix_cli_rejects_unknown_label_before_creating_output(tmp_path):
