@@ -260,13 +260,10 @@ order_run_settlement AS (
           OR (
               -- Only a from-beginning read can cover another scope. A suffix
               -- (even zero-row EOF with the same label/cursor) cannot do so.
-              EXISTS (
-                  SELECT 1 FROM reread
-                  WHERE reread.completion_run_id = completion.run_id
-                    AND reread.resumed_from IS NULL
-                    AND chunk.finished_at < reread.started_at
-              )
-              AND (
+              -- The bounds are tested first: they rule out nearly every pair of runs,
+              -- and each pair left scans the whole reread chain. IS TRUE also rules
+              -- out runs without recorded bounds, whose comparison is NULL.
+              (
                   (completion.window_start <= chunk.window_start
                    AND completion.window_end >= chunk.window_end)
                   OR (
@@ -281,6 +278,12 @@ order_run_settlement AS (
                           > split_part(chunk.partition_key, '__',
                               CASE WHEN position('__' IN chunk.partition_key) > 0 THEN 2 ELSE 1 END)
                   )
+              ) IS TRUE
+              AND EXISTS (
+                  SELECT 1 FROM reread
+                  WHERE reread.completion_run_id = completion.run_id
+                    AND reread.resumed_from IS NULL
+                    AND chunk.finished_at < reread.started_at
               )
           )
       )
@@ -1555,6 +1558,12 @@ store_source AS MATERIALIZED (
         store.store_id,
         store.opened_on,
         identity_source.source_snapshot_ids,
+        -- Cell averages weigh a store by its identity evidence: each distinct
+        -- store snapshot plus its as-of place geography. Counted here so that
+        -- the per-origin sorts do not carry the snapshot array.
+        cardinality(
+            coalesce(identity_source.source_snapshot_ids, ARRAY[]::uuid[])
+        ) + 1 AS identity_snapshot_count,
         identity_source.identity_relation_count,
         identity_source.lineage_complete
     FROM core.stores AS store
@@ -1735,11 +1744,7 @@ opened_store_day AS MATERIALIZED (
         geography.longitude,
         geography.geocode_confidence,
         geography.valid_from,
-        -- Cell averages weigh a store by its identity evidence: each distinct
-        -- store snapshot plus its as-of place geography.
-        cardinality(
-            coalesce(store_source.source_snapshot_ids, ARRAY[]::uuid[])
-        ) + 1 AS identity_snapshot_count,
+        store_source.identity_snapshot_count,
         (
             store_source.identity_relation_count = 1
             AND store_source.lineage_complete
@@ -1907,9 +1912,9 @@ cell_origin_stores AS MATERIALIZED (
 cell_snapshots AS (
     SELECT
         cell_origin_id,
-        -- Sorted as uuid, which is far cheaper than text and, for canonical
-        -- lower-case ids, the same order.
-        array_agg(DISTINCT snapshot_id ORDER BY snapshot_id)::text[]
+        -- Sorted and kept as uuid, which is far cheaper and smaller than text
+        -- and, for canonical lower-case ids, the same order.
+        array_agg(DISTINCT snapshot_id ORDER BY snapshot_id)
             AS source_snapshot_ids
     FROM (
         SELECT cell_origin_id, geo_snapshot_id AS snapshot_id
@@ -2090,7 +2095,7 @@ SELECT
     admin_district,
     prior_run_ids AS feature_run_ids,
     label_run_ids,
-    source_snapshot_ids,
+    source_snapshot_ids::text[] AS source_snapshot_ids,
     CASE
         WHEN identity_lineage_complete
          AND prior_lineage_complete
