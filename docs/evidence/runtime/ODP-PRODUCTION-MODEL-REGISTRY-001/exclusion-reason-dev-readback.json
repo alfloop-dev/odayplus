@@ -1,0 +1,111 @@
+{
+  "data_label": "SIMULATED",
+  "card": "ODP-PRODUCTION-MODEL-REGISTRY-001-DEV-8",
+  "parent_card": "ODP-PRODUCTION-MODEL-REGISTRY-001",
+  "status": "BLOCKED_NO_RECEIPT",
+  "inventory_attempt": {
+    "run_id": 53035352230,
+    "attempt": 1,
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/53035352230",
+    "workflow": "seed-dev-forecast-train",
+    "ref": "seed-dev-data-backfill",
+    "tool_sha": "5bbd59136af8673d0e8d5e4bc6494ff0ccdc9716",
+    "odp_release_commit_sha": "819c16e9bf962d843c87674f49a83b1d0aea44ae",
+    "inputs": {
+      "ACTION": "inventory",
+      "MODEL": "all"
+    },
+    "created_at": "2026-12-31T20:43:18Z",
+    "updated_at": "2026-12-31T20:44:29Z",
+    "conclusion": "failure",
+    "log_sha256": "811c3a3556e6a52b31354442ffcb0b26c060818a0bea849f9ca04fadf4a1b69b",
+    "first_failed_step": "Inventory or train and register the model candidate (no promotion)",
+    "first_failed_command": "gcloud secrets versions access",
+    "reason": "BILLING_DISABLED",
+    "driver_started": false,
+    "database_queried": false,
+    "redispatched": false
+  },
+  "models": {
+    "forecastops": {
+      "total_row_count": null,
+      "eligible_row_count": null,
+      "ineligible_row_count": null,
+      "unknown_eligibility_row_count": null,
+      "exclusion_reason_counts": null
+    },
+    "avm": {
+      "total_row_count": null,
+      "eligible_row_count": null,
+      "ineligible_row_count": null,
+      "unknown_eligibility_row_count": null,
+      "exclusion_reason_counts": null
+    },
+    "listing_property_avm": {
+      "total_row_count": null,
+      "eligible_row_count": null,
+      "ineligible_row_count": null,
+      "unknown_eligibility_row_count": null,
+      "exclusion_reason_counts": null
+    },
+    "sitescore": {
+      "total_row_count": null,
+      "eligible_row_count": null,
+      "ineligible_row_count": null,
+      "unknown_eligibility_row_count": null,
+      "exclusion_reason_counts": null
+    },
+    "heatzone": {
+      "total_row_count": null,
+      "eligible_row_count": null,
+      "ineligible_row_count": null,
+      "unknown_eligibility_row_count": null,
+      "exclusion_reason_counts": null
+    }
+  },
+  "models_note": "null means not read back in this run; it is not zero",
+  "same_outage": {
+    "run_id": 53031277632,
+    "workflow": "Deploy Dev",
+    "failed_step": "Look up existing release image tags in Artifact Registry",
+    "category": "billing_disabled"
+  },
+  "previous_inventory_dev6": {
+    "run_id": 52995675836,
+    "read_at": "2026-12-31T16:05:27Z",
+    "forecastops": {
+      "total": 16194,
+      "eligible": 3555,
+      "ineligible": 12639,
+      "unknown": 0
+    },
+    "listing_property_avm": {
+      "total": 0,
+      "eligible": 0,
+      "ineligible": 0,
+      "unknown": 0
+    },
+    "sitescore": {
+      "total": 765,
+      "eligible": 0,
+      "ineligible": 765,
+      "unknown": 0
+    },
+    "heatzone": {
+      "total": 21672,
+      "eligible": 0,
+      "ineligible": 21672,
+      "unknown": 0
+    },
+    "exclusion_reason_counts": null
+  },
+  "offline_inference": {
+    "note": "recomputed from the seed generator; not read from Dev",
+    "sitescore_simulated_merchant_stores": 360,
+    "assumed_first_proven_day": "2026-03-10",
+    "stores_with_full_day_proofs": 72,
+    "stores_without": 288,
+    "sitescore_minimum_rows": 200,
+    "unexplained": "the generator gives 160 tenant/H3 cells, the Dev install receipt says 78; no per-cell estimate is made"
+  }
+}
