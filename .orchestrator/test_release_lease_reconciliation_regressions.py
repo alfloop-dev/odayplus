@@ -2916,6 +2916,43 @@ def test_a_kept_original_yields_only_after_it_expires(
         assert store.get(own["lease_id"]) == kept and store.get(other["lease_id"]) == other_row and not revoked
 
 
+@pytest.mark.parametrize("path", _PATHS)
+@pytest.mark.parametrize("stage", ["issuing", "issued"])
+def test_expiry_right_after_an_admission_keeps_its_refusal_and_the_original(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, path: str, stage: str,
+) -> None:
+    """A listed refusal would revoke, but the deadline passes before its receipt is written."""
+    store, _, _ = isolated_native_store
+    request = _approve(harness, "a", NOW)
+    if path == "recovery":
+        _lease_for(harness, request, NOW)
+        _interrupt_issuance(harness, request, NOW)
+    native, clock, admissions, fired = bridge.issuance_errors, [NOW], [], []
+
+    def evaluate(**kwargs):
+        rows = store.find_leases_for_task(TASK_ID)
+        if rows and _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == stage:
+            admissions.append(rows)
+            # A recovery's first admission is not yet the one that precedes the receipt.
+            if not fired and len(admissions) == (2 if (path, stage) == ("recovery", "issuing") else 1):
+                kwargs["status"]["tasks"][0]["status"] = "in_progress"
+                errors = native(**kwargs)
+                fired.extend(copy.deepcopy(rows))
+                clock[0] = harness["store_clock"][0] = NOW + timedelta(minutes=5)
+                return errors
+        return native(**kwargs)
+
+    monkeypatch.setattr(bridge, "issuance_errors", evaluate)
+    revoked = _count_revocations(harness, monkeypatch)
+    assert default_entry["run"](clock=lambda: clock[0])
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert record["state"] == ("blocked" if stage == "issuing" else "expired_before_dispatch")
+    assert record["receipt"]["errors"] == [_DEPENDENCY_REFUSED, _EXPIRED]
+    assert fired and not revoked and store.find_leases_for_task(TASK_ID) == fired and "dispatch" not in default_entry["calls"]
+    settled = harness["status_path"].read_bytes()
+    assert not default_entry["run"](clock=lambda: clock[0]) and harness["status_path"].read_bytes() == settled
+
+
 def test_failed_native_listing_never_authorizes_over_an_active_history(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
