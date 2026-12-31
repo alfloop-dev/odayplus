@@ -547,13 +547,18 @@ def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connect
 
 @pytest.mark.requires_live_env
 def test_pg16_current_checkout_6ms_deadline_expiry_persisted_unchanged(tmp_path):
-    """Current-checkout 6ms control; independent from baseline b0c38536 4ms receipt."""
+    """Current-checkout 6ms control; independent from baseline b0c38536 4ms receipt.
+
+    The one root deadline ends the admission in either of two ways, whichever comes
+    first: the product's own guard refuses, or PostgreSQL cancels the running SQL.
+    """
     dsn = os.environ.get("INTAKE_TEST_DATABASE_URL")
     if not dsn:
         pytest.skip("INTAKE_TEST_DATABASE_URL is not set")
     source = tmp_path / "test_current_checkout_6ms_expiry_rollback.py"
     source.write_text('''
 import pytest
+from psycopg.errors import LockNotAvailable, QueryCanceled
 from modules.listing.application.native_intake_parser_policy import (
     JOB_TYPE,
     SIGNING_KEY_ENV,
@@ -595,10 +600,12 @@ def test_current_checkout_6ms_deadline_expiry_keeps_persisted_unchanged(parser_a
 
     monkeypatch.setattr(owner.queue, "enqueue", revoke)
     try:
-        with pytest.raises(NativeParserConflict, match="^NATIVE_PARSER_ROOT_DEADLINE_EXPIRED$"):
+        with pytest.raises((NativeParserConflict, QueryCanceled, LockNotAvailable)) as raised:
             admit(case)
     finally:
         assert persisted(case) == original
+    if raised.type is NativeParserConflict:
+        assert str(raised.value) == "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED"
     assert reached == []
 ''')
     output = tmp_path / "current_checkout_6ms_expiry.jsonl"
@@ -630,7 +637,9 @@ def test_current_checkout_6ms_deadline_expiry_keeps_persisted_unchanged(parser_a
     assert len(admits) == 1
     admit_op = admits[0]
     assert admit_op["parser_enqueue_completed"] is False
-    assert admit_op["error"] == {"class": "NativeParserConflict", "sqlstate": None}
+    assert admit_op["error"] in ({"class": "NativeParserConflict", "sqlstate": None},
+        {"class": "QueryCanceled", "sqlstate": "57014"}, {"class": "LockNotAvailable", "sqlstate": "55P03"})
+    assert _deadline_reached(admit_op)  # measured, whichever way it ended
     budget = admit_op["budgets"][0]
     assert budget["initial_monotonic_deadline_ms"] == budget["monotonic_deadline_ms"]
     assert budget["sql_deadline_shortened_ms"] == 0
@@ -1687,6 +1696,7 @@ def _fault_properties(spec: dict, nodeid: str) -> tuple[str, str] | None:
 
 BASELINE_4MS_ROLLBACK_HARNESS = '''import json
 import pytest
+from psycopg.errors import LockNotAvailable, QueryCanceled
 from modules.listing.application.native_intake_parser_policy import (
     JOB_TYPE,
     SIGNING_KEY_ENV,
@@ -1734,8 +1744,9 @@ def test_baseline_key_after_enqueue_deadline_expiry_persisted_unchanged(
             record_property("baseline_raised_class", raised)
             record_property(
                 "baseline_raised_is_deadline",
-                isinstance(exc, NativeParserConflict)
-                and str(exc) == "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+                # The product's guard, or PostgreSQL enforcing the same deadline first.
+                (isinstance(exc, NativeParserConflict) and str(exc) == "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED")
+                or (isinstance(exc, (QueryCanceled, LockNotAvailable)) and exc.sqlstate in ("57014", "55P03")),
             )
             raise
     finally:
@@ -1752,6 +1763,7 @@ def test_baseline_key_after_enqueue_deadline_expiry_persisted_unchanged(
 # names/OIDs, session PIDs and connection errors.
 
 DEADLINE_SQLSTATES = frozenset({"55P03", "57014"})
+DEADLINE_ERROR_CLASSES = frozenset({"NativeParserConflict", "QueryCanceled", "LockNotAvailable"})
 _SHA_PATTERN = re.compile(r"[0-9a-f]{7,64}")
 _REF_PATTERN = re.compile(r"[0-9a-f]{64}")
 _RUN_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
@@ -2403,11 +2415,11 @@ def _assess_control(
             missing.append("rollback_control_call_not_failed")
         if exit_code != 1:
             missing.append("rollback_control_exit_not_nonzero")
-        if node["raised_class"] != "NativeParserConflict":
+        if node["raised_class"] not in DEADLINE_ERROR_CLASSES:
             missing.append("rollback_control_raised_class_not_deadline_conflict")
         if node["raised_is_deadline"] is not True:
             missing.append("rollback_control_deadline_not_confirmed")
-        if node["case_error_class"] != "NativeParserConflict":
+        if node["case_error_class"] not in DEADLINE_ERROR_CLASSES or node["case_error_class"] != node["raised_class"]:
             missing.append("rollback_control_junit_error_class_mismatch")
         if node["rollback"] != "unchanged":
             missing.append("persisted_state_not_confirmed")
@@ -4119,6 +4131,32 @@ def test_matrix_summary_rejects_invalid_rollback_control_and_pg_version_pair_mis
             ("abnormal_exit_code:2",),
         ),
         (
+            "cancelled-but-not-the-deadline",
+            {
+                "exit_code": 1,
+                "passed": 0,
+                "failed": 1,
+                "properties_by_node": {
+                    BASELINE_4MS_ROLLBACK_NODE: {**valid_props, "baseline_raised_class": "QueryCanceled",
+                        "baseline_raised_is_deadline": "False"}
+                },
+                "error_class_by_node": {BASELINE_4MS_ROLLBACK_NODE: "QueryCanceled"},
+            },
+            {"rollback_control_deadline_not_confirmed"},
+            (),
+        ),
+        (
+            "two-different-deadline-classes",
+            {
+                "exit_code": 1,
+                "passed": 0,
+                "failed": 1,
+                "error_class_by_node": {BASELINE_4MS_ROLLBACK_NODE: "QueryCanceled"},
+            },
+            {"rollback_control_junit_error_class_mismatch"},
+            (),
+        ),
+        (
             "junit-error-class-mismatch",
             {
                 "exit_code": 1,
@@ -4144,6 +4182,12 @@ def test_matrix_summary_rejects_invalid_rollback_control_and_pg_version_pair_mis
         if case_name == "state-mutated":
             assert summary["audit"]["rollback_violations"] == 1
             assert summary["sampling_completeness"]["audit_clean"] is False
+
+    # PostgreSQL cancelling the SQL first is the same deadline, so the control is established.
+    summary = _summarize_one(tmp_path / "cancelled-by-server", "baseline-4ms-rollback", exit_code=1, passed=0, failed=1,
+        properties_by_node={BASELINE_4MS_ROLLBACK_NODE: {**valid_props, "baseline_raised_class": "QueryCanceled"}},
+        error_class_by_node={BASELINE_4MS_ROLLBACK_NODE: "QueryCanceled"})
+    assert summary["runs"][0]["nodes"][0]["control"] == {"name": "rollback", "established": True, "reasons": []}
 
     # Paired PG16 minor-version mismatch rejects the 0ms pair and the full matrix.
     pg_dir = tmp_path / "pg-pair-mismatch"
