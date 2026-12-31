@@ -221,8 +221,20 @@ class MlflowRegistryAdapter:
         model_name: str,
         version: str,
         stage: ModelStage,
+        expected_target: ModelVersion | None = None,
+        verify_evidence: bool = True,
     ) -> ModelVersion:
-        mlflow_version = self._require_model_version(model_name, version)
+        lineage = (
+            expected_target
+            if expected_target is not None
+            else self.repository.get_model_version(model_name, version)
+        )
+        mlflow_version = self._require_model_version(
+            model_name,
+            version,
+            expected=lineage,
+            verify_evidence=verify_evidence,
+        )
         self._transition_mlflow_stage(model_name, str(mlflow_version.version), stage)
         self._require_client().set_model_version_tag(
             model_name,
@@ -236,8 +248,25 @@ class MlflowRegistryAdapter:
         return self.repository.save_model_version(restored)
 
     @_model_write_guard("model_name")
-    def set_alias(self, *, model_name: str, alias: ModelAlias, version: str) -> ModelVersion:
-        mlflow_version = self._require_model_version(model_name, version)
+    def set_alias(
+        self,
+        *,
+        model_name: str,
+        alias: ModelAlias,
+        version: str,
+        expected_target: ModelVersion | None = None,
+    ) -> ModelVersion:
+        lineage = (
+            expected_target
+            if expected_target is not None
+            else self.repository.get_model_version(model_name, version)
+        )
+        mlflow_version = self._require_model_version(
+            model_name,
+            version,
+            expected=lineage,
+            verify_evidence=True,
+        )
         client = self._require_client()
         remote_before = self._get_remote_alias(model_name, alias)
         durable_before = self.repository.get_alias(model_name, alias)
@@ -254,11 +283,16 @@ class MlflowRegistryAdapter:
                 alias.value,
                 str(mlflow_version.version),
             )
-            restored = self._to_domain(client.get_model_version_by_alias(model_name, alias.value))
-            if restored.version != version:
+            remote_after = client.get_model_version_by_alias(model_name, alias.value)
+            restored = self._to_domain(remote_after)
+            if (
+                str(remote_after.version) != str(mlflow_version.version)
+                or restored.version != version
+            ):
                 raise MlflowAliasSynchronizationError(
                     f"MLflow alias {model_name}:{alias.value} resolved to "
-                    f"{restored.version}, expected {version}"
+                    f"{restored.version} (raw {remote_after.version}), expected "
+                    f"{version} (raw {mlflow_version.version})"
                 )
             durable = self.repository.set_alias(model_name, alias, restored.version)
             if durable.version != version:
@@ -323,7 +357,7 @@ class MlflowRegistryAdapter:
     def sync_release_metadata(self, model_version: ModelVersion) -> ModelVersion:
         """Write approval/lineage tags and verify the runtime-visible projection."""
 
-        restored = self._write_release_metadata(model_version)
+        restored = self._write_release_metadata(model_version, verify_evidence=True)
         if (
             restored.approved_by != model_version.approved_by
             or restored.approved_at != model_version.approved_at
@@ -353,7 +387,7 @@ class MlflowRegistryAdapter:
         drifting.
         """
 
-        restored = self._write_release_metadata(model_version)
+        restored = self._write_release_metadata(model_version, verify_evidence=False)
         if (
             restored.approved_by != model_version.approved_by
             or restored.approved_at != model_version.approved_at
@@ -373,10 +407,22 @@ class MlflowRegistryAdapter:
         version: str,
         expected: Mapping[str, str],
         alias: ModelAlias | None = None,
+        expected_target: ModelVersion | None = None,
     ) -> None:
         """Fail closed unless MLflow carries the full approved release projection."""
 
-        tags = self._require_model_version(model_name, version).tags
+        lineage = (
+            expected_target
+            if expected_target is not None
+            else self.repository.get_model_version(model_name, version)
+        )
+        mlflow_version = self._require_model_version(
+            model_name,
+            version,
+            expected=lineage,
+            verify_evidence=True,
+        )
+        tags = mlflow_version.tags
         missing = sorted(
             key
             for key in _REQUIRED_GOVERNANCE_TAG_KEYS
@@ -398,18 +444,31 @@ class MlflowRegistryAdapter:
                 + ", ".join(mismatched)
             )
         if alias is not None:
-            resolved = self.get_by_alias(model_name=model_name, alias=alias)
-            if resolved is None or resolved.version != version:
+            remote_alias = self._get_remote_alias(model_name, alias)
+            resolved = self._to_domain(remote_alias) if remote_alias is not None else None
+            if (
+                remote_alias is None
+                or str(remote_alias.version) != str(mlflow_version.version)
+                or resolved is None
+                or resolved.version != version
+            ):
                 raise MlflowAliasSynchronizationError(
                     f"MLflow alias {model_name}:{alias.value} does not resolve to the "
                     f"governed release version {version}"
                 )
 
     @_model_write_guard("model_version")
-    def _write_release_metadata(self, model_version: ModelVersion) -> ModelVersion:
+    def _write_release_metadata(
+        self,
+        model_version: ModelVersion,
+        *,
+        verify_evidence: bool = True,
+    ) -> ModelVersion:
         mlflow_version = self._require_model_version(
             model_version.model_name,
             model_version.version,
+            expected=model_version,
+            verify_evidence=verify_evidence,
         )
         run_id = mlflow_version.run_id or model_version.run_id
         if not run_id:
@@ -438,6 +497,7 @@ class MlflowRegistryAdapter:
         alias: ModelAlias,
         authority: str,
         expected_target_version: str | None,
+        expected_target: ModelVersion | None = None,
     ) -> ModelVersion | None:
         """Service-internal primitive; callers must use governed reconciliation."""
 
@@ -450,10 +510,27 @@ class MlflowRegistryAdapter:
                 self.repository.clear_alias(model_name, alias)
                 return None
             restored = self._to_domain(remote)
-            if self.repository.get_model_version(model_name, restored.version) is None:
+            durable_model = self.repository.get_model_version(model_name, restored.version)
+            if durable_model is None:
                 raise MlflowAliasSynchronizationError(
                     f"cannot reconcile {model_name}:{alias.value} from remote: "
                     f"durable model version {restored.version} is missing"
+                )
+            lineage = expected_target if expected_target is not None else durable_model
+            try:
+                mlflow_version = self._require_model_version(
+                    model_name,
+                    restored.version,
+                    expected=lineage,
+                    verify_evidence=True,
+                )
+                self._assert_target_evidence(remote, lineage)
+            except ValueError as exc:
+                raise MlflowAliasSynchronizationError(str(exc)) from exc
+            if str(remote.version) != str(mlflow_version.version):
+                raise MlflowAliasSynchronizationError(
+                    f"MLflow alias {model_name}:{alias.value} resolved to raw version "
+                    f"{remote.version}, expected {mlflow_version.version}"
                 )
             return self.repository.set_alias(
                 model_name,
@@ -471,14 +548,29 @@ class MlflowRegistryAdapter:
                 if self._get_remote_alias(model_name, alias) is not None:
                     client.delete_registered_model_alias(model_name, alias.value)
                 return None
-            mlflow_version = self._require_model_version(model_name, durable.version)
+            lineage = expected_target if expected_target is not None else durable
+            try:
+                mlflow_version = self._require_model_version(
+                    model_name,
+                    durable.version,
+                    expected=lineage,
+                    verify_evidence=True,
+                )
+            except ValueError as exc:
+                raise MlflowAliasSynchronizationError(str(exc)) from exc
             client.set_registered_model_alias(
                 model_name,
                 alias.value,
                 str(mlflow_version.version),
             )
-            reconciled = self.get_by_alias(model_name=model_name, alias=alias)
-            if reconciled is None or reconciled.version != durable.version:
+            remote_after = self._get_remote_alias(model_name, alias)
+            reconciled = self._to_domain(remote_after) if remote_after is not None else None
+            if (
+                remote_after is None
+                or str(remote_after.version) != str(mlflow_version.version)
+                or reconciled is None
+                or reconciled.version != durable.version
+            ):
                 raise MlflowAliasSynchronizationError(
                     f"remote alias reconciliation failed for "
                     f"{model_name}:{alias.value} -> {durable.version}"
@@ -714,12 +806,30 @@ class MlflowRegistryAdapter:
         ]
         if not matches:
             return None
-        return max(matches, key=lambda version: int(version.version))
+        if len(matches) > 1:
+            raw_versions = ", ".join(sorted((str(v.version) for v in matches), key=int))
+            raise MlflowAliasSynchronizationError(
+                f"ambiguous MLflow model versions for {model_name}:{domain_version} "
+                f"(raw versions: {raw_versions})"
+            )
+        return matches[0]
 
-    def _require_model_version(self, model_name: str, domain_version: str) -> MlflowModelVersion:
+    def _require_model_version(
+        self,
+        model_name: str,
+        domain_version: str,
+        *,
+        expected: ModelVersion | None = None,
+        verify_evidence: bool = True,
+    ) -> MlflowModelVersion:
         model_version = self._find_model_version(model_name, domain_version)
         if model_version is None:
             raise ValueError(f"unknown model version {model_name}:{domain_version}")
+        if expected is not None:
+            if verify_evidence:
+                self._assert_target_evidence(model_version, expected)
+            else:
+                self._assert_immutable_lineage(model_version, expected)
         return model_version
 
     def _assert_immutable_lineage(
@@ -727,31 +837,64 @@ class MlflowRegistryAdapter:
         mlflow_version: MlflowModelVersion,
         model_version: ModelVersion,
     ) -> None:
+        existing_domain_version = mlflow_version.tags.get(self._tag("domain_version"))
+        if existing_domain_version != model_version.version:
+            raise ValueError(
+                f"immutable domain version conflict for {model_version.model_id}: "
+                f"{existing_domain_version!r} != {model_version.version!r}"
+            )
         existing_artifact_uri = mlflow_version.tags.get(
             self._tag("artifact_uri"),
             mlflow_version.source,
         )
-        existing_source_run_id = mlflow_version.tags.get(self._tag("source_run_id")) or None
-        if existing_artifact_uri != model_version.artifact_uri:
+        if (
+            existing_artifact_uri != model_version.artifact_uri
+            or mlflow_version.source != model_version.artifact_uri
+        ):
             raise ValueError(
                 f"immutable artifact lineage conflict for {model_version.model_id}: "
-                f"{existing_artifact_uri!r} != {model_version.artifact_uri!r}"
+                f"tag={existing_artifact_uri!r}, source={mlflow_version.source!r} != "
+                f"{model_version.artifact_uri!r}"
             )
+        existing_source_run_id = mlflow_version.tags.get(self._tag("source_run_id")) or None
         if model_version.run_id and existing_source_run_id != model_version.run_id:
             raise ValueError(
                 f"immutable run lineage conflict for {model_version.model_id}: "
                 f"{existing_source_run_id!r} != {model_version.run_id!r}"
             )
-        existing_artifact_sha256 = mlflow_version.tags.get(self._tag("artifact_sha256"))
-        requested_artifact_sha256 = self._artifact_sha256(model_version)
-        if (
-            existing_artifact_sha256
-            and requested_artifact_sha256
-            and existing_artifact_sha256 != requested_artifact_sha256
-        ):
+        existing_artifact_sha256 = mlflow_version.tags.get(self._tag("artifact_sha256")) or None
+        requested_artifact_sha256 = self._artifact_sha256(model_version) or None
+        if existing_artifact_sha256 != requested_artifact_sha256:
             raise ValueError(
                 f"immutable artifact digest conflict for {model_version.model_id}: "
                 f"{existing_artifact_sha256!r} != {requested_artifact_sha256!r}"
+            )
+
+    def _assert_target_evidence(
+        self,
+        mlflow_version: MlflowModelVersion,
+        model_version: ModelVersion,
+    ) -> None:
+        self._assert_immutable_lineage(mlflow_version, model_version)
+        existing_snapshot_id = mlflow_version.tags.get(self._tag("dataset_snapshot_id"), "")
+        if existing_snapshot_id != model_version.dataset_snapshot_id:
+            raise ValueError(
+                f"immutable dataset snapshot conflict for {model_version.model_id}: "
+                f"{existing_snapshot_id!r} != {model_version.dataset_snapshot_id!r}"
+            )
+        existing_feature_schema = mlflow_version.tags.get(
+            self._tag("feature_schema_version"), ""
+        )
+        if existing_feature_schema != model_version.feature_schema_version:
+            raise ValueError(
+                f"immutable feature schema conflict for {model_version.model_id}: "
+                f"{existing_feature_schema!r} != {model_version.feature_schema_version!r}"
+            )
+        existing_label_version = mlflow_version.tags.get(self._tag("label_version"), "")
+        if existing_label_version != model_version.label_version:
+            raise ValueError(
+                f"immutable label version conflict for {model_version.model_id}: "
+                f"{existing_label_version!r} != {model_version.label_version!r}"
             )
 
     def _lineage_tags(

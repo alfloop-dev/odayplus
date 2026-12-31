@@ -56,6 +56,7 @@ def _adapter(tracking_uri: str) -> MlflowRegistryAdapter:
         InMemoryLearningHubRepository(),
         tracking_uri=tracking_uri,
         experiment_name="mlflow-adapter-tests",
+        client=MlflowClient(tracking_uri=tracking_uri, registry_uri=tracking_uri),
     )
 
 
@@ -275,6 +276,7 @@ def test_default_in_memory_adapters_use_isolated_real_mlflow_stores(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MLFLOW_REGISTRY_URI", raising=False)
     first = MlflowRegistryAdapter(InMemoryLearningHubRepository())
     second = MlflowRegistryAdapter(InMemoryLearningHubRepository())
 
@@ -296,3 +298,232 @@ def test_default_in_memory_adapters_use_isolated_real_mlflow_stores(
         model_name=second_model.model_name,
         alias=ModelAlias.CHALLENGER,
     )
+
+
+def _registry_snapshot(client: MlflowClient, model_name: str):
+    return (
+        dict(client.get_registered_model(model_name).aliases),
+        tuple(
+            sorted(
+                (raw.version, raw.current_stage, dict(raw.tags), tuple(raw.aliases), raw.source)
+                for raw in client.search_model_versions(f"name = '{model_name}'")
+            )
+        ),
+    )
+
+
+@pytest.mark.parametrize("drift_kind", ["artifact", "lineage", "identical"])
+def test_duplicate_domain_version_rejects_at_all_write_boundaries_without_mutation(
+    tmp_path: Path,
+    tracking_uri: str,
+    drift_kind: str,
+) -> None:
+    from modules.learninghub.infrastructure.mlflow_adapter import (
+        MlflowAliasSynchronizationError,
+    )
+
+    adapter = _adapter(tracking_uri)
+    model_version = _model_version(tmp_path)
+    adapter.register_model_version(model_version)
+    client = adapter._require_client()
+    orig = client.search_model_versions(f"name = '{model_version.model_name}'")[0]
+    rogue_tags = dict(orig.tags)
+    rogue_source = orig.source
+    if drift_kind == "artifact":
+        other = tmp_path / "rogue.pkl"
+        other.write_bytes(b"rogue-bytes")
+        rogue_source = other.as_uri()
+        rogue_tags["oday.model_version.artifact_uri"] = rogue_source
+    elif drift_kind == "lineage":
+        rogue_tags["oday.model_version.dataset_snapshot_id"] = "rogue-snapshot"
+        rogue_tags["oday.model_version.source_run_id"] = "rogue-run"
+    rogue = client.create_model_version(
+        name=model_version.model_name,
+        source=rogue_source,
+        run_id=orig.run_id,
+        tags=rogue_tags,
+    )
+    assert rogue.version != orig.version
+    before = _registry_snapshot(client, model_version.model_name)
+
+    with pytest.raises(MlflowAliasSynchronizationError, match="ambiguous"):
+        adapter.set_alias(
+            model_name=model_version.model_name,
+            alias=ModelAlias.PRODUCTION,
+            version=model_version.version,
+            expected_target=model_version,
+        )
+    with pytest.raises(MlflowAliasSynchronizationError, match="ambiguous"):
+        adapter.transition_stage(
+            model_name=model_version.model_name,
+            version=model_version.version,
+            stage=ModelStage.PRODUCTION,
+            expected_target=model_version,
+        )
+    with pytest.raises(MlflowAliasSynchronizationError, match="ambiguous"):
+        adapter.sync_release_metadata(model_version)
+    with pytest.raises(MlflowAliasSynchronizationError, match="ambiguous"):
+        adapter.restore_release_metadata(model_version)
+    with pytest.raises(MlflowAliasSynchronizationError, match="ambiguous"):
+        adapter.assert_release_governance(
+            model_name=model_version.model_name,
+            version=model_version.version,
+            expected={},
+            expected_target=model_version,
+        )
+    adapter.repository.set_alias(model_version.model_name, ModelAlias.SHADOW, model_version.version)
+    before_with_durable = _registry_snapshot(client, model_version.model_name)
+    with pytest.raises(MlflowAliasSynchronizationError, match="ambiguous"):
+        adapter._reconcile_alias_unsafe(
+            model_name=model_version.model_name,
+            alias=ModelAlias.SHADOW,
+            authority="durable",
+            expected_target_version=model_version.version,
+            expected_target=model_version,
+        )
+    assert _registry_snapshot(client, model_version.model_name) == before_with_durable
+    client.set_registered_model_alias(
+        model_version.model_name,
+        ModelAlias.SHADOW.value,
+        str(rogue.version),
+    )
+    before_remote = _registry_snapshot(client, model_version.model_name)
+    with pytest.raises(MlflowAliasSynchronizationError, match="ambiguous"):
+        adapter._reconcile_alias_unsafe(
+            model_name=model_version.model_name,
+            alias=ModelAlias.SHADOW,
+            authority="remote",
+            expected_target_version=model_version.version,
+            expected_target=model_version,
+        )
+    assert _registry_snapshot(client, model_version.model_name) == before_remote
+    client.delete_registered_model_alias(model_version.model_name, ModelAlias.SHADOW.value)
+    assert _registry_snapshot(client, model_version.model_name) == before
+
+
+@pytest.mark.parametrize(
+    "tag_key,bad_value,error_match",
+    [
+        ("dataset_snapshot_id", "drifted-snap", "immutable dataset snapshot conflict"),
+        ("artifact_uri", "file:///tmp/drifted.pkl", "immutable artifact lineage conflict"),
+        ("artifact_sha256", "sha256:" + "0" * 64, "immutable artifact digest conflict"),
+        ("feature_schema_version", "drifted-schema", "immutable feature schema conflict"),
+        ("label_version", "drifted-label", "immutable label version conflict"),
+        ("source_run_id", "drifted-run", "immutable run lineage conflict"),
+    ],
+)
+def test_single_drifted_raw_version_rejects_at_all_write_boundaries(
+    tmp_path: Path,
+    tracking_uri: str,
+    tag_key: str,
+    bad_value: str,
+    error_match: str,
+) -> None:
+    from modules.learninghub.infrastructure.mlflow_adapter import (
+        MlflowAliasSynchronizationError,
+    )
+
+    adapter = _adapter(tracking_uri)
+    model_version = _model_version(tmp_path)
+    adapter.register_model_version(model_version)
+    client = adapter._require_client()
+    raw = client.search_model_versions(f"name = '{model_version.model_name}'")[0]
+    client.set_model_version_tag(
+        model_version.model_name,
+        str(raw.version),
+        f"oday.model_version.{tag_key}",
+        bad_value,
+    )
+    client.set_registered_model_alias(
+        model_version.model_name, ModelAlias.SHADOW.value, str(raw.version)
+    )
+    adapter.repository.set_alias(model_version.model_name, ModelAlias.SHADOW, model_version.version)
+    before = _registry_snapshot(client, model_version.model_name)
+
+    with pytest.raises(ValueError, match=error_match):
+        adapter.set_alias(
+            model_name=model_version.model_name,
+            alias=ModelAlias.PRODUCTION,
+            version=model_version.version,
+            expected_target=model_version,
+        )
+    with pytest.raises(ValueError, match=error_match):
+        adapter.transition_stage(
+            model_name=model_version.model_name,
+            version=model_version.version,
+            stage=ModelStage.PRODUCTION,
+            expected_target=model_version,
+        )
+    with pytest.raises(ValueError, match=error_match):
+        adapter.sync_release_metadata(model_version)
+    if tag_key in {"artifact_uri", "artifact_sha256", "source_run_id"}:
+        with pytest.raises(ValueError, match=error_match):
+            adapter.restore_release_metadata(model_version)
+    with pytest.raises(ValueError, match=error_match):
+        adapter.assert_release_governance(
+            model_name=model_version.model_name,
+            version=model_version.version,
+            expected={},
+            expected_target=model_version,
+        )
+    for authority in ("durable", "remote"):
+        with pytest.raises(MlflowAliasSynchronizationError, match=error_match):
+            adapter._reconcile_alias_unsafe(
+                model_name=model_version.model_name,
+                alias=ModelAlias.SHADOW,
+                authority=authority,
+                expected_target_version=model_version.version,
+                expected_target=model_version,
+            )
+    assert _registry_snapshot(client, model_version.model_name) == before
+
+
+def test_governance_tag_update_preserves_shadow_alias_reconciliation(
+    tmp_path: Path,
+    tracking_uri: str,
+) -> None:
+    adapter = _adapter(tracking_uri)
+    shadow_mv = _model_version(tmp_path, stage=ModelStage.SHADOW, aliases=frozenset({ModelAlias.SHADOW}))
+    adapter.register_model_version(shadow_mv)
+    # Simulate a subsequent FULL promotion updating governance tags on the exact same artifact.
+    promoted_mv = replace(
+        shadow_mv,
+        stage=ModelStage.PRODUCTION,
+        monitoring_config={
+            **shadow_mv.monitoring_config,
+            "release_id": "rel-full-001",
+            "release_revision": 2,
+            "approval_id": "app-full-001",
+            "release_scope": "global",
+            "requested_by": "ml-owner",
+            "release_approved_by": "reviewer-a",
+            "model_card_checksum": "sha256:full-card",
+            "validation_run_id": "val-001",
+            "validation_status": "PASSED",
+        },
+    )
+    adapter.sync_release_metadata(promoted_mv)
+
+    # Durable -> remote repair still succeeds against the original shadow identity.
+    adapter._require_client().delete_registered_model_alias(
+        shadow_mv.model_name, ModelAlias.SHADOW.value
+    )
+    repaired_durable = adapter._reconcile_alias_unsafe(
+        model_name=shadow_mv.model_name,
+        alias=ModelAlias.SHADOW,
+        authority="durable",
+        expected_target_version=shadow_mv.version,
+        expected_target=shadow_mv,
+    )
+    assert repaired_durable is not None and repaired_durable.version == shadow_mv.version
+
+    # Remote -> durable repair also succeeds.
+    adapter.repository.clear_alias(shadow_mv.model_name, ModelAlias.SHADOW)
+    repaired_remote = adapter._reconcile_alias_unsafe(
+        model_name=shadow_mv.model_name,
+        alias=ModelAlias.SHADOW,
+        authority="remote",
+        expected_target_version=shadow_mv.version,
+        expected_target=shadow_mv,
+    )
+    assert repaired_remote is not None and repaired_remote.version == shadow_mv.version
