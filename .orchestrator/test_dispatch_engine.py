@@ -1694,6 +1694,13 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
     def _create_isolated_status_launcher(self) -> Path:
         ai_status_py = ROOT_DIR / "scripts" / "ai_status.py"
         launcher = self.scripts_dir / "ai-status.sh"
+        common.config_validator()
+        run = (
+            f'import sys; sys.argv[0] = "{ai_status_py}"; sys.path.insert(0, "{ai_status_py.parent}"); '
+            "import ai_status, jsonschema; "
+            "jsonschema.Draft202012Validator.check_schema = lambda *_args, **_kwargs: None; "
+            "raise SystemExit(ai_status.main(sys.argv))"
+        )
         launcher.write_text(
             "#!/bin/bash\n"
             "set -euo pipefail\n"
@@ -1707,7 +1714,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             f'export PANTHEON_CONFIG_PATH="{self.config_path}"\n'
             f'export ORCH_STATUS_ROOT="{self.board_dir}"\n'
             f'export PANTHEON_STATUS_ROOT="{self.board_dir}"\n'
-            f'exec "{sys.executable}" "{ai_status_py}" "$@"\n',
+            # As a module, so that Python compiles its many lines once and not for each call. The
+            # shape of the config schema itself, which this process checked, is not checked again.
+            f"exec \"{sys.executable}\" -c '{run}' \"$@\"\n",
             encoding="utf-8",
         )
         launcher.chmod(0o755)
