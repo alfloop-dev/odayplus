@@ -57,6 +57,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -439,11 +440,86 @@ WITH RECURSIVE hold_active(step) AS (
 SELECT pg_advisory_unlock_shared(%s) FROM (SELECT max(step) FROM hold_active) s
 """
 
+_LOCK_GATE_55P03_SQL = """DO $$
+BEGIN
+    PERFORM 1 FROM probe WHERE id = 2 FOR UPDATE;
+    PERFORM 1 FROM probe WHERE id = 1 FOR UPDATE NOWAIT;
+    UPDATE probe SET value = 1 WHERE id = 1;
+END $$;"""
+
 
 def _driver_exec(driver_execute, connection, statement, params=None, *, fetch=False):
     with connection.cursor() as cursor:
         driver_execute(cursor, statement, params)
         return cursor.fetchone() if fetch else None
+
+
+def _advisory_lock_key_parts(key):
+    return (key >> 32) & 0xFFFFFFFF, key & 0xFFFFFFFF
+
+
+@contextmanager
+def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout=5.0):
+    acquired = []
+    acquired_lock = threading.Lock()
+    deadline = time.monotonic() + timeout
+
+    def _unlock_one(key):
+        _driver_exec(driver_execute, controller, "SELECT pg_advisory_unlock(%s)", (key,))
+
+    def release(key):
+        with acquired_lock:
+            if key not in acquired:
+                return
+            acquired.remove(key)
+        _unlock_one(key)
+
+    def _release_all(keys):
+        errors = []
+        for held in reversed(keys):
+            try:
+                _unlock_one(held)
+            except BaseException as exc:
+                errors.append(exc)
+        return errors
+
+    try:
+        for index, key in enumerate(lock_keys, start=1):
+            while True:
+                row = _driver_exec(
+                    driver_execute,
+                    controller,
+                    "SELECT pg_try_advisory_lock(%s)",
+                    (key,),
+                    fetch=True,
+                )
+                if row == (True,):
+                    with acquired_lock:
+                        acquired.append(key)
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Advisory lock acquisition timed out at lock {index}/{len(lock_keys)} "
+                        f"after {timeout}s (released {len(acquired)} prior lock(s))"
+                    )
+                time.sleep(min(0.005, remaining))
+    except BaseException:
+        with acquired_lock:
+            to_release = list(acquired)
+            acquired.clear()
+        _release_all(to_release)
+        raise
+
+    try:
+        yield release
+    finally:
+        with acquired_lock:
+            to_release = list(acquired)
+            acquired.clear()
+        cleanup_errors = _release_all(to_release)
+        if cleanup_errors:
+            raise cleanup_errors[0]
 
 
 def _wait_for_backend_state(
@@ -452,12 +528,20 @@ def _wait_for_backend_state(
     pid,
     *,
     expected_state,
+    expected_wait_type=None,
     disallow_wait_type=None,
     timeout=5.0,
+    abort_event=None,
 ):
     deadline = time.monotonic() + timeout
     row = None
     while time.monotonic() < deadline:
+        if abort_event is not None and abort_event.is_set():
+            raise AssertionError(
+                f"Aborted while waiting for state={expected_state!r} "
+                f"(expected_wait_type={expected_wait_type!r}, "
+                f"disallow_wait_type={disallow_wait_type!r}); last={row!r}"
+            )
         row = _driver_exec(
             driver_execute,
             controller,
@@ -466,13 +550,71 @@ def _wait_for_backend_state(
             fetch=True,
         )
         if row is not None and row[0] == expected_state and (
+            expected_wait_type is None or row[1] == expected_wait_type
+        ) and (
             disallow_wait_type is None or row[1] != disallow_wait_type
         ):
             return row
         time.sleep(0.005)
     raise AssertionError(
         f"Backend did not reach state={expected_state!r} "
-        f"(disallow_wait_type={disallow_wait_type!r}); last={row!r}"
+        f"(expected_wait_type={expected_wait_type!r}, "
+        f"disallow_wait_type={disallow_wait_type!r}); last={row!r}"
+    )
+
+
+def _wait_for_pending_query(
+    probe,
+    *,
+    actor_pid,
+    operation,
+    query_id=None,
+    require_lock_sample=False,
+    min_execute_ms=0.0,
+    timeout=5.0,
+    abort_event=None,
+):
+    deadline = time.monotonic() + timeout
+    matched_start_ms = None
+    has_lock_sample = False
+    while time.monotonic() < deadline:
+        if abort_event is not None and abort_event.is_set():
+            raise AssertionError(
+                f"Aborted waiting for pending query (query_id={query_id!r}, "
+                f"require_lock_sample={require_lock_sample!r}, "
+                f"matched_start_ms={matched_start_ms!r}, has_lock_sample={has_lock_sample!r})"
+            )
+        with probe.lock:
+            op_queries = operation["queries"]
+            for _, p_pid, q in probe.pending.values():
+                if (
+                    p_pid != actor_pid
+                    or q is None
+                    or q["execute_start_ms"] is None
+                    or (query_id is not None and q["id"] != query_id)
+                    or not any(candidate is q for candidate in op_queries)
+                ):
+                    continue
+                matched_start_ms = q["execute_start_ms"]
+                has_lock_sample = any(
+                    s["category"] == "Lock"
+                    and q["execute_start_ms"] <= s["start_ms"] <= s["end_ms"]
+                    for s in q["_samples"]
+                )
+                break
+        if matched_start_ms is not None and (not require_lock_sample or has_lock_sample):
+            if min_execute_ms <= 0.0 or (probe.now() - matched_start_ms) >= min_execute_ms:
+                return matched_start_ms
+        time.sleep(0.005)
+    if require_lock_sample and matched_start_ms is not None and not has_lock_sample:
+        raise AssertionError(
+            f"Sampler did not capture a Lock sample within {timeout}s for query_id={query_id!r}"
+        )
+    raise AssertionError(
+        f"Pending query condition not met within {timeout}s "
+        f"(query_id={query_id!r}, require_lock_sample={require_lock_sample!r}, "
+        f"min_execute_ms={min_execute_ms!r}, matched_start_ms={matched_start_ms!r}, "
+        f"has_lock_sample={has_lock_sample!r})"
     )
 
 
@@ -482,6 +624,8 @@ def _watch_sampler_connect(
     delay_s=0.0,
     release_before_connect=None,
     ready_event=None,
+    gate_timeout=5.0,
+    stop_event=None,
 ):
     import psycopg
 
@@ -491,9 +635,36 @@ def _watch_sampler_connect(
     def watched_connect(*args, **kwargs):
         if kwargs.get("application_name") == "parser-timing-sampler":
             if release_before_connect is not None:
-                release_before_connect.wait(timeout=5.0)
+                deadline = time.monotonic() + gate_timeout
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        exc = RuntimeError("Sampler stopped before connect gate opened")
+                        connect_errors.append(exc)
+                        if ready_event is not None:
+                            ready_event.set()
+                        raise exc
+                    if release_before_connect.is_set():
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        exc = TimeoutError(
+                            f"Sampler connect gate timed out after {gate_timeout}s"
+                        )
+                        connect_errors.append(exc)
+                        if ready_event is not None:
+                            ready_event.set()
+                        raise exc
+                    release_before_connect.wait(timeout=min(0.01, remaining))
             if delay_s > 0:
-                time.sleep(delay_s)
+                if stop_event is not None:
+                    if stop_event.wait(timeout=delay_s):
+                        exc = RuntimeError("Sampler stopped before connect delay elapsed")
+                        connect_errors.append(exc)
+                        if ready_event is not None:
+                            ready_event.set()
+                        raise exc
+                else:
+                    time.sleep(delay_s)
             try:
                 return real_connect(*args, **kwargs)
             except BaseException as exc:
@@ -507,16 +678,29 @@ def _watch_sampler_connect(
     return connect_errors
 
 
-def _install_sample_gate(monkeypatch, probe, *, gated=True):
+def _install_sample_gate(monkeypatch, probe, *, gated=True, post_ready_delay_s=0.0):
     orig_sample = probe.sample
     ready = threading.Event()
     allow = threading.Event()
     done = threading.Event()
     release = threading.Event()
     ungated = threading.Event()
+    delay_state = {"applied": False}
+    delay_lock = threading.Lock()
 
     def gated_sample(connection):
         ready.set()
+        if post_ready_delay_s > 0:
+            should_delay = False
+            with probe.lock:
+                has_obs = any(q is not None for _, _, q in probe.pending.values())
+            if has_obs:
+                with delay_lock:
+                    if not delay_state["applied"]:
+                        delay_state["applied"] = True
+                        should_delay = True
+            if should_delay and probe.stop.wait(timeout=post_ready_delay_s):
+                return None
         if not gated or ungated.is_set():
             return orig_sample(connection)
         while not (allow.is_set() or probe.stop.is_set() or release.is_set() or ungated.is_set()):
@@ -535,15 +719,17 @@ def _install_sample_gate(monkeypatch, probe, *, gated=True):
     return SimpleNamespace(ready=ready, allow=allow, done=done, release=release, ungated=ungated)
 
 
-@pytest.mark.requires_live_env
-@pytest.mark.parametrize("mode", ["no_lock", "lock", "sampling_failure", "57014_before_the_root", "55P03_before_the_root"])
-def test_pg16_wait_controls(intake_blank_db, monkeypatch, mode):
-    """Two controls end a real lock wait before the 750ms root, but Cursor.execute returns after it.
-
-    A sample taken once the server is done, but before Cursor.execute returns, finds the backend idle. It is
-    unknown, and so is that SQL's wait. no_lock therefore runs several SQLs and synchronizes the first active
-    window with the real background sampler so at least one query captures known non-lock samples only.
-    """
+def _run_pg16_wait_controls(
+    intake_blank_db,
+    monkeypatch,
+    mode,
+    *,
+    post_ready_delay_s=0.0,
+    lock_acquire_timeout=5.0,
+    lock_wait_timeout=5.0,
+    lock_sample_timeout=None,
+    receipt_sink=None,
+):
     import psycopg
     from psycopg.errors import LockNotAvailable, QueryCanceled
 
@@ -552,13 +738,14 @@ def test_pg16_wait_controls(intake_blank_db, monkeypatch, mode):
     database = intake_blank_db
     monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
     real_driver_execute = psycopg.Cursor.execute
-    with database.connect() as connection:
+    with database.connect(options="-c statement_timeout=5000 -c lock_timeout=5000") as connection:
         version = int(connection.execute("SHOW server_version_num").fetchone()[0])
         assert 160000 <= version < 170000
         connection.execute("CREATE TABLE probe (id integer PRIMARY KEY, value integer)")
-        connection.execute("INSERT INTO probe VALUES (1, 0)")
+        connection.execute("INSERT INTO probe VALUES (1, 0), (2, 0)")
     early = mode.removesuffix("_before_the_root") if mode.endswith("_before_the_root") else None
     locked, budget, refused_at = early or mode == "lock", None, []
+    use_lock_gate = mode in ("lock", "55P03_before_the_root")
     execute = psycopg.Cursor.execute
 
     def returns_late(cursor, *args, **kwargs):
@@ -572,60 +759,81 @@ def test_pg16_wait_controls(intake_blank_db, monkeypatch, mode):
     probe = TimingProbe(delay_ms=2, sample_ms=2,
         sampler="fail" if mode == "sampling_failure" else "live")
     probe.phase = "call"
-    gate = _install_sample_gate(monkeypatch, probe, gated=(mode == "no_lock"))
+    gate = _install_sample_gate(
+        monkeypatch,
+        probe,
+        gated=(mode == "no_lock"),
+        post_ready_delay_s=post_ready_delay_s,
+    )
     connect_errors = (
         [] if mode == "sampling_failure"
-        else _watch_sampler_connect(monkeypatch, ready_event=gate.ready)
+        else _watch_sampler_connect(monkeypatch, ready_event=gate.ready, stop_event=probe.stop)
     )
+    abort_event = threading.Event()
+    caught = None
 
-    def cancel(pid):
-        with database.connect() as other:
-            until = time.monotonic() + 5
-            lock_row = None
-            while time.monotonic() < until:
-                lock_row = _driver_exec(
+    def release_after_lock_sample(actor_pid, active_op, observer_conn, gate_conn):
+        triggered = False
+        sample_timeout = lock_wait_timeout if lock_sample_timeout is None else lock_sample_timeout
+        try:
+            _wait_for_backend_state(
+                real_driver_execute,
+                observer_conn,
+                actor_pid,
+                expected_state="active",
+                expected_wait_type="Lock",
+                timeout=lock_wait_timeout,
+                abort_event=abort_event,
+            )
+            _wait_for_pending_query(
+                probe,
+                actor_pid=actor_pid,
+                operation=active_op,
+                require_lock_sample=True,
+                min_execute_ms=105.0,
+                timeout=sample_timeout,
+                abort_event=abort_event,
+            )
+            if use_lock_gate:
+                gate_conn.rollback()
+                triggered = True
+            else:
+                cancelled_row = _driver_exec(
                     real_driver_execute,
-                    other,
-                    "SELECT 1 FROM pg_stat_activity WHERE pid=%s AND wait_event_type='Lock'",
-                    (pid,),
+                    observer_conn,
+                    "SELECT pg_cancel_backend(%s)",
+                    (actor_pid,),
                     fetch=True,
                 )
-                if lock_row:
-                    break
-                time.sleep(.005)
-            assert lock_row, "Backend did not enter Lock wait before cancel"
-            lock_seen_at = time.monotonic()
-            lock_sampled = False
-            while time.monotonic() < until:
-                with probe.lock:
-                    lock_sampled = any(
-                        s["category"] == "Lock"
-                        for _, _, q in probe.pending.values()
-                        if q is not None
-                        for s in q["_samples"]
+                assert cancelled_row == (True,)
+                triggered = True
+        finally:
+            if use_lock_gate:
+                try:
+                    gate_conn.rollback()
+                except Exception:
+                    pass
+            elif not triggered:
+                try:
+                    _driver_exec(
+                        real_driver_execute,
+                        observer_conn,
+                        "SELECT pg_cancel_backend(%s)",
+                        (actor_pid,),
                     )
-                if lock_sampled and time.monotonic() >= lock_seen_at + .105:
-                    break
-                time.sleep(.005)
-            assert lock_sampled, "Sampler did not capture a Lock sample before cancel"
-            assert _driver_exec(
-                real_driver_execute, other, "SELECT pg_cancel_backend(%s)", (pid,), fetch=True
-            ) == (True,)
+                except Exception:
+                    pass
 
-    def hold_first_query(controller, actor_pid, lock_key, started_at):
+    def hold_first_query(controller, actor_pid, active_op, lock_key, release_lock):
         try:
-            until = time.monotonic() + 5
-            registered = False
-            while time.monotonic() < until:
-                with probe.lock:
-                    registered = any(
-                        q is not None and q["id"] == 1 and q["execute_start_ms"] is not None
-                        for _, _, q in probe.pending.values()
-                    )
-                if registered:
-                    break
-                time.sleep(.005)
-            assert registered, "First query did not register before sampling"
+            q_start_ms = _wait_for_pending_query(
+                probe,
+                actor_pid=actor_pid,
+                operation=active_op,
+                query_id=1,
+                timeout=5.0,
+                abort_event=abort_event,
+            )
             if mode == "no_lock":
                 _wait_for_backend_state(
                     real_driver_execute,
@@ -634,74 +842,129 @@ def test_pg16_wait_controls(intake_blank_db, monkeypatch, mode):
                     expected_state="active",
                     disallow_wait_type="Lock",
                     timeout=5.0,
+                    abort_event=abort_event,
                 )
                 gate.done.clear()
                 gate.allow.set()
                 assert gate.done.wait(timeout=5.0), "Background sampler did not sample active query"
             else:
-                while time.monotonic() < until:
+                until = time.monotonic() + 5.0
+                has_error = False
+                while time.monotonic() < until and not abort_event.is_set():
                     with probe.lock:
                         has_error = bool(probe.monitor["errors"])
                     if has_error:
                         break
                     time.sleep(.005)
                 assert has_error, "Sampling failure did not record a sampler error"
-            remaining = started_at + .065 - time.monotonic()
-            if remaining > 0:
-                time.sleep(remaining)
+            remaining_ms = 65.0 - (probe.now() - q_start_ms)
+            if remaining_ms > 0:
+                time.sleep(remaining_ms / 1000)
         finally:
-            _driver_exec(real_driver_execute, controller, "SELECT pg_advisory_unlock(%s)", (lock_key,))
+            release_lock(lock_key)
 
     if early:
         monkeypatch.setattr(psycopg.Cursor, "execute", returns_late)
     probe.install()
+    if receipt_sink is not None:
+        receipt_sink["probe"] = probe
     try:
         if mode != "sampling_failure":
             assert gate.ready.wait(timeout=5.0), "Background sampler did not become ready"
             assert not connect_errors, f"Background sampler connect failed: {connect_errors}"
-        with database.connect(autocommit=False) as blocker, database.connect(autocommit=False) as actor:
-            actor.execute(f"SET LOCAL statement_timeout='{'5s' if early or not locked else '180ms'}'")
-            actor.execute(f"SET LOCAL lock_timeout='{'5s' if early == '57014' else '180ms'}'")
+        conn_opts = "-c statement_timeout=5000 -c lock_timeout=5000"
+        with (
+            database.connect(autocommit=False, options=conn_opts) as blocker,
+            database.connect(autocommit=False, options=conn_opts) as actor,
+        ):
+            actor.execute("SET LOCAL statement_timeout='5s'")
+            actor.execute("SET LOCAL lock_timeout='5s'")
             if locked:
                 blocker.execute("SELECT * FROM probe WHERE id=1 FOR UPDATE")
-            with probe.observe("parser_admit"), ThreadPoolExecutor(1) as pool:
+            with probe.observe("parser_admit") as active_op, ThreadPoolExecutor(1) as pool:
                 if locked:
-                    cancelled = pool.submit(cancel, actor.info.backend_pid) if early == "57014" else None
-                    budget = NativeIntakeCommandBudget(SimpleNamespace(engine=None, _clock=lambda: datetime.now(UTC)))
-                    with pytest.raises((LockNotAvailable, QueryCanceled)) as caught:
-                        actor.execute("UPDATE probe SET value=1 WHERE id=1")
-                    assert caught.value.sqlstate in ({early} if early else {"55P03", "57014"})
-                    if cancelled:
-                        cancelled.result(timeout=10)
+                    actor_pid = actor.info.backend_pid
+                    with (
+                        database.connect(autocommit=True, options=conn_opts) as observer_conn,
+                        database.connect(
+                            autocommit=(not use_lock_gate),
+                            options=conn_opts,
+                        ) as gate_conn,
+                    ):
+                        if use_lock_gate:
+                            _driver_exec(
+                                real_driver_execute,
+                                gate_conn,
+                                "SELECT 1 FROM probe WHERE id=2 FOR UPDATE NOWAIT",
+                                fetch=True,
+                            )
+                        budget = NativeIntakeCommandBudget(
+                            SimpleNamespace(engine=None, _clock=lambda: datetime.now(UTC))
+                        )
+                        trigger = pool.submit(
+                            release_after_lock_sample,
+                            actor_pid,
+                            active_op,
+                            observer_conn,
+                            gate_conn,
+                        )
+                        try:
+                            sql = _LOCK_GATE_55P03_SQL if use_lock_gate else "UPDATE probe SET value=1 WHERE id=1"
+                            with pytest.raises((LockNotAvailable, QueryCanceled)) as caught:
+                                actor.execute(sql)
+                            expected_states = (
+                                {early} if early else {"55P03"}
+                            )
+                            assert caught.value.sqlstate in expected_states
+                        finally:
+                            abort_event.set()
+                            trigger.result(timeout=10)
                     actor.rollback()
                 else:
                     actor_pid = actor.info.backend_pid
                     lock_key = (actor_pid << 8) | 1
-                    with database.connect(autocommit=True) as controller:
-                        _driver_exec(
-                            real_driver_execute, controller, "SELECT pg_advisory_lock(%s)", (lock_key,)
-                        )
-                        holder = pool.submit(
-                            hold_first_query, controller, actor_pid, lock_key, time.monotonic()
-                        )
-                        try:
-                            assert actor.execute(_ACTIVE_GATE_SQL, (lock_key, lock_key)).fetchone() == (True,)
-                        finally:
-                            gate.release.set()
-                            gate.allow.set()
-                            holder.result(timeout=10)
+                    with database.connect(autocommit=True, options=conn_opts) as controller:
+                        with _controller_advisory_locks(
+                            real_driver_execute,
+                            controller,
+                            (lock_key,),
+                            timeout=lock_acquire_timeout,
+                        ) as release_lock:
+                            holder = pool.submit(
+                                hold_first_query,
+                                controller,
+                                actor_pid,
+                                active_op,
+                                lock_key,
+                                release_lock,
+                            )
+                            try:
+                                assert actor.execute(_ACTIVE_GATE_SQL, (lock_key, lock_key)).fetchone() == (True,)
+                            finally:
+                                abort_event.set()
+                                gate.release.set()
+                                gate.allow.set()
+                                holder.result(timeout=10)
+                    abort_event.clear()
                     gate.release.clear()
                     gate.ungated.set()
                     gate.allow.set()
                     for _ in range(3):
                         actor.execute("SELECT pg_sleep(.080)")
-            with database.connect() as verifier:
-                assert verifier.execute("SELECT value FROM probe WHERE id=1").fetchone() == (0,)
+            with database.connect(options=conn_opts) as verifier:
+                assert verifier.execute("SELECT id, value FROM probe ORDER BY id").fetchall() == [
+                    (1, 0),
+                    (2, 0),
+                ]
     finally:
+        abort_event.set()
+        probe.stop.set()
         gate.release.set()
         gate.allow.set()
         probe.close()
-    receipt = probe.receipt()
+        if receipt_sink is not None:
+            receipt_sink["receipt"] = probe.receipt()
+    receipt = receipt_sink["receipt"] if receipt_sink is not None else probe.receipt()
     assert receipt["sampler"]["stopped"]
     assert receipt["connections"] == [{"connection": 1, "server_version_num": version}]
     operation = receipt["operations"][0]
@@ -729,6 +992,18 @@ def test_pg16_wait_controls(intake_blank_db, monkeypatch, mode):
     assert observed["execute_ms"] >= (100 if locked else 60)
     assert observed["injected_ms"] >= 2
     assert observed["execute_start_ms"] >= observed["injection_end_ms"]
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("mode", ["no_lock", "lock", "sampling_failure", "57014_before_the_root", "55P03_before_the_root"])
+def test_pg16_wait_controls(intake_blank_db, monkeypatch, mode):
+    """Two controls end a real lock wait before the 750ms root, but Cursor.execute returns after it.
+
+    A sample taken once the server is done, but before Cursor.execute returns, finds the backend idle. It is
+    unknown, and so is that SQL's wait. no_lock therefore runs several SQLs and synchronizes the first active
+    window with the real background sampler so at least one query captures known non-lock samples only.
+    """
+    _run_pg16_wait_controls(intake_blank_db, monkeypatch, mode)
 
 
 @pytest.mark.requires_live_env
@@ -801,10 +1076,11 @@ def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connect
         if probe.thread:
             probe.thread.join(timeout=5)
             assert not probe.thread.is_alive()
+        conn_opts = "-c statement_timeout=10000 -c lock_timeout=10000"
         with (
-            database.connect(autocommit=False) as blocker,
-            database.connect(autocommit=False) as actor,
-            database.connect(autocommit=True) as sampler,
+            database.connect(autocommit=False, options=conn_opts) as blocker,
+            database.connect(autocommit=False, options=conn_opts) as actor,
+            database.connect(autocommit=True, options=conn_opts) as sampler,
         ):
             actor_pid = actor.info.backend_pid
             blocker.execute("SELECT * FROM probe_unobs WHERE id=1 FOR UPDATE").fetchone()
@@ -854,8 +1130,8 @@ def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connect
                 while time.monotonic() < deadline:
                     with probe.lock:
                         registered = any(
-                            q is not None and q["execute_start_ms"] is not None
-                            for _, _, q in probe.pending.values()
+                            p_pid == actor_pid and q is not None and q["execute_start_ms"] is not None
+                            for _, p_pid, q in probe.pending.values()
                         )
                     if registered:
                         break
@@ -916,11 +1192,13 @@ def test_pg16_sampler_bypasses_outer_cursor_execute_wrapper(intake_blank_db, mon
         delay_s=0.15 if mode == "delayed_ready" else 0.0,
         release_before_connect=connect_gate if mode == "no_samples" else None,
         ready_event=gate.ready,
+        stop_event=probe.stop,
     )
     observations = []
+    conn_opts = "-c statement_timeout=5000 -c lock_timeout=5000"
     with (
-        database.connect(options="-c statement_timeout=5000") as connection,
-        database.connect(autocommit=True) as controller,
+        database.connect(options=conn_opts) as connection,
+        database.connect(autocommit=True, options=conn_opts) as controller,
     ):
         actor_pid = connection.info.backend_pid
         if mode == "idle_before_return":
@@ -959,24 +1237,19 @@ def test_pg16_sampler_bypasses_outer_cursor_execute_wrapper(intake_blank_db, mon
                     assert not connect_errors, f"Background sampler connect failed: {connect_errors}"
                     lock_keys = ((actor_pid << 8) | 1, (actor_pid << 8) | 2)
                     worker_errors = []
+                    abort_event = threading.Event()
 
-                    def drive_active_samples():
+                    def drive_active_samples(active_op, release_lock):
                         try:
                             for expected_qid, key in zip((1, 2), lock_keys, strict=True):
-                                deadline = time.monotonic() + 5.0
-                                registered = False
-                                while time.monotonic() < deadline:
-                                    with probe.lock:
-                                        registered = any(
-                                            q is not None
-                                            and q["id"] == expected_qid
-                                            and q["execute_start_ms"] is not None
-                                            for _, _, q in probe.pending.values()
-                                        )
-                                    if registered:
-                                        break
-                                    time.sleep(0.005)
-                                assert registered, f"Query {expected_qid} did not register before sampling"
+                                _wait_for_pending_query(
+                                    probe,
+                                    actor_pid=actor_pid,
+                                    operation=active_op,
+                                    query_id=expected_qid,
+                                    timeout=5.0,
+                                    abort_event=abort_event,
+                                )
                                 _wait_for_backend_state(
                                     real_driver_execute,
                                     controller,
@@ -984,55 +1257,45 @@ def test_pg16_sampler_bypasses_outer_cursor_execute_wrapper(intake_blank_db, mon
                                     expected_state="active",
                                     disallow_wait_type="Lock",
                                     timeout=5.0,
+                                    abort_event=abort_event,
                                 )
                                 gate.done.clear()
                                 gate.allow.set()
                                 assert gate.done.wait(timeout=5.0), (
                                     f"Background sampler did not finish sample for query {expected_qid}"
                                 )
-                                _driver_exec(
-                                    real_driver_execute,
-                                    controller,
-                                    "SELECT pg_advisory_unlock(%s)",
-                                    (key,),
-                                )
+                                release_lock(key)
                         except BaseException as exc:
                             worker_errors.append(exc)
                         finally:
                             for key in lock_keys:
-                                _driver_exec(
-                                    real_driver_execute,
-                                    controller,
-                                    "SELECT pg_advisory_unlock(%s)",
-                                    (key,),
-                                )
+                                release_lock(key)
 
-                    for key in lock_keys:
-                        _driver_exec(
-                            real_driver_execute,
-                            controller,
-                            "SELECT pg_advisory_lock(%s)",
-                            (key,),
-                        )
-                    controller_thread = threading.Thread(
-                        target=drive_active_samples, name="parser-timing-active-controller"
-                    )
-                    controller_thread.start()
-                    try:
-                        with probe.observe("parser_admit"):
-                            assert connection.execute(_ACTIVE_GATE_SQL, (lock_keys[0], lock_keys[0])).fetchone() == (
-                                True,
+                    with _controller_advisory_locks(
+                        real_driver_execute, controller, lock_keys, timeout=5.0
+                    ) as release_lock:
+                        with probe.observe("parser_admit") as active_op:
+                            controller_thread = threading.Thread(
+                                target=drive_active_samples,
+                                args=(active_op, release_lock),
+                                name="parser-timing-active-controller",
                             )
-                            assert connection.execute(_ACTIVE_GATE_SQL, (lock_keys[1], lock_keys[1])).fetchone() == (
-                                True,
-                            )
-                    finally:
-                        gate.release.set()
-                        gate.allow.set()
-                        controller_thread.join(timeout=10)
-                    assert not controller_thread.is_alive()
-                    if worker_errors:
-                        raise worker_errors[0]
+                            controller_thread.start()
+                            try:
+                                assert connection.execute(
+                                    _ACTIVE_GATE_SQL, (lock_keys[0], lock_keys[0])
+                                ).fetchone() == (True,)
+                                assert connection.execute(
+                                    _ACTIVE_GATE_SQL, (lock_keys[1], lock_keys[1])
+                                ).fetchone() == (True,)
+                            finally:
+                                abort_event.set()
+                                gate.release.set()
+                                gate.allow.set()
+                                controller_thread.join(timeout=10)
+                            assert not controller_thread.is_alive()
+                            if worker_errors:
+                                raise worker_errors[0]
                 elif mode == "idle_before_return":
                     assert gate.ready.wait(timeout=5.0), "Background sampler did not become ready"
                     assert not connect_errors, f"Background sampler connect failed: {connect_errors}"
@@ -1047,6 +1310,7 @@ def test_pg16_sampler_bypasses_outer_cursor_execute_wrapper(intake_blank_db, mon
                     assert gate.ready.wait(timeout=5.0), "Delayed background sampler did not connect cleanly"
                     assert not connect_errors, f"Background sampler connect failed: {connect_errors}"
         finally:
+            probe.stop.set()
             connect_gate.set()
             gate.release.set()
             gate.allow.set()
@@ -1092,6 +1356,197 @@ def test_pg16_sampler_bypasses_outer_cursor_execute_wrapper(intake_blank_db, mon
             and q["wait"]["unknown_samples"] == 0
             for q in op["queries"]
         )
+
+
+@pytest.mark.requires_live_env
+def test_pg16_watch_sampler_connect_gate_timeout_refuses_connect_and_cleans_up(
+    intake_blank_db, monkeypatch
+):
+    import psycopg
+
+    database = intake_blank_db
+    monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
+    real_connect = psycopg.connect
+    real_sampler_connects = []
+
+    def spy_connect(*args, **kwargs):
+        if kwargs.get("application_name") == "parser-timing-sampler":
+            real_sampler_connects.append(time.monotonic())
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(psycopg, "connect", spy_connect)
+
+    connect_gate = threading.Event()
+    probe = TimingProbe(delay_ms=0, sample_ms=2, sampler="live")
+    probe.phase = "call"
+    gate = _install_sample_gate(monkeypatch, probe, gated=False)
+    connect_errors = _watch_sampler_connect(
+        monkeypatch,
+        release_before_connect=connect_gate,
+        ready_event=gate.ready,
+        gate_timeout=0.15,
+        stop_event=probe.stop,
+    )
+    observations = []
+    conn_opts = "-c statement_timeout=5000 -c lock_timeout=5000"
+    start = time.monotonic()
+    with (
+        database.connect(options=conn_opts) as connection,
+        database.connect(autocommit=True, options=conn_opts) as verifier,
+    ):
+        probe.install()
+        try:
+            wrapped_execute = psycopg.Cursor.execute
+
+            def observe(cursor, statement, *args, **kwargs):
+                t0 = time.monotonic()
+                try:
+                    return wrapped_execute(cursor, statement, *args, **kwargs)
+                finally:
+                    observations.append((str(statement), (time.monotonic() - t0) * 1000))
+
+            with monkeypatch.context() as patch:
+                patch.setattr(psycopg.Cursor, "execute", observe)
+                with probe.observe("parser_admit"):
+                    assert connection.execute(
+                        "/* WITH observed AS MATERIALIZED */ SELECT pg_sleep(0.25) IS NOT NULL"
+                    ).fetchone() == (True,)
+                    assert connection.execute(
+                        "/* WITH observed AS MATERIALIZED */ SELECT 2"
+                    ).fetchone() == (2,)
+            assert gate.ready.wait(timeout=2.0)
+        finally:
+            probe.stop.set()
+            connect_gate.set()
+            gate.release.set()
+            gate.allow.set()
+            probe.close()
+        active_samplers = verifier.execute(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname=current_database() AND application_name='parser-timing-sampler'"
+        ).fetchone()[0]
+    elapsed = time.monotonic() - start
+    receipt = probe.receipt()
+    op = receipt["operations"][0]
+    assert elapsed < 3.0
+    assert real_sampler_connects == []
+    assert len(connect_errors) == 1 and isinstance(connect_errors[0], TimeoutError)
+    assert receipt["sampler"]["stopped"] is True
+    assert probe.thread is not None and not probe.thread.is_alive()
+    assert receipt["sampler"]["errors"] == [{"class": "TimeoutError", "sqlstate": None}]
+    assert receipt["sampler"]["attempts"] == 0
+    assert receipt["sampler"]["query_ms"] == 0
+    assert active_samplers == 0
+    assert len(observations) == 2 == op["sql_count"] == op["deadline_sql_count"]
+    assert not any("pg_stat_activity" in stmt for stmt, _ in observations)
+    assert [q["wait"]["status"] for q in op["queries"]] == ["unknown", "unknown"]
+    assert all(
+        q["wait"]["samples"] == 0
+        and q["wait"]["known_samples"] == 0
+        and q["wait"]["unknown_samples"] == 0
+        for q in op["queries"]
+    )
+
+
+@pytest.mark.requires_live_env
+def test_pg16_controller_advisory_locks_bounded_failure_releases_prior_locks(intake_blank_db):
+    import psycopg
+
+    database = intake_blank_db
+    real_driver_execute = psycopg.Cursor.execute
+    conn_opts = "-c statement_timeout=5000 -c lock_timeout=5000"
+    with (
+        database.connect(autocommit=True, options=conn_opts) as actor,
+        database.connect(autocommit=True, options=conn_opts) as controller,
+        database.connect(autocommit=True, options=conn_opts) as other,
+        database.connect(autocommit=True, options=conn_opts) as verifier,
+    ):
+        actor_pid = actor.info.backend_pid
+        key1, key2 = (actor_pid << 8) | 1, (actor_pid << 8) | 2
+        ctrl_pid = controller.info.backend_pid
+        parts = [_advisory_lock_key_parts(key1), _advisory_lock_key_parts(key2)]
+
+        def held_by_pid(pid):
+            return verifier.execute(
+                "SELECT count(*) FROM pg_locks "
+                "WHERE locktype='advisory' AND pid=%s AND ((classid, objid) IN ((%s, %s), (%s, %s)))",
+                (pid, parts[0][0], parts[0][1], parts[1][0], parts[1][1]),
+            ).fetchone()[0]
+
+        _driver_exec(real_driver_execute, other, "SELECT pg_advisory_lock(%s)", (key1,))
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="lock 1/2"):
+                with _controller_advisory_locks(
+                    real_driver_execute, controller, (key1, key2), timeout=0.15
+                ):
+                    pytest.fail("Must not acquire lock held by another connection")
+            assert time.monotonic() - t0 < 1.5
+            assert held_by_pid(ctrl_pid) == 0
+        finally:
+            _driver_exec(real_driver_execute, other, "SELECT pg_advisory_unlock(%s)", (key1,))
+
+        _driver_exec(real_driver_execute, other, "SELECT pg_advisory_lock(%s)", (key2,))
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="lock 2/2.*released 1 prior lock"):
+                with _controller_advisory_locks(
+                    real_driver_execute, controller, (key1, key2), timeout=0.15
+                ):
+                    pytest.fail("Must not acquire lock 2 held by another connection")
+            assert time.monotonic() - t0 < 1.5
+            assert held_by_pid(ctrl_pid) == 0
+        finally:
+            _driver_exec(real_driver_execute, other, "SELECT pg_advisory_unlock(%s)", (key2,))
+
+        remaining = verifier.execute(
+            "SELECT count(*) FROM pg_locks "
+            "WHERE locktype='advisory' AND ((classid, objid) IN ((%s, %s), (%s, %s)))",
+            (parts[0][0], parts[0][1], parts[1][0], parts[1][1]),
+        ).fetchone()[0]
+        assert remaining == 0
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("mode", ["lock", "55P03_before_the_root", "57014_before_the_root"])
+def test_pg16_wait_controls_with_post_ready_sampling_delay(intake_blank_db, monkeypatch, mode):
+    _run_pg16_wait_controls(intake_blank_db, monkeypatch, mode, post_ready_delay_s=0.25)
+
+
+@pytest.mark.requires_live_env
+def test_pg16_wait_controls_missing_lock_sample_exits_bounded_with_unknown(
+    intake_blank_db, monkeypatch
+):
+    sink = {}
+    t0 = time.monotonic()
+    with pytest.raises(AssertionError, match="Lock sample"):
+        _run_pg16_wait_controls(
+            intake_blank_db,
+            monkeypatch,
+            "55P03_before_the_root",
+            post_ready_delay_s=2.0,
+            lock_wait_timeout=5.0,
+            lock_sample_timeout=0.20,
+            receipt_sink=sink,
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0
+    receipt = sink["receipt"]
+    probe = sink["probe"]
+    assert receipt["sampler"]["stopped"] is True
+    assert probe.thread is None or not probe.thread.is_alive()
+    assert receipt["operations"][0]["queries"][0]["wait"]["status"] == "unknown"
+    with intake_blank_db.connect(
+        autocommit=True, options="-c statement_timeout=5000"
+    ) as verifier:
+        residual = verifier.execute(
+            "SELECT count(*) FROM pg_locks l "
+            "LEFT JOIN pg_database d ON d.oid = l.database "
+            "WHERE l.pid <> pg_backend_pid() "
+            "AND (d.datname = current_database() OR l.locktype = 'advisory') "
+            "AND l.locktype IN ('advisory', 'tuple', 'transactionid')"
+        ).fetchone()[0]
+    assert residual == 0
 
 
 class AdmissionNeverReached(AssertionError):
