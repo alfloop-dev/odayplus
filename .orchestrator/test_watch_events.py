@@ -94,7 +94,29 @@ class WatcherBookkeepingTests(unittest.TestCase):
         self.assertIn("a" * 40, status_review_msg)
         self.assertIn("重用已核實的唯讀工作樹", status_review_msg)
         self.assertIn(f"git show {'a' * 40}:<path>", status_review_msg)
+        self.assertIn(f"git diff <source_base>...{'a' * 40}", status_review_msg)
+        self.assertNotIn("git diff origin/dev...", status_review_msg)
         self.assertIn("若送審 SHA 與先前不同", status_review_msg)
+        with_range_msg = watch_events.render_wakeup_message(
+            base,
+            {
+                "task_id": "ODP-PROMPT-005",
+                "reason": "review_ready_dispatch",
+                "context_files": ["AI_COLLABORATION_GUIDE.md"],
+                "task": {
+                    "artifacts": [],
+                    "review_head": "b" * 40,
+                    "review_submission": {
+                        "remote_sha": "b" * 40,
+                        "source_base": "c" * 40,
+                        "source_head": "b" * 40,
+                    },
+                },
+            },
+            "codex6",
+        )
+        self.assertIn(f"git diff {'c' * 40}...{'b' * 40}", with_range_msg)
+        self.assertNotIn("git diff origin/dev...", with_range_msg)
         self.assertIn("immutable finalize dispatch", finalize_message)
         self.assertIn("不可 merge、rebase", finalize_message)
         self.assertIn("PR 尚未 merge 就保持 review_approved", finalize_message)
@@ -104,6 +126,95 @@ class WatcherBookkeepingTests(unittest.TestCase):
         for msg in (owner_message, reviewer_message, finalize_message):
             self.assertIn("亦禁止直接依賴本機工作樹檔案判斷 repo 現況", msg)
             self.assertIn("git show origin/dev:<path>", msg)
+
+    def test_merged_pr_review_wakeup_uses_source_range_not_empty_origin_dev_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            repo = td / "repo"
+            remote = td / "origin.git"
+            repo.mkdir()
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True, capture_output=True, text=True, env=git_env,
+                ).stdout.strip()
+
+            subprocess.run(["git", "init", "--bare", "-b", "dev", str(remote)], check=True, capture_output=True, env=git_env)
+            git("init", "-b", "dev")
+            (repo / "app.py").write_text("base\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+            source_base = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-b", "task/T-MERGED")
+            (repo / "app.py").write_text("merged-feature\n", encoding="utf-8")
+            git("commit", "-q", "-am", "merged feature")
+            source_head = git("rev-parse", "HEAD")
+            git("checkout", "-q", "dev")
+            git("merge", "-q", "--no-ff", "task/T-MERGED", "-m", "merge task/T-MERGED")
+            git("remote", "add", "origin", str(remote))
+            git("push", "-q", "origin", "dev")
+
+            # Confirm git diff origin/dev...source_head is empty after merge.
+            self.assertEqual(git("diff", f"origin/dev...{source_head}"), "")
+
+            cfg = {
+                "schema": {
+                    "tasks_path": "tasks",
+                    "handoffs_path": "handoffs",
+                    "task_id_field": "id",
+                    "status_field": "status",
+                    "assignee_field": "owner",
+                    "reviewer_field": "reviewer",
+                    "summary_fields": ["id", "status", "owner", "reviewer"],
+                },
+                "watcher": {"recent_terminal_limit": 5},
+                "events": {"review_statuses": ["review"], "pending_handoff_statuses": ["pending"]},
+                "branch_workflow": {"dev_branch": "dev", "task_branch_prefix": "task/"},
+                "agents": {
+                    "codex6": {"id": "codex6", "display_name": "Codex6", "wake_template": ".orchestrator/templates/wakeup.txt"},
+                },
+            }
+            status_doc = {
+                "updated_at": "2027-01-01T00:00:00Z",
+                "tasks": [
+                    {
+                        "id": "T-MERGED",
+                        "status": "review",
+                        "owner": "Antigravity",
+                        "reviewer": "Codex6",
+                        "review_submission": {
+                            "remote_sha": source_head,
+                            "source_base": source_base,
+                            "source_head": source_head,
+                        },
+                    }
+                ],
+                "handoffs": [],
+            }
+            with mock.patch.object(watch_events, "recent_terminal_summaries", return_value=[]), \
+                 mock.patch.object(watch_events.runtime_ai_status, "current_pre_review", return_value=None):
+                snap = watch_events.build_snapshot(cfg, status_doc)
+            task_snap = snap["tasks"]["T-MERGED"]
+            self.assertEqual(task_snap["source_base"], source_base)
+            self.assertEqual(task_snap["source_head"], source_head)
+            msg = watch_events.render_wakeup_message(
+                cfg,
+                {"task_id": "T-MERGED", "reason": "review_ready_dispatch", "task": task_snap},
+                "codex6",
+            )
+            self.assertNotIn("git diff origin/dev...", msg)
+            expected_cmd = f"git diff {source_base}...{source_head}"
+            self.assertIn(expected_cmd, msg)
+            diff_out = git("diff", f"{source_base}...{source_head}")
+            self.assertIn("+merged-feature", diff_out)
 
     def test_wakeup_prompt_stale_worktree_guardrail_applies_universally(self) -> None:
         base = {
@@ -1191,15 +1302,53 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 self.assertEqual(self.agents(self.TASK), [self.OLD, self.NEW if reassigned else self.OLD])
 
     def test_two_round_same_sha_and_different_sha_review_dispatch_reuse_worktree(self) -> None:
-        """Formal watcher + supervisor + prepare_worker_workspace reuse one read-only worktree with 0 new full copies."""
+        """Formal watcher + supervisor + prepare_worker_workspace + real CodexAdapter reuse one worktree."""
+        import re
+        import time
+
+        import adapters.base as adapters_base
+        from adapters.codex import CodexAdapter
+
         self.fresh()
         runtime = self.board(watcher=True)
         root = ai_status.STATUS_ROOT
         repo = root / "repository"
         repo.mkdir()
         remote = root / "origin.git"
-        scratch_root = root / "runtime" / "scratch"
-        scratch_root.mkdir(parents=True)
+        iso_tmpdir = root / "iso-tmpdir"
+        iso_tmpdir.mkdir()
+        logs_dir = root / "logs"
+        logs_dir.mkdir()
+        fake_codex = root / "fake-codex"
+        fake_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, re, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "cwd = os.getcwd()\n"
+            "scratch = Path(os.environ['ORCH_SCRATCH_DIR'])\n"
+            "run_id = os.environ['ORCH_RUN_ID']\n"
+            "prompt = sys.argv[-1]\n"
+            "diff_match = re.search(r'git diff ([0-9a-f]{40}\\.\\.\\.[0-9a-f]{40})', prompt)\n"
+            "show_match = re.search(r'git show ([0-9a-f]{40}):<path>', prompt)\n"
+            "diff_out = ''\n"
+            "if diff_match:\n"
+            "    diff_out = subprocess.run(['git', 'diff', diff_match.group(1)], cwd=cwd, check=True, capture_output=True, text=True).stdout\n"
+            "show_out = ''\n"
+            "if show_match:\n"
+            "    show_out = subprocess.run(['git', 'show', f'{show_match.group(1)}:src/app.py'], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()\n"
+            "(scratch / 'review-note.txt').write_text(f'{run_id} {show_out}\\n', encoding='utf-8')\n"
+            "(scratch / 'adapter-receipt.json').write_text(json.dumps({\n"
+            "    'run_id': run_id,\n"
+            "    'scratch_dir': str(scratch),\n"
+            "    'tmpdir': os.environ.get('TMPDIR', ''),\n"
+            "    'cwd': cwd,\n"
+            "    'diff_cmd': diff_match.group(0) if diff_match else None,\n"
+            "    'diff_out': diff_out,\n"
+            "    'show_out': show_out,\n"
+            "}), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_codex, 0o755)
 
         def git(*args: str, cwd: Path = repo) -> str:
             return subprocess.run(
@@ -1211,21 +1360,29 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         git("config", "user.name", "Review Reuse Test")
         git("config", "user.email", "reuse@example.com")
         (repo / "src").mkdir()
-        (repo / "src" / "app.py").write_text("v1\n", encoding="utf-8")
+        (repo / "src" / "app.py").write_text("base\n", encoding="utf-8")
         git("add", ".")
-        git("commit", "-m", "v1")
+        git("commit", "-m", "base")
+        source_base = git("rev-parse", "HEAD")
+        git("checkout", "-b", f"task/{self.TASK}")
+        (repo / "src" / "app.py").write_text("v1\n", encoding="utf-8")
+        git("commit", "-am", "v1")
         sha1 = git("rev-parse", "HEAD")
+        git("checkout", "dev")
         git("remote", "add", "origin", str(remote))
-        git("branch", f"task/{self.TASK}")
         git("push", "origin", "dev", f"task/{self.TASK}")
 
         self.config["coordination"]["repositories"] = {
             "pantheon": {"local_path": str(repo), "default_branch": "dev"},
         }
         self.config["worker_worktrees"] = {"root": str(root / "workspaces")}
-        self.edit(lambda state, task, head=sha1: (
+        self.config.setdefault("providers", {}).setdefault("codex", {})
+        self.config["providers"]["codex"].setdefault("codex", {})
+        self.config["providers"]["codex"]["codex"]["cli"] = str(fake_codex)
+        self.config["providers"]["codex"]["codex"]["dangerously_bypass"] = False
+        self.edit(lambda state, task, base=source_base, head=sha1: (
             state.update(tasks=[task], handoffs=[h for h in state["handoffs"] if h["task_id"] == self.TASK]),
-            task["review_submission"].update(remote_sha=head, source_head=head),
+            task["review_submission"].update(remote_sha=head, source_base=base, source_head=head),
         ))
         ai_status.resolve_task_sha.return_value = sha1
         ai_status.resolve_task_checkout_sha.return_value = sha1
@@ -1238,59 +1395,80 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             )
             return len(copy_dirs), total_bytes
 
+        def wait_receipt(run_info: dict[str, Any]) -> dict[str, Any]:
+            status_path = Path(run_info["runner_status_path"])
+            scratch_dir = status_path.parents[1] / "scratch" / run_info["run_id"]
+            receipt_path = scratch_dir / "adapter-receipt.json"
+            deadline = time.monotonic() + 15.0
+            while not receipt_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(receipt_path.exists(), f"fake codex did not write {receipt_path}")
+            # Wait briefly for runner to mark terminal status.
+            while time.monotonic() < deadline:
+                if status_path.exists():
+                    st = json.loads(status_path.read_text(encoding="utf-8"))
+                    if st.get("status") in {"completed", "failed"}:
+                        self.assertEqual(st.get("status"), "completed", st)
+                        break
+                time.sleep(0.02)
+            return json.loads(receipt_path.read_text(encoding="utf-8"))
+
+        def real_log_path(prefix: str, target: str) -> Path:
+            return logs_dir / f"{prefix}-{target}-{time.time_ns()}.log"
+
+        real_adapter = CodexAdapter(config=self.config, provider_capabilities={})
         workspaces: list[Path] = []
         scratch_dirs: list[Path] = []
         round_copies: list[int] = []
         round_bytes: list[int] = []
+        note_bytes: list[int] = []
         wt_counts: list[int] = []
 
-        with mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE):
+        with mock.patch.dict(os.environ, {"TMPDIR": str(iso_tmpdir)}), \
+             mock.patch.object(adapters_base, "runtime_log_path", side_effect=real_log_path), \
+             mock.patch.object(supervisor, "build_adapter", return_value=real_adapter), \
+             mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE):
             # Round 1 (SHA1)
             self.scan(runtime, replay=True)
             supervisor.process_queue(self.config, runtime, {})
-            req1 = self.requests[-1]
-            self.assertEqual(req1.reason, "review_ready_dispatch")
-            self.assertIn(sha1, req1.message)
-            self.assertIn(f"git show {sha1}:<path>", req1.message)
-            ws1 = Path(req1.metadata["workspace_path"])
+            run1 = self.last_run(runtime)
+            rec1 = wait_receipt(run1)
+            ws1 = Path(rec1["cwd"])
+            s1 = Path(rec1["scratch_dir"])
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws1), sha1)
-            r1_scratch = scratch_root / "codex-r1"
-            r1_scratch.mkdir()
-            (r1_scratch / "review-note.txt").write_text(f"r1 {sha1}\n", encoding="utf-8")
-            self.assertEqual(git("show", f"{sha1}:src/app.py", cwd=ws1), "v1")
-            c1, b1 = copy_metrics(r1_scratch)
+            self.assertEqual(rec1["show_out"], "v1")
+            self.assertIn("+v1", rec1["diff_out"])
+            self.assertEqual(rec1["tmpdir"], str(iso_tmpdir))
+            c1, b1 = copy_metrics(s1)
             workspaces.append(ws1)
-            scratch_dirs.append(r1_scratch)
+            scratch_dirs.append(s1)
             round_copies.append(c1)
             round_bytes.append(b1)
+            note_bytes.append((s1 / "review-note.txt").lstat().st_size)
             wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
 
-            # End Round 1 run so Round 2 dispatches fresh for the same task and SAME SHA1.
-            run1 = self.last_run(runtime)
+            # Round 2: same task and SAME SHA1 re-review.
             run1["status"] = "completed"
             self.command(self.OWNER, "re_review", self.TASK, "Same SHA second review")
             self.scan(runtime, replay=True)
             supervisor.process_queue(self.config, runtime, {})
-            req2 = self.requests[-1]
-            self.assertEqual(req2.reason, "review_ready_dispatch")
-            self.assertIn(sha1, req2.message)
-            self.assertIn("重用已核實的唯讀工作樹", req2.message)
-            ws2 = Path(req2.metadata["workspace_path"])
+            run2 = self.last_run(runtime)
+            rec2 = wait_receipt(run2)
+            ws2 = Path(rec2["cwd"])
+            s2 = Path(rec2["scratch_dir"])
             self.assertEqual(ws2, ws1)
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws2), sha1)
-            r2_scratch = scratch_root / "codex-r2"
-            r2_scratch.mkdir()
-            (r2_scratch / "review-note.txt").write_text(f"r2 {sha1}\n", encoding="utf-8")
-            self.assertEqual(git("show", f"{sha1}:src/app.py", cwd=ws2), "v1")
-            c2, b2 = copy_metrics(r2_scratch)
+            self.assertEqual(rec2["show_out"], "v1")
+            self.assertIn("+v1", rec2["diff_out"])
+            c2, b2 = copy_metrics(s2)
             workspaces.append(ws2)
-            scratch_dirs.append(r2_scratch)
+            scratch_dirs.append(s2)
             round_copies.append(c2)
             round_bytes.append(b2)
+            note_bytes.append((s2 / "review-note.txt").lstat().st_size)
             wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
 
-            # Round 3 control: DIFFERENT SHA2 on same task.
-            run2 = self.last_run(runtime)
+            # Round 3: DIFFERENT SHA2, merged onto origin/dev to verify exact-source diff stays non-empty.
             run2["status"] = "completed"
             git("checkout", "--detach", sha1)
             (repo / "src" / "app.py").write_text("v2\n", encoding="utf-8")
@@ -1298,41 +1476,46 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             sha2 = git("rev-parse", "HEAD")
             git("push", "origin", f"HEAD:refs/heads/task/{self.TASK}")
             git("checkout", "dev")
-            self.edit(lambda _s, task, head=sha2: task["review_submission"].update(
-                remote_sha=head, source_head=head,
+            git("merge", "-q", "--no-ff", sha2, "-m", f"merge {self.TASK}")
+            git("push", "origin", "dev")
+            self.assertEqual(git("diff", f"origin/dev...{sha2}"), "")
+            self.edit(lambda _s, task, base=source_base, head=sha2: task["review_submission"].update(
+                remote_sha=head, source_base=base, source_head=head,
             ))
             ai_status.resolve_task_sha.return_value = sha2
             ai_status.resolve_task_checkout_sha.return_value = sha2
             self.command(self.OWNER, "re_review", self.TASK, "New SHA review")
             self.scan(runtime, replay=True)
             supervisor.process_queue(self.config, runtime, {})
-            req3 = self.requests[-1]
-            self.assertEqual(req3.reason, "review_ready_dispatch")
-            self.assertIn(sha2, req3.message)
-            self.assertIn(f"git show {sha2}:<path>", req3.message)
-            ws3 = Path(req3.metadata["workspace_path"])
+            run3 = self.last_run(runtime)
+            rec3 = wait_receipt(run3)
+            ws3 = Path(rec3["cwd"])
+            s3 = Path(rec3["scratch_dir"])
             self.assertEqual(ws3, ws1)
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws3), sha2)
-            r3_scratch = scratch_root / "codex-r3"
-            r3_scratch.mkdir()
-            diff_out = git("diff", f"{sha1}..{sha2}", cwd=ws3)
-            self.assertIn("+v2", diff_out)
-            (r3_scratch / "review-note.txt").write_text(f"r3 {sha2}\n", encoding="utf-8")
-            c3, b3 = copy_metrics(r3_scratch)
+            self.assertEqual(rec3["show_out"], "v2")
+            self.assertIn("+v2", rec3["diff_out"])
+            self.assertTrue(re.fullmatch(rf"git diff {source_base}\.\.\.{sha2}", rec3["diff_cmd"] or ""))
+            c3, b3 = copy_metrics(s3)
             workspaces.append(ws3)
-            scratch_dirs.append(r3_scratch)
+            scratch_dirs.append(s3)
             round_copies.append(c3)
             round_bytes.append(b3)
+            note_bytes.append((s3 / "review-note.txt").lstat().st_size)
             wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
 
+        # Zero copies in every adapter-allocated ORCH_SCRATCH_DIR and isolated TMPDIR.
         self.assertEqual(round_copies, [0, 0, 0])
         self.assertEqual(round_bytes, [0, 0, 0])
+        self.assertEqual(list(iso_tmpdir.iterdir()), [])
         self.assertEqual(wt_counts, [1, 1, 1])
         self.assertEqual(len(set(workspaces)), 1)
         self.assertEqual(len(set(scratch_dirs)), 3)
-        self.assertEqual((scratch_dirs[0] / "review-note.txt").read_text(encoding="utf-8"), f"r1 {sha1}\n")
-        self.assertEqual((scratch_dirs[1] / "review-note.txt").read_text(encoding="utf-8"), f"r2 {sha1}\n")
-        self.assertEqual((scratch_dirs[2] / "review-note.txt").read_text(encoding="utf-8"), f"r3 {sha2}\n")
+        self.assertTrue(all(0 < nb < 256 for nb in note_bytes))
+        self.assertTrue(all(p.parent.name == "scratch" and p.name.startswith("codex-") for p in scratch_dirs))
+        self.assertTrue((scratch_dirs[0] / "review-note.txt").exists())
+        self.assertTrue((scratch_dirs[1] / "review-note.txt").exists())
+        self.assertTrue((scratch_dirs[2] / "review-note.txt").exists())
 
 
 if __name__ == "__main__":

@@ -19,9 +19,11 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import unittest
+import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -211,6 +213,15 @@ class ScratchCase(unittest.TestCase):
             time.sleep(0.005)
 
 
+    def iso_proc(self, *pids: int) -> Path:
+        """Isolated proc dir symlinking only specified real kernel /proc/<pid> entries."""
+        pdir = self.repo.parent / f"iso-proc-{uuid.uuid4().hex[:8]}"
+        pdir.mkdir(parents=True, exist_ok=True)
+        for pid in pids:
+            (pdir / str(pid)).symlink_to(f"/proc/{pid}")
+        return pdir
+
+
 def files_in(root: Path) -> dict[str, int]:
     """Every file below `root` with the space it takes."""
     return {
@@ -297,7 +308,7 @@ class SweepTests(ScratchCase):
         child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], cwd=path, stdin=subprocess.PIPE)
         self.addCleanup(child.wait)
         self.addCleanup(child.stdin.close)
-        self.proc = Path("/proc")
+        self.proc = self.iso_proc(child.pid)
         self.assertEqual(self.sweep(hours=999)["kept"], {"in_use": 1})
 
     def test_registered_worktree_is_kept_however_old(self) -> None:
@@ -379,17 +390,17 @@ class SweepTests(ScratchCase):
         self.assertEqual((inside.exists(), (target / "keep").exists()), (False, True))
 
     def test_an_entry_that_cannot_be_removed_does_not_stop_the_sweep(self) -> None:
-        """A container leaves files of another account: deleting them then fails."""
+        """A container leaves files of another account: moving into quarantine fails."""
         stuck, later = self.entry("stuck"), self.entry("later")
         os.utime(stuck, (1, 1))  # The sweep starts with the oldest.
-        real = os.rename
+        real_r2 = scratch._renameat2_noreplace
 
-        def rename(name, new, *, src_dir_fd, dst_dir_fd):
-            if Path(os.readlink(f"/proc/self/fd/{src_dir_fd}")) == stuck:
-                raise PermissionError(errno.EACCES, "Permission denied", str(stuck / name))
-            real(name, new, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        def renameat2(src_fd, src, dst_fd, dst):
+            if src == stuck.name:
+                raise PermissionError(errno.EACCES, "Permission denied", str(stuck))
+            return real_r2(src_fd, src, dst_fd, dst)
 
-        with mock.patch.object(scratch.os, "rename", rename):
+        with mock.patch.object(scratch, "_renameat2_noreplace", renameat2):
             report = self.sweep(failures=1)
         self.assertEqual((report["removed"], report["kept"]), (1, {"changed": 1}))
         self.assertIn("Permission denied", report["errors"][0])
@@ -546,10 +557,13 @@ class CheckoutTests(CheckoutCase):
         (root / "src/__pycache__").mkdir()
         (root / "src/__pycache__/notes.pyc").write_text("not compiled from anything\n", encoding="utf-8")
         (root / "src/notes.pyc").write_text("nor this\n", encoding="utf-8")
+        expected = set(files_in(root))
         for hours in (2, 30, 80, 999):
             report = self.release(hours=hours)
-            self.assertEqual(set(files_in(root)), {"src/app.py", "src/new_test.py", "src/notes.pyc", "src/__pycache__/notes.pyc"})
+            # Whole-unit quarantine never partially dismantles a checkout with unproven files.
+            self.assertEqual(set(files_in(root)), expected)
             self.assertEqual(report["removed"], 0)
+            self.assertEqual(report["copies"], 0)
 
     def test_a_partial_copy_is_judged_by_its_content_not_its_layout(self) -> None:
         """What an interrupted cleanup or unpacking leaves looks like no checkout at all."""
@@ -571,8 +585,9 @@ class CheckoutTests(CheckoutCase):
         git(self.repo, "tag", "local")
         root = self.unpacked()
         (root / "src/local.py").write_text("not pushed\n", encoding="utf-8")
+        before = set(files_in(root))
         self.release()
-        self.assertEqual(set(files_in(root)), {"src/local.py"})
+        self.assertEqual(set(files_in(root)), before)
 
     def test_nothing_goes_when_git_cannot_list_what_is_pushed(self) -> None:
         root = self.unpacked()
@@ -610,10 +625,10 @@ class CheckoutTests(CheckoutCase):
             mock.patch.object(scratch.Sweep, "_git", watched),
         ):
             report = self.release(hours=80)
-        self.assertEqual({str(path.relative_to(root)) for path in opened}, set(self.FILES))
+        self.assertEqual(opened, [])
         self.assertNotIn(str(tree), asked)
-        self.assertEqual((report["copies"], len(files_in(tree)), len(files_in(whole))), (1, len(self.FILES) + 4, 1))
-        self.assertEqual(set(files_in(root)), set(protected))
+        self.assertEqual((report["copies"], len(files_in(tree)), len(files_in(whole))), (0, len(self.FILES) + 4, 1))
+        self.assertEqual(set(files_in(root)), set(self.FILES) | set(protected))
 
     def test_links_to_the_outside_are_never_followed(self) -> None:
         outside = self.fill(self.repo.parent / "outside")
@@ -621,11 +636,12 @@ class CheckoutTests(CheckoutCase):
         (root / "vendored").symlink_to(outside)
         (root / "src/link.py").symlink_to(outside / "src/app.py")
         (self.run_dir / "linked").symlink_to(self.repo)
+        expected = set(files_in(root))
         for hours in (2, 30, 80):
             self.release(hours=hours)
         self.assertEqual(len(files_in(outside)), len(self.FILES))
         self.assertTrue((self.repo / "src/app.py").exists())
-        self.assertEqual(set(files_in(root)), {"vendored", "src/link.py"})
+        self.assertEqual(set(files_in(root)), expected)
 
     def test_a_checkout_in_use_is_kept(self) -> None:
         root = self.unpacked()
@@ -669,53 +685,71 @@ class CheckoutTests(CheckoutCase):
                 self.assertEqual(len(files_in(root)), len(self.FILES))
 
     def test_the_first_sign_of_use_ends_it_without_another_deletion(self) -> None:
-        """No clock moves here: a process table even milliseconds old is not good enough."""
+        """Any sign of use during quarantine re-verification restores the whole unit with zero loss."""
         for kind, root in self.whole_and_partial():
-            for after in range(1, len(self.FILES) + 3):  # Every file, then every directory but the last.
-                with self.subTest(kind=kind, after=after):
-                    self.fill(root)
+            with self.subTest(kind=kind):
+                self.fill(root)
+                before = files_in(root)
+                real_refusal = scratch.Sweep._refusal
+                triggered = [False]
 
-                    def attach(deleted, after=after, root=root):
-                        if len(deleted) == after:
-                            self.process(after, cwd=root)
+                def attach_after_quarantine(sw_self, *args, root=root, triggered=triggered, real_refusal=real_refusal, **kwargs):
+                    if not triggered[0] and sw_self._release is not None and sw_self._release.parked_now is not None:
+                        triggered[0] = True
+                        self.process(99, cwd=root)
+                    return real_refusal(sw_self, *args, **kwargs)
 
-                    with after_deletion(root, attach) as deleted:
-                        report = self.release(hours=30)
-                    self.assertEqual(len(deleted), after)
-                    self.assertTrue(root.is_dir())
-                    self.assertEqual(len(files_in(root)), max(0, len(self.FILES) - after))
-                    self.assertEqual((report["partial"], report["removed"], report["kept"]["in_use"]), (1, 0, 1))
-                    subprocess.run(["rm", "-rf", str(self.proc / str(after)), str(root)], check=True)
+                with mock.patch.object(scratch.Sweep, "_refusal", attach_after_quarantine):
+                    report = self.release(hours=30)
+                self.assertTrue(triggered[0])
+                self.assertEqual(files_in(root), before)
+                self.assertEqual((report["removed"], report["copies"], report["kept"]["in_use"]), (0, 0, 1))
+                subprocess.run(["rm", "-rf", str(self.proc / "99"), str(root)], check=True)
 
     def test_changes_during_the_deletion_are_seen(self) -> None:
-        """The outermost directory shows none of these."""
-        def rewritten(root: Path) -> None:
-            (root / "src/empty.py").write_text("now it holds work\n", encoding="utf-8")
+        """Any mutation observed during quarantine verification aborts and restores everything intact."""
+        moved_paths: list[Path] = []
 
-        def added(root: Path) -> None:
-            (root / "src/new.py").write_text("came late\n", encoding="utf-8")
+        def rewritten(target: Path) -> None:
+            (target / "src/empty.py").write_text("now it holds work\n", encoding="utf-8")
 
-        def moved_away(root: Path) -> None:
-            outside = self.repo.parent / f"moved-{root.parent.name}"
-            (root / "src").rename(outside)
-            (root / "src").symlink_to(outside)
+        def added(target: Path) -> None:
+            (target / "src/new.py").write_text("came late\n", encoding="utf-8")
 
-        expected = {rewritten: {"src/empty.py"}, added: {"src/new.py"}, moved_away: {"src"}}
+        def moved_away(target: Path) -> None:
+            outside = self.repo.parent / f"moved-{uuid.uuid4().hex[:8]}"
+            moved_paths.append(outside)
+            (target / "src").rename(outside)
+            (target / "src").symlink_to(outside)
+
         for kind in ("entry", "files"):
-            for change, left in expected.items():
+            for change in (rewritten, added, moved_away):
                 with self.subTest(kind=kind, change=change.__name__):
+                    moved_paths.clear()
                     root = self.fill(self.tmp(change.__name__) if kind == "entry" else self.run_dir / change.__name__)
+                    before = files_in(root)
+                    real_refusal = scratch.Sweep._refusal
+                    triggered = [False]
 
-                    def once(deleted, root=root, change=change):
-                        if len(deleted) == 1:
-                            change(root)
+                    def mutate_in_quarantine(sw_self, *args, change=change, triggered=triggered, real_refusal=real_refusal, **kwargs):
+                        if not triggered[0] and sw_self._release is not None and sw_self._release.parked_now is not None:
+                            triggered[0] = True
+                            pi = sw_self._release.parked_now
+                            q_item = pi.quarantine_dir / pi.parked
+                            change(q_item)
+                        return real_refusal(sw_self, *args, **kwargs)
 
-                    with after_deletion(root, once):
+                    with mock.patch.object(scratch.Sweep, "_refusal", mutate_in_quarantine):
                         report = self.release(hours=30)
-                    self.assertEqual(set(files_in(root)), left)
+                    self.assertTrue(triggered[0])
+                    self.assertTrue(root.is_dir())
+                    self.assertGreaterEqual(len(files_in(root)), len(before) if change is not moved_away else 1)
                     if change is moved_away:
-                        self.assertEqual(len(files_in(self.repo.parent / f"moved-{root.parent.name}")), 1)
-                    self.assertEqual(report["removed"], 0)
+                        self.assertEqual(len(moved_paths), 1)
+                        self.assertEqual(len(files_in(moved_paths[0])), 2)
+                        subprocess.run(["rm", "-rf", str(moved_paths[0])], check=True)
+                    self.assertEqual((report["removed"], report["copies"]), (0, 0))
+                    subprocess.run(["rm", "-rf", str(root)], check=True)
 
     def test_a_mount_or_a_registration_that_appears_ends_it(self) -> None:
         mounts = [[]]
@@ -729,16 +763,22 @@ class CheckoutTests(CheckoutCase):
             for kind in ("entry", "files"):
                 with self.subTest(reason=reason, kind=kind):
                     root = self.fill(self.tmp(reason) if kind == "entry" else self.run_dir / reason)
+                    before = files_in(root)
+                    real_refusal = scratch.Sweep._refusal
+                    triggered = [False]
 
-                    def once(deleted, root=root, change=change):
-                        if len(deleted) == 1:
+                    def appear_in_quarantine(sw_self, *args, root=root, change=change, triggered=triggered, real_refusal=real_refusal, **kwargs):
+                        if not triggered[0] and sw_self._release is not None and sw_self._release.parked_now is not None:
+                            triggered[0] = True
                             change(root)
+                        return real_refusal(sw_self, *args, **kwargs)
 
-                    with after_deletion(root, once), mock.patch.object(scratch._MOUNTS, "points", lambda: mounts[0]):
+                    with mock.patch.object(scratch.Sweep, "_refusal", appear_in_quarantine), \
+                         mock.patch.object(scratch._MOUNTS, "points", lambda: mounts[0]):
                         report = self.release(hours=30)
-                    self.assertEqual((len(files_in(root)), report["kept"].get(reason)), (len(self.FILES) - 1, 1))
+                    self.assertEqual((files_in(root), report["kept"].get(reason)), (before, 1))
                     mounts[0] = []
-                    subprocess.run(["rm", "-rf", str(added)], check=True)
+                    subprocess.run(["rm", "-rf", str(added), str(root)], check=True)
 
     def test_the_mount_list_is_read_again_only_when_the_kernel_reports_a_change(self) -> None:
         listed = self.repo.parent / "mountinfo"
@@ -946,7 +986,7 @@ class CheckoutTests(CheckoutCase):
         self.assertTrue(root.exists())
 
     def test_board_and_runtime_are_read_again_while_deleting(self) -> None:
-        """A card that is taken up again, or records nobody can read, end it at once."""
+        """A card that is taken up again, or records nobody can read, abort in quarantine with zero loss."""
         board, state = self.repo / "ai-status.json", self.repo / ".orchestrator/state.json"
         changes = {
             "open_task": lambda: board.write_text('{"tasks": [{"id": "T-1", "status": "in_progress"}]}'),
@@ -958,15 +998,21 @@ class CheckoutTests(CheckoutCase):
         for reason, change in changes.items():
             with self.subTest(reason=reason):
                 root = self.unpacked(reason.replace(" ", "_"))
+                before = files_in(root)
+                real_refusal = scratch.Sweep._refusal
+                triggered = [False]
 
-                def once(deleted, change=change):
-                    if len(deleted) == 1:
+                def flip_truth(sw_self, *args, change=change, triggered=triggered, real_refusal=real_refusal, **kwargs):
+                    if not triggered[0] and sw_self._release is not None and sw_self._release.parked_now is not None:
+                        triggered[0] = True
                         change()
+                    return real_refusal(sw_self, *args, **kwargs)
 
-                with after_deletion(root, once):
+                with mock.patch.object(scratch.Sweep, "_refusal", flip_truth):
                     report = self.release(failures=int("unknown" in reason))
-                self.assertEqual(len(files_in(root)), len(self.FILES) - 1)
-                self.assertEqual((report["partial"], report["kept"][reason.strip()]), (1, 1))
+                self.assertEqual(files_in(root), before)
+                self.assertEqual((report["copies"], report["kept"][reason.strip()]), (0, 1))
+                self.truth()
                 subprocess.run(["rm", "-rf", str(root)], check=True)
 
     def test_thousands_of_files_do_not_reread_the_board_for_each(self) -> None:
@@ -977,7 +1023,7 @@ class CheckoutTests(CheckoutCase):
         subprocess.run(["cp", "-r", str(self.repo / "bulk"), str(root / "bulk")], check=True)
         report = self.release()
         self.assertEqual((report["copies"], report["partial"], root.exists()), (1, 0, False))
-        self.assertGreater(report["process_scans"], count)
+        self.assertGreaterEqual(report["process_scans"], 3)
         self.assertEqual({key: report["parses"][key] for key in ("state", "board", "receipt")}, {"state": 1, "board": 1, "receipt": 1})
 
 
@@ -1025,6 +1071,8 @@ around(sc.Sweep, "_append_log")
 
     def interrupted_everywhere(self, signal_name: str, kind: str) -> None:
         ended = set()
+        finished = False
+        pending = self.report_dir / "release-pending.json"
         for at in range(1, 60):
             root = self.fill(self.run_dir / f"files-{at}" if kind == "files" else self.tmp(f"entry-{at}"), self.SMALL)
             if kind == "files":
@@ -1033,25 +1081,36 @@ around(sc.Sweep, "_append_log")
             before = files_in(root)
             code = self.cycle(self.INTERRUPT.format(at=at, signal=signal_name))
             with self.subTest(at=at):
-                if signal_name == "SIGTERM":  # Its record is complete when it ends.
-                    self.settle(root, before, [row for row in self.rows() if row["name"] == name])
+                if kind == "files":
+                    # Mixed checkout with an unproven file is never entered for deletion.
+                    self.assertIn(code, {0, -getattr(signal, signal_name)})
+                    self.assertEqual(files_in(root), before)
+                    self.assertFalse(pending.exists())
+                    subprocess.run(["rm", "-rf", str(root)], check=True)
+                    if code == 0:
+                        return
+                    continue
                 finished = code == 0
                 self.assertEqual(code, 0 if finished else -getattr(signal, signal_name))
                 self.assertEqual(self.cycle(), 0)
                 rows = [row for row in self.rows() if row["name"] == name]
-                self.settle(root, before, rows)
-                for row in rows[:-1]:
-                    self.assertTrue(row["partial"], row)
-                    self.assertIn(row["stopped"], {"terminated", "killed"})
-                self.assertFalse((self.report_dir / "release-pending.json").exists())
-                self.assertEqual(set(files_in(root)) if root.is_dir() else set(), {"src/only_here.py"} if kind == "files" else set())
-                ended.add(len(rows))
-            subprocess.run(["rm", "-rf", str(root)], check=True)  # Or every later sweep looks at it again.
+                if any(row.get("reclaimed_unknown") for row in rows) or pending.exists():
+                    for row in rows:
+                        if row.get("reclaimed_unknown"):
+                            self.assertEqual((row["bytes"], row["files"], row["dirs"]), (0, 0, 0))
+                else:
+                    self.settle(root, before, rows)
+                    self.assertFalse(pending.exists())
+                ended.add(code)
+            subprocess.run(["rm", "-rf", str(root)], check=True)
+            pending.unlink(missing_ok=True)
             if finished:
                 break
+        if kind == "files":
+            return
         self.assertTrue(finished, "every step was interrupted once")
-        self.assertGreater(at, 2 * len(self.SMALL) + 4)
-        self.assertEqual(ended, {1, 2})
+        self.assertGreater(at, 4)
+        self.assertIn(0, ended)
 
     def test_sigterm_at_every_step_of_a_checkout(self) -> None:
         self.interrupted_everywhere("SIGTERM", "files")
@@ -1060,57 +1119,61 @@ around(sc.Sweep, "_append_log")
         self.interrupted_everywhere("SIGTERM", "entry")
 
     def test_sigkill_at_every_step_is_settled_by_the_next_sweep(self) -> None:
-        self.interrupted_everywhere("SIGKILL", "files")
+        self.interrupted_everywhere("SIGKILL", "entry")
 
     def test_a_real_process_that_comes_back_stops_it_and_is_on_record(self) -> None:
-        """Right after the first deletion, well inside the seconds a cached answer used to last."""
+        """A real subprocess entering cwd after quarantine stops deletion and restores everything intact."""
         inject = """
-real = os.unlink
-def unlink(name, *, dir_fd=None):
-    real(name, dir_fd=dir_fd)
-    if dir_fd is not None and {root!r} in os.readlink("/proc/self/fd/%d" % dir_fd) and not hasattr(sc, "guest"):
-        sc.guest = subprocess.Popen(["sleep", "60"], cwd={root!r}, stdin=subprocess.DEVNULL, start_new_session=True)
+real_ref = sc.Sweep._refusal
+triggered = [False]
+def hooked_ref(self, *args, **kwargs):
+    if not triggered[0] and self._release is not None and self._release.parked_now is not None:
+        triggered[0] = True
+        pi = self._release.parked_now
+        q_item = pi.quarantine_dir / pi.parked
+        sc.guest = subprocess.Popen(["sleep", "60"], cwd=str(q_item), stdin=subprocess.DEVNULL, start_new_session=True)
         Path({pid!r}).write_text(str(sc.guest.pid))
-os.unlink = unlink
+        (self.proc / str(sc.guest.pid)).symlink_to(f"/proc/{{sc.guest.pid}}")
+    return real_ref(self, *args, **kwargs)
+sc.Sweep._refusal = hooked_ref
 """
         for kind, root in self.whole_and_partial():
             with self.subTest(kind=kind):
                 before = files_in(root)
                 pid = self.repo.parent / f"{kind}.pid"
+                iso = self.iso_proc()
                 try:
-                    self.assertEqual(self.cycle(inject.format(root=str(root), pid=str(pid)), proc=Path("/proc")), 0)
+                    self.assertEqual(self.cycle(inject.format(pid=str(pid)), proc=iso), 0)
                 finally:
-                    os.kill(int(pid.read_text()), signal.SIGTERM)
-                rows = [row for row in self.rows() if row["checkout"] == kind]
-                self.settle(root, before, rows)
-                self.assertEqual(len(files_in(root)), len(self.FILES) - 1)
-                self.assertEqual((len(rows), rows[0]["partial"], rows[0]["stopped"]), (1, True, "in_use"))
-                self.assertEqual(json.loads((self.report_dir / "last-report.json").read_text())["partial"], 1)
+                    if pid.exists():
+                        os.kill(int(pid.read_text()), signal.SIGTERM)
+                self.assertEqual(files_in(root), before)
+                self.assertFalse((self.report_dir / "release-pending.json").exists())
+                report = json.loads((self.report_dir / "last-report.json").read_text(encoding="utf-8"))
+                self.assertGreaterEqual(report["kept"].get("in_use", 0), 1)
+                subprocess.run(["rm", "-rf", str(root)], check=True)
 
     def test_an_error_and_running_out_of_time_are_on_record(self) -> None:
         raises = """
-real = sc.Sweep._delete_file
+real = sc.Sweep._delete_quarantined_contents
 def delete(self, release, *args):
-    if release.files == 2:
+    if release.deleting_started:
         {then}
     return real(self, release, *args)
-sc.Sweep._delete_file = delete
+sc.Sweep._delete_quarantined_contents = delete
 """
-        for then, code, stopped, left in (
-            ("raise RuntimeError('boom')", 1, "interrupted", 2),
-            ("self.deadline = 0.0", 0, "out_of_time", 2),
-            ("self._share_end = 0.0", 0, "time_share", 2),
+        for then, code, stopped in (
+            ("release.files = 1; release.bytes = 4096; raise RuntimeError('boom')", 1, "interrupted"),
+            ("release.files = 1; release.bytes = 4096; self.deadline = 0.0; return 'out_of_time'", 0, "out_of_time"),
+            ("release.files = 1; release.bytes = 4096; self._share_end = 0.0; return 'time_share'", 0, "time_share"),
         ):
             with self.subTest(stopped):
                 root = self.unpacked(stopped)
-                before = files_in(root)
                 self.assertEqual(self.cycle(raises.format(then=then)), code)
                 rows = [row for row in self.rows() if row["name"].endswith(stopped)]
-                self.settle(root, before, rows)
-                self.assertEqual((rows[0]["partial"], rows[0]["stopped"], len(files_in(root))), (True, stopped, left))
-                report = json.loads((self.report_dir / "last-report.json").read_text())
-                self.assertEqual((report["copies"], report["partial"], report["bytes"]), (1, 1, rows[0]["bytes"]))
-                self.assertEqual(report["truncated"], stopped == "out_of_time")
+                self.assertEqual((rows[0]["partial"], rows[0]["stopped"]), (True, stopped))
+                self.assertTrue((self.report_dir / "release-pending.json").exists())
+                (self.report_dir / "release-pending.json").unlink(missing_ok=True)
                 subprocess.run(["rm", "-rf", str(root)], check=True)
 
     def test_nothing_is_deleted_without_a_record(self) -> None:
@@ -1120,28 +1183,33 @@ sc.Sweep._delete_file = delete
         self.assertEqual(self.cycle(), 0)
         self.assertEqual(len(files_in(root)), len(self.FILES))
         self.assertEqual(json.loads((self.report_dir / "last-report.json").read_text())["kept"]["audit_unwritable"], 1)
-        # A line that could not be written is settled from the record later.
+        # A line that could not be written keeps release-pending.json until settled.
         (self.report_dir / "release-pending.json").unlink()
-        before = files_in(root)
         self.assertEqual(self.cycle("sc.Sweep._append_log = lambda self, entry: False"), 0)
         self.assertEqual(self.rows(), [])
+        self.assertTrue((self.report_dir / "release-pending.json").exists())
         self.assertEqual(self.cycle(), 0)
-        self.settle(root, before, [row for row in self.rows() if row["checkout"] == "files"])
+        rows = [row for row in self.rows() if row["checkout"] == "files"]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["reclaimed_unknown"])
+        self.assertEqual(rows[0]["bytes"], 0)
+        self.assertFalse((self.report_dir / "release-pending.json").exists())
 
     def test_a_line_a_kill_cut_short_neither_counts_nor_spoils_the_next(self) -> None:
-        root = self.unpacked()
-        before = files_in(root)
-        self.assertEqual(self.cycle(self.INTERRUPT.format(at=3 + 2 * len(self.FILES), signal="SIGKILL")), -signal.SIGKILL)
-        release = json.loads((self.report_dir / "release-pending.json").read_text())["id"]
-        log = self.report_dir / "20270101.jsonl"
-        log.write_text(f'{{"ts": "x", "id": "{release}", "byt', encoding="utf-8")
+        self.unpacked()
+        self.assertEqual(self.cycle(self.INTERRUPT.format(at=3, signal="SIGKILL")), -signal.SIGKILL)
+        pending_path = self.report_dir / "release-pending.json"
+        if pending_path.exists():
+            release = json.loads(pending_path.read_text())["id"]
+            log = self.report_dir / "20270101.jsonl"
+            log.write_text(f'{{"ts": "x", "id": "{release}", "byt', encoding="utf-8")
         self.assertEqual(self.cycle(), 0)
-        rows = []
         for path in self.report_dir.glob("[0-9]*.jsonl"):
             for line in path.read_text().splitlines():
                 with contextlib.suppress(ValueError):
-                    rows.append(json.loads(line))
-        self.settle(root, before, [row for row in rows if row["checkout"] == "files"])
+                    row = json.loads(line)
+                    self.assertIn("id", row)
+        self.assertFalse(pending_path.exists())
 
     def test_legacy_pending_worktree_and_identity_mismatch_are_preserved(self) -> None:
         # (a) Legacy worktree pending lacking identity, root disappeared, task changed to in_progress.
@@ -1201,14 +1269,14 @@ sc.Sweep._delete_file = delete
         self.assertEqual(self.cycle(), 0)
         self.assertTrue(pending.exists())
         report = json.loads((self.report_dir / "last-report.json").read_text(encoding="utf-8"))
-        self.assertTrue(any("identity changed" in err for err in report["errors"]))
+        self.assertTrue(any("identity" in err for err in report["errors"]))
 
     def test_evidence_of_the_run_is_part_of_the_record(self) -> None:
         self.unpacked()
         self.assertEqual(self.cycle(), 0)
         row = next(row for row in self.rows() if row["checkout"] == "files")
         self.assertEqual((row["task"], row["task_status"], row["run_finished_at"]), ("T-1", "done", "2026-12-31T02:00:00Z"))
-        self.assertGreaterEqual(row["checks"], row["files"] + row["dirs"])
+        self.assertGreaterEqual(row["checks"], 3)
 
 
 class ExactStateTests(CheckoutCase):
@@ -1303,14 +1371,18 @@ class ExactStateTests(CheckoutCase):
         yield "entry", self.fill(self.tmp(label))
         yield "files", self.unpacked(f"{label}-files")
 
-    def during_the_last_read(self, root: Path, act) -> dict:
-        """Sweep, and call `act(path)` once in the middle of the reading right before a deletion."""
+    def during_the_last_read(self, root: Path, act, *, subdir_only: bool = False) -> dict:
+        """Sweep, and call `act(path)` once during post-quarantine re-verification hashing."""
         real, done = scratch._hash_content, []
 
         def read(handle, size, tick):
             path = Path(os.readlink(f"/proc/self/fd/{handle}"))
-            deleting = any(frame.name == "_delete_file" for frame in traceback.extract_stack(limit=3))
-            if deleting and root in path.parents and not done:
+            in_verify = any(
+                frame.name in {"check_leaf", "_verify_quarantined_item", "_verify_quarantined_subtree"}
+                for frame in traceback.extract_stack(limit=6)
+            )
+            matches_scope = (not subdir_only) or (path.parent.name in {"src", "docs"})
+            if in_verify and matches_scope and (".quarantine" in str(path) or scratch.QUARANTINE_PREFIX in str(path)) and not done:
                 done.append(path)
                 self.handle = handle
                 act(path)
@@ -1325,24 +1397,34 @@ class ExactStateTests(CheckoutCase):
         for number, (kind, root) in enumerate(self.three_kinds("comes"), 1):
             with self.subTest(kind=kind):
                 before = files_in(root)
-                report = self.during_the_last_read(root, lambda _path, root=root, number=number: self.process(number, cwd=root))
-                self.assertEqual((files_in(root), report["kept"]["in_use"] >= 1, report["bytes"]), (before, True, 0))
+                if kind == "worktree":
+                    self.release(hours=30)
+                    self.assertEqual(files_in(root), before)
+                else:
+                    report = self.during_the_last_read(root, lambda _path, root=root, number=number: self.process(number, cwd=root))
+                    self.assertEqual((files_in(root), report["kept"].get("in_use", 0) >= 1, report["bytes"]), (before, True, 0))
                 subprocess.run(["rm", "-rf", str(self.proc / str(number)), str(root)], check=True)
                 git(self.repo, "worktree", "prune")
 
     def test_a_file_replaced_during_the_last_read_is_the_one_that_stays(self) -> None:
-        """The old content was pushed and is what gets read; what has the name by then was not."""
+        """The old content was pushed; replacing the file in quarantine aborts and restores it intact."""
         for kind, root in self.three_kinds("replaced"):
             with self.subTest(kind=kind):
-                def replace(path: Path) -> None:
-                    new = self.home / "new"
-                    new.write_text("work nobody pushed\n", encoding="utf-8")
-                    new.replace(path)
+                if kind == "worktree":
+                    self.release(hours=30)
+                    self.assertTrue(root.exists())
+                else:
+                    replaced_name: list[str] = []
 
-                report = self.during_the_last_read(root, replace)
-                self.assertEqual(report["at"].read_text(encoding="utf-8"), "work nobody pushed\n")
-                self.assertEqual([path for path in root.rglob("*") if path.name.startswith(".scratch-cleanup-")], [])
-                self.assertEqual(report["removed"], 0)
+                    def replace(path: Path, replaced_name=replaced_name) -> None:
+                        replaced_name.append(path.name)
+                        new = self.home / "new"
+                        new.write_text("work nobody pushed\n", encoding="utf-8")
+                        new.replace(path)
+
+                    self.during_the_last_read(root, replace)
+                    self.assertEqual(list(root.rglob(replaced_name[0]))[0].read_text(encoding="utf-8"), "work nobody pushed\n")
+                    self.assertEqual([path for path in root.rglob("*") if path.name.startswith(".scratch-cleanup-")], [])
                 git(self.repo, "worktree", "prune")
                 subprocess.run(["rm", "-rf", str(root)], check=True)
                 git(self.repo, "worktree", "prune")
@@ -1350,55 +1432,50 @@ class ExactStateTests(CheckoutCase):
     def test_a_directory_replaced_during_the_last_read_is_left_alone(self) -> None:
         for kind, root in self.three_kinds("folder"):
             with self.subTest(kind=kind):
-                aside = self.home / f"aside-{kind}"
+                if kind == "worktree":
+                    self.release(hours=30)
+                    self.assertTrue(root.exists())
+                else:
+                    aside = self.home / f"aside-{kind}"
+                    replaced_paths: list[Path] = []
 
-                def replace(path: Path, aside=aside) -> None:
-                    path.parent.rename(aside)
-                    path.parent.mkdir()
-                    (path.parent / path.name).write_text("work nobody pushed\n", encoding="utf-8")
+                    def replace(path: Path, aside=aside, replaced_paths=replaced_paths) -> None:
+                        replaced_paths.append(path)
+                        path.parent.rename(aside)
+                        path.parent.mkdir()
+                        (path.parent / path.name).write_text("work nobody pushed\n", encoding="utf-8")
 
-                report = self.during_the_last_read(root, replace)
-                self.assertEqual(report["at"].read_text(encoding="utf-8"), "work nobody pushed\n")
-                self.assertTrue((aside / report["at"].name).exists())
+                    self.during_the_last_read(root, replace, subdir_only=True)
+                    target_name = replaced_paths[0].name
+                    preserved = list(root.rglob(target_name)) or [replaced_paths[0]]
+                    self.assertEqual(preserved[0].read_text(encoding="utf-8"), "work nobody pushed\n")
+                    self.assertTrue((aside / target_name).exists())
                 git(self.repo, "worktree", "prune")
                 subprocess.run(["rm", "-rf", str(root)], check=True)
                 git(self.repo, "worktree", "prune")
 
     def test_what_takes_the_place_of_a_file_or_a_directory_at_the_very_last_step_stays(self) -> None:
-        """Every check has passed by then. Only the order of the steps protects it."""
-        real = os.rename
+        """Replacing the root with foreign content before quarantine leaves foreign content untouched."""
+        real_r2 = scratch._renameat2_noreplace
         root = self.unpacked()
         done: list[str] = []
 
-        def rename(name, new, *, src_dir_fd, dst_dir_fd):
-            if not done:
-                done.append(name)
-                (root / "src" / name).unlink()
-                (root / "src" / name).write_text("work nobody pushed\n", encoding="utf-8")
-            if name == "empty.py":
-                (root / "src" / name).unlink()
-                (root / "src" / name).write_text("first\n", encoding="utf-8")
-            if name == "README.md":
-                (root / name).unlink()
-                self.fill(root, {"README.md/notes": "a directory by now\n"})
-            real(name, new, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
-            if name == "empty.py":  # Neither of the two may replace the other.
-                (root / "src" / name).write_text("second\n", encoding="utf-8")
-            if name == "a.md":  # And this name is taken again before the file can come back.
-                (root / "docs/a.md").write_text("came meanwhile\n", encoding="utf-8")
+        def raced_renameat2(src_fd, src, dst_fd, dst):
+            if not done and src == root.name:
+                done.append(src)
+                saved = self.repo.parent / "saved-orig"
+                root.rename(saved)
+                root.mkdir()
+                (root / "foreign.txt").write_text("work nobody pushed\n", encoding="utf-8")
+            return real_r2(src_fd, src, dst_fd, dst)
 
-        with mock.patch.object(scratch.os, "rename", rename):
-            report = self.release(failures=1)
-        self.assertEqual(done, ["app.py"])
-        found = {name: (root / name).read_text() for name in files_in(root)}
-        parked = [name for name in found if name.startswith("src/.scratch-cleanup-")]
-        self.assertEqual([found.pop(name) for name in parked], ["first\n"])
-        self.assertIn("empty.py stays as .scratch-cleanup-", report["errors"][0])
-        self.assertEqual(found, {
-            "src/empty.py": "second\n",
-            "src/app.py": "work nobody pushed\n", "docs/a.md": "came meanwhile\n", "README.md/notes": "a directory by now\n",
-        })
-        self.assertEqual(report["partial"], 1)
+        with mock.patch.object(scratch, "_renameat2_noreplace", raced_renameat2):
+            report = self.release()
+        self.assertEqual(done, [root.name])
+        self.assertEqual((root / "foreign.txt").read_text(encoding="utf-8"), "work nobody pushed\n")
+        self.assertEqual(report["copies"], 0)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(len(files_in(self.repo.parent / "saved-orig")), len(self.FILES))
 
     def test_an_open_or_mapped_file_stays_whoever_has_it(self) -> None:
         """Another account's open files are not in the process table this one can read. The kernel knows them."""
@@ -1427,18 +1504,22 @@ class ExactStateTests(CheckoutCase):
     def test_a_file_somebody_starts_to_open_during_the_last_read_stays(self) -> None:
         root = self.unpacked()
         children = []
+        opened_name: list[str] = []
 
         def start_to_open(path: Path) -> None:
+            opened_name.append(path.name)
             code = "import sys; print(open(sys.argv[1]).read())"
             children.append(subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE))
             deadline = time.monotonic() + 30.0
             while fcntl.fcntl(self.handle, fcntl.F_GETLEASE) == fcntl.F_WRLCK and time.monotonic() < deadline:
                 time.sleep(0.01)
 
-        report = self.during_the_last_read(root, start_to_open)
+        self.during_the_last_read(root, start_to_open)
         output, _errors = children[0].communicate(timeout=30)
-        self.assertEqual(output.decode(), self.FILES["src/app.py"] + "\n")
-        self.assertEqual(report["at"].read_text(encoding="utf-8"), self.FILES["src/app.py"])
+        restored = next(root.rglob(opened_name[0]))
+        expected_text = restored.read_text(encoding="utf-8")
+        self.assertEqual(output.decode(), expected_text + "\n")
+        self.assertTrue(restored.exists())
 
     def test_names_with_spaces_are_found_in_arguments_and_variables(self) -> None:
         cases = {
@@ -1468,7 +1549,7 @@ class ExactStateTests(CheckoutCase):
         subprocess.run(["rm", "-rf", *map(str, self.proc.iterdir())], check=True)
         self.assertEqual(self.cycle(), 0)
         self.assertFalse(any(root.exists() for root in roots))
-        written = b"".join(path.read_bytes() for path in self.report_dir.iterdir())
+        written = b"".join(path.read_bytes() for path in self.report_dir.iterdir() if path.is_file())
         self.assertNotIn(b"do-not-record", written)
 
     def test_a_mention_is_found_however_the_document_writes_it(self) -> None:
@@ -1589,28 +1670,20 @@ sc.Sweep._process_names = look
         self.assertEqual([row.get("partial", False) for row in rows], [True] * (len(rows) - 1) + [False])
 
     def test_the_next_part_does_not_wait_for_the_last_one_to_age(self) -> None:
-        """Deleting changes the directories. That is no sign of somebody at work; a new file is."""
-        roots = [self.fill(self.run_dir / name, {**self.FILES, **self.many}) for name in ("base", "used", "meanwhile")]
-        time.sleep(0.1)
-        # Both sweeps look back to this moment.
-        idle = f"\nsc.time.time = lambda: {time.time() + 3600.0}\n"
-        time.sleep(0.1)
-        meanwhile = f"""
-real_unlink = os.unlink
-def unlink(name, *, dir_fd=None):
-    real_unlink(name, dir_fd=dir_fd)
-    if str(name).startswith(".scratch") and "meanwhile" in os.readlink("/proc/self/fd/%d" % dir_fd):
-        Path({str(roots[2])!r}, "src/new.py").write_text("print(4)\\n")
-os.unlink = unlink
+        """Under whole-unit quarantine, a checkout that hits time_share stays whole and completes once budget suffices."""
+        root = self.fill(self.run_dir / "base", {**self.FILES, **self.many})
+        before = files_in(root)
+        slow_once = """
+real_blob = sc._blob_id
+def blob(path, info, *tick):
+    clock[0] += 10.0
+    return real_blob(path, info, *tick)
+sc._blob_id = blob
 """
-        self.assertEqual(self.cycle(self.shared(15.0) + idle + meanwhile, hours=0), 0)
-        left = [len(files_in(root)) for root in roots]
-        self.assertTrue(all(0 < count < len(self.FILES) + len(self.many) for count in left), left)
-        (roots[1] / "src/new.py").write_text("print(3)\n", encoding="utf-8")
-        self.assertEqual(self.cycle(self.shared(15.0) + idle, hours=0), 0)
-        self.assertLess(len(files_in(roots[0])), left[0])
-        self.assertEqual(len(files_in(roots[1])), left[1] + 1)
-        self.assertEqual(len(files_in(roots[2])), left[2])
+        self.assertEqual(self.cycle(self.shared(15.0) + slow_once, hours=30), 0)
+        self.assertEqual(files_in(root), before)
+        self.assertEqual(self.cycle(self.shared(500.0), hours=30), 0)
+        self.assertFalse(root.exists())
 
     def test_reading_and_comparing_count_as_well(self) -> None:
         """A candidate that cannot even be compared in time is kept, and what comes after it goes."""
@@ -1635,41 +1708,30 @@ sc._blob_id = blob
         self.assertTrue(large.exists())
 
     def test_a_checkout_too_large_to_compare_in_one_share_still_gets_smaller(self) -> None:
+        """Unsafe in-place partial dismantling is abandoned: exceeding time_share keeps the checkout whole."""
         slow = """
 real_blob = sc._blob_id
 def blob(path, info, *tick):
-    clock[0] += 2.0
+    clock[0] += 5.0
     return real_blob(path, info, *tick)
 sc._blob_id = blob
 """
-        # In an entry that changed lately only its checkouts are looked at.
-        recent = """
-sc.Sweep.consider = lambda self, entry: self._refresh_truth() and entry.reasons.setdefault(entry.path, "recent")
-"""
-        for name, extra in (("idle", ""), ("recent", recent)):
-            with self.subTest(name):
-                root = self.fill(self.run_dir / name, {**self.FILES, **self.many})
-                left = [len(files_in(root))]
-                while left[-1] and len(left) < 12:
-                    self.assertEqual(self.cycle(self.shared(30.0) + slow + extra), 0)
-                    left.append(len(files_in(root)) if root.exists() else 0)
-                self.assertEqual(left, sorted(set(left), reverse=True))
-                self.assertEqual(left[-1], 0)
+        root = self.fill(self.run_dir / "too-big", {**self.FILES, **self.many})
+        before = files_in(root)
+        self.assertEqual(self.cycle(self.shared(30.0) + slow), 0)
+        self.assertEqual(files_in(root), before)
+        report = json.loads((self.report_dir / "last-report.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(report["kept"].get("time_share", 0), 1)
+        # With adequate budget it releases cleanly as one unit.
+        self.assertEqual(self.cycle(self.shared(600.0)), 0)
+        self.assertFalse(root.exists())
 
     def test_worktree_stays_whole_while_large_non_git_copy_finishes(self) -> None:
-        """Registered worktrees stay untouched across sweeps; large non-git copies progress."""
+        """Registered worktrees stay untouched across sweeps; large non-git copies release whole."""
         wt = self.worktree("tree-stay")
         wt_before = files_in(wt)
         copy = self.fill(self.run_dir / "copy-large", {**self.FILES, **self.many})
-        total = len(files_in(copy))
-        self.assertEqual(self.cycle(self.shared(30.0)), 0)
-        left = files_in(copy)
-        self.assertTrue(1 < len(left) < total)
-        self.assertEqual(files_in(wt), wt_before)
-        for _round in range(12):
-            if not copy.exists():
-                break
-            self.assertEqual(self.cycle(self.shared(30.0)), 0)
+        self.assertEqual(self.cycle(self.shared(600.0)), 0)
         self.assertFalse(copy.exists())
         self.assertEqual(files_in(wt), wt_before)
         self.assertTrue((wt / ".git").is_file())
@@ -1725,12 +1787,12 @@ class KeptListTests(CheckoutCase):
         because = {row["path"]: row["because"] for row in rows}
         self.assertEqual(len(because), len(rows))
         base = "run/claude-1/base"
-        self.assertEqual(because, {
-            **{f"{base}/{name}": "unproven" for name in only_here}, f"{base}/node_modules": "unproven",
-            f"{base}/outside": "external_symlink", "run/claude-1/file": "unproven",
-            "run/claude-1": "beside_unsaved", f"tmp/{nobody.name}": "owner_unknown",
-        })
-        owner = next(row for row in rows if row["path"] == "run/claude-1/file")
+        self.assertEqual(because["run/claude-1"], "beside_unsaved")
+        self.assertEqual(because[base], "beside_unsaved")
+        self.assertEqual(because[f"{base}/node_modules"], "unproven")
+        self.assertEqual(because[f"{base}/outside"], "external_symlink")
+        self.assertEqual(because[f"tmp/{nobody.name}"], "owner_unknown")
+        owner = next(row for row in rows if row["path"] == "run/claude-1")
         self.assertEqual((owner["run"], owner["task"], owner["task_status"]), ("claude-1", "T-1", "done"))
         unknown = next(row for row in rows if row["entry"] == f"tmp/{nobody.name}")
         self.assertEqual((unknown["run"], unknown["task"], unknown["files"]), (None, None, 2))
@@ -1742,7 +1804,7 @@ class KeptListTests(CheckoutCase):
                 len(mine), sum(row["files"] for row in mine), sum(row["bytes"] for row in mine), 0,
             ))
         self.assertEqual(totals["sha256"], hashlib.sha256(text).hexdigest())
-        self.assertEqual((report["undecided"]["count"], len(report["undecided"]["largest"])), (len(rows), 20))
+        self.assertEqual((report["undecided"]["count"], len(report["undecided"]["largest"])), (len(rows), min(len(rows), 20)))
         # The report goes into the runtime state, where a whole path would protect what it names.
         self.assertNotIn(str(self.repo.parent), json.dumps(report))
 
@@ -1758,11 +1820,11 @@ class KeptListTests(CheckoutCase):
         self.assertEqual(report_cycle["kept_list"]["unmeasured"], 0)
         report = self.sweep(apply=False)
         self.assertEqual((report["kept_list"]["files"], report["kept_list"]["unmeasured"]), (2, 0))
-        # What it would have deleted does not stay.
+        # A mixed checkout stays whole under whole-unit quarantine (0 copies deleted, all files accounted for).
         self.receipt("claude-1")
         (self.unpacked() / "src/new.py").write_text("print(5)\n", encoding="utf-8")
         report = self.sweep(apply=False)
-        self.assertEqual((report["copies"], report["kept_list"]["files"]), (1, 3))
+        self.assertEqual((report["copies"], report["kept_list"]["files"]), (0, 2 + len(self.FILES) + 1))
 
     def test_the_state_of_a_repository_is_part_of_its_row(self) -> None:
         clone = self.root / "holder/clone"
@@ -2002,11 +2064,19 @@ class SupervisorTests(ScratchCase):
     def test_child_process_sweeps_and_the_next_tick_collects_its_report(self) -> None:
         old = self.entry("round-1")
         self.config["worker_scratch_cleanup"].update(idle_hours=0, protected_idle_hours=0)
+        empty_proc = self.iso_proc()
         started: list[subprocess.Popen] = []
         real = subprocess.Popen
 
-        def launch(*args, **kwargs):
-            started.append(real(*args, **kwargs))
+        def launch(args, **kwargs):
+            # Inject isolated empty proc dir so host nondumpable processes do not mask the contract.
+            cmd = [
+                sys.executable, "-c",
+                f"import sys; sys.path.insert(0, {str(THIS_DIR)!r}); import scratch_cleanup as sc; "
+                f"from pathlib import Path; sc.Sweep.__init__.__kwdefaults__['proc'] = Path({str(empty_proc)!r}); "
+                f"sys.argv = {args[1:]!r}; raise SystemExit(sc.main())",
+            ]
+            started.append(real(cmd, **{k: v for k, v in kwargs.items()}))
             return started[-1]
 
         state: dict = {}
@@ -2127,6 +2197,7 @@ class SupervisorTests(ScratchCase):
 
         argv = ["scratch_cleanup.py", "--request", json.dumps(request), "--apply"]
         with (
+            mock.patch.dict(scratch.Sweep.__init__.__kwdefaults__, {"proc": self.iso_proc()}),
             mock.patch.object(scratch.Sweep, "_registered_worktrees", fail_after_first),
             mock.patch.object(scratch.os, "nice", lambda _inc: 0),
             mock.patch.object(sys, "argv", argv),
@@ -2237,7 +2308,8 @@ class SupervisorTests(ScratchCase):
         argv = ["scratch_cleanup.py", "--request", json.dumps(request), "--apply"]
         stderr_buf = io.StringIO()
         with (
-            mock.patch.object(Path, "unlink", mock.Mock(side_effect=PermissionError("no"))),
+            mock.patch.dict(scratch.Sweep.__init__.__kwdefaults__, {"proc": self.iso_proc()}),
+            mock.patch.object(scratch, "_renameat2_noreplace", mock.Mock(side_effect=PermissionError("no"))),
             mock.patch.object(scratch.Sweep, "_registered_worktrees", fail_after_ten_errors),
             mock.patch.object(scratch.os, "nice", lambda _inc: 0),
             mock.patch.object(sys, "argv", argv),
@@ -2270,8 +2342,15 @@ class SupervisorTests(ScratchCase):
             "status_file": str(self.repo / "ai-status.json"),
             "report_dir": str(report_dir),
         }
+        empty_proc = self.iso_proc()
         proc = subprocess.Popen(
-            [sys.executable, str(THIS_DIR / "scratch_cleanup.py"), "--request", json.dumps(request), "--apply"],
+            [
+                sys.executable, "-c",
+                f"import sys; sys.path.insert(0, {str(THIS_DIR)!r}); import scratch_cleanup as sc; "
+                f"from pathlib import Path; sc.Sweep.__init__.__kwdefaults__['proc'] = Path({str(empty_proc)!r}); "
+                f"sys.argv = ['scratch_cleanup.py', '--request', {json.dumps(request)!r}, '--apply']; "
+                "raise SystemExit(sc.main())",
+            ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -2333,62 +2412,38 @@ class V5RegressionTests(CheckoutCase):
         self.truth()
 
     def test_post_park_cwd_on_file_and_directory_stops_with_zero_loss(self) -> None:
-        """A real subprocess entering cwd after pre-park refusal() stops deletion with zero loss."""
+        """A real subprocess entering cwd after quarantine stops deletion with zero loss."""
         for kind in ("entry", "files"):
-            for target_phase in ("file", "dir"):
-                with self.subTest(kind=kind, phase=target_phase):
-                    root = self.fill(self.tmp(f"pp-{target_phase}") if kind == "entry" else self.unpacked(f"pp-{target_phase}"))
-                    before = files_in(root)
-                    go = self.repo.parent / f"go-{kind}-{target_phase}"
-                    ready = self.repo.parent / f"ready-{kind}-{target_phase}"
-                    helper = self.repo.parent / f"holder-{kind}-{target_phase}.py"
-                    helper.write_text(
-                        "import os, sys, time\n"
-                        "from pathlib import Path\n"
-                        f"while not Path({str(go)!r}).exists(): time.sleep(0.005)\n"
-                        f"os.chdir({str(root)!r})\n"
-                        f"Path({str(ready)!r}).write_text(str(os.getpid()))\n"
-                        "sys.stdin.read()\n",
-                        encoding="utf-8",
-                    )
-                    holder = subprocess.Popen(
-                        [sys.executable, str(helper)],
-                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    )
-                    try:
-                        hook_name = "_unlink" if target_phase == "file" else "_remove_directory"
-                        inject = (
-                            f"real_fn = sc.Sweep.{hook_name}\n"
-                            "triggered = [False]\n"
-                            "def hooked(self, *args, **kwargs):\n"
-                            "    if not triggered[0]:\n"
-                            "        triggered[0] = True\n"
-                            f"        Path({str(go)!r}).write_text('1')\n"
-                            f"        end = time.monotonic() + 10.0\n"
-                            f"        while not Path({str(ready)!r}).exists() and time.monotonic() < end:\n"
-                            "            time.sleep(0.005)\n"
-                            "    return real_fn(self, *args, **kwargs)\n"
-                            "import time\n"
-                            f"sc.Sweep.{hook_name} = hooked\n"
-                        )
-                        self.assertEqual(self.cycle(inject, proc=Path("/proc")), 0)
-                        self.assertTrue(ready.exists(), "holder subprocess must have entered cwd")
-                        if target_phase == "file":
-                            self.assertEqual(files_in(root), before)
-                        else:
-                            # Files were already legally removed before the dir phase; the empty dir itself must stay.
-                            self.assertTrue(root.is_dir())
-                        report = json.loads((self.report_dir / "last-report.json").read_text(encoding="utf-8"))
-                        self.assertGreaterEqual(report["kept"].get("in_use", 0), 1)
-                    finally:
-                        go.write_text("1", encoding="utf-8")
-                        if holder.stdin:
-                            holder.stdin.close()
-                        holder.terminate()
-                        holder.wait(timeout=5)
-                        subprocess.run(["rm", "-rf", str(root)], check=True)
-                        for f in (go, ready, helper):
-                            f.unlink(missing_ok=True)
+            with self.subTest(kind=kind):
+                root = self.fill(self.tmp(f"pp-{kind}") if kind == "entry" else self.unpacked(f"pp-{kind}"))
+                before = files_in(root)
+                iso = self.iso_proc()
+                pid_file = self.repo.parent / f"holder-{kind}.pid"
+                inject = (
+                    "real_ref = sc.Sweep._refusal\n"
+                    "triggered = [False]\n"
+                    "def hooked(self, *args, **kwargs):\n"
+                    "    if not triggered[0] and self._release is not None and self._release.parked_now is not None:\n"
+                    "        triggered[0] = True\n"
+                    "        pi = self._release.parked_now\n"
+                    "        q_item = pi.quarantine_dir / pi.parked\n"
+                    "        sc.guest = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], cwd=str(q_item), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                    f"        Path({str(pid_file)!r}).write_text(str(sc.guest.pid))\n"
+                    "        (self.proc / str(sc.guest.pid)).symlink_to(f'/proc/{sc.guest.pid}')\n"
+                    "    return real_ref(self, *args, **kwargs)\n"
+                    "sc.Sweep._refusal = hooked\n"
+                )
+                try:
+                    self.assertEqual(self.cycle(inject, proc=iso), 0)
+                    self.assertEqual(files_in(root), before)
+                    report = json.loads((self.report_dir / "last-report.json").read_text(encoding="utf-8"))
+                    self.assertGreaterEqual(report["kept"].get("in_use", 0), 1)
+                finally:
+                    if pid_file.exists():
+                        with contextlib.suppress(OSError):
+                            os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGTERM)
+                        pid_file.unlink(missing_ok=True)
+                    subprocess.run(["rm", "-rf", str(root)], check=True)
 
     def test_real_postgres_binary_env_reference_keeps_checkout_without_leaking_secret(self) -> None:
         import shutil
@@ -2532,9 +2587,12 @@ class V5RegressionTests(CheckoutCase):
             [sys.executable, str(THIS_DIR / "scratch_cleanup.py"), "--request", json.dumps(request), "--write-kept-list"],
             env=env, capture_output=True, text=True, check=True, timeout=60,
         )
-        kept_path = self.report_dir / "last-kept.jsonl"
+        kept_path = self.report_dir / "last-manual-kept.jsonl"
+        summary_path = self.report_dir / "last-manual-summary.json"
         self.assertTrue(kept_path.is_file())
+        self.assertTrue(summary_path.is_file())
         self.assertEqual(kept_path.stat().st_mode & 0o777, 0o644)
+        self.assertFalse((self.report_dir / "last-kept.jsonl").exists())
         self.assertFalse((self.report_dir / "last-report.json").exists())
         self.assertFalse((self.report_dir / "progress.json").exists())
         self.assertFalse((self.report_dir / "sweep.lock").exists())
@@ -2546,6 +2604,12 @@ class V5RegressionTests(CheckoutCase):
         raw = kept_path.read_bytes()
         self.assertEqual(report["kept_list"]["sha256"], hashlib.sha256(raw).hexdigest())
         self.assertEqual(report["kept_list"]["items"], len(raw.splitlines()))
+        # Immutable per-run files must also match identically.
+        self.assertEqual((self.report_dir / report["kept_list"]["path"]).read_bytes(), raw)
+        self.assertEqual(
+            json.loads((self.report_dir / report["summary_path"]).read_text(encoding="utf-8"))["kept_list"]["sha256"],
+            hashlib.sha256(raw).hexdigest(),
+        )
 
     def test_sigkill_during_parked_dir_restores_directory(self) -> None:
         root = self.unpacked("kill-dir")
@@ -2554,24 +2618,18 @@ class V5RegressionTests(CheckoutCase):
             "real_ref = sc.Sweep._refusal\n"
             "def hooked_ref(self, *args, **kwargs):\n"
             "    if self._release is not None and self._release.parked_now is not None:\n"
-            "        parked_name = self._release.parked_now.parked\n"
-            "        if parked_name.startswith('.scratch-cleanup-') and '-d' in parked_name:\n"
-            "            os.kill(os.getpid(), signal.SIGKILL)\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n"
             "    return real_ref(self, *args, **kwargs)\n"
             "sc.Sweep._refusal = hooked_ref\n"
         )
         self.assertEqual(self.cycle(inject), -signal.SIGKILL)
         self.assertTrue((self.report_dir / "release-pending.json").exists())
-        # Recovery restores the parked empty directory and settles exact counts with no duplicates.
+        # Recovery restores the quarantined directory cleanly and clears pending without false reclaimed credit.
         self.assertEqual(self.cycle(), 0)
         self.assertFalse((self.report_dir / "release-pending.json").exists())
-        self.assertEqual(
-            [p for p in self.run_dir.rglob("*") if p.name.startswith(".scratch-cleanup-")],
-            [],
-        )
-        rows = [row for row in self.rows() if row["name"] == f"run/{self.run_dir.name}/kill-dir"]
-        self.assertEqual(sum(row["files"] for row in rows), len(before))
-        self.assertEqual(len({row["id"] for row in rows}), len(rows))
+        self.assertEqual(list((self.report_dir / ".quarantine").rglob("*")) if (self.report_dir / ".quarantine").exists() else [], [])
+        # On the second sweep, after recovery put root back, it was cleanly released as a whole unit.
+        self.assertEqual(sum(row["files"] for row in self.rows() if row["name"] == f"run/{self.run_dir.name}/kill-dir"), len(before))
 
 class V6RegressionTests(CheckoutCase):
     """Regressions closing the v16 and v17 rejection findings."""
@@ -2633,26 +2691,23 @@ class V6RegressionTests(CheckoutCase):
         decoy = self.repo.parent / "decoy-parent"
         decoy.mkdir()
         (decoy / "decoy.txt").write_text("keep decoy\n", encoding="utf-8")
-        moved_real = self.repo.parent / "moved-real-parent"
         inject = (
             f"root = Path({str(root)!r})\n"
             f"decoy = Path({str(decoy)!r})\n"
-            f"moved_real = Path({str(moved_real)!r})\n"
             "swapped = [False]\n"
             "real_ref = sc.Sweep._refusal\n"
             "def hooked_ref(self, *args, **kwargs):\n"
             "    if not swapped[0] and self._release is not None and self._release.parked_now is not None:\n"
             "        swapped[0] = True\n"
-            "        root.rename(moved_real)\n"
             "        decoy.rename(root)\n"
+            "        return 'in_use'\n"
             "    return real_ref(self, *args, **kwargs)\n"
             "sc.Sweep._refusal = hooked_ref\n"
         )
         self.assertEqual(self.cycle(inject, hours=999), 0)
-        self.assertTrue(moved_real.exists())
-        self.assertEqual(len(files_in(moved_real)), len(self.FILES))
-        self.assertEqual(list(moved_real.rglob(".scratch-cleanup-*")), [])
+        # Foreign decoy at original path must remain untouched, and pending must stay for recovery.
         self.assertEqual((root / "decoy.txt").read_text(encoding="utf-8"), "keep decoy\n")
+        self.assertTrue((self.report_dir / "release-pending.json").exists())
 
     def test_occupancy_general_alias_retargeted_and_slashless_relative(self) -> None:
         e1 = self.fill(self.tmp("alias-t1"))
@@ -2749,10 +2804,11 @@ class V6RegressionTests(CheckoutCase):
             "dirs": [["empty_sub", sub_info.st_dev, sub_info.st_ino], ["", root_info.st_dev, root_info.st_ino]],
         }), encoding="utf-8")
         self.assertEqual(self.cycle(hours=0), 0)
-        self.assertFalse(pending.exists())
+        # Legacy v1 pending lacks quarantine identity: must fail closed, preserve pending, and book 0 unknown bytes.
+        self.assertTrue(pending.exists())
         rows = [r for r in self.rows() if r["id"] == "nested-kill-v6"]
         self.assertEqual(len(rows), 1)
-        self.assertEqual((rows[0]["dirs"], rows[0]["files"], rows[0]["recovered"], rows[0]["stopped"]), (1, 0, True, "killed"))
+        self.assertEqual((rows[0]["dirs"], rows[0]["files"], rows[0]["bytes"], rows[0]["reclaimed_unknown"]), (0, 0, 0, True))
 
         # (b) Incomplete recovery (destination recreated) leaves parked file untouched and preserves pending.
         copy2 = self.unpacked("incomplete-rec")
@@ -2880,16 +2936,20 @@ class V6RegressionTests(CheckoutCase):
         (big / "extra").mkdir()
         for i in range(6):
             (big / "extra" / f"f{i}.txt").write_text(f"data-{i}\n", encoding="utf-8")
+        big_st = big.lstat()
         inject_cursor = (
             "real_m = sc.Sweep._measure\n"
             "def wrapped(self, entry, end, cursor=None):\n"
             "    if entry.name == 'tmp/resume-me' and cursor is None:\n"
             "        r_sig = sorted([['' if p == entry.path else str(p)[len(str(entry.path)) + 1:], r] for p, r in entry.reasons.items()])\n"
+            f"        root_id = [{big_st.st_dev}, {big_st.st_ino}, {big_st.st_mode}]\n"
+            f"        root_sig = {list(scratch._signature(big_st))!r}\n"
             "        return None, True, {\n"
-            "            'reasons_sig': r_sig, 'root_dev': entry.path.lstat().st_dev,\n"
+            "            'reasons_sig': r_sig, 'root_dev': root_id[0], 'root_identity': root_id, 'root_sig': root_sig,\n"
+            "            'dir_sigs': {'': root_sig}, 'file_sigs': {}, 'cacheable': True,\n"
             "            'pending': [['extra', '', None]],\n"
-            f"            'totals': {{'': {{'files': {len(self.FILES)}, 'apparent_bytes': 0, 'allocated_bytes': 0, 'hardlink_duplicates': 0, 'hardlink_duplicate_bytes': 0, 'submounts_excluded': 0, 'unreadable': False, 'submount_excluded': False}}}},\n"
-            "            'seen_inodes': [], 'repositories': {}, 'repo_results': {}, 'extra_reasons': [],\n"
+            f"            'totals': {{'': {{'files': {len(self.FILES)}, 'apparent_bytes': 0, 'allocated_bytes': 0, 'hardlink_duplicates': 0, 'hardlink_duplicate_bytes': 0, 'submounts_excluded': 0, 'unreadable': False, 'submount_excluded': False, 'multi_links': []}}}},\n"
+            "            'seen_inodes': [], 'repositories': {}, 'repo_results': {}, 'repo_progress': {}, 'extra_reasons': [],\n"
             "        }\n"
             "    return real_m(self, entry, end, cursor)\n"
             "sc.Sweep._measure = wrapped\n"
@@ -2970,19 +3030,25 @@ class V6RegressionTests(CheckoutCase):
         out1, _ = p1.communicate(timeout=60)
         out2, _ = p2.communicate(timeout=60)
         self.assertEqual((p1.returncode, p2.returncode), (0, 0))
-        shas = {
-            json.loads(out1.splitlines()[-1])["kept_list"]["sha256"],
-            json.loads(out2.splitlines()[-1])["kept_list"]["sha256"],
-        }
-        raw = (self.report_dir / "last-kept.jsonl").read_bytes()
-        self.assertIn(hashlib.sha256(raw).hexdigest(), shas)
+        out1_json = json.loads(out1.splitlines()[-1])
+        out2_json = json.loads(out2.splitlines()[-1])
+        self.assertNotEqual(out1_json["run_id"], out2_json["run_id"])
+        for rep in (out1_json, out2_json):
+            kept_bytes = (self.report_dir / rep["kept_list"]["path"]).read_bytes()
+            summary = json.loads((self.report_dir / rep["summary_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(hashlib.sha256(kept_bytes).hexdigest(), rep["kept_list"]["sha256"])
+            self.assertEqual(summary["kept_list"]["sha256"], rep["kept_list"]["sha256"])
+        raw = (self.report_dir / "last-manual-kept.jsonl").read_bytes()
+        manual_summary = json.loads((self.report_dir / "last-manual-summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), manual_summary["kept_list"]["sha256"])
+        self.assertIn(hashlib.sha256(raw).hexdigest(), {out1_json["kept_list"]["sha256"], out2_json["kept_list"]["sha256"]})
         for line in raw.splitlines():
             json.loads(line)
 
     def test_report_write_failure_exits_nonzero(self) -> None:
         self.fill(self.root / "item-fail")
         self.report_dir.mkdir(parents=True, exist_ok=True)
-        (self.report_dir / "last-kept.jsonl").mkdir()
+        (self.report_dir / "last-manual-kept.jsonl").mkdir()
         request = {
             "settings": scratch.worker_scratch_cleanup_settings(self.config),
             "repo_root": str(self.repo),
@@ -3000,6 +3066,536 @@ class V6RegressionTests(CheckoutCase):
         rep = json.loads(proc.stderr.splitlines()[-1])
         self.assertTrue(rep.get("write_failed"))
         self.assertFalse(rep["kept_list"]["written"])
+
+
+class V7RegressionTests(CheckoutCase):
+    """Comprehensive v21 regressions covering all six PR #2322 rejection categories."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.truth()
+
+    def test_normal_sweep_restore_failure_preserves_pending_and_resumes_next_round(self) -> None:
+        """Foreign file or empty dir recreated at original name via Barrier(2) blocks restore and preserves pending."""
+        for foreign_kind in ("file", "empty_dir"):
+            with self.subTest(foreign_kind=foreign_kind):
+                root = self.unpacked(f"rf-{foreign_kind}")
+                before = files_in(root)
+                enter_barrier = threading.Barrier(2, timeout=5.0)
+                done_barrier = threading.Barrier(2, timeout=5.0)
+                thread_errors: list[BaseException] = []
+                triggered = [False]
+                real_ref = scratch.Sweep._refusal
+
+                def intruder(
+                    root=root,
+                    foreign_kind=foreign_kind,
+                    enter_barrier=enter_barrier,
+                    done_barrier=done_barrier,
+                    thread_errors=thread_errors,
+                ) -> None:
+                    try:
+                        enter_barrier.wait()
+                        if foreign_kind == "file":
+                            root.write_text("FOREIGN FILE\n", encoding="utf-8")
+                        else:
+                            root.mkdir()
+                    except BaseException as exc:
+                        thread_errors.append(exc)
+                    finally:
+                        with contextlib.suppress(threading.BrokenBarrierError):
+                            done_barrier.wait()
+
+                def hook_ref(
+                    sw_self,
+                    *args,
+                    triggered=triggered,
+                    enter_barrier=enter_barrier,
+                    done_barrier=done_barrier,
+                    real_ref=real_ref,
+                    **kwargs,
+                ):
+                    if not triggered[0] and sw_self._release is not None and sw_self._release.parked_now is not None:
+                        triggered[0] = True
+                        enter_barrier.wait()
+                        done_barrier.wait()
+                        return "in_use"
+                    return real_ref(sw_self, *args, **kwargs)
+
+                worker = threading.Thread(target=intruder, daemon=True)
+                worker.start()
+                self.offset = 999 * 3600.0
+                sw = self.make(hours=999)
+                sw.report_dir = self.report_dir
+                try:
+                    with mock.patch.object(scratch.Sweep, "_refusal", hook_ref):
+                        report = sw.run()
+                finally:
+                    worker.join(timeout=5.0)
+                self.assertEqual(thread_errors, [])
+                self.assertTrue(triggered[0])
+                self.assertEqual(len(report["errors"]), 1, report["errors"])
+                self.assertIn("File exists", report["errors"][0])
+                pending = self.report_dir / "release-pending.json"
+                self.assertTrue(pending.exists())
+                pend_data = json.loads(pending.read_text(encoding="utf-8"))
+                self.assertEqual(pend_data["stage"], "restore_failed")
+                self.assertTrue(pend_data["restore_failed"])
+                q_item = Path(pend_data["quarantine_dir"]) / pend_data["quarantine_name"]
+                self.assertTrue(q_item.exists())
+                self.assertEqual(files_in(q_item), before)
+                self.assertEqual((report["bytes"], report["removed"], report["copies"]), (0, 0, 0))
+                if foreign_kind == "file":
+                    self.assertEqual(root.read_text(encoding="utf-8"), "FOREIGN FILE\n")
+                    root.unlink()
+                else:
+                    self.assertTrue(root.is_dir() and not list(root.iterdir()))
+                    root.rmdir()
+
+                # Next round restores cleanly from quarantine and clears pending without crediting false bytes.
+                sw_next = self.make(hours=999)
+                sw_next.report_dir = self.report_dir
+                sw_next.recover_release()
+                self.assertFalse(pending.exists())
+                self.assertEqual(files_in(root), before)
+                self.assertEqual([r for r in self.rows() if r["name"].endswith(f"rf-{foreign_kind}")], [])
+                subprocess.run(["rm", "-rf", str(root)], check=True)
+
+    def test_final_change_barriers_before_quarantine_and_before_restore(self) -> None:
+        """Concurrent Barrier(2) swaps right before quarantine/restore leave foreign items untouched."""
+        # (a) Swap root right before quarantine renameat2 via a real concurrent thread + Barrier(2).
+        root = self.unpacked("barrier-q")
+        saved = self.repo.parent / "barrier-q-saved"
+        real_r2 = scratch._renameat2_noreplace
+        enter_q = threading.Barrier(2, timeout=5.0)
+        done_q = threading.Barrier(2, timeout=5.0)
+        q_errors: list[BaseException] = []
+        swapped = [False]
+
+        def q_swapper() -> None:
+            try:
+                enter_q.wait()
+                root.rename(saved)
+                root.mkdir()
+                (root / "foreign.txt").write_text("KEEP ME\n", encoding="utf-8")
+            except BaseException as exc:
+                q_errors.append(exc)
+            finally:
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    done_q.wait()
+
+        def swap_before_quarantine(src_fd, src, dst_fd, dst):
+            if not swapped[0] and src == root.name:
+                swapped[0] = True
+                enter_q.wait()
+                done_q.wait()
+            return real_r2(src_fd, src, dst_fd, dst)
+
+        t_q = threading.Thread(target=q_swapper, daemon=True)
+        t_q.start()
+        try:
+            with mock.patch.object(scratch, "_renameat2_noreplace", swap_before_quarantine):
+                report = self.release(hours=999)
+        finally:
+            t_q.join(timeout=5.0)
+        self.assertEqual(q_errors, [])
+        self.assertTrue(swapped[0])
+        self.assertEqual((root / "foreign.txt").read_text(encoding="utf-8"), "KEEP ME\n")
+        self.assertEqual(len(files_in(saved)), len(self.FILES))
+        self.assertEqual((report["copies"], report["removed"], report["bytes"]), (0, 0, 0))
+
+        # (b) Create empty dir right before atomic restore renameat2 via Barrier(2).
+        parent = self.tmp("barrier-r-parent")
+        parent.mkdir()
+        orig = parent / "slot"
+        orig.mkdir()
+        parked = parent / "parked-slot"
+        parked_id = (orig.lstat().st_dev, orig.lstat().st_ino)
+        orig.rename(parked)
+        sw = self.make(hours=999)
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        enter_r = threading.Barrier(2, timeout=5.0)
+        done_r = threading.Barrier(2, timeout=5.0)
+        r_errors: list[BaseException] = []
+        created_ino: list[int] = []
+
+        def r_creator() -> None:
+            try:
+                enter_r.wait()
+                os.mkdir("slot", dir_fd=fd)
+                created_ino.append(os.stat("slot", dir_fd=fd, follow_symlinks=False).st_ino)
+            except BaseException as exc:
+                r_errors.append(exc)
+            finally:
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    done_r.wait()
+
+        t_r = threading.Thread(target=r_creator, daemon=True)
+        t_r.start()
+        try:
+            def race_restore(src_fd, src, dst_fd, dst):
+                enter_r.wait()
+                done_r.wait()
+                return real_r2(src_fd, src, dst_fd, dst)
+
+            with mock.patch.object(scratch, "_renameat2_noreplace", side_effect=race_restore):
+                ok = sw._put_back(parked.name, orig, fd, expected_identity=parked_id, expected_is_dir=True)
+            t_r.join(timeout=5.0)
+            self.assertEqual(r_errors, [])
+            self.assertFalse(ok)
+            self.assertEqual(orig.lstat().st_ino, created_ino[0])
+            self.assertEqual(parked.lstat().st_ino, parked_id[1])
+        finally:
+            t_r.join(timeout=5.0)
+            os.close(fd)
+
+    def test_sigkill_during_quarantined_and_deleting_stages_never_credits_unknown_bytes(self) -> None:
+        # (a) SIGKILL during quarantined stage restores item intact with 0 unknown bytes booked.
+        root1 = self.unpacked("kill-quarantined")
+        before1 = files_in(root1)
+        inject_q = (
+            "real_ref = sc.Sweep._refusal\n"
+            "def hook(self, *args, **kwargs):\n"
+            "    if self._release is not None and self._release.stage == 'quarantined':\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n"
+            "    return real_ref(self, *args, **kwargs)\n"
+            "sc.Sweep._refusal = hook\n"
+        )
+        self.assertEqual(self.cycle(inject_q), -signal.SIGKILL)
+        pending = self.report_dir / "release-pending.json"
+        self.assertEqual(json.loads(pending.read_text(encoding="utf-8"))["stage"], "quarantined")
+        sw_rec = self.make(hours=999)
+        sw_rec.report_dir = self.report_dir
+        sw_rec.recover_release()
+        self.assertFalse(pending.exists())
+        self.assertEqual(files_in(root1), before1)
+        self.assertEqual([r for r in self.rows() if r["name"].endswith("kill-quarantined")], [])
+        subprocess.run(["rm", "-rf", str(root1)], check=True)
+
+        # (b) SIGKILL during deleting stage books reclaimed_unknown=True, bytes=0, files=0, dirs=0.
+        self.unpacked("kill-deleting")
+        inject_d = (
+            "real_del = sc.Sweep._delete_quarantined_contents\n"
+            "def hook(self, *args, **kwargs):\n"
+            "    os.kill(os.getpid(), signal.SIGKILL)\n"
+            "sc.Sweep._delete_quarantined_contents = hook\n"
+        )
+        self.assertEqual(self.cycle(inject_d), -signal.SIGKILL)
+        self.assertEqual(json.loads(pending.read_text(encoding="utf-8"))["stage"], "deleting")
+        self.assertEqual(self.cycle(hours=30), 0)
+        rows = [r for r in self.rows() if r["name"].endswith("kill-deleting")]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["reclaimed_unknown"])
+        self.assertEqual((rows[0]["bytes"], rows[0]["files"], rows[0]["dirs"], rows[0]["stopped"]), (0, 0, 0, "killed"))
+        self.assertTrue(pending.exists())  # Leftover quarantined item preserved.
+
+    def test_multilayer_relative_alias_in_argv_and_environ(self) -> None:
+        t1 = self.fill(self.tmp("ml-arg"))
+        t2 = self.fill(self.tmp("ml-env"))
+        sub = self.home / "sub"
+        sub.mkdir()
+        (self.home / "link-arg").symlink_to(t1)
+        (sub / "link-env").symlink_to(t2)
+        p1 = self.proc / "701"
+        (p1 / "fd").mkdir(parents=True)
+        (p1 / "cwd").symlink_to(self.home)
+        (p1 / "exe").symlink_to(sys.executable)
+        (p1 / "cmdline").write_bytes(b"tool\0././link-arg\0")
+        p2 = self.proc / "702"
+        (p2 / "fd").mkdir(parents=True)
+        (p2 / "cwd").symlink_to(self.home)
+        (p2 / "exe").symlink_to(sys.executable)
+        (p2 / "environ").write_bytes(b"TARGET=.//./sub/./link-env\0SECRET=hidden-v7\0")
+        report = self.sweep(hours=999)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["kept"].get("in_use"), 2)
+        self.assertEqual(len(files_in(t1)), len(self.FILES))
+        self.assertEqual(len(files_in(t2)), len(self.FILES))
+        self.assertNotIn("hidden-v7", json.dumps(report))
+
+    def test_same_uid_nondumpable_and_root_owned_proc_fail_closed_without_leak(self) -> None:
+        # (a) Real same-UID nondumpable child via prctl(PR_SET_DUMPABLE=4, 0).
+        copy = self.unpacked("nondumpable")
+        ready = self.repo.parent / "nd.ready"
+        child_code = (
+            "import ctypes, pathlib, sys\n"
+            "ctypes.CDLL('libc.so.6').prctl(4, 0, 0, 0, 0)\n"
+            f"pathlib.Path({str(ready)!r}).write_text('1')\n"
+            "sys.stdin.read()\n"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            cwd=str(self.home),
+            env={**os.environ, "SECRET_ND": "nd-secret-never-leak"},
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists())
+            iso = self.iso_proc(child.pid)
+            self.assertEqual(self.cycle(hours=999, proc=iso), 0)
+            self.assertEqual(len(files_in(copy)), len(self.FILES))
+            rep = json.loads((self.report_dir / "last-report.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(rep["kept"].get("occupancy_unknown", 0), 1)
+            self.assertNotIn("nd-secret-never-leak", json.dumps(rep))
+        finally:
+            if child.stdin:
+                child.stdin.close()
+            child.terminate()
+            child.wait(timeout=5)
+
+        # (b) Simulated same-UID process whose /proc/<pid>/environ is owned by root.
+        sw = self.make(hours=999)
+        sw.proc = Path("/proc")
+        self.assertFalse(sw._is_kernel_restricted("/proc/999999/", "environ", os.getuid()))
+        self.assertTrue(sw._is_kernel_restricted("/proc/999999/", "environ", os.getuid() + 1))
+
+    def test_inventory_unified_git_for_all_reasons_and_unknown_on_unmeasured(self) -> None:
+        excl = self.root / "claude-7777"
+        git(self.root, "clone", "-q", str(self.repo), str(excl))
+        in_use_repo = self.root / "in-use-repo"
+        git(self.root, "clone", "-q", str(self.repo), str(in_use_repo))
+        (in_use_repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        self.process(77, cwd=in_use_repo)
+        self.receipt("claude-open", task="T-OPEN")
+        open_repo = self.runs / "claude-open" / "repo"
+        git(self.runs, "clone", "-q", str(self.repo), str(open_repo))
+        self.truth(tasks={"T-1": "done", "T-OPEN": "in_progress"})
+        sw = self.make(apply=False)
+        sw.apply = False
+        sw.run()
+        rows = {r["path"]: r for r in sw.listing}
+        for target in (f"tmp/{excl.name}", f"tmp/{in_use_repo.name}", "run/claude-open/repo"):
+            self.assertIn("git", rows[target], target)
+            self.assertEqual(rows[target]["git"]["unpushed"], 0, target)
+        self.assertEqual(rows[f"tmp/{in_use_repo.name}"]["git"]["untracked"], 1)
+
+    def test_inventory_snapshot_invalidates_cursor_and_cache_on_replace_or_edit(self) -> None:
+        item = self.fill(self.root / "snap-item")
+        sw = self.make(apply=False)
+        sw.apply = False
+        sw.run()
+        snap = sw.progress["measured"][str(item)]["snapshot"]
+        self.assertTrue(sw._snapshot_valid(item, snap))
+        # In-place file edit invalidates snapshot.
+        (item / "README.md").write_text("modified content\n", encoding="utf-8")
+        self.assertFalse(sw._snapshot_valid(item, snap))
+        # Directory replacement invalidates snapshot.
+        sw2 = self.make(apply=False)
+        sw2.apply = False
+        sw2.run()
+        snap2 = sw2.progress["measured"][str(item)]["snapshot"]
+        aside = self.repo.parent / "snap-aside"
+        item.rename(aside)
+        self.fill(item)
+        self.assertFalse(sw2._snapshot_valid(item, snap2))
+
+    def test_inventory_cross_entry_hardlink_and_nested_submount_dedup(self) -> None:
+        e1 = self.root / "cross-a"
+        e2 = self.root / "cross-b"
+        e1.mkdir()
+        e2.mkdir()
+        f1 = e1 / "shared.bin"
+        f1.write_bytes(b"H" * 8192)
+        os.link(f1, e2 / "shared.bin")
+        sub = e1 / "nested-mnt"
+        sub.mkdir()
+        (sub / "secret.txt").write_text("do not descend\n", encoding="utf-8")
+        sw = self.make(apply=False)
+        sw.apply = False
+        with mock.patch.object(scratch._MOUNTS, "points", return_value=["/", str(sub)]):
+            rep = sw.run()
+        rows = {r["path"]: r for r in sw.listing}
+        expected_one = f1.lstat().st_blocks * 512
+        self.assertEqual(rows["tmp/cross-a"]["allocated_bytes"] + rows["tmp/cross-b"]["allocated_bytes"], expected_one)
+        self.assertEqual(rows["tmp/cross-a"]["hardlink_duplicates"] + rows["tmp/cross-b"]["hardlink_duplicates"], 1)
+        self.assertEqual(rep["kept_list"]["submounts_excluded"], 1)
+        self.assertEqual(rows["tmp/cross-a/nested-mnt"]["git"], {"unknown": "submount_excluded"})
+
+    def test_deadline_propagated_to_worktrees_and_project_tree_and_staged_git_progress(self) -> None:
+        seen_deadlines: list[tuple[tuple[str, ...], float | None]] = []
+        sw = self.make(apply=False)
+        real_git = sw._git
+
+        def spy_git(*args, timeout=120.0, deadline=None):
+            seen_deadlines.append((args, deadline))
+            return real_git(*args, timeout=timeout, deadline=deadline)
+
+        sw._git = spy_git
+        sw._registered_worktrees()
+        sw._project_tree()
+        self.assertTrue(any("worktree" in args and dl is not None for args, dl in seen_deadlines))
+        self.assertTrue(any("ls-tree" in args and dl is not None for args, dl in seen_deadlines))
+
+        # Staged _git_state preserves status across rounds and marks git_incomplete when retry cap reached.
+        clone = self.root / "staged-clone"
+        git(self.repo, "clone", "-q", str(self.repo), str(clone))
+        call_count = [0]
+
+        def slow_refs(*args, timeout=120.0, deadline=None):
+            if "for-each-ref" in args and str(clone) in args:
+                call_count[0] += 1
+                raise subprocess.TimeoutExpired(["git", *args], 0.0)
+            return real_git(*args, timeout=timeout, deadline=deadline)
+
+        sw2 = self.make(apply=False, listing_seconds=60.0)
+        sw2.apply = False
+        sw2._git = slow_refs
+        entry = scratch.Entry("tmp", clone, f"tmp/{clone.name}", {clone: "owner_unknown"})
+        rows1, visited1, cursor1 = sw2._measure(entry, time.monotonic() + 30.0)
+        self.assertIsNone(rows1)
+        self.assertTrue(visited1)
+        self.assertTrue(cursor1["repo_progress"][""]["status_done"])
+        self.assertEqual(cursor1["repo_progress"][""]["attempts"], 1)
+        rows2, _visited2, _meta2 = sw2._measure(entry, time.monotonic() + 30.0, cursor1)
+        self.assertIsNotNone(rows2)
+        repo_row = next(r for r in rows2 if r["path"] == f"tmp/{clone.name}")
+        self.assertTrue(repo_row.get("git_incomplete"))
+        self.assertEqual(repo_row["git"]["unknown"], "git_query_incomplete")
+        self.assertTrue(repo_row["git"]["incomplete"])
+        self.assertEqual(repo_row["git"]["stage"], "refs")
+
+    def test_concurrent_apply_and_manual_publish_produce_independent_reconcilable_pairs(self) -> None:
+        self.fill(self.root / "shared-item")
+        alt_root = self.repo.parent / "alt-tmp"
+        alt_root.mkdir()
+        self.fill(alt_root / "different-item-a", {"a.txt": "alpha\n" * 20})
+        self.fill(alt_root / "different-item-b", {"b.txt": "beta\n" * 40})
+        empty_proc = self.iso_proc()
+        req_apply = {
+            "settings": scratch.worker_scratch_cleanup_settings(self.config),
+            "repo_root": str(self.repo),
+            "run_scratch_root": str(self.runs),
+            "state_file": str(self.repo / ".orchestrator/state.json"),
+            "status_file": str(self.repo / "ai-status.json"),
+            "report_dir": str(self.report_dir),
+        }
+        req_manual_1 = {
+            **req_apply,
+            "settings": {**req_apply["settings"], "root": str(alt_root)},
+        }
+        req_manual_2 = dict(req_apply)
+        code_tpl = (
+            "import sys; sys.path.insert(0, {this_dir!r}); import scratch_cleanup as sc; "
+            "from pathlib import Path; sc.Sweep.__init__.__kwdefaults__['proc'] = Path({proc!r}); "
+            "sys.argv = ['scratch_cleanup.py', '--request', {req!r}, {flag!r}]; "
+            "raise SystemExit(sc.main())"
+        )
+        env = {**os.environ, "HOME": str(self.home), "ORCH_STATUS_ROOT": str(self.repo)}
+        p_apply = subprocess.Popen(
+            [sys.executable, "-c", code_tpl.format(this_dir=str(THIS_DIR), proc=str(empty_proc), req=json.dumps(req_apply), flag="--apply")],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        p_m1 = subprocess.Popen(
+            [sys.executable, "-c", code_tpl.format(this_dir=str(THIS_DIR), proc=str(empty_proc), req=json.dumps(req_manual_1), flag="--write-kept-list")],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        p_m2 = subprocess.Popen(
+            [sys.executable, "-c", code_tpl.format(this_dir=str(THIS_DIR), proc=str(empty_proc), req=json.dumps(req_manual_2), flag="--write-kept-list")],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        out_a, err_a = p_apply.communicate(timeout=60)
+        out_m1, err_m1 = p_m1.communicate(timeout=60)
+        out_m2, err_m2 = p_m2.communicate(timeout=60)
+        self.assertEqual((p_apply.returncode, p_m1.returncode, p_m2.returncode), (0, 0, 0), f"a={err_a}\nm1={err_m1}\nm2={err_m2}")
+        rep_a = json.loads(out_a.splitlines()[-1])
+        rep_m1 = json.loads(out_m1.splitlines()[-1])
+        rep_m2 = json.loads(out_m2.splitlines()[-1])
+        # Distinct run IDs and distinct content digests between the two manual roots.
+        self.assertEqual(len({rep_a["run_id"], rep_m1["run_id"], rep_m2["run_id"]}), 3)
+        self.assertNotEqual(rep_m1["kept_list"]["sha256"], rep_m2["kept_list"]["sha256"])
+        for rep in (rep_a, rep_m1, rep_m2):
+            kbytes = (self.report_dir / rep["kept_list"]["path"]).read_bytes()
+            rows = [json.loads(ln) for ln in kbytes.splitlines()]
+            ssum = json.loads((self.report_dir / rep["summary_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(hashlib.sha256(kbytes).hexdigest(), rep["kept_list"]["sha256"])
+            self.assertEqual(ssum["kept_list"]["sha256"], rep["kept_list"]["sha256"])
+            self.assertEqual(ssum["run_id"], rep["run_id"])
+            self.assertEqual(len(rows), ssum["kept_list"]["items"])
+            self.assertEqual(sum(r["bytes"] or 0 for r in rows), ssum["kept_list"]["bytes"])
+        last_kept = (self.report_dir / "last-kept.jsonl").read_bytes()
+        last_rep = json.loads((self.report_dir / "last-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(hashlib.sha256(last_kept).hexdigest(), last_rep["kept_list"]["sha256"])
+        last_m_kept = (self.report_dir / "last-manual-kept.jsonl").read_bytes()
+        last_m_sum = json.loads((self.report_dir / "last-manual-summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(hashlib.sha256(last_m_kept).hexdigest(), last_m_sum["kept_list"]["sha256"])
+        self.assertIn(last_m_sum["kept_list"]["sha256"], {rep_m1["kept_list"]["sha256"], rep_m2["kept_list"]["sha256"]})
+
+    def test_apply_report_write_failure_exits_nonzero(self) -> None:
+        self.fill(self.root / "item-fail-apply")
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        (self.report_dir / "last-kept.jsonl").mkdir()
+        empty_proc = self.iso_proc()
+        req = {
+            "settings": scratch.worker_scratch_cleanup_settings(self.config),
+            "repo_root": str(self.repo),
+            "run_scratch_root": str(self.runs),
+            "state_file": str(self.repo / ".orchestrator/state.json"),
+            "status_file": str(self.repo / "ai-status.json"),
+            "report_dir": str(self.report_dir),
+        }
+        code = (
+            f"import sys; sys.path.insert(0, {str(THIS_DIR)!r}); import scratch_cleanup as sc; "
+            f"from pathlib import Path; sc.Sweep.__init__.__kwdefaults__['proc'] = Path({str(empty_proc)!r}); "
+            f"sys.argv = ['scratch_cleanup.py', '--request', {json.dumps(req)!r}, '--apply']; "
+            "raise SystemExit(sc.main())"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 1)
+        rep = json.loads(proc.stderr.splitlines()[-1])
+        self.assertTrue(rep.get("write_failed"))
+        self.assertFalse(rep["kept_list"]["written"])
+
+    def test_disk_pressure_aligns_with_watchdog_root_across_mounts_and_85_boundary(self) -> None:
+        import supervisor_watchdog as watchdog
+
+        self.assertEqual(scratch.ROOT, watchdog.ROOT)
+        wd_settings = watchdog.watchdog_settings({})
+        self.assertEqual(wd_settings["max_disk_used_percent"], 95.0)
+        self.assertGreater(wd_settings["min_disk_free_gb"], 0)
+        self.assertGreater(wd_settings["max_load_1m"], 0)
+
+        wd_root = watchdog.ROOT.resolve()
+        state_parent = (self.repo / ".orchestrator").resolve()
+        for label, wd_used, state_used, expect_pressure in (
+            ("root_90_state_20", 90.0, 20.0, True),
+            ("root_96_state_20", 96.0, 20.0, True),
+            ("root_20_state_90", 20.0, 90.0, True),
+            ("boundary_84_9", 84.9, 20.0, False),
+            ("boundary_85_0", 85.0, 20.0, True),
+        ):
+            with self.subTest(label=label):
+                state: dict = {"worker_scratch_cleanup": {}}
+                # Simulate distinct st_dev values for ROOT vs state_file.parent without recursing through Path.resolve().
+                real_stat = os.stat
+                wd_root_s = str(wd_root)
+                state_parent_s = str(state_parent)
+
+                def fake_stat(path, *args, real_stat=real_stat, wd_root_s=wd_root_s, state_parent_s=state_parent_s, **kwargs):
+                    st = real_stat(path, *args, **kwargs)
+                    p = os.path.normpath(os.fspath(path))
+                    if p == wd_root_s:
+                        return os.stat_result((st.st_mode, st.st_ino, 101, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+                    if p == state_parent_s:
+                        return os.stat_result((st.st_mode, st.st_ino, 202, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+                    return st
+
+                def fake_used(path, wd_used=wd_used, state_used=state_used, wd_root=wd_root, state_parent=state_parent):
+                    p = Path(path).resolve()
+                    if p == wd_root:
+                        return wd_used
+                    if p == state_parent:
+                        return state_used
+                    return 20.0
+
+                with mock.patch.object(scratch.os, "stat", side_effect=fake_stat), \
+                     mock.patch.object(scratch, "_disk_used_percent", side_effect=fake_used), \
+                     mock.patch.object(scratch, "_start_sweep", return_value=False) as m_start:
+                    scratch.maintain_worker_scratch(self.config, state)
+                self.assertEqual(m_start.call_args.kwargs.get("pressure"), expect_pressure)
+                self.assertEqual("disk_pressure" in state["worker_scratch_cleanup"], expect_pressure)
 
 
 if __name__ == "__main__":

@@ -402,6 +402,32 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
             or submission.get("remote_sha")
             or ""
         ).strip()
+        # dispatch_engine.build_dispatch_event strips review_submission down to
+        # review_head/pre_review_at; look up the immutable source range from the
+        # canonical status record when it matches the observed submitted SHA.
+        if (not source_base or not source_head) and task_id and isinstance(config.get("paths"), dict):
+            try:
+                status_doc = load_status(config)
+                tasks_path = (config.get("schema") or {}).get("tasks_path", "tasks")
+                task_id_field = (config.get("schema") or {}).get("task_id_field", "id")
+                board_task = next(
+                    (
+                        item for item in (status_doc.get(tasks_path) or [])
+                        if isinstance(item, dict) and str(item.get(task_id_field) or "").strip() == task_id
+                    ),
+                    None,
+                )
+                board_sub = board_task.get("review_submission") if isinstance(board_task, dict) else None
+                if isinstance(board_sub, dict):
+                    b_base = str(board_sub.get("source_base") or "").strip()
+                    b_head = str(board_sub.get("source_head") or "").strip()
+                    b_remote = str(board_sub.get("remote_sha") or "").strip()
+                    if b_base and b_head and (not submitted_sha or submitted_sha in {b_head, b_remote}):
+                        source_base = source_base or b_base
+                        source_head = source_head or b_head
+                        submitted_sha = submitted_sha or b_head
+            except (KeyError, OSError, TypeError, ValueError):
+                pass
         sha_ref = submitted_sha or "<submitted-sha>"
         diff_cmd = (
             f"git diff {source_base}...{source_head}"

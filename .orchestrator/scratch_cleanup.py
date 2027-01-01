@@ -1925,17 +1925,55 @@ class Sweep:
 
             def dry_run() -> str | None:
                 changed = False
-                for number, item in enumerate(proven):
-                    deleted, stop_r = self._delete_file(release, number, item, identity, refusal)
-                    if stop_r is not None:
-                        return stop_r
-                    if deleted:
-                        entry.deleted.add(item[0])
-                    else:
+                for path, info, blob in proven:
+                    folder = handle = None
+                    try:
+                        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                        if not self._is_in_place(path.parent, folder, identity):
+                            changed = True
+                            tree.kept[path] = "changed"
+                            continue
+                        if stat.S_ISREG(info.st_mode):
+                            handle = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+                            try:
+                                fcntl.fcntl(handle, fcntl.F_SETSIG, signal.SIGURG)
+                                fcntl.fcntl(handle, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                            except OSError as exc:
+                                if exc.errno == errno.EAGAIN:
+                                    return "in_use"
+                                raise
+                            if _content_state(os.fstat(handle)) != _content_state(info):
+                                changed = True
+                                tree.kept[path] = "changed"
+                                continue
+                            if _hash_content(handle, info.st_size, self._tick) != blob:
+                                changed = True
+                                tree.kept[path] = "changed"
+                                continue
+                        elif _link_id(os.readlink(path.name, dir_fd=folder)) != blob:
+                            changed = True
+                            tree.kept[path] = "changed"
+                            continue
+                    except _Stop as stop:
+                        return str(stop)
+                    except OSError as exc:
+                        self._note_error(f"{release.name}: {exc}")
                         changed = True
-                        tree.kept[item[0]] = "changed"
-                stop_r = self._delete_directories(release, tree, identity, refusal)
-                return stop_r or ("changed" if changed else None)
+                        tree.kept[path] = "changed"
+                        continue
+                    finally:
+                        for opened in (handle, folder):
+                            if opened is not None:
+                                os.close(opened)
+                    if (stop_r := refusal()) is not None:
+                        return stop_r
+                    entry.deleted.add(path)
+                    release.files += 1
+                    release.deleted.append(str(path.relative_to(release.root)))
+                    release.bytes += info.st_blocks * 512 if info.st_nlink == 1 else 0
+                if not changed and not tree.kept:
+                    release.dirs += len(tree.dirs)
+                return "changed" if changed else None
 
             reason = "interrupted"
             try:
@@ -2049,7 +2087,9 @@ class Sweep:
                         quarantine_dir=q_dir,
                         quarantine_dir_identity=q_dir_id,
                     )
-            except OSError:
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ESTALE):
+                    self._note_error(f"{release.name}: {exc}")
                 release.parked_now = None
                 with contextlib.suppress(OSError):
                     os.rmdir(q_dir)
@@ -2173,6 +2213,10 @@ class Sweep:
                     if _content_state(fst) != _content_state(st):
                         return "changed"
                     blob = _hash_content(fd, fst.st_size, self._tick)
+                    if _content_state(os.stat(leaf_name, dir_fd=dir_fd, follow_symlinks=False)) != _content_state(fst):
+                        return "changed"
+                    if fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK:
+                        return "in_use"
                     if blob not in published:
                         return "unproven"
                 except _Stop as stop:
@@ -2332,7 +2376,12 @@ class Sweep:
                             fst = os.fstat(fd)
                             if _content_state(fst) != _content_state(cst):
                                 return "changed", [], []
-                            if _hash_content(fd, fst.st_size, self._tick) not in published:
+                            blob = _hash_content(fd, fst.st_size, self._tick)
+                            if _content_state(os.stat(name, dir_fd=cur_fd, follow_symlinks=False)) != _content_state(fst):
+                                return "changed", [], []
+                            if fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK:
+                                return "in_use", [], []
+                            if blob not in published:
                                 return "unproven", [], []
                         except OSError as exc:
                             return ("in_use" if exc.errno == errno.EAGAIN else "changed"), [], []
@@ -2398,7 +2447,7 @@ class Sweep:
                     os.unlink(QUARANTINE_ITEM_NAME, dir_fd=q_fd)
                     release.files += 1
                     release.deleted.append(orig_root.name)
-                    release.bytes += info.st_blocks * 512 if info.st_nlink == 1 else 0
+                    release.bytes += cur.st_blocks * 512 if cur.st_nlink == 1 else 0
                     release.parked_now = None
                     with contextlib.suppress(OSError):
                         os.rmdir(q_dir)
@@ -2433,7 +2482,7 @@ class Sweep:
                     os.unlink(leaf, dir_fd=pfd)
                     release.files += 1
                     release.deleted.append(rel_file)
-                    release.bytes += info.st_blocks * 512 if info.st_nlink == 1 else 0
+                    release.bytes += cur.st_blocks * 512 if cur.st_nlink == 1 else 0
                 entry.deleted.add(orig_root / rel_file)
             except OSError as exc:
                 return "in_use" if exc.errno == errno.EAGAIN else "changed"
@@ -2468,92 +2517,6 @@ class Sweep:
                     os.close(pfd)
         return None
 
-    def _delete_file(
-        self, release: Release, number: int, item: Proven, identity: dict[Path, tuple[int, int]],
-        refusal: Callable[[], str | None], *, counted: bool = True,
-    ) -> tuple[bool, str | None]:
-        """(deleted, why the release must end). Re-checks refusal after parking to close cwd races."""
-        path, info, blob = item
-        folder = handle = None
-        try:
-            try:
-                folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            except OSError:
-                return False, None  # Not the directory that was searched any more.
-            if not self._is_in_place(path.parent, folder, identity):
-                return False, None
-            if stat.S_ISREG(info.st_mode):
-                handle = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
-                try:
-                    fcntl.fcntl(handle, fcntl.F_SETSIG, signal.SIGURG)  # Ignored; the default would end this process.
-                    fcntl.fcntl(handle, fcntl.F_SETLEASE, fcntl.F_WRLCK)
-                except OSError as exc:
-                    if exc.errno == errno.EAGAIN:
-                        return False, "in_use"
-                    raise
-                if _content_state(os.fstat(handle)) != _content_state(info):
-                    return False, None
-                try:
-                    if _hash_content(handle, info.st_size, self._tick) != blob:
-                        return False, None
-                except _Stop as stop:
-                    return False, str(stop)
-            elif _link_id(os.readlink(path.name, dir_fd=folder)) != blob:
-                return False, None
-            if (reason := refusal()) is not None:
-                return False, reason
-            if self.apply:
-                deleted, stop_reason = self._unlink(
-                    release, release.parked(number), item, folder, handle, identity, refusal, counted=counted,
-                )
-                if not deleted:
-                    return False, stop_reason
-            elif counted:
-                with _uninterrupted():
-                    release.files += 1
-                    release.deleted.append(str(path.relative_to(release.root)))
-                    # Another name of the same file still holds its space.
-                    release.bytes += info.st_blocks * 512 if info.st_nlink == 1 else 0
-        except OSError as exc:
-            self._note_error(f"{release.name}: {exc}")
-            return False, None
-        finally:
-            for opened in (handle, folder):
-                if opened is not None:
-                    os.close(opened)
-        return True, None
-
-    def _verify_parked_file(
-        self, folder: int, parked: str, item: Proven, handle: int | None,
-    ) -> tuple[bool, str | None]:
-        """Prove `parked` is the exact verified file/symlink inode (never trust an old fd for a swapped name)."""
-        _path, info, blob = item
-        try:
-            st = os.stat(parked, dir_fd=folder, follow_symlinks=False)
-        except OSError:
-            return False, None
-        if _content_state(st) != _content_state(info):
-            return False, None
-        if stat.S_ISREG(info.st_mode):
-            if handle is None:
-                return False, None
-            try:
-                if _content_state(os.fstat(handle)) != _content_state(st):
-                    return False, None
-                if fcntl.fcntl(handle, fcntl.F_GETLEASE) != fcntl.F_WRLCK:
-                    return False, "in_use"
-            except OSError:
-                return False, None
-            return True, None
-        if stat.S_ISLNK(info.st_mode):
-            try:
-                if not stat.S_ISLNK(st.st_mode) or _link_id(os.readlink(parked, dir_fd=folder)) != blob:
-                    return False, None
-            except OSError:
-                return False, None
-            return True, None
-        return False, None
-
     @staticmethod
     def _verify_parked_dir(folder: int, parked: str, expected_id: tuple[int, int]) -> bool:
         """Prove `parked` is the exact empty directory inode before removing it."""
@@ -2571,61 +2534,6 @@ class Sweep:
             return False
         finally:
             os.close(dir_fd)
-
-    def _unlink(
-        self, release: Release, parked: str, item: Proven, folder: int, handle: int | None,
-        identity: dict[Path, tuple[int, int]], refusal: Callable[[], str | None], *, counted: bool = True,
-    ) -> tuple[bool, str | None]:
-        """Park the file, re-check identity, lease and refusal (cwd/task/mount), then unlink or restore."""
-        path, info, _blob = item
-        parent_stat = os.fstat(folder)
-        parked_item = _ParkedItem(
-            parked=parked,
-            target=path,
-            identity=(info.st_dev, info.st_ino),
-            content_state=_content_state(info),
-            is_dir=False,
-            parent_identity=(parent_stat.st_dev, parent_stat.st_ino),
-        )
-        with _uninterrupted():
-            os.rename(path.name, parked, src_dir_fd=folder, dst_dir_fd=folder)
-            try:
-                parked_now_stat = os.stat(parked, dir_fd=folder, follow_symlinks=False)
-                parked_item.identity = (parked_now_stat.st_dev, parked_now_stat.st_ino)
-                parked_item.is_dir = stat.S_ISDIR(parked_now_stat.st_mode)
-            except OSError:
-                pass
-            release.parked_now = parked_item
-        try:
-            ok, lease_reason = self._verify_parked_file(folder, parked, item, handle)
-            if not ok:
-                self._restore_parked(release, folder)
-                return False, lease_reason
-            if not self._is_in_place(path.parent, folder, identity):
-                self._restore_parked(release, folder)
-                return False, None
-            if (reason := refusal()) is not None:
-                self._restore_parked(release, folder)
-                return False, reason
-            with _uninterrupted():
-                if not self._is_in_place(path.parent, folder, identity):
-                    self._restore_parked(release, folder)
-                    return False, None
-                ok, lease_reason = self._verify_parked_file(folder, parked, item, handle)
-                if not ok:
-                    self._restore_parked(release, folder)
-                    return False, lease_reason
-                os.unlink(parked, dir_fd=folder)
-                release.parked_now = None
-                if counted:
-                    release.files += 1
-                    release.deleted.append(str(path.relative_to(release.root)))
-                    # Another name of the same file still holds its space.
-                    release.bytes += info.st_blocks * 512 if info.st_nlink == 1 else 0
-                return True, None
-        except BaseException:
-            self._restore_parked(release, folder)
-            raise
 
     def _restore_parked(self, release: Release, folder: int, *, src_dir_fd: int | None = None) -> bool:
         with _uninterrupted():
@@ -2690,123 +2598,11 @@ class Sweep:
             and (there.st_dev, there.st_ino) == (opened.st_dev, opened.st_ino) == identity.get(path)
         )
 
-    def _delete_directories(
-        self, release: Release, tree: Tree, identity: dict[Path, tuple[int, int]], refusal: Callable[[], str | None],
-    ) -> str | None:
-        if not self.apply and tree.kept:
-            return None  # Which directories would be left empty only shows once the files are gone.
-        for number, (path, _known) in enumerate(reversed(tree.dirs)):
-            try:
-                if self.apply and os.listdir(path):
-                    continue  # It holds something that was kept, or that came meanwhile.
-            except OSError:
-                continue
-            if (reason := refusal()) is not None:
-                return reason
-            _removed, stop_reason = self._remove_directory(release, number, path, identity, refusal)
-            if stop_reason is not None:
-                return stop_reason
-        return None
-
-    def _remove_directory(
-        self, release: Release, number: int, path: Path, identity: dict[Path, tuple[int, int]],
-        refusal: Callable[[], str | None],
-    ) -> tuple[bool, str | None]:
-        """Park one empty directory, re-check identity/emptiness/refusal, then rmdir or restore."""
-        try:
-            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError:
-            return False, None
-        try:
-            info = os.stat(path.name, dir_fd=folder, follow_symlinks=False)
-            if (info.st_dev, info.st_ino) != identity[path] or not self._is_in_place(path.parent, folder, identity):
-                return False, None
-            if not self.apply:
-                release.dirs += 1
-                return True, None
-            parked = release.parked_dir(number)
-            parent_stat = os.fstat(folder)
-            parked_item = _ParkedItem(
-                parked=parked,
-                target=path,
-                identity=identity[path],
-                content_state=None,
-                is_dir=True,
-                parent_identity=(parent_stat.st_dev, parent_stat.st_ino),
-            )
-            with _uninterrupted():
-                os.rename(path.name, parked, src_dir_fd=folder, dst_dir_fd=folder)
-                try:
-                    parked_now_stat = os.stat(parked, dir_fd=folder, follow_symlinks=False)
-                    parked_item.identity = (parked_now_stat.st_dev, parked_now_stat.st_ino)
-                    parked_item.is_dir = stat.S_ISDIR(parked_now_stat.st_mode)
-                except OSError:
-                    pass
-                release.parked_now = parked_item
-            try:
-                if (
-                    not self._verify_parked_dir(folder, parked, identity[path])
-                    or not self._is_in_place(path.parent, folder, identity)
-                ):
-                    self._restore_parked(release, folder)
-                    return False, None
-                if (reason := refusal()) is not None:
-                    self._restore_parked(release, folder)
-                    return False, reason
-                with _uninterrupted():
-                    if (
-                        not self._is_in_place(path.parent, folder, identity)
-                        or not self._verify_parked_dir(folder, parked, identity[path])
-                    ):
-                        self._restore_parked(release, folder)
-                        return False, None
-                    os.rmdir(parked, dir_fd=folder)
-                    release.parked_now = None
-                    release.dirs += 1
-                    return True, None
-            except BaseException:
-                self._restore_parked(release, folder)
-                raise
-        except OSError:
-            return False, None
-        finally:
-            os.close(folder)
-
     # -- audit: on record before the first change, settled on disk after the last
 
     @property
     def _pending_path(self) -> Path | None:
         return self.report_dir / "release-pending.json" if self.report_dir else None
-
-    def _record_release(self, release: Release, paths: list[Path], dirs: list[Path] = ()) -> bool:
-        """Write down what is about to go, with identities, so even a kill leaves something to reconcile."""
-        if self.apply and self._pending_path is not None:
-            try:
-                self.recover_release()
-                root_info = release.root.lstat()
-                parent_info = release.root.parent.lstat()
-                files = []
-                for path in paths:
-                    info = path.lstat()
-                    rel = str(path)[len(str(release.root)) + 1:]
-                    files.append([rel, info.st_blocks * 512 if info.st_nlink == 1 else 0, info.st_dev, info.st_ino])
-                rel_dirs = []
-                for d in dirs:
-                    d_info = d.lstat()
-                    rel_d = "" if d == release.root else str(d)[len(str(release.root)) + 1:]
-                    rel_dirs.append([rel_d, d_info.st_dev, d_info.st_ino])
-                write_json(self._pending_path, {
-                    "id": release.id, "name": release.name, "checkout": release.kind, "root": str(release.root),
-                    "root_identity": [root_info.st_dev, root_info.st_ino],
-                    "root_parent_identity": [parent_info.st_dev, parent_info.st_ino],
-                    "kept_files": release.kept_files, "evidence": release.evidence,
-                    "files": files, "dirs": rel_dirs,
-                })
-            except (KeyError, OSError, TypeError, ValueError) as exc:
-                self._note_error(f"{release.name}: cannot record the release: {type(exc).__name__}: {exc}")
-                return False
-        self._release = release
-        return True
 
     def settle_release(self, reason: str | None) -> None:
         """Restore any un-deleted parked/quarantined item, persist pending on failure, then book actuals."""
@@ -3047,80 +2843,6 @@ class Sweep:
             if q_fd is not None:
                 os.close(q_fd)
             os.close(parent_fd)
-
-    def _put_back_parked(
-        self,
-        record: dict[str, Any],
-        root: Path,
-        parent_id: tuple[int, int],
-        root_id: tuple[int, int],
-    ) -> bool:
-        """Restore verified parked files/dirs after root & parent checks. True only when nothing remains."""
-        prefix = f".scratch-cleanup-{record['id']}-"
-        complete = True
-        dir_identities: dict[Path, tuple[int, int]] = {root.parent: parent_id}
-        if os.path.lexists(root):
-            dir_identities[root] = root_id
-        dir_entries: list[tuple[Path, str, tuple[int, int] | None]] = []
-        for number, entry in enumerate(record.get("dirs") or ()):
-            if isinstance(entry, list) and len(entry) >= 3:
-                rel_d = str(entry[0])
-                d_id = self._parse_identity_pair([entry[1], entry[2]])
-            else:
-                rel_d = str(entry)
-                d_id = None
-            target = root if rel_d == "" else root / rel_d
-            if d_id is not None:
-                dir_identities[target] = d_id
-            dir_entries.append((target, _parked_dir_name(record["id"], number), d_id))
-        file_entries: list[tuple[Path, str, tuple[int, int] | None]] = []
-        for number, entry in enumerate(record.get("files") or ()):
-            if isinstance(entry, list) and len(entry) >= 4:
-                rel_f = str(entry[0])
-                f_id = self._parse_identity_pair([entry[2], entry[3]])
-            else:
-                rel_f = str(entry[0]) if isinstance(entry, list) and entry else str(entry)
-                f_id = None
-            file_entries.append((root / rel_f, _parked_name(record["id"], number), f_id))
-
-        for path, parked, expected_id, is_dir in [
-            *( (p, pk, eid, False) for p, pk, eid in file_entries ),
-            *( (p, pk, eid, True) for p, pk, eid in dir_entries ),
-        ]:
-            parked_path = path.parent / parked
-            if not os.path.lexists(parked_path):
-                continue
-            if expected_id is None or path.parent not in dir_identities:
-                self._note_error(f"{path} stays as {parked}: identity unverified")
-                complete = False
-                continue
-            try:
-                folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            except OSError as exc:
-                self._note_error(f"{path} stays as {parked}: {exc}")
-                complete = False
-                continue
-            try:
-                if not self._is_in_place(path.parent, folder, dir_identities):
-                    self._note_error(f"{path} stays as {parked}: parent identity changed")
-                    complete = False
-                    continue
-                if not self._put_back(parked, path, folder, expected_identity=expected_id, expected_is_dir=is_dir):
-                    complete = False
-            finally:
-                os.close(folder)
-
-        # Confirm no leftover parked artifacts of this release id remain anywhere under root.parent or root.
-        if os.path.isdir(root.parent):
-            with contextlib.suppress(OSError):
-                if any(name.startswith(prefix) for name in os.listdir(root.parent)):
-                    complete = False
-        if os.path.isdir(root) and not os.path.islink(root):
-            for _dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                if any(name.startswith(prefix) for name in (*dirnames, *filenames)):
-                    complete = False
-                    break
-        return complete
 
     def _is_booked(self, release_id: str) -> bool:
         for log in self.report_dir.glob("[0-9]*.jsonl") if self.report_dir else ():
