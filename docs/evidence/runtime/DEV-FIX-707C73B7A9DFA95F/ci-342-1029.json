@@ -1,0 +1,117 @@
+{
+ "run": "53158138274/1",
+ "job": 164612466801,
+ "artifact": 18408864721,
+ "artifact_zip_sha256": "3034aec3b3df5f43c032e282b95e30589e99e4e162b946e4030329d0570d3514",
+ "source": {
+  "commit_sha": "1d82bd993611c3d0ea822d04124cebcdafe4643a",
+  "tree_sha": "7820666e1b3077bb038f0628a98aa9a76adc651d"
+ },
+ "source_parents": [
+  "b44a0bb8b81641e54d84b3c322e4e20990304d68",
+  "58612a9d7dd6710cde0b004fa3f2b491172073bd"
+ ],
+ "playwright": {
+  "version": "Version 1.61.1",
+  "started_at": "2027-01-01T15:29:00Z",
+  "ended_at": "2027-01-01T15:38:26Z",
+  "exit_code": 0,
+  "environment": {
+   "project": "chromium",
+   "workers": "1",
+   "retries": "0"
+  }
+ },
+ "stats": {
+  "startTime": "2027-01-01T15:29:20.668Z",
+  "duration": 543879.425,
+  "expected": 130,
+  "skipped": 0,
+  "unexpected": 0,
+  "flaky": 0
+ },
+ "runner_completion": {
+  "run_id": "792d641d-005c-4d02-9d0b-599aadbfbfdc",
+  "started_at": "2027-01-01T15:26:13Z",
+  "environment": "isolated_stack",
+  "stage_exit_codes": {
+   "native": 0,
+   "native_handoff": 0,
+   "playwright": 0,
+   "recorder": 0,
+   "pytest": 0
+  },
+  "runner_exit_code": 0,
+  "cleanup_exit_code": 0
+ },
+ "cases": [
+  {
+   "title": "retained correct and decide writes carry retry-stable idempotency keys",
+   "ok": true,
+   "tags": [],
+   "tests": [
+    {
+     "timeout": 120000,
+     "annotations": [],
+     "expectedStatus": "passed",
+     "projectId": "chromium",
+     "projectName": "chromium",
+     "results": [
+      {
+       "workerIndex": 0,
+       "parallelIndex": 0,
+       "status": "passed",
+       "duration": 5169,
+       "errors": [],
+       "stdout": [],
+       "stderr": [],
+       "retry": 0,
+       "startTime": "2027-01-01T15:32:42.961Z",
+       "annotations": [],
+       "attachments": []
+      }
+     ],
+     "status": "expected"
+    }
+   ],
+   "id": "8987acac86e58a63db95-c13255ae4e87a073975e",
+   "file": "operator-network-assisted-intake.spec.ts",
+   "line": 342,
+   "column": 7
+  },
+  {
+   "title": "retained decisions and corrections survive page reload and a fresh browser context",
+   "ok": true,
+   "tags": [],
+   "tests": [
+    {
+     "timeout": 120000,
+     "annotations": [],
+     "expectedStatus": "passed",
+     "projectId": "chromium",
+     "projectName": "chromium",
+     "results": [
+      {
+       "workerIndex": 0,
+       "parallelIndex": 0,
+       "status": "passed",
+       "duration": 11910,
+       "errors": [],
+       "stdout": [],
+       "stderr": [],
+       "retry": 0,
+       "startTime": "2027-01-01T15:34:01.350Z",
+       "annotations": [],
+       "attachments": []
+      }
+     ],
+     "status": "expected"
+    }
+   ],
+   "id": "8987acac86e58a63db95-4b85fbb42c6e59c8e52a",
+   "file": "operator-network-assisted-intake.spec.ts",
+   "line": 1029,
+   "column": 7
+  }
+ ]
+}
