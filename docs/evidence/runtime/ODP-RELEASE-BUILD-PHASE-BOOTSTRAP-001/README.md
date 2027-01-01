@@ -140,12 +140,27 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
 1. **build dispatch**：`phase=build`、`release_sha=<candidate>`、四個
    `*_image` 留空、`release_lease` 留空。產出 artifact
    `runtime-release-images-<sha>` 與 `runtime-release-manifest-<sha>`。
-2. Supervisor 讀取 manifest，以 `.orchestrator/release_lease.py issue`（或
-   Supervisor 正常派工迴圈的 `release_lease_integration`）簽發綁定該
-   `manifest_digest` **與完整可信派送來源**的 lease：必須同時提供
-   `--github-repository`、`--dispatch-ref` 與 `--dispatch-ref-sha`（缺件、
-   格式不符、與 `--release-sha` 不一致或未通過 `candidate_sha` ancestry
-   檢查時，會在載入私鑰與寫入耐久紀錄庫前直接拒絕）。
+2. Supervisor 讀取 manifest，由正常派工迴圈（`release_lease_integration`）或
+   `.orchestrator/release_lease.py issue` 簽發綁定該 `manifest_digest` **與完整派送
+   來源**的 lease。兩個入口共用同一份可信設定（`release_lease_issuer`）與同一個遠端
+   查詢：實際使用的 repository、ref 與紀錄庫一律取自設定，commit 取自設定的遠端在該
+   ref 上的現值。
+
+   ```bash
+   python3 .orchestrator/release_lease.py issue \
+     --task-id <TASK-ID> --environment staging \
+     --github-repository <owner/repository> \
+     --dispatch-ref <該環境設定的 ref> \
+     --dispatch-ref-sha <核准的 40 碼 commit> \
+     --state-dir gs://<該環境的 bucket>/<prefix> \
+     --private-key-file <離線簽發金鑰> --output <lease.json>
+   ```
+
+   這四個來源參數只用來核對，不會被採用。缺件、格式不符、設定未啟用或沒有該環境、
+   repository／ref／紀錄庫與設定不同、遠端現值不是核准的 commit，或該 commit 不是
+   candidate 的 evidence-only descendant 時，都在開啟紀錄庫、載入私鑰與寫入之前拒絕；
+   寫入前會再查一次遠端。registry 判斷的是實際簽署的 `--dispatch-ref-sha`，所以沒有
+   另一個 `--release-sha`。repository 依 GitHub 規則不分大小寫；ref 與 SHA 必須完全相同。
 3. **deploy dispatch**：`phase=deploy`、四個 `*_image` 填入 handoff 的
    immutable reference、`release_lease` 帶入簽章文件。`build` job 依 `if`
    被 skip；`admission` 由受信任的 `github.repository`、`github.ref_name`
@@ -154,31 +169,133 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
    （workflow 不提供任何未簽署的來源覆寫 input；來源 ref 移動即使仍為
    evidence-only descendant 也會在消耗前拒絕），通過後 `deploy` 以 digest 部署。
 
-### 來源綁定與多環境隔離的同版切換、在途與舊租約處置與回復條件
+### 來源綁定與多環境隔離：切換、撤銷與回復
 
-- **同版切換**：workflow（`.github/workflows/deploy-dev.yml` 與
-  `delivery_toolchain/release/check_runtime_admission.py`）與簽發端
-  （Supervisor / `.orchestrator/release_lease.py`）須同版切換（或先升級
-  簽發端再切換 workflow），並確認沒有在途 `issuing` 預留與待消耗舊租約。
-  多環境隔離以 `release_lease_issuer.environments` 為每個啟用環境指定互不重複
-  的正規化 `gs://bucket/prefix` 與 `dispatch_ref`（任意兩個明確映射環境不得
-  共用同一正規化 bucket/prefix，含斜線、query 與 fragment 別名）；省略
-  `environments` 時仍維持既有單值 `state_uri`/`dispatch_ref` 行為。
-- **在途預留與舊租約處置（禁止降級放行）**：`deploy-dev.yml` 固定傳入
-  `--require-dispatch-binding`，**嚴禁**移除該檢查或對未綁定來源的舊租約
-  降級放行。尚未消耗的舊版未綁定租約須等待過期或以
-  `.orchestrator/release_lease.py revoke <lease_id> --reason "<原因>"` 明確
-  撤銷後，再以新的核准與完整來源綁定重簽。未釘住 `github_repository` 或
-  `dispatch_ref_sha` 的舊版 `issuing` 預留由新版 Supervisor 原樣保留並以
-  設定不符拒絕，不推測來源、不覆寫既有證據亦不重簽。
-- **回復條件**：僅需退回單值環境設定時，於無在途 `issuing` 預留的前提下
-  移除 `release_lease_issuer.environments`、保留有效單值 `state_uri` 與
-  `dispatch_ref`，再經一次正常設定載入生效。若要完整退回來源綁定切換前的
-  基線，必須在無在途預留與未消耗新版租約時**同版**回復 workflow 與簽發端，
-  不得只回復單側或移除 `--require-dispatch-binding`。
-- **既有核准與防護邊界不變**：Human/Ops 單次 nonce 核准、GitHub environment
-  `required_reviewers`、staged gate registry、manifest 與 component digest
-  綁定、`concurrency` 與耐久 CAS 單次消耗全部維持不變。
+簽發端（Supervisor 與 `issue`）只有一份；驗證端**每個派送 ref 各有一份**，因為
+`admission` 執行的是該 ref 自己的 `deploy-dev.yml`，並 checkout `github.sha`。兩端版本
+不同時不會誤放行，但也不能部署：
+
+| 簽發端 | 該 ref 的驗證端 | 結果 |
+|---|---|---|
+| 新 | 新 | 正常，精確 SHA 且只消耗一次 |
+| 新 | 舊 | 拒絕：舊驗證端不認得新增的簽署欄位，簽章驗證不過，lease 不消耗 |
+| 舊 | 新 | 拒絕：lease 沒有來源綁定，不消耗 |
+
+因此**不可以先單獨升級簽發端，也不可以先單獨升級某個 ref**。切換必須在下述暫停窗口內完成。
+
+#### 1. 開始暫停窗口
+
+全部成立才可以往下做：
+
+- 停止建立新的 `release_lease_request`，並以一次正常載入套用
+  `release_lease_issuer.enabled: false`。停用期間 Supervisor 與 `issue` 都不簽發。
+- 沒有任何卡片的 `release_lease_issuance.state` 是 `issuing`，也沒有執行中的
+  `Runtime Release` deploy run。`issuing` 預留須先用原設定跑到結束；設定一改，它會原樣
+  保留並拒絕續行，不會搬到另一個紀錄庫。
+- 每個使用中的紀錄庫裡，尚未消耗的 lease 都已過期或已撤銷（見第 5 節）。
+
+#### 2. 逐一核對每個啟用 ref 的版本
+
+對每個環境設定的 `dispatch_ref` 各做一次，任何一個不符就不啟用該環境：
+
+```bash
+git ls-remote https://github.com/<owner/repository>.git refs/heads/<ref>
+git fetch origin <該 SHA>
+git grep -n -e '--require-dispatch-binding' <該 SHA> -- .github/workflows/deploy-dev.yml
+git grep -n -e 'def canonical_repository' <該 SHA> -- delivery_toolchain/release/release_lease.py
+```
+
+兩個 `git grep` 都要有結果，且 `<該 SHA>` 之後就是要核准的 `--dispatch-ref-sha`。
+
+**舊 candidate 不能靠移動 ref 取得新驗證端。** 驗證端不是 evidence 路徑，把 ref 移到含
+新驗證端的 commit 會被祖先檢查拒絕（`intervening commits touch non-evidence paths`）。
+舊 candidate 必須：
+
+1. 從已含新驗證端的 commit 產生新的 candidate SHA；
+2. 重跑 `phase=build`，得到新的 image digest 與 `manifest_digest`；
+3. 在新 candidate 的 evidence-only descendant 重新登錄 registry 與 manifest 綁定；
+4. 取得新的 Human/Ops 核准（新的 `approval_id` 與 nonce）。舊核准綁定舊 candidate 與
+   舊 digest，不可沿用。GitHub environment 的 `required_reviewers` 照常核准。
+
+#### 3. 同步每個環境的紀錄庫
+
+| 環境 | Supervisor 設定 | 該 GitHub environment 的變數 |
+|---|---|---|
+| dev | `environments.dev.state_uri` | `ODP_RELEASE_LEASE_STATE_URI` |
+| staging | `environments.staging.state_uri` | `ODP_RELEASE_LEASE_STATE_URI`，以及 `ODP_PRODUCTION_RELEASE_LEASE_STATE_URI` |
+| production | `environments.production.state_uri` | `ODP_RELEASE_LEASE_STATE_URI` |
+
+- 同一列兩邊必須是同一個 `gs://bucket/prefix`，否則 lease 在消耗端找不到而被拒絕。
+- 任兩個明確映射的環境不得共用紀錄庫；斜線、query 與 fragment 的別名也算同一個。
+  省略 `environments` 時，所有環境維持使用單值 `state_uri`／`dispatch_ref`。
+- staging 的 `ODP_PRODUCTION_RELEASE_LEASE_STATE_URI` 必須等於 production environment 的
+  `ODP_RELEASE_LEASE_STATE_URI`。它是 staging 首次發行時讀取 production lineage 的唯一來源，
+  不是 staging 自己的紀錄庫。
+- **production 保留原本的紀錄庫。** production 的首次發行檢查只讀自己現在的紀錄庫；換成空的
+  prefix 會讓已消耗的發行看起來從未發生。`retired_state_uris` 只供簽發端讀取，不會補上這段
+  lineage。確實要搬移時，須另案核准完整歷史（含已消耗紀錄）的受控遷移，不在本流程內。
+
+#### 4. 換過紀錄庫的環境：登記原紀錄庫
+
+lease id 只在簽發它的紀錄庫裡有意義；在新庫查不到不代表沒用過，複製過去的紀錄也不算證明。
+環境換庫時（單值轉映射，或移除映射退回單值），把它用過的紀錄庫登記在可信設定：
+
+```json
+"release_lease_issuer": {
+  "environments": {
+    "dev": {"state_uri": "gs://<新 bucket>/<prefix>", "dispatch_ref": "dev"}
+  },
+  "retired_state_uris": {"dev": ["gs://<原 bucket>/<prefix>"]}
+}
+```
+
+- 原庫只讀不寫。原 lease **已撤銷**，或**確定過期且未消耗**，同一張卡才可以用新的 Human/Ops
+  核准重新辦理；新 lease 只寫入現在的紀錄庫。
+- 下列情況維持拒絕：原 lease 仍有效、已消耗、紀錄遺失或不一致、原庫讀不到、沒有登記原庫，
+  以及紀錄屬於另一個環境。已消耗的卡請另開新卡，不要改寫歷史。
+- 同一個紀錄庫可以登記給多個環境，也可以仍是另一個環境現用的紀錄庫（單值時期本來就是共用）。
+  把目前使用的紀錄庫一併列入沒有影響，所以來回切換時清單可以保持不變。
+- Supervisor 的身分必須能讀取清單上的紀錄庫；移除登記後，歷史在那裡的卡會再度被拒絕。
+- 本流程不搬移任何既有紀錄。
+
+#### 5. 撤銷原紀錄庫中的 lease
+
+`--state-dir` 沒有預設值，必須寫出**簽發當時**的紀錄庫。它記錄在卡片
+`release_lease_issuance`（或 history）的 `state_uri`；不要改填新庫。
+
+```bash
+python3 .orchestrator/release_lease.py show <lease_id> \
+  --state-dir gs://<原 bucket>/<prefix>
+python3 .orchestrator/release_lease.py revoke <lease_id> \
+  --reason "<原因>" --state-dir gs://<原 bucket>/<prefix>
+```
+
+已消耗的 lease 不能撤銷。舊版未綁定來源的 lease 只能過期或撤銷後重簽；**嚴禁**移除
+`--require-dispatch-binding` 或以其他方式降級放行。缺少 `github_repository` 或
+`dispatch_ref_sha` 的舊版 `issuing` 預留會原樣保留並拒絕，不推測來源，也不重簽。
+
+#### 6. 結束暫停窗口
+
+第 1 至 4 節都核對完成後，以一次正常載入套用新設定並設回 `enabled: true`。設定只在載入時
+讀取；之後切換環境不需要再改設定或重啟。先完成一個環境的部署並讀回 `consumed`，再開放其他環境。
+
+#### 7. 回復條件
+
+回復同樣要先完成第 1 節的暫停窗口。
+
+- **只退回單值設定**：移除 `environments`，確認單值 `state_uri`／`dispatch_ref` 有效，並在
+  `retired_state_uris` 登記各環境映射期間用過的紀錄庫。單值對所有環境生效，所以只有 GitHub
+  變數等於該單值的環境可以部署；其餘環境先同步 `ODP_RELEASE_LEASE_STATE_URI`，或不要送出請求。
+  production 與 staging 的 `ODP_PRODUCTION_RELEASE_LEASE_STATE_URI` 仍須指向保有 production
+  lineage 的原紀錄庫，不可隨單值改動。
+- **完整退回切換前的版本**：簽發端與**每一個**啟用 ref 的驗證端必須一起退回，且沒有在途預留
+  與未消耗的新版 lease。舊版設定檢查不認得 `environments` 與 `retired_state_uris`，兩者都要
+  移除；此後歷史在其他紀錄庫的卡會維持拒絕。驗證端退回會改變非 evidence 路徑，同樣需要
+  第 2 節的新 candidate、重新 build 與重新核准。
+- 不得只回復單側，也不得只移除 `--require-dispatch-binding`。
+
+Human/Ops 單次 nonce 核准、GitHub environment `required_reviewers`、staged gate registry、
+manifest 與 component digest 綁定、`concurrency` 與耐久 CAS 單次消耗在切換與回復期間全部不變。
 
 ## 可重跑性：為什麼 manifest 不含時間與 run id
 

@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 
 import pytest
+import release_lease as issuer_module
+import release_lease_integration as bridge
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from release_lease import (
     ARCHIVE_UNREADABLE,
@@ -23,6 +25,7 @@ from release_lease import (
 )
 from task_archive import archive_task_path
 
+from delivery_toolchain.release import release_lease as native_lease
 from delivery_toolchain.release.release_lease import (
     STATE_ISSUED,
     STATE_REVOKED,
@@ -37,6 +40,8 @@ CANDIDATE_SHA = "e" * 40
 TASK_ID = "ODP-RELEASE-DEPLOY-001"
 DEPENDENCY_ID = "ODP-RELEASE-MANIFEST-GATES-001"
 RELEASE_ID = "odp-20260824-001"
+REPOSITORY = "example/odayplus"
+STATE_URI = "gs://unit-test-dev/release-leases"
 
 
 def build_manifest(candidate_sha: str = CANDIDATE_SHA) -> dict:
@@ -110,8 +115,60 @@ def build_status(*, dependency_status: str = "done", depends_on: list[str] | Non
     }
 
 
+def trust(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state_dir: Path, tips: dict[str, str]) -> dict:
+    """Give the CLI one trusted configuration, one remote and one store, and count what it touches.
+
+    Only the three external reads are replaced: the remote's answer, the GCS client and
+    the key file. Configuration, source resolution and ancestry are the real ones.
+    """
+    config_path = tmp_path / "trusted-config.json"
+    settings = {
+        "enabled": True,
+        "secret_reference": "projects/999999999999/secrets/test-release-lease-key",
+        "state_uri": "",
+        "github_repository": REPOSITORY,
+        "workflow": ".github/workflows/deploy-dev.yml",
+        "environments": {
+            "dev": {"state_uri": STATE_URI, "dispatch_ref": "dev"},
+            "production": {"state_uri": "gs://unit-test-production/release-leases", "dispatch_ref": "release/production"},
+        },
+    }
+
+    def configure(**changes) -> None:
+        settings.update(changes)
+        config_path.write_text(json.dumps({"release_lease_issuer": settings}), encoding="utf-8")
+
+    configure()
+    monkeypatch.setenv("ORCH_CONFIG_PATH", str(config_path))
+    queried: list[str] = []
+    opened: list[str] = []
+    keys: list[object] = []
+
+    def remote(root, url, patterns):
+        queried.append(url)
+        if url != f"https://github.com/{REPOSITORY}.git":
+            return None
+        return [f"{sha}\trefs/heads/{ref}" for ref, sha in tips.items() if f"refs/heads/{ref}" in patterns]
+
+    def open_store(uri, *, require_existing=False):
+        opened.append(str(uri))
+        return LeaseStateStore(state_dir) if uri == STATE_URI else LeaseStateStore(uri, require_existing=require_existing)
+
+    load_key = issuer_module.load_private_key
+
+    def count_key(**kwargs):
+        keys.append(kwargs)
+        return load_key(**kwargs)
+
+    monkeypatch.setattr(bridge, "_remote_ref_lines", remote)
+    monkeypatch.setattr(issuer_module, "LeaseStateStore", open_store)
+    monkeypatch.setattr(issuer_module, "load_private_key", count_key)
+    return {"configure": configure, "config_path": config_path, "settings": settings,
+            "queried": queried, "opened": opened, "keys": keys, "tips": tips}
+
+
 @pytest.fixture
-def supervisor(tmp_path: Path) -> dict:
+def supervisor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     private_pem, public_pem = generate_keypair()
     private_key_path = tmp_path / "lease.key"
     private_key_path.write_bytes(private_pem)
@@ -141,6 +198,7 @@ def supervisor(tmp_path: Path) -> dict:
         "status": build_status(),
         "status_path": status_path,
         "state_dir": tmp_path / "release-leases",
+        "trusted": trust(monkeypatch, tmp_path, tmp_path / "release-leases", {"dev": CANDIDATE_SHA}),
     }
 
 
@@ -540,7 +598,7 @@ def cli_issue_args(supervisor: dict, output: Path, **extra) -> list[str]:
         "--manifest",
         str(supervisor["manifest_path"]),
         "--state-dir",
-        str(supervisor["state_dir"]),
+        extra.get("state_uri", STATE_URI),
         "--private-key-file",
         str(supervisor["private_key_path"]),
         "--output",
@@ -556,8 +614,6 @@ def cli_issue_args(supervisor: dict, output: Path, **extra) -> list[str]:
             argv.extend(["--dispatch-ref", dispatch_ref])
         if dispatch_ref_sha is not None:
             argv.extend(["--dispatch-ref-sha", dispatch_ref_sha])
-    if extra.get("release_sha") is not None:
-        argv.extend(["--release-sha", extra["release_sha"]])
     return argv
 
 
@@ -590,7 +646,7 @@ def test_cli_revoke_then_show_reports_the_state_without_the_credential(
     lease = json.loads(output.read_text(encoding="utf-8"))
     capsys.readouterr()
 
-    common = ["--state-dir", str(supervisor["state_dir"])]
+    common = ["--state-dir", STATE_URI]
     assert main(["revoke", lease["lease_id"], "--reason", "candidate withdrawn", *common]) == 0
     capsys.readouterr()
 
@@ -616,7 +672,7 @@ def test_cli_issue_propagates_signed_dispatch_binding(supervisor, monkeypatch) -
         supervisor,
         output,
         github_repository="example/odayplus",
-        dispatch_ref="release/staging",
+        dispatch_ref="dev",
         dispatch_ref_sha=CANDIDATE_SHA,
     )
     assert main(args) == 0
@@ -624,7 +680,7 @@ def test_cli_issue_propagates_signed_dispatch_binding(supervisor, monkeypatch) -
     lease = json.loads(output.read_text(encoding="utf-8"))
     store = LeaseStateStore(supervisor["state_dir"], require_existing=True)
     assert lease["github_repository"] == "example/odayplus"
-    assert lease["dispatch_ref"] == "release/staging"
+    assert lease["dispatch_ref"] == "dev"
     assert lease["dispatch_ref_sha"] == CANDIDATE_SHA
     assert verify_lease(
         lease,
@@ -635,7 +691,7 @@ def test_cli_issue_propagates_signed_dispatch_binding(supervisor, monkeypatch) -
         expected_manifest_digest=supervisor["manifest"]["manifest_digest"],
         expected_environment="dev",
         expected_github_repository="example/odayplus",
-        expected_dispatch_ref="release/staging",
+        expected_dispatch_ref="dev",
         expected_dispatch_ref_sha=CANDIDATE_SHA,
     ) == []
     assert any(
@@ -685,25 +741,110 @@ def test_cli_and_programmatic_issue_refuse_missing_or_malformed_dispatch_binding
     assert list(store.directory.glob("*.json")) == []
 
 
-def test_cli_issue_refuses_mismatched_release_sha_and_dispatch_ref_sha_before_store_write(
-    supervisor, capsys,
-) -> None:
-    output = supervisor["tmp_path"] / "mismatched.json"
-    assert main(
-        cli_issue_args(
-            supervisor,
-            output,
-            release_sha="1" * 40,
-            dispatch_ref_sha="2" * 40,
-        )
-    ) == 1
-    assert not output.exists()
-    assert not supervisor["state_dir"].exists()
-    assert "--release-sha must match --dispatch-ref-sha" in capsys.readouterr().err
+_UNTRUSTED_ISSUES = {
+    # case: (arguments the operator names, configuration changes, remote tips, refusal, remote is asked)
+    "another_repository": ({"github_repository": "attacker/odayplus"}, {}, None, "not the repository the trusted", False),
+    "another_ref": ({"dispatch_ref": "release/production"}, {}, None, "not the trusted ref of dev", False),
+    "ref_in_another_case": ({"dispatch_ref": "Dev"}, {}, None, "not the trusted ref of dev", False),
+    "another_environments_store": (
+        {"state_uri": "gs://unit-test-production/release-leases"}, {}, None, "not the trusted store of dev", False),
+    "a_local_store": ({"state_uri": "/tmp/release-leases"}, {}, None, "not the trusted store of dev", False),
+    "no_store": ({"state_uri": ""}, {}, None, "not the trusted store of dev", False),
+    "remote_holds_another_commit": ({}, {}, {"dev": "f" * 40}, "not the commit example/odayplus holds", True),
+    "named_commit_is_not_the_tip": ({"dispatch_ref_sha": "f" * 40}, {}, None, "not the commit example/odayplus holds", True),
+    "ref_absent_from_the_remote": ({}, {}, {}, "does not resolve to exactly one commit", True),
+    "environment_not_mapped": (
+        {}, {"environments": {"staging": {"state_uri": STATE_URI, "dispatch_ref": "dev"}}}, None, "no trusted issuer mapping", False),
+    "issuer_disabled": ({}, {"enabled": False}, None, "does not enable a release lease issuer", False),
+    "issuer_settings_invalid": ({}, {"github_repository": "not-a-repository"}, None, "owner/repository identifier", False),
+}
+
+
+@pytest.mark.parametrize("case", _UNTRUSTED_ISSUES)
+def test_cli_issue_refuses_an_untrusted_source_or_store_before_any_side_effect(supervisor, capsys, case: str) -> None:
+    named, changes, tips, expected, asked = _UNTRUSTED_ISSUES[case]
+    trusted = supervisor["trusted"]
+    trusted["configure"](**changes)
+    if tips is not None:
+        trusted["tips"].clear()
+        trusted["tips"].update(tips)
+    before = trusted["config_path"].read_bytes()
+    output = supervisor["tmp_path"] / "refused.json"
+    assert main(cli_issue_args(supervisor, output, **named)) == 1
+    assert expected in capsys.readouterr().err
+    assert trusted["opened"] == trusted["keys"] == [] and not output.exists() and not supervisor["state_dir"].exists()
+    assert bool(trusted["queried"]) is asked
+    assert trusted["config_path"].read_bytes() == before
+
+
+def test_cli_issue_without_a_configuration_is_refused(supervisor, capsys) -> None:
+    trusted = supervisor["trusted"]
+    trusted["config_path"].unlink()
+    assert main(cli_issue_args(supervisor, supervisor["tmp_path"] / "refused.json")) == 1
+    assert "config does not exist" in capsys.readouterr().err
+    assert trusted["opened"] == trusted["keys"] == trusted["queried"] == []
+
+
+def test_cli_issue_refuses_a_source_that_moves_before_the_write(supervisor, monkeypatch, capsys) -> None:
+    trusted, load_key = supervisor["trusted"], issuer_module.load_private_key
+
+    def move(**kwargs):
+        trusted["tips"]["dev"] = "f" * 40
+        return load_key(**kwargs)
+
+    monkeypatch.setattr(issuer_module, "load_private_key", move)
+    output = supervisor["tmp_path"] / "moved.json"
+    assert main(cli_issue_args(supervisor, output)) == 1
+    assert "not the commit example/odayplus holds" in capsys.readouterr().err
+    assert trusted["opened"] == [STATE_URI] and not output.exists()
+    assert list(supervisor["state_dir"].glob("*.json")) == []
+
+
+def test_cli_never_assumes_a_store(supervisor, capsys) -> None:
+    for command in (["revoke", "lease-" + "0" * 32, "--reason", "x"], ["show", "lease-" + "0" * 32],
+                    ["issue", "--task-id", TASK_ID, "--environment", "dev"]):
+        with pytest.raises(SystemExit):
+            main(command)
+        assert "--state-dir" in capsys.readouterr().err
+    assert supervisor["trusted"]["opened"] == []
+
+
+@pytest.mark.parametrize("configured", ["example/odayplus", "Example/ODayPlus"])
+def test_repository_spelling_is_one_identity_and_everything_else_is_exact(supervisor, configured: str) -> None:
+    supervisor["trusted"]["configure"](github_repository=configured)
+    output = supervisor["tmp_path"] / "lease.json"
+    assert main(cli_issue_args(supervisor, output, github_repository="EXAMPLE/OdayPlus")) == 0
+    lease = json.loads(output.read_text(encoding="utf-8"))
+    assert lease["github_repository"] == REPOSITORY
+
+    def errors(**expected) -> list[str]:
+        return verify_lease(
+            lease, public_key=supervisor["public_key"], state_store=LeaseStateStore(supervisor["state_dir"]),
+            **{"expected_github_repository": "Example/ODayPlus", "expected_dispatch_ref": "dev",
+               "expected_dispatch_ref_sha": CANDIDATE_SHA, **expected})
+
+    assert errors() == []
+    for field, value in (
+        ("github_repository", "example/odayplus2"), ("github_repository", "other/odayplus"), ("github_repository", "odayplus"),
+        ("dispatch_ref", "Dev"), ("dispatch_ref_sha", CANDIDATE_SHA.upper()), ("dispatch_ref_sha", "f" * 40),
+    ):
+        refused = errors(**{f"expected_{field}": value})
+        assert len(refused) == 1 and f"lease.{field}" in refused[0]
+
+
+def test_the_registry_judges_the_commit_that_is_signed(supervisor) -> None:
+    """The candidate itself is eligible; the commit the lease would name is not."""
+    store = LeaseStateStore(supervisor["state_dir"])
+    with pytest.raises(LeaseIssuanceError) as excinfo:
+        issue(supervisor, state_store=store, dispatch_ref_sha="f" * 40)
+    assert any("is not an ancestor of expected SHA" in error for error in excinfo.value.errors)
+    assert list(store.directory.glob("*.json")) == []
+    with pytest.raises(TypeError):
+        issue(supervisor, state_store=store, release_sha=CANDIDATE_SHA)
 
 
 def test_cli_issue_to_admission_cutover_contract_refuses_descendant_drift_and_legacy_lease(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, monkeypatch, capsys,
 ) -> None:
     import subprocess
 
@@ -745,7 +886,13 @@ def test_cli_issue_to_admission_cutover_contract_refuses_descendant_drift_and_le
     git("commit", "-m", "evidence 2")
     e2 = git("rev-parse", "HEAD")
 
+    (repo / "src" / "verifier.py").write_text("print('new verifier')\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "newer verifier")
+    newer_verifier = git("rev-parse", "HEAD")
+
     monkeypatch.chdir(repo)
+    monkeypatch.setattr(issuer_module, "ROOT", repo)
 
     # Point check_candidate_ancestry at the isolated temp git repo while keeping
     # the real CLI and admission code paths intact.
@@ -802,12 +949,15 @@ def test_cli_issue_to_admission_cutover_contract_refuses_descendant_drift_and_le
     status_path.write_text(json.dumps(build_status()), encoding="utf-8")
     state_dir = tmp_path / "release-leases"
 
+    trusted = trust(monkeypatch, tmp_path, state_dir, {"release/dev": "f" * 40})
+    trusted["configure"](environments={"dev": {"state_uri": STATE_URI, "dispatch_ref": "release/dev"}})
+
     # Non-descendant dispatch_ref_sha refused before touching store.
     bad_out = tmp_path / "bad.json"
     assert main([
         "issue", "--task-id", TASK_ID, "--environment", "dev",
         "--status", str(status_path), "--registry", str(registry_path),
-        "--manifest", str(manifest_path), "--state-dir", str(state_dir),
+        "--manifest", str(manifest_path), "--state-dir", STATE_URI,
         "--private-key-file", str(priv_path), "--output", str(bad_out),
         "--github-repository", "example/odayplus", "--dispatch-ref", "release/dev",
         "--dispatch-ref-sha", "f" * 40,
@@ -815,12 +965,26 @@ def test_cli_issue_to_admission_cutover_contract_refuses_descendant_drift_and_le
     assert not bad_out.exists()
     assert not state_dir.exists()
 
+    # An old candidate does not reach a newer verifier by moving its ref there.
+    trusted["tips"]["release/dev"] = newer_verifier
+    assert main([
+        "issue", "--task-id", TASK_ID, "--environment", "dev",
+        "--status", str(status_path), "--registry", str(registry_path),
+        "--manifest", str(manifest_path), "--state-dir", STATE_URI,
+        "--private-key-file", str(priv_path), "--output", str(bad_out),
+        "--github-repository", "example/odayplus", "--dispatch-ref", "release/dev",
+        "--dispatch-ref-sha", newer_verifier,
+    ]) == 1
+    assert "touch non-evidence paths: src/verifier.py" in capsys.readouterr().err
+    assert trusted["opened"] == trusted["keys"] == [] and not state_dir.exists()
+
     # Valid CLI issue bound to E1 succeeds.
+    trusted["tips"]["release/dev"] = e1
     bound_out = tmp_path / "bound.json"
     assert main([
         "issue", "--task-id", TASK_ID, "--environment", "dev",
         "--status", str(status_path), "--registry", str(registry_path),
-        "--manifest", str(manifest_path), "--state-dir", str(state_dir),
+        "--manifest", str(manifest_path), "--state-dir", STATE_URI,
         "--private-key-file", str(priv_path), "--output", str(bound_out),
         "--github-repository", "example/odayplus", "--dispatch-ref", "release/dev",
         "--dispatch-ref-sha", e1,
@@ -845,7 +1009,20 @@ def test_cli_issue_to_admission_cutover_contract_refuses_descendant_drift_and_le
     assert any("lease.dispatch_ref_sha" in e for e in e2_receipt["errors"]), e2_receipt["errors"]
     assert store.get(bound_lease["lease_id"])["state"] == STATE_ISSUED
 
-    # Exact E1 admitted and consumed once; replay refused.
+    # A verifier from before the source binding refuses it too: upgrading only the
+    # issuer admits nothing, on whichever ref still carries the old verifier.
+    with monkeypatch.context() as older:
+        older.setattr(native_lease, "LEASE_FIELDS", tuple(
+            field for field in native_lease.LEASE_FIELDS
+            if field not in ("github_repository", "dispatch_ref", "dispatch_ref_sha")))
+        unbound_admit = [arg for arg in common_admit if arg != "--require-dispatch-binding"]
+        assert admission_main(["--sha", e1, "--lease-file", str(bound_out), *unbound_admit]) == 1
+    old_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert any("signature does not verify" in e for e in old_receipt["errors"]), old_receipt["errors"]
+    assert store.get(bound_lease["lease_id"])["state"] == STATE_ISSUED
+
+    # Exact E1 admitted and consumed once, however GitHub spells the repository; replay refused.
+    common_admit[common_admit.index("example/odayplus")] = "Example/ODayPlus"
     assert admission_main(["--sha", e1, "--lease-file", str(bound_out), *common_admit]) == 0
     assert store.get(bound_lease["lease_id"])["state"] == "consumed"
     assert admission_main(["--sha", e1, "--lease-file", str(bound_out), *common_admit]) == 1

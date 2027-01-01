@@ -4083,6 +4083,11 @@ _DAMAGED_IDENTITY = {
 }
 
 
+def _damaged_identity_errors(damage: str) -> list[str]:
+    """Every damage is lost evidence; a store nobody vouches for is also named as such."""
+    return [_HISTORICAL_CORRUPTED, *([bridge._HISTORY_STORE_UNTRUSTED] if damage == "store_other" else [])]
+
+
 @pytest.mark.parametrize("damaged", ["reserved", "recovered"])
 @pytest.mark.parametrize("damage", ["none", *_DAMAGED_IDENTITY])
 def test_a_reservation_that_lost_its_identity_never_proves_it_was_unwritten(
@@ -4105,7 +4110,7 @@ def test_a_reservation_that_lost_its_identity_never_proves_it_was_unwritten(
     harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
     request = _approve(harness, "b", NOW)
     going = damage == "none"
-    _assert_settled(harness, default_entry, now=NOW, expected=None if going else [_HISTORICAL_CORRUPTED],
+    _assert_settled(harness, default_entry, now=NOW, expected=None if going else _damaged_identity_errors(damage),
                     calls=["secret", "dispatch"] if going else [])
     task = _read_status(harness)["tasks"][1]
     assert task[bridge.ISSUANCE_HISTORY_FIELD] == [record]
@@ -4136,7 +4141,7 @@ def test_a_damaged_reservation_is_neither_resumed_nor_yielded(
     settled = harness["status_path"].read_bytes()
     assert not default_entry["run"]() and harness["status_path"].read_bytes() == settled
     _approve(harness, "b", NOW)
-    _assert_settled(harness, default_entry, now=NOW, expected=[_HISTORICAL_CORRUPTED], calls=[])
+    _assert_settled(harness, default_entry, now=NOW, expected=_damaged_identity_errors(damage), calls=[])
     assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD] == [recovered]
     assert default_entry["calls"] == [] and not revoked and store.list_records() == []
 

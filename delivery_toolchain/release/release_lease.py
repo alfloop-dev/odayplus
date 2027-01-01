@@ -151,6 +151,18 @@ PRIVATE_KEY_ENV = "ODP_RELEASE_LEASE_PRIVATE_KEY"
 PUBLIC_KEY_ENV = "ODP_RELEASE_LEASE_PUBLIC_KEY"
 
 
+def canonical_repository(value: Any) -> str | None:
+    """Return the one spelling of an owner/repository identity, or None when it is not one.
+
+    GitHub resolves owner and repository names without regard to case, so every
+    spelling names one repository. Refs and SHAs are exact and never folded.
+    """
+
+    if not isinstance(value, str) or not REPOSITORY_PATTERN.fullmatch(value):
+        return None
+    return value.lower()
+
+
 class LeaseError(Exception):
     """Base error for lease operations. Every subclass is a fail-closed stop."""
 
@@ -1338,7 +1350,13 @@ def _binding_errors(
         if expected is None:
             continue
         actual = lease.get(field)
-        if actual != expected:
+        if field == "github_repository":
+            matches = canonical_repository(expected) is not None and (
+                canonical_repository(actual) == canonical_repository(expected)
+            )
+        else:
+            matches = actual == expected
+        if not matches:
             errors.append(
                 f"lease.{field} does not match the requested {expected!r}"
             )
@@ -1588,6 +1606,7 @@ __all__ = [
     "build_receipt",
     "canonical_bytes",
     "canonical_payload",
+    "canonical_repository",
     "dispatch_binding_errors",
     "generate_keypair",
     "is_gcs_state_uri",

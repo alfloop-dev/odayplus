@@ -65,6 +65,8 @@ from delivery_toolchain.release.release_lease import (
     _parse_timestamp,
     _validity_window_errors,
     build_receipt,
+    canonical_repository,
+    dispatch_binding_errors,
     json_values_equal,
     leases_for_task,
     lineage_recovery_errors,
@@ -141,6 +143,9 @@ _AUTHORIZATION_CHANGED = "release authorization changed before the durable lease
 _ENVIRONMENT_NOT_MAPPED = "release target environment has no trusted issuer mapping"
 _ISSUER_SETTINGS_CHANGED = "release issuer settings do not match the interrupted issuance"
 _DISPATCH_REF_MOVED = "dispatch ref moved after the release receipt was written"
+_ISSUER_NOT_ENABLED = "the trusted configuration does not enable a release lease issuer"
+_HISTORY_STORE_UNTRUSTED = "release history names a lease store the trusted settings do not assign to this environment"
+_RETIRED_LEASE_CONSUMED = "a retired lease store of this environment holds a consumed lease of this task"
 _RECONCILIATION_DIAGNOSTICS = frozenset({
     _VERIFICATION_MATERIAL_UNAVAILABLE,
     _HISTORICAL_SIGNATURE_UNVERIFIABLE,
@@ -157,6 +162,8 @@ _RECONCILIATION_DIAGNOSTICS = frozenset({
     _ENVIRONMENT_NOT_MAPPED,
     _ISSUER_SETTINGS_CHANGED,
     _DISPATCH_REF_MOVED,
+    _HISTORY_STORE_UNTRUSTED,
+    _RETIRED_LEASE_CONSUMED,
 })
 _RELEASE_ID_MISMATCH = "durable lease release_id does not match manifest"
 _REQUEST_LAPSED = "release_lease_request has expired"
@@ -291,6 +298,35 @@ def _parse_valid_state_uri(uri: Any) -> tuple[str, str] | None:
         return None
 
 
+def _same_store(left: Any, right: Any) -> bool:
+    """Return True when two URIs open one store, however each of them is spelled."""
+    store = _parse_valid_state_uri(left)
+    return store is not None and store == _parse_valid_state_uri(right)
+
+
+def _retired_store_settings(raw: Any) -> tuple[dict[str, list[str]], list[str]]:
+    """Validate the stores each environment used before its present one.
+
+    They are only ever read, to settle the history a card wrote there. Nothing is
+    issued into, dispatched from or revoked in them. One store may be listed for
+    several environments, or still serve another one: the single ``state_uri`` was
+    shared by all of them.
+    """
+    if not isinstance(raw, dict) or not raw:
+        return {}, ["retired_state_uris must be an object naming at least one target environment"]
+    retired: dict[str, list[str]] = {}
+    errors: list[str] = []
+    for name, uris in raw.items():
+        label = f"retired_state_uris.{name}"
+        if name not in _TARGET_ENVIRONMENTS:
+            errors.append(f"{label} is not a target environment ({', '.join(_TARGET_ENVIRONMENTS)})")
+        elif not isinstance(uris, list) or not uris or any(_parse_valid_state_uri(uri) is None for uri in uris):
+            errors.append(f"{label} must be a list of gs://bucket/prefix CAS stores")
+        else:
+            retired[name] = [uri for at, uri in enumerate(uris) if not any(_same_store(uri, seen) for seen in uris[:at])]
+    return retired, errors
+
+
 def _environment_settings(raw: Any) -> tuple[dict[str, dict[str, str]], list[str]]:
     """Validate the trusted target_environment mapping; nothing in it has a default."""
     if not isinstance(raw, dict) or not raw:
@@ -334,12 +370,15 @@ def _settings_for_environment(issuer: dict[str, Any], target_environment: Any) -
     """Return one request's own copy of the issuer settings.
 
     Without a mapping every environment uses the single store and source. With one,
-    an environment it does not name gets neither, and never another one's.
+    an environment it does not name gets neither, and never another one's. Its own
+    retired stores come along for reading history; the present store is never one.
     """
-    settings = {key: value for key, value in issuer.items() if key != "environments"}
+    settings = {key: value for key, value in issuer.items() if key not in ("environments", "retired_state_uris")}
     if "environments" in issuer:
         selected = issuer["environments"].get(target_environment) if isinstance(target_environment, str) else None
         settings.update(selected or dict.fromkeys(_ENVIRONMENT_SETTINGS))
+    retired = issuer.get("retired_state_uris", {}).get(target_environment, []) if isinstance(target_environment, str) else []
+    settings["retired_state_uris"] = [uri for uri in retired if not _same_store(uri, settings["state_uri"])]
     return settings
 
 
@@ -373,9 +412,13 @@ def issuer_settings(config: dict[str, Any]) -> tuple[dict[str, Any] | None, list
         if _parse_valid_state_uri(state_uri) is None:
             errors.append("state_uri must be an existing gs://bucket/prefix CAS store")
         errors.extend(_dispatch_ref_errors(dispatch_ref, "dispatch_ref"))
+    if "retired_state_uris" in raw:
+        selected["retired_state_uris"], retired_errors = _retired_store_settings(raw["retired_state_uris"])
+        errors.extend(retired_errors)
     if not _SECRET_REFERENCE.fullmatch(secret_reference):
         errors.append("secret_reference must be a Secret Manager projects/<number>/secrets/<id> reference")
-    if not _REPOSITORY.fullmatch(repository):
+    repository = canonical_repository(repository)
+    if repository is None:
         errors.append("github_repository must be an owner/repository identifier")
     if workflow != RUNTIME_RELEASE_WORKFLOW_PATH:
         errors.append("workflow must remain the existing .github/workflows/deploy-dev.yml Runtime Release")
@@ -1505,7 +1548,11 @@ def _settings_match_reservation(reservation: dict[str, Any], settings: dict[str,
     may still settle cleanly through reconciliation without re-signing.
     """
     if not all(
-        key in reservation and json_values_equal(reservation.get(key), settings[key])
+        key in reservation and (
+            _same_store(reservation[key], settings[key]) if key == "state_uri"
+            else canonical_repository(reservation[key]) == settings[key] if key == "github_repository"
+            else json_values_equal(reservation[key], settings[key])
+        )
         for key in _RECORDED_SETTINGS
     ):
         return False
@@ -1818,6 +1865,49 @@ def check_dispatch_ref_errors(
     return ref_sha, ancestry_errors
 
 
+def trusted_dispatch_source(
+    config: dict[str, Any],
+    target_environment: str,
+    *,
+    candidate_sha: str,
+    root: Path,
+    github_repository: str | None,
+    dispatch_ref: str | None,
+    dispatch_ref_sha: str | None,
+    state_uri: str | None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Return the settings an operator's issuance must use, or why it may not be issued.
+
+    What the operator names is only compared. Store, repository and ref are the ones
+    this Supervisor would use for the environment, and the commit is the one the
+    configured remote holds now, by the same rules as its own issuance. An unknown or
+    different source is refused before the remote is asked, a store opened or a key read.
+    """
+    errors = dispatch_binding_errors(
+        github_repository=github_repository, dispatch_ref=dispatch_ref, dispatch_ref_sha=dispatch_ref_sha, required=True,
+    )
+    issuer, settings_errors = issuer_settings(config)
+    if issuer is None:
+        return None, [*errors, *(settings_errors or [_ISSUER_NOT_ENABLED])]
+    settings = _settings_for_environment(issuer, target_environment)
+    if settings["state_uri"] is None:
+        return None, [*errors, _ENVIRONMENT_NOT_MAPPED]
+    if errors:
+        return None, errors
+    if canonical_repository(github_repository) != settings["github_repository"]:
+        errors.append("github_repository is not the repository the trusted settings name")
+    if dispatch_ref != settings["dispatch_ref"]:
+        errors.append(f"dispatch_ref is not the trusted ref of {target_environment}")
+    if not _same_store(state_uri, settings["state_uri"]):
+        errors.append(f"state store is not the trusted store of {target_environment}")
+    if errors:
+        return None, errors
+    ref_sha, errors = check_dispatch_ref_errors(settings, candidate_sha, root)
+    if ref_sha is not None and ref_sha != dispatch_ref_sha:
+        errors = [*errors, f"dispatch_ref_sha is not the commit {settings['github_repository']} holds at {dispatch_ref!r}"]
+    return (None if errors else settings), errors
+
+
 def dispatch_runtime_release(
     *,
     lease: dict[str, Any],
@@ -2013,14 +2103,33 @@ def _revalidate_reserved_admission(
     # Resolved once, and after the store reads unless one of them has to be verified to be placed.
     verification_key = cache(
         lambda: _resolve_public_key(public_key_loader, settings) if initial_admission else public_key)
+    current_view, retired_views, history_untrusted = _history_by_store(reconciled_task, settings)
+    entries = [
+        entry for entry in (reconciled_task.get(ISSUANCE_FIELD), *(_issuance_history(reconciled_task) or []))
+        if isinstance(entry, dict)
+    ]
+    retired: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    retired_uncertain = retired_failed = False
+    for retired_uri, view in retired_views:
+        # Read like the present store, but kept apart from it: nothing found there is
+        # ever this approval's own, so it can refuse but never be dispatched or revoked.
+        try:
+            uncertain, failed, _ = _reconciled_durable_records(
+                LeaseStateStore(retired_uri, require_existing=True), task_id, view, [], retired,
+                entries=entries, state_uri=retired_uri, stored=[], verification_key=verification_key,
+            )
+        except Exception:
+            uncertain, failed = False, True
+        retired_uncertain, retired_failed = retired_uncertain or uncertain, retired_failed or failed
     if state_store is not None:
         try:
             history_uncertain, lookup_failed, pending_seen = _reconciled_durable_records(
                 state_store,
                 task_id,
-                reconciled_task,
+                current_view,
                 snapshots,
                 records,
+                entries=entries,
                 state_uri=settings["state_uri"],
                 stored=stored,
                 verification_key=verification_key,
@@ -2096,16 +2205,21 @@ def _revalidate_reserved_admission(
         history_uncertain = True
     try:
         reconciliation = _classify_approval_leases(
-            snapshots, records, history_uncertain, task_id, request, fingerprint, public_key, manifest, current_time,
+            snapshots, records, history_uncertain or history_untrusted or retired_uncertain, task_id, request, fingerprint, public_key, manifest, current_time,
             expected_github_repository=settings.get("github_repository"),
             expected_dispatch_ref=settings.get("dispatch_ref"),
             expected_dispatch_ref_sha=receipt_ref_sha,
+            retired=retired,
         )
     except Exception:
         reconciliation = _LeaseReconciliation(snapshots, public_key=public_key)
         lookup_failed = True
     reconciliation.stored = stored
     conflicts: list[str] = []
+    if history_untrusted:
+        reconciliation.unowned_errors.append(_HISTORY_STORE_UNTRUSTED)
+    if retired_failed and not lookup_failed:
+        reconciliation.unowned_errors.insert(0, _LEASE_LOOKUP_FAILED)
     if lookup_failed:
         reconciliation.unowned_errors.insert(0, _LEASE_LOOKUP_FAILED)
     elif durable_record is None:
@@ -2471,6 +2585,38 @@ def _history_receipts(
     return by_lease_id, unresolved, malformed
 
 
+def _history_by_store(
+    task: dict[str, Any], settings: dict[str, Any],
+) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]], bool]:
+    """Split the card's history by the store that can vouch for each entry.
+
+    A lease id means something only in the store it was recorded with: not finding it
+    in another one proves nothing, and neither does a copy found there. Returns the
+    present store's view, a view for every retired store of the requested environment,
+    and whether any entry names a store that is neither of them or was written for
+    another environment. Every retired store is read, whatever the history says.
+    """
+    history = _issuance_history(task)
+    if history is None:
+        return task, [], False  # Damaged; the present store's reading refuses it.
+    request = task.get(REQUEST_FIELD)
+    environment = request.get("target_environment") if isinstance(request, dict) else None
+    present: list[Any] = []
+    retired: list[tuple[str, list[Any]]] = [(uri, []) for uri in settings["retired_state_uris"]]
+    untrusted = False
+    for entry in history:
+        uri, receipt = entry.get("state_uri"), entry.get("receipt") or {}
+        kept_apart = uri is not None and not _same_store(uri, settings["state_uri"])
+        vouching = next((kept for known, kept in retired if _same_store(uri, known)), None) if (
+            kept_apart and entry.get("target_environment") == environment) else None
+        (present if vouching is None else vouching).append(entry)
+        # What was refused before reserving never had a store to write to.
+        unreserved = receipt.get("reservation_not_attempted") is True or entry.get("approval_nonce_digest", "missing") is None
+        untrusted = untrusted or (kept_apart and vouching is None and not unreserved)
+    views = [(uri, {ISSUANCE_HISTORY_FIELD: kept}) for uri, kept in retired]
+    return {**task, ISSUANCE_HISTORY_FIELD: present}, views, untrusted
+
+
 def _names_its_own_approval(entry: dict[str, Any], task_id: str, state_uri: Any) -> bool:
     """Return True when a receipt of this writer still names the approval it reserved.
 
@@ -2483,7 +2629,7 @@ def _names_its_own_approval(entry: dict[str, Any], task_id: str, state_uri: Any)
     release = dict(entry, action=DEFAULT_ACTION)
     return (
         _REQUEST_DIGEST_FIELD in entry and _keeps_its_request(entry)
-        and entry.get("task_id") == task_id and entry.get("state_uri") == state_uri
+        and entry.get("task_id") == task_id and _same_store(entry.get("state_uri"), state_uri)
         and isinstance(entry.get("approval_id"), str) and bool(entry["approval_id"].strip())
         and not _release_identity_errors(release)
         and entry.get("request_fingerprint") == _identity_fingerprint(
@@ -2634,6 +2780,7 @@ def _reconciled_durable_records(
     snapshots: list[dict[str, Any]],
     reconciled: list[tuple[dict[str, Any], list[dict[str, Any]]]],
     *,
+    entries: list[dict[str, Any]],
     state_uri: Any,
     stored: list[tuple[str, dict[str, Any]]],
     verification_key: Callable[[], Any],
@@ -2643,7 +2790,9 @@ def _reconciled_durable_records(
     """Read every durable lease of the task twice and keep what both reads support.
 
     The store is listed once, into *stored*; every question about it, by task,
-    lease id, fingerprint or nonce, is answered from that one listing.
+    lease id, fingerprint or nonce, is answered from that one listing. *task* carries
+    the history this store can vouch for; *entries* is all of the card's, by which
+    any store may hold evidence of it.
     Adds every record of the task to *snapshots* and every reconciled record, with the
     receipts that name it, to *reconciled*. Returns whether any evidence is
     contradictory or missing, whether a direct read failed (that refuses, but it
@@ -2708,7 +2857,6 @@ def _reconciled_durable_records(
             lookup_failed = True
     # A damaged record may no longer name the task. It is still this task's evidence, and
     # it joins that lease's listing: a second row, or one its direct read contradicts.
-    entries = [entry for entry in (current, *(_issuance_history(task) or [])) if isinstance(entry, dict)]
     known_ids = {*listed, *(lease_id for _, row in own_records for lease_id in _claimed_lease_ids(row)),
                  *([pending_lease_id] if pending_lease_id is not None else [])}
     for key, row in _records_naming(stored, entries, task_id, verification_key, lease_ids=known_ids):
@@ -2858,12 +3006,17 @@ def _historical_record_identity_matches(
         and receipt.get("nonce_digest") is None and receipt.get("signature_digest") is None
     )
 
+    def _differs(field: str, recorded: Any, actual: Any) -> bool:
+        if field == "github_repository" and canonical_repository(recorded) is not None:
+            return canonical_repository(recorded) != canonical_repository(actual)
+        return not json_values_equal(recorded, actual)
+
     def _disagrees(field: str, actual: Any) -> bool:
         # Native lookup pointers carry explicit null lease placeholders. Legacy
         # receipts may omit a field, but an explicit malformed value is damage,
         # not permission to skip its identity/digest check.
         sources = (history_entry,) if native_pointer else (receipt, history_entry)
-        return any(field in source and not json_values_equal(source[field], actual) for source in sources)
+        return any(field in source and _differs(field, source[field], actual) for source in sources)
 
     for field in (
         "task_id",
@@ -3135,8 +3288,13 @@ def _classify_approval_leases(
     expected_github_repository: str | None = None,
     expected_dispatch_ref: str | None = None,
     expected_dispatch_ref_sha: str | None = None,
+    retired: list[tuple[dict[str, Any], list[dict[str, Any]]]],
 ) -> _LeaseReconciliation:
-    """Classify the same evidence at initial, pre-sign and final admission boundaries."""
+    """Classify the same evidence at initial, pre-sign and final admission boundaries.
+
+    A record of a *retired* store is never this approval's own. After a store change a
+    new approval may only follow a lease that was revoked, or that expired unconsumed.
+    """
     result = _LeaseReconciliation(snapshots, public_key=public_key)
     if any(not _is_known_lease_state(row.get("state")) for row in snapshots):
         result.unowned_errors.append(_UNKNOWN_LEASE_STATE)
@@ -3169,6 +3327,16 @@ def _classify_approval_leases(
             result.confirmed_current_ids.append(record["lease_id"])
         if conflict in (_CURRENT_LEASE_MISMATCH, _CURRENT_LEASE_USED):
             result.unowned_errors.append(_CURRENT_LEASE_CONFLICT)
+        if conflict is not None:
+            result.unowned_errors.append(conflict)
+    for record, history_entries in retired:
+        conflict, active = _unowned_lease_conflict(
+            record, public_key, current_time(), task_id=task_id, request=request,
+            fingerprint=fingerprint, history_entries=history_entries,
+        )
+        result.active_unowned_count += active
+        if conflict is None and record.get("state") == STATE_CONSUMED:
+            conflict = _RETIRED_LEASE_CONSUMED
         if conflict is not None:
             result.unowned_errors.append(conflict)
     if uncertain:
@@ -3576,7 +3744,6 @@ def process_release_lease_issuance(
                     state_store=state_store,
                     allowed_action=DEFAULT_ACTION,
                     ttl_seconds=settings["ttl_seconds"],
-                    release_sha=str(request["candidate_sha"]),
                     archive_dir=archive_dir,
                     issued_at=current_time(),
                     root=root,
@@ -3898,4 +4065,5 @@ __all__ = [
     "request_errors",
     "request_fingerprint",
     "resolve_ref_sha",
+    "trusted_dispatch_source",
 ]

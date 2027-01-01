@@ -12,7 +12,9 @@ The binding is derived, never asserted. `candidate_sha`, `manifest_digest`, and
 `release_id` come from the committed registry and manifest, so a caller cannot
 ask for a lease that names a release the repository does not describe. The only
 things a caller chooses are which task, which environment, which action, and how
-long the lease lives.
+long the lease lives. The repository, ref, commit and store a caller names are
+only compared: the values used are those of the Supervisor's own configuration
+and of the configured remote (``release_lease_integration``).
 
 Verification lives in `delivery_toolchain/release/release_lease.py` and the
 admission entrypoint in `delivery_toolchain/release/check_runtime_admission.py`.
@@ -72,7 +74,6 @@ from delivery_toolchain.release.release_manifest import load_manifest  # noqa: E
 DEFAULT_STATUS = ROOT / "ai-status.json"
 DEFAULT_REGISTRY = ROOT / "docs/evidence/gates/RELEASE_GATE_REGISTRY.json"
 DEFAULT_MANIFEST = ROOT / "docs/evidence/gates/RELEASE_MANIFEST.json"
-DEFAULT_STATE_DIR = ROOT / ".orchestrator/state/release-leases"
 DEFAULT_ARCHIVE_DIR = ROOT / "ai-task-archive/tasks"
 
 DONE_STATUS = "done"
@@ -369,7 +370,6 @@ def issue_release_lease(
     state_store: LeaseStateStore,
     allowed_action: str = DEFAULT_ACTION,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
-    release_sha: str | None = None,
     archive_dir: Path | None = None,
     issued_at: datetime | None = None,
     root: Path = ROOT,
@@ -384,6 +384,11 @@ def issue_release_lease(
 ) -> dict[str, Any]:
     """Mint a lease and return its complete first durable issuance snapshot.
 
+    The registry judges the commit that is signed, ``dispatch_ref_sha``: it is the
+    commit the workflow runs from, and the candidate it may only add evidence to
+    comes from the registry and manifest. Callers resolve the source from trusted
+    settings first (``release_lease_integration``); this never takes a second SHA.
+
     The caller must preserve this exact record through readback and cleanup CAS;
     a later read cannot redefine which record this signing operation wrote.
     The CLI exposes only its nested lease, never the state-store envelope.
@@ -395,27 +400,20 @@ def issue_release_lease(
         dispatch_ref_sha=dispatch_ref_sha,
         required=True,
     )
-    effective_release_sha = release_sha
-    if (
-        effective_release_sha is None
-        and isinstance(dispatch_ref_sha, str)
-        and SHA_PATTERN.fullmatch(dispatch_ref_sha)
-    ):
-        effective_release_sha = dispatch_ref_sha
-    errors = [
-        *binding_errors,
-        *issuance_errors(
-            status=status,
-            registry=registry,
-            manifest=manifest,
-            manifest_errors=manifest_errors,
-            task_id=task_id,
-            target_environment=target_environment,
-            release_sha=effective_release_sha,
-            archive_dir=archive_dir,
-            root=root,
-        ),
-    ]
+    if binding_errors:
+        # Without an exact commit there is nothing for the registry to judge.
+        raise LeaseIssuanceError(binding_errors)
+    errors = issuance_errors(
+        status=status,
+        registry=registry,
+        manifest=manifest,
+        manifest_errors=manifest_errors,
+        task_id=task_id,
+        target_environment=target_environment,
+        release_sha=dispatch_ref_sha,
+        archive_dir=archive_dir,
+        root=root,
+    )
     if errors:
         raise LeaseIssuanceError(errors)
 
@@ -456,8 +454,12 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--state-dir",
         type=str,
-        default=str(DEFAULT_STATE_DIR),
-        help="Supervisor lease state directory or gs://bucket/prefix.",
+        required=True,
+        help=(
+            "The gs://bucket/prefix store the lease belongs to. There is no default: issue "
+            "refuses any store but the trusted one of the environment, and revoke and show "
+            "must name the store the lease was issued in."
+        ),
     )
     parser.add_argument(
         "--private-key-file",
@@ -468,6 +470,10 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _cmd_issue(args: argparse.Namespace) -> int:
+    # Imported here because the Supervisor bridge imports this module.
+    from common import ConfigError, load_config
+    from release_lease_integration import trusted_dispatch_source
+
     status, status_errors = _load_json(args.status, "Supervisor status document")
     registry, registry_errors = _load_json(args.registry, "release gate registry")
     binding_errors = dispatch_binding_errors(
@@ -476,13 +482,12 @@ def _cmd_issue(args: argparse.Namespace) -> int:
         dispatch_ref_sha=args.dispatch_ref_sha,
         required=True,
     )
-    if (
-        args.release_sha is not None
-        and args.dispatch_ref_sha is not None
-        and args.release_sha != args.dispatch_ref_sha
-    ):
-        binding_errors.append("--release-sha must match --dispatch-ref-sha when both are supplied")
-    blockers = status_errors + registry_errors + binding_errors
+    try:
+        config = load_config()
+        config_errors: list[str] = []
+    except ConfigError as exc:
+        config, config_errors = {}, [str(exc)]
+    blockers = status_errors + registry_errors + binding_errors + config_errors
     if blockers:
         return _print_blocked(blockers)
 
@@ -496,9 +501,28 @@ def _cmd_issue(args: argparse.Namespace) -> int:
         args.manifest, expected_candidate_sha=candidate_sha
     )
 
+    def source() -> tuple[dict[str, Any] | None, list[str]]:
+        return trusted_dispatch_source(
+            config,
+            args.environment,
+            candidate_sha=candidate_sha or "",
+            root=ROOT,
+            github_repository=args.github_repository,
+            dispatch_ref=args.dispatch_ref,
+            dispatch_ref_sha=args.dispatch_ref_sha,
+            state_uri=args.state_dir,
+        )
+
+    changed: list[str] = []
+
+    def still_trusted(_: dict[str, Any]) -> bool:
+        changed.extend(source()[1])
+        return not changed
+
     try:
-        # Validate every precondition before loading the signing key or creating
-        # a local state directory.
+        # Validate the source, the store and every precondition before opening
+        # that store or loading the signing key.
+        settings, source_errors = source()
         precheck_errors = issuance_errors(
             status=status,
             registry=registry,
@@ -506,14 +530,14 @@ def _cmd_issue(args: argparse.Namespace) -> int:
             manifest_errors=manifest_errors,
             task_id=args.task_id,
             target_environment=args.environment,
-            release_sha=args.release_sha or args.dispatch_ref_sha,
+            release_sha=args.dispatch_ref_sha,
             archive_dir=args.archive_dir,
             root=ROOT,
         )
-        if precheck_errors:
-            return _print_blocked(precheck_errors)
+        if settings is None or precheck_errors:
+            return _print_blocked(list(dict.fromkeys([*source_errors, *precheck_errors])))
         private_key = load_private_key(key_path=args.private_key_file)
-        state_store = LeaseStateStore(args.state_dir)
+        state_store = LeaseStateStore(settings["state_uri"], require_existing=True)
         record = issue_release_lease(
             task_id=args.task_id,
             target_environment=args.environment,
@@ -525,14 +549,15 @@ def _cmd_issue(args: argparse.Namespace) -> int:
             state_store=state_store,
             allowed_action=args.action,
             ttl_seconds=args.ttl_seconds,
-            release_sha=args.release_sha or args.dispatch_ref_sha,
             archive_dir=args.archive_dir,
-            github_repository=args.github_repository,
-            dispatch_ref=args.dispatch_ref,
+            root=ROOT,
+            github_repository=settings["github_repository"],
+            dispatch_ref=settings["dispatch_ref"],
             dispatch_ref_sha=args.dispatch_ref_sha,
+            before_write=still_trusted,
         )
     except LeaseIssuanceError as exc:
-        return _print_blocked(exc.errors)
+        return _print_blocked(changed or exc.errors)
     except LeaseError as exc:
         return _print_blocked([str(exc)])
 
@@ -606,24 +631,19 @@ def main(argv: list[str] | None = None) -> int:
     issue.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     issue.add_argument("--archive-dir", type=Path, default=DEFAULT_ARCHIVE_DIR)
     issue.add_argument(
-        "--release-sha",
-        default=None,
-        help="Deployed SHA when it differs from the candidate SHA (evidence-only descendant).",
-    )
-    issue.add_argument(
         "--github-repository",
         default=None,
-        help="Trusted owner/repository bound into the signed lease.",
+        help="Expected owner/repository; must name the repository the Supervisor is configured for.",
     )
     issue.add_argument(
         "--dispatch-ref",
         default=None,
-        help="Trusted git branch or tag ref bound into the signed lease.",
+        help="Expected git branch or tag; must be the ref configured for the environment.",
     )
     issue.add_argument(
         "--dispatch-ref-sha",
         default=None,
-        help="Exact 40-character dispatch commit SHA bound into the signed lease.",
+        help="Approved commit; must be what the configured remote holds at that ref now.",
     )
     issue.add_argument("--output", type=Path, default=None)
     _add_common_arguments(issue)

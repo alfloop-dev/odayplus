@@ -1268,6 +1268,46 @@ def test_admission_uses_protected_wif_and_shared_gcs_lease_state() -> None:
     )
 
 
+def test_each_environment_brings_its_own_store_and_staging_brings_productions_lineage() -> None:
+    """The stores the cutover instructions synchronise are the only ones admission opens."""
+    admission = _release_jobs()["admission"]
+    admit = _named_step(admission, "Validate supervisor release admission")
+    for step in (admit, _named_step(admission, "Validate shared lease store configuration")):
+        assert step["env"]["RELEASE_LEASE_STATE_URI"] == "${{ vars.ODP_RELEASE_LEASE_STATE_URI }}"
+        assert step["env"]["PRODUCTION_LEASE_STATE_URI"] == "${{ vars.ODP_PRODUCTION_RELEASE_LEASE_STATE_URI }}"
+    assert admit["run"].count("--lease-state-dir ") == 1
+    assert '--lease-state-dir "${RELEASE_LEASE_STATE_URI}"' in admit["run"]
+    # Production's history is handed to a staging admission only, and never in place of its own store.
+    lineage = admit["run"].index("--lineage-state-uri")
+    guard = admit["run"].rindex("if [", 0, lineage)
+    assert '"${RELEASE_ENVIRONMENT}" = "staging"' in admit["run"][guard:lineage]
+    assert admit["run"].count("--lineage-state-uri") == 1
+
+    # The verifier that runs is the dispatched ref's own, so each ref is upgraded by itself.
+    checkout = next(step for step in admission["steps"] if step.get("uses") == "actions/checkout@v4")
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+
+
+def test_cutover_instructions_name_every_store_and_never_allow_one_side_first() -> None:
+    readme = (ROOT / "docs/evidence/runtime/ODP-RELEASE-BUILD-PHASE-BOOTSTRAP-001/README.md").read_text(encoding="utf-8")
+    assert "先升級簽發端再切換 workflow" not in readme
+    assert "不可以先單獨升級簽發端" in readme
+    for required in (
+        "ODP_RELEASE_LEASE_STATE_URI", "ODP_PRODUCTION_RELEASE_LEASE_STATE_URI", "retired_state_uris",
+        "non-evidence paths", "enabled: false", "required_reviewers",
+    ):
+        assert required in readme, required
+    commands = [
+        block.split("```", 1)[0].replace("\\\n", " ") for block in readme.split("```bash\n")[1:]
+    ]
+    lease_commands = [
+        line for block in commands for line in block.splitlines() if ".orchestrator/release_lease.py" in line
+    ]
+    assert {line.split("release_lease.py ")[1].split()[0] for line in lease_commands} == {"issue", "show", "revoke"}
+    assert all("--state-dir gs://" in line for line in lease_commands)
+    assert all("--release-sha" not in line for line in lease_commands)
+
+
 def test_environment_inputs_support_dev_staging_production() -> None:
     """The unified Runtime Release workflow must support dev, staging, and production."""
     parsed = yaml.safe_load((WORKFLOW_DIR / "deploy-dev.yml").read_text(encoding="utf-8"))

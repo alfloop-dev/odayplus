@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+import release_lease as issuer_cli
 import release_lease_integration as bridge
 import supervisor
 from common import validate_config
@@ -7209,3 +7210,270 @@ def test_config_example_bootstrap_enables_single_value_and_reverts_cleanly(
     example["release_lease_issuer"].pop("environments")
     reverted, revert_errors = bridge.issuer_settings(example)
     assert revert_errors == [] and reverted is not None and reverted["dispatch_ref"] == "dev"
+
+
+# --------------------------------------------------------------------------
+# One environment changes its store (ruling v9): single value <-> mapping
+# --------------------------------------------------------------------------
+
+_SINGLE_STORE = "gs://unit-test-existing-bucket/release-leases"
+_MAPPED_STORE = _ENVIRONMENTS["staging"]["state_uri"]
+
+
+@pytest.fixture
+def store_change(harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """One staging card that deployed once, before its environment changes store."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    monkeypatch.setattr(issuer_cli, "LeaseStateStore", bridge.LeaseStateStore)
+
+    def deploy_first(direction: str) -> dict:
+        old, new = {"to_mapping": (_SINGLE_STORE, _MAPPED_STORE), "to_single": (_MAPPED_STORE, _SINGLE_STORE)}[direction]
+        mapping = env["issuer"].pop("environments")
+        if direction == "to_single":
+            env["issuer"]["environments"] = mapping
+        assert env["run"]() and len(env["dispatched"]) == 1
+        lease = env["dispatched"][0]["lease"]
+        assert env["stores"][old].get(lease["lease_id"])["state"] == "issued"
+        # The one normal load of a changed configuration: a new object, the same process.
+        env["issuer"].pop("environments", None)
+        if direction == "to_mapping":
+            env["issuer"]["environments"] = mapping
+        env["issuer"]["retired_state_uris"] = {"staging": [old]}
+        env["opened"].clear()
+        return {"old": old, "new": new, "lease": lease, "old_store": env["stores"][old], "new_store": env["stores"][new]}
+
+    def approve(name: str, now: datetime = NOW, **changes) -> dict:
+        env["admit"]("staging")
+        _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id=f"approval-{name}", nonce=f"nonce-{name}",
+                   approved_at=now.isoformat(), expires_at=(now + timedelta(minutes=5)).isoformat(), **changes)
+        env["run"](now=now)
+        return env["record"]("staging")
+
+    return {**env, "deploy_first": deploy_first, "approve": approve}
+
+
+@pytest.mark.parametrize("direction", ["to_mapping", "to_single"])
+@pytest.mark.parametrize("ending", ["revoked", "expired"])
+def test_after_a_store_change_the_same_card_takes_a_new_approval_once_its_lease_ended(
+    harness: dict, store_change: dict, capsys, direction: str, ending: str,
+) -> None:
+    env = store_change
+    moved = env["deploy_first"](direction)
+    lease_id = moved["lease"]["lease_id"]
+
+    # Still usable in the store it was issued in: refused, and never revoked on the card's behalf.
+    active = env["approve"]("too-early")
+    assert active["state"] == "blocked" and bridge._OTHER_APPROVAL_ACTIVE in active["receipt"]["errors"]
+    assert moved["old_store"].get(lease_id)["state"] == "issued" and moved["new_store"].list_records() == []
+    assert len(env["dispatched"]) == 1
+
+    now = NOW
+    if ending == "revoked":
+        # The README's command, naming the store the lease was issued in.
+        assert issuer_cli.main(["revoke", lease_id, "--reason", "store change", "--state-dir", moved["old"]]) == 0
+        capsys.readouterr()
+    else:
+        now = NOW + timedelta(minutes=10)
+    ended = moved["old_store"].list_records()
+
+    record = env["approve"]("after", now)
+    assert record["state"] == "dispatched", record["receipt"]["errors"]
+    assert record["state_uri"] == moved["new"]
+    assert len(env["dispatched"]) == 2
+    sent = env["dispatched"][1]["lease"]
+    assert [row["lease_id"] for row in moved["new_store"].list_records()] == [sent["lease_id"]] != [lease_id]
+    # The old store was only read, and its lease never became a pointer into the new one.
+    assert moved["old_store"].list_records() == ended
+    assert lease_id not in json.dumps(record["receipt"])
+    assert set(env["opened"]) == {moved["old"], moved["new"]}
+    assert not env["run"](now=now) and len(env["dispatched"]) == 2
+
+    # Changing back later needs no other declaration: a store may be both listed and present.
+    env["issuer"]["retired_state_uris"] = {"staging": [_SINGLE_STORE, _MAPPED_STORE]}
+    settings = bridge._settings_for_environment(bridge.issuer_settings(harness["config"])[0], "staging")
+    assert settings["retired_state_uris"] == [moved["old"]]
+
+
+def _consume(env: dict, moved: dict) -> None:
+    moved["old_store"].consume(moved["lease"], consumed_by="run-1")
+
+
+def _copy_to_the_new_store(env: dict, moved: dict) -> None:
+    """A snapshot taken before the lease was consumed says nothing about what happened to it since."""
+    moved["new_store"].record_issued(moved["lease"], issued_by=bridge.ISSUER_NAME)
+    _consume(env, moved)
+    env["issuer"].pop("retired_state_uris")
+
+
+def _lose_the_record(env: dict, moved: dict) -> None:
+    _write_old(moved, None)
+
+
+def _change_the_record(env: dict, moved: dict) -> None:
+    record = moved["old_store"].get(moved["lease"]["lease_id"])
+    record["lease"]["expires_at"] = (NOW - timedelta(hours=1)).isoformat()
+    _write_old(moved, record)
+
+
+def _write_old(moved: dict, record: dict | None) -> None:
+    path = moved["old_store"].directory / f"{moved['lease']['lease_id']}.json"
+    path.unlink()
+    if record is not None:
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+
+_UNSETTLED_STORES = {
+    "consumed": (_consume, bridge._RETIRED_LEASE_CONSUMED),
+    "not_declared": (lambda env, moved: env["issuer"].pop("retired_state_uris"), bridge._HISTORY_STORE_UNTRUSTED),
+    "declared_for_another_environment": (
+        lambda env, moved: env["issuer"].update(retired_state_uris={"dev": [moved["old"]]}), bridge._HISTORY_STORE_UNTRUSTED),
+    "copied_to_the_new_store": (_copy_to_the_new_store, bridge._HISTORY_STORE_UNTRUSTED),
+    "record_missing": (_lose_the_record, bridge._HISTORICAL_RECORD_CORRUPTED),
+    "record_changed": (_change_the_record, bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE),
+    "store_cannot_be_opened": (lambda env, moved: env["stores"].pop(moved["old"]), bridge._LEASE_LOOKUP_FAILED),
+}
+
+
+@pytest.mark.parametrize("direction", ["to_mapping", "to_single"])
+@pytest.mark.parametrize("case", _UNSETTLED_STORES)
+def test_after_a_store_change_anything_but_a_proven_end_keeps_refusing(
+    harness: dict, store_change: dict, direction: str, case: str,
+) -> None:
+    """Long after expiry, so only what the old store can prove is left to decide."""
+    env = store_change
+    moved = env["deploy_first"](direction)
+    change, expected = _UNSETTLED_STORES[case]
+    change(env, moved)
+    old, new = moved["old_store"].list_records(), moved["new_store"].list_records()
+    config = copy.deepcopy(harness["config"])
+    for attempt in range(2):
+        record = env["approve"](f"again-{attempt}", NOW + timedelta(minutes=10 * (attempt + 1)))
+        assert record["state"] == "blocked" and expected in record["receipt"]["errors"], record["receipt"]["errors"]
+        assert record["receipt"]["issuance_not_attempted"] is True
+    assert len(env["dispatched"]) == 1 and harness["config"] == config
+    assert moved["old_store"].list_records() == old and moved["new_store"].list_records() == new
+
+
+def test_a_lease_the_card_has_no_receipt_for_is_still_found_in_a_retired_store(
+    harness: dict, store_change: dict,
+) -> None:
+    env = store_change
+    moved = env["deploy_first"]("to_mapping")
+    current = _read_status(harness)
+    del current["tasks"][1][bridge.ISSUANCE_FIELD]
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    record = env["approve"]("unaware")
+    assert record["state"] == "blocked" and bridge._OTHER_APPROVAL_ACTIVE in record["receipt"]["errors"]
+    assert moved["old_store"].list_records()[0]["state"] == "issued" and moved["new_store"].list_records() == []
+
+
+def test_a_retired_lease_of_this_very_approval_is_never_dispatched_or_revoked(
+    harness: dict, store_change: dict,
+) -> None:
+    """Its receipt is gone and the approval is live again: it still is not the present store's lease."""
+    env = store_change
+    moved = env["deploy_first"]("to_mapping")
+    current = _read_status(harness)
+    del current["tasks"][1][bridge.ISSUANCE_FIELD]
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    env["admit"]("staging")
+    assert env["run"]()
+    record = env["record"]("staging")
+    assert record["state"] == "blocked" and bridge._CURRENT_LEASE_USED in record["receipt"]["errors"]
+    assert len(env["dispatched"]) == 1 and moved["old_store"].list_records()[0]["state"] == "issued"
+    assert moved["new_store"].list_records() == []
+
+
+@pytest.mark.parametrize("died", ["before_the_write", "after_the_write"])
+def test_an_interrupted_issuance_survives_a_store_change(
+    harness: dict, store_change: dict, died: str,
+) -> None:
+    """Its reservation waits untouched; a new approval follows once the old store settles it."""
+    env = store_change
+    mapping = env["issuer"].pop("environments")
+
+    def die(config, candidate):
+        receipt = candidate["tasks"][1][bridge.ISSUANCE_FIELD]
+        if receipt["state"] == "issued":
+            raise _ProcessDied
+        return harness["commit"](config, candidate)
+
+    def no_key(_):
+        raise _ProcessDied
+
+    with pytest.raises(_ProcessDied):
+        env["run"](commit=die, loader=no_key if died == "before_the_write" else None)
+    reservation = env["record"]("staging")
+    assert reservation["state"] == "issuing" and reservation["state_uri"] == _SINGLE_STORE
+    env["issuer"].update(environments=mapping, retired_state_uris={"staging": [_SINGLE_STORE]})
+    assert not env["run"](loader=lambda _: pytest.fail("a reservation never continues in another store"))
+    assert env["record"]("staging") == reservation and env["dispatched"] == []
+
+    if died == "after_the_write":
+        early = env["approve"]("early")
+        assert early["state"] == "blocked" and bridge._OTHER_APPROVAL_ACTIVE in early["receipt"]["errors"]
+    record = env["approve"]("next", NOW + timedelta(minutes=10))
+    assert record["state"] == "dispatched", record["receipt"]["errors"]
+    assert [call["lease"]["approval_id"] for call in env["dispatched"]] == ["approval-next"]
+    assert record["state_uri"] == _MAPPED_STORE
+
+
+def test_a_reservation_resumes_under_another_spelling_of_its_store_and_repository(
+    harness: dict, two_environments: dict,
+) -> None:
+    env = two_environments
+    env["interrupt"]("staging")
+    lease_ids = env["ids"]("staging")
+    spelled = _MAPPED_STORE + "/"
+    env["stores"][spelled] = env["stores"][_MAPPED_STORE]
+    env["issuer"]["environments"]["staging"]["state_uri"] = spelled
+    env["issuer"]["github_repository"] = "Example/ODayPlus"
+    assert env["run"](loader=lambda _: pytest.fail("a recovery never signs again"))
+    assert [call["lease"]["lease_id"] for call in env["dispatched"]] == lease_ids
+    assert env["dispatched"][0]["settings"]["github_repository"] == "example/odayplus"
+
+
+@pytest.mark.parametrize("retired", [
+    None, {}, [], "gs://a/b", {"qa": ["gs://a/b"]}, {"staging": []}, {"staging": "gs://a/b"}, {"staging": ["/tmp/leases"]},
+    {"staging": ["GS://a/b"]}, {"staging": ["gs://a"]}, {"staging": ["gs://[bad/leases"]}, {"staging": [7]},
+])
+def test_unusable_retired_stores_disable_the_issuer(harness: dict, two_environments: dict, retired) -> None:
+    env = two_environments
+    env["issuer"]["retired_state_uris"] = retired
+    settings, errors = bridge.issuer_settings(harness["config"])
+    assert settings is None and any("retired_state_uris" in error for error in errors), errors
+    before = harness["status_path"].read_bytes()
+    assert not env["run"](loader=lambda _: pytest.fail("no key under invalid settings"))
+    assert harness["status_path"].read_bytes() == before and env["opened"] == env["dispatched"] == []
+
+
+def test_the_signed_commit_is_judged_by_the_registry_in_the_supervisor_too(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bridge and the shared issuer judge one SHA: the resolved one, never the candidate in its place."""
+    judged: list[str] = []
+
+    def ancestry(candidate_sha, release_sha, root):
+        judged.append(release_sha)
+        return []
+
+    monkeypatch.setattr(bridge, "check_candidate_ancestry", lambda *_: [])
+    monkeypatch.setattr("delivery_toolchain.release.check_runtime_admission.check_candidate_ancestry", ancestry)
+    signing: list[str] = []
+    issue = bridge.issue_release_lease
+
+    def observed(**kwargs):
+        judged.clear()
+        try:
+            return issue(**dict(kwargs, before_write=lambda row: signing.extend(judged) or kwargs["before_write"](row)))
+        finally:
+            assert "release_sha" not in kwargs
+
+    monkeypatch.setattr(bridge, "issue_release_lease", observed)
+    env = two_environments
+    assert env["run"](ref_resolver=lambda root, ref, *, repository=None: "1" * 40)
+    assert signing == ["1" * 40] * 2
+    assert {call["lease"]["dispatch_ref_sha"] for call in env["dispatched"]} == {"1" * 40}
