@@ -169,7 +169,7 @@ class TimingProbe:
         self.connections = {}
         self.pending = {}
         self.unobserved_intervals = []  # internal overlap tracking; never serialized
-        self._sampler_connection = ContextVar("parser_timing_sampler_connection", default=None)
+        self._driver_execute = None
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.sealed = False  # guarded by lock; no sampler write is accepted after close
@@ -269,9 +269,6 @@ class TimingProbe:
                 self.pending.pop(pending_key, None)
 
     def execute(self, perform, cursor, statement, *args, **kwargs):
-        sampler_conn = self._sampler_connection.get()
-        if sampler_conn is not None and getattr(cursor, "connection", None) is sampler_conn:
-            return perform(cursor, statement, *args, **kwargs)
         operation = self.operation.get()
         if operation is None:
             return self._execute_unobserved(perform, cursor, statement, *args, **kwargs)
@@ -373,14 +370,15 @@ class TimingProbe:
             if self.sampler == "fail":
                 raise RuntimeError("synthetic sampling failure")
             if target_pids:
-                sampler_token = self._sampler_connection.set(connection)
-                try:
-                    rows = connection.execute(
-                        "SELECT pid,datname,state,wait_event_type FROM pg_stat_activity "
-                        "WHERE pid=ANY(%s)", (target_pids,),
-                    ).fetchall()
-                finally:
-                    self._sampler_connection.reset(sampler_token)
+                statement = (
+                    "SELECT pid,datname,state,wait_event_type FROM pg_stat_activity "
+                    "WHERE pid=ANY(%s)"
+                )
+                if self._driver_execute is not None:
+                    with connection.cursor() as cursor:
+                        rows = self._driver_execute(cursor, statement, (target_pids,)).fetchall()
+                else:
+                    rows = connection.execute(statement, (target_pids,)).fetchall()
                 row_counts = Counter(pid for pid, *_ in rows)
                 allowed = {"Lock", "LWLock", "IO", "Client", "IPC", "Timeout", "Activity", "Extension", "BufferPin"}
                 for pid, datname, state, event in rows:
@@ -500,6 +498,7 @@ class TimingProbe:
         from shared.infrastructure.persistence.job_queue import DurableJobQueue
 
         execute = Cursor.execute
+        self._driver_execute = execute
         self.patch.setattr(Cursor, "execute", lambda cursor, statement, *a, **kw:
             self.execute(execute, cursor, statement, *a, **kw))
         init = NativeIntakeCommandBudget.__init__

@@ -148,6 +148,86 @@ def test_sampler_matches_backend_not_application_label_or_neighboring_operation(
     assert wait_observation(second)["status"] == "sampled_lock"
 
 
+def test_sampler_bypasses_outer_cursor_execute_wrapper_and_preserves_sequence(monkeypatch):
+    import psycopg
+
+    sampler_sql_calls = []
+    product_sql_calls = []
+    probe = None
+
+    sampler_conn = SimpleNamespace(
+        info=make_info(host="127.0.0.1", port=5432, dbname="postgres", backend_pid=999),
+        execute=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("sampler must bypass connection.execute")),
+    )
+
+    class SamplerCursor:
+        connection = sampler_conn
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def fetchall(self):
+            return [(101, "app_db", "active", None)]
+
+    sampler_conn.cursor = lambda: SamplerCursor()
+    product_conn = make_connection(host="127.0.0.1", port=5432, dbname="app_db", backend_pid=101)
+    product_cursor = SimpleNamespace(connection=product_conn)
+
+    def driver_execute(cursor, statement, params=None, *args, **kwargs):
+        if "pg_stat_activity" in statement:
+            assert cursor.connection is sampler_conn
+            sampler_sql_calls.append((statement, params))
+            return cursor
+        product_sql_calls.append(statement)
+        assert probe is not None
+        probe.sample(sampler_conn)
+        return "product-ok"
+
+    monkeypatch.setattr(psycopg.Cursor, "execute", driver_execute)
+    probe = TimingProbe(delay_ms=0, sample_ms=10, sampler="live")
+    probe.phase = "call"
+    monkeypatch.setattr(probe, "start_sampler", lambda: None)
+    probe.install()
+    observations = []
+    try:
+        wrapped_execute = psycopg.Cursor.execute
+
+        def observe(cursor, statement, *args, **kwargs):
+            start = time.monotonic()
+            try:
+                return wrapped_execute(cursor, statement, *args, **kwargs)
+            finally:
+                observations.append((str(statement), (time.monotonic() - start) * 1000))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(psycopg.Cursor, "execute", observe)
+            with probe.observe("parser_admit"):
+                assert psycopg.Cursor.execute(product_cursor, "WITH observed AS MATERIALIZED SELECT 1") == "product-ok"
+                assert psycopg.Cursor.execute(product_cursor, "WITH observed AS MATERIALIZED SELECT 2") == "product-ok"
+    finally:
+        probe.close()
+
+    receipt = probe.receipt()
+    op = receipt["operations"][0]
+    assert len(sampler_sql_calls) == 2
+    assert len(product_sql_calls) == 2
+    assert receipt["sampler"]["attempts"] == 2
+    assert receipt["sampler"]["errors"] == []
+    assert receipt["sampler"]["stopped"] is True
+    assert [q["wait"]["status"] for q in op["queries"]] == ["sampled_no_lock", "sampled_no_lock"]
+    assert all(q["wait"]["known_samples"] == 1 for q in op["queries"])
+    assert len(observations) == 2 == op["sql_count"] == op["deadline_sql_count"]
+    assert not any("pg_stat_activity" in stmt for stmt, _ in observations)
+    budget_sql = ["WITH observed AS MATERIALIZED" in stmt for stmt, _ in observations]
+    assert budget_sql == [True, True]
+    assert any(left and right for left, right in zip(budget_sql, budget_sql[1:], strict=False))
+    assert len(receipt["connections"]) == 1
+    assert probe.unobserved_intervals == []
+
+
 def test_failure_is_redacted_and_unknown():
     probe = TimingProbe(sampler="fail")
     observed = query(0, 10000)
@@ -606,6 +686,57 @@ def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connect
     assert "Lock" not in observed["wait"]["categories"]
     assert observed["wait"]["unknown_samples"] >= 2
     assert "unobserved_intervals" not in json.dumps(receipt)
+
+
+@pytest.mark.requires_live_env
+def test_pg16_sampler_bypasses_outer_cursor_execute_wrapper(intake_blank_db, monkeypatch):
+    import psycopg
+
+    database = intake_blank_db
+    monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
+    with database.connect() as admin:
+        version = int(admin.execute("SHOW server_version_num").fetchone()[0])
+        assert 160000 <= version < 170000
+
+    probe = TimingProbe(delay_ms=0, sample_ms=2, sampler="live")
+    probe.phase = "call"
+    probe.install()
+    observations = []
+    try:
+        wrapped_execute = psycopg.Cursor.execute
+
+        def observe(cursor, statement, *args, **kwargs):
+            start = time.monotonic()
+            try:
+                return wrapped_execute(cursor, statement, *args, **kwargs)
+            finally:
+                observations.append((str(statement), (time.monotonic() - start) * 1000))
+
+        with database.connect() as connection, monkeypatch.context() as patch:
+            patch.setattr(psycopg.Cursor, "execute", observe)
+            with probe.observe("parser_admit"):
+                connection.execute("/* WITH observed AS MATERIALIZED */ SELECT pg_sleep(0.050)").fetchone()
+                connection.execute("/* WITH observed AS MATERIALIZED */ SELECT pg_sleep(0.050)").fetchone()
+    finally:
+        probe.close()
+
+    receipt = probe.receipt()
+    op = receipt["operations"][0]
+    assert receipt["sampler"]["stopped"] is True
+    assert receipt["sampler"]["errors"] == []
+    assert receipt["sampler"]["attempts"] > 0
+    assert receipt["sampler"]["query_ms"] > 0
+    waits = [q["wait"]["status"] for q in op["queries"]]
+    assert "sampled_no_lock" in waits
+    assert "sampled_lock" not in waits
+    assert None not in _read_waits(receipt).values()
+    assert len(observations) == 2 == op["sql_count"] == op["deadline_sql_count"]
+    assert not any("pg_stat_activity" in stmt for stmt, _ in observations)
+    budget_sql = ["WITH observed AS MATERIALIZED" in stmt for stmt, _ in observations]
+    assert budget_sql == [True, True]
+    assert any(left and right for left, right in zip(budget_sql, budget_sql[1:], strict=False))
+    assert receipt["connections"] == [{"connection": 1, "server_version_num": version}]
+    assert probe.unobserved_intervals == []
 
 
 class AdmissionNeverReached(AssertionError):
