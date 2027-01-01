@@ -4220,83 +4220,89 @@ class V9RegressionTests(CheckoutCase):
         super().setUp()
         self.truth()
 
-    def test_v27_1_same_uid_peer_and_distinct_uid_parent_with_real_barrier_races(self) -> None:
-        # (a) Formal parent-child launch topology with live parent at same UID (real /proc):
-        # never deletes anything under the unprivileged single-UID host topology.
+    def test_v27_1_expired_formal_child_reports_unknown_and_same_uid_stop(self) -> None:
+        # Real Popen, inherited sweep.lock and --apply, via maintain_worker_scratch.
+        # Only the proc view and clock are controlled: never inspect host environments.
         root_peer = self.unpacked("v27-peer")
         before_peer = files_in(root_peer)
-        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
-             mock.patch.object(scratch, "_ACTIVE_SWEEP_PROCS", []):
-            cfg = dict(self.config)
-            cfg["worker_scratch_cleanup"] = {**cfg["worker_scratch_cleanup"], "idle_hours": 0.0}
-            started = scratch._start_sweep(cfg, scratch.worker_scratch_cleanup_settings(cfg))
-            self.assertTrue(started)
-            proc = scratch._ACTIVE_SWEEP_PROCS[0]
-            proc.wait(timeout=30)
-        self.assertEqual(proc.returncode, 0)
-        rep_live = json.loads((self.report_dir / "last-report.json").read_text(encoding="utf-8"))
-        self.assertEqual(rep_live["bytes"], 0)
-        self.assertTrue(
-            rep_live["kept"].get("unisolated_same_uid", 0) >= 1
-            or rep_live["kept"].get("occupancy_unknown", 0) >= 1
-            or rep_live["kept"].get("recent", 0) >= 1
-        )
-        self.assertEqual(files_in(root_peer), before_peer)
+        parent_pid = os.getpid()
+        self.process(parent_pid)
+        real_popen = subprocess.Popen
+        for unknown in (True, False):
+            with self.subTest(unknown=unknown):
+                expected = "occupancy_unknown" if unknown else "unisolated_same_uid"
+                started = []
 
-        # (b) Synthetic single-UID peer blocks deletion with structured isolation_capability note.
-        peer = subprocess.Popen(
-            [sys.executable, "-c", "import sys; sys.stdin.read()"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        try:
-            iso = self.iso_proc(peer.pid)
-            self.offset = 999 * 3600.0
-            sw = self.make(hours=999)
-            sw.proc = iso
-            sw.report_dir = self.report_dir
-            rep = sw.run()
-        finally:
-            if peer.stdin:
-                peer.stdin.close()
-            peer.terminate()
-            peer.wait(timeout=5)
-        self.assertEqual(rep["bytes"], 0)
-        self.assertEqual(rep["kept"].get("unisolated_same_uid", 0), 1)
-        self.assertEqual(rep.get("isolation_capability", {}).get("status"), "missing_same_uid_isolation")
-        self.assertEqual(files_in(root_peer), before_peer)
-        self.assertFalse((self.report_dir / "release-pending.json").exists())
+                def launch(args, **kwargs):
+                    code = (
+                        f"import sys; sys.path.insert(0, {str(THIS_DIR)!r}); "
+                        "import scratch_cleanup as sc; from pathlib import Path; "
+                        "import os; from unittest import mock; "
+                        f"assert os.getppid() == {parent_pid}; "
+                        f"sc.Sweep.__init__.__kwdefaults__['proc'] = Path({str(self.proc)!r}); "
+                        "real_time = sc.time.time; sc.time.time = lambda: real_time() + 999 * 3600; "
+                        f"sys.argv = {args[1:]!r}; "
+                        "real_listdir = sc.os.listdir; "
+                        f"blocked = {str(self.proc / str(parent_pid) / 'fd')!r}; "
+                        "\n"
+                        "def controlled_listdir(path):\n"
+                        f"    if {unknown!r} and os.fspath(path) == blocked:\n"
+                        "        raise PermissionError('controlled unreadable proc source')\n"
+                        "    return real_listdir(path)\n"
+                        "with mock.patch.object(sc.os, 'listdir', side_effect=controlled_listdir), "
+                        "mock.patch.object(sc.Sweep, '_prove', side_effect=AssertionError('entered mutation proof')), "
+                        "mock.patch.object(sc.Sweep, '_delete', side_effect=AssertionError('entered mutation')):\n"
+                        "    raise SystemExit(sc.main())\n"
+                    )
+                    started.append(real_popen([sys.executable, "-c", code], **kwargs))
+                    return started[-1]
 
-        # (c) Positive control with a DISTINCT-UID live parent process (NOT empty /proc):
-        # distinct-UID separation allows safe release of root_peer while parent stays alive.
-        parent_live = subprocess.Popen(
-            [sys.executable, "-c", "import sys; sys.stdin.read()"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        try:
-            iso_dist = self.iso_proc(parent_live.pid)
-            p_node_str = str(iso_dist / str(parent_live.pid))
-            real_stat = os.stat
+                state = {}
+                with mock.patch.object(scratch.subprocess, "Popen", side_effect=launch), \
+                     mock.patch.object(scratch, "_ACTIVE_SWEEP_PROCS", []):
+                    self.assertTrue(scratch.maintain_worker_scratch(self.config, state))
+                    self.assertEqual(len(started), 1)
+                    self.assertEqual(started[0].wait(timeout=60), 0, (self.report_dir / "stderr.log").read_text())
+                report, raw = scratch.read_latest_publication(self.report_dir)
+                self.assertEqual(report["bytes"], 0)
+                self.assertEqual(report["kept"], {expected: 1})  # recent is NOT acceptable
+                cap = report["isolation_capability"]
+                self.assertEqual(cap["status"], "occupancy_unknown" if unknown else "missing_same_uid_isolation")
+                self.assertEqual(cap["retained_items"], 1)
+                self.assertGreater(cap["retained_allocated_bytes"], 0)
+                self.assertEqual(cap["unmeasured_items"], 0)
+                self.assertEqual({r["because"] for r in map(json.loads, raw.splitlines())}, {expected})
+                self.assertEqual(files_in(root_peer), before_peer)
+                self.assertFalse((self.report_dir / "release-pending.json").exists())
+                self.assertFalse((self.report_dir / ".quarantine").exists())
+                with mock.patch.object(scratch, "write_activity_log") as activity:
+                    self.assertTrue(scratch._collect_report(self.config, {}))
+                self.assertEqual(activity.call_args.args[1]["isolation_capability"], cap)
+                self.assertIn("stopped", activity.call_args.args[1]["message"])
 
-            def distinct_uid_parent(path, *args, **kwargs):
-                st = real_stat(path, *args, **kwargs)
-                norm = os.path.normpath(os.fspath(path))
-                if norm == p_node_str or norm.startswith(f"{p_node_str}/"):
-                    return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, os.getuid() + 1, *st[5:]))
-                return st
+    def test_simulated_distinct_uid_positive_is_not_host_recovery(self) -> None:
+        # Model only: stat UID is synthetic; no distinct-UID isolation is available
+        # on this host. This demonstrates the conditional deletion path, NOT live recovery.
+        root_peer = self.unpacked("v27-model")
+        self.process(os.getpid())
+        p_node_str = str(self.proc / str(os.getpid()))
+        real_stat = os.stat
 
-            sw_ok = self.make(hours=999)
-            sw_ok.proc = iso_dist
-            sw_ok.report_dir = self.report_dir
-            with mock.patch.object(scratch.os, "stat", side_effect=distinct_uid_parent):
-                rep_ok = sw_ok.run()
-        finally:
-            if parent_live.stdin:
-                parent_live.stdin.close()
-            parent_live.terminate()
-            parent_live.wait(timeout=5)
-        self.assertGreater(rep_ok["bytes"], 0)
+        def distinct_uid_parent(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            norm = os.path.normpath(os.fspath(path))
+            if norm == p_node_str or norm.startswith(f"{p_node_str}/"):
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, os.getuid() + 1, *st[5:]))
+            return st
+
+        self.offset = 999 * 3600.0
+        sw = self.make()
+        sw.report_dir = self.report_dir
+        with mock.patch.object(scratch.os, "stat", side_effect=distinct_uid_parent):
+            report = sw.run()
+        self.assertGreater(report["bytes"], 0)
         self.assertFalse(root_peer.exists())
-        self.assertEqual(rep_ok["error_count"], 0)
+        self.assertEqual(report["error_count"], 0)
 
     def test_v27_2_pending_binding_interrupts_foreign_u_reoccupancy_and_audit_failure(self) -> None:
         # (a) Post-rename stat failure after whole-dir rename preserves pending and blocks only that root.

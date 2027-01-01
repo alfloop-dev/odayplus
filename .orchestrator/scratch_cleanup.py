@@ -399,17 +399,23 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
         report = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(report, dict):
             raise ValueError("last-report.json must be a JSON object")
-        if any(report.get(key) for key in ("removed", "copies", "partial", "errors")):
+        capability = report.get("isolation_capability")
+        if any(report.get(key) for key in ("removed", "copies", "partial", "errors")) or capability:
             event = {
                 "type": "worker_scratch_cleanup",
                 "message": (
+                    f"Worker scratch mutation stopped: {capability.get('status', 'unknown')}; "
+                    f"retained {capability.get('retained_items', 'unknown')} items, "
+                    f"{capability.get('retained_allocated_bytes', 'unknown')} measured allocated bytes, "
+                    f"{capability.get('unmeasured_items', 'unknown')} unmeasured items"
+                    if capability else
                     f"Reclaimed {report.get('removed')} leftover scratch entries and "
                     f"{report.get('copies') or 0} finished checkouts, "
                     f"{int(report.get('bytes') or 0) / (1024 ** 3):.1f} GB"
                 ),
                 **{key: report.get(key) for key in (
                     "removed", "copies", "partial", "bytes", "kept", "kept_list", "undecided", "errors", "truncated",
-                    "build_cache",
+                    "build_cache", "isolation_capability",
                 )},
             }
     except FileNotFoundError:
@@ -4136,6 +4142,13 @@ class Sweep:
         if entry.name in self.mentioned:
             stays("mentioned")
             return True
+        # No mutation can succeed under this proc view. Keep inventory/recovery
+        # running, but do not repeatedly hash/prove/park candidates on this host.
+        # The final checks in _delete and at each mutation remain authoritative.
+        isolation = self._mutation_isolation_refusal()
+        if isolation is not None:
+            stays(isolation)
+            return False
         tree = self._tree(path)
         if not self._is_from_its_run(entry, tree):
             stays("owner_unknown")
@@ -4156,9 +4169,10 @@ class Sweep:
         if entry.path.is_symlink() or not entry.path.is_dir():
             return
         self.busy()  # Lists the registered worktrees.
-        if self._occupancy_error is not None:
-            entry.reasons.setdefault(entry.path, "occupancy_unknown")
-            self.keep("occupancy_unknown")
+        isolation = self._mutation_isolation_refusal()
+        if isolation is not None:
+            entry.reasons.setdefault(entry.path, isolation)
+            self.keep(isolation)
             return
         visited = self.progress["visited"]
         found = list(self._checkouts(entry.path))
@@ -5533,18 +5547,24 @@ class Sweep:
         }
         if self.build_cache is not None:
             payload["build_cache"] = self.build_cache
-        if self.kept.get("unisolated_same_uid", 0) > 0:
+        isolation_reasons = {"occupancy_unknown", "unisolated_same_uid"}
+        stops = {reason: self.kept[reason] for reason in sorted(isolation_reasons) if self.kept.get(reason)}
+        if stops:
+            retained = [row for row in self.listing if row["because"] in isolation_reasons]
             payload["isolation_capability"] = {
-                "status": "missing_same_uid_isolation",
+                "status": "occupancy_unknown" if "occupancy_unknown" in stops else "missing_same_uid_isolation",
+                "stop_reasons": stops,
+                "occupancy_source_error": self._occupancy_error,
+                "same_uid_peers": self._same_uid_peers,
+                "retained_items": len(retained),
+                "retained_allocated_bytes": sum(row["bytes"] or 0 for row in retained),
+                "unmeasured_items": sum(row["bytes"] is None for row in retained),
                 "reason": (
-                    "Same-UID peers or threads share the directory namespace; 0o700 and file "
-                    "F_SETLEASE do not block rename, directory F_SETLEASE returns EINVAL, and "
-                    "Linux 7.0 F_SETDELEG blocks self-unlink and ignores chdir."
+                    "Occupancy could not be verified or same-UID peers/threads share the "
+                    "directory namespace. File leases and 0o700 do not isolate rename or cwd. "
+                    "Inventory, pending recovery and audit continue; mutation is refused."
                 ),
-                "required_capability": (
-                    "distinct-UID quarantine ownership (with unprivileged or helper privilege "
-                    "separation) or kernel unlink-by-inode / non-self-blocking directory lock"
-                ),
+                "required_capability": "provable writer isolation; no host permission changes are authorized",
             }
         return payload
 
