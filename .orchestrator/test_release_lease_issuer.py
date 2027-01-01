@@ -10,11 +10,14 @@ describe the candidate the registry names.
 from __future__ import annotations
 
 import json
+import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 import release_lease as issuer_module
 import release_lease_integration as bridge
+import supervisor as supervisor_module
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from release_lease import (
     ARCHIVE_UNREADABLE,
@@ -42,6 +45,7 @@ DEPENDENCY_ID = "ODP-RELEASE-MANIFEST-GATES-001"
 RELEASE_ID = "odp-20260824-001"
 REPOSITORY = "example/odayplus"
 STATE_URI = "gs://unit-test-dev/release-leases"
+RUN_ID = "33003734045"
 
 
 def build_manifest(candidate_sha: str = CANDIDATE_SHA) -> dict:
@@ -81,6 +85,16 @@ def build_registry(
             "admission_target": admission_target,
             "decision": decision,
         },
+        "candidate_rebind": {
+            "to_candidate_sha": manifest["candidate_sha"],
+            "to_manifest_digest": manifest["manifest_digest"],
+            "build_run": {
+                "run_id": int(RUN_ID),
+                "event": "workflow_dispatch",
+                "phase": "build",
+                "conclusion": "success",
+            },
+        },
         "gates": [
             {
                 "id": f"gate-{index}",
@@ -102,32 +116,95 @@ def build_registry(
     }
 
 
-def build_status(*, dependency_status: str = "done", depends_on: list[str] | None = None) -> dict:
+def build_request(
+    manifest: dict,
+    *,
+    environment: str = "dev",
+    approval_id: str = "approval-cli-001",
+    nonce: str = "nonce-cli-001",
+    now: datetime | None = None,
+) -> dict:
+    stamp = (now or datetime.now(UTC)).replace(microsecond=0)
     return {
-        "tasks": [
-            {"id": DEPENDENCY_ID, "status": dependency_status},
-            {
-                "id": TASK_ID,
-                "status": "in_progress",
-                "depends_on": [DEPENDENCY_ID] if depends_on is None else depends_on,
-            },
-        ]
+        "kind": bridge.REQUEST_KIND,
+        "status": "approved",
+        "task_id": TASK_ID,
+        "approved_by": "Human/Ops",
+        "approval_id": approval_id,
+        "nonce": nonce,
+        "candidate_sha": manifest["candidate_sha"],
+        "manifest_digest": manifest["manifest_digest"],
+        "target_environment": environment,
+        "action": "deploy",
+        "manifest_run_id": RUN_ID,
+        "approved_at": (stamp - timedelta(minutes=1)).isoformat(),
+        "expires_at": (stamp + timedelta(minutes=5)).isoformat(),
     }
 
 
-def trust(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state_dir: Path, tips: dict[str, str]) -> dict:
+def build_status(
+    *,
+    dependency_status: str = "done",
+    depends_on: list[str] | None = None,
+    request: dict | None = None,
+) -> dict:
+    task = {
+        "id": TASK_ID,
+        "task_class": "runtime_release",
+        "status": "in_progress",
+        "depends_on": [DEPENDENCY_ID] if depends_on is None else depends_on,
+    }
+    if request is not None:
+        task[bridge.REQUEST_FIELD] = request
+    return {
+        "tasks": [
+            {"id": DEPENDENCY_ID, "status": dependency_status},
+            task,
+        ],
+        "blockers": [],
+    }
+
+
+def _init_git_repo(repo: Path) -> tuple:
+    repo.mkdir(parents=True, exist_ok=True)
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=repo, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    git("init")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    return git, repo
+
+
+def trust(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    state_dir: Path,
+    tips: dict[str, str],
+    *,
+    status_path: Path | None = None,
+    activity_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> dict:
     """Give the CLI one trusted configuration, one remote and one store, and count what it touches.
 
-    Only the three external reads are replaced: the remote's answer, the GCS client and
-    the key file. Configuration, source resolution and ancestry are the real ones.
+    Only external I/O boundaries are replaced: the remote's ref answer, the GCS client,
+    the status sync hook, and the key reader. Configuration, canonical request checks,
+    commit-pinned evidence reading, source resolution, and ancestry are all real.
     """
     config_path = tmp_path / "trusted-config.json"
+    effective_status = status_path or (tmp_path / "ai-status.json")
+    effective_activity = activity_path or (tmp_path / "ai-activity-log.jsonl")
     settings = {
         "enabled": True,
         "secret_reference": "projects/999999999999/secrets/test-release-lease-key",
         "state_uri": "",
         "github_repository": REPOSITORY,
         "workflow": ".github/workflows/deploy-dev.yml",
+        "ttl_seconds": 300,
         "environments": {
             "dev": {"state_uri": STATE_URI, "dispatch_ref": "dev"},
             "production": {"state_uri": "gs://unit-test-production/release-leases", "dispatch_ref": "release/production"},
@@ -136,10 +213,20 @@ def trust(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state_dir: Path, tips
 
     def configure(**changes) -> None:
         settings.update(changes)
-        config_path.write_text(json.dumps({"release_lease_issuer": settings}), encoding="utf-8")
+        config_path.write_text(
+            json.dumps({
+                "paths": {
+                    "status_file": str(effective_status),
+                    "activity_log": str(effective_activity),
+                },
+                "release_lease_issuer": settings,
+            }),
+            encoding="utf-8",
+        )
 
     configure()
     monkeypatch.setenv("ORCH_CONFIG_PATH", str(config_path))
+    monkeypatch.setattr(supervisor_module, "sync_status_pipeline", lambda config: True)
     queried: list[str] = []
     opened: list[str] = []
     keys: list[object] = []
@@ -163,6 +250,8 @@ def trust(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state_dir: Path, tips
     monkeypatch.setattr(bridge, "_remote_ref_lines", remote)
     monkeypatch.setattr(issuer_module, "LeaseStateStore", open_store)
     monkeypatch.setattr(issuer_module, "load_private_key", count_key)
+    if repo_root is not None:
+        monkeypatch.setattr(issuer_module, "ROOT", repo_root)
     return {"configure": configure, "config_path": config_path, "settings": settings,
             "queried": queried, "opened": opened, "keys": keys, "tips": tips}
 
@@ -172,22 +261,39 @@ def supervisor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     private_pem, public_pem = generate_keypair()
     private_key_path = tmp_path / "lease.key"
     private_key_path.write_bytes(private_pem)
+    monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", public_pem.decode())
 
-    manifest = build_manifest()
-    manifest_path = tmp_path / "RELEASE_MANIFEST.json"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    repo = tmp_path / "repo"
+    git, _ = _init_git_repo(repo)
+    (repo / "src").mkdir()
+    (repo / "src/app.py").write_text("print('candidate')\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "candidate")
+    candidate_sha = git("rev-parse", "HEAD")
 
+    manifest = build_manifest(candidate_sha=candidate_sha)
     registry = build_registry(manifest)
-    registry_path = tmp_path / "RELEASE_GATE_REGISTRY.json"
+    ev_dir = repo / "docs/evidence/gates"
+    ev_dir.mkdir(parents=True)
+    manifest_path = ev_dir / "RELEASE_MANIFEST.json"
+    registry_path = ev_dir / "RELEASE_GATE_REGISTRY.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    git("add", "docs/evidence/gates")
+    git("commit", "-m", "evidence")
+    evidence_sha = git("rev-parse", "HEAD")
 
-    status_path = tmp_path / "ai-status.json"
-    status_path.write_text(json.dumps(build_status()), encoding="utf-8")
+    status = build_status(request=build_request(manifest))
+    status_path = repo / "ai-status.json"
+    activity_path = repo / "ai-activity-log.jsonl"
+    status_path.write_text(json.dumps(status), encoding="utf-8")
 
     from delivery_toolchain.release.release_lease import load_private_key
 
     return {
-        "tmp_path": tmp_path,
+        "tmp_path": repo,
+        "candidate_sha": candidate_sha,
+        "evidence_sha": evidence_sha,
         "private_key": load_private_key(key_path=private_key_path),
         "private_key_path": private_key_path,
         "public_key": load_pem_public_key(public_pem),
@@ -195,10 +301,19 @@ def supervisor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
         "manifest_path": manifest_path,
         "registry": registry,
         "registry_path": registry_path,
-        "status": build_status(),
+        "status": status,
         "status_path": status_path,
+        "activity_path": activity_path,
         "state_dir": tmp_path / "release-leases",
-        "trusted": trust(monkeypatch, tmp_path, tmp_path / "release-leases", {"dev": CANDIDATE_SHA}),
+        "trusted": trust(
+            monkeypatch,
+            tmp_path,
+            tmp_path / "release-leases",
+            {"dev": evidence_sha},
+            status_path=status_path,
+            activity_path=activity_path,
+            repo_root=repo,
+        ),
     }
 
 
@@ -216,7 +331,7 @@ def issue(supervisor: dict, **overrides) -> dict:
         "root": supervisor["tmp_path"],
         "github_repository": "example/odayplus",
         "dispatch_ref": "dev",
-        "dispatch_ref_sha": CANDIDATE_SHA,
+        "dispatch_ref_sha": supervisor["evidence_sha"],
     }
     kwargs.update(overrides)
     record = issue_release_lease(**kwargs)
@@ -503,7 +618,7 @@ def test_an_issued_lease_verifies_against_the_public_key(supervisor) -> None:
         public_key=supervisor["public_key"],
         state_store=store,
         expected_task_id=TASK_ID,
-        expected_candidate_sha=CANDIDATE_SHA,
+        expected_candidate_sha=supervisor["candidate_sha"],
         expected_manifest_digest=supervisor["manifest"]["manifest_digest"],
         expected_environment="dev",
     ) == []
@@ -591,12 +706,6 @@ def cli_issue_args(supervisor: dict, output: Path, **extra) -> list[str]:
         TASK_ID,
         "--environment",
         extra.get("environment", "dev"),
-        "--status",
-        str(supervisor["status_path"]),
-        "--registry",
-        str(supervisor["registry_path"]),
-        "--manifest",
-        str(supervisor["manifest_path"]),
         "--state-dir",
         extra.get("state_uri", STATE_URI),
         "--private-key-file",
@@ -607,7 +716,7 @@ def cli_issue_args(supervisor: dict, output: Path, **extra) -> list[str]:
     if extra.get("include_dispatch_binding", True):
         github_repository = extra.get("github_repository", "example/odayplus")
         dispatch_ref = extra.get("dispatch_ref", "dev")
-        dispatch_ref_sha = extra.get("dispatch_ref_sha", CANDIDATE_SHA)
+        dispatch_ref_sha = extra.get("dispatch_ref_sha", supervisor["evidence_sha"])
         if github_repository is not None:
             argv.extend(["--github-repository", github_repository])
         if dispatch_ref is not None:
@@ -615,6 +724,16 @@ def cli_issue_args(supervisor: dict, output: Path, **extra) -> list[str]:
         if dispatch_ref_sha is not None:
             argv.extend(["--dispatch-ref-sha", dispatch_ref_sha])
     return argv
+
+
+def test_cli_issue_rejects_removed_override_flags(supervisor, capsys) -> None:
+    output = supervisor["tmp_path"] / "refused.json"
+    for flag in ("--status", "--registry", "--manifest", "--archive-dir", "--release-sha"):
+        with pytest.raises(SystemExit) as excinfo:
+            main([*cli_issue_args(supervisor, output), flag, "override"])
+        assert excinfo.value.code == 2
+        assert "unrecognized arguments" in capsys.readouterr().err
+    assert supervisor["trusted"]["opened"] == supervisor["trusted"]["keys"] == []
 
 
 def test_cli_issue_writes_a_lease_and_records_it(supervisor, monkeypatch) -> None:
@@ -673,7 +792,7 @@ def test_cli_issue_propagates_signed_dispatch_binding(supervisor, monkeypatch) -
         output,
         github_repository="example/odayplus",
         dispatch_ref="dev",
-        dispatch_ref_sha=CANDIDATE_SHA,
+        dispatch_ref_sha=supervisor["evidence_sha"],
     )
     assert main(args) == 0
 
@@ -681,18 +800,18 @@ def test_cli_issue_propagates_signed_dispatch_binding(supervisor, monkeypatch) -
     store = LeaseStateStore(supervisor["state_dir"], require_existing=True)
     assert lease["github_repository"] == "example/odayplus"
     assert lease["dispatch_ref"] == "dev"
-    assert lease["dispatch_ref_sha"] == CANDIDATE_SHA
+    assert lease["dispatch_ref_sha"] == supervisor["evidence_sha"]
     assert verify_lease(
         lease,
         public_key=supervisor["public_key"],
         state_store=store,
         expected_task_id=TASK_ID,
-        expected_candidate_sha=CANDIDATE_SHA,
+        expected_candidate_sha=supervisor["candidate_sha"],
         expected_manifest_digest=supervisor["manifest"]["manifest_digest"],
         expected_environment="dev",
         expected_github_repository="example/odayplus",
         expected_dispatch_ref="dev",
-        expected_dispatch_ref_sha=CANDIDATE_SHA,
+        expected_dispatch_ref_sha=supervisor["evidence_sha"],
     ) == []
     assert any(
         "lease.dispatch_ref_sha" in e
@@ -795,7 +914,8 @@ def test_cli_issue_refuses_a_source_that_moves_before_the_write(supervisor, monk
     monkeypatch.setattr(issuer_module, "load_private_key", move)
     output = supervisor["tmp_path"] / "moved.json"
     assert main(cli_issue_args(supervisor, output)) == 1
-    assert "not the commit example/odayplus holds" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert ("not the commit example/odayplus holds" in err) or (bridge._DISPATCH_REF_MOVED in err), err
     assert trusted["opened"] == [STATE_URI] and not output.exists()
     assert list(supervisor["state_dir"].glob("*.json")) == []
 
@@ -821,12 +941,12 @@ def test_repository_spelling_is_one_identity_and_everything_else_is_exact(superv
         return verify_lease(
             lease, public_key=supervisor["public_key"], state_store=LeaseStateStore(supervisor["state_dir"]),
             **{"expected_github_repository": "Example/ODayPlus", "expected_dispatch_ref": "dev",
-               "expected_dispatch_ref_sha": CANDIDATE_SHA, **expected})
+               "expected_dispatch_ref_sha": supervisor["evidence_sha"], **expected})
 
     assert errors() == []
     for field, value in (
         ("github_repository", "example/odayplus2"), ("github_repository", "other/odayplus"), ("github_repository", "odayplus"),
-        ("dispatch_ref", "Dev"), ("dispatch_ref_sha", CANDIDATE_SHA.upper()), ("dispatch_ref_sha", "f" * 40),
+        ("dispatch_ref", "Dev"), ("dispatch_ref_sha", supervisor["evidence_sha"].upper()), ("dispatch_ref_sha", "f" * 40),
     ):
         refused = errors(**{f"expected_{field}": value})
         assert len(refused) == 1 and f"lease.{field}" in refused[0]
@@ -840,7 +960,7 @@ def test_the_registry_judges_the_commit_that_is_signed(supervisor) -> None:
     assert any("is not an ancestor of expected SHA" in error for error in excinfo.value.errors)
     assert list(store.directory.glob("*.json")) == []
     with pytest.raises(TypeError):
-        issue(supervisor, state_store=store, release_sha=CANDIDATE_SHA)
+        issue(supervisor, state_store=store, release_sha=supervisor["candidate_sha"])
 
 
 def test_cli_issue_to_admission_cutover_contract_refuses_descendant_drift_and_legacy_lease(
@@ -874,25 +994,6 @@ def test_cli_issue_to_admission_cutover_contract_refuses_descendant_drift_and_le
     git("add", ".")
     git("commit", "-m", "candidate")
     candidate = git("rev-parse", "HEAD")
-
-    (repo / "docs" / "evidence" / "gates").mkdir(parents=True)
-    (repo / "docs" / "evidence" / "gates" / "e1.md").write_text("e1\n", encoding="utf-8")
-    git("add", ".")
-    git("commit", "-m", "evidence 1")
-    e1 = git("rev-parse", "HEAD")
-
-    (repo / "docs" / "evidence" / "gates" / "e2.md").write_text("e2\n", encoding="utf-8")
-    git("add", ".")
-    git("commit", "-m", "evidence 2")
-    e2 = git("rev-parse", "HEAD")
-
-    (repo / "src" / "verifier.py").write_text("print('new verifier')\n", encoding="utf-8")
-    git("add", ".")
-    git("commit", "-m", "newer verifier")
-    newer_verifier = git("rev-parse", "HEAD")
-
-    monkeypatch.chdir(repo)
-    monkeypatch.setattr(issuer_module, "ROOT", repo)
 
     # Point check_candidate_ancestry at the isolated temp git repo while keeping
     # the real CLI and admission code paths intact.
@@ -940,24 +1041,47 @@ def test_cli_issue_to_admission_cutover_contract_refuses_descendant_drift_and_le
         },
     }
     manifest["manifest_digest"] = compute_manifest_digest(manifest)
-    manifest_path = tmp_path / "RELEASE_MANIFEST.json"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     registry = build_registry(manifest)
-    registry_path = tmp_path / "RELEASE_GATE_REGISTRY.json"
+    ev_dir = repo / "docs" / "evidence" / "gates"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = ev_dir / "RELEASE_MANIFEST.json"
+    registry_path = ev_dir / "RELEASE_GATE_REGISTRY.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     registry_path.write_text(json.dumps(registry), encoding="utf-8")
-    status_path = tmp_path / "ai-status.json"
-    status_path.write_text(json.dumps(build_status()), encoding="utf-8")
+    git("add", "docs/evidence/gates/RELEASE_MANIFEST.json", "docs/evidence/gates/RELEASE_GATE_REGISTRY.json")
+    git("commit", "-m", "evidence 1 with registry and manifest")
+    e1 = git("rev-parse", "HEAD")
+
+    (repo / "docs" / "evidence" / "gates" / "e2.md").write_text("e2\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "evidence 2")
+    e2 = git("rev-parse", "HEAD")
+
+    (repo / "src" / "verifier.py").write_text("print('new verifier')\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "newer verifier")
+    newer_verifier = git("rev-parse", "HEAD")
+
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(issuer_module, "ROOT", repo)
+    monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", public_pem.decode())
+
+    status_path = repo / "ai-status.json"
+    activity_path = repo / "ai-activity-log.jsonl"
+    status_path.write_text(json.dumps(build_status(request=build_request(manifest))), encoding="utf-8")
     state_dir = tmp_path / "release-leases"
 
-    trusted = trust(monkeypatch, tmp_path, state_dir, {"release/dev": "f" * 40})
+    trusted = trust(
+        monkeypatch, tmp_path, state_dir, {"release/dev": "f" * 40},
+        status_path=status_path, activity_path=activity_path, repo_root=repo,
+    )
     trusted["configure"](environments={"dev": {"state_uri": STATE_URI, "dispatch_ref": "release/dev"}})
 
     # Non-descendant dispatch_ref_sha refused before touching store.
     bad_out = tmp_path / "bad.json"
     assert main([
         "issue", "--task-id", TASK_ID, "--environment", "dev",
-        "--status", str(status_path), "--registry", str(registry_path),
-        "--manifest", str(manifest_path), "--state-dir", STATE_URI,
+        "--state-dir", STATE_URI,
         "--private-key-file", str(priv_path), "--output", str(bad_out),
         "--github-repository", "example/odayplus", "--dispatch-ref", "release/dev",
         "--dispatch-ref-sha", "f" * 40,
@@ -969,8 +1093,7 @@ def test_cli_issue_to_admission_cutover_contract_refuses_descendant_drift_and_le
     trusted["tips"]["release/dev"] = newer_verifier
     assert main([
         "issue", "--task-id", TASK_ID, "--environment", "dev",
-        "--status", str(status_path), "--registry", str(registry_path),
-        "--manifest", str(manifest_path), "--state-dir", STATE_URI,
+        "--state-dir", STATE_URI,
         "--private-key-file", str(priv_path), "--output", str(bad_out),
         "--github-repository", "example/odayplus", "--dispatch-ref", "release/dev",
         "--dispatch-ref-sha", newer_verifier,
@@ -983,8 +1106,7 @@ def test_cli_issue_to_admission_cutover_contract_refuses_descendant_drift_and_le
     bound_out = tmp_path / "bound.json"
     assert main([
         "issue", "--task-id", TASK_ID, "--environment", "dev",
-        "--status", str(status_path), "--registry", str(registry_path),
-        "--manifest", str(manifest_path), "--state-dir", STATE_URI,
+        "--state-dir", STATE_URI,
         "--private-key-file", str(priv_path), "--output", str(bound_out),
         "--github-repository", "example/odayplus", "--dispatch-ref", "release/dev",
         "--dispatch-ref-sha", e1,

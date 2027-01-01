@@ -34,6 +34,8 @@ CANDIDATE_SHA = "e" * 40
 TASK_ID = "ODP-RELEASE-DEPLOY-001"
 DEPENDENCY_ID = "ODP-RELEASE-MANIFEST-GATES-001"
 RUN_ID = "33003734045"
+_REAL_ENSURE_COMMIT_PRESENT = bridge._ensure_commit_present
+_REAL_READ_COMMIT_BLOB = bridge._read_commit_blob
 
 
 def _manifest() -> dict:
@@ -188,6 +190,24 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
         bridge,
         "LeaseStateStore",
         lambda uri, *, require_existing: store,
+    )
+    # Synthetic reconciliation fixtures mutate harness["root"] evidence files
+    # with placeholder SHAs; real-commit tests restore the production readers.
+    monkeypatch.setattr(
+        bridge,
+        "_ensure_commit_present",
+        lambda root, repo, sha: isinstance(sha, str) and bridge.SHA_PATTERN.fullmatch(sha) is not None,
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_read_commit_blob",
+        lambda root, repo, sha, rel_path: (
+            (root / rel_path).read_bytes()
+            if isinstance(sha, str)
+            and bridge.SHA_PATTERN.fullmatch(sha) is not None
+            and (root / rel_path).is_file()
+            else None
+        ),
     )
     # One simulated clock: the native store stamps CAS transitions with its own
     # "now", which must agree with the time the bridge is run at.
@@ -6303,37 +6323,166 @@ class _ProcessDied(BaseException):
     """The Supervisor is gone: nothing after this point runs."""
 
 
-@pytest.fixture
-def two_environments(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
-    """Two approved requests, staging then production, for one release.
+def _commit_env_evidence(
+    repo: Path,
+    run_git,
+    *,
+    environment: str,
+    stage: str,
+    seen_in: str,
+    base_sha: str,
+    branch: str,
+    tag_text: str,
+) -> tuple[str, str, dict, dict]:
+    """Create a real candidate commit and an evidence-only descendant on a branch."""
+    run_git("checkout", "-B", f"build/{branch}", base_sha)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / f"src/{tag_text}.py").write_text(f"RELEASE = {tag_text!r}\n", encoding="utf-8")
+    run_git("add", f"src/{tag_text}.py")
+    run_git("commit", "-m", f"candidate {tag_text}")
+    candidate_sha = run_git("rev-parse", "HEAD")
 
-    Both are served by one process from one config object. Each environment has a
-    real native store; the registry admits one stage at a time, as it does live.
+    manifest = _manifest()
+    manifest["release_id"] = f"odp-{tag_text}"
+    manifest["candidate_sha"] = candidate_sha
+    manifest["manifest_digest"] = compute_manifest_digest(manifest)
+    registry = _registry(manifest)
+    for row in (registry["release"], *registry["gates"]):
+        row.update(stage=stage, environment=seen_in, admission_target=environment)
+
+    ev_dir = repo / "docs/evidence/gates"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    (ev_dir / "RELEASE_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (ev_dir / "RELEASE_GATE_REGISTRY.json").write_text(json.dumps(registry), encoding="utf-8")
+    run_git("add", "docs/evidence/gates/RELEASE_MANIFEST.json", "docs/evidence/gates/RELEASE_GATE_REGISTRY.json")
+    run_git("commit", "-m", f"evidence {tag_text}")
+    evidence_sha = run_git("rev-parse", "HEAD")
+    return candidate_sha, evidence_sha, manifest, registry
+
+
+@pytest.fixture
+def two_environments(harness: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Two approved requests, staging then production, backed by real distinct Git commits.
+
+    The working tree stays pinned to a conflicting no-go commit ``W`` throughout every
+    test: production code reads registry/manifest strictly from each ref's resolved
+    commit SHA via the real ``_ensure_commit_present`` and ``_read_commit_blob`` helpers.
     """
-    registries = {}
-    for environment, (stage, seen_in) in {
-        "staging": ("dev-verified", "dev"), "production": ("staging-verified", "staging"),
-    }.items():
-        registry = _registry(harness["manifest"])
-        for row in (registry["release"], *registry["gates"]):
-            row.update(stage=stage, environment=seen_in, admission_target=environment)
-        registries[environment] = json.dumps(registry)
+    monkeypatch.setattr(bridge, "_ensure_commit_present", _REAL_ENSURE_COMMIT_PRESENT)
+    monkeypatch.setattr(bridge, "_read_commit_blob", _REAL_READ_COMMIT_BLOB)
+
+    repo_parent = tmp_path / "isolated-git"
+    repo_parent.mkdir()
+    repo, run_git, remote = make_repo_with_remote(repo_parent)
+
+    # Seed base commit and conflicting no-go working-tree evidence commit W.
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src/base.py").write_text("BASE = True\n", encoding="utf-8")
+    ev_dir = repo / "docs/evidence/gates"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    dummy_manifest = _manifest()
+    dummy_manifest["release_id"] = "odp-working-tree-nogo"
+    dummy_manifest["manifest_digest"] = compute_manifest_digest(dummy_manifest)
+    dummy_registry = _registry(dummy_manifest)
+    dummy_registry["release"]["decision"] = "no-go"
+    (ev_dir / "RELEASE_MANIFEST.json").write_text(json.dumps(dummy_manifest), encoding="utf-8")
+    (ev_dir / "RELEASE_GATE_REGISTRY.json").write_text(json.dumps(dummy_registry), encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "working tree no-go baseline")
+    working_sha = run_git("rev-parse", "HEAD")
+
+    c_staging, e_staging, m_staging, r_staging = _commit_env_evidence(
+        repo, run_git,
+        environment="staging", stage="dev-verified", seen_in="dev",
+        base_sha=working_sha, branch="staging", tag_text="staging",
+    )
+    # Second evidence-only descendant of c_staging (for ref-move tests).
+    (ev_dir / "staging-note.md").write_text("moved\n", encoding="utf-8")
+    run_git("add", "docs/evidence/gates/staging-note.md")
+    run_git("commit", "-m", "staging evidence 2")
+    e_staging_2 = run_git("rev-parse", "HEAD")
+
+    # Non-evidence descendant of c_staging (for ancestry refusal tests).
+    run_git("checkout", "-B", "build/staging-drift", e_staging)
+    (repo / "src/drift.py").write_text("DRIFT = True\n", encoding="utf-8")
+    run_git("add", "src/drift.py")
+    run_git("commit", "-m", "staging non-evidence drift")
+    e_staging_drift = run_git("rev-parse", "HEAD")
+
+    # Symlinked registry commit (for _read_commit_blob regular-file check).
+    run_git("checkout", "-B", "build/staging-symlink", c_staging)
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    (ev_dir / "RELEASE_MANIFEST.json").write_text(json.dumps(m_staging), encoding="utf-8")
+    reg_target = ev_dir / "REAL_REG.json"
+    reg_target.write_text(json.dumps(r_staging), encoding="utf-8")
+    reg_link = ev_dir / "RELEASE_GATE_REGISTRY.json"
+    if reg_link.exists() or reg_link.is_symlink():
+        reg_link.unlink()
+    reg_link.symlink_to("REAL_REG.json")
+    run_git("add", "docs/evidence/gates/RELEASE_MANIFEST.json", "docs/evidence/gates/REAL_REG.json", "docs/evidence/gates/RELEASE_GATE_REGISTRY.json")
+    run_git("commit", "-m", "staging symlinked registry")
+    e_staging_symlink = run_git("rev-parse", "HEAD")
+
+    c_production, e_production, m_production, r_production = _commit_env_evidence(
+        repo, run_git,
+        environment="production", stage="staging-verified", seen_in="staging",
+        base_sha=working_sha, branch="production", tag_text="production",
+    )
+    (ev_dir / "production-note.md").write_text("moved\n", encoding="utf-8")
+    run_git("add", "docs/evidence/gates/production-note.md")
+    run_git("commit", "-m", "production evidence 2")
+    e_production_2 = run_git("rev-parse", "HEAD")
+
+    # Return working tree to conflicting no-go baseline commit W and never touch it again.
+    run_git("checkout", "--detach", working_sha)
+    assert len({working_sha, c_staging, e_staging, e_staging_2, c_production, e_production, e_production_2}) == 7
+
+    def push_ref(ref: str, sha: str) -> None:
+        run_git("push", "--force", "configured", f"{sha}:refs/heads/{ref}")
+
+    push_ref("release/staging", e_staging)
+    push_ref("release/production", e_production)
+    push_ref("release/global", e_staging)
+
+    # Point harness state paths into the isolated repo root (gitignored/untracked metadata only).
+    status_path = repo / "ai-status.json"
+    activity_path = repo / "ai-activity-log.jsonl"
+    harness["root"] = repo
+    harness["status_path"] = status_path
+    harness["activity_path"] = activity_path
+    harness["commit"] = lambda _, candidate: (status_path.write_text(json.dumps(candidate), encoding="utf-8") or True)
+    harness["config"]["paths"]["status_file"] = str(status_path)
+    harness["config"]["paths"]["activity_log"] = str(activity_path)
+    harness["manifest"] = m_staging
+    harness["registry"] = r_staging
+
+    manifests = {"staging": m_staging, "production": m_production}
+    registries = {"staging": r_staging, "production": r_production}
     requests = {
         environment: dict(
-            harness["request"], task_id=task_id, target_environment=environment,
-            approval_id=f"approval-{environment}", nonce=f"nonce-{environment}",
+            harness["request"],
+            task_id=task_id,
+            target_environment=environment,
+            candidate_sha=manifests[environment]["candidate_sha"],
+            manifest_digest=manifests[environment]["manifest_digest"],
+            approval_id=f"approval-{environment}",
+            nonce=f"nonce-{environment}",
         )
         for environment, task_id in _ENVIRONMENT_TASKS.items()
     }
+    harness["request"] = copy.deepcopy(requests["staging"])
     status = _status(requests["staging"])
     status["tasks"].append(dict(
-        copy.deepcopy(status["tasks"][1]), id=_PROD_TASK_ID, **{bridge.REQUEST_FIELD: requests["production"]}))
-    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+        copy.deepcopy(status["tasks"][1]),
+        id=_PROD_TASK_ID,
+        **{bridge.REQUEST_FIELD: requests["production"]},
+    ))
+    status_path.write_text(json.dumps(status), encoding="utf-8")
 
     stores, opened = {}, []
     for name in ("unit-test-existing-bucket", "unit-test-staging", "unit-test-production"):
-        directory = harness["root"] / name
-        directory.mkdir()
+        directory = tmp_path / name
+        directory.mkdir(exist_ok=True)
         stores[f"gs://{name}/release-leases"] = LeaseStateStore(directory, require_existing=True)
 
     def open_store(uri, *, require_existing):
@@ -6347,22 +6496,23 @@ def two_environments(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
     issuer["environments"] = copy.deepcopy(_ENVIRONMENTS)
     dispatched: list[dict] = []
     resolved: list[str] = []
-    promoted = ["production"]  # The stage the registry reaches once a deployment is sent.
 
-    def admit(environment: str) -> None:
-        path = harness["root"] / "docs/evidence/gates/RELEASE_GATE_REGISTRY.json"
-        path.write_text(registries[environment], encoding="utf-8")
+    def working_tree_snapshot() -> tuple[bytes, bytes]:
+        return (
+            (repo / "docs/evidence/gates/RELEASE_GATE_REGISTRY.json").read_bytes(),
+            (repo / "docs/evidence/gates/RELEASE_MANIFEST.json").read_bytes(),
+        )
 
-    def resolve(root, ref, *, repository=None):
+    initial_wt = working_tree_snapshot()
+
+    def real_resolve(root_arg, ref, *, repository=None):
         resolved.append(ref)
-        return harness["request"]["candidate_sha"]
+        return bridge.resolve_ref_sha(root_arg, ref, repository=repository)
 
     def dispatch(*, lease, request, manifest, settings):
         dispatched.append({"environment": request["target_environment"], "lease": lease, "settings": dict(settings)})
         # A request's settings are its own copy: nothing done to them reaches the next one.
         settings.update(state_uri="gs://unit-test-leaked/release-leases", dispatch_ref="release/leaked")
-        for environment in promoted:
-            admit(environment)
 
     def save(config, candidate) -> bool:
         """Write like the Supervisor: a snapshot read before someone else's write is rejected."""
@@ -6371,7 +6521,7 @@ def two_environments(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
         candidate["_status_write_revision"] = uuid.uuid4().hex
         return harness["commit"](config, candidate)
 
-    def run(*, commit=None, loader=None, now=NOW, ref_resolver=resolve, dispatch=dispatch) -> bool:
+    def run(*, commit=None, loader=None, now=NOW, ref_resolver=real_resolve, dispatch=dispatch) -> bool:
         before = copy.deepcopy(harness["config"])
         config = harness["config"]
         harness["store_clock"][0] = now
@@ -6384,6 +6534,7 @@ def two_environments(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
             )
         finally:
             assert config == before, "the process-wide config must never be written"
+            assert working_tree_snapshot() == initial_wt, "working-tree evidence must remain untouched"
 
     def settle(**options) -> bool:
         """Run Supervisor cycles until one has nothing left to do."""
@@ -6399,12 +6550,14 @@ def two_environments(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
 
     def interrupt(environment: str) -> None:
         """Settle the other environment, then die with *environment*'s lease durable and its receipt not."""
-        promoted.clear()
         task_id = _ENVIRONMENT_TASKS[environment]
-        admit({"staging": "production", "production": "staging"}[environment])
+        env_ref = _ENVIRONMENTS[environment]["dispatch_ref"]
+        other = {"staging": "production", "production": "staging"}[environment]
+        push_ref(env_ref, {"staging": e_production, "production": e_staging}[environment])
         assert settle() and len(dispatched) == 1 and record(environment)["state"] == "blocked"
+        assert record(other)["state"] == "dispatched"
         _edit_task(harness, task_id, bridge.REQUEST_FIELD, approval_id="approval-again", nonce="nonce-again")
-        admit(environment)
+        push_ref(env_ref, {"staging": e_staging, "production": e_production}[environment])
 
         def commit(config, candidate):
             task = next(task for task in candidate["tasks"] if task["id"] == task_id)
@@ -6418,9 +6571,17 @@ def two_environments(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
         for seen in (dispatched, opened, resolved):
             seen.clear()
 
-    admit("staging")
     return {
-        "issuer": issuer, "admit": admit, "run": run, "settle": settle, "record": record, "interrupt": interrupt,
+        "issuer": issuer, "repo": repo, "remote": remote, "git": run_git, "push_ref": push_ref,
+        "commits": {
+            "working": working_sha,
+            "c_staging": c_staging, "e_staging": e_staging, "e_staging_2": e_staging_2,
+            "e_staging_drift": e_staging_drift, "e_staging_symlink": e_staging_symlink,
+            "c_production": c_production, "e_production": e_production, "e_production_2": e_production_2,
+        },
+        "manifests": manifests, "registries": registries,
+        "working_tree_snapshot": working_tree_snapshot, "initial_wt": initial_wt,
+        "run": run, "settle": settle, "record": record, "interrupt": interrupt,
         "dispatched": dispatched, "opened": opened, "resolved": resolved,
         "ids": lambda environment: sorted(
             row["lease_id"] for row in stores[_ENVIRONMENTS[environment]["state_uri"]].list_records()),
@@ -6460,17 +6621,30 @@ def test_interleaved_environments_use_their_own_store_and_source(two_environment
     assert env["opened"] == [_ENVIRONMENTS[name]["state_uri"] for name in ("staging", "production")]
     assert set(env["resolved"]) == {"release/staging", "release/production"}
 
-    # Nothing is dispatched twice, whichever stage the registry admits next.
+    # Nothing is dispatched twice, even when each environment's ref advances to another compatible commit.
     for name in ("staging", "production"):
-        env["admit"](name)
+        env["push_ref"](_ENVIRONMENTS[name]["dispatch_ref"], env["commits"][f"e_{name}_2"])
         assert not env["run"]()
     assert len(env["dispatched"]) == 2
+    assert env["record"]("staging")["dispatch_ref_sha"] == env["commits"]["e_staging"]
+    assert env["record"]("production")["dispatch_ref_sha"] == env["commits"]["e_production"]
+    assert env["commits"]["e_staging"] != env["commits"]["e_production"]
+    assert env["working_tree_snapshot"]() == env["initial_wt"]
 
 
-def test_without_a_mapping_every_environment_keeps_the_single_store_and_source(two_environments: dict) -> None:
+def test_without_a_mapping_every_environment_keeps_the_single_store_and_source(
+    harness: dict, two_environments: dict,
+) -> None:
     """The behaviour the mapping replaces: one store and one source for whatever is requested."""
     env = two_environments
     del env["issuer"]["environments"]
+    env["push_ref"]("release/global", env["commits"]["e_staging"])
+    assert env["run"]()
+    assert [call["environment"] for call in env["dispatched"]] == ["staging"]
+    assert env["record"]("production")["state"] == "blocked"
+    # Second request needs a new approval once global ref advances to production's commit.
+    env["push_ref"]("release/global", env["commits"]["e_production"])
+    _edit_task(harness, _PROD_TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-prod-2", nonce="nonce-prod-2")
     env["settle"]()
     assert [call["environment"] for call in env["dispatched"]] == ["staging", "production"]
     assert set(env["opened"]) == {"gs://unit-test-existing-bucket/release-leases"}
@@ -6479,9 +6653,10 @@ def test_without_a_mapping_every_environment_keeps_the_single_store_and_source(t
 
 
 def test_retries_in_two_environments_leave_each_other_alone(harness: dict, two_environments: dict) -> None:
-    """Two rounds: staging is refused, retried under a new approval, and production follows."""
+    """Two rounds: staging is refused (misplaced commit), retried under a new approval, and production follows."""
     env = two_environments
-    env["admit"]("production")
+    # Point staging's ref at production's commit so staging fails while production succeeds.
+    env["push_ref"]("release/staging", env["commits"]["e_production"])
     assert env["settle"]()
     assert [call["environment"] for call in env["dispatched"]] == ["production"]
     refused, production = env["record"]("staging"), env["record"]("production")
@@ -6489,7 +6664,7 @@ def test_retries_in_two_environments_leave_each_other_alone(harness: dict, two_e
     assert env["ids"]("staging") == []
     production_ids = env["ids"]("production")
 
-    env["admit"]("staging")
+    env["push_ref"]("release/staging", env["commits"]["e_staging"])
     assert not env["run"]()  # The refused approval is spent.
     _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-staging-2", nonce="nonce-staging-2")
     assert env["run"]()
@@ -6564,18 +6739,28 @@ def test_an_environment_without_a_mapping_is_refused_and_never_borrows_another(
     env = two_environments
     del env["issuer"]["environments"]["staging"]
     _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, nonce=nonce)
-    env["settle"](loader=lambda _: pytest.fail("an unmapped environment must not load a key"))
+    key_calls: list[str] = []
+
+    def track_loader(ref: str):
+        # Only production (which remains mapped) may load the signing key.
+        assert env["record"]("staging") is not None
+        key_calls.append(ref)
+        return harness["private_key"]
+
+    env["settle"](loader=track_loader)
     record = env["record"]("staging")
     assert record["state"] == "blocked" and bridge._ENVIRONMENT_NOT_MAPPED in record["receipt"]["errors"]
     assert record["state_uri"] is None and record["dispatch_ref"] is None
-    assert env["dispatched"] == [] and set(env["resolved"]) == {"release/production"}
+    assert [c["environment"] for c in env["dispatched"]] == ["production"]
+    assert set(env["resolved"]) == {"release/production"}
     assert env["opened"] == [_ENVIRONMENTS["production"]["state_uri"]] and env["shared_ids"]() == []
+    assert env["ids"]("staging") == [] and len(key_calls) == 1
 
     # The refusal is evidence of no write, so a new approval works once the mapping is loaded.
     env["issuer"]["environments"] = copy.deepcopy(_ENVIRONMENTS)
     _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-staging-2", nonce="nonce-staging-2")
     assert env["run"]()
-    assert [call["environment"] for call in env["dispatched"]] == ["staging"]
+    assert [call["environment"] for call in env["dispatched"]] == ["production", "staging"]
 
 
 def test_an_unknown_environment_is_refused(harness: dict, two_environments: dict) -> None:
@@ -6583,7 +6768,8 @@ def test_an_unknown_environment_is_refused(harness: dict, two_environments: dict
     _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, target_environment="qa")
     env["settle"]()
     assert bridge._ENVIRONMENT_NOT_MAPPED in env["record"]("staging")["receipt"]["errors"]
-    assert env["dispatched"] == [] and env["opened"] == [_ENVIRONMENTS["production"]["state_uri"]]
+    assert [c["environment"] for c in env["dispatched"]] == ["production"]
+    assert env["opened"] == [_ENVIRONMENTS["production"]["state_uri"]]
 
 
 def test_a_request_cannot_name_its_own_store_or_source(harness: dict, two_environments: dict) -> None:
@@ -6604,6 +6790,9 @@ def test_an_expired_or_mismatched_release_is_refused_in_its_own_environment(
     harness: dict, two_environments: dict, change: dict, expected: str | None,
 ) -> None:
     env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
     _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, **change)
     env["settle"](loader=lambda _: pytest.fail("a refused release must not load a key"))
     record = env["record"]("staging")
@@ -6613,21 +6802,26 @@ def test_an_expired_or_mismatched_release_is_refused_in_its_own_environment(
     assert env["dispatched"] == [] and env["ids"]("staging") == env["ids"]("production") == []
 
 
-@pytest.mark.parametrize("tip", ["d" * 40, None])
+@pytest.mark.parametrize("tip_kind", ["moved_descendant", "unresolvable"])
 def test_a_source_that_moves_after_the_receipt_is_not_dispatched(
-    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, tip: str | None,
+    harness: dict, two_environments: dict, tip_kind: str,
 ) -> None:
     """The receipt pins one commit. A later tip is refused even when its ancestry would pass."""
     env = two_environments
-    monkeypatch.setattr(bridge, "check_candidate_ancestry", lambda *_: [])
+    e1 = env["commits"]["e_staging"]
+    tip = env["commits"]["e_staging_2"] if tip_kind == "moved_descendant" else None
 
     def resolve(root, ref, *, repository=None):
         record = env["record"]("staging") or {}
-        return tip if record.get("state") == "issued" else harness["request"]["candidate_sha"]
+        if ref == "release/staging" and record.get("state") == "issued":
+            return tip
+        return bridge.resolve_ref_sha(root, ref, repository=repository)
 
     env["settle"](ref_resolver=resolve)
     record = env["record"]("staging")
-    assert env["dispatched"] == [] and record["state"] == "blocked"
+    assert env["dispatched"] == [] or all(c["environment"] != "staging" for c in env["dispatched"])
+    assert record["state"] == "blocked"
+    assert record["dispatch_ref_sha"] == e1
     expected = bridge._DISPATCH_REF_MOVED if tip else "dispatch ref does not resolve to exactly one commit"
     assert expected in record["receipt"]["errors"]
     # Not one of the fixed reasons to revoke: the unused lease expires by itself.
@@ -6799,13 +6993,13 @@ def test_approval_replaced_after_pin_before_readback_retires_with_pinned_sha_and
 ) -> None:
     """Finding ②: replacement between pinning SHA and post_pin keeps SHA in refusal receipts."""
     env = two_environments
-    pinned = harness["request"]["candidate_sha"]
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    pinned = env["commits"]["e_staging"]
     injected = []
 
     def commit(config, candidate):
-        # Match the real Supervisor's revision-checked commit so a later task
-        # in the same cycle cannot clobber the retired reservation from a stale
-        # loop snapshot.
         if candidate.get("_status_write_revision") != _read_status(harness).get("_status_write_revision"):
             return False
         candidate["_status_write_revision"] = uuid.uuid4().hex
@@ -6815,7 +7009,6 @@ def test_approval_replaced_after_pin_before_readback_retires_with_pinned_sha_and
             issuance = task.get(bridge.ISSUANCE_FIELD) or {}
             if issuance.get("state") == "issuing" and issuance.get("dispatch_ref_sha") == pinned:
                 injected.append(True)
-                # Another writer replaces the approval while keeping our pinned reservation.
                 on_disk = _read_status(harness)
                 live = next(t for t in on_disk["tasks"] if t["id"] == TASK_ID)
                 live[bridge.REQUEST_FIELD] = dict(
@@ -6842,11 +7035,10 @@ def test_approval_replaced_after_pin_before_readback_retires_with_pinned_sha_and
     assert bridge._AUTHORIZATION_CHANGED in record["receipt"]["errors"]
     assert live[bridge.REQUEST_FIELD]["approval_id"] == "approval-new"
     assert live[bridge.REQUEST_FIELD]["nonce"] == "nonce-new"
-    assert env["ids"]("staging") == [] and env["dispatched"] == []
+    assert env["ids"]("staging") == []
     blocked_events = [row for row in _activity(harness) if row["type"] == "release_lease_issue_blocked"]
     assert blocked_events and blocked_events[-1]["dispatch_ref_sha"] == pinned
 
-    # A subsequent cycle archives the retired refusal and dispatches the new approval once.
     assert env["settle"]()
     staging_dispatches = [c for c in env["dispatched"] if c["environment"] == "staging"]
     assert len(staging_dispatches) == 1
@@ -6858,7 +7050,7 @@ def test_approval_replaced_before_presign_admission_retires_with_pinned_sha_and_
 ) -> None:
     """Finding ②: replacement right after key load before pre-sign admission preserves pinned SHA."""
     env = two_environments
-    pinned = harness["request"]["candidate_sha"]
+    pinned = env["commits"]["e_staging"]
 
     def loader(_secret_ref):
         on_disk = _read_status(harness)
@@ -6881,7 +7073,7 @@ def test_approval_replaced_before_presign_admission_retires_with_pinned_sha_and_
     assert record["receipt"]["issuance_not_attempted"] is True
     assert bridge._AUTHORIZATION_CHANGED in record["receipt"]["errors"]
     assert live[bridge.REQUEST_FIELD]["approval_id"] == "approval-after-key"
-    assert env["ids"]("staging") == [] and env["dispatched"] == []
+    assert env["ids"]("staging") == []
 
 
 @pytest.mark.parametrize(
@@ -6917,22 +7109,14 @@ def test_distinct_prefixes_in_same_bucket_remain_isolated(
 
 
 def test_end_to_end_issuer_to_admission_refuses_moved_compatible_descendant(
-    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    harness: dict, two_environments: dict,
 ) -> None:
-    """Finding #1: Supervisor pins E1 in signed lease; admission refuses E2 (still descendant of C)."""
+    """Finding #1: Supervisor pins E1 in signed lease; admission refuses E2 (still real descendant of C)."""
     from delivery_toolchain.release.check_runtime_admission import admit_release
 
     env = two_environments
-    e1, e2 = "1" * 40, "2" * 40
-    # Model both E1 and E2 as evidence-only descendants of C, using production
-    # so admit_release runs end-to-end without any staging snapshot mocking.
-    env["admit"]("production")
-    monkeypatch.setattr(bridge, "check_candidate_ancestry", lambda *_: [])
-    monkeypatch.setattr(
-        "delivery_toolchain.release.check_runtime_admission.check_candidate_ancestry",
-        lambda *_: [],
-    )
-    assert env["settle"](ref_resolver=lambda root, ref, *, repository=None: e1)
+    e1, e2 = env["commits"]["e_production"], env["commits"]["e_production_2"]
+    assert env["settle"]()
     prod_call = next(c for c in env["dispatched"] if c["environment"] == "production")
     lease = prod_call["lease"]
     assert lease["github_repository"] == harness["config"]["release_lease_issuer"]["github_repository"]
@@ -6940,23 +7124,20 @@ def test_end_to_end_issuer_to_admission_refuses_moved_compatible_descendant(
     assert lease["dispatch_ref_sha"] == e1
 
     prod_store = env["stores"][_ENVIRONMENTS["production"]["state_uri"]]
-    registry = json.loads(
-        (harness["root"] / "docs/evidence/gates/RELEASE_GATE_REGISTRY.json").read_text(encoding="utf-8")
-    )
-    for row in (registry["release"], *registry["gates"]):
-        row.update(stage="staging-verified", environment="staging", admission_target="production")
+    registry = env["registries"]["production"]
+    manifest = env["manifests"]["production"]
 
-    # Ref moves to E2 after Supervisor's last query: refused with zero consumption.
+    # Ref moves to real compatible descendant E2 after Supervisor's last query: refused with zero consumption.
     admitted, errors, _ = admit_release(
         registry, lease,
         release_sha=e2, environment="production", task_id=_PROD_TASK_ID,
         public_key=harness["private_key"].public_key(), state_store=prod_store,
-        manifest=harness["manifest"], manifest_digest=harness["manifest"]["manifest_digest"],
+        manifest=manifest, manifest_digest=manifest["manifest_digest"],
         consumed_by="run-moved",
         dispatch_repository=lease["github_repository"],
         dispatch_ref=lease["dispatch_ref"],
         require_dispatch_binding=True,
-        root=harness["root"], now=NOW,
+        root=env["repo"], now=NOW,
     )
     assert not admitted
     assert any("lease.dispatch_ref_sha" in e for e in errors), errors
@@ -6967,12 +7148,12 @@ def test_end_to_end_issuer_to_admission_refuses_moved_compatible_descendant(
         registry, lease,
         release_sha=e1, environment="production", task_id=_PROD_TASK_ID,
         public_key=harness["private_key"].public_key(), state_store=prod_store,
-        manifest=harness["manifest"], manifest_digest=harness["manifest"]["manifest_digest"],
+        manifest=manifest, manifest_digest=manifest["manifest_digest"],
         consumed_by="run-exact",
         dispatch_repository=lease["github_repository"],
         dispatch_ref=lease["dispatch_ref"],
         require_dispatch_binding=True,
-        root=harness["root"], now=NOW,
+        root=env["repo"], now=NOW,
     )
     assert ok and ok_errors == [], ok_errors
     assert prod_store.get(lease["lease_id"])["state"] == "consumed"
@@ -6981,33 +7162,29 @@ def test_end_to_end_issuer_to_admission_refuses_moved_compatible_descendant(
         registry, lease,
         release_sha=e1, environment="production", task_id=_PROD_TASK_ID,
         public_key=harness["private_key"].public_key(), state_store=prod_store,
-        manifest=harness["manifest"], manifest_digest=harness["manifest"]["manifest_digest"],
+        manifest=manifest, manifest_digest=manifest["manifest_digest"],
         consumed_by="run-replay",
         dispatch_repository=lease["github_repository"],
         dispatch_ref=lease["dispatch_ref"],
         require_dispatch_binding=True,
-        root=harness["root"], now=NOW,
+        root=env["repo"], now=NOW,
     )
     assert not replay
 
 
 def test_ref_move_after_interruption_is_refused_and_keeps_original_sha(
-    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    harness: dict, two_environments: dict,
 ) -> None:
-    """Finding #2: crash recovery refuses compatible tip E2 and preserves inner/outer E1."""
+    """Finding #2: crash recovery refuses real compatible tip E2 and preserves inner/outer E1."""
     env = two_environments
-    monkeypatch.setattr(bridge, "check_candidate_ancestry", lambda *_: [])
     env["interrupt"]("staging")
     reservation = env["record"]("staging")
-    pinned = harness["request"]["candidate_sha"]
+    pinned = env["commits"]["e_staging"]
     assert reservation["dispatch_ref_sha"] == pinned
     assert reservation["receipt"]["dispatch_ref_sha"] == pinned
 
-    moved = "d" * 40
-    assert env["run"](
-        ref_resolver=lambda root, ref, *, repository=None: moved,
-        loader=lambda _: pytest.fail("recovery must not re-sign"),
-    )
+    env["push_ref"]("release/staging", env["commits"]["e_staging_2"])
+    assert env["run"](loader=lambda _: pytest.fail("recovery must not re-sign"))
     record = env["record"]("staging")
     assert env["dispatched"] == [] and record["state"] == "blocked"
     assert bridge._DISPATCH_REF_MOVED in record["receipt"]["errors"]
@@ -7016,50 +7193,50 @@ def test_ref_move_after_interruption_is_refused_and_keeps_original_sha(
 
 
 def test_ref_move_after_receipt_cas_conflict_is_refused_and_keeps_original_sha(
-    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    harness: dict, two_environments: dict,
 ) -> None:
-    """Finding #2: CAS conflict retry refuses compatible tip E2 and preserves inner/outer E1."""
+    """Finding #2: CAS conflict retry refuses real compatible tip E2 and preserves inner/outer E1."""
     env = two_environments
-    monkeypatch.setattr(bridge, "check_candidate_ancestry", lambda *_: [])
-    pinned = harness["request"]["candidate_sha"]
-    moved = "d" * 40
+    pinned = env["commits"]["e_staging"]
+    moved = env["commits"]["e_staging_2"]
     rejected = []
 
     def commit(config, candidate):
         task = next(t for t in candidate["tasks"] if t["id"] == TASK_ID)
         if not rejected and task.get(bridge.ISSUANCE_FIELD, {}).get("state") == "issued":
             rejected.append(True)
+            env["push_ref"]("release/staging", moved)
             return False
         return harness["commit"](config, candidate)
 
-    def resolve(root, ref, *, repository=None):
-        return moved if rejected else pinned
-
-    env["settle"](commit=commit, ref_resolver=resolve)
+    env["settle"](commit=commit)
     assert rejected
     record = env["record"]("staging")
-    assert env["dispatched"] == [] and record["state"] == "blocked"
+    assert all(c["environment"] != "staging" for c in env["dispatched"])
+    assert record["state"] == "blocked"
     assert bridge._DISPATCH_REF_MOVED in record["receipt"]["errors"]
     assert record["dispatch_ref_sha"] == pinned
     assert record["receipt"]["dispatch_ref_sha"] == pinned
 
 
 def test_post_admission_refusal_on_moved_ref_never_overwrites_inner_receipt_sha(
-    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    harness: dict, two_environments: dict,
 ) -> None:
     """Finding #2: post-admission refusal keeps inner receipt SHA equal to outer pinned SHA."""
     env = two_environments
-    monkeypatch.setattr(bridge, "check_candidate_ancestry", lambda *_: [])
-    pinned = harness["request"]["candidate_sha"]
-    moved = "d" * 40
+    pinned = env["commits"]["e_staging"]
+    moved = env["commits"]["e_staging_2"]
 
     def resolve(root, ref, *, repository=None):
         record = env["record"]("staging") or {}
-        return moved if record.get("state") == "issued" else pinned
+        if ref == "release/staging" and record.get("state") == "issued":
+            return moved
+        return bridge.resolve_ref_sha(root, ref, repository=repository)
 
     env["settle"](ref_resolver=resolve)
     record = env["record"]("staging")
-    assert env["dispatched"] == [] and record["state"] == "blocked"
+    assert all(c["environment"] != "staging" for c in env["dispatched"])
+    assert record["state"] == "blocked"
     assert bridge._DISPATCH_REF_MOVED in record["receipt"]["errors"]
     assert record["dispatch_ref_sha"] == pinned
     assert record["receipt"]["dispatch_ref_sha"] == pinned
@@ -7129,6 +7306,7 @@ def test_unwritten_pre_pinning_reservation_settles_safely_and_never_dispatches(
     """Our writer's pre-pinning reservation (dispatch_ref_sha=None, no checkpoint) settles safely."""
     env = two_environments
     current = _read_status(harness)
+    current["tasks"].pop()
     task = next(t for t in current["tasks"] if t["id"] == TASK_ID)
     request = task[bridge.REQUEST_FIELD]
     settings = bridge._settings_for_environment(
@@ -7246,7 +7424,6 @@ def store_change(harness: dict, two_environments: dict, monkeypatch: pytest.Monk
         return {"old": old, "new": new, "lease": lease, "old_store": env["stores"][old], "new_store": env["stores"][new]}
 
     def approve(name: str, now: datetime = NOW, **changes) -> dict:
-        env["admit"]("staging")
         _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id=f"approval-{name}", nonce=f"nonce-{name}",
                    approved_at=now.isoformat(), expires_at=(now + timedelta(minutes=5)).isoformat(), **changes)
         env["run"](now=now)
@@ -7379,7 +7556,6 @@ def test_a_retired_lease_of_this_very_approval_is_never_dispatched_or_revoked(
     current = _read_status(harness)
     del current["tasks"][1][bridge.ISSUANCE_FIELD]
     harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
-    env["admit"]("staging")
     assert env["run"]()
     record = env["record"]("staging")
     assert record["state"] == "blocked" and bridge._CURRENT_LEASE_USED in record["receipt"]["errors"]
@@ -7453,14 +7629,17 @@ def test_unusable_retired_stores_disable_the_issuer(harness: dict, two_environme
 def test_the_signed_commit_is_judged_by_the_registry_in_the_supervisor_too(
     harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The bridge and the shared issuer judge one SHA: the resolved one, never the candidate in its place."""
+    """The bridge and the shared issuer judge one SHA: the resolved commit, never the candidate in its place."""
+    from delivery_toolchain.e2e.check_release_gate_registry import (
+        check_candidate_ancestry as real_ancestry,
+    )
+
     judged: list[str] = []
 
     def ancestry(candidate_sha, release_sha, root):
         judged.append(release_sha)
-        return []
+        return real_ancestry(candidate_sha, release_sha, root)
 
-    monkeypatch.setattr(bridge, "check_candidate_ancestry", lambda *_: [])
     monkeypatch.setattr("delivery_toolchain.release.check_runtime_admission.check_candidate_ancestry", ancestry)
     signing: list[str] = []
     issue = bridge.issue_release_lease
@@ -7474,6 +7653,533 @@ def test_the_signed_commit_is_judged_by_the_registry_in_the_supervisor_too(
 
     monkeypatch.setattr(bridge, "issue_release_lease", observed)
     env = two_environments
-    assert env["run"](ref_resolver=lambda root, ref, *, repository=None: "1" * 40)
-    assert signing == ["1" * 40] * 2
-    assert {call["lease"]["dispatch_ref_sha"] for call in env["dispatched"]} == {"1" * 40}
+    assert env["run"]()
+    assert signing == [env["commits"]["e_staging"], env["commits"]["e_production"]]
+    assert {call["lease"]["dispatch_ref_sha"] for call in env["dispatched"]} == {
+        env["commits"]["e_staging"], env["commits"]["e_production"],
+    }
+
+
+# --------------------------------------------------------------------------
+# Ruling v12 regressions: unified CLI/Supervisor, independent retired stores,
+# cross-environment attribution, commit-pinned evidence, and rollback safety.
+# --------------------------------------------------------------------------
+
+
+def _cli_manual_issue(
+    harness: dict,
+    env: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    task_id: str = TASK_ID,
+    environment: str = "staging",
+    state_uri: str | None = None,
+    dispatch_ref: str | None = None,
+    dispatch_ref_sha: str | None = None,
+    now: datetime = NOW,
+    private_key_loader=None,
+) -> tuple[dict | None, list[str]]:
+    harness["store_clock"][0] = now
+    monkeypatch.setattr(issuer_cli, "LeaseStateStore", bridge.LeaseStateStore)
+    expected = _ENVIRONMENTS.get(environment, {})
+    return bridge.issue_manual_release_lease(
+        harness["config"],
+        task_id=task_id,
+        target_environment=environment,
+        github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+        dispatch_ref=dispatch_ref if dispatch_ref is not None else expected.get("dispatch_ref"),
+        dispatch_ref_sha=(
+            dispatch_ref_sha if dispatch_ref_sha is not None else env["commits"].get(f"e_{environment}")
+        ),
+        state_uri=state_uri if state_uri is not None else expected.get("state_uri"),
+        commit_status=harness["commit"],
+        private_key_loader=private_key_loader or (lambda _: harness["private_key"]),
+        public_key_loader=lambda *_: harness["private_key"].public_key(),
+        state_store_factory=bridge.LeaseStateStore,
+        now=now,
+    )
+
+
+def test_v12_group1_cli_and_supervisor_interleave_on_same_card_at_most_once(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Group 1: CLI and Supervisor share canonical approval, nonce, receipt, and store checks."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    # 1. CLI issues first; second CLI call and Supervisor both produce zero new leases/dispatches.
+    lease, errors = _cli_manual_issue(harness, env, monkeypatch)
+    assert lease is not None and errors == []
+    assert env["record"]("staging")["state"] == "issued"
+    assert env["ids"]("staging") == [lease["lease_id"]]
+
+    second_lease, second_errors = _cli_manual_issue(harness, env, monkeypatch)
+    assert second_lease is None and any("already reached terminal state" in e for e in second_errors)
+    assert env["ids"]("staging") == [lease["lease_id"]]
+    assert not env["run"]() and env["dispatched"] == []
+
+    # 2. Same card with new approval while original lease is still active: BOTH CLI and Supervisor refuse.
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-early", nonce="nonce-early")
+    blocked_lease, blocked_errors = _cli_manual_issue(harness, env, monkeypatch)
+    assert blocked_lease is None and bridge._OTHER_APPROVAL_ACTIVE in blocked_errors
+    assert env["ids"]("staging") == [lease["lease_id"]]
+    assert not env["run"]() and env["dispatched"] == []
+
+    # 3. Once original is revoked and a new valid approval exists, CLI succeeds once and Supervisor skips.
+    env["stores"][_ENVIRONMENTS["staging"]["state_uri"]].revoke(lease, reason="superseded")
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-retry", nonce="nonce-retry")
+    retried_lease, retried_errors = _cli_manual_issue(harness, env, monkeypatch)
+    assert retried_lease is not None and retried_errors == []
+    assert retried_lease["lease_id"] != lease["lease_id"]
+    assert env["record"]("staging")["state"] == "issued"
+    assert len(env["ids"]("staging")) == 2
+    assert not env["run"]() and env["dispatched"] == []
+
+    # 4. Supervisor dispatches first on a fresh approval -> CLI refuses with zero new leases.
+    later = NOW + timedelta(minutes=10)
+    _edit_task(
+        harness, TASK_ID, bridge.REQUEST_FIELD,
+        approval_id="approval-sv", nonce="nonce-sv",
+        approved_at=later.isoformat(), expires_at=(later + timedelta(minutes=5)).isoformat(),
+    )
+    assert env["run"](now=later) and len(env["dispatched"]) == 1
+    sv_ids = env["ids"]("staging")
+    after_sv, after_sv_errors = _cli_manual_issue(harness, env, monkeypatch, now=later)
+    assert after_sv is None and any("already reached terminal state" in e for e in after_sv_errors)
+    assert env["ids"]("staging") == sv_ids
+
+    # 5. Missing approval on a card -> CLI refuses before opening any store or loading key.
+    current = _read_status(harness)
+    del current["tasks"][1][bridge.REQUEST_FIELD]
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    env["opened"].clear()
+    no_req, no_req_errors = _cli_manual_issue(
+        harness, env, monkeypatch, now=later,
+        private_key_loader=lambda _: pytest.fail("missing approval must not load key"),
+    )
+    assert no_req is None and no_req_errors
+    assert env["opened"] == [] and env["ids"]("staging") == sv_ids
+
+
+def test_v12_group1_cli_refuses_when_retired_store_blocks_same_card(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Group 1: when a retired store has a consumed lease, CLI refuses identically to Supervisor."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    old_uri = "gs://unit-test-existing-bucket/release-leases"
+    old_store = env["stores"][old_uri]
+    old_req = dict(env["requests"]["staging"], approval_id="approval-consumed", nonce="nonce-consumed")
+    old_lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW,
+        request_fingerprint=bridge.request_fingerprint(TASK_ID, old_req),
+        approval_id="approval-consumed",
+        approval_nonce_digest=bridge._safe_digest("nonce-consumed"),
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    old_store.record_issued(old_lease, issued_by=bridge.ISSUER_NAME)
+    old_store.consume(old_lease, consumed_by="run-consumed")
+    env["issuer"]["retired_state_uris"] = {"staging": [old_uri]}
+    later = NOW + timedelta(minutes=10)
+    _edit_task(
+        harness, TASK_ID, bridge.REQUEST_FIELD,
+        approval_id="approval-new", nonce="nonce-new",
+        approved_at=later.isoformat(), expires_at=(later + timedelta(minutes=5)).isoformat(),
+    )
+
+    lease, errors = _cli_manual_issue(harness, env, monkeypatch, now=later)
+    assert lease is None and bridge._RETIRED_LEASE_CONSUMED in errors
+    assert env["ids"]("staging") == [] and env["dispatched"] == []
+
+    # Same refusal via Supervisor with zero new leases or dispatches.
+    _edit_task(
+        harness, TASK_ID, bridge.REQUEST_FIELD,
+        approval_id="approval-new-2", nonce="nonce-new-2",
+        approved_at=later.isoformat(), expires_at=(later + timedelta(minutes=5)).isoformat(),
+    )
+    assert env["run"](now=later) and env["dispatched"] == []
+    assert bridge._RETIRED_LEASE_CONSUMED in env["record"]("staging")["receipt"]["errors"]
+    assert env["ids"]("staging") == []
+
+
+def test_v12_group1_cli_refuses_when_approval_replaced_before_write(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Group 1: approval replaced during CLI key load stops before writing a lease."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    def swap_and_load(_):
+        on_disk = _read_status(harness)
+        on_disk["tasks"][1][bridge.REQUEST_FIELD].update(approval_id="approval-swapped", nonce="nonce-swapped")
+        harness["status_path"].write_text(json.dumps(on_disk), encoding="utf-8")
+        return harness["private_key"]
+
+    lease, errors = _cli_manual_issue(harness, env, monkeypatch, private_key_loader=swap_and_load)
+    assert lease is None and bridge._AUTHORIZATION_CHANGED in errors
+    assert env["ids"]("staging") == [] and env["dispatched"] == []
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+@pytest.mark.parametrize("ending", ["revoked", "expired"])
+@pytest.mark.parametrize("pointer", ["null_id", "explicit_id"])
+def test_v12_group2_two_retired_stores_never_let_a_copy_settle_a_missing_original(
+    harness: dict, two_environments: dict, tmp_path: Path,
+    order: tuple[str, str], ending: str, pointer: str,
+) -> None:
+    """Group 2: both retired-store orders refuse when store B lost its original and store A has a copy."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    uris = {"a": "gs://unit-test-retired-a/leases", "b": "gs://unit-test-retired-b/leases"}
+    for key, uri in uris.items():
+        d = tmp_path / f"retired-{key}"
+        d.mkdir()
+        env["stores"][uri] = LeaseStateStore(d, require_existing=True)
+
+    old_req = dict(
+        env["requests"]["staging"], approval_id="approval-old", nonce="nonce-old",
+        approved_at=(NOW - timedelta(minutes=10)).isoformat(),
+        expires_at=(NOW - timedelta(minutes=5)).isoformat(),
+    )
+    old_fp = bridge.request_fingerprint(TASK_ID, old_req)
+    old_lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW - timedelta(minutes=10),
+        request_fingerprint=old_fp, approval_id="approval-old",
+        approval_nonce_digest=bridge._safe_digest("nonce-old"),
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    # Revoked or expired copy lives ONLY in store A; store B (the original store) is empty.
+    harness["store_clock"][0] = NOW - timedelta(minutes=9)
+    env["stores"][uris["a"]].record_issued(old_lease, issued_by=bridge.ISSUER_NAME)
+    if ending == "revoked":
+        env["stores"][uris["a"]].revoke(old_lease, reason="copy-in-other-store")
+    harness["store_clock"][0] = NOW
+
+    history_entry = bridge._issuance_record(
+        state="blocked", task_id=TASK_ID, request=old_req, fingerprint=old_fp,
+        settings={
+            "secret_reference": harness["config"]["release_lease_issuer"]["secret_reference"],
+            "state_uri": uris["b"],
+            "github_repository": "example/odayplus",
+            "dispatch_ref": "release/staging",
+        },
+        receipt=bridge._receipt(
+            None if pointer == "null_id" else old_lease,
+            errors=["issuing reservation has no durable lease record"],
+            issued_at=NOW - timedelta(minutes=9),
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+        ),
+        updated_at=NOW - timedelta(minutes=9),
+    )
+    if pointer == "explicit_id":
+        history_entry["receipt"]["lease_id"] = old_lease["lease_id"]
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD] = [history_entry]
+    status["tasks"][1][bridge.REQUEST_FIELD] = dict(
+        env["requests"]["staging"], approval_id="approval-new", nonce="nonce-new",
+        approved_at=NOW.isoformat(), expires_at=(NOW + timedelta(minutes=5)).isoformat(),
+    )
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+    env["issuer"]["retired_state_uris"] = {"staging": [uris[order[0]], uris[order[1]]]}
+
+    assert env["run"](now=NOW)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert bridge._HISTORICAL_RECORD_CORRUPTED in record["receipt"]["errors"]
+    assert env["dispatched"] == [] and env["ids"]("staging") == []
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+def test_v12_group2_two_retired_stores_with_unknown_state_refuse_in_both_orders(
+    harness: dict, two_environments: dict, tmp_path: Path, order: tuple[str, str],
+) -> None:
+    """Group 2: an unknown lease state in either retired store refuses in both orders."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    uris = {"a": "gs://unit-test-retired-a/leases", "b": "gs://unit-test-retired-b/leases"}
+    for key, uri in uris.items():
+        d = tmp_path / f"unk-{key}"
+        d.mkdir()
+        env["stores"][uri] = LeaseStateStore(d, require_existing=True)
+    # Write a lease with an unknown state into store B.
+    weird = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW - timedelta(minutes=10),
+        request_fingerprint=bridge._safe_digest("old-fp"),
+        approval_id="approval-unk",
+        approval_nonce_digest=bridge._safe_digest("nonce-unk"),
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    row = env["stores"][uris["b"]].record_issued(weird, issued_by=bridge.ISSUER_NAME)
+    row["state"] = "corrupted_unknown_state"
+    (env["stores"][uris["b"]].directory / f"{weird['lease_id']}.json").write_text(json.dumps(row), encoding="utf-8")
+    env["issuer"]["retired_state_uris"] = {"staging": [uris[order[0]], uris[order[1]]]}
+
+    assert env["run"](now=NOW)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert bridge._UNKNOWN_LEASE_STATE in record["receipt"]["errors"]
+    assert env["dispatched"] == [] and env["ids"]("staging") == []
+
+
+@pytest.mark.parametrize("direction", ["to_mapping", "to_single"])
+@pytest.mark.parametrize("ending", ["revoked", "expired"])
+def test_v12_group2_cross_environment_signed_lease_with_lost_receipt_is_refused(
+    harness: dict, two_environments: dict, direction: str, ending: str,
+) -> None:
+    """Group 2: even with a lost card receipt, another environment's ended lease refuses both directions."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    shared_uri = "gs://unit-test-existing-bucket/release-leases"
+    mapped_uri = _ENVIRONMENTS["staging"]["state_uri"]
+    prod_req = dict(
+        env["requests"]["production"], approval_id="prod-old", nonce="prod-old-nonce",
+        approved_at=(NOW - timedelta(minutes=10)).isoformat(),
+        expires_at=(NOW - timedelta(minutes=5)).isoformat(),
+    )
+    prod_lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["production"]["release_id"],
+        candidate_sha=env["commits"]["c_production"],
+        manifest_digest=env["manifests"]["production"]["manifest_digest"],
+        target_environment="production", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW - timedelta(minutes=10),
+        request_fingerprint=bridge.request_fingerprint(TASK_ID, prod_req),
+        approval_id="prod-old",
+        approval_nonce_digest=bridge._safe_digest("prod-old-nonce"),
+        github_repository="example/odayplus",
+        dispatch_ref="release/production",
+        dispatch_ref_sha=env["commits"]["e_production"],
+    )
+    harness["store_clock"][0] = NOW - timedelta(minutes=9)
+    # Place the production lease in the shared store (retired in to_mapping, present in to_single).
+    env["stores"][shared_uri].record_issued(prod_lease, issued_by=bridge.ISSUER_NAME)
+    if ending == "revoked":
+        env["stores"][shared_uri].revoke(prod_lease, reason="prod-cancelled")
+    harness["store_clock"][0] = NOW
+
+    if direction == "to_mapping":
+        env["issuer"]["retired_state_uris"] = {"staging": [shared_uri]}
+    else:
+        env["issuer"].pop("environments", None)
+        env["issuer"]["retired_state_uris"] = {"staging": [mapped_uri]}
+        env["push_ref"]("release/global", env["commits"]["e_staging"])
+
+    assert env["run"](now=NOW)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert bridge._CROSS_ENVIRONMENT_LEASE in record["receipt"]["errors"]
+    assert env["dispatched"] == []
+
+
+def test_v12_group2_revert_to_shared_store_refuses_consumed_lease_already_in_shared_store(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Group 2: reverting to a shared store still refuses a card whose lease there was consumed."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    shared_uri = "gs://unit-test-existing-bucket/release-leases"
+    mapped_uri = _ENVIRONMENTS["staging"]["state_uri"]
+    old_req = dict(env["requests"]["staging"], approval_id="st-shared", nonce="st-shared-nonce")
+    old_lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW - timedelta(minutes=10),
+        request_fingerprint=bridge.request_fingerprint(TASK_ID, old_req),
+        approval_id="st-shared",
+        approval_nonce_digest=bridge._safe_digest("st-shared-nonce"),
+        github_repository="example/odayplus",
+        dispatch_ref="release/global",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    harness["store_clock"][0] = NOW - timedelta(minutes=9)
+    env["stores"][shared_uri].record_issued(old_lease, issued_by=bridge.ISSUER_NAME)
+    env["stores"][shared_uri].consume(old_lease, consumed_by="run-earlier")
+    harness["store_clock"][0] = NOW
+
+    env["issuer"].pop("environments", None)
+    env["issuer"]["retired_state_uris"] = {"staging": [mapped_uri]}
+    env["push_ref"]("release/global", env["commits"]["e_staging"])
+    assert env["run"](now=NOW)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert bridge._RETIRED_LEASE_CONSUMED in record["receipt"]["errors"]
+    assert env["dispatched"] == []
+
+
+@pytest.mark.parametrize("bad_kind", ["misplaced_env", "symlink_registry", "non_evidence_drift"])
+def test_v12_group3_commit_pinned_evidence_refuses_bad_commits_and_keeps_working_tree_clean(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, bad_kind: str,
+) -> None:
+    """Group 3: misplaced, symlinked, or non-evidence commits are refused by both CLI and Supervisor."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    bad_sha = {
+        "misplaced_env": env["commits"]["e_production"],
+        "symlink_registry": env["commits"]["e_staging_symlink"],
+        "non_evidence_drift": env["commits"]["e_staging_drift"],
+    }[bad_kind]
+    env["push_ref"]("release/staging", bad_sha)
+
+    cli_lease, cli_errors = _cli_manual_issue(harness, env, monkeypatch, dispatch_ref_sha=bad_sha)
+    assert cli_lease is None and cli_errors
+    assert env["ids"]("staging") == [] and env["dispatched"] == []
+
+    assert env["run"]()
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert env["ids"]("staging") == [] and env["dispatched"] == []
+    assert env["working_tree_snapshot"]() == env["initial_wt"]
+
+
+@pytest.mark.parametrize("ref_kind", ["branch", "lightweight_tag", "annotated_tag", "ambiguous_collision"])
+def test_v12_group4_branch_tag_peeled_tag_and_collision_through_supervisor_and_cli(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, ref_kind: str,
+) -> None:
+    """Group 4: real git branch/tag/peeled tag resolution and ambiguous collision refusal."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    ref_name = f"cutover-{ref_kind.replace('_', '-')}"
+    e_sha = env["commits"]["e_staging"]
+    other_sha = env["commits"]["e_staging_2"]
+    run_git = env["git"]
+    if ref_kind == "branch":
+        run_git("push", "--force", "configured", f"{e_sha}:refs/heads/{ref_name}")
+    elif ref_kind == "lightweight_tag":
+        run_git("tag", "-f", ref_name, e_sha)
+        run_git("push", "--force", "configured", f"refs/tags/{ref_name}:refs/tags/{ref_name}")
+    elif ref_kind == "annotated_tag":
+        run_git("tag", "-f", "-a", ref_name, "-m", "annotated release", e_sha)
+        run_git("push", "--force", "configured", f"refs/tags/{ref_name}:refs/tags/{ref_name}")
+    elif ref_kind == "ambiguous_collision":
+        run_git("push", "--force", "configured", f"{e_sha}:refs/heads/{ref_name}")
+        run_git("tag", "-f", "-a", ref_name, "-m", "conflicting tag", other_sha)
+        run_git("push", "--force", "configured", f"refs/tags/{ref_name}:refs/tags/{ref_name}")
+    env["issuer"]["environments"]["staging"]["dispatch_ref"] = ref_name
+
+    if ref_kind == "ambiguous_collision":
+        cli_lease, cli_errors = _cli_manual_issue(harness, env, monkeypatch, dispatch_ref=ref_name, dispatch_ref_sha=e_sha)
+        assert cli_lease is None and any("does not resolve to exactly one commit" in e for e in cli_errors)
+        assert env["run"]() and env["dispatched"] == []
+        assert env["record"]("staging")["state"] == "blocked"
+        assert env["ids"]("staging") == []
+    else:
+        assert env["run"]() and len(env["dispatched"]) == 1
+        assert env["dispatched"][0]["lease"]["dispatch_ref"] == ref_name
+        assert env["dispatched"][0]["lease"]["dispatch_ref_sha"] == e_sha
+
+
+def test_v12_group4_single_value_rollback_blocks_staging_initial_release_same_store_lineage(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Group 4: single-value rollback cannot satisfy staging initial-release lineage with the same store."""
+    from delivery_toolchain.release.check_runtime_admission import (
+        initial_release_admission_errors,
+    )
+
+    shared_store = two_environments["stores"]["gs://unit-test-existing-bucket/release-leases"]
+    prod_lease = build_lease(
+        task_id=_PROD_TASK_ID, release_id="odp-prod-existing",
+        candidate_sha=two_environments["commits"]["c_production"],
+        manifest_digest=two_environments["manifests"]["production"]["manifest_digest"],
+        target_environment="production", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW,
+    )
+    shared_store.record_issued(prod_lease, issued_by=bridge.ISSUER_NAME)
+    before = shared_store.list_records()
+    manifest = dict(
+        two_environments["manifests"]["staging"],
+        initial_release_recovery={"environment": "staging", "recovery_method": "hold"},
+    )
+    errors = initial_release_admission_errors(
+        manifest,
+        environment="staging",
+        receipt={},
+        state_store=shared_store,
+        lineage_state_store=shared_store,
+        now=NOW,
+    )
+    assert any("--lineage-state-uri names the staging lease store itself" in e for e in errors), errors
+    assert shared_store.list_records() == before
+
+
+@pytest.mark.parametrize("ending", ["revoked", "expired"])
+def test_v12_group4_full_rollback_old_verifier_refuses_new_signed_leases_and_preserves_evidence(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, ending: str,
+) -> None:
+    """Group 4: pre-cutover verifier cannot verify new signed leases (even revoked/expired) and keeps them intact."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    assert env["run"]() and len(env["dispatched"]) == 1
+    new_lease = env["dispatched"][0]["lease"]
+    store = env["stores"][_ENVIRONMENTS["staging"]["state_uri"]]
+    harness["store_clock"][0] = NOW
+    if ending == "revoked":
+        store.revoke(new_lease, reason="rollback-pause")
+        check_now = NOW
+    else:
+        check_now = NOW + timedelta(minutes=10)
+    before_records = store.list_records()
+
+    # Simulate pre-cutover origin/dev verifier whose LEASE_FIELDS lack dispatch binding fields.
+    with monkeypatch.context() as old_verifier:
+        old_verifier.setattr(
+            native_lease,
+            "LEASE_FIELDS",
+            tuple(
+                field for field in native_lease.LEASE_FIELDS
+                if field not in ("github_repository", "dispatch_ref", "dispatch_ref_sha")
+            ),
+        )
+        _edit_task(
+            harness, TASK_ID, bridge.REQUEST_FIELD,
+            approval_id="approval-after-rollback", nonce="nonce-after-rollback",
+            approved_at=check_now.isoformat(), expires_at=(check_now + timedelta(minutes=5)).isoformat(),
+        )
+        assert env["run"](now=check_now)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE in record["receipt"]["errors"]
+    assert store.list_records() == before_records
+    assert len(env["dispatched"]) == 1

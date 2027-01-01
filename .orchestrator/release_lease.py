@@ -69,12 +69,6 @@ from delivery_toolchain.release.release_lease import (  # noqa: E402
     dispatch_binding_errors,
     load_private_key,
 )
-from delivery_toolchain.release.release_manifest import load_manifest  # noqa: E402
-
-DEFAULT_STATUS = ROOT / "ai-status.json"
-DEFAULT_REGISTRY = ROOT / "docs/evidence/gates/RELEASE_GATE_REGISTRY.json"
-DEFAULT_MANIFEST = ROOT / "docs/evidence/gates/RELEASE_MANIFEST.json"
-DEFAULT_ARCHIVE_DIR = ROOT / "ai-task-archive/tasks"
 
 DONE_STATUS = "done"
 ISSUER_NAME = ".orchestrator/release_lease.py"
@@ -443,13 +437,6 @@ def issue_release_lease(
     return state_store.record_issued(lease, issued_by=ISSUER_NAME, before_write=before_write)
 
 
-def _load_json(path: Path, label: str) -> tuple[Any, list[str]]:
-    try:
-        return json.loads(path.read_text(encoding="utf-8")), []
-    except (OSError, json.JSONDecodeError) as exc:
-        return None, [f"cannot read {label} at {path}: {exc}"]
-
-
 def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--state-dir",
@@ -472,96 +459,31 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
 def _cmd_issue(args: argparse.Namespace) -> int:
     # Imported here because the Supervisor bridge imports this module.
     from common import ConfigError, load_config
-    from release_lease_integration import trusted_dispatch_source
+    from release_lease_integration import issue_manual_release_lease
+    from status_transition import commit_canonical_task_transition
 
-    status, status_errors = _load_json(args.status, "Supervisor status document")
-    registry, registry_errors = _load_json(args.registry, "release gate registry")
-    binding_errors = dispatch_binding_errors(
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        return _print_blocked([str(exc)])
+
+    lease, errors = issue_manual_release_lease(
+        config,
+        task_id=args.task_id,
+        target_environment=args.environment,
         github_repository=args.github_repository,
         dispatch_ref=args.dispatch_ref,
         dispatch_ref_sha=args.dispatch_ref_sha,
-        required=True,
+        state_uri=args.state_dir,
+        allowed_action=args.action,
+        ttl_seconds=args.ttl_seconds,
+        commit_status=commit_canonical_task_transition,
+        private_key_loader=lambda _: load_private_key(key_path=args.private_key_file),
+        state_store_factory=LeaseStateStore,
     )
-    try:
-        config = load_config()
-        config_errors: list[str] = []
-    except ConfigError as exc:
-        config, config_errors = {}, [str(exc)]
-    blockers = status_errors + registry_errors + binding_errors + config_errors
-    if blockers:
-        return _print_blocked(blockers)
+    if lease is None or errors:
+        return _print_blocked(errors or ["release lease issuance blocked"])
 
-    candidate_sha = None
-    release = registry.get("release") if isinstance(registry, dict) else None
-    if isinstance(release, dict):
-        candidate = release.get("candidate_sha")
-        if isinstance(candidate, str) and SHA_PATTERN.fullmatch(candidate):
-            candidate_sha = candidate
-    manifest, manifest_errors = load_manifest(
-        args.manifest, expected_candidate_sha=candidate_sha
-    )
-
-    def source() -> tuple[dict[str, Any] | None, list[str]]:
-        return trusted_dispatch_source(
-            config,
-            args.environment,
-            candidate_sha=candidate_sha or "",
-            root=ROOT,
-            github_repository=args.github_repository,
-            dispatch_ref=args.dispatch_ref,
-            dispatch_ref_sha=args.dispatch_ref_sha,
-            state_uri=args.state_dir,
-        )
-
-    changed: list[str] = []
-
-    def still_trusted(_: dict[str, Any]) -> bool:
-        changed.extend(source()[1])
-        return not changed
-
-    try:
-        # Validate the source, the store and every precondition before opening
-        # that store or loading the signing key.
-        settings, source_errors = source()
-        precheck_errors = issuance_errors(
-            status=status,
-            registry=registry,
-            manifest=manifest,
-            manifest_errors=manifest_errors,
-            task_id=args.task_id,
-            target_environment=args.environment,
-            release_sha=args.dispatch_ref_sha,
-            archive_dir=args.archive_dir,
-            root=ROOT,
-        )
-        if settings is None or precheck_errors:
-            return _print_blocked(list(dict.fromkeys([*source_errors, *precheck_errors])))
-        private_key = load_private_key(key_path=args.private_key_file)
-        state_store = LeaseStateStore(settings["state_uri"], require_existing=True)
-        record = issue_release_lease(
-            task_id=args.task_id,
-            target_environment=args.environment,
-            status=status,
-            registry=registry,
-            manifest=manifest,
-            manifest_errors=manifest_errors,
-            private_key=private_key,
-            state_store=state_store,
-            allowed_action=args.action,
-            ttl_seconds=args.ttl_seconds,
-            archive_dir=args.archive_dir,
-            root=ROOT,
-            github_repository=settings["github_repository"],
-            dispatch_ref=settings["dispatch_ref"],
-            dispatch_ref_sha=args.dispatch_ref_sha,
-            before_write=still_trusted,
-        )
-    except LeaseIssuanceError as exc:
-        return _print_blocked(changed or exc.errors)
-    except LeaseError as exc:
-        return _print_blocked([str(exc)])
-
-    lease = record["lease"]
     document = json.dumps(lease, indent=2, ensure_ascii=False) + "\n"
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -625,11 +547,12 @@ def main(argv: list[str] | None = None) -> int:
     issue.add_argument("--task-id", required=True)
     issue.add_argument("--environment", required=True, choices=list(TARGET_ENVIRONMENTS))
     issue.add_argument("--action", default=DEFAULT_ACTION)
-    issue.add_argument("--ttl-seconds", type=int, default=DEFAULT_TTL_SECONDS)
-    issue.add_argument("--status", type=Path, default=DEFAULT_STATUS)
-    issue.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
-    issue.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
-    issue.add_argument("--archive-dir", type=Path, default=DEFAULT_ARCHIVE_DIR)
+    issue.add_argument(
+        "--ttl-seconds",
+        type=int,
+        default=None,
+        help="Optional TTL override (must not exceed the trusted config ttl_seconds).",
+    )
     issue.add_argument(
         "--github-repository",
         default=None,

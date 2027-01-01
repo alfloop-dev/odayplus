@@ -1291,10 +1291,28 @@ def test_each_environment_brings_its_own_store_and_staging_brings_productions_li
 def test_cutover_instructions_name_every_store_and_never_allow_one_side_first() -> None:
     readme = (ROOT / "docs/evidence/runtime/ODP-RELEASE-BUILD-PHASE-BOOTSTRAP-001/README.md").read_text(encoding="utf-8")
     assert "先升級簽發端再切換 workflow" not in readme
+    assert "停用期間 Supervisor 與 `issue` 都不簽發" not in readme
+    assert "git fetch origin <該 SHA>" not in readme
     assert "不可以先單獨升級簽發端" in readme
     for required in (
-        "ODP_RELEASE_LEASE_STATE_URI", "ODP_PRODUCTION_RELEASE_LEASE_STATE_URI", "retired_state_uris",
-        "non-evidence paths", "enabled: false", "required_reviewers",
+        "ODP_RELEASE_LEASE_STATE_URI",
+        "ODP_PRODUCTION_RELEASE_LEASE_STATE_URI",
+        "retired_state_uris",
+        "non-evidence paths",
+        "enabled: false",
+        "required_reviewers",
+        "不得把 `enabled: false` 當作舊 CLI 已停用",
+        "phase=deploy",
+        "refs/heads/<ref>",
+        "refs/tags/<ref>",
+        "refs/tags/<ref>^{}",
+        "同名歧義",
+        "git fetch --no-tags --no-write-fetch-head",
+        "RELEASE_GATE_REGISTRY.json",
+        "RELEASE_MANIFEST.json",
+        "--lineage-state-uri names the staging lease store itself",
+        "無法驗證新版簽署租約的簽章",
+        "所有在現用庫或退役庫留有新版",
     ):
         assert required in readme, required
     commands = [
@@ -1305,7 +1323,8 @@ def test_cutover_instructions_name_every_store_and_never_allow_one_side_first() 
     ]
     assert {line.split("release_lease.py ")[1].split()[0] for line in lease_commands} == {"issue", "show", "revoke"}
     assert all("--state-dir gs://" in line for line in lease_commands)
-    assert all("--release-sha" not in line for line in lease_commands)
+    for forbidden in ("--release-sha", "--status ", "--registry ", "--manifest ", "--archive-dir "):
+        assert all(forbidden not in line for line in lease_commands)
 
 
 def test_environment_inputs_support_dev_staging_production() -> None:

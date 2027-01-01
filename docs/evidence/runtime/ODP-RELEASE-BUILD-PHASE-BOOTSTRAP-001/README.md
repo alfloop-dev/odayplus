@@ -140,11 +140,13 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
 1. **build dispatch**：`phase=build`、`release_sha=<candidate>`、四個
    `*_image` 留空、`release_lease` 留空。產出 artifact
    `runtime-release-images-<sha>` 與 `runtime-release-manifest-<sha>`。
-2. Supervisor 讀取 manifest，由正常派工迴圈（`release_lease_integration`）或
-   `.orchestrator/release_lease.py issue` 簽發綁定該 `manifest_digest` **與完整派送
-   來源**的 lease。兩個入口共用同一份可信設定（`release_lease_issuer`）與同一個遠端
-   查詢：實際使用的 repository、ref 與紀錄庫一律取自設定，commit 取自設定的遠端在該
-   ref 上的現值。
+2. Supervisor 讀取與該環境 `dispatch_ref` 解析後 commit 綁定的 manifest，由正常派工迴圈
+   （`release_lease_integration`）或 `.orchestrator/release_lease.py issue` 簽發綁定該
+   `manifest_digest` **與完整派送來源**的 lease。兩個入口共用同一套 canonical 任務狀態
+   （`ai-status.json` 的 `release_lease_request` 具名核准與單次 nonce）、歷史與
+   `retired_state_uris` 逐庫對帳、寫入前重驗與可信設定（`release_lease_issuer`）。
+   實際使用的 repository、ref 與紀錄庫一律取自設定，commit 取自設定的遠端在該 ref 上的
+   現值，registry 與 manifest 亦從該精確 commit 的 Git tree 讀取（不讀工作區可變檔案）：
 
    ```bash
    python3 .orchestrator/release_lease.py issue \
@@ -156,11 +158,14 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
      --private-key-file <離線簽發金鑰> --output <lease.json>
    ```
 
-   這四個來源參數只用來核對，不會被採用。缺件、格式不符、設定未啟用或沒有該環境、
-   repository／ref／紀錄庫與設定不同、遠端現值不是核准的 commit，或該 commit 不是
-   candidate 的 evidence-only descendant 時，都在開啟紀錄庫、載入私鑰與寫入之前拒絕；
-   寫入前會再查一次遠端。registry 判斷的是實際簽署的 `--dispatch-ref-sha`，所以沒有
-   另一個 `--release-sha`。repository 依 GitHub 規則不分大小寫；ref 與 SHA 必須完全相同。
+   這四個來源參數只用來核對，不會被採用；`issue` 也不接受 `--status`、`--registry`、
+   `--manifest`、`--archive-dir` 或 `--release-sha`。缺件、格式不符、設定未啟用或沒有該環境、
+   核准缺失／過期／撤銷／nonce 已使用、歷史損毀或退役庫未確認、repository／ref／紀錄庫與設定不同、
+   遠端現值不是核准的 commit、該 commit 不是 candidate 的 evidence-only descendant，或該 commit
+   的 registry／manifest 與核准不符時，都在開啟紀錄庫、載入私鑰、寫入與派送之前拒絕；
+   寫入前會再查一次遠端、證據與 canonical 核准。registry 判斷的是實際簽署的
+   `--dispatch-ref-sha`。成功簽發後會寫回 canonical `issued` 收據，防止 Supervisor 或再次
+   執行 CLI 重複簽發。repository 依 GitHub 規則不分大小寫；ref 與 SHA 必須完全相同。
 3. **deploy dispatch**：`phase=deploy`、四個 `*_image` 填入 handoff 的
    immutable reference、`release_lease` 帶入簽章文件。`build` job 依 `if`
    被 skip；`admission` 由受信任的 `github.repository`、`github.ref_name`
@@ -188,24 +193,40 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
 全部成立才可以往下做：
 
 - 停止建立新的 `release_lease_request`，並以一次正常載入套用
-  `release_lease_issuer.enabled: false`。停用期間 Supervisor 與 `issue` 都不簽發。
-- 沒有任何卡片的 `release_lease_issuance.state` 是 `issuing`，也沒有執行中的
-  `Runtime Release` deploy run。`issuing` 預留須先用原設定跑到結束；設定一改，它會原樣
+  `release_lease_issuer.enabled: false`。**注意**：`enabled: false` 只會停用 Supervisor
+  與升級後的新版 `release_lease.py issue`；**切換前的舊版（`origin/dev`）
+  `.orchestrator/release_lease.py issue` 不會讀取 `enabled`**，切換前的舊 ref 也仍保留
+  舊驗證端。因此暫停窗口必須另外**明確凍結舊版人工 `release_lease.py issue` 與手動
+  `Runtime Release` `phase=deploy` dispatch**，不得把 `enabled: false` 當作舊 CLI 已停用。
+- 核對在途工作：沒有任何卡片的 `release_lease_issuance.state` 是 `issuing`，也沒有執行中或
+  排隊中的 `Runtime Release` deploy run。`issuing` 預留須先用原設定跑到結束；設定一改，它會原樣
   保留並拒絕續行，不會搬到另一個紀錄庫。
 - 每個使用中的紀錄庫裡，尚未消耗的 lease 都已過期或已撤銷（見第 5 節）。
 
 #### 2. 逐一核對每個啟用 ref 的版本
 
-對每個環境設定的 `dispatch_ref` 各做一次，任何一個不符就不啟用該環境：
+對每個環境設定的 `dispatch_ref` 各做一次，任何一個不符就不啟用該環境。解析規則與
+`resolve_ref_sha` 一致，直接查可信 repository（不是本地 `origin`），同時查分支、輕量 tag
+與 annotated tag 的 peeled target（`^{}`）：
 
 ```bash
-git ls-remote https://github.com/<owner/repository>.git refs/heads/<ref>
-git fetch origin <該 SHA>
+git ls-remote https://github.com/<owner/repository>.git \
+  "refs/heads/<ref>" "refs/tags/<ref>" "refs/tags/<ref>^{}"
+git fetch --no-tags --no-write-fetch-head \
+  https://github.com/<owner/repository>.git <該 SHA>
 git grep -n -e '--require-dispatch-binding' <該 SHA> -- .github/workflows/deploy-dev.yml
 git grep -n -e 'def canonical_repository' <該 SHA> -- delivery_toolchain/release/release_lease.py
+git show <該 SHA>:docs/evidence/gates/RELEASE_GATE_REGISTRY.json
+git show <該 SHA>:docs/evidence/gates/RELEASE_MANIFEST.json
 ```
 
-兩個 `git grep` 都要有結果，且 `<該 SHA>` 之後就是要核准的 `--dispatch-ref-sha`。
+- 只有 `refs/heads/<ref>` 時取該 branch SHA；只有 tag 時取 `refs/tags/<ref>^{}`（annotated
+  tag peeled commit）或 `refs/tags/<ref>`（lightweight tag）。
+- 若 `refs/heads/<ref>` 與 tag（peeled 後）同時存在且指向不同 commit，屬同名歧義，**一律拒絕**，
+  必須先消除歧義才可簽發。
+- 兩個 `git grep` 都要有結果，且 `<該 SHA>` 內的 `RELEASE_GATE_REGISTRY.json` 與
+  `RELEASE_MANIFEST.json` 必須與該環境要核准的 candidate／digest 一致；`<該 SHA>` 就是之後
+  要核准的 `--dispatch-ref-sha`。
 
 **舊 candidate 不能靠移動 ref 取得新驗證端。** 驗證端不是 evidence 路徑，把 ref 移到含
 新驗證端的 commit 會被祖先檢查拒絕（`intervening commits touch non-evidence paths`）。
@@ -249,10 +270,13 @@ lease id 只在簽發它的紀錄庫裡有意義；在新庫查不到不代表�
 }
 ```
 
-- 原庫只讀不寫。原 lease **已撤銷**，或**確定過期且未消耗**，同一張卡才可以用新的 Human/Ops
-  核准重新辦理；新 lease 只寫入現在的紀錄庫。
+- 原庫只讀不寫，且每個退役庫各自獨立完成對帳後才彙整（不受清單順序影響）；另一退役庫中的
+  副本**不能**核銷原庫遺失或未確認的紀錄。原 lease **已撤銷**，或**確定過期且未消耗**，
+  且原簽署的 `target_environment` 與新請求相同，同一張卡才可以用新的 Human/Ops 核准重新辦理；
+  新 lease 只寫入現在的紀錄庫。
 - 下列情況維持拒絕：原 lease 仍有效、已消耗、紀錄遺失或不一致、原庫讀不到、沒有登記原庫，
-  以及紀錄屬於另一個環境。已消耗的卡請另開新卡，不要改寫歷史。
+  以及紀錄屬於另一個環境（即使原卡收據已遺失，只要簽署紀錄的 `target_environment` 不符
+  即拒絕）。已消耗的卡請另開新卡，不要改寫歷史。
 - 同一個紀錄庫可以登記給多個環境，也可以仍是另一個環境現用的紀錄庫（單值時期本來就是共用）。
   把目前使用的紀錄庫一併列入沒有影響，所以來回切換時清單可以保持不變。
 - Supervisor 的身分必須能讀取清單上的紀錄庫；移除登記後，歷史在那裡的卡會再度被拒絕。
@@ -287,11 +311,19 @@ python3 .orchestrator/release_lease.py revoke <lease_id> \
   `retired_state_uris` 登記各環境映射期間用過的紀錄庫。單值對所有環境生效，所以只有 GitHub
   變數等於該單值的環境可以部署；其餘環境先同步 `ODP_RELEASE_LEASE_STATE_URI`，或不要送出請求。
   production 與 staging 的 `ODP_PRODUCTION_RELEASE_LEASE_STATE_URI` 仍須指向保有 production
-  lineage 的原紀錄庫，不可隨單值改動。
+  lineage 的原紀錄庫，不可隨單值改動。**staging lineage 限制**：若單值回復讓 staging 的
+  `ODP_RELEASE_LEASE_STATE_URI` 與 `ODP_PRODUCTION_RELEASE_LEASE_STATE_URI` 指向同一個紀錄庫，
+  `check_runtime_admission.py` 會因同庫 lineage 檢查而刻意拒絕 staging 首次發行
+  （`--lineage-state-uri names the staging lease store itself`）；此時必須維持暫停 staging
+  首次發行，嚴禁移除 `--lineage-state-uri` 或清除 production lineage。
 - **完整退回切換前的版本**：簽發端與**每一個**啟用 ref 的驗證端必須一起退回，且沒有在途預留
   與未消耗的新版 lease。舊版設定檢查不認得 `environments` 與 `retired_state_uris`，兩者都要
-  移除；此後歷史在其他紀錄庫的卡會維持拒絕。驗證端退回會改變非 evidence 路徑，同樣需要
-  第 2 節的新 candidate、重新 build 與重新核准。
+  移除。**不相容歷史與停發範圍**：切換前（`origin/dev`）的驗證器不含
+  `github_repository`／`dispatch_ref`／`dispatch_ref_sha`，無法驗證新版簽署租約的簽章——
+  即使該新版租約已經撤銷或過期，在舊版對帳中仍會因簽章無法驗證而被拒絕。原紀錄與 production
+  lineage 必須完整保留，不得刪除或改寫；以下範圍一律維持暫停：所有在現用庫或退役庫留有新版
+  簽署紀錄的卡片、所有尚有未消耗新版租約的環境、以及所有尚未完成退回＋重建＋重新核准的 ref。
+  驗證端退回會改變非 evidence 路徑，同樣需要第 2 節的新 candidate、重新 build 與重新核准。
 - 不得只回復單側，也不得只移除 `--require-dispatch-binding`。
 
 Human/Ops 單次 nonce 核准、GitHub environment `required_reviewers`、staged gate registry、
