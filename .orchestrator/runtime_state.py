@@ -1893,9 +1893,27 @@ def load_event_queue(config: dict[str, Any], *, deadline: float | None = None) -
     (``call_before``). Whatever is known once it is reached comes too late: this
     raises ``TimeoutError`` instead of returning rows, an empty queue or the
     error of a row. Until then the outcome is what it would be without one.
+
+    A read that did not come back stands in the way of others of the same file
+    only. ``replace_event_queue`` puts a new file under the path, and while the
+    old one is still being waited for, its number is not given to another.
     """
     path = config_path(config, "event_queue")
-    return call_before(deadline, lambda: _read_event_queue(path, deadline), name=("event queue", str(path)))
+    if deadline is None:
+        return _read_event_queue(path, None)
+    generation = call_before(deadline, lambda: _file_generation(path), name=("event queue file", str(path)))
+    return call_before(
+        deadline, lambda: _read_event_queue(path, deadline), name=("event queue", str(path), generation)
+    )
+
+
+def _file_generation(path: Path) -> tuple[int, int] | None:
+    """Which file is under ``path`` now, None when there is none."""
+    try:
+        found = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return found.st_dev, found.st_ino
 
 
 def _read_event_queue(path: Path, deadline: float | None) -> list[dict[str, Any]]:

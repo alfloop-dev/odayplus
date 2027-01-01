@@ -410,17 +410,16 @@ def _remote_branch_names(timeout_seconds: float = 60.0) -> set[str] | None:
     from common import ROOT as _root
     from github_bus import parse_remote_head_names, run_git_network_process
 
-    deadline = time.monotonic() + timeout_seconds
-    if timeout_seconds <= 0:
-        return None
-    try:
+    def listed() -> set[str] | None:
         proc = run_git_network_process(
             ["-C", str(_root), "ls-remote", "--heads", "origin"], timeout_seconds=timeout_seconds
         )
+        return set(parse_remote_head_names(proc.stdout or "")) if proc.returncode == 0 else None
+
+    try:
+        return call_before(time.monotonic() + timeout_seconds, listed, name="branch list")
     except (OSError, subprocess.SubprocessError):
         return None
-    names = set(parse_remote_head_names(proc.stdout or "")) if proc.returncode == 0 else None
-    return names if time.monotonic() < deadline else None
 
 
 def _pull_request_record(
@@ -461,11 +460,10 @@ def _pull_request_record(
             ],
             **({} if deadline is None else {"deadline": deadline, "config": config}),
         )
-    except (GitHubBusError, GitHubBusOffline):
-        return None
-    try:
-        payload = _json.loads(proc.stdout or "{}")
-    except ValueError:
+        payload = call_before(
+            deadline, lambda: _json.loads(proc.stdout or "{}"), name=("pull request", repository, pr_number)
+        )
+    except (GitHubBusError, GitHubBusOffline, TimeoutError, ValueError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -474,7 +472,7 @@ def _pull_request_record(
         return None
     state = str(payload.get("state") or "").strip().upper()
     payload["merged"] = state == "MERGED" and bool(str(payload.get("mergedAt") or "").strip())
-    return payload if deadline is None or time.monotonic() < deadline else None
+    return payload
 
 
 def task_reality_reconcile_is_due(
@@ -542,7 +540,9 @@ def _branch_activity(
     query = f"ref={quote(ref, safe='')}&per_page=1" if branch else "per_page=100"
     try:
         proc = run_gh(["api", f"repos/{repository}/activity?{query}"], deadline=deadline, config=config)
-        updates = json.loads(proc.stdout or "")
+        updates = call_before(
+            deadline, lambda: json.loads(proc.stdout or ""), name=("branch updates", repository, branch)
+        )
     except (GitHubBusError, OSError, ValueError):
         return None
     if not isinstance(updates, list) or any(
@@ -553,7 +553,7 @@ def _branch_activity(
         for update in updates
     ):
         return None
-    return updates if time.monotonic() < deadline else None
+    return updates
 
 
 _ZERO_GIT_OID = "0" * 40
@@ -1067,60 +1067,19 @@ def _recorded_initial_run(
     )
 
 
-def _lease_matches_observed_branch(
-    config: dict[str, Any],
-    task: dict[str, Any],
-    lease: Any,
-    binding: Any,
-    branch: str,
-    *,
-    expected_allocation_id: str | None = None,
-    deadline: float | None = None,
-) -> bool:
-    """Confirm a lease belongs to this card, repo, worktree, and branch before recording publication."""
-    from multi_repo_registry import canonical_repository_id_for_root
+def _registered_repository_id(config: dict[str, Any], root: Path) -> str | None:
+    """The registry's id for the checkout at ``root``: ``canonical_repository_id_for_root``, the first that has it.
 
-    if deadline is not None and time.monotonic() >= deadline:
-        return False
-    if not isinstance(lease, dict) or binding is None or not getattr(binding, "resolved", False):
-        return False
-    task_id_field = (config.get("schema") or {}).get("task_id_field", "id")
-    task_id = str(task.get(task_id_field) or "")
-    if (
-        not task_id
-        or lease.get("branch") != branch
-        or lease.get("task_id") != task_id
-        or lease.get("workspace_task_id") != task_id
-    ):
-        return False
-    alloc_id = lease.get(runtime_state.LEASE_ALLOCATION_ID_FIELD)
-    if not isinstance(alloc_id, str) or not alloc_id.strip():
-        return False
-    if expected_allocation_id is not None and alloc_id != expected_allocation_id:
-        return False
-    expected_repo_id = canonical_repository_id_for_root(
-        config, binding.root, fallback=binding.repo_id or "pantheon"
-    )
-    if lease.get("repository_id") != expected_repo_id:
-        return False
-    # As recorded: white space at its end is part of a path.
-    raw_path = str(lease.get("path") or "")
-    if not raw_path:
-        return False
-    try:
-        lease_path = Path(raw_path).resolve()
-        repo_root = Path(binding.root).resolve()
-    except (OSError, RuntimeError, ValueError):
-        return False
-    if not lease_path.exists() or lease_path == repo_root:
-        return False
-    return worker_workspace._worktree_matches_repo_common_dir(
-        binding.root,
-        lease_path,
-        protected_paths=worker_workspace.task_protected_paths(task),
-        deadline=deadline,
-        env=worker_workspace.NO_NETWORK_GIT_ENV,
-    )
+    It stops there. Every later checkout is another disk, which has no say in
+    the answer and may not give one.
+    """
+    from multi_repo_registry import repositories, repository_local_path
+
+    for repo_id in repositories(config):
+        place = repository_local_path(config, repo_id)
+        if place is not None and place.resolve() == root:
+            return repo_id
+    return None
 
 
 @_entrypoint
@@ -1174,7 +1133,7 @@ class _InitialExecutions:
     ) -> None:
         self.config, self.state, self.task_map, self.bindings = config, state, task_map, bindings
         self.root, self.repository, self.deadline = root, repository, deadline
-        self._repositories: dict[tuple[Path, tuple[str, ...]], tuple[Path, list[dict[str, str]]] | None] = {}
+        self._repositories: dict[tuple[Path, tuple[str, ...]], tuple[str, Path, list[dict[str, str]]] | None] = {}
         self._verified_places: dict[tuple[Path, tuple[str, ...]], bool] = {}
 
     @cached_property
@@ -1183,10 +1142,11 @@ class _InitialExecutions:
 
     def _checkouts(
         self, root: Path, protected_paths: tuple[str, ...], deadline: float
-    ) -> tuple[Path, list[dict[str, str]]] | None:
-        """The repository's common directory and the worktrees Git lists for it, once Git may be asked."""
+    ) -> tuple[str, Path, list[dict[str, str]]] | None:
+        """The repository's id in the registry now, its common directory and its worktrees, once Git may be asked."""
         env = worker_workspace.NO_NETWORK_GIT_ENV
-        if worker_workspace._repository_source_refusal_bounded(
+        repository_id = _registered_repository_id(self.config, root)
+        if repository_id is None or worker_workspace._repository_source_refusal_bounded(
             root, protected_paths=protected_paths, deadline=deadline, env=env
         ):
             return None
@@ -1194,7 +1154,7 @@ class _InitialExecutions:
         listed = common_dir and worker_workspace._git_worktree_records(
             root, env=env, timeout=worker_workspace._remaining_timeout(deadline)
         )
-        return (common_dir, listed) if common_dir and listed else None
+        return (repository_id, common_dir, listed) if common_dir and listed else None
 
     def recorded(self, task: dict[str, Any], events: list[dict[str, Any]] | None) -> _InitialRun | None:
         """The card's first run by the records in ``events`` and in memory alone, which nobody waits for."""
@@ -1208,8 +1168,6 @@ class _InitialExecutions:
         It is the next of ``waiting`` cards: TimeoutError when it has used its
         share of the pass, so that the others are left with theirs.
         """
-        from multi_repo_registry import canonical_repository_id_for_root
-
         if time.monotonic() >= self.deadline:
             raise TimeoutError("no time left for this pass")
         task_id = str(task.get("id") or "")
@@ -1217,13 +1175,9 @@ class _InitialExecutions:
         if binding is None or not binding.resolved:
             return None
         run = self.recorded(task, self.queue_events)
-        # The repository is the one the registry gives this card now.
-        if run is None or run.repository_id != canonical_repository_id_for_root(
-            self.config, binding.root, fallback=binding.repo_id or "pantheon"
-        ):
+        if run is None:
             return None
-        root, protected_paths = Path(binding.root).resolve(), worker_workspace.task_protected_paths(task)
-        key = (root, protected_paths)
+        key = root, protected_paths = binding.root, worker_workspace.task_protected_paths(task)
         if key not in self._repositories:
             # Most often for all of them, so it may take more than one share.
             until = _share_end(self.deadline, min(waiting, 2))
@@ -1231,12 +1185,13 @@ class _InitialExecutions:
                 until, lambda: self._checkouts(root, protected_paths, until), name=("checkouts", *key)
             )
         known = self._repositories[key]
-        if known is None:
+        # The repository is the one the registry gives this card now.
+        if known is None or known[0] != run.repository_id:
             return None
         deadline = _share_end(self.deadline, waiting)
         pushed = call_before(
             deadline,
-            lambda: self._pushed(run, root, *known, protected_paths, deadline),
+            lambda: self._pushed(run, root, *known[1:], protected_paths, deadline),
             name=("first execution", task_id),
         )
         # Last of all, without waiting for anything: the run still is what it was.
@@ -1365,8 +1320,8 @@ def reconcile_task_reality(
     # it, so a slow one cannot use up what the later ones are left with.
     started = time.monotonic()
     budget = TASK_REALITY_RECHECK_BUDGET_SECONDS
-    setup_end, list_end, pr_end, proof_end, earlier_end, relist_end, recent_end, last_end, overall_deadline = (
-        started + budget * share for share in (0.14, 0.26, 0.38, 0.54, 0.64, 0.74, 0.82, 0.96, 1.0)
+    setup_end, list_end, pr_end, proof_end, earlier_end, relist_end, recent_end, last_end = (
+        started + budget * share for share in (0.14, 0.26, 0.38, 0.54, 0.64, 0.74, 0.82, 1.0)
     )
 
     from common import ROOT as _root
@@ -1399,15 +1354,23 @@ def reconcile_task_reality(
     active_tasks = active_tasks[first:] + active_tasks[:first]
     tasks = []
     bindings: dict[str, Any] = {}
+    repository_ids: dict[str, str | None] = {}
     with worker_workspace._bounded_git_metadata(deadline=setup_end, env=worker_workspace.NO_NETWORK_GIT_ENV):
-        this_repo = _this_repository_slug()
+        this_repo = None
+        with contextlib.suppress(TimeoutError):
+            this_repo = call_before(setup_end, _this_repository_slug, name="this repository")
         wanted = normalized_repository_slug(this_repo)
         if not wanted:
             # Cannot tell whose repository this is; declining is the safe half.
             return False
         # The registry reads the checkout for each answer; cards that say the
         # same about their repository get the same one.
-        answers: dict[str, Any] = {}
+        answers: dict[str, tuple[Any, str | None]] = {}
+
+        def bound(task: dict[str, Any]) -> tuple[Any, str | None]:
+            binding = resolve_task_repository(config, task)
+            return binding, _registered_repository_id(config, binding.root) if binding.resolved else None
+
         for place, task in enumerate(active_tasks):
             if time.monotonic() >= setup_end:
                 resume_at(place)
@@ -1423,11 +1386,9 @@ def reconcile_task_reality(
                 )
                 if said not in answers:
                     answers[said] = call_before(
-                        setup_end,
-                        lambda task=task: resolve_task_repository(config, task),
-                        name=("task repository", said),
+                        setup_end, lambda task=task: bound(task), name=("task repository", said)
                     )
-                binding = answers[said]
+                binding, repository_id = answers[said]
             except Exception:
                 if time.monotonic() >= setup_end:
                     resume_at(place or 1)
@@ -1437,6 +1398,7 @@ def reconcile_task_reality(
                 continue
             tasks.append(task)
             bindings[str(task[task_id_field])] = binding
+            repository_ids[str(task[task_id_field])] = repository_id
     if not tasks:
         return False
 
@@ -1545,6 +1507,31 @@ def reconcile_task_reality(
         task_id: _branch_updates(execution.run.branch, execution.run.queued_at, earlier[task_id], recent)
         for task_id, execution in proven.items()
     }
+    # For later rounds, a lease remembers that its branch was on origin, before
+    # anything else is read: no later wait can lose that. Its checkout has no part
+    # in it. The records say whose lease it is: this card's, on this branch of this
+    # repository, and for GitHub's record the very allocation it was asked for.
+    leases = ((state or {}).get("worker_worktrees") or {}).get("leases") or {}
+    for task in tasks:
+        task_id, branch = str(task[task_id_field]), str(task.get("branch") or "")
+        lease = leases.get(task_id)
+        if not branch or not isinstance(lease, dict) or lease.get(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD):
+            continue
+        allocation_id = lease.get(runtime_state.LEASE_ALLOCATION_ID_FIELD)
+        if (
+            isinstance(allocation_id, str)
+            and allocation_id.strip()
+            and {lease.get("task_id"), lease.get("workspace_task_id")} == {task_id}
+            and lease.get("branch") == branch
+            and repository_ids[task_id]
+            and lease.get("repository_id") == repository_ids[task_id]
+            and (
+                branch in seen_on_origin
+                or (updates.get(task_id) and proven[task_id].run.allocation_id == allocation_id)
+            )
+        ):
+            lease[runtime_state.REMOTE_BRANCH_OBSERVED_FIELD] = utc_now()
+
     at_last = first_executions(last_end)
     to_prove_again = {
         task_id for task_id, execution in proven.items()
@@ -1567,12 +1554,12 @@ def reconcile_task_reality(
         try:
             now = at_last.prove(task, len(to_prove_again))
         except TimeoutError:
-            # Not disproven, only not reached: known is no more than whether its
-            # records still say what they said.
-            events = at_first.queue_events
+            # Only its checkout may have been late: then the card is open as long as
+            # the queue, read again, and its records still say what they said. What
+            # the queue said at first is no proof that the event is still there.
+            now = None
             with contextlib.suppress(TimeoutError):
-                events = at_last.queue_events
-            now = execution if at_last.recorded(task, events) == execution.run else None
+                now = execution if at_last.recorded(task, at_last.queue_events) == execution.run else None
             unknown, unpublished = unknown or unpublished, False
         except Exception:
             now = None
@@ -1588,8 +1575,6 @@ def reconcile_task_reality(
         # one: the run may have pushed since.
         return (None if unknown else False), False
 
-    published: list[tuple[dict[str, Any], str, str | None]] = []
-
     def probe(task: dict[str, Any]) -> dict[str, Any]:
         task_id = str(task[task_id_field])
         branch = str(task.get("branch") or "")
@@ -1597,10 +1582,6 @@ def reconcile_task_reality(
         unpublished = False
         if not branch_exists and state is not None:
             branch_exists, unpublished = missing_branch(task)
-        if branch in seen_on_origin:
-            published.append((task, branch, None))
-        elif updates.get(task_id):
-            published.append((task, branch, proven[task_id].run.allocation_id))
         # A route bound to a committed merge_group recovery cause is that
         # recovery's admission record, not a stale merge attempt; a recovery
         # the cause rule cannot resolve keeps it as evidence, fail-closed.
@@ -1624,30 +1605,6 @@ def reconcile_task_reality(
         return reality
 
     results = task_reality.reconcile_tasks(tasks, probe=probe)
-    # Only for later rounds, so no verdict above waits for it: a lease remembers
-    # that its branch was on origin. One that does already need not be asked.
-    leases = ((state or {}).get("worker_worktrees") or {}).get("leases") or {}
-    unmarked = [
-        (task, branch, allocation_id, lease)
-        for task, branch, allocation_id in published
-        if isinstance(lease := leases.get(str(task[task_id_field])), dict)
-        and not lease.get(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD)
-    ]
-    marks_end = min(overall_deadline, time.monotonic() + budget * 0.1)
-    for index, (task, branch, allocation_id, lease) in enumerate(unmarked):
-        task_id, until = str(task[task_id_field]), _share_end(marks_end, len(unmarked) - index)
-        with contextlib.suppress(TimeoutError):
-            if call_before(
-                until,
-                lambda task=task, branch=branch, allocation_id=allocation_id, lease=lease, until=until: (
-                    _lease_matches_observed_branch(
-                        config, task, lease, bindings.get(str(task[task_id_field])), branch,
-                        expected_allocation_id=allocation_id, deadline=until,
-                    )
-                ),
-                name=("published lease", task_id),
-            ):
-                lease[runtime_state.REMOTE_BRANCH_OBSERVED_FIELD] = utc_now()
     if not results:
         return False
 

@@ -2680,6 +2680,40 @@ class DriverTests(unittest.TestCase):
                 ):
                     self.assertEqual(ask(), None if late else expected)
 
+    def test_a_checkout_has_the_id_the_registry_gives_it_whatever_is_registered_behind_it(self) -> None:
+        import multi_repo_registry
+
+        place = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for name in ("ours", "other", "unregistered"):
+            (place / name).mkdir()
+        (place / "alias").symlink_to(place / "ours")
+        config = {
+            "paths": {"status_file": str(place / "ours" / "ai-status.json")},
+            "coordination": {"repositories": {
+                "first": {"local_path": str(place / "alias")},
+                "second": {"local_path": str(place / "other")},
+                "third": {"local_path": str(place / "other")},
+            }},
+        }
+        real = multi_repo_registry.resolve_repository
+        for root, expected, asked_last in (("ours", "pantheon", "pantheon"), ("other", "second", "second")):
+            with self.subTest(root):
+                asked = []
+
+                def resolve(settings, repo_id, _asked=asked):
+                    _asked.append(repo_id)
+                    return real(settings, repo_id)
+
+                with mock.patch.object(multi_repo_registry, "resolve_repository", side_effect=resolve):
+                    found = self.dispatch_engine._registered_repository_id(config, place / root)
+                self.assertEqual(found, expected)
+                self.assertEqual(
+                    found,
+                    multi_repo_registry.canonical_repository_id_for_root(config, place / root, fallback="none"),
+                )
+                self.assertEqual(asked[-1], asked_last)
+        self.assertIsNone(self.dispatch_engine._registered_repository_id(config, place / "unregistered"))
+
     def test_a_push_may_postdate_a_list_only_from_the_second_it_was_asked_for(self) -> None:
         listed_at = datetime(2027, 1, 1, 12, 0, 30, 500_000, tzinfo=UTC)
 

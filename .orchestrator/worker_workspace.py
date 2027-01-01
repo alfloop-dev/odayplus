@@ -500,18 +500,8 @@ def _detached_head_is_merged(repo_root: Path, worktree_path: Path, base_refs: li
 
 
 @_entrypoint
-def _worktree_matches_repo_common_dir(
-    repo_root: Path,
-    path: Path,
-    *,
-    protected_paths: tuple[str, ...] = (),
-    deadline: float | None = None,
-    env: dict[str, str] | None = None,
-) -> bool:
-    if deadline is not None and time.monotonic() >= deadline:
-        return False
-    with _bounded_git_metadata(deadline=deadline, env=env):
-        return shares_git_common_dir(repo_root, path, protected_paths=protected_paths)
+def _worktree_matches_repo_common_dir(repo_root: Path, path: Path, *, protected_paths: tuple[str, ...] = ()) -> bool:
+    return shares_git_common_dir(repo_root, path, protected_paths=protected_paths)
 
 
 @_entrypoint

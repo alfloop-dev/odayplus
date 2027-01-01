@@ -505,7 +505,8 @@ def run_gh(
     """Run ``gh`` and return its successful result.
 
     ``deadline`` is a ``time.monotonic`` value for all of it: finding the CLI,
-    running it and reading its answer. An answer that comes later is refused.
+    starting it, reading its answer and cleaning up after it, also while one of
+    them does not return (``call_before``). An answer that comes later is refused.
     The timeout is then the one in ``config``, which the caller holds already:
     reading the file again would wait on the disk outside the deadline.
     """
@@ -534,11 +535,13 @@ def run_gh(
             raise timed_out(0)
         timeout_seconds = min(timeout_seconds, remaining) if timeout_seconds > 0 else remaining
     try:
-        proc = run_gh_process(args, timeout_seconds=timeout_seconds, gh_binary=gh_binary)
-    except subprocess.TimeoutExpired as exc:
+        proc = call_before(
+            deadline,
+            lambda: run_gh_process(args, timeout_seconds=timeout_seconds, gh_binary=gh_binary),
+            name=("gh", *args),
+        )
+    except (subprocess.TimeoutExpired, TimeoutError) as exc:
         raise timed_out(timeout_seconds) from exc
-    if deadline is not None and time.monotonic() >= deadline:
-        raise timed_out(timeout_seconds)
     if proc.returncode == 0:
         return proc
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()

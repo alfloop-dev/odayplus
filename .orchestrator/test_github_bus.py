@@ -1531,6 +1531,81 @@ class GitHubBusProcessTests(unittest.TestCase):
             running.assert_not_called()
             self.assertIs(github_bus.run_gh(["api", "x"], deadline=time.monotonic() + 60, config={}), answer)
 
+    def test_remote_commands_do_not_wait_for_a_disk_that_hangs(self) -> None:
+        """Before the process, while it starts, and once it is over but its output cannot be read."""
+        place = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        gh = place / "gh"
+        gh.write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
+        gh.chmod(0o755)
+        self.enterContext(mock.patch.object(common, "ROOT", place))
+        self.enterContext(mock.patch.object(github_bus, "resolve_gh_binary", return_value=str(gh)))
+        real_file, real_start = tempfile.TemporaryFile, subprocess.Popen
+
+        class OnDisk:
+            def __init__(self, stuck) -> None:
+                self.file, self.stuck = real_file(), stuck
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc) -> None:
+                self.file.close()
+
+            def __getattr__(self, name):
+                return getattr(self.file, name)
+
+            def read(self) -> bytes:
+                self.stuck("output")
+                return self.file.read()
+
+        def gh_call(budget):
+            try:
+                return github_bus.run_gh(["api", "x"], deadline=time.monotonic() + budget, config={}).stdout
+            except github_bus.GitHubBusOffline:
+                return "late"
+
+        def git_call(budget):
+            # There is no repository here, so an answer in time is None as well.
+            return dispatch_engine._remote_branch_names(budget)
+
+        for stage in ("file", "start", "output"):
+            for ask, late in ((gh_call, "late"), (git_call, None)):
+                with self.subTest(stage=stage, ask=ask.__name__):
+                    release, waiting = threading.Event(), []
+
+                    def stuck(at, _stage=stage, _release=release, _waiting=waiting) -> None:
+                        if at == _stage:
+                            _waiting.append(threading.current_thread())
+                            _release.wait(60)
+
+                    def file(_stuck=stuck):
+                        _stuck("file")
+                        return OnDisk(_stuck)
+
+                    def start(*args, _stuck=stuck, **kwargs):
+                        _stuck("start")
+                        return real_start(*args, **kwargs)
+
+                    with (
+                        mock.patch.object(tempfile, "TemporaryFile", file),
+                        mock.patch.object(subprocess, "Popen", start),
+                    ):
+                        try:
+                            # The second call does not join the first one, which still hangs.
+                            for budget in (2.0 if stage == "output" else 0.3, 60.0):
+                                started = time.monotonic()
+                                self.assertEqual(ask(budget), late)
+                                self.assertLess(time.monotonic() - started, 10.0)
+                            self.assertEqual(len(waiting), 1)
+                            self.assertIsNot(waiting[0], threading.main_thread())
+                        finally:
+                            release.set()
+                            for thread in waiting:
+                                if thread is not threading.main_thread():
+                                    thread.join(30)
+                                    self.assertFalse(thread.is_alive())
+                    self.assertEqual(ask(60.0), "[]\n" if ask is gh_call else None)
+
     def test_run_gh_deadline_covers_finding_the_cli_and_reading_its_answer(self) -> None:
         answer = subprocess.CompletedProcess(["gh"], 0, "[]", "")
         for name, resolve_takes, answer_takes, configured, expected in (

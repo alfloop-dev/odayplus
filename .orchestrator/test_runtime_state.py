@@ -3483,7 +3483,8 @@ def test_queue_read_that_blocks_ends_at_the_deadline_and_reads_again_later(tmp_p
     """One open or one read that does not return, with nothing in between to look at a clock."""
     config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
     os.mkfifo(path)
-    name = ("event queue", str(path))
+    found = path.stat()
+    name = ("event queue", str(path), (found.st_dev, found.st_ino))
     # Open for both, so that neither end waits here. Until it is closed, the
     # reader gets no end of file; without it, its own open does not return.
     pipe = None if arrives is None else os.open(path, os.O_RDWR)
@@ -3511,6 +3512,63 @@ def test_queue_read_that_blocks_ends_at_the_deadline_and_reads_again_later(tmp_p
     path.unlink()
     path.write_text(_jsonl(_rows("a\u2028b")), encoding="utf-8")
     assert runtime_state.load_event_queue(config, deadline=time.monotonic() + 60) == _rows("a\u2028b")
+
+
+@pytest.mark.parametrize("stalled_in", ["open of a pipe", "read of a pipe", "open of a file"])
+def test_queue_that_was_replaced_is_read_while_the_old_one_still_hangs(tmp_path, stalled_in):
+    """The file under the path is a new one: whoever still waits for the old one does not stand in its way."""
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    old, kept, appended = _rows("old", "kept\u2028", "appended")
+    release, readers, pipe = threading.Event(), [], None
+    real_open, snapshot = Path.open, contextlib.nullcontext()
+    if stalled_in == "open of a file":
+        path.write_text(_jsonl([old, kept]), encoding="utf-8")
+    else:
+        os.mkfifo(path)
+        # Whoever compacts the queue has read it before: here no second reader
+        # could, without giving the first one its end of the file as well.
+        snapshot = mock.patch.object(runtime_state, "load_event_queue", return_value=[old, kept])
+        if stalled_in == "read of a pipe":
+            pipe = os.open(path, os.O_RDWR)
+            os.write(pipe, _jsonl([old]).encode())
+
+    def open_queue(self, *args, **kwargs):
+        if self == path and args[:1] == ("rb",) and threading.current_thread() is not threading.main_thread():
+            readers.append(threading.current_thread())
+            if stalled_in == "open of a file" and len(readers) == 1:
+                release.wait(60)
+        return real_open(self, *args, **kwargs)
+
+    def late_reads():
+        return [thread for thread in readers if thread.is_alive()]
+
+    hanging = os.open(path, os.O_RDONLY | os.O_NONBLOCK) if stalled_in == "open of a pipe" else None
+    try:
+        with mock.patch.object(Path, "open", open_queue):
+            for budget in (0.5, 60):
+                with pytest.raises(TimeoutError):
+                    runtime_state.load_event_queue(config, deadline=time.monotonic() + budget)
+                # One and the same file is waited for once.
+                assert len(readers) == len(late_reads()) == 1
+            with snapshot:
+                runtime_state.replace_event_queue(config, original_events=[old, kept], retained_events=[kept])
+            for expected in ([kept], [kept, appended]):
+                assert runtime_state.load_event_queue(config, deadline=time.monotonic() + 30) == expected
+                assert late_reads() == readers[:1]
+                assert runtime_state.load_event_queue(config) == expected
+                with path.open("a", encoding="utf-8") as queue:
+                    queue.write(_jsonl([appended]))
+    finally:
+        release.set()
+        if hanging is not None:
+            # The old pipe has no name any more; its reader goes on once there is a writer.
+            os.close(os.open(f"/proc/self/fd/{hanging}", os.O_WRONLY | os.O_NONBLOCK))
+            os.close(hanging)
+        if pipe is not None:
+            os.close(pipe)
+    for thread in readers:
+        thread.join(30)
+        assert not thread.is_alive()
 
 
 @pytest.mark.parametrize("budget", [None, 60])
