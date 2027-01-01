@@ -4059,6 +4059,7 @@ _DAMAGED_IDENTITY = {
     "request_digest_lost": {"request_digest": ...}, "request_digest_other": {"request_digest": "sha256:" + "f" * 64},
     "binding_lost": {"request_binding_digest": ...}, "binding_other": {"request_binding_digest": "sha256:" + "f" * 64},
     "request_digest_other_unbound": {"request_digest": "sha256:" + "f" * 64, "request_binding_digest": ...},
+    "both_digests_lost": {"request_digest": ..., "request_binding_digest": ...},
     "lineage_added": {"lineage_recovery_digest": "sha256:" + "f" * 64},
 }
 
@@ -4095,7 +4096,8 @@ def test_a_reservation_that_lost_its_identity_never_proves_it_was_unwritten(
 
 @pytest.mark.parametrize("damage", ["approval_blank", "candidate_other", "manifest_other", "environment_other", "run_other",
                                     "nonce_other", "task_other", "store_other", "request_digest_lost", "lineage_added",
-                                    "request_digest_other", "binding_lost", "binding_other", "request_digest_other_unbound"])
+                                    "request_digest_other", "binding_lost", "binding_other", "request_digest_other_unbound",
+                                    "both_digests_lost"])
 def test_a_damaged_reservation_is_neither_resumed_nor_yielded(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, damage: str,
 ) -> None:
@@ -4145,7 +4147,8 @@ def test_an_unwritten_lineage_reservation_yields_only_with_its_binding(
 
 
 @pytest.mark.parametrize("settled", ["dispatched", "refused_before_reserving"])
-@pytest.mark.parametrize("damage", ["none", "request_digest_lost", "request_digest_other", "binding_lost", "binding_other"])
+@pytest.mark.parametrize("damage", ["none", "request_digest_lost", "request_digest_other", "binding_lost", "binding_other",
+                                    "both_digests_lost"])
 def test_every_receipt_of_this_writer_must_keep_its_request(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, settled: str, damage: str,
 ) -> None:
@@ -4168,25 +4171,224 @@ def test_every_receipt_of_this_writer_must_keep_its_request(
     assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD] == [record] and not revoked
 
 
-def test_a_nameless_record_that_names_a_settled_approval_is_this_tasks_evidence(
+# A legal store key that no lease of these tests has.
+_ELSEWHERE = "lease-" + "e" * 32
+
+
+def _remains(field: str, value, where: str) -> dict:
+    """A damaged record that kept one identity, in its envelope or in its lease, and a known state."""
+    return {"state": "issued", "lease": None, field: value} if where == "envelope" else {"state": "issued", "lease": {field: value}}
+
+
+def _assert_two_rounds(harness: dict, default_entry: dict, store, *, now: datetime, errors: list[str] | None, calls: list[str]) -> dict:
+    """One round with this outcome and a second that changes nothing. Compares the raw listing, which ids cannot key."""
+    durable, made = store.list_records(), default_entry["calls"] + calls
+    assert default_entry["run"](now=now)
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert record["state"] == ("dispatched" if errors is None else "blocked")
+    assert errors is None or record["receipt"]["errors"] == errors
+    after = store.list_records()
+    assert all(row in after for row in durable) and len(after) == len(durable) + (errors is None and "secret" in calls)
+    settled = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+    assert not default_entry["run"](now=now)
+    assert settled == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
+    assert default_entry["calls"] == made and store.list_records() == after
+    return record
+
+
+@pytest.mark.parametrize("order", ["b_first", "a_recovers_first", "a_recovers_beside_it"])
+@pytest.mark.parametrize("where", ["envelope", "lease"])
+@pytest.mark.parametrize("field, whose", [
+    *((field, whose) for field in ("request_fingerprint", "approval_nonce_digest") for whose in ("a", "b", "c")), ("lease_id", "c"),
+    # Nothing that names this task: an identity nobody knows, or none at all.
+    ("request_fingerprint", "nobody"), ("approval_nonce_digest", "nobody"), ("lease_id", "nobody"), ("approval_nonce_digest", "absent"),
+])
+def test_one_surviving_identity_makes_a_damaged_record_this_tasks_evidence(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    order: str, where: str, field: str, whose: str,
 ) -> None:
-    """A was settled as never written. The listing then shows a damaged original that still carries its fingerprint."""
+    """C is verified and expired under its own key, A an empty reservation, B the next approval.
+
+    A record under another key kept one identity of theirs. C's own intact record does not outweigh it.
+    """
     store, replace, _ = isolated_native_store
-    request = _approve(harness, "a", NOW)
+    other, other_row = integration_tests._record_other_task_lease(harness)
+    requests = {"c": _approve(harness, "c", NOW - timedelta(minutes=10))}
+    _assert_settled(harness, default_entry, now=NOW - timedelta(minutes=10), expected=None, calls=["secret", "dispatch"])
+    lease_c = default_entry["dispatched"][0]
+    requests["a"] = _approve(harness, "a", NOW)
     _die_during_issuance(harness, default_entry, store, monkeypatch, at="reserved")
-    assert default_entry["run"]()
-    assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["issuance_not_attempted"] is True
-    row = store.get(_lease_for(harness, request, NOW)["lease_id"])
-    replace(row["lease_id"], dict(row, lease=None))
+    requests["b"] = dict(requests["a"], approval_id="approval-b", nonce="nonce-b")
+    if whose in requests:
+        value = {"lease_id": lease_c["lease_id"], "approval_nonce_digest": bridge._safe_digest(requests[whose]["nonce"]),
+                 "request_fingerprint": bridge.request_fingerprint(TASK_ID, requests[whose])}[field]
+    else:
+        value = None if whose == "absent" else "lease-" + "d" * 32 if field == "lease_id" else "sha256:" + "d" * 64
+    remains, revoked = _remains(field, value, where), _count_revocations(harness, monkeypatch)
+    refused = whose in requests
+    if order != "b_first":
+        # B is not on the board yet, so a record that names only B says nothing about A.
+        unwritten = order == "a_recovers_first" or whose not in ("a", "c")
+        if order == "a_recovers_beside_it":
+            replace(_ELSEWHERE, remains)
+        recovered = _assert_two_rounds(harness, default_entry, store, now=NOW, calls=[], errors=[
+            "issuing reservation has no active issued lease", *([] if unwritten else [_HISTORICAL_CORRUPTED])])
+        assert recovered["receipt"].get("issuance_not_attempted", False) is unwritten
+        assert recovered["receipt"].get("lease_state_uncertain", False) is not unwritten
+    replace(_ELSEWHERE, remains)
+    assert remains in store.list_records() and store.get(lease_c["lease_id"])["lease"] == lease_c
+    integration_tests._set_request(harness, requests["b"])
+    record = _assert_two_rounds(harness, default_entry, store, now=NOW, errors=[_HISTORICAL_CORRUPTED] if refused else None,
+                                calls=[] if refused else ["secret", "dispatch"])
+    assert record["approval_id"] == "approval-b" and not revoked and store.get(other["lease_id"]) == other_row
+
+
+@pytest.mark.parametrize("where", ["envelope", "lease"])
+@pytest.mark.parametrize("named", ["pending", "pending_nobody", "own", "own_nobody"])
+def test_a_second_record_naming_this_approvals_lease_refuses_it(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, where: str, named: str,
+) -> None:
+    """The lease about to be written, or the interrupted original, is also named under another key."""
+    store, replace, _ = isolated_native_store
+    other, other_row = integration_tests._record_other_task_lease(harness)
+    request, pending, nobody = _approve(harness, "a", NOW), named.startswith("pending"), named.endswith("nobody")
+    revoked, placed = _count_revocations(harness, monkeypatch), []
+
+    def place(lease_id: str) -> None:
+        placed.append(_remains("lease_id", "lease-" + "d" * 32 if nobody else lease_id, where))
+        replace(_ELSEWHERE, placed[0])
+
+    def commit(config, status):
+        landed = harness["commit"](config, status)
+        originals = status["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"].get("owned_lease_receipts")
+        if landed and originals and pending and not placed:
+            place(originals[0]["lease_id"])
+        return landed
+    if not pending:
+        own = _lease_for(harness, request, NOW)
+        _interrupt_dev_writer(harness)
+        place(own["lease_id"])
+    before = store.list_records()
+    assert default_entry["run"](commit=commit)
+    record, after = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD], store.list_records()
+    assert len(placed) == 1 and placed[0] in after and all(row in after for row in before)
+    assert record["state"] == ("dispatched" if nobody else "blocked")
+    assert nobody or record["receipt"]["errors"] == [
+        *([] if pending else ["issuing reservation has no active issued lease"]), _HISTORICAL_CORRUPTED]
+    assert default_entry["calls"] == [*(["secret"] if pending else []), *(["dispatch"] if nobody else [])]
+    # Refused before its write, the pending lease was never stored.
+    assert len(after) == len(before) + pending * (2 if nobody else 1)
+    assert record["receipt"].get("issuance_not_attempted", False) is (pending and not nobody)
+    settled, calls = harness["status_path"].read_bytes(), list(default_entry["calls"])
+    assert not default_entry["run"]() and harness["status_path"].read_bytes() == settled
+    assert default_entry["calls"] == calls and store.list_records() == after
+    assert not revoked and store.get(other["lease_id"]) == other_row
+
+
+@pytest.mark.parametrize("order", ["b_first", "a_recovers_first"])
+@pytest.mark.parametrize("signed, refusal", [
+    ("for_its_task", None), ("for_another_lease", bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE),
+    ("without_a_key", bridge._VERIFICATION_MATERIAL_UNAVAILABLE),
+])
+def test_only_a_verified_lease_of_another_task_may_share_a_nonce(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    order: str, signed: str, refusal: str | None,
+) -> None:
+    """A whole record names another task and A's nonce: that task's own lease, or what damage made of A's."""
+    store, replace, _ = isolated_native_store
+    request_a = _approve(harness, "a", NOW)
+    _die_during_issuance(harness, default_entry, store, monkeypatch, at="reserved")
+    if order == "a_recovers_first":
+        assert default_entry["run"]()
+    lease = _lease_for(harness, request_a, NOW, task_id="OTHER-TASK-999", request_fingerprint="sha256:" + "c" * 64)
+    row = store.get(lease["lease_id"])
+    if signed == "for_another_lease":
+        row["lease"]["signature"]["value"] = "00" * 64
+        replace(lease["lease_id"], row)
     revoked = _count_revocations(harness, monkeypatch)
     _approve(harness, "b", NOW)
-    _assert_settled(harness, default_entry, now=NOW, expected=[_HISTORICAL_CORRUPTED], calls=[])
-    assert not revoked
+    with monkeypatch.context() as outage:
+        if signed == "without_a_key":
+            outage.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
+        unresolved = [_HISTORICAL_CORRUPTED] if order == "b_first" else []
+        _assert_two_rounds(harness, default_entry, store, now=NOW, errors=[refusal, *unresolved] if refusal else None,
+                           calls=[] if refusal else ["secret", "dispatch"])
+    if signed == "without_a_key":
+        # The key is back: the other task's lease was never this task's evidence.
+        _approve(harness, "next", NOW)
+        _assert_two_rounds(harness, default_entry, store, now=NOW, errors=None, calls=["secret", "dispatch"])
+    assert not revoked and store.get(lease["lease_id"]) == row
+
+
+_LOST_BOTH = _DAMAGED_IDENTITY["both_digests_lost"]
+_OTHER_DIGEST = "sha256:" + "f" * 64
+
+
+@pytest.mark.parametrize("order", ["a_first", "b_first"])
+@pytest.mark.parametrize("writer, damage, redated, intact", [
+    ("this", {}, False, True), ("this", {}, True, False),
+    ("this", _LOST_BOTH, False, False), ("this", _LOST_BOTH, True, False),
+    ("dev", {}, False, True), ("dev", {}, True, False),
+    ("dev", {"checkpoint_source": ...}, False, False), ("dev", {"checkpoint_source": ...}, True, False),
+    ("dev", {"checkpoint_source": {"request_digest": _OTHER_DIGEST}}, False, False),
+    ("dev", {"checkpoint_source": {"reservation_digest": _OTHER_DIGEST}}, False, False),
+    ("dev", {"checkpoint_source": {"reservation_digest": ...}}, False, False),
+    ("dev", {"updated_at": "2026-01-01T00:00:00+00:00"}, False, False),
+    ("dev", {"request_digest": _OTHER_DIGEST}, False, False),
+    ("dev", {"receipt": {"owned_lease_receipts": ..., "related_lease_ids": ...}}, False, False),
+])
+def test_a_checkpoint_is_recovered_only_while_its_writer_and_request_are_proven(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    order: str, writer: str, damage: dict, redated: bool, intact: bool,
+) -> None:
+    """A dies with its original stored and checkpointed, on its own reservation or on one origin/dev's writer left.
+
+    *redated* moves the approval date, which the fingerprint does not cover. B comes once A's original has expired.
+    """
+    store, _, _ = isolated_native_store
+    other, other_row = integration_tests._record_other_task_lease(harness)
+    request = _approve(harness, "a", NOW)
+    if writer == "dev":
+        _lease_for(harness, request, NOW)
+        _interrupt_dev_writer(harness)
+    _die_during_issuance(harness, default_entry, store, monkeypatch, at="written" if writer == "this" else "checkpoint")
+    status = _read_status(harness)
+    task = status["tasks"][1]
+    record = task[bridge.ISSUANCE_FIELD]
+    assert record["state"] == "issuing" and record["receipt"]["owned_lease_receipts"]
+    assert ("request_digest" in record, "checkpoint_source" in record) == (writer == "this", writer == "dev")
+    for field, value in damage.items():
+        record[field] = dict(record[field], **value) if isinstance(value, dict) else value
+    record = task[bridge.ISSUANCE_FIELD] = _drop_fields(record)
+    assert bridge._recognizable_issuance(record), "the damage must reach the reconciliation, not the shape check"
+    if redated:
+        task[bridge.REQUEST_FIELD]["approved_at"] = (NOW - timedelta(seconds=1)).isoformat()
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+    stored, revoked, calls = store.list_records(), _count_revocations(harness, monkeypatch), list(default_entry["calls"])
+    assert len(stored) == 2
+    if order == "a_first":
+        kept = harness["status_path"].read_bytes()
+        assert default_entry["run"]() is intact
+        calls += ["dispatch"] if intact else []
+        settled = harness["status_path"].read_bytes()
+        assert intact or settled == kept
+        assert not default_entry["run"]() and harness["status_path"].read_bytes() == settled
+        assert default_entry["calls"] == calls and store.list_records() == stored
+        record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+        assert record["state"] == ("dispatched" if intact else "issuing")
+    # The dates belong to A's request; its record alone is whole, so the expired original settles it for B.
+    settles = intact or not damage
+    later = NOW + timedelta(minutes=6)
+    _approve(harness, "b", later)
+    _assert_two_rounds(harness, default_entry, store, now=later, errors=None if settles else [_HISTORICAL_CORRUPTED],
+                       calls=["secret", "dispatch"] if settles else [])
+    assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD] == [record]
+    assert not revoked and store.get(other["lease_id"]) == other_row and all(row in store.list_records() for row in stored)
 
 
 @pytest.mark.parametrize("path", _PATHS)
-@pytest.mark.parametrize("kind", ["intact", "listing", *_CONTRADICTIONS, "changed_between_reads", "changed_after_its_read"])
+@pytest.mark.parametrize("kind", ["intact", "listing", *_CONTRADICTIONS, "changed_between_reads", "changed_after_its_read",
+                                  "second_names_c", "second_names_own", "second_names_nobody"])
 def test_the_last_shared_read_refuses_every_contradiction_it_has_seen(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, path: str, kind: str,
 ) -> None:
@@ -4208,11 +4410,17 @@ def test_the_last_shared_read_refuses_every_contradiction_it_has_seen(
         _lease_for(harness, request, NOW)
         _interrupt_issuance(harness, request, NOW)
     revoked, calls, seen, fired, listing = _count_revocations(harness, monkeypatch), list(default_entry["calls"]), [], [], []
+    second: list[dict] = []  # What the listing showed under a second key for a lease this task knows.
 
     with monkeypatch.context() as fault:
         def watch() -> None:
             """From the issued receipt on, disturb the reads of C and note what each one returned."""
             fired.extend([True] if kind == "intact" else [])
+            if kind.startswith("second_"):
+                receipt = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]
+                named = {"c": lease_c["lease_id"], "own": receipt["lease_id"], "nobody": "lease-" + "d" * 32}[kind.split("_")[-1]]
+                replace(_ELSEWHERE, _remains("lease_id", named, "envelope"))
+                fired.append(kind)
             disturbed = _disturb_reads(store, fault, kind, lease_c) if kind in ("listing", *_CONTRADICTIONS) else fired
             shown_list, shown_get = store.list_records, store.get
 
@@ -4231,7 +4439,9 @@ def test_the_last_shared_read_refuses_every_contradiction_it_has_seen(
                 finally:
                     listing.clear()
                     fired.extend(disturbed if disturbed is not fired else [])
-                seen.append(("list", next((row for row in rows if row["lease_id"] == row_c["lease_id"]), None)))
+                seen.append(("list", next((row for row in rows if row.get("lease") == lease_c or row["lease_id"] == row_c["lease_id"]), None)))
+                known = {row_c["lease_id"], _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["lease_id"]}
+                second.extend(row for row in rows if row["lease_id"] in known and row == _remains("lease_id", row["lease_id"], "envelope"))
                 if kind == "changed_between_reads":
                     change()
                 return rows
@@ -4254,11 +4464,12 @@ def test_the_last_shared_read_refuses_every_contradiction_it_has_seen(
             return landed
         assert default_entry["run"](commit=commit)
     assert fired and seen[0][0] == "list"
-    consistent = all(row == row_c for _, row in seen)
+    assert bool(second) is (kind in ("second_names_c", "second_names_own"))
+    consistent = all(row == row_c for _, row in seen) and not second
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["approval_id"] == "approval-b"
     assert record["state"] == ("dispatched" if consistent else "blocked")
-    assert consistent is (kind in ("intact", "changed_after_its_read"))
+    assert consistent is (kind in ("intact", "changed_after_its_read", "second_names_nobody"))
     # One listing serves every question, so a change after C's own read was not seen by anyone.
     assert [read for read, _ in seen] == (["list"] if kind == "listing" else ["list", "get"])
     if not consistent:
@@ -4268,6 +4479,9 @@ def test_the_last_shared_read_refuses_every_contradiction_it_has_seen(
         }.get(kind, _HISTORICAL_CORRUPTED) in record["receipt"]["errors"]
     calls += [*(["secret"] if path == "fresh" else []), *(["dispatch"] if consistent else [])]
     assert default_entry["calls"] == calls and not revoked
+    if kind.startswith("second_"):
+        assert store.get(_ELSEWHERE)["lease"] is None
+        replace(_ELSEWHERE, None)
     after = {row["lease_id"]: row for row in store.list_records()}
     assert after[other["lease_id"]] == other_row and len(after) == 3
     assert after[row_c["lease_id"]] == (dict(row_c, state="paused") if kind.startswith("changed") else row_c)
