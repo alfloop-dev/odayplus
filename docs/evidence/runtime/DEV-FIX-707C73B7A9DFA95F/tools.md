@@ -7,7 +7,7 @@
 | compare.sh | 完整入口：取出兩版、依 lockfile 建環境、產生資料、依序執行、對帳 | `5e7c00575c37f774ba495c04cf736732fedf7e26d08c042d0a61a605d00b92c5` |
 | seed_bench.py | 只由原始碼產生兩份輸入檔，`_seed_db` 為原函式原文 | `96926e104541961d3ad32a29ff7b8f55f9fefc77c76425b041372f7de8b5e78a` |
 | bench2.py | 與 8284228819 相同，未改 | `f52054656a79886af9d7add9c23c5137ddb21138cd56a7aa57c1949f610542ce` |
-| reconcile.py | 由原始 JSON 或已公開的 CSV 逐輪對帳 | `d963e873c217777af950943af5d5dae09523e0d6d86c9c25055270ef3b12ec6a` |
+| reconcile.py | 同一入口對帳 JSON／CSV 的末次有效同輪配對、負載與五秒成功，含 `--self-test` | `817740e238f08d6c3d5ad2e9ed0274658cf217c94999c16d05905c619b9dc282` |
 | run_e2e.sh | 兩個指定瀏覽器案例的執行腳本，原檔未改 | `4e4ea24da9b700fae1f65fb22160c63b7a27cabf39bdc26923fb77ab1e0a1848` |
 
 由本檔還原並執行（需要 git、uv 與 repo clone，不需要任何既有暫存檔）。extract.py 只接受上表檔名，任何雜湊不符即停止且不寫檔：
@@ -493,70 +493,316 @@ main()
 
 ```python
 #!/usr/bin/env python3
-"""Count every request of every run from the raw records.
+"""Reconcile raw bench2 JSON or retained CSV; never combine datasets or rounds.
 
-    python reconcile.py <dir of bench2.py JSON | per-request .csv> ... [--csv <file to write>]
+python reconcile.py <JSON directory | CSV> ... [--csv output.csv]
+python reconcile.py --self-test
+Legacy CSV timings are rounded observations, not recovered raw precision.
 """
+import argparse
 import csv
 import json
+import re
 import statistics
-import sys
+import unittest
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-LIMIT = 5000
-COLUMNS = ("run,rid,last_valid,cancel_attempted,client,client_status,client_ms,server_status,server_finished,server_ms,"
-           "snapshot_calls,fetch_ms,visibility_ms,assemble_ms,decide_ms,load_ms,build_ms").split(",")
+LIMIT = Decimal(5000)
+LEGACY_COLUMNS = ("run,rid,last_valid,cancel_attempted,client,client_status,client_ms,server_status,server_finished,server_ms,"
+                  "snapshot_calls,fetch_ms,visibility_ms,assemble_ms,decide_ms,load_ms,build_ms").split(",")
+COLUMNS = ["dataset", *LEGACY_COLUMNS, "server_observed", "timing_precision"]
+SERVER_COLUMNS = LEGACY_COLUMNS[7:]
+SCENARIOS = (("s", "standalone"), ("o", "overlap"), ("r", "rapid"))
+COMPARISONS = (("base-keep", "fixed-cancel"), ("base-keep", "fixed-keep"), ("base-cancel", "fixed-cancel"))
 
 
-def from_json(path):
+def from_json(path, dataset):
     for r in json.loads(path.read_text())["requests"]:
-        s = r["server"]; ms = s["ms"] if s else {}
-        yield [path.stem, r["rid"], int(r["last_valid"]), int(r["cancel_attempted"]), r["client"], r["status"] or "", round(r["ms"])] + (
-            [s["status"], int(s["finished"]), round(ms["server_total"]), s["calls"].get("snapshot", 0),
-             round(ms.get("snapshot", 0) + ms.get("get_listing", 0), 2), round(ms.get("visibility", 0), 2), round(ms.get("assemble", 0), 2),
-             round(ms.get("decide", 0)), round(ms.get("state_load", 0)), round(ms.get("service_build", 0))] if s else [""] * 10)
+        s = r["server"]
+        row = dict(dataset=dataset, run=path.stem, rid=r["rid"], last_valid=int(r["last_valid"]),
+                   cancel_attempted=int(r["cancel_attempted"]), client=r["client"],
+                   client_status=r["status"] if r["status"] is not None else "", client_ms=r["ms"],
+                   server_observed=int(s is not None), timing_precision="raw")
+        row.update(dict.fromkeys(SERVER_COLUMNS, ""))
+        if s is not None:
+            ms = s.get("ms", {})
+            row.update(server_status=s.get("status") if s.get("status") is not None else "",
+                       server_finished=int(s["finished"]) if "finished" in s else "",
+                       server_ms=ms.get("server_total", ""), snapshot_calls=s.get("calls", {}).get("snapshot", 0),
+                       fetch_ms=ms.get("snapshot", 0) + ms.get("get_listing", 0),
+                       **{out: ms.get(phase, 0) for out, phase in (("visibility_ms", "visibility"),
+                          ("assemble_ms", "assemble"), ("decide_ms", "decide"),
+                          ("load_ms", "state_load"), ("build_ms", "service_build"))})
+        yield {k: str(v) for k, v in row.items()}
 
 
-args = sys.argv[1:]
-target = args.pop(args.index("--csv") + 1) if "--csv" in args else None
-records = []
-for source in (Path(a) for a in args if a != "--csv"):
-    if source.is_dir():
-        records += [dict(zip(COLUMNS, map(str, row))) for p in sorted(source.glob("*.json")) for row in from_json(p)]
-    else:
-        records += list(csv.DictReader(source.open()))
-if target:
-    with open(target, "w", newline="") as f:
-        w = csv.DictWriter(f, COLUMNS, lineterminator="\n"); w.writeheader(); w.writerows(records)
-totals, over, bad = {}, [], []
-print("| 執行 | 情境 | decide HTTP 200 | 五秒內 | decide 中位／最慢 | history 發出 | 嘗試取消 | 客戶端取消 | 客戶端 200 | 未知 | 服務端受理 | 服務端完成且 200 | 未到服務端 | 全量快照 | 取件 | 可見性 | 組裝 | 狀態載入 | service 重建 |")
-print("|" + "---|" * 19)
-for stem in sorted({r["run"] for r in records}):
-    combo = ("基準" if "-base-" in stem else "修正") + ("會取消" if stem.endswith("cancel") else "不取消")
-    for name, prefix in (("單獨", "s"), ("重疊", "o"), ("快速切換", "r")):
-        rows = [r for r in records if r["run"] == stem and r["rid"][0] == prefix]
-        decide = [r for r in rows if r["rid"].endswith("-d")]; history = [r for r in rows if "-h" in r["rid"]]
-        server = [r for r in history if r["server_status"].isdigit()]; ms = [float(r["client_ms"]) for r in decide]
-        late = [r for r in decide if float(r["client_ms"]) >= LIMIT]
-        over += [(stem, name, r) for r in late]
-        bad += [(stem, r["rid"]) for r in rows if r["client"] != "cancelled" and r["client_status"] != "200"]
-        count = lambda key, value: sum(r[key] == value for r in history)
-        phase = lambda key: f"{statistics.median(float(r[key]) for r in server):.2f}" if server else "-"
-        print(f"| {stem} | {name} | {sum(r['client_status'] == '200' for r in decide)}/{len(decide)} | {len(decide)-len(late)}/{len(decide)} "
-              f"| {statistics.median(ms):.0f}／{max(ms):.0f} | {len(history)} | {count('cancel_attempted', '1')} | {count('client', 'cancelled')} "
-              f"| {count('client_status', '200')} | {count('client', 'unknown')} | {len(server)} "
-              f"| {sum(r['server_finished'] == '1' and r['server_status'] == '200' for r in server)} | {len(history)-len(server)} "
-              f"| {sum(int(r['snapshot_calls']) for r in server)} | {phase('fetch_ms')} | {phase('visibility_ms')} | {phase('assemble_ms')} "
-              f"| {phase('load_ms')} | {phase('build_ms')} |")
-        t = totals.setdefault(combo, {}).setdefault(name, [0, 0]); t[0] += len(decide) - len(late); t[1] += len(decide)
-print("\n| 組合 | 單獨 | 重疊 | 快速切換 | 合計五秒內 |\n|---|---|---|---|---|")
-for combo, t in sorted(totals.items()):
-    cells = [t[n] for n in ("單獨", "重疊", "快速切換")]
-    print(f"| {combo} | " + " | ".join(f"{a}/{b}" for a, b in cells) + f" | {sum(a for a, _ in cells)}/{sum(b for _, b in cells)} |")
-print(f"\n超過五秒的 decide：{len(over)} 筆，非 200 的終態：{len(bad)} 筆 {bad or ''}")
-for stem, name, r in over:
-    print(f"- {stem} {r['rid']}（{name}）HTTP {r['client_status']} {r['client_ms']} ms，服務端 {r['server_ms']}，"
-          f"狀態載入 {r['load_ms']}，service 重建 {r['build_ms']}，decide 本體 {r['decide_ms']}")
+def number(value):
+    try:
+        n = Decimal(value)
+        return n if n.is_finite() and n >= 0 else None
+    except (InvalidOperation, TypeError):
+        return None
+
+
+def accepted(row):
+    # Old CSV has no explicit flag. Any retained server field proves a record
+    # existed, even when no response header or finished timestamp was observed.
+    explicit = row.get("server_observed", "")
+    return explicit == "1" if explicit else any(row.get(k, "") != "" for k in SERVER_COLUMNS)
+
+
+def outcome(row):
+    if row.get("client") == "cancelled":
+        return "cancelled"
+    if row.get("client") != "http" or not row.get("client_status"):
+        return "unknown-terminal"
+    if row["client_status"] != "200":
+        return "non-200"
+    elapsed = number(row.get("client_ms", ""))
+    if elapsed is None:
+        return "unknown-time"
+    if row.get("timing_precision") == "raw":
+        return "pass" if elapsed < LIMIT else "late"
+    # Python round to integer lost up to 0.5ms. Do not invent those digits.
+    if elapsed + Decimal("0.5") < LIMIT:
+        return "pass"
+    if elapsed - Decimal("0.5") >= LIMIT:
+        return "late"
+    return "unknown-boundary"
+
+
+def validate(records):
+    index = {}
+    for r in records:
+        key = (r["dataset"], r["run"], r["rid"])
+        if key in index:
+            raise ValueError(f"duplicate request key: {key}")
+        index[key] = r
+        if r["rid"] != "warm" and not re.fullmatch(r"[sor][0-4]-(?:d|h[0-5])", r["rid"]):
+            raise ValueError(f"unexpected request id: {key}")
+        if not re.fullmatch(r"[1-9][0-9]*-(?:base|fixed)-(?:keep|cancel)", r["run"]):
+            raise ValueError(f"unexpected run: {key}")
+    return index
+
+
+def select_history(rows):
+    last = [r for r in rows if r["last_valid"] == "1"]
+    if len(last) > 1:
+        raise ValueError(f"multiple last_valid: {[(r['run'], r['rid']) for r in last]}")
+    return last[0] if last else None
+
+
+def table(headers):
+    print("| " + " | ".join(headers) + " |")
+    print("|" + "---|" * len(headers))
+
+
+def terminal(row):
+    if row is None:
+        return "MISSING"
+    server = f"{row.get('server_status') or '?'}/finished={row.get('server_finished') or '?'}" if accepted(row) else "unobserved"
+    return f"{row['client']}:{row['client_status'] or '?'};srv:{server}"
+
+
+def render(records):
+    index = validate(records)
+    datasets = sorted({r["dataset"] for r in records})
+    print("Timing: raw JSON retains unrounded ms; legacy CSV is rounded; HTTP 200 AND <5000ms required.")
+    print("Server acceptance = observed record; completion = finished; absent record = unknown (NOT proven unreceived).")
+    print("All-request load below excludes warm-up. Phase medians are LOAD only, not last_valid comparisons.\n")
+    table(["dataset", "run", "scenario", "decide pass/issued", "decide late/non200/unknown", "history issued/attempt/cancel/http200/unknown",
+           "history accepted/finished/finished200/unobserved", "snapshots", "fetch/visibility/assemble medians ms"])
+    for dataset in datasets:
+        own = [r for r in records if r["dataset"] == dataset]
+        totals = {}
+        for run in sorted({r["run"] for r in own}):
+            for prefix, scenario in SCENARIOS:
+                rows = [r for r in own if r["run"] == run and r["rid"].startswith(prefix)]
+                decide = [r for r in rows if r["rid"].endswith("-d")]
+                history = [r for r in rows if "-h" in r["rid"]]
+                server = [r for r in history if accepted(r)]
+                results = [outcome(r) for r in decide]
+                passed = results.count("pass")
+                counts = totals.setdefault(run.split("-", 1)[1], [0, 0])
+                counts[0] += passed
+                counts[1] += len(decide)
+                def median(key):
+                    values = [n for r in server if (n := number(r[key])) is not None]
+                    return f"{statistics.median(values):.2f}" if values else "-"
+                print(f"| {dataset} | {run} | {scenario} | {passed}/{len(decide)} | "
+                      f"{results.count('late')}/{results.count('non-200')}/{sum(x.startswith('unknown') for x in results)} | "
+                      f"{len(history)}/{sum(r['cancel_attempted'] == '1' for r in history)}/{sum(r['client'] == 'cancelled' for r in history)}/"
+                      f"{sum(r['client'] == 'http' and r['client_status'] == '200' for r in history)}/{sum(r['client'] == 'unknown' for r in history)} | "
+                      f"{len(server)}/{sum(r['server_finished'] == '1' for r in server)}/"
+                      f"{sum(r['server_finished'] == '1' and r['server_status'] == '200' for r in server)}/{len(history)-len(server)} | "
+                      f"{sum(int(r['snapshot_calls'] or 0) for r in server)} | {median('fetch_ms')}/{median('visibility_ms')}/{median('assemble_ms')} |")
+        print(f"\n{dataset} totals (pass/issued): " + ", ".join(f"{k}={a}/{b}" for k, (a, b) in sorted(totals.items())))
+        for r in own:
+            if r["rid"].endswith("-d") and outcome(r) != "pass":
+                print(f"- {dataset}/{r['run']}/{r['rid']}: {outcome(r)}; {terminal(r)}; client={r['client_ms']}ms, "
+                      f"server={r['server_ms']}, load={r['load_ms']}, build={r['build_ms']}, decide={r['decide_ms']}")
+        print()
+    print("\n## Matched last_valid + same-round decide (no cross-dataset/batch/request pairing)")
+    print("Each side: history rid; client/server terminal; fetch/visibility/assemble ms; snapshot calls; "
+          "decide rid; client/server terminal; client/decide-body ms; pass/issued.")
+    print("Standalone has no history by design. Missing comparison runs are reported, never borrowed from another batch.")
+    table(["dataset/batch", "comparison A:B", "scenario/round", "A", "B", "pair"])
+    for dataset in datasets:
+        own = [r for r in records if r["dataset"] == dataset]
+        runs = {r["run"] for r in own}
+        for batch in sorted({int(run.split("-", 1)[0]) for run in runs}):
+            for mode_a, mode_b in COMPARISONS:
+                run_a, run_b = f"{batch}-{mode_a}", f"{batch}-{mode_b}"
+                missing = [run for run in (run_a, run_b) if run not in runs]
+                if missing:
+                    print(f"| {dataset}/{batch} | {mode_a}:{mode_b} | ALL | - | - | MISSING RUN {','.join(missing)} |")
+                    continue
+                for prefix, scenario in SCENARIOS:
+                    for round_ in range(5):
+                        sides = []
+                        selected = []
+                        for run in (run_a, run_b):
+                            d = index.get((dataset, run, f"{prefix}{round_}-d"))
+                            history = [r for r in own if r["run"] == run and r["rid"].startswith(f"{prefix}{round_}-h")]
+                            h = select_history(history)
+                            selected.append(h)
+                            issues = ([] if d else ["decide"]) + ([] if h or prefix == "s" else ["last_valid"])
+                            if issues:
+                                sides.append("MISSING " + ",".join(issues))
+                                continue
+                            hs = (f"{h['rid']};{terminal(h)};{h['fetch_ms']}/{h['visibility_ms']}/{h['assemble_ms']};snap={h['snapshot_calls'] or '?'}"
+                                  if h else "no-history")
+                            sides.append(f"{hs}; {d['rid']};{terminal(d)};{d['client_ms']}/{d['decide_ms']};{int(outcome(d) == 'pass')}/1({outcome(d)})")
+                        pair = "MISSING" if any(s.startswith("MISSING") for s in sides) else "matched"
+                        if prefix != "s" and all(selected) and selected[0]["rid"] != selected[1]["rid"]:
+                            pair = "MISMATCH request sequence (not comparable)"
+                        print(f"| {dataset}/{batch} | {mode_a}:{mode_b} | {scenario}/{round_} | {sides[0]} | {sides[1]} | {pair} |")
+
+
+class ReconciliationTests(unittest.TestCase):
+    def row(self, **changes):
+        row = dict(dict.fromkeys(COLUMNS, ""), dataset="test", run="1-base-keep", rid="r0-h5", last_valid="1",
+                   client="http", client_status="200", client_ms="4999.9", timing_precision="raw")
+        row.update(changes)
+        return row
+
+    def test_raw_deadline_and_failure(self):
+        for ms, expected in (("4999.9", "pass"), ("5000", "late"), ("5000.1", "late")):
+            r = self.row(); r["client_ms"] = ms
+            self.assertEqual(outcome(r), expected)
+        for changes, expected in (({"client_status": "503", "client_ms": "1"}, "non-200"),
+                                  ({"client": "unknown", "client_status": ""}, "unknown-terminal"),
+                                  ({"client": "cancelled", "client_status": ""}, "cancelled"),
+                                  ({"client_ms": "NaN"}, "unknown-time")):
+            r = self.row(); r.update(changes)
+            self.assertEqual(outcome(r), expected)
+
+    def test_legacy_precision(self):
+        r = self.row(); r["timing_precision"] = "rounded"
+        for ms, expected in (("4999", "pass"), ("5000", "unknown-boundary"), ("5001", "late")):
+            r["client_ms"] = ms
+            self.assertEqual(outcome(r), expected)
+
+    def test_acceptance_without_headers_or_finish(self):
+        r = self.row(); r.update(server_observed="1", server_finished="0")
+        self.assertTrue(accepted(r)); self.assertIn("finished=0", terminal(r))
+        r["server_observed"] = ""  # legacy record with no HTTP status
+        self.assertTrue(accepted(r))
+        r["server_finished"] = ""
+        self.assertFalse(accepted(r)); self.assertIn("unobserved", terminal(r))
+
+    def test_duplicate_and_dataset_isolation(self):
+        a = self.row(); b = dict(a)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            validate([a, b])
+        b["dataset"] = "other"
+        self.assertEqual(len(validate([a, b])), 2)
+        b["dataset"] = "test"; b["rid"] = "r0-h4"
+        with self.assertRaisesRegex(ValueError, "multiple last_valid"):
+            select_history([a, b])
+        self.assertIsNone(select_history([]))
+
+    def test_json_precision_and_observation(self):
+        import tempfile
+        raw = {"rid": "r0-d", "last_valid": False, "cancel_attempted": False, "client": "http", "status": 200,
+               "ms": 4999.9, "server": {"ms": {}, "calls": {}, "status": None, "finished": False}}
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp) / "1-base-keep.json"
+            p.write_text(json.dumps({"requests": [raw]}))
+            row = next(from_json(p, "raw"))
+            self.assertEqual(row["client_ms"], "4999.9")
+            self.assertEqual(outcome(row), "pass"); self.assertTrue(accepted(row))
+            raw["server"] = None
+            p.write_text(json.dumps({"requests": [raw]}))
+            self.assertFalse(accepted(next(from_json(p, "raw"))))
+
+    def test_render_success_denominator_and_load(self):
+        import contextlib
+        import io
+        rows = [self.row(rid=f"s{i}-d", client_ms=ms, client_status=status, client=client, last_valid="0")
+                for i, (ms, status, client) in enumerate((("4999.9", "200", "http"), ("5000", "200", "http"),
+                    ("5000.1", "200", "http"), ("1", "503", "http"), ("1", "", "unknown")))]
+        rows += [self.row(rid="r0-h0", client="cancelled", client_status="", server_observed="1", server_finished="0", last_valid="0"),
+                 self.row(rid="r0-h5", client="cancelled", client_status="", server_observed="0")]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            render(rows)
+        text = out.getvalue()
+        self.assertIn("| standalone | 1/5 | 2/1/1 |", text)
+        self.assertIn("| 2/0/2/0/0 | 1/0/0/1 |", text)
+
+    def test_render_missing_and_same_round(self):
+        import contextlib
+        import io
+        rows = []
+        for mode in ("base-keep", "fixed-cancel"):
+            for rid in ("r0-h5", "r0-d"):
+                r = self.row(); r.update(run="1-" + mode, rid=rid, last_valid=str(int("-h" in rid)))
+                rows.append(r)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            render(rows)
+        text = out.getvalue()
+        self.assertIn("| rapid/0 |", text); self.assertIn("| matched |", text)
+        self.assertIn("MISSING decide,last_valid", text); self.assertIn("MISSING RUN 1-fixed-keep", text)
+        rows[-2]["rid"] = "r0-h4"
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            render(rows)
+        self.assertIn("MISMATCH request sequence", out.getvalue())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("sources", nargs="*")
+    parser.add_argument("--csv", type=Path)
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    if args.self_test:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(ReconciliationTests)
+        return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+    if not args.sources:
+        parser.error("at least one source required")
+    records = []
+    for source in map(Path, args.sources):
+        if source.is_dir():
+            records.extend(r for p in sorted(source.glob("*.json")) for r in from_json(p, source.name))
+        else:
+            with source.open() as f:
+                for row in csv.DictReader(f):
+                    row.setdefault("dataset", source.stem)
+                    row.setdefault("timing_precision", "rounded")
+                    row.setdefault("server_observed", "")
+                    records.append(row)
+    validate(records)
+    if args.csv:
+        with args.csv.open("w", newline="") as f:
+            writer = csv.DictWriter(f, COLUMNS, lineterminator="\n")
+            writer.writeheader(); writer.writerows(records)
+    render(records)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 ```
 
 </details>
