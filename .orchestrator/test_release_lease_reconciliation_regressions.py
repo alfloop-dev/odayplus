@@ -3327,28 +3327,47 @@ def _at_first_admission(monkeypatch: pytest.MonkeyPatch, act) -> list[bool]:
 
 
 _OWN_SIGNATURE = _KEEPS["own_signature"]
+_OTHER_KEY = "lease signature key_id does not match configured verification key"
+# Correctly signed windows the native rule calls invalid, all of them past by NOW + 90 s.
+_INVALID_WINDOWS = {
+    "own_inverted": (NOW, NOW - timedelta(seconds=1)), "own_empty": (NOW, NOW),
+    "own_over_ttl": (NOW + timedelta(seconds=89) - timedelta(seconds=native_lease.MAX_TTL_SECONDS), NOW + timedelta(seconds=90)),
+}
+
+
+def _configure_another_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify with a key that is not the one the signing secret holds."""
+    monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", native_lease.generate_keypair()[1].decode())
 
 
 @pytest.mark.parametrize("path", _PATHS)
 @pytest.mark.parametrize("original, found", [
     ("missing_key", [bridge._VERIFICATION_MATERIAL_UNAVAILABLE]),
     ("own_signature", [bridge._CURRENT_LEASE_CONFLICT, _OWN_SIGNATURE]),
+    ("other_key", [bridge._CURRENT_LEASE_CONFLICT, _OTHER_KEY]),
+    ("own_inverted", [bridge._CURRENT_LEASE_CONFLICT, "lease validity window is invalid"]),
+    ("own_empty", [bridge._CURRENT_LEASE_CONFLICT, "lease validity window is invalid"]),
+    ("own_over_ttl", [bridge._CURRENT_LEASE_CONFLICT, "lease validity window exceeds maximum TTL"]),
     ("verified", []),
 ])
 @pytest.mark.parametrize("lapsed", ["neither", "original", "request"])
-def test_only_a_verified_original_is_ever_called_expired(
+def test_only_a_verified_original_with_a_valid_window_is_ever_called_expired(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
     path: str, original: str, found: list[str], lapsed: str,
 ) -> None:
-    """Stored dates are a fact about the lease only once its signature verifies; the request has its own."""
+    """Stored dates prove an expiry only under a verified signature and a valid window; the request has its own."""
     store, _, _ = isolated_native_store
     other, other_row = integration_tests._record_other_task_lease(harness)
     deadline, clock = NOW + timedelta(seconds=90), [NOW]
     request = _approve(harness, "a", NOW, **({"expires_at": deadline.isoformat()} if lapsed == "request" else {}))
-    own = _lease_for(harness, request, NOW, ttl=90 if lapsed == "original" else 300)
+    window = _INVALID_WINDOWS.get(original)
+    own = _lease_for(harness, request, NOW, ttl=90 if lapsed == "original" else 300,
+                     **(dict(zip(("issued_at", "expires_at"), (each.isoformat() for each in window), strict=True)) if window else {}))
     if path == "recovery":
         _interrupt_issuance(harness, request, NOW)
-    if original != "verified":
+    if original == "other_key":
+        _configure_another_key(monkeypatch)
+    elif original != "verified" and not window:
         _install_refusal(harness, monkeypatch, isolated_native_store, request, own, original)
     before, revoked = store.list_records(), _count_revocations(harness, monkeypatch)
 
@@ -3595,3 +3614,175 @@ def test_a_refusal_judges_the_request_deadline_when_it_is_written(
     assert not default_entry["run"](clock=lambda: clock[0])
     assert harness["status_path"].read_bytes() == settled and default_entry["calls"] == calls
     assert store.get(other["lease_id"]) == other_row
+
+
+@pytest.mark.parametrize("lookup", ["read", "failed"])
+@pytest.mark.parametrize("crossed", [None, "prewrite", "issuing"])
+@pytest.mark.parametrize("key, found", [("same", []), ("other", [_OTHER_KEY]), ("missing", [])])
+def test_a_lease_this_round_signed_expires_only_under_a_key_that_verifies_it(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    key: str, found: list[str], crossed: str | None, lookup: str,
+) -> None:
+    """The deadline passes before or after the durable write; a configured key that differs proves nothing."""
+    store, _, _ = isolated_native_store
+    other, other_row = integration_tests._record_other_task_lease(harness)
+    harness["config"]["release_lease_issuer"]["ttl_seconds"] = 90
+    _approve(harness, "a", NOW)
+    if key == "other":
+        _configure_another_key(monkeypatch)
+    elif key == "missing":
+        monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
+    clock, admissions, native = [NOW], [], bridge.issuance_errors
+    native_find, native_get, listing = store.find_leases_for_task, store.get, []
+
+    def evaluate(**kwargs):
+        errors = native(**kwargs)
+        admissions.append(True)
+        if len(admissions) == {"prewrite": 3, "issuing": 4}.get(crossed):
+            clock[0] = harness["store_clock"][0] = NOW + timedelta(seconds=90)
+        return errors
+
+    def find(task_id):
+        # Only the admission after the write cannot read: the listing then knows the lease.
+        rows = native_find(task_id)
+        if lookup == "failed" and rows and len(admissions) == 3:
+            listing.append(True)
+            raise native_lease.LeaseStateError("test-only-denied")
+        return rows
+    monkeypatch.setattr(bridge, "issuance_errors", evaluate)
+    monkeypatch.setattr(store, "find_leases_for_task", find)
+    revoked = _count_revocations(harness, monkeypatch)
+    written = crossed != "prewrite"
+    expired = crossed is not None and key != "other"
+    failed = written and lookup == "failed"
+    assert default_entry["run"](clock=lambda: clock[0])
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert bool(listing) is failed
+    dispatched = key != "other" and not expired and not failed
+    assert default_entry["calls"] == ["secret", *(["dispatch"] if dispatched else [])]
+    if dispatched:
+        assert record["state"] == "dispatched"
+    else:
+        assert record["state"] == "blocked"
+        assert set(record["receipt"]["errors"]) - {bridge._CURRENT_LEASE_CONFLICT} == {
+            *([bridge._LEASE_LOOKUP_FAILED] if failed else found), *([_EXPIRED] if expired else [])}
+        assert "test-only" not in json.dumps(record) + harness["activity_path"].read_text()
+    durable = {row["lease_id"]: row for row in store.list_records()}
+    assert len(durable) == 1 + written and {row["state"] for row in durable.values()} == {"issued"}
+    settled, calls = harness["status_path"].read_bytes(), list(default_entry["calls"])
+    assert not default_entry["run"](clock=lambda: clock[0])
+    assert harness["status_path"].read_bytes() == settled and default_entry["calls"] == calls
+    assert {row["lease_id"]: row for row in store.list_records()} == durable
+    assert not revoked and native_get(other["lease_id"]) == other_row
+
+
+@pytest.mark.parametrize("path, stage", [*_ADMISSIONS, ("fresh", "prewrite")])
+@pytest.mark.parametrize("change", ["registry_no_go", "manifest_damaged"])
+def test_eligibility_withdrawn_during_any_ref_query_is_never_dispatched(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    path: str, stage: str, change: str,
+) -> None:
+    """The release inputs are read after the remote ref, so no admission can rely on those from before it."""
+    store, _, _ = isolated_native_store
+    other, other_row = integration_tests._record_other_task_lease(harness)
+    request = _approve(harness, "a", NOW)
+    if path == "recovery":
+        _lease_for(harness, request, NOW)
+        _interrupt_issuance(harness, request, NOW)
+    target = 3 if stage == "prewrite" else _ADMISSIONS[path, stage]
+    external, queries, rejected = bridge.subprocess.run, [], []
+
+    def run(command, **kwargs):
+        if command[:2] == ["git", "ls-remote"]:
+            queries.append(_read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"])
+            if len(queries) == target:
+                _install_refusal(harness, monkeypatch, isolated_native_store, request, {}, change)
+        return external(command, **kwargs)
+
+    def commit(config, candidate):
+        if stage == "retry" and not rejected and candidate["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issued":
+            rejected.append(True)
+            return False
+        return harness["commit"](config, candidate)
+    monkeypatch.setattr(bridge.subprocess, "run", run)
+    revoked = _count_revocations(harness, monkeypatch)
+    assert default_entry["run"](commit=commit)
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert len(queries) == target and queries[-1] == ("issued" if stage == "issued" else "issuing")
+    assert bool(rejected) is (stage == "retry")
+    assert record["state"] == "blocked" and _KEEPS[change] in record["receipt"]["errors"]
+    signed = path == "fresh" and stage in ("prewrite", "issuing", "retry", "issued")
+    assert default_entry["calls"] == ["secret"] * (path == "fresh" and stage != "initial")
+    own = store.find_leases_for_task(TASK_ID)
+    assert len(own) == (path == "recovery" or signed and stage != "prewrite")
+    assert all(row["state"] == "issued" for row in own)
+    settled, calls = harness["status_path"].read_bytes(), list(default_entry["calls"])
+    assert not default_entry["run"](commit=commit) and harness["status_path"].read_bytes() == settled
+    assert store.find_leases_for_task(TASK_ID) == own and default_entry["calls"] == calls
+    assert not revoked and store.get(other["lease_id"]) == other_row
+
+
+@pytest.mark.parametrize("path", _PATHS)
+@pytest.mark.parametrize("seconds", [-1, 0, 1])
+@pytest.mark.parametrize("prior, refusal", [
+    ("dispatched", None),
+    ("signature", bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE),
+    ("missing_key", bridge._VERIFICATION_MATERIAL_UNAVAILABLE),
+    ("over_ttl", bridge._HISTORICAL_VALIDITY_WINDOW_INVALID),
+    ("absent", _HISTORICAL_CORRUPTED),
+])
+def test_a_new_approval_continues_from_the_deadline_of_a_verified_lease(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    path: str, seconds: int, prior: str, refusal: str | None,
+) -> None:
+    """A is dispatched. B, first proposed around A's expires_at, goes once from that instant on, never before."""
+    store, replace, _ = isolated_native_store
+    other, other_row = integration_tests._record_other_task_lease(harness)
+    _approve(harness, "a", NOW)
+    _assert_settled(harness, default_entry, now=NOW, expected=None, calls=["secret", "dispatch"])
+    lease = default_entry["dispatched"][0]
+    deadline = datetime.fromisoformat(lease["expires_at"])
+    row, at = store.get(lease["lease_id"]), deadline + timedelta(seconds=seconds)
+    if prior == "signature":
+        row["lease"]["signature"]["value"] = "00" * 64
+        replace(lease["lease_id"], row)
+    elif prior == "over_ttl":
+        # A second earlier approval; A itself stays intact and lapses at the same instant.
+        row = store.get(_lease_for(
+            harness, dict(harness["request"], approval_id="old", nonce="old"), NOW,
+            issued_at=(deadline - timedelta(seconds=native_lease.MAX_TTL_SECONDS + 1)).isoformat(),
+            expires_at=deadline.isoformat())["lease_id"])
+    elif prior == "absent":
+        replace(lease["lease_id"], None)
+    request = _approve(harness, "b", at)
+    if path == "recovery":
+        own = _lease_for(harness, request, at)
+        _interrupt_issuance(harness, request, at)
+    if prior == "missing_key":
+        monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
+    going = prior == "dispatched" and seconds >= 0
+    # An interrupted issuance that competes with a verified active approval retires its own lease.
+    retired = {own["lease_id"]} if path == "recovery" and prior == "dispatched" and seconds < 0 else set()
+    if going:
+        expected = None
+    else:
+        active = seconds < 0 and prior in ("dispatched", "over_ttl")
+        expected = [*([bridge._OTHER_APPROVAL_ACTIVE] if active else []), *([refusal] if refusal else [])]
+    durable = {each["lease_id"]: each for each in store.list_records()}
+    assert default_entry["run"](now=at)
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert record["state"] == ("dispatched" if going else "blocked")
+    if expected is not None:
+        assert set(expected) <= set(record["receipt"]["errors"]) and _EXPIRED not in record["receipt"]["errors"]
+        assert active or bridge._OTHER_APPROVAL_ACTIVE not in record["receipt"]["errors"]
+    calls = ["secret", "dispatch", *((["dispatch"] if path == "recovery" else ["secret", "dispatch"]) if going else [])]
+    assert default_entry["calls"] == calls
+    after = {each["lease_id"]: each for each in store.list_records()}
+    assert {lease_id for lease_id, each in durable.items() if after[lease_id] != each} == retired
+    assert after[other["lease_id"]] == other_row and (prior == "absent" or after[row["lease_id"]] == row)
+    settled = harness["status_path"].read_bytes()
+    # The same approval is spent: not in the next round, nor once the deadline has passed.
+    for later in (at, deadline, deadline + timedelta(seconds=2)):
+        assert not default_entry["run"](now=max(at, later))
+        assert harness["status_path"].read_bytes() == settled and default_entry["calls"] == calls
+    assert {each["lease_id"]: each for each in store.list_records()} == after

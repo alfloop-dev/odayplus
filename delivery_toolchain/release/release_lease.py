@@ -1193,12 +1193,14 @@ def _validity_window_errors(lease: dict[str, Any], check_time: datetime) -> list
         errors.append(
             f"lease validity window exceeds the maximum {MAX_TTL_SECONDS} seconds"
         )
+    invalid = bool(errors)
     if check_time < issued_at - timedelta(seconds=NOT_BEFORE_SKEW_SECONDS):
         errors.append(
             f"lease is not valid until {lease['issued_at']}; current time is "
             f"{check_time.isoformat()}"
         )
-    if check_time > expires_at:
+    if not invalid and check_time > expires_at:
+        # Only a window the issuer could have granted can be said to have run out.
         errors.append(
             f"lease expired at {lease['expires_at']}; current time is {check_time.isoformat()}"
         )

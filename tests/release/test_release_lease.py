@@ -229,6 +229,33 @@ def test_an_expired_lease_is_rejected(keys, store) -> None:
     assert any("lease expired at" in error for error in errors)
 
 
+@pytest.mark.parametrize("window, reason", [
+    ((NOW, NOW - timedelta(seconds=1)), "must be after lease.issued_at"),
+    ((NOW, NOW), "must be after lease.issued_at"),
+    ((NOW - timedelta(seconds=MAX_TTL_SECONDS + 1), NOW), "window exceeds the maximum"),
+])
+def test_an_invalid_window_is_rejected_without_being_called_expired(keys, store, window, reason) -> None:
+    private_key, public_key = keys
+    lease = make_lease(private_key)
+    lease["issued_at"], lease["expires_at"] = (each.isoformat() for each in window)
+    lease["signature"] = sign_lease(lease, private_key=private_key)
+    store.record_issued(lease)
+    later = NOW + timedelta(seconds=1)
+    errors = verify_lease(lease, public_key=public_key, state_store=store, **expectations(now=later))
+    assert len(errors) == 1 and reason in errors[0]
+    admitted, refused, _ = admit_and_consume(
+        lease, public_key=public_key, state_store=store, consumed_by="test", now=later)
+    assert not admitted and refused == errors and store.get(lease["lease_id"])["state"] == "issued"
+
+
+def test_the_consumer_still_admits_at_the_exact_deadline(keys, store) -> None:
+    """Only the issuer's reconciliation ends a lease at expires_at itself."""
+    private_key, public_key = keys
+    lease = issued(private_key, store, ttl_seconds=60)
+    at = NOW + timedelta(seconds=60)
+    assert verify_lease(lease, public_key=public_key, state_store=store, **expectations(now=at)) == []
+
+
 def test_a_lease_presented_before_it_is_valid_is_rejected(keys, store) -> None:
     private_key, public_key = keys
     lease = issued(private_key, store)

@@ -132,6 +132,7 @@ _RECONCILIATION_DIAGNOSTICS = frozenset({
 _RELEASE_ID_MISMATCH = "durable lease release_id does not match manifest"
 _REQUEST_LAPSED = "release_lease_request has expired"
 _LEASE_LAPSED = "lease expired before dispatch"
+_LEASE_EXPIRED_AT = "lease expired at "  # How the native window rule reports a passed deadline.
 
 
 def _is_known_lease_state(value: Any) -> bool:
@@ -328,10 +329,27 @@ def _parse_aware_timestamp(value: Any) -> datetime | None:
         return None
 
 
-def _has_lapsed(lease: dict[str, Any], now: datetime) -> bool:
-    """Return True when the lease ran out by *now*; only a window that runs forward can."""
-    issued_at, expires_at = (_parse_aware_timestamp(lease.get(field)) for field in ("issued_at", "expires_at"))
-    return issued_at is not None and expires_at is not None and issued_at < expires_at <= now
+def _lease_window_errors(lease: dict[str, Any], now: datetime) -> list[str]:
+    """Apply the native window rule, and end a valid window at expires_at itself.
+
+    Every lease this bridge judges, its own or another approval's, has this one
+    deadline. The consumer keeps the native rule, which still admits at that instant.
+    """
+    errors = _validity_window_errors(lease, now)
+    if not errors and _parse_timestamp(lease["expires_at"]) <= now:
+        errors.append(f"{_LEASE_EXPIRED_AT}{lease['expires_at']}")
+    return errors
+
+
+def _has_lapsed(lease: dict[str, Any], public_key: Any, now: datetime) -> bool:
+    """Return True only for a lease whose signature verifies and whose valid window has ended."""
+    if public_key is None or _signature_is_unverified(lease, public_key):
+        return False
+    try:
+        errors = _lease_window_errors(lease, now)
+    except OverflowError:
+        return False
+    return bool(errors) and all(error.startswith(_LEASE_EXPIRED_AT) for error in errors)
 
 
 def _task_index(
@@ -1196,9 +1214,11 @@ def _checkpoint_before_write(
         reasons.append(_MANIFEST_UNAVAILABLE)
     elif lease.get("release_id") != manifest.get("release_id"):
         reasons.append(_RELEASE_ID_MISMATCH)
-    lease_exp = _parse_aware_timestamp(lease.get("expires_at"))
-    if lease_exp is None or lease_exp <= current_time():
-        reasons.append(_REQUEST_LAPSED)
+    window_errors = _lease_window_errors(lease, current_time())
+    if window_errors:
+        # Without a signature the configured key verifies, the dates prove nothing.
+        unverified = signature_errors(lease, public_key=public_key) if public_key is not None else []
+        reasons.extend(unverified or window_errors)
     if reasons:
         if refusal_errors is not None:
             refusal_errors.extend(_sanitize_errors(reasons))
@@ -1652,7 +1672,8 @@ def _revalidate_reserved_admission(
     """Single fixed-order revalidation shared by pre-write and pre-dispatch paths.
 
     Order per call (one pass):
-      1. registry, manifest, ref
+      1. ref, then registry and manifest: the ref query is slow, and eligibility
+         withdrawn while it runs must be seen
       2. archive nonce & archive dependencies
       3. enumerate & direct-read native durable store
       4. final board read, eligibility evaluation, then the clock, authorization
@@ -1676,11 +1697,11 @@ def _revalidate_reserved_admission(
     status_hint, _, request_before = before
     candidate_sha = str(request_before.get("candidate_sha") or "")
 
-    # 1. Release inputs and remote ref.
-    registry, manifest, input_errors = _read_release_inputs(root, candidate_sha)
+    # 1. Remote ref, then release inputs.
     ref_sha, ref_errors = check_dispatch_ref_errors(
         settings, candidate_sha, root, ref_resolver=ref_resolver,
     )
+    registry, manifest, input_errors = _read_release_inputs(root, candidate_sha)
 
     # 2. Archive nonce and archive dependencies.
     archive_spent, archive_unknown = _nonce_reuse_errors(
@@ -1820,11 +1841,7 @@ def _revalidate_reserved_admission(
         archived_states=archived_dep_states,
     )
     now = current_time()
-    # Only a verified signature makes the stored dates a fact about this lease.
-    if public_key is not None and any(
-        _has_lapsed(row["lease"], now) and not _signature_is_unverified(row["lease"], public_key)
-        for row in reconciliation.owned
-    ):
+    if any(_has_lapsed(row["lease"], public_key, now) for row in reconciliation.owned):
         reconciliation.owned_errors.append("an original of this approval has expired")
     errors = [
         *request_errors(status, task, request, now=now, confirmed=confirmed),
@@ -1835,7 +1852,7 @@ def _revalidate_reserved_admission(
     ]
     if not initial_admission:
         errors.extend([*reconciliation.owned_errors, *reconciliation.unowned_errors, *conflicts])
-    if durable_record is not None and _has_lapsed(durable_record["lease"], now):
+    if durable_record is not None and _has_lapsed(durable_record["lease"], public_key, now):
         errors.append(_LEASE_LAPSED)
 
     cleanup_records = reconciliation.cleanup_candidates(
@@ -2502,7 +2519,7 @@ def _terminal_transition_is_consistent(
         # may precede issuance or claim a future transition.
     except (OverflowError, TypeError):
         return False
-    return all(error.startswith("lease expired at ") for error in window_errors)
+    return all(error.startswith(_LEASE_EXPIRED_AT) for error in window_errors)
 
 
 def _signature_is_unverified(stored_lease: dict[str, Any], public_key: Any) -> bool:
@@ -2574,12 +2591,12 @@ def _unowned_lease_conflict(
         return _HISTORICAL_RECORD_CORRUPTED, False
     try:
         # Reuse canonical validity-window rules so skew and max-TTL bounds match verify_lease.
-        window_errors = _validity_window_errors(stored_lease, now.astimezone(UTC))
+        window_errors = _lease_window_errors(stored_lease, now.astimezone(UTC))
     except OverflowError:
         return _HISTORICAL_TIMESTAMPS_UNCERTAIN, False
     if not window_errors:
         return current_conflict or _OTHER_APPROVAL_ACTIVE, True
-    if len(window_errors) == 1 and window_errors[0].startswith("lease expired at "):
+    if len(window_errors) == 1 and window_errors[0].startswith(_LEASE_EXPIRED_AT):
         return current_conflict, False
     if any(
         "must be an rfc3339 timestamp with a timezone" in err.lower()
@@ -2879,8 +2896,8 @@ def process_release_lease_issuance(
         except Exception:
             state_store = None  # The admission reports it with every other refusal.
         # Initial, pre-sign, recovery and final admission use ONE read ordering
-        # and precondition decision. Slow ref/store reads precede the latest
-        # release inputs and board/archive dependency checks at every boundary.
+        # and precondition decision. The slow ref query precedes the release
+        # inputs, and every read precedes the final board and dependency checks.
         admission = _revalidate_reserved_admission(
             config, task_id=task_id, fingerprint=fingerprint, settings=settings,
             root=root, archive_dir=archive_dir, ref_resolver=ref_resolver,
