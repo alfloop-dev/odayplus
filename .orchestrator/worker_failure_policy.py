@@ -1217,10 +1217,14 @@ def provider_auth_identity_hash(config: dict[str, Any], provider: str | None) ->
     """
     provider_id = normalize_agent_id(provider or "")
     group_id = provider_dispatch_group_id(config, provider_id) or provider_id
-    if group_id != "codex" and provider_id != "codex":
+    provider_cfg = provider_config(config, provider_id)
+    independent = group_id != "codex" and provider_id != "codex"
+    if independent and provider_cfg.get("delivery_mode") != "codex":
         return None
-    provider_cfg = provider_config(config, provider_id) or provider_config(config, "codex")
     codex_profile = provider_section(config, provider_id=provider_id, section="codex", default="codex")
+    # A separately paused provider can only attest the profile its adapter explicitly launches.
+    if independent and not str(codex_profile.get("codex_home") or "").strip():
+        return None
     configured_home = str(codex_profile.get("codex_home") or provider_cfg.get("codex_home") or "").strip()
     if configured_home:
         codex_home = Path(configured_home).expanduser()
