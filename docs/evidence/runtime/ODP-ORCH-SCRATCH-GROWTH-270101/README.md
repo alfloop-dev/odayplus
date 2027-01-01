@@ -1,6 +1,96 @@
 # ODP-ORCH-SCRATCH-GROWTH-270101：worker 暫存清理與自動清理修正
 
 量測時間為 2027-01-01（UTC）。容量以 GiB 計；Docker 自報的數字為 GB。
+
+## v11／裁定 v33：安全工程增量，不是現場回收或全卡結案
+
+Pi 沿原分支、PR #2322 與 `471647ba8e2ee270d766fda2b8ec2b40122f1b57` 接續；live canonical lease 指向本次 `pi-20270101T200353Z-56a84499`，前任 completed，接手時 HEAD 與遠端一致且工作樹乾淨。正常 fetch／同步後 `origin/dev=359b6d61e0` 已在候選內，沒有 reset、另開候選或重做 v30 第 2–6 組。以下 v11 為本輪新增結論，後文 v1–v10、CSV、歷史誤刪與未知界線均保留。
+
+**裁定選 C；A／B 未授權。** 不提供獨立 UID、特權 helper，不改主機保護、不接受剩餘競態；未執行現場清理、Docker／服務操作、部署或其他工作樹變更。只改既有 `scratch_cleanup.py`、配對測試及本檔，未改 `watch_events.py`（其 v30 修正已通過本輪驗證），未碰 #2259 派工／工作樹檔案、共用清冊及 watchdog。
+
+**更正 v10 第 3 點的證據標示：** 舊 `test_v27_1` 的異 UID 正例以 mock `os.stat` 更改 UID，並不是真正不同 UID 的執行環境。現已拆成明名 `test_simulated_distinct_uid_positive_is_not_host_recovery`；其結果只能證明條件式程式路徑，**不得算現場安全隔離、現場回收或驗收 2 完成**。目前仍沒有現場具隔離條件的正例。
+
+### 停清原因與正式入口
+
+- 沿 `supervisor.run_once → maintain_worker_scratch → _start_sweep → --request/--apply → Sweep.run`，在 `consider`／`_release_checkout` 呼叫既有 `_mutation_isolation_refusal` 早停，避免對已知不可能變更的候選反覆逐檔證明與停放。保留既有 owner、Git／worktree 分類、必要盤點、pending 復原及稽核；未移除或放寬 `_delete` 與各次最後變更的身分、占用與隔離核對。
+- `report.isolation_capability` 同時涵蓋 `occupancy_unknown` 與 `unisolated_same_uid`，列停止原因、已量保留 bytes、未知項數及不含程序內容的來源錯誤種類；不再只為第二類輸出診斷。
+- `_collect_report` 經原活動事件出口記錄「mutation stopped」與上述保留量，即使回收／錯誤皆為零也不靜默略過。沿用 85% 掛載預警、壓力排序與 watchdog 95%／負載保護，沒有第二套清理、註冊或派工機制。
+
+### 固定到期的父子啟動重現與量測（全部隔離資料）
+
+替換原 `test_v27_1` 可接受 `recent` 的斷言。新測試用真實 `Popen`、仍存活的實際父 PID、正式繼承的 sweep lock、`--apply` 及報表讀取入口；只注入受控 proc 視圖與固定 +999h 時鐘，不讀取主機程序環境。`_prove`／`_delete` 置斷言，確保不是進入已知失敗流程才返回。兩類都要求精確原因，**recent 不能過關**。
+
+| 受控條件 | 停清原因 | 保留項／已量配置 bytes／未知項 | 回收 bytes | 原件／pending |
+|---|---|---:|---:|---|
+| 活父程序的 fd 來源不可讀（注入 PermissionError） | `occupancy_unknown`；`fd_unreadable: PermissionError` | 1／16,384／0 | 0 | 原件完整；未建立 pending／quarantine |
+| 活父程序同 UID、來源可讀 | `missing_same_uid_isolation`／`unisolated_same_uid` | 1／16,384／0 | 0 | 原件完整；未建立 pending／quarantine |
+| **模擬**異 UID、單執行緒、受控 proc | 條件式正例，無錯誤 | 非現場保留量 | 12,288（1 份測試副本） | 僅隔離夾具移除，不代表主機隔離可用 |
+| 現場真正具隔離條件 | **未取得證據** | 未知 | **未知，不能用上列代替** | 等外部能力與授權處置 |
+
+修前同一新增測試在 `471647ba` 程式上 exit 1：未知占用缺 `isolation_capability`；同 UID 會進入被斷言攔下的逐檔證明。修後兩種正式子啟動與模擬正例均 exit 0。首次整檔驗證也揭露 Git 分類被早停遮蔽及舊 V7 事先啟動執行緒使屏障無法抵達；已將早停放在既有 Git 分類之後，並將兩個 V7 競態執行緒延至原變更／復原屏障才啟動，不移除其外來內容／pending／零回收斷言。隨後 focused 22 項與兩整檔全部通過。
+
+### 優先複核重審減量：既有 watcher 與直接派工入口
+
+本輪先跑既有 `test_watch_events.py -k 'reuse_worktree or direct_dispatch or missing_source_binding'`（3 項，exit 0），再跑整檔 25 項（exit 0）。使用原有真實 adapter／runner、隔離小型 Git repo 及假 CLI；不是實際模型審查，也未建立整庫副本。
+
+| 既有正式測試入口 | 輪次／來源 | 工作樹及實際差異 | 原 runner 收據 | 新增完整副本／副本 bytes |
+|---|---|---|---|---:|
+| `test_two_round_same_sha_and_different_sha_review_dispatch_reuse_worktree` | 常態 watcher R1 SHA1、R2 同 SHA1、R3 換基底＋SHA2（已合併刪枝）、R4 排隊換 SHA3 | 同一工作樹；各輪核對 HEAD、app.py、source_base...head 的實際 diff；舊排隊 SHA 被略過，無空差異或混入後續 dev | 4 輪 completed／exit 0；4 份獨立 scratch | 各輪 0／0 |
+| `test_direct_dispatch_merged_deleted_branch_switch_matches_worktree_and_diff` | 直接派工 R1 SHA1、R2 同 SHA1、R3 排隊缺 review_head→啟動前換已合併刪枝 SHA2 | 同一工作樹；兩個不同來源基底；實際 diff 分別 +v1、+v1、+v2；缺綁定不輸出舊固定 SHA 指令 | 3 輪 completed／exit 0；3 份獨立 scratch | 各輪 0／0 |
+| `test_missing_source_binding_never_emits_board_sha_diff_command` | 事件缺 submitted SHA | 不採當下看板補固定範圍；要求核對 HEAD 與 canonical source | 提示負例，非 runner／回收實測 | 不適用 |
+
+0 bytes 指新增**完整副本／封存**，不是 scratch 零成長：每輪仍有必要 review-note 與 adapter-receipt。測試也檢查根層 archive、隔離 TMPDIR 無副本、worktree 數維持 1。未發現需改 #2259 工作樹入口的缺口，未另建機制。
+
+### 歷次退修與 v30 第 2–6 組重新驗證
+
+| 驗收／退修群組 | 本輪核對方式與結果 | 仍欠的現場證據 |
+|---|---|---|
+| 1、2、7 占用／Git 保存／最後變更 | 正式到期父子負例、歷次六類負例、V10 `test_v30_1_real_barrier_cwd_swap_and_samelen_lease_break` 均通過；保留最後核身 | 真實隔離與實際安全回收未取得 |
+| 3；v30 第 2 組 | `test_v30_2_nested_untracked_swapped_rmdir_fail_and_unreachable_preserve_pending`、V7 恢復衝突、SIGKILL／SIGTERM 與歷次 pending 案例全通過；換入／未保存原件與未結對照保留 | 未追加現場恢復或刪除操作 |
+| 1、4；v30 第 3 組 | 同一 sweep 3 輪 20,020 檔游標、分塊改寫、stat 失敗、Git HEAD/index/refs/stash、重驗逾時及舊快照失效回歸通過 | 現場新版全量清單仍須合併／啟用後量測 |
+| 3、9；v30 第 4 組 | 正式隔離 --apply 稽核失敗非零、看板損毀、發布中斷、舊成功配對讀回、巢狀掛載／硬連結／未知隔離殘留全通過；前輪原件不改 | 現場歷史未知量不回填 |
+| 5；v30 第 5 組 | 上表 watcher／直接派工同版、換版、刪枝及缺綁定全通過，無第二套副本回收 | 尚無實際模型重審的主機增量序列 |
+| 6；v30 第 6 組 | `test_v30_6_cross_round_pressure_priority_and_anti_starvation`、tmp/run/ROOT 獨立掛載、85% 兩側、次要掛載失敗保留成功讀值均通過；watchdog 47 項不變 | 主機仍 99%，不能以隔離測試稱容量風險已解除 |
+| 8、9 Docker／用量／獨審 | 保留原 CSV、v4/v5 配對原件與歷史異常界線；本輪同候選測試與靜態檢查如下 | 63 個來源不明磁碟區繼續保留；新 SHA CI 與 Codex 獨審待正式提交後核對，不宣稱全卡完成 |
+
+### 實際、歷史與未知數據分列
+
+- **本輪實際唯讀主機用量**：20:08 左右 `/dev/root` available 2,901,311,488 bytes、used 255,988,285,440；20:33:51Z available 3,181,105,152、used 255,708,491,776，兩者總量均 258,906,374,144、`df` 顯示 99%。增加的可用 279,793,664 bytes 是整機同時活動，**不可歸因本候選**；本 worker 現場回收 0。
+- **live 舊程式最近報表**（僅讀既有 `scratch-cleanup/last-report.json`，19:51:52Z，非新候選）：removed 11、bytes 151,126,016；recent 794、unsaved_git 389、excluded 480、mentioned 18、in_use 134、active_run 4。它沒有 kept_list 分項 bytes／isolation_capability，所以這輪各類現場 bytes 與隔離拒絕量均**未知**，不能以筆數或上表 16,384 bytes 測試量推算。
+- **歷史分項實測**：excluded 23.7、recent 10.3、unsaved_git 7.2、mentioned 2.7 GiB，沿用後文 v4/v5 的時間與收據，不當作本輪。每日取樣表原樣保留；尚無本候選部署後每日成長，標未知。
+- **本輪隔離實測**：兩份保留報表各 1 項／16,384 bytes；模擬正例回收 12,288 bytes；重審測試 7 輪完整副本增量均 0。與主機數據嚴格分開。
+
+### 同候選驗證與可續作收據
+
+程式測試於本次最終兩程式檔內容執行，之後只新增本檔證據；完成由原命令退出碼與 JUnit 判定，不靠 passed 字串等待。新 SHA 的遠端 CI 在 `task_finalize.sh` 推送後查詢，review-gate／Codex approval 不冒充已完成。
+
+| 命令／驗證 | 方法數（JUnit 含子案例計數） | 退出碼／失敗／略過 | 耗時 |
+|---|---:|---|---:|
+| `uv run pytest .orchestrator/test_scratch_cleanup.py -q` | 155（405） | 0／0／0 | 239.835s |
+| `uv run pytest .orchestrator/test_watch_events.py -q` | 25（122） | 0／0／0 | 768.437s |
+| `uv run pytest .orchestrator/test_supervisor.py -k 'worker_prompt or maintain_worker_scratch or scratch' -q` | 7（20） | 0／0／0 | 9.231s |
+| `uv run pytest .orchestrator/test_supervisor_watchdog.py .orchestrator/test_supervisor_scope_injection.py .orchestrator/test_worktree_cleanliness.py -q` | 114（561） | 0／0／0 | 125.748s |
+| `uv run ruff check`（原四程式／測試檔） | 4 檔 | 0 | <5s |
+| `python3 delivery_toolchain/governance/check_code_boundaries.py` | 1,789 檔 | 0 | <120s |
+| `git diff --check` | 本輪差異 | 0 | <1s |
+
+完整測試合計 301 個方法；scratch 有 187 個既有 fork deprecation warnings，watchdog 有 1 個，未冒充消失。未跑產品／live／部署測試；未重跑未改動的整份 worktree authority 與完整 supervisor，正式 workspace 呼叫鏈由上述 7 輪 adapter 測試覆蓋，必要遠端 CI 仍以新 SHA 為準。舊 `471647ba` Actions 已全綠／條件略過，唯一失敗狀態是 `task-review-gate`（卡仍 in_progress），不是測試失敗。
+
+收據根（非產品路徑、未納入 git）：
+`/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/pi-20270101T200353Z-56a84499/`
+
+| 保留收據 | SHA256 |
+|---|---|
+| `v33-before.log`（同測試修前 exit 1） | `daaa3cd7a8a86f3f3756c2983ee4665dec0b03387a79329c876938608e485b1e` |
+| `v33-controlled-reports.json`（兩輪停清＋模擬正例，另次證據擷取 exit 0） | `a075bca9fd6ade154320805ed94524301a8a5d05c967c2b23e8d7923f31a6772` |
+| `scratch-final.xml` | `90ff1ede4610e222fa47ff7fbe3cb866dff904b4820a07725ea8ec921cf4dace` |
+| `watch-final.xml` | `5575f1caded96b9083934a5f7f06f8f6ff8f8bfd4b83667ceb77d4e948c277c0` |
+| `supervisor-final.xml` | `9ba93baf93a14d477d87c45062361dba9bda1d719f289a4de724112b2ef48b8b` |
+| `guards-final.xml` | `8364a8cc0f43e50c73323339d148ab8fef4d14c0e3f40a2774fa7e58e038aa0a` |
+
+同根保留 `*-final.log`、原 shell `.exit`、首次整檔失敗 `scratch-full.log/xml`、focused 修復收據與 `collect-v33.py`。既有歷史收據不刪；模擬報表不得回填到現場配對。可完成工程增量送 Codex 從正式入口一次列完驗收內缺口，**不得因本輪測試通過刪除現場回收／Docker／歸屬未知的原驗收，亦不得將本卡標 done**。
+
+---
 v10（裁定 v30，接續 `b1d2f7c5ac6981961186a3e4bbf9b8af000fa6df` 與 PR `#2322`）由 `Antigravity5` 執行（保留協作作者紀錄與 `Codex` 獨審），**嚴格維持 v14、v19、v24、v27、v30 現場限制**：僅在隔離暫存目錄與測試倉庫驗證，未執行現場清理、Docker 或服務操作、讀取真實程序環境、改動其他工作樹或放寬 `supervisor_watchdog.py`；亦未碰觸 `#2264` 持有的 `docs/audits/code-boundary-inventory.csv` 或 `#2259` 持有的派工與工作樹檔案。**目前的規則與驗收界線以「v10」各節為準**，v1–v9 歷史紀錄與既有 CSV 原件完整保留。
 
 ## v10 修前重現與修後對照（`b1d2f7c5` → v10，隔離資料同腳本對比）

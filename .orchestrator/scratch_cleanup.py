@@ -4142,16 +4142,16 @@ class Sweep:
         if entry.name in self.mentioned:
             stays("mentioned")
             return True
-        # No mutation can succeed under this proc view. Keep inventory/recovery
-        # running, but do not repeatedly hash/prove/park candidates on this host.
-        # The final checks in _delete and at each mutation remain authoritative.
-        isolation = self._mutation_isolation_refusal()
-        if isolation is not None:
-            stays(isolation)
-            return False
         tree = self._tree(path)
         if not self._is_from_its_run(entry, tree):
             stays("owner_unknown")
+            return False
+        # Keep existing Git/worktree classifications, inventory and recovery, but
+        # do not repeatedly prove/park a candidate when mutation cannot succeed.
+        # Final checks in _delete and at every mutation remain authoritative.
+        isolation = self._mutation_isolation_refusal()
+        if not tree.kept and isolation is not None:
+            stays(isolation)
             return False
         proven = self._prove(tree)
         if tree.kept:
@@ -4169,10 +4169,9 @@ class Sweep:
         if entry.path.is_symlink() or not entry.path.is_dir():
             return
         self.busy()  # Lists the registered worktrees.
-        isolation = self._mutation_isolation_refusal()
-        if isolation is not None:
-            entry.reasons.setdefault(entry.path, isolation)
-            self.keep(isolation)
+        if self._occupancy_error is not None:
+            entry.reasons.setdefault(entry.path, "occupancy_unknown")
+            self.keep("occupancy_unknown")
             return
         visited = self.progress["visited"]
         found = list(self._checkouts(entry.path))
@@ -4216,6 +4215,10 @@ class Sweep:
         if newest > cutoff:
             self.keep("checkout_recent")
             return "checkout_recent", {}
+        isolation = self._mutation_isolation_refusal()
+        if isolation is not None:
+            self.keep(isolation)
+            return isolation, {}
         tree = self._tree(root, own_git=False)
         if tree.kept:
             self.keep("checkout_unsaved")

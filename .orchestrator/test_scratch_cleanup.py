@@ -3148,6 +3148,8 @@ class V7RegressionTests(CheckoutCase):
                         with contextlib.suppress(threading.BrokenBarrierError):
                             done_barrier.wait()
 
+                worker = threading.Thread(target=intruder, daemon=True)
+
                 def hook_ref(
                     sw_self,
                     *args,
@@ -3155,17 +3157,17 @@ class V7RegressionTests(CheckoutCase):
                     enter_barrier=enter_barrier,
                     done_barrier=done_barrier,
                     real_ref=real_ref,
+                    worker=worker,
                     **kwargs,
                 ):
                     if not triggered[0] and sw_self._release is not None and sw_self._release.parked_now is not None:
                         triggered[0] = True
+                        worker.start()  # Introduce concurrency only at the recovery boundary.
                         enter_barrier.wait()
                         done_barrier.wait()
                         return "in_use"
                     return real_ref(sw_self, *args, **kwargs)
 
-                worker = threading.Thread(target=intruder, daemon=True)
-                worker.start()
                 self.offset = 999 * 3600.0
                 sw = self.make(hours=999)
                 sw.report_dir = self.report_dir
@@ -3173,7 +3175,8 @@ class V7RegressionTests(CheckoutCase):
                     with mock.patch.object(scratch.Sweep, "_refusal", hook_ref):
                         report = sw.run()
                 finally:
-                    worker.join(timeout=5.0)
+                    if worker.ident is not None:
+                        worker.join(timeout=5.0)
                 self.assertEqual(thread_errors, [])
                 self.assertTrue(triggered[0])
                 self.assertEqual(len(report["errors"]), 1, report["errors"])
@@ -3229,17 +3232,18 @@ class V7RegressionTests(CheckoutCase):
         def swap_before_quarantine(src_fd, src, dst_fd, dst):
             if not swapped[0] and src == root.name:
                 swapped[0] = True
+                t_q.start()  # No concurrent writer exists until this boundary.
                 enter_q.wait()
                 done_q.wait()
             return real_r2(src_fd, src, dst_fd, dst)
 
         t_q = threading.Thread(target=q_swapper, daemon=True)
-        t_q.start()
         try:
             with mock.patch.object(scratch, "_renameat2_noreplace", swap_before_quarantine):
                 report = self.release(hours=999)
         finally:
-            t_q.join(timeout=5.0)
+            if t_q.ident is not None:
+                t_q.join(timeout=5.0)
         self.assertEqual(q_errors, [])
         self.assertTrue(swapped[0])
         self.assertEqual((root / "foreign.txt").read_text(encoding="utf-8"), "KEEP ME\n")
@@ -4233,7 +4237,7 @@ class V9RegressionTests(CheckoutCase):
                 expected = "occupancy_unknown" if unknown else "unisolated_same_uid"
                 started = []
 
-                def launch(args, **kwargs):
+                def launch(args, unknown=unknown, started=started, **kwargs):
                     code = (
                         f"import sys; sys.path.insert(0, {str(THIS_DIR)!r}); "
                         "import scratch_cleanup as sc; from pathlib import Path; "
