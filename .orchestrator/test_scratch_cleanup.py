@@ -128,7 +128,9 @@ class ScratchCase(unittest.TestCase):
 
     def truth(self, state=None, documents=(), tasks=None) -> None:
         """Write the runtime state and the board a sweep reads."""
-        (self.repo / ".orchestrator/state.json").write_text(json.dumps(state or {}), encoding="utf-8")
+        (self.repo / ".orchestrator/state.json").write_text(
+            json.dumps({"workers": {}} if state is None else state), encoding="utf-8",
+        )
         board = [{"id": task, "status": status} for task, status in (tasks or {"T-1": "done"}).items()]
         (self.repo / "ai-status.json").write_text(
             json.dumps({"tasks": board, "notes": [json.loads(text) for text in documents]}), encoding="utf-8",
@@ -1170,10 +1172,11 @@ sc.Sweep._delete_file = delete
             ["git", "-C", str(self.repo), "worktree", "list"], check=True, capture_output=True, text=True,
         ).stdout)
         self.assertEqual(len([row for row in self.rows() if row["id"] == "legacy-wt-001"]), 1)
-        # (b) Legacy worktree pending with parked .git restores .git and preserves pending & registration.
+        # (b) Legacy worktree pending lacking verified identity must NOT move parked .git.
         wt2 = self.worktree("wt-parked")
+        parked_git = wt2 / scratch._parked_name("legacy-wt-002", 1)
         dot_git_content = (wt2 / ".git").read_bytes()
-        (wt2 / ".git").rename(wt2 / scratch._parked_name("legacy-wt-002", 1))
+        (wt2 / ".git").rename(parked_git)
         pending.write_text(json.dumps({
             "id": "legacy-wt-002", "name": "run/claude-1/wt-parked", "checkout": "worktree",
             "root": str(wt2), "kept_files": 0,
@@ -1181,14 +1184,17 @@ sc.Sweep._delete_file = delete
             "files": [["README.md", 4096]],
         }), encoding="utf-8")
         self.assertEqual(self.cycle(), 0)
-        self.assertEqual((wt2 / ".git").read_bytes(), dot_git_content)
+        self.assertFalse((wt2 / ".git").exists())
+        self.assertEqual(parked_git.read_bytes(), dot_git_content)
         self.assertTrue(pending.exists())
         # (c) Files pending whose root inode changed before restart preserves pending.
         copy = self.unpacked("inode-changed")
         st = copy.lstat()
+        pst = copy.parent.lstat()
         pending.write_text(json.dumps({
             "id": "files-inode-003", "name": "run/claude-1/inode-changed", "checkout": "files",
             "root": str(copy), "root_identity": [st.st_dev, st.st_ino + 999999],
+            "root_parent_identity": [pst.st_dev, pst.st_ino],
             "kept_files": 0, "evidence": {"run": "claude-1", "task": "T-1", "task_status": "done"},
             "files": [["README.md", 4096]], "dirs": [],
         }), encoding="utf-8")
@@ -1745,10 +1751,11 @@ class KeptListTests(CheckoutCase):
         excluded = self.entry("claude-1001", self.root)
         self.truth()
         self.assertEqual(self.cycle(), 0)
-        _report, rows, _text = self.listed()
+        report_cycle, rows, _text = self.listed()
         self.assertEqual({row["path"]: (row["because"], row["files"]) for row in rows}, {
-            "run/claude-1": ("active_run", None), f"tmp/{excluded.name}": ("excluded", None),
+            "run/claude-1": ("active_run", 1), f"tmp/{excluded.name}": ("excluded", 1),
         })
+        self.assertEqual(report_cycle["kept_list"]["unmeasured"], 0)
         report = self.sweep(apply=False)
         self.assertEqual((report["kept_list"]["files"], report["kept_list"]["unmeasured"]), (2, 0))
         # What it would have deleted does not stay.
@@ -1937,8 +1944,8 @@ class SupervisorTests(ScratchCase):
         self.assertIn("disk full", state["worker_scratch_cleanup"]["last_error"])
 
     def test_build_cache_is_pruned_only_under_pressure(self) -> None:
-        (self.repo / ".orchestrator/state.json").write_text("{}", encoding="utf-8")
-        (self.repo / "ai-status.json").write_text("{}", encoding="utf-8")
+        (self.repo / ".orchestrator/state.json").write_text('{"workers": {}}', encoding="utf-8")
+        (self.repo / "ai-status.json").write_text('{"tasks": []}', encoding="utf-8")
         report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
         request = {
             "settings": scratch.worker_scratch_cleanup_settings(self.config), "repo_root": str(self.repo),
@@ -2471,11 +2478,11 @@ class V5RegressionTests(CheckoutCase):
             "sc.LISTING_SECONDS = 0.05\n"
             "sc.LISTING_ITEM_SECONDS = 0.05\n"
             "real_measure = sc.Sweep._measure\n"
-            "def slow_measure(self, entry, end):\n"
+            "def slow_measure(self, entry, end, cursor=None):\n"
             "    if entry.name == 'tmp/u-1-huge':\n"
             "        time.sleep(0.08)\n"
-            "        return None, True\n"
-            "    return real_measure(self, entry, end)\n"
+            "        return None, True, cursor\n"
+            "    return real_measure(self, entry, end, cursor)\n"
             "sc.Sweep._measure = slow_measure\n"
         )
         # Round 1: u-1-huge consumes the listing budget; u-2/u-3/u-4 are unvisited and must NOT get timestamps.
@@ -2547,7 +2554,7 @@ class V5RegressionTests(CheckoutCase):
             "real_ref = sc.Sweep._refusal\n"
             "def hooked_ref(self, *args, **kwargs):\n"
             "    if self._release is not None and self._release.parked_now is not None:\n"
-            "        parked_name, target = self._release.parked_now\n"
+            "        parked_name = self._release.parked_now.parked\n"
             "        if parked_name.startswith('.scratch-cleanup-') and '-d' in parked_name:\n"
             "            os.kill(os.getpid(), signal.SIGKILL)\n"
             "    return real_ref(self, *args, **kwargs)\n"
@@ -2566,45 +2573,433 @@ class V5RegressionTests(CheckoutCase):
         self.assertEqual(sum(row["files"] for row in rows), len(before))
         self.assertEqual(len({row["id"] for row in rows}), len(rows))
 
-    def test_two_round_same_sha_readonly_review_creates_zero_new_copies(self) -> None:
-        """Isolated 2-round same-SHA review via read-only Git queries creates 0 new copies."""
-        review_wt = self.repo.parent / "review-worktree"
-        sha = subprocess.run(
+class V6RegressionTests(CheckoutCase):
+    """Regressions closing the v16 and v17 rejection findings."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.truth()
+
+    def test_post_park_file_symlink_and_dir_swap_never_deletes_foreign_item(self) -> None:
+        for mode in ("file", "symlink", "dir"):
+            with self.subTest(mode=mode):
+                root = self.unpacked(f"swap-{mode}")
+                if mode == "symlink":
+                    target = root / "src" / "app.py"
+                    target.unlink()
+                    target.symlink_to("../README.md")
+                    # Publish the symlink target so the symlink itself is proven.
+                    repo_sym = self.repo / "src" / "app.py"
+                    repo_sym.unlink()
+                    repo_sym.symlink_to("../README.md")
+                    self.publish()
+                foreign = self.repo.parent / f"foreign-{mode}"
+                if mode == "dir":
+                    foreign.mkdir()
+                elif mode == "symlink":
+                    foreign.symlink_to("/nonexistent-foreign-target")
+                else:
+                    foreign.write_text("FOREIGN UNPROVEN\n", encoding="utf-8")
+                foreign_ino = foreign.lstat().st_ino
+                inject = (
+                    f"foreign = Path({str(foreign)!r})\n"
+                    f"saved = Path({str(self.repo.parent / f'real-parked-{mode}')!r})\n"
+                    "swapped = [False]\n"
+                    "real_ref = sc.Sweep._refusal\n"
+                    "def hooked_ref(self, *args, **kwargs):\n"
+                    "    if not swapped[0] and self._release is not None and self._release.parked_now is not None:\n"
+                    "        pi = self._release.parked_now\n"
+                    f"        is_target = pi.is_dir if {mode == 'dir'!r} else (not pi.is_dir)\n"
+                    "        if is_target:\n"
+                    "            p = pi.target.parent / pi.parked\n"
+                    f"            if ({mode == 'symlink'!r} and p.is_symlink()) or ({mode == 'file'!r} and p.is_file() and not p.is_symlink()) or ({mode == 'dir'!r} and p.is_dir()):\n"
+                    "                swapped[0] = True\n"
+                    "                p.rename(saved)\n"
+                    "                foreign.rename(p)\n"
+                    "    return real_ref(self, *args, **kwargs)\n"
+                    "sc.Sweep._refusal = hooked_ref\n"
+                )
+                self.assertEqual(self.cycle(inject, hours=999), 0)
+                all_inodes = {p.lstat().st_ino for p in self.repo.parent.rglob("*")}
+                self.assertIn(foreign_ino, all_inodes)
+                if mode == "symlink":
+                    repo_sym = self.repo / "src" / "app.py"
+                    repo_sym.unlink()
+                    repo_sym.write_text(self.FILES["src/app.py"], encoding="utf-8")
+                    self.publish()
+
+    def test_post_park_parent_swap_stops_without_touching_foreign_dir(self) -> None:
+        root = self.unpacked("parent-swap")
+        decoy = self.repo.parent / "decoy-parent"
+        decoy.mkdir()
+        (decoy / "decoy.txt").write_text("keep decoy\n", encoding="utf-8")
+        moved_real = self.repo.parent / "moved-real-parent"
+        inject = (
+            f"root = Path({str(root)!r})\n"
+            f"decoy = Path({str(decoy)!r})\n"
+            f"moved_real = Path({str(moved_real)!r})\n"
+            "swapped = [False]\n"
+            "real_ref = sc.Sweep._refusal\n"
+            "def hooked_ref(self, *args, **kwargs):\n"
+            "    if not swapped[0] and self._release is not None and self._release.parked_now is not None:\n"
+            "        swapped[0] = True\n"
+            "        root.rename(moved_real)\n"
+            "        decoy.rename(root)\n"
+            "    return real_ref(self, *args, **kwargs)\n"
+            "sc.Sweep._refusal = hooked_ref\n"
+        )
+        self.assertEqual(self.cycle(inject, hours=999), 0)
+        self.assertTrue(moved_real.exists())
+        self.assertEqual(len(files_in(moved_real)), len(self.FILES))
+        self.assertEqual(list(moved_real.rglob(".scratch-cleanup-*")), [])
+        self.assertEqual((root / "decoy.txt").read_text(encoding="utf-8"), "keep decoy\n")
+
+    def test_occupancy_general_alias_retargeted_and_slashless_relative(self) -> None:
+        e1 = self.fill(self.tmp("alias-t1"))
+        e2 = self.fill(self.tmp("alias-t2"))
+        rel_entry = self.fill(self.tmp("rel-entry"))
+        alias = self.home / "plain-alias"
+        alias.symlink_to(e1)
+        p1 = self.proc / "201"
+        (p1 / "fd").mkdir(parents=True)
+        (p1 / "cwd").symlink_to(self.home)
+        (p1 / "exe").symlink_to(sys.executable)
+        (p1 / "cmdline").write_bytes(b"tool\0" + os.fsencode(str(alias)) + b"\0")
+        p2 = self.proc / "202"
+        (p2 / "fd").mkdir(parents=True)
+        (p2 / "cwd").symlink_to(self.root)
+        (p2 / "exe").symlink_to(sys.executable)
+        (p2 / "cmdline").write_bytes(b"tool\0" + os.fsencode(rel_entry.name) + b"\0")
+        p3 = self.proc / "203"
+        (p3 / "fd").mkdir(parents=True)
+        (p3 / "cwd").symlink_to(self.home)
+        (p3 / "exe").symlink_to(sys.executable)
+        env_entry = self.fill(self.tmp("env-rel"))
+        (p3 / "cwd").unlink()
+        (p3 / "cwd").symlink_to(self.root)
+        (p3 / "environ").write_bytes(b"TARGET=" + os.fsencode(env_entry.name) + b"\0SECRET=never-print-me\0")
+        sw = self.make(hours=999)
+        sw._entries()
+        first = sw.busy(refresh=True)
+        self.assertIn(f"tmp/{e1.name}", first)
+        self.assertIn(f"tmp/{rel_entry.name}", first)
+        self.assertIn(f"tmp/{env_entry.name}", first)
+        # Retarget alias across scans on the same Sweep instance.
+        alias.unlink()
+        alias.symlink_to(e2)
+        second = sw.busy(refresh=True)
+        self.assertIn(f"tmp/{e2.name}", second)
+        self.assertNotIn(f"tmp/{e1.name}", second)
+        self.assertEqual(self.cycle(hours=999), 0)
+        self.assertEqual(len(files_in(e2)), len(self.FILES))
+        self.assertEqual(len(files_in(rel_entry)), len(self.FILES))
+        self.assertEqual(len(files_in(env_entry)), len(self.FILES))
+        for artifact in self.report_dir.iterdir():
+            if artifact.is_file():
+                self.assertNotIn(b"never-print-me", artifact.read_bytes())
+
+    def test_occupancy_unreadable_sources_fail_closed_without_leaking_secrets(self) -> None:
+        for source in ("environ", "fd", "cmdline"):
+            with self.subTest(source=source):
+                copy = self.unpacked(f"unred-{source}")
+                pdir = self.proc / "301"
+                if pdir.exists():
+                    for item in pdir.rglob("*"):
+                        with contextlib.suppress(OSError):
+                            os.chmod(item, 0o700)
+                    subprocess.run(["rm", "-rf", str(pdir)], check=True)
+                (pdir / "fd").mkdir(parents=True)
+                (pdir / "cwd").symlink_to(self.home)
+                (pdir / "exe").symlink_to(sys.executable)
+                (pdir / "cmdline").write_bytes(b"tool\0secret-arg-do-not-leak\0")
+                (pdir / "environ").write_bytes(b"TOKEN=secret-env-do-not-leak\0")
+                target = pdir / source
+                os.chmod(target, 0o000)
+                try:
+                    self.assertEqual(self.cycle(hours=999), 0)
+                    self.assertEqual(len(files_in(copy)), len(self.FILES))
+                    report = json.loads((self.report_dir / "last-report.json").read_text(encoding="utf-8"))
+                    self.assertGreaterEqual(report["kept"].get("occupancy_unknown", 0), 1)
+                    raw_report = json.dumps(report)
+                    self.assertNotIn("secret-arg-do-not-leak", raw_report)
+                    self.assertNotIn("secret-env-do-not-leak", raw_report)
+                finally:
+                    os.chmod(target, 0o700 if source == "fd" else 0o600)
+                    subprocess.run(["rm", "-rf", str(pdir)], check=True)
+
+    def test_recovery_nested_empty_dir_kill_books_audit_and_incomplete_preserves_pending(self) -> None:
+        # (a) Nested empty dir removed before SIGKILL with root intact & 0 files missing.
+        copy = self.unpacked("nested-dir-kill")
+        empty_sub = copy / "empty_sub"
+        empty_sub.mkdir()
+        root_info = copy.lstat()
+        parent_info = copy.parent.lstat()
+        sub_info = empty_sub.lstat()
+        empty_sub.rmdir()
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        pending = self.report_dir / "release-pending.json"
+        pending.write_text(json.dumps({
+            "id": "nested-kill-v6", "name": "run/claude-1/nested-dir-kill", "checkout": "files",
+            "root": str(copy),
+            "root_identity": [root_info.st_dev, root_info.st_ino],
+            "root_parent_identity": [parent_info.st_dev, parent_info.st_ino],
+            "kept_files": 0,
+            "evidence": {"run": "claude-1", "task": "T-1", "task_status": "done"},
+            "files": [["README.md", 4096, (copy / "README.md").lstat().st_dev, (copy / "README.md").lstat().st_ino]],
+            "dirs": [["empty_sub", sub_info.st_dev, sub_info.st_ino], ["", root_info.st_dev, root_info.st_ino]],
+        }), encoding="utf-8")
+        self.assertEqual(self.cycle(hours=0), 0)
+        self.assertFalse(pending.exists())
+        rows = [r for r in self.rows() if r["id"] == "nested-kill-v6"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["dirs"], rows[0]["files"], rows[0]["recovered"], rows[0]["stopped"]), (1, 0, True, "killed"))
+
+        # (b) Incomplete recovery (destination recreated) leaves parked file untouched and preserves pending.
+        copy2 = self.unpacked("incomplete-rec")
+        r2_info = copy2.lstat()
+        p2_info = copy2.parent.lstat()
+        readme = copy2 / "README.md"
+        readme_info = readme.lstat()
+        parked = copy2 / scratch._parked_name("incomplete-v6", 0)
+        readme.rename(parked)
+        readme.write_text("RECREATED FILE\n", encoding="utf-8")
+        pending.write_text(json.dumps({
+            "id": "incomplete-v6", "name": "run/claude-1/incomplete-rec", "checkout": "files",
+            "root": str(copy2),
+            "root_identity": [r2_info.st_dev, r2_info.st_ino],
+            "root_parent_identity": [p2_info.st_dev, p2_info.st_ino],
+            "kept_files": 0,
+            "evidence": {"run": "claude-1", "task": "T-1", "task_status": "done"},
+            "files": [["README.md", 4096, readme_info.st_dev, readme_info.st_ino]],
+            "dirs": [["", r2_info.st_dev, r2_info.st_ino]],
+        }), encoding="utf-8")
+        self.assertEqual(self.cycle(hours=0), 0)
+        self.assertTrue(pending.exists())
+        self.assertTrue(parked.exists())
+        self.assertEqual(readme.read_text(encoding="utf-8"), "RECREATED FILE\n")
+
+    def test_git_replace_and_grafts_cannot_fake_published_objects(self) -> None:
+        c1 = subprocess.run(
             ["git", "-C", str(self.repo), "rev-parse", "HEAD"],
             check=True, capture_output=True, text=True, env=GIT_ENV,
         ).stdout.strip()
-        git(self.repo, "worktree", "add", "-q", "--detach", str(review_wt), sha)
-        created_copies: list[int] = []
-        created_bytes: list[int] = []
-        for round_id in ("codex-20261231T090000Z-11111111", "codex-20261231T091000Z-22222222"):
-            rdir = self.runs / round_id
-            rdir.mkdir(parents=True, exist_ok=True)
-            self.receipt(round_id, task="T-REVIEW", status="running", finished_at=None)
-            # Read-only Git inspection on the reused worktree without unpacking full-tree copies.
-            shown = subprocess.run(
-                ["git", "-C", str(review_wt), "show", f"{sha}:src/app.py"],
-                check=True, capture_output=True, text=True, env=GIT_ENV,
-            ).stdout
-            self.assertEqual(shown, self.FILES["src/app.py"])
-            (rdir / "review-note.txt").write_text(f"reviewed {sha}\n", encoding="utf-8")
-            copy_dirs = [p for p in rdir.iterdir() if p.is_dir()]
-            created_copies.append(len(copy_dirs))
-            created_bytes.append(sum(p.lstat().st_blocks * 512 for d in copy_dirs for p in d.rglob("*") if p.is_file()))
-        self.assertEqual(created_copies, [0, 0])
-        self.assertEqual(created_bytes, [0, 0])
-        # Both in-flight review rounds remain fully protected by sweep.
-        self.truth(
-            state={
-                "workers": {
-                    "codex-20261231T090000Z-11111111": {"status": "running", "task_id": "T-REVIEW"},
-                    "codex-20261231T091000Z-22222222": {"status": "running", "task_id": "T-REVIEW"},
-                }
-            },
-            tasks={"T-1": "done", "T-REVIEW": "review"},
-        )
+        (self.repo / "local_only.txt").write_text("UNPUSHED SECRET\n", encoding="utf-8")
+        git(self.repo, "add", "local_only.txt")
+        git(self.repo, "commit", "-q", "-m", "unpushed")
+        c2 = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True, env=GIT_ENV,
+        ).stdout.strip()
+        pub_blob = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", f"{c1}:README.md"],
+            check=True, capture_output=True, text=True, env=GIT_ENV,
+        ).stdout.strip()
+        unpub_blob = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", f"{c2}:local_only.txt"],
+            check=True, capture_output=True, text=True, env=GIT_ENV,
+        ).stdout.strip()
+        for label, setup, teardown in (
+            ("replace-commit", lambda: git(self.repo, "replace", c1, c2), lambda: git(self.repo, "replace", "-d", c1)),
+            ("replace-blob", lambda: git(self.repo, "replace", pub_blob, unpub_blob), lambda: git(self.repo, "replace", "-d", pub_blob)),
+            ("graft", lambda: (self.repo / ".git/info/grafts").write_text(f"{c1} {c2}\n"), lambda: (self.repo / ".git/info/grafts").unlink(missing_ok=True)),
+        ):
+            with self.subTest(label=label):
+                setup()
+                try:
+                    copy = self.unpacked(f"hist-{label}")
+                    (copy / "local_only.txt").write_text("UNPUSHED SECRET\n", encoding="utf-8")
+                    self.assertEqual(self.cycle(hours=999), 0)
+                    self.assertTrue((copy / "local_only.txt").exists())
+                finally:
+                    teardown()
+
+    def test_archive_corrections_and_strict_schema_validation(self) -> None:
+        # (a) Valid correction invalidating archived done -> blocked.
+        arch_tasks = self.repo / "ai-task-archive" / "tasks"
+        arch_corr = self.repo / "ai-task-archive" / "corrections"
+        arch_tasks.mkdir(parents=True, exist_ok=True)
+        arch_corr.mkdir(parents=True, exist_ok=True)
+        snap_bytes = json.dumps({
+            "version": 1, "task_id": "T-ARCH", "terminal_status": "done",
+            "task": {"id": "T-ARCH", "status": "done"},
+        }).encode("utf-8")
+        (arch_tasks / "T-ARCH.json").write_bytes(snap_bytes)
+        (arch_corr / "T-ARCH.json").write_text(json.dumps({
+            "schema_version": 1, "type": scratch.task_archive.CORRECTION_TYPE_INVALIDATION,
+            "task_id": "T-ARCH", "actor": "Codex", "coordination_task_id": "C-1",
+            "reason": "reopened", "evidence_ref": "ev://1",
+            "invalidated_at": "2027-01-01T00:00:00Z",
+            "snapshot_sha256": hashlib.sha256(snap_bytes).hexdigest(),
+        }), encoding="utf-8")
+        self.receipt("claude-arch", task="T-ARCH")
+        arch_copy = self.fill(self.runs / "claude-arch" / "base")
+        self.truth(tasks={})
         self.assertEqual(self.cycle(hours=999), 0)
-        for round_id in ("codex-20261231T090000Z-11111111", "codex-20261231T091000Z-22222222"):
-            self.assertTrue((self.runs / round_id / "review-note.txt").exists())
+        self.assertEqual(len(files_in(arch_copy)), len(self.FILES))
+        # (b) Corrupt correction file still fails closed.
+        (arch_corr / "T-ARCH.json").write_text("{corrupt", encoding="utf-8")
+        self.assertEqual(self.cycle(hours=999), 0)
+        self.assertEqual(len(files_in(arch_copy)), len(self.FILES))
+        # (c) Invalid live/runtime schemas fail closed as state_unknown.
+        for bad_state, bad_board in (
+            ({"workers": None}, {"tasks": []}),
+            ({"workers": []}, {"tasks": []}),
+            ({}, {"tasks": []}),
+            ({"workers": {}}, {"tasks": None}),
+            ({"workers": {}}, {"tasks": {}}),
+            ({"workers": {}}, {}),
+        ):
+            with self.subTest(state=bad_state, board=bad_board):
+                (self.repo / ".orchestrator/state.json").write_text(json.dumps(bad_state), encoding="utf-8")
+                (self.repo / "ai-status.json").write_text(json.dumps(bad_board), encoding="utf-8")
+                sw = self.make(hours=999)
+                self.assertFalse(sw._refresh_truth())
+
+    def test_listing_fairness_all_reasons_cursor_resume_and_unreadable_null(self) -> None:
+        # Settled reason item gets measured when budget remains.
+        excl = self.fill(self.root / "claude-4242")
+        locked_entry = self.fill(self.root / "locked-entry")
+        locked_dir = locked_entry / "secret-dir"
+        locked_dir.mkdir()
+        (locked_dir / "x.txt").write_text("x\n", encoding="utf-8")
+        os.chmod(locked_dir, 0o000)
+        try:
+            self.assertEqual(self.cycle(hours=999), 0)
+            rows = [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+            excl_row = next(r for r in rows if r["path"] == f"tmp/{excl.name}")
+            self.assertEqual(excl_row["files"], len(self.FILES))
+            locked_row = next(r for r in rows if r["path"] == f"tmp/{locked_entry.name}/secret-dir")
+            self.assertIsNone(locked_row["files"])
+            self.assertIsNone(locked_row["bytes"])
+            self.assertTrue(locked_row["unreadable"])
+        finally:
+            os.chmod(locked_dir, 0o700)
+
+        # Resumable cursor completes a multi-step item across short-budget rounds.
+        big = self.fill(self.root / "resume-me")
+        (big / "extra").mkdir()
+        for i in range(6):
+            (big / "extra" / f"f{i}.txt").write_text(f"data-{i}\n", encoding="utf-8")
+        inject_cursor = (
+            "real_m = sc.Sweep._measure\n"
+            "def wrapped(self, entry, end, cursor=None):\n"
+            "    if entry.name == 'tmp/resume-me' and cursor is None:\n"
+            "        r_sig = sorted([['' if p == entry.path else str(p)[len(str(entry.path)) + 1:], r] for p, r in entry.reasons.items()])\n"
+            "        return None, True, {\n"
+            "            'reasons_sig': r_sig, 'root_dev': entry.path.lstat().st_dev,\n"
+            "            'pending': [['extra', '', None]],\n"
+            f"            'totals': {{'': {{'files': {len(self.FILES)}, 'apparent_bytes': 0, 'allocated_bytes': 0, 'hardlink_duplicates': 0, 'hardlink_duplicate_bytes': 0, 'submounts_excluded': 0, 'unreadable': False, 'submount_excluded': False}}}},\n"
+            "            'seen_inodes': [], 'repositories': {}, 'repo_results': {}, 'extra_reasons': [],\n"
+            "        }\n"
+            "    return real_m(self, entry, end, cursor)\n"
+            "sc.Sweep._measure = wrapped\n"
+        )
+        (self.report_dir / "progress.json").unlink(missing_ok=True)
+        self.assertEqual(self.cycle(inject_cursor, hours=999), 0)
+        rows1 = [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+        r1 = next(r for r in rows1 if r["path"] == "tmp/resume-me")
+        self.assertIsNone(r1["files"])
+        self.assertTrue(r1.get("partial_scan"))
+        self.assertEqual(self.cycle(inject_cursor, hours=999), 0)
+        rows2 = [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+        r2 = next(r for r in rows2 if r["path"] == "tmp/resume-me")
+        self.assertEqual(r2["files"], len(self.FILES) + 6)
+        self.assertFalse(r2.get("partial_scan"))
+
+    def test_listing_git_obeys_remaining_budget(self) -> None:
+        clone = self.root / "slow-clone"
+        git(self.repo, "clone", "-q", str(self.repo), str(clone))
+        sw = self.make(apply=False, listing_seconds=0.1)
+        sw.apply = False
+        real_git = sw._git
+
+        def slow_git(*args, timeout=120.0, deadline=None):
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise subprocess.TimeoutExpired(["git", *args], 0.0)
+            return subprocess.CompletedProcess(["git", *args], 0, "", "") if "status" in args else real_git(*args, timeout=timeout, deadline=deadline)
+
+        sw._git = slow_git
+        res = sw._git_state(clone, deadline=time.monotonic() - 0.1)
+        self.assertEqual(res, {"unknown": "no time"})
+
+    def test_listing_apparent_vs_allocated_hardlinks_and_submounts(self) -> None:
+        holder = self.root / "sizes-case"
+        holder.mkdir()
+        sparse = holder / "sparse.bin"
+        with sparse.open("wb") as handle:
+            handle.seek(1024 * 1024)
+            handle.write(b"1")
+        hard_a = holder / "a.txt"
+        hard_a.write_bytes(b"Z" * 8192)
+        hard_b = holder / "b.txt"
+        os.link(hard_a, hard_b)
+        sub = holder / "submount"
+        sub.mkdir()
+        (sub / "inside.txt").write_bytes(b"NEVER DESCEND\n")
+        sw = self.make(apply=False)
+        sw.apply = False
+        with mock.patch.object(scratch._MOUNTS, "points", return_value=["/", str(sub)]):
+            sw.run()
+        rows = sw.listing
+        parent_row = next(r for r in rows if r["path"] == "tmp/sizes-case")
+        sub_row = next(r for r in rows if r["path"] == "tmp/sizes-case/submount")
+        self.assertGreater(parent_row["apparent_bytes"], parent_row["allocated_bytes"])
+        self.assertEqual(parent_row["hardlink_duplicates"], 1)
+        self.assertGreater(parent_row["hardlink_duplicate_bytes"], 0)
+        self.assertEqual(parent_row["submounts_excluded"], 1)
+        self.assertIsNone(sub_row["files"])
+        self.assertTrue(sub_row["submount_excluded"])
+
+    def test_concurrent_write_kept_list_publishes_consistent_jsonl(self) -> None:
+        for i in range(10):
+            self.fill(self.root / f"item-{i}")
+        request = {
+            "settings": scratch.worker_scratch_cleanup_settings(self.config),
+            "repo_root": str(self.repo),
+            "run_scratch_root": str(self.runs),
+            "state_file": str(self.repo / ".orchestrator/state.json"),
+            "status_file": str(self.repo / "ai-status.json"),
+            "report_dir": str(self.report_dir),
+        }
+        env = {**os.environ, "HOME": str(self.home), "ORCH_STATUS_ROOT": str(self.repo)}
+        cmd = [sys.executable, str(THIS_DIR / "scratch_cleanup.py"), "--request", json.dumps(request), "--write-kept-list"]
+        p1 = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p2 = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out1, _ = p1.communicate(timeout=60)
+        out2, _ = p2.communicate(timeout=60)
+        self.assertEqual((p1.returncode, p2.returncode), (0, 0))
+        shas = {
+            json.loads(out1.splitlines()[-1])["kept_list"]["sha256"],
+            json.loads(out2.splitlines()[-1])["kept_list"]["sha256"],
+        }
+        raw = (self.report_dir / "last-kept.jsonl").read_bytes()
+        self.assertIn(hashlib.sha256(raw).hexdigest(), shas)
+        for line in raw.splitlines():
+            json.loads(line)
+
+    def test_report_write_failure_exits_nonzero(self) -> None:
+        self.fill(self.root / "item-fail")
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        (self.report_dir / "last-kept.jsonl").mkdir()
+        request = {
+            "settings": scratch.worker_scratch_cleanup_settings(self.config),
+            "repo_root": str(self.repo),
+            "run_scratch_root": str(self.runs),
+            "state_file": str(self.repo / ".orchestrator/state.json"),
+            "status_file": str(self.repo / "ai-status.json"),
+            "report_dir": str(self.report_dir),
+        }
+        env = {**os.environ, "HOME": str(self.home), "ORCH_STATUS_ROOT": str(self.repo)}
+        proc = subprocess.run(
+            [sys.executable, str(THIS_DIR / "scratch_cleanup.py"), "--request", json.dumps(request), "--write-kept-list"],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 1)
+        rep = json.loads(proc.stderr.splitlines()[-1])
+        self.assertTrue(rep.get("write_failed"))
+        self.assertFalse(rep["kept_list"]["written"])
 
 
 if __name__ == "__main__":

@@ -389,11 +389,26 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
         )
         finalize_guardrails = ""
     elif normalized_reason in {"review_ready_dispatch", "status:review"}:
+        submitted_sha = str(
+            task_payload.get("review_head")
+            or (
+                task_payload.get("review_submission", {}).get("remote_sha")
+                if isinstance(task_payload.get("review_submission"), dict)
+                else ""
+            )
+            or ""
+        ).strip()
+        sha_ref = submitted_sha or "<submitted-sha>"
         branch_work_guardrails = (
             "進入 task 審查前，先確認你在正確的審查狀態上：\n"
             f"- 預期審查分支或 exact submitted head：`{branch_name}`（若為 merged PR 則為 exact submitted source 鎖定狀態）。\n"
             f"- 如果目前工作區狀態不對，優先使用 `./delivery_toolchain/git/task_start.sh \"{task_id}\"` 核對，不要手寫臨時 branch 規則。\n"
             "- 審查工作區為唯讀核對；如果 working tree 有未 commit diff，回報 blocker，不要 stash、不要繼續。\n"
+            f"- 同任務同 SHA（`{sha_ref}`）重審時，重用已核實的唯讀工作樹並使用唯讀 Git 查詢"
+            f"（`git show {sha_ref}:<path>`、`git diff origin/{base_branch}...{sha_ref}`、`git ls-tree -r {sha_ref}`）；"
+            "禁止以 `git archive`、`cp -r` 或 `git clone` 解包或複製完整專案副本到 `$ORCH_SCRATCH_DIR` 或 `/tmp`。\n"
+            "- 每輪 `$ORCH_SCRATCH_DIR` 保持獨立可寫，僅存放小型審查筆記、差異摘要或測試紀錄；不得共用可寫暫存或刪除他輪暫存。\n"
+            "- 若送審 SHA 與先前不同，仍於已核實的工作樹以唯讀 Git 查詢核對新 SHA 與差異，不得解包完整副本。\n"
             "- 不得修改程式碼或推送新 commit；依上述規則執行 pre_review、approve 或 reopen。"
         )
         finalize_guardrails = ""

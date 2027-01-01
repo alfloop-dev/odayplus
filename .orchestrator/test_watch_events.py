@@ -75,6 +75,26 @@ class WatcherBookkeepingTests(unittest.TestCase):
         self.assertIn("只有同一 SHA 的 CI 全部通過後才可 approve", reviewer_message)
         self.assertIn("預期審查分支或 exact submitted head", reviewer_message)
         self.assertIn("審查工作區為唯讀核對", reviewer_message)
+        self.assertIn("重用已核實的唯讀工作樹", reviewer_message)
+        self.assertIn("git show", reviewer_message)
+        self.assertIn("禁止以 `git archive`", reviewer_message)
+        self.assertIn("不得共用可寫暫存", reviewer_message)
+        self.assertNotIn("禁止以 `git archive`", owner_message)
+        self.assertNotIn("禁止以 `git archive`", finalize_message)
+        status_review_msg = watch_events.render_wakeup_message(
+            base,
+            {
+                "task_id": "ODP-PROMPT-004",
+                "reason": "status:review",
+                "context_files": ["AI_COLLABORATION_GUIDE.md"],
+                "task": {"artifacts": [], "review_head": "a" * 40},
+            },
+            "codex6",
+        )
+        self.assertIn("a" * 40, status_review_msg)
+        self.assertIn("重用已核實的唯讀工作樹", status_review_msg)
+        self.assertIn(f"git show {'a' * 40}:<path>", status_review_msg)
+        self.assertIn("若送審 SHA 與先前不同", status_review_msg)
         self.assertIn("immutable finalize dispatch", finalize_message)
         self.assertIn("不可 merge、rebase", finalize_message)
         self.assertIn("PR 尚未 merge 就保持 review_approved", finalize_message)
@@ -1169,6 +1189,150 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 for _round in range(3):
                     self.tick(runtime)
                 self.assertEqual(self.agents(self.TASK), [self.OLD, self.NEW if reassigned else self.OLD])
+
+    def test_two_round_same_sha_and_different_sha_review_dispatch_reuse_worktree(self) -> None:
+        """Formal watcher + supervisor + prepare_worker_workspace reuse one read-only worktree with 0 new full copies."""
+        self.fresh()
+        runtime = self.board(watcher=True)
+        root = ai_status.STATUS_ROOT
+        repo = root / "repository"
+        repo.mkdir()
+        remote = root / "origin.git"
+        scratch_root = root / "runtime" / "scratch"
+        scratch_root.mkdir(parents=True)
+
+        def git(*args: str, cwd: Path = repo) -> str:
+            return subprocess.run(
+                ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        git("init", "--bare", str(remote))
+        git("init", "-b", "dev")
+        git("config", "user.name", "Review Reuse Test")
+        git("config", "user.email", "reuse@example.com")
+        (repo / "src").mkdir()
+        (repo / "src" / "app.py").write_text("v1\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "v1")
+        sha1 = git("rev-parse", "HEAD")
+        git("remote", "add", "origin", str(remote))
+        git("branch", f"task/{self.TASK}")
+        git("push", "origin", "dev", f"task/{self.TASK}")
+
+        self.config["coordination"]["repositories"] = {
+            "pantheon": {"local_path": str(repo), "default_branch": "dev"},
+        }
+        self.config["worker_worktrees"] = {"root": str(root / "workspaces")}
+        self.edit(lambda state, task, head=sha1: (
+            state.update(tasks=[task], handoffs=[h for h in state["handoffs"] if h["task_id"] == self.TASK]),
+            task["review_submission"].update(remote_sha=head, source_head=head),
+        ))
+        ai_status.resolve_task_sha.return_value = sha1
+        ai_status.resolve_task_checkout_sha.return_value = sha1
+
+        def copy_metrics(rdir: Path) -> tuple[int, int]:
+            copy_dirs = [p for p in rdir.iterdir() if p.is_dir()]
+            total_bytes = sum(
+                p.lstat().st_blocks * 512
+                for d in copy_dirs for p in d.rglob("*") if p.is_file()
+            )
+            return len(copy_dirs), total_bytes
+
+        workspaces: list[Path] = []
+        scratch_dirs: list[Path] = []
+        round_copies: list[int] = []
+        round_bytes: list[int] = []
+        wt_counts: list[int] = []
+
+        with mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE):
+            # Round 1 (SHA1)
+            self.scan(runtime, replay=True)
+            supervisor.process_queue(self.config, runtime, {})
+            req1 = self.requests[-1]
+            self.assertEqual(req1.reason, "review_ready_dispatch")
+            self.assertIn(sha1, req1.message)
+            self.assertIn(f"git show {sha1}:<path>", req1.message)
+            ws1 = Path(req1.metadata["workspace_path"])
+            self.assertEqual(git("rev-parse", "HEAD", cwd=ws1), sha1)
+            r1_scratch = scratch_root / "codex-r1"
+            r1_scratch.mkdir()
+            (r1_scratch / "review-note.txt").write_text(f"r1 {sha1}\n", encoding="utf-8")
+            self.assertEqual(git("show", f"{sha1}:src/app.py", cwd=ws1), "v1")
+            c1, b1 = copy_metrics(r1_scratch)
+            workspaces.append(ws1)
+            scratch_dirs.append(r1_scratch)
+            round_copies.append(c1)
+            round_bytes.append(b1)
+            wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
+
+            # End Round 1 run so Round 2 dispatches fresh for the same task and SAME SHA1.
+            run1 = self.last_run(runtime)
+            run1["status"] = "completed"
+            self.command(self.OWNER, "re_review", self.TASK, "Same SHA second review")
+            self.scan(runtime, replay=True)
+            supervisor.process_queue(self.config, runtime, {})
+            req2 = self.requests[-1]
+            self.assertEqual(req2.reason, "review_ready_dispatch")
+            self.assertIn(sha1, req2.message)
+            self.assertIn("重用已核實的唯讀工作樹", req2.message)
+            ws2 = Path(req2.metadata["workspace_path"])
+            self.assertEqual(ws2, ws1)
+            self.assertEqual(git("rev-parse", "HEAD", cwd=ws2), sha1)
+            r2_scratch = scratch_root / "codex-r2"
+            r2_scratch.mkdir()
+            (r2_scratch / "review-note.txt").write_text(f"r2 {sha1}\n", encoding="utf-8")
+            self.assertEqual(git("show", f"{sha1}:src/app.py", cwd=ws2), "v1")
+            c2, b2 = copy_metrics(r2_scratch)
+            workspaces.append(ws2)
+            scratch_dirs.append(r2_scratch)
+            round_copies.append(c2)
+            round_bytes.append(b2)
+            wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
+
+            # Round 3 control: DIFFERENT SHA2 on same task.
+            run2 = self.last_run(runtime)
+            run2["status"] = "completed"
+            git("checkout", "--detach", sha1)
+            (repo / "src" / "app.py").write_text("v2\n", encoding="utf-8")
+            git("commit", "-am", "v2")
+            sha2 = git("rev-parse", "HEAD")
+            git("push", "origin", f"HEAD:refs/heads/task/{self.TASK}")
+            git("checkout", "dev")
+            self.edit(lambda _s, task, head=sha2: task["review_submission"].update(
+                remote_sha=head, source_head=head,
+            ))
+            ai_status.resolve_task_sha.return_value = sha2
+            ai_status.resolve_task_checkout_sha.return_value = sha2
+            self.command(self.OWNER, "re_review", self.TASK, "New SHA review")
+            self.scan(runtime, replay=True)
+            supervisor.process_queue(self.config, runtime, {})
+            req3 = self.requests[-1]
+            self.assertEqual(req3.reason, "review_ready_dispatch")
+            self.assertIn(sha2, req3.message)
+            self.assertIn(f"git show {sha2}:<path>", req3.message)
+            ws3 = Path(req3.metadata["workspace_path"])
+            self.assertEqual(ws3, ws1)
+            self.assertEqual(git("rev-parse", "HEAD", cwd=ws3), sha2)
+            r3_scratch = scratch_root / "codex-r3"
+            r3_scratch.mkdir()
+            diff_out = git("diff", f"{sha1}..{sha2}", cwd=ws3)
+            self.assertIn("+v2", diff_out)
+            (r3_scratch / "review-note.txt").write_text(f"r3 {sha2}\n", encoding="utf-8")
+            c3, b3 = copy_metrics(r3_scratch)
+            workspaces.append(ws3)
+            scratch_dirs.append(r3_scratch)
+            round_copies.append(c3)
+            round_bytes.append(b3)
+            wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
+
+        self.assertEqual(round_copies, [0, 0, 0])
+        self.assertEqual(round_bytes, [0, 0, 0])
+        self.assertEqual(wt_counts, [1, 1, 1])
+        self.assertEqual(len(set(workspaces)), 1)
+        self.assertEqual(len(set(scratch_dirs)), 3)
+        self.assertEqual((scratch_dirs[0] / "review-note.txt").read_text(encoding="utf-8"), f"r1 {sha1}\n")
+        self.assertEqual((scratch_dirs[1] / "review-note.txt").read_text(encoding="utf-8"), f"r2 {sha1}\n")
+        self.assertEqual((scratch_dirs[2] / "review-note.txt").read_text(encoding="utf-8"), f"r3 {sha2}\n")
 
 
 if __name__ == "__main__":

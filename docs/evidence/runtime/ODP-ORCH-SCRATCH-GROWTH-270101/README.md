@@ -1,7 +1,62 @@
 # ODP-ORCH-SCRATCH-GROWTH-270101：worker 暫存清理與自動清理修正
 
 量測時間為 2027-01-01（UTC）。容量以 GiB 計；Docker 自報的數字為 GB。
-v5（合併裁定 v11、v12）接續 `053b3ec0395ee688012afa7417cf1186549d0df7`，只在隔離資料上驗證刪除行為；現場只執行嚴格唯讀的 `--write-kept-list --listing-seconds 240`（不帶 `--apply`，詳見 v5 紀錄），未清理現場、未操作 Docker、未停止他人程序、未修改 CSV 或設定。**目前的規則以「v5」各節為準**。v4 接續 `1fbccf5c`（裁定 v7），只在隔離資料上驗證刪除行為；現場只做了唯讀盤點，沒有刪除、移動或改寫任何檔案。v3 接續 `c8ba59e5`，只在隔離資料上驗證，沒有清理現場、操作 Docker、停止他人程序或改設定。v2（接續 PR `#2322` / `df5f81a4078479c9173cb6725dc0ed9aaeb25af3`）**未**再次清理現場資料、**未**操作 Docker 資源、**未**停止任何程序，也**未**修改 `supervisor_watchdog.py`、`docs/audits/code-boundary-inventory.csv` 或既有的四份 CSV（`inventory-before.csv`、`released.csv`、`kept.csv`、`idle-volumes.csv`）。
+v6（合併裁定 v18、v19，對應退修 v16、v17 全部七項及驗收 5 擴檔）由協作代理 `Antigravity3` 接續 `a910858c3e84857e76e720d1fd75106919c66c6c`（保留 `Claude2` 原責任與 `Codex` 獨審），**嚴格維持 v14 現場限制**：僅在隔離暫存目錄與測試倉庫驗證，未對現場執行刪除、`--apply`、`--write-kept-list`、Docker 清理、停止程序或設定變更；亦未碰觸 `#2250` 持有的共用清冊、DEV-4 持有的 `worker_workspace.py`、`templates/wakeup.txt`、`supervisor_watchdog.py` 或任何既有 CSV。**目前的規則以「v6」各節為準**，v1–v5 歷史紀錄、v4（13,155 列）與 v5（6,768 列）清單原件、歷史誤刪已知／未知界線、告警、前後用量、每日成長、四類原因與保留清單皆完整保留。
+
+## v6 修前重現與修後對照（`a910858c` → v6，隔離資料）
+
+以 `$ORCH_SCRATCH_DIR/repro_v16_v17.py`（未寫入專案樹，不輸出真實程序環境或機密）對未修改 `a910858c`（`repro_v16_v17_before.json`）與修正後 v6（`repro_v16_v17_after.json`）執行同一組七類重現：
+
+| 類別（v16／v17） | `a910858c`（修前） | v6（修後） |
+|---|---|---|
+| 1. 停放後 `refusal()` 期間換檔／換目錄 | 換入檔案與目錄皆被刪（`true`） | 皆保留不誤刪、不覆蓋（`false`） |
+| 2. 一般符號連結別名、跨輪改指、無斜線相對值、無法讀取 `environ` | 四項全漏／誤刪（`true`） | 四項全擋下保留（`false`） |
+| 3. 巢狀空目錄移除後 `SIGKILL`；`root_identity` 不符時搬動停放檔 | `pending` 被刪且 0 稽核；先搬檔再驗身分（`true`） | 記稽核列（`dirs>=1`）；先驗身分不搬檔、保留 `pending`（`false`） |
+| 4. 本地 `git replace`／`.git/info/grafts` 冒充已推送歷史 | 兩者皆誤刪未推送檔（`true`） | 兩者皆保留為 `unproven`（`false`） |
+| 5. 封存 `done` 更正為 `blocked`；`workers: null`／`tasks: null` | 更正後仍刪；錯型別空值放行（`true`） | 保留為 `open_task`；錯型別 fail-closed 為 `state_unknown`（`false`） |
+| 6. settled 原因跳過、不可讀記為 0、寫報表失敗仍回 0 | `excluded` 未量、不可讀記 `0`、退出碼 `0`（`true`） | 全原因可量、不可讀為 `null`、退出碼 `1`（`false`） |
+| 7. `watch_events.render_wakeup_message` 同 SHA 重用指引 | `review_ready_dispatch`／`status:review` 缺指引（`true`） | 兩分支皆含唯讀重用、禁全庫複製與獨立 scratch 指引（`false`） |
+
+## v6 改了什麼（僅改核准五檔：`.orchestrator/scratch_cleanup.py`、`.orchestrator/test_scratch_cleanup.py`、`.orchestrator/watch_events.py`、`.orchestrator/test_watch_events.py` 與本檔）
+
+1. **停放後身分核對與安全還原（v16 #1、#3）**：新增 `_ParkedItem` 與共用 `_verify_parked_file`／`_verify_parked_dir`。`os.rename` 停放後於 `_uninterrupted()` 內記錄實際 inode（使改名前被替換的新檔仍能安全放回，而 `refusal()` 期間換入的外來檔案／符號連結／目錄絕不會被刪或被 `_put_back` 搬動）。`os.unlink`／`os.rmdir` 前於同一個 `_uninterrupted()` 區段重核父目錄 `_is_in_place` 與停放項目 inode／內容／租約。`settle_release()` 還原前亦核對父目錄身分。`_refusal()` 掃描期間暫時納入頂層停放名。
+2. **復原前身分核對與巢狀空目錄稽核（v16 #3）**：`_record_release()` 保存 `root_identity`、`root_parent_identity`、含 inode 的 `files` 與反向序 `dirs`。`recover_release()` 在觸碰任何停放項目之前先核實根是否在 scratch 範圍、父目錄與根身分；舊版 `worktree`、缺身分或身分不符者**絕不搬動停放檔**、只補記一次 `identity_unverified: true` 並保留 `release-pending.json`。缺失統計同時納入 `files` 與 `dirs`（巢狀空目錄移除後即使根目錄仍在且 0 檔遺失也會記稽核列）；復原未完成則保留 `release-pending.json` 並標 `recovery_incomplete: true`。
+3. **每次重解的占用判斷與效能（v16 #2）**：移除跨掃描 `_names_in` 快取，改用嚴格單次掃描內快取（`scan_known`、`realpath_cache`、`missing_cache`、`dir_entries_cache`、`field_cache`、`cand_cache`），確保別名改指即時生效。所有絕對路徑與相對 `cwd`（含無斜線名稱）皆可解析符號連結；`_has_dotdot_segment` 僅匹配真實 `..` 路徑段。`proc`、`fd`、`cwd`、`cmdline`、`environ` 無法查證時記 `occupancy_unknown` 並保留（真實 `/proc` 僅豁免他帳號、root 持有項目與具 `CapPrm` 之系統程序，假 `/proc` 嚴格 fail-closed；不輸出任何環境內容）。實測真實 `/proc` 掃描（3 輪）：由初始 3.9s / 1.7s 降至 **0.870s、0.934s、0.823s**（`occ_err=None`）。
+4. **封存更正與嚴格 schema（v17 #6）**：`_refresh_truth()` 移除 `or {}`／`or []` 錯型別轉空集合，強制驗證 `workers` 為 dict、`tasks` 為 dict list（且 `id` 為非空字串、`status` 若存在須為字串）；單一非 dict worker 項目仍由 `_run_ended()` fail-closed 為 `active_run`。封存查詢改經既有正式入口 `task_archive.load_archived_snapshot` 與 `task_archive.load_archived_task`，快取同時鍵合快照與更正檔簽章；live `done` 若存在更正檔亦 fail-closed 為 `blocked`。
+5. **排除本地歷史替代與 Git 剩餘預算（v16 #4、v17 #7）**：`_git()` 一律帶 `--no-replace-objects`、`GIT_NO_REPLACE_OBJECTS=1`、`GIT_GRAFT_FILE=/dev/null` 並遵守剩餘 `deadline`；`_published()` 失敗／逾時回傳 `None`（視同無證明，全部保留），`_share_end` 補償亦受 `self.deadline` 約束。`_git_state()` 遵守剩餘盤點預算，逾時回 `{"unknown": "no time"}`。
+6. **盤點公平性、延續量測、不可讀為 `null`、硬連結／子掛載對帳與並行發布（v16 #5、v17 #7）**：移除對 `SETTLED_REASONS` 的量測排除，排序改以 `(attempted_at, not undecided, entry.name)` 確保所有未走訪項目先獲得機會；`_measure()` 以 `cursor` 跨輪延續大項，遇不可讀子樹或子掛載一律記 `null`（`unreadable: true`／`submount_excluded: true`，絕不填 0），區分 `apparent_bytes` 與去重硬連結後的實體 `allocated_bytes`（`bytes`），輸出 `hardlink_duplicates`、`hardlink_duplicate_bytes`、`submounts_excluded` 與 `reconciliation` 區塊（不含絕對宿主路徑）。`_write_list()` 改用 `tempfile.NamedTemporaryFile` 唯一暫存並 `fsync` + `chmod 0644` + `os.replace`；寫入失敗標 `write_failed: true` / `kept_list.written: false` 並於 `main()` 回傳退出碼 `1`。
+7. **驗收 5 接入正式審查喚醒（`watch_events.py`）**：於 `render_wakeup_message` 的 `review_ready_dispatch` 與 `status:review` 分支沿既有 `branch_work_guardrails` 加入同 SHA 重審指引（重用已核實唯讀工作樹、以 `git show <sha>:<path>`／`git diff origin/<base>...<sha>`／`git ls-tree -r <sha>` 唯讀查詢、禁止 `git archive`／`cp -r`／`git clone` 解包完整副本到 `$ORCH_SCRATCH_DIR` 或 `/tmp`、維持每輪獨立可寫 scratch、不同 SHA 仍以唯讀查詢核對差異）。未動 `templates/wakeup.txt` 與 `worker_workspace.py`，並刪除原 `test_scratch_cleanup.py` 中繞過正式派工的直接 `git show` 示範測試。
+
+## v6 驗收 5 正式派工實測（`test_watch_events.py::test_two_round_same_sha_and_different_sha_review_dispatch_reuse_worktree`）
+
+經正式 `watch_events.run_scan` → `supervisor.process_queue` → 真實 `prepare_worker_workspace`（`_PREPARE_WORKSPACE`）連跑三輪隔離審查（真實 git 倉庫與裸遠端）：
+
+| 輪次 | 情境 | 正式喚醒含指引與 SHA | 指向同一核實工作樹 | 額外工作樹數 | 新增完整副本數 | 新增副本 bytes | 獨立 scratch |
+|---|---|---|---|---:|---:|---:|---|
+| Round 1 | `T-REVIEW` / `SHA1` | 是（`review_ready_dispatch` + `git show SHA1`） | `ws1`（`HEAD == SHA1`） | 1 | 0 | 0 | `codex-r1` |
+| Round 2 | 同任務同 `SHA1` 重審 | 是（`review_ready_dispatch` + 重用唯讀工作樹） | `ws2 == ws1`（`HEAD == SHA1`） | 1 | 0 | 0 | `codex-r2`（保留 `r1` 筆記） |
+| Round 3 | 同任務不同 `SHA2` 對照 | 是（`review_ready_dispatch` + `git show SHA2`） | `ws3 == ws1`（`HEAD == SHA2`） | 1 | 0 | 0 | `codex-r3`（`git diff SHA1..SHA2` 見 `+v2`） |
+
+正式派工鏈無其他完整副本複製點：`adapters/base.py:146-170` 僅建立每輪獨立空 `ORCH_SCRATCH_DIR`，`worker_workspace.py` 重用同一任務工作樹（未修改）。
+
+## 驗證（v6 隔離測試與回歸）
+
+| 檢查／測試 | 實跑數 | 失敗／錯誤／略過 | 耗時 | 備註 |
+|---|---:|---:|---:|---|
+| 真實 `/proc` `_process_names()` 基準（3 輪） | 3 | 0 | 0.870s / 0.934s / 0.823s | `occ_err=None` |
+| `repro_v16_v17.py`（`a910858c` → v6） | 7 類 | 修前 7/7 重現 → 修後 0/7 | ~15s / <5s | 存於 `$ORCH_SCRATCH_DIR/repro_v16_v17_{before,after}.json` |
+| `uv run ruff check`（4 檔）+ `check_code_boundaries.py`（1,788 檔）+ `git diff --check` | 4 檔 / 1,788 檔 | 0 | 39s | 全數通過 |
+| `uv run pytest .orchestrator/test_scratch_cleanup.py` | 124 / 263 subtests | 0 / 0 / 0 | 101.56s | 含 `V6RegressionTests` 全組（v5 為 113 / 213.9s） |
+| `uv run pytest .orchestrator/test_watch_events.py` | 22 / 97 subtests | 0 / 0 / 0 | 375.80s | 含正式喚醒三輪重審整合測試 |
+| `uv run pytest .orchestrator/test_supervisor.py -k "worker_prompt or maintain_worker_scratch or scratch"` | 7 / 13 subtests | 0 / 0 / 0 | 4.35s | 823 deselected |
+| `uv run pytest .orchestrator/test_supervisor_watchdog.py .orchestrator/test_supervisor_scope_injection.py .orchestrator/test_worktree_cleanliness.py` | 114 / 447 subtests | 0 / 0 / 0 | 82.51s | 相關模組未動，1 warning（既有 `os.fork` 提醒） |
+
+- **前版 `a910858c` CI 狀態**：GitHub Actions 全數通過或依條件略過（無失敗 job）；唯一失敗項目為退修觸發的 `task-review-gate`。新 SHA 將於推送送審後核對必要 CI 與 `Codex` 獨審。
+- **現場限制與歷史原件保留**：v6 未操作現場暫存／Docker／服務／設定，未重寫 `v4`（`live-kept-merged.jsonl`，13,155 列）或 `v5`（`last-kept.jsonl`，6,768 列）清單原件。
+
+---
+
+v5（合併裁定 v11、v12）接續 `053b3ec0395ee688012afa7417cf1186549d0df7`，只在隔離資料上驗證刪除行為；現場只執行嚴格唯讀的 `--write-kept-list --listing-seconds 240`（不帶 `--apply`，詳見 v5 紀錄），未清理現場、未操作 Docker、未停止他人程序、未修改 CSV 或設定。v4 接續 `1fbccf5c`（裁定 v7），只在隔離資料上驗證刪除行為；現場只做了唯讀盤點，沒有刪除、移動或改寫任何檔案。v3 接續 `c8ba59e5`，只在隔離資料上驗證，沒有清理現場、操作 Docker、停止他人程序或改設定。v2（接續 PR `#2322` / `df5f81a4078479c9173cb6725dc0ed9aaeb25af3`）**未**再次清理現場資料、**未**操作 Docker 資源、**未**停止任何程序，也**未**修改 `supervisor_watchdog.py`、`docs/audits/code-boundary-inventory.csv` 或既有的四份 CSV（`inventory-before.csv`、`released.csv`、`kept.csv`、`idle-volumes.csv`）。
 
 ## 結果
 
