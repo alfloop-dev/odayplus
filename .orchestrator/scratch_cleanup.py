@@ -564,6 +564,7 @@ class Sweep:
         proc: Path = Path("/proc"),
         report_dir: Path | None = None,
         write_kept_list: bool = False,
+        listing_seconds: float | None = None,
     ) -> None:
         self.settings = settings
         self._configured_root = Path(settings["root"])
@@ -579,6 +580,7 @@ class Sweep:
         self.proc = proc
         self.report_dir = report_dir
         self.write_kept_list = write_kept_list
+        self.listing_seconds = listing_seconds
         self.uid = os.getuid()
         self.deadline = time.monotonic() + settings["max_runtime_seconds"]
         self._share_end = self.deadline
@@ -1434,10 +1436,12 @@ class Sweep:
             if (reason := refusal()) is not None:
                 return False, reason
             if self.apply:
-                deleted, stop_reason = self._unlink(release, release.parked(number), item, folder, handle, identity, refusal)
+                deleted, stop_reason = self._unlink(
+                    release, release.parked(number), item, folder, handle, identity, refusal, counted=counted,
+                )
                 if not deleted:
                     return False, stop_reason
-            if counted:
+            elif counted:
                 with _uninterrupted():
                     release.files += 1
                     release.deleted.append(str(path.relative_to(release.root)))
@@ -1454,7 +1458,7 @@ class Sweep:
 
     def _unlink(
         self, release: Release, parked: str, item: Proven, folder: int, handle: int | None,
-        identity: dict[Path, tuple[int, int]], refusal: Callable[[], str | None],
+        identity: dict[Path, tuple[int, int]], refusal: Callable[[], str | None], *, counted: bool = True,
     ) -> tuple[bool, str | None]:
         """Park the file, re-check identity, lease and refusal (cwd/task/mount), then unlink or restore."""
         path, info, _blob = item
@@ -1484,6 +1488,11 @@ class Sweep:
                     return False, None
                 os.unlink(parked, dir_fd=folder)
                 release.parked_now = None
+                if counted:
+                    release.files += 1
+                    release.deleted.append(str(path.relative_to(release.root)))
+                    # Another name of the same file still holds its space.
+                    release.bytes += info.st_blocks * 512 if info.st_nlink == 1 else 0
                 return True, None
         except BaseException:
             self._restore_parked(release, parked, path, folder)
@@ -1768,7 +1777,7 @@ class Sweep:
 
     def _append_log(self, entry: dict[str, Any]) -> bool:
         """Put one audit line on disk; False when it is not there."""
-        if self.report_dir is None:
+        if not self.apply or self.report_dir is None:
             return True
         log = self.report_dir / f"{datetime.now(UTC):%Y%m%d}.jsonl"
         try:
@@ -2040,7 +2049,9 @@ class Sweep:
         timed-out items only rotate `attempted_at` so they do not starve the rest.
         """
         measured, started = self.progress["measured"], time.time()
-        end = time.monotonic() + LISTING_SECONDS if self.apply else float("inf")
+        bounded = self.apply or self.listing_seconds is not None
+        budget = self.listing_seconds if self.listing_seconds is not None else (LISTING_SECONDS if self.apply else float("inf"))
+        end = time.monotonic() + budget
 
         def undecided(entry: Entry) -> bool:
             return not SETTLED_REASONS.issuperset(entry.reasons.values())
@@ -2060,7 +2071,7 @@ class Sweep:
             cached_rows = known.get("rows") if (only is not None and known.get("because") == only) else None
             unvisited = False
             needs_measure = (
-                (undecided(entry) or not self.apply)
+                (undecided(entry) or not bounded)
                 and (cached_rows is None or time.time() - known.get("measured_at", 0.0) >= MEASURE_AGAIN_SECONDS)
             )
             if needs_measure:
@@ -2068,7 +2079,7 @@ class Sweep:
                     # Budget already spent: do NOT refresh at/attempted_at on unvisited items.
                     unvisited = True
                 else:
-                    item_end = min(end, time.monotonic() + LISTING_ITEM_SECONDS) if self.apply else float("inf")
+                    item_end = min(end, time.monotonic() + LISTING_ITEM_SECONDS) if bounded else float("inf")
                     fresh, visited_any = self._measure(entry, item_end)
                     if fresh is not None:
                         now_ts = time.time()
@@ -2299,6 +2310,12 @@ def main() -> int:
         action="store_true",
         help="atomically write last-kept.jsonl (works read-only without --apply)",
     )
+    parser.add_argument(
+        "--listing-seconds",
+        type=float,
+        default=None,
+        help="optional time budget in seconds for measuring kept items",
+    )
     args = parser.parse_args()
     if args.apply and not args.request:
         parser.error("--apply needs --request")
@@ -2356,6 +2373,7 @@ def main() -> int:
                 apply=args.apply,
                 report_dir=report_dir,
                 write_kept_list=args.write_kept_list,
+                listing_seconds=args.listing_seconds,
             )
             if args.apply:
                 prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)

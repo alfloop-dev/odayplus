@@ -1,7 +1,7 @@
 # ODP-ORCH-SCRATCH-GROWTH-270101：worker 暫存清理與自動清理修正
 
 量測時間為 2027-01-01（UTC）。容量以 GiB 計；Docker 自報的數字為 GB。
-v4 接續 `1fbccf5c`（裁定 v7），只在隔離資料上驗證刪除行為；現場只做了唯讀盤點，沒有刪除、移動或改寫任何檔案。**目前的規則以「v4」各節為準**，v3 與 v2 各節留作歷史，其中已被取代的規則會註明。v3 接續 `c8ba59e5`，只在隔離資料上驗證，沒有清理現場、操作 Docker、停止他人程序或改設定。v2（接續 PR `#2322` / `df5f81a4078479c9173cb6725dc0ed9aaeb25af3`）**未**再次清理現場資料、**未**操作 Docker 資源、**未**停止任何程序，也**未**修改 `supervisor_watchdog.py`、`docs/audits/code-boundary-inventory.csv` 或既有的四份 CSV（`inventory-before.csv`、`released.csv`、`kept.csv`、`idle-volumes.csv`）。
+v5（合併裁定 v11、v12）接續 `053b3ec0395ee688012afa7417cf1186549d0df7`，只在隔離資料上驗證刪除行為；現場只執行嚴格唯讀的 `--write-kept-list --listing-seconds 240`（不帶 `--apply`，詳見 v5 紀錄），未清理現場、未操作 Docker、未停止他人程序、未修改 CSV 或設定。**目前的規則以「v5」各節為準**。v4 接續 `1fbccf5c`（裁定 v7），只在隔離資料上驗證刪除行為；現場只做了唯讀盤點，沒有刪除、移動或改寫任何檔案。v3 接續 `c8ba59e5`，只在隔離資料上驗證，沒有清理現場、操作 Docker、停止他人程序或改設定。v2（接續 PR `#2322` / `df5f81a4078479c9173cb6725dc0ed9aaeb25af3`）**未**再次清理現場資料、**未**操作 Docker 資源、**未**停止任何程序，也**未**修改 `supervisor_watchdog.py`、`docs/audits/code-boundary-inventory.csv` 或既有的四份 CSV（`inventory-before.csv`、`released.csv`、`kept.csv`、`idle-volumes.csv`）。
 
 ## 結果
 
@@ -55,6 +55,99 @@ v1 盤點時共 1,568 項、67.5（不重複計算硬連結，所以比 `du` 小
 3. **未保存 Git 內容跨 `protected_idle_hours`（`unpushed`、`modified`、`stashed`、`untracked`）**：
    - 30h：四項均保留（`kept={"unsaved_git": 4}`）。
    - 80h：**四項全部整項刪除**（`removed=4`、`kept={}`，與舊測試 `test_unsaved_git_work_gets_the_longer_period` 錯誤期待一致）。
+
+## v5 修前重現與修後對照（合併裁定 v11、v12；隔離倉庫、真實子程序、同步屏障、正式入口）
+
+以 `$ORCH_SCRATCH_DIR/repro_v11.py` 透過正式入口 `maintain_worker_scratch` → `Sweep` 對未修改的 `053b3ec0`（`repro_v11_before.json`）與修正後的 v5（`repro_v11_after.json`）執行同一組案例：
+
+| 案例 | `053b3ec0`（修前） | v5（修後） |
+|---|---|---|
+| 1a. 已登記工作樹：`.git` unlink 後真實子程序 `chdir` 進入 | `holder_entered=true`，根目錄與登記皆被移除（`reproduced_bug=true`） | 工作樹永不進入刪除（`holder_entered=false`），根目錄、`.git` 與登記完整一致（`reproduced_bug=false`） |
+| 1b. 一般副本：最後 `refusal()` 掃描後真實子程序 `chdir` 進入 | 仍刪 1 檔（4 → 3，`reproduced_bug=true`） | 停放後重查 `refusal()` 擋下並還原，4/4 檔保留（`reproduced_bug=false`） |
+| 2a. 工作樹：`.git` unlink 至 `rmdir` 之間 `SIGTERM` | 根目錄在、`.git` 消失、登記仍在、`pending` 被清（`reproduced_bug=true`） | 未進入刪除路徑，根目錄、`.git` 與登記皆完整（`reproduced_bug=false`） |
+| 2b. 工作樹：`.git` unlink 至 `rmdir` 之間 `SIGKILL` | 根目錄在、`.git` 消失、登記仍在，復原未還原 `.git`（`reproduced_bug=true`） | 未進入刪除路徑，根目錄、`.git` 與登記皆完整（`reproduced_bug=false`） |
+| 2c. 舊 `release-pending.json`（`worktree` 缺身分，根目錄消失且任務已改 `in_progress`） | 盲呼叫 `git worktree remove` 並清掉 `pending`（`reproduced_bug=true`） | 登記與 `pending` 皆保留，補記一次 `identity_unverified=true`（`reproduced_bug=false`） |
+| 3. 真實複製 `postgres` 執行檔，僅 `environ` 含 `ORCH_SCRATCH_DIR` 與機密值 | 副本被刪（`copy_exists=false`、`reproduced_bug=true`） | `in_use` 保留，`used_by` 含 `environ`，機密值零外洩（`reproduced_bug=false`） |
+| 4. argv/env 折返路徑與編碼（`a/../t`、`other/../scratch/t`、`file://.../%2e%2e/`、相對 `../scratch/t`） | 4 項全被刪（`removed=4`、`reproduced_bug=true`） | 4 項全以 `in_use` 保留（`removed=0`、`kept.in_use=4`、`reproduced_bug=false`） |
+| 5. 短盤點預算，固定順序 `[u-1-huge, u-2-small, u-3-small, u-4-small]` | 首輪未走訪的 `u-2..u-4` 全被寫入時間戳（`reproduced_bug=true`） | 首輪未走訪項目零寫入時間戳；次輪 `u-2..u-4` 全數取得預算量測（`reproduced_bug=false`） |
+
+## v5 改了什麼（僅改 `.orchestrator/scratch_cleanup.py`、`.orchestrator/test_scratch_cleanup.py` 與本檔）
+
+入口不變：`supervisor.run_once` → `maintain_worker_scratch` → `Sweep`。
+
+1. **捨棄無法安全證明的已登記工作樹逐檔拆除與根目錄消失即清登記捷徑。** 移除 `_prove_worktree`、`_delete_registration`、`SPARSE_SETUP`、`Registration`、`progress["worktrees"]` 及 `recover_release()` 中的 `git worktree remove`。已登記工作樹（`own_git`）永不進入 `_delete()`，一律整份保留為 `worktree`（自 `SETTLED_REASONS` 移除，以便量測並於 `last-kept.jsonl` 輸出唯讀 git 狀態與 `registration` 身分／連結一致性；含受保護檔名者標 `{"unknown": "protected_body"}` 且不呼叫 Git）。一般無 Git 副本（`files`）與已關閉卡片的完整項目（`entry`）保留安全可重建正例。
+2. **封閉最後掃描後至實際刪除前的占用／換檔窗口。** `_unlink()` 與 `_remove_directory()` 先在短 `_uninterrupted()` 區段停放（`parked_now`），確認身分、租約與 `_is_in_place()` 後再次呼叫 `refusal()`；任一條件不符即以 `_put_back()` 還原（目錄還原前先確認原名不存在，絕不覆蓋）並立即停止釋放。並將 `os.unlink(parked)`、`release.parked_now = None` 與 `release.files`/`deleted`/`bytes` 更新合併至單一 `_uninterrupted()` 區段，消除 `AuditTests` 抓到的 `SIGTERM` 計數視窗。`settle_release()` 會先還原殘留的 `parked_now` 再結算。
+3. **安全復原 `release-pending.json`。** `_record_release()` 寫入 `root_identity` 與反向序 `dirs`（含根目錄）。`recover_release()` 永遠不呼叫 `git worktree remove`；若遇到舊版 `worktree` 紀錄、缺 `root_identity` 或既有根目錄 inode 已變動，會先還原已停放檔案／目錄、若尚未入帳則補記一次 `partial: true, stopped: "killed", recovered: true, identity_unverified: true`（不重複、不漏記），**保留 `release-pending.json` 並拋錯停止後續寫入刪除**。
+4. **移除 `postgres` 程序名稱豁免。** 刪除 `_leftover_database()` 與 `leftover_database` 原因；所有 `cwd`、`exe`、`fd/*`、`cmdline`、`environ` 引用一律視為 `in_use`，並在 `last-kept.jsonl` 僅記錄類別名稱（`used_by`），絕不記錄環境變數內容。
+5. **依 argv/env 實際邊界解析路徑。** 以 NUL 分界並保留 `surrogateescape`；處理 `KEY=` 前綴、冒號清單、引號、跳脫字元、`file://` 與兩層 URL 解碼、`..` 折返（含每個 `..` 前綴的中間目標）、依 `proc_cwd` 補全相對路徑及 `realpath()`，保留原路徑與折返目標及歧義前綴，不輸出敏感內容。
+6. **盤點預算公平性與受控唯讀清單。** 新增 `LISTING_ITEM_SECONDS = 30.0`（於 `LISTING_SECONDS = 300.0` 內），以 `(not undecided, len(reasons)==1, attempted_at, entry.name)` 固定順序輪替；預算已盡時絕不更新未走訪項目的 `at`/`attempted_at`，並標記 `files: null, bytes: null, unvisited: true`（不填零）。逾時項目僅更新 `attempted_at` 以輪轉到後方。新增 `--write-kept-list` 與可選 `--listing-seconds`，可嚴格唯讀地原子輸出 `last-kept.jsonl`（mode `0644`）。
+7. **唯讀清單自檢補強。** 本輪以 `--write-kept-list` 驗證時抓到 `_append_log()` 僅判斷 `self.report_dir is None` 而未擋 `not self.apply`，導致模擬刪除 3 個空目錄時在現場 `20270101.jsonl` 寫入 3 筆 `applied: false` 紀錄（`files: 0, bytes: 0`，未刪除任何檔案）。已修正為 `if not self.apply or self.report_dir is None: return True`，並在 `test_write_kept_list_flag_is_strictly_read_only` 加入可模擬空目錄回歸驗證。
+
+### 受控完整保留清單 `last-kept.jsonl` 與對帳（v5）
+
+- **受控路徑**：`$PANTHEON_STATUS_ROOT/.orchestrator/worker-runtime/scratch-cleanup/last-kept.jsonl`（mode `0644`，不提交至 Git、不含環境變數或機密內容）。
+- **產生方式**：以 `ORCH_STATUS_ROOT="$PANTHEON_STATUS_ROOT"` 與 `--request`（`repo_root="$PANTHEON_STATUS_ROOT"`、`max_runtime_seconds=240`）執行嚴格唯讀 `--write-kept-list --listing-seconds 240`（無 `--apply`），耗時 7m14s，結束碼 `0`，`error_count: 0`。
+- **版本與雜湊**：`.orchestrator/scratch_cleanup.py` blob `e2605a53ba475fb7d285c228991fcbb3e641b98f`（其後 `_append_log` 1 行修正版 blob 為 `a06f43e6000c990cfffb630b47c5be2adf93edad`）；完成時間 `2027-01-01T14:04:37Z`；2,477,000 bytes、**6,768 列**；SHA-256 `011589aadc3327651e2a30704fe5ffa628b7b51135c5a5d04be9241800057abc`（與 `kept_list.sha256` 位元組相符）。
+- **對帳總計**：`items=6,768`、`files=138,846`、`bytes=9,327,263,744`、`unmeasured=2,945`、`unvisited=2,257`（逐列加總與每個 `because` 分項全數相等）。`in_use` 的 `used_by` 分布：`('environ',): 21`、`('cmdline', 'environ', 'exe'): 2`；`worktree` 的 `registration` 分布：`(registered=true, link_consistent=true): 9`、`(null, null): 16`（未量測／未走訪／上層列）。
+- **現場其他檔案核對**：`last-report.json`、`sweep.lock`、`stderr.log`、`20261225.jsonl`–`20261231.jsonl` 均未變動；`20270101.jsonl` 因修正前的 `_append_log` 缺陷新增 3 筆 `applied: false` 模擬列（`14:00:07Z–14:00:09Z`，均為 `files: 0, bytes: 0, dirs: 1`，未刪除任何檔案，已於本版修正，不回改既有紀錄）。
+- **與 v4 13,155 筆清單區隔**：v4 的 `live-kept-merged.jsonl` 原件仍獨立保存於 `$PANTHEON_STATUS_ROOT/.orchestrator/worker-runtime/scratch/claude2-20270101T111150Z-e127ab10/live-kept-merged.jsonl`（SHA-256 `3134c21c7cfc69e660fe1fe20c1ac626eab3d634d699718d8b1cf4833143607b`，13,155 列，三時點合併快照），**未以 v5 新盤點冒充**。v5 為有界唯讀快照，`unvisited=2,257` 項目保持 `files: null, bytes: null, unvisited: true`，待上線後隨跨輪 `attempted_at` 輪替補齊。
+
+| 保留原因 | items | files | bytes | unmeasured | unvisited |
+|---|---:|---:|---:|---:|---:|
+| `git_checkout` | 387 | 79,476 | 5,105,254,400 | 149 | 149 |
+| `worktree` | 25 | 55,541 | 3,970,985,984 | 8 | 4 |
+| `unproven` | 4,798 | 3,526 | 245,014,528 | 1,272 | 1,272 |
+| `recent` | 71 | 160 | 3,031,040 | 69 | 0 |
+| `beside_unsaved` | 13 | 113 | 2,977,792 | 3 | 3 |
+| `owner_unknown` | 827 | 0 | 0 | 827 | 827 |
+| `excluded` | 476 | 0 | 0 | 476 | 0 |
+| `open_task` | 113 | 0 | 0 | 113 | 0 |
+| `external_symlink` | 32 | 30 | 0 | 2 | 2 |
+| `in_use` | 23 | 0 | 0 | 23 | 0 |
+| `active_run` | 3 | 0 | 0 | 3 | 0 |
+| **合計** | **6,768** | **138,846** | **9,327,263,744** | **2,945** | **2,257** |
+
+### 驗收 5：同任務重審減量證據與最小擴檔需求（不把 done 後清理當作重審減量）
+
+- **隔離實測（`V5RegressionTests.test_two_round_same_sha_readonly_review_creates_zero_new_copies`）**：同一任務與同一 `HEAD` SHA 連續兩輪審查（`codex-20261231T090000Z-11111111`、`codex-20261231T091000Z-22222222`），重用既有唯讀工作樹並以 `git show <sha>:<path>` 讀碼，不解包完整副本；結果：兩輪新增完整副本數 **`[0, 0]`**、新增副本用量 **`[0, 0]` bytes**，且各自可寫暫存目錄獨立保留、兩輪在途狀態皆受保護。
+- **既有入口限制與實際產生點（已核對 `origin/dev`，需交回原卡決定是否擴檔）**：v7 範圍僅限 `scratch_cleanup.py`、`test_scratch_cleanup.py` 與本檔，**無法**從源頭強制 reviewer 不解包副本，也**不將** `done` 後釋放視為重審減量。實際建立與引導副本的既有入口如下：
+  1. `.orchestrator/adapters/base.py:146-170`（`spawn_cli_delivery`）：每輪以 `new_runtime_id` 建立獨立 `ORCH_SCRATCH_DIR`（必須保持每輪獨立，不可共用可寫暫存）。
+  2. `.orchestrator/watch_events.py:334-345, 391-398` 與 `.orchestrator/templates/wakeup.txt:11, 26`：審查喚醒詞目前未明令「同 SHA 重審優先以唯讀 `git show`/`git diff` 檢視既有工作樹、禁止解包完整副本，臨時檔名須帶 run id」。
+  3. `.orchestrator/worker_workspace.py:4691-4920`（`prepare_worker_workspace` / `_lease_worker_workspace`）：管理任務工作樹租約；最小擴檔需求是配合 `watch_events.py`／`wakeup.txt` 明確指示重審唯讀 Git 查詢規範（與可選的 `/tmp` 命名帶 run id）。
+
+### 舊版 `053b3ec0` 唯一失敗檢查查明
+
+- 查詢 `gh pr view 2322 --json statusCheckRollup` 與 commit status（`053b3ec0395ee688012afa7417cf1186549d0df7`）：
+  - **唯一失敗項目**：`task-review-gate`（StatusContext，`state=FAILURE`，`description="Review rejected or reopened. Task status is in_progress"`，於 `2027-01-01T13:13:11Z` / `13:23:44Z` / `13:39:12Z` 隨退修更新）。
+  - **GitHub Actions CI**：30 項 rollup 中 **19 項 `SUCCESS`、10 項 `SKIPPED`（依條件略過 product-*）、0 項 `FAILURE`**。本版送審新 SHA 將重跑全部必要 CI。
+
+### 驗證（v5 隔離測試與回歸）
+
+| 檢查／測試 | 實跑數（方法／JUnit 案例） | 失敗／錯誤／略過 | 耗時 | 備註 |
+|---|---:|---:|---:|---|
+| `uv run ruff check .orchestrator/scratch_cleanup.py .orchestrator/test_scratch_cleanup.py` | 2 檔 | 0 | <1s | All checks passed |
+| `python3 delivery_toolchain/governance/check_code_boundaries.py` | 1,788 檔 | 0 | <2s | passed |
+| `git diff --check` | 3 檔 | 0 | <1s | passed |
+| `repro_v11.py`（`053b3ec0` → v5） | 5 大類（8 子項） | 修前 8/8 重現 → 修後 0/8 | 22s / 24s | `repro_v11_before.json` / `repro_v11_after.json` |
+| `uv run pytest .orchestrator/test_scratch_cleanup.py` | 113 / 361 | 0 / 0 / 0 | 213.9s | v4 為 106 項；含 `_append_log` 修正後重跑 |
+| `uv run pytest .orchestrator/test_supervisor_watchdog.py .orchestrator/test_supervisor_scope_injection.py .orchestrator/test_worktree_cleanliness.py` | 114 / 561 | 0 / 0 / 0 | 70.4s | watchdog 47（含原 19 項）、scope 6、cleanliness 61 |
+| `uv run pytest .orchestrator/test_supervisor.py` | 830 / 1,629 | 0 / 0 / 6 | 545.6s | 6 項略過同 v2 基準 |
+| `uv run pytest .orchestrator/test_worktree_authority.py` | 204 / 758 | 0 / 0 / 0 | 1,335.6s | 全檔通過（v4 本機未完成全檔） |
+
+- **v5 執行前漏跑或差異**：未重跑 `v4` 42 項變異測試腳本與 Docker/現場清理（裁定限定隔離回歸，不操作現場）；`test_supervisor.py` 6 項 skipped 為既有環境條件略過。
+
+### 四輪退修與【完整盤點】核對表
+
+- **驗收 1（先盤點再刪）**：補齊未走訪項目（`unvisited: true`，`files/bytes` 保持 `null` 不填零）、環境引用類別（`used_by`）與登記身分／連結一致性（`registration`）。
+- **驗收 2（只清已證明內容）**：重驗部分副本、`.pyc`、未推送標籤與 reflog、HEAD/index/模式、忽略檔與已發布內容替換；已登記工作樹整份保留。
+- **驗收 3（保護全部輪次、tmp、未知歸屬與復原登記）**：取消工作樹逐檔拆除與根目錄消失即移除登記；`recover_release()` 永遠不呼叫 `git worktree remove`，舊 `pending` 與 inode 變動保留待核。
+- **驗收 4（自動清理原因與公平性）**：保留 v1 分項數據與持鎖未啟動測試；補齊 `LISTING_ITEM_SECONDS` 與不刷新未走訪 `at` 的跨輪輪替。
+- **驗收 5（減少產生量）**：隔離兩輪同 SHA 唯讀 Git 查詢實證 0 新副本／0 bytes；明確列出 `adapters/base.py`、`watch_events.py`、`templates/wakeup.txt`、`worker_workspace.py` 既有入口與最小擴檔需求交回原卡，不把 `done` 後清理當減量。
+- **驗收 6（85% 預警與 watchdog 保護）**：保留 85% 與 30 分鐘壓力週期，`supervisor_watchdog.py` 未動，相關 47 項測試全數通過。
+- **驗收 7（負例測試）**：保留原六類負例，補齊最後掃描後 cwd（檔案與目錄）、真實 `postgres` 環境引用、折返路徑／編碼／非 UTF-8／歧義、巢狀換檔、掛載、`SIGTERM`/`SIGKILL` 復原（含停放目錄）及舊 `pending`。
+- **驗收 8（Docker 與磁碟區）**：保留 v1 紀錄與 `idle-volumes.csv`，v5 未操作 Docker。
+- **驗收 9（前後用量、完整明細、稽核、獨審與 CI）**：保留每日用量與歷史異常（已知／未知區分）、新增受控 `last-kept.jsonl` 對帳、修復 `_unlink` 與 `_append_log` 兩項稽核缺陷；待新 SHA 重跑必要 CI 並交 Codex 獨審。
+- **驗收 10（不碰 staging／正式環境／他人程式／角色政策）**：完全遵守，僅改 v7 核准 3 檔。
 
 ## v4 修前重現（同一支腳本、正式入口、隔離目錄）
 
