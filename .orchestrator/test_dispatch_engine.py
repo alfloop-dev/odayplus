@@ -3564,6 +3564,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         on_branch, detached = slow_head.read_text(encoding="utf-8"), self._git("rev-parse", "HEAD", cwd=place) + "\n"
         names = {ctx["worktree_path"].resolve(): f"checkout of {ctx['task_id']}" for ctx in both}
         names |= {Path(f"/proc/{ctx['pid']}/cmdline"): f"process of {ctx['task_id']}" for ctx in both}
+        real_unchanged = worker_workspace._checkout_unchanged
         its_process, moved = Path(f"/proc/{slow['pid']}/cmdline"), place.with_name("moved-away")
 
         class Clock(datetime):
@@ -3672,6 +3673,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         for name, published, stuck_from, of_slow in (
             ("before anything is proven", False, "list 1", (False, False)),
             ("before the last proof", False, "recent", (None, False)),
+            ("its files, once it was proven for the last time", False, "recent", (None, False)),
             ("its process, before anything is proven", False, "list 1", unproven),
             ("its process, before the last proof", False, "recent", unproven),
             # Last, as its lease remembers it.
@@ -3681,7 +3683,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 self._forget_pushes(slow)
                 self.status_path.write_text(board, encoding="utf-8")
                 after, release = copy.deepcopy(state), threading.Event()
-                process = name.startswith("its process")
+                process, files = name.startswith("its process"), name.startswith("its files")
                 if published:
                     self._git("push", alias.as_uri(), f"HEAD:refs/heads/{slow['branch']}", cwd=place)
                     self.assertEqual(self._git("for-each-ref", f"refs/remotes/origin/{slow['branch']}"), "")
@@ -3692,8 +3694,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         reading.append(threading.current_thread())
                         _release.wait(60)
 
-                def refusal(cwd, _block=block, _process=process, **kwargs):
-                    if not _process and Path(cwd).resolve() == place:
+                def refusal(cwd, _block=block, _other=process or files, **kwargs):
+                    if not _other and Path(cwd).resolve() == place:
                         _block()
                     return real(cwd, **kwargs)
 
@@ -3702,11 +3704,17 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         _block()
                     return real_bytes(path)
 
+                def unchanged(seen, _block=block, _files=files):
+                    if _files and seen[0].checkout == place:
+                        _block()
+                    return real_unchanged(seen)
+
                 reading.clear()
                 try:
                     with (
                         mock.patch.object(worktree_cleanliness, "git_metadata_source_refusal", refusal),
                         mock.patch.object(worker_workspace, "git_metadata_source_refusal", refusal),
+                        mock.patch.object(worker_workspace, "_checkout_unchanged", unchanged),
                         mock.patch.object(Path, "read_bytes", read_bytes),
                     ):
                         started = time.monotonic()
