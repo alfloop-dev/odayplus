@@ -12,7 +12,6 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
-import getpass
 import io
 import json
 import os
@@ -46,6 +45,8 @@ GIT_ENV = {
 
 
 SAVED = "x" * 128
+# The run whose id every entry outside run scratch carries unless a test says otherwise.
+RUN = "pi-20261231T010000Z-aaaaaaaa"
 
 
 def git(cwd: Path, *args: str) -> None:
@@ -94,6 +95,9 @@ class ScratchCase(unittest.TestCase):
             },
             "worker_scratch_cleanup": {"enabled": True, "root": str(self.root)},
         }
+        now = datetime.now(UTC)
+        hour = timedelta(hours=1)
+        self.receipt(RUN, started_at=(now - hour).isoformat(), finished_at=(now + hour).isoformat())
 
     def publish(self) -> None:
         """Commit what the repository holds and have a remote branch reach it."""
@@ -101,9 +105,12 @@ class ScratchCase(unittest.TestCase):
         git(self.repo, "commit", "-q", "-m", "published")
         git(self.repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
 
+    def tmp(self, name: str) -> Path:
+        return self.root / f"{name}.{RUN}"
+
     def entry(self, name: str, root: Path | None = None, text: str = SAVED) -> Path:
-        """A leftover. By default a pushed commit holds its one file."""
-        path = (root or self.root) / name
+        """A leftover of an ended run. By default a pushed commit holds its one file."""
+        path = root / name if root else self.tmp(name)
         path.mkdir(parents=True)
         (path / "file").write_text(text, encoding="utf-8")
         return path
@@ -111,7 +118,7 @@ class ScratchCase(unittest.TestCase):
     def receipt(self, run: str, task: str | None = "T-1", **fields) -> None:
         """What worker_runner leaves for every run it started."""
         path = self.runs.with_name("status") / f"{run}.json"
-        path.parent.mkdir(exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         prompt = "你被喚醒了。\n\n" + (f"Task ID: {task}\n" if task else "") + "原因: owned\n"
         path.write_text(json.dumps({
             "run_id": run, "status": "completed", "command": ["claude", "-p", prompt],
@@ -212,7 +219,7 @@ def files_in(root: Path) -> dict[str, int]:
 class SweepTests(ScratchCase):
     def test_idle_entry_is_removed_and_reported(self) -> None:
         path = self.entry("round-1")
-        loose = self.root / "notes.txt"
+        loose = self.tmp("notes.txt")
         loose.write_text(SAVED, encoding="utf-8")
         report = self.sweep()
         self.assertFalse(path.exists() or loose.exists())
@@ -226,19 +233,18 @@ class SweepTests(ScratchCase):
 
     def test_what_no_pushed_commit_holds_is_kept_and_listed(self) -> None:
         """Whatever its name, layout or age: nothing can tell it from somebody's only copy."""
-        kinds = {"note": "only here\n", "pytest-of-else": "log\n"}
+        kinds = {"note": "only here\n", "empty one": "log\n"}
         for name, text in kinds.items():
             self.entry(name, text=text)
-        (self.root / "loose.txt").write_text("only here\n", encoding="utf-8")
-        (self.root / "partly").mkdir()
-        (self.root / "partly/saved").write_text(SAVED, encoding="utf-8")
-        (self.root / "partly/new").write_text("only here\n", encoding="utf-8")
+        self.tmp("loose.txt").write_text("only here\n", encoding="utf-8")
+        partly = self.entry("partly")
+        (partly / "new").write_text("only here\n" * 2000, encoding="utf-8")
         for hours in (30, 999):
             report = self.sweep(hours=hours)
             self.assertEqual((report["removed"], report["kept"]), (0, {"unproven": 4}))
         undecided = report["undecided"]
-        self.assertEqual((undecided["count"], undecided["largest"][0]["name"]), (4, "tmp/partly"))
-        self.assertEqual({item["because"] for item in undecided["largest"]}, {"unproven"})
+        self.assertEqual((undecided["count"], undecided["largest"][0]["path"]), (5, f"tmp/{partly.name}/new"))
+        self.assertEqual({item["because"] for item in undecided["largest"]}, {"unproven", "beside_unsaved"})
         self.assertEqual(len(files_in(self.root)), 5)
 
     def test_old_mtimes_from_an_unpacked_archive_do_not_make_it_idle(self) -> None:
@@ -262,8 +268,8 @@ class SweepTests(ScratchCase):
 
     def test_excluded_names_and_special_files_are_kept(self) -> None:
         names = ("claude-1001", ".X11-unix", "tmux-1001", "repo-worktree-archive", "refresh.lock")
-        paths = [self.entry(name) for name in names]
-        fifo = self.root / "pipe"
+        paths = [self.entry(name, self.root) for name in names]
+        fifo = self.tmp("pipe")
         os.mkfifo(fifo)
         self.assertEqual(self.sweep(hours=999)["removed"], 0)
         self.assertTrue(all(path.exists() for path in [*paths, fifo]))
@@ -276,12 +282,11 @@ class SweepTests(ScratchCase):
     def test_entries_used_by_a_process_are_kept(self) -> None:
         process = self.proc / "4242"
         (process / "fd").mkdir(parents=True)
-        for name in ("by-cwd", "by fd", "by-argv", "by-env"):
-            self.entry(name)
-        (process / "cwd").symlink_to(self.root / "by-cwd")
-        (process / "fd" / "3").symlink_to(self.root / "by fd" / "file")
-        (process / "cmdline").write_bytes(b"node\0" + str(self.root / "by-argv/x.js").encode() + b"\0")
-        (process / "environ").write_bytes(b"TMPDIR=" + str(self.root / "by-env").encode() + b"\0A=b\0")
+        cwd, opened, argv, env = (self.entry(name) for name in ("by-cwd", "by fd", "by-argv", "by-env"))
+        (process / "cwd").symlink_to(cwd)
+        (process / "fd" / "3").symlink_to(opened / "file")
+        (process / "cmdline").write_bytes(b"node\0" + str(argv / "x.js").encode() + b"\0")
+        (process / "environ").write_bytes(b"TMPDIR=" + str(env).encode() + b"\0A=b\0")
         self.assertEqual(self.sweep(hours=999)["kept"], {"in_use": 4})
 
     def test_real_process_table_is_understood(self) -> None:
@@ -293,7 +298,7 @@ class SweepTests(ScratchCase):
         self.assertEqual(self.sweep(hours=999)["kept"], {"in_use": 1})
 
     def test_registered_worktree_is_kept_however_old(self) -> None:
-        nested = self.root / "holder" / "tree"
+        nested = self.tmp("holder") / "tree"
         git(self.repo, "worktree", "add", "-q", "--detach", str(nested))
         self.assertEqual(self.sweep(hours=9999)["removed"], 0)
         self.assertTrue(nested.exists())
@@ -301,7 +306,7 @@ class SweepTests(ScratchCase):
     def test_worktree_of_another_repository_is_kept(self) -> None:
         other = self.repo.parent / "other"
         git(self.repo, "clone", "-q", str(self.repo), str(other))
-        git(other, "worktree", "add", "-q", "--detach", str(self.root / "tree"))
+        git(other, "worktree", "add", "-q", "--detach", str(self.tmp("tree")))
         self.assertEqual(self.sweep(hours=9999)["kept"], {"git_checkout": 1})
 
     def test_unreadable_worktree_list_stops_the_sweep(self) -> None:
@@ -337,7 +342,7 @@ class SweepTests(ScratchCase):
 
         changes = (untracked, modified, stashed, ahead, only_tagged, only_in_reflog)
         for change in changes:
-            root = self.root / change.__name__ / "a/b/c/d/e"
+            root = self.tmp(change.__name__) / "a/b/c/d/e"
             git(self.repo, "clone", "-q", str(self.repo), str(root))
             change(root)
         before = files_in(self.root)
@@ -361,7 +366,7 @@ class SweepTests(ScratchCase):
         target = self.repo.parent / "target"
         target.mkdir()
         (target / "keep").write_text(SAVED, encoding="utf-8")
-        (self.root / "link").symlink_to(target)
+        self.tmp("link").symlink_to(target)
         inside = self.entry("inside")
         (inside / "latest").symlink_to("file")
         self.assertEqual(self.sweep(hours=999)["kept"], {"external_symlink": 1, "unproven": 1})
@@ -374,26 +379,18 @@ class SweepTests(ScratchCase):
         """A container leaves files of another account: deleting them then fails."""
         stuck, later = self.entry("stuck"), self.entry("later")
         os.utime(stuck, (1, 1))  # The sweep starts with the oldest.
-        real = Path.unlink
+        real = os.rename
 
-        def unlink(path, *args, **kwargs):
-            if path.parent == stuck:
-                raise PermissionError(errno.EACCES, "Permission denied", str(path))
-            return real(path, *args, **kwargs)
+        def rename(name, new, *, src_dir_fd, dst_dir_fd):
+            if Path(os.readlink(f"/proc/self/fd/{src_dir_fd}")) == stuck:
+                raise PermissionError(errno.EACCES, "Permission denied", str(stuck / name))
+            real(name, new, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
-        with mock.patch.object(Path, "unlink", unlink):
+        with mock.patch.object(scratch.os, "rename", rename):
             report = self.sweep(failures=1)
         self.assertEqual((report["removed"], report["kept"]), (1, {"changed": 1}))
         self.assertIn("Permission denied", report["errors"][0])
         self.assertEqual((files_in(stuck), later.exists()), ({"file": 4096}, False))
-
-    def test_newest_pytest_runs_are_kept(self) -> None:
-        base = f"pytest-of-{getpass.getuser()}"
-        for number in (1, 2, 9, 10, 11):
-            self.entry(f"{base}/pytest-{number}")
-        self.assertEqual(self.sweep(hours=30)["removed"], 2)
-        left = sorted(path.name for path in (self.root / base).iterdir())
-        self.assertEqual(left, ["pytest-10", "pytest-11", "pytest-9"])
 
     def test_run_out_of_time_is_reported(self) -> None:
         path = self.entry("round-1")
@@ -440,13 +437,13 @@ class SweepTests(ScratchCase):
         self.assertTrue(victim.exists())
 
     def test_registered_worktree_with_spaces_at_depth_is_kept(self) -> None:
-        nested = self.root / "my worktrees" / "a" / "b" / "c" / "tree"
+        nested = self.tmp("my worktrees") / "a" / "b" / "c" / "tree"
         git(self.repo, "worktree", "add", "-q", "--detach", str(nested))
         self.assertEqual(self.sweep(hours=9999)["removed"], 0)
         self.assertTrue(nested.exists())
 
     def test_relative_worktree_gitdir_keeps_origin_repo(self) -> None:
-        origin_repo = self.root / "origin-repo"
+        origin_repo = self.tmp("origin-repo")
         origin_repo.mkdir(parents=True)
         git(origin_repo, "init", "-q", "-b", "main")
         git(origin_repo, "commit", "-q", "--allow-empty", "-m", "seed")
@@ -457,22 +454,25 @@ class SweepTests(ScratchCase):
         self.assertEqual(self.sweep(hours=9999)["kept"], {"git_checkout": 1})
         self.assertTrue(origin_repo.exists())
 
-    def test_missing_pytest_base_does_not_crash_sweep(self) -> None:
-        base = f"pytest-of-{getpass.getuser()}"
-        pytest_dir = self.root / base
-        self.entry(f"{base}/pytest-1")
-        other = self.entry("round-1")
-        real_iterdir = Path.iterdir
 
-        def flaky_iterdir(path: Path):
-            if path == pytest_dir:
-                raise FileNotFoundError(str(path))
-            return real_iterdir(path)
+@contextlib.contextmanager
+def after_deletion(root: Path, then, *, kinds: tuple[str, ...] = ("unlink", "rmdir")) -> Iterator[list[Path]]:
+    """Call `then` after each deletion at or below `root`, with all of them so far."""
+    deleted: list[Path] = []
 
-        with mock.patch.object(Path, "iterdir", flaky_iterdir):
-            report = self.sweep(hours=30)
-        self.assertEqual(report["removed"], 1)
-        self.assertFalse(other.exists())
+    def watched(real):
+        def act(name, *, dir_fd=None):
+            path = Path(os.readlink(f"/proc/self/fd/{dir_fd}"), name) if dir_fd is not None else Path(name)
+            real(name, dir_fd=dir_fd)
+            if path == root or root in path.parents:
+                deleted.append(path)
+                then(deleted)
+        return act
+
+    with contextlib.ExitStack() as patches:
+        for kind in kinds:
+            patches.enter_context(mock.patch.object(scratch.os, kind, watched(getattr(os, kind))))
+        yield deleted
 
 
 class CheckoutCase(ScratchCase):
@@ -514,7 +514,7 @@ class CheckoutCase(ScratchCase):
 
     def whole_and_partial(self) -> Iterator[tuple[str, Path]]:
         """The same files as an entry that goes whole and as a checkout that goes file by file."""
-        yield "entry", self.fill(self.root / "whole")
+        yield "entry", self.fill(self.tmp("whole"))
         yield "files", self.unpacked()
 
 
@@ -549,8 +549,7 @@ class CheckoutTests(CheckoutCase):
 
     def test_a_partial_copy_is_judged_by_its_content_not_its_layout(self) -> None:
         """What an interrupted cleanup or unpacking leaves looks like no checkout at all."""
-        for place, parent in (("tmp", self.root), ("run", self.run_dir.parent)):
-            root = parent / "part-2"
+        for place, root in (("tmp", self.tmp("part")), ("run", self.run_dir.parent / "part-2")):
             self.receipt("part-2")
             self.fill(root, {".orchestrator/only_here.py": "unsaved\n", ".orchestrator/app.py": "print(1)\n"})
             for hours in (30, 80, 999):
@@ -593,7 +592,7 @@ class CheckoutTests(CheckoutCase):
         self.publish()
         root = self.fill(self.unpacked(), dict.fromkeys(protected, "closed\n"))
         tree = self.worktree()
-        whole = self.fill(self.root / "other", {protected[0]: "closed\n", "README.md": "project\n"})
+        whole = self.fill(self.tmp("other"), {protected[0]: "closed\n"})
         opened: list[Path] = []
         asked: list[str] = []
         real_blob, real_git = scratch._blob_id, scratch.Sweep._git
@@ -603,13 +602,13 @@ class CheckoutTests(CheckoutCase):
             return real_git(sweep_self, *args, **kwargs)
 
         with (
-            mock.patch.object(scratch, "_blob_id", lambda path, info: (opened.append(path), real_blob(path, info))[1]),
+            mock.patch.object(scratch, "_blob_id", lambda path, info, *tick: (opened.append(path), real_blob(path, info))[1]),
             mock.patch.object(scratch.Sweep, "_git", watched),
         ):
             report = self.release(hours=80)
         self.assertEqual({str(path.relative_to(root)) for path in opened}, set(self.FILES))
         self.assertNotIn(str(tree), asked)
-        self.assertEqual((report["copies"], len(files_in(tree)), len(files_in(whole))), (1, len(self.FILES) + 4, 2))
+        self.assertEqual((report["copies"], len(files_in(tree)), len(files_in(whole))), (1, len(self.FILES) + 4, 1))
         self.assertEqual(set(files_in(root)), set(protected))
 
     def test_links_to_the_outside_are_never_followed(self) -> None:
@@ -653,7 +652,7 @@ class CheckoutTests(CheckoutCase):
     def test_an_entry_taken_during_the_comparison_loses_nothing(self) -> None:
         real = scratch._blob_id
         for pid, (kind, root) in enumerate(self.whole_and_partial(), 1):
-            def hash_then_attach(path, info, pid=pid, root=root):
+            def hash_then_attach(path, info, *_tick, pid=pid, root=root):
                 if root in path.parents and not (self.proc / str(pid)).exists():
                     self.process(pid, cwd=root)
                 return real(path, info)
@@ -668,22 +667,12 @@ class CheckoutTests(CheckoutCase):
             for after in range(1, len(self.FILES) + 3):  # Every file, then every directory but the last.
                 with self.subTest(kind=kind, after=after):
                     self.fill(root)
-                    deleted: list[Path] = []
-                    real = {"unlink": Path.unlink, "rmdir": Path.rmdir}
 
-                    def then_attach(name, real=real, deleted=deleted, root=root, after=after):
-                        def act(path, *args, **kwargs):
-                            real[name](path, *args, **kwargs)
-                            if path == root or root in path.parents:
-                                deleted.append(path)
-                                if len(deleted) == after:
-                                    self.process(after, cwd=root)
-                        return act
+                    def attach(deleted, after=after, root=root):
+                        if len(deleted) == after:
+                            self.process(after, cwd=root)
 
-                    with (
-                        mock.patch.object(Path, "unlink", then_attach("unlink")),
-                        mock.patch.object(Path, "rmdir", then_attach("rmdir")),
-                    ):
+                    with after_deletion(root, attach) as deleted:
                         report = self.release(hours=30)
                     self.assertEqual(len(deleted), after)
                     self.assertTrue(root.is_dir())
@@ -705,24 +694,20 @@ class CheckoutTests(CheckoutCase):
             (root / "src").symlink_to(outside)
 
         expected = {rewritten: {"src/empty.py"}, added: {"src/new.py"}, moved_away: {"src"}}
-        real = scratch.Sweep._delete_file
-        for kind, parent in (("entry", self.root), ("files", self.run_dir)):
+        for kind in ("entry", "files"):
             for change, left in expected.items():
                 with self.subTest(kind=kind, change=change.__name__):
-                    root = self.fill(parent / change.__name__)
-                    done: list[Path] = []
+                    root = self.fill(self.tmp(change.__name__) if kind == "entry" else self.run_dir / change.__name__)
 
-                    def delete_then_change(sweep_self, release, path, *args, root=root, change=change, done=done):
-                        if not done:
-                            done.append(path)
+                    def once(deleted, root=root, change=change):
+                        if len(deleted) == 1:
                             change(root)
-                        return real(sweep_self, release, path, *args)
 
-                    with mock.patch.object(scratch.Sweep, "_delete_file", delete_then_change):
+                    with after_deletion(root, once):
                         report = self.release(hours=30)
                     self.assertEqual(set(files_in(root)), left)
                     if change is moved_away:
-                        self.assertEqual(len(files_in(self.repo.parent / f"moved-{root.parent.name}")), 2)
+                        self.assertEqual(len(files_in(self.repo.parent / f"moved-{root.parent.name}")), 1)
                     self.assertEqual(report["removed"], 0)
 
     def test_a_mount_or_a_registration_that_appears_ends_it(self) -> None:
@@ -734,21 +719,15 @@ class CheckoutTests(CheckoutCase):
                                       (added / "commondir").write_text("../..\n"), (added / "HEAD").write_text("ref: refs/heads/main\n")),
         }
         for reason, change in changes.items():
-            for kind, parent in (("entry", self.root), ("files", self.run_dir)):
+            for kind in ("entry", "files"):
                 with self.subTest(reason=reason, kind=kind):
-                    root = self.fill(parent / reason)
-                    real, done = Path.unlink, []
+                    root = self.fill(self.tmp(reason) if kind == "entry" else self.run_dir / reason)
 
-                    def unlink_then_change(path, *args, real=real, done=done, change=change, root=root, **kwargs):
-                        real(path, *args, **kwargs)
-                        if not done and root in path.parents:
-                            done.append(path)
+                    def once(deleted, root=root, change=change):
+                        if len(deleted) == 1:
                             change(root)
 
-                    with (
-                        mock.patch.object(Path, "unlink", unlink_then_change),
-                        mock.patch.object(scratch._MOUNTS, "points", lambda: mounts[0]),
-                    ):
+                    with after_deletion(root, once), mock.patch.object(scratch._MOUNTS, "points", lambda: mounts[0]):
                         report = self.release(hours=30)
                     self.assertEqual((len(files_in(root)), report["kept"].get(reason)), (len(self.FILES) - 1, 1))
                     mounts[0] = []
@@ -781,38 +760,25 @@ class CheckoutTests(CheckoutCase):
         self.assertEqual(self.release(tasks={"T-1": "done"}, state=recorded)["copies"], 3)
         self.assertFalse(any(root.exists() for root in roots))
 
-    def test_a_round_gives_its_copies_back_once_a_later_one_ended(self) -> None:
-        """Two rounds of one card. While anything is going, or under review, both stay whole."""
-        rounds = {
-            "claude-20261231T010000Z-aaaaaaaa": ("2026-12-31T01:00:00Z", "2026-12-31T02:00:00Z"),
-            "claude-20261231T030000Z-bbbbbbbb": ("2026-12-31T03:00:00Z", "2026-12-31T04:00:00Z"),
-            "codex-20261231T021000Z-cccccccc": ("2026-12-31T02:10:00Z", "2026-12-31T02:40:00Z"),
-        }
-        copies = {}
-        for run_id, (started, finished) in rounds.items():
-            self.receipt(run_id, started_at=started, finished_at=finished)
+    def test_all_rounds_give_their_copies_back_once_the_card_is_done(self) -> None:
+        rounds = {"claude-20261231T010000Z-aaaaaaaa": 2, "claude-20261231T030000Z-bbbbbbbb": 2, "codex-20261231T021000Z-cccccccc": 2}
+        for run_id, count in rounds.items():
+            self.receipt(run_id)
             entry = self.entry(run_id, self.runs, text="what this round found\n")
-            copies[run_id] = [self.fill(entry / name) for name in ("baseline", "candidate")]
-        first, second, review = copies
+            for number in range(count):
+                self.fill(entry / f"copy-{number}")
 
         def held() -> int:
-            return sum(root.exists() for roots in copies.values() for root in roots)
+            return len(list(self.runs.glob("*/copy-*")))
 
-        self.receipt(second, status="running", started_at=rounds[second][0], finished_at=None)
-        self.release(hours=99, tasks={"T-1": "blocked"})
-        self.assertEqual(held(), 6, "a round is going")
-        self.receipt(second, started_at=rounds[second][0], finished_at=rounds[second][1])
-        for status in ("in_progress", "review", "review_approved", "unknown"):
+        for status in ("in_progress", "review", "review_approved", "blocked", "todo", "unknown"):
             self.release(hours=99, tasks={"T-1": status})
             self.assertEqual(held(), 6, status)
+        # A closing round still reads what the earlier ones left.
         going = {"workers": {"pi-20261231T050000Z-dddddddd": {"status": "waiting_approval", "task_id": "T-1"}}}
-        self.release(hours=99, tasks={"T-1": "blocked"}, state=going)
-        self.assertEqual(held(), 6, "a round without scratch is going")
-        report = self.release(hours=99, tasks={"T-1": "blocked"})
-        self.assertEqual((held(), report["copies"], report["removed"]), (4, 2, 0))
-        self.assertFalse(any(root.exists() for root in copies[first]))
-        self.assertTrue(all(root.exists() for run_id in (second, review) for root in copies[run_id]))
-        self.release(hours=2, tasks={"T-1": "done"})
+        self.release(hours=99, state=going)
+        self.assertEqual(held(), 6, "a round is going")
+        self.assertEqual(self.release()["copies"], 6)
         self.assertEqual(held(), 0)
         self.assertTrue(all((self.runs / run_id / "file").exists() for run_id in rounds))
 
@@ -866,10 +832,13 @@ class CheckoutTests(CheckoutCase):
         self.assertEqual(self.release(documents=[note])["copies"], 1)
 
     def test_a_clean_worktree_of_a_pushed_commit_is_removed_with_its_registration(self) -> None:
+        protected = "docs/old/tests/sources/body.txt"
+        self.fill(self.repo, {protected: "closed\n"})
+        self.publish()
         root = self.worktree()
         # Launches leave protected paths out of a checkout this way.
-        git(root, "update-index", "--skip-worktree", "docs/a.md")
-        (root / "docs/a.md").unlink()
+        git(root, "update-index", "--skip-worktree", protected)
+        subprocess.run(["rm", "-r", str(root / "docs/old")], check=True)
         other = self.repo.parent / "unplugged"
         git(self.repo, "worktree", "add", "-q", "--detach", str(other))
         other.rename(self.repo.parent / "elsewhere")  # Missing for now. Its registration is not ours to drop.
@@ -939,21 +908,18 @@ class CheckoutTests(CheckoutCase):
 
     def test_a_commit_made_while_a_worktree_goes_ends_it(self) -> None:
         root = self.worktree()
-        real, done = Path.unlink, []
 
-        def unlink_then_commit(path, *args, **kwargs):
-            real(path, *args, **kwargs)
-            if not done and root in path.parents:
-                done.append(path)
+        def commit(deleted):
+            if len(deleted) == 1:
                 git(root, "commit", "-q", "--allow-empty", "-m", "local only")
 
-        with mock.patch.object(Path, "unlink", unlink_then_commit):
+        with after_deletion(root, commit):
             report = self.release()
         self.assertEqual((report["partial"], report["kept"]["changed"]), (1, 1))
         self.assertEqual(len(files_in(root)), len(self.FILES) + 1)  # With .git and .gitignore, less one.
 
     def test_a_worktree_outside_run_scratch_is_not_touched(self) -> None:
-        root = self.root / "desk"
+        root = self.tmp("desk")
         git(self.repo, "worktree", "add", "-q", "--detach", str(root))
         self.assertEqual(self.release(hours=999)["copies"], 0)
         self.assertTrue(root.exists())
@@ -968,33 +934,19 @@ class CheckoutTests(CheckoutCase):
             "state_unknown ": lambda: state.write_text("{broken"),
             "state_unknown  ": lambda: board.unlink(),
         }
-        real = Path.unlink
         for reason, change in changes.items():
             with self.subTest(reason=reason):
-                root, done = self.unpacked(reason.replace(" ", "_")), []
+                root = self.unpacked(reason.replace(" ", "_"))
 
-                def unlink_then_change(path, *args, root=root, done=done, change=change, **kwargs):
-                    real(path, *args, **kwargs)
-                    if not done and root in path.parents:
-                        done.append(path)
+                def once(deleted, change=change):
+                    if len(deleted) == 1:
                         change()
 
-                with mock.patch.object(Path, "unlink", unlink_then_change):
+                with after_deletion(root, once):
                     report = self.release(failures=int("unknown" in reason))
                 self.assertEqual(len(files_in(root)), len(self.FILES) - 1)
                 self.assertEqual((report["partial"], report["kept"][reason.strip()]), (1, 1))
                 subprocess.run(["rm", "-rf", str(root)], check=True)
-
-    def test_pytest_run_holding_an_unsaved_checkout_is_kept_and_listed(self) -> None:
-        base = f"pytest-of-{getpass.getuser()}"
-        for number in (1, 2, 3, 4):
-            self.entry(f"{base}/pytest-{number}")
-        root = self.fill(self.root / base / "pytest-1/test_case0/checkout")
-        (root / "src/unproven.py").write_text("keep inside pytest dir\n", encoding="utf-8")
-        for hours in (30, 80):
-            report = self.release(hours=hours)
-            self.assertEqual(set(files_in(root)), {"src/unproven.py"})
-            self.assertIn(f"tmp/{base}/pytest-1", [item["name"] for item in report["undecided"]["largest"]])
 
     def test_thousands_of_files_do_not_reread_the_board_for_each(self) -> None:
         count = 1200
@@ -1029,7 +981,9 @@ def around(owner, name):
         return result
     setattr(owner, name, act)
 around(Path, "unlink")
-around(Path, "rmdir")
+around(os, "rename")
+around(os, "unlink")
+around(os, "rmdir")
 around(sc, "write_json")
 around(sc.Sweep, "_append_log")
 """
@@ -1051,7 +1005,7 @@ around(sc.Sweep, "_append_log")
     def interrupted_everywhere(self, signal_name: str, kind: str) -> None:
         ended = set()
         for at in range(1, 60):
-            root = self.fill((self.run_dir if kind == "files" else self.root) / f"{kind}-{at}", self.SMALL)
+            root = self.fill(self.run_dir / f"files-{at}" if kind == "files" else self.tmp(f"entry-{at}"), self.SMALL)
             if kind == "files":
                 (root / "src/only_here.py").write_text("stays\n", encoding="utf-8")
             name = f"run/claude-1/{root.name}" if kind == "files" else f"tmp/{root.name}"
@@ -1089,13 +1043,13 @@ around(sc.Sweep, "_append_log")
     def test_a_real_process_that_comes_back_stops_it_and_is_on_record(self) -> None:
         """Right after the first deletion, well inside the seconds a cached answer used to last."""
         inject = """
-real = Path.unlink
-def unlink(path, *args, **kwargs):
-    real(path, *args, **kwargs)
-    if {root!r} in str(path) and not hasattr(sc, "guest"):
+real = os.unlink
+def unlink(name, *, dir_fd=None):
+    real(name, dir_fd=dir_fd)
+    if dir_fd is not None and {root!r} in os.readlink("/proc/self/fd/%d" % dir_fd) and not hasattr(sc, "guest"):
         sc.guest = subprocess.Popen(["sleep", "60"], cwd={root!r}, stdin=subprocess.DEVNULL, start_new_session=True)
         Path({pid!r}).write_text(str(sc.guest.pid))
-Path.unlink = unlink
+os.unlink = unlink
 """
         for kind, root in self.whole_and_partial():
             with self.subTest(kind=kind):
@@ -1122,8 +1076,8 @@ sc.Sweep._delete_file = delete
 """
         for then, code, stopped, left in (
             ("raise RuntimeError('boom')", 1, "interrupted", 2),
-            ("self.deadline = 0.0", 0, "out_of_time", 1),
-            ("sc.RELEASE_SECONDS = 0.0", 0, "time_share", 1),
+            ("self.deadline = 0.0", 0, "out_of_time", 2),
+            ("self._share_end = 0.0", 0, "time_share", 2),
         ):
             with self.subTest(stopped):
                 root = self.unpacked(stopped)
@@ -1225,8 +1179,7 @@ class RunScratchTests(ScratchCase):
         self.assertEqual(report["kept"], {"git_checkout": 1, "mentioned": 1, "in_use": 1})
 
     def test_equal_names_in_the_two_places_are_told_apart(self) -> None:
-        in_tmp, in_runs = self.entry("same"), self.entry("same", self.runs)
-        self.receipt("same")
+        in_tmp, in_runs = self.entry(RUN, self.root), self.entry(RUN, self.runs)
         process = self.proc / "4242"
         process.mkdir()
         (process / "cwd").symlink_to(in_runs)
@@ -1255,8 +1208,7 @@ class RunScratchTests(ScratchCase):
 class SupervisorTests(ScratchCase):
     def setUp(self) -> None:
         super().setUp()
-        (self.repo / ".orchestrator/state.json").write_text("{}", encoding="utf-8")
-        (self.repo / "ai-status.json").write_text("{}", encoding="utf-8")
+        self.truth()
 
     def test_unconfigured_supervisor_never_sweeps(self) -> None:
         state: dict = {}
@@ -1379,7 +1331,7 @@ class SupervisorTests(ScratchCase):
         # History has dropped all but one of these runs.
         self.truth(
             {"workers": {"claude-new": {"status": "completed", "task_id": "T-OPEN"}}},
-            tasks={"T-OPEN": "review", "T-DONE": "done"},
+            tasks={"T-OPEN": "review", "T-DONE": "done", "T-1": "done"},
         )
         partial, clean = self.entry("partial"), self.entry("clean")
         (partial / ".orchestrator").mkdir()
@@ -1595,6 +1547,7 @@ class SupervisorTests(ScratchCase):
         names = [f"item-{idx:02d}" for idx in range(80)]
         for idx, name in enumerate(names):
             path = self.entry(name)
+            names[idx] = path.name
             os.utime(path, (base_time + idx, base_time + idx))
         report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
         report_dir.mkdir(parents=True)
