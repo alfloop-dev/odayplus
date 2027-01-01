@@ -7,7 +7,7 @@
 | compare.sh | 完整入口：取出兩版、依 lockfile 建環境、產生資料、依序執行、對帳 | `5e7c00575c37f774ba495c04cf736732fedf7e26d08c042d0a61a605d00b92c5` |
 | seed_bench.py | 只由原始碼產生兩份輸入檔，`_seed_db` 為原函式原文 | `96926e104541961d3ad32a29ff7b8f55f9fefc77c76425b041372f7de8b5e78a` |
 | bench2.py | 與 8284228819 相同，未改 | `f52054656a79886af9d7add9c23c5137ddb21138cd56a7aa57c1949f610542ce` |
-| reconcile.py | 同一入口對帳 JSON／CSV 的末次有效同輪配對、負載與五秒成功，含 `--self-test` | `f1314661c816f8006f589cf7091441c4eb8fa6524e52e0c72e6a65054a7462f6` |
+| reconcile.py | 同一入口對帳 JSON／CSV 的末次有效同輪配對、負載與五秒成功，拒絕空來源與跨來源撞名，含 `--self-test` | `00272a87101169455fee223142ef7af0c5520c57613617cc696b8a44b655c1be` |
 | run_e2e.sh | 兩個指定瀏覽器案例的執行腳本，原檔未改 | `4e4ea24da9b700fae1f65fb22160c63b7a27cabf39bdc26923fb77ab1e0a1848` |
 
 由本檔還原並執行（需要 git、uv 與 repo clone，不需要任何既有暫存檔）。extract.py 只接受上表檔名，任何雜湊不符即停止且不寫檔：
@@ -19,6 +19,8 @@ python3 "$PWD/bench/reconcile.py" --self-test
 python3 "$PWD/bench/reconcile.py" original-requests.csv rebuild-requests.csv
 bash "$PWD/bench/compare.sh" <repo clone> "$PWD/work"
 ```
+
+每個 CLI 來源須有請求資料；空目錄、零請求 JSON、空 CSV 或僅表頭 CSV 會指出缺件並 exit 2，與有效來源混讀也拒絕。每個 dataset 標籤只能來自一個 CLI 來源；不同來源標籤相同（含同名 out 目錄、同名無標籤 CSV、保留標籤的匯出重讀）明確拒絕為 ambiguous dataset，exit 2，不輸出部分報表或 CSV。目錄名稱／檔名只是顯示標籤，不作為合併來源的依據。單一來源內的既有配對與多 dataset CSV 匯出重讀維持不變；來源拆開後不能靠原標籤重新合併。
 
 <details><summary>compare.sh</summary>
 
@@ -500,6 +502,8 @@ main()
 python reconcile.py <JSON directory | CSV> ... [--csv output.csv]
 python reconcile.py --self-test
 Legacy CSV timings are rounded observations, not recovered raw precision.
+Every source must contain requests. Dataset labels must belong to exactly one
+source per invocation, including exported CSV; ambiguous inputs are refused.
 """
 import argparse
 import csv
@@ -594,6 +598,40 @@ def validate(records):
         if not re.fullmatch(r"[1-9][0-9]*-(?:base|fixed)-(?:keep|cancel)", r["run"]):
             raise ValueError(f"unexpected run: {key}")
     return index
+
+
+def read_sources(sources):
+    records, owners = [], {}
+    for source in map(Path, sources):
+        rows = []
+        if source.is_dir():
+            for path in sorted(source.glob("*.json")):
+                part = list(from_json(path, source.name))
+                if not part:
+                    raise ValueError(f"missing requests: {path}")
+                rows.extend(part)
+        else:
+            with source.open() as f:
+                for row in csv.DictReader(f):
+                    row.setdefault("dataset", source.stem)
+                    row.setdefault("timing_precision", "rounded")
+                    row.setdefault("server_observed", "")
+                    rows.append(row)
+        if not rows:
+            raise ValueError(f"missing requests: {source}")
+        labels = {row["dataset"] for row in rows}
+        if any(not label or not label.strip() for label in labels):
+            raise ValueError(f"missing dataset label: {source}")
+        # A label is a display name, not proof that two inputs are one run.
+        # Refuse even complementary request keys and CSV exported separately.
+        for label in sorted(labels):
+            if label in owners:
+                raise ValueError(f"ambiguous dataset {label!r}: {owners[label]} and {source.resolve()}")
+            owners[label] = source.resolve()
+        validate(rows)
+        records.extend(rows)
+    validate(records)
+    return records
 
 
 def select_history(rows):
@@ -785,6 +823,120 @@ class ReconciliationTests(unittest.TestCase):
         self.assertIn("MISMATCH request sequence", out.getvalue())
 
 
+    def write_csv(self, path, rows, columns=COLUMNS):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", newline="") as f:
+            writer = csv.DictWriter(f, columns, extrasaction="ignore", lineterminator="\n")
+            writer.writeheader(); writer.writerows(rows)
+
+    def cli(self, *args):
+        import subprocess
+        import sys
+        return subprocess.run([sys.executable, str(Path(__file__).resolve()), *map(str, args)],
+                              capture_output=True, text=True, timeout=30)
+
+    def complementary_rows(self, mode):
+        rows = []
+        for prefix, _ in SCENARIOS:
+            for round_ in range(5):
+                rows.append(self.row(run="1-" + mode, rid=f"{prefix}{round_}-d", last_valid="0"))
+                if prefix != "s":
+                    rows.append(self.row(run="1-" + mode, rid=f"{prefix}{round_}-h{2 if prefix == 'o' else 5}"))
+        return rows
+
+    def test_cli_complementary_csv_sources_and_export(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for columns in (COLUMNS, LEGACY_COLUMNS):
+                paths, exports = [], []
+                for side, mode in (("a", "base-keep"), ("b", "fixed-cancel")):
+                    path = root / side / "out.csv"
+                    self.write_csv(path, self.complementary_rows(mode), columns)
+                    export = root / side / "export.csv"
+                    result = self.cli(path, "--csv", export)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertNotIn("| matched |", result.stdout)
+                    paths.append(path); exports.append(export)
+                for inputs in (paths, exports):
+                    result = self.cli(*inputs, "--csv", root / "rejected.csv")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("ambiguous dataset", result.stderr)
+                    self.assertIn(str(inputs[0].resolve()), result.stderr)
+                    self.assertIn(str(inputs[1].resolve()), result.stderr)
+                    self.assertNotIn("| matched |", result.stdout)
+                    self.assertFalse((root / "rejected.csv").exists())
+
+    def test_cli_same_named_json_directories_and_export(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths, exports = [], []
+            for side, mode in (("a", "base-keep"), ("b", "fixed-cancel")):
+                path = root / side / "out"
+                path.mkdir(parents=True)
+                raw = [{"rid": r["rid"], "last_valid": r["last_valid"] == "1", "cancel_attempted": False,
+                        "client": "http", "status": 200, "ms": 4999.9, "server": None}
+                       for r in self.complementary_rows(mode)]
+                (path / f"1-{mode}.json").write_text(json.dumps({"requests": raw}))
+                export = path.parent / "export.csv"
+                result = self.cli(path, "--csv", export)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("| matched |", result.stdout)
+                paths.append(path); exports.append(export)
+            for inputs in (paths, exports):
+                result = self.cli(*inputs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ambiguous dataset 'out'", result.stderr)
+                self.assertNotIn("| matched |", result.stdout)
+
+    def test_cli_empty_sources_alone_and_mixed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            valid = root / "valid.csv"
+            self.write_csv(valid, [self.row()])
+            empty_dir = root / "empty"
+            empty_dir.mkdir()
+            zero_json = root / "zero"
+            zero_json.mkdir()
+            zero_file = zero_json / "1-base-keep.json"
+            zero_file.write_text('{"requests": []}')
+            header = root / "header.csv"
+            self.write_csv(header, [])
+            blank = root / "blank.csv"
+            blank.touch()
+            for source, missing in ((empty_dir, empty_dir), (zero_json, zero_file), (header, header), (blank, blank)):
+                for inputs in ((source,), (source, valid), (valid, source)):
+                    result = self.cli(*inputs)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"missing requests: {missing}", result.stderr)
+                    self.assertEqual(result.stdout, "")
+            # A populated directory must not hide an empty JSON part either.
+            (zero_json / "1-fixed-cancel.json").write_text(json.dumps({"requests": [
+                {"rid": "r0-d", "last_valid": False, "cancel_attempted": False,
+                 "client": "http", "status": 200, "ms": 1, "server": None}]}))
+            self.assertIn(f"missing requests: {zero_file}", self.cli(zero_json).stderr)
+
+    def test_cli_single_source_pairing_and_duplicate_keys(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path, export = root / "input.csv", root / "export.csv"
+            rows = self.complementary_rows("base-keep") + self.complementary_rows("fixed-cancel")
+            self.write_csv(path, rows)
+            result = self.cli(path, "--csv", export)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.count("| matched |"), 15)
+            restored = self.cli(export)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            self.assertEqual(restored.stdout, result.stdout)
+            self.write_csv(path, rows + [rows[0]])
+            result = self.cli(path)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("duplicate request key", result.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sources", nargs="*")
@@ -796,18 +948,10 @@ def main():
         return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
     if not args.sources:
         parser.error("at least one source required")
-    records = []
-    for source in map(Path, args.sources):
-        if source.is_dir():
-            records.extend(r for p in sorted(source.glob("*.json")) for r in from_json(p, source.name))
-        else:
-            with source.open() as f:
-                for row in csv.DictReader(f):
-                    row.setdefault("dataset", source.stem)
-                    row.setdefault("timing_precision", "rounded")
-                    row.setdefault("server_observed", "")
-                    records.append(row)
-    validate(records)
+    try:
+        records = read_sources(args.sources)
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        parser.error(str(error))
     if args.csv:
         with args.csv.open("w", newline="") as f:
             writer = csv.DictWriter(f, COLUMNS, lineterminator="\n")
