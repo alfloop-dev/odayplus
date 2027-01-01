@@ -417,6 +417,7 @@ def test_pg16_wait_controls(intake_blank_db, monkeypatch, mode):
     assert receipt["sampler"]["stopped"]
     assert receipt["connections"] == [{"connection": 1, "server_version_num": version}]
     operation = receipt["operations"][0]
+    assert all(_wait_supported(query, receipt["sampler"]) for query in operation["queries"])  # the contract the summary applies
     observed = operation["queries"][0]
     if mode == "no_lock":
         waits = [q["wait"] for q in operation["queries"]]
@@ -606,6 +607,10 @@ def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connect
     assert "unobserved_intervals" not in json.dumps(receipt)
 
 
+class AdmissionNeverReached(AssertionError):
+    """The product's own fixtures failed first. A kept JUnit receipt has this name alone, never the output."""
+
+
 @pytest.mark.requires_live_env
 def test_pg16_current_checkout_6ms_deadline_expiry_persisted_unchanged(tmp_path):
     """Current-checkout 6ms control; independent from baseline b0c38536 4ms receipt.
@@ -686,10 +691,12 @@ def test_current_checkout_6ms_deadline_expiry_keeps_persisted_unchanged(parser_a
         text=True,
         timeout=300,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
-    text = output.read_text(encoding="utf-8")
-    assert "secret" not in text
+    text = output.read_text(encoding="utf-8") if output.exists() else ""
     records = [json.loads(line) for line in text.splitlines()]
+    if any((row["type"], row.get("phase"), row.get("outcome")) == ("phase", "setup", "failed") for row in records):
+        raise AdmissionNeverReached(result.stdout + result.stderr)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "secret" not in text
     tests = [row for row in records if row["type"] == "test"]
     assert len(tests) == 1
     assert tests[0]["sampler"]["stopped"] is True
@@ -799,6 +806,7 @@ def test_late_sampler_makes_waits_unknown_and_cannot_change_receipt(stuck, late_
         before = json.dumps(receipt)
         observed = receipt["operations"][0]["queries"][0]
         assert receipt["sampler"]["stopped"] is not stuck
+        assert _wait_supported(observed, receipt["sampler"])
         assert observed["execute_ms"] > 0 and receipt["operations"][0]["sql_count"] == 1
         if stuck:
             assert receipt["sampler"]["errors"] == [{"class": "SamplerStopTimeout", "sqlstate": None}]
@@ -2237,33 +2245,80 @@ def _added_to_totals(execution: dict, written: list[dict] | None) -> set[tuple[s
     return {whole, *left}
 
 
-def _totals_possible(counts: dict[str, int], nodes: list[set[tuple[str, ...]]]) -> bool:
-    """Whether one choice per node adds up to these totals."""
-    left = {tuple(counts.values())}
-    for choices in nodes:
-        taken = [[outcomes.count(k) for k in counts] for outcomes in choices]
-        left = {tuple(n - t for n, t in zip(rest, own, strict=True)) for rest in left for own in taken}
-        left = {rest for rest in left if all(n >= 0 for n in rest)}
-    return (0,) * len(counts) in left
+# What one node adds to the group: its testcases' outcomes, a call which ran, a failed setup and a failed teardown.
+_SUMS = (*_OUTCOMES, "calls", "setup", "teardown")
+_ADDS = tuple((*(_outcomes_of(testcases).count(k) for k in _OUTCOMES), int(seen["call"] in ("passed", "failed")),
+    int(seen["setup"] == "failed"), int(seen["teardown"] == "failed")) for seen, testcases in _WRITTEN)
 
 
-def _fitting_totals(counts: dict[str, int], executions: dict[str, list[dict]],
-        written: dict[str, list[dict]] | None) -> dict[str, list[dict]] | None:
-    """Each node's executions which have a part in some solution for these totals; None if there is no solution."""
-    added = {ref: [_added_to_totals(e, None if written is None else written.get(ref, [])) for e in own]
-        for ref, own in executions.items()}
-    nodes = {ref: frozenset().union(*own) for ref, own in added.items()}
-    if not _totals_possible(counts, list(nodes.values())):
-        return None
+def _solve(executions: dict[str, list[dict]], counts: dict[str, int] | None, written: dict[str, list[dict]] | None,
+        exit_code: int | None) -> tuple[dict[str, list[dict]], dict[str, int | str]] | None:
+    """All ways in which the nodes can have run TOGETHER, or None if there is none.
+
+    One execution per node, whose testcases add up to JUnit's totals (None: no totals), and of which exit 0 lets none
+    fail and exit 1 needs one which did; any other exit says nothing. Returns each node's executions which have a part
+    in some solution, and the sums which every solution shares: a sum can be certain where no single node is.
+    Choices which leave the same totals are one state with the least and the most of each sum, never multiplied out.
+    """
+    keys, goal = tuple(counts or ()), tuple((counts or {}).values())
+    nodes: dict[str, frozenset] = {}
+    for ref, own in executions.items():
+        left = None if written is None else written.get(ref, [])
+        nodes[ref] = frozenset((_EXECUTIONS.index(seen), tuple(outcomes.count(k) for k in keys)) for seen in own
+            if exit_code != 0 or "failed" not in seen.values() for outcomes in _added_to_totals(seen, left))
+
+    sums = dict.fromkeys(_SUMS, UNKNOWN)
+    if not nodes:
+        return None if any(goal) else ({}, sums)
+
+    def merged(states, key, low, high):
+        known = states.get(key)
+        states[key] = (low, high) if known is None else (
+            tuple(map(min, known[0], low)), tuple(map(max, known[1], high)))
+
+    @functools.cache
+    def choices(node):
+        found: dict = {}
+        for index, taken in node:
+            merged(found, (taken, "failed" in _EXECUTIONS[index].values()), _ADDS[index], _ADDS[index])
+        return found
+
+    def added(states, node, room):
+        after: dict = {}
+        for (left, failed), (low, high) in states.items():
+            for (taken, fails), (least, most) in choices(node).items():
+                rest = tuple(n - t for n, t in zip(left, taken, strict=True))
+                if all(0 <= n <= most_left for n, most_left in zip(rest, room, strict=True)):
+                    merged(after, (rest, failed or fails), tuple(map(sum, zip(low, least, strict=True))),
+                        tuple(map(sum, zip(high, most, strict=True))))
+        return after
 
     @functools.cache  # most nodes of a large group are alike
-    def fits(own, node):
+    def without(node):
+        """The states which all the other nodes leave for this one."""
         others = list(nodes.values())
         others.remove(node)
-        return _totals_possible(counts, [own, *others])
+        rooms = [(0,) * len(keys)]  # the most which the nodes still to come can take
+        for other in (node, *reversed(others)):
+            rooms.append(tuple(n + max((taken[i] for _, taken in other), default=0) for i, n in enumerate(rooms[-1])))
+        states = {(goal, False): ((0,) * len(_SUMS),) * 2}
+        for other, room in zip(others, reversed(rooms[1:-1]), strict=True):
+            states = added(states, other, room)
+        return states
 
-    return {ref: [e for e, own in zip(executions[ref], added[ref], strict=True) if fits(frozenset(own), nodes[ref])]
-        for ref in executions}
+    def part(index, taken, node):
+        fails = "failed" in _EXECUTIONS[index].values()
+        return any((taken, failed) in without(node) for failed in ((False, True) if fails or exit_code != 1 else (True,)))
+
+    fitting = {ref: [_EXECUTIONS[i] for i in sorted({i for i, taken in node if part(i, taken, node)})] for ref, node in nodes.items()}
+    if not all(fitting.values()):
+        return None
+    node = next(iter(nodes.values()))
+    ends = [bounds for (_, failed), bounds in added(without(node), node, (0,) * len(keys)).items() if failed or exit_code != 1]
+    for i, name in enumerate(_SUMS):
+        least, most = min(low[i] for low, _ in ends), max(high[i] for _, high in ends)
+        sums[name] = least if least == most else UNKNOWN
+    return fitting, sums
 
 
 def _agreed(executions: list[dict], answer):
@@ -2275,12 +2330,6 @@ def _agreed(executions: list[dict], answer):
 def _call_end(executions: list[dict]) -> str:
     """The only judge of a call, with and without the probe, for the totals, the nodes and the controls."""
     return _agreed(executions, lambda seen: seen["call"] or "not_called")
-
-
-def _phase_errors(nodes, phase: str) -> int | str:
-    """Nodes whose phase failed; a total only if every node has its own answer."""
-    failed = [_agreed(executions, lambda seen: seen[phase] == "failed") for executions in nodes]
-    return UNKNOWN if UNKNOWN in failed else sum(failed)
 
 
 def _node_case(written: list[dict]) -> dict | None:
@@ -2612,23 +2661,36 @@ def _audit_operation(op: dict, delay_ms: float, audit: dict) -> list[str]:
     return problems
 
 
-def _wait_supported(wait: dict) -> bool:
-    """Whether the status follows from the wait's own retained samples, all of which are accounted for."""
-    locks, known = wait["categories"].get("Lock", 0), wait["known_samples"]
-    return {"sampled_lock": locks > 0, "unknown": not locks and (known < wait["samples"] or not known),
-        "sampled_no_lock": not locks and 0 < known == wait["samples"]}[wait["status"]] \
-        and known + wait["unknown_samples"] == wait["samples"] and sum(wait["categories"].values()) == known
+def _wait_supported(query: dict, sampler: dict) -> bool:
+    """Whether the probe can have written this wait: its status follows from samples which are all accounted for.
+
+    Its sampler took them, each inside this SQL's execute interval. Only a live one which was stopped knows any, and it
+    lists only categories it saw; "unknown" is none of these, so the samples which it stands for are not known ones.
+    """
+    wait, seen = query["wait"], query["wait"]["categories"]
+    samples, known, unknown = wait["samples"], wait["known_samples"], wait["unknown_samples"]
+    return min(samples, known, unknown) >= 0 and known + unknown == samples <= sampler["attempts"] \
+        and UNKNOWN not in seen and all(n > 0 for n in seen.values()) and sum(seen.values()) == known \
+        and not (samples and None in (query["execute_start_ms"], query["execute_end_ms"])) \
+        and not (known and (sampler["mode"] != "live" or sampler["stopped"] is not True)) \
+        and wait["status"] == ("sampled_lock" if "Lock" in seen else "sampled_no_lock" if 0 < known == samples else UNKNOWN)
 
 
-def _wait_problems(op: dict, sampler: str) -> list[str]:
+def _wait_status(query: dict, sampler: dict) -> str:
+    """The only reader of a wait, for the nodes, the operations and the controls."""
+    return query["wait"]["status"] if _wait_supported(query, sampler) else UNKNOWN
+
+
+def _wait_problems(op: dict, expected: str, sampler: dict) -> list[str]:
     """Unknown stays unknown: a status must follow from its own retained samples."""
     problems = set()
-    for wait in (q["wait"] for q in op["queries"]):
-        if not _wait_supported(wait):
+    for query in op["queries"]:
+        wait = query["wait"]
+        if not _wait_supported(query, sampler):
             problems.add("wait_not_supported_by_samples")
-        if sampler != "live" and (wait["known_samples"] or wait["status"] != "unknown"):
+        if (expected != "live" or sampler["stopped"] is not True) and (wait["known_samples"] or wait["status"] != "unknown"):
             problems.add("unknown_wait_promoted")
-        if sampler == "off" and wait["samples"]:
+        if expected == "off" and wait["samples"]:
             problems.add("sampler_off_activity")
     return sorted(problems)
 
@@ -2645,12 +2707,15 @@ def _assess_control(
 
     lock_wait is the wait and the rollback. What cancelled the waiting SQL is a question of its own: see _expiry.
     """
-    waits = Counter(q["wait"]["status"] if _wait_supported(q["wait"]) else "unsupported" for op in ops for q in op["queries"])
+    queries = [q for op in ops for q in op["queries"]] if sampler else []
+    waits = Counter(_wait_status(q, sampler) if _wait_supported(q, sampler) else "unsupported" for q in queries)
     passed = node["call_outcome"] == "passed"
-    missing = []
+    # Every wait of a sampler which did not stop is unknown, whatever its samples say.
+    missing = ["sampler_not_stopped"] if control in ("lock_wait", "no_lock", "sampling_failure", "sampler_off") \
+        and sampler and sampler["stopped"] is not True else []
     if control == "lock_wait":
-        if not any(q["wait"]["status"] == "sampled_lock" and _wait_supported(q["wait"]) and q["error"]
-                and q["error"]["sqlstate"] in DEADLINE_SQLSTATES for op in ops for q in op["queries"]):
+        if not any(_wait_status(q, sampler) == "sampled_lock" and q["error"] and q["error"]["sqlstate"] in DEADLINE_SQLSTATES
+                for q in queries):
             missing.append("no_lock_sample_on_the_refused_sql")
         if not passed:  # the original assertion compares persisted state after the wait
             missing.append("original_rollback_assertion_not_passed")
@@ -2664,7 +2729,7 @@ def _assess_control(
     elif control == "sampling_failure":
         if not sampler or not sampler["attempts"] or not sampler["errors"]:
             missing.append("no_actual_sampling_failure")
-        if not any(q["wait"]["unknown_samples"] for op in ops for q in op["queries"]):
+        if not any(q["wait"]["unknown_samples"] for q in queries):
             missing.append("no_failed_sample_on_product_sql")
         if set(waits) - {"unknown"}:
             missing.append("failed_sample_not_unknown")
@@ -2831,8 +2896,8 @@ def _read_results(raw: dict, malformed: set[str], exit_code: int | None, testcas
         ) -> tuple[list[str], dict[str, list[dict]], dict[str, int | str]]:
     """Compare JUnit, its totals, the exit code and ONE execution's phases (None: no such file), node by node.
 
-    Returns why they cannot be one execution's, the executions of each node which fit all of them together, and
-    JUnit's totals for those. Whatever one source lacks is missing and contradicts nothing; another one may still
+    Returns why they cannot be one execution's, the executions of each node which fit all of them together, and the sums
+    which all of those share. Whatever one source lacks is missing and contradicts nothing; another one may still
     prove it. A contradicted node has no execution left. The readable part of a malformed JUnit field can prove a
     failure, never that there was none.
     """
@@ -2862,37 +2927,44 @@ def _read_results(raw: dict, malformed: set[str], exit_code: int | None, testcas
         found += ["junit_phase_nodes_mismatch"] * bool(foreign)
         found += ["junit_phase_outcome_mismatch"] * any(by_phase[ref] and ref in phases and ref in testcases for ref in refs
             if not agreed[ref])
-    if counts is not None and (cases_whole or phases is not None):
-        # Either source may be right about a contradicted node, so it proves nothing about the other ones.
-        fitting = _fitting_totals(counts, {ref: agreed[ref] or [*by_junit[ref], *by_phase[ref]] or list(_EXECUTIONS)
-            for ref in refs}, testcases if cases_whole else None)
-        if fitting is None:
-            found.append("junit_counts_mismatch")
-            # The totals have fewer of some outcome than the other nodes do: any of these may be the wrong one.
-            own = {ref: tuple(c["outcome"] for c in testcases.get(ref, ())) if cases_whole else
-                _agreed(agreed[ref], lambda seen: _outcomes_of(_junit_testcases(seen))) for ref in refs - contradicted}
-            own = {ref: outcomes for ref, outcomes in own.items() if outcomes != UNKNOWN}
-            known = Counter(outcome for outcomes in own.values() for outcome in outcomes)
-            contradicted |= {ref for ref, outcomes in own.items() if any(counts.get(k, known[k]) < known[k] for k in outcomes)}
-        elif not contradicted and "counts" not in malformed:
-            agreed = fitting
+    # Totals alone do not name the nodes they are of: they can contradict the exit, but prove nothing about these nodes.
+    written, named = testcases if cases_whole else None, cases_whole or phases is not None
+    # Either source may be right about a contradicted node, so it proves nothing about the other ones.
+    fits = named and counts is not None and _solve({ref: agreed[ref] or [*by_junit[ref], *by_phase[ref]] or list(_EXECUTIONS)
+        for ref in refs}, counts, written, None) is not None
+    if named and counts is not None and not fits:
+        found.append("junit_counts_mismatch")
+        # The totals have fewer of some outcome than the other nodes do: any of these may be the wrong one.
+        own = {ref: tuple(c["outcome"] for c in testcases.get(ref, ())) if cases_whole else
+            _agreed(agreed[ref], lambda seen: _outcomes_of(_junit_testcases(seen))) for ref in refs - contradicted}
+        own = {ref: outcomes for ref, outcomes in own.items() if outcomes != UNKNOWN}
+        known = Counter(outcome for outcomes in own.values() for outcome in outcomes)
+        contradicted |= {ref for ref, outcomes in own.items() if any(counts.get(k, known[k]) < known[k] for k in outcomes)}
+    usable = counts if fits and "counts" not in malformed and not contradicted else None
+
+    def together(code, totals):
+        return _solve({ref: list(_EXECUTIONS) if ref in contradicted else agreed[ref] for ref in refs}, totals, written, code)
+
+    # An exit says nothing about nodes of which there is no result at all, nor does 1 if the failure may be unreadable.
+    says = exit_code if (any(tally.values()) or any((counts or {}).values()) or phases) \
+        and not (exit_code == 1 and "cases" in malformed) else None
     failed = any((counts or {}).get(k) or tally[k] for k in ("failure", "setup_error")) \
         or any(end == "failed" for seen in (phases or {}).values() for _, end in seen)
-    if exit_code == 0 and (failed or any(own and all("failed" in e.values() for e in own) for own in agreed.values())):
+    # As many testcases as nodes, none of them an error, leave no failure to explain exit 1, whichever nodes they are of.
+    all_ended_well = not named and not failed and "counts" not in malformed and sum((counts or {}).values()) >= len(refs) > 0
+    solved = None if exit_code == 0 and failed or says == 1 and all_ended_well else together(says, usable)
+    kept = solved[0] if solved and named else agreed  # beside a contradicted exit only what a node's own results say
+    if solved is None:
         found.append("exit_code_result_mismatch")
-        contradicted |= {ref for ref, own in agreed.items() if all("failed" in e.values() for e in own)}
-    # Totals without any testcase still rule a failure out if they count a testcase for every node.
-    none_failed = all(own and not may_fail(own) for own in agreed.values()) or (
-        raw.get("cases") is None and counts is not None and "counts" not in malformed and sum(counts.values()) >= len(refs))
-    if exit_code == 1 and refs and not failed and "cases" not in malformed and none_failed:
-        # No node which one source alone would let fail is proven to have passed; without one, none is.
-        found.append("exit_code_result_mismatch")
-        contradicted |= {ref for ref in refs if may_fail(by_junit[ref]) or may_fail(by_phase[ref])} or refs
-    ends = {ref: [] if ref in contradicted else agreed[ref] for ref in refs}
-    if "cases" in malformed or "junit_counts_mismatch" in found or not all(ends.values()):
-        return found, ends, dict.fromkeys(_OUTCOMES, UNKNOWN)
-    each = {k: [_agreed(own, lambda seen, k=k: _outcomes_of(_junit_testcases(seen)).count(k)) for own in ends.values()] for k in _OUTCOMES}
-    return found, ends, tally if junit_whole else {k: UNKNOWN if UNKNOWN in own or not refs else sum(own) for k, own in each.items()}
+        solved = together(None, usable)
+        # Exit 0 denies every node which failed. Exit 1 denies that all passed: none which one source alone would let fail
+        # is proven to have passed, and without such a one, none is.
+        contradicted |= {ref for ref, own in solved[0].items() if all("failed" in e.values() for e in own)} if exit_code == 0 else \
+            {ref for ref in refs if may_fail(by_junit[ref]) or may_fail(by_phase[ref])} or refs
+    ends = {ref: [] if ref in contradicted else kept[ref] for ref in refs}
+    if not named or "cases" in malformed or not all(ends.values()) or {"junit_counts_mismatch", "exit_code_result_mismatch"} & set(found):
+        return found, ends, dict.fromkeys(_SUMS, UNKNOWN)
+    return found, ends, {**solved[1], **(tally if junit_whole else {})}
 
 
 def _judge_receipts(path: Path, raw: dict, malformed: set[str], spec: dict, exit_code: int | None, exit_status: str,
@@ -2916,7 +2988,7 @@ def _judge_receipts(path: Path, raw: dict, malformed: set[str], spec: dict, exit
     rows: list[dict] = []
     phases: dict[str, set[tuple[str, str]]] = {}
     denied: set[tuple[str, str]] = set()
-    same_file = other_run = False
+    same_file = other_run = disputed = False
     if plugin and not present:
         refused.append("missing_probe_receipt")
     elif not plugin:
@@ -2958,8 +3030,8 @@ def _judge_receipts(path: Path, raw: dict, malformed: set[str], spec: dict, exit
         elif rows and rows[-1] is not sessions[0]:
             refused.append("session_not_last_record")
         elif rows:
-            if exit_code is not None and sessions[0]["exitstatus"] != exit_code:
-                refused.append("session_exit_mismatch")
+            disputed = exit_code is not None and sessions[0]["exitstatus"] != exit_code
+            refused += ["session_exit_mismatch"] * disputed
             written = Counter((row["phase"], row["outcome"]) for row in recorded)
             if sessions[0]["phase_counts"] != {":".join(ended): n for ended, n in written.items()}:
                 refused.append("phase_counts_mismatch")
@@ -2967,7 +3039,9 @@ def _judge_receipts(path: Path, raw: dict, malformed: set[str], spec: dict, exit
         # Without the hash another server version or exit code shows another execution as well.
         other_run = bool({"run_id_mismatch", "receipt_sha256_mismatch"} & set(refused)) or (
             not same_file and bool({"exit_pg_version_mismatch", "session_exit_mismatch"} & set(refused)))
-    found, ends, totals = _read_results(raw, malformed, exit_code, testcases, phases if rows and not other_run else None, expected)
+    # Of two exits which differ neither is known to be this execution's.
+    valid_exit = None if disputed and not other_run else exit_code
+    found, ends, totals = _read_results(raw, malformed, valid_exit, testcases, phases if rows and not other_run else None, expected)
     refused += found
     for reason in refused:
         _add_unique_reason(reasons, reason)
@@ -2979,7 +3053,7 @@ def _judge_receipts(path: Path, raw: dict, malformed: set[str], spec: dict, exit
     if refused and rows and not other_run and (denied or not same_file):
         # These rows can contradict a node, but not prove one.
         proving = {ref: seen - denied for ref, seen in phases.items()} if same_file else None
-        _, proven, alone = _read_results(raw, malformed, exit_code, testcases, proving, expected)
+        _, proven, alone = _read_results(raw, malformed, valid_exit, testcases, proving, expected)
         totals = alone if all(ends.values()) else totals
         ends = {ref: proven.get(ref, []) if own else [] for ref, own in ends.items()}
     return (binding, [], {}, ends, totals) if refused else (binding, rows, phases, ends, totals)
@@ -3086,7 +3160,7 @@ def _assess_node(spec: dict, nodeid: str, call: str, record: dict | None, case: 
         expiries[-1] if expiries else {"cause": UNKNOWN, "evidence": None, "sqlstate": None})
     if called and spec["expects_plugin_receipt"]:
         for op in ops:
-            for problem in [*_audit_operation(op, spec["delay_ms"], audit), *_wait_problems(op, spec["sampler"])]:
+            for problem in [*_audit_operation(op, spec["delay_ms"], audit), *_wait_problems(op, spec["sampler"], record["sampler"])]:
                 _add_unique_reason(problems, problem)
         if contract["kind"] is not None:
             if not ops:
@@ -3133,7 +3207,7 @@ def _assess_node(spec: dict, nodeid: str, call: str, record: dict | None, case: 
         "expiry": expiry,
         "parser_enqueue_completed": enqueued if own else UNKNOWN,
         "rollback": rollback,
-        "waits": dict(Counter(q["wait"]["status"] for op in ops for q in op["queries"])) if record else UNKNOWN,
+        "waits": dict(Counter(_wait_status(q, record["sampler"]) for op in ops for q in op["queries"])) if record else UNKNOWN,
         "sampler_attempts": record["sampler"]["attempts"] if record else UNKNOWN,
         "sampler_errors": record["sampler"]["errors"] if record else UNKNOWN,
         "control": None,
@@ -3168,7 +3242,7 @@ def _unread_node(spec: dict, nodeid: str, case: dict | None, call: str) -> dict:
     }
 
 
-def _operation_summary(op: dict, node: dict) -> dict:
+def _operation_summary(op: dict, node: dict, sampler: dict) -> dict:
     def rounded(value):
         return round(value, 2) if value is not None else None
 
@@ -3192,10 +3266,10 @@ def _operation_summary(op: dict, node: dict) -> dict:
         **totals(op),
         "parser_enqueue_attempted": op["parser_enqueue_attempted"],
         "parser_enqueue_completed": op["parser_enqueue_completed"],
-        "wait_counts": dict(Counter(q["wait"]["status"] for q in op["queries"])),
+        "wait_counts": dict(Counter(_wait_status(q, sampler) for q in op["queries"])),
         "query_errors": [q["error"] for q in op["queries"] if q["error"]],
         "longest_execute": None if longest is None else {"execute_ms": rounded(longest["execute_ms"]),
-            "wait": longest["wait"]["status"], "lock_wait_ms": None, "error": longest["error"]},
+            "wait": _wait_status(longest, sampler), "lock_wait_ms": None, "error": longest["error"]},
         "budgets": [{key: (round(value, 3) if _is_finite_number(value) else value) for key, value in b.items()}
             for b in op.get("budgets") or []],
         "stages": [{"id": s["id"], "parent": s["parent"], "name": s["name"], **totals(s)} for s in op["stages"]],
@@ -3266,8 +3340,7 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
     # Otherwise nothing was counted: the refusal, missing_junit_*, malformed_junit_* or the collection already says so.
     if expected_refs is not None and (timed or (junit_known and not untrusted)):
         unseen = sum(call == UNKNOWN for call in calls.values())
-        effective = UNKNOWN if unseen else sum(call in ("passed", "failed") for call in calls.values())
-        setup_errors, teardown_errors = (_phase_errors(ends.values(), phase) for phase in ("setup", "teardown"))
+        effective, setup_errors, teardown_errors = (totals[k] for k in ("calls", "setup", "teardown"))
         all_setup_errors = effective == 0 and setup_errors == len(ends) > 0
         if effective == 0:
             _add_unique_reason(reasons, "all_setup_errors" if all_setup_errors else "no_effective_calls")
@@ -3279,7 +3352,7 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
         _add_unique_reason(reasons, f"skipped_cases:{skipped}")
     if unseen:
         _add_unique_reason(reasons, f"calls_unknown:{unseen}")
-    elif effective != UNKNOWN and expected_calls is not None and effective != expected_calls:
+    if effective != UNKNOWN and expected_calls is not None and effective != expected_calls:
         kind = "partial_calls" if effective < expected_calls else "excess_calls"
         _add_unique_reason(reasons, f"{kind}:{effective}/{expected_calls}")
 
@@ -3298,7 +3371,7 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
             spec, nodeid, calls[ref], records.get(ref), cases.get(ref), audit, reasons, exit_code=exit_code
         )
         nodes.append(node)
-        operations += [_operation_summary(op, node) for op in ops]
+        operations += [_operation_summary(op, node, records[ref]["sampler"]) for op in ops]
     carried = ("source", "source_tree", "source_verified_before", "source_verified_after", "head", "probe_sha256",
         "tooling_test_sha256", "rollback_harness_sha256", "niceness", "delay_ms", "sample_ms", "sampler", "exit_code",
         "elapsed_seconds", "waited_for_quiet_seconds", "host_cpu_busy_percent", "cpu_pressure_some_percent",
@@ -3879,6 +3952,7 @@ def _write_synthetic_group(
     sampler_attempts: int | None = None,
     sampler_errors: list[dict] | None = None,
     sampler_mode: str | None = None,
+    sampler_stopped: bool = True,
     receipt_delay_ms: float | None = None,
     receipt_sampler: str | None = None,
     receipt_sample_ms: float = MATRIX_SAMPLE_MS,
@@ -4021,7 +4095,7 @@ def _write_synthetic_group(
                 "mode": sampler_mode or r_sampler,
                 "attempts": (0 if r_sampler == "off" else 1) if sampler_attempts is None else sampler_attempts,
                 "query_ms": 0.0,
-                "stopped": True,
+                "stopped": sampler_stopped,
                 "errors": default_errors if sampler_errors is None else sampler_errors,
             },
             **(extra_jsonl_field if idx == 0 and extra_jsonl_field else {}),
@@ -4274,10 +4348,10 @@ REAL_PYTEST_ENDS = {
             ["call_unknown", "not_called", "call_unknown"])),
     "call_failure": (1, (2, 1, 0, 0), None, (["passed", "failed", "passed"], (3, 0, 0), [], [None, NOT_PASSED, None])),
     "teardown_failure": (1, (0, 0, 3, 0), None,
-        ([None] * 3, (UNKNOWN, 0, 3), ["teardown_errors:3", "calls_unknown:3"], ["call_unknown"] * 3)),
+        ([None] * 3, (3, 0, 3), ["teardown_errors:3", "calls_unknown:3"], ["call_unknown"] * 3)),
     # A failed call whose teardown fails too is two testcases; without the probe only JUnit has that call.
     "call_and_teardown_failure": (1, (0, 1, 3, 0), None,
-        ([None, "failed", None], (UNKNOWN, 0, 3), ["teardown_errors:3", "calls_unknown:2"],
+        ([None, "failed", None], (3, 0, 3), ["teardown_errors:3", "calls_unknown:2"],
             ["call_unknown", NOT_PASSED, "call_unknown"])),
 }
 
@@ -4458,29 +4532,59 @@ def test_matrix_lock_wait_control_does_not_say_what_cancelled_the_sql(tmp_path, 
 
 
 @pytest.mark.parametrize("sqlstate", ["57014", "55P03"])
-def test_matrix_lock_wait_control_needs_a_lock_sample_of_the_refused_sql(tmp_path, sqlstate):
-    """The refused SQL says sampled_lock in all of these; only the samples it kept decide."""
-    lock = {"status": "sampled_lock", "samples": 1, "known_samples": 1, "categories": {"Lock": 1}, "unknown_samples": 0}
-    for name, change, established in (
-        ("lock", {}, True),
-        ("lock-and-unknown", {"samples": 2, "unknown_samples": 1}, True),
-        ("only-unknown", {"known_samples": 0, "categories": {}, "unknown_samples": 1}, False),
-        ("another-wait", {"categories": {"IO": 1}}, False),
-        ("no-sample", {"samples": 0, "known_samples": 0, "categories": {}}, False),
-        ("unaccounted", {"samples": 3}, False),
+def test_matrix_wait_controls_need_samples_which_the_probe_can_have_taken(tmp_path, sqlstate):
+    """The SQL of each control keeps its status in all of these; only samples which the probe can write decide."""
+    unsupported, off = ["wait_not_supported_by_samples"], {"sampler_stopped": False}
+    for control, name, change, sampler, established in (
+        ("lock_wait", "lock", {}, {}, True),
+        ("lock_wait", "lock-and-unknown", {"samples": 2, "unknown_samples": 1}, {}, True),
+        ("lock_wait", "only-unknown", {"known_samples": 0, "categories": {}, "unknown_samples": 1}, {}, False),
+        ("lock_wait", "another-wait", {"categories": {"IO": 1}}, {}, False),
+        ("lock_wait", "no-sample", {"samples": 0, "known_samples": 0, "categories": {}}, {}, False),
+        ("lock_wait", "unaccounted", {"samples": 3}, {}, False),
+        ("lock_wait", "uncounted", {"samples": 2, "known_samples": 2}, {}, False),
+        ("lock_wait", "cancelled-out", {"known_samples": 0, "categories": {"Lock": 1, "IO": -1}, "unknown_samples": 1}, {}, False),
+        ("lock_wait", "negative-unknown", {"known_samples": 2, "categories": {"Lock": 2}, "unknown_samples": -1}, {}, False),
+        ("lock_wait", "unknown-beside-lock", {"samples": 2, "known_samples": 2, "categories": {"Lock": 1, "unknown": 1}}, {}, False),
+        ("lock_wait", "more-than-taken", {"samples": 4, "known_samples": 4, "categories": {"Lock": 4}}, {}, False),
+        ("lock_wait", "lock-not-stopped", {}, off, False),
+        ("no_lock", "known", {}, {}, True),
+        ("no_lock", "unknown-as-known", {"categories": {"unknown": 1}}, {}, False),
+        ("no_lock", "cancelled-out-too", {"categories": {"no_wait_observed": 2, "IO": -1}}, {}, False),
+        ("no_lock", "known-not-stopped", {}, off, False),
     ):
-        op = _make_synthetic_operation(1, "parser_admit", lock=True, sqlstate=sqlstate, until_ms=300.0)
-        op["queries"][-1]["wait"].update({**lock, **change})
-        summary = _summarize_one(tmp_path / name, "candidate-controls", operations_by_node={_LOCK_WAIT_NODE: [op]})
+        refused = _make_synthetic_operation(1, "parser_admit", lock=True, sqlstate=sqlstate, until_ms=300.0)
+        free = _synthetic_operations(MATRIX_GROUP_BY_LABEL["candidate-controls"], _PURE_RETURN_NODE)
+        for query in refused["queries"][-1:] if control == "lock_wait" else [op["queries"][0] for op in free]:
+            query["wait"].update(change)
+        summary = _summarize_one(tmp_path / name, "candidate-controls", sampler_attempts=3, **sampler,
+            operations_by_node={_LOCK_WAIT_NODE: [refused], _PURE_RETURN_NODE: free})
         run = summary["runs"][0]
-        node = run["nodes"][1]
-        reasons = [] if established else ["no_lock_sample_on_the_refused_sql"]
-        assert node["control"] == {"name": "lock_wait", "established": established, "reasons": reasons}, name
-        assert node["measurement_reasons"] == ([] if established else ["wait_not_supported_by_samples"]), name
+        node, other = run["nodes"][1:] if control == "lock_wait" else run["nodes"][:0:-1]
+        reasons = ["sampler_not_stopped"] * bool(sampler) + (
+            ["no_lock_sample_on_the_refused_sql"] if control == "lock_wait" else ["no_known_sample", *unsupported])
+        assert node["control"] == {"name": control, "established": established, "reasons": [] if established else reasons}, name
+        assert node["measurement_reasons"] == (
+            [] if established else ["unknown_wait_promoted", *unsupported] if sampler else unsupported), name
+        # Nor does any other field call such a wait known; the other control has its own samples, but the same sampler.
+        assert set(node["waits"]) == ({"unknown", "sampled_lock" if control == "lock_wait" else "sampled_no_lock"}
+            if established else {"unknown"}), name
+        assert other["control"]["established"] is not bool(sampler), name
         # Rollback, time and SQLSTATE are kept, and the cause stays unknown, either way.
-        assert node["rollback"] == "asserted_by_original_test"
-        assert node["expiry"] == {"cause": UNKNOWN, "evidence": None, "sqlstate": sqlstate}
-        assert run["operations"][0]["longest_execute"]["execute_ms"] == 288.0
+        locked, longest = run["nodes"][1], run["operations"][0]["longest_execute"]
+        assert locked["rollback"] == "asserted_by_original_test"
+        assert locked["expiry"] == {"cause": UNKNOWN, "evidence": None, "sqlstate": sqlstate}
+        assert (longest["execute_ms"], longest["error"]) == (288.0, refused["error"])
+        assert longest["wait"] == ("sampled_lock" if locked["control"]["established"] else "unknown"), name
+
+
+def test_matrix_a_sampler_which_did_not_stop_establishes_no_sampling_control(tmp_path):
+    """All its waits are unknown already, as the probe writes them. The rollback control does not depend on them."""
+    for label, established in (("sampling-failure", False), ("candidate-sampler-off", False), ("baseline-4ms-rollback", True)):
+        failed = {"exit_code": 1, "passed": 0, "failed": 1} if established else {}
+        controls = _summarize_one(tmp_path / label, label, sampler_stopped=False, **failed)["controls"]
+        assert [(c["established"], c["reasons"]) for c in controls] == [
+            (established, [] if established else ["sampler_not_stopped"])] * len(controls)
 
 
 @pytest.mark.parametrize("label,group,control,reason", [
@@ -5116,8 +5220,10 @@ UNPROVEN = ["setup_errors:unknown", "teardown_errors:unknown", "calls_unknown:1"
     ([{**SETUP_ERROR, "elements": ["setup_error"]}], (2, 1, 0), ["setup_errors:1", "partial_calls:2/3"], "not_called"),
     ([{**SETUP_ERROR, "elements": ["setup_error", "teardown_error"]}], (2, 1, 1),
         ["setup_errors:1", "teardown_errors:1", "partial_calls:2/3"], "not_called"),
-    *(([{"outcome": "setup_error", "error_phase": "teardown", **elements}], (UNKNOWN, 0, 1),
-        ["teardown_errors:1", "calls_unknown:1"], "call_unknown") for elements in ({}, {"elements": ["teardown_error"]})),
+    ([{"outcome": "setup_error", "error_phase": "teardown"}], (UNKNOWN, 0, 1), ["teardown_errors:1", "calls_unknown:1"], "call_unknown"),
+    # With every element kept the call was no skip: it ran, and only how it ended is not known.
+    ([{"outcome": "setup_error", "error_phase": "teardown", "elements": ["teardown_error"]}], (3, 0, 1),
+        ["teardown_errors:1", "calls_unknown:1"], "call_unknown"),
     *(([{"outcome": "setup_error", **phase}], NOTHING, UNPROVEN, "call_unknown")
         for phase in ({}, {"error_phase": "unknown"}, {"error_phase": "unknown", "elements": ["unknown_error"]})),
     *(([{"outcome": "skipped", **elements}], (UNKNOWN, 0, 0), ["skipped_cases:1", "calls_unknown:1"], "call_unknown")
@@ -5126,8 +5232,8 @@ UNPROVEN = ["setup_errors:unknown", "teardown_errors:unknown", "calls_unknown:1"
     ([{"outcome": "failure", "elements": ["failure", "skipped"]}], (3, 0, 0), [], NOT_PASSED),
     *(([{"outcome": "failure", **first}, {"outcome": "setup_error", "error_phase": "teardown", **second}], (3, 0, 1),
         ["teardown_errors:1"], NOT_PASSED) for first, second in (({}, {}), ({"elements": ["failure"]}, {"elements": ["teardown_error"]}))),
-    # No testcase, or two which are not one execution's: this node may have failed in any phase, so no total is known.
-    ([], NOTHING, ["junit_missing_expected_nodes", *UNPROVEN], "call_unknown"),
+    # No testcase: exit 0 lets no phase fail, and nothing more is known. Two which are not one execution's: no total is known.
+    ([], (UNKNOWN, 0, 0), ["junit_missing_expected_nodes", "calls_unknown:1"], "call_unknown"),
     *((twice, NOTHING, ["junit_duplicate_nodes", *UNPROVEN], "call_unknown") for twice in (
         [{"outcome": "passed"}] * 2, [SETUP_ERROR] * 2, [{**SETUP_ERROR, "elements": ["setup_error"]}] * 2,
         [{"outcome": "setup_error", "error_phase": "teardown"}] * 2, [{"outcome": "failure"}] * 2,
@@ -5171,8 +5277,8 @@ def test_matrix_without_the_probe_counts_only_what_junit_proves(tmp_path, last, 
     # The exit and every testcase stay as written; JUnit's own totals need each of them to be readable.
     assert run["test_exit"]["exit_code"] == exit_code and run["counts"] == counts and len(run["cases"]) == len(cases)
     assert [run["test_exit"][k] for k in ("passed", "failed", "setup_error", "skipped")] == (
-        [UNKNOWN] * 4 if control == REFUSED or {"junit_missing_expected_nodes", "junit_duplicate_nodes"} & set(reasons)
-        else [counts[k] for k in _OUTCOMES])
+        [UNKNOWN] * 4 if control == REFUSED or "junit_duplicate_nodes" in reasons
+        else [counts[k] for k in _OUTCOMES] if last else [UNKNOWN, 0, 0, UNKNOWN])
     assert sampling["skipped"] == run["test_exit"]["skipped"]
 
 
@@ -5211,7 +5317,7 @@ def _third(*ends) -> list[tuple[str, str]]:
 
 
 def _write_changed_group(directory: Path, label: str, phases, junit, *, counts=(), exit_code: int = 0,
-        session: dict | None = None, **exit_fields) -> dict:
+        session: dict | None = None, session_exit: int | None = None, **exit_fields) -> dict:
     """The three nodes' rows in the timing file and testcases' elements in JUnit, each as given. Returns the exit record.
 
     counts are JUnit's totals, by default those of the testcases which are left.
@@ -5232,8 +5338,8 @@ def _write_changed_group(directory: Path, label: str, phases, junit, *, counts=(
             outcome, error_phase = _junit_outcome(elements)
             cases.append({**case, "outcome": outcome, "elements": list(elements), **({"error_phase": error_phase} if error_phase else {})})
     totals = Counter(f"{r['phase']}:{r['outcome']}" for r in kept if r["type"] == "phase") | Counter()
-    path.write_text("".join(json.dumps(r) + "\n" for r in [*kept, {**rows[-1], "phase_counts": {**totals, **(session or {})}}]),
-        encoding="utf-8")
+    path.write_text("".join(json.dumps(r) + "\n" for r in [*kept, {**rows[-1], "phase_counts": {**totals, **(session or {})},
+        "exitstatus": exit_code if session_exit is None else session_exit}]), encoding="utf-8")
     record.update({"receipt_sha256": _file_sha256(path), "cases": None if junit is None else cases,
         "counts": None if counts is None else _junit_counts(*(counts or (c["outcome"] for c in cases))), **exit_fields})
     exit_path.write_text(json.dumps({k: v for k, v in record.items() if v is not ...}), encoding="utf-8")
@@ -5276,22 +5382,23 @@ def _assert_totals(run: dict, record: dict, calls: str, totals) -> None:
         for counts in ({}, {"counts": ("passed", "passed", "failure", "setup_error")})),
     (FAIL, {"junit": None, "counts": None}, (3, 0, 0), ["missing_junit_counts", "missing_junit_cases"], "ppf", (2, 1, 0, 0)),
     (FAIL, {"junit": None, "counts": ("passed", "passed")}, (3, 0, 0), ["missing_junit_cases"], "ppf", (2, 1, 0, 0)),
-    # Missing from both: unknown, neither zero nor passed, unless the other nodes leave the totals only one answer.
-    (FAIL, {"phases": _third("passed", None, "passed"), "junit": None, "counts": None}, (UNKNOWN, 0, 0),
-        ["missing_junit_counts", "missing_junit_cases", *MISSING_PHASE, "calls_unknown:1"], "pp-", (UNKNOWN, UNKNOWN, 0, UNKNOWN)),
+    # Missing from both: unknown, neither zero nor passed, unless the totals, the exit and the other nodes leave one answer.
+    # Exit 1 needs a failure, and only this call can be it; exit 0 denies every one, and a skip stays possible.
+    (FAIL, {"phases": _third("passed", None, "passed"), "junit": None, "counts": None}, (3, 0, 0),
+        ["missing_junit_counts", "missing_junit_cases", *MISSING_PHASE], "ppf", (2, 1, 0, 0)),
     (PASS, {"phases": _third("passed", None, "passed"), "junit": []}, (UNKNOWN, 0, 0),
-        [*LOST, *MISSING_PHASE, "calls_unknown:1"], "pp-", (UNKNOWN, UNKNOWN, 0, UNKNOWN)),
-    (FAIL, {"phases": _third("passed", None, "passed"), "junit": [], "counts": ("passed", "passed", "failure")}, (3, 0, 0),
-        [*LOST, *MISSING_PHASE], "ppf", (2, 1, 0, 0)),
-    (PASS, {"phases": _third("passed", "passed", None), "junit": []}, (3, 0, UNKNOWN),
-        [*LOST, *MISSING_PHASE, "teardown_errors:unknown"], "ppp", (UNKNOWN, 0, UNKNOWN, UNKNOWN)),
+        [*LOST, *MISSING_PHASE, "calls_unknown:1"], "pp-", (UNKNOWN, 0, 0, UNKNOWN)),
+    *((FAIL, {"phases": _third("passed", None, "passed"), "junit": [], **counts}, (3, 0, 0), [*LOST, *MISSING_PHASE], "ppf",
+        (2, 1, 0, 0)) for counts in ({}, {"counts": ("passed", "passed", "failure")})),
+    (PASS, {"phases": _third("passed", "passed", None), "junit": []}, (3, 0, 0), [*LOST, *MISSING_PHASE], "ppp", (UNKNOWN, 0, 0, UNKNOWN)),
     (TWO_FAIL, {"phases": _third("passed", "failed", None), "junit": [["failure"]]}, (3, 0, UNKNOWN),
         [*MISSING_PHASE, "teardown_errors:unknown"], "ppf", (2, 1, UNKNOWN, 0)),
     (TWO_FAIL, {"phases": _third("passed", "failed", None), "junit": [["failure"]], "counts": ("passed", "passed", "failure",
         "setup_error")}, (3, 0, 1), [*NO_TESTCASE, *MISSING_PHASE, "teardown_errors:1"], "ppf", (2, 1, 1, 0)),
-    (TWO_FAIL, {"phases": _third("passed", None, "failed"), "junit": [["teardown_error"]]}, (UNKNOWN, 0, 1),
+    (TWO_FAIL, {"phases": _third("passed", None, "failed"), "junit": [["teardown_error"]]}, (3, 0, 1),
         [*MISSING_PHASE, "teardown_errors:1", "calls_unknown:1"], "pp-", (2, UNKNOWN, 1, 0)),
-    (FAIL, {"phases": [], "junit": []}, NOTHING, [*LOST, "missing_phase_nodes", *MISSING_PHASE, *UNPROVEN], "pp-", NO_TOTALS),
+    # It failed, in a phase which nothing names, and a testcase with an error is neither a passed nor a skipped one.
+    (FAIL, {"phases": [], "junit": []}, NOTHING, [*LOST, "missing_phase_nodes", *MISSING_PHASE, *UNPROVEN], "pp-", (2, UNKNOWN, UNKNOWN, 0)),
     # Contradicted: that node is unknown whichever of the two is right, and the other two are not touched.
     *((FAIL, {"junit": junit}, None, MISMATCH, "pp-", NO_TOTALS)
         for junit in ([[]], [["skipped"]], [["setup_error"]], [["failure"], ["teardown_error"]])),
@@ -5314,8 +5421,6 @@ def _assert_totals(run: dict, record: dict, calls: str, totals) -> None:
     (PASS, {"code": 1}, None, EXIT, "---", NO_TOTALS),
     (PASS, {"code": 1, "junit": []}, None, [*LOST, *EXIT], "pp-", NO_TOTALS),
     (PASS, {"code": 1, "phases": _third("passed", None, "passed")}, None, EXIT, "pp-", NO_TOTALS),
-    (PASS, {"code": 1, "phases": _third("passed", None, "passed"), "junit": []}, (UNKNOWN, 0, 0),
-        [*LOST, *MISSING_PHASE, "calls_unknown:1"], "pp-", (UNKNOWN, UNKNOWN, 0, UNKNOWN)),
 ])
 def test_matrix_two_receipts_are_compared_node_by_node(tmp_path, label, ran, change, stages, reasons, calls, totals):
     seen = _third(*ran)
@@ -5345,26 +5450,43 @@ WHOLE, FAILED, TWICE = (_third(*PASS), [()]), (_third(*FAIL), [["failure"]]), (_
 LOCAL = [(_third(*PASS), []), WHOLE, (_third(*FAIL), [()])]  # only the timing file has the first node, and the third one disagrees
 OTHERS = [FAILED, FAILED, (_third(*SETUP_FAIL), [["failure"]])]
 ONLY_ROWS = [(_third(*PASS), []), WHOLE, FAILED]
+NO_CALL = (_third("passed", None, "passed"), [])  # its call and its testcase are lost
+ONE_FAILED = {"counts": ("passed", "passed", "failure")}
 
 
-# Each node's rows in the timing file and testcases' elements in JUnit, more than one of them changed. `reasons` None: bound.
-@pytest.mark.parametrize("nodes,change,reasons,calls,totals", [
+# Each node's rows in the timing file and testcases' elements in JUnit, more than one of them changed. `found` are the
+# effective calls, setup and teardown errors of a bound group, or the reasons which refuse it. The exit is 1 unless changed.
+@pytest.mark.parametrize("nodes,change,found,calls,totals", [
+    # One of two nodes failed, and nothing says which: the group's totals are certain, neither node's call is.
+    ([NO_CALL, NO_CALL, WHOLE], ONE_FAILED, (3, 0, 0), "--p", (2, 1, 0, 0)),
+    ([NO_CALL, NO_CALL, WHOLE], {}, (UNKNOWN, 0, 0), "--p", (UNKNOWN, UNKNOWN, 0, UNKNOWN)),  # the other one may be skipped
+    ([NO_CALL, NO_CALL, WHOLE], {"exit_code": 0}, (UNKNOWN, 0, 0), "--p", (UNKNOWN, 0, 0, UNKNOWN)),
+    ([NO_CALL, NO_CALL, WHOLE], {"exit_code": 0, "counts": ("passed",) * 3}, (3, 0, 0), "ppp", (3, 0, 0, 0)),
+    *(([NO_CALL, other, WHOLE], {"exit_code": 0, **ONE_FAILED}, EXIT, "--p", NO_TOTALS) for other in (NO_CALL, FAILED)),
+    # Another node's failure already explains the exit, and an exit other than 0 and 1 explains nothing.
+    ([NO_CALL, FAILED, WHOLE], {}, (UNKNOWN, 0, 0), "-fp", (UNKNOWN, UNKNOWN, 0, UNKNOWN)),
+    ([NO_CALL, FAILED, WHOLE], ONE_FAILED, (3, 0, 0), "pfp", (2, 1, 0, 0)),
+    ([NO_CALL, WHOLE, WHOLE], {"exit_code": 2}, (UNKNOWN, 0, 0), "-pp", (UNKNOWN, UNKNOWN, 0, UNKNOWN)),
+    # Nor do two exits which differ: either may be wrong.
+    ([NO_CALL, WHOLE, WHOLE], {"session_exit": 0}, ["session_exit_mismatch"], "-pp", (UNKNOWN, UNKNOWN, 0, UNKNOWN)),
+    # Exit 1, one node's call missing from the timing file, another node from JUnit, and the other receipt passed each.
+    ([(NO_CALL[0], [()]), WHOLE, (_third(*PASS), [])], {}, EXIT, "-p-", NO_TOTALS),
     # Each source alone has a place for the second failure, the first node's lost testcase or the second one's lost
     # rows, but not the same one: together nothing adds up to these totals.
     ([(_third("passed", "passed", None), [["teardown_error"]]), (_third("passed", None, None), [()]), WHOLE],
         {"counts": ("passed", "passed", "failure", "setup_error")}, COUNTS, "ppp", NO_TOTALS),
     ([(_third("passed", "passed", None), [["teardown_error"]]), (_third("passed", None, None), [()]), WHOLE],
-        {}, None, "ppp", (2, 0, 1, 0)),
+        {}, (3, 0, 1), "ppp", (2, 0, 1, 0)),
     # Losses on both sides which do have a common solution, with the older and the newer totals.
     *(([(_third("passed", None, "passed"), [["failure"]]), (_third(*TWO_FAIL), [["teardown_error"]]), (_third(*PASS), [])],
-        counts, None, "ffp", (1, 2, 1, 0)) for counts in ({}, {"counts": ("passed", "failure", "failure", "setup_error")})),
-    ([(_third(*TWO_FAIL), [["failure"]]), (_third(*TWO_FAIL), [["teardown_error"]]), TWICE], {}, None, "fff", (0, 3, 3, 0)),
+        counts, (3, 0, 1), "ffp", (1, 2, 1, 0)) for counts in ({}, {"counts": ("passed", "failure", "failure", "setup_error")})),
+    ([(_third(*TWO_FAIL), [["failure"]]), (_third(*TWO_FAIL), [["teardown_error"]]), TWICE], {}, (3, 0, 3), "fff", (0, 3, 3, 0)),
     # Another execution's timing file, by its ID, its hash, or, without these, its version or exit: no comparison at all.
     *((OTHERS, other, reasons, "fff", (0, 3, 0, 0)) for other, reasons in (
         ({"run_id": "e" * 32, "receipt_sha256": "0" * 64}, ["run_id_mismatch", "receipt_sha256_mismatch"]),
         ({"run_id": "e" * 32}, ["run_id_mismatch"]), ({"receipt_sha256": "0" * 64}, ["receipt_sha256_mismatch"]),
         ({"receipt_sha256": ..., "pg_server_version_num": 160015}, ["exit_receipt_sha256_missing", "exit_pg_version_mismatch"]))),
-    (LOCAL, {"run_id": "e" * 32}, ["run_id_mismatch"], "-pp", NO_TOTALS),  # the lost node may be what failed
+    (LOCAL, {"run_id": "e" * 32}, ["run_id_mismatch"], "-pp", (2, UNKNOWN, UNKNOWN, 0)),  # the lost node is what failed
     # This very file: one disputed node, and the other ones keep what either receipt alone proves.
     (LOCAL, {}, MISMATCH, "pp-", NO_TOTALS),
     # Without the hash it may be another one's, so its rows prove nothing beside a contradiction.
@@ -5373,13 +5495,15 @@ ONLY_ROWS = [(_third(*PASS), []), WHOLE, FAILED]
     (ONLY_ROWS, {"session": {"call:passed": 1}}, ["phase_counts_mismatch"], "-pf", (UNKNOWN, UNKNOWN, 0, UNKNOWN)),
     (ONLY_ROWS, {"session": {"call:passed": 3}}, ["phase_counts_mismatch"], "ppf", (2, 1, 0, 0)),
 ])
-def test_matrix_losses_and_contradictions_across_nodes_have_one_answer(tmp_path, nodes, change, reasons, calls, totals):
+def test_matrix_losses_and_contradictions_across_nodes_have_one_answer(tmp_path, nodes, change, found, calls, totals):
     label, phases = "candidate-0ms", [seen for seen, _ in nodes]
-    record = _write_changed_group(tmp_path, label, phases, [junit for _, junit in nodes], exit_code=1, **change)
+    record = _write_changed_group(tmp_path, label, phases, [junit for _, junit in nodes], **{"exit_code": 1, **change})
+    reasons = found if isinstance(found, list) else []
     summary = summarize_matrix_run(tmp_path)
     run = summary["runs"][0]
     assert run["run_binding"]["trust"] == ("untrusted" if reasons else "bound")
-    assert run["run_binding"]["reasons"] == (reasons or [])
+    assert run["run_binding"]["reasons"] == reasons
+    assert tuple(run["sampling"][k] for k in ("effective_calls", "setup_errors", "teardown_errors")) == (NOTHING if reasons else found)
     _assert_totals(run, {k: v for k, v in record.items() if v is not ...}, calls, totals)
     if reasons:
         _assert_unread(summary, label)
@@ -5388,25 +5512,7 @@ def test_matrix_losses_and_contradictions_across_nodes_have_one_answer(tmp_path,
             "junit_missing_expected_nodes": any(not junit for _, junit in nodes),
             "junit_missing_testcase": any(dict(seen).get("teardown") == "failed" and len(junit) == 1 for seen, junit in nodes)}
         assert {name: name in run["sampling"]["reasons"] for name in lost} == lost
-
-
-def test_matrix_an_exit_which_no_node_explains_leaves_the_possible_ones_unknown(tmp_path):
-    """Exit 1: one node's call is missing from the timing file, another node from JUnit, and the other receipt passed each."""
-    label = "candidate-0ms"
-    _write_synthetic_meta(tmp_path, run_scope="partial", selected_labels=[label])
-    _write_synthetic_group(tmp_path, label, exit_code=1, passed=3)
-    path, exit_path = tmp_path / f"{label}.jsonl", tmp_path / f"{label}-exit.json"
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    rows = [r for r in rows if (r.get("node_ref"), r.get("phase")) != (_node_ref(MATRIX_NODES[0]), "call")]
-    rows[-1]["phase_counts"]["call:passed"] = 2
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    record = json.loads(exit_path.read_text(encoding="utf-8"))
-    record.update(receipt_sha256=_file_sha256(path), cases=record["cases"][:2], counts=_junit_counts("passed", "passed"))
-    exit_path.write_text(json.dumps(record), encoding="utf-8")
-    summary = summarize_matrix_run(tmp_path)
-    _assert_unread(summary, label)
-    assert summary["runs"][0]["run_binding"]["reasons"] == ["exit_code_result_mismatch"]
-    assert [n["call_outcome"] for n in summary["runs"][0]["nodes"]] == [None, "passed", None]
+        assert (f"calls_unknown:{calls.count('-')}" in run["sampling"]["reasons"]) is ("-" in calls)
 
 
 @pytest.mark.parametrize("label", ["candidate-controls", "sampling-failure", "candidate-sampler-off", "baseline-4ms-rollback",
@@ -5664,8 +5770,8 @@ def test_matrix_tooling_group_is_complete_only_as_the_whole_passing_file(tmp_pat
         "exit-one": ({"exit_code": 1, "failed": 1}, {"tooling_exit_not_zero:1"}),
         "timeout": ({"exit_code": None, "exit_fields": {"timed_out": True}}, {"process_timeout"}),
         "no-exit-code": ({"exit_code": None}, {"exit_code_unknown"}),
-        "missing-node": (_tooling_receipt(drop_run=this_test), {"tooling_missing_nodes:1", *UNPROVEN}),
-        "missing-6ms": (_tooling_receipt(drop_run=TOOLING_6MS_CONTROL), {"tooling_missing_nodes:1", control, *UNPROVEN}),
+        "missing-node": (_tooling_receipt(drop_run=this_test), {"tooling_missing_nodes:1", "calls_unknown:1"}),
+        "missing-6ms": (_tooling_receipt(drop_run=TOOLING_6MS_CONTROL), {"tooling_missing_nodes:1", control, "calls_unknown:1"}),
         # A second result for the control: the first one which passed does not speak for it.
         "6ms-twice": (_tooling_receipt(add=TOOLING_6MS_CONTROL),
             {"junit_duplicate_nodes", "tooling_unexpected_nodes:1", control, *UNPROVEN}),
