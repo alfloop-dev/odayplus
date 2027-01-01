@@ -10,6 +10,9 @@ and one revoked.
 
 from __future__ import annotations
 
+import copy
+import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -33,6 +36,7 @@ from delivery_toolchain.release.release_lease import (
     build_receipt,
     canonical_payload,
     generate_keypair,
+    json_values_equal,
     load_lease,
     load_private_key,
     load_public_key,
@@ -96,6 +100,29 @@ def test_a_genuine_unused_lease_verifies(keys, store) -> None:
     private_key, public_key = keys
     lease = issued(private_key, store)
     assert verify_lease(lease, public_key=public_key, state_store=store, **expectations()) == []
+
+
+@pytest.mark.parametrize("version", [True, 1.0])
+def test_signed_schema_version_keeps_its_json_type(keys, store, version) -> None:
+    lease = make_lease(keys[0])
+    lease["schema_version"] = version
+    lease["signature"] = sign_lease(lease, private_key=keys[0])
+    store.record_issued(lease)
+    assert any("schema_version" in error for error in verify_lease(
+        lease, public_key=keys[1], state_store=store, **expectations(),
+    ))
+
+
+@pytest.mark.parametrize("left,right,equal", [
+    (True, 1, False), (1.0, 1, False), (False, 0.0, False),
+    ({"nested": [1]}, {"nested": [True]}, False),
+    ({"nested": [1]}, {"nested": [1.0]}, False),
+    ({"a": 1, "b": [True, None, 1.0]}, {"b": [True, None, 1.0], "a": 1}, True),
+    (float("nan"), float("nan"), False), (float("inf"), float("inf"), False),
+])
+def test_complete_json_observation_comparison(left, right, equal) -> None:
+    assert json_values_equal(left, right) is equal
+    assert json_values_equal(right, left) is equal
 
 
 def test_lease_binds_every_required_field(keys, store) -> None:
@@ -200,6 +227,33 @@ def test_an_expired_lease_is_rejected(keys, store) -> None:
         **expectations(now=NOW + timedelta(seconds=61)),
     )
     assert any("lease expired at" in error for error in errors)
+
+
+@pytest.mark.parametrize("window, reason", [
+    ((NOW, NOW - timedelta(seconds=1)), "must be after lease.issued_at"),
+    ((NOW, NOW), "must be after lease.issued_at"),
+    ((NOW - timedelta(seconds=MAX_TTL_SECONDS + 1), NOW), "window exceeds the maximum"),
+])
+def test_an_invalid_window_is_rejected_without_being_called_expired(keys, store, window, reason) -> None:
+    private_key, public_key = keys
+    lease = make_lease(private_key)
+    lease["issued_at"], lease["expires_at"] = (each.isoformat() for each in window)
+    lease["signature"] = sign_lease(lease, private_key=private_key)
+    store.record_issued(lease)
+    later = NOW + timedelta(seconds=1)
+    errors = verify_lease(lease, public_key=public_key, state_store=store, **expectations(now=later))
+    assert len(errors) == 1 and reason in errors[0]
+    admitted, refused, _ = admit_and_consume(
+        lease, public_key=public_key, state_store=store, consumed_by="test", now=later)
+    assert not admitted and refused == errors and store.get(lease["lease_id"])["state"] == "issued"
+
+
+def test_the_consumer_still_admits_at_the_exact_deadline(keys, store) -> None:
+    """Only the issuer's reconciliation ends a lease at expires_at itself."""
+    private_key, public_key = keys
+    lease = issued(private_key, store, ttl_seconds=60)
+    at = NOW + timedelta(seconds=60)
+    assert verify_lease(lease, public_key=public_key, state_store=store, **expectations(now=at)) == []
 
 
 def test_a_lease_presented_before_it_is_valid_is_rejected(keys, store) -> None:
@@ -345,8 +399,9 @@ def test_admission_refuses_a_state_directory_that_does_not_exist(tmp_path: Path)
     assert "refusing to create a throwaway store" in str(excinfo.value)
 
 
-def test_gcs_state_store_uses_generation_cas(monkeypatch, keys) -> None:
-    """Hosted admission and Supervisor share one remote, replay-safe store."""
+@pytest.fixture
+def gcs_store(monkeypatch):
+    """An isolated GCS transport; transitions use the native generation CAS."""
 
     class NotFound(Exception):
         pass
@@ -397,17 +452,170 @@ def test_gcs_state_store_uses_generation_cas(monkeypatch, keys) -> None:
             assert name == "lease-bucket"
             return Bucket()
 
+        def list_blobs(self, _bucket: Bucket, *, prefix: str) -> list[Blob]:
+            return [Blob(name) for name in sorted(records) if name.startswith(prefix)]
+
     from google.cloud import storage
 
+    # An operator's shell may export a token; the store then passes it to the client.
+    monkeypatch.delenv("ODP_RELEASE_LEASE_GCS_ACCESS_TOKEN", raising=False)
     monkeypatch.setattr(storage, "Client", Client)
+    return LeaseStateStore("gs://lease-bucket/release-leases"), records, Blob
+
+
+def test_gcs_state_store_uses_generation_cas(gcs_store, keys) -> None:
+    """Hosted admission and Supervisor share one remote, replay-safe store."""
+    store, _, _ = gcs_store
     private_key, _ = keys
-    store = LeaseStateStore("gs://lease-bucket/release-leases")
     lease = issued(private_key, store)
     assert store.get(lease["lease_id"])["state"] == STATE_ISSUED
     store.consume(lease, consumed_by="gha:staging")
     assert store.get(lease["lease_id"])["state"] == STATE_CONSUMED
     with pytest.raises(LeaseStateError, match="replay"):
         store.consume(lease, consumed_by="gha:staging-replay")
+
+
+@pytest.mark.parametrize("backend", ["local", "gcs"])
+@pytest.mark.parametrize("field", ["signature", "issued_by", "approval_id", "revoked_reason",
+                                   "bool_int", "float_int", "nested_bool_int", "nested_float_int",
+                                   "signed_zero", "nested_signed_zero"])
+def test_revoke_compares_complete_observation_at_native_write_boundary(
+    keys, store, gcs_store, monkeypatch, backend, field,
+) -> None:
+    """A mutation after reconciliation must survive both rounds unchanged."""
+    if backend == "gcs":
+        store = gcs_store[0]
+    lease = issued(keys[0], store)
+    expected = copy.deepcopy(store.get(lease["lease_id"]))
+    is_signed_zero = field in ("signed_zero", "nested_signed_zero")
+    if field.endswith("_int") or is_signed_zero:
+        base_value = 0.0 if is_signed_zero else 1
+        expected["audit_counter"] = {"count": [base_value]} if field.startswith("nested_") else base_value
+        if backend == "local":
+            store._path(lease["lease_id"]).write_text(json.dumps(expected))
+        else:
+            blob = store._remote._blob(lease["lease_id"])
+            blob.reload()
+            blob.upload_from_string(json.dumps(expected), if_generation_match=blob.generation)
+        expected = store.get(lease["lease_id"])
+    twin = copy.deepcopy(expected)
+    if field.endswith("_int") or is_signed_zero:
+        value = -0.0 if is_signed_zero else (True if "bool" in field else 1.0)
+        twin["audit_counter"] = {"count": [value]} if field.startswith("nested_") else value
+    elif field == "signature":
+        twin["lease"]["signature"]["value"] = "00" * 64
+    else:
+        twin[field] = "concurrent-writer"
+    if backend == "local":
+        from delivery_toolchain.release import release_lease as native
+
+        flock = native.fcntl.flock
+        locks = []
+
+        def lock(fd, operation):
+            result = flock(fd, operation)
+            if operation == native.fcntl.LOCK_EX:
+                # Change only after the native transition has acquired its lock,
+                # not during an integration-layer guard get.
+                store._path(lease["lease_id"]).write_text(json.dumps(twin))
+                locks.append(True)
+            return result
+
+        monkeypatch.setattr(native.fcntl, "flock", lock)
+    else:
+        read = store._remote._read
+
+        def latest(lease_id):
+            # Change just before the native transition reads its generation.
+            blob = store._remote._blob(lease_id)
+            blob.reload()
+            blob.upload_from_string(json.dumps(twin), if_generation_match=blob.generation)
+            return read(lease_id)
+
+        monkeypatch.setattr(store._remote, "_read", latest)
+    for _ in range(2):
+        with pytest.raises(LeaseStateError, match="changed since reconciliation"):
+            store.revoke(lease, reason="stale judgment", expected_record=expected)
+        assert store.get(lease["lease_id"]) == twin
+    if backend == "local":
+        assert len(locks) == 2
+
+
+def test_json_values_equal_distinguishes_signed_zero() -> None:
+    from delivery_toolchain.release.release_lease import json_values_equal
+
+    assert not json_values_equal(0.0, -0.0)
+    assert not json_values_equal({"audit": [0.0]}, {"audit": [-0.0]})
+    assert json_values_equal(-0.0, -0.0)
+    assert json_values_equal(0.0, 0.0)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32", "utf-8-sig"])
+@pytest.mark.parametrize("transition", ["consume", "revoke"])
+def test_local_transition_preserves_non_utf8_replacement_under_lock(
+    keys, store, monkeypatch, encoding, transition,
+) -> None:
+    from delivery_toolchain.release import release_lease as native
+
+    lease = issued(keys[0], store)
+    expected = store.get(lease["lease_id"])
+    path = store._path(lease["lease_id"])
+    replacement = json.dumps(expected).encode(encoding)
+    flock = native.fcntl.flock
+    locks = []
+
+    def lock(fd, operation):
+        result = flock(fd, operation)
+        if operation == native.fcntl.LOCK_EX and not locks:
+            path.write_bytes(replacement)
+            locks.append(True)
+        return result
+
+    monkeypatch.setattr(native.fcntl, "flock", lock)
+    for _ in range(2):
+        with pytest.raises(LeaseStateError, match="unreadable"):
+            if transition == "revoke":
+                store.revoke(lease, reason="test-only", expected_record=expected)
+            else:
+                store.consume(lease, consumed_by="test-only")
+        assert path.read_bytes() == replacement
+        with pytest.raises(LeaseStateError, match="unreadable"):
+            store.get(lease["lease_id"])
+    assert locks == [True]
+
+
+def test_revoke_preserves_a_gcs_write_after_the_observed_generation(keys, gcs_store, monkeypatch) -> None:
+    store, records, Blob = gcs_store
+    lease = issued(keys[0], store)
+    expected = store.get(lease["lease_id"])
+    name = store._remote._blob(lease["lease_id"]).name
+    twin = dict(expected, issued_by="concurrent-writer")
+    upload = Blob.upload_from_string
+
+    def raced_upload(blob, payload, **kwargs):
+        # A write AFTER the native read still must fail the original generation.
+        records[name] = (json.dumps(twin), records[name][1] + 1)
+        return upload(blob, payload, **kwargs)
+
+    monkeypatch.setattr(Blob, "upload_from_string", raced_upload)
+    for _ in range(2):
+        with pytest.raises(LeaseStateError, match="concurrently|since reconciliation"):
+            store.revoke(lease, reason="stale generation", expected_record=expected)
+        assert store.get(lease["lease_id"]) == twin
+
+
+@pytest.mark.parametrize("backend", ["local", "gcs"])
+def test_exact_observation_can_revoke_once(keys, store, gcs_store, backend) -> None:
+    if backend == "gcs":
+        store = gcs_store[0]
+    lease = issued(keys[0], store)
+    observed = copy.deepcopy(store.get(lease["lease_id"]))
+    revoked = store.revoke(lease, reason="confirmed", expected_record=observed)
+    assert revoked["state"] == STATE_REVOKED
+    assert observed["state"] == STATE_ISSUED
+    with pytest.raises(LeaseStateError):
+        store.revoke(lease, reason="again", expected_record=observed)
+    assert store.get(lease["lease_id"]) == revoked
 
 
 def test_gcs_state_store_fails_closed_when_bucket_is_missing(monkeypatch) -> None:
@@ -424,6 +632,8 @@ def test_gcs_state_store_fails_closed_when_bucket_is_missing(monkeypatch) -> Non
 
     from google.cloud import storage
 
+    # An operator's shell may export a token; the store then passes it to the client.
+    monkeypatch.delenv("ODP_RELEASE_LEASE_GCS_ACCESS_TOKEN", raising=False)
     monkeypatch.setattr(storage, "Client", Client)
     with pytest.raises(LeaseStateError, match="bucket does not exist"):
         LeaseStateStore("gs://missing-bucket/leases", require_existing=True)
@@ -794,3 +1004,53 @@ def test_malformed_superseded_leases_refuses_issuance(keys, case) -> None:
     with pytest.raises(LeaseIssuanceError) as excinfo:
         make_lease(private_key, target_environment="production", lineage_recovery=binding)
     assert any(fragment in error for error in excinfo.value.errors), excinfo.value.errors
+
+
+@pytest.mark.parametrize("call", ["listdir", "scandir"])
+def test_a_failed_listing_is_never_an_empty_history(tmp_path, keys, monkeypatch, call) -> None:
+    """Whichever call really enumerates the store, its failure must not read as no leases."""
+    store = LeaseStateStore(tmp_path)
+    store.record_issued(make_lease(keys[0]))
+    complete, native, failed = store.list_records(), getattr(os, call), []
+
+    def denied(path=".", *args):
+        if Path(path) != tmp_path:
+            return native(path, *args)
+        failed.append(path)
+        raise PermissionError(13, "test-only-denied")
+
+    monkeypatch.setattr(os, call, denied)
+    try:
+        assert store.list_records() == complete and not failed
+    except LeaseStateError as exc:
+        assert failed and "incomplete lease history" in str(exc) and "test-only-denied" not in str(exc)
+
+
+@pytest.mark.parametrize("backend", ["local", "gcs"])
+def test_a_listing_reports_the_key_a_record_is_stored_under(keys, store, gcs_store, backend) -> None:
+    """Not the id the record claims, and nothing of it reaches the record itself."""
+    if backend == "gcs":
+        store = gcs_store[0]
+    lease = issued(keys[0], store)
+    record, elsewhere = store.get(lease["lease_id"]), "lease-" + "e" * 32
+    if backend == "local":
+        store._path(elsewhere).write_text(json.dumps(record), encoding="utf-8")
+    else:
+        store._remote._blob(elsewhere).upload_from_string(json.dumps(record), if_generation_match=0)
+    assert sorted(store.list_keyed_records(), key=lambda row: row[0]) == sorted(
+        [(lease["lease_id"], record), (elsewhere, record)], key=lambda row: row[0])
+    assert store.list_records() == [record, record] == store.find_leases_for_task(lease["task_id"])
+
+
+@pytest.mark.parametrize("damage", ["not_a_directory", "symlink_loop"])
+def test_a_direct_read_failure_is_not_a_missing_record(tmp_path, damage) -> None:
+    lease_id = "lease-" + "a" * 32
+    store = LeaseStateStore(tmp_path / "state")
+    assert store.get(lease_id) is None
+    if damage == "symlink_loop":
+        store._path(lease_id).symlink_to(store._path(lease_id))
+    else:
+        (tmp_path / "state").rmdir()
+        (tmp_path / "state").write_text("not a directory")
+    with pytest.raises(LeaseStateError, match="unreadable"):
+        store.get(lease_id)
