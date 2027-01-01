@@ -2631,23 +2631,35 @@ def _result_contradictions(raw: dict, exit_code: int | None, testcases: dict[str
         phases: dict[str, dict[str, str]] | None) -> list[str]:
     """Where the exit code, JUnit and the timing file's phases (None: no such file) cannot be one execution's.
 
-    Absent evidence contradicts nothing; missing_junit_* already says so.
+    Each JUnit field which is there answers for itself; only comparing the two needs both. An absent
+    one contradicts nothing (missing_junit_* already says so), and a partly rejected one is named as
+    malformed: its readable part can prove a failure, never that there was none.
     """
-    found = []
-    failures = {"phase": any("failed" in seen.values() for seen in phases.values())} if phases else {}
-    if raw.get("counts") is not None and raw.get("cases") is not None:
-        if not all(map(_readable_case, raw["cases"])):
-            return ["malformed_junit_case"]  # the rejected part may be what differs
-        failures["junit"] = junit_counts["failure"] + junit_counts["setup_error"] > 0
-        if raw["counts"] != junit_counts:
-            found.append("junit_counts_mismatch")
-        if phases is not None:
-            if set(phases) != set(testcases):
-                found.append("junit_phase_nodes_mismatch")
-            if not all(_are_testcases(testcases[ref], _junit_testcases(seen)) for ref, seen in phases.items() if ref in testcases):
-                found.append("junit_phase_outcome_mismatch")
-    return found + [f"exit_code_{source}_mismatch" for source, failed in failures.items()
-        if (exit_code == 0 and failed) or (exit_code == 1 and not failed)]
+    counts = None if raw.get("counts") is None else {k: v for k, v in raw["counts"].items() if v is not None}
+    cases_whole = raw.get("cases") is not None and all(map(_readable_case, raw["cases"]))
+    found, failures = [], []  # failures: what each source says about them, and whether it can rule them out
+    if phases:
+        failures.append(("phase", any("failed" in seen.values() for seen in phases.values()), True))
+    for totals, whole, malformed in (
+        (counts, set(counts or ()) == set(_OUTCOMES), "malformed_junit_counts"),
+        (None if raw.get("cases") is None else junit_counts, cases_whole, "malformed_junit_case"),
+    ):
+        if totals is not None:
+            found += [malformed] * (not whole)
+            failures.append(("junit", any(totals.get(k) for k in ("failure", "setup_error")), whole))
+    if counts is not None and cases_whole and any(junit_counts[k] != v for k, v in counts.items()):
+        found.append("junit_counts_mismatch")
+    if phases is not None and counts is not None:
+        expected = Counter(outcome for seen in phases.values() for outcome, _ in _junit_testcases(seen))
+        if any(expected[k] != v for k, v in counts.items()):
+            found.append("junit_phase_counts_mismatch")
+    if phases is not None and cases_whole:
+        if set(phases) != set(testcases):
+            found.append("junit_phase_nodes_mismatch")
+        if not all(_are_testcases(testcases[ref], _junit_testcases(seen)) for ref, seen in phases.items() if ref in testcases):
+            found.append("junit_phase_outcome_mismatch")
+    return list(dict.fromkeys(found + [f"exit_code_{source}_mismatch" for source, failed, whole in failures
+        if (exit_code == 0 and failed) or (exit_code == 1 and whole and not failed)]))
 
 
 def _judge_receipts(path: Path, raw: dict, spec: dict, exit_code: int | None, exit_status: str, identity_mismatch: bool,
@@ -2716,20 +2728,21 @@ def _judge_receipts(path: Path, raw: dict, spec: dict, exit_code: int | None, ex
     return (binding, [], {}) if refused else (binding, rows, phases)
 
 
-def _check_tooling(raw: dict, exit_code: int | None, actual: Counter, valid: list[dict], reasons: list[str]) -> None:
+def _check_tooling(raw: dict, exit_code: int | None, actual: Counter | None, valid: list[dict], reasons: list[str]) -> None:
     """The tool's own tests count only as one whole passing file, 6ms PostgreSQL control included."""
     if exit_code not in (0, None):  # a missing code already has its own reason
         _add_unique_reason(reasons, f"tooling_exit_not_zero:{exit_code}")
     collected = raw.get("collected_cases")
     if not collected or None in collected:
         _add_unique_reason(reasons, "tooling_collection_unknown")
-    else:
+    elif actual is not None:
         expected = Counter((c["classname"], c["name"]) for c in collected)
         for kind, nodes in (("missing", expected - actual), ("unexpected", actual - expected)):
             if nodes:
                 _add_unique_reason(reasons, f"tooling_{kind}_nodes:{nodes.total()}")
     control = (_expected_junit_classname(TOOLING_TARGET_NODE), TOOLING_6MS_CONTROL)
-    if not any((c["classname"], c["name"], c["outcome"]) == (*control, "passed") for c in valid):
+    # Without JUnit cases (None) no node is known to be missing or not to have passed.
+    if actual is not None and not any((c["classname"], c["name"], c["outcome"]) == (*control, "passed") for c in valid):
         _add_unique_reason(reasons, "tooling_6ms_control_not_passed")
 
 
@@ -2739,6 +2752,7 @@ def _check_junit(raw: dict, spec: dict, exit_code: int | None,
     for field in ("counts", "cases"):
         if raw.get(field) is None:
             _add_unique_reason(reasons, f"missing_junit_{field}")
+    cases_known = raw.get("cases") is not None
     valid = [c for c in raw.get("cases") or [] if _readable_case(c)]
     recomputed = {k: sum(c["outcome"] == k for c in valid) for k in _OUTCOMES}
     written: dict[tuple[str, str], list[dict]] = {}
@@ -2748,8 +2762,8 @@ def _check_junit(raw: dict, spec: dict, exit_code: int | None,
     if any(count > 1 for count in actual.values()):
         _add_unique_reason(reasons, "junit_duplicate_nodes")
     if spec["expected_nodes"] is None:
-        _check_tooling(raw, exit_code, actual, valid, reasons)
-    else:
+        _check_tooling(raw, exit_code, actual if cases_known else None, valid, reasons)
+    elif cases_known:
         expected = {(_expected_junit_classname(n), n.split("::", 1)[-1]) for n in spec["expected_nodes"]}
         if expected - set(actual):
             _add_unique_reason(reasons, "junit_missing_expected_nodes")
@@ -2867,7 +2881,7 @@ def _assess_node(spec: dict, nodeid: str, outcome: str | None, record: dict | No
         missing = (
             _assess_control(control, node, own, record["sampler"] if record else None, exit_code=exit_code)
             if called
-            else ["not_called"]
+            else ["not_called" if record or case else "call_unknown"]
         )
         node["control"] = {"name": control, "established": not missing, "reasons": missing}
     return node, ops
@@ -2943,7 +2957,7 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
     elif exit_code not in (0, 1):
         _add_unique_reason(reasons, f"abnormal_exit_code:{exit_code}")
     testcases, counts = _check_junit(raw, spec, exit_code, reasons)
-    junit_known = raw.get("counts") is not None and raw.get("cases") is not None
+    junit_known = raw.get("cases") is not None  # every total below is recomputed from them
 
     receipt_path = output_dir / f"{label}.jsonl"
     receipt_present = receipt_path.exists()
@@ -4556,6 +4570,10 @@ def _matrix_cases(*outcomes: str, nodes=MATRIX_NODES, error_phase: str | None = 
         **({"error_phase": error_phase} if outcome == "setup_error" else {})} for n, outcome in zip(nodes, outcomes, strict=True)]
 
 
+def _junit_counts(*outcomes: str) -> dict[str, int]:
+    return {k: outcomes.count(k) for k in _OUTCOMES}
+
+
 @pytest.mark.parametrize("group,trust,status,reason", [
     ({}, "bound", "nonzero", None),
     ({"exit_code": 0, "passed": 3, "failed": 0}, "bound", "passed", None),
@@ -4573,6 +4591,23 @@ def _matrix_cases(*outcomes: str, nodes=MATRIX_NODES, error_phase: str | None = 
         ({"session_phase_counts": {"call:failed": 2}}, "nonzero", "phase_counts_mismatch"),
         ({"exit_code": 0}, "passed", "exit_code_junit_mismatch"),
         ({"exit_code": 0, "exit_fields": {"counts": None, "cases": None}}, "passed", "exit_code_phase_mismatch"),
+        # Either JUnit field alone, the other null or left out, against passing and against failing phases.
+        *(({"exit_code": code, "passed": 3 - failed, "failed": failed, "exit_fields": {gone: absent, left: wrong}}, status,
+            ("exit_code_junit_mismatch", f"junit_phase_{compared}_mismatch", f"missing_junit_{gone}"))
+            for absent in (None, ...) for code, failed, status, outcomes in (
+                (0, 0, "passed", ("failure", "passed", "passed")), (1, 3, "nonzero", ("passed",) * 3))
+            for left, gone, compared, wrong in (("cases", "counts", "outcome", _matrix_cases(*outcomes)),
+                ("counts", "cases", "counts", _junit_counts(*outcomes)))),
+        # The exit agrees; only the nodes, or only the totals, do not.
+        ({"passed": 2, "failed": 1, "exit_fields": {"counts": None, "cases": _matrix_cases("failure", "passed", "passed")}},
+            "nonzero", "junit_phase_outcome_mismatch"),
+        ({"exit_fields": {"counts": _junit_counts("failure", "failure", "passed"), "cases": None}}, "nonzero",
+            "junit_phase_counts_mismatch"),
+        # What is left of a partly rejected field still proves a failure.
+        ({"exit_code": 0, "passed": 3, "failed": 0, "exit_fields": {"counts": {"failure": 1}, "cases": None}}, "passed",
+            ("malformed_junit_counts", "exit_code_junit_mismatch")),
+        ({"exit_code": 0, "passed": 3, "failed": 0, "exit_fields": {"counts": None}, "cases_override": _matrix_cases(
+            "failure", "passed", "other")}, "passed", ("malformed_junit_case", "exit_code_junit_mismatch")),
         ({"passed": 3, "failed": 0}, "nonzero", "exit_code_junit_mismatch"),
         ({"exit_fields": {"counts": {"passed": 1, "failure": 2, "setup_error": 0, "skipped": 0}}}, "nonzero",
             "junit_counts_mismatch"),
@@ -4586,7 +4621,13 @@ def _matrix_cases(*outcomes: str, nodes=MATRIX_NODES, error_phase: str | None = 
             "junit_phase_outcome_mismatch"),
         *(({"nodes": [*MATRIX_NODES, MATRIX_NODES[0]], "failed": 4}, "nonzero", duplicate)
             for duplicate in ("duplicate_node_phase", "duplicate_test_nodes")))),
+    # A missing field which nothing contradicts is only missing; the group stays as readable as before.
+    *(({"exit_code": code, "passed": 3 - failed, "failed": failed, "legacy": legacy, "exit_fields": dict.fromkeys(gone, absent)},
+        "single_only" if legacy else "bound", status, "exit_run_id_missing" if legacy else None)
+        for legacy in (False, True) for absent in (None, ...) for code, failed, status in ((0, 0, "passed"), (1, 3, "nonzero"))
+        for gone in (("counts",), ("cases",), ("counts", "cases"))),
     # Unreadable is not contradictory, but a partly rejected JUnit proves no result either.
+    ({"exit_fields": {"counts": {"passed": 0, "failure": 3}}}, "untrusted", "nonzero", "malformed_junit_counts"),
     ({"cases_override": _matrix_cases("failure", "failure", "other")}, "untrusted", "nonzero", "malformed_junit_case"),
     ({"exit_fields": {"probe_sha256": "f" * 64}}, "untrusted", "nonzero", "identity_mismatch"),
     ({"write_receipt": False}, "untrusted", "nonzero", "missing_probe_receipt"),
@@ -4612,7 +4653,10 @@ def test_matrix_trust_in_a_receipt_decides_every_field_below_it(tmp_path, group,
     run, (pair,) = summary["runs"][1], summary["paired_comparisons"]
     written = json.loads((tmp_path / f"{label}-exit.json").read_text(encoding="utf-8"))
     assert run["run_binding"]["trust"] == trust and run["run_binding"]["proven"] is (trust == "bound")
-    assert run["run_binding"]["reasons"] == [] if reason is None else reason in run["run_binding"]["reasons"]
+    absent = {f"missing_junit_{field}" for field in ("counts", "cases") if written.get(field) is None}
+    assert absent == {r for r in run["sampling"]["reasons"] if r.startswith("missing_junit_")}
+    expected = {reason} if isinstance(reason, str) else set(reason or ())
+    assert expected <= {*run["run_binding"]["reasons"], *absent} if expected else run["run_binding"]["reasons"] == []
     assert pair["pg_version_matched"] is (True if trust == "bound" else None)
     # The exit itself: a valid code, zero or not, is kept; everything else is named, never guessed.
     known = status in ("passed", "nonzero")
@@ -4625,10 +4669,13 @@ def test_matrix_trust_in_a_receipt_decides_every_field_below_it(tmp_path, group,
         ["baseline-4ms", *[label] * (status == "nonzero")], [label] * (status == "timeout"), [label] * (status == UNKNOWN))
     assert {c["exit_code"] for c in summary["matrix_cells"] if c["label"] == label} == {shown}
     junit = (run["test_exit"]["passed"], run["test_exit"]["failed"])
-    outcomes = Counter(c["outcome"] for c in written["cases"] or ())
-    assert junit == ((UNKNOWN, UNKNOWN) if written["counts"] is None else (outcomes["passed"], outcomes["failure"]))
-    assert run["counts"] == written["counts"]  # as written, next to whatever contradicts it
-    assert run["sampling"]["complete"] is (trust != "untrusted") and rc == (0 if trust == "bound" else 1)
+    outcomes = Counter(c["outcome"] for c in written.get("cases") or ())
+    assert junit == ((UNKNOWN, UNKNOWN) if written.get("cases") is None else (outcomes["passed"], outcomes["failure"]))
+    assert run["counts"] == written.get("counts")  # as written, next to whatever contradicts it
+    assert [c["outcome"] for c in run["cases"] or ()] == [
+        c["outcome"] if c["outcome"] in _OUTCOMES else None for c in written.get("cases") or ()]
+    assert run["sampling"]["complete"] is (trust != "untrusted" and not absent)
+    assert rc == (0 if trust == "bound" and not absent else 1)
     if trust == "untrusted":
         _assert_unread(summary, label)
         return
@@ -4646,10 +4693,12 @@ def test_matrix_untrusted_group_establishes_no_control(tmp_path, label):
     _assert_unread(_summarize_one(tmp_path / "untrusted", label, **group, exit_fields=fields), label)
     # An exit code its own JUnit contradicts, with or without the probe; the code itself is kept.
     other = 1 - group.get("exit_code", 0)
-    summary = _summarize_one(tmp_path / "other-exit", label, **{**group, "exit_code": other})
-    _assert_unread(summary, label)
-    assert "exit_code_junit_mismatch" in summary["runs"][0]["run_binding"]["reasons"]
-    assert summary["test_exit_summary"]["by_label"] == {label: other}
+    for gone in ((), ("counts",), ("cases",)):  # one JUnit field is enough
+        summary = _summarize_one(tmp_path / "-".join(("other-exit", *gone)), label,
+            **{**group, "exit_code": other, "exit_fields": dict.fromkeys(gone)})
+        _assert_unread(summary, label)
+        assert "exit_code_junit_mismatch" in summary["runs"][0]["run_binding"]["reasons"]
+        assert summary["test_exit_summary"]["by_label"] == {label: other}
 
 
 def test_matrix_run_killed_by_the_runner_is_the_only_timeout(tmp_path, monkeypatch):
@@ -4894,6 +4943,9 @@ def test_matrix_tooling_group_is_complete_only_as_the_whole_passing_file(tmp_pat
         "6ms-not-collected": (_tooling_receipt(drop_everywhere=TOOLING_6MS_CONTROL), {control}),
         "unexpected-node": (_tooling_receipt(add="test_not_in_this_file"), {"tooling_unexpected_nodes:1"}),
         "no-collection": ({"exit_fields": {"collected_cases": None}}, {"tooling_collection_unknown"}),
+        # Nothing was recomputed from absent cases: no node is called missing, failed or not run.
+        "no-cases": ({"exit_fields": {"cases": None}}, {"missing_junit_cases"}),
+        "no-counts": ({"exit_fields": {"counts": None}}, {"missing_junit_counts"}),
     }
     for name, (group, expected) in counterexamples.items():
         summary = _summarize_one(tmp_path / name, "tooling", **group)
@@ -4915,6 +4967,8 @@ def test_matrix_tooling_group_is_complete_only_as_the_whole_passing_file(tmp_pat
     both["exit_fields"]["counts"].update(passed=len(_whole_tooling_file()) - 1, failure=1, setup_error=1)
     summary = _summarize_one(tmp_path / "failed-twice", "tooling", exit_code=1, **both)
     assert set(summary["runs"][0]["sampling"]["reasons"]) == {"tooling_exit_not_zero:1", "teardown_errors:1"}
+    (control_result,) = _summarize_one(tmp_path / "unloaded", "candidate-unloaded", exit_fields={"cases": None})["controls"]
+    assert (control_result["established"], control_result["reasons"]) == (False, ["call_unknown"])
     # Product groups keep a non-zero exit apart from measurement completeness.
     summary = _summarize_one(tmp_path / "product", "baseline-4ms", exit_code=1, passed=0, failed=3)
     assert summary["runs"][0]["exit_code"] == 1 and summary["runs"][0]["sampling"]["complete"] is True
