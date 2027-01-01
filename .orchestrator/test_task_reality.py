@@ -2712,7 +2712,7 @@ class DriverTests(unittest.TestCase):
         release = threading.Event()
         self.addCleanup(release.set)
         real_monotonic = time.monotonic
-        for name, budget in (("they answer late", 240.0), ("they do not answer", 12.0)):
+        for name, budget in (("they answer late", 240.0), ("they do not answer", 8.0)):
             with self.subTest(name):
                 # Each says something else of its repository, so none shares an answer.
                 slow = [

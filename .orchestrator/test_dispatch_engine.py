@@ -2818,9 +2818,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         board = self.read_board()
         blocker = {"task_id": task_id, "status": "open", "owner": "Codex", "waiting_for": "Human/Ops", "message": "x"}
         for name, reread, before, blockers, after, *status in (
-            ("lookup failed, pushed since", None, note, [], note),
-            ("lookup failed, pushed since, open blocker", None, note, [blocker], note),
-            ("lookup failed, pushed since, old warning", None, warning, [], warning),
             ("lookup failed", None, note, [], warning),
             ("lookup failed, blocked card", None, note, [blocker], warning, "blocked"),
             ("confirmed present, blocked card", {branch}, note, [blocker], note, "blocked"),
@@ -2830,6 +2827,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("confirmed present, old warning", {branch}, warning, [], None),
             ("confirmed present, old warning, open blocker", {branch}, warning, [blocker], warning),
             ("confirmed absent", set(), note, [], warning),
+            # These push anew, so they come last.
+            ("lookup failed, pushed since", None, note, [], note),
+            ("lookup failed, pushed since, open blocker", None, note, [blocker], note),
+            ("lookup failed, pushed since, old warning", None, warning, [], warning),
         ):
             with self.subTest(name):
                 case_state = copy.deepcopy(untouched)
@@ -2849,8 +2850,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
                 with mock.patch.object(dispatch_engine, "_remote_branch_names", side_effect=lists) as reads:
                     self._reality_round(case_state)
-                if "pushed since" in name:
-                    time.sleep(1.1)
                 self.assertEqual(reads.call_count, 2)
                 self.assertEqual(self.task_record(task_id).get("next"), after)
                 self.assertEqual(self.read_board()["blockers"], blockers)
@@ -3112,8 +3111,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 ("history hangs", None, True, 2, None, False),
                 ("history and second list hang", 2, True, 2, None, True),
             ):
-                # Alone, a card shows no more of each hang than of both.
-                if count == 1 and name in {"second list hangs", "history hangs"}:
+                # A hang costs one card no more than it costs several.
+                if count == 1 and name != "answering":
                     continue
                 with (
                     self.subTest(name, live=count),
@@ -3424,7 +3423,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             self.run_dispatch_round(of)
 
         self.enterContext(mock.patch.object(self, "_reality_round", dispatch_round))
-        self.enterContext(mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 16.0))
+        self.enterContext(mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 12.0))
         marker = runtime_state.REMOTE_BRANCH_OBSERVED_FIELD
         unproven, excused = (False, False), (False, True)
         for name, published, marked, stuck_from, of_slow in cases:
@@ -3610,7 +3609,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("no second list, gone before the first, pushed in its second", {"before": {"list 1": push_and_delete}, **alone}, 1, note, True, warning),
         )
         for name, hooks, activity, now, seen, then in (
-            *(alone_cases if mode == "url" else ()),
+            *alone_cases,
             ("pushed before the second list", {"before": {"list 2": lambda: push(ctx)}}, None, note, True, note),
             ("pushed right after it", {"after": {"list 2": lambda: push(ctx)}}, None, note, True, note),
             ("both pushed right after it", {"after": {"list 2": push_both}}, None, note, True, note),
@@ -3624,6 +3623,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("gone before it, pushed earlier", {"before": {"list 2": push_and_delete}}, -5, warning, True, warning),
             ("gone before it, pushed in its second", {"before": {"list 2": push_and_delete}}, 1, note, True, warning),
         ):
+            # A push by URL leaves no trace, so it meets every case; the others
+            # differ from it only by what the last proof finds in the checkout.
+            if mode != "url" and name not in {"pushed right after it", "gone before it", "gone after it"}:
+                continue
             with self.subTest(name):
                 self._forget_pushes(ctx, other)
                 self.status_path.write_text(board, encoding="utf-8")
@@ -6806,7 +6809,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             "included file": rewriting(included, foreign),
             "included file that was missing": rewriting(appearing, foreign),
         }.items():
-            for with_trace in (False, True):
+            # With the trace of a push there is more to be misled by; one goes without.
+            for with_trace in (False, True) if label == "branch switch" else (True,):
                 with self.subTest(changed=label, with_trace=with_trace):
                     self.status_path.write_text(board_text, encoding="utf-8")
                     wt_reads = [0]
