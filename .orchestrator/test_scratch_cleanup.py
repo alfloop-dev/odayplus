@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -30,6 +31,7 @@ if str(THIS_DIR) not in sys.path:
 
 import scratch_cleanup as scratch
 import supervisor
+import supervisor_watchdog
 from adapters.base import BaseAdapter, DeliveryRequest
 from common import validate_config
 
@@ -69,6 +71,11 @@ class ScratchCase(unittest.TestCase):
         patcher = mock.patch.object(scratch.time, "time", lambda: real() + self.offset)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # A full test host must not change what a sweep does.
+        self.disk_used = 10.0
+        disk = mock.patch.object(scratch, "_disk_used_percent", lambda _path: self.disk_used)
+        disk.start()
+        self.addCleanup(disk.stop)
         self.config = {
             "paths": {
                 "state_file": str(self.repo / ".orchestrator/state.json"),
@@ -84,12 +91,15 @@ class ScratchCase(unittest.TestCase):
         (path / "file").write_text("x" * 128, encoding="utf-8")
         return path
 
-    def sweep(self, *, hours: float = 30.0, state=None, documents=(), apply=True, failures=0, **settings):
+    def sweep(
+        self, *, hours: float = 30.0, state=None, documents=(), tasks=None, apply=True, failures=0, **settings,
+    ):
         self.offset = hours * 3600.0
         self.config["worker_scratch_cleanup"].update(settings)
         sweep = scratch.Sweep(
             scratch.worker_scratch_cleanup_settings(self.config),
             repo_root=self.repo, run_root=self.runs, state=state or {}, documents=documents, apply=apply, proc=self.proc,
+            task_status=tasks,
         )
         report = sweep.run()
         self.assertEqual(len(report["errors"]), failures, report["errors"])
@@ -319,6 +329,251 @@ class SweepTests(ScratchCase):
         self.assertFalse(other.exists())
 
 
+class CheckoutTests(ScratchCase):
+    """A finished run's project checkouts go early; anything only they hold does not."""
+
+    FILES = {"README.md": "project\n", "src/app.py": "print(1)\n", "src/empty.py": "", "docs/a.md": "a\n"}
+
+    def setUp(self) -> None:
+        super().setUp()
+        for name, text in self.FILES.items():
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text(text, encoding="utf-8")
+        (self.repo / ".gitignore").write_text(".venv\n__pycache__\n*.receipt\n.orchestrator\n", encoding="utf-8")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "project")
+        git(self.repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
+        self.run_dir = self.entry("claude-1", self.runs)
+        self.state = {"workers": {"claude-1": self.worker("2026-12-31T01:00:00Z")}}
+
+    @staticmethod
+    def worker(created: str, **fields) -> dict:
+        return {"status": "completed", "task_id": "T-1", "logical_agent_id": "claude", "created_at": created, **fields}
+
+    def unpacked(self, name: str = "base") -> Path:
+        """What `git archive | tar x` leaves: the files of a commit without its history."""
+        root = self.run_dir / name
+        for file, text in self.FILES.items():
+            (root / file).parent.mkdir(parents=True, exist_ok=True)
+            (root / file).write_text(text, encoding="utf-8")
+        return root
+
+    def worktree(self, name: str = "tree") -> Path:
+        root = self.run_dir / name
+        git(self.repo, "worktree", "add", "-q", "--detach", str(root))
+        return root
+
+    def process(self, pid: int, exe: str = "/usr/bin/python3", cwd: Path | None = None, environ: str = "") -> None:
+        process = self.proc / str(pid)
+        process.mkdir()
+        (process / "exe").symlink_to(exe)
+        (process / "cwd").symlink_to(cwd or self.home)
+        (process / "environ").write_bytes(environ.encode() + b"\0")
+
+    def release(self, hours: float = 2.0, **kwargs):
+        return self.sweep(hours=hours, state=kwargs.pop("state", self.state), **kwargs)
+
+    def test_checkout_goes_an_hour_after_the_run_and_the_rest_stays(self) -> None:
+        roots = [self.unpacked("round/base"), self.unpacked("round/candidate")]
+        self.assertEqual(self.release(hours=0.5)["copies"], 0)
+        report = self.release()
+        self.assertEqual((report["copies"], report["removed"], report["kept"]), (2, 0, {"recent": 1}))
+        self.assertGreater(report["bytes"], 0)
+        self.assertFalse(any(root.exists() for root in roots))
+        self.assertTrue((self.run_dir / "file").exists())
+
+    def test_dry_run_only_counts(self) -> None:
+        root = self.unpacked()
+        self.assertEqual(self.release(apply=False)["copies"], 1)
+        self.assertEqual(sum(path.is_file() for path in root.rglob("*")), len(self.FILES))
+
+    def test_a_file_no_pushed_commit_holds_is_kept(self) -> None:
+        root = self.unpacked()
+        (root / "src/app.py").write_text("print(2)\n", encoding="utf-8")
+        (root / "src/new_test.py").write_text("only here\n", encoding="utf-8")
+        self.release()
+        left = sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
+        self.assertEqual(left, ["src/app.py", "src/new_test.py"])
+
+    def test_a_file_only_a_local_commit_holds_is_kept(self) -> None:
+        (self.repo / "src/local.py").write_text("not pushed\n", encoding="utf-8")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "local only")
+        root = self.unpacked()
+        (root / "src/local.py").write_text("not pushed\n", encoding="utf-8")
+        self.release()
+        self.assertEqual([path.name for path in root.rglob("*") if path.is_file()], ["local.py"])
+
+    def test_nothing_goes_when_git_cannot_list_what_is_pushed(self) -> None:
+        root = self.unpacked()
+        git(self.repo, "update-ref", "-d", "refs/remotes/origin/dev")
+        self.assertEqual(self.release()["copies"], 0)
+        real = scratch.Sweep._git
+
+        def broken(sweep_self, *args, **kwargs):
+            if "rev-list" in args:
+                return subprocess.CompletedProcess(args, 128, "", "bad object")
+            return real(sweep_self, *args, **kwargs)
+
+        with mock.patch.object(scratch.Sweep, "_git", broken):
+            self.assertEqual(self.release(failures=1)["copies"], 0)
+        self.assertTrue((root / "src/app.py").exists())
+
+    def test_links_to_the_outside_are_never_followed(self) -> None:
+        outside = self.repo.parent / "outside"
+        outside.mkdir()
+        for name, text in self.FILES.items():
+            (outside / Path(name).name).write_text(text, encoding="utf-8")
+        root = self.unpacked()
+        (root / "vendored").symlink_to(outside)
+        (root / "src/link.py").symlink_to(outside / "app.py")
+        (self.run_dir / "linked").symlink_to(self.repo)
+        self.release()
+        self.assertEqual(len(list(outside.iterdir())), len(self.FILES))
+        self.assertTrue((self.repo / "src/app.py").exists())
+        self.assertTrue((root / "src/link.py").is_symlink())
+        self.assertFalse((root / "src/app.py").exists())
+
+    def test_a_checkout_in_use_is_kept(self) -> None:
+        root = self.unpacked()
+        for pid, fields in ((1, {"cwd": root / "src"}), (2, {"environ": f"ORCH_SCRATCH_DIR={self.run_dir}"})):
+            with self.subTest(fields=fields):
+                self.process(pid, **fields)
+                report = self.release()
+                self.assertEqual((report["copies"], report["kept"]), (0, {"in_use": 1}))
+                for item in (self.proc / str(pid)).iterdir():
+                    item.unlink()
+                (self.proc / str(pid)).rmdir()
+        self.assertTrue((root / "src/app.py").exists())
+
+    def test_a_leftover_test_database_does_not_hold_the_checkouts(self) -> None:
+        """Dozens of them outlive their runs; each pinned gigabytes by its environment alone."""
+        root = self.unpacked()
+        environ = f"ORCH_SCRATCH_DIR={self.run_dir}"
+        self.process(1, exe="/venv/pgserver/bin/postgres (deleted)", environ=environ)
+        report = self.release(hours=999)
+        self.assertEqual((report["copies"], report["kept"]), (1, {"leftover_database": 1}))
+        self.assertEqual((root.exists(), (self.run_dir / "file").exists()), (False, True))
+        # One whose files are in there is using it.
+        second = self.unpacked("second")
+        self.process(2, exe="/venv/pgserver/bin/postgres", cwd=self.run_dir / "pgdata", environ=environ)
+        self.assertEqual(self.release(hours=999)["kept"], {"in_use": 1})
+        self.assertTrue(second.exists())
+
+    def test_release_stops_when_somebody_comes_back(self) -> None:
+        root = self.unpacked()
+        real = scratch._blob_id
+        hashed: list[Path] = []
+
+        def hash_then_attach(path, info):
+            hashed.append(path)
+            if len(hashed) == 2:
+                self.process(1, cwd=root)
+                self.addCleanup(setattr, scratch.time, "monotonic", scratch.time.monotonic)
+                later = scratch.time.monotonic() + 6
+                scratch.time.monotonic = lambda: later
+            return real(path, info)
+
+        with mock.patch.object(scratch, "_blob_id", hash_then_attach):
+            report = self.release()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(sum(path.is_file() for path in root.rglob("*")), len(self.FILES) - 1)
+
+    def test_a_file_written_after_it_was_read_is_kept(self) -> None:
+        root = self.unpacked()
+        real = scratch._blob_id
+
+        def hash_then_write(path, info):
+            blob = real(path, info)
+            if path.name == "app.py":
+                path.write_text("print(3)\n", encoding="utf-8")
+            return blob
+
+        with mock.patch.object(scratch, "_blob_id", hash_then_write):
+            self.release()
+        self.assertEqual((root / "src/app.py").read_text(encoding="utf-8"), "print(3)\n")
+
+    def test_the_current_run_of_an_open_task_keeps_its_checkouts(self) -> None:
+        root = self.unpacked()
+        for status in ("in_progress", "review", "review_approved"):
+            with self.subTest(status=status):
+                self.assertEqual(self.release(tasks={"T-1": status})["copies"], 0)
+        # Another agent's run does not replace it; the same agent's next round does.
+        self.state["workers"]["codex-1"] = self.worker("2026-12-31T02:00:00Z", logical_agent_id="codex")
+        self.assertEqual(self.release(tasks={"T-1": "review"})["copies"], 0)
+        self.assertTrue(root.exists())
+        self.state["workers"]["claude-2"] = self.worker("2026-12-31T03:00:00Z")
+        self.assertEqual(self.release(tasks={"T-1": "review"})["copies"], 1)
+        self.assertFalse(root.exists())
+
+    def test_running_unrecorded_and_mentioned_checkouts_are_kept(self) -> None:
+        root = self.unpacked()
+        running = {"workers": {"claude-1": self.worker("2026-12-31T01:00:00Z", status="running")}}
+        self.assertEqual(self.release(hours=99, state=running)["copies"], 0)
+        self.assertEqual(self.release(hours=2, state={})["copies"], 0)
+        note = json.dumps({"next": f"compare with {root}"})
+        report = self.release(hours=30, documents=[note])
+        self.assertEqual((report["copies"], report["kept"]), (0, {"mentioned": 1, "checkout_mentioned": 1}))
+        self.assertTrue((root / "src/app.py").exists())
+
+    def test_a_clean_worktree_of_a_pushed_commit_is_removed_by_git(self) -> None:
+        root = self.worktree()
+        (root / "src/__pycache__").mkdir()
+        (root / "src/__pycache__/app.pyc").write_bytes(b"x")
+        report = self.release()
+        self.assertEqual((report["copies"], report["kept"]), (1, {"worktree": 1}))
+        self.assertFalse(root.exists())
+        listed = subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "list"], check=True, capture_output=True, text=True,
+        ).stdout
+        self.assertNotIn(str(root), listed)
+
+    def test_a_worktree_with_anything_unsaved_is_kept(self) -> None:
+        def modified(root: Path) -> None:
+            (root / "src/app.py").write_text("print(2)\n", encoding="utf-8")
+
+        def untracked(root: Path) -> None:
+            (root / "new.txt").write_text("x", encoding="utf-8")
+
+        def ignored_receipt(root: Path) -> None:
+            (root / "final.receipt").write_text("x", encoding="utf-8")
+
+        def unpushed(root: Path) -> None:
+            git(root, "commit", "-q", "--allow-empty", "-m", "local only")
+
+        def hidden(root: Path) -> None:
+            git(root, "update-index", "--assume-unchanged", "src/app.py")
+            modified(root)
+
+        def locked(root: Path) -> None:
+            git(self.repo, "worktree", "lock", str(root))
+
+        for change in (modified, untracked, ignored_receipt, unpushed, hidden, locked):
+            with self.subTest(change=change.__name__):
+                root = self.worktree(change.__name__)
+                change(root)
+                self.assertEqual(self.release()["copies"], 0)
+                self.assertTrue((root / "src/app.py").exists())
+
+    def test_a_worktree_outside_run_scratch_is_not_touched(self) -> None:
+        root = self.root / "desk"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(root))
+        self.assertEqual(self.release(hours=999)["copies"], 0)
+        self.assertTrue(root.exists())
+
+    def test_clones_with_unsaved_work_or_a_stash_are_kept_whole(self) -> None:
+        clone = self.run_dir / "clone"
+        git(self.repo, "clone", "-q", str(self.repo), str(clone))
+        (clone / "src/app.py").write_text("print(2)\n", encoding="utf-8")
+        git(clone, "stash", "push", "-q")
+        nested = self.unpacked() / "fixture"
+        git(self.repo, "clone", "-q", str(self.repo), str(nested))
+        report = self.release(hours=30)
+        self.assertEqual((report["removed"], report["kept"]), (0, {"unsaved_git": 1}))
+        for root in (clone, nested):
+            self.assertTrue((root / "docs/a.md").exists())
+
+
 class RunScratchTests(ScratchCase):
     def test_an_active_run_keeps_its_scratch_until_it_ends(self) -> None:
         path = self.entry("claude-1", self.runs)
@@ -404,6 +659,86 @@ class SupervisorTests(ScratchCase):
             self.assertTrue(scratch.maintain_worker_scratch(self.config, state))
             self.assertNotIn("last_error", state["worker_scratch_cleanup"])
         self.assertEqual(popen.call_count, 2)
+
+    def test_disk_pressure_warns_once_and_sweeps_sooner(self) -> None:
+        state: dict = {}
+        log = self.repo / "ai-activity-log.jsonl"
+
+        def warnings() -> int:
+            return log.read_text(encoding="utf-8").count('"disk_pressure"') if log.exists() else 0
+
+        with mock.patch.object(scratch.subprocess, "Popen") as popen:
+            self.disk_used = 84.9
+            scratch.maintain_worker_scratch(self.config, state)
+            self.assertEqual((warnings(), popen.call_count), (0, 1))
+            self.disk_used = 85.0
+            self.assertTrue(scratch.maintain_worker_scratch(self.config, state))
+            self.assertFalse(scratch.maintain_worker_scratch(self.config, state))
+            self.assertEqual((warnings(), popen.call_count), (1, 1))
+            record = state["worker_scratch_cleanup"]
+            half_hour_ago = datetime.now(UTC) - timedelta(minutes=31)
+            record["last_started_at"] = half_hour_ago.isoformat()
+            scratch.maintain_worker_scratch(self.config, state)
+            self.assertEqual(popen.call_count, 2)
+            request = json.loads(popen.call_args.args[0][popen.call_args.args[0].index("--request") + 1])
+            self.assertTrue(request["pressure"])
+            record["disk_pressure"]["alerted_at"] = "2026-01-01T00:00:00Z"
+            scratch.maintain_worker_scratch(self.config, state)
+            self.assertEqual(warnings(), 2)
+            self.disk_used = 50.0
+            record["last_started_at"] = half_hour_ago.isoformat()
+            self.assertTrue(scratch.maintain_worker_scratch(self.config, state))
+            self.assertNotIn("disk_pressure", record)
+        self.assertEqual(popen.call_count, 2)
+
+    def test_the_warning_comes_before_the_watchdog_limit(self) -> None:
+        limit = supervisor_watchdog.watchdog_settings({})["max_disk_used_percent"]
+        self.assertEqual(limit, 95.0)
+        self.assertLessEqual(scratch.PRESSURE_USED_PERCENT, limit - 10)
+
+    def test_an_unwritable_warning_does_not_stop_the_sweep(self) -> None:
+        state: dict = {}
+        self.disk_used = 99.0
+        with (
+            mock.patch.object(scratch.subprocess, "Popen") as popen,
+            mock.patch.object(scratch, "write_activity_log", side_effect=OSError("disk full")),
+        ):
+            scratch.maintain_worker_scratch(self.config, state)
+        self.assertEqual(popen.call_count, 1)
+        self.assertNotIn("disk_pressure", state["worker_scratch_cleanup"])
+        self.assertIn("disk full", state["worker_scratch_cleanup"]["last_error"])
+
+    def test_build_cache_is_pruned_only_under_pressure(self) -> None:
+        (self.repo / ".orchestrator/state.json").write_text("{}", encoding="utf-8")
+        (self.repo / "ai-status.json").write_text("{}", encoding="utf-8")
+        report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
+        request = {
+            "settings": scratch.worker_scratch_cleanup_settings(self.config), "repo_root": str(self.repo),
+            "run_scratch_root": str(self.runs), "state_file": str(self.repo / ".orchestrator/state.json"),
+            "status_file": str(self.repo / "ai-status.json"), "report_dir": str(report_dir),
+        }
+        real, commands = subprocess.run, []
+
+        def run(args, **kwargs):
+            if args[0] != "docker":
+                return real(args, **kwargs)
+            commands.append(args)
+            return subprocess.CompletedProcess(args, 0, "id\ttrue\nTotal:\t1.5GB\n", "")
+
+        for extra, expected in (({}, 0), ({"pressure": True}, 1)):
+            argv = ["scratch_cleanup.py", "--request", json.dumps({**request, **extra}), "--apply"]
+            with (
+                mock.patch.object(scratch.subprocess, "run", run),
+                mock.patch.object(scratch.os, "nice", lambda _inc: 0),
+                mock.patch.object(sys, "argv", argv),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(scratch.main(), 0)
+            self.assertEqual(len(commands), expected)
+        self.assertEqual(commands[0][:3], ["docker", "builder", "prune"])
+        self.assertIn("until=2h", commands[0])
+        report = json.loads((report_dir / "last-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["build_cache"], "Total: 1.5GB")
 
     def test_launch_failure_is_recorded_and_not_retried_every_tick(self) -> None:
         state: dict = {}
