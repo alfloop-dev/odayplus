@@ -25,6 +25,7 @@ from models.shared_ml import (
     SegmentMetric,
     ValidationStatus,
     compute_content_digest,
+    model_ready_receipt,
 )
 from models.shared_ml.oss_estimators import train_oss_estimator
 from modules.learninghub import (
@@ -42,8 +43,11 @@ from product_ops.modeling.contracts import (
     DataBounds,
     ModelTrainingConfigurationError,
     ProductionTrainingSettings,
+    compress_snapshot,
+    content_snapshot_id,
     require_approval_document,
     require_production_database_url,
+    snapshot_payload,
 )
 from product_ops.modeling.install_views import (
     MODEL_READY_SQL_PATH,
@@ -5839,13 +5843,20 @@ def _register_promotable_sitescore_candidate(
     version: str,
     *,
     data_origin: str = "REAL",
+    prepared: list[dict[str, Any]] | None = None,
 ) -> None:
     spec = MODEL_SPECS["sitescore"]
     service = application.service
     policy = model_performance_policy_for_model(spec.model_name)
+    # ``prepared`` rows are recorded as ``train`` records them: ids over content.
+    payload = snapshot_payload(prepared) if prepared else b""
     snapshot = service.register_dataset_snapshot(
-        _sitescore_dataset_rows(),
-        dataset_snapshot_id=f"{spec.model_name}-training-{version}",
+        prepared or _sitescore_dataset_rows(),
+        dataset_snapshot_id=(
+            content_snapshot_id(payload)
+            if prepared
+            else f"{spec.model_name}-training-{version}"
+        ),
     )
     thresholds = (
         MetricThreshold("w4_smape", max_value=0.12, warning_max_value=0.115),
@@ -5905,9 +5916,16 @@ def _register_promotable_sitescore_candidate(
         model_name=spec.model_name,
     )._replace(
         artifact_uri=artifact.uri,
+        feature_schema_version=spec.feature_schema_version,
+        label_version=spec.label_version,
         monitoring_config={
             "artifact_sha256": artifact.content_digest,
             "data_origin": data_origin,
+            **(
+                {"dataset_snapshot_sha256": compute_content_digest(compress_snapshot(payload))}
+                if prepared
+                else {}
+            ),
         },
     )
     service.register_model_version(
@@ -5948,7 +5966,8 @@ def _promotion_state_snapshot(
             )
         },
         "model_version": repo.get_model_version(model_name, version),
-        "card_approvals": card.approvals if card is not None else None,
+        "model_card": card,
+        "all_versions": list(repo.list_model_versions(model_name)),
         "audit_events": list(application.service.audit_log.list_events()),
     }
 
@@ -6204,6 +6223,660 @@ def test_sitescore_promotion_cli_missing_approval_file_fails_closed_without_side
     failure = json.loads(captured.err)
     assert failure["status"] == "failed-closed"
     assert _promotion_state_snapshot(application, transport, spec.model_name, version) == before
+
+
+_LABEL_APPROVAL_GAP = "SITESCORE_LABEL_AUTHORITY_APPROVAL_MISSING"
+_EXTERNAL_GAPS = {"MODEL_READY_SOURCE_UNKNOWN", _LABEL_APPROVAL_GAP}
+_EVIDENCE_OBSERVED_AT = datetime(2026, 10, 17, tzinfo=UTC)
+_EVIDENCE_VERSION = "2026.10.17.1"
+
+
+def _prepared_sitescore_rows(count: int = 200) -> list[dict[str, Any]]:
+    """Synthetic view rows, prepared by the code that prepares real training rows."""
+    spec = MODEL_SPECS["sitescore"]
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    rows = []
+    for index in range(count):
+        opened = start + timedelta(days=index)
+        rows.append(
+            {
+                "view_name": "candidate_site_view",
+                "view_version": spec.expected_view_version,
+                "entity_id": f"tenant-modeling:site-{index:04d}",
+                "tenant_id": "tenant-modeling",
+                "store_id": f"site-{index:04d}",
+                "h3_index": "894ba06299fffff",
+                "target_format_code": "flagship" if index % 2 else "express",
+                "opened_on": opened.date(),
+                "feature_snapshot_time": opened - timedelta(days=1),
+                "prediction_origin_time": opened,
+                "label_maturity_time": opened + timedelta(days=90),
+                "source_snapshot_ids": [f"snap-{index:04d}", "\u5feb\u7167-shared"],
+                "data_quality_score": 1.0,
+                "confidence": 0.95,
+                "is_training_eligible": True,
+                "latitude": 25.033,
+                "longitude": 121.565,
+                "geocode_confidence": 0.95,
+                "prior_90d_cell_net_revenue": 400_000.0 + index,
+                "prior_90d_cell_transaction_count": 1000,
+                "prior_90d_cell_store_count": 3,
+                "realized_90d_net_revenue": 500_000.0 + index,
+            }
+        )
+    loaded = LoadedModelReadyRows(
+        rows=tuple(rows),
+        relation=spec.relation,
+        bounds=DataBounds(start, _EVIDENCE_OBSERVED_AT, 1000),
+        query_sha256="c" * 64,
+        as_of_time=_EVIDENCE_OBSERVED_AT,
+    )
+    return [dict(row.mapping) for row in prepare_model_rows(spec, loaded)]
+
+
+def _matching_receipt(count: int = 200) -> dict[str, Any]:
+    """A synthetic version 2 receipt that measured exactly the prepared rows."""
+    ids = sorted({f"snap-{index:04d}" for index in range(count)} | {"\u5feb\u7167-shared"})
+    idle = {
+        "observed_count": None, "eligible_count": None, "total_row_count": None,
+        "ineligible_row_count": None, "unknown_eligibility_row_count": None,
+        "eligible_unlabeled_row_count": None, "quality_measured_row_count": None,
+        "source_snapshot_count": None, "source_snapshot_sha256": None,
+        "temporal_min": None, "temporal_max": None, "installer_sha256": None,
+        "measurement_status": "NOT_QUERIED", "blocked_reason": "SYNTHETIC_NOT_QUERIED",
+    }
+    capabilities = {
+        key: {
+            **idle,
+            "relation": MODEL_SPECS[key].relation,
+            "view_version": MODEL_SPECS[key].expected_view_version,
+            "expected_view_version": MODEL_SPECS[key].expected_view_version,
+        }
+        for key in model_ready_receipt.PRODUCTION_CAPABILITIES
+    }
+    capabilities["sitescore"].update(
+        observed_count=count, eligible_count=count, total_row_count=count,
+        ineligible_row_count=0, unknown_eligibility_row_count=0,
+        eligible_unlabeled_row_count=0, quality_measured_row_count=count,
+        source_snapshot_count=len(ids),
+        source_snapshot_sha256=hashlib.sha256(
+            ",".join(json.dumps(value, ensure_ascii=False) for value in ids).encode()
+        ).hexdigest(),
+        temporal_min="2026-01-01", temporal_max="2026-07-19",
+        installer_sha256=hashlib.sha256(MODEL_READY_SQL_PATH.read_bytes()).hexdigest(),
+        measurement_status="COMPLETE", blocked_reason=None,
+    )
+    return {
+        "schema_version": 2, "kind": model_ready_receipt.RECEIPT_KIND,
+        "inventory_version": "synthetic-label-gate", "observed_at": "2026-10-17T00:00:00Z",
+        "observation": {
+            "clock": "DATABASE", "isolation": "repeatable read", "snapshot": "10:10:",
+        },
+        "source_origin": "UNKNOWN", "row_scope": model_ready_receipt.ROW_SCOPE,
+        "auto_seeded": False, "capabilities": capabilities,
+    }
+
+
+def _bind_receipt(
+    monkeypatch: pytest.MonkeyPatch, path: Path, receipt: dict[str, Any] | None
+) -> None:
+    """Let the release rule read ``receipt`` through the real, verifying loader."""
+    if receipt is not None:
+        receipt.setdefault(
+            "integrity", {"content_sha256": model_ready_receipt.compute_receipt_sha256(receipt)}
+        )
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+    load = model_ready_receipt.load_model_ready_receipt
+    monkeypatch.setattr(model_ready_receipt, "load_model_ready_receipt", lambda: load(path))
+
+
+def _reported_gaps(message: str) -> set[str]:
+    assert f"BLOCKED: {_SITESCORE_BLOCK_REASON};" in message
+    gaps = message.partition("; evidence gaps: ")[2]
+    listed, _, approval = gaps.partition(_LABEL_APPROVAL_GAP)
+    assert approval.startswith(" (would have to bind receipt_sha256, installer_sha256, ")
+    return {*filter(None, listed.split(", ")), _LABEL_APPROVAL_GAP}
+
+
+def _refused_by_both_entries(
+    application: BoundedModelTrainingRelease,
+    transport: FakeGcsTransport,
+    *,
+    release_type: str = "shadow",
+    rollback_target: str | None = None,
+    claims: dict[str, object] | None = None,
+) -> set[str]:
+    """Both release entries refuse for the same gaps and change nothing."""
+    spec = MODEL_SPECS["sitescore"]
+    assert spec.production_release_enabled is False
+    service = application.service
+    state = lambda: _promotion_state_snapshot(  # noqa: E731
+        application, transport, spec.model_name, _EVIDENCE_VERSION
+    )
+    before = state()
+    with pytest.raises(ModelTrainingConfigurationError) as promoted:
+        application.promote(
+            spec=spec,
+            version=_EVIDENCE_VERSION,
+            approval_payload={
+                **_approval(
+                    model_name=spec.model_name,
+                    model_version=_EVIDENCE_VERSION,
+                    release_type=release_type,
+                ),
+                **(claims or {}),
+            },
+            rollback_target=rollback_target,
+        )
+    assert state() == before
+    with pytest.raises(LearningHubError) as requested:
+        service.request_release(
+            model_name=spec.model_name,
+            version=_EVIDENCE_VERSION,
+            release_type=ReleaseType[release_type.upper()],
+            reason="synthetic refusal",
+            approval_id="MRB-synthetic",
+            rollback_target=rollback_target,
+            monitoring_window="48h",
+            success_criteria=("alias resolves",),
+            fail_criteria=("inference fails",),
+            requested_by="ml-training-operator",
+            approved_by="reviewer-a",
+            expected_release_revision=0,
+            idempotency_key="synthetic-refusal",
+        )
+    assert state() == before
+    assert all(alias is None for alias in before["aliases"].values()) or rollback_target
+    assert str(promoted.value) == str(requested.value)
+    return _reported_gaps(str(promoted.value))
+
+
+def _sitescore(receipt: dict[str, Any], **changes: Any) -> None:
+    receipt["capabilities"]["sitescore"].update(changes)
+
+
+def _each(**changes: Any) -> Callable[[list[dict[str, Any]]], None]:
+    return lambda rows: [row.update(changes) for row in rows]
+
+
+def _partial(field: str) -> Callable[[dict[str, Any]], None]:
+    return lambda receipt: _sitescore(
+        receipt, **{field: None, "measurement_status": "PARTIAL"}
+    )
+
+
+def _historical(receipt: dict[str, Any]) -> None:
+    receipt.clear()
+    receipt.update(
+        json.loads(model_ready_receipt.RECEIPT_PATH.read_text(encoding="utf-8"))
+    )
+    assert receipt["schema_version"] == 1
+
+
+def _not_queried(receipt: dict[str, Any]) -> None:
+    queried = receipt["capabilities"]["sitescore"]
+    idle = receipt["capabilities"]["avm"]
+    queried.update({key: idle[key] for key in idle if key not in (
+        "relation", "view_version", "expected_view_version")})
+
+
+_RECEIPT_COUNTEREXAMPLES: dict[str, tuple[Callable[[dict[str, Any]], None], set[str]]] = {
+    "v1": (_historical, {"MODEL_READY_RECEIPT_NOT_V2"}),
+    "edited-after-hashing": (
+        lambda r: r.update(integrity={"content_sha256": "0" * 64}),
+        {"MODEL_READY_RECEIPT_UNVERIFIED"},
+    ),
+    "claims-verified-origin": (
+        lambda r: r.update(source_origin="REAL"), {"MODEL_READY_RECEIPT_UNVERIFIED"},
+    ),
+    "simulated-origin": (
+        lambda r: r.update(source_origin="SIMULATED"),
+        {"MODEL_READY_SOURCE_SIMULATED", "CANDIDATE_DATA_ORIGIN_MISMATCH"},
+    ),
+    "caller-clock": (
+        lambda r: r.update(
+            observation={"clock": "CALLER", "isolation": None, "snapshot": None}
+        ),
+        {"MODEL_READY_OBSERVATION_UNBOUND"},
+    ),
+    "not-queried": (
+        _not_queried,
+        {
+            "MODEL_READY_MEASUREMENT_NOT_QUERIED", "RECEIPT_INSTALLER_SHA256_MISSING",
+            "RECEIPT_SOURCE_SNAPSHOT_SHA256_MISSING", "RECEIPT_TEMPORAL_MIN_MISSING",
+            "RECEIPT_TEMPORAL_MAX_MISSING", "RECEIPT_OBSERVED_COUNT_MISSING",
+            "RECEIPT_QUALITY_MEASURED_ROW_COUNT_MISSING",
+        },
+    ),
+    "other-relation": (
+        lambda r: _sitescore(r, relation="model_ready.other_view"),
+        {"RECEIPT_RELATION_MISMATCH"},
+    ),
+    "other-view-version": (
+        lambda r: _sitescore(
+            r, view_version="candidate-site-view-v1",
+            expected_view_version="candidate-site-view-v1",
+        ),
+        {"RECEIPT_VIEW_VERSION_MISMATCH"},
+    ),
+    "installer-missing": (
+        _partial("installer_sha256"),
+        {"MODEL_READY_MEASUREMENT_PARTIAL", "RECEIPT_INSTALLER_SHA256_MISSING"},
+    ),
+    "installer-other": (
+        lambda r: _sitescore(r, installer_sha256="d" * 64),
+        {"RECEIPT_INSTALLER_SHA256_MISMATCH"},
+    ),
+    "observed-later": (
+        lambda r: r.update(observed_at="2026-10-18T00:00:00Z"),
+        {"CANDIDATE_TRAINING_CUTOFF_MISMATCH"},
+    ),
+    "observed-before-maturity": (
+        lambda r: r.update(observed_at="2026-10-16T00:00:00Z"),
+        {"CANDIDATE_TRAINING_CUTOFF_MISMATCH", "CANDIDATE_LABEL_MATURITY_AFTER_RECEIPT"},
+    ),
+    "other-source-snapshots": (
+        lambda r: _sitescore(r, source_snapshot_sha256="e" * 64),
+        {"CANDIDATE_SOURCE_SNAPSHOT_SHA256_MISMATCH"},
+    ),
+    "wider-view-than-training": (
+        lambda r: _sitescore(
+            r, observed_count=201, eligible_count=201, total_row_count=201,
+            quality_measured_row_count=201,
+        ),
+        {"CANDIDATE_ROW_SCOPE_MISMATCH"},
+    ),
+    "other-period": (
+        lambda r: _sitescore(r, temporal_min="2025-12-31"),
+        {"CANDIDATE_DATA_PERIOD_MISMATCH"},
+    ),
+    "quality-below-minimum": (
+        lambda r: _sitescore(r, quality_measured_row_count=199),
+        {"RECEIPT_QUALITY_MEASURED_ROW_COUNT_BELOW_MINIMUM"},
+    ),
+}
+
+# Every change is made before the snapshot id and digest are computed, so each
+# candidate is consistent with itself and differs from the receipt in one fact.
+_ROW_COUNTEREXAMPLES: dict[str, tuple[Callable[[list[dict[str, Any]]], None], set[str]]] = {
+    "below-200-rows-of-the-view": (
+        lambda rows: rows.pop(100),
+        {"CANDIDATE_ROW_SCOPE_MISMATCH", "CANDIDATE_SOURCE_SNAPSHOT_SHA256_MISMATCH"},
+    ),
+    "later-cutoff": (
+        _each(training_as_of_time=_EVIDENCE_OBSERVED_AT + timedelta(microseconds=1)),
+        {"CANDIDATE_TRAINING_CUTOFF_MISMATCH"},
+    ),
+    "other-source": (
+        lambda rows: rows[0].update(
+            source_snapshot_ids=[
+                "other" if item == "snap-0000" else item
+                for item in rows[0]["source_snapshot_ids"]
+            ]
+        ),
+        {"CANDIDATE_SOURCE_SNAPSHOT_SHA256_MISMATCH"},
+    ),
+    "no-query-lineage": (
+        lambda rows: [
+            row.update(
+                source_snapshot_ids=[
+                    item for item in row["source_snapshot_ids"] if not item.startswith("postgres:")
+                ]
+            )
+            for row in rows
+        ],
+        {"CANDIDATE_QUERY_LINEAGE_MISSING"},
+    ),
+    "two-queries": (
+        lambda rows: rows[0]["source_snapshot_ids"].append(
+            f"postgres:model_ready.candidate_site_view:sha256:{'f' * 64}"
+        ),
+        {"CANDIDATE_QUERY_LINEAGE_MISSING"},
+    ),
+    "unknown-opening-day": (
+        lambda rows: rows[5].update(entity_id="site-without-day"),
+        {"CANDIDATE_DATA_PERIOD_MISSING"},
+    ),
+    "repeated-row": (
+        lambda rows: rows[5].update(entity_id=rows[4]["entity_id"]),
+        {"CANDIDATE_ROWS_DUPLICATED"},
+    ),
+}
+
+
+def _change_version(**changes: Any) -> Callable[[Any, Any], None]:
+    def change(repository: Any, candidate: Any) -> None:
+        repository.save_model_version(candidate._replace(**changes))
+
+    return change
+
+
+def _change_config(**changes: Any) -> Callable[[Any, Any], None]:
+    def change(repository: Any, candidate: Any) -> None:
+        config = {**candidate.monitoring_config, **changes}
+        repository.save_model_version(
+            candidate._replace(
+                monitoring_config={k: v for k, v in config.items() if v is not None}
+            )
+        )
+
+    return change
+
+
+def _change_records(**changes: Any) -> Callable[[Any, Any], None]:
+    def change(repository: Any, candidate: Any) -> None:
+        snapshot = repository.get_dataset_snapshot(candidate.dataset_snapshot_id)
+        first = replace(snapshot.records[0], **changes)
+        repository.save_dataset_snapshot(
+            replace(snapshot, records=(first, *snapshot.records[1:]))
+        )
+
+    return change
+
+
+def _drop_snapshot(repository: Any, candidate: Any) -> None:
+    snapshot = repository.get_dataset_snapshot(candidate.dataset_snapshot_id)
+    repository.save_dataset_snapshot(replace(snapshot, records=()))
+
+
+_CONTENT_CHANGED = {
+    "CANDIDATE_DATASET_SNAPSHOT_CONTENT_MISMATCH", "CANDIDATE_DATASET_SNAPSHOT_SHA256_MISMATCH",
+}
+_CANDIDATE_COUNTEREXAMPLES: dict[str, tuple[Callable[[Any, Any], None], set[str]]] = {
+    "snapshot-digest-missing": (
+        _change_config(dataset_snapshot_sha256=None), {"CANDIDATE_DATASET_SNAPSHOT_SHA256_MISSING"},
+    ),
+    "snapshot-digest-other": (
+        _change_config(dataset_snapshot_sha256="sha256:" + "0" * 64),
+        {"CANDIDATE_DATASET_SNAPSHOT_SHA256_MISMATCH"},
+    ),
+    "label-value-edited-later": (
+        _change_records(labels={"realized_90d_net_revenue": 9.0}), _CONTENT_CHANGED,
+    ),
+    "cutoff-missing": (
+        _change_records(training_as_of_time=None),
+        {*_CONTENT_CHANGED, "CANDIDATE_TRAINING_CUTOFF_MISSING"},
+    ),
+    "maturity-missing": (
+        _change_records(label_maturity_time=None),
+        {*_CONTENT_CHANGED, "CANDIDATE_LABEL_MATURITY_MISSING"},
+    ),
+    # Registration already refuses these two, so only a later edit can cause them.
+    "other-view-version": (
+        _change_records(view_version="candidate-site-view-v1"),
+        {*_CONTENT_CHANGED, "CANDIDATE_VIEW_VERSION_MISMATCH"},
+    ),
+    "label-missing": (
+        _change_records(labels={}), {*_CONTENT_CHANGED, "CANDIDATE_LABEL_MISSING"},
+    ),
+    "other-feature-schema": (
+        _change_version(feature_schema_version="candidate-site-view-v1"),
+        {"CANDIDATE_FEATURE_SCHEMA_VERSION_MISMATCH"},
+    ),
+    "other-label-version": (
+        _change_version(label_version="sitescore-realized-90d-net-revenue-v0"),
+        {"CANDIDATE_LABEL_VERSION_MISMATCH"},
+    ),
+    "snapshot-missing": (_drop_snapshot, {"CANDIDATE_DATASET_SNAPSHOT_MISSING"}),
+    "origin-missing": (
+        _change_config(data_origin=None),
+        {"CANDIDATE_DATA_ORIGIN_MISSING", "CANDIDATE_BACKTEST_DATA_ORIGIN_MISMATCH"},
+    ),
+    "origin-differs-from-backtest": (
+        _change_config(data_origin="SIMULATED"),
+        {"CANDIDATE_DATA_ORIGIN_SIMULATED_DEV_ONLY", "CANDIDATE_BACKTEST_DATA_ORIGIN_MISMATCH"},
+    ),
+}
+
+
+def _evidence_application(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    receipt: dict[str, Any] | None,
+    rows: list[dict[str, Any]] | None = None,
+    data_origin: str = "REAL",
+) -> tuple[BoundedModelTrainingRelease, FakeGcsTransport]:
+    transport = FakeGcsTransport()
+    application = _promotion_application(transport=transport)
+    enable_model_publish(application.service, tenant_id="tenant-modeling")
+    _register_promotable_sitescore_candidate(
+        application, _EVIDENCE_VERSION, data_origin=data_origin,
+        prepared=rows or _prepared_sitescore_rows(),
+    )
+    _bind_receipt(monkeypatch, tmp_path / "receipt.json", receipt)
+    return application, transport
+
+
+@pytest.mark.parametrize(
+    "claims",
+    (
+        {},
+        {
+            "data_origin": "real", "label_origin": "real", "real": True,
+            "label_evidence_verified": True, "label_approver": "self-declared-owner",
+            "receipt_sha256": "0" * 64,
+        },
+    ),
+    ids=("model-approval-only", "self-declared-real"),
+)
+def test_sitescore_matching_evidence_still_lacks_origin_and_label_approval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, claims: dict[str, object]
+) -> None:
+    """Every verifiable binding matches; only the two external facts are left."""
+    application, transport = _evidence_application(
+        monkeypatch, tmp_path, receipt=_matching_receipt()
+    )
+    assert _refused_by_both_entries(application, transport, claims=claims) == _EXTERNAL_GAPS
+
+    # Turning the disable flag off does not release anything through promote.
+    spec = replace(MODEL_SPECS["sitescore"], production_release_enabled=True)
+    before = _promotion_state_snapshot(
+        application, transport, spec.model_name, _EVIDENCE_VERSION
+    )
+    with pytest.raises(ModelTrainingConfigurationError, match=_LABEL_APPROVAL_GAP):
+        application.promote(
+            spec=spec,
+            version=_EVIDENCE_VERSION,
+            approval_payload={
+                **_approval(model_name=spec.model_name, model_version=_EVIDENCE_VERSION),
+                **claims,
+            },
+            rollback_target=None,
+        )
+    assert before == _promotion_state_snapshot(
+        application, transport, spec.model_name, _EVIDENCE_VERSION
+    )
+
+
+@pytest.mark.parametrize("case", _RECEIPT_COUNTEREXAMPLES)
+def test_sitescore_receipt_counterexamples_name_the_exact_gap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
+) -> None:
+    change, expected = _RECEIPT_COUNTEREXAMPLES[case]
+    receipt = _matching_receipt()
+    change(receipt)
+    application, transport = _evidence_application(monkeypatch, tmp_path, receipt=receipt)
+    gaps = _refused_by_both_entries(application, transport)
+    unread = {"MODEL_READY_RECEIPT_NOT_V2", "MODEL_READY_RECEIPT_UNVERIFIED"}
+    # A receipt that cannot be read as version 2 states no origin either.
+    if expected & unread or "MODEL_READY_SOURCE_SIMULATED" in expected:
+        assert gaps == {*expected, _LABEL_APPROVAL_GAP}
+    else:
+        assert gaps == expected | _EXTERNAL_GAPS
+
+
+def test_sitescore_missing_receipt_is_a_gap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    application, transport = _evidence_application(monkeypatch, tmp_path, receipt=None)
+    assert _refused_by_both_entries(application, transport) == {
+        "MODEL_READY_RECEIPT_UNVERIFIED", _LABEL_APPROVAL_GAP,
+    }
+
+
+@pytest.mark.parametrize("case", _ROW_COUNTEREXAMPLES)
+def test_sitescore_training_row_counterexamples_name_the_exact_gap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
+) -> None:
+    change, expected = _ROW_COUNTEREXAMPLES[case]
+    rows = _prepared_sitescore_rows()
+    change(rows)
+    application, transport = _evidence_application(
+        monkeypatch, tmp_path, receipt=_matching_receipt(), rows=rows
+    )
+    assert _refused_by_both_entries(application, transport) == expected | _EXTERNAL_GAPS
+
+
+@pytest.mark.parametrize("case", _CANDIDATE_COUNTEREXAMPLES)
+def test_sitescore_candidate_counterexamples_name_the_exact_gap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
+) -> None:
+    change, expected = _CANDIDATE_COUNTEREXAMPLES[case]
+    application, transport = _evidence_application(
+        monkeypatch, tmp_path, receipt=_matching_receipt()
+    )
+    repository = application.service.repository
+    name = MODEL_SPECS["sitescore"].model_name
+    change(repository, repository.get_model_version(name, _EVIDENCE_VERSION))
+    assert _refused_by_both_entries(application, transport) == expected | _EXTERNAL_GAPS
+
+
+def test_sitescore_promote_compares_the_candidate_with_its_card_and_backtest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """LearningHub refuses these earlier, in its own validation binding check."""
+    application, transport = _evidence_application(
+        monkeypatch, tmp_path, receipt=_matching_receipt()
+    )
+    spec, repository = MODEL_SPECS["sitescore"], application.service.repository
+    candidate = repository.get_model_version(spec.model_name, _EVIDENCE_VERSION)
+    other = _prepared_sitescore_rows()
+    other[0]["labels"] = {spec.label_name: 1.0}
+    payload = snapshot_payload(other)
+    snapshot = application.service.register_dataset_snapshot(
+        other, dataset_snapshot_id=content_snapshot_id(payload)
+    )
+    repository.save_model_version(
+        candidate._replace(
+            dataset_snapshot_id=snapshot.dataset_snapshot_id,
+            monitoring_config={
+                **candidate.monitoring_config,
+                "dataset_snapshot_sha256": compute_content_digest(compress_snapshot(payload)),
+            },
+        )
+    )
+    for version, expected in (
+        (
+            _EVIDENCE_VERSION,
+            {
+                "CANDIDATE_CARD_DATASET_SNAPSHOT_MISMATCH",
+                "CANDIDATE_BACKTEST_DATASET_SNAPSHOT_MISMATCH",
+            },
+        ),
+        ("2026.10.99.1", {"CANDIDATE_NOT_REGISTERED"}),
+    ):
+        before = _promotion_state_snapshot(application, transport, spec.model_name, version)
+        with pytest.raises(ModelTrainingConfigurationError) as refused:
+            application.promote(
+                spec=spec,
+                version=version,
+                approval_payload=_approval(model_name=spec.model_name, model_version=version),
+                rollback_target=None,
+            )
+        assert _reported_gaps(str(refused.value)) == expected | _EXTERNAL_GAPS
+        assert before == _promotion_state_snapshot(
+            application, transport, spec.model_name, version
+        )
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected"),
+    (
+        ("UNKNOWN", {"MODEL_READY_SOURCE_UNKNOWN"}),
+        ("SIMULATED", {"MODEL_READY_SOURCE_SIMULATED"}),
+    ),
+)
+def test_sitescore_simulated_candidate_stays_dev_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, origin: str, expected: set[str]
+) -> None:
+    receipt = _matching_receipt()
+    receipt["source_origin"] = origin
+    application, transport = _evidence_application(
+        monkeypatch, tmp_path, receipt=receipt, data_origin="SIMULATED"
+    )
+    assert _refused_by_both_entries(application, transport) == {
+        *expected, "CANDIDATE_DATA_ORIGIN_SIMULATED_DEV_ONLY", _LABEL_APPROVAL_GAP,
+    }
+
+
+@pytest.mark.parametrize("release_type", ("canary", "full"))
+def test_sitescore_rollback_target_must_be_another_approved_production(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, release_type: str
+) -> None:
+    """The first version has nothing to return to, and cannot name itself."""
+    application, transport = _evidence_application(
+        monkeypatch, tmp_path, receipt=_matching_receipt()
+    )
+    repository = application.service.repository
+    name, previous = MODEL_SPECS["sitescore"].model_name, "2026.10.16.1"
+
+    def gaps(target: str) -> set[str]:
+        reported = _refused_by_both_entries(
+            application, transport, release_type=release_type, rollback_target=target
+        )
+        assert reported >= _EXTERNAL_GAPS
+        return reported - _EXTERNAL_GAPS
+
+    assert gaps(_EVIDENCE_VERSION) == {"ROLLBACK_TARGET_IS_THE_RELEASED_VERSION"}
+    assert gaps(previous) == {"ROLLBACK_TARGET_MISSING"}
+    _register_promotable_sitescore_candidate(application, previous)
+    assert gaps(previous) == {"ROLLBACK_TARGET_MISSING"}
+    # Synthetic history: FULL moves this version to PREVIOUS_PRODUCTION.
+    repository.set_alias(name, ModelAlias.PRODUCTION, previous)
+    assert gaps(previous) == set()
+    assert gaps("2026.10.15.1") == {"ROLLBACK_TARGET_NOT_PREVIOUS_PRODUCTION"}
+    card = repository.get_model_card(name, previous)
+    repository.save_model_card(replace(card, approvals=()))
+    assert gaps(previous) == {"ROLLBACK_TARGET_NOT_APPROVED"}
+
+
+def test_sitescore_promoted_rollback_names_the_previous_production(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    application, transport = _evidence_application(
+        monkeypatch, tmp_path, receipt=_matching_receipt()
+    )
+    spec, previous = MODEL_SPECS["sitescore"], "2026.10.16.1"
+    _register_promotable_sitescore_candidate(application, previous)
+    repository = application.service.repository
+    repository.set_alias(spec.model_name, ModelAlias.PRODUCTION, _EVIDENCE_VERSION)
+
+    def gaps(target: str | None) -> set[str]:
+        before = _promotion_state_snapshot(
+            application, transport, spec.model_name, _EVIDENCE_VERSION
+        )
+        with pytest.raises(ModelTrainingConfigurationError) as refused:
+            application.promote(
+                spec=spec,
+                version=_EVIDENCE_VERSION,
+                approval_payload=_approval(
+                    model_name=spec.model_name,
+                    model_version=_EVIDENCE_VERSION,
+                    release_type="rollback",
+                ),
+                rollback_target=target,
+            )
+        assert before == _promotion_state_snapshot(
+            application, transport, spec.model_name, _EVIDENCE_VERSION
+        )
+        return _reported_gaps(str(refused.value)) - _EXTERNAL_GAPS
+
+    assert gaps(None) == gaps(previous) == {"ROLLBACK_TARGET_MISSING"}
+    repository.set_alias(spec.model_name, ModelAlias.PREVIOUS_PRODUCTION, _EVIDENCE_VERSION)
+    assert gaps(None) == gaps(_EVIDENCE_VERSION) == {"ROLLBACK_TARGET_IS_THE_RELEASED_VERSION"}
+    repository.set_alias(spec.model_name, ModelAlias.PREVIOUS_PRODUCTION, previous)
+    assert gaps(None) == gaps(previous) == set()
 
 
 def test_documented_package_contains_no_embedded_credentials() -> None:
