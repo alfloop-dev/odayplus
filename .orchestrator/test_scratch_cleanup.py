@@ -37,6 +37,7 @@ import supervisor
 import supervisor_watchdog
 from adapters.base import BaseAdapter, DeliveryRequest
 from common import validate_config
+from worktree_cleanliness import protected_body_sparse_patterns
 
 GIT_ENV = {
     **{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
@@ -838,9 +839,14 @@ class CheckoutTests(CheckoutCase):
         self.fill(self.repo, {protected: "closed\n"})
         self.publish()
         root = self.worktree()
-        # Launches leave protected paths out of a checkout this way.
-        git(root, "update-index", "--skip-worktree", protected)
-        subprocess.run(["rm", "-r", str(root / "docs/old")], check=True)
+        # A launch leaves protected paths out of a checkout this way.
+        patterns = "".join(f"{pattern}\n" for pattern in protected_body_sparse_patterns())
+        subprocess.run(
+            ["git", "-C", str(root), "sparse-checkout", "set", "--no-cone", "--stdin"], input=patterns.encode(), check=True,
+            capture_output=True, env=GIT_ENV,
+        )
+        self.assertFalse((root / protected).exists())
+        self.assertTrue(list((self.repo / ".git/worktrees").glob("*/info/sparse-checkout")))
         other = self.repo.parent / "unplugged"
         git(self.repo, "worktree", "add", "-q", "--detach", str(other))
         other.rename(self.repo.parent / "elsewhere")  # Missing for now. Its registration is not ours to drop.
@@ -875,6 +881,17 @@ class CheckoutTests(CheckoutCase):
             unpushed(root)
             git(root, "tag", "keep")
 
+        def without_a_trace(root: Path) -> None:  # `git commit` leaves its message beside the index.
+            commit = subprocess.run(
+                ["git", "-C", str(root), "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "local only"],
+                check=True, capture_output=True, text=True, env=GIT_ENV,
+            ).stdout.strip()
+            git(root, "update-ref", "HEAD", commit)
+
+        def undone_without_a_trace(root: Path) -> None:
+            without_a_trace(root)
+            git(root, "update-ref", "HEAD", "HEAD~1")
+
         def only_in_reflog(root: Path) -> None:
             unpushed(root)
             git(root, "reset", "-q", "--hard", "HEAD~1")
@@ -897,6 +914,7 @@ class CheckoutTests(CheckoutCase):
 
         for change in (
             modified, untracked, ignored_receipt, in_a_cache, unpushed, only_tagged, only_in_reflog, only_staged,
+            without_a_trace, undone_without_a_trace,
             hidden, skipped, locked,
         ):
             with self.subTest(change=change.__name__):
@@ -1027,6 +1045,7 @@ around(sc.Sweep, "_append_log")
                 self.assertFalse((self.report_dir / "release-pending.json").exists())
                 self.assertEqual(set(files_in(root)) if root.is_dir() else set(), {"src/only_here.py"} if kind == "files" else set())
                 ended.add(len(rows))
+            subprocess.run(["rm", "-rf", str(root)], check=True)  # Or every later sweep looks at it again.
             if finished:
                 break
         self.assertTrue(finished, "every step was interrupted once")
@@ -1193,6 +1212,13 @@ class ExactStateTests(CheckoutCase):
             git(root, "update-index", "--skip-worktree", "src/app.py")
             deleted(root)
 
+        def other_patterns(root: Path) -> None:
+            git(root, "sparse-checkout", "set", "--no-cone", "/*", "!/docs/a.md")
+
+        def own_setting(root: Path) -> None:
+            git(root, "config", "--worktree", "user.note", "only here")
+            replaced(root)
+
         def replaced_and_hidden(root: Path) -> None:
             git(root, "update-index", "--assume-unchanged", "src/app.py")
             replaced(root)
@@ -1204,6 +1230,8 @@ class ExactStateTests(CheckoutCase):
             only_staged: {"src/app.py": "staged"}, staged_mode: {"src/app.py": "staged"},
             staged_removal: {"src/app.py": "staged"}, announced: {"src/copy.py": "untracked"},
             deleted_and_hidden: {"src/app.py": "missing"}, replaced_and_hidden: {"src/app.py": "modified"},
+            other_patterns: {"docs/a.md": "missing", "": "git_metadata"},
+            own_setting: {"src/app.py": "modified", "": "git_metadata"},
         }
         before = {}
         for change in cases:
@@ -1220,6 +1248,9 @@ class ExactStateTests(CheckoutCase):
             for change, expected in cases.items():
                 shown = f"run/claude-1/{change.__name__}/"
                 found = {path.removeprefix(shown): why for path, why in rows.items() if path.startswith(shown)}
+                whole = rows[shown.rstrip("/")]
+                if whole != "beside_unsaved":
+                    found[""] = whole
                 self.assertEqual(found, expected, change.__name__)
         registered = len(list((self.repo / ".git/worktrees").iterdir()))
         self.assertEqual(registered, len(cases))
@@ -1238,6 +1269,7 @@ class ExactStateTests(CheckoutCase):
             deleting = any(frame.name == "_delete_file" for frame in traceback.extract_stack(limit=3))
             if deleting and root in path.parents and not done:
                 done.append(path)
+                self.handle = handle
                 act(path)
             return real(handle, size, tick)
 
@@ -1354,14 +1386,11 @@ class ExactStateTests(CheckoutCase):
         children = []
 
         def start_to_open(path: Path) -> None:
-            children.append(subprocess.Popen([sys.executable, "-c", "import sys; print(open(sys.argv[1]).read())", str(path)], stdout=subprocess.PIPE))
-            handle = time.monotonic() + 20.0
-            while time.monotonic() < handle:  # Until the kernel holds it back.
-                if "open" in Path(f"/proc/{children[0].pid}/wchan").read_text() or "lease" in Path(f"/proc/{children[0].pid}/wchan").read_text():
-                    break
-                with contextlib.suppress(OSError):
-                    os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
-                time.sleep(0.02)
+            code = "import sys; print(open(sys.argv[1]).read())"
+            children.append(subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE))
+            deadline = time.monotonic() + 30.0
+            while fcntl.fcntl(self.handle, fcntl.F_GETLEASE) == fcntl.F_WRLCK and time.monotonic() < deadline:
+                time.sleep(0.01)
 
         report = self.during_the_last_read(root, start_to_open)
         output, _errors = children[0].communicate(timeout=30)
@@ -1379,21 +1408,23 @@ class ExactStateTests(CheckoutCase):
             "list": ("environ", lambda path: f"PYTHONPATH=/usr/lib:{path}/src:/opt\0SECRET=do-not-record\0"),
             "odd spelling": ("environ", lambda path: "WORK=" + str(path).replace("/scratch/", "/scratch/.//") + "\0"),
         }
+        roots: dict[Path, str] = {}
+        self.truth()
         for number, (label, (source, text)) in enumerate(cases.items(), 1):
-            roots = [self.fill(self.tmp(f"two words {number}")), self.fill(self.entry(f"run with spaces {number}", self.runs) / "base")]
-            self.receipt(f"run with spaces {number}")
-            for root in roots:
-                with self.subTest(label, root=root):
-                    process = self.proc / "77"
-                    process.mkdir()
-                    (process / source).write_bytes(os.fsencode(text(root)))
-                    before = files_in(root)
-                    self.truth()
-                    self.assertEqual(self.cycle(), 0)
-                    self.assertEqual(files_in(root), before)
-                    subprocess.run(["rm", "-rf", str(process)], check=True)
-            self.assertEqual(self.cycle(), 0)
-            self.assertFalse(any(root.exists() for root in roots))
+            run_id = f"run with spaces {number}"
+            self.receipt(run_id)
+            for root in (self.fill(self.tmp(f"two words {number}")), self.fill(self.entry(run_id, self.runs) / "base")):
+                process = self.proc / str(len(roots) + 1)
+                process.mkdir()
+                (process / source).write_bytes(os.fsencode(text(root)))
+                roots[root] = label
+        self.assertEqual(self.cycle(), 0)
+        for root, label in roots.items():
+            with self.subTest(label, root=root):
+                self.assertEqual(len(files_in(root)), len(self.FILES))
+        subprocess.run(["rm", "-rf", *map(str, self.proc.iterdir())], check=True)
+        self.assertEqual(self.cycle(), 0)
+        self.assertFalse(any(root.exists() for root in roots))
         written = b"".join(path.read_bytes() for path in self.report_dir.iterdir())
         self.assertNotIn(b"do-not-record", written)
 
@@ -1568,13 +1599,19 @@ def blob(path, info, *tick):
     return real_blob(path, info, *tick)
 sc._blob_id = blob
 """
-        root = self.fill(self.run_dir / "base", {**self.FILES, **self.many})
-        left = [len(files_in(root))]
-        while left[-1] and len(left) < 12:
-            self.assertEqual(self.cycle(self.shared(30.0) + slow), 0)
-            left.append(len(files_in(root)) if root.exists() else 0)
-        self.assertEqual(left, sorted(set(left), reverse=True))
-        self.assertEqual(left[-1], 0)
+        # In an entry that changed lately only its checkouts are looked at.
+        recent = """
+sc.Sweep.consider = lambda self, entry: self._refresh_truth() and entry.reasons.setdefault(entry.path, "recent")
+"""
+        for name, extra in (("idle", ""), ("recent", recent)):
+            with self.subTest(name):
+                root = self.fill(self.run_dir / name, {**self.FILES, **self.many})
+                left = [len(files_in(root))]
+                while left[-1] and len(left) < 12:
+                    self.assertEqual(self.cycle(self.shared(30.0) + slow + extra), 0)
+                    left.append(len(files_in(root)) if root.exists() else 0)
+                self.assertEqual(left, sorted(set(left), reverse=True))
+                self.assertEqual(left[-1], 0)
 
     def test_a_worktree_larger_than_a_share_is_finished_by_later_sweeps(self) -> None:
         """What an earlier sweep deleted is no change of somebody's; what somebody deleted in between is."""

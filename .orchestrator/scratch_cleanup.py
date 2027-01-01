@@ -65,6 +65,7 @@ from worktree_cleanliness import (
     git_link_target,
     git_metadata_source_refusal,
     in_protected_body_domain,
+    protected_body_sparse_patterns,
     read_plain_git_file,
 )
 
@@ -519,6 +520,11 @@ class Tree:
     kept: dict[Path, str] = field(default_factory=dict)
 
 
+# What a launch sets up in each worktree to leave the protected paths out. Nobody's work.
+SPARSE_SETUP = {
+    "config.worktree": b"[core]\n\tsparseCheckout = true\n\tsparseCheckoutCone = false\n",
+    "info/sparse-checkout": "".join(f"{pattern}\n" for pattern in protected_body_sparse_patterns()).encode(),
+}
 # A file with the state it had when a pushed commit was found to hold it, and the id of its content.
 Proven = tuple[Path, os.stat_result, str]
 
@@ -1139,7 +1145,7 @@ class Sweep:
         for name in expected.keys() - set(ours or ()):
             path = root / name
             if not (name in registration.skipped and in_protected_body_domain(name)) and not any(
-                around in tree.kept for around in (path, *path.parents)
+                around in tree.kept and around != root for around in (path, *path.parents)
             ):
                 tree.kept[path] = "missing"
         return proven[::-1]
@@ -1221,11 +1227,11 @@ class Sweep:
                 pending.extend(directory / name for name in sorted(subdirs))
 
     def _registration(self, tree: Tree) -> Registration | None:
-        """What git records about a worktree; None, with the reason in `tree`, unless all of it is pushed.
+        """What git records about a worktree; None when git cannot say. What is not pushed goes into `tree.kept`.
 
         A commit only its reflog reaches, or content only its index holds, goes
-        with the registration, so both are compared as well. A file git does not
-        put there itself refuses.
+        with the registration, so both are compared as well. A file git or a
+        launch does not put there itself is somebody's.
         """
         root = tree.root
         tree.kept[root] = "git_metadata"  # Until everything below was answered.
@@ -1249,10 +1255,12 @@ class Sweep:
                 relative = str(path.relative_to(git_dir))
                 if relative in {"commondir", "gitdir", "index", "logs", "refs", "info", "HEAD"}:
                     continue
-                if relative in {"config.worktree", "info/sparse-checkout"}:
-                    # `git worktree add` copies these two from the main checkout.
-                    unknown |= read_plain_git_file(path, limit=1 << 20) != read_plain_git_file(
-                        common / relative, limit=1 << 20,
+                if relative in SPARSE_SETUP:
+                    # `git worktree add` copies these two from the main checkout when it has them.
+                    content = read_plain_git_file(path, limit=1 << 20)
+                    unknown |= content != SPARSE_SETUP[relative] and not (
+                        os.path.lexists(common / relative)
+                        and content == read_plain_git_file(common / relative, limit=1 << 20)
                     )
                 elif relative == "logs/HEAD":
                     for line in read_plain_git_file(path, limit=1 << 24).splitlines():
@@ -1284,10 +1292,8 @@ class Sweep:
                 return None
             if not {item for item in ids if item.strip("0")} <= self._published():
                 tree.kept[root] = "unpushed"
-                return None
-            if unknown:
-                return None
-            del tree.kept[root]
+            elif not unknown:
+                del tree.kept[root]
             for name in at_head.keys() | staged.keys():
                 if at_head.get(name) != staged.get(name):
                     tree.kept[root / name] = "staged"
