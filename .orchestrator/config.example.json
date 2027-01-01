@@ -40,7 +40,21 @@
     "github_repository": "",
     "workflow": ".github/workflows/deploy-dev.yml",
     "dispatch_ref": "dev",
-    "ttl_seconds": 300
+    "ttl_seconds": 300,
+    "environments": {
+      "dev": {
+        "state_uri": "",
+        "dispatch_ref": "dev"
+      },
+      "staging": {
+        "state_uri": "",
+        "dispatch_ref": ""
+      },
+      "production": {
+        "state_uri": "",
+        "dispatch_ref": ""
+      }
+    }
   },
   "worker_runtime": {
     "worker_lease_seconds": 1800,

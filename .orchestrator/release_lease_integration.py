@@ -93,6 +93,12 @@ MIN_ISSUER_TTL_SECONDS = 60
 _SECRET_REFERENCE = re.compile(
     r"^projects/(?P<project>[0-9]+)/secrets/(?P<secret>[A-Za-z0-9_-]{1,255})$"
 )
+_STATE_URI = re.compile(r"^gs://[^/]+/.+")
+_TARGET_ENVIRONMENTS = ("dev", "staging", "production")
+# What a target environment selects for itself; everything else is one value for the issuer.
+_ENVIRONMENT_SETTINGS = ("state_uri", "dispatch_ref")
+# What a reservation records of the settings it was made under.
+_RECORDED_SETTINGS = ("secret_reference", "state_uri", "github_repository", "workflow", "dispatch_ref")
 _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _MANIFEST_RUN_ID = re.compile(r"^[1-9][0-9]{0,18}$")
 _REF_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
@@ -128,6 +134,9 @@ _UNKNOWN_LEASE_STATE = "durable lease state is unknown"
 _LEASE_LOOKUP_FAILED = "durable lease state lookup failed"
 _MANIFEST_UNAVAILABLE = "release manifest is unavailable for lease reconciliation"
 _AUTHORIZATION_CHANGED = "release authorization changed before the durable lease write"
+_ENVIRONMENT_NOT_MAPPED = "release target environment has no trusted issuer mapping"
+_ISSUER_SETTINGS_CHANGED = "release issuer settings do not match the interrupted issuance"
+_DISPATCH_REF_MOVED = "dispatch ref moved after the release receipt was written"
 _RECONCILIATION_DIAGNOSTICS = frozenset({
     _VERIFICATION_MATERIAL_UNAVAILABLE,
     _HISTORICAL_SIGNATURE_UNVERIFIABLE,
@@ -141,6 +150,9 @@ _RECONCILIATION_DIAGNOSTICS = frozenset({
     _UNKNOWN_LEASE_STATE,
     _MANIFEST_UNAVAILABLE,
     _AUTHORIZATION_CHANGED,
+    _ENVIRONMENT_NOT_MAPPED,
+    _ISSUER_SETTINGS_CHANGED,
+    _DISPATCH_REF_MOVED,
 })
 _RELEASE_ID_MISMATCH = "durable lease release_id does not match manifest"
 _REQUEST_LAPSED = "release_lease_request has expired"
@@ -257,8 +269,74 @@ def _keeps_its_request(record: dict[str, Any], request: dict[str, Any] | None = 
     )
 
 
+def _dispatch_ref_errors(dispatch_ref: str, label: str) -> list[str]:
+    if not dispatch_ref:
+        return [f"{label} must not be empty"]
+    if SHA_PATTERN.fullmatch(dispatch_ref):
+        return [f"{label} must be a git branch or tag reference, not a commit SHA"]
+    if not _REF_PATTERN.fullmatch(dispatch_ref):
+        return [f"{label} {dispatch_ref!r} is not a valid git branch or tag reference"]
+    return []
+
+
+def _store_identity(state_uri: str) -> str:
+    """Name the store a URI opens: the native backend ignores slashes around the prefix."""
+    bucket, _, prefix = state_uri.removeprefix("gs://").partition("/")
+    return f"{bucket}/{prefix.strip('/')}"
+
+
+def _environment_settings(raw: Any) -> tuple[dict[str, dict[str, str]], list[str]]:
+    """Validate the trusted target_environment mapping; nothing in it has a default."""
+    if not isinstance(raw, dict) or not raw:
+        return {}, ["environments must be an object naming at least one target environment; "
+                    "remove it to use the single state_uri and dispatch_ref"]
+    environments: dict[str, dict[str, str]] = {}
+    errors: list[str] = []
+    for name, entry in raw.items():
+        label = f"environments.{name}"
+        if name not in _TARGET_ENVIRONMENTS:
+            errors.append(f"{label} is not a target environment ({', '.join(_TARGET_ENVIRONMENTS)})")
+            continue
+        if not isinstance(entry, dict) or not set(entry).issubset(_ENVIRONMENT_SETTINGS):
+            errors.append(f"{label} must be an object holding only {' and '.join(_ENVIRONMENT_SETTINGS)}")
+            continue
+        values = {
+            key: entry[key].strip() if isinstance(entry.get(key), str) else "" for key in _ENVIRONMENT_SETTINGS
+        }
+        if not _STATE_URI.fullmatch(values["state_uri"]):
+            errors.append(f"{label}.state_uri must be an existing gs://bucket/prefix CAS store")
+        errors.extend(_dispatch_ref_errors(values["dispatch_ref"], f"{label}.dispatch_ref"))
+        environments[name] = values
+    # Production's store is its release lineage: a lease of any other environment in it
+    # makes admission refuse. dev and staging share one store today and may go on doing so.
+    production = environments.get("production")
+    if production is not None and any(
+        name != "production" and _store_identity(entry["state_uri"]) == _store_identity(production["state_uri"])
+        for name, entry in environments.items()
+    ):
+        errors.append("environments.production.state_uri must not be the store of another environment")
+    return environments, errors
+
+
+def _settings_for_environment(issuer: dict[str, Any], target_environment: Any) -> dict[str, Any]:
+    """Return one request's own copy of the issuer settings.
+
+    Without a mapping every environment uses the single store and source. With one,
+    an environment it does not name gets neither, and never another one's.
+    """
+    settings = {key: value for key, value in issuer.items() if key != "environments"}
+    if "environments" in issuer:
+        selected = issuer["environments"].get(target_environment) if isinstance(target_environment, str) else None
+        settings.update(selected or dict.fromkeys(_ENVIRONMENT_SETTINGS))
+    return settings
+
+
 def issuer_settings(config: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
-    """Return the public issuer settings, or only safe configuration errors."""
+    """Return the public issuer settings, or only safe configuration errors.
+
+    With ``environments``, each request takes its store and source from there and the
+    single ``state_uri`` and ``dispatch_ref`` are not used, so they are not judged.
+    """
 
     raw = config.get("release_lease_issuer")
     if raw is None:
@@ -275,20 +353,20 @@ def issuer_settings(config: dict[str, Any]) -> tuple[dict[str, Any] | None, list
     raw_ref = raw.get("dispatch_ref")
     dispatch_ref = str(raw_ref if raw_ref is not None else DEFAULT_DISPATCH_REF).strip()
     errors: list[str] = []
+    if "environments" in raw:
+        environments, errors = _environment_settings(raw["environments"])
+        selected: dict[str, Any] = {"environments": environments}
+    else:
+        selected = {"state_uri": state_uri, "dispatch_ref": dispatch_ref}
+        if not _STATE_URI.fullmatch(state_uri):
+            errors.append("state_uri must be an existing gs://bucket/prefix CAS store")
+        errors.extend(_dispatch_ref_errors(dispatch_ref, "dispatch_ref"))
     if not _SECRET_REFERENCE.fullmatch(secret_reference):
         errors.append("secret_reference must be a Secret Manager projects/<number>/secrets/<id> reference")
-    if not re.fullmatch(r"gs://[^/]+/.+", state_uri):
-        errors.append("state_uri must be an existing gs://bucket/prefix CAS store")
     if not _REPOSITORY.fullmatch(repository):
         errors.append("github_repository must be an owner/repository identifier")
     if workflow != RUNTIME_RELEASE_WORKFLOW_PATH:
         errors.append("workflow must remain the existing .github/workflows/deploy-dev.yml Runtime Release")
-    if not dispatch_ref:
-        errors.append("dispatch_ref must not be empty")
-    elif SHA_PATTERN.fullmatch(dispatch_ref):
-        errors.append("dispatch_ref must be a git branch or tag reference, not a commit SHA")
-    elif not _REF_PATTERN.fullmatch(dispatch_ref):
-        errors.append(f"dispatch_ref {dispatch_ref!r} is not a valid git branch or tag reference")
     try:
         ttl_seconds = int(raw.get("ttl_seconds", DEFAULT_TTL_SECONDS))
     except (TypeError, ValueError):
@@ -301,11 +379,10 @@ def issuer_settings(config: dict[str, Any]) -> tuple[dict[str, Any] | None, list
         return None, errors
     return {
         "secret_reference": secret_reference,
-        "state_uri": state_uri,
         "github_repository": repository,
         "workflow": workflow,
         "ttl_seconds": ttl_seconds,
-        "dispatch_ref": dispatch_ref,
+        **selected,
     }, []
 
 
@@ -525,7 +602,7 @@ def _release_identity_errors(request: dict[str, Any]) -> list[str]:
     manifest_digest = request.get("manifest_digest")
     if not isinstance(manifest_digest, str) or not SHA256_DIGEST_PATTERN.fullmatch(manifest_digest):
         errors.append("release_lease_request.manifest_digest must be a sha256:<64 lowercase hex> digest")
-    if str(request.get("target_environment") or "") not in {"dev", "staging", "production"}:
+    if str(request.get("target_environment") or "") not in _TARGET_ENVIRONMENTS:
         errors.append("release_lease_request.target_environment must be dev, staging, or production")
     if str(request.get("action") or "") != DEFAULT_ACTION:
         errors.append("release_lease_request.action must be deploy")
@@ -753,7 +830,12 @@ def _recognizable_issuance(record: Any) -> bool:
             or not isinstance(record["task_id"], str) or not record["task_id"]
             or not isinstance(record["approval_id"], str)
             or not isinstance(record["secret_reference"], str) or not _SECRET_REFERENCE.fullmatch(record["secret_reference"])
-            or not isinstance(record["state_uri"], str) or not re.fullmatch(r"gs://[^/]+/.+", record["state_uri"])
+            or not (
+                _STATE_URI.fullmatch(record["state_uri"]) if isinstance(record["state_uri"], str)
+                # Refused before reserving, an environment without a mapping has no store to name.
+                else record["state_uri"] is None and record["dispatch_ref"] is None and no_reservation
+                and receipt.get("reservation_not_attempted") is True
+            )
             or record["workflow"] != RUNTIME_RELEASE_WORKFLOW_PATH
             or _parse_aware_timestamp(record["updated_at"]) is None
         ):
@@ -1331,6 +1413,7 @@ def _issuance_record(
         "manifest_run_id": request.get("manifest_run_id"),
         "secret_reference": settings["secret_reference"],
         "state_uri": settings["state_uri"],
+        "github_repository": settings["github_repository"],
         "workflow": RUNTIME_RELEASE_WORKFLOW_PATH,
         "dispatch_ref": settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
         "dispatch_ref_sha": receipt.get("dispatch_ref_sha"),
@@ -1345,6 +1428,28 @@ def _issuance_record(
         record[_REQUEST_DIGEST_FIELD] = digest
         record[_REQUEST_BINDING_FIELD] = _request_binding_digest(fingerprint, digest)
     return record
+
+
+def _settings_match_reservation(reservation: dict[str, Any], settings: dict[str, Any]) -> bool:
+    """Return True when the loaded settings are the ones *reservation* was made under.
+
+    Its lease can only be in the store it names, and its approval is for the source it
+    names. Earlier writers recorded no repository; nothing can be compared for those.
+    """
+    return all(
+        json_values_equal(reservation.get(key), settings[key])
+        for key in _RECORDED_SETTINGS if key != "github_repository" or key in reservation
+    )
+
+
+def _report_kept_evidence(
+    config: dict[str, Any], task_id: str, fingerprint: str, record: dict[str, Any],
+) -> None:
+    """Log once per process a refusal that the board has no safe place for."""
+    reported = (str(config_path(config, "status_file")), task_id, fingerprint)
+    if reported not in _REPORTED_KEPT_EVIDENCE:
+        _REPORTED_KEPT_EVIDENCE.add(reported)
+        _write_activity(config, "release_lease_issue_blocked", task_id=task_id, record=record)
 
 
 def _write_activity(
@@ -1740,6 +1845,7 @@ def _revalidate_reserved_admission(
     is_prewrite: bool = False,
     seen_originals: list[dict[str, Any]] | None = None,
     reserved_history: list[Any] | None = None,
+    receipt_ref_sha: str | None = None,
 ) -> tuple[
     dict[str, Any],
     dict[str, Any],
@@ -1784,6 +1890,9 @@ def _revalidate_reserved_admission(
     ref_sha, ref_errors = check_dispatch_ref_errors(
         settings, candidate_sha, root, ref_resolver=ref_resolver,
     )
+    if receipt_ref_sha is not None and ref_sha is not None and ref_sha != receipt_ref_sha:
+        # The receipt pins the commit this release runs from, a compatible newer one included.
+        ref_errors = [*ref_errors, _DISPATCH_REF_MOVED]
     registry, manifest, input_errors = _read_release_inputs(root, candidate_sha)
 
     # 2. Archive nonce and archive dependencies.
@@ -2115,10 +2224,7 @@ def _record_blocked(
         if not retire_unwritten and not _receipt_is_replaceable(task, fingerprint):
             # The refusal has nowhere to be stored without destroying the evidence
             # it is about. Leave the board alone and make the reason visible once.
-            reported = (str(config_path(config, "status_file")), task_id, fingerprint)
-            if reported not in _REPORTED_KEPT_EVIDENCE:
-                _REPORTED_KEPT_EVIDENCE.add(reported)
-                _write_activity(config, "release_lease_issue_blocked", task_id=task_id, record=record)
+            _report_kept_evidence(config, task_id, fingerprint, record)
             return False
         if _commit_result(
             config, status, task, record, commit_status=commit_status,
@@ -2982,8 +3088,8 @@ def process_release_lease_issuance(
     a replacement lease under the old nonce.
     """
 
-    settings, settings_errors = issuer_settings(config)
-    if settings is None:
+    issuer, settings_errors = issuer_settings(config)
+    if issuer is None:
         if settings_errors:
             # No task is selected without valid issuer settings, therefore no
             # secret lookup or deploy dispatch can occur.
@@ -3041,6 +3147,16 @@ def process_release_lease_issuance(
             if previous.get("state") in _NO_RETRY_STATES:
                 continue
 
+        settings = _settings_for_environment(issuer, request.get("target_environment"))
+        if is_issuing_recovery and not _settings_match_reservation(previous, settings):
+            # Only the recorded store can hold this approval's lease, and the loaded config
+            # no longer vouches for it. The reservation is the one pointer to it, so it is
+            # kept: loading the recorded settings again resumes it under its own receipt.
+            _report_kept_evidence(config, task_id, fingerprint, dict(
+                previous, state="blocked",
+                receipt=_receipt(None, errors=[_ISSUER_SETTINGS_CHANGED], issued_at=timestamp)))
+            continue
+
         if _issuance_history(task) is None or not _receipt_is_replaceable(task, fingerprint):
             # Refuse before reserving: a new receipt would replace, or build on,
             # evidence that is already damaged.
@@ -3057,6 +3173,8 @@ def process_release_lease_issuance(
                 status, task_id, fingerprint, _safe_digest(request.get("nonce")), archive_dir=archive_dir, config=config
             )
             errors.extend([*spent, *unknown])
+            if settings["state_uri"] is None:
+                errors.append(_ENVIRONMENT_NOT_MAPPED)
             if errors:
                 changed = _record_blocked(
                     config, status, task, request, fingerprint, settings, errors, commit_status=commit_status, current_time=current_time,
@@ -3096,7 +3214,8 @@ def process_release_lease_issuance(
         known_owned_records: list[dict[str, Any]] = []
 
         def retire_replaced(live: dict[str, Any], seen=known_owned_records, tid=task_id,
-                            fp=fingerprint, req=reserved_request, context=reservation_context) -> bool:
+                            fp=fingerprint, req=reserved_request, cfg_settings=settings,
+                            context=reservation_context) -> bool:
             """Settle our own unwritten reservation once a newer authorization displaced it.
 
             Nothing was signed, so this refusal is final. The CAS still names our
@@ -3104,7 +3223,7 @@ def process_release_lease_issuance(
             notes are all kept.
             """
             return _record_blocked(
-                config, live, {"id": tid}, req, fp, settings, [_AUTHORIZATION_CHANGED],
+                config, live, {"id": tid}, req, fp, cfg_settings, [_AUTHORIZATION_CHANGED],
                 commit_status=commit_status, current_time=current_time, owned_records=seen,
                 issuance_not_attempted=True, retire_unwritten=True, **context,
             )
@@ -3470,7 +3589,7 @@ def process_release_lease_issuance(
             durable_record=durable_record,
             public_key=public_key or lease_public_key,
             is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
-            reserved_history=reserved_history,
+            reserved_history=reserved_history, receipt_ref_sha=ref_sha,
         )
         if post_admission is None:
             # A competing canonical writer is not a completed admission check.

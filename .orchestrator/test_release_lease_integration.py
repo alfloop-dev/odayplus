@@ -6154,3 +6154,410 @@ def test_v63_refusal_cannot_cleanup_a_competing_reservation(
     default_entry["run"]()
     assert competing and _read_status(harness) == competing[0]
     assert default_entry["calls"] == [] and store.list_records() == before
+
+
+# --------------------------------------------------------------------------
+# ODP-RELEASE-DISPATCH-ISOLATION-261230: one process and one loaded config
+# serve several environments, each from its own trusted store and source.
+# --------------------------------------------------------------------------
+
+_PROD_TASK_ID = "ODP-RELEASE-DEPLOY-PROD-001"
+_ENVIRONMENTS = {
+    "staging": {"state_uri": "gs://unit-test-staging/release-leases", "dispatch_ref": "release/staging"},
+    "production": {"state_uri": "gs://unit-test-production/release-leases", "dispatch_ref": "release/production"},
+}
+_ENVIRONMENT_TASKS = {"staging": TASK_ID, "production": _PROD_TASK_ID}
+
+
+class _ProcessDied(BaseException):
+    """The Supervisor is gone: nothing after this point runs."""
+
+
+@pytest.fixture
+def two_environments(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Two approved requests, staging then production, for one release.
+
+    Both are served by one process from one config object. Each environment has a
+    real native store; the registry admits one stage at a time, as it does live.
+    """
+    registries = {}
+    for environment, (stage, seen_in) in {
+        "staging": ("dev-verified", "dev"), "production": ("staging-verified", "staging"),
+    }.items():
+        registry = _registry(harness["manifest"])
+        for row in (registry["release"], *registry["gates"]):
+            row.update(stage=stage, environment=seen_in, admission_target=environment)
+        registries[environment] = json.dumps(registry)
+    requests = {
+        environment: dict(
+            harness["request"], task_id=task_id, target_environment=environment,
+            approval_id=f"approval-{environment}", nonce=f"nonce-{environment}",
+        )
+        for environment, task_id in _ENVIRONMENT_TASKS.items()
+    }
+    status = _status(requests["staging"])
+    status["tasks"].append(dict(
+        copy.deepcopy(status["tasks"][1]), id=_PROD_TASK_ID, **{bridge.REQUEST_FIELD: requests["production"]}))
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+
+    stores, opened = {}, []
+    for name in ("unit-test-existing-bucket", "unit-test-staging", "unit-test-production"):
+        directory = harness["root"] / name
+        directory.mkdir()
+        stores[f"gs://{name}/release-leases"] = LeaseStateStore(directory, require_existing=True)
+
+    def open_store(uri, *, require_existing):
+        assert require_existing
+        opened.append(uri)
+        return stores[uri]
+
+    monkeypatch.setattr(bridge, "LeaseStateStore", open_store)
+    issuer = harness["config"]["release_lease_issuer"]
+    issuer["dispatch_ref"] = "release/global"
+    issuer["environments"] = copy.deepcopy(_ENVIRONMENTS)
+    dispatched: list[dict] = []
+    resolved: list[str] = []
+    promoted = ["production"]  # The stage the registry reaches once a deployment is sent.
+
+    def admit(environment: str) -> None:
+        path = harness["root"] / "docs/evidence/gates/RELEASE_GATE_REGISTRY.json"
+        path.write_text(registries[environment], encoding="utf-8")
+
+    def resolve(root, ref, *, repository=None):
+        resolved.append(ref)
+        return harness["request"]["candidate_sha"]
+
+    def dispatch(*, lease, request, manifest, settings):
+        dispatched.append({"environment": request["target_environment"], "lease": lease, "settings": dict(settings)})
+        # A request's settings are its own copy: nothing done to them reaches the next one.
+        settings.update(state_uri="gs://unit-test-leaked/release-leases", dispatch_ref="release/leaked")
+        for environment in promoted:
+            admit(environment)
+
+    def save(config, candidate) -> bool:
+        """Write like the Supervisor: a snapshot read before someone else's write is rejected."""
+        if candidate.get("_status_write_revision") != _read_status(harness).get("_status_write_revision"):
+            return False
+        candidate["_status_write_revision"] = uuid.uuid4().hex
+        return harness["commit"](config, candidate)
+
+    def run(*, commit=None, loader=None, now=NOW, ref_resolver=resolve, dispatch=dispatch) -> bool:
+        before = copy.deepcopy(harness["config"])
+        config = harness["config"]
+        harness["store_clock"][0] = now
+        try:
+            return bridge.process_release_lease_issuance(
+                config, commit_status=commit or save,
+                private_key_loader=loader or (lambda _: harness["private_key"]),
+                public_key_loader=lambda *_: harness["private_key"].public_key(),
+                dispatch=dispatch, ref_resolver=ref_resolver, now=now,
+            )
+        finally:
+            assert config == before, "the process-wide config must never be written"
+
+    def settle(**options) -> bool:
+        """Run Supervisor cycles until one has nothing left to do."""
+        for cycle in range(5):
+            if not run(**options):
+                return cycle > 0
+        pytest.fail("the issuer never settles")
+
+    def record(environment: str) -> dict | None:
+        task_id = _ENVIRONMENT_TASKS[environment]
+        task = next(task for task in _read_status(harness)["tasks"] if task["id"] == task_id)
+        return task.get(bridge.ISSUANCE_FIELD)
+
+    def interrupt(environment: str) -> None:
+        """Settle the other environment, then die with *environment*'s lease durable and its receipt not."""
+        promoted.clear()
+        task_id = _ENVIRONMENT_TASKS[environment]
+        admit({"staging": "production", "production": "staging"}[environment])
+        assert settle() and len(dispatched) == 1 and record(environment)["state"] == "blocked"
+        _edit_task(harness, task_id, bridge.REQUEST_FIELD, approval_id="approval-again", nonce="nonce-again")
+        admit(environment)
+
+        def commit(config, candidate):
+            task = next(task for task in candidate["tasks"] if task["id"] == task_id)
+            if task[bridge.ISSUANCE_FIELD]["state"] == "issued":
+                raise _ProcessDied
+            return save(config, candidate)
+
+        with pytest.raises(_ProcessDied):
+            run(commit=commit)
+        assert record(environment)["state"] == "issuing"
+        for seen in (dispatched, opened, resolved):
+            seen.clear()
+
+    admit("staging")
+    return {
+        "issuer": issuer, "admit": admit, "run": run, "settle": settle, "record": record, "interrupt": interrupt,
+        "dispatched": dispatched, "opened": opened, "resolved": resolved,
+        "ids": lambda environment: sorted(
+            row["lease_id"] for row in stores[_ENVIRONMENTS[environment]["state_uri"]].list_records()),
+        "shared_ids": lambda: [
+            row["lease_id"] for row in stores["gs://unit-test-existing-bucket/release-leases"].list_records()],
+        "requests": requests, "stores": stores,
+    }
+
+
+def _edit_task(harness: dict, task_id: str, field: str, **changes) -> None:
+    current = _read_status(harness)
+    next(task for task in current["tasks"] if task["id"] == task_id)[field].update(changes)
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+
+def _activity(harness: dict) -> list[dict]:
+    path = harness["activity_path"]
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+def test_interleaved_environments_use_their_own_store_and_source(two_environments: dict) -> None:
+    env = two_environments
+    assert env["run"]()
+
+    assert [call["environment"] for call in env["dispatched"]] == ["staging", "production"]
+    for call in env["dispatched"]:
+        name = call["environment"]
+        expected = _ENVIRONMENTS[name]
+        record = env["record"](name)
+        assert record["state"] == "dispatched"
+        assert {key: record[key] for key in expected} == expected
+        assert {key: call["settings"][key] for key in expected} == expected
+        assert record["receipt"]["dispatch_ref"] == expected["dispatch_ref"]
+        assert call["lease"]["target_environment"] == name
+        assert env["ids"](name) == [call["lease"]["lease_id"]]
+    assert env["shared_ids"]() == []
+    assert env["opened"] == [_ENVIRONMENTS[name]["state_uri"] for name in ("staging", "production")]
+    assert set(env["resolved"]) == {"release/staging", "release/production"}
+
+    # Nothing is dispatched twice, whichever stage the registry admits next.
+    for name in ("staging", "production"):
+        env["admit"](name)
+        assert not env["run"]()
+    assert len(env["dispatched"]) == 2
+
+
+def test_without_a_mapping_every_environment_keeps_the_single_store_and_source(two_environments: dict) -> None:
+    """The behaviour the mapping replaces: one store and one source for whatever is requested."""
+    env = two_environments
+    del env["issuer"]["environments"]
+    env["settle"]()
+    assert [call["environment"] for call in env["dispatched"]] == ["staging", "production"]
+    assert set(env["opened"]) == {"gs://unit-test-existing-bucket/release-leases"}
+    assert set(env["resolved"]) == {"release/global"}
+    assert len(env["shared_ids"]()) == 2 and env["ids"]("staging") == env["ids"]("production") == []
+
+
+def test_retries_in_two_environments_leave_each_other_alone(harness: dict, two_environments: dict) -> None:
+    """Two rounds: staging is refused, retried under a new approval, and production follows."""
+    env = two_environments
+    env["admit"]("production")
+    assert env["settle"]()
+    assert [call["environment"] for call in env["dispatched"]] == ["production"]
+    refused, production = env["record"]("staging"), env["record"]("production")
+    assert refused["state"] == "blocked" and refused["state_uri"] == _ENVIRONMENTS["staging"]["state_uri"]
+    assert env["ids"]("staging") == []
+    production_ids = env["ids"]("production")
+
+    env["admit"]("staging")
+    assert not env["run"]()  # The refused approval is spent.
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-staging-2", nonce="nonce-staging-2")
+    assert env["run"]()
+    assert [call["environment"] for call in env["dispatched"]] == ["production", "staging"]
+    assert env["ids"]("staging") == [env["dispatched"][1]["lease"]["lease_id"]]
+    assert env["record"]("production") == production and env["ids"]("production") == production_ids
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_an_interrupted_issuance_resumes_in_its_own_environment(
+    harness: dict, two_environments: dict, environment: str,
+) -> None:
+    env = two_environments
+    other = {"staging": "production", "production": "staging"}[environment]
+    env["interrupt"](environment)
+    lease_ids, other_record, other_ids = env["ids"](environment), env["record"](other), env["ids"](other)
+    assert len(lease_ids) == len(other_ids) == 1
+
+    assert env["run"](loader=lambda _: pytest.fail("a recovery never signs again"))
+    assert [call["lease"]["lease_id"] for call in env["dispatched"]] == lease_ids
+    assert env["record"](environment)["state"] == "dispatched"
+    assert env["opened"] == [_ENVIRONMENTS[environment]["state_uri"]]
+    assert set(env["resolved"]) == {_ENVIRONMENTS[environment]["dispatch_ref"]}
+    assert env["record"](other) == other_record and env["ids"](other) == other_ids
+    assert not env["run"]()
+    assert len(env["dispatched"]) == 1
+
+
+_DRIFTS = {
+    "store": lambda issuer: issuer["environments"]["staging"].update(state_uri="gs://unit-test-existing-bucket/release-leases"),
+    "source": lambda issuer: issuer["environments"]["staging"].update(dispatch_ref="release/other"),
+    "repository": lambda issuer: issuer.update(github_repository="example/another"),
+    "secret": lambda issuer: issuer.update(secret_reference="projects/999999999999/secrets/another-key"),
+    "environment_unmapped": lambda issuer: issuer["environments"].pop("staging"),
+    "mapping_removed": lambda issuer: issuer.pop("environments"),
+}
+
+
+@pytest.mark.parametrize("drift", _DRIFTS)
+def test_a_recovery_refuses_settings_its_receipt_does_not_record(
+    harness: dict, two_environments: dict, drift: str,
+) -> None:
+    env = two_environments
+    env["interrupt"]("staging")
+    reservation, lease_ids = env["record"]("staging"), env["ids"]("staging")
+    production = env["record"]("production"), env["ids"]("production")
+    assert len(lease_ids) == 1
+    trusted = copy.deepcopy(env["issuer"])
+    _DRIFTS[drift](env["issuer"])
+
+    for _ in range(2):
+        assert not env["run"](loader=lambda _: pytest.fail("a drifted recovery must not load a key"))
+    assert env["dispatched"] == [] and env["opened"] == [] and env["resolved"] == []
+    # The reservation is the only pointer to the store that holds its lease: it is kept as it was.
+    assert env["record"]("staging") == reservation and env["ids"]("staging") == lease_ids
+    assert (env["record"]("production"), env["ids"]("production")) == production
+    reports = [row for row in _activity(harness) if bridge._ISSUER_SETTINGS_CHANGED in row.get("errors", [])]
+    assert [row["task_id"] for row in reports] == [TASK_ID]
+
+    # Loading the recorded settings again resumes the same lease, once.
+    env["issuer"].clear()
+    env["issuer"].update(trusted)
+    assert env["run"]()
+    assert [call["lease"]["lease_id"] for call in env["dispatched"]] == lease_ids
+    assert not env["run"]()
+
+
+@pytest.mark.parametrize("nonce", ["nonce-staging", ""])
+def test_an_environment_without_a_mapping_is_refused_and_never_borrows_another(
+    harness: dict, two_environments: dict, nonce: str,
+) -> None:
+    env = two_environments
+    del env["issuer"]["environments"]["staging"]
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, nonce=nonce)
+    env["settle"](loader=lambda _: pytest.fail("an unmapped environment must not load a key"))
+    record = env["record"]("staging")
+    assert record["state"] == "blocked" and bridge._ENVIRONMENT_NOT_MAPPED in record["receipt"]["errors"]
+    assert record["state_uri"] is None and record["dispatch_ref"] is None
+    assert env["dispatched"] == [] and set(env["resolved"]) == {"release/production"}
+    assert env["opened"] == [_ENVIRONMENTS["production"]["state_uri"]] and env["shared_ids"]() == []
+
+    # The refusal is evidence of no write, so a new approval works once the mapping is loaded.
+    env["issuer"]["environments"] = copy.deepcopy(_ENVIRONMENTS)
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-staging-2", nonce="nonce-staging-2")
+    assert env["run"]()
+    assert [call["environment"] for call in env["dispatched"]] == ["staging"]
+
+
+def test_an_unknown_environment_is_refused(harness: dict, two_environments: dict) -> None:
+    env = two_environments
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, target_environment="qa")
+    env["settle"]()
+    assert bridge._ENVIRONMENT_NOT_MAPPED in env["record"]("staging")["receipt"]["errors"]
+    assert env["dispatched"] == [] and env["opened"] == [_ENVIRONMENTS["production"]["state_uri"]]
+
+
+def test_a_request_cannot_name_its_own_store_or_source(harness: dict, two_environments: dict) -> None:
+    env = two_environments
+    attempt = {"state_uri": "gs://unit-test-existing-bucket/release-leases", "dispatch_ref": "release/global",
+               "environments": {"staging": {"state_uri": "gs://x/y", "dispatch_ref": "z"}}}
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, **attempt)
+    env["settle"]()
+    assert {key: env["record"]("staging")[key] for key in _ENVIRONMENTS["staging"]} == _ENVIRONMENTS["staging"]
+    assert env["shared_ids"]() == [] and "release/global" not in env["resolved"]
+
+
+@pytest.mark.parametrize("change, expected", [
+    ({"expires_at": "2026-09-04T11:59:30+00:00"}, "release request or lease expired"),
+    ({"candidate_sha": "d" * 40}, None),
+])
+def test_an_expired_or_mismatched_release_is_refused_in_its_own_environment(
+    harness: dict, two_environments: dict, change: dict, expected: str | None,
+) -> None:
+    env = two_environments
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, **change)
+    env["settle"](loader=lambda _: pytest.fail("a refused release must not load a key"))
+    record = env["record"]("staging")
+    assert record["state"] == "blocked" and record["receipt"]["errors"]
+    assert expected is None or expected in record["receipt"]["errors"]
+    assert record["state_uri"] == _ENVIRONMENTS["staging"]["state_uri"]
+    assert env["dispatched"] == [] and env["ids"]("staging") == env["ids"]("production") == []
+
+
+@pytest.mark.parametrize("tip", ["d" * 40, None])
+def test_a_source_that_moves_after_the_receipt_is_not_dispatched(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, tip: str | None,
+) -> None:
+    """The receipt pins one commit. A later tip is refused even when its ancestry would pass."""
+    env = two_environments
+    monkeypatch.setattr(bridge, "check_candidate_ancestry", lambda *_: [])
+
+    def resolve(root, ref, *, repository=None):
+        record = env["record"]("staging") or {}
+        return tip if record.get("state") == "issued" else harness["request"]["candidate_sha"]
+
+    env["settle"](ref_resolver=resolve)
+    record = env["record"]("staging")
+    assert env["dispatched"] == [] and record["state"] == "blocked"
+    expected = bridge._DISPATCH_REF_MOVED if tip else "dispatch ref does not resolve to exactly one commit"
+    assert expected in record["receipt"]["errors"]
+    # Not one of the fixed reasons to revoke: the unused lease expires by itself.
+    assert [env["stores"][_ENVIRONMENTS["staging"]["state_uri"]].get(i)["state"] for i in env["ids"]("staging")] == ["issued"]
+
+
+def test_history_kept_in_another_environments_store_is_refused_unread(
+    harness: dict, two_environments: dict,
+) -> None:
+    """One card that deployed to staging cannot vouch for that lease in production's store."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    assert env["run"]() and len(env["dispatched"]) == 1
+    staging_ids = env["ids"]("staging")
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD,
+               target_environment="production", approval_id="approval-moved", nonce="nonce-moved")
+    env["opened"].clear()
+    env["settle"](loader=lambda _: pytest.fail("unproven history must not load a key"))
+    record = env["record"]("staging")
+    assert record["state"] == "blocked" and bridge._HISTORICAL_RECORD_CORRUPTED in record["receipt"]["errors"]
+    assert env["opened"] == [_ENVIRONMENTS["production"]["state_uri"]]
+    assert len(env["dispatched"]) == 1 and env["ids"]("staging") == staging_ids and env["ids"]("production") == []
+
+
+_BAD_MAPPINGS = {
+    "not_an_object": (lambda m: None, "environments must be"),
+    "empty": (lambda m: {}, "environments must be"),
+    "unknown_environment": (lambda m: {**m, "qa": m["staging"]}, "environments.qa"),
+    "entry_not_an_object": (lambda m: {**m, "staging": "release/staging"}, "environments.staging"),
+    "store_missing": (lambda m: {**m, "staging": {"dispatch_ref": "dev"}}, "environments.staging.state_uri"),
+    "store_not_shared": (lambda m: {**m, "staging": {**m["staging"], "state_uri": "/tmp/x"}}, "environments.staging.state_uri"),
+    "source_missing": (lambda m: {**m, "staging": {"state_uri": "gs://a/b"}}, "environments.staging.dispatch_ref"),
+    "source_is_a_sha": (lambda m: {**m, "staging": {**m["staging"], "dispatch_ref": "a" * 40}}, "environments.staging.dispatch_ref"),
+    "source_is_not_text": (lambda m: {**m, "staging": {**m["staging"], "dispatch_ref": 7}}, "environments.staging.dispatch_ref"),
+    "unknown_field": (lambda m: {**m, "staging": {**m["staging"], "github_repository": "a/b"}}, "environments.staging"),
+    "production_store_shared": (
+        lambda m: {**m, "staging": {**m["staging"], "state_uri": m["production"]["state_uri"] + "/"}},
+        "environments.production.state_uri"),
+}
+
+
+@pytest.mark.parametrize("case", _BAD_MAPPINGS)
+def test_an_unusable_mapping_disables_the_issuer(harness: dict, two_environments: dict, case: str) -> None:
+    env = two_environments
+    change, expected = _BAD_MAPPINGS[case]
+    env["issuer"]["environments"] = change(copy.deepcopy(_ENVIRONMENTS))
+    settings, errors = bridge.issuer_settings(harness["config"])
+    assert settings is None and any(expected in error for error in errors), errors
+    before = harness["status_path"].read_bytes()
+    assert not env["run"](loader=lambda _: pytest.fail("no key under an invalid mapping"))
+    assert harness["status_path"].read_bytes() == before and env["opened"] == env["dispatched"] == []
+    assert _activity(harness)[-1]["type"] == "release_lease_issuer_configuration_blocked"
+
+
+def test_dev_and_staging_may_share_a_store_and_the_single_values_are_not_used(harness: dict, two_environments: dict) -> None:
+    issuer = two_environments["issuer"]
+    issuer["environments"]["dev"] = {**_ENVIRONMENTS["staging"], "dispatch_ref": "dev"}
+    issuer.update(state_uri="", dispatch_ref="")
+    settings, errors = bridge.issuer_settings(harness["config"])
+    assert errors == [] and settings["environments"] == issuer["environments"]
+    assert validate_config({"release_lease_issuer": issuer}, source="focused test") is not None

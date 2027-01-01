@@ -136,6 +136,37 @@ def test_type_mismatch_fails(
     assert "not of type 'integer'" in captured.err
 
 
+_ENVIRONMENT = {"state_uri": "gs://unit-test/release-leases", "dispatch_ref": "release/staging"}
+
+
+@pytest.mark.parametrize("environments, refused", [
+    ({"staging": _ENVIRONMENT, "production": {**_ENVIRONMENT, "state_uri": "gs://unit-test-prod/leases"}}, None),
+    (None, None),
+    ({"qa": _ENVIRONMENT}, "qa"),
+    ({"staging": {**_ENVIRONMENT, "secret_reference": "projects/1/secrets/x"}}, "secret_reference"),
+    ({"staging": {"state_uri": "gs://unit-test/release-leases"}}, "dispatch_ref"),
+    ({"staging": {"dispatch_ref": "dev"}}, "state_uri"),
+    ({"staging": "release/staging"}, "release_lease_issuer.environments.staging"),
+    ({}, "release_lease_issuer.environments"),
+], ids=["mapped", "single", "unknown_environment", "unknown_field", "no_source", "no_store", "not_an_object", "empty"])
+def test_release_lease_issuer_environments_are_checked(
+    tmp_path: Path, valid_config_dict: dict, capsys: pytest.CaptureFixture[str],
+    environments: dict | None, refused: str | None,
+) -> None:
+    issuer = valid_config_dict["release_lease_issuer"]
+    issuer.pop("environments")
+    if environments is not None:
+        issuer["environments"] = environments
+    config_file = tmp_path / "issuer.json"
+    config_file.write_text(json.dumps(valid_config_dict), encoding="utf-8")
+
+    rc = guard.main(["--config", str(config_file)])
+    captured = capsys.readouterr()
+
+    assert rc == (0 if refused is None else 1), captured.err
+    assert refused is None or ("release_lease_issuer.environments" in captured.err and refused in captured.err)
+
+
 def test_retired_keys_are_tolerated_before_validation(
     tmp_path: Path, valid_config_dict: dict, capsys: pytest.CaptureFixture[str]
 ) -> None:
