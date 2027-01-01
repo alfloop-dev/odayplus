@@ -375,6 +375,9 @@ def issue_release_lease(
     request_fingerprint: str | None = None,
     approval_id: str | None = None,
     approval_nonce_digest: str | None = None,
+    github_repository: str | None = None,
+    dispatch_ref: str | None = None,
+    dispatch_ref_sha: str | None = None,
     lineage_recovery: dict[str, Any] | None = None,
     before_write: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
@@ -417,6 +420,9 @@ def issue_release_lease(
         request_fingerprint=request_fingerprint,
         approval_id=approval_id,
         approval_nonce_digest=approval_nonce_digest,
+        github_repository=github_repository,
+        dispatch_ref=dispatch_ref,
+        dispatch_ref_sha=dispatch_ref_sha,
         lineage_recovery=lineage_recovery,
     )
     return state_store.record_issued(lease, issued_by=ISSUER_NAME, before_write=before_write)
@@ -477,6 +483,9 @@ def _cmd_issue(args: argparse.Namespace) -> int:
             ttl_seconds=args.ttl_seconds,
             release_sha=args.release_sha,
             archive_dir=args.archive_dir,
+            github_repository=args.github_repository,
+            dispatch_ref=args.dispatch_ref,
+            dispatch_ref_sha=args.dispatch_ref_sha,
         )
     except LeaseIssuanceError as exc:
         return _print_blocked(exc.errors)
@@ -556,6 +565,21 @@ def main(argv: list[str] | None = None) -> int:
         "--release-sha",
         default=None,
         help="Deployed SHA when it differs from the candidate SHA (evidence-only descendant).",
+    )
+    issue.add_argument(
+        "--github-repository",
+        default=None,
+        help="Trusted owner/repository bound into the signed lease.",
+    )
+    issue.add_argument(
+        "--dispatch-ref",
+        default=None,
+        help="Trusted git branch or tag ref bound into the signed lease.",
+    )
+    issue.add_argument(
+        "--dispatch-ref-sha",
+        default=None,
+        help="Exact 40-character dispatch commit SHA bound into the signed lease.",
     )
     issue.add_argument("--output", type=Path, default=None)
     _add_common_arguments(issue)

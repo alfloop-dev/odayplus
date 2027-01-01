@@ -977,3 +977,226 @@ def test_the_receipt_names_which_manifest_file_admission_actually_read(
     assert receipt["manifest_transport"]["manifest_path"] == str(
         release["manifest_path"]
     )
+
+
+def _evidence_chain(tmp_path: Path) -> tuple[Path, str, str, str]:
+    """Create C -> E1 -> E2 where both E1 and E2 are evidence-only descendants of C."""
+    repo, run_git = make_repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("print('candidate')\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "candidate")
+    candidate = run_git("rev-parse", "HEAD")
+
+    (repo / "docs" / "evidence" / "gates").mkdir(parents=True)
+    (repo / "docs" / "evidence" / "gates" / "e1.md").write_text("evidence 1\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "evidence 1")
+    e1 = run_git("rev-parse", "HEAD")
+
+    (repo / "docs" / "evidence" / "gates" / "e2.md").write_text("evidence 2\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "evidence 2")
+    e2 = run_git("rev-parse", "HEAD")
+    return repo, candidate, e1, e2
+
+
+def _make_bound_release(tmp_path: Path, candidate: str, event_sha: str, **lease_extra) -> dict:
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+    private_pem, public_pem = generate_keypair()
+    private_key = load_pem_private_key(private_pem, password=None)
+    public_key = load_pem_public_key(public_pem)
+    public_key_path = tmp_path / "lease.pub"
+    public_key_path.write_bytes(public_pem)
+
+    manifest = build_manifest(candidate_sha=candidate)
+    manifest_path = tmp_path / "RELEASE_MANIFEST.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    registry = build_registry(candidate_sha=candidate, manifest_digest=manifest["manifest_digest"])
+    registry_path = tmp_path / "RELEASE_GATE_REGISTRY.json"
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+
+    state_dir = tmp_path / "leases"
+    store = LeaseStateStore(state_dir)
+    lease = build_lease(
+        task_id=TASK_ID,
+        release_id=RELEASE_ID,
+        candidate_sha=candidate,
+        manifest_digest=manifest["manifest_digest"],
+        target_environment="dev",
+        allowed_action="deploy",
+        private_key=private_key,
+        **lease_extra,
+    )
+    store.record_issued(lease)
+    lease_path = tmp_path / "lease.json"
+    lease_path.write_text(json.dumps(lease), encoding="utf-8")
+    return {
+        "private_key": private_key,
+        "public_key": public_key,
+        "public_key_path": public_key_path,
+        "manifest": manifest,
+        "manifest_path": manifest_path,
+        "registry": registry,
+        "registry_path": registry_path,
+        "state_dir": state_dir,
+        "store": store,
+        "lease": lease,
+        "lease_path": lease_path,
+        "receipt_path": tmp_path / "receipt.json",
+    }
+
+
+def test_ref_moving_to_compatible_descendant_after_signing_is_refused_unspent(tmp_path: Path) -> None:
+    """Finding #1: E2 is also an evidence-only descendant of C, but lease binds E1."""
+    from delivery_toolchain.release.check_runtime_admission import admit_release
+
+    repo, candidate, e1, e2 = _evidence_chain(tmp_path)
+    bound = _make_bound_release(
+        tmp_path,
+        candidate,
+        e1,
+        github_repository="example/odayplus",
+        dispatch_ref="release/dev",
+        dispatch_ref_sha=e1,
+    )
+
+    # Both E1 and E2 pass ancestry against C.
+    assert registry_admission_errors(bound["registry"], release_sha=e2, environment="dev", root=repo) == []
+
+    # Admitting E2 must fail closed with zero consumption.
+    admitted, errors, receipt = admit_release(
+        bound["registry"],
+        bound["lease"],
+        release_sha=e2,
+        environment="dev",
+        task_id=TASK_ID,
+        public_key=bound["public_key"],
+        state_store=bound["store"],
+        manifest=bound["manifest"],
+        manifest_digest=bound["manifest"]["manifest_digest"],
+        consumed_by="run-moved",
+        dispatch_repository="example/odayplus",
+        dispatch_ref="release/dev",
+        require_dispatch_binding=True,
+        root=repo,
+    )
+    assert not admitted
+    assert any("lease.dispatch_ref_sha" in e for e in errors), errors
+    assert bound["store"].get(bound["lease"]["lease_id"])["state"] == STATE_ISSUED
+    assert receipt["admitted"] is False
+
+    # Wrong repository or wrong ref must also refuse without consuming.
+    for repo_arg, ref_arg, expected in [
+        ("attacker/other", "release/dev", "lease.github_repository"),
+        ("example/odayplus", "release/other", "lease.dispatch_ref"),
+    ]:
+        bad_admitted, bad_errors, _ = admit_release(
+            bound["registry"],
+            bound["lease"],
+            release_sha=e1,
+            environment="dev",
+            task_id=TASK_ID,
+            public_key=bound["public_key"],
+            state_store=bound["store"],
+            manifest=bound["manifest"],
+            manifest_digest=bound["manifest"]["manifest_digest"],
+            consumed_by="run-wrong-source",
+            dispatch_repository=repo_arg,
+            dispatch_ref=ref_arg,
+            require_dispatch_binding=True,
+            root=repo,
+        )
+        assert not bad_admitted
+        assert any(expected in e for e in bad_errors), bad_errors
+        assert bound["store"].get(bound["lease"]["lease_id"])["state"] == STATE_ISSUED
+
+    # Exact E1 + matching repo/ref succeeds and consumes exactly once; replay fails.
+    ok, ok_errors, ok_receipt = admit_release(
+        bound["registry"],
+        bound["lease"],
+        release_sha=e1,
+        environment="dev",
+        task_id=TASK_ID,
+        public_key=bound["public_key"],
+        state_store=bound["store"],
+        manifest=bound["manifest"],
+        manifest_digest=bound["manifest"]["manifest_digest"],
+        consumed_by="run-exact",
+        dispatch_repository="example/odayplus",
+        dispatch_ref="release/dev",
+        require_dispatch_binding=True,
+        root=repo,
+    )
+    assert ok and ok_errors == [] and ok_receipt["consumed_at"] is not None
+    assert bound["store"].get(bound["lease"]["lease_id"])["state"] == STATE_CONSUMED
+
+    replay, replay_errors, _ = admit_release(
+        bound["registry"],
+        bound["lease"],
+        release_sha=e1,
+        environment="dev",
+        task_id=TASK_ID,
+        public_key=bound["public_key"],
+        state_store=bound["store"],
+        manifest=bound["manifest"],
+        manifest_digest=bound["manifest"]["manifest_digest"],
+        consumed_by="run-replay",
+        dispatch_repository="example/odayplus",
+        dispatch_ref="release/dev",
+        require_dispatch_binding=True,
+        root=repo,
+    )
+    assert not replay
+    assert any("already used, or revoked" in e for e in replay_errors)
+
+
+def test_require_dispatch_binding_refuses_legacy_unbound_lease_and_missing_cli_args(tmp_path: Path) -> None:
+    repo, candidate, e1, _ = _evidence_chain(tmp_path)
+    legacy = _make_bound_release(tmp_path, candidate, e1)
+
+    # CLI refuses missing --dispatch-repository / --dispatch-ref before touching store.
+    rc = main([
+        "--sha", e1,
+        "--environment", "dev",
+        "--task-id", TASK_ID,
+        "--lease-file", str(legacy["lease_path"]),
+        "--lease-state-dir", str(legacy["state_dir"]),
+        "--public-key-file", str(legacy["public_key_path"]),
+        "--registry", str(legacy["registry_path"]),
+        "--manifest", str(legacy["manifest_path"]),
+        "--manifest-digest", legacy["manifest"]["manifest_digest"],
+        "--require-manifest-digest",
+        "--require-dispatch-binding",
+        "--receipt", str(legacy["receipt_path"]),
+    ])
+    assert rc == 1
+    receipt = json.loads(legacy["receipt_path"].read_text(encoding="utf-8"))
+    assert receipt["dispatch_binding"]["dispatch_binding_required"] is True
+    assert any("--dispatch-repository is required" in e for e in receipt["errors"])
+    assert any("--dispatch-ref is required" in e for e in receipt["errors"])
+    assert legacy["store"].get(legacy["lease"]["lease_id"])["state"] == STATE_ISSUED
+
+    # Even with CLI args supplied, a lease without signed dispatch fields is refused.
+    rc2 = main([
+        "--sha", e1,
+        "--environment", "dev",
+        "--task-id", TASK_ID,
+        "--lease-file", str(legacy["lease_path"]),
+        "--lease-state-dir", str(legacy["state_dir"]),
+        "--public-key-file", str(legacy["public_key_path"]),
+        "--registry", str(legacy["registry_path"]),
+        "--manifest", str(legacy["manifest_path"]),
+        "--manifest-digest", legacy["manifest"]["manifest_digest"],
+        "--require-manifest-digest",
+        "--dispatch-repository", "example/odayplus",
+        "--dispatch-ref", "release/dev",
+        "--require-dispatch-binding",
+        "--receipt", str(legacy["receipt_path"]),
+    ])
+    assert rc2 == 1
+    receipt2 = json.loads(legacy["receipt_path"].read_text(encoding="utf-8"))
+    assert any("lease.dispatch_ref_sha" in e for e in receipt2["errors"])
+    assert legacy["store"].get(legacy["lease"]["lease_id"])["state"] == STATE_ISSUED

@@ -592,3 +592,43 @@ def test_cli_show_fails_closed_for_an_unknown_lease(supervisor, capsys) -> None:
         main(["show", "lease-" + "0" * 32, "--state-dir", str(supervisor["state_dir"])]) == 1
     )
     assert "is not in the durable state store" in capsys.readouterr().err
+
+
+def test_cli_issue_propagates_signed_dispatch_binding(supervisor, monkeypatch) -> None:
+    monkeypatch.chdir(supervisor["tmp_path"])
+    output = supervisor["tmp_path"] / "bound-lease.json"
+    dispatch_sha = "d" * 40
+    args = [
+        *cli_issue_args(supervisor, output),
+        "--github-repository", "example/odayplus",
+        "--dispatch-ref", "release/staging",
+        "--dispatch-ref-sha", dispatch_sha,
+    ]
+    assert main(args) == 0
+
+    lease = json.loads(output.read_text(encoding="utf-8"))
+    store = LeaseStateStore(supervisor["state_dir"], require_existing=True)
+    assert lease["github_repository"] == "example/odayplus"
+    assert lease["dispatch_ref"] == "release/staging"
+    assert lease["dispatch_ref_sha"] == dispatch_sha
+    assert verify_lease(
+        lease,
+        public_key=supervisor["public_key"],
+        state_store=store,
+        expected_task_id=TASK_ID,
+        expected_candidate_sha=CANDIDATE_SHA,
+        expected_manifest_digest=supervisor["manifest"]["manifest_digest"],
+        expected_environment="dev",
+        expected_github_repository="example/odayplus",
+        expected_dispatch_ref="release/staging",
+        expected_dispatch_ref_sha=dispatch_sha,
+    ) == []
+    assert any(
+        "lease.dispatch_ref_sha" in e
+        for e in verify_lease(
+            lease,
+            public_key=supervisor["public_key"],
+            state_store=store,
+            expected_dispatch_ref_sha="f" * 40,
+        )
+    )

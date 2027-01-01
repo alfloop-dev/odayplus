@@ -88,6 +88,8 @@ NONCE_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 HEX_KEY_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 RUN_ID_PATTERN = re.compile(r"^[1-9][0-9]{0,18}$")
 DATABASE_TARGET_DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+DISPATCH_REF_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 
 # A Supervisor-signed exception to the initial-release lineage rule, bound to
 # one incident (alfloop-dev/odayplus#1783): production consumed a lease for a
@@ -136,6 +138,9 @@ LEASE_OPTIONAL_FIELDS = (
     "request_fingerprint",
     "approval_id",
     "approval_nonce_digest",
+    "github_repository",
+    "dispatch_ref",
+    "dispatch_ref_sha",
     LINEAGE_RECOVERY_FIELD,
 )
 LEASE_FIELDS = LEASE_REQUIRED_FIELDS + LEASE_OPTIONAL_FIELDS
@@ -388,6 +393,27 @@ def leases_for_task(records: list[dict[str, Any]], task_id: str) -> list[dict[st
     ]
 
 
+def parse_gcs_state_uri(uri: str, *, require_prefix: bool = False) -> tuple[str, str]:
+    """Parse a GCS lease-store URI using the exact backend bucket/prefix semantics.
+
+    ``urlsplit`` ignores query strings and fragments and ``strip('/')`` folds
+    leading/trailing slashes around the object prefix. Both the issuer's
+    isolation check and ``_GCSLeaseStateStore`` call this single parser so an
+    alias URI can never bypass environment separation.
+    """
+
+    if not isinstance(uri, str):
+        raise LeaseStateError("GCS lease state must use a gs://bucket/prefix URI")
+    parsed = urlsplit(uri)
+    if parsed.scheme != "gs" or not parsed.netloc:
+        raise LeaseStateError("GCS lease state must use a gs://bucket/prefix URI")
+    bucket = parsed.netloc
+    prefix = parsed.path.strip("/")
+    if require_prefix and not prefix:
+        raise LeaseStateError("GCS lease state must use a gs://bucket/prefix URI")
+    return bucket, prefix
+
+
 class _GCSLeaseStateStore:
     """GCS-backed CAS store shared by Supervisor and hosted release runners.
 
@@ -399,14 +425,8 @@ class _GCSLeaseStateStore:
     """
 
     def __init__(self, uri: str, *, require_existing: bool) -> None:
-        parsed = urlsplit(uri)
-        if parsed.scheme != "gs" or not parsed.netloc:
-            raise LeaseStateError(
-                "GCS lease state must use a gs://bucket/prefix URI"
-            )
-        self._uri = uri.rstrip("/")
-        self._bucket_name = parsed.netloc
-        self._prefix = parsed.path.strip("/")
+        self._bucket_name, self._prefix = parse_gcs_state_uri(uri)
+        self._uri = f"gs://{self._bucket_name}/{self._prefix}" if self._prefix else f"gs://{self._bucket_name}"
         try:
             from google.cloud import storage
         except ImportError as exc:  # pragma: no cover - dependency contract
@@ -858,6 +878,9 @@ def build_lease(
     request_fingerprint: str | None = None,
     approval_id: str | None = None,
     approval_nonce_digest: str | None = None,
+    github_repository: str | None = None,
+    dispatch_ref: str | None = None,
+    dispatch_ref_sha: str | None = None,
     lineage_recovery: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Mint one signed lease. Field validation only; no authorisation policy.
@@ -878,6 +901,9 @@ def build_lease(
         request_fingerprint=request_fingerprint,
         approval_id=approval_id,
         approval_nonce_digest=approval_nonce_digest,
+        github_repository=github_repository,
+        dispatch_ref=dispatch_ref,
+        dispatch_ref_sha=dispatch_ref_sha,
         lineage_recovery=lineage_recovery,
     )
     if errors:
@@ -904,6 +930,12 @@ def build_lease(
         lease["approval_id"] = approval_id
     if approval_nonce_digest is not None:
         lease["approval_nonce_digest"] = approval_nonce_digest
+    if github_repository is not None:
+        lease["github_repository"] = github_repository
+    if dispatch_ref is not None:
+        lease["dispatch_ref"] = dispatch_ref
+    if dispatch_ref_sha is not None:
+        lease["dispatch_ref_sha"] = dispatch_ref_sha
     if lineage_recovery is not None:
         lease[LINEAGE_RECOVERY_FIELD] = copy.deepcopy(lineage_recovery)
     lease["signature"] = sign_lease(lease, private_key=private_key)
@@ -922,6 +954,9 @@ def _issuance_field_errors(
     request_fingerprint: str | None = None,
     approval_id: str | None = None,
     approval_nonce_digest: str | None = None,
+    github_repository: str | None = None,
+    dispatch_ref: str | None = None,
+    dispatch_ref_sha: str | None = None,
     lineage_recovery: Any = None,
 ) -> list[str]:
     errors: list[str] = []
@@ -949,6 +984,20 @@ def _issuance_field_errors(
         errors.append("approval_id must be a non-empty string")
     if approval_nonce_digest is not None and (not isinstance(approval_nonce_digest, str) or not SHA256_DIGEST_PATTERN.fullmatch(approval_nonce_digest)):
         errors.append("approval_nonce_digest must be a sha256:<64 lowercase hex> digest")
+    if github_repository is not None and (
+        not isinstance(github_repository, str) or not REPOSITORY_PATTERN.fullmatch(github_repository)
+    ):
+        errors.append("github_repository must be an owner/repository identifier")
+    if dispatch_ref is not None and (
+        not isinstance(dispatch_ref, str)
+        or not DISPATCH_REF_PATTERN.fullmatch(dispatch_ref)
+        or SHA_PATTERN.fullmatch(dispatch_ref)
+    ):
+        errors.append("dispatch_ref must be a git branch or tag reference, not a commit SHA")
+    if dispatch_ref_sha is not None and (
+        not isinstance(dispatch_ref_sha, str) or not SHA_PATTERN.fullmatch(dispatch_ref_sha)
+    ):
+        errors.append("dispatch_ref_sha must be an exact 40-character lowercase git SHA")
     if lineage_recovery is not None:
         errors.extend(
             lineage_recovery_errors(
@@ -1090,6 +1139,9 @@ def verify_lease(
     expected_request_fingerprint: str | None = None,
     expected_approval_id: str | None = None,
     expected_approval_nonce_digest: str | None = None,
+    expected_github_repository: str | None = None,
+    expected_dispatch_ref: str | None = None,
+    expected_dispatch_ref_sha: str | None = None,
     now: datetime | None = None,
 ) -> list[str]:
     """Return every reason the lease is not admissible; empty means admissible.
@@ -1136,6 +1188,9 @@ def verify_lease(
             expected_request_fingerprint=expected_request_fingerprint,
             expected_approval_id=expected_approval_id,
             expected_approval_nonce_digest=expected_approval_nonce_digest,
+            expected_github_repository=expected_github_repository,
+            expected_dispatch_ref=expected_dispatch_ref,
+            expected_dispatch_ref_sha=expected_dispatch_ref_sha,
         )
     )
     errors.extend(_state_errors(lease, state_store))
@@ -1168,6 +1223,22 @@ def _field_format_errors(lease: dict[str, Any]) -> list[str]:
         errors.append("lease.approval_nonce_digest must be a sha256:<64 lowercase hex> digest")
     if "approval_id" in lease and (not isinstance(lease.get("approval_id"), str) or not str(lease.get("approval_id")).strip()):
         errors.append("lease.approval_id must be a non-empty string")
+    if "github_repository" in lease and (
+        not isinstance(lease.get("github_repository"), str)
+        or not REPOSITORY_PATTERN.fullmatch(lease["github_repository"])
+    ):
+        errors.append("lease.github_repository must be an owner/repository identifier")
+    if "dispatch_ref" in lease and (
+        not isinstance(lease.get("dispatch_ref"), str)
+        or not DISPATCH_REF_PATTERN.fullmatch(lease["dispatch_ref"])
+        or SHA_PATTERN.fullmatch(lease["dispatch_ref"])
+    ):
+        errors.append("lease.dispatch_ref must be a git branch or tag reference, not a commit SHA")
+    if "dispatch_ref_sha" in lease and (
+        not isinstance(lease.get("dispatch_ref_sha"), str)
+        or not SHA_PATTERN.fullmatch(lease["dispatch_ref_sha"])
+    ):
+        errors.append("lease.dispatch_ref_sha must be an exact 40-character lowercase git SHA")
     if LINEAGE_RECOVERY_FIELD in lease:
         errors.extend(
             lineage_recovery_errors(
@@ -1221,6 +1292,9 @@ def _binding_errors(
     expected_request_fingerprint: str | None = None,
     expected_approval_id: str | None = None,
     expected_approval_nonce_digest: str | None = None,
+    expected_github_repository: str | None = None,
+    expected_dispatch_ref: str | None = None,
+    expected_dispatch_ref_sha: str | None = None,
 ) -> list[str]:
     errors: list[str] = []
     expectations = (
@@ -1232,6 +1306,9 @@ def _binding_errors(
         ("request_fingerprint", expected_request_fingerprint),
         ("approval_id", expected_approval_id),
         ("approval_nonce_digest", expected_approval_nonce_digest),
+        ("github_repository", expected_github_repository),
+        ("dispatch_ref", expected_dispatch_ref),
+        ("dispatch_ref_sha", expected_dispatch_ref_sha),
     )
     for field, expected in expectations:
         if expected is None:
@@ -1302,7 +1379,7 @@ def build_receipt(
     document = lease if isinstance(lease, dict) else {}
     signature = document.get("signature")
     signature_value = signature.get("value") if isinstance(signature, dict) else None
-    return {
+    receipt = {
         "schema_version": LEASE_SCHEMA_VERSION,
         "verifier": verifier,
         "verified_at": verified_at.astimezone(UTC).replace(microsecond=0).isoformat(),
@@ -1328,6 +1405,10 @@ def build_receipt(
         "consumed_at": consumed_at,
         "errors": list(errors),
     }
+    for field in ("github_repository", "dispatch_ref", "dispatch_ref_sha"):
+        if field in document:
+            receipt[field] = document[field]
+    return receipt
 
 
 def admit_and_consume(
@@ -1343,6 +1424,9 @@ def admit_and_consume(
     expected_manifest_digest: str | None = None,
     expected_environment: str | None = None,
     expected_action: str | None = DEFAULT_ACTION,
+    expected_github_repository: str | None = None,
+    expected_dispatch_ref: str | None = None,
+    expected_dispatch_ref_sha: str | None = None,
     now: datetime | None = None,
     before_consumption: Callable[[], list[str]] | None = None,
 ) -> tuple[bool, list[str], dict[str, Any]]:
@@ -1370,6 +1454,9 @@ def admit_and_consume(
             expected_manifest_digest=expected_manifest_digest,
             expected_environment=expected_environment,
             expected_action=expected_action,
+            expected_github_repository=expected_github_repository,
+            expected_dispatch_ref=expected_dispatch_ref,
+            expected_dispatch_ref_sha=expected_dispatch_ref_sha,
             now=verified_at,
         )
     )
@@ -1450,6 +1537,7 @@ def _utc_now() -> datetime:
 __all__ = [
     "DEFAULT_ACTION",
     "DEFAULT_TTL_SECONDS",
+    "DISPATCH_REF_PATTERN",
     "LEASE_SCHEMA_VERSION",
     "LEASE_STATES",
     "LINEAGE_RECOVERY_ENVIRONMENTS",
@@ -1461,6 +1549,7 @@ __all__ = [
     "LINEAGE_RECOVERY_SUPERSEDED_LEASE_KEYS",
     "MAX_TTL_SECONDS",
     "NOT_BEFORE_SKEW_SECONDS",
+    "REPOSITORY_PATTERN",
     "STATE_CONSUMED",
     "STATE_ISSUED",
     "STATE_REVOKED",
@@ -1482,6 +1571,7 @@ __all__ = [
     "load_public_key",
     "lineage_recovery_errors",
     "load_public_key_material",
+    "parse_gcs_state_uri",
     "public_key_id",
     "sign_lease",
     "signature_errors",

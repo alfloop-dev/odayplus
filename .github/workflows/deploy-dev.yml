@@ -1433,6 +1433,8 @@ jobs:
       - name: Validate supervisor release admission
         env:
           EVENT_SHA: ${{ github.sha }}
+          EVENT_REPOSITORY: ${{ github.repository }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
           RELEASE_ENVIRONMENT: ${{ inputs.environment }}
           RELEASE_TASK_ID: ${{ inputs.task_id }}
           RELEASE_LEASE: ${{ inputs.release_lease }}
@@ -1518,6 +1520,9 @@ jobs:
           fi
           uv run python delivery_toolchain/release/check_runtime_admission.py \
             --sha "${EVENT_SHA}" \
+            --dispatch-repository "${EVENT_REPOSITORY}" \
+            --dispatch-ref "${EVENT_REF_NAME}" \
+            --require-dispatch-binding \
             --environment "${RELEASE_ENVIRONMENT}" \
             --task-id "${RELEASE_TASK_ID}" \
             --action deploy \

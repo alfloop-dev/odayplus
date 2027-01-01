@@ -826,10 +826,21 @@ def test_admission_reads_the_registry_at_e_but_binds_everything_else_to_c() -> N
 
     admit = _named_step(jobs["admission"], "Validate supervisor release admission")
     assert admit["env"]["EVENT_SHA"] == ADMISSION_EVENT_SHA_EXPRESSION
+    assert admit["env"]["EVENT_REPOSITORY"] == "${{ github.repository }}"
+    assert admit["env"]["EVENT_REF_NAME"] == "${{ github.ref_name }}"
     assert '--sha "${EVENT_SHA}"' in admit["run"]
+    assert '--dispatch-repository "${EVENT_REPOSITORY}"' in admit["run"]
+    assert '--dispatch-ref "${EVENT_REF_NAME}"' in admit["run"]
+    assert "--require-dispatch-binding" in admit["run"]
     assert "RELEASE_SHA" not in admit.get("env", {}), (
         "the candidate SHA is not admission's registry lookup key; the registry names it"
     )
+    # No unsigned workflow_dispatch input may supply the expected dispatch SHA/ref/repo.
+    parsed_workflow = yaml.safe_load((WORKFLOW_DIR / "deploy-dev.yml").read_text(encoding="utf-8"))
+    trigger = parsed_workflow.get("on", parsed_workflow.get(True))
+    dispatch_inputs = trigger["workflow_dispatch"]["inputs"]
+    for forbidden in ("dispatch_ref", "dispatch_ref_sha", "github_repository"):
+        assert forbidden not in dispatch_inputs
 
     # Identity that must stay on the candidate.
     manifest_download = _named_step(

@@ -46,10 +46,12 @@ from release_lease import (
 from delivery_toolchain.release.check_runtime_admission import check_candidate_ancestry
 from delivery_toolchain.release.release_lease import (
     DEFAULT_ACTION,
+    DISPATCH_REF_PATTERN,
     LEASE_ID_PATTERN,
     LEASE_STATES,
     LINEAGE_RECOVERY_FIELD,
     NOT_BEFORE_SKEW_SECONDS,
+    REPOSITORY_PATTERN,
     SHA256_DIGEST_PATTERN,
     SHA_PATTERN,
     STATE_CONSUMED,
@@ -58,6 +60,7 @@ from delivery_toolchain.release.release_lease import (
     Ed25519PublicKey,
     LeaseError,
     LeaseIssuanceError,
+    LeaseStateError,
     LeaseStateStore,
     _parse_timestamp,
     _validity_window_errors,
@@ -68,6 +71,7 @@ from delivery_toolchain.release.release_lease import (
     load_private_key_material,
     load_public_key,
     load_public_key_material,
+    parse_gcs_state_uri,
     signature_errors,
     verify_lease,
 )
@@ -93,15 +97,15 @@ MIN_ISSUER_TTL_SECONDS = 60
 _SECRET_REFERENCE = re.compile(
     r"^projects/(?P<project>[0-9]+)/secrets/(?P<secret>[A-Za-z0-9_-]{1,255})$"
 )
-_STATE_URI = re.compile(r"^gs://[^/]+/.+")
 _TARGET_ENVIRONMENTS = ("dev", "staging", "production")
 # What a target environment selects for itself; everything else is one value for the issuer.
 _ENVIRONMENT_SETTINGS = ("state_uri", "dispatch_ref")
 # What a reservation records of the settings it was made under.
 _RECORDED_SETTINGS = ("secret_reference", "state_uri", "github_repository", "workflow", "dispatch_ref")
-_REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SOURCE_RECEIPT_FIELDS = ("github_repository", "dispatch_ref", "dispatch_ref_sha")
+_REPOSITORY = REPOSITORY_PATTERN
 _MANIFEST_RUN_ID = re.compile(r"^[1-9][0-9]{0,18}$")
-_REF_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
+_REF_PATTERN = DISPATCH_REF_PATTERN
 # The only withdrawal values Human/Ops has recorded; any other status just refuses.
 _WITHDRAWN_REQUEST_STATUSES = ("revoked", "withdrawn")
 _LINEAGE_DIGEST_FIELD = f"{LINEAGE_RECOVERY_FIELD}_digest"
@@ -279,10 +283,12 @@ def _dispatch_ref_errors(dispatch_ref: str, label: str) -> list[str]:
     return []
 
 
-def _store_identity(state_uri: str) -> str:
-    """Name the store a URI opens: the native backend ignores slashes around the prefix."""
-    bucket, _, prefix = state_uri.removeprefix("gs://").partition("/")
-    return f"{bucket}/{prefix.strip('/')}"
+def _parse_valid_state_uri(uri: Any) -> tuple[str, str] | None:
+    """Return ``(bucket, prefix)`` via the native backend parser, or ``None`` if invalid."""
+    try:
+        return parse_gcs_state_uri(uri, require_prefix=True)
+    except LeaseStateError:
+        return None
 
 
 def _environment_settings(raw: Any) -> tuple[dict[str, dict[str, str]], list[str]]:
@@ -303,15 +309,16 @@ def _environment_settings(raw: Any) -> tuple[dict[str, dict[str, str]], list[str
         values = {
             key: entry[key].strip() if isinstance(entry.get(key), str) else "" for key in _ENVIRONMENT_SETTINGS
         }
-        if not _STATE_URI.fullmatch(values["state_uri"]):
+        if _parse_valid_state_uri(values["state_uri"]) is None:
             errors.append(f"{label}.state_uri must be an existing gs://bucket/prefix CAS store")
         errors.extend(_dispatch_ref_errors(values["dispatch_ref"], f"{label}.dispatch_ref"))
         environments[name] = values
     # Production's store is its release lineage: a lease of any other environment in it
     # makes admission refuse. dev and staging share one store today and may go on doing so.
     production = environments.get("production")
-    if production is not None and any(
-        name != "production" and _store_identity(entry["state_uri"]) == _store_identity(production["state_uri"])
+    production_store = _parse_valid_state_uri(production["state_uri"]) if production is not None else None
+    if production_store is not None and any(
+        name != "production" and _parse_valid_state_uri(entry["state_uri"]) == production_store
         for name, entry in environments.items()
     ):
         errors.append("environments.production.state_uri must not be the store of another environment")
@@ -358,7 +365,7 @@ def issuer_settings(config: dict[str, Any]) -> tuple[dict[str, Any] | None, list
         selected: dict[str, Any] = {"environments": environments}
     else:
         selected = {"state_uri": state_uri, "dispatch_ref": dispatch_ref}
-        if not _STATE_URI.fullmatch(state_uri):
+        if _parse_valid_state_uri(state_uri) is None:
             errors.append("state_uri must be an existing gs://bucket/prefix CAS store")
         errors.extend(_dispatch_ref_errors(dispatch_ref, "dispatch_ref"))
     if not _SECRET_REFERENCE.fullmatch(secret_reference):
@@ -788,18 +795,52 @@ def _recognizable_issuance(record: Any) -> bool:
                 return False
             if not isinstance(record.get("approval_id"), str) or not record["approval_id"]:
                 return False
+        if "github_repository" in record and (
+            not isinstance(record["github_repository"], str)
+            or not _REPOSITORY.fullmatch(record["github_repository"])
+        ):
+            return False
+        if "github_repository" in receipt and (
+            not isinstance(receipt["github_repository"], str)
+            or not _REPOSITORY.fullmatch(receipt["github_repository"])
+            or not json_values_equal(record.get("github_repository"), receipt["github_repository"])
+        ):
+            return False
+        if "dispatch_ref" in receipt and not json_values_equal(
+            record.get("dispatch_ref"), receipt["dispatch_ref"]
+        ):
+            return False
+        if "dispatch_ref_sha" in record and record["dispatch_ref_sha"] is not None and (
+            not isinstance(record["dispatch_ref_sha"], str)
+            or not SHA_PATTERN.fullmatch(record["dispatch_ref_sha"])
+        ):
+            return False
+        if "dispatch_ref_sha" in receipt and (
+            not isinstance(receipt["dispatch_ref_sha"], str)
+            or not SHA_PATTERN.fullmatch(receipt["dispatch_ref_sha"])
+            or not json_values_equal(record.get("dispatch_ref_sha"), receipt["dispatch_ref_sha"])
+        ):
+            return False
+        if (
+            "durable_record_digest" not in receipt
+            and record.get("dispatch_ref_sha") is not None
+            and not json_values_equal(receipt.get("dispatch_ref_sha"), record["dispatch_ref_sha"])
+        ):
+            return False
         if record["state"] == "issuing":
             # The reservation writer emits ONLY an empty, unadmitted receipt.
             # A dispatched/unknown receipt relabelled issuing is spent evidence,
             # not a crash reservation. Preserve it rather than dispatching twice.
             if (
                 errors or "dispatch" in record
-                or record.get("dispatch_ref_sha", "missing") is not None
                 or not isinstance(record.get("dispatch_ref"), str)
                 or not _REF_PATTERN.fullmatch(record["dispatch_ref"])
                 or SHA_PATTERN.fullmatch(record["dispatch_ref"])
                 or not json_values_equal(
-                    {k: v for k, v in receipt.items() if k not in _CHECKPOINT_RECEIPT_FIELDS},
+                    {
+                        k: v for k, v in receipt.items()
+                        if k not in (*_CHECKPOINT_RECEIPT_FIELDS, *_SOURCE_RECEIPT_FIELDS)
+                    },
                     dict(empty, event="lease_issue_blocked"),
                 )
                 or ("related_lease_ids" in receipt and "owned_lease_receipts" not in receipt)
@@ -831,7 +872,7 @@ def _recognizable_issuance(record: Any) -> bool:
             or not isinstance(record["approval_id"], str)
             or not isinstance(record["secret_reference"], str) or not _SECRET_REFERENCE.fullmatch(record["secret_reference"])
             or not (
-                _STATE_URI.fullmatch(record["state_uri"]) if isinstance(record["state_uri"], str)
+                _parse_valid_state_uri(record["state_uri"]) is not None if isinstance(record["state_uri"], str)
                 # Refused before reserving, an environment without a mapping has no store to name.
                 else record["state_uri"] is None and record["dispatch_ref"] is None and no_reservation
                 and receipt.get("reservation_not_attempted") is True
@@ -984,6 +1025,12 @@ _SENTINEL_MAP: list[tuple[Callable[[str], bool], str]] = [
      "lease validity window exceeds maximum TTL"),
     (lambda t: "lease is not valid until" in t.lower(),
      "lease is not yet valid"),
+    (lambda t: "lease.dispatch_ref_sha" in t.lower(),
+     "durable lease dispatch_ref_sha does not match"),
+    (lambda t: "lease.dispatch_ref" in t.lower(),
+     "durable lease dispatch_ref does not match"),
+    (lambda t: "lease.github_repository" in t.lower(),
+     "durable lease github_repository does not match"),
     (lambda t: "durable lease release_id does not match manifest" in t.lower(),
      _RELEASE_ID_MISMATCH),
     # Schema version sentinel
@@ -1058,6 +1105,7 @@ def _receipt(
     *,
     errors: list[str],
     issued_at: datetime,
+    github_repository: str | None = None,
     dispatch_ref: str | None = None,
     dispatch_ref_sha: str | None = None,
     durable_record: dict[str, Any] | None = None,
@@ -1077,6 +1125,8 @@ def _receipt(
             raise LeaseError("durable record has no safe lookup identity")
         document["lease_id"] = lease_id
         document["durable_record_digest"] = _stable_digest(_immutable_record(durable_record), ensure_ascii=True)
+    if github_repository is not None:
+        document["github_repository"] = github_repository
     if dispatch_ref is not None:
         document["dispatch_ref"] = dispatch_ref
     if dispatch_ref_sha is not None:
@@ -1277,6 +1327,7 @@ def _checkpoint_before_write(
     refusal_errors: list[str] | None = None,
     seen_originals: list[dict[str, Any]] | None = None,
     seen_lease_ids: list[str] | None = None,
+    receipt_ref_sha: str | None = None,
 ) -> bool:
     """Commit the owned-original checkpoint and run the single shared admission check.
 
@@ -1353,6 +1404,7 @@ def _checkpoint_before_write(
         allow_withdrawn=False,
         is_prewrite=True,
         seen_originals=seen_originals,
+        receipt_ref_sha=receipt_ref_sha,
     )
     if admission is None:
         if refusal_errors is not None:
@@ -1373,6 +1425,13 @@ def _checkpoint_before_write(
         reasons.append(_MANIFEST_UNAVAILABLE)
     elif lease.get("release_id") != manifest.get("release_id"):
         reasons.append(_RELEASE_ID_MISMATCH)
+    for field, expected in (
+        ("github_repository", settings.get("github_repository")),
+        ("dispatch_ref", settings.get("dispatch_ref")),
+        ("dispatch_ref_sha", receipt_ref_sha),
+    ):
+        if expected is not None and not json_values_equal(lease.get(field), expected):
+            reasons.append(f"lease.{field} does not match the reserved source")
     window_errors = _lease_window_errors(lease, current_time())
     if window_errors:
         # Without a signature the configured key verifies, the dates prove nothing.
@@ -1431,14 +1490,35 @@ def _issuance_record(
 
 
 def _settings_match_reservation(reservation: dict[str, Any], settings: dict[str, Any]) -> bool:
-    """Return True when the loaded settings are the ones *reservation* was made under.
+    """Return True when the loaded settings and pinned SHA match *reservation*.
 
-    Its lease can only be in the store it names, and its approval is for the source it
-    names. Earlier writers recorded no repository; nothing can be compared for those.
+    Its lease can only be in the store it names, and its approval is for the
+    exact repository, ref, and commit it recorded. Legacy reservations missing
+    ``github_repository`` or ``dispatch_ref_sha`` are refused without inventing
+    values and left intact on the board. An unwritten pre-pinning reservation
+    of this writer (no checkpoint, no lease id, carrying ``request_digest``)
+    may still settle cleanly through reconciliation without re-signing.
     """
-    return all(
-        json_values_equal(reservation.get(key), settings[key])
-        for key in _RECORDED_SETTINGS if key != "github_repository" or key in reservation
+    if not all(
+        key in reservation and json_values_equal(reservation.get(key), settings[key])
+        for key in _RECORDED_SETTINGS
+    ):
+        return False
+    receipt = reservation.get("receipt")
+    if not isinstance(receipt, dict):
+        return False
+    pinned_sha = reservation.get("dispatch_ref_sha")
+    if pinned_sha is None:
+        return (
+            _REQUEST_DIGEST_FIELD in reservation
+            and receipt.get("lease_id") is None
+            and "owned_lease_receipts" not in receipt
+            and "related_lease_ids" not in receipt
+        )
+    return (
+        isinstance(pinned_sha, str)
+        and SHA_PATTERN.fullmatch(pinned_sha) is not None
+        and json_values_equal(receipt.get("dispatch_ref_sha"), pinned_sha)
     )
 
 
@@ -2012,6 +2092,9 @@ def _revalidate_reserved_admission(
     try:
         reconciliation = _classify_approval_leases(
             snapshots, records, history_uncertain, task_id, request, fingerprint, public_key, manifest, current_time,
+            expected_github_repository=settings.get("github_repository"),
+            expected_dispatch_ref=settings.get("dispatch_ref"),
+            expected_dispatch_ref_sha=receipt_ref_sha,
         )
     except Exception:
         reconciliation = _LeaseReconciliation(snapshots, public_key=public_key)
@@ -2144,6 +2227,7 @@ def _record_blocked(
                 None,
                 errors=_refusal_errors(status, task, request, errors, now=current_time()),
                 issued_at=_utc(),
+                github_repository=settings.get("github_repository"),
                 dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
                 dispatch_ref_sha=dispatch_ref_sha,
             ),
@@ -2795,6 +2879,13 @@ def _historical_record_identity_matches(
     if not native_pointer and ("schema_version" in history_entry or LINEAGE_RECOVERY_FIELD in receipt):
         if not json_values_equal(stored_lease.get(LINEAGE_RECOVERY_FIELD), receipt.get(LINEAGE_RECOVERY_FIELD)):
             return False
+    has_source_receipt = not native_pointer and "github_repository" in receipt
+    for field in _SOURCE_RECEIPT_FIELDS:
+        if field in stored_lease or has_source_receipt:
+            if native_pointer and field == "dispatch_ref_sha" and history_entry.get(field) is None:
+                continue
+            if _disagrees(field, stored_lease.get(field)):
+                return False
     sig = stored_lease.get("signature")
     sig = sig if isinstance(sig, dict) else {}
     if _disagrees("signature_key_id", sig.get("key_id")):
@@ -2943,6 +3034,9 @@ def _current_lease_errors(
     fingerprint: str,
     now: datetime,
     manifest: dict[str, Any] | None = None,
+    expected_github_repository: str | None = None,
+    expected_dispatch_ref: str | None = None,
+    expected_dispatch_ref_sha: str | None = None,
 ) -> list[str]:
     """Verify this approval's own durable lease against its exact request.
 
@@ -2963,6 +3057,9 @@ def _current_lease_errors(
             expected_request_fingerprint=fingerprint,
             expected_approval_id=str(request.get("approval_id") or ""),
             expected_approval_nonce_digest=_safe_digest(request.get("nonce")),
+            expected_github_repository=expected_github_repository,
+            expected_dispatch_ref=expected_dispatch_ref,
+            expected_dispatch_ref_sha=expected_dispatch_ref_sha,
             now=now,
         )
     except UnicodeEncodeError:
@@ -3024,6 +3121,10 @@ def _classify_approval_leases(
     snapshots: list[dict[str, Any]], records: list[tuple[dict[str, Any], list[dict[str, Any]]]],
     uncertain: bool, task_id: str, request: dict[str, Any], fingerprint: str, public_key: Any,
     manifest: dict[str, Any] | None, current_time: Callable[[], datetime],
+    *,
+    expected_github_repository: str | None = None,
+    expected_dispatch_ref: str | None = None,
+    expected_dispatch_ref_sha: str | None = None,
 ) -> _LeaseReconciliation:
     """Classify the same evidence at initial, pre-sign and final admission boundaries."""
     result = _LeaseReconciliation(snapshots, public_key=public_key)
@@ -3039,6 +3140,9 @@ def _classify_approval_leases(
                 errors = _current_lease_errors(
                     record, public_key=public_key, task_id=task_id, request=request,
                     fingerprint=fingerprint, now=current_time(), manifest=manifest,
+                    expected_github_repository=expected_github_repository,
+                    expected_dispatch_ref=expected_dispatch_ref,
+                    expected_dispatch_ref_sha=expected_dispatch_ref_sha,
                 )
                 result.owned_errors.extend(errors)
                 if not errors:
@@ -3148,23 +3252,27 @@ def process_release_lease_issuance(
                 continue
 
         settings = _settings_for_environment(issuer, request.get("target_environment"))
-        if is_issuing_recovery and not _settings_match_reservation(previous, settings):
-            # Only the recorded store can hold this approval's lease, and the loaded config
-            # no longer vouches for it. The reservation is the one pointer to it, so it is
-            # kept: loading the recorded settings again resumes it under its own receipt.
-            _report_kept_evidence(config, task_id, fingerprint, dict(
-                previous, state="blocked",
-                receipt=_receipt(None, errors=[_ISSUER_SETTINGS_CHANGED], issued_at=timestamp)))
-            continue
-
         if _issuance_history(task) is None or not _receipt_is_replaceable(task, fingerprint):
             # Refuse before reserving: a new receipt would replace, or build on,
-            # evidence that is already damaged.
+            # evidence that is already damaged (including inner/outer source mismatch).
             changed = _record_blocked(
                 config, status, task, request, fingerprint, settings,
                 [_HISTORICAL_RECORD_CORRUPTED], commit_status=commit_status, current_time=current_time,
                 lease_state_uncertain=is_issuing_recovery,
             ) or changed
+            continue
+
+        if is_issuing_recovery and not _settings_match_reservation(previous, settings):
+            # Only the recorded store and source can vouch for this approval's lease.
+            # Missing repository/SHA or drifted settings keep the reservation intact.
+            _report_kept_evidence(config, task_id, fingerprint, dict(
+                previous, state="blocked",
+                receipt=_receipt(
+                    None, errors=[_ISSUER_SETTINGS_CHANGED], issued_at=timestamp,
+                    github_repository=previous.get("github_repository") if isinstance(previous.get("github_repository"), str) else None,
+                    dispatch_ref=previous.get("dispatch_ref") if isinstance(previous.get("dispatch_ref"), str) else None,
+                    dispatch_ref_sha=previous.get("dispatch_ref_sha") if isinstance(previous.get("dispatch_ref_sha"), str) else None,
+                )))
             continue
 
         if not is_issuing_recovery:
@@ -3184,15 +3292,22 @@ def process_release_lease_issuance(
 
         reserved_request = deepcopy(request)
         if not is_issuing_recovery:
-            # Reserve the exact approval before any secret or GCS access. A later
-            # CAS conflict means the request may have changed, so it cannot issue.
+            # Reserve the exact approval BEFORE any external I/O (git ls-remote,
+            # Secret Manager, or GCS). Once the initial admission resolves the
+            # source commit, we immediately checkpoint it onto this reservation
+            # before any key load, signing, or store write.
+            pinned_ref_sha: str | None = None
             reservation = _issuance_record(
                 state="issuing",
                 task_id=task_id,
                 request=request,
                 fingerprint=fingerprint,
                 settings=settings,
-                receipt=_receipt(None, errors=[], issued_at=timestamp),
+                receipt=_receipt(
+                    None, errors=[], issued_at=timestamp,
+                    github_repository=settings["github_repository"],
+                    dispatch_ref=settings["dispatch_ref"],
+                ),
                 updated_at=timestamp,
             )
             if not _archive_replaced_issuance(task, reservation):
@@ -3205,6 +3320,7 @@ def process_release_lease_issuance(
             _write_activity(config, "release_lease_issuance_reserved", task_id=task_id, record=reservation)
         else:
             reservation = deepcopy(previous)
+            pinned_ref_sha = reservation["dispatch_ref_sha"]
             reserved_history = deepcopy(task.get(ISSUANCE_HISTORY_FIELD, []))
         reservation_context = {
             "expected_issuance": reservation,
@@ -3246,7 +3362,8 @@ def process_release_lease_issuance(
             current_time=current_time, commit_status=commit_status,
             state_store=state_store, public_key_loader=public_key_loader,
             initial_admission=True, is_issuing_recovery=is_issuing_recovery,
-            seen_originals=known_owned_records, **reservation_context,
+            seen_originals=known_owned_records, receipt_ref_sha=pinned_ref_sha,
+            **reservation_context,
         )
         if admission is None:
             changed = (not is_issuing_recovery and retire_replaced(status)) or changed
@@ -3305,12 +3422,61 @@ def process_release_lease_issuance(
                 lease_state_uncertain=recovery_uncertain,
                 lease_ids=known_lease_ids,
                 commit_status=commit_status, current_time=current_time,
-                dispatch_ref_sha=ref_sha,
+                dispatch_ref_sha=pinned_ref_sha,
             ) or changed
             continue
 
         # Only a fresh issuance may go on without a verified original, and sign one.
         durable_record: dict[str, Any] | None = verified_owned[0] if verified_owned or is_issuing_recovery else None
+        if is_issuing_recovery and pinned_ref_sha is None:
+            # Never adopt a newly observed SHA or dispatch from an unpinned reservation.
+            _report_kept_evidence(config, task_id, fingerprint, dict(
+                previous, state="blocked",
+                receipt=_receipt(
+                    None, errors=[_ISSUER_SETTINGS_CHANGED], issued_at=timestamp,
+                    github_repository=previous.get("github_repository") if isinstance(previous.get("github_repository"), str) else None,
+                    dispatch_ref=previous.get("dispatch_ref") if isinstance(previous.get("dispatch_ref"), str) else None,
+                )))
+            continue
+        if pinned_ref_sha is None:
+            if not isinstance(ref_sha, str) or not SHA_PATTERN.fullmatch(ref_sha):
+                changed = _record_blocked(
+                    config, status, task, request, fingerprint, settings,
+                    [
+                        f"dispatch_ref {settings['dispatch_ref']!r} does not resolve to exactly one commit in "
+                        f"{settings['github_repository']}; a lease is never signed against "
+                        "a local ref or an unreadable remote"
+                    ],
+                    **refusal_context,
+                    lease_ids=known_lease_ids,
+                    commit_status=commit_status, current_time=current_time,
+                    dispatch_ref_sha=None,
+                ) or changed
+                continue
+            pinned_ref_sha = ref_sha
+            pinned_reservation = deepcopy(reservation)
+            pinned_reservation["dispatch_ref_sha"] = pinned_ref_sha
+            pinned_reservation["receipt"] = dict(
+                pinned_reservation["receipt"],
+                github_repository=settings["github_repository"],
+                dispatch_ref=settings["dispatch_ref"],
+                dispatch_ref_sha=pinned_ref_sha,
+            )
+            if not _commit_result(
+                config, status, task, deepcopy(pinned_reservation),
+                commit_status=commit_status, **reservation_context,
+            ):
+                changed = retire_replaced(status) or changed
+                continue
+            reservation = pinned_reservation
+            reservation_context["expected_issuance"] = reservation
+            refusal_context["expected_issuance"] = reservation
+            # Re-sync the snapshot after checkpointing pinned_ref_sha.
+            post_pin = _status_still_reserved(config, task_id=task_id, fingerprint=fingerprint, **reservation_context)
+            if post_pin is None:
+                changed = retire_replaced(status) or changed
+                continue
+            status, task, request = post_pin
         if durable_record is None:
             try:
                 private_key = private_key_loader(settings["secret_reference"])
@@ -3326,7 +3492,7 @@ def process_release_lease_issuance(
                     **refusal_context,
                     lease_ids=known_lease_ids,
                     commit_status=commit_status, current_time=current_time,
-                    dispatch_ref_sha=ref_sha,
+                    dispatch_ref_sha=pinned_ref_sha,
                 ) or changed
                 continue
 
@@ -3335,7 +3501,8 @@ def process_release_lease_issuance(
                 root=root, archive_dir=archive_dir, ref_resolver=ref_resolver,
                 current_time=current_time, commit_status=commit_status,
                 state_store=state_store, public_key=public_key,
-                seen_originals=known_owned_records, **reservation_context,
+                seen_originals=known_owned_records, receipt_ref_sha=pinned_ref_sha,
+                **reservation_context,
             )
             if admission is None:
                 del private_key
@@ -3358,7 +3525,7 @@ def process_release_lease_issuance(
                     **refusal_context,
                     lease_ids=known_lease_ids,
                     commit_status=commit_status, current_time=current_time,
-                    dispatch_ref_sha=ref_sha,
+                    dispatch_ref_sha=pinned_ref_sha,
                 ) or changed
                 continue
 
@@ -3368,7 +3535,7 @@ def process_release_lease_issuance(
             refusal_context["issuance_not_attempted"] = False
             try:
                 durable_record = issue_release_lease(
-                    before_write=lambda row, tid=task_id, fp=fingerprint, cfg_settings=settings, rr=ref_resolver, context=reservation_context, pk=public_key, store=state_store, unwritten=before_write_unwritten_ids, rerrors=before_write_refusal_errors, originals=known_owned_records, ids=known_lease_ids: _checkpoint_before_write(
+                    before_write=lambda row, tid=task_id, fp=fingerprint, cfg_settings=settings, rr=ref_resolver, context=reservation_context, pk=public_key, store=state_store, unwritten=before_write_unwritten_ids, rerrors=before_write_refusal_errors, originals=known_owned_records, ids=known_lease_ids, pinned=pinned_ref_sha: _checkpoint_before_write(
                         config, task_id=tid, fingerprint=fp, settings=cfg_settings,
                         ref_resolver=rr, row=row,
                         commit_status=commit_status, state_store=store,
@@ -3377,6 +3544,7 @@ def process_release_lease_issuance(
                         unwritten_lease_ids=unwritten,
                         refusal_errors=rerrors,
                         seen_originals=originals, seen_lease_ids=ids,
+                        receipt_ref_sha=pinned,
                         **context,
                     ),
                     task_id=task_id,
@@ -3396,6 +3564,9 @@ def process_release_lease_issuance(
                     request_fingerprint=fingerprint,
                     approval_id=str(request.get("approval_id") or ""),
                     approval_nonce_digest=_safe_digest(request.get("nonce")),
+                    github_repository=settings["github_repository"],
+                    dispatch_ref=settings["dispatch_ref"],
+                    dispatch_ref_sha=pinned_ref_sha,
                     lineage_recovery=(
                         deepcopy(request[LINEAGE_RECOVERY_FIELD])
                         if isinstance(request.get(LINEAGE_RECOVERY_FIELD), dict)
@@ -3434,7 +3605,7 @@ def process_release_lease_issuance(
                     exclude_unwritten_lease_ids=before_write_unwritten_ids if not_attempted else None,
                     retire_unwritten=not_attempted,
                     commit_status=commit_status, current_time=current_time,
-                    dispatch_ref_sha=ref_sha,
+                    dispatch_ref_sha=pinned_ref_sha,
                 ) or changed
                 continue
             del private_key
@@ -3459,6 +3630,7 @@ def process_release_lease_issuance(
             **reservation_context,
             state_store=state_store, durable_record=durable_record, public_key=public_key or lease_public_key,
             is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
+            receipt_ref_sha=pinned_ref_sha,
         )
         if admission is None:
             # A competing reservation is not ours to replace or clean up.
@@ -3479,10 +3651,9 @@ def process_release_lease_issuance(
                 **refusal_context,
                 lease_ids=known_lease_ids,
                 commit_status=commit_status, current_time=current_time,
-                dispatch_ref_sha=final_ref_sha or ref_sha,
+                dispatch_ref_sha=pinned_ref_sha,
             ) or changed
             continue
-        ref_sha = final_ref_sha
 
         issued_record = _issuance_record(
             state="issued",
@@ -3494,8 +3665,9 @@ def process_release_lease_issuance(
                 lease,
                 errors=[],
                 issued_at=parse_iso_timestamp(lease.get("issued_at") or "") or current_time(),
+                github_repository=settings["github_repository"],
                 dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
-                dispatch_ref_sha=ref_sha,
+                dispatch_ref_sha=pinned_ref_sha,
             ),
             updated_at=current_time(),
         )
@@ -3517,6 +3689,7 @@ def process_release_lease_issuance(
                 **reservation_context,
                 state_store=state_store, durable_record=durable_record, public_key=public_key or lease_public_key,
                 is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
+                receipt_ref_sha=pinned_ref_sha,
             )
             if retry_admission is None:
                 continue
@@ -3536,10 +3709,9 @@ def process_release_lease_issuance(
                     **refusal_context,
                     lease_ids=known_lease_ids,
                     commit_status=commit_status, current_time=current_time,
-                    dispatch_ref_sha=retry_ref_sha,
+                    dispatch_ref_sha=pinned_ref_sha,
                 ) or changed
                 continue
-            ref_sha = retry_ref_sha
             issued_record = _issuance_record(
                 state="issued",
                 task_id=task_id,
@@ -3550,8 +3722,9 @@ def process_release_lease_issuance(
                     lease,
                     errors=[],
                     issued_at=parse_iso_timestamp(lease.get("issued_at") or "") or current_time(),
+                    github_repository=settings["github_repository"],
                     dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
-                    dispatch_ref_sha=ref_sha,
+                    dispatch_ref_sha=pinned_ref_sha,
                 ),
                 updated_at=current_time(),
             )
@@ -3589,7 +3762,7 @@ def process_release_lease_issuance(
             durable_record=durable_record,
             public_key=public_key or lease_public_key,
             is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
-            reserved_history=reserved_history, receipt_ref_sha=ref_sha,
+            reserved_history=reserved_history, receipt_ref_sha=pinned_ref_sha,
         )
         if post_admission is None:
             # A competing canonical writer is not a completed admission check.
@@ -3615,8 +3788,9 @@ def process_release_lease_issuance(
                 lease,
                 errors=post_errors,
                 issued_at=parse_iso_timestamp(lease.get("issued_at") or "") or current_time(),
+                github_repository=settings["github_repository"],
                 dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
-                dispatch_ref_sha=post_ref_sha,
+                dispatch_ref_sha=pinned_ref_sha,
             )
             related_ids = sorted({value for value in known_lease_ids
                                   if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value)} - {lease["lease_id"]})

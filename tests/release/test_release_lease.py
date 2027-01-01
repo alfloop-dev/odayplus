@@ -1054,3 +1054,188 @@ def test_a_direct_read_failure_is_not_a_missing_record(tmp_path, damage) -> None
         (tmp_path / "state").write_text("not a directory")
     with pytest.raises(LeaseStateError, match="unreadable"):
         store.get(lease_id)
+
+
+@pytest.mark.parametrize(
+    ("uri", "require_prefix", "expected"),
+    [
+        ("gs://bucket/leases", True, ("bucket", "leases")),
+        ("gs://bucket/leases/", True, ("bucket", "leases")),
+        ("gs://bucket//leases///", True, ("bucket", "leases")),
+        ("gs://bucket/leases?env=staging", True, ("bucket", "leases")),
+        ("gs://bucket/leases#staging", True, ("bucket", "leases")),
+        ("gs://bucket/leases?env=staging#frag", True, ("bucket", "leases")),
+        ("gs://bucket", False, ("bucket", "")),
+        ("gs://bucket/", False, ("bucket", "")),
+        ("gs://bucket/?env=staging", False, ("bucket", "")),
+        ("gs://bucket/#staging", False, ("bucket", "")),
+    ],
+)
+def test_parse_gcs_state_uri_matches_backend_semantics(uri, require_prefix, expected) -> None:
+    from delivery_toolchain.release.release_lease import parse_gcs_state_uri
+
+    assert parse_gcs_state_uri(uri, require_prefix=require_prefix) == expected
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "gs://bucket",
+        "gs://bucket/",
+        "gs://bucket///",
+        "gs://bucket?env=staging",
+        "gs://bucket/#staging",
+        "gs:///leases",
+        "https://bucket/leases",
+        "/tmp/local/leases",
+        "",
+    ],
+)
+def test_parse_gcs_state_uri_rejects_invalid_or_prefixless_uri(uri) -> None:
+    from delivery_toolchain.release.release_lease import parse_gcs_state_uri
+
+    with pytest.raises(LeaseStateError):
+        parse_gcs_state_uri(uri, require_prefix=True)
+
+
+def test_gcs_store_directory_uses_canonical_parsed_uri(monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from google.cloud import storage
+
+    client = Mock()
+    monkeypatch.setattr(storage, "Client", Mock(return_value=client))
+    store = LeaseStateStore("gs://unit-test//leases///?env=staging#frag")
+    assert store.directory == "gs://unit-test/leases"
+    assert store._remote._bucket_name == "unit-test"
+    assert store._remote._prefix == "leases"
+
+
+def test_signed_dispatch_binding_fields_verify_and_resist_tampering(keys, store) -> None:
+    private_key, public_key = keys
+    dispatch_sha = "d" * 40
+    lease = issued(
+        private_key,
+        store,
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=dispatch_sha,
+    )
+    for field in ("github_repository", "dispatch_ref", "dispatch_ref_sha"):
+        assert field in canonical_payload(lease)
+
+    # Exact match verifies and consumes once; replay fails.
+    admitted, errors, receipt = admit_and_consume(
+        lease,
+        public_key=public_key,
+        state_store=store,
+        consumed_by="run-1",
+        expected_github_repository="example/odayplus",
+        expected_dispatch_ref="release/staging",
+        expected_dispatch_ref_sha=dispatch_sha,
+        **expectations(),
+    )
+    assert admitted and errors == []
+    assert receipt["github_repository"] == "example/odayplus"
+    assert receipt["dispatch_ref"] == "release/staging"
+    assert receipt["dispatch_ref_sha"] == dispatch_sha
+    replayed, _, _ = admit_and_consume(
+        lease,
+        public_key=public_key,
+        state_store=store,
+        consumed_by="run-2",
+        expected_github_repository="example/odayplus",
+        expected_dispatch_ref="release/staging",
+        expected_dispatch_ref_sha=dispatch_sha,
+        **expectations(),
+    )
+    assert not replayed
+
+
+@pytest.mark.parametrize(
+    ("override", "fragment"),
+    [
+        ({"expected_github_repository": "other/repo"}, "lease.github_repository"),
+        ({"expected_dispatch_ref": "release/production"}, "lease.dispatch_ref"),
+        ({"expected_dispatch_ref_sha": "f" * 40}, "lease.dispatch_ref_sha"),
+    ],
+)
+def test_dispatch_binding_mismatch_fails_closed_without_consumption(
+    keys, store, override, fragment
+) -> None:
+    private_key, public_key = keys
+    dispatch_sha = "d" * 40
+    lease = issued(
+        private_key,
+        store,
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=dispatch_sha,
+    )
+    base = {
+        "expected_github_repository": "example/odayplus",
+        "expected_dispatch_ref": "release/staging",
+        "expected_dispatch_ref_sha": dispatch_sha,
+        **override,
+    }
+    admitted, errors, _ = admit_and_consume(
+        lease,
+        public_key=public_key,
+        state_store=store,
+        consumed_by="run-1",
+        **base,
+        **expectations(),
+    )
+    assert not admitted
+    assert any(fragment in error for error in errors), errors
+    assert store.get(lease["lease_id"])["state"] == STATE_ISSUED
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("github_repository", "other/repo"),
+        ("dispatch_ref", "release/other"),
+        ("dispatch_ref_sha", "f" * 40),
+    ],
+)
+def test_tampering_with_dispatch_binding_fails_signature(keys, store, field, value) -> None:
+    private_key, public_key = keys
+    lease = issued(
+        private_key,
+        store,
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha="d" * 40,
+    )
+    tampered = dict(lease, **{field: value})
+    errors = verify_lease(tampered, public_key=public_key, state_store=store, **expectations())
+    assert any("signature does not verify" in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "fragment"),
+    [
+        ({"github_repository": "invalid-repo"}, "github_repository"),
+        ({"dispatch_ref": "a" * 40}, "dispatch_ref"),
+        ({"dispatch_ref": "bad ref"}, "dispatch_ref"),
+        ({"dispatch_ref_sha": "not-a-sha"}, "dispatch_ref_sha"),
+    ],
+)
+def test_malformed_dispatch_binding_refused_at_issuance(keys, kwargs, fragment) -> None:
+    private_key, _ = keys
+    with pytest.raises(LeaseIssuanceError) as excinfo:
+        make_lease(private_key, **kwargs)
+    assert any(fragment in error for error in excinfo.value.errors), excinfo.value.errors
+
+
+def test_build_receipt_omits_dispatch_binding_keys_for_legacy_leases() -> None:
+    receipt = build_receipt(
+        {},
+        errors=[],
+        admitted=False,
+        verified_at=NOW,
+        verifier="test",
+    )
+    for field in ("github_repository", "dispatch_ref", "dispatch_ref_sha"):
+        assert field not in receipt

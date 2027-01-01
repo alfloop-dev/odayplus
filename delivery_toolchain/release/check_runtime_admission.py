@@ -97,7 +97,9 @@ from delivery_toolchain.e2e.check_release_gate_registry import (  # noqa: E402
 )
 from delivery_toolchain.release.release_lease import (  # noqa: E402
     DEFAULT_ACTION,
+    DISPATCH_REF_PATTERN,
     LINEAGE_RECOVERY_FIELD,
+    REPOSITORY_PATTERN,
     SHA256_DIGEST_PATTERN,
     SHA_PATTERN,
     LeaseKeyError,
@@ -481,6 +483,9 @@ def admit_release(
     target_registry: str | None = None,
     allowed_action: str = DEFAULT_ACTION,
     consumed_by: str,
+    dispatch_repository: str | None = None,
+    dispatch_ref: str | None = None,
+    require_dispatch_binding: bool = False,
     initial_release_receipt: Any = None,
     lineage_state_store: LeaseStateStore | None = None,
     lineage_store_errors: list[str] | None = None,
@@ -548,6 +553,33 @@ def admit_release(
         if isinstance(candidate, str) and SHA_PATTERN.fullmatch(candidate):
             expected_candidate_sha = candidate
 
+    lease_dict = lease if isinstance(lease, dict) else {}
+    expected_dispatch_ref_sha: str | None = None
+    expected_github_repository: str | None = None
+    expected_dispatch_ref: str | None = None
+    if require_dispatch_binding or "dispatch_ref_sha" in lease_dict:
+        expected_dispatch_ref_sha = release_sha
+    if require_dispatch_binding or dispatch_repository is not None or "github_repository" in lease_dict:
+        repo = (dispatch_repository or "").strip()
+        if not repo or not REPOSITORY_PATTERN.fullmatch(repo):
+            extra.append(
+                "--dispatch-repository is required and must be an owner/repository identifier"
+            )
+            if repo:
+                expected_github_repository = repo
+        else:
+            expected_github_repository = repo
+    if require_dispatch_binding or dispatch_ref is not None or "dispatch_ref" in lease_dict:
+        ref = (dispatch_ref or "").strip()
+        if not ref or SHA_PATTERN.fullmatch(ref) or not DISPATCH_REF_PATTERN.fullmatch(ref):
+            extra.append(
+                "--dispatch-ref is required and must be a git branch or tag reference"
+            )
+            if ref:
+                expected_dispatch_ref = ref
+        else:
+            expected_dispatch_ref = ref
+
     staging_manifest = manifest if environment == "staging" and isinstance(manifest, dict) else None
     if not extra and staging_manifest and staging_manifest.get("data_snapshot") is not None and (
         not manifest_digest or manifest_digest != compute_manifest_digest(staging_manifest)
@@ -565,6 +597,9 @@ def admit_release(
         expected_manifest_digest=manifest_digest,
         expected_environment=environment,
         expected_action=allowed_action,
+        expected_github_repository=expected_github_repository,
+        expected_dispatch_ref=expected_dispatch_ref,
+        expected_dispatch_ref_sha=expected_dispatch_ref_sha,
         now=now,
         before_consumption=partial(_staging_snapshot_source_errors, staging_manifest) if staging_manifest else None,
     )
@@ -675,6 +710,30 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--dispatch-repository",
+        default="",
+        help=(
+            "Trusted owner/repository that emitted this workflow event (from github.repository). "
+            "Bound against the signed lease when supplied or when --require-dispatch-binding is set."
+        ),
+    )
+    parser.add_argument(
+        "--dispatch-ref",
+        default="",
+        help=(
+            "Trusted git branch or tag ref name that emitted this workflow event (from github.ref_name). "
+            "Bound against the signed lease when supplied or when --require-dispatch-binding is set."
+        ),
+    )
+    parser.add_argument(
+        "--require-dispatch-binding",
+        action="store_true",
+        help=(
+            "Refuse to admit unless the signed lease binds exact github_repository, dispatch_ref, "
+            "and dispatch_ref_sha matching the trusted workflow event."
+        ),
+    )
+    parser.add_argument(
         "--initial-release-receipt",
         type=Path,
         default=None,
@@ -700,6 +759,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     expected_manifest_digest = str(args.manifest_digest or "").strip()
+    dispatch_repository = str(args.dispatch_repository or "").strip()
+    dispatch_ref = str(args.dispatch_ref or "").strip()
 
     now = datetime.now(UTC)
     lease, lease_load_errors = load_lease(args.lease_file)
@@ -715,6 +776,14 @@ def main(argv: list[str] | None = None) -> int:
             "digest_binding_required": bool(args.require_manifest_digest),
         }
 
+    def dispatch_binding() -> dict[str, Any]:
+        return {
+            "event_sha": args.release_sha,
+            "dispatch_repository": dispatch_repository or None,
+            "dispatch_ref": dispatch_ref or None,
+            "dispatch_binding_required": bool(args.require_dispatch_binding),
+        }
+
     def fail(errors: list[str]) -> int:
         receipt = build_receipt(
             lease,
@@ -724,6 +793,7 @@ def main(argv: list[str] | None = None) -> int:
             verifier=VERIFIER_NAME,
         )
         receipt["manifest_transport"] = manifest_transport()
+        receipt["dispatch_binding"] = dispatch_binding()
         return _blocked(errors, receipt, args.receipt)
 
     if lease_load_errors:
@@ -747,6 +817,30 @@ def main(argv: list[str] | None = None) -> int:
                 "manifest the checkout happens to carry"
             ]
         )
+    if dispatch_repository and not REPOSITORY_PATTERN.fullmatch(dispatch_repository):
+        return fail(
+            [
+                "--dispatch-repository must be an owner/repository identifier, got: "
+                f"{dispatch_repository!r}"
+            ]
+        )
+    if dispatch_ref and (
+        SHA_PATTERN.fullmatch(dispatch_ref) or not DISPATCH_REF_PATTERN.fullmatch(dispatch_ref)
+    ):
+        return fail(
+            [
+                "--dispatch-ref must be a git branch or tag reference, got: "
+                f"{dispatch_ref!r}"
+            ]
+        )
+    if args.require_dispatch_binding:
+        missing_dispatch = []
+        if not dispatch_repository:
+            missing_dispatch.append("--dispatch-repository is required when --require-dispatch-binding is set")
+        if not dispatch_ref:
+            missing_dispatch.append("--dispatch-ref is required when --require-dispatch-binding is set")
+        if missing_dispatch:
+            return fail(missing_dispatch)
 
     try:
         public_key = load_public_key(key_path=args.public_key_file)
@@ -835,6 +929,9 @@ def main(argv: list[str] | None = None) -> int:
         target_registry=args.target_registry,
         allowed_action=args.action,
         consumed_by=_consumer_label(args.environment, args.release_sha),
+        dispatch_repository=dispatch_repository or None,
+        dispatch_ref=dispatch_ref or None,
+        require_dispatch_binding=bool(args.require_dispatch_binding),
         initial_release_receipt=initial_release_receipt,
         lineage_state_store=lineage_state_store,
         lineage_store_errors=lineage_store_errors,
@@ -845,6 +942,7 @@ def main(argv: list[str] | None = None) -> int:
     receipt["component_images"] = dict(sorted(component_images.items()))
     receipt["target_registry"] = args.target_registry
     receipt["manifest_transport"] = manifest_transport()
+    receipt["dispatch_binding"] = dispatch_binding()
     # The deploy phase reads the acceptance scope from here and nowhere else, so
     # it is only recorded for a manifest that verified against its digest.
     receipt["release_profile"] = (
