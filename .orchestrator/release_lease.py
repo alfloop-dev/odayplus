@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -39,7 +40,15 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from task_archive import archive_task_path, normalize_task_id, task_status  # noqa: E402
+from task_archive import (  # noqa: E402
+    TERMINAL_OUTCOME_SUPERSEDED,
+    archive_correction_path,
+    archive_task_path,
+    normalize_task_id,
+    task_satisfies_dependency,
+    terminal_outcome_for,
+    validate_archive_correction_record,
+)
 
 from delivery_toolchain.release.check_runtime_admission import (  # noqa: E402
     registry_admission_errors,
@@ -67,6 +76,9 @@ DEFAULT_ARCHIVE_DIR = ROOT / "ai-task-archive/tasks"
 
 DONE_STATUS = "done"
 ISSUER_NAME = ".orchestrator/release_lease.py"
+# The one public class, and dependency state, for archive evidence that exists but
+# cannot be read or contradicts itself.
+ARCHIVE_UNREADABLE = "release archive evidence cannot be read"
 
 
 def dependency_errors(
@@ -74,6 +86,7 @@ def dependency_errors(
     task_id: str,
     *,
     archive_dir: Path | None = None,
+    archived_states: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return why *task_id*'s dependency graph does not authorise a release yet.
 
@@ -110,56 +123,188 @@ def dependency_errors(
 
     errors: list[str] = []
     for raw in depends_on:
-        dependency_id = str(raw).strip()
+        if not isinstance(raw, str):
+            errors.append(f"task {task_id} declares a non-string dependency id")
+            continue
+        dependency_id = raw.strip()
         if not dependency_id:
             errors.append(f"task {task_id} declares an empty dependency id")
             continue
-        state = _dependency_state(index, dependency_id, archive_dir)
+        state = _dependency_state(index, dependency_id, archive_dir, archived_states=archived_states)
         if state is None:
             errors.append(
                 f"dependency {dependency_id} of {task_id} cannot be resolved in the status "
                 "document or the task archive; refusing to assume it is complete"
             )
-        elif state != DONE_STATUS:
+        elif state == DONE_STATUS:
+            continue
+        elif state == ARCHIVE_UNREADABLE:
+            errors.append(f"dependency {dependency_id} of {task_id}: {ARCHIVE_UNREADABLE}")
+        else:
             errors.append(
                 f"dependency {dependency_id} of {task_id} is {state!r}, expected {DONE_STATUS!r}"
             )
     return errors
 
 
+def _canonical_dependency_state(task: dict[str, Any]) -> str | None:
+    """Apply task_archive's canonical dependency rule without coercing bad types."""
+    raw_status = task.get("status")
+    if not isinstance(raw_status, str) or not raw_status.strip():
+        return None
+    if "terminal_outcome" in task:
+        raw_outcome = task.get("terminal_outcome")
+        if raw_outcome is not None and not isinstance(raw_outcome, str):
+            return None
+    if task_satisfies_dependency(task):
+        return DONE_STATUS
+    normalized = raw_status.strip().lower()
+    if normalized == DONE_STATUS and terminal_outcome_for(task) == TERMINAL_OUTCOME_SUPERSEDED:
+        return TERMINAL_OUTCOME_SUPERSEDED
+    return normalized
+
+
 def _dependency_state(
-    index: dict[str, Any], dependency_id: str, archive_dir: Path | None
+    index: dict[str, Any],
+    dependency_id: str,
+    archive_dir: Path | None,
+    *,
+    archived_states: dict[str, Any] | None = None,
 ) -> str | None:
-    task = index.get(normalize_task_id(dependency_id))
+    normalized = normalize_task_id(dependency_id)
+    task = index.get(normalized)
     if isinstance(task, dict):
-        return str(task.get("status"))
-    if archive_dir is None:
-        return None
-    # Name the snapshot with the archiver's own rule instead of a second
-    # guess at it. `archive_task_path` keeps the task id verbatim, so the
-    # files on disk are upper-case; lower-casing the name here missed every
-    # one of them on a case-sensitive filesystem, and a miss is reported as
-    # "cannot be resolved" -- a finished prerequisite blocked its own release
-    # while `scripts/orchestrator/check_task_dependency_resolvability.py`
-    # called the very same graph fully resolvable.
+        return _canonical_dependency_state(task)
+    if archive_dir is not None:
+        state = _archived_dependency_state(archive_dir, dependency_id)
+        if archived_states is not None:
+            archived_states[normalized] = state
+        return state
+    if archived_states is not None:
+        cached = archived_states.get(normalized)
+        return cached.strip().lower() if isinstance(cached, str) and cached.strip() else None
+    return None
+
+
+def archive_contradicts_itself(archived: dict[str, Any], task_id: str | None = None) -> bool:
+    """Return True when an archive names another task, or two terminal states.
+
+    Older writers left some fields out, so only a field that is present counts.
+    """
+    snapshot = archived.get("task")
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    ids = {normalize_task_id(doc[key]) for doc, key in ((archived, "task_id"), (snapshot, "id")) if key in doc}
+    states = {
+        str(doc[key]).strip().lower()
+        for doc, key in ((archived, "terminal_status"), (snapshot, "status")) if key in doc
+    }
+    return len(ids | ({task_id} if task_id is not None else set())) > 1 or len(states) > 1
+
+
+def _is_typed_correction(record: Any) -> bool:
+    """Return True for the field types the canonical correction writer uses.
+
+    The shared validator compares and converts loosely, so it would take True for
+    version 1 and an object for a timestamp.
+    """
+    return isinstance(record, dict) and type(record.get("schema_version")) is int and all(
+        isinstance(record.get(field), str)
+        for field in (
+            "type", "task_id", "actor", "coordination_task_id", "reason",
+            "evidence_ref", "invalidated_at", "snapshot_sha256",
+        )
+    )
+
+
+def _archived_dependency_state(archive_dir: Path, dependency_id: str) -> str | None:
+    """Read an archived snapshot and its canonical correction without coercing types."""
+    normalized = normalize_task_id(dependency_id)
     path = archive_dir / archive_task_path(dependency_id).name
+    corr_path = archive_dir.parent / "corrections" / archive_correction_path(dependency_id).name
     try:
-        archived = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        # A missing or malformed snapshot must not satisfy a dependency.
-        return None
+        # Only a missing file means "not archived" or "no correction". Any other
+        # failure leaves the outcome unknown, and exists() would hide some of them.
+        try:
+            snap_bytes = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        archived = json.loads(snap_bytes.decode("utf-8"))
+        try:
+            correction = corr_path.read_bytes()
+        except FileNotFoundError:
+            correction = None
+        corr_payload = json.loads(correction.decode("utf-8")) if correction is not None else None
+    except (OSError, ValueError):
+        return ARCHIVE_UNREADABLE
     if not isinstance(archived, dict):
         return None
-    # The archive envelope carries the terminal state in `terminal_status`
-    # and preserves the task under `task`. It has no top-level `status`, so
-    # reading one resolved every archived dependency to the string "None".
+    if archive_contradicts_itself(archived, normalized):
+        return ARCHIVE_UNREADABLE
+    if correction is not None:
+        if not _is_typed_correction(corr_payload) or validate_archive_correction_record(
+            corr_payload, normalized, snap_bytes
+        ):
+            return ARCHIVE_UNREADABLE
+        return "blocked"
+    env_outcome = archived.get("terminal_outcome")
+    if env_outcome is not None and not isinstance(env_outcome, str):
+        return None
+    env_norm = env_outcome.strip().lower() if isinstance(env_outcome, str) else ""
     snapshot = archived.get("task")
     if isinstance(snapshot, dict):
-        status = task_status(snapshot)
-        if status:
-            return status
-    terminal_status = str(archived.get("terminal_status") or "").strip().lower()
-    return terminal_status or None
+        projected = dict(snapshot)
+        if "status" not in projected and "terminal_status" in archived:
+            projected["status"] = archived["terminal_status"]
+        task_outcome = projected.get("terminal_outcome")
+        if "terminal_outcome" in projected and task_outcome is not None and not isinstance(task_outcome, str):
+            return None
+        task_norm = task_outcome.strip().lower() if isinstance(task_outcome, str) else ""
+        if env_norm and task_norm and env_norm != task_norm:
+            return None
+        if env_norm and not task_norm:
+            projected["terminal_outcome"] = env_norm
+        return _canonical_dependency_state(projected)
+    if "terminal_status" in archived:
+        projected = {"status": archived["terminal_status"]}
+        if env_outcome is not None:
+            projected["terminal_outcome"] = env_outcome
+        return _canonical_dependency_state(projected)
+    return None
+
+
+def resolve_archived_dependency_states(
+    status: Any,
+    task_id: str,
+    archive_dir: Path | None,
+) -> dict[str, str | None]:
+    """Pre-read every archived dependency state once for a fixed-order pass."""
+    states: dict[str, str | None] = {}
+    if archive_dir is None or not isinstance(status, dict):
+        return states
+    tasks = status.get("tasks")
+    if not isinstance(tasks, list):
+        return states
+    index = {
+        normalize_task_id(task.get("id")): task
+        for task in tasks
+        if isinstance(task, dict) and task.get("id")
+    }
+    task = index.get(normalize_task_id(task_id))
+    if not isinstance(task, dict):
+        return states
+    depends_on = task.get("depends_on")
+    if not isinstance(depends_on, list):
+        return states
+    for raw in depends_on:
+        if not isinstance(raw, str):
+            continue
+        dep_id = raw.strip()
+        if not dep_id:
+            continue
+        normalized = normalize_task_id(dep_id)
+        if normalized not in index and normalized not in states:
+            states[normalized] = _archived_dependency_state(archive_dir, dep_id)
+    return states
 
 
 def issuance_errors(
@@ -173,20 +318,27 @@ def issuance_errors(
     release_sha: str | None = None,
     archive_dir: Path | None = None,
     root: Path = ROOT,
+    archived_states: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return every precondition that blocks issuing a lease for this request."""
 
     errors: list[str] = []
-    if target_environment not in TARGET_ENVIRONMENTS:
+    if not isinstance(target_environment, str) or target_environment not in TARGET_ENVIRONMENTS:
         errors.append(
             f"target_environment {target_environment!r} must be one of {list(TARGET_ENVIRONMENTS)}"
         )
-    errors.extend(dependency_errors(status, task_id, archive_dir=archive_dir))
+    errors.extend(dependency_errors(
+        status,
+        task_id,
+        archive_dir=archive_dir,
+        archived_states=archived_states,
+    ))
     errors.extend(manifest_errors)
 
     candidate_sha = None
-    if isinstance(registry, dict):
-        candidate = (registry.get("release") or {}).get("candidate_sha")
+    release = registry.get("release") if isinstance(registry, dict) else None
+    if isinstance(release, dict):
+        candidate = release.get("candidate_sha")
         if isinstance(candidate, str) and SHA_PATTERN.fullmatch(candidate):
             candidate_sha = candidate
 
@@ -224,12 +376,13 @@ def issue_release_lease(
     approval_id: str | None = None,
     approval_nonce_digest: str | None = None,
     lineage_recovery: dict[str, Any] | None = None,
+    before_write: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
-    """Mint and durably record one lease, or raise `LeaseIssuanceError`.
+    """Mint a lease and return its complete first durable issuance snapshot.
 
-    The lease is recorded `issued` before it is returned. If recording fails the
-    lease is never handed out, so a lease can only exist in a caller's hands
-    after the Supervisor has committed to being able to see it consumed.
+    The caller must preserve this exact record through readback and cleanup CAS;
+    a later read cannot redefine which record this signing operation wrote.
+    The CLI exposes only its nested lease, never the state-store envelope.
     """
 
     errors = issuance_errors(
@@ -266,8 +419,7 @@ def issue_release_lease(
         approval_nonce_digest=approval_nonce_digest,
         lineage_recovery=lineage_recovery,
     )
-    state_store.record_issued(lease, issued_by=ISSUER_NAME)
-    return lease
+    return state_store.record_issued(lease, issued_by=ISSUER_NAME, before_write=before_write)
 
 
 def _load_json(path: Path, label: str) -> tuple[Any, list[str]]:
@@ -300,8 +452,9 @@ def _cmd_issue(args: argparse.Namespace) -> int:
         return _print_blocked(blockers)
 
     candidate_sha = None
-    if isinstance(registry, dict):
-        candidate = (registry.get("release") or {}).get("candidate_sha")
+    release = registry.get("release") if isinstance(registry, dict) else None
+    if isinstance(release, dict):
+        candidate = release.get("candidate_sha")
         if isinstance(candidate, str) and SHA_PATTERN.fullmatch(candidate):
             candidate_sha = candidate
     manifest, manifest_errors = load_manifest(
@@ -311,7 +464,7 @@ def _cmd_issue(args: argparse.Namespace) -> int:
     try:
         private_key = load_private_key(key_path=args.private_key_file)
         state_store = LeaseStateStore(args.state_dir)
-        lease = issue_release_lease(
+        record = issue_release_lease(
             task_id=args.task_id,
             target_environment=args.environment,
             status=status,
@@ -330,6 +483,7 @@ def _cmd_issue(args: argparse.Namespace) -> int:
     except LeaseError as exc:
         return _print_blocked([str(exc)])
 
+    lease = record["lease"]
     document = json.dumps(lease, indent=2, ensure_ascii=False) + "\n"
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
