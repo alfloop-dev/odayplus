@@ -1923,6 +1923,25 @@ def _file_generation(path: Path) -> tuple[int, int] | None:
     return found.st_dev, found.st_ino
 
 
+def event_queue_file_state(config: dict[str, Any], *, deadline: float) -> tuple[int, ...] | None:
+    """What tells the queue file that is under its path now from any other state of it; None when there is none.
+
+    Read before the rows and equal when they are used, it says that they still are
+    the queue. The number of a file that was put away may be given to a later one,
+    so its size and its last change count too. TimeoutError once ``deadline`` is reached.
+    """
+    path = config_path(config, "event_queue")
+
+    def look() -> tuple[int, ...] | None:
+        try:
+            found = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return found.st_dev, found.st_ino, found.st_size, found.st_ctime_ns
+
+    return call_before(deadline, look, name=("event queue file", str(path)))
+
+
 def _read_event_queue(
     path: Path, deadline: float | None, generation: tuple[int, int] | None = None
 ) -> list[dict[str, Any]] | None:

@@ -1566,7 +1566,8 @@ class GitHubBusProcessTests(unittest.TestCase):
 
         def git_call(budget):
             # There is no repository here, so an answer in time is None as well.
-            return dispatch_engine._remote_branch_names(budget)
+            with mock.patch.object(dispatch_engine, "_origin_url", return_value="https://github.com/o/r"):
+                return dispatch_engine._remote_branch_names(budget, ("github.com", "o/r"))
 
         for stage in ("file", "start", "output"):
             for ask, late in ((gh_call, "late"), (git_call, None)):

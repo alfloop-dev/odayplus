@@ -3603,6 +3603,33 @@ def test_queue_that_is_replaced_while_it_is_read_is_read_anew(tmp_path, replaced
     assert done == [replaced]
 
 
+def test_the_state_of_the_queue_file_tells_whether_rows_read_before_are_still_the_queue(tmp_path):
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    removed, kept = _rows("one", "two")
+
+    def state():
+        return runtime_state.event_queue_file_state(config, deadline=time.monotonic() + 60)
+
+    seen = [state()]
+    assert seen == [None]
+    path.write_text(_jsonl([removed, kept]), encoding="utf-8")
+    first = state()
+    runtime_state.load_event_queue(config, deadline=time.monotonic() + 60)
+    assert state() == first is not None
+    seen.append(first)
+    # Two replacements may give the new file the number of the first one.
+    for before, after in (([removed, kept], [kept]), ([kept], [])):
+        runtime_state.replace_event_queue(config, original_events=before, retained_events=after)
+        seen.append(state())
+    for text in (_jsonl([removed]), _jsonl([kept])):
+        time.sleep(0.02)
+        path.write_text(text, encoding="utf-8")
+        seen.append(state())
+    assert len(set(seen)) == len(seen)
+    with pytest.raises(TimeoutError):
+        runtime_state.event_queue_file_state(config, deadline=time.monotonic())
+
+
 @pytest.mark.parametrize("budget", [None, 60])
 def test_queue_row_still_being_written_is_read_again(tmp_path, budget):
     config, path, rows = _queue_config(tmp_path), tmp_path / "event-queue.jsonl", _rows("a", "b\u2028c")

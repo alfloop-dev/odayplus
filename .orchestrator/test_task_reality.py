@@ -1208,6 +1208,21 @@ class DriverTests(unittest.TestCase):
         self.assertTrue(slug, "local checkout origin slug must resolve")
         return {"github_bus": {"repo": slug}}, str(slug)
 
+    def _serve_as_github(self, origin: Path, slug: str) -> None:
+        """Let the bare repository ``origin`` stand for ``slug`` on GitHub: its URL names it, and it answers for that."""
+        import github_bus
+
+        url = f"https://github.com/{slug}.git"
+        real_url, real_network = self.dispatch_engine._origin_url, github_bus.run_git_network_process
+        self.enterContext(mock.patch.object(
+            self.dispatch_engine, "_origin_url",
+            side_effect=lambda: url if real_url() == str(origin) else real_url(),
+        ))
+        self.enterContext(mock.patch.object(
+            github_bus, "run_git_network_process",
+            side_effect=lambda args, **kwargs: real_network([arg.replace(url, str(origin)) for arg in args], **kwargs),
+        ))
+
     def test_reconcile_is_due_when_it_has_never_run(self) -> None:
         self.assertTrue(self.dispatch_engine.task_reality_reconcile_is_due({}))
 
@@ -1432,6 +1447,7 @@ class DriverTests(unittest.TestCase):
             git("config", "user.name", "Synthetic test")
             git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
             git("remote", "add", "origin", origin)
+            self._serve_as_github(origin, "synthetic-owner/synthetic-repo")
             config = {
                 "github_bus": {"repo": "synthetic-owner/synthetic-repo"},
                 "repositories": {"pantheon": {
@@ -1617,6 +1633,7 @@ class DriverTests(unittest.TestCase):
             git("config", "user.name", "Synthetic test")
             git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
             git("remote", "add", "origin", origin)
+            self._serve_as_github(origin, "synthetic-owner/synthetic-repo")
 
             board = tmp_path / "board"
             scripts_dir = board / "scripts"
@@ -1969,6 +1986,7 @@ class DriverTests(unittest.TestCase):
             git("config", "user.name", "Synthetic test")
             git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
             git("remote", "add", "origin", origin)
+            self._serve_as_github(origin, "synthetic-owner/synthetic-repo")
 
             board = tmp_path / "board"
             scripts_dir = board / "scripts"
@@ -2142,6 +2160,7 @@ class DriverTests(unittest.TestCase):
             git("config", "user.name", "Synthetic test")
             git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
             git("remote", "add", "origin", origin)
+            self._serve_as_github(origin, "synthetic-owner/synthetic-repo")
 
             board = tmp_path / "board"
             scripts_dir = board / "scripts"
@@ -2306,6 +2325,7 @@ class DriverTests(unittest.TestCase):
             git("config", "user.name", "Synthetic test")
             git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
             git("remote", "add", "origin", origin)
+            self._serve_as_github(origin, "synthetic-owner/synthetic-repo")
 
             board = tmp_path / "board"
             scripts_dir = board / "scripts"
@@ -2635,13 +2655,14 @@ class DriverTests(unittest.TestCase):
 
         engine = self.dispatch_engine
         self.enterContext(mock.patch.object(common, "ROOT", Path(self.enterContext(tempfile.TemporaryDirectory()))))
+        self.enterContext(mock.patch.object(engine, "_origin_url", return_value="https://github.com/alfloop-dev/oday-plus"))
         heads = f"{'a' * 40}\trefs/heads/dev\n"
         updates = [{"ref": "refs/heads/dev", "timestamp": "2026-01-01T00:00:00Z"}]
         record = {"number": 7, "state": "OPEN", "mergedAt": None, "headRefName": "dev"}
         slug = "alfloop-dev/oday-plus"
         real_loads, real_parse = json.loads, github_bus.parse_remote_head_names
         for name, ask, output, expected in (
-            ("branches", lambda: engine._remote_branch_names(10.0), heads, {"dev"}),
+            ("branches", lambda: engine._remote_branch_names(10.0, ("github.com", slug)), heads, {"dev"}),
             ("activity", lambda: engine._branch_activity({}, slug, 110.0), json.dumps(updates), updates),
             (
                 "pull request",
@@ -2681,11 +2702,13 @@ class DriverTests(unittest.TestCase):
                     self.assertEqual(ask(), None if late else expected)
 
     def test_what_was_seen_first_happened_first_and_a_second_orders_nothing(self) -> None:
-        listed_at = datetime(2027, 1, 1, 12, 0, 30, 500_000, tzinfo=UTC)
+        # Asked for in second 30 and answered in 32.
+        listed_at = datetime(2027, 1, 1, 12, 0, 30, 500_000, tzinfo=UTC), datetime(2027, 1, 1, 12, 0, 32, 1, tzinfo=UTC)
 
-        def update(second: int | None, kind: str = "push") -> dict:
+        def update(second: int | None, kind: str = "push", **fields) -> dict:
             stamp = None if second is None else f"2027-01-01T12:00:{second:02d}Z"
-            return {"activity_type": kind, "timestamp": stamp, "after": ("0" if "deletion" in kind else "a") * 40}
+            after = ("0" if "deletion" in kind else "a") * 40
+            return {"activity_type": kind, "timestamp": stamp, "after": after, **fields}
 
         def gone(second: int | None) -> dict:
             return update(second, "branch_deletion")
@@ -2707,14 +2730,37 @@ class DriverTests(unittest.TestCase):
             ("known, nothing after", False, [update(31)], [None], False),
             ("deletion known, pushed again", False, [gone(30)], [[update(30)]], None),
             # A list with the branch, and a deletion GitHub named after it.
-            ("deleted after it", True, [update(30)], [[gone(30), update(30)]], False),
-            ("deleted after it, push not known", True, [], [[gone(30)]], False),
+            ("deleted after it", True, [update(30)], [[gone(33), update(30)]], False),
+            ("deleted after it, push not known", True, [], [[gone(33)]], False),
+            # GitHub may still lack a push that came after that deletion and before the list.
+            ("deleted in the second it was asked", True, [], [[gone(30)]], None),
+            ("deleted while it was answered", True, [update(30)], [[gone(32), update(30)]], None),
             ("deleted before it, pushed again", True, None, [[gone(29)]], True),
             ("the deletion was known", True, [gone(30)], [[gone(30)]], True),
             ("older than what was known", True, [update(32)], [[gone(31)]], True),
             ("undated deletion after it", True, None, [[gone(None)]], None),
             ("pushed again after it", True, [update(30)], [[update(31), gone(30)]], True),
             ("nothing recorded", True, None, [None], True),
+            # Not described in full: no deletion and no push, whatever it may have been.
+            *(
+                row
+                for what, half in (
+                    ("no commit", {"after": None}),
+                    ("no commit's name", {"after": "A" * 40}),
+                    ("unknown kind", {"activity_type": "something_new"}),
+                    ("no kind", {"activity_type": ["push"]}),
+                    ("a deletion that names a commit", {"activity_type": "branch_deletion"}),
+                    ("a push of nothing", {"after": "0" * 40}),
+                )
+                for row in (
+                    (f"{what}, listed", True, None, [[update(33, **half)]], None),
+                    (f"{what}, listed later", True, None, [[update(29, **half)]], True),
+                    (f"{what}, before a deletion", True, None, [[gone(34), update(33, **half)]], False),
+                    (f"{what}, after a deletion", True, None, [[update(34, **half), gone(33)]], None),
+                    (f"{what}, not listed", False, None, [[update(33, **half)]], False),
+                    (f"{what}, after a push", False, None, [[update(34, **half), update(33)]], None),
+                )
+            ),
             # Two answers after the one list: the later second counts, or the answer
             # that has both. Without either, nobody can say which was last.
             ("pushed, then deleted", False, None, [[update(30)], [gone(30), update(30)]], False),

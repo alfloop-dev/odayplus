@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -403,21 +404,39 @@ def _review_pr_failed_ci_facts(
     return state, head, failed_checks
 
 
-def _remote_branch_names(timeout_seconds: float = 60.0) -> set[str] | None:
-    """Every branch that exists on `origin`, or None when it cannot be read in time."""
+class _OriginElsewhere(Exception):
+    """`origin` does not lead to the repository that is asked about, or nobody can say where it leads."""
+
+
+def _remote_branch_names(timeout_seconds: float, source: tuple[str | None, str]) -> set[str] | None:
+    """Every branch that exists on ``source`` (host, owner/name), or None when it cannot be read in time.
+
+    `origin` has to lead there (``_OriginElsewhere``). What is asked is then the
+    very URL that was looked at, whatever `origin` or a rewriting rule says by the
+    time Git connects: an answer from elsewhere could not be told from one from
+    here. Git rewrites a URL once, so the name that only this command knows leads
+    to that URL and no further.
+    """
     import subprocess
 
     from common import ROOT as _root
     from github_bus import parse_remote_head_names, run_git_network_process
 
+    deadline = time.monotonic() + timeout_seconds
+
     def listed() -> set[str] | None:
+        with worker_workspace._bounded_git_metadata(deadline=deadline, env=worker_workspace.NO_NETWORK_GIT_ENV):
+            url = _origin_url() or ""
+        if _github_origin_identity(url) != source:
+            raise _OriginElsewhere
         proc = run_git_network_process(
-            ["-C", str(_root), "ls-remote", "--heads", "origin"], timeout_seconds=timeout_seconds
+            ["-C", str(_root), "-c", f"url.{url}.insteadOf=verified-origin:", "ls-remote", "--heads", "verified-origin:"],
+            timeout_seconds=max(0.0, deadline - time.monotonic()),
         )
         return set(parse_remote_head_names(proc.stdout or "")) if proc.returncode == 0 else None
 
     try:
-        return call_before(time.monotonic() + timeout_seconds, listed, name="branch list")
+        return call_before(deadline, listed, name="branch list")
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -587,51 +606,65 @@ def _is_full_nonzero_git_oid(value: Any) -> bool:
     )
 
 
+def _activity_outcome(update: dict[str, Any]) -> bool | None:
+    """Whether the update left its branch on origin; None when GitHub did not say so in full."""
+    kind, after = str(update.get("activity_type")), update.get("after")
+    if kind in _LIVE_BRANCH_ACTIVITY_TYPES and _is_full_nonzero_git_oid(after):
+        return True
+    return False if kind == "branch_deletion" and after == _ZERO_GIT_OID else None
+
+
 def _on_origin(
     listed: bool,
-    listed_at: datetime,
+    asked: tuple[datetime, datetime],
     before: list[dict[str, Any]] | None,
     *after: list[dict[str, Any]] | None,
 ) -> bool | None:
     """Whether a branch is on origin, given one list and GitHub's updates of it; None when nobody can say.
 
-    ``listed`` is what the list said that was asked for at ``listed_at``.
-    ``before`` was answered before that, each of ``after`` later, in this order.
-    What was seen first also happened first: an update known before the list is
-    in the list already. GitHub names only the second of one, so the clock
-    decides just where it can, by an earlier second. Of two in the same second
-    that no answer has both of, one cannot say which was last.
+    ``listed`` is what the list said that was asked for and answered at the two
+    times of ``asked``. ``before`` was answered before that, ``after`` later.
+    What was known before the list is in it already, and so is what happened in an
+    earlier second. Only what happened in a later second than its answer came after
+    it. Of two updates, an answer that has both says which was last, and else an
+    earlier second does. GitHub may still lack an update that the list shows, so
+    when the order stays open and they disagree, so does the answer. An update
+    that is not described in full proves nothing: it leaves a branch that is not
+    listed missing, and one that is listed open.
     """
 
     def happened(update: dict[str, Any]) -> datetime | None:
-        return runtime_state._proven_time(update.get("timestamp"))
+        at = runtime_state._proven_time(update.get("timestamp"))
+        return at and at.replace(microsecond=0)
 
-    def is_live(update: dict[str, Any]) -> bool:
-        kind = str(update.get("activity_type") or "").strip().lower()
-        return kind in _LIVE_BRANCH_ACTIVITY_TYPES and _is_full_nonzero_git_oid(update.get("after"))
-
-    settled = max([listed_at.replace(microsecond=0), *filter(None, map(happened, before or ()))])
-    last: dict[str, Any] | None = None
+    known = [*filter(None, map(happened, before or ()))]
+    first, last = (max([at.replace(microsecond=0), *known]) for at in asked)
+    answers: list[list[dict[str, Any]]] = []
     for answer in filter(None, after):
         # GitHub lists the newest first, which decides between two in one second.
-        newest = max(
-            enumerate(answer), key=lambda place: (happened(place[1]) or datetime.max.replace(tzinfo=UTC), -place[0])
-        )[1]
-        at = happened(newest)
-        if newest in (before or ()) or (at is not None and at < settled):
-            continue
-        if last is not None and last not in answer:
-            if at is None or happened(last) is None or at == happened(last):
-                if is_live(newest) != is_live(last):
-                    return None
-            elif at < happened(last):
-                continue
-        last = newest
-    if last is None or is_live(last) == listed:
-        return listed
-    # A push after the list may have brought the branch. A deletion after it took
-    # the branch away, unless nobody knows when it was.
-    return None if is_live(last) or happened(last) is None else False
+        newest_first = sorted(answer, key=lambda update: happened(update) or datetime.max.replace(tzinfo=UTC), reverse=True)
+        answers.append(list(itertools.takewhile(
+            lambda update: update not in (before or ()) and (happened(update) or first) >= first, newest_first
+        )))
+
+    def came_later(update: dict[str, Any], other: dict[str, Any]) -> bool:
+        for answer in answers:
+            if update in answer and other in answer:
+                return answer.index(update) < answer.index(other)
+        at, other_at = happened(update), happened(other)
+        return at is not None and other_at is not None and at > other_at
+
+    updates = [
+        update for update in itertools.chain(*answers) if listed or _activity_outcome(update) is not None
+    ]
+    outcomes = {
+        _activity_outcome(update) for update in updates if not any(came_later(other, update) for other in updates)
+    }
+    if not any((happened(update) or last) > last for update in updates):
+        outcomes.add(listed)
+    outcome = outcomes.pop() if len(outcomes) == 1 else None
+    # A push after the list may have brought the branch: the next list will say.
+    return None if outcome and not listed else outcome
 
 
 def _github_api_host() -> str | None:
@@ -653,16 +686,16 @@ def _github_origin_identity(url: str) -> tuple[str, str] | None:
     if place is not None:
         return None
     if "://" in resolved:
-        parsed = urlsplit(resolved)
+        try:
+            parsed = urlsplit(resolved)
+            port = parsed.port
+        except ValueError:
+            return None
         scheme = (parsed.scheme or "").lower()
         if scheme not in _STANDARD_GIT_SCHEME_PORTS or parsed.query or parsed.fragment:
             return None
         host = (parsed.hostname or "").strip().lower()
         if not host or not _GITHUB_HOST_RE.match(host):
-            return None
-        try:
-            port = parsed.port
-        except ValueError:
             return None
         if port is not None and port != _STANDARD_GIT_SCHEME_PORTS[scheme]:
             return None
@@ -869,17 +902,23 @@ def _history_covers_since(
 
 
 def _never_published(
-    since: datetime, earlier: list[dict[str, Any]] | None, recent: list[dict[str, Any]] | None
+    branch: str, since: datetime, earlier: list[dict[str, Any]] | None, recent: list[dict[str, Any]] | None
 ) -> bool:
-    """Whether GitHub's record proves that a branch without any update was never published.
+    """Whether GitHub's record proves that ``branch`` was never published.
 
     An empty answer alone does not say the record is complete. It counts only
     when the repository's ``recent`` updates, read without a gap and last of all,
     reach back past ``since``, when the branch's first execution was queued, and
     the branch's own record, read ``earlier``, was answered too. It then holds
-    until ``recent`` was read.
+    until ``recent`` was read. Any update of the branch, also one that is not
+    described in full, leaves it without that proof.
     """
-    return earlier is not None and recent is not None and _history_covers_since(recent, since)
+    return (
+        earlier == []
+        and recent is not None
+        and all(update["ref"] != f"refs/heads/{branch}" for update in recent)
+        and _history_covers_since(recent, since)
+    )
 
 
 def _parse_event_id_timestamp(event_id: str) -> datetime | None:
@@ -1127,7 +1166,9 @@ class _InitialExecutions:
     """Proves first executions for one pass over the cards; what all its cards share is read once.
 
     Nothing is carried over to a later pass: queue, repository and origins are
-    read anew, so a second proof equal to the first says that both held.
+    read anew, so a second proof equal to the first says that both held. What
+    the records say can end while a checkout is read, so they have the last word
+    (``still_recorded``).
     """
 
     def __init__(
@@ -1143,14 +1184,40 @@ class _InitialExecutions:
     ) -> None:
         self.config, self.state, self.task_map, self.bindings = config, state, task_map, bindings
         self.root, self.repository, self.deadline = root, repository, deadline
-        # A checkout may take all of its time: the records are asked once more after it.
-        self.checkouts_end = deadline - 0.1 * (deadline - time.monotonic())
         self._repositories: dict[tuple[Any, ...], tuple[Path, list[dict[str, str]]] | None] = {}
         self._verified_places: dict[tuple[Path, tuple[str, ...]], bool] = {}
 
     @cached_property
+    def _queue(self) -> tuple[Any, list[dict[str, Any]] | None]:
+        """The queue, and the state its file was in before it was read."""
+        seen = runtime_state.event_queue_file_state(self.config, deadline=self.deadline)
+        return seen, _load_event_queue_bounded(self.config, deadline=self.deadline)
+
+    @property
     def queue_events(self) -> list[dict[str, Any]] | None:
-        return _load_event_queue_bounded(self.config, deadline=self.deadline)
+        return self._queue[1]
+
+    def still_recorded(self, runs: dict[str, _InitialRun], deadline: float) -> set[str]:
+        """Which cards' runs the records bear out at the very end, by the queue that is under its path by then.
+
+        A card whose records do not answer in time costs the others nothing. The
+        queue file is looked at last of all: when it is no longer the one that was
+        read, every card is asked again by the new one.
+        """
+        self.deadline = deadline
+        with contextlib.suppress(Exception):
+            while runs:
+                held = {}
+                for index, (task_id, run) in enumerate(runs.items()):
+                    with contextlib.suppress(TimeoutError):
+                        # One more part is for the look at the queue file.
+                        if self.recorded(self.task_map[task_id], _share_end(deadline, len(runs) - index + 1)) == run:
+                            held[task_id] = run
+                if runtime_state.event_queue_file_state(self.config, deadline=deadline) == self._queue[0]:
+                    return set(held)
+                runs = held
+                del self._queue
+        return set()
 
     def _checkouts(
         self, root: Path, protected_paths: tuple[str, ...], repository_id: str, deadline: float
@@ -1194,8 +1261,7 @@ class _InitialExecutions:
 
         It is the next of ``waiting`` cards, and what it may use of the time leaves
         the others theirs. TimeoutError when its records did not answer by then.
-        When only its checkout did not, they still have to agree once more, and
-        ``pushed`` is None.
+        When only its checkout did not, ``pushed`` is None.
         """
         task_id = str(task.get("id") or "")
         binding = self.bindings.get(task_id)
@@ -1211,14 +1277,14 @@ class _InitialExecutions:
         with contextlib.suppress(TimeoutError):
             if key not in self._repositories:
                 # Most often for all of them, so it may take more than one share.
-                until = _share_end(self.checkouts_end, min(waiting, 2))
+                until = _share_end(self.deadline, min(waiting, 2))
                 self._repositories[key] = call_before(
                     until, lambda: self._checkouts(*key, until), name=("checkouts", *key)
                 )
             known = self._repositories[key]
             if known is None:
                 return None
-            deadline = _share_end(self.checkouts_end, waiting)
+            deadline = _share_end(self.deadline, waiting)
             pushed = call_before(
                 deadline,
                 lambda: self._pushed(run, root, *known, protected_paths, deadline),
@@ -1226,8 +1292,7 @@ class _InitialExecutions:
             )
             if pushed is None:
                 return None
-        # Last of all: the run still is what it was.
-        return _InitialExecution(run, pushed) if run == self.recorded(task, _share_end(self.deadline, waiting)) else None
+        return _InitialExecution(run, pushed)
 
     def _pushed(
         self,
@@ -1350,8 +1415,8 @@ def reconcile_task_reality(
     # it, so a slow one cannot use up what the later ones are left with.
     started = time.monotonic()
     budget = TASK_REALITY_RECHECK_BUDGET_SECONDS
-    setup_end, list_end, pr_end, proof_end, earlier_end, relist_end, recent_end, last_end = (
-        started + budget * share for share in (0.14, 0.26, 0.38, 0.54, 0.64, 0.74, 0.82, 1.0)
+    setup_end, list_end, pr_end, proof_end, earlier_end, relist_end, recent_end, last_proof_end, end = (
+        started + budget * share for share in (0.14, 0.26, 0.38, 0.54, 0.64, 0.74, 0.82, 0.96, 1.0)
     )
 
     from common import ROOT as _root
@@ -1431,10 +1496,8 @@ def reconcile_task_reality(
     if not tasks:
         return False
 
-    # The cards whose branch GitHub's repository itself had, each with the allocation
-    # its lease named when that was asked. A list of a namesake elsewhere says nothing
-    # of what was published here.
-    here = (_github_api_host(), wanted)
+    # The cards whose branch was on origin, each with the allocation its lease named
+    # when that was asked.
     published: set[tuple[str, str]] = set()
     leases = ((state or {}).get("worker_worktrees") or {}).get("leases") or {}
 
@@ -1443,34 +1506,29 @@ def reconcile_task_reality(
         named = lease.get(runtime_state.LEASE_ALLOCATION_ID_FIELD) if isinstance(lease, dict) else None
         return named.strip() if isinstance(named, str) else ""
 
-    def origin_leads_here(end: float) -> bool:
-        with contextlib.suppress(TimeoutError), worker_workspace._bounded_git_metadata(
-            deadline=end, env=worker_workspace.NO_NETWORK_GIT_ENV
-        ):
-            return _github_origin_identity(call_before(end, _origin_url, name="origin") or "") == here
-        return False
-
-    def branch_list(end: float) -> tuple[set[str] | None, datetime]:
+    def branch_list(end: float) -> tuple[set[str] | None, tuple[datetime, datetime]]:
         unmarked = {
             (task_id, allocation(task_id)): str(task.get("branch") or "")
             for task in tasks
             if allocation(task_id := str(task[task_id_field]))
             and not leases[task_id].get(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD)
         }
-        led_here, asked_at = bool(unmarked) and origin_leads_here(end), datetime.now(UTC)
-        names = _remote_branch_names(end - time.monotonic())
-        listed = {held for held, branch in unmarked.items() if branch in (names or ())}
-        # An answer that came just in time is still worth one short look at its source.
-        if listed and led_here and origin_leads_here(max(end, time.monotonic() + 1.0)):
-            published.update(listed)
-        return names, asked_at
+        asked_at = datetime.now(UTC)
+        names = _remote_branch_names(end - time.monotonic(), (_github_api_host(), wanted))
+        published.update(held for held, branch in unmarked.items() if branch in (names or ()))
+        return names, (asked_at, datetime.now(UTC))
 
-    remote_branches, listed_at = branch_list(list_end)
-    if remote_branches is None:
-        # Without the branch list every task would look as though its branch had
-        # vanished. Reconciling from a failed lookup is how a repair becomes a
-        # corruption.
-        return False
+    remote_branches: set[str] | None = None
+    listed_at = (datetime.now(UTC),) * 2
+    # When origin does not verifiably lead to this repository, no list says anything
+    # of a branch here. What does not rest on one is still repaired.
+    with contextlib.suppress(_OriginElsewhere):
+        remote_branches, listed_at = branch_list(list_end)
+        if remote_branches is None:
+            # Without the branch list every task would look as though its branch had
+            # vanished. Reconciling from a failed lookup is how a repair becomes a
+            # corruption.
+            return False
 
     # The shared rules intentionally skip malformed entries. That is safe for
     # reporting obligations, but not proof that progress may be erased. Check
@@ -1530,6 +1588,7 @@ def reconcile_task_reality(
         task
         for task in tasks
         if state is not None
+        and remote_branches is not None
         and task.get("branch")
         and str(task["branch"]) not in remote_branches
         and str(task.get("status") or "").lower() in {"in_progress", "blocked"}
@@ -1562,11 +1621,15 @@ def reconcile_task_reality(
         )
         for index, (task_id, execution) in enumerate(proven.items())
     }
-    relisted = False
+    relisted, led_astray = False, set()
     if unlisted:
-        names, asked_at = branch_list(relist_end)
-        if names is not None:
-            remote_branches, listed_at, relisted = names, asked_at, True
+        try:
+            names, asked_at = branch_list(relist_end)
+            if names is not None:
+                remote_branches, listed_at, relisted = names, asked_at, True
+        except _OriginElsewhere:
+            # No first execution can be proven then either, which says nothing of them.
+            led_astray = {str(task[task_id_field]) for task in running}
     recent = _branch_activity(config, str(this_repo), recent_end) if proven else None
 
     def updates_of(branch: str) -> list[dict[str, Any]]:
@@ -1574,7 +1637,11 @@ def reconcile_task_reality(
         return [update for update in recent or () if update["ref"] == f"refs/heads/{branch}"]
 
     recorded = {
-        task_id for task_id, execution in proven.items() if earlier[task_id] or updates_of(execution.run.branch)
+        task_id for task_id, execution in proven.items()
+        if any(
+            _activity_outcome(update) is not None
+            for update in (*(earlier[task_id] or ()), *updates_of(execution.run.branch))
+        )
     }
     published |= {(task_id, proven[task_id].run.allocation_id.strip()) for task_id in recorded}
     # For later rounds, a lease remembers that its branch was on origin, before
@@ -1598,15 +1665,28 @@ def reconcile_task_reality(
         ):
             lease[runtime_state.REMOTE_BRANCH_OBSERVED_FIELD] = utc_now()
 
-    at_last = first_executions(last_end)
-    to_prove_again = {
-        task_id for task_id, execution in proven.items()
-        if execution.run.branch not in remote_branches and task_id not in recorded
-    }
+    # Reading all that took time, in which a run may have ended, lost its lease or
+    # pushed: what excuses a missing branch has to hold now, for all cards at once.
+    at_last = first_executions(last_proof_end)
+    now: dict[str, _InitialExecution] = {}
+    missing = [
+        task for task in running
+        if (execution := proven.get(str(task[task_id_field]))) is not None
+        and execution.run.branch not in remote_branches and execution.run.task_id not in recorded
+    ]
+    for index, task in enumerate(missing):
+        task_id = str(task[task_id_field])
+        with contextlib.suppress(Exception):
+            execution = at_last.prove(task, len(missing) - index)
+            if execution is not None and execution.run == proven[task_id].run:
+                now[task_id] = execution
+    still = at_last.still_recorded({task_id: execution.run for task_id, execution in now.items()}, end)
 
     def branch_state(task: dict[str, Any]) -> tuple[bool | None, bool]:
         """``(exists, unpublished)``: whether the card's branch is on origin, or why it cannot be yet."""
         task_id, branch = str(task[task_id_field]), str(task.get("branch") or "")
+        if remote_branches is None:
+            return None, False
         listed = branch in remote_branches
         if state is None:
             return listed, False
@@ -1615,21 +1695,13 @@ def reconcile_task_reality(
             own = earlier.get(task_id)
             read = (own, updates_of(branch)) if relisted else (None, own, updates_of(branch))
             return _on_origin(listed, listed_at, *read), False
-        execution = proven.get(task_id)
-        if execution is None:
-            return False, False
-        # Reading all that took time, in which the run may have ended, lost its
-        # lease or pushed: what excuses a missing branch has to hold now.
-        now = None
-        with contextlib.suppress(Exception):
-            now = at_last.prove(task, len(to_prove_again))
-        to_prove_again.discard(task_id)
-        if now is None or now.run != execution.run:
-            return False, False
-        if now.pushed and not execution.pushed:
+        if task_id not in still:
+            return (None if task_id in led_astray else False), False
+        (run, pushed), pushed_now = proven[task_id], now[task_id].pushed
+        if pushed_now and not pushed:
             return None, False
-        unpublished = not execution.pushed and _never_published(execution.run.queued_at, earlier[task_id], recent)
-        if unpublished and now.pushed is not None:
+        unpublished = not pushed and _never_published(branch, run.queued_at, earlier[task_id], recent)
+        if unpublished and pushed_now is not None:
             return False, True
         # A late checkout leaves the card open. Without GitHub's record the list
         # stands, unless it is the old one: the run may have pushed since.

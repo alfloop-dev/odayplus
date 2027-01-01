@@ -1385,6 +1385,16 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             return synthetic_github_url if url and Path(url).resolve() == expected_origin_path else url
 
         self._stack.enter_context(mock.patch.object(dispatch_engine, "_origin_url", _origin_url_stub))
+        # The same for the network: what is asked of that GitHub URL, the bare repository answers.
+        real_network = github_bus.run_git_network_process
+        self._stack.enter_context(
+            mock.patch.object(
+                github_bus, "run_git_network_process",
+                side_effect=lambda args, **kwargs: real_network(
+                    [arg.replace(synthetic_github_url, str(self.origin_path)) for arg in args], **kwargs
+                ),
+            )
+        )
         # A new process that redraws the dashboard after every warning: most of a
         # round's time, and nothing the rounds decide on.
         if self._testMethodName not in self.REDRAWS_THE_DASHBOARD:
@@ -3514,6 +3524,43 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
                 self.assertNotIn(marker, after["worker_worktrees"]["leases"]["T-A-SLOW"])
                 self.assertEqual({run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs)
+        # The queue is read before the checkouts are, and replaced while the last proof
+        # reads one of them, which then answers in time. Whichever card that is, no card
+        # is excused by an event that is gone, and one whose event is kept still is.
+        queue_text, real_checkout = self.event_queue_path.read_text(encoding="utf-8"), worker_workspace._checkout_state
+        both = (slow, healthy)
+        for read, removed in (
+            (slow, (slow,)), (slow, (healthy,)), (healthy, (slow,)), (healthy, both), (healthy, ()),
+        ):
+            with self.subTest("queue replaced", read=read["task_id"], removed=[ctx["task_id"] for ctx in removed]):
+                self.status_path.write_text(board, encoding="utf-8")
+                after, armed = copy.deepcopy(state), []
+
+                def then_replace(common_dir, checkout, *args, _armed=armed, _read=read, _removed=removed, **limits):
+                    if _armed and checkout == _read["worktree_path"].resolve():
+                        _armed.clear()
+                        events = self.read_events()
+                        gone = {ctx["event_id"] for ctx in _removed}
+                        runtime_state.replace_event_queue(
+                            self.config, original_events=events,
+                            retained_events=[event for event in events if event["event_id"] not in gone],
+                        )
+                    return real_checkout(common_dir, checkout, *args, **limits)
+
+                with mock.patch.object(worker_workspace, "_checkout_state", then_replace):
+                    _reads, judged = self._watched_round(
+                        after, after={"recent": lambda _armed=armed: _armed.append(True)}
+                    )
+                self.event_queue_path.write_text(queue_text, encoding="utf-8")
+                self.assertEqual(armed, [])
+                for ctx, note in zip(both, ("Slow disk", "Healthy"), strict=True):
+                    card = ctx["task_id"]
+                    self.assertEqual(judged[card], unproven if ctx in removed else excused)
+                    self.assertEqual(
+                        self.task_record(card)["next"],
+                        self._exact_missing_branch_warning(card) if ctx in removed else note,
+                    )
+                self.assertEqual({run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs)
         real_bytes, its_process = Path.read_bytes, Path(f"/proc/{slow['pid']}/cmdline")
         for name, published, stuck_from, of_slow in (
             ("before anything is proven", False, "list 1", (False, False)),
@@ -3701,6 +3748,16 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             push(ctx)
             delete()
 
+        def push_delete_push() -> None:
+            push_and_delete()
+            push(ctx)
+
+        def delete_later() -> None:
+            second = int(time.time())
+            while int(time.time()) == second:
+                time.sleep(0.02)
+            delete()
+
         def push_both() -> None:
             push(other, ctx)
 
@@ -3722,7 +3779,23 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("pushed after every read", {"after": {"recent": lambda: push(ctx)}}, None, note, False, note),
             ("gone before it", {"before": {"list 2": push_and_delete}}, None, warning, True, warning),
             ("gone after it", {"after": {"list 2": push_and_delete}}, None, warning, True, warning),
-            ("on it, gone after it", {"before": {"list 2": lambda: push(ctx)}, "after": {"list 2": delete}}, None, warning, True, warning),
+            ("on it, gone in a later second", {"before": {"list 2": lambda: push(ctx), "recent": delete_later}}, None, warning, True, warning),
+            # The list shows the last push; GitHub's record has come as far as the deletion.
+            ("on it, pushed again after a deletion", {"before": {"list 2": push_delete_push}}, "deletion", note, True, note),
+            # An update that is not described in full is no deletion, and no publication either.
+            *(
+                (f"{where}, {what}", hooks, {field: value}, now, where == "on it", then)
+                for where, hooks, now, then in (
+                    ("on it", {"before": {"list 2": lambda: push(ctx)}}, note, note),
+                    ("not on it", {"before": {"list 2": push_and_delete}}, warning, warning),
+                )
+                for what, field, value in (
+                    ("no commit named", "after", None),
+                    ("no commit's name", "after", "0" * 39 + "g"),
+                    ("unknown kind", "activity_type", "something_new"),
+                    ("deletion that names a commit", "activity_type", "branch_deletion"),
+                )
+            ),
             # Nothing read before says so, and the next round does.
             ("gone after every read", {"after": {"recent": push_and_delete}}, None, note, False, warning),
             # GitHub does not show the deletion yet. A push in a second before
@@ -3744,20 +3817,24 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 self.status_path.write_text(board, encoding="utf-8")
                 after = copy.deepcopy(state)
 
-                def late_deletion(*args, _shift=activity, **kwargs):
-                    updates = real_activity(*args, **kwargs)
-                    return [
-                        {**update, "timestamp": common.isoformat_utc(
-                            runtime_state._proven_time(update["timestamp"])
-                            + timedelta(seconds=_shift if update["ref"] == f"refs/heads/{branch}" else 0)
-                        )}
-                        for update in updates
-                        if update["activity_type"] != "branch_deletion"
-                    ]
+                def recorded_so_far(*args, _shown=activity, **kwargs):
+                    """GitHub's record without the newest updates, as it is a moment after them."""
+                    shown = []
+                    for update in real_activity(*args, **kwargs):
+                        if update["ref"] == f"refs/heads/{branch}":
+                            if (update["activity_type"] == "branch_deletion") != (_shown == "deletion"):
+                                continue
+                            if isinstance(_shown, int):
+                                at = runtime_state._proven_time(update["timestamp"]) + timedelta(seconds=_shown)
+                                update["timestamp"] = common.isoformat_utc(at)
+                            elif isinstance(_shown, dict):
+                                update.update(_shown)
+                        shown.append({key: value for key, value in update.items() if value is not None})
+                    return shown
 
                 with (
                     contextlib.nullcontext() if activity is None
-                    else mock.patch.object(dispatch_engine, "_branch_activity", side_effect=late_deletion)
+                    else mock.patch.object(dispatch_engine, "_branch_activity", side_effect=recorded_so_far)
                 ):
                     reads, judged = self._watched_round(after, **hooks)
                 self.assertEqual(len(reads), 5)
@@ -7608,33 +7685,96 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             self.assertEqual(self.task_record(task_id)["next"], note)
             self.assertTrue(self.activity_reads)
 
-        # A namesake elsewhere has the branch. What it lists publishes nothing here,
-        # also when origin is corrected, or led astray, during the round.
+        # A namesake elsewhere has the branch, and lacks one that is here. What it lists
+        # says nothing of either, whenever origin leads there: all along, until or from a
+        # moment of the round, or only while a list is being read. The card beside it, whose
+        # pull request needs no list, is judged all the same.
         mirror = self.tmp_path / "mirror" / f"{self.REPO_SLUG}.git"
         self._git("clone", "--bare", self.origin_path, mirror, cwd=self.tmp_path)
         self._git("push", mirror, f"HEAD:refs/heads/{ctx['branch']}", cwd=ctx["worktree_path"])
+        self._git("push", "origin", "HEAD:refs/heads/task/T-HERE-ONLY")
+        self._seed_tasks(
+            self._make_task("T-HERE-ONLY", status="in_progress", next="Published"),
+            self._make_task("T-CLOSED-PR", status="review", pr_number=77),
+        )
+        self._pr_record_stub.side_effect = lambda number, *_args, **_limits: {
+            "number": number, "state": "CLOSED", "merged": False, "headRefName": "task/T-CLOSED-PR",
+        }
+        seeded = self.read_board()
         field = runtime_state.REMOTE_BRANCH_OBSERVED_FIELD
         own_url = self._git("config", "remote.origin.url")
+        network = github_bus.run_git_network_process
+        unknown, excused = (None, False), (False, True)
 
         def lead_to(url: Any) -> None:
             self._git("config", "remote.origin.url", str(url))
 
-        for label, start, hooks in (
-            ("all along", mirror, {}),
-            ("corrected after the first list", mirror, {"after": {"list 1": lambda: lead_to(own_url)}}),
-            ("led astray before the first list", own_url, {"before": {"list 1": lambda: lead_to(mirror)}}),
-            ("led astray before the second list", own_url, {"before": {"list 2": lambda: lead_to(mirror)}}),
-        ):
-            with self.subTest(namesake=label):
-                self.status_path.write_text(board_text, encoding="utf-8")
-                after = copy.deepcopy(state)
-                lead_to(start)
+        def rewrite_to(url: Any) -> None:
+            """Another way to lead Git elsewhere, which leaves origin as it is."""
+            rule = f"url.{url}.insteadOf"
+            if url == own_url:
+                self._git("config", "--unset-all", f"url.{mirror}.insteadOf")
+            else:
+                self._git("config", rule, own_url)
+
+        def while_read(number: int, lead) -> dict[str, Any]:
+            asked: list[bool] = []
+
+            def led_astray(args, **kwargs):
+                asked.append(True)
+                if len(asked) != number:
+                    return network(args, **kwargs)
+                lead(mirror)
                 try:
-                    self._watched_round(after, **hooks)
+                    return network(args, **kwargs)
                 finally:
-                    lead_to(own_url)
-                self.assertNotIn(field, after["worker_worktrees"]["leases"][task_id])
-                self.assertEqual(self.task_record(task_id)["next"], note)
+                    lead(own_url)
+
+            return {"network": led_astray}
+
+        for label, start, hooks, of_card, of_others in (
+            ("all along", mirror, {}, unknown, None),
+            ("another host", f"https://gitlab.example.com/{self.REPO_SLUG}.git", {}, unknown, None),
+            ("no URL", f"https://[github.com/{self.REPO_SLUG}.git", {}, unknown, None),
+            ("corrected after the first list", mirror, {"after": {"list 1": lambda: lead_to(own_url)}}, unknown, None),
+            ("before the first list", own_url, {"before": {"list 1": lambda: lead_to(mirror)}}, unknown, None),
+            ("after the first list", own_url, {"after": {"list 1": lambda: lead_to(mirror)}}, unknown, True),
+            ("before the second list", own_url, {"before": {"list 2": lambda: lead_to(mirror)}}, unknown, True),
+            ("while the first list is read", own_url, while_read(1, lead_to), excused, True),
+            ("while the second list is read", own_url, while_read(2, lead_to), excused, True),
+            ("rewritten while the first list is read", own_url, while_read(1, rewrite_to), excused, True),
+            ("rewritten while the second list is read", own_url, while_read(2, rewrite_to), excused, True),
+        ):
+            # An alarm that was there before must not be cleared by a namesake's branch.
+            for before in (note, warning):
+                with self.subTest(namesake=label, before=before):
+                    board = copy.deepcopy(seeded)
+                    next(task for task in board["tasks"] if task["id"] == task_id)["next"] = before
+                    self.write_board(board)
+                    after = copy.deepcopy(state)
+                    lead_to(start)
+                    try:
+                        with mock.patch.object(
+                            github_bus, "run_git_network_process", side_effect=hooks.get("network", network)
+                        ):
+                            _reads, judged = self._watched_round(
+                                after, before=hooks.get("before"), after=hooks.get("after")
+                            )
+                    finally:
+                        lead_to(own_url)
+                    self.assertEqual(
+                        judged,
+                        {
+                            task_id: of_card, "T-HERE-ONLY": (of_others, False),
+                            "T-CLOSED-PR": (None if of_others is None else False, False),
+                        },
+                    )
+                    self.assertNotIn(field, after["worker_worktrees"]["leases"][task_id])
+                    self.assertEqual(self.task_record(task_id)["next"], before)
+                    self.assertEqual(self.task_record("T-HERE-ONLY")["next"], "Published")
+                    self.assertIn("is closed without merging", self.task_record("T-CLOSED-PR")["next"])
+        self._reset_pr_stubs()
+        self.status_path.write_text(board_text, encoding="utf-8")
         runtime_state.save_runtime_state(self.config, after)
         after = runtime_state.load_runtime_state(self.config)
         _reads, judged = self._watched_round(after)
