@@ -1,0 +1,295 @@
+{
+  "command": {
+    "argv": [
+      "delivery_toolchain/e2e/live_business_journeys.py",
+      "--api-url",
+      "https://oday-api-767864276141.asia-east1.run.app",
+      "--web-url",
+      "https://oday-web-767864276141.asia-east1.run.app",
+      "--expected-sha",
+      "11e0c13acce2537810f673acd382f4ea431b039e",
+      "--release-manifest",
+      "/home/lupin/.gemini/antigravity/brain/22399345-f387-4dca-9438-6dcf570c24ea/scratch/dev-full-chain/deploy-48283624789/deployed-release-manifest-dev/RELEASE_MANIFEST.json",
+      "--expected-manifest-digest",
+      "sha256:9cc5d8e142a7f3fb09ee7cc41f66f038f9ab6fe09b6bf382d3b91f4073361651",
+      "--output",
+      "/home/lupin/.gemini/antigravity/brain/22399345-f387-4dca-9438-6dcf570c24ea/scratch/dev-full-chain/not-admitted-dev-admin-receipt.json"
+    ],
+    "exit_code": 1
+  },
+  "complete_selection": true,
+  "generated_at": "2026-12-09T12:39:20Z",
+  "journeys": {
+    "expansion": {
+      "actor": {},
+      "after": null,
+      "audit_refs": [],
+      "before": null,
+      "blockers": [
+        {
+          "check": "preflight:release_profile_admission",
+          "dependency": "release-profile",
+          "detail": "sealed release profile 'dev-admin' carries no full business acceptance admission",
+          "next_action": "Full business acceptance needs a release admitted under the full profile; a dev-admin or core-ops manifest is never upgraded by the caller's ODP_RELEASE_PROFILE."
+        }
+      ],
+      "captured": {},
+      "checks": [
+        {
+          "dependency": "release-profile",
+          "detail": "sealed release profile 'dev-admin' carries no full business acceptance admission",
+          "name": "preflight:release_profile_admission",
+          "ok": false
+        }
+      ],
+      "correlation_ids": {},
+      "job_refs": [],
+      "journey": "expansion",
+      "negative_probes": {},
+      "policy_outcome": null,
+      "preflight_passed": false,
+      "requests": {
+        "auth_requests": 0,
+        "business_writes": 0,
+        "reads": 0,
+        "worker_or_provider_triggers": 0
+      },
+      "scope": {},
+      "selector": "/operator?ws=network",
+      "status": "NOT_ADMITTED",
+      "ui_checks": []
+    },
+    "franchise": {
+      "actor": {},
+      "after": null,
+      "audit_refs": [],
+      "before": null,
+      "blockers": [
+        {
+          "check": "preflight:release_profile_admission",
+          "dependency": "release-profile",
+          "detail": "sealed release profile 'dev-admin' carries no full business acceptance admission",
+          "next_action": "Full business acceptance needs a release admitted under the full profile; a dev-admin or core-ops manifest is never upgraded by the caller's ODP_RELEASE_PROFILE."
+        }
+      ],
+      "captured": {},
+      "checks": [
+        {
+          "dependency": "release-profile",
+          "detail": "sealed release profile 'dev-admin' carries no full business acceptance admission",
+          "name": "preflight:release_profile_admission",
+          "ok": false
+        }
+      ],
+      "correlation_ids": {},
+      "job_refs": [],
+      "journey": "franchise",
+      "negative_probes": {},
+      "policy_outcome": null,
+      "preflight_passed": false,
+      "requests": {
+        "auth_requests": 0,
+        "business_writes": 0,
+        "reads": 0,
+        "worker_or_provider_triggers": 0
+      },
+      "scope": {},
+      "selector": "/franchisee",
+      "status": "NOT_ADMITTED",
+      "ui_checks": []
+    },
+    "governance": {
+      "actor": {},
+      "after": null,
+      "audit_refs": [],
+      "before": null,
+      "blockers": [
+        {
+          "check": "preflight:release_profile_admission",
+          "dependency": "release-profile",
+          "detail": "sealed release profile 'dev-admin' carries no full business acceptance admission",
+          "next_action": "Full business acceptance needs a release admitted under the full profile; a dev-admin or core-ops manifest is never upgraded by the caller's ODP_RELEASE_PROFILE."
+        }
+      ],
+      "captured": {},
+      "checks": [
+        {
+          "dependency": "release-profile",
+          "detail": "sealed release profile 'dev-admin' carries no full business acceptance admission",
+          "name": "preflight:release_profile_admission",
+          "ok": false
+        }
+      ],
+      "correlation_ids": {},
+      "job_refs": [],
+      "journey": "governance",
+      "negative_probes": {},
+      "policy_outcome": null,
+      "preflight_passed": false,
+      "requests": {
+        "auth_requests": 0,
+        "business_writes": 0,
+        "reads": 0,
+        "worker_or_provider_triggers": 0
+      },
+      "scope": {},
+      "selector": "/operator?ws=govern",
+      "status": "NOT_ADMITTED",
+      "ui_checks": []
+    },
+    "growth": {
+      "actor": {},
+      "after": null,
+      "audit_refs": [],
+      "before": null,
+      "blockers": [
+        {
+          "check": "preflight:release_profile_admission",
+          "dependency": "release-profile",
+          "detail": "sealed release profile 'dev-admin' carries no full business acceptance admission",
+          "next_action": "Full business acceptance needs a release admitted under the full profile; a dev-admin or core-ops manifest is never upgraded by the caller's ODP_RELEASE_PROFILE."
+        }
+      ],
+      "captured": {},
+      "checks": [
+        {
+          "dependency": "release-profile",
+          "detail": "sealed release profile 'dev-admin' carries no full business acceptance admission",
+          "name": "preflight:release_profile_admission",
+          "ok": false
+        }
+      ],
+      "correlation_ids": {},
+      "job_refs": [],
+      "journey": "growth",
+      "negative_probes": {},
+      "policy_outcome": null,
+      "preflight_passed": false,
+      "requests": {
+        "auth_requests": 0,
+        "business_writes": 0,
+        "reads": 0,
+        "worker_or_provider_triggers": 0
+      },
+      "scope": {},
+      "selector": "/operator?ws=growth&gtab=priceops",
+      "status": "NOT_ADMITTED",
+      "ui_checks": []
+    },
+    "intake": {
+      "actor": {},
+      "after": null,
+      "audit_refs": [],
+      "before": null,
+      "blockers": [
+        {
+          "check": "preflight:release_profile_admission",
+          "dependency": "release-profile",
+          "detail": "sealed release profile 'dev-admin' carries no full business acceptance admission",
+          "next_action": "Full business acceptance needs a release admitted under the full profile; a dev-admin or core-ops manifest is never upgraded by the caller's ODP_RELEASE_PROFILE."
+        }
+      ],
+      "captured": {},
+      "checks": [
+        {
+          "dependency": "release-profile",
+          "detail": "sealed release profile 'dev-admin' carries no full business acceptance admission",
+          "name": "preflight:release_profile_admission",
+          "ok": false
+        }
+      ],
+      "correlation_ids": {},
+      "job_refs": [],
+      "journey": "intake",
+      "negative_probes": {},
+      "policy_outcome": null,
+      "preflight_passed": false,
+      "requests": {
+        "auth_requests": 0,
+        "business_writes": 0,
+        "reads": 0,
+        "worker_or_provider_triggers": 0
+      },
+      "scope": {},
+      "selector": "/operator?ws=network&tab=intake",
+      "status": "NOT_ADMITTED",
+      "ui_checks": []
+    },
+    "operations": {
+      "actor": {},
+      "after": null,
+      "audit_refs": [],
+      "before": null,
+      "blockers": [
+        {
+          "check": "preflight:release_profile_admission",
+          "dependency": "release-profile",
+          "detail": "sealed release profile 'dev-admin' carries no full business acceptance admission",
+          "next_action": "Full business acceptance needs a release admitted under the full profile; a dev-admin or core-ops manifest is never upgraded by the caller's ODP_RELEASE_PROFILE."
+        }
+      ],
+      "captured": {},
+      "checks": [
+        {
+          "dependency": "release-profile",
+          "detail": "sealed release profile 'dev-admin' carries no full business acceptance admission",
+          "name": "preflight:release_profile_admission",
+          "ok": false
+        }
+      ],
+      "correlation_ids": {},
+      "job_refs": [],
+      "journey": "operations",
+      "negative_probes": {},
+      "policy_outcome": null,
+      "preflight_passed": false,
+      "requests": {
+        "auth_requests": 0,
+        "business_writes": 0,
+        "reads": 0,
+        "worker_or_provider_triggers": 0
+      },
+      "scope": {},
+      "selector": "/operator?ws=store",
+      "status": "NOT_ADMITTED",
+      "ui_checks": []
+    }
+  },
+  "kind": "odp.live-business-journeys",
+  "offline_fixture": false,
+  "receipt_digest": "sha256:af34fe4438583bc3c61f534c8cc585626b78f6a5649c5e30e6ef80ebca5a7575",
+  "release": {
+    "caller_profile_override_refused": false,
+    "caller_release_profile": null,
+    "errors": [],
+    "full_profile_admitted": false,
+    "manifest_digest": "sha256:9cc5d8e142a7f3fb09ee7cc41f66f038f9ab6fe09b6bf382d3b91f4073361651",
+    "release_sha": "11e0c13acce2537810f673acd382f4ea431b039e",
+    "sealed_release_profile": "dev-admin"
+  },
+  "run_id": "journey-11e0c13acce2-1796819960",
+  "schema_version": 2,
+  "scope_authorization": {},
+  "secret_values_redacted": true,
+  "selection": [
+    "operations",
+    "growth",
+    "expansion",
+    "governance",
+    "franchise",
+    "intake"
+  ],
+  "source_sha": "11e0c13acce2537810f673acd382f4ea431b039e",
+  "summary": {
+    "full_acceptance_eligible": false,
+    "status": "NOT_ADMITTED",
+    "statuses": {
+      "expansion": "NOT_ADMITTED",
+      "franchise": "NOT_ADMITTED",
+      "governance": "NOT_ADMITTED",
+      "growth": "NOT_ADMITTED",
+      "intake": "NOT_ADMITTED",
+      "operations": "NOT_ADMITTED"
+    }
+  }
+}
