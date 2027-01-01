@@ -3915,16 +3915,21 @@ def _die_during_issuance(harness: dict, default_entry: dict, store, monkeypatch:
             default_entry["run"](commit=commit)
 
 
+# A damaged record with a known state and nothing that says whose it is. Only its key does.
+_BLANK = {"state": "issued", "lease": None}
+
+
 def _disturb_reads(store, monkeypatch: pytest.MonkeyPatch, kind: str, listed: dict) -> list[str]:
     """Make this round's store reads incomplete ("listing") or contradict each other (every other *kind*).
 
     The listing shows *listed* damaged or not at all, or only its later direct read does.
+    "both_blank" is no contradiction: both agree on a record that no longer says anything.
     """
     native_list, native_get = store.list_keyed_records, store.get
     listing, fired = [], []
 
     def damaged(row):
-        return {"unknown": dict(row, state="paused"), "nameless": dict(row, lease=None),
+        return {"unknown": dict(row, state="paused"), "nameless": dict(row, lease=None), "blank": _BLANK,
                 "other_task": dict(row, lease=dict(row["lease"], task_id="ANOTHER-TASK"))}[kind.split("_", 1)[1]]
 
     def list_keyed_records():
@@ -3936,7 +3941,7 @@ def _disturb_reads(store, monkeypatch: pytest.MonkeyPatch, kind: str, listed: di
             rows = native_list()
         finally:
             listing.clear()
-        if not kind.startswith("listed_"):
+        if not kind.startswith(("listed_", "both_")):
             return rows
         fired.append(kind)
         rest = [(key, row) for key, row in rows if key != listed["lease_id"]]
@@ -3944,7 +3949,7 @@ def _disturb_reads(store, monkeypatch: pytest.MonkeyPatch, kind: str, listed: di
             (key, damaged(row) if key == listed["lease_id"] else row) for key, row in rows]
 
     def get(lease_id):
-        if kind.startswith("direct_") and not listing and lease_id == listed["lease_id"]:
+        if kind.startswith(("direct_", "both_")) and not listing and lease_id == listed["lease_id"]:
             fired.append(kind)
             return None if kind == "direct_absent" else damaged(native_get(lease_id))
         return native_get(lease_id)
@@ -3954,7 +3959,8 @@ def _disturb_reads(store, monkeypatch: pytest.MonkeyPatch, kind: str, listed: di
     return fired
 
 
-_CONTRADICTIONS = ("listed_unknown", "listed_nameless", "listed_other_task", "listed_absent", "direct_unknown", "direct_absent")
+_CONTRADICTIONS = ("listed_unknown", "listed_nameless", "listed_blank", "listed_other_task", "listed_absent",
+                   "direct_unknown", "direct_absent", "both_blank")
 
 
 @pytest.mark.parametrize("order", ["b_first", "a_recovers_first"])
@@ -4200,6 +4206,26 @@ def _misplace(store, monkeypatch: pytest.MonkeyPatch, replace, row: dict, fired:
     monkeypatch.setattr(store, "list_keyed_records", list_keyed_records)
 
 
+def _list_once(store, monkeypatch: pytest.MonkeyPatch, replace, key: str, row: dict, *, late: bool) -> None:
+    """Let only the next listing find *row* under *key*, or (*late*) only the reads after that listing."""
+    native_list, listings = store.list_keyed_records, []
+
+    def list_keyed_records():
+        listings.append(True)
+        if len(listings) > 1:
+            return native_list()
+        kept = store.get(key)
+        if late:
+            rows = native_list()
+        replace(key, row)
+        if not late:
+            rows = native_list()
+            replace(key, kept)
+        assert ((key, row) in rows) is not late and store.get(key) == (row if late else kept)
+        return rows
+    monkeypatch.setattr(store, "list_keyed_records", list_keyed_records)
+
+
 def _remains(field: str, value, where: str) -> dict:
     """A damaged record that kept one identity, in its envelope or in its lease, and a known state."""
     return {"state": "issued", "lease": None, field: value} if where == "envelope" else {"state": "issued", "lease": {field: value}}
@@ -4273,20 +4299,37 @@ def test_one_surviving_identity_makes_a_damaged_record_this_tasks_evidence(
     assert record["approval_id"] == "approval-b" and not revoked and store.get(other["lease_id"]) == other_row
 
 
-@pytest.mark.parametrize("where", ["envelope", "lease"])
-@pytest.mark.parametrize("named", ["pending", "pending_nobody", "own", "own_nobody"])
+@pytest.mark.parametrize("order", ["b_first", "a_recovers_first"])
+@pytest.mark.parametrize("named, where", [
+    *((named, where) for named in ("pending", "pending_nobody", "own", "own_nobody") for where in ("envelope", "lease", "key_once")),
+    ("pending", "key_stays"), ("pending", "key_late"),
+])
 def test_a_second_record_naming_this_approvals_lease_refuses_it(
-    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, where: str, named: str,
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch, order: str, where: str, named: str,
 ) -> None:
-    """The lease about to be written, or the interrupted original, is also named under another key."""
+    """The lease about to be written, or the interrupted original, has other evidence in the listing.
+
+    Another key names it, or its own key holds a record that says nothing: gone at the direct read, there for both
+    reads, or there only for the direct one.
+    An earlier approval left an empty reservation, recovered before this one or not.
+    """
     store, replace, _ = isolated_native_store
     other, other_row = integration_tests._record_other_task_lease(harness)
+    _approve(harness, "earlier", NOW)
+    _die_during_issuance(harness, default_entry, store, monkeypatch, at="reserved")
+    if order == "a_recovers_first":
+        _assert_two_rounds(harness, default_entry, store, now=NOW, calls=[], errors=["issuing reservation has no durable lease record"])
     request, pending, nobody = _approve(harness, "a", NOW), named.startswith("pending"), named.endswith("nobody")
-    revoked, placed = _count_revocations(harness, monkeypatch), []
+    revoked, placed, stays, calls = _count_revocations(harness, monkeypatch), [], where != "key_once", list(default_entry["calls"])
 
     def place(lease_id: str) -> None:
-        placed.append(_remains("lease_id", "lease-" + "d" * 32 if nobody else lease_id, where))
-        replace(_ELSEWHERE, placed[0])
+        on_key = where.startswith("key_")
+        placed.append(_BLANK if on_key else _remains("lease_id", "lease-" + "d" * 32 if nobody else lease_id, where))
+        key = lease_id if on_key and not nobody else _ELSEWHERE
+        if where in ("key_once", "key_late"):
+            _list_once(store, monkeypatch, replace, key, placed[0], late=where == "key_late")
+        else:
+            replace(key, placed[0])
 
     def commit(config, status):
         landed = harness["commit"](config, status)
@@ -4294,24 +4337,39 @@ def test_a_second_record_naming_this_approvals_lease_refuses_it(
         if landed and originals and pending and not placed:
             place(originals[0]["lease_id"])
         return landed
-    if not pending:
-        own = _lease_for(harness, request, NOW)
+    if not pending and not stays:
+        # Only the checkpoint tells whose key this is.
+        _die_during_issuance(harness, default_entry, store, monkeypatch, at="written")
+        calls = list(default_entry["calls"])
+    elif not pending:
+        _lease_for(harness, request, NOW)
+        status = _read_status(harness)
+        status["tasks"][1].setdefault(bridge.ISSUANCE_HISTORY_FIELD, []).append(status["tasks"][1][bridge.ISSUANCE_FIELD])
+        harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
         _interrupt_dev_writer(harness)
-        place(own["lease_id"])
     before = store.list_records()
+    if not pending:
+        place(next(row["lease_id"] for row in before if row["lease"]["task_id"] == TASK_ID))
     assert default_entry["run"](commit=commit)
     record, after = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD], store.list_records()
-    assert len(placed) == 1 and placed[0] in after and all(row in after for row in before)
+    assert len(placed) == 1 and (placed[0] in after) is stays and all(row in after for row in before)
     assert record["state"] == ("dispatched" if nobody else "blocked")
     assert nobody or record["receipt"]["errors"] == [
         *([] if pending else ["issuing reservation has no active issued lease"]), _HISTORICAL_CORRUPTED]
-    assert default_entry["calls"] == [*(["secret"] if pending else []), *(["dispatch"] if nobody else [])]
+    calls += [*(["secret"] if pending else []), *(["dispatch"] if nobody else [])]
+    assert default_entry["calls"] == calls
     # Refused before its write, the pending lease was never stored.
-    assert len(after) == len(before) + pending * (2 if nobody else 1)
+    assert len(after) == len(before) + stays + (pending and nobody)
     assert record["receipt"].get("issuance_not_attempted", False) is (pending and not nobody)
-    settled, calls = harness["status_path"].read_bytes(), list(default_entry["calls"])
+    settled = harness["status_path"].read_bytes()
     assert not default_entry["run"]() and harness["status_path"].read_bytes() == settled
     assert default_entry["calls"] == calls and store.list_records() == after
+    # Everything of this approval has expired by now. In the way stands a record that still names its stored lease,
+    # or that the key nothing was ever written to has been seen in use.
+    later, blocked = NOW + timedelta(minutes=6), not nobody and (stays or pending)
+    _approve(harness, "next", later)
+    _assert_two_rounds(harness, default_entry, store, now=later, errors=[_HISTORICAL_CORRUPTED] if blocked else None,
+                       calls=[] if blocked else ["secret", "dispatch"])
     assert not revoked and store.get(other["lease_id"]) == other_row
 
 

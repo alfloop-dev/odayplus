@@ -1814,14 +1814,14 @@ def _revalidate_reserved_admission(
     reconciled_ids: list[str] = []
     originals: list[dict[str, Any]] = []
     durable_errors: list[str] = []
-    history_uncertain = False
+    history_uncertain = pending_seen = False
     lookup_failed = state_store is None
     # Resolved once, and after the store reads unless one of them has to be verified to be placed.
     verification_key = cache(
         lambda: _resolve_public_key(public_key_loader, settings) if initial_admission else public_key)
     if state_store is not None:
         try:
-            history_uncertain, lookup_failed = _reconciled_durable_records(
+            history_uncertain, lookup_failed, pending_seen = _reconciled_durable_records(
                 state_store,
                 task_id,
                 reconciled_task,
@@ -1836,7 +1836,9 @@ def _revalidate_reserved_admission(
         except Exception:
             lookup_failed = True
         # What was seen before a failed lookup is still evidence to keep.
-        reconciled_ids = [value for row in snapshots for value in _claimed_lease_ids(row)]
+        # A record found under the id about to be written may claim nothing: keep the id itself.
+        reconciled_ids = [*([pending_lease_id] if pending_seen else []),
+                          *(value for row in snapshots for value in _claimed_lease_ids(row))]
         # A listed original stays evidence whether its direct read failed or found nothing.
         originals = [
             row for row in snapshots
@@ -2347,13 +2349,14 @@ def _records_naming(
     """Return every listed record that is evidence of *entries*: the one rule for that question.
 
     Any single identity is enough, in the envelope or in the lease: the fingerprint,
-    the nonce digest or a known lease id. Damage may have left only one of them.
+    the nonce digest or a known lease id. Damage may have left only one of them, or
+    none: a record stored under a known lease id is evidence whatever it still says.
     Only a lease verifiably signed for another task may share a nonce: that reuse is
     judged by the nonce check, and says nothing about what this task wrote.
     """
     return [
         (key, row) for key, row in stored
-        if (not lease_ids.isdisjoint(_claimed_lease_ids(row)) or _names(row, entries, "request_fingerprint", "approval_nonce_digest"))
+        if (not lease_ids.isdisjoint((key, *_claimed_lease_ids(row))) or _names(row, entries, "request_fingerprint", "approval_nonce_digest"))
         and not (
             _is_complete_for_another_task(key, row, entries, task_id, lease_ids)
             and verification_key() is not None and not _signature_is_unverified(row["lease"], verification_key())
@@ -2436,15 +2439,16 @@ def _reconciled_durable_records(
     verification_key: Callable[[], Any],
     pending_lease_id: str | None = None,
     expected_lease_id: str | None = None,
-) -> tuple[bool, bool]:
+) -> tuple[bool, bool, bool]:
     """Read every durable lease of the task twice and keep what both reads support.
 
     The store is listed once, into *stored*; every question about it, by task,
     lease id, fingerprint or nonce, is answered from that one listing.
     Adds every record of the task to *snapshots* and every reconciled record, with the
     receipts that name it, to *reconciled*. Returns whether any evidence is
-    contradictory or missing, and whether a direct read failed: that refuses, but
-    it does not hide what the other reads settled. One lease
+    contradictory or missing, whether a direct read failed (that refuses, but it
+    does not hide what the other reads settled), and whether any record is stored
+    under or names *pending_lease_id*, which nothing was written to yet. One lease
     id is one lease, this approval's own included, stored under that id and nowhere
     else: a record listed under another key is not the one a direct read finds, even
     when their contents agree. The listing and the later
@@ -2496,9 +2500,10 @@ def _reconciled_durable_records(
                 and lease_id != pending_lease_id
             ):
                 listed.setdefault(lease_id, [])
+    pending_seen = False
     if pending_lease_id is not None and LEASE_ID_PATTERN.fullmatch(pending_lease_id):
         try:
-            uncertain = state_store.get(pending_lease_id) is not None or uncertain
+            pending_seen = state_store.get(pending_lease_id) is not None
         except Exception:
             lookup_failed = True
     # A damaged record may no longer name the task. It is still this task's evidence, and
@@ -2520,13 +2525,13 @@ def _reconciled_durable_records(
     contested: set[str] = set()
     for key, row in own_records:
         claims = _claimed_lease_ids(row)
-        if pending_lease_id in (key, *claims):
-            uncertain = True
+        pending_seen = pending_seen or pending_lease_id in (key, *claims)
         if {key, *claims} == {key} and (key in history_receipts or len(claims) == 2):
             listed.setdefault(key, []).append(row)
         else:
             uncertain = True
             contested.update((key, *claims))
+    uncertain = uncertain or pending_seen
 
     for lease_id, rows in listed.items():
         try:
@@ -2583,7 +2588,7 @@ def _reconciled_durable_records(
             receipts.append(pointer)
     if unmatched and not lookup_failed:
         uncertain = not _never_written(unmatched, task_id, state_uri, stored, verification_key) or uncertain
-    return uncertain, lookup_failed
+    return uncertain, lookup_failed, pending_seen
 
 
 class _ReconciledRecord:

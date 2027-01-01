@@ -643,12 +643,15 @@ def test_the_freshness_window_is_inclusive_at_its_edge(staging_manifest: dict) -
 # --------------------------------------------------------------------------
 
 
+RECORD_ID = "lease-" + "d" * 32
+
+
 def _record(state: str, environment: str, digest: str) -> dict:
     return {
-        "lease_id": "lease-x",
+        "lease_id": RECORD_ID,
         "state": state,
         "lease": {
-            "lease_id": "lease-x",
+            "lease_id": RECORD_ID,
             "release_id": "odp-older",
             "target_environment": environment,
             "manifest_digest": digest,
@@ -836,6 +839,7 @@ def _admit(
     lineage_recovery=None,
     lease_tamper=None,
     production_uri: str | None = None,
+    rearrange=None,
 ) -> tuple[int, dict, dict, LeaseStateStore]:
     """Admit *manifest* into *environment* with separate per-environment stores.
 
@@ -851,7 +855,8 @@ def _admit(
     returns the binding the Supervisor signs into the admitting lease.
     ``lease_tamper`` is called with the lease document handed to admission and
     the prior lease, and mutates only that document, never the record the
-    Supervisor stored at issuance.
+    Supervisor stored at issuance. ``rearrange`` is called with the prior lease
+    once every record is stored, right before the admission.
     """
 
     private_pem, public_pem = generate_keypair()
@@ -869,9 +874,11 @@ def _admit(
     )
     production_store = LeaseStateStore(production_uri or production_dir)
     for index, raw in enumerate(production_records or []):
-        (production_dir / f"lease-{index:032x}.json").write_text(
-            json.dumps(raw), encoding="utf-8"
-        )
+        # As the native writer does: under the id it carries. Damage may carry none.
+        key = raw["lease_id"] if isinstance(raw, dict) and "lease_id" in raw else f"lease-{index:032x}"
+        path = production_dir / f"{key}.json"
+        assert not path.exists()
+        path.write_text(json.dumps(raw), encoding="utf-8")
     prior = None
     if prior_production_digest is not None:
         prior = build_lease(
@@ -929,6 +936,9 @@ def _admit(
     if target_registry is not None:
         # `=` form: an unresolved registry starts with "-".
         argv += [f"--target-registry={target_registry}"]
+    (tmp_path / "argv.json").write_text(json.dumps(argv), encoding="utf-8")
+    if rearrange is not None:
+        rearrange(prior)
     code = admission_main(argv)
     result = json.loads((tmp_path / "receipt.json").read_text(encoding="utf-8"))
     return code, result, lease, store
@@ -1512,6 +1522,63 @@ def test_gcs_history_through_normal_admission(
     assert history_store.get("lease-" + "0" * 32) is None
     if history == "empty" and environment == "staging":
         assert history_store.list_records() == []
+
+
+@pytest.mark.parametrize("backend", ["local", "gcs"])
+@pytest.mark.parametrize("environment, exception, stored", [
+    *((environment, exception, stored) for environment in ("staging", "production")
+      for exception in ("superseded", "same-manifest") for stored in ("own-key", "other-key")),
+    *(("production", "same-manifest", stored) for stored in ("both-keys", "other-key-and-envelope", "other-envelope")),
+])
+def test_a_consumed_original_supports_an_exception_only_under_its_own_key(
+    tmp_path: Path, staging_manifest: dict, request, backend: str, environment: str, exception: str, stored: str,
+) -> None:
+    """Both lineage exceptions skip a consumed record, so what it claims has to be where it is stored."""
+    remote = request.getfixturevalue("mocked_history_gcs")["records"] if backend == "gcs" else {}
+    production = tmp_path / ("leases" if environment == "production" else "production-leases")
+    elsewhere = "lease-" + "e" * 32
+    before: dict = {}
+
+    def contents() -> dict:
+        return {**remote, **{str(path): path.read_bytes() for path in tmp_path.glob("*leases/*.json")}}
+
+    def rearrange(prior: dict) -> None:
+        own, other = (f"production/{key}.json" if backend == "gcs" else production / f"{key}.json"
+                      for key in (prior["lease_id"], elsewhere))
+        payload = remote[own][0] if backend == "gcs" else own.read_text(encoding="utf-8")
+        if stored.endswith("envelope"):
+            payload = json.dumps(dict(json.loads(payload), lease_id=elsewhere))
+        if stored != "own-key":
+            target = own if stored == "other-envelope" else other
+            if backend == "gcs":
+                remote[target] = (payload, 9)
+            else:
+                target.write_text(payload, encoding="utf-8")
+        if stored.startswith("other-key"):
+            remote.pop(own) if backend == "gcs" else own.unlink()
+        before.update(contents())
+
+    code, result, lease, store = _admit(
+        tmp_path, staging_manifest, environment=environment, receipt=_fresh(staging_manifest, environment),
+        prior_production_digest=OTHER if exception == "superseded" else staging_manifest["manifest_digest"],
+        lineage_recovery=_binding() if exception == "superseded" else None,
+        production_uri="gs://synthetic-lease-bucket/production" if backend == "gcs" else None, rearrange=rearrange,
+    )
+    accepted = stored == "own-key"
+    assert (code, result["admitted"]) == ((0, True) if accepted else (1, False)), result["errors"]
+    assert store.get(lease["lease_id"])["state"] == (STATE_CONSUMED if accepted else STATE_ISSUED)
+    if not accepted:
+        assert [error.split("#")[0] for error in result["errors"]] == ["durable lease record "]
+        assert "is stored under another lease id than it carries" in result["errors"][0]
+        assert elsewhere not in result["errors"][0] and result["consumed_at"] is None
+    after = contents()
+    changed = {name for name in {*before, *after} if before.get(name) != after.get(name)}
+    assert [lease["lease_id"] in name for name in changed] == [True] * accepted
+    # The same call again: an admitted lease is spent, a refused one is refused for the same reason.
+    assert admission_main(json.loads((tmp_path / "argv.json").read_text(encoding="utf-8"))) == 1
+    assert contents() == after
+    repeated = json.loads((tmp_path / "receipt.json").read_text(encoding="utf-8"))
+    assert repeated["admitted"] is False and (accepted or repeated["errors"] == result["errors"])
 
 
 def test_production_refuses_a_lineage_store_other_than_its_own(
@@ -2339,7 +2406,7 @@ def test_a_binding_for_a_manifest_that_is_not_an_initial_release_is_refused(
 
 def test_the_lineage_reader_skips_only_the_bound_record() -> None:
     superseded = _record(STATE_CONSUMED, "production", OTHER)
-    binding = {"superseded_lease_id": "lease-x", "superseded_manifest_digest": OTHER}
+    binding = {"superseded_lease_id": RECORD_ID, "superseded_manifest_digest": OTHER}
     assert initial_release_lineage_errors(
         [superseded], environment="production", manifest_digest=THIS,
         lineage_recovery=binding,
@@ -2361,7 +2428,7 @@ def test_the_lineage_reader_skips_only_the_bound_record() -> None:
         "refusing to skip any record" in error
         for error in initial_release_lineage_errors(
             [superseded], environment="production", manifest_digest=THIS,
-            lineage_recovery={"superseded_lease_id": "lease-x"},
+            lineage_recovery={"superseded_lease_id": RECORD_ID},
         )
     )
 
@@ -2421,8 +2488,8 @@ def test_the_bound_multi_lease_recovery_admits_across_multiple_superseded_record
         by_id = {record["lease_id"]: record for record in store.list_records()}
         for rec in (prior_two, prior_three):
             assert by_id[rec["lease_id"]] == rec
-        assert json.loads((tmp_path / "leases" / "lease-00000000000000000000000000000000.json").read_text(encoding="utf-8")) == prior_two
-        assert json.loads((tmp_path / "leases" / "lease-00000000000000000000000000000001.json").read_text(encoding="utf-8")) == prior_three
+        assert json.loads((tmp_path / "leases" / f"{prior_two['lease_id']}.json").read_text(encoding="utf-8")) == prior_two
+        assert json.loads((tmp_path / "leases" / f"{prior_three['lease_id']}.json").read_text(encoding="utf-8")) == prior_three
 
 
 @pytest.mark.parametrize("environment", ["staging", "production"])
