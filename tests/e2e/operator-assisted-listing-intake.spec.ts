@@ -10,7 +10,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { AssignmentReceipt, InitialAssignmentTargetPage, CanonicalIdentityReceipt, CanonicalIntakeAssistedEntryRequestReceipt, CanonicalIntakeReceipt, MatchCaseReceipt } from "@oday-plus/openapi-client";
 
-import { test, createPgNavigationControl, loginNativeSession, nativeBrowserInput, openNativeIntakeList, openPgRadar, openPgScenario, pgIntakePath, PG_WEB, reloadAndRead, reloadPgIntake, submitNativeURL, type PgScenario } from "./_intakeScorePg";
+import { test, createPgNavigationControl, deliverPgRetry, loginNativeSession, nativeBrowserInput, openNativeIntakeList, openPgRadar, openPgScenario, pgIntakePath, PG_WEB, queuedOnce, readPgRetry, reloadAndRead, reloadPgIntake, sendPgRetry, submitNativeURL, type PgScenario } from "./_intakeScorePg";
 
 import {
   acquireOperatorBackendLock,
@@ -1351,7 +1351,8 @@ test("retained retryable retrieval failure exposes code, correlation, recovery a
   await expect(page.getByTestId("error-correlation-id")).not.toHaveText(
     "UNAVAILABLE",
   );
-  // This retained case has no durable job, so the retry command would refuse it (503).
+  // This retained case has no durable job: nothing can be queued again, so no retry is offered.
+  expect(await readPgRetry(api, scenario)).toMatchObject({ stage: "FAILED", job_id: null, jobs: [] });
   await expect(page.getByTestId("error-action-retry")).toHaveCount(0);
   await page.getByTestId("error-toggle-preserved-input").click();
   await expect(page.getByTestId("error-preserved-input-json")).toContainText(scenario.original_url);
@@ -1360,6 +1361,83 @@ test("retained retryable retrieval failure exposes code, correlation, recovery a
   await expect(page.getByTestId("error-code")).toHaveText("[ODP-INTAKE-RETRIEVAL-TIMEOUT]");
   await expect(page.getByTestId("error-correlation-id")).not.toHaveText("UNAVAILABLE");
   } finally { await api.dispose(); }
+
+  // With its own failed job the same failure is retried from the detail screen.
+  // ``lost`` loses the answer to the press; ``stale`` was retried by another
+  // session after this page was read. Both must leave the job queued once.
+  for (const situation of ["lost", "stale"] as const) {
+    const linked = await openPgScenario(page, { retainedHistory: "linked-retrieval-failure" });
+    try {
+      const path = `${pgIntakePath(linked.scenario)}/retry`;
+      const failed = await readPgRetry(linked.api, linked.scenario);
+      const queued = queuedOnce(failed);
+      await expect(page.getByTestId("error-retryable-badge")).toContainText("可自動重試");
+      const retry = page.getByTestId("error-action-retry");
+      await expect(retry).toBeVisible();
+
+      const keys: string[] = [];
+      const observe = (request: import("@playwright/test").Request) => {
+        if (request.method() === "POST" && new URL(request.url()).pathname === path)
+          keys.push(request.headers()["idempotency-key"]);
+      };
+      page.on("request", observe);
+      let receipt: unknown;
+      if (situation === "lost") {
+        // Drop one actual committed response; never fabricate a server result.
+        const committed = new Promise<unknown>((resolve) => {
+          void page.route("**" + path, async (route) => {
+            const upstream = await route.fetch();
+            const body = await upstream.json();
+            await route.abort("failed");
+            resolve({ status: upstream.status(), body });
+          }, { times: 1 });
+        });
+        await retry.click();
+        const answer = await committed as { status: number; body: unknown };
+        expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+        receipt = answer.body;
+      } else {
+        const elsewhere = await sendPgRetry(linked.api, linked.scenario, `other-session-${linked.scenario.scenario_id}`);
+        expect(elsewhere.status(), await elsewhere.text()).toBe(200);
+        receipt = await elsewhere.json();
+        const [refused] = await Promise.all([
+          page.waitForResponse((response) => response.request().method() === "POST"
+            && new URL(response.url()).pathname === path),
+          retry.click(),
+        ]);
+        expect(refused.status(), await refused.text()).toBe(409);
+        expect((await refused.json()).detail).toBe("INTAKE_JOB_NOT_RETRYABLE");
+      }
+      expect(receipt).toMatchObject({ id: linked.scenario.intake_id, jobId: failed.job_id,
+        stage: "SUBMITTED", version: failed.version + 1 });
+      // The page says what happened, rereads the case and stops offering what the command would refuse.
+      await expect(page.getByTestId("error-code")).toContainText(situation === "lost" ? "ODP-INTAKE-NETWORK" : "ODP-INTAKE-CONFLICT");
+      await expect(page.getByTestId("intake-detail-stage")).toHaveText("已送出");
+      await expect(retry).toHaveCount(0);
+      await expect(page.getByTestId("error-retryable-badge")).toContainText("不可直接重試");
+      expect(await readPgRetry(linked.api, linked.scenario)).toEqual(queued);
+      expect(keys).toHaveLength(1);
+      page.off("request", observe);
+
+      if (situation === "lost") {
+        const replay = await sendPgRetry(linked.api, linked.scenario, keys[0]);
+        expect(replay.status(), await replay.text()).toBe(200);
+        expect(await replay.json()).toEqual(receipt);
+        expect(await readPgRetry(linked.api, linked.scenario)).toEqual(queued);
+      }
+      expect(await reloadPgIntake(page, linked.scenario)).toMatchObject({ jobId: failed.job_id,
+        stage: "SUBMITTED", version: failed.version + 1, retryAvailable: false });
+      await expect(page.getByTestId("intake-detail-stage")).toHaveText("已送出");
+      await expect(retry).toHaveCount(0);
+
+      // Delivered is no longer failed either: still nothing to retry.
+      const delivered = await deliverPgRetry(linked.api, linked.scenario, queued);
+      expect(await reloadPgIntake(page, linked.scenario)).toMatchObject({ jobId: failed.job_id,
+        stage: "QUARANTINED", version: delivered.version, retryAvailable: false });
+      await expect(page.getByTestId("intake-detail-stage")).toHaveText("已隔離");
+      await expect(retry).toHaveCount(0);
+    } finally { await linked.api.dispose(); }
+  }
 });
 
 test("retained governance reviewer gets masked read-only intake while unrelated roles fail closed", async ({

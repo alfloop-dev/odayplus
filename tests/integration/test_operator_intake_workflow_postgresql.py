@@ -20,7 +20,6 @@ from shared.infrastructure.persistence.assisted_listing_intake import apply_upgr
 from shared.infrastructure.persistence.operator_intake_workflow import (
     OperatorIntakeWorkflowRepository,
 )
-from shared.jobs.queue import JobRequest
 from tests.intake_registry_fixture import (
     AT,
     MANAGER,
@@ -36,6 +35,7 @@ from tests.integration.test_intake_registry_calendar_postgresql import (
     _seed_identities,
     _upgrade,
 )
+from tests.support.intake_score_synthetic import enqueue_linked_intake_job
 from tests.support.listing_search_integration import execute_claimed_listing_search
 
 pytestmark = pytest.mark.requires_live_env
@@ -341,16 +341,7 @@ def _seed_historical_submission(
     }
     with repository.transaction():
         if linked_job:
-            job, created = bundle.job_queue.enqueue(JobRequest(
-                job_type="assisted-listing-intake", payload={
-                    "intake_id": intake_id, "url": url, "tenant_id": tenant,
-                    "heat_zone_id": heat_zone_id, "actor_role_id": Role.SITE_REVIEWER.value,
-                    "actor_name": actor,
-                }, idempotency_key="intake-submit:" + hashlib.sha256(
-                    f"{tenant}:{actor_key}".encode()).hexdigest(),
-            ), correlation_id=correlation)
-            assert created
-            record["jobId"] = job.job_id
+            enqueue_linked_intake_job(bundle, record, actor_key=actor_key)
         repository.save_intake(record)
         repository.save_idempotency_record(network_listings.IntakeIdempotencyRecord(
             action="submit_intake", key=actor_key, response=deepcopy(record),
@@ -563,6 +554,102 @@ def test_linked_job_retry_after_restart_is_atomic_and_idempotent(bridge_database
         assert replay.status_code == 200 and replay.json() == response.json()
         assert _snapshot(bundle) == after
         assert bundle.job_queue.get(job_id).version == job_after.version
+    finally:
+        bundle.engine.close()
+
+
+def test_browser_linked_failure_fixture_retries_its_own_job_once(intake_blank_db, monkeypatch):
+    """The data behind the browser retry cases: one failed case with its job, one without."""
+    from modules.opsboard.application.network_listings import NetworkListingService
+    from shared.jobs.queue import JobStatus
+    from tests.support.intake_score_synthetic import (
+        headers,
+        intake_retry_evidence,
+        prepare_database,
+        ready_scenario,
+    )
+
+    def forbid_retrieval(*_args, **_kwargs):
+        pytest.fail("Neither the retained setup nor the retry may retrieve the page itself")
+
+    monkeypatch.setattr(NetworkListingService, "submit_intake", forbid_retrieval)
+    monkeypatch.setattr(NetworkListingService, "_get_snapshot_service", forbid_retrieval)
+    prepare_database(intake_blank_db.url())
+    bundle = _bundle(intake_blank_db, monkeypatch)
+    try:
+        client = _client(bundle)
+        linked, unlinked = (ready_scenario(intake_blank_db.url(), bundle, client, retained_history=history)["intake_id"]
+                            for history in ("linked-retrieval-failure", "retrieval-timeout"))
+
+        def listed(retryable):
+            response = client.get(f"{BASE}/intake", params={"retryable": retryable}, headers=headers())
+            assert response.status_code == 200, response.text
+            return {item["id"] for item in response.json()["items"]}
+
+        def retry(intake_id, command_headers):
+            return client.post(f"{BASE}/intake/{intake_id}/retry", json={}, headers=command_headers)
+
+        before = intake_retry_evidence(bundle, linked)
+        job_id, [job] = before["job_id"], before["jobs"]
+        assert (before["stage"], before["version"]) == ("FAILED", 1)
+        assert job["job_id"] == job_id and (job["status"], job["delivery_state"]) == ("failed", "dead_letter")
+        assert before["retry_audits"] == before["retry_receipts"] == []
+        assert bundle.job_queue.get(job_id).payload["intake_id"] == linked
+        record = client.get(f"{BASE}/intake/{linked}", headers=headers()).json()
+        assert record["sourceId"] == "SRC-SYNTHETIC" and record["policy"] == "APPROVED_RETRIEVAL"
+
+        # The same failure without a job has nothing to queue again. If its source
+        # may be read, the command refuses it.
+        without_job = intake_retry_evidence(bundle, unlinked)
+        assert without_job["stage"] == "FAILED" and without_job["job_id"] is None and without_job["jobs"] == []
+        assert (listed(True), listed(False)) == ({linked}, {unlinked})
+        with monkeypatch.context() as approved:
+            _synthetic_approved_policy(approved)
+            refused = retry(unlinked, headers())
+        assert refused.status_code == 503, refused.text
+        assert intake_retry_evidence(bundle, unlinked) == without_job
+
+        command = headers(key="synthetic-browser-linked-retry")
+        accepted = retry(linked, command)
+        assert accepted.status_code == 200, accepted.text
+        receipt = accepted.json()
+        assert (receipt["id"], receipt["jobId"], receipt["stage"], receipt["version"]) == (linked, job_id, "SUBMITTED", 2)
+        queued = intake_retry_evidence(bundle, linked)
+        assert queued == {
+            "stage": "SUBMITTED", "version": 2, "job_id": job_id,
+            "jobs": [{"job_id": job_id, "status": "queued", "delivery_state": None, "attempts": 0,
+                      "version": job["version"] + 1}],
+            "retry_audits": [{"job_id": job_id, "stage": "SUBMITTED"}],
+            "retry_receipts": [{"job_id": job_id, "stage": "SUBMITTED", "version": 2}],
+        }
+        assert (listed(True), listed(False)) == (set(), {linked, unlinked})
+        # The real source gate blocks this synthetic source, so the command settles
+        # the case without a job in place. It is not fetched and no job appears.
+        settled = retry(unlinked, headers())
+        assert settled.status_code == 200 and settled.json()["stage"] == "QUARANTINED", settled.text
+        assert intake_retry_evidence(bundle, unlinked)["jobs"] == []
+        assert intake_retry_evidence(bundle, linked) == queued
+    finally:
+        bundle.engine.close()
+
+    bundle = _bundle(intake_blank_db, monkeypatch)
+    try:
+        client = _client(bundle)
+        assert intake_retry_evidence(bundle, linked) == queued
+        # The same intent reads its first receipt; a new one is refused while the
+        # job is queued, running or done.
+        replay = retry(linked, command)
+        assert replay.status_code == 200 and replay.json() == receipt
+        assert intake_retry_evidence(bundle, linked) == queued
+        for status in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.SUCCEEDED):
+            if status != JobStatus.QUEUED:
+                bundle.job_queue.update_status(job_id, status)
+            held = intake_retry_evidence(bundle, linked)
+            assert held["jobs"][0]["status"] == status.value
+            assert linked not in listed(True)
+            denied = retry(linked, headers())
+            assert denied.status_code == 409 and denied.json()["detail"] == "INTAKE_JOB_NOT_RETRYABLE", denied.text
+            assert intake_retry_evidence(bundle, linked) == held
     finally:
         bundle.engine.close()
 

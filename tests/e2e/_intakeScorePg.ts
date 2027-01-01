@@ -1,4 +1,4 @@
-import { expect, request as playwrightRequest, test as playwrightTest, type Page, type Request, type Response } from "@playwright/test";
+import { expect, request as playwrightRequest, test as playwrightTest, type APIRequestContext, type Page, type Request, type Response } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -234,7 +234,8 @@ export type PgScenario = {
 
 export async function openPgScenario(page: Page, options: {
   entry?: "intake" | "radar" | "inbox";
-  retainedHistory?: "assisted-entry-only" | "possible-match" | "retrieval-timeout" | "revision" | "auth-required" | "policy-unknown";
+  retainedHistory?: "assisted-entry-only" | "possible-match" | "retrieval-timeout" | "revision" | "auth-required" | "policy-unknown"
+    | "linked-retrieval-failure";
 } = {}) {
   const api = await playwrightRequest.newContext({ baseURL: PG_API, extraHTTPHeaders: { "x-synthetic-control": PG_CONTROL } });
   const response = await api.post("/_synthetic/scenarios", options.retainedHistory
@@ -304,7 +305,7 @@ export async function openPgScenario(page: Page, options: {
   }
   await expect(page.getByTestId("intake-detail-id")).toHaveText(scenario.intake_id, { timeout: 30_000 });
   const retainedStage = { "assisted-entry-only": "待人工補錄", "possible-match": "待人工覆核", "retrieval-timeout": "處理失敗", "revision": "可決策",
-    "auth-required": "待人工補錄", "policy-unknown": "已隔離" };
+    "auth-required": "待人工補錄", "policy-unknown": "已隔離", "linked-retrieval-failure": "處理失敗" };
   await expect(page.getByTestId("intake-detail-stage")).toHaveText(options.retainedHistory
     ? retainedStage[options.retainedHistory] : "可決策");
   return { api, scenario };
@@ -356,6 +357,64 @@ export async function reloadPgIntake(page: Page, scenario: PgScenario) {
   const record = await response.json();
   expect(record.id).toBe(scenario.intake_id);
   return record;
+}
+
+type RetryReceipt = { job_id: string | null; stage: string };
+/** What PostgreSQL holds for one case: its own retrieval jobs, not the promotion's SiteScore job. */
+export type PgRetryEvidence = {
+  stage: string; version: number; job_id: string | null;
+  jobs: Array<{ job_id: string; status: string; delivery_state: string | null; attempts: number; version: number }>;
+  retry_audits: RetryReceipt[]; retry_receipts: Array<RetryReceipt & { version: number }>;
+};
+
+export async function readPgRetry(api: APIRequestContext, scenario: PgScenario): Promise<PgRetryEvidence> {
+  const response = await api.get(`/_synthetic/evidence/${scenario.scenario_id}`);
+  expect(response.status(), await response.text()).toBe(200);
+  return (await response.json()).intake_retry;
+}
+
+/** The one job of a failed case after exactly one accepted retry; nothing else may have changed. */
+export function queuedOnce(failed: PgRetryEvidence): PgRetryEvidence {
+  expect(failed).toMatchObject({ stage: "FAILED", retry_audits: [], retry_receipts: [] });
+  expect(failed.jobs).toEqual([expect.objectContaining({ job_id: failed.job_id, status: "failed" })]);
+  const receipt = { job_id: failed.job_id, stage: "SUBMITTED" };
+  return { stage: "SUBMITTED", version: failed.version + 1, job_id: failed.job_id,
+    jobs: [{ job_id: failed.job_id!, status: "queued", delivery_state: null, attempts: 0, version: failed.jobs[0].version + 1 }],
+    retry_audits: [receipt], retry_receipts: [{ ...receipt, version: failed.version + 1 }] };
+}
+
+/** Send a retry outside the page: the browser's own command again, or a new intent with a new key. */
+export async function sendPgRetry(api: APIRequestContext, scenario: PgScenario, key: string) {
+  return api.post(`${pgIntakePath(scenario)}/retry`, { data: {}, headers: { ...MANAGER_HEADERS,
+    "x-tenant-id": scenario.tenant_id, "x-subject-id": scenario.proposer_id,
+    "Idempotency-Key": key, "X-Correlation-Id": randomUUID() } });
+}
+
+/** The registered worker takes the queued job itself. Its source gate refuses this synthetic source, so nothing is fetched. */
+export async function deliverPgRetry(api: APIRequestContext, scenario: PgScenario, queued: PgRetryEvidence) {
+  const drained = await api.post("/_synthetic/worker/drain", { data: { scenario_id: scenario.scenario_id }, timeout: 45_000 });
+  expect(drained.status(), await drained.text()).toBe(200);
+  const delivered = (await drained.json()).intake_retry as PgRetryEvidence;
+  expect(delivered).toMatchObject({ stage: "QUARANTINED", version: queued.version + 1, job_id: queued.job_id,
+    retry_audits: queued.retry_audits, retry_receipts: queued.retry_receipts });
+  expect(delivered.jobs).toEqual([expect.objectContaining({ job_id: queued.job_id, status: "succeeded", attempts: 1 })]);
+  return delivered;
+}
+
+/** Use the inbox's own retry filter and wait for the page of rows it asked for. */
+export async function filterPgInboxByRetry(page: Page, retryable: "true" | "false") {
+  const listing = observeGet(page, (request) => {
+    const url = new URL(request.url());
+    return url.pathname === "/api/v1/operator/network-listings/intake" && url.searchParams.get("retryable") === retryable;
+  }, `filterPgInboxByRetry(${retryable})`);
+  try {
+    await page.getByTestId("intake-filter-retryable").selectOption(retryable);
+    const observed = await listing.wait();
+    expect(observed.response.status(), `${getFailureContext(observed, "filterPgInboxByRetry")}\n${await observed.response.text()}`).toBe(200);
+  } finally {
+    listing.cancel();
+  }
+  await expect(page.getByTestId("intake-table")).toBeVisible();
 }
 
 /** Enter the actual Radar with a measured, durable listing; no UI route stub. */

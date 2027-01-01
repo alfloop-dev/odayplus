@@ -33,6 +33,7 @@ from tests.support.intake_score_synthetic import (
     TENANT,
     BrowserModelRuntime,
     RetainedBrowserHistory,
+    intake_retry_evidence,
     prepare_database,
     ready_scenario,
 )
@@ -179,8 +180,13 @@ def create_app():
                             "prediction_count": len(repository.get_predictions(prediction_id)) if prediction_id else 0},
                 "audits": audit_rows,
                 "event_types": events, "inferences": observations.get(scenario_id, []),
+                "intake_retry": intake_retry_evidence(bundle, case["intake_id"]),
                 "read_model_runtime": {"scope": "SYNTHETIC_READ_ONLY_NO_PRODUCTION_MODEL",
                                        "infer_calls": read_runtime.infer_calls}}
+
+    def delivered_job(evidence):
+        """The job one drain executes: the promotion's score job, else the case's own retrieval job."""
+        return evidence["job"] or next(iter(evidence["intake_retry"]["jobs"]), None)
 
     @app.get("/_synthetic/health")
     def health():
@@ -227,9 +233,10 @@ def create_app():
     def drain(body: Drain):
         with controls:
             before = state(body.scenario_id)
-            if not before["job"]:
+            selected = delivered_job(before)
+            if not selected:
                 raise HTTPException(409, "Browser must request and approve a real promotion first")
-            selected_id = before["job"]["job_id"]
+            selected_id = selected["job_id"]
             worker_bundle = build_persistence(mode="postgresql")
             registry = build_default_registry()
 
@@ -254,7 +261,7 @@ def create_app():
                     if not worker.run_once():
                         break
                     current = state(body.scenario_id)
-                    if current["job"]["status"] in {"SUCCEEDED", "FAILED", "DEAD_LETTER", "CANCELLED"}:
+                    if delivered_job(current)["status"].upper() in {"SUCCEEDED", "FAILED", "DEAD_LETTER", "CANCELLED"}:
                         break
                 return state(body.scenario_id)
             finally:

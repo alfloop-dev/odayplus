@@ -1,7 +1,8 @@
 """Explicit synthetic PostgreSQL inputs for browser queue integration.
 
 These are test records, not real property/source/model admission or persona UAT.
-No command receipt, candidate, job state or result is manufactured by this seed.
+No command receipt, candidate or result is manufactured by this seed. The one
+job state it sets is the failed retrieval of ``linked-retrieval-failure``.
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ from shared.infrastructure.persistence.assisted_listing_intake import apply_upgr
 from shared.infrastructure.persistence.operator_intake_workflow import (
     OperatorIntakeWorkflowRepository,
 )
+from shared.jobs.queue import JobDeliveryState, JobRequest, JobStatus
 from tests.intake_registry_fixture import (
     APPROVER,
     MANAGER,
@@ -42,7 +44,7 @@ from tests.intake_registry_fixture import (
 )
 
 SCOPE = "ISOLATED_SYNTHETIC_PG_BROWSER_NOT_PRODUCTION_ADMISSION"
-RetainedBrowserHistory = Literal["assisted-entry-only", "possible-match", "retrieval-timeout", "revision", "auth-required", "policy-unknown"]
+RetainedBrowserHistory = Literal["assisted-entry-only", "possible-match", "retrieval-timeout", "revision", "auth-required", "policy-unknown", "linked-retrieval-failure"]
 
 
 def _insert_policy(connection, row, tenant, approver, now):
@@ -1355,12 +1357,58 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
         assert metadata_thread is None or not metadata_thread.is_alive(), "Owned metadata transport did not stop"
 
 
+INTAKE_JOB_TYPE = "assisted-listing-intake"
+
+
+def enqueue_linked_intake_job(bundle, record, *, actor_key):
+    """Queue the retrieval job of one retained submission and record its id on the case.
+
+    The payload names the same case and tenant, which the retry command checks.
+    Call it inside the transaction that saves ``record``.
+    """
+    job, created = bundle.job_queue.enqueue(JobRequest(
+        job_type=INTAKE_JOB_TYPE, payload={
+            "intake_id": record["id"], "url": record["originalUrl"], "tenant_id": record["tenantId"],
+            "heat_zone_id": record["heatZoneId"], "actor_role_id": Role.SITE_REVIEWER.value,
+            "actor_name": record["submittedBy"],
+        }, idempotency_key="intake-submit:" + sha256(f"{record['tenantId']}:{actor_key}".encode()).hexdigest(),
+    ), correlation_id=record["correlationId"])
+    assert created
+    record["jobId"] = job.job_id
+    return job
+
+
+def intake_retry_evidence(bundle, intake_id):
+    """Read one case, every retrieval job naming it and its retry receipts from PostgreSQL.
+
+    The jobs are found by the case they name, not by the case's own ``jobId``,
+    so a second queued job would show. This is not the promotion's SiteScore job.
+    """
+    store = bundle.assisted_intake_store
+    store.refresh(TENANT)
+    case = store.intakes[intake_id]
+    presentation = case["operator_presentation"]
+    receipts = [record.response for record in bundle.operator_intake_repository_for_tenant(TENANT).list_idempotency_records()
+                if record.action == "retry_intake" and record.response["id"] == intake_id]
+    jobs = bundle.engine.query(
+        "SELECT job_id,status,delivery_state,attempts,version FROM durable_jobs "
+        "WHERE job_type=? AND payload_json ->> 'intake_id'=? AND payload_json ->> 'tenant_id'=? ORDER BY job_id",
+        (INTAKE_JOB_TYPE, intake_id, TENANT))
+    return {
+        "stage": case["state"], "version": case["version"], "job_id": presentation.get("jobId"),
+        "jobs": [dict(row) for row in jobs],
+        "retry_audits": [event["metadata"] for event in presentation["auditEvents"] if event["action"] == "intake.retry"],
+        "retry_receipts": [{"job_id": receipt.get("jobId"), "stage": receipt["stage"], "version": receipt["version"]}
+                           for receipt in receipts],
+    }
+
+
 def ready_scenario(database_url, bundle, client, *,
         retained_history: RetainedBrowserHistory | None = None):
     # The no-body control retains its original ready scenario. Explicit history
     # variants stop before the original UI correction/decision/recovery commands.
     # These fixtures attest neither fresh source policy nor successful retrieval.
-    if retained_history not in (None, "assisted-entry-only", "possible-match", "retrieval-timeout", "revision", "auth-required", "policy-unknown"):
+    if retained_history not in (None, "assisted-entry-only", "possible-match", "retrieval-timeout", "revision", "auth-required", "policy-unknown", "linked-retrieval-failure"):
         raise ValueError("Unknown retained browser history")
     scenario_id = str(uuid4())
     source_id = "synthetic-browser-" + scenario_id
@@ -1375,15 +1423,19 @@ def ready_scenario(database_url, bundle, client, *,
     submitted_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     url = "https://rent.591.com.tw/browser-" + scenario_id
     history = {}
-    if retained_history in {"possible-match", "revision", "retrieval-timeout"}:
+    linked_job = retained_history == "linked-retrieval-failure"
+    if retained_history in {"possible-match", "revision", "retrieval-timeout", "linked-retrieval-failure"}:
         from modules.external_data.application.assisted_intake import SOURCE_REGISTRY
 
         # Preserve these original synthetic records' recorded retrieval policy
         # for the legacy stepper. This is historical presentation only: no
-        # current source registry, grant, captured evidence or job is created.
+        # current source registry, grant or captured evidence is created.
         policy = next(source for source in SOURCE_REGISTRY if source.domain == "synthetic.example")
         url = "https://" + policy.canonical_host + "/retained-" + scenario_id
         history.update(policy=policy.policy, policyLabel="已核准擷取", policyReason=policy.policy_reason)
+        if linked_job:
+            # A submission with a retrieval job records the source of its own policy.
+            history["sourceId"] = policy.source_id
     listing_id = None
     target_seed = None
     if retained_history in {"possible-match", "revision"}:
@@ -1444,7 +1496,7 @@ def ready_scenario(database_url, bundle, client, *,
         reason = "Explicit retained governance finding: no approved source-use policy; no retrieval is attested."
         history = {"stage": "QUARANTINED", "policy": "POLICY_UNKNOWN", "policyLabel": "政策未知",
             "policyReason": reason, "matchResult": MatchResult("QUARANTINED", 0.0, None, (), reason).to_dict()}
-    elif retained_history == "retrieval-timeout":
+    elif retained_history in {"retrieval-timeout", "linked-retrieval-failure"}:
         from modules.external_data.application.assisted_intake import RETRIEVAL_CORPUS
 
         failure = RETRIEVAL_CORPUS["https://www.synthetic.example/detail-50000001.html"].failure
@@ -1453,7 +1505,7 @@ def ready_scenario(database_url, bundle, client, *,
     with repository.transaction():
         if target_seed:
             bundle.listing_repository_for_tenant(TENANT).save_listing(*target_seed)
-        repository.save_intake({
+        record = {
             "id": iid, "tenantId": TENANT, "intakeMethod": "URL",
             "originalUrl": url, "canonicalUrl": url, "heatZoneId": None,
             "submitter": MANAGER, "submittedBy": MANAGER, "owner": MANAGER,
@@ -1464,7 +1516,13 @@ def ready_scenario(database_url, bundle, client, *,
             "correlationId": correlation_id, "parsedFields": {}, "matchResult": None,
             "rawSnapshot": None, "snapshotId": None, "capturedAt": None,
             "parserVersion": None, "auditEvents": [], **history,
-        })
+        }
+        if linked_job:
+            # The state the worker leaves when its delivery attempts are used up.
+            job = enqueue_linked_intake_job(bundle, record, actor_key=scenario_id)
+            bundle.job_queue.update_status(job.job_id, JobStatus.FAILED, delivery_state=JobDeliveryState.DEAD_LETTER,
+                                           error_message=history["failure"]["summary"])
+        repository.save_intake(record)
     base = "/api/v1/operator/network-listings/intake"
     retained = client.get(f"{base}/{iid}", headers=headers())
     assert retained.status_code == 200, retained.text

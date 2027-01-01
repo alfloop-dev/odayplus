@@ -48,7 +48,7 @@ import { dirname, join } from "node:path";
  * ============================================================================
  */
 
-import { test, loginNativeSession, nativeBrowserInput, openNativeIntakeList, openPgScenario, PG_API, PG_WEB, reloadAndRead, reloadPgIntake, submitNativeURL, type PgScenario } from "./_intakeScorePg";
+import { test, loginNativeSession, nativeBrowserInput, openNativeIntakeList, openPgScenario, PG_API, PG_WEB, deliverPgRetry, filterPgInboxByRetry, pgIntakePath, queuedOnce, readPgRetry, reloadAndRead, reloadPgIntake, sendPgRetry, submitNativeURL, type PgScenario } from "./_intakeScorePg";
 
 import {
   acquireOperatorBackendLock,
@@ -555,7 +555,9 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
       "UNAVAILABLE",
     );
 
-    // This retained case has no durable job, so the retry command would refuse it (503).
+    // This retained case has no durable job: nothing can be queued again, so no retry is offered.
+    const unlinked = await readPgRetry(api, scenario);
+    expect(unlinked).toMatchObject({ stage: "FAILED", job_id: null, jobs: [] });
     await expect(page.getByTestId("error-action-retry")).toHaveCount(0);
     await page.getByTestId("error-toggle-preserved-input").click();
     await expect(page.getByTestId("error-preserved-input-json")).toContainText(scenario.original_url);
@@ -564,6 +566,57 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
     await expect(page.getByTestId("error-code")).toHaveText("[ODP-INTAKE-RETRIEVAL-TIMEOUT]");
     expect(await getIntakeApi(scenario.intake_id, scenario)).toMatchObject({ stage: "FAILED", version: 1,
       originalUrl: scenario.original_url, rawSnapshot: null, parserVersion: null });
+
+    // The same failure with its own failed job is retried from the inbox row.
+    const linked = await openPgScenario(page, { entry: "inbox", retainedHistory: "linked-retrieval-failure" });
+    try {
+      const id = linked.scenario.intake_id;
+      const row = page.getByTestId(`intake-inbox-row-${id}`);
+      const unlinkedRow = page.getByTestId(`intake-inbox-row-${scenario.intake_id}`);
+      const failed = await readPgRetry(linked.api, linked.scenario);
+      const queued = queuedOnce(failed);
+      await filterPgInboxByRetry(page, "false");
+      await expect(unlinkedRow).toContainText("不可重試");
+      await expect(row).toHaveCount(0);
+      await filterPgInboxByRetry(page, "true");
+      await expect(row).toContainText("可重試");
+      await expect(row).not.toContainText("不可重試");
+      await expect(unlinkedRow).toHaveCount(0);
+
+      const action = page.getByTestId(`intake-row-action-${id}`);
+      await expect(action).toHaveText("重試 →");
+      const [response] = await Promise.all([
+        page.waitForResponse((candidate) => candidate.request().method() === "POST"
+          && new URL(candidate.url()).pathname === `${pgIntakePath(linked.scenario)}/retry`),
+        action.click(),
+      ]);
+      expect(response.status(), await response.text()).toBe(200);
+      const receipt = await response.json();
+      expect(receipt).toMatchObject({ id, jobId: failed.job_id, stage: "SUBMITTED", version: failed.version + 1 });
+      expect(await readPgRetry(linked.api, linked.scenario)).toEqual(queued);
+
+      // The queued case leaves 可重試 at once, and stays out of it after a reload.
+      await expect(row).toHaveCount(0);
+      await page.reload();
+      await expect(page.getByTestId("intake-filter-retryable")).toHaveValue("true");
+      await filterPgInboxByRetry(page, "false");
+      await expect(page.getByTestId(`intake-row-stage-${id}`)).toHaveText("已送出");
+      await expect(row).toContainText("不可重試");
+      await expect(action).not.toHaveText("重試 →");
+
+      // The same intent again returns the first receipt; a new one is refused. Neither queues the job.
+      const key = (await response.request().allHeaders())["idempotency-key"];
+      expect(key).toBeTruthy();
+      const replay = await sendPgRetry(linked.api, linked.scenario, key);
+      expect(replay.status(), await replay.text()).toBe(200);
+      expect(await replay.json()).toEqual(receipt);
+      const denied = await sendPgRetry(linked.api, linked.scenario, `${key}-new-intent`);
+      expect(denied.status(), await denied.text()).toBe(409);
+      expect((await denied.json()).detail).toBe("INTAKE_JOB_NOT_RETRYABLE");
+      expect(await readPgRetry(linked.api, linked.scenario)).toEqual(queued);
+      await deliverPgRetry(linked.api, linked.scenario, queued);
+      expect(await readPgRetry(api, scenario)).toEqual(unlinked);
+    } finally { await linked.api.dispose(); }
     } finally { await api.dispose(); }
   });
 
