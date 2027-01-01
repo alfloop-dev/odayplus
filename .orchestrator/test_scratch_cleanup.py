@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -390,6 +391,7 @@ class SweepTests(ScratchCase):
             report = self.sweep(failures=1)
         self.assertEqual((report["removed"], report["kept"]), (1, {"changed": 1}))
         self.assertIn("Permission denied", report["errors"][0])
+        self.assertNotIn(str(self.root), report["errors"][0])  # It would count as a mention later.
         self.assertEqual((files_in(stuck), later.exists()), ({"file": 4096}, False))
 
     def test_run_out_of_time_is_reported(self) -> None:
@@ -1145,6 +1147,581 @@ sc.Sweep._delete_file = delete
         self.assertGreaterEqual(row["checks"], row["files"] + row["dirs"])
 
 
+class ExactStateTests(CheckoutCase):
+    """What the review of 1fbccf5c found: pushed content in the wrong place, and changes at the last moment."""
+
+    def rows_kept(self, sweep_report: dict | None = None) -> list[dict]:
+        return [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def test_pushed_content_that_is_not_the_worktrees_own_is_a_change(self) -> None:
+        other = self.FILES["docs/a.md"]
+
+        def deleted(root: Path) -> None:
+            (root / "src/app.py").unlink()
+
+        def replaced(root: Path) -> None:
+            (root / "src/app.py").write_text(other, encoding="utf-8")
+
+        def untracked(root: Path) -> None:
+            (root / "src/copy.py").write_text(other, encoding="utf-8")
+
+        def ignored(root: Path) -> None:
+            (root / "final.receipt").write_text(other, encoding="utf-8")
+
+        def moved(root: Path) -> None:
+            (root / "docs/a.md").rename(root / "docs/b.md")
+
+        def executable(root: Path) -> None:
+            (root / "src/app.py").chmod(0o755)
+
+        def only_staged(root: Path) -> None:
+            replaced(root)
+            git(root, "add", "src/app.py")
+            (root / "src/app.py").write_text(self.FILES["src/app.py"], encoding="utf-8")
+
+        def staged_mode(root: Path) -> None:
+            git(root, "update-index", "--chmod=+x", "src/app.py")
+
+        def staged_removal(root: Path) -> None:
+            git(root, "rm", "-q", "--cached", "src/app.py")
+
+        def announced(root: Path) -> None:
+            untracked(root)
+            git(root, "add", "-N", "src/copy.py")
+
+        def deleted_and_hidden(root: Path) -> None:
+            git(root, "update-index", "--skip-worktree", "src/app.py")
+            deleted(root)
+
+        def replaced_and_hidden(root: Path) -> None:
+            git(root, "update-index", "--assume-unchanged", "src/app.py")
+            replaced(root)
+
+        cases = {
+            deleted: {"src/app.py": "missing"}, replaced: {"src/app.py": "modified"},
+            untracked: {"src/copy.py": "untracked"}, ignored: {"final.receipt": "untracked"},
+            moved: {"docs/a.md": "missing", "docs/b.md": "untracked"}, executable: {"src/app.py": "mode_changed"},
+            only_staged: {"src/app.py": "staged"}, staged_mode: {"src/app.py": "staged"},
+            staged_removal: {"src/app.py": "staged"}, announced: {"src/copy.py": "untracked"},
+            deleted_and_hidden: {"src/app.py": "missing"}, replaced_and_hidden: {"src/app.py": "modified"},
+        }
+        before = {}
+        for change in cases:
+            root = self.worktree(change.__name__)
+            change(root)
+            before[root] = files_in(root)
+        self.truth()
+        for hours in (2, 999):
+            self.assertEqual(self.cycle(hours=hours), 0)
+            report = json.loads((self.report_dir / "last-report.json").read_text())
+            self.assertEqual((report["copies"], report["kept"]["checkout_unsaved"]), (0, len(cases)))
+            self.assertEqual({root: files_in(root) for root in before}, before)
+            rows = {row["path"]: row["because"] for row in self.rows_kept()}
+            for change, expected in cases.items():
+                shown = f"run/claude-1/{change.__name__}/"
+                found = {path.removeprefix(shown): why for path, why in rows.items() if path.startswith(shown)}
+                self.assertEqual(found, expected, change.__name__)
+        registered = len(list((self.repo / ".git/worktrees").iterdir()))
+        self.assertEqual(registered, len(cases))
+
+    def three_kinds(self, label: str) -> Iterator[tuple[str, Path]]:
+        yield "entry", self.fill(self.tmp(label))
+        yield "files", self.unpacked(f"{label}-files")
+        yield "worktree", self.worktree(f"{label}-tree")
+
+    def during_the_last_read(self, root: Path, act) -> dict:
+        """Sweep, and call `act(path)` once in the middle of the reading right before a deletion."""
+        real, done = scratch._hash_content, []
+
+        def read(handle, size, tick):
+            path = Path(os.readlink(f"/proc/self/fd/{handle}"))
+            deleting = any(frame.name == "_delete_file" for frame in traceback.extract_stack(limit=3))
+            if deleting and root in path.parents and not done:
+                done.append(path)
+                act(path)
+            return real(handle, size, tick)
+
+        with mock.patch.object(scratch, "_hash_content", read):
+            report = self.release(hours=30)
+        self.assertEqual(len(done), 1)
+        return {**report, "at": done[0]}
+
+    def test_a_process_that_comes_during_the_last_read_stops_it(self) -> None:
+        for number, (kind, root) in enumerate(self.three_kinds("comes"), 1):
+            with self.subTest(kind=kind):
+                before = files_in(root)
+                report = self.during_the_last_read(root, lambda _path, root=root, number=number: self.process(number, cwd=root))
+                self.assertEqual((files_in(root), report["kept"]["in_use"] >= 1, report["bytes"]), (before, True, 0))
+                subprocess.run(["rm", "-rf", str(self.proc / str(number)), str(root)], check=True)
+                git(self.repo, "worktree", "prune")
+
+    def test_a_file_replaced_during_the_last_read_is_the_one_that_stays(self) -> None:
+        """The old content was pushed and is what gets read; what has the name by then was not."""
+        for kind, root in self.three_kinds("replaced"):
+            with self.subTest(kind=kind):
+                def replace(path: Path) -> None:
+                    new = self.home / "new"
+                    new.write_text("work nobody pushed\n", encoding="utf-8")
+                    new.replace(path)
+
+                report = self.during_the_last_read(root, replace)
+                self.assertEqual(report["at"].read_text(encoding="utf-8"), "work nobody pushed\n")
+                self.assertEqual([path for path in root.rglob("*") if path.name.startswith(".scratch-cleanup-")], [])
+                self.assertEqual(report["removed"], 0)
+                git(self.repo, "worktree", "prune")
+                subprocess.run(["rm", "-rf", str(root)], check=True)
+                git(self.repo, "worktree", "prune")
+
+    def test_a_directory_replaced_during_the_last_read_is_left_alone(self) -> None:
+        for kind, root in self.three_kinds("folder"):
+            with self.subTest(kind=kind):
+                aside = self.home / f"aside-{kind}"
+
+                def replace(path: Path, aside=aside) -> None:
+                    path.parent.rename(aside)
+                    path.parent.mkdir()
+                    (path.parent / path.name).write_text("work nobody pushed\n", encoding="utf-8")
+
+                report = self.during_the_last_read(root, replace)
+                self.assertEqual(report["at"].read_text(encoding="utf-8"), "work nobody pushed\n")
+                self.assertTrue((aside / report["at"].name).exists())
+                git(self.repo, "worktree", "prune")
+                subprocess.run(["rm", "-rf", str(root)], check=True)
+                git(self.repo, "worktree", "prune")
+
+    def test_what_takes_the_place_of_a_file_or_a_directory_at_the_very_last_step_stays(self) -> None:
+        """Every check has passed by then. Only the order of the steps protects it."""
+        real = os.rename
+        root = self.unpacked()
+        done: list[str] = []
+
+        def rename(name, new, *, src_dir_fd, dst_dir_fd):
+            if not done:
+                done.append(name)
+                (root / "src" / name).unlink()
+                (root / "src" / name).write_text("work nobody pushed\n", encoding="utf-8")
+            if name == "empty.py":
+                (root / "src" / name).unlink()
+                (root / "src" / name).write_text("first\n", encoding="utf-8")
+            if name == "README.md":
+                (root / name).unlink()
+                self.fill(root, {"README.md/notes": "a directory by now\n"})
+            real(name, new, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            if name == "empty.py":  # Neither of the two may replace the other.
+                (root / "src" / name).write_text("second\n", encoding="utf-8")
+            if name == "a.md":  # And this name is taken again before the file can come back.
+                (root / "docs/a.md").write_text("came meanwhile\n", encoding="utf-8")
+
+        with mock.patch.object(scratch.os, "rename", rename):
+            report = self.release(failures=1)
+        self.assertEqual(done, ["app.py"])
+        found = {name: (root / name).read_text() for name in files_in(root)}
+        parked = [name for name in found if name.startswith("src/.scratch-cleanup-")]
+        self.assertEqual([found.pop(name) for name in parked], ["first\n"])
+        self.assertIn("empty.py stays as .scratch-cleanup-", report["errors"][0])
+        self.assertEqual(found, {
+            "src/empty.py": "second\n",
+            "src/app.py": "work nobody pushed\n", "docs/a.md": "came meanwhile\n", "README.md/notes": "a directory by now\n",
+        })
+        self.assertEqual(report["partial"], 1)
+
+    def test_an_open_or_mapped_file_stays_whoever_has_it(self) -> None:
+        """Another account's open files are not in the process table this one can read. The kernel knows them."""
+        code = (
+            "import mmap, sys\nhandle = open(sys.argv[1])\n"
+            "if sys.argv[2] == 'mapped':\n    area = mmap.mmap(handle.fileno(), 0, prot=mmap.PROT_READ)\n    handle.close()\n"
+            "print('ready', flush=True)\nsys.stdin.read()"
+        )
+        for how in ("open", "mapped"):
+            for kind, root in self.three_kinds(how):
+                with self.subTest(how=how, kind=kind):
+                    before = files_in(root)
+                    with subprocess.Popen(
+                        [sys.executable, "-c", code, str(root / "src/app.py"), how], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    ) as child:
+                        child.stdout.readline()
+                        report = self.release(hours=30)  # With an empty process table.
+                        child.stdin.close()
+                    # The one larger file of a worktree went before it.
+                    self.assertEqual(before.keys() - files_in(root).keys(), {".gitignore"} if kind == "worktree" else set())
+                    self.assertEqual(report["kept"]["in_use"], 1)
+                    git(self.repo, "worktree", "prune")
+                    subprocess.run(["rm", "-rf", str(root)], check=True)
+                    git(self.repo, "worktree", "prune")
+
+    def test_a_file_somebody_starts_to_open_during_the_last_read_stays(self) -> None:
+        root = self.unpacked()
+        children = []
+
+        def start_to_open(path: Path) -> None:
+            children.append(subprocess.Popen([sys.executable, "-c", "import sys; print(open(sys.argv[1]).read())", str(path)], stdout=subprocess.PIPE))
+            handle = time.monotonic() + 20.0
+            while time.monotonic() < handle:  # Until the kernel holds it back.
+                if "open" in Path(f"/proc/{children[0].pid}/wchan").read_text() or "lease" in Path(f"/proc/{children[0].pid}/wchan").read_text():
+                    break
+                with contextlib.suppress(OSError):
+                    os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+                time.sleep(0.02)
+
+        report = self.during_the_last_read(root, start_to_open)
+        output, _errors = children[0].communicate(timeout=30)
+        self.assertEqual(output.decode(), self.FILES["src/app.py"] + "\n")
+        self.assertEqual(report["at"].read_text(encoding="utf-8"), self.FILES["src/app.py"])
+
+    def test_names_with_spaces_are_found_in_arguments_and_variables(self) -> None:
+        cases = {
+            "argument": ("cmdline", lambda path: f"tool\0{path}/src/app.py\0-x\0"),
+            "option": ("cmdline", lambda path: f"tool\0--input={path}\0"),
+            "shell quotes": ("cmdline", lambda path: f"sh\0-c\0cat '{path}/README.md' | wc\0"),
+            "shell escapes": ("cmdline", lambda path: "sh\0-c\0cat " + str(path).replace(" ", "\\ ") + " && true\0"),
+            "address": ("cmdline", lambda path: "view\0file://" + str(path).replace(" ", "%20") + "/README.md\0"),
+            "variable": ("environ", lambda path: f"A=b\0WORK={path}\0SECRET=do-not-record\0"),
+            "list": ("environ", lambda path: f"PYTHONPATH=/usr/lib:{path}/src:/opt\0SECRET=do-not-record\0"),
+            "odd spelling": ("environ", lambda path: "WORK=" + str(path).replace("/scratch/", "/scratch/.//") + "\0"),
+        }
+        for number, (label, (source, text)) in enumerate(cases.items(), 1):
+            roots = [self.fill(self.tmp(f"two words {number}")), self.fill(self.entry(f"run with spaces {number}", self.runs) / "base")]
+            self.receipt(f"run with spaces {number}")
+            for root in roots:
+                with self.subTest(label, root=root):
+                    process = self.proc / "77"
+                    process.mkdir()
+                    (process / source).write_bytes(os.fsencode(text(root)))
+                    before = files_in(root)
+                    self.truth()
+                    self.assertEqual(self.cycle(), 0)
+                    self.assertEqual(files_in(root), before)
+                    subprocess.run(["rm", "-rf", str(process)], check=True)
+            self.assertEqual(self.cycle(), 0)
+            self.assertFalse(any(root.exists() for root in roots))
+        written = b"".join(path.read_bytes() for path in self.report_dir.iterdir())
+        self.assertNotIn(b"do-not-record", written)
+
+    def test_a_mention_is_found_however_the_document_writes_it(self) -> None:
+        root = self.tmp('work "a" 暫存')
+        for text in (f"see {root}.", f"see {root}/src/app.py for it", f"({root})"):
+            with self.subTest(text=text):
+                self.fill(root)
+                self.assertIn("mentioned", self.release(hours=999, documents=[json.dumps({"next": text})])["kept"])
+                self.assertEqual(len(files_in(root)), len(self.FILES))
+
+    def test_places_reached_through_a_link_are_the_same_places(self) -> None:
+        alias = self.repo.parent / "alias"
+        alias.symlink_to(self.root)
+        self.config["worker_scratch_cleanup"]["root"] = str(alias)
+        root = self.fill(self.tmp("linked"))
+        self.process(5, environ=f"WORK={alias / root.name}")
+        self.assertEqual(self.release(hours=999)["kept"]["in_use"], 1)
+        subprocess.run(["rm", "-rf", str(self.proc / "5")], check=True)
+        note = json.dumps({"next": f"see {alias / root.name}/src"})
+        self.assertIn("mentioned", self.release(hours=999, documents=[note])["kept"])
+        self.assertEqual(len(files_in(root)), len(self.FILES))
+
+
+class OwnerTests(CheckoutCase):
+    """/tmp and run scratch answer to the same rule: whose it is, and whether that card is done."""
+
+    def test_an_entry_in_tmp_follows_the_card_of_its_run(self) -> None:
+        mine = "codex-20261231T050000Z-eeeeeeee"
+        root = self.fill(self.root / f"compare-{mine}")
+        window = {"started_at": "2026-01-01T00:00:00Z", "finished_at": "2036-01-01T00:00:00Z"}
+        self.receipt(mine, task="T-2", **window)
+        for status in ("in_progress", "review", "review_approved", "blocked", "todo", "", "odd"):
+            for hours in (30, 999):
+                with self.subTest(status=status, hours=hours):
+                    report = self.release(hours=hours, tasks={"T-1": "done", "T-2": status})
+                    self.assertEqual((report["removed"], report["copies"], report["kept"]["open_task"]), (0, 0, 1))
+        going = {"workers": {mine: {"status": "running", "task_id": "T-2"}}}
+        done = {"T-1": "done", "T-2": "done"}
+        self.assertEqual(self.release(hours=999, tasks=done, state=going)["kept"]["active_run"], 1)
+        self.assertEqual(self.release(hours=999, tasks={"T-1": "done"})["kept"]["task_unknown"], 1)
+        self.assertEqual(len(files_in(root)), len(self.FILES))
+        self.assertEqual(self.release(hours=30, tasks=done)["removed"], 1)
+        self.assertFalse(root.exists())
+
+    def test_what_nobody_can_attribute_is_kept_and_listed(self) -> None:
+        window = {"started_at": "2026-01-01T00:00:00Z", "finished_at": "2036-01-01T00:00:00Z"}
+        second = "codex-20261231T050000Z-eeeeeeee"
+        later = "codex-20261231T060000Z-ffffffff"
+        self.receipt(second, **window)
+        self.receipt(later, started_at="2026-01-01T00:00:00Z", finished_at="2026-01-02T00:00:00Z")
+        names = {
+            "compare": "owner_unknown", "T-1": "owner_unknown", f"{RUN}-{second}": "owner_unknown",
+            "pytest-of-somebody": "owner_unknown", f"x{RUN}0": "owner_unknown",
+            "pi-20261231T070000Z-99999999": "run_unknown",
+            f"made-after-{later}": "owner_unknown",  # Somebody else used the name of a run that was over.
+        }
+        for name in names:
+            self.fill(self.root / name)
+        before = files_in(self.root)
+        for hours in (30, 80, 999):
+            report = self.release(hours=hours)
+            self.assertEqual((report["removed"], report["copies"]), (0, 0))
+            self.assertEqual(report["kept"], {"owner_unknown": 6, "run_unknown": 1, "recent" if hours == 2 else "unproven": 1})
+        self.assertEqual(files_in(self.root), before)
+        because = {row["path"].removeprefix("tmp/"): row["because"] for row in report["undecided"]["largest"]}
+        self.assertEqual({name: because[name] for name in names}, names)
+
+
+class ProgressTests(CheckoutCase):
+    """One candidate, however large, holds up neither the others nor itself for ever."""
+
+    # Every look at the process table takes one second of a clock only this process has.
+    SLOW = """
+import types
+clock = [0.0]
+sc.time = types.SimpleNamespace(monotonic=lambda: clock[0], time=sc.time.time)
+real = sc.Sweep._process_names
+def look(self):
+    clock[0] += 1.0
+    return real(self)
+sc.Sweep._process_names = look
+"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.many = {f"bulk/{index}.txt": f"{index}\n" * (index + 1) for index in range(40)}
+        self.fill(self.repo, self.many)
+        self.publish()
+        self.truth()
+
+    def shared(self, seconds: float, sweep_seconds: float = 1e6) -> str:
+        self.config["worker_scratch_cleanup"]["max_runtime_seconds"] = sweep_seconds
+        return self.SLOW + f"\nsc.CANDIDATE_SECONDS = {seconds}\n"
+
+    def aged(self, run_id: str, mtime: float) -> Path:
+        entry = self.entry(run_id, self.runs, text="what this round found\n")
+        self.receipt(run_id)
+        os.utime(entry, (mtime, mtime))
+        return entry
+
+    def test_the_oldest_candidate_uses_its_share_and_the_rest_go(self) -> None:
+        everything = {**self.FILES, **self.many}
+        large = self.fill(self.aged("claude-0", 1.0) / "base", everything)
+        small = [self.fill(self.aged(f"claude-{number + 2}", 2.0 + number) / "base") for number in range(3)]
+        left = [len(files_in(large))]
+        for _round in range(6):
+            self.assertEqual(self.cycle(self.shared(15.0)), 0)
+            self.assertFalse(any(root.exists() for root in small))
+            left.append(len(files_in(large)) if large.exists() else 0)
+            if not large.exists():
+                break
+            report = json.loads((self.report_dir / "last-report.json").read_text())
+            self.assertEqual((report["truncated"], report["kept"]["time_share"]), (False, 1))
+        self.assertEqual(left[-1], 0)
+        self.assertEqual(left, sorted(set(left), reverse=True), "each round took some")
+        rows = [row for row in self.rows() if row["name"] == "run/claude-0/base"]
+        self.assertEqual(sum(row["files"] for row in rows), len(everything))
+        self.assertEqual([row.get("partial", False) for row in rows], [True] * (len(rows) - 1) + [False])
+
+    def test_the_next_part_does_not_wait_for_the_last_one_to_age(self) -> None:
+        """Deleting changes the directories. That is no sign of somebody at work; a new file is."""
+        roots = [self.fill(self.run_dir / name, {**self.FILES, **self.many}) for name in ("base", "used", "meanwhile")]
+        time.sleep(0.1)
+        # Both sweeps look back to this moment.
+        idle = f"\nsc.time.time = lambda: {time.time() + 3600.0}\n"
+        time.sleep(0.1)
+        meanwhile = f"""
+real_unlink = os.unlink
+def unlink(name, *, dir_fd=None):
+    real_unlink(name, dir_fd=dir_fd)
+    if str(name).startswith(".scratch") and "meanwhile" in os.readlink("/proc/self/fd/%d" % dir_fd):
+        Path({str(roots[2])!r}, "src/new.py").write_text("print(4)\\n")
+os.unlink = unlink
+"""
+        self.assertEqual(self.cycle(self.shared(15.0) + idle + meanwhile, hours=0), 0)
+        left = [len(files_in(root)) for root in roots]
+        self.assertTrue(all(0 < count < len(self.FILES) + len(self.many) for count in left), left)
+        (roots[1] / "src/new.py").write_text("print(3)\n", encoding="utf-8")
+        self.assertEqual(self.cycle(self.shared(15.0) + idle, hours=0), 0)
+        self.assertLess(len(files_in(roots[0])), left[0])
+        self.assertEqual(len(files_in(roots[1])), left[1] + 1)
+        self.assertEqual(len(files_in(roots[2])), left[2])
+
+    def test_reading_and_comparing_count_as_well(self) -> None:
+        """A candidate that cannot even be compared in time is kept, and what comes after it goes."""
+        slow = """
+real_blob = sc._blob_id
+def blob(path, info, *tick):
+    if "claude-0" in str(path): clock[0] += 100.0
+    return real_blob(path, info, *tick)
+sc._blob_id = blob
+"""
+        entry = self.aged("claude-0", 1.0)
+        tree = entry / "tree"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(tree))
+        later = self.fill(self.aged("claude-2", 2.0) / "base")
+        whole = self.fill(self.tmp("later"))
+        before = files_in(entry)
+        for _round in range(2):
+            self.assertEqual(self.cycle(self.shared(50.0) + slow), 0)
+            self.assertEqual((files_in(entry), later.exists(), whole.exists()), (before, False, False))
+        report = json.loads((self.report_dir / "last-report.json").read_text())
+        self.assertEqual((report["copies"], report["truncated"]), (0, False))
+        self.assertGreaterEqual(report["kept"]["time_share"], 1)
+
+    def test_a_checkout_too_large_to_compare_in_one_share_still_gets_smaller(self) -> None:
+        slow = """
+real_blob = sc._blob_id
+def blob(path, info, *tick):
+    clock[0] += 2.0
+    return real_blob(path, info, *tick)
+sc._blob_id = blob
+"""
+        root = self.fill(self.run_dir / "base", {**self.FILES, **self.many})
+        left = [len(files_in(root))]
+        while left[-1] and len(left) < 12:
+            self.assertEqual(self.cycle(self.shared(30.0) + slow), 0)
+            left.append(len(files_in(root)) if root.exists() else 0)
+        self.assertEqual(left, sorted(set(left), reverse=True))
+        self.assertEqual(left[-1], 0)
+
+    def test_a_worktree_larger_than_a_share_is_finished_by_later_sweeps(self) -> None:
+        """What an earlier sweep deleted is no change of somebody's; what somebody deleted in between is."""
+        for touched in (False, True):
+            with self.subTest(touched=touched):
+                root = self.worktree(f"tree-{touched}")
+                total = len(files_in(root))
+                self.assertEqual(self.cycle(self.shared(15.0)), 0)
+                left = files_in(root)
+                self.assertTrue(1 < len(left) < total)
+                if touched:
+                    (root / "README.md").unlink()
+                for _round in range(6):
+                    self.assertEqual(self.cycle(self.shared(15.0)), 0)
+                self.assertEqual(root.exists(), touched)
+                if touched:
+                    self.assertEqual(set(files_in(root)), set(left) - {"README.md"})
+                    rows = (self.report_dir / "last-kept.jsonl").read_text()
+                    self.assertIn('"path": "run/claude-1/tree-True/README.md", "because": "missing"', rows)
+
+    def test_sweeps_that_run_out_of_time_take_turns(self) -> None:
+        """Three entries that stay use up every sweep; the fourth still gets its turn."""
+        slow = """
+real_consider = sc.Sweep.consider
+def consider(self, entry):
+    clock[0] += 40.0
+    return real_consider(self, entry)
+sc.Sweep.consider = consider
+"""
+        for number in range(6):
+            self.aged(f"claude-{number}0", 1.0 + number)
+        last = self.fill(self.aged("claude-99", 9.0) / "base")
+        rounds = 0
+        while last.exists() and rounds < 6:
+            self.assertEqual(self.cycle(self.shared(1000.0, sweep_seconds=100.0) + slow), 0)
+            rounds += 1
+            report = json.loads((self.report_dir / "last-report.json").read_text())
+            if last.exists():
+                self.assertTrue(report["truncated"])
+                self.assertIn("not_reached", report["kept_list"]["reasons"])
+        self.assertFalse(last.exists())
+        self.assertGreater(rounds, 1)
+
+
+class KeptListTests(CheckoutCase):
+    def listed(self) -> tuple[dict, list[dict], bytes]:
+        report = json.loads((self.report_dir / "last-report.json").read_text())
+        text = (self.report_dir / "last-kept.jsonl").read_bytes()
+        return report, [json.loads(line) for line in text.splitlines()], text
+
+    def test_every_item_is_listed_and_adds_up_to_what_is_on_disk(self) -> None:
+        root = self.unpacked()
+        only_here = {f"src/only/{number}.txt": f"only here {number}\n" * number for number in range(1, 31)}
+        self.fill(root, only_here)
+        (root / "node_modules/pkg").mkdir(parents=True)
+        self.fill(root, {"node_modules/pkg/a.js": "a\n", "node_modules/pkg/b.js": "b\n"})
+        (root / "outside").symlink_to(self.home)
+        (self.run_dir / "pushed.md").write_text(self.FILES["README.md"], encoding="utf-8")
+        nobody = self.fill(self.root / "who knows", {"a/b.txt": "x" * 9000, "c.txt": ""})
+        gone = self.fill(self.tmp("gone"))
+        self.truth()
+        self.assertEqual(self.cycle(), 0)
+        report, rows, text = self.listed()
+        self.assertFalse(gone.exists())
+        on_disk = {**{f"run/{name}": size for name, size in files_in(self.runs).items()},
+                   **{f"tmp/{name}": size for name, size in files_in(self.root).items()}}
+        self.assertEqual(sum(row["files"] for row in rows), len(on_disk))
+        self.assertEqual(sum(row["bytes"] for row in rows), sum(on_disk.values()))
+        because = {row["path"]: row["because"] for row in rows}
+        self.assertEqual(len(because), len(rows))
+        base = "run/claude-1/base"
+        self.assertEqual(because, {
+            **{f"{base}/{name}": "unproven" for name in only_here}, f"{base}/node_modules": "unproven",
+            f"{base}/outside": "external_symlink", "run/claude-1/file": "unproven",
+            "run/claude-1": "beside_unsaved", f"tmp/{nobody.name}": "owner_unknown",
+        })
+        owner = next(row for row in rows if row["path"] == "run/claude-1/file")
+        self.assertEqual((owner["run"], owner["task"], owner["task_status"]), ("claude-1", "T-1", "done"))
+        unknown = next(row for row in rows if row["entry"] == f"tmp/{nobody.name}")
+        self.assertEqual((unknown["run"], unknown["task"], unknown["files"]), (None, None, 2))
+        totals = report["kept_list"]
+        self.assertEqual((totals["items"], totals["files"], totals["bytes"]), (len(rows), len(on_disk), sum(on_disk.values())))
+        for reason, total in totals["reasons"].items():
+            mine = [row for row in rows if row["because"] == reason]
+            self.assertEqual((total["items"], total["files"], total["bytes"], total["unmeasured"]), (
+                len(mine), sum(row["files"] for row in mine), sum(row["bytes"] for row in mine), 0,
+            ))
+        self.assertEqual(totals["sha256"], hashlib.sha256(text).hexdigest())
+        self.assertEqual((report["undecided"]["count"], len(report["undecided"]["largest"])), (len(rows), 20))
+        # The report goes into the runtime state, where a whole path would protect what it names.
+        self.assertNotIn(str(self.repo.parent), json.dumps(report))
+
+    def test_what_stays_for_a_plain_reason_is_listed_too_and_measured_by_hand(self) -> None:
+        self.receipt("claude-1", status="running", finished_at=None)
+        excluded = self.entry("claude-1001", self.root)
+        self.truth()
+        self.assertEqual(self.cycle(), 0)
+        _report, rows, _text = self.listed()
+        self.assertEqual({row["path"]: (row["because"], row["files"]) for row in rows}, {
+            "run/claude-1": ("active_run", None), f"tmp/{excluded.name}": ("excluded", None),
+        })
+        report = self.sweep(apply=False)
+        self.assertEqual((report["kept_list"]["files"], report["kept_list"]["unmeasured"]), (2, 0))
+        # What it would have deleted does not stay.
+        self.receipt("claude-1")
+        (self.unpacked() / "src/new.py").write_text("print(5)\n", encoding="utf-8")
+        report = self.sweep(apply=False)
+        self.assertEqual((report["copies"], report["kept_list"]["files"]), (1, 3))
+
+    def test_the_state_of_a_repository_is_part_of_its_row(self) -> None:
+        clone = self.root / "holder/clone"
+        git(self.repo, "clone", "-q", str(self.repo), str(clone))
+        (clone / "src/app.py").write_text("stashed\n", encoding="utf-8")
+        git(clone, "stash", "push", "-q")
+        git(clone, "checkout", "-q", "-b", "task/T-7")
+        git(clone, "commit", "-q", "--allow-empty", "-m", "local only")
+        (clone / "src/app.py").write_text("changed\n", encoding="utf-8")
+        (clone / "new.txt").write_text("x\n", encoding="utf-8")
+        (clone / "final.receipt").write_text("x\n", encoding="utf-8")
+        tree = self.worktree()
+        git(tree, "commit", "-q", "--allow-empty", "-m", "local only")
+        self.truth(tasks={"T-1": "done", "T-7": "review"})
+        self.assertEqual(self.cycle(), 0)
+        _report, rows, _text = self.listed()
+        row = next(row for row in rows if row["path"] == "tmp/holder/clone")
+        self.assertEqual((row["because"], row["task"], row["task_status"]), ("owner_unknown", "T-7", "review"))
+        state = row["git"]
+        self.assertEqual(
+            {key: state[key] for key in ("branch", "changed", "untracked", "ignored", "unpushed", "stashes")},
+            {"branch": "task/T-7", "changed": 1, "untracked": 1, "ignored": 1, "unpushed": 1, "stashes": 1},
+        )
+        row = next(row for row in rows if row["path"] == "run/claude-1/tree")
+        self.assertEqual((row["because"], row["git"]["unpushed"], row["git"]["changed"]), ("unpushed", 1, 0))
+
+    def test_what_nobody_can_attribute_is_not_measured_again_every_hour(self) -> None:
+        nobody = self.fill(self.root / "who knows")
+        self.truth()
+        count = "real = sc.Sweep._measure\ndef measure(self, entry, end):\n    print('measured', entry.name, file=sys.stderr)\n    return real(self, entry, end)\nsc.Sweep._measure = measure"
+        for hours, expected in ((30, 1), (31, 0), (40, 1)):
+            self.assertEqual(self.cycle(count, hours=hours), 0)
+            log = (self.report_dir / "stderr.log").read_text()
+            self.assertEqual(log.count(f"measured tmp/{nobody.name}"), expected, hours)
+            _report, rows, _text = self.listed()
+            row = next(row for row in rows if row["entry"] == f"tmp/{nobody.name}")
+            self.assertEqual((row["files"], "measured_at" in row), (len(self.FILES), not expected))
+
+
 class RunScratchTests(ScratchCase):
     def test_an_active_run_keeps_its_scratch_until_it_ends(self) -> None:
         path = self.entry("claude-1", self.runs)
@@ -1391,6 +1968,57 @@ class SupervisorTests(ScratchCase):
             scratch.maintain_worker_scratch(self.config, state)
         popen.assert_not_called()
         self.assertEqual(stderr_log.read_text(encoding="utf-8"), "running sweep stderr\n")
+
+    def test_a_sweep_that_did_not_start_does_not_put_off_the_next(self) -> None:
+        self.report_dir.mkdir(parents=True)
+        record = {"last_started_at": (datetime.now(UTC) - timedelta(minutes=31)).isoformat()}
+        state = {"worker_scratch_cleanup": dict(record)}
+        self.disk_used = 90.0
+        with (self.report_dir / "sweep.lock").open("ab") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch.object(scratch.subprocess, "Popen") as popen:
+                for _cycle in range(3):
+                    scratch.maintain_worker_scratch(self.config, state)
+                popen.assert_not_called()
+            self.assertEqual(state["worker_scratch_cleanup"]["last_started_at"], record["last_started_at"])
+        with mock.patch.object(scratch.subprocess, "Popen") as popen:
+            self.assertTrue(scratch.maintain_worker_scratch(self.config, state))
+            self.assertEqual(popen.call_count, 1)
+            self.assertGreater(state["worker_scratch_cleanup"]["last_started_at"], record["last_started_at"])
+            self.assertFalse(scratch.maintain_worker_scratch(self.config, state))
+            self.assertEqual(popen.call_count, 1)
+
+    def test_the_started_sweep_has_the_lock_from_its_first_moment(self) -> None:
+        """Nobody can take it between the decision to start and the child's first line."""
+        real, started = subprocess.Popen, []
+
+        def launch(args, **kwargs):
+            request = json.loads(args[args.index("--request") + 1])
+            code = "import sys; print('up', flush=True); sys.stdin.read()"
+            started.append(real([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=kwargs["pass_fds"]))
+            self.assertEqual(kwargs["pass_fds"], (request["lock_fd"],))
+            return started[-1]
+
+        state: dict = {}
+        with mock.patch.object(scratch.subprocess, "Popen", side_effect=launch):
+            scratch.maintain_worker_scratch(self.config, state)
+            state["worker_scratch_cleanup"]["last_started_at"] = "2026-01-01T00:00:00Z"
+            scratch.maintain_worker_scratch(self.config, state)
+        self.assertEqual(len(started), 1)
+        started[0].communicate(b"")
+        self.assertEqual(state["worker_scratch_cleanup"]["last_started_at"], "2026-01-01T00:00:00Z")
+
+    def test_a_failed_launch_is_tried_again_after_minutes_not_after_the_interval(self) -> None:
+        state: dict = {}
+        with mock.patch.object(scratch.subprocess, "Popen", side_effect=OSError("no fork")):
+            scratch.maintain_worker_scratch(self.config, state)
+        record = state["worker_scratch_cleanup"]
+        self.assertNotIn("last_started_at", record)
+        record["last_launch_failed_at"] = (datetime.now(UTC) - timedelta(minutes=6)).isoformat()
+        with mock.patch.object(scratch.subprocess, "Popen") as popen:
+            scratch.maintain_worker_scratch(self.config, state)
+        self.assertEqual(popen.call_count, 1)
+        self.assertNotIn("last_launch_failed_at", record)
 
     def test_mid_sweep_exception_preserves_removed_audit_and_counts(self) -> None:
         first = self.entry("a-first")

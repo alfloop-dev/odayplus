@@ -418,11 +418,11 @@ def _signature(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _signatures(paths: Iterable[Path]) -> dict[Path, tuple[int, ...] | None]:
-    found: dict[Path, tuple[int, ...] | None] = {}
+def _signatures[Name: (str, Path)](paths: Iterable[Name]) -> dict[Name, tuple[int, ...] | None]:
+    found: dict[Name, tuple[int, ...] | None] = {}
     for path in paths:
         try:
-            found[path] = _signature(path.lstat())
+            found[path] = _signature(os.lstat(path))
         except FileNotFoundError:
             found[path] = None
     return found
@@ -545,11 +545,13 @@ class Release:
     planned: int
     kept_files: int
     commit: str | None = None
+    compared: bool = True  # False when the time ended before all files were.
     evidence: dict[str, Any] = field(default_factory=dict)
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     files: int = 0
     dirs: int = 0
     bytes: int = 0
+    started: float = field(default_factory=lambda: datetime.now(UTC).timestamp())
     checks: int = 0  # How often `_refusal` was asked, each time with a new look at the process table.
     deleted: list[str] = field(default_factory=list)
 
@@ -626,7 +628,7 @@ class Sweep:
         self._project: tuple[frozenset[str], frozenset[str]] | None = None
         self._release: Release | None = None
         self._entry: Entry | None = None
-        self.progress: dict[str, dict[str, Any]] = {"visited": {}, "worktrees": {}, "measured": {}}
+        self.progress: dict[str, dict[str, Any]] = {"visited": {}, "worktrees": {}, "measured": {}, "touched": {}}
         self._blobs: dict[Path, tuple[tuple[int, ...], str]] = {}
         self.entries: list[dict[str, Any]] = []
         self.survivors: list[Entry] = []
@@ -946,7 +948,7 @@ class Sweep:
             found = sorted(os.listdir(registrations))
         except FileNotFoundError:
             found = []
-        seen = (found, _signatures(path for name in found for path in (registrations / name, registrations / name / "gitdir")))
+        seen = (found, _signatures(f"{registrations}/{name}{end}" for name in found for end in ("", "/gitdir")))
         if self._worktree_names[0] == seen:
             return self._worktree_names[1]
         result = self._git("-C", str(self.repo_root), "worktree", "list", "--porcelain", "-z", timeout=60)
@@ -989,10 +991,22 @@ class Sweep:
         """(newest change, bytes), stopping at the first change after `cutoff`.
 
         Uses ctime as well as mtime: a freshly unpacked archive carries the
-        old mtimes of its contents.
+        old mtimes of its contents. A directory an unfinished deletion emptied
+        is no change of somebody's, or each part would wait for the next to age.
         """
+        ours = [
+            span for root, spans in self.progress["touched"].items()
+            if root == str(path) or root.startswith(f"{path}/") for span in spans
+        ]
+
+        def changed(info: os.stat_result) -> float:
+            times = [info.st_mtime, info.st_ctime]
+            if ours and stat.S_ISDIR(info.st_mode):
+                times = [at for at in times if not any(start <= at <= end for start, end in ours)]
+            return max(times, default=0.0)
+
         info = path.lstat()
-        newest = max(info.st_mtime, info.st_ctime)
+        newest = changed(info)
         size = info.st_blocks * 512
         pending = [path] if stat.S_ISDIR(info.st_mode) else []
         while pending and newest <= cutoff:
@@ -1006,14 +1020,19 @@ class Sweep:
                     child_info = child.stat(follow_symlinks=False)
                 except FileNotFoundError:
                     continue
-                newest = max(newest, child_info.st_mtime, child_info.st_ctime)
+                newest = max(newest, changed(child_info))
                 size += child_info.st_blocks * 512
                 if stat.S_ISDIR(child_info.st_mode):
                     pending.append(Path(child.path))
         return newest, size
 
-    def _relative(self, path: Path) -> Path:
-        return path.relative_to(self.run_root if self.run_root in path.parents else self.root)
+    def _relative(self, path: Path) -> str:
+        """The path inside its place. Asked for every file, where `Path.relative_to` takes longer than the file."""
+        text = str(path)
+        for root in (str(self.run_root), str(self.root)):
+            if text.startswith(f"{root}/"):
+                return text[len(root) + 1:]
+        raise ValueError(f"not in a scratch place: {path}")
 
     def _tree(self, root: Path, *, own_git: bool = False) -> Tree:
         """Sort what `root` holds into files to compare and things that stay whatever they contain."""
@@ -1108,7 +1127,7 @@ class Sweep:
         proven = []
         for item in self._compare(tree, partly=False):
             path, info, blob = item
-            wanted = expected.pop(str(path.relative_to(root)), None)
+            wanted = expected.pop(str(path)[len(str(root)) + 1:], None)
             if wanted is None:
                 tree.kept[path] = "untracked"
             elif blob != wanted[1]:
@@ -1192,6 +1211,8 @@ class Sweep:
             names = {child.name for child in children}
             if ".git" in names:
                 yield directory, True
+            elif str(directory) in self.progress["touched"]:
+                yield directory, False  # Part of it is gone, so it need not look like one any more.
             elif (top and 2 * len(names & top) > len(top)) or (
                 len(top_dirs) >= 2 and 2 * len(subdirs & top_dirs) >= len(top_dirs)
             ):
@@ -1223,21 +1244,23 @@ class Sweep:
             branch = [common / head.removeprefix("ref: "), common / "packed-refs"] if head.startswith("ref: ") else []
             before = _signatures([root / ".git", git_dir, *inside, *branch])
             ids: set[str] = set()
+            unknown = False
             for path in inside:
                 relative = str(path.relative_to(git_dir))
                 if relative in {"commondir", "gitdir", "index", "logs", "refs", "info", "HEAD"}:
                     continue
                 if relative in {"config.worktree", "info/sparse-checkout"}:
                     # `git worktree add` copies these two from the main checkout.
-                    if read_plain_git_file(path, limit=1 << 20) != read_plain_git_file(common / relative, limit=1 << 20):
-                        return None
+                    unknown |= read_plain_git_file(path, limit=1 << 20) != read_plain_git_file(
+                        common / relative, limit=1 << 20,
+                    )
                 elif relative == "logs/HEAD":
                     for line in read_plain_git_file(path, limit=1 << 24).splitlines():
                         ids.update(os.fsdecode(line).split(" ", 2)[:2])
                 elif relative == "ORIG_HEAD":
                     ids.add(os.fsdecode(read_plain_git_file(path)).strip())
                 else:
-                    return None
+                    unknown = True
             commit = self._git("-C", str(root), "rev-parse", "--verify", "HEAD")
             listed = self._git("-C", str(root), "ls-tree", "-r", "-z", "--full-tree", "HEAD")
             index = self._git("-C", str(root), "ls-files", "--stage", "-v", "-z")
@@ -1261,6 +1284,8 @@ class Sweep:
                 return None
             if not {item for item in ids if item.strip("0")} <= self._published():
                 tree.kept[root] = "unpushed"
+                return None
+            if unknown:
                 return None
             del tree.kept[root]
             for name in at_head.keys() | staged.keys():
@@ -1296,7 +1321,7 @@ class Sweep:
         label = entry.name if root == entry.path else f"{entry.name}/{root.relative_to(entry.path)}"
         release = Release(
             label, "entry" if whole else "worktree" if own_git else "files", root, len(proven), len(tree.kept),
-            registration.commit if registration else None,
+            registration.commit if registration else None, "time_share" not in tree.kept.values(),
         )
         reason = refusal()
         if reason is not None:
@@ -1416,6 +1441,10 @@ class Sweep:
     def _put_back(self, parked: str, path: Path, folder: int) -> None:
         """Give a file its name again. A link never replaces what has that name by now."""
         try:
+            if stat.S_ISDIR(os.stat(parked, dir_fd=folder, follow_symlinks=False).st_mode):
+                # A directory had come in its place. This replaces nothing but an empty one.
+                os.rename(parked, path.name, src_dir_fd=folder, dst_dir_fd=folder)
+                return
             os.link(parked, path.name, src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=False)
             os.unlink(parked, dir_fd=folder)
         except OSError as exc:
@@ -1514,7 +1543,7 @@ class Sweep:
                 files = []
                 for path in paths:
                     info = path.lstat()
-                    files.append([str(path.relative_to(release.root)), info.st_blocks * 512 if info.st_nlink == 1 else 0])
+                    files.append([str(path)[len(str(release.root)) + 1:], info.st_blocks * 512 if info.st_nlink == 1 else 0])
                 write_json(self._pending_path, {
                     "id": release.id, "name": release.name, "checkout": release.kind, "root": str(release.root),
                     "kept_files": release.kept_files, "evidence": release.evidence, "files": files,
@@ -1531,8 +1560,8 @@ class Sweep:
             release, self._release = self._release, None
             if release is None:
                 return
-            if release.kind == "worktree" and self.apply:
-                self._remember_worktree(release, unfinished=reason is not None)
+            if self.apply:
+                self._remember(release, unfinished=reason is not None or not release.compared)
             if release.files or release.dirs:
                 row = {
                     "id": release.id, "name": release.name, "checkout": release.kind, "bytes": release.bytes,
@@ -1550,11 +1579,16 @@ class Sweep:
                 except OSError as exc:  # The next release settles it before it deletes anything.
                     self._note_error(f"{release.name}: {exc}")
 
-    def _remember_worktree(self, release: Release, *, unfinished: bool) -> None:
-        """Keep which files this cleanup took from a worktree, so they are not mistaken for somebody's change."""
+    def _remember(self, release: Release, *, unfinished: bool) -> None:
+        """Keep what an unfinished deletion did, so that no later sweep takes it for somebody's change."""
+        spans = self.progress["touched"].pop(str(release.root), [])
+        if unfinished and (release.files or release.dirs):
+            # The file system's clock is some milliseconds behind.
+            spans = [*spans[-20:], [release.started - 0.05, datetime.now(UTC).timestamp()]]
+            self.progress["touched"][str(release.root)] = spans
         known = self.progress["worktrees"]
         before = known.pop(str(release.root), None) or {}
-        if unfinished:
+        if unfinished and release.kind == "worktree":
             with contextlib.suppress(OSError):
                 info = release.root.lstat()
                 mine = {"root": [info.st_dev, info.st_ino], "commit": release.commit}
@@ -1592,6 +1626,8 @@ class Sweep:
             }
             if (gone or not os.path.lexists(root)) and not self._book(row):
                 raise OSError("the audit log cannot be written")
+        if record["checkout"] == "files" and os.path.lexists(root):
+            self.progress["touched"].setdefault(str(root), [])
         if record["checkout"] == "worktree" and not os.path.lexists(root):
             self._git("-C", str(self.repo_root), "worktree", "remove", str(root))
         pending.unlink()
@@ -1789,13 +1825,25 @@ class Sweep:
             self.keep("checkout_unsaved")
             return tree.kept.get(root, "beside_unsaved"), tree.kept
         reason = self._delete(entry, tree, proven, whole=False, registration=registration)
+        if reason is None and "time_share" in tree.kept.values():
+            reason = "time_share"
+            self.keep(reason)
         return reason, tree.kept
 
     def _guarded(self, place: str, path: Path) -> None:
         entry = Entry(place, path, f"{place}/{path.name}")
         self._begin(path)
         try:
-            if self.consider(entry):
+            try:
+                checkouts = self.consider(entry)
+            except _Stop as stop:
+                if str(stop) == "out_of_time":
+                    raise
+                # Too much for one comparison. Its checkouts each have a share of their own.
+                entry.reasons[path] = str(stop)
+                self.keep(str(stop))
+                checkouts = True
+            if checkouts:
                 self._begin(path)
                 self.release_checkouts(entry)
         except _Stop as stop:
