@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildNetworkFindAreasViewModel } from "../../networkFindAreasViewModel";
 import type { Listing } from "../../types";
@@ -597,5 +597,178 @@ describe("createListingHistoryReader", () => {
     let live = true;
     const transport = vi.fn(async () => { live = false; return new Response(JSON.stringify(makeHistory(makeState()))); }) as unknown as typeof fetch;
     expect(await reader(transport, async () => live).read(LISTING_1)).toEqual({ ok: false, superseded: true });
+  });
+
+  it("forwards AbortSignal on read and photo requests without aborting valid calls", async () => {
+    const sha = await digest();
+    const own = makeHistory(makeState());
+    const controller = new AbortController();
+    const transport = vi.fn(async (url: RequestInfo | URL) => String(url).endsWith("/history")
+      ? new Response(JSON.stringify(own))
+      : new Response(bytes, { headers })) as unknown as typeof fetch;
+
+    expect(await reader(transport).read(LISTING_1, { signal: controller.signal })).toEqual({ ok: true, value: own });
+    expect(vi.mocked(transport).mock.calls[0][1]?.signal).toBe(controller.signal);
+    expect(controller.signal.aborted).toBe(false);
+
+    const photoResult = await reader(transport).photo(LISTING_1, sha, { signal: controller.signal });
+    expect(photoResult.ok && photoResult.value.type).toBe("image/jpeg");
+    expect(vi.mocked(transport).mock.calls[1][1]?.signal).toBe(controller.signal);
+    expect(controller.signal.aborted).toBe(false);
+  });
+
+  it("skips transport when signal is already aborted or aborted during guard check", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const transport = vi.fn() as unknown as typeof fetch;
+    expect(await reader(transport).read(LISTING_1, { signal: preAborted.signal })).toEqual({ ok: false, superseded: true });
+    expect(transport).not.toHaveBeenCalled();
+
+    const duringGuard = new AbortController();
+    const guard = async () => { duringGuard.abort(); return true; };
+    expect(await reader(transport, guard).read(LISTING_1, { signal: duringGuard.signal })).toEqual({ ok: false, superseded: true });
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("treats an in-flight AbortError as superseded rather than a display error", async () => {
+    const controller = new AbortController();
+    const transport = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      controller.abort();
+      expect(init?.signal?.aborted).toBe(true);
+      throw new DOMException("aborted", "AbortError");
+    }) as unknown as typeof fetch;
+    expect(await reader(transport).read(LISTING_1, { signal: controller.signal })).toEqual({ ok: false, superseded: true });
+  });
+});
+
+describe("ListingHistoryDetail cancellation signals", () => {
+  it("aborts superseded history requests when switching listings rapidly and keeps the active request alive", async () => {
+    const signals: Record<string, AbortSignal | undefined> = {};
+    const resolvers: Record<string, (value: ListingHistoryResult<ListingHistory>) => void> = {};
+    const reader: ListingHistoryReader = {
+      read: vi.fn((id: string, options?: { signal?: AbortSignal }) => {
+        signals[id] = options?.signal;
+        return new Promise<ListingHistoryResult<ListingHistory>>((resolve) => {
+          resolvers[id] = resolve;
+        });
+      }),
+      photo: vi.fn(),
+    };
+
+    const listings = [LISTING_1, LISTING_2, LISTING_3].map((id, i) => makeListing(id, `測試路 ${i + 1} 號`));
+    renderPanel(listings, reader);
+
+    expect(signals[LISTING_1]?.aborted).toBe(false);
+    fireEvent.click(screen.getByTestId(`listing-row-${LISTING_2}`));
+    expect(signals[LISTING_1]?.aborted).toBe(true);
+    expect(signals[LISTING_2]?.aborted).toBe(false);
+
+    fireEvent.click(screen.getByTestId(`listing-row-${LISTING_3}`));
+    expect(signals[LISTING_2]?.aborted).toBe(true);
+    expect(signals[LISTING_3]?.aborted).toBe(false);
+
+    resolvers[LISTING_3]({
+      ok: true,
+      value: makeHistory(makeState({ listingId: LISTING_3, status: "NO_PHOTO", label: "無圖", photos: [] })),
+    });
+    await waitFor(() => expect(screen.getByTestId("listing-photo-status")).toHaveTextContent("無圖"));
+    expect(signals[LISTING_3]?.aborted).toBe(false);
+
+    // Late answer from an aborted listing cannot overwrite the active listing.
+    resolvers[LISTING_1]({
+      ok: true,
+      value: makeHistory(makeState({ listingId: LISTING_1, status: "HAS_PHOTO", label: "有圖" })),
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(screen.getByTestId("listing-photo-status")).toHaveTextContent("無圖");
+  });
+
+  it("retries with a fresh request and keeps the answer of the replaced one out", async () => {
+    const calls: Array<{ signal?: AbortSignal; answer: (value: ListingHistoryResult<ListingHistory>) => void }> = [];
+    const reader: ListingHistoryReader = {
+      read: vi.fn((_id: string, options?: { signal?: AbortSignal }) =>
+        new Promise<ListingHistoryResult<ListingHistory>>((answer) => { calls.push({ signal: options?.signal, answer }); })),
+      photo: vi.fn(),
+    };
+    const answerOf = (listingId: string, label: string) => ({
+      ok: true as const,
+      value: makeHistory(makeState({ listingId, status: "NO_PHOTO", label, photos: [] })),
+    });
+    renderPanel([makeListing(LISTING_1, "一號"), makeListing(LISTING_2, "二號")], reader);
+    calls[0].answer({ ok: false, denied: false, message: "照片與更新歷程讀取失敗" });
+    fireEvent.click(await screen.findByRole("button", { name: "重新讀取" }));
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0].signal?.aborted).toBe(true);
+    expect(calls[1].signal?.aborted).toBe(false);
+
+    // Leaving and coming back replaces the retry; only the last request counts.
+    fireEvent.click(screen.getByTestId(`listing-row-${LISTING_2}`));
+    fireEvent.click(screen.getByTestId(`listing-row-${LISTING_1}`));
+    expect(calls.map((call) => call.signal?.aborted)).toEqual([true, true, true, false]);
+    calls[3].answer(answerOf(LISTING_1, "最新回應"));
+    await waitFor(() => expect(screen.getByTestId("listing-photo-status")).toHaveTextContent("最新回應"));
+    calls[1].answer(answerOf(LISTING_1, "過期回應"));
+    calls[2].answer(answerOf(LISTING_2, "過期回應"));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(screen.getByTestId("listing-photo-status")).toHaveTextContent("最新回應");
+  });
+
+  it("aborts the previous reader's request when the reader identity refreshes", () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const makePendingReader = (): ListingHistoryReader => ({
+      read: vi.fn((_id: string, options?: { signal?: AbortSignal }) => {
+        signals.push(options?.signal);
+        return new Promise<ListingHistoryResult<ListingHistory>>(() => undefined);
+      }),
+      photo: vi.fn(),
+    });
+    const first = makePendingReader();
+    const second = makePendingReader();
+    const view = renderPanel([makeListing(LISTING_1, "一號")], first);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    view.refresh(second);
+    expect(signals).toHaveLength(2);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+  });
+
+  it("aborts in-flight history and photo requests on unmount", async () => {
+    let historySignal: AbortSignal | undefined;
+    let photoSignal: AbortSignal | undefined;
+    const pendingReader: ListingHistoryReader = {
+      read: vi.fn((_id: string, options?: { signal?: AbortSignal }) => {
+        historySignal = options?.signal;
+        return new Promise<ListingHistoryResult<ListingHistory>>(() => undefined);
+      }),
+      photo: vi.fn(),
+    };
+    const firstView = render(
+      <ListingRadarPanel
+        activeRoleId="expansion-manager"
+        historyReader={pendingReader}
+        listings={[makeListing(LISTING_1, "一號")]}
+        rows={buildNetworkFindAreasViewModel({ heatZones: [], candidates: [], listings: [makeListing(LISTING_1, "一號")] }).listingRadar}
+        sources={[]}
+      />,
+    );
+    expect(historySignal?.aborted).toBe(false);
+    firstView.unmount();
+    expect(historySignal?.aborted).toBe(true);
+
+    const loadPhoto = vi.fn((_sha: string, options?: { signal?: AbortSignal }) => {
+      photoSignal = options?.signal;
+      return new Promise<ListingHistoryResult<Blob>>(() => undefined);
+    });
+    const state = makeState();
+    const secondView = render(
+      <ListingPhotoHistory current={state} history={[state]} listingId={LISTING_1} loadPhoto={loadPhoto} />,
+    );
+    await waitFor(() => expect(loadPhoto).toHaveBeenCalledTimes(1));
+    expect(photoSignal?.aborted).toBe(false);
+    secondView.unmount();
+    expect(photoSignal?.aborted).toBe(true);
   });
 });

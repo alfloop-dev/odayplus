@@ -18,9 +18,10 @@ export type ListingHistory = {
 };
 export type ListingHistoryResult<T> = { ok: true; value: T } | { ok: false; superseded: true }
   | { ok: false; denied: boolean; message: string };
+export type ListingHistoryRequestOptions = { signal?: AbortSignal };
 export type ListingHistoryReader = {
-  read: (listingId: string) => Promise<ListingHistoryResult<ListingHistory>>;
-  photo: (listingId: string, contentSha256: string) => Promise<ListingHistoryResult<Blob>>;
+  read: (listingId: string, options?: ListingHistoryRequestOptions) => Promise<ListingHistoryResult<ListingHistory>>;
+  photo: (listingId: string, contentSha256: string, options?: ListingHistoryRequestOptions) => Promise<ListingHistoryResult<Blob>>;
 };
 
 const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
@@ -43,14 +44,24 @@ export function createListingHistoryReader(
 ): ListingHistoryReader {
   async function request<T>(
     listingId: string, suffix: string, label: string, consume: (response: Response) => Promise<T>,
+    options?: ListingHistoryRequestOptions,
   ): Promise<ListingHistoryResult<T>> {
+    const signal = options?.signal;
     const guard = capture(), correlationId = crypto.randomUUID();
-    const current = async () => { try { return await guard(); } catch { return false; } };
+    const current = async () => {
+      if (signal?.aborted) return false;
+      try { return (await guard()) && !signal?.aborted; } catch { return false; }
+    };
     try {
       if (!await current()) return { ok: false, superseded: true };
       const response = await transport(
         `/api/v1/operator/network-listings/listings/${encodeURIComponent(listingId)}/${suffix}`,
-        { cache: "no-store", credentials: "include", headers: { ...headers, "X-Correlation-Id": correlationId } },
+        {
+          cache: "no-store",
+          credentials: "include",
+          headers: { ...headers, "X-Correlation-Id": correlationId },
+          ...(signal ? { signal } : {}),
+        },
       );
       if (!await current()) return { ok: false, superseded: true };
       if (!response.ok) {
@@ -66,12 +77,12 @@ export function createListingHistoryReader(
     }
   }
   return {
-    read: (listingId) => request(listingId, "history", "照片與更新歷程", async (response) => {
+    read: (listingId, options) => request(listingId, "history", "照片與更新歷程", async (response) => {
       const value: unknown = await response.json();
       if (!isListingHistory(value, listingId) || payloadContainsSeedData(value)) throw new Error("invalid-history");
       return value;
-    }),
-    photo: (listingId, contentSha256) => request(listingId, `photos/${contentSha256}`, "照片", async (response) => {
+    }, options),
+    photo: (listingId, contentSha256, options) => request(listingId, `photos/${contentSha256}`, "照片", async (response) => {
       const type = response.headers.get("content-type") ?? "";
       if (!IMAGE_TYPES.includes(type) || response.headers.get("x-content-type-options") !== "nosniff") throw new Error("unsafe-response");
       const bytes = await response.arrayBuffer();
@@ -79,6 +90,6 @@ export function createListingHistoryReader(
         .map((value) => value.toString(16).padStart(2, "0")).join("");
       if (actual !== contentSha256) throw new Error("bytes-mismatch");
       return new Blob([bytes], { type });
-    }),
+    }, options),
   };
 }
