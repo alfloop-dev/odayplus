@@ -5,15 +5,18 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import ctypes
 import errno
 import glob
 import hashlib
+import itertools
 import os
 import secrets
 import re
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import tempfile
 import threading
@@ -924,6 +927,18 @@ def _file_identity(path: Path) -> tuple[int, ...] | None:
     return found.st_mode, found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns
 
 
+def _user_git_configurations() -> list[Path]:
+    """Where Git looks for the configuration of the system and the user, whether anything is there or not."""
+    home, xdg = os.environ.get("HOME"), os.environ.get("XDG_CONFIG_HOME")
+    places = [os.environ.get("GIT_CONFIG_SYSTEM") or "/etc/gitconfig"]
+    if os.environ.get("GIT_CONFIG_GLOBAL"):
+        places.append(os.environ["GIT_CONFIG_GLOBAL"])
+    else:
+        places += [f"{home}/.gitconfig"] if home else []
+        places += [f"{xdg or f'{home}/.config'}/git/config"] if xdg or home else []
+    return [Path(place) for place in places if os.path.isabs(place)]
+
+
 def _checkout_state(
     common_dir: Path,
     checkout: Path,
@@ -938,9 +953,10 @@ def _checkout_state(
     The same state before and after a few questions means that they were all
     asked of one checkout: both links between it and its registration, the
     ``commondir`` and the HEAD in there, every configuration file in effect with
-    what each includes, there or not, and the refs of the branch. All but the
-    configuration is proven by the plain files alone, and only then may Git
-    follow what they lead to (``_proven_registration``).
+    what each includes, there or not, and the refs of the branch. Those refs come
+    last and by themselves: a push changes them, and nothing else says where it
+    went. All but the configuration is proven by the plain files alone, and only
+    then may Git follow what they lead to (``_proven_registration``).
     """
     registration = _proven_registration(
         common_dir, checkout, protected_paths=protected_paths, deadline=deadline, env=env
@@ -970,7 +986,8 @@ def _checkout_state(
             return None
         files = {registration.checkout / ".git", common_dir / "config"}
         files |= {registration.admin / name for name in ("gitdir", "commondir", "HEAD", "config.worktree")}
-        files |= {common_dir / ref for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}", "packed-refs")}
+        files.update(_user_git_configurations())
+        refs = [common_dir / ref for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}", "packed-refs")]
         fields = [os.fsdecode(field) for field in listed.stdout.split(b"\0")]
         for origin, setting in zip(fields[::2], fields[1::2], strict=False):
             if not origin.startswith("file:"):
@@ -980,7 +997,14 @@ def _checkout_state(
             files.add(source)
             if key == "include.path" or (key.startswith("includeif.") and key.endswith(".path")):
                 files.add(source.parent / os.path.expanduser(value))
-        return registration, listed.stdout, tuple((str(path), _file_identity(path)) for path in sorted(files))
+        # A configuration file may be a link, and then what it leads to counts as well.
+        files |= {Path(os.path.realpath(path)) for path in files}
+        return (
+            registration,
+            listed.stdout,
+            tuple((str(path), _file_identity(path)) for path in sorted(files)),
+            tuple((str(path), _file_identity(path)) for path in refs),
+        )
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -1003,15 +1027,97 @@ def _branch_holder_files(common_dir: Path) -> tuple[tuple[str, tuple[int, ...] |
 
 def _checkout_unchanged(state: tuple[Any, ...]) -> bool:
     """Whether every file a ``_checkout_state`` rests on is still the one it was, without Git or reading any."""
-    registration, _settings, files = state
+    registration, _settings, *files = state
     try:
         return (
             registration.checkout.lstat().st_ino == registration.checkout_inode
             and registration.admin.lstat().st_ino == registration.inode
-            and all(_file_identity(Path(path)) == seen for path, seen in files)
+            and all(_file_identity(Path(path)) == seen for path, seen in itertools.chain(*files))
         )
     except OSError:
         return False
+
+
+class _FileWatch:
+    """What the kernel reports of some files from now on (inotify(7)), there or not.
+
+    Comparing files one after another leaves each of them open to change until the
+    last one was read. The kernel notes every change as it happens, and asking it
+    whether there was one opens no file and waits for nothing. OSError when it
+    cannot watch them.
+    """
+
+    # MODIFY, ATTRIB, CLOSE_WRITE, MOVED_FROM, MOVED_TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF
+    _CHANGES = 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800
+    # Of the watched directory itself: gone, moved, unmounted, no longer watched, or too much to report.
+    _LOST = 0x400 | 0x800 | 0x2000 | 0x4000 | 0x8000
+
+    def __init__(self, files: Iterable[Path], directories: Iterable[Path] = ()) -> None:
+        """Watch ``files``, and every entry of ``directories``."""
+        self._handle = -1
+        libc = ctypes.CDLL(None, use_errno=True)
+        self._handle = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self._handle < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        #: Per watched directory the names that count in it, each a step on the way to a file; None for all.
+        self._names: dict[int, set[bytes] | None] = {}
+        self._changed = False
+        steps: dict[str, set[bytes] | None] = {}
+        for path in files:
+            for place in {os.path.abspath(path), os.path.realpath(path)}:
+                while place != (above := os.path.dirname(place)):
+                    steps.setdefault(above, set()).add(os.fsencode(os.path.basename(place)))
+                    place = above
+        steps.update((os.path.realpath(directory), None) for directory in directories)
+        for directory, names in steps.items():
+            watch = libc.inotify_add_watch(self._handle, os.fsencode(directory), self._CHANGES)
+            if watch >= 0:
+                known = self._names.get(watch, set())
+                self._names[watch] = None if names is None or known is None else known | names
+            elif (error := ctypes.get_errno()) not in {errno.ENOENT, errno.ENOTDIR}:
+                # What is not there is reported where it would appear.
+                raise OSError(error, "inotify_add_watch", directory)
+
+    def changed(self) -> bool:
+        """Whether any of it changed since this was made, or may have."""
+        while not self._changed:
+            try:
+                reported = os.read(self._handle, 1 << 16)
+            except BlockingIOError:
+                return False
+            at = 0
+            while at < len(reported):
+                watch, mask, _cookie, length = struct.unpack_from("iIII", reported, at)
+                name = reported[at + 16 : at + 16 + length].rstrip(b"\0")
+                at += 16 + length
+                names = self._names.get(watch, set())
+                self._changed |= bool(mask & self._LOST) or (bool(name) and (names is None or name in names))
+        return True
+
+    def close(self) -> None:
+        handle, self._handle = self._handle, -1
+        if handle >= 0:
+            os.close(handle)
+
+    # One made for a caller who stopped waiting is nobody's to close.
+    __del__ = close
+
+
+def _watch_checkout(state: tuple[Any, ...] | None, *others: Path) -> tuple[_FileWatch | None, bool]:
+    """``(watch, unchanged)``: a watch on all that ``state`` rests on and on ``others``, and whether ``state`` still holds.
+
+    Compared after the watch began, so a state that is unchanged holds for as long
+    as the watch reports nothing. The watch is None when the kernel allows none.
+    """
+    files = [] if state is None else list(itertools.chain(*state[2:]))
+    try:
+        watch = _FileWatch(
+            [*others, *(Path(path) for path, _seen in files)],
+            [Path(path) for path, seen in files if seen and stat.S_ISDIR(seen[0])],
+        )
+    except OSError:
+        watch = None
+    return watch, state is None or _checkout_unchanged(state)
 
 
 def _lock_reason(handle: int) -> str | None:

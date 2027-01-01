@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import functools
 import itertools
 import json
@@ -3525,44 +3526,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
                 self.assertNotIn(marker, after["worker_worktrees"]["leases"]["T-A-SLOW"])
                 self.assertEqual({run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs)
-        # The queue is read before the checkouts are, and replaced while the last proof
-        # reads one of them, which then answers in time. Whichever card that is, no card
-        # is excused by an event that is gone, and one whose event is kept still is. That the
-        # slow card's own goes is among the cases below.
         queue_text, real_checkout = self.event_queue_path.read_text(encoding="utf-8"), worker_workspace._checkout_state
         both = (slow, healthy)
-        for read, removed in (
-            (slow, (healthy,)), (healthy, both), (healthy, ()),
-        ):
-            with self.subTest("queue replaced", read=read["task_id"], removed=[ctx["task_id"] for ctx in removed]):
-                self.status_path.write_text(board, encoding="utf-8")
-                after, armed = copy.deepcopy(state), []
-
-                def then_replace(common_dir, checkout, *args, _armed=armed, _read=read, _removed=removed, **limits):
-                    if _armed and checkout == _read["worktree_path"].resolve():
-                        _armed.clear()
-                        events = self.read_events()
-                        gone = {ctx["event_id"] for ctx in _removed}
-                        runtime_state.replace_event_queue(
-                            self.config, original_events=events,
-                            retained_events=[event for event in events if event["event_id"] not in gone],
-                        )
-                    return real_checkout(common_dir, checkout, *args, **limits)
-
-                with mock.patch.object(worker_workspace, "_checkout_state", then_replace):
-                    _reads, judged = self._watched_round(
-                        after, after={"recent": lambda _armed=armed: _armed.append(True)}
-                    )
-                self.event_queue_path.write_text(queue_text, encoding="utf-8")
-                self.assertEqual(armed, [])
-                for ctx, note in zip(both, ("Slow disk", "Healthy"), strict=True):
-                    card = ctx["task_id"]
-                    self.assertEqual(judged[card], unproven if ctx in removed else excused)
-                    self.assertEqual(
-                        self.task_record(card)["next"],
-                        self._exact_missing_branch_warning(card) if ctx in removed else note,
-                    )
-                self.assertEqual({run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs)
         # What excuses the slow card ends after it was proven for the last time and while
         # another read is under way: its own process, or the healthy card's checkout or
         # process, or the queue file. All answers are in time and nothing else changes.
@@ -3587,11 +3552,11 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             def now(cls, tz=None):
                 return datetime.now(tz) + cls.ahead
 
-        def drop_event() -> None:
+        def drop_event(gone: str = slow["event_id"]) -> None:
             events = self.read_events()
             runtime_state.replace_event_queue(
                 self.config, original_events=events,
-                retained_events=[event for event in events if event["event_id"] != slow["event_id"]],
+                retained_events=[event for event in events if event["event_id"] != gone],
             )
 
         def lose_push() -> None:
@@ -3614,6 +3579,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 "worktree", "add", "--force", added, slow["branch"], cwd=self.repo_root
             ),
             "nothing, but HEAD is written again": lambda: slow_head.write_text(on_branch, encoding="utf-8"),
+            "nothing, but the queue is written again": lambda: drop_event(""),
             "nothing, but another checkout is added": lambda: self._git(
                 "worktree", "add", "--detach", added, cwd=self.repo_root
             ),
@@ -3621,32 +3587,31 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             "the first push": lose_push,
             "the first push, and the run": lambda: (lose_push(), expire()),
         }
-        # Each is looked at for the last proof (1), once all are proven (2), and when it is judged (3),
-        # the queue file before and after the process each time.
-        own, others, others_checkout = "process of T-A-SLOW", "process of T-B-HEALTHY", "checkout of T-B-HEALTHY"
-        for first, ends, (during, number) in (
-            ("T-A-SLOW", "run", (own, 3)),
-            ("T-B-HEALTHY", "queue record", (own, 3)),
+        # Each at the last look of that kind in a round in which nothing ends, which the first
+        # round of either order counts: nothing that is read later would show it.
+        own, others = ("process of T-A-SLOW", "files of T-A-SLOW"), ("process of T-B-HEALTHY", "files of T-B-HEALTHY")
+        last: dict[tuple[str, str], int] = {}
+        for first, ends, during in (
             *(
                 (first, ends, during)
                 for first in ("T-A-SLOW", "T-B-HEALTHY")
                 for ends, during in (
-                    ("event", (own, 3)), ("checkout", (own, 3)),
-                    ("another checkout takes the branch", (others, 2)), ("the first push", (others, 2)),
+                    ("nothing", ""), ("checkout", own[0]), ("event", own[1]), ("another checkout takes the branch", own[1]),
+                    ("another checkout is added on the branch", own[1]), ("event", others[1]), ("run", others[1]),
+                    ("another checkout takes the branch", others[1]), ("the first push", others[0]),
                 )
             ),
-            ("T-A-SLOW", "another checkout is added on the branch", (others, 2)),
-            ("T-B-HEALTHY", "nothing, but another checkout is added", (others, 2)),
-            ("T-A-SLOW", "process", (others_checkout, 1)),
-            *(
-                ("T-A-SLOW", ends, (others, 2))
-                for ends in ("checkout moved", "nothing, but HEAD is written again", "the first push, and the run")
-            ),
-            ("T-B-HEALTHY", "process", (others, 3)),
-            *(("T-A-SLOW", ends, ("queue file", 7)) for ends in ("run", "checkout")),
-            *(("T-B-HEALTHY", ends, ("queue file", 9)) for ends in ("checkout", "process")),
+            ("T-A-SLOW", "queue record", own[0]),
+            ("T-B-HEALTHY", "nothing, but another checkout is added", others[0]),
+            ("T-B-HEALTHY", "nothing, but the queue is written again", "checkout of T-B-HEALTHY"),
+            ("T-A-SLOW", "process", "checkout of T-B-HEALTHY"),
+            ("T-B-HEALTHY", "process", others[1]),
+            ("T-A-SLOW", "checkout moved", others[1]),
+            ("T-A-SLOW", "nothing, but HEAD is written again", others[1]),
+            ("T-A-SLOW", "the first push, and the run", others[0]),
+            ("T-B-HEALTHY", "checkout", "queue file"),
         ):
-            with self.subTest("ends for the slow card", first=first, ends=ends, during=during, number=number):
+            with self.subTest("ends for the slow card", first=first, ends=ends, during=during):
                 ordered = json.loads(board)
                 ordered["tasks"].sort(key=lambda task, _first=first: task["id"] != _first)
                 self.write_board(ordered)
@@ -3669,12 +3634,13 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     _armed.append(True)
 
                 def look(
-                    name: str, _looks=looks, _armed=armed, _ended=ended, _ends=ends, _at=(during, number)
+                    name: str, _looks=looks, _armed=armed, _ended=ended, _ends=ends,
+                    _at=(first, during),
                 ) -> None:
                     if not _armed or _ended:
                         return
                     _looks.append(name)
-                    if (name, _looks.count(name)) == _at:
+                    if name == _at[1] and _looks.count(name) == last[_at]:
                         _ended.append(_ends)
                         happens[_ends]()
 
@@ -3695,6 +3661,11 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     _look(names.get(checkout, "elsewhere"))
                     return answer
 
+                def unchanged(seen, _look=look):
+                    answer = real_unchanged(seen)
+                    _look(names[seen[0].checkout].replace("checkout", "files"))
+                    return answer
+
                 def file_state(*args, _look=look, **kwargs):
                     answer = real_file_state(*args, **kwargs)
                     _look("queue file")
@@ -3705,6 +3676,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         mock.patch.object(Path, "read_bytes", read_bytes),
                         mock.patch.object(dispatch_engine, "_has_ended", has_ended),
                         mock.patch.object(worker_workspace, "_checkout_state", checkout_state),
+                        mock.patch.object(worker_workspace, "_checkout_unchanged", unchanged),
                         mock.patch.object(runtime_state, "event_queue_file_state", file_state),
                         mock.patch.object(supervisor, "datetime", Clock),
                         mock.patch.object(dispatch_engine, "datetime", Clock),
@@ -3713,7 +3685,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     ):
                         for round_, hooks in enumerate(({"recent": arm}, None), 1):
                             _reads, judged = self._watched_round(after, after=hooks)
-                            self.assertEqual(ended, [ends], looks)
+                            if not during and round_ == 1:
+                                last.update(((first, name), looks.count(name)) for name in looks)
+                            self.assertEqual(ended, [ends] if during else [], looks)
                             # The push came after both lists: no list says that it did not happen. That it
                             # is gone again, the next round reads.
                             of_slow = (
@@ -3755,6 +3729,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("its files, once it was proven for the last time", False, "recent", (None, False)),
             ("its process, before anything is proven", False, "list 1", unproven),
             ("its process, before the last proof", False, "recent", unproven),
+            # It saw the trace of a push and came back while the healthy card was read, when its
+            # event was gone: nobody was waiting for that answer any more.
+            ("its trace, in front", False, "recent", unproven),
+            ("its trace, behind", False, "recent", unproven),
             # Last, as its lease remembers it.
             ("published", True, "list 1", (True, False)),
         ):
@@ -3763,17 +3741,45 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 self.status_path.write_text(board, encoding="utf-8")
                 after, release = copy.deepcopy(state), threading.Event()
                 process, files = name.startswith("its process"), name.startswith("its files")
+                traced, tracking = name.startswith("its trace"), f"refs/remotes/origin/{slow['branch']}"
+                if traced:
+                    ordered, behind = json.loads(board), name.endswith("behind")
+                    ordered["tasks"].sort(key=lambda task, _last=behind: (task["id"] == "T-A-SLOW") == _last)
+                    self.write_board(ordered)
                 if published:
                     self._git("push", alias.as_uri(), f"HEAD:refs/heads/{slow['branch']}", cwd=place)
                     self.assertEqual(self._git("for-each-ref", f"refs/remotes/origin/{slow['branch']}"), "")
                 armed: list[bool] = []
+                asked: list[Path] = []
+
+                def arm_late(_armed=armed, _traced=traced, _tracking=tracking) -> None:
+                    if _traced:
+                        self._git("update-ref", _tracking, "HEAD", cwd=place)
+                    _armed.append(True)
 
                 def block(_armed=armed, _release=release) -> None:
                     if _armed and threading.current_thread() not in reading:
                         reading.append(threading.current_thread())
                         _release.wait(60)
 
-                def refusal(cwd, _block=block, _other=process or files, **kwargs):
+                def checkout_state(
+                    common_dir, checkout, *args, _asked=asked, _traced=traced, _armed=armed, _block=block, **limits
+                ):
+                    answer = real_checkout(common_dir, checkout, *args, **limits)
+                    if _traced and _armed and checkout == place:
+                        _asked.append(checkout)
+                        if len(_asked) == 2:
+                            _block()
+                    return answer
+
+                def meanwhile(checkout, _release=release, _traced=traced) -> None:
+                    if _traced and reading and checkout != place and not _release.is_set():
+                        _release.set()
+                        reading[0].join(60)
+                        drop_event()
+
+                def refusal(cwd, _block=block, _other=process or files or traced, _meanwhile=meanwhile, **kwargs):
+                    _meanwhile(Path(cwd).resolve())
                     if not _other and Path(cwd).resolve() == place:
                         _block()
                     return real(cwd, **kwargs)
@@ -3783,7 +3789,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         _block()
                     return real_bytes(path)
 
-                def unchanged(seen, _block=block, _files=files):
+                def unchanged(seen, _block=block, _files=files, _meanwhile=meanwhile):
+                    _meanwhile(seen[0].checkout)
                     if _files and seen[0].checkout == place:
                         _block()
                     return real_unchanged(seen)
@@ -3794,11 +3801,16 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         mock.patch.object(worktree_cleanliness, "git_metadata_source_refusal", refusal),
                         mock.patch.object(worker_workspace, "git_metadata_source_refusal", refusal),
                         mock.patch.object(worker_workspace, "_checkout_unchanged", unchanged),
+                        mock.patch.object(worker_workspace, "_checkout_state", checkout_state),
                         mock.patch.object(Path, "read_bytes", read_bytes),
+                        # It has to get as far as the trace before its time is over.
+                        mock.patch.object(
+                            dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 30.0 if traced else 12.0
+                        ),
                     ):
                         started = time.monotonic()
                         _reads, judged = self._watched_round(
-                            after, after={stuck_from: lambda _armed=armed: _armed.append(True)}
+                            after, after={stuck_from: arm_late}
                         )
                         spent = time.monotonic() - started
                         self.assertLess(spent, 40.0)
@@ -3812,6 +3824,11 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     for thread in reading:
                         thread.join(60)
                         self.assertFalse(thread.is_alive())
+                    if traced:
+                        self._git("update-ref", "-d", tracking)
+                if traced:
+                    self.assertNotIn(slow["event_id"], [event["event_id"] for event in self.read_events()])
+                    self.event_queue_path.write_text(queue_text, encoding="utf-8")
                 self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
                 self.assertEqual(self.task_record("T-A-SLOW")["next"], warned if of_slow == unproven else "Slow disk")
                 self.assertIn("could not be verified", self.task_record("T-C-DELIVERED")["next"])
@@ -3853,6 +3870,47 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         with dispatch_engine._watched_process(process.pid) as handle:
             self.assertIsNone(handle)
             self.assertTrue(dispatch_engine._has_ended(handle))
+
+    def test_a_file_watch_reports_every_change_on_the_way_to_a_file_and_no_other(self) -> None:
+        place = self.tmp_path / "watched"
+        settings, absent, whole = place / "in" / "settings", place / "later" / "settings", place / "whole"
+        settings.parent.mkdir(parents=True)
+        whole.mkdir()
+        target = self.tmp_path / "target"
+        link = place / "in" / "link"
+        link.symlink_to(target)
+
+        def fill() -> None:
+            settings.write_text("one", encoding="utf-8")
+            target.write_text("one", encoding="utf-8")
+
+        def put_back() -> None:
+            other = place / "in" / "other"
+            other.write_text("one", encoding="utf-8")
+            settings.rename(other)
+            other.rename(settings)
+
+        for name, change, reported in (
+            ("nothing", lambda: None, False),
+            ("only read", lambda: settings.read_text(encoding="utf-8"), False),
+            ("a file beside it", lambda: (place / "in" / "beside").write_text("x", encoding="utf-8"), False),
+            ("written", lambda: settings.write_text("two", encoding="utf-8"), True),
+            ("moved away and back", put_back, True),
+            ("removed", settings.unlink, True),
+            ("what a link leads to", lambda: target.write_text("two", encoding="utf-8"), True),
+            ("a directory above it, moved", lambda: place.rename(self.tmp_path / "moved"), True),
+            ("one that was not there", lambda: (absent.parent.mkdir(), absent.write_text("x", encoding="utf-8")), True),
+            ("an entry of a whole directory", lambda: (whole / "entry").mkdir(), True),
+        ):
+            with self.subTest(name):
+                if (self.tmp_path / "moved").exists():
+                    (self.tmp_path / "moved").rename(place)
+                fill()
+                with contextlib.closing(worker_workspace._FileWatch([settings, link, absent], [whole])) as watch:
+                    self.assertFalse(watch.changed())
+                    change()
+                    self.assertEqual(watch.changed(), reported)
+                    self.assertEqual(watch.changed(), reported)
 
     def test_git_never_follows_what_changed_in_a_checkout_after_it_was_read(self) -> None:
         ctx = self.launch_first_dispatch_before_first_push("T-SWITCHED", progress_note="Working")
@@ -4086,27 +4144,62 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         task_id, branch, checkout = ctx["task_id"], ctx["branch"], ctx["worktree_path"]
         warning = self._exact_missing_branch_warning(task_id)
         real_trace = dispatch_engine._local_origin_publication_trace
-        for moment, options, before in (
-            ("before", (), note),
-            ("after", ("-u",), note),
-            ("after", (), warning),
+        queue_text, shared = self.event_queue_path.read_text(encoding="utf-8"), self.repo_root / ".git" / "config"
+        settings, tracking = shared.read_text(encoding="utf-8"), f"refs/remotes/origin/{branch}"
+        open_, excused, missing = (None, False), (False, True), (False, False)
+        for first, moment, proof, options, before, kept, now in (
+            (task_id, "before", 1, (), note, True, open_),
+            (task_id, "after", 1, ("-u",), note, True, open_),
+            (task_id, "after", 1, (), warning, True, open_),
+            # It was there when the first proof read the checkout, and gone with the branch when
+            # that read it again. GitHub shows neither yet: nobody can say it never was.
+            *((first, "before, and gone again", 0, (), note, True, open_) for first in (task_id, "T-BESIDE")),
+            # The checkout led elsewhere for as long as the trace was there. That excuses nothing,
+            # and a run that goes on is not said to have pushed nothing either.
+            *(
+                (first, "before, elsewhere", proof, (), note, kept, open_ if kept else missing)
+                for first, proof, kept in (
+                    (task_id, 0, False), (task_id, 1, False), (task_id, 1, True), ("T-BESIDE", 1, False)
+                )
+            ),
         ):
-            with self.subTest(pushed=moment, options=options, before=before):
+            with self.subTest(first=first, pushed=moment, proof=proof, options=options, before=before, kept=kept):
                 self._forget_pushes(ctx)
                 board = self.read_board()
+                board["tasks"].sort(key=lambda task, _first=first: task["id"] != _first)
                 next(task for task in board["tasks"] if task["id"] == task_id)["next"] = before
+                next(task for task in board["tasks"] if task["id"] == "T-BESIDE")["next"] = "Beside"
                 self.write_board(board)
                 state = copy.deepcopy(other["state"])
+                runs = {run: worker["pid"] for run, worker in state["workers"].items()}
                 traces: list[bool | None] = []
+                gone_again, elsewhere = moment.endswith("gone again"), moment.endswith("elsewhere")
 
-                def trace(place, *args, _moment=moment, _options=options, _traces=traces, **kwargs):
+                def trace(
+                    place, *args, _moment=moment, _options=options, _traces=traces, _proof=proof,
+                    _gone=gone_again, _elsewhere=elsewhere, _kept=kept, **kwargs,
+                ):
                     here = place == checkout.resolve()
-                    racing = here and len(_traces) == 1
-                    if racing and _moment == "before":
+                    racing = here and len(_traces) == _proof
+                    if racing and _elsewhere:
+                        shared.write_text(settings.replace(str(self.origin_path), "/elsewhere.git"), encoding="utf-8")
+                        self._git("update-ref", tracking, "HEAD", cwd=checkout)
+                    elif racing and _moment.startswith("before"):
                         self._git("push", *_options, "origin", f"HEAD:refs/heads/{branch}", cwd=checkout)
                     found = real_trace(place, *args, **kwargs)
                     if racing and _moment == "after":
                         self._git("push", *_options, "origin", f"HEAD:refs/heads/{branch}", cwd=checkout)
+                    if racing and _gone:
+                        self._forget_pushes(ctx)
+                    if racing and _elsewhere:
+                        shared.write_text(settings, encoding="utf-8")
+                        self._git("update-ref", "-d", tracking)
+                        if not _kept:
+                            events = self.read_events()
+                            runtime_state.replace_event_queue(
+                                self.config, original_events=events,
+                                retained_events=[event for event in events if event["event_id"] != ctx["event_id"]],
+                            )
                     if here:
                         _traces.append(found)
                     return found
@@ -4114,12 +4207,26 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 with mock.patch.object(dispatch_engine, "_local_origin_publication_trace", side_effect=trace):
                     _reads, judged = self._watched_round(state)
                 # The checkout changed under the proof, so it was read once more.
-                self.assertEqual(traces, [False, moment == "before", True])
-                self.assertEqual(judged, {task_id: (None, False), "T-BESIDE": (False, True)})
-                self.assertEqual(self.task_record(task_id)["next"], before)
-                self._reality_round(state)
-                self.assertIn("remote_branch_observed_at", state["worker_worktrees"]["leases"][task_id])
-                self.assertEqual(self.task_record(task_id).get("next"), None if before == warning else note)
+                seen = [False] * proof + [not moment.startswith("after"), not (gone_again or elsewhere)]
+                self.assertEqual(traces[: len(seen)], seen)
+                self.assertEqual(judged, {task_id: now, "T-BESIDE": excused})
+                self.assertEqual(self.task_record(task_id)["next"], warning if now == missing else before)
+                _reads, judged = self._watched_round(state)
+                self.event_queue_path.write_text(queue_text, encoding="utf-8")
+                observed = "remote_branch_observed_at" in state["worker_worktrees"]["leases"][task_id]
+                self.assertEqual(observed, not (gone_again or elsewhere))
+                self.assertEqual(judged, {task_id: (True, False) if observed else excused if kept else missing, "T-BESIDE": excused})
+                self.assertEqual(
+                    self.task_record(task_id).get("next"),
+                    warning if now == missing else None if before == warning else note,
+                )
+                self.assertEqual(self.task_record("T-BESIDE")["next"], "Beside")
+                self.assertEqual({run: worker["pid"] for run, worker in state["workers"].items()}, runs)
+        # When the kernel watches nothing, nobody can say that a first execution goes on.
+        self._forget_pushes(ctx)
+        with mock.patch.object(worker_workspace, "_FileWatch", side_effect=OSError(errno.EMFILE, "no more")):
+            _reads, judged = self._watched_round(copy.deepcopy(other["state"]))
+        self.assertEqual(judged, {task_id: open_, "T-BESIDE": open_})
         self._forget_pushes(ctx)
         self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
