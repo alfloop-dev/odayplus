@@ -1149,7 +1149,11 @@ sc.Sweep._refusal = hooked_ref
                     if pid.exists():
                         os.kill(int(pid.read_text()), signal.SIGTERM)
                 self.assertEqual(files_in(root), before)
-                self.assertFalse((self.report_dir / "release-pending.json").exists())
+                # The restored content is safe, but the still-live same-UID guest
+                # prevents the last empty-quarantine rmdir. Keep its receipt.
+                pending = self.report_dir / "release-pending.json"
+                self.assertTrue(pending.exists())
+                self.assertEqual(json.loads(pending.read_text())["stage"], "restore_failed")
                 report = json.loads((self.report_dir / "last-report.json").read_text(encoding="utf-8"))
                 self.assertGreaterEqual(report["kept"].get("in_use", 0), 1)
                 subprocess.run(["rm", "-rf", str(root)], check=True)
@@ -1203,7 +1207,9 @@ sc.Sweep._delete_quarantined_contents = delete
         self.assertEqual(len(new_rows), 1)
         self.assertTrue(new_rows[0]["reclaimed_unknown"])
         self.assertEqual(new_rows[0]["bytes"], 0)
-        self.assertFalse((self.report_dir / "release-pending.json").exists())
+        self.assertTrue((self.report_dir / "release-pending.json").exists())
+        self.assertEqual(self.cycle(), 0)
+        self.assertEqual(len(self.rows()), len(prev_rows) + 1)
 
     def test_a_line_a_kill_cut_short_neither_counts_nor_spoils_the_next(self) -> None:
         self.unpacked()
@@ -3363,7 +3369,12 @@ class V7RegressionTests(CheckoutCase):
         self.assertEqual((unknown_row["bytes"], unknown_row["files"], unknown_row["dirs"], unknown_row["stopped"]), (0, 0, 0, "killed"))
         self.assertEqual(cont_row["files"], len(self.FILES))
         self.assertGreater(cont_row["bytes"], 0)
-        self.assertFalse(pending.exists())
+        # The remainder was booked, but that cannot reconcile unknown earlier
+        # mutations. The next empty-directory recovery retains the same receipt.
+        self.assertTrue(pending.exists())
+        self.assertEqual(self.cycle(hours=30), 0)
+        self.assertTrue(pending.exists())
+        self.assertEqual([r for r in self.rows() if r["name"].endswith("kill-deleting")], rows)
 
     def test_multilayer_relative_alias_in_argv_and_environ(self) -> None:
         t1 = self.fill(self.tmp("ml-arg"))
@@ -4960,7 +4971,7 @@ class V10RegressionTests(CheckoutCase):
         real_rmdir = os.rmdir
 
         def fail_q_rm(p, *a, **kw):
-            if Path(p) == q_rm:
+            if Path(p) == q_rm or (str(p) == q_rm.name and kw.get("dir_fd") is not None):
                 raise OSError(errno.EIO, "rmdir failed")
             return real_rmdir(p, *a, **kw)
 

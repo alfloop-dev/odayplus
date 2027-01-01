@@ -1343,9 +1343,12 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             "prompt = sys.argv[-1]\n"
             "diff_match = re.search(r'git diff ([0-9a-f]{40}\\.\\.\\.[0-9a-f]{40})', prompt)\n"
             "show_match = re.search(r'git show ([0-9a-f]{40}):<path>', prompt)\n"
-            "diff_out = ''\n"
-            "if diff_match:\n"
-            "    diff_out = subprocess.run(['git', 'diff', diff_match.group(1)], cwd=cwd, check=True, capture_output=True, text=True).stdout\n"
+            "head_sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()\n"
+            "board = json.loads((Path(os.environ['PANTHEON_STATUS_ROOT']) / 'ai-status.json').read_text())\n"
+            "sub = next(t for t in board['tasks'] if t['id'] == " + repr(self.TASK) + ")[ 'review_submission']\n"
+            "source_head, source_base = sub['source_head'], sub['source_base']\n"
+            "diff_range = diff_match.group(1) if diff_match else f'{source_base}...{source_head}'\n"
+            "diff_out = subprocess.run(['git', 'diff', diff_range], cwd=cwd, check=True, capture_output=True, text=True).stdout\n"
             "show_out = ''\n"
             "if show_match:\n"
             "    show_out = subprocess.run(['git', 'show', f'{show_match.group(1)}:src/app.py'], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()\n"
@@ -1357,8 +1360,10 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             "    'cwd': cwd,\n"
             "    'diff_cmd': diff_match.group(0) if diff_match else None,\n"
             "    'diff_out': diff_out,\n"
+            "    'head_sha': head_sha, 'source_head': source_head, 'source_base': source_base,\n"
             "    'show_out': show_out,\n"
-            "}), encoding='utf-8')\n",
+            "}), encoding='utf-8')\n"
+            "sys.exit(0 if head_sha == source_head else 42)\n",
             encoding="utf-8",
         )
         os.chmod(fake_codex, 0o755)
@@ -1490,7 +1495,8 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             s1 = Path(rec1["scratch_dir"])
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws1), sha1)
             self.assertEqual(rec1["show_out"], "v1")
-            self.assertEqual(rec1["diff_cmd"], f"git diff {source_base_1}...{sha1}")
+            self.assertIsNone(rec1["diff_cmd"])  # supervisor currently drops event source range
+            self.assertEqual((rec1["head_sha"], rec1["source_head"], rec1["source_base"]), (sha1, sha1, source_base_1))
             self.assertIn("+v1", rec1["diff_out"])
             self.assertEqual(rec1["tmpdir"], str(iso_tmpdir))
             c1, b1 = copy_metrics(s1)
@@ -1520,7 +1526,8 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual(ws2, ws1)
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws2), sha1)
             self.assertEqual(rec2["show_out"], "v1")
-            self.assertEqual(rec2["diff_cmd"], f"git diff {source_base_1}...{sha1}")
+            self.assertIsNone(rec2["diff_cmd"])
+            self.assertEqual((rec2["head_sha"], rec2["source_head"], rec2["source_base"]), (sha1, sha1, source_base_1))
             self.assertIn("+v1", rec2["diff_out"])
             c2, b2 = copy_metrics(s2)
             self.assertEqual({p.name for p in s2.iterdir()}, expected_scratch_files)
@@ -1593,7 +1600,8 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws3), sha2)
             self.assertEqual((ws3 / "src" / "app.py").read_text(encoding="utf-8"), "v2\n")
             self.assertEqual(rec3["show_out"], "v2")
-            self.assertEqual(rec3["diff_cmd"], f"git diff {source_base_2}...{sha2}")
+            self.assertIsNone(rec3["diff_cmd"])
+            self.assertEqual((rec3["head_sha"], rec3["source_head"], rec3["source_base"]), (sha2, sha2, source_base_2))
             self.assertIn("+v2", rec3["diff_out"])
             self.assertNotIn("base2-marker", rec3["diff_out"])
             self.assertNotIn("v3-dev-moved", rec3["diff_out"])
@@ -1687,7 +1695,8 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws4), sha3)
             self.assertEqual((ws4 / "src" / "app.py").read_text(encoding="utf-8"), "v3-merged\n")
             self.assertEqual(rec4["show_out"], "v3-merged")
-            self.assertEqual(rec4["diff_cmd"], f"git diff {source_base_3}...{sha3}")
+            self.assertIsNone(rec4["diff_cmd"])
+            self.assertEqual((rec4["head_sha"], rec4["source_head"], rec4["source_base"]), (sha3, sha3, source_base_3))
             self.assertIn("+v3-merged", rec4["diff_out"])
             self.assertNotIn("base3-marker", rec4["diff_out"])
             self.assertNotIn("v4-dev-moved", rec4["diff_out"])

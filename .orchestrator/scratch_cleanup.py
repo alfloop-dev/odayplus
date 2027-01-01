@@ -2948,25 +2948,8 @@ class Sweep:
                 expected_is_dir=parked_item.is_dir,
             )
             if ok:
-                if parked_item.quarantine_dir is not None:
-                    try:
-                        os.rmdir(parked_item.quarantine_dir)
-                    except OSError as exc:
-                        still_there = True
-                        if exc.errno == errno.ENOENT:
-                            try:
-                                os.lstat(parked_item.quarantine_dir)
-                            except FileNotFoundError:
-                                still_there = False
-                            except OSError:
-                                still_there = True
-                        if still_there:
-                            release.parked_now = None
-                            release.restore_failed = True
-                            self._note_error(
-                                f"{parked_item.target}: restored item but cannot remove quarantine dir: {exc}"
-                            )
-                            return False
+                # Settlement owns the final empty-directory mutation, including
+                # the same name/occupancy/isolation checks as pending recovery.
                 release.parked_now = None
                 release.restore_failed = False
                 return True
@@ -3148,7 +3131,12 @@ class Sweep:
                     self._remove_empty_quarantine(release.quarantine_dir, release.quarantine_dir_identity)
                 except (OSError, ValueError) as exc:
                     release.restore_failed = True
-                    self._note_error(f"{release.name}: cannot remove empty quarantine dir: {exc}")
+                    if not release.files and not release.dirs:
+                        release.stage = "restore_failed"
+                    if isinstance(exc, OSError):
+                        self._note_error(f"{release.name}: cannot remove empty quarantine dir: {exc}")
+                    # A refused mutation is not an I/O failure: keep its pending
+                    # receipt and quarantine listing for a later isolated round.
                     self._persist_pending(release)
                     self._blocked_pending_roots.add(release.root)
                     return
@@ -3683,6 +3671,11 @@ class Sweep:
                             if not self._book(row):
                                 block_root()
                                 raise OSError("the audit log cannot be written")
+                        if not self._is_booked_complete(record["id"]):
+                            # A complete receipt for this remainder does not
+                            # reconcile unknown mutations before the interruption.
+                            block_root()
+                            raise ValueError("pending release prior accounting incomplete; preserved")
                         remove_empty_q_dir()
                         pending.unlink()
                         return
