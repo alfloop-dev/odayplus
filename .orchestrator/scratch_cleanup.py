@@ -70,9 +70,9 @@ DEFAULT_EXCLUDE: tuple[str, ...] = (
     "*-worker-worktrees",
 )
 
-# The watchdog refuses to restart a supervisor above 95 % used. In December 2026
-# the 242 GB host lost up to 31 GB in a day, so warning at 85 % (24 GB earlier)
-# leaves most of a day at the worst rate seen. The watchdog limit is not touched.
+# The watchdog refuses to restart a supervisor above 95 % used. In its December
+# 2026 samples 85 % came 6 to 30 hours before that; 90 % came as little as 1.7
+# hours before, and 80 % was true nine tenths of the time. Its limit is not touched.
 PRESSURE_USED_PERCENT = 85.0
 PRESSURE_INTERVAL_SECONDS = 1800.0
 PRESSURE_REPEAT_SECONDS = 6 * 3600.0
@@ -705,15 +705,17 @@ class Sweep:
             status = self._git(
                 "-C", str(root), "status", "--porcelain", "--untracked-files=normal", "--ignored",
             )
-            # A file marked assume-unchanged or skip-worktree hides its changes from status.
-            flags = self._git("-C", str(root), "ls-files", "-v")
+            # A file marked assume-unchanged or skip-worktree hides its changes from
+            # status. One that was never checked out has none.
+            flags = self._git("-C", str(root), "ls-files", "-v", "-z")
             head = self._git("-C", str(root), "rev-parse", "--verify", "HEAD")
             if status.returncode or flags.returncode or head.returncode:
                 return False
             for line in status.stdout.splitlines():
                 if not line.startswith("!! ") or line[3:].rstrip("/").rsplit("/", 1)[-1] not in REBUILDABLE_DIRS:
                     return False
-            if any(not line.startswith("H ") for line in flags.stdout.splitlines()):
+            marked = (item[2:] for item in flags.stdout.split("\0") if item and not item.startswith("H "))
+            if any(os.path.lexists(root / file) for file in marked):
                 return False
             if head.stdout.strip() not in self._published():
                 return False

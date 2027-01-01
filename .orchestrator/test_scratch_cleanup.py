@@ -520,6 +520,9 @@ class CheckoutTests(ScratchCase):
         root = self.worktree()
         (root / "src/__pycache__").mkdir()
         (root / "src/__pycache__/app.pyc").write_bytes(b"x")
+        # Launches leave protected paths out of a checkout this way.
+        git(root, "update-index", "--skip-worktree", "docs/a.md")
+        (root / "docs/a.md").unlink()
         report = self.release()
         self.assertEqual((report["copies"], report["kept"]), (1, {"worktree": 1}))
         self.assertFalse(root.exists())
@@ -545,10 +548,14 @@ class CheckoutTests(ScratchCase):
             git(root, "update-index", "--assume-unchanged", "src/app.py")
             modified(root)
 
+        def skipped(root: Path) -> None:
+            git(root, "update-index", "--skip-worktree", "src/app.py")
+            modified(root)
+
         def locked(root: Path) -> None:
             git(self.repo, "worktree", "lock", str(root))
 
-        for change in (modified, untracked, ignored_receipt, unpushed, hidden, locked):
+        for change in (modified, untracked, ignored_receipt, unpushed, hidden, skipped, locked):
             with self.subTest(change=change.__name__):
                 root = self.worktree(change.__name__)
                 change(root)
