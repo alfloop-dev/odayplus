@@ -2818,7 +2818,7 @@ def _solve_component(
             if not forced:
                 break
         if all(len(comp[i][0]) == 1 for i in alive):
-            extra = _greedy_single_intervals([comp[i] for i in alive], best - used - 1)
+            extra = _greedy_single_intervals([(comp[i][0], cur[i]) for i in alive], best - used - 1)
             return min(best, used + extra)
         lb_max = max(cur[i] for i in alive)
         max_deg = max(m.bit_count() for m in cur_masks)
@@ -2931,10 +2931,13 @@ def _read_waits(record: dict) -> dict[int, str | None]:
         return [demand for qid in qids for demand in demands_by_q[qid]]
 
     active = list(demands_by_q)
-    if _min_attempts(demands_of(active), limit=attempts) <= attempts:
+    base = _min_attempts(demands_of(active))
+    if base <= attempts:
         return {**waits, **dict.fromkeys(refused)}
 
-    # Stage A: individually incompatible with disjoint peer demands (order-independent).
+    # Stage A (disjoint peer incompatibility) and initial sensitivity are both evaluated on active
+    # so neither breaks symmetry before the other (e.g. triangle + disjoint single query).
+    disjoint_refused: set[int] = set()
     for qid in active:
         for region, count in demands_by_q[qid]:
             disjoint = [
@@ -2944,8 +2947,13 @@ def _read_waits(record: dict) -> dict[int, str | None]:
                 if _regions_disjoint(region, other_demand[0])
             ]
             if count + _min_attempts(disjoint, limit=attempts - count) > attempts:
-                refused.add(qid)
+                disjoint_refused.add(qid)
                 break
+    sensitive = {
+        qid for qid in active
+        if _min_attempts(demands_of([other for other in active if other != qid]), limit=base - 1) < base
+    }
+    refused |= disjoint_refused | sensitive
 
     # Stage B: remaining joint infeasibility (e.g. cyclic multi-piece conflicts).
     while True:
@@ -5069,9 +5077,9 @@ def test_read_waits_cyclic_multipiece_triangle_keeps_spanning_valid_query():
             "injection_end_ms": None, "injected_ms": 0.0, "execute_start_ms": start, "execute_end_ms": end,
             "execute_ms": end - start, "observer_ms": 0.0, "end_ms": end, "error": None, "wait": wait}
 
-    def no_lock():
-        return {"status": "sampled_no_lock", "samples": 1, "known_samples": 1,
-            "categories": {"no_wait_observed": 1}, "unknown_samples": 0, "lock_wait_ms": None}
+    def no_lock(samples=1):
+        return {"status": "sampled_no_lock", "samples": samples, "known_samples": samples,
+            "categories": {"no_wait_observed": samples}, "unknown_samples": 0, "lock_wait_ms": None}
 
     def empty():
         return {"status": "unknown", "samples": 0, "known_samples": 0,
@@ -5093,6 +5101,36 @@ def test_read_waits_cyclic_multipiece_triangle_keeps_spanning_valid_query():
         assert waits[id(queries[2])] == expect_triangle
         assert waits[id(queries[4])] == expect_triangle
         assert waits[id(queries[6])] == "sampled_no_lock"
+
+    # Bug #2 regression: triangle + disjoint q5 + spanning q4 preserves symmetry at attempts=2.
+    sym_queries = [
+        q(1, 1, 0.0, 30.0, no_lock()), q(10, 1, 21.0, 30.0, empty()),
+        q(2, 2, 10.0, 40.0, no_lock()), q(20, 2, 21.0, 29.0, empty()),
+        q(3, 3, 0.0, 40.0, no_lock()), q(30, 3, 10.0, 29.0, empty()),
+        q(4, 4, 0.0, 200.0, no_lock()),
+        q(5, 5, 100.0, 200.0, no_lock()),
+    ]
+    for attempts, expect_bad in ((2, None), (3, "sampled_no_lock")):
+        rec = {"sampler": {"mode": "live", "stopped": True, "attempts": attempts, "errors": []},
+            "operations": [{"id": 1, "kind": "parser_admit", "phase": "call", "start_ms": 0.0, "end_ms": 210.0, "queries": sym_queries}]}
+        waits = _read_waits(rec)
+        for idx in (0, 2, 4, 7):
+            assert waits[id(sym_queries[idx])] == expect_bad
+        assert waits[id(sym_queries[6])] == "sampled_no_lock"
+
+    # Bug #1 regression: remaining demand (not original comp demand) when reducing to single-piece intervals.
+    multi_queries = [
+        q(1, 1, 0.0, 100.0, no_lock()), q(10, 1, 20.0, 80.0, empty()),
+        q(2, 2, 0.0, 30.0, no_lock(2)),
+        q(3, 3, 70.0, 100.0, no_lock()),
+        q(4, 4, 25.0, 35.0, no_lock()),
+        q(5, 5, 85.0, 95.0, no_lock()),
+    ]
+    rec_ok = {"sampler": {"mode": "live", "stopped": True, "attempts": 3, "errors": []},
+        "operations": [{"id": 1, "kind": "parser_admit", "phase": "call", "start_ms": 0.0, "end_ms": 110.0, "queries": multi_queries}]}
+    assert None not in _read_waits(rec_ok).values()
+    rec_low = {**rec_ok, "sampler": {"mode": "live", "stopped": True, "attempts": 2, "errors": []}}
+    assert any(v is None for v in _read_waits(rec_low).values())
 
 
 def test_matrix_a_sampler_which_did_not_stop_establishes_no_sampling_control(tmp_path):
