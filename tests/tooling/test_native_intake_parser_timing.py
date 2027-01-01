@@ -1901,6 +1901,7 @@ EXIT_SCHEMA = {
     "node_refs": _mapping(_ref, _text(re.compile(r"[A-Za-z0-9_./]{1,200}\.py(::" + _TEST_NAME.pattern + r")?"))),
     "counts": _optional(_mapping(lambda k: k in _OUTCOMES, _count)),
     "cases": _optional([{"classname": _text(_CLASSNAME), "name": _text(_TEST_NAME), "outcome": _one_of(*_OUTCOMES),
+        "elements?": [_one_of("setup_error", "teardown_error", "unknown_error", "failure", "skipped")],  # one per phase
         "error_phase?": _one_of("setup", "teardown", "unknown"), "error_class?": _identifier,
         "skip_category?": _one_of("database_unreachable", "other"), "properties": PROPERTY_SCHEMA}]),
     "collected_cases?": _optional([{"classname": _text(_CLASSNAME), "name": _text(_TEST_NAME)}]),
@@ -2078,35 +2079,76 @@ def _case_identity(classname: str, name: str) -> tuple[str, str]:
     return "unlisted", "test_unlisted_" + _node_ref(classname + "::" + name)[:16]
 
 
-_JUNIT_OUTCOMES = (("error", "setup_error"), ("failure", "failure"), ("skipped", "skipped"))
-# The element pytest writes for a phase which did not pass.
-_PHASE_ELEMENTS = {("setup", "failed"): "error", ("call", "failed"): "failure", ("teardown", "failed"): "error",
+# The element pytest writes for a phase which did not pass. A skip does not say which phase it was.
+_PHASE_ELEMENTS = {("setup", "failed"): "setup_error", ("call", "failed"): "failure", ("teardown", "failed"): "teardown_error",
     **{(phase, "skipped"): "skipped" for phase in ("setup", "call", "teardown")}}
 
 
-def _junit_outcome(elements) -> tuple[str | None, str]:
-    """The one outcome of a testcase holding these elements, and the element which decides it."""
-    return next(((tag, outcome) for tag, outcome in _JUNIT_OUTCOMES if tag in elements), (None, "passed"))
+def _deciding_element(elements) -> tuple[str, ...]:
+    """The one element, if any, which names the testcase's outcome: its first error, else a failure, else a skip."""
+    return tuple([e for kind in ("error", "failure", "skipped") for e in elements if e.endswith(kind)][:1])
 
 
-def _junit_testcases(seen: dict[str, str]) -> list[tuple[str, str | None]]:
-    """What pytest writes for one node with these phases: each testcase's outcome and, for an error, its phase.
+def _junit_outcome(elements) -> tuple[str, str | None]:
+    """The outcome, where any error is a setup_error, and the phase of the first error."""
+    for element in _deciding_element(elements):
+        phase, error, _ = element.partition("_error")
+        return ("setup_error", phase) if error else (element, None)
+    return "passed", None
+
+
+def _junit_testcases(seen: dict[str, str]) -> list[tuple[str, ...]]:
+    """What pytest writes for one node with these phases: the elements of each testcase.
 
     One testcase, except that a failed call is closed before its failed teardown opens a second one.
     """
-    elements = {phase: _PHASE_ELEMENTS.get((phase, seen.get(phase))) for phase in ("setup", "call", "teardown")}
-    both = (elements["call"], elements["teardown"]) == ("failure", "error")
-    return [(_junit_outcome({elements[p] for p in part})[1], next((p for p in part if elements[p] == "error"), None))
-        for part in ((("setup", "call"), ("teardown",)) if both else (tuple(elements),))]
+    elements = tuple(e for p in ("setup", "call", "teardown") if (e := _PHASE_ELEMENTS.get((p, seen.get(p)))))
+    return [(e,) for e in elements] if elements == ("failure", "teardown_error") else [elements]
 
 
 _FAILED_TWICE = _junit_testcases({"setup": "passed", "call": "failed", "teardown": "failed"})
 
 
-def _are_testcases(written: list[dict], expected: list[tuple[str, str | None]]) -> bool:
+def _case_elements(case: dict) -> tuple[str, ...]:
+    """Every element of a testcase; of an older receipt only the one which decided its outcome."""
+    if case.get("elements") is not None:
+        return tuple(e for e in case["elements"] if e is not None)
+    if case["outcome"] == "setup_error":
+        return (f"{case.get('error_phase') or UNKNOWN}_error",)
+    return () if case["outcome"] == "passed" else (case["outcome"],)
+
+
+def _junit_call(case: dict | None) -> str:
+    """How the node's call ended, as far as JUnit alone proves it.
+
+    Only a setup error shows that there was no call. A teardown error does not say how the call ended, and a
+    skip can be any phase's: pytest writes the same for a skipped setup as for a passed call's skipped teardown.
+    """
+    elements = (UNKNOWN,) if case is None else _case_elements(case)
+    if "failure" in elements:
+        return "failed"
+    if "setup_error" in elements:
+        return "not_called"
+    return UNKNOWN if elements else "passed"
+
+
+def _junit_phase_errors(cases: list[dict], phase: str) -> int | str:
+    """Errors of one phase. An older receipt kept only the first, so its setup error may hide a teardown's."""
+    if any("unknown_error" in _case_elements(c) or (phase == "teardown" and c.get("elements") is None
+            and "setup_error" in _case_elements(c)) for c in cases):
+        return UNKNOWN
+    return sum(f"{phase}_error" in _case_elements(c) for c in cases)
+
+
+def _are_testcases(written: list[dict], expected: list[tuple[str, ...]]) -> bool:
     """An error phase which JUnit's message did not name contradicts nothing."""
-    return [c["outcome"] for c in written] == [outcome for outcome, _ in expected] and all(
-        c.get("error_phase") in (phase, None, UNKNOWN) for c, (_, phase) in zip(written, expected, strict=True))
+    def same(case, elements):
+        own = _case_elements(case)
+        elements = elements if case.get("elements") is not None else _deciding_element(elements)
+        return len(own) == len(elements) and all(
+            e == other or (e == "unknown_error" and other.endswith("_error")) for e, other in zip(own, elements, strict=True))
+
+    return len(written) == len(expected) and all(map(same, written, expected))
 
 
 def _node_case(written: list[dict]) -> dict | None:
@@ -2135,17 +2177,22 @@ def _parse_junit(raw: bytes) -> tuple[list[dict], dict[str, int], dict[str, str]
         if database:
             sensitive[f"engineering_database_{len(sensitive)}"] = database
         classname, name = _case_identity(item.attrib.get("classname") or "", item.attrib.get("name") or "")
-        tag, outcome = _junit_outcome({child.tag for child in item})
-        case = {"classname": classname, "name": name, "outcome": outcome,
+        elements, messages = [], []
+        for child in item:
+            if child.tag in ("error", "failure", "skipped"):
+                messages.append(child.attrib.get("message") or "")
+                phase = re.match(r"failed on (setup|teardown) with", messages[-1])
+                elements.append(child.tag if child.tag != "error" else f"{phase[1] if phase else UNKNOWN}_error")
+        outcome, error_phase = _junit_outcome(elements)
+        case = {"classname": classname, "name": name, "outcome": outcome, "elements": elements,
             "properties": _filter_allowlisted_properties(props)}
-        message = item.find(tag).attrib.get("message") or "" if tag else ""
+        message = next((messages[elements.index(e)] for e in _deciding_element(elements)), "")
         if outcome == "skipped":
             case["skip_category"] = "database_unreachable" if "unreachable" in message else "other"
-        elif tag:
+        elif elements:
             case["error_class"] = _error_class(message)
-        if outcome == "setup_error":
-            phase = re.match(r"failed on (setup|teardown) with", message)
-            case["error_phase"] = phase[1] if phase else "unknown"
+        if error_phase:
+            case["error_phase"] = error_phase
         cases.append(case)
     return cases, {k: sum(c["outcome"] == k for c in cases) for k in _OUTCOMES}, sensitive
 
@@ -2668,8 +2715,11 @@ def _result_contradictions(raw: dict, malformed: set[str], exit_code: int | None
             failures.append(("junit", any(totals.get(k) for k in ("failure", "setup_error")), whole))
     if counts is not None and cases_whole and any(junit_counts[k] != v for k, v in counts.items()):
         found.append("junit_counts_mismatch")
+    if any(c.get("elements") is not None and _junit_outcome(_case_elements(c)) != (c["outcome"], c.get("error_phase"))
+            for own in testcases.values() for c in own):
+        found.append("junit_case_elements_mismatch")
     if phases is not None and counts is not None:
-        expected = Counter(outcome for seen in phases.values() for outcome, _ in _junit_testcases(seen))
+        expected = Counter(_junit_outcome(elements)[0] for seen in phases.values() for elements in _junit_testcases(seen))
         if any(expected[k] != v for k, v in counts.items()):
             found.append("junit_phase_counts_mismatch")
     if phases is not None and cases_whole:
@@ -2917,7 +2967,7 @@ def _unread_node(spec: dict, nodeid: str, case: dict | None) -> dict:
     return {
         "node_ref": _node_ref(nodeid),
         "node": nodeid.split("::")[-1],
-        "call_outcome": {"passed": "passed", "failure": "failed"}.get((case or {}).get("outcome")),
+        "call_outcome": call if (call := _junit_call(case)) in ("passed", "failed") else None,
         "case_error_class": (case or {}).get("error_class"),
         "measurement_reasons": ["receipt_untrusted"],
         "operations_expected": NODE_CONTRACTS[nodeid]["operations"],
@@ -3019,28 +3069,27 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
         setup_errors, teardown_errors = (
             sum(seen.get(phase) == "failed" for seen in phases.values()) for phase in ("setup", "teardown"))
     else:
-        calls = {ref: {"failure": "failed"}.get(c["outcome"], c["outcome"]) for ref, c in cases.items()
-            if c and c["outcome"] in ("passed", "failure")}
-        # JUnit keeps an error's phase, not what came before it: only a setup error shows that no call was made.
-        uncalled = {ref for ref, c in cases.items() if c and c.get("error_phase") == "setup"}
-        unseen = [ref for ref, c in cases.items() if c and c["outcome"] == "setup_error" and ref not in uncalled]
-        effective = UNKNOWN if unseen else counts["passed"] + counts["failure"]
-        phase_of_errors = Counter(c.get("error_phase", UNKNOWN) for c in raw.get("cases") or []
-            if c and c["outcome"] == "setup_error")
-        setup_errors, teardown_errors = (
-            UNKNOWN if phase_of_errors[UNKNOWN] else phase_of_errors[phase] for phase in ("setup", "teardown"))
+        # The same answer per node as its control gets; a node without one readable result has none.
+        ends = {ref: _junit_call(cases.get(ref)) for ref in {*cases, *(refs if spec["expected_nodes"] else ())}}
+        calls = {ref: end for ref, end in ends.items() if end in ("passed", "failed")}
+        uncalled = {ref for ref, end in ends.items() if end == "not_called"}
+        unseen = len(ends) - len(calls) - len(uncalled)
+        effective = UNKNOWN if unseen else len(calls)
+        readable = [c for own in testcases.values() for c in own]
+        setup_errors, teardown_errors = (_junit_phase_errors(readable, phase) for phase in ("setup", "teardown"))
     expected_calls = spec["expected_calls"]
     if timed or junit_known:  # otherwise nothing was counted; missing_junit_* or malformed_junit_* already says so
+        all_setup_errors = effective == 0 and setup_errors == len(phases if timed else cases)
         if effective == 0:
-            _add_unique_reason(reasons, "all_setup_errors" if setup_errors else "no_effective_calls")
-        elif setup_errors:
+            _add_unique_reason(reasons, "all_setup_errors" if all_setup_errors else "no_effective_calls")
+        if setup_errors and not all_setup_errors:
             _add_unique_reason(reasons, f"setup_errors:{setup_errors}")
         if teardown_errors:
             _add_unique_reason(reasons, f"teardown_errors:{teardown_errors}")
         if counts["skipped"]:
             _add_unique_reason(reasons, f"skipped_cases:{counts['skipped']}")
         if effective == UNKNOWN:
-            _add_unique_reason(reasons, f"calls_unknown:{len(unseen)}")
+            _add_unique_reason(reasons, f"calls_unknown:{unseen}")
         elif expected_calls is not None and effective != expected_calls:
             kind = "partial_calls" if effective < expected_calls else "excess_calls"
             _add_unique_reason(reasons, f"{kind}:{effective}/{expected_calls}")
@@ -3852,6 +3901,7 @@ def test_matrix_junit_is_reduced_to_allowlisted_fields_including_teardown_and_co
     assert (cases[1]["error_phase"], cases[1]["error_class"]) == ("teardown", "AssertionError")
     assert (cases[2]["error_phase"], cases[2]["error_class"]) == ("setup", "ObjectInUse")
     assert cases[3]["error_class"] == "AssertionError"
+    assert [c["elements"] for c in cases] == [[], ["teardown_error"], ["setup_error"], ["failure"], ["skipped"], []]
     assert cases[4]["skip_category"] == "database_unreachable"
     assert cases[5]["classname"] == "unlisted" and cases[5]["name"].startswith("test_unlisted_")
     assert not any(leak in json.dumps(cases) for leak in RAW_LEAKS)
@@ -3979,14 +4029,16 @@ def admit(): pass
 @pytest.fixture
 def outer(request):  # ends last, whatever became of the setup or call after it
     yield
-    if MODE == "mixed_ends" and "disabled" in request.node.name:
+    if MODE in ("mixed_ends", "teardown_skip") and "disabled" in request.node.name:
         pytest.skip("raw exception detail")
     assert MODE != "mixed_ends" and FAILED_CALL is None, "raw exception detail"
+    assert MODE != "double_error" or "disabled" not in request.node.name, "raw exception detail"
 @pytest.fixture
 def case(record_property, outer, request):
     if MODE == "mixed_ends" and "key_after" in request.node.name:
         pytest.skip("raw exception detail")
     assert MODE != "mixed_ends" or "disabled" in request.node.name, "raw exception detail"
+    assert MODE != "double_error" or "disabled" not in request.node.name, "raw exception detail"
     record_property("parser_engineering_database", json.dumps({"name": "oday_native_parser_p_123", "oid": 99}))
     if MODE == "connection_failure":
         pytest.skip("INTAKE_TEST_DATABASE_URL unreachable: raw exception detail db-host.internal hunter2-password")
@@ -4002,28 +4054,56 @@ def test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lo
     assert FAILED_CALL != fault, "raw exception detail"
 @pytest.mark.parametrize("defect", ["changed_replay"])
 def test_closed_human_input_and_exact_replay_intent(case, defect):
-    if FAILED_CALL == defect:
+    if FAILED_CALL == defect or MODE == "call_failure":
         raise ValueError("raw exception detail")
 @pytest.mark.parametrize("value", [None], ids=["disabled-True"])
 def test_request_and_replay_require_both_current_human_and_current_manual_source(case, value): pass
 '''
 
 
-@pytest.mark.parametrize("mode,label,exit_code,counts,reason", [
+# Per mode: exit code, testcases (passed, failure, setup_error, skipped), then with the probe and without it: how each call
+# ended, (effective calls, setup errors, teardown errors), every other reason, and each control's reason.
+NOT_PASSED, SAMPLER_OFF = "original_test_not_passed_without_probe", "sampler_off_not_observed"
+REAL_PYTEST_ENDS = {
+    "normal": (0, (3, 0, 0, 0), None, (["passed"] * 3, (3, 0, 0), [], [None] * 3)),
+    # JUnit writes the passed call's skipped teardown as it writes a skipped setup.
+    "teardown_skip": (0, (2, 0, 0, 1),
+        (["passed"] * 3, (3, 0, 0), ["skipped_cases:1"], [SAMPLER_OFF] * 3),
+        (["passed", "passed", None], (UNKNOWN, 0, 0), ["skipped_cases:1", "calls_unknown:1"], [None, None, "call_unknown"])),
+    "connection_failure": (0, (0, 0, 0, 3),
+        ([None] * 3, (0, 0, 0), ["no_effective_calls", "skipped_cases:3", "partial_calls:0/3"], ["not_called"] * 3),
+        ([None] * 3, (UNKNOWN, 0, 0), ["skipped_cases:3", "calls_unknown:3"], ["call_unknown"] * 3)),
+    # Both ends of one node failed: one testcase, two errors.
+    "double_error": (1, (2, 0, 1, 0),
+        (["passed", "passed", None], (2, 1, 1), ["setup_errors:1", "teardown_errors:1", "partial_calls:2/3"],
+            [SAMPLER_OFF, SAMPLER_OFF, "not_called"]),
+        (["passed", "passed", None], (2, 1, 1), ["setup_errors:1", "teardown_errors:1", "partial_calls:2/3"],
+            [None, None, "not_called"])),
     # Skipped setup and failed teardown, both failed, passed call and skipped teardown.
-    ("mixed_ends", "candidate-sampler-off", 1, {"passed": 0, "failure": 0, "setup_error": 2, "skipped": 1}, "teardown_errors:2"),
-    ("mixed_ends", "candidate-unloaded", 1, {"passed": 0, "failure": 0, "setup_error": 2, "skipped": 1}, "calls_unknown:1"),
+    "mixed_ends": (1, (0, 0, 2, 1),
+        ([None, None, "passed"], (1, 1, 2), ["setup_errors:1", "teardown_errors:2", "skipped_cases:1", "partial_calls:1/3"],
+            ["not_called", "not_called", SAMPLER_OFF]),
+        ([None] * 3, (UNKNOWN, 1, 2), ["setup_errors:1", "teardown_errors:2", "skipped_cases:1", "calls_unknown:2"],
+            ["call_unknown", "not_called", "call_unknown"])),
+    "call_failure": (1, (2, 1, 0, 0), None, (["passed", "failed", "passed"], (3, 0, 0), [], [None, NOT_PASSED, None])),
+    "teardown_failure": (1, (0, 0, 3, 0), None,
+        ([None] * 3, (UNKNOWN, 0, 3), ["teardown_errors:3", "calls_unknown:3"], ["call_unknown"] * 3)),
     # A failed call whose teardown fails too is two testcases; without the probe only JUnit has that call.
-    ("call_and_teardown_failure", "candidate-unloaded", 1, {"passed": 0, "failure": 1, "setup_error": 3, "skipped": 0},
-        "teardown_errors:3"),
-    ("normal", "candidate-unloaded", 0, {"passed": 3, "failure": 0, "setup_error": 0, "skipped": 0}, None),
-    ("teardown_failure", "candidate-unloaded", 1, {"passed": 0, "failure": 0, "setup_error": 3, "skipped": 0}, "calls_unknown:3"),
-    ("connection_failure", "candidate-unloaded", 0, {"passed": 0, "failure": 0, "setup_error": 0, "skipped": 3}, "skipped_cases:3"),
-])
+    "call_and_teardown_failure": (1, (0, 1, 3, 0), None,
+        ([None, "failed", None], (UNKNOWN, 0, 3), ["teardown_errors:3", "calls_unknown:2"],
+            ["call_unknown", NOT_PASSED, "call_unknown"])),
+}
+
+
+@pytest.mark.parametrize("mode,label", [(mode, label) for mode, (_, _, *read) in REAL_PYTEST_ENDS.items()
+    for label, expected in zip(("candidate-sampler-off", "candidate-unloaded"), read, strict=True) if expected])
 def test_matrix_cli_runs_real_pytest_from_relative_paths_without_raw_output(
-        tmp_path, monkeypatch, capsys, mode, label, exit_code, counts, reason):
+        tmp_path, monkeypatch, capsys, mode, label):
     repo, caller = tmp_path / "repo", tmp_path / "caller"
     probed = label != "candidate-unloaded"
+    exit_code, testcases, with_probe, without = REAL_PYTEST_ENDS[mode]
+    counts = dict(zip(_OUTCOMES, testcases, strict=True))
+    calls, stages, reasons, controls = with_probe if probed else without
     _commit_matrix_repository(repo, monkeypatch, f"MODE = {mode!r}\n" + STAND_IN_PRODUCT_TESTS, _stand_in_product_classes())
     caller.mkdir()
     monkeypatch.chdir(caller)
@@ -4041,20 +4121,21 @@ def test_matrix_cli_runs_real_pytest_from_relative_paths_without_raw_output(
     assert (record["exit_code"], record["counts"], record["source"]) == (exit_code, counts, CANDIDATE_SHA)
     assert record["source_verified_before"] is record["source_verified_after"] is True
     assert summary["audit"]["forbidden_hits"] == []
-    assert rc == (0 if reason is None else 1)
-    reasons = summary["runs"][0]["sampling"]["reasons"]
-    assert reasons == [] if reason is None else reason in reasons
-    assert "junit_duplicate_nodes" not in reasons  # two testcases, when pytest itself wrote them for one node
-    if mode == "call_and_teardown_failure":  # a teardown error alone does not say how the call ended
-        assert [(n["call_outcome"], n["case_error_class"]) for n in summary["runs"][0]["nodes"]] == [
-            (None, "AssertionError"), ("failed", "ValueError"), (None, "AssertionError")]
-    if reason is not None:  # not_called needs proof: a teardown error, or a skip without its phase, is none
-        controls = {"mixed_ends": ["not_called", "not_called", "sampler_off_not_observed"] if probed
-            else ["call_unknown", "not_called", "call_unknown"],
-            "call_and_teardown_failure": ["call_unknown", "original_test_not_passed_without_probe", "call_unknown"]}
-        assert [c["reasons"] for c in summary["controls"]] == [[r] for r in controls.get(mode, ["call_unknown"] * 3)]
-        assert not any(c["established"] for c in summary["controls"])
-        assert not {"no_effective_calls", "all_setup_errors"} & set(reasons) or mode == "connection_failure"
+    run = summary["runs"][0]
+    sampling = run["sampling"]
+    # Every node once, whatever number of its phases went wrong; a call only as far as its evidence goes.
+    assert [n["call_outcome"] for n in run["nodes"]] == calls
+    assert (sampling["effective_calls"], sampling["setup_errors"], sampling["teardown_errors"]) == stages
+    assert tuple(run["test_exit"][k] for k in ("passed", "failed", "setup_error", "skipped")) == testcases
+    assert sampling["skipped"] == counts["skipped"] and run["test_exit"]["exit_code"] == exit_code
+    # The stand-in product runs no SQL, so with the probe its called nodes also lack measurements, each named after its node.
+    nodes = tuple(f":{n['node']}" for n in run["nodes"])
+    assert [r for r in sampling["reasons"] if not r.endswith(nodes)] == reasons
+    assert [c["reasons"] for c in summary["controls"]] == [[] if r is None else [r] for r in controls]
+    assert [c["established"] for c in summary["controls"]] == [r is None for r in controls]
+    assert rc == (0 if not reasons and not any(controls) else 1)
+    if mode == "call_and_teardown_failure":
+        assert [n["case_error_class"] for n in run["nodes"]] == ["AssertionError", "ValueError", "AssertionError"]
     # What pytest itself wrote for one execution never contradicts that execution's phases.
     assert summary["runs"][0]["run_binding"]["trust"] == ("bound" if probed else "single_only")
     assert not list(caller.rglob("*.xml")) and not list(caller.rglob("*.log"))
@@ -4679,6 +4760,11 @@ def _junit_counts(*outcomes: str) -> dict[str, int]:
         ({"passed": 2, "failed": 0, "setup_error": 1, "teardown_error": 1,
             "cases_override": _matrix_cases("passed", "passed", "setup_error", error_phase="setup")}, "nonzero",
             "junit_phase_outcome_mismatch"),
+        # Every element answers: the other end's error left out, and elements which are not that outcome's.
+        *(({"passed": 2, "failed": 0, "setup_error": 1, "cases_override": [*_matrix_cases("passed", "passed", nodes=MATRIX_NODES[:2]),
+            {**_matrix_cases("setup_error", nodes=MATRIX_NODES[2:], error_phase="setup")[0], "elements": elements}]}, "nonzero",
+            reason) for elements, reason in ((["setup_error", "teardown_error"], "junit_phase_outcome_mismatch"),
+                (["teardown_error"], "junit_case_elements_mismatch"))),
         *(({"nodes": [*MATRIX_NODES, MATRIX_NODES[0]], "failed": 4}, "nonzero", duplicate)
             for duplicate in ("duplicate_node_phase", "duplicate_test_nodes")))),
     # A missing field which nothing contradicts is only missing; the group stays as readable as before.
@@ -4766,6 +4852,42 @@ def test_matrix_trust_in_a_receipt_decides_every_field_below_it(tmp_path, group,
     cells = [c for c in summary["matrix_cells"] if c["label"] == label]
     assert [c["sql_counts"] for c in cells] == [[[8, 1]], [[3, 1]] * 2, [[3, 1]] * 2]
     assert {c["pg_server_version_num"] for c in cells} == {160009 if trust == "bound" else None}
+
+
+@pytest.mark.parametrize("last,stages,reasons,control", [
+    # An older receipt kept one error per testcase: its setup error says nothing about the teardown after it.
+    ([{"outcome": "setup_error", "error_phase": "setup"}], (2, 1, UNKNOWN),
+        ["setup_errors:1", "teardown_errors:unknown", "partial_calls:2/3"], "not_called"),
+    ([{"outcome": "setup_error", "error_phase": "setup", "elements": ["setup_error"]}], (2, 1, 0),
+        ["setup_errors:1", "partial_calls:2/3"], "not_called"),
+    ([{"outcome": "setup_error", "error_phase": "teardown"}], (UNKNOWN, 0, 1), ["teardown_errors:1", "calls_unknown:1"],
+        "call_unknown"),
+    *(([{"outcome": "setup_error", **phase}], (UNKNOWN, UNKNOWN, UNKNOWN),
+        ["setup_errors:unknown", "teardown_errors:unknown", "calls_unknown:1"], "call_unknown")
+        for phase in ({}, {"error_phase": "unknown"}, {"error_phase": "unknown", "elements": ["unknown_error"]})),
+    *(([{"outcome": "skipped", **elements}], (UNKNOWN, 0, 0), ["skipped_cases:1", "calls_unknown:1"], "call_unknown")
+        for elements in ({}, {"elements": ["skipped"]})),
+    # A failed call's skipped teardown hides nothing about the call.
+    ([{"outcome": "failure", "elements": ["failure", "skipped"]}], (3, 0, 0), [], "original_test_not_passed_without_probe"),
+    # No testcase, or two which are not one execution's: the other two calls stay proven, this one is not counted either way.
+    ([], (UNKNOWN, 0, 0), ["junit_missing_expected_nodes", "calls_unknown:1"], "call_unknown"),
+    ([{"outcome": "passed"}] * 2, (UNKNOWN, 0, 0), ["junit_duplicate_nodes", "calls_unknown:1"], "call_unknown"),
+])
+def test_matrix_without_the_probe_counts_only_what_junit_proves(tmp_path, last, stages, reasons, control):
+    identity = _matrix_cases("passed", nodes=MATRIX_NODES[2:])[0]
+    cases = [*_matrix_cases("passed", "passed", nodes=MATRIX_NODES[:2]), *({**identity, **case} for case in last)]
+    reached, unchanged = _fault_properties(MATRIX_GROUP_BY_LABEL["candidate-unloaded"], MATRIX_NODES[0])
+    cases[0]["properties"] = {reached: '["key_after_enqueue"]', unchanged: "True"}
+    counts = _junit_counts(*(c["outcome"] for c in cases))
+    summary = _summarize_one(tmp_path, "candidate-unloaded", cases_override=cases, exit_fields={"counts": counts},
+        exit_code=int(bool(counts["failure"] or counts["setup_error"])))
+    run = summary["runs"][0]
+    assert (run["run_binding"]["trust"], run["test_exit"]["passed"]) == ("single_only", counts["passed"])
+    sampling = run["sampling"]
+    assert (sampling["effective_calls"], sampling["setup_errors"], sampling["teardown_errors"]) == stages
+    assert sampling["reasons"] == reasons
+    assert [n["call_outcome"] for n in run["nodes"][:2]] == ["passed"] * 2
+    assert [c["reasons"] for c in summary["controls"]] == [[], [], [control]]
 
 
 @pytest.mark.parametrize("label", ["candidate-controls", "sampling-failure", "candidate-sampler-off", "baseline-4ms-rollback",
@@ -5037,12 +5159,12 @@ def test_matrix_tooling_group_is_complete_only_as_the_whole_passing_file(tmp_pat
         assert summary["runs"][0]["exit_code"] == group.get("exit_code", 0), name
         assert summary["sampling_completeness"]["measurement_complete"] is False, name
         assert summary["sampling_completeness"]["selected_scope_complete"] is False, name
-    # Without an external database the control is skipped, which is not a pass.
+    # Without an external database the control is skipped, which is not a pass; JUnit does not say in which phase.
     skipped = _tooling_receipt()
     next(c for c in skipped["cases_override"] if c["name"] == TOOLING_6MS_CONTROL)["outcome"] = "skipped"
     skipped["exit_fields"]["counts"].update(passed=len(_whole_tooling_file()) - 1, skipped=1)
     summary = _summarize_one(tmp_path / "skipped-6ms", "tooling", **skipped)
-    assert set(summary["runs"][0]["sampling"]["reasons"]) == {"skipped_cases:1", control}
+    assert set(summary["runs"][0]["sampling"]["reasons"]) == {"skipped_cases:1", "calls_unknown:1", control}
     # A failed test whose teardown fails too is still one collected node.
     both = _tooling_receipt()
     last = both["cases_override"][-1]
@@ -5054,11 +5176,12 @@ def test_matrix_tooling_group_is_complete_only_as_the_whole_passing_file(tmp_pat
     unread = _summarize_one(tmp_path / "unloaded", "candidate-unloaded", exit_fields={"cases": None})["controls"]
     assert [(c["established"], c["reasons"]) for c in unread] == [(False, ["call_unknown"])] * 3
     # Some unreadable cases: the control may be among them.
-    partial = _tooling_receipt()
-    next(c for c in partial["cases_override"] if c["name"] == TOOLING_6MS_CONTROL)["outcome"] = "other"
-    run = _summarize_one(tmp_path / "partial", "tooling", **partial)["runs"][0]
-    assert set(run["sampling"]["reasons"]) == {"exit_schema:.cases[].outcome", "malformed_junit_cases"}
-    assert run["test_exit"]["passed"] == run["test_exit"]["failed"] == UNKNOWN
+    for field, wrong, rejected in (("outcome", "other", "outcome"), ("elements", ["other"], "elements[]")):
+        partial = _tooling_receipt()
+        next(c for c in partial["cases_override"] if c["name"] == TOOLING_6MS_CONTROL)[field] = wrong
+        run = _summarize_one(tmp_path / f"partial-{field}", "tooling", **partial)["runs"][0]
+        assert set(run["sampling"]["reasons"]) == {f"exit_schema:.cases[].{rejected}", "malformed_junit_cases"}
+        assert run["test_exit"]["passed"] == run["test_exit"]["failed"] == UNKNOWN
     # Product groups keep a non-zero exit apart from measurement completeness.
     summary = _summarize_one(tmp_path / "product", "baseline-4ms", exit_code=1, passed=0, failed=3)
     assert summary["runs"][0]["exit_code"] == 1 and summary["runs"][0]["sampling"]["complete"] is True
