@@ -98,6 +98,9 @@ WORKER_POOL_KEY = "antigravity_model_pool"
 WORKER_MODEL_KEY = "antigravity_model"
 WORKER_MODEL_RISK_TIER_KEY = "antigravity_model_risk_tier"
 WORKER_MODEL_REASON_KEY = "antigravity_model_reason"
+# The exact cooldown record (account, profile, pool, failure epoch) in force when
+# the worker launched. Only this record can be lifted by that worker's success.
+WORKER_COOLDOWN_KEY = "antigravity_dispatch_cooldown"
 DISPATCH_WAIT_KEY = "antigravity_dispatch_wait"
 
 
@@ -221,6 +224,14 @@ def _provider_antigravity_settings(
     return settings if isinstance(settings, dict) else {}
 
 
+def _profile_digest(settings: dict[str, Any]) -> str:
+    """Non-secret identity of the configured profile directory; '' for agy's default."""
+    profile = str(settings.get("config_home") or settings.get("home") or "").strip()
+    if not profile:
+        return ""
+    return hashlib.sha256(str(Path(profile).expanduser()).encode()).hexdigest()[:16]
+
+
 def cooldown_scope(config: dict[str, Any] | None, provider_id: str | None) -> str:
     """Stable state key for the account used by an Antigravity provider alias."""
     providers = (config or {}).get("providers", {}) or {}
@@ -234,10 +245,9 @@ def cooldown_scope(config: dict[str, Any] | None, provider_id: str | None) -> st
     )
     if explicit:
         return f"account:{str(explicit).strip().lower()}"
-    profile = str(settings.get("config_home") or settings.get("home") or "").strip()
+    profile = _profile_digest(settings)
     if profile:
-        digest = hashlib.sha256(str(Path(profile).expanduser()).encode()).hexdigest()[:16]
-        return f"profile:{digest}"
+        return f"profile:{profile}"
     return "account:antigravity-default" if pid.lower().startswith("antigravity") else pid
 
 
@@ -710,6 +720,9 @@ def record_exhaustion(
             entry["gemini_until"] = until_iso
         else:
             entry["claude_until"] = until_iso
+        # Two failures can share one second-resolution deadline. The epoch tells
+        # them apart, so a success never lifts a failure recorded after dispatch.
+        entry[f"{pool}_epoch"] = _epoch(entry, pool) + 1
         entry["last_reason"] = (str(reason or "").strip()[:200]) or entry.get("last_reason")
         entry["updated_at"] = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
         entry["scope"] = scope
@@ -729,6 +742,81 @@ def record_exhaustion(
             + ("both pools now cooling -> real pause." if both else f"rotating to {next_pool}.")
         ),
     }
+
+
+def _epoch(entry: dict[str, Any], pool: str) -> int:
+    """Failures recorded against one pool; 0 for records written before epochs."""
+    value = entry.get(f"{pool}_epoch")
+    return value if type(value) is int and value > 0 else 0
+
+
+def _cooldown_record(
+    config: dict[str, Any] | None, provider_id: str, pool: str, state: dict[str, Any]
+) -> dict[str, Any]:
+    """Current identity and cooldown of one pool, in the form bound at dispatch."""
+    scope = cooldown_scope(config, provider_id)
+    entry = _entry(state, scope)
+    return {
+        "provider": provider_id,
+        "scope": scope,
+        "profile": _profile_digest(_provider_antigravity_settings(config, provider_id)),
+        "pool": pool,
+        "until": entry.get(f"{pool}_until"),
+        "epoch": _epoch(entry, pool),
+    }
+
+
+def dispatch_cooldown_record(
+    config: dict[str, Any] | None, provider_id: str | None, pool: str | None
+) -> dict[str, Any] | None:
+    """Cooldown record to bind to a worker immediately before it launches."""
+    pool = normalize_pool(pool)
+    return _cooldown_record(config, str(provider_id or ""), pool, _load()) if pool else None
+
+
+def clear_recovered_cooldown(
+    config: dict[str, Any] | None,
+    provider_id: str | None,
+    worker: dict[str, Any],
+    now: datetime | None = None,
+) -> str | None:
+    """Lift the cooldown a verified successful worker was dispatched under.
+
+    The caller has already verified the run and its account recovery epoch. This
+    only compares the worker's dispatch binding with the live record, under the
+    lock `record_exhaustion` uses. Any difference in provider, profile, pool,
+    model attribution or failure epoch leaves the cooldown alone. Returns the
+    pool whose cooldown was lifted, else None.
+    """
+    pid = str(provider_id or "")
+    metadata = worker.get("metadata")
+    if not isinstance(metadata, dict) or not rotation_enabled(config, pid):
+        return None
+    bound = metadata.get(WORKER_COOLDOWN_KEY)
+    pool = normalize_pool(metadata.get(WORKER_POOL_KEY))
+    model = str(metadata.get(WORKER_MODEL_KEY) or "").strip()
+    # An omitted --model proves nothing about which quota the run consumed.
+    if not isinstance(bound, dict) or not bound.get("until") or pool is None or not model:
+        return None
+    if pool_for_model(model) != pool or any(
+        key in worker and worker[key] != metadata[key]
+        for key in (WORKER_POOL_KEY, WORKER_MODEL_KEY)
+    ):
+        return None
+    state_path = _state_path()
+    with _state_lock(state_path):
+        state = _load_unlocked(state_path)
+        if bound != _cooldown_record(config, pid, pool, state):
+            return None
+        scope = bound["scope"]
+        entry = dict(_entry(state, scope))
+        # Keep the epoch: the next failure must still differ from this one.
+        entry.pop(f"{pool}_until")
+        entry["updated_at"] = _now(now).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        state[scope] = entry
+        _write_state_unlocked(state_path, state)
+        _write_migration_marker_unlocked(state_path)
+    return pool
 
 
 def status(provider_id: str | None = None) -> dict[str, Any]:
