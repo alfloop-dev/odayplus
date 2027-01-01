@@ -276,14 +276,11 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     else:
         cursor_updated_at = None
     ready_dispatcher["dispatch_cursor_updated_at"] = cursor_updated_at
-    legacy_pr_cursor = state.pop("task_reality_pr_cursor", None)
     task_reality_state = state.get("task_reality")
     if not isinstance(task_reality_state, dict):
         task_reality_state = {}
         state["task_reality"] = task_reality_state
     raw_pr_cursor = task_reality_state.get("pr_cursor")
-    if not (isinstance(raw_pr_cursor, str) and raw_pr_cursor.strip()):
-        raw_pr_cursor = legacy_pr_cursor
     task_reality_state["pr_cursor"] = (
         raw_pr_cursor.strip() if isinstance(raw_pr_cursor, str) and raw_pr_cursor.strip() else None
     )
@@ -1879,6 +1876,7 @@ def save_runtime_state(
 
 
 EVENT_QUEUE_READ_ATTEMPTS = 10
+EVENT_QUEUE_READ_BYTES = 1 << 16
 
 
 def load_event_queue(config: dict[str, Any], *, deadline: float | None = None) -> list[dict[str, Any]]:
@@ -1890,8 +1888,10 @@ def load_event_queue(config: dict[str, Any], *, deadline: float | None = None) -
     written, and is read again a few times before its error is raised.
 
     ``deadline`` is a ``time.monotonic`` value that reading, parsing and waiting
-    share. Once it is reached this raises ``TimeoutError``, never a part of the
-    queue; until then the outcome is what it would be without one.
+    share. The file is read in pieces, so that one long row does not hide the
+    clock. Whatever is known once it is reached comes too late: this raises
+    ``TimeoutError`` instead of returning rows, an empty queue or the error of a
+    row. Until then the outcome is what it would be without one.
     """
     path = config_path(config, "event_queue")
 
@@ -1899,28 +1899,36 @@ def load_event_queue(config: dict[str, Any], *, deadline: float | None = None) -
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("event queue read deadline exceeded")
 
-    attempt = 0
-    while True:
-        check_deadline()
+    def read_rows() -> list[dict[str, Any]]:
+        pieces: list[bytes] = []
+        with path.open("rb", buffering=0) as handle:
+            while piece := handle.read(EVENT_QUEUE_READ_BYTES):
+                check_deadline()
+                pieces.append(piece)
+        text = b"".join(pieces).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         rows: list[dict[str, Any]] = []
-        try:
-            with path.open("r", encoding="utf-8") as handle:
-                for raw_line in handle:
-                    check_deadline()
-                    if line := raw_line.strip():
-                        rows.append(json.loads(line))
+        for raw_line in text.split("\n"):
             check_deadline()
-            return rows
+            if line := raw_line.strip():
+                rows.append(json.loads(line))
+        return rows
+
+    for attempt in range(1, EVENT_QUEUE_READ_ATTEMPTS + 1):
+        check_deadline()
+        try:
+            rows = read_rows()
         except (FileNotFoundError, NotADirectoryError):
-            return []
+            rows = []
         except json.JSONDecodeError:
-            attempt += 1
-            if attempt >= EVENT_QUEUE_READ_ATTEMPTS:
+            check_deadline()
+            if attempt == EVENT_QUEUE_READ_ATTEMPTS:
                 raise
-        pause = 0.05 * attempt
-        if deadline is not None:
-            pause = max(0.0, min(pause, deadline - time.monotonic()))
-        time.sleep(pause)
+            pause = 0.05 * attempt
+            time.sleep(pause if deadline is None else max(0.0, min(pause, deadline - time.monotonic())))
+            continue
+        check_deadline()
+        return rows
+    raise AssertionError("unreachable: the last attempt returns or raises")
 
 
 EVENT_REQUIRED_FIELDS = ("target_agent", "provider", "reason", "message")

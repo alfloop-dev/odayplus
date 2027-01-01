@@ -499,32 +499,42 @@ def run_gh(
     *,
     allow_offline: bool = True,
     deadline: float | None = None,
+    config: dict[str, Any] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Run ``gh`` and return its successful result.
+
+    ``deadline`` is a ``time.monotonic`` value for all of it: finding the CLI,
+    running it and reading its answer. An answer that comes later is refused.
+    The timeout is then the one in ``config``, which the caller holds already:
+    reading the file again would wait on the disk outside the deadline.
+    """
+
+    def timed_out(seconds: float) -> GitHubBusError:
+        message = f"GitHub CLI timed out after {int(seconds)}s while running: gh {' '.join(args)}"
+        return GitHubBusOffline(message) if allow_offline else GitHubBusError(message)
+
+    if deadline is not None and time.monotonic() >= deadline:
+        raise timed_out(0)
     gh_binary = resolve_gh_binary()
     if not gh_binary:
         raise GitHubBusError("GitHub CLI `gh` is not installed.")
-    configured_timeout = 8.0
+    timeout_seconds = 8.0
     try:
-        cfg = load_config()
-        configured_timeout = float((cfg.get("github_bus", {}) or {}).get("command_timeout_seconds", 8))
+        cfg = load_config() if deadline is None else config or {}
+        timeout_seconds = float((cfg.get("github_bus", {}) or {}).get("command_timeout_seconds", 8))
     except Exception:
-        configured_timeout = 8.0
-    timeout_seconds = configured_timeout
+        timeout_seconds = 8.0
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            message = f"GitHub CLI timed out after 0s while running: gh {' '.join(args)}"
-            if allow_offline:
-                raise GitHubBusOffline(message)
-            raise GitHubBusError(message)
-        timeout_seconds = min(configured_timeout, remaining) if configured_timeout > 0 else remaining
+            raise timed_out(0)
+        timeout_seconds = min(timeout_seconds, remaining) if timeout_seconds > 0 else remaining
     try:
         proc = run_gh_process(args, timeout_seconds=timeout_seconds, gh_binary=gh_binary)
     except subprocess.TimeoutExpired as exc:
-        message = f"GitHub CLI timed out after {int(timeout_seconds)}s while running: gh {' '.join(args)}"
-        if allow_offline:
-            raise GitHubBusOffline(message) from exc
-        raise GitHubBusError(message) from exc
+        raise timed_out(timeout_seconds) from exc
+    if deadline is not None and time.monotonic() >= deadline:
+        raise timed_out(timeout_seconds)
     if proc.returncode == 0:
         return proc
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()

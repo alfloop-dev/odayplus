@@ -388,6 +388,9 @@ def worker_task_worktree_path(
     repo_slug = re.sub(r"[^a-z0-9]+", "-", str(repository_id or root.name).lower()).strip("-") or "repo"
     return _worker_worktree_base_root(config, active_settings) / repo_slug / _task_id_slug(task_id)
 
+#: What one lease may spend on recording which checkout and registration it holds.
+LEASE_IDENTITY_TIMEOUT_SECONDS = 5.0
+
 NO_NETWORK_GIT_ENV: dict[str, str] = {
     "GIT_NO_LAZY_FETCH": "1",
     "GIT_ALLOW_PROTOCOL": "",
@@ -519,34 +522,10 @@ def _existing_worktree_for_branch(
     exclude_root: bool,
     expected_path: Path | None = None,
     protected_paths: tuple[str, ...] = (),
-    deadline: float | None = None,
-    env: dict[str, str] | None = None,
 ) -> Path | None:
     resolved_repo_root = repo_root.resolve()
-    def _git_kwargs() -> dict[str, Any]:
-        kwargs: dict[str, Any] = {}
-        if env is not None:
-            kwargs["env"] = env
-        if deadline is not None:
-            kwargs["timeout"] = _remaining_timeout(deadline)
-        return kwargs
 
-    match_kwargs: dict[str, Any] = {"protected_paths": protected_paths}
-    if env is not None:
-        match_kwargs["env"] = env
-    if deadline is not None:
-        match_kwargs["deadline"] = deadline
-
-    if deadline is not None and time.monotonic() >= deadline:
-        return None
-    if _repository_source_refusal_bounded(
-        repo_root, protected_paths=protected_paths, deadline=deadline, env=env
-    ):
-        return None
-    if deadline is not None and time.monotonic() >= deadline:
-        return None
-
-    records = _git_worktree_records(repo_root, **_git_kwargs())
+    records = _git_worktree_records(repo_root)
     for record in records:
         if _worktree_record_branch(record) != branch:
             continue
@@ -560,9 +539,9 @@ def _existing_worktree_for_branch(
             continue
         if not (path / ".git").exists():
             continue
-        if not _worktree_matches_repo_common_dir(repo_root, path, **match_kwargs):
+        if not _worktree_matches_repo_common_dir(repo_root, path, protected_paths=protected_paths):
             continue
-        if _git_output(path, "rev-parse", "--is-inside-work-tree", **_git_kwargs())[0] != 0:
+        if _git_output(path, "rev-parse", "--is-inside-work-tree")[0] != 0:
             continue
         return path
 
@@ -577,9 +556,9 @@ def _existing_worktree_for_branch(
             return None
         if not (resolved_expected / ".git").exists():
             return None
-        if not _worktree_matches_repo_common_dir(repo_root, resolved_expected, **match_kwargs):
+        if not _worktree_matches_repo_common_dir(repo_root, resolved_expected, protected_paths=protected_paths):
             return None
-        if _git_output(resolved_expected, "rev-parse", "--is-inside-work-tree", **_git_kwargs())[0] != 0:
+        if _git_output(resolved_expected, "rev-parse", "--is-inside-work-tree")[0] != 0:
             return None
         for record in records:
             rec_path = record.get("worktree")
@@ -824,27 +803,11 @@ def _read_lock_reason(directory: int) -> str:
 
 
 def _common_dir(
-    repo_root: Path,
-    *,
-    env: dict[str, str] | None = None,
-    deadline: float | None = None,
-    timeout: float | None = None,
+    repo_root: Path, *, env: dict[str, str] | None = None, deadline: float | None = None
 ) -> Path | None:
     """This repository's resolved Git common directory, asked of the registry checkout itself."""
-    effective_deadline = deadline
-    if timeout is not None:
-        if timeout <= 0:
-            return None
-        timeout_deadline = time.monotonic() + timeout
-        effective_deadline = (
-            timeout_deadline
-            if effective_deadline is None
-            else min(effective_deadline, timeout_deadline)
-        )
-    if effective_deadline is not None and time.monotonic() >= effective_deadline:
-        return None
     try:
-        with _bounded_git_metadata(deadline=effective_deadline, env=env):
+        with _bounded_git_metadata(deadline=deadline, env=env):
             return worktree_cleanliness._git_metadata_path(
                 Path(repo_root), "rev-parse", "--path-format=absolute", "--git-common-dir"
             )
@@ -962,48 +925,73 @@ def _registration_handle(registration: _Registration) -> Iterator[int | None]:
         os.close(handle)
 
 
-def _verify_proven_registration_binding(
-    registration: _Registration,
-    raw_checkout_path: Path,
-    *,
-    expected_branch: str | None = None,
-    protected_paths: tuple[str, ...] = (),
-) -> bool:
-    """Re-verify bidirectional checkout/admin links and HEAD without running subprocesses."""
+def _file_identity(path: Path) -> tuple[int, ...] | None:
+    """What changes whenever the file at ``path`` is written or replaced; None when there is none."""
     try:
-        if raw_checkout_path.is_symlink() or raw_checkout_path.resolve() != registration.checkout:
-            return False
-        checkout_fd = os.open(registration.checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            if os.fstat(checkout_fd).st_ino != registration.checkout_inode:
-                return False
-            link = registration.checkout / ".git"
-            if (
-                not stat.S_ISREG(link.lstat().st_mode)
-                or not is_safe_context_destination(registration.checkout, ".git")
-                or protected_git_source(link, protected_paths)
-            ):
-                return False
-            link_content = read_plain_git_file(".git", dir_fd=checkout_fd)
-        finally:
-            os.close(checkout_fd)
-        if git_link_target(registration.checkout, link_content).resolve() != registration.admin.resolve():
-            return False
-        with _registration_handle(registration) as reg_handle:
-            if reg_handle is None:
-                return False
-            back = git_registration_target(
-                registration.admin, read_plain_git_file("gitdir", dir_fd=reg_handle)
-            )
-            if back.name != ".git" or back.parent.resolve() != registration.checkout:
-                return False
-            if expected_branch is not None:
-                head_value = read_plain_git_file("HEAD", dir_fd=reg_handle).decode("utf-8").strip()
-                if head_value not in {f"ref: refs/heads/{expected_branch}", "ref: refs/heads/.invalid"}:
-                    return False
-        return True
-    except (OSError, RuntimeError, UnicodeDecodeError, ValueError):
-        return False
+        found = path.stat(follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return found.st_mode, found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns
+
+
+def _checkout_state(
+    registration: _Registration,
+    common_dir: Path,
+    branch: str,
+    *,
+    protected_paths: tuple[str, ...] = (),
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[Any, ...] | None:
+    """All that an answer of Git about ``branch`` in this proven checkout rests on; None unless it is on ``branch``.
+
+    The same state before and after a few questions means that they were all
+    asked of one checkout: both links between it and its registration, the
+    ``commondir`` and the HEAD in there, every configuration file in effect with
+    what each includes, there or not, and the refs of the branch. Git is asked
+    for the configuration first; the files are looked at after that, without it.
+    """
+    with _bounded_git_metadata(deadline=deadline, env=env):
+        listed = worktree_cleanliness._git_metadata(
+            registration.checkout, "config", "--list", "--show-origin", "--includes", "-z"
+        )
+    if listed is None or listed.returncode != 0:
+        return None
+    files = {common_dir / "config", registration.admin / "config.worktree"}
+    fields = [os.fsdecode(field) for field in listed.stdout.split(b"\0")]
+    for origin, setting in zip(fields[::2], fields[1::2], strict=False):
+        if not origin.startswith("file:"):
+            continue
+        source = registration.checkout / origin.removeprefix("file:")
+        key, _, value = setting.partition("\n")
+        files.add(source)
+        if key == "include.path" or (key.startswith("includeif.") and key.endswith(".path")):
+            files.add(source.parent / os.path.expanduser(value))
+    refs = (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}", "packed-refs")
+    try:
+        places = worktree_cleanliness._git_directories(registration.checkout, None, protected_paths)
+        if (
+            places.refusal
+            or places.git_dir is None
+            or places.common_dir is None
+            or places.git_dir.resolve() != registration.admin
+            or places.common_dir.resolve() != common_dir
+            or registration.checkout.lstat().st_ino != registration.checkout_inode
+        ):
+            return None
+        with _registration_handle(registration) as handle:
+            if handle is None:
+                return None
+            back = git_registration_target(registration.admin, read_plain_git_file("gitdir", dir_fd=handle))
+            head = os.fsdecode(read_plain_git_file("HEAD", dir_fd=handle))
+        if back.name != ".git" or back.parent.resolve() != registration.checkout:
+            return None
+        if head.rstrip("\n") != f"ref: refs/heads/{branch}":
+            return None
+        watched = sorted({*files, *(common_dir / ref for ref in refs)})
+        return listed.stdout, tuple((str(path), _file_identity(path)) for path in watched)
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _lock_reason(handle: int) -> str | None:
@@ -2390,18 +2378,8 @@ def _lease_move_lock_refusal(worktree_path: Path, action: str, branch: str) -> s
     return _held_git_lock(worktree_path, names)
 
 
-def _attached_branch(
-    worktree_path: Path,
-    *,
-    env: dict[str, str] | None = None,
-    timeout: float | None = None,
-) -> str | None:
-    kwargs: dict[str, Any] = {}
-    if env is not None:
-        kwargs["env"] = env
-    if timeout is not None:
-        kwargs["timeout"] = timeout
-    returncode, branch = _git_output(worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD", **kwargs)
+def _attached_branch(worktree_path: Path) -> str | None:
+    returncode, branch = _git_output(worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD")
     return branch if returncode == 0 else None
 
 
@@ -5489,9 +5467,14 @@ def _lease_worker_workspace(
     # inside a repository that has no `scripts/` at all.
     fleet_root = config_path(config, "status_file").parents[0]
     allocation_id = f"wlease-{secrets.token_hex(16)}"
-    common_dir = _common_dir(repo_root)
+    # Only a later excuse for an unpublished branch needs this identity, so a Git
+    # that does not answer costs the launch no more than these seconds.
+    identity_deadline = time.monotonic() + LEASE_IDENTITY_TIMEOUT_SECONDS
+    common_dir = _common_dir(repo_root, deadline=identity_deadline)
     registration_proof = (
-        _proven_registration(common_dir, worktree_path, protected_paths=protected_paths)
+        _proven_registration(
+            common_dir, worktree_path, protected_paths=protected_paths, deadline=identity_deadline
+        )
         if common_dir is not None
         else _LinkProof("unknown")
     )
