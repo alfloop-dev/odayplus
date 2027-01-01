@@ -2171,6 +2171,33 @@ def _history_receipts(
     return by_lease_id, unresolved, malformed
 
 
+def _never_written(entries: list[dict[str, Any]], task_id: str, state_store: LeaseStateStore) -> bool:
+    """Return True when every reservation ended before its original could be written.
+
+    Both native backends write only after the original's id and digest were committed
+    to the reservation, and a replaced reservation can no longer take that commit.
+    An intact reservation of this writer without them therefore never wrote, as long
+    as no stored record, a damaged or unlisted one included, names its approval.
+    Earlier writers had no such checkpoint and recorded no request_digest.
+    """
+    for entry in entries:
+        receipt = entry.get("receipt")
+        if not (
+            _recognizable_issuance(entry) and entry["state"] == "issuing" and entry.get("task_id") == task_id
+            and "request_digest" in entry and all(k in receipt for k in (*_APPROVAL_FIELDS, LINEAGE_RECOVERY_FIELD))
+            and receipt["lease_id"] is None
+            and not any(k in receipt for k in ("related_lease_ids", "owned_lease_receipts", "lease_state_uncertain"))
+        ):
+            return False
+    named = [
+        source for row in state_store.list_records() for source in (row, row.get("lease")) if isinstance(source, dict)
+    ]
+    return not any(
+        source.get(field) == entry[field]
+        for entry in entries for source in named for field in ("request_fingerprint", "approval_nonce_digest")
+    )
+
+
 def _claimed_lease_ids(record: dict[str, Any]) -> list[str]:
     """Return the lease ids a durable record names: its own key, then its payload's."""
     payload = record.get("lease")
@@ -2343,6 +2370,7 @@ def _reconciled_durable_records(
                 ):
                     receipts.append(pointer)
             reconciled.append((latest, receipts))
+    unmatched: list[dict[str, Any]] = []
     for entry in unresolved:
         receipt = entry["receipt"]
         matches = []
@@ -2361,12 +2389,17 @@ def _reconciled_durable_records(
                     expected_lease_id=lease_id, history_entry=pointer)
             ):
                 matches.append((receipts, pointer))
-        if not matches and not lookup_failed:
-            uncertain = True
+        if not matches:
+            unmatched.append(entry)
         for receipts, pointer in matches:
             # Lifecycle/signature/schema validation remains in the single native
             # classification below, just as for an explicitly named original.
             receipts.append(pointer)
+    if unmatched and not lookup_failed:
+        try:
+            uncertain = not _never_written(unmatched, task_id, state_store) or uncertain
+        except Exception:
+            lookup_failed = True
     return uncertain, lookup_failed
 
 
@@ -2876,9 +2909,9 @@ def process_release_lease_issuance(
                             fp=fingerprint, req=reserved_request, context=reservation_context) -> bool:
             """Settle our own unwritten reservation once a newer authorization displaced it.
 
-            Nothing was signed, so leaving it `issuing` would read as an unknown
-            write forever. The CAS still names our exact reservation: another
-            writer's reservation, request, history and notes are all kept.
+            Nothing was signed, so this refusal is final. The CAS still names our
+            exact reservation: another writer's reservation, request, history and
+            notes are all kept.
             """
             return _record_blocked(
                 config, live, {"id": tid}, req, fp, settings, [_AUTHORIZATION_CHANGED],
@@ -2918,12 +2951,20 @@ def process_release_lease_issuance(
         unowned_conflicts = reconciliation.unowned_errors
         active_unowned_count = reconciliation.active_unowned_count
         confirmed_current_ids = reconciliation.confirmed_current_ids
-        refusal_context = dict(reservation_context, owned_records=known_owned_records,
-                               issuance_not_attempted=not is_issuing_recovery)
         # A store that was not read in full, or holds a state nobody knows, proves
         # neither a missing nor a conflicting original.
         unsettled = not {_LEASE_LOOKUP_FAILED, _UNKNOWN_LEASE_STATE}.isdisjoint(unowned_conflicts)
-        recovery_uncertain = is_issuing_recovery and (
+        unwritten = not is_issuing_recovery
+        if not (unwritten or unsettled or owned_records or _HISTORICAL_RECORD_CORRUPTED in unowned_conflicts):
+            # Interrupted before its checkpoint, an issuance ends like any refusal before a write.
+            try:
+                unwritten = _never_written([reservation], task_id, state_store)
+            except Exception:
+                unsettled = True
+                unowned_conflicts.insert(0, _LEASE_LOOKUP_FAILED)
+        refusal_context = dict(reservation_context, owned_records=known_owned_records,
+                               issuance_not_attempted=unwritten)
+        recovery_uncertain = not unwritten and (
             unsettled or (not owned_records and not confirmed_current_ids)
         )
         # An existing issuing reservation with no provable exact durable lease

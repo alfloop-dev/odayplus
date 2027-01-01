@@ -1954,7 +1954,7 @@ def test_terminal_owned_lease_receipts(
 @pytest.mark.parametrize("read_index", [1, 2])
 @pytest.mark.parametrize(
     "mode",
-    ["valid_b", "preissuance_refusal", "manifest_instability", "interrupted_control", "lost_receipt_control"],
+    ["valid_b", "preissuance_refusal", "manifest_instability", "lost_receipt_control"],
 )
 def test_fresh_b_unrelated_note_on_archive_read_preserves_evidence(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
@@ -1973,18 +1973,6 @@ def test_fresh_b_unrelated_note_on_archive_read_preserves_evidence(
     later = NOW + timedelta(minutes=6)
     req_b = _approve(harness, "b", later)
     b_fp = bridge.request_fingerprint(TASK_ID, req_b)
-
-    if mode == "interrupted_control":
-        _interrupt_issuance(harness, req_b, later)
-        revoked = _count_revocations(harness, monkeypatch)
-        assert default_entry["run"](now=later)
-        b_rec = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
-        assert b_rec["state"] == "blocked" and b_rec["receipt"].get("lease_state_uncertain") is True
-        c_later = later + timedelta(minutes=6)
-        _approve(harness, "c", c_later)
-        _assert_settled(harness, default_entry, now=c_later, expected=[_HISTORICAL_CORRUPTED], calls=[])
-        assert not revoked and store.get(other["lease_id"]) == other_row
-        return
 
     if mode == "lost_receipt_control":
         orig_rec = store.record_issued
@@ -3786,3 +3774,152 @@ def test_a_new_approval_continues_from_the_deadline_of_a_verified_lease(
         assert not default_entry["run"](now=max(at, later))
         assert harness["status_path"].read_bytes() == settled and default_entry["calls"] == calls
     assert {each["lease_id"]: each for each in store.list_records()} == after
+
+
+class _SupervisorDied(BaseException):
+    """The process is gone: no handler of the integration may run after it."""
+
+
+def _die_during_issuance(harness: dict, default_entry: dict, store, monkeypatch: pytest.MonkeyPatch, *, at: str) -> None:
+    """Run the real entry until *at* is durable ("reserved", "checkpoint" or "written"), then kill it."""
+    native_write = store.record_issued
+
+    def commit(config, status):
+        landed = harness["commit"](config, status)
+        receipt = status["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]
+        if landed and at == ("checkpoint" if receipt.get("owned_lease_receipts") else "reserved"):
+            raise _SupervisorDied
+        return landed
+
+    def record_issued(*args, **kwargs):
+        native_write(*args, **kwargs)
+        raise _SupervisorDied
+
+    with monkeypatch.context() as fault:
+        if at == "written":
+            fault.setattr(store, "record_issued", record_issued)
+        with pytest.raises(_SupervisorDied):
+            default_entry["run"](commit=commit)
+
+
+def _disturb_reads(store, monkeypatch: pytest.MonkeyPatch, kind: str, listed: dict) -> list[str]:
+    """Make this round's store reads incomplete ("listing", "whole_store") or contradict each other ("direct")."""
+    native_find, native_list, native_get = store.find_leases_for_task, store.list_records, store.get
+    listing, fired = [], []
+
+    def find(task_id):
+        if kind == "listing":
+            fired.append(kind)
+            raise native_lease.LeaseStateError("test-only-transient")
+        listing.append(True)
+        try:
+            return native_find(task_id)
+        finally:
+            listing.clear()
+
+    def list_records():
+        if kind == "whole_store" and not listing:
+            fired.append(kind)
+            raise native_lease.LeaseStateError("test-only-transient")
+        return native_list()
+
+    def get(lease_id):
+        if kind == "direct" and not listing and lease_id == listed["lease_id"]:
+            fired.append(kind)
+            return None
+        return native_get(lease_id)
+
+    for name, replacement in (("find_leases_for_task", find), ("list_records", list_records), ("get", get)):
+        monkeypatch.setattr(store, name, replacement)
+    return fired
+
+
+@pytest.mark.parametrize("order", ["b_first", "a_recovers_first"])
+@pytest.mark.parametrize("died_at, evidence, refusal", [
+    ("reserved", "intact", None),
+    ("reserved", "lapsed", None),
+    ("reserved", "twice", None),
+    ("reserved", "named_by_a_damaged_record", _HISTORICAL_CORRUPTED),
+    ("reserved", "listing", bridge._LEASE_LOOKUP_FAILED),
+    ("reserved", "whole_store", bridge._LEASE_LOOKUP_FAILED),
+    ("reserved", "direct", _HISTORICAL_CORRUPTED),
+    ("reserved_by_the_dev_writer", "intact", _HISTORICAL_CORRUPTED),
+    ("checkpoint", "intact", _HISTORICAL_CORRUPTED),
+    ("written", "intact", bridge._OTHER_APPROVAL_ACTIVE),
+])
+def test_an_interrupted_issuance_yields_only_when_it_provably_never_wrote(
+    harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
+    order: str, died_at: str, evidence: str, refusal: str | None,
+) -> None:
+    """A dies at one persistence boundary; B, another valid approval, comes before or after A's recovery."""
+    store, replace, _ = isolated_native_store
+    other, other_row = integration_tests._record_other_task_lease(harness)
+    _approve(harness, "old", NOW - timedelta(minutes=10))
+    _assert_settled(harness, default_entry, now=NOW - timedelta(minutes=10), expected=None, calls=["secret", "dispatch"])
+    old = default_entry["dispatched"][0]
+    if died_at == "reserved_by_the_dev_writer":
+        # The captured reservation belongs to approval "a" with the harness's own release.
+        request_a = _approve(harness, "a", NOW)
+        status = _read_status(harness)
+        status["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD] = [status["tasks"][1][bridge.ISSUANCE_FIELD]]
+        harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+        _interrupt_dev_writer(harness)
+    else:
+        for name in ("a0", "a") if evidence == "twice" else ("a",):
+            request_a = _approve(harness, name, NOW)
+            _die_during_issuance(harness, default_entry, store, monkeypatch, at=died_at)
+    reserved = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert reserved["state"] == "issuing" and bool(reserved["receipt"].get("owned_lease_receipts")) is (
+        died_at in ("checkpoint", "written"))
+    if evidence == "named_by_a_damaged_record":
+        row = store.get(_lease_for(harness, request_a, NOW)["lease_id"])
+        replace(row["lease_id"], dict(row, lease=None))
+    at = NOW + timedelta(minutes=6 if evidence == "lapsed" else 0)
+    disturbed = evidence if evidence in ("listing", "whole_store", "direct") else None
+    revoked, durable = _count_revocations(harness, monkeypatch), store.list_records()
+    calls, recovered = list(default_entry["calls"]), None
+
+    def settle() -> dict:
+        """One round, its store reads disturbed the first time, and a second one that changes nothing."""
+        nonlocal disturbed
+        with monkeypatch.context() as fault:
+            fired = _disturb_reads(store, fault, disturbed, old) if disturbed else [True]
+            disturbed = None
+            assert default_entry["run"](now=at) and fired
+        settled, made = harness["status_path"].read_bytes(), list(default_entry["calls"])
+        assert not default_entry["run"](now=at)
+        assert harness["status_path"].read_bytes() == settled and default_entry["calls"] == made
+        return _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+
+    if order == "a_recovers_first":
+        recovered = settle()
+        # Never signed again. Only a complete original may still go, and go once.
+        calls += ["dispatch"] if died_at == "written" else []
+        assert default_entry["calls"] == calls
+        assert recovered["state"] == ("dispatched" if died_at == "written" else "blocked")
+        if died_at != "written":
+            assert recovered["receipt"].get("issuance_not_attempted", False) is (refusal is None)
+            assert recovered["receipt"].get("lease_state_uncertain", False) is (refusal is not None)
+        assert recovered["approval_nonce_digest"] == reserved["approval_nonce_digest"]
+        if evidence in ("listing", "whole_store"):
+            assert refusal in recovered["receipt"]["errors"]
+            refusal = _HISTORICAL_CORRUPTED  # What could not be read then leaves A's outcome unknown for good.
+    _approve(harness, "b", at)
+    result = settle()
+    assert result["approval_id"] == "approval-b"
+    if refusal is None:
+        calls += ["secret", "dispatch"]
+        assert result["state"] == "dispatched" and default_entry["dispatched"][-1]["approval_id"] == "approval-b"
+    else:
+        assert result["state"] == "blocked" and refusal in result["receipt"]["errors"]
+    assert default_entry["calls"] == calls
+    history = _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD]
+    assert history[-1] == (recovered or reserved)
+    # A comes back: its nonce is spent, in whichever order the two were settled.
+    integration_tests._set_request(harness, request_a)
+    returned = settle()
+    assert returned["state"] == "blocked" and default_entry["calls"] == calls
+    assert "release approval nonce is unavailable or already used" in returned["receipt"]["errors"]
+    after = {row["lease_id"]: row for row in store.list_records()}
+    assert not revoked and all(after[row["lease_id"]] == row for row in durable)
+    assert len(after) == len(durable) + (refusal is None) and after[other["lease_id"]] == other_row
