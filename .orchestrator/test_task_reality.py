@@ -1402,7 +1402,7 @@ class DriverTests(unittest.TestCase):
         self.assertTrue(changed)
         self.assertFalse(changed_again)
         self.assertEqual(remote_branches.call_count, 2)
-        self.assertEqual(pr_probe.call_args_list, [mock.call(42, slug), mock.call(42, slug)])
+        self.assertEqual([call.args for call in pr_probe.call_args_list], [(42, slug), (42, slug)])
         self.assertIn("does not exist on the remote", task["next"])
         self.assertEqual(task["branch"], "task/T-LIFE")
         self.assertEqual(task["delivery"], {"verified_head": HEAD})

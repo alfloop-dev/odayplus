@@ -1358,6 +1358,7 @@ def reconcile_task_reality(
     )
 
     from common import ROOT as _root
+    from common import utc_now
     from multi_repo_registry import normalized_repository_slug, resolve_task_repository
 
     active_tasks = [

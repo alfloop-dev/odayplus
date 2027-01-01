@@ -4807,7 +4807,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             supervisor.dispatch_ready_tasks(
                 self.config, matrix_state, provider_report=self.PROVIDER_REPORT
             )
-        self.assertIn(mock.call(78, self.REPO_SLUG), self._pr_record_stub.call_args_list)
+        self.assertIn((78, self.REPO_SLUG), [call.args for call in self._pr_record_stub.call_args_list])
         self.assertNotIn(f"task/{delivered_review_id}", self._remote_heads())
         self.assertEqual(self.read_events(), [])
         self.assertTrue(
@@ -4900,7 +4900,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             supervisor.dispatch_ready_tasks(
                 self.config, approved_no_vh_state, provider_report=self.PROVIDER_REPORT
             )
-        self.assertIn(mock.call(79, self.REPO_SLUG), self._pr_record_stub.call_args_list)
+        self.assertIn((79, self.REPO_SLUG), [call.args for call in self._pr_record_stub.call_args_list])
         self.assertNotIn(f"task/{approved_no_vh_id}", self._remote_heads())
         self.assertEqual(self.read_events(), [])
         self.assertTrue(
@@ -4999,7 +4999,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         supervisor.dispatch_ready_tasks(
             self.config, approved_state, provider_report=self.PROVIDER_REPORT
         )
-        self.assertIn(mock.call(77, self.REPO_SLUG), self._pr_record_stub.call_args_list)
+        self.assertIn((77, self.REPO_SLUG), [call.args for call in self._pr_record_stub.call_args_list])
         self.assertEqual(self.read_events(), [])
         self.assertTrue(
             any(
@@ -5045,7 +5045,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             supervisor.dispatch_ready_tasks(
                 self.config, approved_state, provider_report=self.PROVIDER_REPORT
             )
-        self.assertIn(mock.call(77, self.REPO_SLUG), self._pr_record_stub.call_args_list)
+        self.assertIn((77, self.REPO_SLUG), [call.args for call in self._pr_record_stub.call_args_list])
         logs_after_green = self.read_logs()[log_count_before_green:]
         self.assertFalse(
             any(
@@ -6439,7 +6439,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         real_origin_urls = dispatch_engine._origin_remote_urls
         real_activity = dispatch_engine._branch_activity
 
-        # 1. Foreign worktreeConfig drift AFTER History 1: pushing branch to another
+        # 1. Foreign worktreeConfig drift before the last proof: pushing branch to another
         # bare repo creates refs/remotes/origin/<branch> locally while canonical
         # origin still lacks it; reconcile must NOT mask the missing branch.
         other_origin = self.tmp_path / "foreign-tail-origin.git"
@@ -6458,7 +6458,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 st = copy.deepcopy(state)
                 act_calls = [0]
 
-                def drift_after_history1(
+                def drift_before_the_last_proof(
                     config: dict[str, Any],
                     repository: str,
                     deadline: float,
@@ -6489,7 +6489,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
                 try:
                     with (
-                        mock.patch.object(dispatch_engine, "_branch_activity", side_effect=drift_after_history1),
+                        mock.patch.object(dispatch_engine, "_branch_activity", side_effect=drift_before_the_last_proof),
                         mock.patch.object(dispatch_engine, "_origin_remote_urls", side_effect=mapped_urls),
                     ):
                         self._reality_round(st)
