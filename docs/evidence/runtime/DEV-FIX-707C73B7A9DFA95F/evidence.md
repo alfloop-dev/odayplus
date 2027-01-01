@@ -2,6 +2,8 @@
 
 PR #2324。共用問題 listing-history-read-contention，原卡 ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227。合併後交回原卡同步 dev，並執行正式完整產品 E2E。F11 正式驗收保留。
 
+v16 補件由 Pi 依 helper lease generation 1 接回 9af4683eed／PR #2324（原 owner Antigravity、reviewer Codex 不變）。本輪正常 fetch，origin/dev 仍為 359b6d61e0，且為本分支祖先。只改 tools.md 內唯一 reconcile.py 的來源讀取、驗證、內建回歸，並同步本頁與 SHA256SUMS。來源拒絕規則與本輪收據見第 10 節；第 9 節生成輸出經本輪重算逐字相同。
+
 v11 補件由 Pi 依 helper lease generation 1 接回 a864ad55／PR #2324。已 fetch 並確認 origin/dev 359b6d61e0 是本分支祖先（前輪 a2e47860bd 已正常合併），工作樹乾淨。五個產品與測試檔案仍與 58612a9d7d 完全相同；本輪只修正既有 reconcile.py 與證據，不另建產品或統計入口。現行完整逐輪對照見第 9 節。
 
 ### 1. 更正與結論
@@ -46,7 +48,7 @@ NEW=$(mktemp -d)
 sed -n '/^<!-- file:extract.py -->$/,/^<!-- end -->$/p' evidence.md | sed '1,3d' | sed '/^```$/,$d' > "$NEW/extract.py"
 echo "1520c98a287c8c0af02d4728648186d7e95bd7e3f7c2d8a786b91ec6f0e7b250  $NEW/extract.py" | sha256sum -c
 python3 "$NEW/extract.py" tools.md "$NEW/bench"
-python3 "$NEW/bench/reconcile.py" --self-test                # 7 個回歸方法，含所有指定邊界與失敗類別
+python3 "$NEW/bench/reconcile.py" --self-test                # 現行 11 個回歸方法，含來源 CLI、邊界與失敗類別
 python3 "$NEW/bench/reconcile.py" original-requests.csv rebuild-requests.csv # 第 9 節，資料集不合併
 bash "$NEW/bench/compare.sh" <repo clone> "$NEW/work"        # 約 7 分鐘，重跑整個對照
 ```
@@ -455,7 +457,7 @@ def pytest_runtest_setup(item):
 - 原生 parser 的期限問題由 DEV-FIX-B35D37E9077FD32D-DEV（PR #2264）處理，本卡未改其檔案，也未放寬期限。
 - 完整產品負載由 ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227 在合併後驗證，F11 正式驗收保留。
 
-### 9. v11 現行逐鍵結果（唯一 reconcile.py 的生成輸出）
+### 9. v11 逐鍵結果（v16 唯一 reconcile.py 重算逐字相同）
 
 配對鍵是資料集、批次（run 前綴）、情境、情境內輪次與請求序號。使用 last_valid 選末次有效 history，再取同輪 `-d`，跨版本要求相同 history 序號。重複完整鍵或多個 last_valid 立即拒絕；缺紀錄與缺對照明列，不跨輪補齊。standalone 本來沒有 history，獨立保留 decide 分母。
 
@@ -735,3 +737,52 @@ Standalone has no history by design. Missing comparison runs are reported, never
 | rebuild-requests/2 | base-keep:fixed-keep | rapid/3 | r3-h5;http:200;srv:200/finished=1;20.93/82.0/0.7;snap=1; r3-d;http:200;srv:200/finished=1;2267/15;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.02/0.21/0.74;snap=0; r3-d;http:200;srv:200/finished=1;1849/12;1/1(pass) | matched |
 | rebuild-requests/2 | base-keep:fixed-keep | rapid/4 | r4-h5;http:200;srv:200/finished=1;27.44/75.37/0.76;snap=1; r4-d;http:200;srv:200/finished=1;2221/15;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.03/0.17/0.68;snap=0; r4-d;http:200;srv:200/finished=1;1638/17;1/1(pass) | matched |
 | rebuild-requests/2 | base-cancel:fixed-cancel | ALL | - | - | MISSING RUN 2-base-cancel |
+
+### 10. v16 來源隔離、空輸入與完整清單（2027-01-01 19:10–19:14Z）
+
+**修正方式。** 在既有 reconcile.py 的 main 接回 read_sources，取代原先直接向 records 累加的讀法，不新增第二套量測／對帳工具。每個 CLI 來源先獨立讀取、確認有請求並驗證原有鍵，再檢查 dataset 標籤的來源唯一性；所有來源通過前不寫 CSV 或報表。
+
+- 採取「明確拒絕歧義」而非自動改標籤。不同來源即使請求鍵互補，只要 dataset 相同，就列出兩個來源絕對路徑、ambiguous dataset，exit 2。無標籤 CSV 的檔名與 JSON 目錄末段僅保留為顯示名稱，不能據此合併。CSV 匯出保留標籤，分別匯出重讀仍拒絕碰撞。
+- 每個來源必須有請求；空目錄、零請求 JSON、空 CSV、僅表頭 CSV 明列 missing requests 與路徑、exit 2。有效來源前後混入空來源也拒絕；同一目錄有有效 JSON，不能掩蓋另一個零請求 JSON。
+- 單一來源內可有多個 dataset；完整單一匯出重讀的原有配對不變。刻意拆成同標籤的兩個輸入後，工具不猜測它們是否本來同源；應保留原完整來源，不能用同標籤當成合併證據。重複 request key、多個 last_valid、未取整時間、HTTP 終態、受理／finished／未知分類的既有規則未改。
+
+**空目錄還原與自測。** 以第 2 節的原 extract.py 還原五工具、核對表頭雜湊。reconcile.py 現行 SHA256 為 `00272a87101169455fee223142ef7af0c5520c57613617cc696b8a44b655c1be`；其餘四工具和 extract.py 未改。11 個內建方法通過，exit 0（8.985 秒）。新增四個方法都經真實 subprocess CLI 取得 returncode，不以輸出猜測完成：
+
+| 內建方法 | 覆蓋 |
+|---|---|
+| test_cli_complementary_csv_sources_and_export | 同名有／無 dataset CSV、互補鍵、單獨讀、合讀、分別匯出再合讀、拒絕時不建立 CSV |
+| test_cli_same_named_json_directories_and_export | 兩個 out 目錄、單獨讀、合讀、各自匯出重讀 |
+| test_cli_empty_sources_alone_and_mixed | 空目錄、零請求 JSON、僅表頭／空 CSV，單獨或在有效來源前後；同目錄有效檔不能掩蓋零請求檔 |
+| test_cli_single_source_pairing_and_duplicate_keys | 同來源 15 組配對及匯出重讀不變、同來源重複鍵仍拒絕 |
+
+**指定留存反例實跑。** 從未改的 rebuild-requests.csv 篩選 1-base-keep 與 1-fixed-cancel，各 61 筆，保留原表頭，分別寫入全新隔離目錄 a/out.csv、b/out.csv；沒有修改資料集標籤或補請求。JSON 格式案例用這兩組既有列轉為 bench2 requests 結構，各置於 a/out、b/out 的對應 run JSON。這只是格式／來源回歸 fixture，不是新量測，也沒有從取整 CSV 恢復原始時間精度。
+
+| 正式 CLI 輸入 | returncode | matched | 結果 |
+|---|---|---|---|
+| a/out.csv、b/out.csv 各自讀取及各自匯出 | 各 0 | 各 0 | 缺比較 run 明列，不借另一來源 |
+| 兩份 out.csv 合讀 | 2 | 0 | ambiguous dataset 'out'，列出兩份路徑 |
+| 各自匯出的 export.csv 合讀 | 2 | 0 | ambiguous dataset 'out'，原標籤不能繞過 |
+| a/out、b/out JSON 目錄各自讀取及各自匯出 | 各 0 | 各 0 | 無跨來源配對 |
+| 兩個 out JSON 目錄合讀 | 2 | 0 | ambiguous dataset 'out' |
+| JSON 各自匯出 CSV 再合讀 | 2 | 0 | ambiguous dataset 'out' |
+| 空目錄／零請求 JSON／僅表頭 CSV，單獨或混在有效 CSV 前後（9 次） | 全為 2 | 0 | missing requests 指出缺件，stdout 空白 |
+| original-requests.csv ＋ rebuild-requests.csv | 0 | 180 | 1098 筆，120 組 history、60 組 standalone |
+| 以上兩份完整匯出成一份 joined.csv 再讀取 | 0 | 180 | 報表逐字相同 |
+
+第 9 節完整報表仍逐字相同；原始基準 90/90、修正 84/90、部署組合 30/30，六筆 late 原樣保留。兩份原 CSV 與三份瀏覽器原件雜湊未變。v11 與本輪修正都是重算留存資料，不把靜態重算當新併發量測。
+
+**本輪 API／UI 實跑。** anchor `57aeb2cd527f`，五個產品與測試檔對 58612a9d7d 的 diff 仍為空。以第 6 節原命令執行，API 33 passed、skipped 0、61.97 秒、exit 0；UI 29 passed、skipped 0、21.08 秒、exit 0。以同步 shell 原退出碼及 JUnit 判定；API 僅有既有 StarletteDeprecationWarning，未放寬斷言或期限。收據為本次 task scratch 的 api.log、api-junit.xml、ui.log、ui-junit.xml；本頁保留命令與結果，不將暫存當成唯一交付。
+
+**舊版唯一失敗檢查已定位。** 2027-01-01 19:08Z 對 PR #2324 的 head `9af4683eed96129a8ba6e61a0306c3e4b65511a7` 查詢 statusCheckRollup：唯一 state=FAILURE 是 `task-review-gate`，即第四輪獨審退修，不是 CI job／step 失敗。CI [53175016948/1](https://github.com/alfloop-dev/odayplus/actions/runs/53175016948/attempts/1) 的 product、orchestrator、product-e2e-acceptance（job 164665840191）、product-e2e-gate（job 164673624872）等全部 success；Request automatic dev release after checks 為 skipped。第四輪獨審已核對其正式 Playwright 130 passed、exit 0，含 :342、:1029。此項與第 7 節舊 PG 準備逾時分開，不把獨審 failure 當 product-db 彙總失敗，也不繞過獨審 gate。新版必要 CI 必須由本輪最終提交觸發並在 PR 的同 head 查驗，舊 SHA 成功不替代新 SHA；同版 CI 收據以 canonical task note／PR checks 記錄。
+
+**交審完整清單。**
+
+| 驗收／前輪問題 | 本輪對照與界線 |
+|---|---|
+| 1：history／photo 可見性與零全量快照；第一輪的重複規則及假陽性資料 | 五檔未改；API 33 實跑，持久租戶／範圍、角色／所有權、遮罩、撤回、內容摘要、版本不可用與零快照測試仍通過（第 6 節） |
+| 2：被取代 history 請求實際取消、身份與過期保護 | UI 29 實跑，切換物件／讀取者、重試、卸載及舊結果保護仍通過；不宣稱會停止上游已受理工作 |
+| 3：完整 seed、分母與因果更正、最後有效同輪配對、精度／終態／受理、來源隔離及空輸入 | 原重建入口、原件、逐輪階段與取消／未知分母保留；新 CLI 來源反例逐項通過；第 9 節 180 組未變，六筆 late 不改成功 |
+| 4：API／UI 回歸、兩案瀏覽器原件、必要 CI 與 Codex 獨審 | 本輪回歸如上；瀏覽器歷史原件、exit 0 及舊 CI 130 通過保留；新 head 必要 CI／獨審另查，未完成前不宣稱驗收完成或 done |
+| 合併後完整產品負載與 F11 | 仍交甘特圖原卡同步 dev、同 SHA 兩寬度正式完整 E2E 及獨審；F11 人工遠端視覺驗收保留，不以隔離對照替代 |
+
+前四輪退修與隔離量測限制全部保留，不更改外部留言、原卡或 parser 原卡。沿原 PR #2324 送新 SHA 交 Codex，請第一輪列完整驗收清單及同類問題。
