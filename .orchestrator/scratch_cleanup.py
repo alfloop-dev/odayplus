@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -50,8 +51,8 @@ from common import (
     write_activity_log,
     write_json,
 )
-from runtime_state import ACTIVE_WORKER_STATUSES
-from worktree_cleanliness import in_protected_body_domain
+from runtime_state import TERMINAL_WORKER_STATUSES
+from worktree_cleanliness import git_metadata_source_refusal, in_protected_body_domain
 
 # Owned by something else: the desktop, the login session, an agent CLI's live
 # session store, or worktree housekeeping.
@@ -83,12 +84,13 @@ BUILD_CACHE_UNUSED = "2h"
 
 # How long a checkout must be unchanged after its run ended.
 COPY_IDLE_HOURS = 1.0
-COPY_SEARCH_DEPTH = 3
 REBUILDABLE_DIRS = frozenset({
     "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules", ".venv", ".next",
 })
-# While a task is here, the newest run of each agent is its current work.
-OPEN_TASK_STATUSES = frozenset({"in_progress", "review", "review_approved"})
+# Only explicitly terminal tasks release their run scratch. Missing or unknown
+# statuses on the board are treated as open (fail closed).
+TERMINAL_TASK_STATUSES = frozenset({"done"})
+OPEN_TASK_STATUSES = frozenset({"in_progress", "review", "review_approved", "blocked", "todo"})
 
 
 def worker_scratch_cleanup_settings(config: dict[str, Any]) -> dict[str, Any]:
@@ -102,7 +104,8 @@ def worker_scratch_cleanup_settings(config: dict[str, Any]) -> dict[str, Any]:
         "root": root_value or tempfile.gettempdir(),
         "interval_seconds": float(settings.get("interval_seconds", 3600)),
         "idle_hours": float(settings.get("idle_hours", 24)),
-        # Unsaved git work and paths named in the board or runtime state.
+        # Retained for config schema compatibility. Age only determines when an
+        # idle check begins; it never waives unsaved, mentioned, or open-task protection.
         "protected_idle_hours": float(settings.get("protected_idle_hours", 72)),
         "pytest_keep_runs": int(settings.get("pytest_keep_runs", 3)),
         "max_runtime_seconds": float(settings.get("max_runtime_seconds", 1800)),
@@ -317,15 +320,36 @@ def _leftover_database(process: Path) -> bool:
     return os.path.basename(target.removesuffix(" (deleted)")) == "postgres"
 
 
+def _symlink_escapes(link: Path, boundary: Path) -> bool:
+    """True when `link` points outside `boundary` or cannot be read. Never follows `link`."""
+    try:
+        raw = os.readlink(link)
+        target = Path(os.path.join(link.parent, raw)).resolve(strict=False)
+        bound = boundary.resolve(strict=False)
+    except OSError:
+        return True
+    return target != bound and bound not in target.parents
+
+
 def _blob_id(path: Path, info: os.stat_result) -> str:
     """The id git gives this file's content, or a link's target text."""
     if stat.S_ISLNK(info.st_mode):
         text = os.fsencode(os.readlink(path))
         return hashlib.sha1(b"blob %d\0" % len(text) + text, usedforsecurity=False).hexdigest()
     digest = hashlib.sha1(b"blob %d\0" % info.st_size, usedforsecurity=False)
-    with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino, opened.st_size) != (
+            info.st_dev, info.st_ino, info.st_size,
+        ):
+            raise OSError(f"file changed while opening: {path}")
+        total = 0
         while chunk := handle.read(1 << 20):
+            total += len(chunk)
             digest.update(chunk)
+        if total != info.st_size:
+            raise OSError(f"file size changed while reading: {path}")
     return digest.hexdigest()
 
 
@@ -339,6 +363,8 @@ class Sweep:
         state: dict[str, Any],
         documents: Iterable[str] = (),
         task_status: dict[str, str] | None = None,
+        state_file: Path | None = None,
+        status_file: Path | None = None,
         pressure: bool = False,
         apply: bool = False,
         proc: Path = Path("/proc"),
@@ -349,6 +375,8 @@ class Sweep:
         self.root = self._configured_root.resolve()
         self.run_root = run_root.resolve()
         self.repo_root = repo_root
+        self.state_file = state_file
+        self.status_file = status_file
         self.apply = apply
         self.proc = proc
         self.report_dir = report_dir
@@ -362,22 +390,29 @@ class Sweep:
             ("run", self.run_root, re.compile(re.escape(str(self.run_root)) + tail)),
         ]
         self._pytest_run = re.compile(re.escape(str(self.root)) + r"/(pytest-of-[^/\s]+/pytest-\d+)")
-        self.documents = list(documents)
-        self.mentioned = {name for text in self.documents for name in self._names(text)}
+        self._base_state = state
+        self._base_documents = list(documents)
+        self._base_task_status = task_status
+        self.documents: list[str] = list(self._base_documents)
+        self.mentioned: set[str] = set()
         self.pressure = pressure
-        self.active_runs = {
-            str(run_id)
-            for run_id, worker in (state.get("workers") or {}).items()
-            if isinstance(worker, dict)
-            and str(worker.get("status") or "").strip().lower() in ACTIVE_WORKER_STATUSES
-        }
-        self.known_runs = set(state.get("workers") or {})
-        self.current_runs = self._current_runs(state, task_status or {})
+        self.task_status: dict[str, str] = {}
+        self.active_runs: set[str] = set()
+        self.known_runs: set[str] = set()
+        self.open_task_runs: set[str] = set()
+        self._truth_unknown = False
+        self._truth_error_logged = False
         self._busy: tuple[float, set[str]] = (float("-inf"), set())
         self._held: set[str] = set()  # Busy for more than an inherited variable or a registration.
         self._worktrees: set[str] = set()
         self._published_objects: set[str] | None = None
         self._project_names: set[str] | None = None
+        self._project_dirs: set[str] | None = None
+        self._project_top_failed = False
+        self._project_top_error_logged = False
+        self._in_progress_release: dict[str, Any] | None = None
+        self._defer_sigterm = False
+        self._sigterm_pending = False
         self.entries: list[dict[str, Any]] = []
         self.kept: dict[str, int] = {}
         self.errors: list[str] = []
@@ -385,20 +420,127 @@ class Sweep:
         self.copies = 0
         self.bytes = 0
         self.truncated = False
+        self._refresh_runtime_truth()
 
     @staticmethod
-    def _current_runs(state: dict[str, Any], task_status: dict[str, str]) -> set[str]:
-        """The newest run of each agent on every task still being worked or reviewed."""
-        newest: dict[tuple[str, str], tuple[str, str]] = {}
-        for run_id, worker in (state.get("workers") or {}).items():
+    def _open_task_runs(state: dict[str, Any], task_status: dict[str, str]) -> set[str]:
+        """ALL runs (every round, every agent) belonging to any non-terminal task on the board."""
+        workers = state.get("workers") or {}
+        if not isinstance(workers, dict):
+            return set()
+        protected: set[str] = set()
+        for run_id, worker in workers.items():
             if not isinstance(worker, dict):
+                protected.add(str(run_id))
                 continue
-            task = str(worker.get("task_id") or "")
-            if task_status.get(task) not in OPEN_TASK_STATUSES:
-                continue
-            key = (task, str(worker.get("logical_agent_id") or worker.get("agent_id") or ""))
-            newest[key] = max(newest.get(key, ("", "")), (str(worker.get("created_at") or ""), str(run_id)))
-        return {run_id for _created, run_id in newest.values()}
+            task = str(worker.get("task_id") or "").strip()
+            if task and task in task_status and task_status[task] not in TERMINAL_TASK_STATUSES:
+                protected.add(str(run_id))
+        return protected
+
+    def _refresh_runtime_truth(self) -> bool:
+        """Reload runtime state and board status when file-backed; fail closed on errors."""
+        try:
+            docs = list(self._base_documents)
+            if self.state_file is not None:
+                state_text = self.state_file.read_text(encoding="utf-8")
+                state = json.loads(state_text)
+                docs.append(state_text)
+            else:
+                state = self._base_state
+            if not isinstance(state, dict):
+                raise ValueError("runtime state must be a JSON object")
+            workers = state.get("workers")
+            if workers is not None and not isinstance(workers, dict):
+                raise ValueError("runtime state workers must be a JSON object")
+            if self.status_file is not None:
+                status_text = self.status_file.read_text(encoding="utf-8")
+                status_doc = json.loads(status_text)
+                docs.append(status_text)
+                if not isinstance(status_doc, dict):
+                    raise ValueError("status file must be a JSON object")
+                tasks = status_doc.get("tasks")
+                if tasks is not None and not isinstance(tasks, list):
+                    raise ValueError("status file tasks must be a list")
+                task_status: dict[str, str] = {}
+                for task in tasks or []:
+                    if not isinstance(task, dict):
+                        raise ValueError("status file task entry must be a JSON object")
+                    tid = str(task.get("id") or "").strip()
+                    if tid:
+                        task_status[tid] = str(task.get("status") or "").strip().lower()
+            else:
+                raw_map = self._base_task_status
+                if raw_map is None:
+                    task_status = {}
+                elif not isinstance(raw_map, dict):
+                    raise ValueError("task_status must be a dict")
+                else:
+                    task_status = {
+                        str(k).strip(): str(v or "").strip().lower()
+                        for k, v in raw_map.items()
+                        if str(k).strip()
+                    }
+        except (OSError, ValueError, TypeError) as exc:
+            self._truth_unknown = True
+            if not self._truth_error_logged:
+                self._truth_error_logged = True
+                self.errors.append(f"runtime_truth_unknown: {type(exc).__name__}: {exc}"[:240])
+            return False
+
+        workers_map = state.get("workers") or {}
+        self._truth_unknown = False
+        self.documents = docs
+        self.mentioned = {name for text in docs for name in self._names(text)}
+        self.task_status = task_status
+        self.active_runs = {
+            str(run_id)
+            for run_id, worker in workers_map.items()
+            if not isinstance(worker, dict)
+            or str(worker.get("status") or "").strip().lower() not in TERMINAL_WORKER_STATUSES
+        }
+        self.known_runs = {
+            str(run_id)
+            for run_id, worker in workers_map.items()
+            if isinstance(worker, dict)
+            and str(worker.get("status") or "").strip().lower() in TERMINAL_WORKER_STATUSES
+        }
+        self.open_task_runs = self._open_task_runs(state, task_status)
+        return True
+
+    def _entry_protection_reason(
+        self,
+        place: str,
+        path: Path,
+        name: str,
+        *,
+        allow_leftover_db: bool,
+        refresh_busy: bool = False,
+        max_age: float = 30.0,
+    ) -> str | None:
+        """Shared precondition for whole-entry removal and partial checkout release."""
+        if not self._refresh_runtime_truth():
+            return "state_unknown"
+        if place == "run":
+            if path.name in self.active_runs:
+                return "active_run"
+            if path.name in self.open_task_runs:
+                return "open_task"
+        busy_names = self.busy(refresh=refresh_busy, max_age=max_age)
+        if name in self._held:
+            return "in_use"
+        if not allow_leftover_db and name in busy_names:
+            return self._busy_reason(name)
+        return None
+
+    def _path_is_mentioned(self, target: Path) -> bool:
+        """True when `target` (raw or resolved) is named in board/runtime documents."""
+        candidates = {str(target)}
+        try:
+            candidates.add(str(target.resolve(strict=False)))
+        except OSError:
+            pass
+        return any(cand in text for cand in candidates for text in self.documents)
 
     # -- evidence that something still needs an entry
 
@@ -509,9 +651,9 @@ class Sweep:
         repos: list[Path] = []
         if not stat.S_ISDIR(info.st_mode):
             return newest, size, repos, False
-        pending = [(path, 0)]
+        pending = [path]
         while pending and newest <= cutoff:
-            directory, depth = pending.pop()
+            directory = pending.pop()
             try:
                 children = list(os.scandir(directory))
             except FileNotFoundError:
@@ -525,11 +667,65 @@ class Sweep:
                     return newest, size, repos, True
                 newest = max(newest, child_info.st_mtime, child_info.st_ctime)
                 size += child_info.st_blocks * 512
-                if child.name == ".git" and depth < 4:
+                if child.name == ".git":
                     repos.append(Path(child.path))
                 if stat.S_ISDIR(child_info.st_mode):
-                    pending.append((Path(child.path), depth + 1))
+                    pending.append(Path(child.path))
         return newest, size, repos, False
+
+    def _scan_entry_safety(self, path: Path) -> tuple[bool, bool, list[Path], bool]:
+        """Inspect a directory for protected bodies, external symlinks, and non-git checkouts.
+
+        Returns `(has_protected_body, has_external_symlink, non_git_checkouts, scan_failed)`.
+        Never opens files and never follows symlinks.
+        """
+        top = self._project_top()
+        top_dirs = self._project_top_dirs()
+        if self._project_top_failed:
+            return False, False, [], True
+        has_protected = False
+        has_external_symlink = False
+        non_git_checkouts: list[Path] = []
+        scan_failed = False
+        pending = [path]
+        while pending:
+            directory = pending.pop()
+            try:
+                children = list(os.scandir(directory))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                scan_failed = True
+                continue
+            names: set[str] = set()
+            dir_names: set[str] = set()
+            subdirs: list[Path] = []
+            for child in children:
+                child_path = Path(child.path)
+                names.add(child.name)
+                try:
+                    if in_protected_body_domain(child_path.relative_to(path)):
+                        has_protected = True
+                        continue
+                    child_info = child.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    scan_failed = True
+                    continue
+                if stat.S_ISLNK(child_info.st_mode):
+                    if _symlink_escapes(child_path, path):
+                        has_external_symlink = True
+                    continue
+                if stat.S_ISDIR(child_info.st_mode):
+                    dir_names.add(child.name)
+                    if child.name != ".git":
+                        subdirs.append(child_path)
+            if ".git" not in names and self._is_non_git_checkout(names, dir_names, top=top, top_dirs=top_dirs):
+                non_git_checkouts.append(directory)
+                continue
+            pending.extend(subdirs)
+        return has_protected, has_external_symlink, non_git_checkouts, scan_failed
 
     def linked_worktree(self, git_entry: Path, entry: Path) -> bool:
         """True when removing `entry` would break a worktree link that leaves it."""
@@ -538,6 +734,8 @@ class Sweep:
             return resolved.exists() and resolved != entry and entry not in resolved.parents
 
         try:
+            if git_entry.is_symlink():
+                return True
             if git_entry.is_file():
                 text = git_entry.read_text(encoding="utf-8", errors="replace").strip()
                 return text.startswith("gitdir:") and outside(
@@ -551,23 +749,34 @@ class Sweep:
         except OSError:
             return True
 
-    @staticmethod
-    def unsaved_git(checkout: Path) -> bool:
+    def unsaved_git(self, checkout: Path) -> bool:
         """Work that exists nowhere else, or a repository that cannot tell us."""
-        for args in (
-            ["status", "--porcelain"],
-            ["log", "--oneline", "-1", "HEAD", "--branches", "--not", "--remotes"],
-            ["stash", "list"],
-        ):
-            try:
-                result = subprocess.run(
-                    ["git", "--no-optional-locks", "-C", str(checkout), *args],
-                    capture_output=True, text=True, errors="replace", check=False, timeout=120,
-                )
-            except (OSError, subprocess.SubprocessError):
+        try:
+            if git_metadata_source_refusal(checkout) is not None:
                 return True
-            if result.returncode != 0 or result.stdout.strip():
+            status = self._git(
+                "-C", str(checkout), "status", "--porcelain", "--untracked-files=normal", "--ignored",
+            )
+            if status.returncode != 0:
                 return True
+            for line in status.stdout.splitlines():
+                if not line.startswith("!! ") or line[3:].rstrip("/").rsplit("/", 1)[-1] not in REBUILDABLE_DIRS:
+                    return True
+            flags = self._git("-C", str(checkout), "ls-files", "-v", "-z")
+            if flags.returncode != 0:
+                return True
+            marked = (item[2:] for item in flags.stdout.split("\0") if item and not item.startswith("H "))
+            if any(os.path.lexists(checkout / file) for file in marked):
+                return True
+            for args in (
+                ["log", "--oneline", "-1", "HEAD", "--branches", "--not", "--remotes"],
+                ["stash", "list"],
+            ):
+                result = self._git("-C", str(checkout), *args)
+                if result.returncode != 0 or result.stdout.strip():
+                    return True
+        except (OSError, subprocess.SubprocessError):
+            return True
         return False
 
     # -- decisions
@@ -575,36 +784,77 @@ class Sweep:
     def keep(self, reason: str) -> None:
         self.kept[reason] = self.kept.get(reason, 0) + 1
 
-    def consider(self, path: Path, name: str) -> None:
-        """Remove `path` when nothing needs it. `name` is its "<place>/<entry>"."""
+    def consider(self, path: Path, name: str) -> bool:
+        """Remove `path` when nothing needs it. `name` is its "<place>/<entry>".
+
+        Returns True only when whole-entry removal was deferred so `release_checkouts`
+        can prove and release embedded non-git project checkouts file by file.
+        """
+        place, _slash, _entry = name.partition("/")
         now = time.time()
-        if name in self.busy():
-            return self.keep(self._busy_reason(name))
+        reason = self._entry_protection_reason(place, path, name, allow_leftover_db=False)
+        if reason is not None:
+            self.keep(reason)
+            return False
+        initial = path.lstat()
         cutoff = now - self.settings["idle_hours"] * 3600.0
         newest, size, repos, mounted = self.inspect(path, cutoff)
         if newest > cutoff:
-            return self.keep("recent")
+            self.keep("recent")
+            return False
         if mounted:
-            return self.keep("mount")
+            self.keep("mount")
+            return False
         if any(self.linked_worktree(repo, path) for repo in repos):
-            return self.keep("git_worktree")
-        if newest > now - self.settings["protected_idle_hours"] * 3600.0:
-            if name in self.mentioned:
-                return self.keep("mentioned")
-            if any(self.unsaved_git(repo.parent) for repo in repos):
-                return self.keep("unsaved_git")
-        if name in self.busy(refresh=True):
-            return self.keep(self._busy_reason(name))
+            self.keep("git_worktree")
+            return False
+        # Age never waives mention or unsaved-git protection.
+        if name in self.mentioned:
+            self.keep("mentioned")
+            return False
+        if any(self.unsaved_git(repo.parent) for repo in repos):
+            self.keep("unsaved_git")
+            return False
+        if stat.S_ISDIR(initial.st_mode):
+            has_protected, has_external_symlink, non_git_checkouts, scan_failed = self._scan_entry_safety(path)
+            if scan_failed:
+                self.keep("unknown")
+                return False
+            if non_git_checkouts:
+                return True
+            if has_protected:
+                self.keep("protected_body")
+                return False
+            if has_external_symlink:
+                self.keep("external_symlink")
+                return False
+        reason = self._entry_protection_reason(place, path, name, allow_leftover_db=False, refresh_busy=True)
+        if reason is not None:
+            self.keep(reason)
+            return False
+        if name in self.mentioned:
+            self.keep("mentioned")
+            return False
+        current = path.lstat()
+        if (
+            current.st_dev, current.st_ino, current.st_mode, current.st_mtime_ns, current.st_ctime_ns,
+        ) != (
+            initial.st_dev, initial.st_ino, initial.st_mode, initial.st_mtime_ns, initial.st_ctime_ns,
+        ):
+            self.keep("recent")
+            return False
         if self.apply:
             self._remove(path)
             if os.path.lexists(path):
                 self.errors.append(f"{name}: not fully removed")
-                return self.keep("failed")
+                self.keep("failed")
+                return False
         self.removed += 1
         self.bytes += size
         entry = {"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
         self.entries.append(entry)
         self._append_log(entry)
+        return False
 
     # -- finished checkouts inside an entry that stays
 
@@ -631,47 +881,105 @@ class Sweep:
                 self.errors.append(f"cannot list pushed objects: {exc}"[:240])
         return self._published_objects
 
+    def _load_project_tree(self) -> None:
+        if self._project_names is not None and self._project_dirs is not None:
+            return
+        self._project_names = set()
+        self._project_dirs = set()
+        try:
+            result = self._git("-C", str(self.repo_root), "ls-tree", "HEAD")
+            if result.returncode != 0:
+                raise OSError(result.stderr.strip()[:160] or f"ls-tree exited {result.returncode}")
+            for line in result.stdout.splitlines():
+                header, sep, entry_name = line.partition("\t")
+                if not sep or not entry_name:
+                    continue
+                self._project_names.add(entry_name)
+                parts = header.split()
+                if len(parts) >= 2 and parts[1] == "tree":
+                    self._project_dirs.add(entry_name)
+            self._project_top_failed = False
+        except (OSError, subprocess.SubprocessError) as exc:
+            self._project_top_failed = True
+            if not self._project_top_error_logged:
+                self._project_top_error_logged = True
+                self.errors.append(f"cannot list project tree: {exc}"[:240])
+
     def _project_top(self) -> set[str]:
-        if self._project_names is None:
-            result = self._git("-C", str(self.repo_root), "ls-tree", "--name-only", "HEAD")
-            self._project_names = set(result.stdout.splitlines()) if result.returncode == 0 else set()
-        return self._project_names
+        self._load_project_tree()
+        return self._project_names or set()
+
+    def _project_top_dirs(self) -> set[str]:
+        self._load_project_tree()
+        return self._project_dirs or set()
+
+    @staticmethod
+    def _is_non_git_checkout(
+        names: set[str],
+        dir_names: set[str],
+        *,
+        top: set[str],
+        top_dirs: set[str],
+    ) -> bool:
+        """True when a directory matches the project top-level layout (or its partial skeleton)."""
+        if top and 2 * len(names & top) > len(top):
+            return True
+        if len(top_dirs) >= 2 and 2 * len(dir_names & top_dirs) >= len(top_dirs):
+            return True
+        return False
 
     def _checkouts(self, path: Path) -> Iterator[tuple[Path, bool]]:
-        """(directory, has its own .git) for each project checkout near the top of `path`."""
+        """(directory, has its own .git) for each project checkout inside `path`."""
         top = self._project_top()
-        pending = [(path, 0)]
+        top_dirs = self._project_top_dirs()
+        if self._project_top_failed:
+            return
+        pending = [path]
         while pending:
-            directory, depth = pending.pop()
+            directory = pending.pop()
             try:
                 children = list(os.scandir(directory))
             except OSError:
                 continue
             names = {child.name for child in children}
+            dir_names = set()
+            subdirs: list[Path] = []
+            for child in children:
+                try:
+                    if child.is_dir(follow_symlinks=False):
+                        dir_names.add(child.name)
+                        if child.name != ".git":
+                            subdirs.append(Path(child.path))
+                except OSError:
+                    continue
             if ".git" in names:
                 yield directory, True
-            elif top and 2 * len(names & top) > len(top):
+            elif self._is_non_git_checkout(names, dir_names, top=top, top_dirs=top_dirs):
                 yield directory, False
-            elif depth < COPY_SEARCH_DEPTH:
-                pending.extend(
-                    (Path(child.path), depth + 1) for child in children if child.is_dir(follow_symlinks=False)
-                )
+            else:
+                pending.extend(subdirs)
 
     def release_checkouts(self, place: str, path: Path) -> None:
         """Give back the checkouts in an entry that `consider` kept."""
         name = f"{place}/{path.name}"
-        if path.is_symlink() or not path.is_dir() or path.name in self.current_runs:
+        if path.is_symlink() or not path.is_dir():
             return
-        # Only a recorded run is known to have ended; anything else has to look abandoned.
+        if self._entry_protection_reason(place, path, name, allow_leftover_db=True) is not None:
+            return
+        self._load_project_tree()
+        if self._project_top_failed:
+            return
+        # Only a recorded terminal run is known to have ended; anything else has to look abandoned.
         ended = place == "run" and path.name in self.known_runs
         idle_hours = min(COPY_IDLE_HOURS, self.settings["idle_hours"]) if ended else self.settings["idle_hours"]
         for root, own_git in self._checkouts(path):
             if self._out_of_time():
                 return
-            self.busy()
-            if name in self._held:
+            if self._entry_protection_reason(place, path, name, allow_leftover_db=True) is not None:
                 return
-            if any(str(root) in text for text in self.documents):
+            if root.is_symlink():
+                continue
+            if self._path_is_mentioned(root):
                 self.keep("checkout_mentioned")
                 continue
             cutoff = time.time() - idle_hours * 3600.0
@@ -684,25 +992,32 @@ class Sweep:
                 if place != "run" or str(root) not in self._worktrees:
                     continue
                 files, kept_files = 0, 0
-                if not self._release_worktree(root, name):
+                if not self._release_worktree(place, path, root, name):
                     self.keep("checkout_unsaved")
                     continue
             else:
-                files, size, kept_files = self._release_files(root, name)
+                files, size, kept_files = self._release_files(place, path, root, name)
                 if not files:
                     continue
             self.copies += 1
             self.bytes += size
+            checkout_name = name if root == path else f"{name}/{root.relative_to(path)}"
             entry = {
-                "name": f"{name}/{root.relative_to(path)}", "bytes": size, "checkout": "worktree" if own_git else "files",
-                "files": files, "kept_files": kept_files,
+                "name": checkout_name,
+                "bytes": size,
+                "checkout": "worktree" if own_git else "files",
+                "files": files,
+                "kept_files": kept_files,
             }
             self.entries.append(entry)
             self._append_log(entry)
 
-    def _release_worktree(self, root: Path, name: str) -> bool:
+    def _release_worktree(self, place: str, entry_path: Path, root: Path, name: str) -> bool:
         """Let git remove a clean worktree of a pushed commit. Git refuses a locked or changed one."""
         try:
+            if git_metadata_source_refusal(root) is not None:
+                return False
+            initial = root.lstat()
             status = self._git(
                 "-C", str(root), "status", "--porcelain", "--untracked-files=normal", "--ignored",
             )
@@ -720,8 +1035,16 @@ class Sweep:
                 return False
             if head.stdout.strip() not in self._published():
                 return False
-            self.busy(refresh=True)
-            if name in self._held:
+            if self._entry_protection_reason(place, entry_path, name, allow_leftover_db=True, refresh_busy=True) is not None:
+                return False
+            if self._path_is_mentioned(root):
+                return False
+            current = root.lstat()
+            if (
+                current.st_dev, current.st_ino, current.st_mode, current.st_mtime_ns, current.st_ctime_ns,
+            ) != (
+                initial.st_dev, initial.st_ino, initial.st_mode, initial.st_mtime_ns, initial.st_ctime_ns,
+            ):
                 return False
             if not self.apply:
                 return True
@@ -729,7 +1052,32 @@ class Sweep:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _release_files(self, root: Path, name: str) -> tuple[int, int, int]:
+    def flush_interrupted_release(self) -> None:
+        """Persist an honest partial audit line if SIGTERM lands mid-checkout release."""
+        state = self._in_progress_release
+        if not state or state.get("flushed") or state.get("files", 0) <= 0:
+            return
+        state["flushed"] = True
+        remaining_kept = int(state["kept_files"]) + max(0, int(state["total_proven"]) - int(state["processed"]))
+        entry = {
+            "name": state["name"],
+            "bytes": int(state["bytes"]),
+            "checkout": state["checkout"],
+            "files": int(state["files"]),
+            "kept_files": remaining_kept,
+            "partial": True,
+        }
+        self._append_log(entry)
+
+    def _raise_pending_sigterm(self) -> None:
+        if not self._sigterm_pending:
+            return
+        self._sigterm_pending = False
+        self.flush_interrupted_release()
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    def _release_files(self, place: str, entry_path: Path, root: Path, name: str) -> tuple[int, int, int]:
         """(files removed, bytes, files kept). Whatever no pushed commit holds stays where it is.
 
         Comparing takes minutes on a busy host and deleting a second, so all of
@@ -745,6 +1093,7 @@ class Sweep:
             try:
                 children = list(os.scandir(directory))
             except OSError:
+                kept += 1
                 continue
             if any(child.name == ".git" for child in children):
                 continue  # A checkout of its own: its state is more than its files.
@@ -760,10 +1109,18 @@ class Sweep:
                             pending.append(path)
                         continue
                     info = path.lstat()
-                    if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                    if stat.S_ISLNK(info.st_mode):
+                        if _symlink_escapes(path, root):
+                            kept += 1
+                            continue
+                    elif not stat.S_ISREG(info.st_mode):
                         kept += 1
                         continue
-                    compiled = directory.name == "__pycache__" and child.name.endswith(".pyc")
+                    compiled = (
+                        stat.S_ISREG(info.st_mode)
+                        and directory.name == "__pycache__"
+                        and child.name.endswith(".pyc")
+                    )
                     if not compiled and _blob_id(path, info) not in published:
                         kept += 1
                         continue
@@ -771,28 +1128,103 @@ class Sweep:
                 except OSError:
                     kept += 1
         if proven:
-            self.busy(refresh=True)
-        for path, info in proven:
-            self.busy(max_age=5.0)
-            if name in self._held:
-                return removed, size, kept  # Somebody came back.
-            try:
-                now = path.lstat()
-                if (now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns) != (
-                    info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            if (
+                self._entry_protection_reason(place, entry_path, name, allow_leftover_db=True, refresh_busy=True) is not None
+                or self._path_is_mentioned(root)
+            ):
+                return 0, 0, len(proven) + kept
+        checkout_name = name if root == entry_path else f"{name}/{root.relative_to(entry_path)}"
+        release_state: dict[str, Any] = {
+            "name": checkout_name,
+            "checkout": "files",
+            "files": 0,
+            "bytes": 0,
+            "kept_files": kept,
+            "total_proven": len(proven),
+            "processed": 0,
+            "flushed": False,
+        }
+        self._in_progress_release = release_state
+        interrupted = False
+        exc_occurred = False
+        processed = 0
+        try:
+            for idx, (path, info) in enumerate(proven):
+                if self._out_of_time():
+                    kept += len(proven) - idx
+                    interrupted = True
+                    break
+                if (
+                    self._entry_protection_reason(place, entry_path, name, allow_leftover_db=True, max_age=5.0) is not None
+                    or self._path_is_mentioned(root)
                 ):
+                    kept += len(proven) - idx
+                    interrupted = True
+                    break
+                try:
+                    now = path.lstat()
+                    if (
+                        now.st_dev, now.st_ino, now.st_mode, now.st_size, now.st_mtime_ns, now.st_ctime_ns,
+                    ) != (
+                        info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                    ):
+                        kept += 1
+                        processed += 1
+                        release_state["kept_files"] = kept
+                        release_state["processed"] = processed
+                        continue
+                    self._defer_sigterm = True
+                    unlinked_ok = False
+                    try:
+                        if self.apply:
+                            path.unlink()
+                        unlinked_ok = True
+                    finally:
+                        if unlinked_ok:
+                            removed += 1
+                            if info.st_nlink == 1:
+                                size += info.st_blocks * 512
+                            processed += 1
+                            release_state["files"] = removed
+                            release_state["bytes"] = size
+                            release_state["processed"] = processed
+                        self._defer_sigterm = False
+                    if self._sigterm_pending:
+                        self._raise_pending_sigterm()
+                except OSError:
                     kept += 1
+                    processed += 1
+                    release_state["kept_files"] = kept
+                    release_state["processed"] = processed
+                    if self._sigterm_pending:
+                        self._raise_pending_sigterm()
                     continue
-                if self.apply:
-                    path.unlink()
-            except OSError:
-                kept += 1
-                continue
-            removed += 1
-            if info.st_nlink == 1:
-                size += info.st_blocks * 512
+        except BaseException:
+            exc_occurred = True
+            raise
+        finally:
+            self._in_progress_release = None
+            if exc_occurred and removed > 0 and not release_state["flushed"]:
+                release_state["flushed"] = True
+                remaining_kept = kept + max(0, len(proven) - processed)
+                self.copies += 1
+                self.bytes += size
+                entry = {
+                    "name": checkout_name,
+                    "bytes": size,
+                    "checkout": "files",
+                    "files": removed,
+                    "kept_files": remaining_kept,
+                    "partial": True,
+                }
+                self.entries.append(entry)
+                self._append_log(entry)
         if self.apply:
+            top_dirs = self._project_top_dirs()
+            keep_skeleton = (kept > 0 or interrupted) and len(top_dirs) >= 2
             for directory in reversed(directories):
+                if keep_skeleton and directory.parent == root and directory.name in top_dirs:
+                    continue
                 try:
                     directory.rmdir()
                 except OSError:
@@ -858,11 +1290,18 @@ class Sweep:
 
     def _guarded(self, path: Path, name: str) -> None:
         before = self.removed
+        place, _slash, entry = name.partition("/")
         try:
-            self.consider(path, name)
-            place, _slash, entry = name.partition("/")
-            if self.removed == before and entry == path.name:
-                self.release_checkouts(place, path)
+            reason = self._entry_protection_reason(place, path, name, allow_leftover_db=True)
+            if reason is not None:
+                self.keep(reason)
+                return
+            deferred = self.consider(path, name)
+            if self.removed == before:
+                if entry == path.name:
+                    self.release_checkouts(place, path)
+                if deferred and os.path.lexists(path):
+                    self.keep("checkout_unsaved")
         except FileNotFoundError:
             pass
         except OSError as exc:
@@ -907,10 +1346,7 @@ class Sweep:
                 break
             name = path.name
             if place == "run":
-                if name in self.active_runs:
-                    self.keep("active_run")
-                else:
-                    self._guarded(path, f"run/{name}")
+                self._guarded(path, f"run/{name}")
             elif name == pytest_base:
                 if path.is_dir() and not path.is_symlink():
                     self._pytest_runs(path)
@@ -976,70 +1412,101 @@ def main() -> int:
             "status_file": str(config_path(config, "status_file")),
         }
     report_dir = Path(request["report_dir"]) if args.apply else None
+    lock = None
     if report_dir:
         report_dir.mkdir(parents=True, exist_ok=True)
         lock = (report_dir / "sweep.lock").open("w")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            lock.close()
             return 0  # The previous sweep is still going.
-    os.nice(10)
     sweep: Sweep | None = None
-    pressure = bool(request.get("pressure"))
-    build_cache = {"build_cache": prune_build_cache()} if args.apply and pressure else {}
-    try:
-        # An unreadable state would hide which runs are alive, so it is fatal.
-        documents = [Path(request[key]).read_text(encoding="utf-8") for key in ("state_file", "status_file")]
-        sweep = Sweep(
-            request["settings"],
-            repo_root=Path(request["repo_root"]),
-            run_root=Path(request["run_scratch_root"]),
-            state=json.loads(documents[0]),
-            documents=documents,
-            task_status={
-                str(task.get("id")): str(task.get("status") or "").strip().lower()
-                for task in json.loads(documents[1]).get("tasks") or [] if isinstance(task, dict)
-            },
-            pressure=pressure,
-            apply=args.apply,
-            report_dir=report_dir,
-        )
-        report = {**sweep.run(), **build_cache}
-    except Exception as exc:
-        error_text = f"{type(exc).__name__}: {exc}"[:240]
+    prev_sigterm = None
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
         if sweep is not None:
-            errors = [error_text, *sweep.errors]
-            report = {
-                "finished_at": utc_now(),
-                "applied": args.apply,
-                "removed": sweep.removed,
-                "copies": sweep.copies,
-                "bytes": sweep.bytes,
-                "kept": sweep.kept,
-                "truncated": sweep.truncated,
-                "error_count": len(errors),
-                "errors": errors[:10],
-            }
-        else:
-            report = {
-                "finished_at": utc_now(),
-                "applied": args.apply,
-                "removed": 0,
-                "bytes": 0,
-                "errors": [error_text],
-            }
+            if sweep._defer_sigterm:
+                sweep._sigterm_pending = True
+                return
+            sweep.flush_interrupted_release()
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    try:
+        os.nice(10)
+        pressure = bool(request.get("pressure"))
+        build_cache = {"build_cache": prune_build_cache()} if args.apply and pressure else {}
+        try:
+            # An unreadable state would hide which runs are alive, so it is fatal.
+            state_path = Path(request["state_file"])
+            status_path = Path(request["status_file"])
+            documents = [state_path.read_text(encoding="utf-8"), status_path.read_text(encoding="utf-8")]
+            state_data = json.loads(documents[0])
+            status_data = json.loads(documents[1])
+            if not isinstance(state_data, dict):
+                raise ValueError("state file must be a JSON object")
+            if not isinstance(status_data, dict):
+                raise ValueError("status file must be a JSON object")
+            sweep = Sweep(
+                request["settings"],
+                repo_root=Path(request["repo_root"]),
+                run_root=Path(request["run_scratch_root"]),
+                state=state_data,
+                documents=(),
+                task_status={
+                    str(task.get("id")): str(task.get("status") or "").strip().lower()
+                    for task in status_data.get("tasks") or [] if isinstance(task, dict)
+                },
+                state_file=state_path,
+                status_file=status_path,
+                pressure=pressure,
+                apply=args.apply,
+                report_dir=report_dir,
+            )
+            if args.apply and report_dir:
+                prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+            report = {**sweep.run(), **build_cache}
+        except Exception as exc:
+            error_text = f"{type(exc).__name__}: {exc}"[:240]
+            if sweep is not None:
+                errors = [error_text, *sweep.errors]
+                report = {
+                    "finished_at": utc_now(),
+                    "applied": args.apply,
+                    "removed": sweep.removed,
+                    "copies": sweep.copies,
+                    "bytes": sweep.bytes,
+                    "kept": sweep.kept,
+                    "truncated": sweep.truncated,
+                    "error_count": len(errors),
+                    "errors": errors[:10],
+                }
+            else:
+                report = {
+                    "finished_at": utc_now(),
+                    "applied": args.apply,
+                    "removed": 0,
+                    "bytes": 0,
+                    "errors": [error_text],
+                }
+            if report_dir:
+                write_json(report_dir / "last-report.json", report)
+            print(json.dumps(report), file=sys.stderr)
+            return 1
         if report_dir:
+            prune_sweep_logs(report_dir, request["settings"]["log_retention_days"])
             write_json(report_dir / "last-report.json", report)
-        print(json.dumps(report), file=sys.stderr)
-        return 1
-    if report_dir:
-        prune_sweep_logs(report_dir, request["settings"]["log_retention_days"])
-        write_json(report_dir / "last-report.json", report)
-    else:
-        for entry in sweep.entries:
-            print(json.dumps(entry))
-    print(json.dumps(report, sort_keys=True))
-    return 0
+        else:
+            for entry in sweep.entries:
+                print(json.dumps(entry))
+        print(json.dumps(report, sort_keys=True))
+        return 0
+    finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        if lock is not None:
+            lock.close()
 
 
 if __name__ == "__main__":
