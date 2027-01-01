@@ -1894,17 +1894,24 @@ def load_event_queue(config: dict[str, Any], *, deadline: float | None = None) -
     raises ``TimeoutError`` instead of returning rows, an empty queue or the
     error of a row. Until then the outcome is what it would be without one.
 
-    A read that did not come back stands in the way of others of the same file
-    only. ``replace_event_queue`` puts a new file under the path, and while the
-    old one is still being waited for, its number is not given to another.
+    With one, the rows are those of the file that is under the path when they are
+    handed over: one that ``replace_event_queue`` put away while it was read is
+    given up for the new one. A read that did not come back stands in the way of
+    others of the same file only, and while that is still being waited for, its
+    number is not given to another.
     """
     path = config_path(config, "event_queue")
     if deadline is None:
         return _read_event_queue(path, None)
-    generation = call_before(deadline, lambda: _file_generation(path), name=("event queue file", str(path)))
-    return call_before(
-        deadline, lambda: _read_event_queue(path, deadline), name=("event queue", str(path), generation)
-    )
+    while True:
+        generation = call_before(deadline, lambda: _file_generation(path), name=("event queue file", str(path)))
+        rows = call_before(
+            deadline,
+            lambda generation=generation: _read_event_queue(path, deadline, generation),
+            name=("event queue", str(path), generation),
+        )
+        if rows is not None:
+            return rows
 
 
 def _file_generation(path: Path) -> tuple[int, int] | None:
@@ -1916,34 +1923,43 @@ def _file_generation(path: Path) -> tuple[int, int] | None:
     return found.st_dev, found.st_ino
 
 
-def _read_event_queue(path: Path, deadline: float | None) -> list[dict[str, Any]]:
-    """``load_event_queue`` itself. It reads in pieces and looks at the clock, so that one left behind ends soon."""
+def _read_event_queue(
+    path: Path, deadline: float | None, generation: tuple[int, int] | None = None
+) -> list[dict[str, Any]] | None:
+    """``load_event_queue`` itself. It reads in pieces and looks at the clock, so that one left behind ends soon.
+
+    With a deadline it returns None once the file is no longer the one of
+    ``generation``. The file stays open until then, so that its number is its own.
+    """
 
     def check_deadline() -> None:
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("event queue read deadline exceeded")
 
-    def read_rows() -> list[dict[str, Any]]:
+    def read_rows() -> list[dict[str, Any]] | None:
         pieces: list[bytes] = []
         with path.open("rb", buffering=0) as handle:
+            opened = os.fstat(handle.fileno())
+            if deadline is not None and (opened.st_dev, opened.st_ino) != generation:
+                return None
             while piece := handle.read(EVENT_QUEUE_READ_BYTES):
                 check_deadline()
                 pieces.append(piece)
-        check_deadline()
-        text = b"".join(pieces).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        rows: list[dict[str, Any]] = []
-        for raw_line in text.split("\n"):
             check_deadline()
-            if line := raw_line.strip():
-                rows.append(json.loads(line))
-        return rows
+            text = b"".join(pieces).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            rows: list[dict[str, Any]] = []
+            for raw_line in text.split("\n"):
+                check_deadline()
+                if line := raw_line.strip():
+                    rows.append(json.loads(line))
+            return rows if deadline is None or _file_generation(path) == generation else None
 
     for attempt in range(1, EVENT_QUEUE_READ_ATTEMPTS + 1):
         check_deadline()
         try:
             rows = read_rows()
         except (FileNotFoundError, NotADirectoryError):
-            rows = []
+            rows = [] if deadline is None or _file_generation(path) == generation is None else None
         except json.JSONDecodeError:
             check_deadline()
             if attempt == EVENT_QUEUE_READ_ATTEMPTS:

@@ -1378,6 +1378,13 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             dispatch_engine, "_origin_remote_urls", side_effect=_origin_remote_urls_stub
         )
         self._stack.enter_context(self._origin_remote_urls_patcher)
+        real_origin_url = dispatch_engine._origin_url
+
+        def _origin_url_stub() -> str | None:
+            url = real_origin_url()
+            return synthetic_github_url if url and Path(url).resolve() == expected_origin_path else url
+
+        self._stack.enter_context(mock.patch.object(dispatch_engine, "_origin_url", _origin_url_stub))
         # A new process that redraws the dashboard after every warning: most of a
         # round's time, and nothing the rounds decide on.
         if self._testMethodName not in self.REDRAWS_THE_DASHBOARD:
@@ -2934,19 +2941,33 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 lease_expires_at="2099-01-01T00:00:00Z", **fields,
             )
 
-        real_queue, real_checkout = supervisor.load_event_queue, worker_workspace._checkout_state
+        real_queue, real_checkout, real_open = supervisor.load_event_queue, worker_workspace._checkout_state, Path.open
 
         def poll(
-            at: str, change, *, activity: str = "complete", unanswered: tuple[str, ...] = (), late: str = ""
+            at: str, change, *, activity: str = "complete", unanswered: tuple[str, ...] = (), late: str = "",
+            at_last=nothing,
         ) -> tuple[str, bool]:
             """One poll in which ``change`` happens right before the named remote read.
 
-            The last proof does not get the answer named by ``late`` in time.
+            The last proof does not get the answer named by ``late`` in time, and
+            ``at_last`` happens before it.
             """
             state = copy.deepcopy(ctx["state"])
             self.status_path.write_text(board_text, encoding="utf-8")
             self.activity = activity
             last: list[bool] = []
+            put_away: list[bool] = []
+
+            def open_then_replace(path: Path, *args, **kwargs):
+                handle = real_open(path, *args, **kwargs)
+                if last and late == "replaced" and path == self.event_queue_path and not put_away:
+                    put_away.append(True)
+                    events = self.read_events()
+                    runtime_state.replace_event_queue(
+                        self.config, original_events=events,
+                        retained_events=[event for event in events if event["event_id"] != event_id],
+                    )
+                return handle
 
             def in_time(name: str, read):
                 def answer(*args, **kwargs):
@@ -2959,12 +2980,15 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             with (
                 mock.patch.object(supervisor, "load_event_queue", in_time("queue", real_queue)),
                 mock.patch.object(worker_workspace, "_checkout_state", in_time("checkout", real_checkout)),
+                mock.patch.object(Path, "open", open_then_replace),
             ):
                 reads, _judged = self._watched_round(
-                    state, before={at: lambda: change(state)}, after={"recent": lambda: last.append(True)},
+                    state, before={at: lambda: change(state)},
+                    after={"recent": lambda: (at_last(state), last.append(True))},
                     unanswered=unanswered,
                 )
             self.assertEqual(reads, ["list 1", own_record, "list 2", "recent"])
+            self.assertEqual(bool(put_away), late == "replaced")
             observed = "remote_branch_observed_at" in state["worker_worktrees"]["leases"][task_id]
             # Back to a branch nobody ever pushed.
             self.event_queue_path.write_text(queue_text, encoding="utf-8")
@@ -3012,6 +3036,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("queue", (), nothing, warning),
             ("queue", (), prune_event, warning),
             ("queue", ("list 2",), prune_event, warning),
+            # It opened the queue before the event was taken off, and read it in time.
+            ("replaced", (), nothing, warning),
+            ("replaced", ("list 2",), nothing, warning),
             ("checkout", (), nothing, note),
             ("checkout", (), prune_event, warning),
             ("checkout", ("list 2",), prune_event, warning),
@@ -3032,10 +3059,11 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     seen = at != "recent" or activity == "complete"
                     self.assertEqual(poll(at, push, activity=activity), (note, seen))
         with self.subTest("pushed, and leased anew before origin said so"):
-            # GitHub was asked for the first allocation: the later one learns nothing.
+            # Origin and GitHub were asked for the first allocation: the later one learns nothing.
             self.assertEqual(
                 poll("recent", lambda state: (push(), new_allocation(state)))[1], False
             )
+            self.assertEqual(poll("list 2", push, at_last=new_allocation), (note, False))
         with self.subTest("neither a record nor a second list"):
             self.assertEqual(poll("never", nothing, activity="unreadable", unanswered=("list 2",)), (note, False))
 
@@ -3097,7 +3125,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         # The budget covers the local proofs as well as the remote reads, so it is
         # measured from a round that gets its answers on this host; a hung remote
         # sleeps far longer.
-        budget = ample = dispatch_engine.TASK_REALITY_RECHECK_BUDGET_SECONDS
         measured: dict[str, Any] = {}
 
         def reconcile(git_hangs_from: int | None, gh_hangs: bool, *args: Any) -> bool:
@@ -3168,39 +3195,20 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             launched = run_ids()
             self.assertEqual([len(runs) for runs in launched.values()], [1] * count)
             progress = {card: self.task_record(card)["next"] for card in live}
-            for name, git_hangs_from, gh_hangs, lists, history, kept in (
-                ("answering", None, False, 2, count + 1, True),
-                # The second list alone hangs in the whole tick below; what each card
-                # is told without the history alone does not depend on the time.
-                ("history and second list hang", 2, True, 2, None, True),
-            ):
-                # A hang costs one card no more than it costs several.
-                if count == 1 and name != "answering":
-                    continue
-                with (
-                    self.subTest(name, live=count),
-                    mock.patch.object(
-                        dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", ample if name == "answering" else budget
-                    ),
-                ):
-                    seed_board_with_dead_cards()
-                    supervisor.runtime_ai_status.clear_ai_status_caches()
-                    shares.clear()
-                    reconcile(git_hangs_from, gh_hangs, self.config, supervisor.load_status(self.config), state)
-                    self.assertEqual(measured["lists"], lists)
-                    # A hung read spends its card's share; the next card has its own.
-                    self.assertEqual(measured["history"], count + 1 if history is None else history)
-                    for card in live:
-                        expected = progress[card] if kept else self._exact_missing_branch_warning(card)
-                        self.assertEqual(self.task_record(card)["next"], expected)
-                    # Cards without a run have nothing to wait for.
-                    for card in dead:
-                        self.assertEqual(self.task_record(card)["next"], self._exact_missing_branch_warning(card))
-                    # Nor do they take a part of the time that the others have.
-                    self.assertEqual(shares[:count], list(range(count, 0, -1)))
-                    slowest[count, name] = measured["seconds"]
-                if name == "answering":
-                    budget = min(40.0, max(7.0, 6 * measured["seconds"]))
+            with self.subTest("answering", live=count):
+                seed_board_with_dead_cards()
+                supervisor.runtime_ai_status.clear_ai_status_caches()
+                shares.clear()
+                reconcile(None, False, self.config, supervisor.load_status(self.config), state)
+                self.assertEqual((measured["lists"], measured["history"]), (2, count + 1))
+                for card in live:
+                    self.assertEqual(self.task_record(card)["next"], progress[card])
+                # Cards without a run have nothing to wait for.
+                for card in dead:
+                    self.assertEqual(self.task_record(card)["next"], self._exact_missing_branch_warning(card))
+                # Nor do they take a part of the time that the others have.
+                self.assertEqual(shares[:count], list(range(count, 0, -1)))
+                slowest[count, "answering"] = measured["seconds"]
             self.status_path.write_text(board_text, encoding="utf-8")
         with self.subTest("no live run"):
             seed_board_with_dead_cards()
@@ -3212,8 +3220,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             for card in (*live, *dead):
                 self.assertEqual(self.task_record(card)["next"], self._exact_missing_branch_warning(card))
             self.status_path.write_text(board_text, encoding="utf-8")
-        # A whole tick with three live executions: the remote hangs from the second
-        # list on, and the tick still starts new work and stamps its heartbeat.
+        # A whole tick with three live executions: the history hangs, and so does the
+        # remote from the second list on. A hung read spends its card's share, the next
+        # card has its own, and the tick still starts new work and stamps its heartbeat.
+        budget = min(40.0, max(7.0, 6 * slowest[len(live), "answering"]))
         control = "T-NEXT"
         self._seed_tasks(
             self._make_task(control, status="todo"), *(self._make_task(card, status="blocked") for card in dead)
@@ -3225,13 +3235,13 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         with (
             mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", budget),
             mock.patch.object(
-                dispatch_engine, "reconcile_task_reality", side_effect=functools.partial(reconcile, 2, False)
+                dispatch_engine, "reconcile_task_reality", side_effect=functools.partial(reconcile, 2, True)
             ) as slow,
         ):
             after, _capture, _reconciled = self._run_supervisor_boot_cycle()
         self.assertEqual(slow.call_count, 1)
         self.assertEqual((measured["lists"], measured["history"]), (2, len(live) + 1))
-        slowest[len(live), "second list hangs in a tick"] = measured["seconds"]
+        slowest[len(live), "history and second list hang in a tick"] = measured["seconds"]
         print("reconcile seconds:", {f"{count} live, {name}": round(value, 1) for (count, name), value in slowest.items()})
         for (count, name), seconds in slowest.items():
             with self.subTest("bounded", live=count, remote=name):
@@ -3486,31 +3496,64 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         clone, alias = self.tmp_path / "deleting-clone", self.tmp_path / "origin-by-url.git"
         self._git("clone", self.origin_path, clone, cwd=self.tmp_path)
         alias.symlink_to(self.origin_path)
+        warned = self._exact_missing_branch_warning("T-A-SLOW")
+        # A lease that holds something else in the place of a name proves nothing for
+        # its own card, whichever it is, and nothing against the other one.
+        for field, value in (
+            ("task_id", ["T-A-SLOW"]), ("workspace_task_id", {"id": "T-A-SLOW"}), ("repository_id", ["pantheon"]),
+        ):
+            with self.subTest("malformed lease", field=field):
+                self.status_path.write_text(board, encoding="utf-8")
+                after = copy.deepcopy(state)
+                after["worker_worktrees"]["leases"]["T-A-SLOW"][field] = value
+                _reads, judged = self._watched_round(after)
+                self.assertEqual(
+                    judged, {"T-A-SLOW": unproven, "T-B-HEALTHY": excused, "T-C-DELIVERED": unproven}
+                )
+                self.assertEqual(self.task_record("T-A-SLOW")["next"], warned)
+                self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
+                self.assertNotIn(marker, after["worker_worktrees"]["leases"]["T-A-SLOW"])
+                self.assertEqual({run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs)
+        real_bytes, its_process = Path.read_bytes, Path(f"/proc/{slow['pid']}/cmdline")
         for name, published, stuck_from, of_slow in (
             ("before anything is proven", False, "list 1", (False, False)),
             ("before the last proof", False, "recent", (None, False)),
+            ("its process, before anything is proven", False, "list 1", unproven),
+            ("its process, before the last proof", False, "recent", unproven),
+            # Last, as its lease remembers it.
             ("published", True, "list 1", (True, False)),
         ):
             with self.subTest(name):
                 self._forget_pushes(slow)
                 self.status_path.write_text(board, encoding="utf-8")
                 after, release = copy.deepcopy(state), threading.Event()
+                process = name.startswith("its process")
                 if published:
                     self._git("push", alias.as_uri(), f"HEAD:refs/heads/{slow['branch']}", cwd=place)
                     self.assertEqual(self._git("for-each-ref", f"refs/remotes/origin/{slow['branch']}"), "")
                 armed: list[bool] = []
 
-                def refusal(cwd, _armed=armed, _release=release, **kwargs):
-                    if _armed and Path(cwd).resolve() == place and threading.current_thread() not in reading:
+                def block(_armed=armed, _release=release) -> None:
+                    if _armed and threading.current_thread() not in reading:
                         reading.append(threading.current_thread())
-                        _release.wait(120)
+                        _release.wait(60)
+
+                def refusal(cwd, _block=block, _process=process, **kwargs):
+                    if not _process and Path(cwd).resolve() == place:
+                        _block()
                     return real(cwd, **kwargs)
+
+                def read_bytes(path, _block=block, _process=process):
+                    if _process and path == its_process:
+                        _block()
+                    return real_bytes(path)
 
                 reading.clear()
                 try:
                     with (
                         mock.patch.object(worktree_cleanliness, "git_metadata_source_refusal", refusal),
                         mock.patch.object(worker_workspace, "git_metadata_source_refusal", refusal),
+                        mock.patch.object(Path, "read_bytes", read_bytes),
                     ):
                         started = time.monotonic()
                         _reads, judged = self._watched_round(
@@ -3528,7 +3571,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     for thread in reading:
                         thread.join(60)
                         self.assertFalse(thread.is_alive())
-                warned = self._exact_missing_branch_warning("T-A-SLOW")
                 self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
                 self.assertEqual(self.task_record("T-A-SLOW")["next"], warned if of_slow == unproven else "Slow disk")
                 self.assertIn("could not be verified", self.task_record("T-C-DELIVERED")["next"])
@@ -3623,13 +3665,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
 
-    def test_pushes_with_a_tracking_ref_around_the_last_reads_of_two_checkouts(self) -> None:
-        self._push_and_delete_around_the_last_reads("narrow refspec", "tracking")
-
-    def test_pushes_by_url_around_the_last_reads_of_two_checkouts(self) -> None:
-        self._push_and_delete_around_the_last_reads("url")
-
-    def _push_and_delete_around_the_last_reads(self, *modes: str) -> None:
+    def test_pushes_and_deletions_around_the_reads_of_two_checkouts(self) -> None:
         note, other_note = "Working towards the first push", "Another first push"
         ctx = self.launch_first_dispatch_before_first_push("T-PUSHING", progress_note=note)
         other = self.launch_first_dispatch_before_first_push(
@@ -3686,14 +3722,17 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("pushed after every read", {"after": {"recent": lambda: push(ctx)}}, None, note, False, note),
             ("gone before it", {"before": {"list 2": push_and_delete}}, None, warning, True, warning),
             ("gone after it", {"after": {"list 2": push_and_delete}}, None, warning, True, warning),
+            ("on it, gone after it", {"before": {"list 2": lambda: push(ctx)}, "after": {"list 2": delete}}, None, warning, True, warning),
             # Nothing read before says so, and the next round does.
             ("gone after every read", {"after": {"recent": push_and_delete}}, None, note, False, warning),
             # GitHub does not show the deletion yet. A push in a second before
             # the list's was there to be listed; one in the same may not have been.
             ("gone before it, pushed earlier", {"before": {"list 2": push_and_delete}}, -5, warning, True, warning),
             ("gone before it, pushed in its second", {"before": {"list 2": push_and_delete}}, 1, note, True, warning),
+            # One that GitHub had named before the list was asked for came before it.
+            ("gone before it, seen pushed in its second", {"before": {f"branch {branch}": lambda: push(ctx), "list 2": delete}}, 1, warning, True, warning),
         )
-        for mode, (name, hooks, activity, now, seen, then) in itertools.product(modes, cases):
+        for mode, (name, hooks, activity, now, seen, then) in itertools.product(("url", "narrow refspec", "tracking"), cases):
             # A push by URL leaves no trace, so it meets every case; the others
             # differ from it only by what the last proof finds in the checkout.
             if mode != "url" and name not in {"pushed right after it", "gone before it", "gone after it"}:
@@ -3741,16 +3780,15 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
         # A push with a trace while GitHub's record cannot be read: whether it
         # came before the second list cannot be told now, and can in the next round.
-        if mode == "tracking":
-            self._forget_pushes(ctx, other)
-            self.status_path.write_text(board, encoding="utf-8")
-            after = copy.deepcopy(state)
-            self.activity = "unreadable"
-            _reads, judged = self._watched_round(after, before={"list 2": push_and_delete})
-            self.assertEqual(judged["T-PUSHING"], (None, False))
-            self.assertEqual(self.task_record("T-PUSHING")["next"], note)
-            self._reality_round(after)
-            self.assertEqual(self.task_record("T-PUSHING")["next"], warning)
+        self._forget_pushes(ctx, other)
+        self.status_path.write_text(board, encoding="utf-8")
+        after = copy.deepcopy(state)
+        self.activity = "unreadable"
+        _reads, judged = self._watched_round(after, before={"list 2": push_and_delete})
+        self.assertEqual(judged["T-PUSHING"], (None, False))
+        self.assertEqual(self.task_record("T-PUSHING")["next"], note)
+        self._reality_round(after)
+        self.assertEqual(self.task_record("T-PUSHING")["next"], warning)
         self._forget_pushes(ctx, other)
         self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
@@ -6399,7 +6437,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._assert_no_checkout_leakage()
 
     def test_disks_that_do_not_answer_cost_a_boot_neither_the_healthy_card_nor_the_queue(self) -> None:
-        """Another registered checkout, and what one card's ``gh`` left behind, hang from the first list on."""
+        """Two boots with one card's history out of reach, then the registry itself, then another one's checkout."""
         slow = self.launch_first_dispatch_before_first_push("T-A-UNREAD", progress_note="Unread")
         healthy = self.launch_first_dispatch_before_first_push(
             "T-B-HEALTHY", progress_note="Healthy", state=slow["state"]
@@ -6410,6 +6448,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         fake_gh = self.bin_dir / "gh"
         fake_gh.write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
         fake_gh.chmod(0o755)
+        hung_gh = self.bin_dir / "hung-gh"
+        hung_gh.write_text("#!/bin/sh\nexec sleep 120\n", encoding="utf-8")
+        hung_gh.chmod(0o755)
         release, armed, spent = threading.Event(), [], []
         self.addCleanup(release.set)
         hanging: set[str] = set()
@@ -6417,11 +6458,13 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         asking: list[threading.Thread] = []
         real_resolve, real_file = multi_repo_registry.resolve_repository, tempfile.TemporaryFile
         real_gh, real_reconcile = github_bus.run_gh_process, dispatch_engine.reconcile_task_reality
-        real_round = self._reality_round
+        real_round, real_bytes = self._reality_round, Path.read_bytes
+        its_process = Path(f"/proc/{slow['pid']}/cmdline")
 
         def hang(what: str) -> None:
-            stuck.append((what, threading.current_thread()))
-            release.wait(30)
+            if not release.is_set():
+                stuck.append((what, threading.current_thread()))
+                release.wait(60)
 
         def resolve(config, repo_id):
             if armed and repo_id in hanging:
@@ -6449,13 +6492,21 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
         def gh(args, **kwargs):
             ref = parse_qs(args[1].partition("?")[2]).get("ref", [""])[0]
-            if "gh output" not in hanging or not ref.endswith(slow["branch"]):
+            if not ref.endswith(slow["branch"]) or not hanging & {"gh", "gh output"}:
                 return real_gh(args, **kwargs)
+            if "gh" in hanging:
+                hanging.add("process")
+                return self.real_run_gh_process(args, **{**kwargs, "gh_binary": str(hung_gh)})
             asking.append(threading.current_thread())
             try:
                 return self.real_run_gh_process(args, **{**kwargs, "gh_binary": str(fake_gh)})
             finally:
                 asking.clear()
+
+        def read_bytes(path):
+            if armed and "process" in hanging and path == its_process:
+                hang("process")
+            return real_bytes(path)
 
         def temporary_file(*args, **kwargs):
             file = real_file(*args, **kwargs)
@@ -6478,41 +6529,79 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     copy.deepcopy(state), after={"list 1": lambda: armed.append(True)}
                 )
             self.assertNotIn(threading.main_thread(), [thread for _what, thread in stuck])
-            self.assertLess(spent[-1], 14.0)
+            self.assertLess(spent[-1], 23.0)
+            # Whatever they say now comes too late, and nothing stands in the way of the next round.
+            release.set()
+            for _what, thread in stuck:
+                thread.join(30)
+                self.assertFalse(thread.is_alive())
+            release.clear()
             return {card: judged[card] for card in ("T-A-UNREAD", "T-B-HEALTHY")}
 
         booted: list[dict[str, Any]] = []
-        boot_started = datetime.now(UTC).replace(microsecond=0)
-        state.pop("task_reality_reconciled_at", None)
-        runtime_state.save_runtime_state(self.config, state)
+        board = self.read_board()
+        warned = self._exact_missing_branch_warning("T-A-UNREAD")
         with (
             mock.patch.object(multi_repo_registry, "resolve_repository", resolve),
             mock.patch.object(github_bus, "run_gh_process", gh),
             mock.patch.object(tempfile, "TemporaryFile", temporary_file),
+            mock.patch.object(Path, "read_bytes", read_bytes),
             mock.patch.object(dispatch_engine, "reconcile_task_reality", reconcile),
-            mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 12.0),
+            mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 20.0),
         ):
-            judged = watched(
-                lambda _state: booted.append(self._run_supervisor_boot_cycle()[0]), "oday_data_platform", "gh output"
-            )
-            self.assertEqual(judged, {"T-A-UNREAD": (False, False), "T-B-HEALTHY": (False, True)})
-            # Whose disk this pass has no business with is not even looked at.
-            self.assertEqual([what for what, _thread in stuck], ["gh output"])
-            self.assertEqual(self.task_record("T-A-UNREAD")["next"], self._exact_missing_branch_warning("T-A-UNREAD"))
-            self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
-            (after,) = booted
-            self.assertEqual({run_id: after["workers"][run_id]["pid"] for run_id in runs}, runs)
-            (control,) = [run for run in after["workers"].values() if run["task_id"] == "T-CONTROL"]
-            self.assertEqual(control["status"], "running")
-            self.assertGreaterEqual(
-                runtime_state._proven_time(after["supervisor"]["last_heartbeat_at"]), boot_started
-            )
+            # A `gh` that ended and left an answer nobody can read; then one that does
+            # not end, and after it the run's own process does not say who it is. Both
+            # lists are answered: what is missing is missing.
+            for history, waited_for in (("gh output", "gh output"), ("gh", "process")):
+                with self.subTest("boot", hanging=history):
+                    boot_started = datetime.now(UTC).replace(microsecond=0)
+                    state.pop("task_reality_reconciled_at", None)
+                    runtime_state.save_runtime_state(self.config, state)
+                    judged = watched(
+                        lambda _state: booted.append(self._run_supervisor_boot_cycle()[0]), "oday_data_platform", history
+                    )
+                    self.assertEqual(judged, {"T-A-UNREAD": (False, False), "T-B-HEALTHY": (False, True)})
+                    # Whose disk this pass has no business with is not even looked at.
+                    self.assertEqual([what for what, _thread in stuck], [waited_for])
+                    self.assertEqual(self.task_record("T-A-UNREAD")["next"], warned)
+                    self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
+                    state = booted[-1]
+                    self.assertEqual({run_id: state["workers"][run_id]["pid"] for run_id in runs}, runs)
+                    (control,) = [run for run in state["workers"].values() if run["task_id"] == "T-CONTROL"]
+                    self.assertEqual((control["status"], len(state["workers"])), ("running", 3))
+                    self.assertGreaterEqual(
+                        runtime_state._proven_time(state["supervisor"]["last_heartbeat_at"]), boot_started
+                    )
+                    self._wait_for_worker_ready(control, timeout=30.0)
+                    now = self.read_board()
+                    next(task for task in now["tasks"] if task["id"] == "T-A-UNREAD")["next"] = "Unread"
+                    self.write_board(now)
             # This repository's own registration: in time, nobody can say whose the leases are.
             judged = watched(real_round, "pantheon")
             self.assertEqual(judged, dict.fromkeys(judged, (False, False)))
             self.assertEqual([what for what, _thread in stuck], ["pantheon"])
+            # A card with an open PR names its repository, and the one registered in
+            # front of it does not answer from the start.
+            self.write_board({**board, "tasks": [
+                self._make_task("T-OPEN-PR", status="blocked", pr_number=77, repository="odayplus", next="Waiting")
+            ]})
+            self._pr_record_stub.side_effect = lambda number, *_args, **_limits: {
+                "number": number, "state": "OPEN", "merged": False, "headRefName": "task/renamed",
+            }
+            self.config["coordination"]["repositories"] = {
+                "pantheon": {"repo": "other-owner/other", "local_path": str(self.tmp_path)},
+                "odayplus": {"repo": self.REPO_SLUG, "local_path": str(self.repo_root), "default_branch": "dev"},
+            }
+            stuck.clear()
+            armed.append(True)
+            supervisor.dispatch_ready_tasks(
+                self.config, runtime_state.default_state(), provider_report=self.PROVIDER_REPORT
+            )
+            self.assertLess(spent[-1], 23.0)
+            self.assertEqual(stuck, [])
+            record = self.task_record("T-OPEN-PR")
+            self.assertEqual((record["branch"], record["next"]), ("task/renamed", "Waiting"))
         release.set()
-        self._wait_for_worker_ready(control, timeout=30.0)
         self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
 
@@ -6895,6 +6984,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
         run_tail_mutation("worker lease expired", lambda st: st["workers"][run_id].update(lease_expires_at=past))
         run_tail_mutation("queue lease expired", lambda st: st["queue"]["events"][event_id].update(lease_expires_at=past))
+        run_tail_mutation("process exited", lambda st: st["workers"][run_id].update(pid=None))
 
         # The checkout becomes another one while it is read, and stays it: whatever
         # was read of it before, a push trace included, must not be used. Every
@@ -6968,35 +7058,16 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
         try:
             run_tail_mutation("same-path worktree replaced", recreate_same_path)
+            # The run is alive and its lease unchanged: also later that is not its checkout.
+            with self.subTest("same-path worktree replaced before the poll"):
+                self.assertTrue(supervisor.pid_is_alive(ctx["pid"]))
+                self.status_path.write_text(board_text, encoding="utf-8")
+                self._reality_round(copy.deepcopy(state))
+                self.assertEqual(self.task_record(task_id)["next"], warning)
         finally:
             self._terminate_tracked_worker(ctx["pid"], ctx["child_pid"], timeout=5.0)
             shutil.rmtree(moved_away, ignore_errors=True)
             shutil.rmtree(moved_admin, ignore_errors=True)
-
-        # Fresh live run for real PID termination during final origin URL read
-        # (isolated from the replaced checkout above).
-        ctx_pid = self.launch_first_dispatch_before_first_push("T-TAIL-PID", progress_note=note)
-        pid_task_id, pid_wt, pid_state = (
-            ctx_pid["task_id"],
-            ctx_pid["worktree_path"],
-            ctx_pid["state"],
-        )
-        pid_warning = self._exact_missing_branch_warning(pid_task_id)
-        pid_wt_reads = [0]
-
-        def origin_then_exit(place: Path, **kw: Any):
-            res = real_origin_urls(place, **kw)
-            if Path(place).resolve() == pid_wt.resolve():
-                pid_wt_reads[0] += 1
-                if pid_wt_reads[0] == 2:
-                    self._terminate_tracked_worker(ctx_pid["pid"], ctx_pid["child_pid"], timeout=5.0)
-            return res
-
-        with self.subTest(tail_mutation="worker PID exited"):
-            with mock.patch.object(dispatch_engine, "_origin_remote_urls", side_effect=origin_then_exit):
-                self._reality_round(copy.deepcopy(pid_state))
-            self.assertGreaterEqual(pid_wt_reads[0], 2)
-            self.assertEqual(self.task_record(pid_task_id)["next"], pid_warning)
         self._assert_no_checkout_leakage()
 
     def test_large_queue_and_delivered_in_progress_short_circuit(self) -> None:
@@ -7537,36 +7608,48 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             self.assertEqual(self.task_record(task_id)["next"], note)
             self.assertTrue(self.activity_reads)
 
+        # A namesake elsewhere has the branch. What it lists publishes nothing here,
+        # also when origin is corrected, or led astray, during the round.
+        mirror = self.tmp_path / "mirror" / f"{self.REPO_SLUG}.git"
+        self._git("clone", "--bare", self.origin_path, mirror, cwd=self.tmp_path)
+        self._git("push", mirror, f"HEAD:refs/heads/{ctx['branch']}", cwd=ctx["worktree_path"])
+        field = runtime_state.REMOTE_BRANCH_OBSERVED_FIELD
+        own_url = self._git("config", "remote.origin.url")
+
+        def lead_to(url: Any) -> None:
+            self._git("config", "remote.origin.url", str(url))
+
+        for label, start, hooks in (
+            ("all along", mirror, {}),
+            ("corrected after the first list", mirror, {"after": {"list 1": lambda: lead_to(own_url)}}),
+            ("led astray before the first list", own_url, {"before": {"list 1": lambda: lead_to(mirror)}}),
+            ("led astray before the second list", own_url, {"before": {"list 2": lambda: lead_to(mirror)}}),
+        ):
+            with self.subTest(namesake=label):
+                self.status_path.write_text(board_text, encoding="utf-8")
+                after = copy.deepcopy(state)
+                lead_to(start)
+                try:
+                    self._watched_round(after, **hooks)
+                finally:
+                    lead_to(own_url)
+                self.assertNotIn(field, after["worker_worktrees"]["leases"][task_id])
+                self.assertEqual(self.task_record(task_id)["next"], note)
+        runtime_state.save_runtime_state(self.config, after)
+        after = runtime_state.load_runtime_state(self.config)
+        _reads, judged = self._watched_round(after)
+        self.assertEqual(judged[task_id], (False, True))
+        self.assertEqual(self.task_record(task_id)["next"], note)
+        # Published here it is remembered, and missed once it is gone.
+        self._git("push", "origin", f"HEAD:refs/heads/{ctx['branch']}", cwd=ctx["worktree_path"])
+        self._reality_round(after)
+        self.assertEqual(self.task_record(task_id)["next"], note)
+        self.assertIn(field, after["worker_worktrees"]["leases"][task_id])
+        self._forget_pushes(ctx)
+        self._reality_round(after)
+        self.assertEqual(self.task_record(task_id)["next"], warning)
+
         self._terminate_tracked_worker(ctx["pid"], ctx["child_pid"], timeout=5.0)
-        self._assert_no_checkout_leakage()
-
-    def test_live_pid_same_path_worktree_recreation_refuses_first_push_exemption(self) -> None:
-        note = "Original checkout before replacement"
-        ctx = self.launch_first_dispatch_before_first_push("T-WT-REPLACE", progress_note=note)
-        task_id, branch, wt_path, state = ctx["task_id"], ctx["branch"], ctx["worktree_path"], ctx["state"]
-        base_sha = state["worker_worktrees"]["leases"][task_id]["base_sha"]
-        warning = self._exact_missing_branch_warning(task_id)
-
-        # Positive control: original checkout keeps native progress across two rounds.
-        for _ in range(2):
-            self._reality_round(copy.deepcopy(state))
-            self.assertEqual(self.task_record(task_id)["next"], note)
-
-        # Replace the checkout at the EXACT same path, branch, and base SHA while
-        # the original worker PID stays alive and runtime allocation_id is unchanged.
-        moved_away = self.tmp_path / "moved-original-wt"
-        self.assertTrue(supervisor.pid_is_alive(ctx["pid"]))
-        shutil.move(str(wt_path), str(moved_away))
-        self._git("worktree", "prune")
-        self._git("worktree", "add", "-B", branch, str(wt_path), base_sha)
-        try:
-            self.assertTrue(supervisor.pid_is_alive(ctx["pid"]))
-            self.assertEqual(self._git("rev-parse", "HEAD", cwd=wt_path), base_sha)
-            self._reality_round(copy.deepcopy(state))
-            self.assertEqual(self.task_record(task_id)["next"], warning)
-        finally:
-            self._terminate_tracked_worker(ctx["pid"], ctx["child_pid"], timeout=5.0)
-            shutil.rmtree(moved_away, ignore_errors=True)
         self._assert_no_checkout_leakage()
 
 

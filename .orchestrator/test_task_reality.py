@@ -2680,63 +2680,50 @@ class DriverTests(unittest.TestCase):
                 ):
                     self.assertEqual(ask(), None if late else expected)
 
-    def test_a_checkout_has_the_id_the_registry_gives_it_whatever_is_registered_behind_it(self) -> None:
-        import multi_repo_registry
-
-        place = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        for name in ("ours", "other", "unregistered"):
-            (place / name).mkdir()
-        (place / "alias").symlink_to(place / "ours")
-        config = {
-            "paths": {"status_file": str(place / "ours" / "ai-status.json")},
-            "coordination": {"repositories": {
-                "first": {"local_path": str(place / "alias")},
-                "second": {"local_path": str(place / "other")},
-                "third": {"local_path": str(place / "other")},
-            }},
-        }
-        real = multi_repo_registry.resolve_repository
-        for root, expected, asked_last in (("ours", "pantheon", "pantheon"), ("other", "second", "second")):
-            with self.subTest(root):
-                asked = []
-
-                def resolve(settings, repo_id, _asked=asked):
-                    _asked.append(repo_id)
-                    return real(settings, repo_id)
-
-                with mock.patch.object(multi_repo_registry, "resolve_repository", side_effect=resolve):
-                    found = self.dispatch_engine._registered_repository_id(config, place / root)
-                self.assertEqual(found, expected)
-                self.assertEqual(
-                    found,
-                    multi_repo_registry.canonical_repository_id_for_root(config, place / root, fallback="none"),
-                )
-                self.assertEqual(asked[-1], asked_last)
-        self.assertIsNone(self.dispatch_engine._registered_repository_id(config, place / "unregistered"))
-
-    def test_a_push_may_postdate_a_list_only_from_the_second_it_was_asked_for(self) -> None:
+    def test_what_was_seen_first_happened_first_and_a_second_orders_nothing(self) -> None:
         listed_at = datetime(2027, 1, 1, 12, 0, 30, 500_000, tzinfo=UTC)
 
         def update(second: int | None, kind: str = "push") -> dict:
             stamp = None if second is None else f"2027-01-01T12:00:{second:02d}Z"
             return {"activity_type": kind, "timestamp": stamp, "after": ("0" if "deletion" in kind else "a") * 40}
 
-        deletion = "branch_deletion"
-        for name, updates, expected in (
-            ("a second earlier", [update(29)], False),
-            # GitHub names the second alone: before or after the list, nobody can say.
-            ("the same second", [update(30)], True),
-            ("later", [update(31)], True),
-            ("deleted later", [update(31, deletion), update(30)], False),
-            ("deleted in the same second", [update(30, deletion), update(30)], False),
-            ("pushed again in the same second", [update(30), update(30, deletion)], True),
-            ("out of order", [update(29, deletion), update(31)], True),
-            ("undated push", [update(None)], True),
-            ("undated deletion", [update(None, deletion)], False),
-            ("unknown kind", [update(31, "something_new")], False),
+        def gone(second: int | None) -> dict:
+            return update(second, "branch_deletion")
+
+        for name, listed, before, after, expected in (
+            # A list without the branch, and a push GitHub named after it.
+            ("pushed a second earlier", False, None, [[update(29)]], False),
+            ("pushed in the same second", False, None, [[update(30)]], None),
+            ("pushed later", False, None, [[update(31)]], None),
+            ("pushed and deleted later", False, None, [[gone(31), update(30)]], False),
+            ("pushed again in the same second", False, None, [[update(30), gone(30)]], None),
+            ("out of order", False, None, [[gone(29), update(31)]], None),
+            ("undated push", False, None, [[update(None)]], None),
+            ("undated deletion", False, None, [[gone(None)]], False),
+            ("unknown kind", False, None, [[update(31, "something_new")]], False),
+            # A push that was known before the list is no excuse for it.
+            ("known, then gone in the same second", False, [update(30)], [[gone(30), update(30)]], False),
+            ("known, the deletion not yet", False, [update(30)], [[update(30)]], False),
+            ("known, nothing after", False, [update(31)], [None], False),
+            ("deletion known, pushed again", False, [gone(30)], [[update(30)]], None),
+            # A list with the branch, and a deletion GitHub named after it.
+            ("deleted after it", True, [update(30)], [[gone(30), update(30)]], False),
+            ("deleted after it, push not known", True, [], [[gone(30)]], False),
+            ("deleted before it, pushed again", True, None, [[gone(29)]], True),
+            ("the deletion was known", True, [gone(30)], [[gone(30)]], True),
+            ("older than what was known", True, [update(32)], [[gone(31)]], True),
+            ("undated deletion after it", True, None, [[gone(None)]], None),
+            ("pushed again after it", True, [update(30)], [[update(31), gone(30)]], True),
+            ("nothing recorded", True, None, [None], True),
+            # Two answers after the one list: the later second counts, or the answer
+            # that has both. Without either, nobody can say which was last.
+            ("pushed, then deleted", False, None, [[update(30)], [gone(30), update(30)]], False),
+            ("pushed or deleted last", False, None, [[update(30)], [gone(30)]], None),
+            ("pushed later than deleted", False, None, [[update(31)], [gone(30)]], None),
+            ("deleted later than pushed", False, None, [[gone(31)], [update(30)]], False),
         ):
-            with self.subTest(name):
-                self.assertIs(self.dispatch_engine._may_postdate_list(updates, listed_at), expected)
+            with self.subTest(name, listed=listed):
+                self.assertIs(self.dispatch_engine._on_origin(listed, listed_at, before, *after), expected)
 
     def test_slow_repositories_in_front_do_not_starve_an_open_pr_behind_them(self) -> None:
         import runtime_state

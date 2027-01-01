@@ -3571,6 +3571,38 @@ def test_queue_that_was_replaced_is_read_while_the_old_one_still_hangs(tmp_path,
         assert not thread.is_alive()
 
 
+@pytest.mark.parametrize("replaced", ["before it is opened", "after it was opened", "after its last row"])
+def test_queue_that_is_replaced_while_it_is_read_is_read_anew(tmp_path, replaced):
+    """All of it in time: only the file that is there at the end says which events are left."""
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    removed, kept = _rows("removed", "kept\u2028")
+    path.write_text(_jsonl([removed, kept]), encoding="utf-8")
+    real_open, real_loads, done = Path.open, json.loads, []
+
+    def replace(at):
+        if at == replaced and not done:
+            done.append(at)
+            runtime_state.replace_event_queue(config, original_events=[removed, kept], retained_events=[kept])
+
+    def open_queue(self, *args, **kwargs):
+        if self == path:
+            replace("before it is opened")
+        handle = real_open(self, *args, **kwargs)
+        if self == path:
+            replace("after it was opened")
+        return handle
+
+    def loads(text, **kwargs):
+        row = real_loads(text, **kwargs)
+        if row == kept:
+            replace("after its last row")
+        return row
+
+    with mock.patch.object(Path, "open", open_queue), mock.patch.object(runtime_state.json, "loads", loads):
+        assert runtime_state.load_event_queue(config, deadline=time.monotonic() + 60) == [kept]
+    assert done == [replaced]
+
+
 @pytest.mark.parametrize("budget", [None, 60])
 def test_queue_row_still_being_written_is_read_again(tmp_path, budget):
     config, path, rows = _queue_config(tmp_path), tmp_path / "event-queue.jsonl", _rows("a", "b\u2028c")
