@@ -1142,6 +1142,19 @@ def record_account_pool_canary_success(config: dict[str, Any], state: dict[str, 
     ):
         return False
 
+    # Lifting a model cooldown needs more than the account promotion, which still
+    # accepts legacy records: a persisted worker, bound at dispatch to this exact
+    # recovery epoch, whose own process exited successfully.
+    model_recovery_verified = (
+        persisted_worker is effective_worker
+        and effective_worker.get("account_pool") == pool_id
+        and effective_worker.get("dispatched_pool_state") == "recovering"
+        and isinstance(recovery_epochs, dict)
+        and worker_started is not None
+        and "exit_code" in effective_worker
+        and worker_runner_succeeded(effective_worker)
+    )
+
     try:
         configured = max(0, int(pool.get("max_concurrent")))
     except (TypeError, ValueError):
@@ -1195,6 +1208,18 @@ def record_account_pool_canary_success(config: dict[str, Any], state: dict[str, 
                         "reason": None,
                     }
                 )
+    recovered_model_pool = None
+    model_cooldown_error = None
+    if model_recovery_verified:
+        # Resolve the provider from today's config: a worker whose agent has since
+        # moved to another profile no longer speaks for that agent's account.
+        logical_agent = str(effective_worker.get("logical_agent_id") or effective_worker.get("agent_id") or "")
+        provider_id = provider_config_entry(config, agent_provider_id(config, logical_agent))[0]
+        try:
+            recovered_model_pool = model_rotation.clear_recovered_cooldown(config, provider_id, effective_worker)
+        except OSError as exc:
+            # The cooldown stays until its own deadline; the account is still healthy.
+            model_cooldown_error = f"{type(exc).__name__}: model cooldown could not be updated"
     write_activity_log(
         config,
         {
@@ -1203,6 +1228,8 @@ def record_account_pool_canary_success(config: dict[str, Any], state: dict[str, 
             "task_id": worker.get("task_id"),
             "worker_run_id": worker.get("run_id"),
             "message": f"Account pool {pool_id} canary completed; restored configured concurrency.",
+            **({"recovered_model_pool": recovered_model_pool} if recovered_model_pool else {}),
+            **({"model_cooldown_error": model_cooldown_error} if model_cooldown_error else {}),
         },
     )
     return True
