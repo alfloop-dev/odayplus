@@ -28,6 +28,7 @@ from typing import Any
 import pytest
 import yaml
 
+from delivery_toolchain.governance import verify_ci_product_jobs as product_jobs
 from delivery_toolchain.governance.classify_change_review_scope import (
     classify_paths,
     load_manifest,
@@ -37,12 +38,18 @@ from delivery_toolchain.governance.verify_ci_product_jobs import (
     parse_needs,
     verify_product_lanes,
 )
+from tests.contract.test_runtime_release_workflow import _actions_expression
 from tests.tooling.test_ci_orchestrator_parallel import (
     MARKER_FILTER,
     ORCHESTRATOR_CHECK,
     ORCHESTRATOR_SHARD_JOB,
     ORCHESTRATOR_TEST_STEP,
+    REUSED_RUN,
+    SHARD_IF,
+    SHARD_VERIFY_STEP,
     VISUAL_AUDIT_CAPTURE_FILE,
+    _named_step,
+    _run_verify,
     orchestrator_shard_argvs,
 )
 
@@ -413,7 +420,7 @@ def test_delivery_tooling_keeps_a_required_unconditional_owner(ci_workflow: dict
     """Moving tooling out of product must never make its only owner optional."""
     jobs = ci_workflow["jobs"]
     owner = jobs[ORCHESTRATOR_SHARD_JOB]
-    assert owner.get("if") is None
+    assert owner.get("if") == SHARD_IF
     assert owner.get("continue-on-error", False) is False
     argvs = orchestrator_shard_argvs(jobs)
     assert argvs and all(argv[:2] == MARKER_FILTER for argv in argvs.values())
@@ -498,7 +505,7 @@ def test_shard_owned_e2e_suites_run_once_and_block_required_check_in_every_scope
         assert len(owners) == 1, (target, owners)
         assert target in selected["orchestrator"]
         assert target not in selected["product-lint-unit"]
-    assert jobs[ORCHESTRATOR_SHARD_JOB].get("if") is None
+    assert jobs[ORCHESTRATOR_SHARD_JOB].get("if") == SHARD_IF
     assert jobs[ORCHESTRATOR_CHECK].get("if") == "always()"
     assert ORCHESTRATOR_SHARD_JOB in jobs[ORCHESTRATOR_CHECK]["needs"]
     policy = json.loads((ROOT / ".github/branch-protection/policy.json").read_text())
@@ -605,8 +612,11 @@ SECRET_SCAN_COMMAND = f"python3 {SECRET_SCAN_SCRIPT}"
 SECRET_SCAN_STEP = "Scan repository secrets for tooling-only changes"
 SUPPLY_CHAIN_TEST = "tests/security/test_supply_chain_security_gate.py"
 # The only conditions a scanning job or step may carry, with the scopes in which
-# each runs. Any other expression is refused rather than guessed.
+# each runs. Any other expression is refused rather than guessed. A reused run
+# scanned the same commit itself; `find_queue_run` requires its scan owner's success.
+LANE_IF = "needs.change-scope.outputs.scope != 'development_tooling' && needs.change-scope.outputs.reuse_run == ''"
 SCOPE_CONDITIONS = {
+    LANE_IF: {"product_or_mixed"},
     None: {"development_tooling", "product_or_mixed"},
     "always()": {"development_tooling", "product_or_mixed"},
     "needs.change-scope.outputs.scope == 'development_tooling'": {"development_tooling"},
@@ -1326,7 +1336,7 @@ E2E_ACCEPTANCE_LANE = "product-e2e-acceptance"
 E2E_SUPPLEMENTAL_LANE = "product-e2e-supplemental"
 E2E_LANES = (E2E_ACCEPTANCE_LANE, E2E_SUPPLEMENTAL_LANE)
 E2E_VERDICT_STEP = "Verify every product E2E lane succeeded"
-E2E_LANE_IF = "${{ needs.change-scope.outputs.scope != 'development_tooling' }}"
+E2E_LANE_IF = "${{ " + LANE_IF + " }}"
 E2E_CHECK_IF = "${{ always() && needs.change-scope.outputs.scope != 'development_tooling' }}"
 E2E_BOOTSTRAP_STEP = "Install product E2E dependencies"
 WEB_BUILD_COMMAND = "npm run build --workspace=@oday-plus/web"
@@ -1388,7 +1398,8 @@ def assert_e2e_check_reports_every_lane(jobs: dict[str, Any]) -> None:
     verdict = check["steps"][-1]
     assert set(verdict) == {"name", "env", "run"}, "the verdict may not be skipped or softened"
     assert verdict["name"] == E2E_VERDICT_STEP
-    assert sorted(verdict["env"].values()) == sorted(f"${{{{ needs.{lane}.result }}}}" for lane in E2E_LANES)
+    assert sorted(verdict["env"].values()) == sorted(
+        [*(f"${{{{ needs.{lane}.result }}}}" for lane in E2E_LANES), REUSED_RUN])
     for lane in E2E_LANES:
         job = jobs[lane]
         assert job.get("if") == E2E_LANE_IF
@@ -1398,11 +1409,16 @@ def assert_e2e_check_reports_every_lane(jobs: dict[str, Any]) -> None:
         assert 0 < job["timeout-minutes"] <= 45
 
 
-def run_e2e_verdict(jobs: dict[str, Any], results: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def run_e2e_verdict(
+    jobs: dict[str, Any], results: dict[str, str], reused: str = "",
+) -> subprocess.CompletedProcess[str]:
     """Execute the check's own script with the results GitHub would substitute."""
     verdict = jobs[E2E_CHECK]["steps"][-1]
     env = {key: value for key, value in os.environ.items() if key not in verdict["env"]}
     for key, expression in verdict["env"].items():
+        if expression == REUSED_RUN:
+            env[key] = reused
+            continue
         lane = re.fullmatch(r"\$\{\{ needs\.([a-z0-9-]+)\.result \}\}", expression).group(1)
         # GitHub substitutes an empty string for a lane absent from `needs`.
         env[key] = results.get(lane, "")
@@ -1467,7 +1483,9 @@ def test_e2e_check_fails_when_the_scope_was_never_decided(ci_workflow: dict[str,
     ("always dropped", lambda jobs: jobs[E2E_CHECK].update({"if": E2E_LANE_IF})),
     ("skipped in every scope", lambda jobs: jobs[E2E_CHECK].update({"if": "false"})),
     ("lane not awaited", lambda jobs: jobs[E2E_CHECK]["needs"].remove(E2E_SUPPLEMENTAL_LANE)),
-    ("lane result unread", lambda jobs: jobs[E2E_CHECK]["steps"][-1]["env"].popitem()),
+    ("lane result unread", lambda jobs: jobs[E2E_CHECK]["steps"][-1]["env"].pop("SUPPLEMENTAL_RESULT")),
+    ("reuse believed on any event", lambda jobs: jobs[E2E_CHECK]["steps"][-1]["env"].update(
+        {"REUSED_RUN": "${{ needs.change-scope.outputs.reuse_run }}"})),
     ("verdict softened", lambda jobs: jobs[E2E_CHECK]["steps"][-1].update({"continue-on-error": True})),
     ("verdict skipped", lambda jobs: jobs[E2E_CHECK]["steps"][-1].update({"if": "success()"})),
     ("check failure ignored", lambda jobs: jobs[E2E_CHECK].update({"continue-on-error": True})),
@@ -1597,8 +1615,8 @@ COMPARED_COMMITS = {
         "${{ github.event.pull_request.base.sha || github.sha }} ${{ github.event.pull_request.head.sha || github.sha }}"
     ),
     ("ci.yml", "change-scope"): (
-        "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }} "
-        "${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.event.after }}"
+        "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || github.sha }} "
+        "${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.event.after || github.sha }}"
     ),
     ("deploy-dev.yml", "admission"): "${{ inputs.release_sha }} ${{ github.sha }}",
     ("emgi-consumer-boundary.yml", "boundary"): PR_COMPARED_COMMITS,
@@ -1970,7 +1988,10 @@ def test_compared_commits_are_the_ones_the_downstream_consumers_read() -> None:
     assert steps.index(consumer) > proof
     base, head = expression.findall(steps[proof]["env"]["PROTECTED_COMPARE_SHAS"])
     env = consumer["env"]
-    # One alternative per case the classifier selects from, in each endpoint.
+    # One alternative per case the classifier selects from, in each endpoint. A
+    # manual run compares nothing, so its own commit stands in for both.
+    assert base.endswith(" || github.sha") and head.endswith(" || github.sha")
+    base, head = (value.removesuffix(" || github.sha") for value in (base, head))
     assert [expression.fullmatch(env[key]).group(1) for key in ("PR_BASE_SHA", "MERGE_GROUP_BASE_SHA", "PUSH_BEFORE_SHA")] == base.split(" || ")
     assert [expression.fullmatch(env[key]).group(1) for key in ("PR_HEAD_SHA", "MERGE_GROUP_HEAD_SHA", "PUSH_AFTER_SHA")] == head.split(" || ")
 
@@ -2735,3 +2756,204 @@ def test_runtime_release_frozen_path_stays_out_of_checkout(checkout_fixture: _Ch
     without_frozen_env = {key: value for key, value in env.items() if key != "PROTECTED_FROZEN_PATH"}
     refused = subprocess.run(args, cwd=fixture.checkout, env=without_frozen_env, capture_output=True, text=True, check=False)
     assert refused.returncode != 0
+
+
+# --- a dev push may stand on the merge queue's run of the same commit -----------
+
+QUEUE_RUN = "52049559613/1"
+REUSE_STEP = "Look for a complete merge group run of this commit"
+GATES = ("orchestrator", "product", "product-e2e-gate")
+
+
+def ci_outcome(
+    jobs: dict[str, Any], *, event: str, ref: str, scope: str, reuse_run: str,
+    scope_result: str = "success", skipped: tuple[str, ...] = (),
+) -> dict[str, str]:
+    """Job results when every job that starts passes, using ci.yml's own conditions and gate scripts.
+
+    ``skipped`` names lanes that did not run whatever their condition says.
+    """
+    context = {
+        "github.event_name": event, "github.ref": ref,
+        "needs.change-scope.result": scope_result, "needs.freeze-policy.result": "success",
+        "needs.change-scope.outputs.scope": scope, "needs.change-scope.outputs.reuse_run": reuse_run,
+    }
+
+    def holds(condition: str) -> bool:
+        return bool(_actions_expression(condition if "${{" in condition else "${{ " + condition + " }}", context))
+
+    results = {"freeze-policy": "success", "change-scope": scope_result}
+    for name in (*product_jobs.REUSABLE_LANES, *GATES, "automatic-dev-release"):
+        started = name not in skipped and holds(jobs[name]["if"])
+        results[name] = "success" if started else "skipped"
+        if started and name == "orchestrator":
+            step = _named_step(jobs[name], SHARD_VERIFY_STEP)
+            reused = _actions_expression(step["env"]["REUSED_RUN"], context)
+            results[name] = _verdict(_run_verify(step["run"], results[ORCHESTRATOR_SHARD_JOB], reused))
+        elif started and name == "product":
+            needs = {key: {"result": results[key], "outputs": {}} for key in jobs[name]["needs"]}
+            needs["change-scope"]["outputs"] = {"scope": scope, "reuse_run": reuse_run}
+            results[name] = _verdict(subprocess.run(
+                [sys.executable, str(VERIFY_SCRIPT_PATH), "--needs", json.dumps(needs)],
+                env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref},
+                capture_output=True, text=True, check=False))
+        elif started and name == "product-e2e-gate":
+            reused = _actions_expression(jobs[name]["steps"][-1]["env"]["REUSED_RUN"], context)
+            results[name] = _verdict(run_e2e_verdict(jobs, results, reused))
+        context[f"needs.{name}.result"] = results[name]
+    return results
+
+
+def _verdict(completed: subprocess.CompletedProcess[str]) -> str:
+    return "success" if completed.returncode == 0 else "failure"
+
+
+@pytest.mark.parametrize("scope", ["product_or_mixed", "development_tooling"])
+def test_reused_dev_push_skips_only_the_lanes_and_still_releases(ci_workflow: dict[str, Any], scope: str) -> None:
+    jobs = ci_workflow["jobs"]
+    dev = {"event": "push", "ref": "refs/heads/dev", "scope": scope}
+    full, reused = (ci_outcome(jobs, **dev, reuse_run=run) for run in ("", QUEUE_RUN))
+    e2e = "success" if scope == "product_or_mixed" else "skipped"
+    for outcome in (full, reused):
+        assert outcome["orchestrator"] == outcome["product"] == outcome["automatic-dev-release"] == "success"
+        assert outcome["product-e2e-gate"] == e2e
+    assert {name for name in full if full[name] != reused[name]} == {
+        lane for lane in product_jobs.REUSABLE_LANES if full[lane] == "success"}
+    # Without reuse the selection is what the scope alone always decided.
+    assert {lane for lane in product_jobs.REUSABLE_LANES if full[lane] == "skipped"} == (
+        set() if scope == "product_or_mixed" else set(product_jobs.PRODUCT_SCOPE_LANES))
+
+
+@pytest.mark.parametrize(("event", "ref"), [
+    ("merge_group", "refs/heads/gh-readonly-queue/dev/pr-2204-" + "a" * 40),
+    ("pull_request", "refs/pull/2204/merge"),
+    ("push", "refs/heads/main"),
+    ("workflow_dispatch", "refs/heads/dev"),
+])
+@pytest.mark.parametrize("scope", ["product_or_mixed", "development_tooling"])
+def test_nothing_enters_dev_on_a_reused_run(ci_workflow: dict[str, Any], event: str, ref: str, scope: str) -> None:
+    """Only a dev push may look for a run, and a stray output cannot turn the required checks green."""
+    jobs = ci_workflow["jobs"]
+    condition = _named_step(jobs["change-scope"], REUSE_STEP)["if"]
+    facts = {"github.event_name": event, "github.ref": ref, "github.run_attempt": "1"}
+    assert not _actions_expression("${{ " + condition + " }}", facts)
+    outcome = ci_outcome(jobs, event=event, ref=ref, scope=scope, reuse_run=QUEUE_RUN)
+    assert outcome["orchestrator"] == outcome["product"] == "failure"
+    assert outcome["product-e2e-gate"] == ("failure" if scope == "product_or_mixed" else "skipped")
+    assert outcome["automatic-dev-release"] == "skipped"
+    # The ordinary run of the same event executes everything its scope asks for.
+    ordinary = ci_outcome(jobs, event=event, ref=ref, scope=scope, reuse_run="")
+    assert ordinary["orchestrator"] == ordinary["product"] == "success"
+    assert {name for name, result in ordinary.items() if result == "skipped"} == {"automatic-dev-release"} | (
+        set() if scope == "product_or_mixed" else {*product_jobs.PRODUCT_SCOPE_LANES, "product-e2e-gate"})
+
+
+@pytest.mark.parametrize(("outcome", "output", "reused"), [
+    ("success", QUEUE_RUN, QUEUE_RUN), ("success", "", ""), ("skipped", "", ""), ("failure", "", ""),
+    ("failure", QUEUE_RUN, ""), ("cancelled", QUEUE_RUN, ""),
+])
+@pytest.mark.parametrize("scope", ["product_or_mixed", "development_tooling"])
+def test_dev_push_runs_everything_unless_the_proof_step_succeeded(
+    ci_workflow: dict[str, Any], outcome: str, output: str, reused: str, scope: str,
+) -> None:
+    jobs = ci_workflow["jobs"]
+    # A failed proof step must not fail change-scope: that would skip the lanes it should start.
+    assert _named_step(jobs["change-scope"], REUSE_STEP)["continue-on-error"] is True
+    published = _actions_expression(jobs["change-scope"]["outputs"]["reuse_run"], {
+        "steps.reuse.outcome": outcome, "steps.reuse.outputs.reuse_run": output})
+    assert published == reused
+    results = ci_outcome(jobs, event="push", ref="refs/heads/dev", scope=scope, reuse_run=published)
+    wanted = {ORCHESTRATOR_SHARD_JOB} if scope == "development_tooling" else set(product_jobs.REUSABLE_LANES)
+    assert {lane for lane in product_jobs.REUSABLE_LANES if results[lane] == "success"} == (
+        set() if reused else wanted)
+
+
+@pytest.mark.parametrize(("scope_result", "reuse_run", "green"), [
+    ("success", QUEUE_RUN, True), ("success", "", False),
+    ("failure", QUEUE_RUN, False), ("skipped", "", False), ("cancelled", QUEUE_RUN, False),
+])
+def test_required_checks_fail_when_lanes_were_skipped_without_proof(
+    ci_workflow: dict[str, Any], scope_result: str, reuse_run: str, green: bool,
+) -> None:
+    """GitHub counts a skipped required check as passed, so each gate must judge the skips itself."""
+    results = ci_outcome(ci_workflow["jobs"], event="push", ref="refs/heads/dev", scope="product_or_mixed",
+                         reuse_run=reuse_run, scope_result=scope_result, skipped=product_jobs.REUSABLE_LANES)
+    assert [results[gate] for gate in GATES] == ["success" if green else "failure"] * len(GATES)
+    assert results["automatic-dev-release"] == ("success" if green else "skipped")
+
+
+@pytest.mark.parametrize(("attempt", "runs"), [("1", True), ("2", False)])
+def test_rerunning_a_dev_push_runs_every_check(ci_workflow: dict[str, Any], attempt: str, runs: bool) -> None:
+    condition = _named_step(ci_workflow["jobs"]["change-scope"], REUSE_STEP)["if"]
+    facts = {"github.event_name": "push", "github.ref": "refs/heads/dev", "github.run_attempt": attempt}
+    assert _actions_expression("${{ " + condition + " }}", facts) is runs
+
+
+@pytest.mark.parametrize(("stub", "expected"), [
+    ("echo 52049559613/1", "reuse_run=52049559613/1\n"),
+    ("echo 'Merge queue CI not reused: x'; exit 1", ""),
+    ("echo 52049559613/1; exit 1", ""),  # an answer with a failed exit is no answer
+    ("echo 52049559613", ""),
+    ("printf '1/1\nscope=development_tooling\n'", ""),
+    ("true", ""),
+    ("exit 124", ""),
+])
+def test_reuse_step_never_fails_and_only_records_a_proven_run(
+    ci_workflow: dict[str, Any], tmp_path: Path, stub: str, expected: str,
+) -> None:
+    timeout = tmp_path / "timeout"
+    timeout.write_text(f"#!/bin/sh\n{stub}\n")
+    timeout.chmod(0o755)
+    output, summary = tmp_path / "output", tmp_path / "summary"
+    output.touch()
+    script = _named_step(ci_workflow["jobs"]["change-scope"], REUSE_STEP)["run"]
+    completed = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, check=False, env={
+        "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output),
+        "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_SHA": "a" * 40, "CI_SCOPE": "product_or_mixed"})
+    assert completed.returncode == 0, completed.stderr
+    assert output.read_text() == expected
+    assert (QUEUE_RUN in summary.read_text()) is bool(expected)
+    assert ("Every check runs." in summary.read_text()) is not bool(expected)
+
+
+def test_reuse_is_decided_once_with_read_only_access(ci_workflow: dict[str, Any]) -> None:
+    jobs = ci_workflow["jobs"]
+    owners = [name for name, job in jobs.items() for step in job.get("steps", [])
+              if "select-queue-ci" in str(step.get("run", ""))]
+    assert owners == ["change-scope"]
+    assert jobs["change-scope"]["permissions"] == {"contents": "read", "actions": "read"}
+    # YAML 1.1 reads the `on` key as true. A manual run takes no option that could narrow it.
+    assert ci_workflow[True]["workflow_dispatch"] is None
+
+
+def test_required_queue_jobs_are_the_whole_ci_matrix(ci_workflow: dict[str, Any]) -> None:
+    """Derived from ci.yml, so a job or shard added there cannot be missed by the reuse rule."""
+    names: dict[str, str] = {}
+    for key, job in ci_workflow["jobs"].items():
+        if key == "freeze-policy":
+            names["freeze-policy / select"] = key
+        elif "strategy" in job:
+            matrix = job["strategy"]["matrix"]
+            parts = matrix["part"] if "part" in matrix else [entry["shard"] for entry in matrix["include"]]
+            names |= {f"{key} ({part})": key for part in parts}
+        else:
+            names[job.get("name", key)] = key
+    full = product_jobs.expected_queue_jobs("product_or_mixed")
+    assert full.keys() == names.keys()
+    assert {name for name, result in full.items() if result != "success"} == {product_jobs.RELEASE_JOB}
+    tooling = product_jobs.expected_queue_jobs("development_tooling")
+    assert {name for name, result in tooling.items() if result == "skipped"} == {
+        *product_jobs.PRODUCT_SCOPE_LANES, "product-e2e-gate", product_jobs.RELEASE_JOB}
+    with pytest.raises(ValueError):
+        product_jobs.expected_queue_jobs("")
+
+
+@pytest.mark.parametrize("result", ["success", "failure", "cancelled"])
+def test_reused_product_check_refuses_a_lane_that_ran(result: str) -> None:
+    needs = make_sample_needs(lane_overrides={lane: {"result": "skipped"} for lane in REQUIRED_PRODUCT_LANES})
+    needs["change-scope"]["outputs"]["reuse_run"] = QUEUE_RUN
+    assert verify_product_lanes(needs, reuse_allowed=True) == (True, [])
+    assert verify_product_lanes(needs)[0] is False
+    needs["product-db"]["result"] = result
+    ok, errors = verify_product_lanes(needs, reuse_allowed=True)
+    assert not ok and "product-db" in errors[0]

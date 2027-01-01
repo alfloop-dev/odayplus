@@ -131,6 +131,64 @@ gh api 'repos/alfloop-dev/odayplus/actions/workflows/ci.yml/runs?event=merge_gro
 * **Do not re-run a superseded run.** The re-run uses the same key and would
   cancel the live group.
 
+### A `dev` push reuses its group's result
+
+The last group of a merge becomes the `dev` commit itself, so the push would run
+the same checks on the same SHA again. The push still starts CI and still gets
+its own conclusion, which the automatic dev release and `promote-dev-to-main`
+read. Its `change-scope` job looks once for a `merge_group` run it can stand on.
+
+A run is reused only when all of this holds; anything else, including a failed
+or slow GitHub lookup, runs every check as before:
+
+* the push goes to `dev` and this is its first attempt;
+* there is exactly one `merge_group` run of `ci.yml` for the SHA, in this
+  repository's `dev` queue, completed with `success`;
+* every job and shard the push needs, `performance-gate` included, is listed
+  once in that run's attempt with `success`. What the push needs comes from
+  `before..after`, not from the group's own range. A group whose own change is
+  tooling-only skips the product jobs and cannot cover a push that also delivers
+  a product change (PR #2204, run 52071315814).
+
+| Question | Where to look |
+|---|---|
+| Was a run reused, and which one? | the push run's summary: `Reusing merge_group CI run <run id>/<attempt>` |
+| Why not? | the step `Look for a complete merge group run of this commit` in `change-scope` |
+| What does a reused push show? | the test jobs are skipped; `orchestrator`, `product` and `product-e2e-gate` still run and check that every one of them was skipped |
+
+The rule lives in `delivery_toolchain/governance/verify_ci_product_jobs.py`.
+Before an automatic dev release, `automatic_dev.py` looks the `merge_group` run
+up and checks its jobs again; a green push with unexplained skipped jobs is
+refused. On `pull_request` and `merge_group` runs reuse never applies, and the
+required checks fail if their jobs were skipped.
+
+A shard added to or removed from `ci.yml` must also change in
+`verify_ci_product_jobs.py`. `tests/tooling/test_ci_product_parallel.py` fails
+until both agree.
+
+### Run every check by hand
+
+Two ways, and neither ever reuses a result:
+
+* **A `dev` commit that already has a push run:** open that run and choose
+  **Re-run all jobs**, or `gh run rerun <run id>`. This is also the way out when
+  a reused push can no longer be released. Do not use **Re-run failed jobs** for
+  this: it keeps the skipped jobs skipped.
+* **The tip of a branch:**
+
+  ```bash
+  gh workflow run ci.yml --repo alfloop-dev/odayplus --ref dev
+  gh run list --repo alfloop-dev/odayplus --workflow ci.yml --event workflow_dispatch --limit 3
+  ```
+
+  It always runs in `product_or_mixed` scope. The **Run workflow** button on the
+  Actions page appears only once the `ci.yml` on `main`, the default branch, has
+  the `workflow_dispatch` trigger too.
+
+A manual run on `dev` does not request a dev release, because that needs the push
+run. It is still a CI run on `dev`, so if it succeeds `promote-dev-to-main` starts
+as it does after a push.
+
 ## Apply
 
 ```bash
