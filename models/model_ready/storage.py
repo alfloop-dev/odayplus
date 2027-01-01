@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -31,6 +32,43 @@ _UNSET = object()
 INVENTORY_STATEMENT_TIMEOUT_MS = 180_000
 _QUERY_CANCELED = "57014"
 _LOCK_NOT_AVAILABLE = "55P03"
+# Every fixed code the installed views can put in exclusion_reason. Only these
+# names may leave the database; any other text is counted without being shown.
+EXCLUSION_REASON_CODES = (
+    "DAILY_HISTORY_GAP",
+    "GEO_IDENTITY_MISSING",
+    "IDENTITY_LINEAGE_INCOMPLETE",
+    "IDENTITY_LINEAGE_NOT_POINT_IN_TIME",
+    "IDENTITY_NOT_POINT_IN_TIME",
+    "INSUFFICIENT_28_DAY_HISTORY",
+    "LABEL_28D_PARTITION_COVERAGE_INCOMPLETE",
+    "LABEL_90D_PARTITION_COVERAGE_INCOMPLETE",
+    "LABEL_LINEAGE_INCOMPLETE",
+    "LABEL_NOT_MATURE",
+    "OPENED_ON_MISSING",
+    "PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE",
+    "PRIOR_CELL_HISTORY_MISSING",
+    "PRIOR_FEATURE_LINEAGE_NOT_POINT_IN_TIME",
+    "PRIOR_FEATURE_NOT_MATURE",
+    "PRIOR_SOURCE_NOT_COMPLETE",
+    "PROPERTY_AREA_MISSING",
+    "REALIZED_PRICE_NOT_POSITIVE",
+    "SOURCE_DIGEST_MISMATCH",
+    "SOURCE_LICENSE_MISMATCH",
+    "SOURCE_LINEAGE_INCOMPLETE",
+    "SOURCE_LINEAGE_MISSING",
+    "SOURCE_RUN_NOT_COMPLETE",
+    "SOURCE_SCHEMA_UNVERIFIED",
+    "TARGET_FORMAT_MISSING",
+    "TRANSACTION_DATE_AFTER_OBSERVATION",
+)
+EXCLUSION_REASON_NOT_STATED = "REASON_NOT_STATED"
+EXCLUSION_REASON_OTHER = "OTHER_REASON"
+_EXCLUSION_CODE_SQL = (
+    f"CASE WHEN exclusion_reason IS NULL THEN '{EXCLUSION_REASON_NOT_STATED}' "
+    f"WHEN exclusion_reason::text IN ('{"', '".join(EXCLUSION_REASON_CODES)}') "
+    f"THEN exclusion_reason::text ELSE '{EXCLUSION_REASON_OTHER}' END"
+)
 _SESSION_METADATA_KEYS = frozenset({"transaction_isolation"})
 _SESSION_IDENTITY_KEYS = (
     "postmaster_start_time",
@@ -87,6 +125,10 @@ class ModelReadyInventory:
     # Digest of the distinct source snapshot IDs behind the labeled rows. It names
     # which snapshots were cited; it proves neither row contents nor their origin.
     source_snapshot_sha256: str | None = None
+    # (code, rows) over every row that is not eligible, so the counts add up to
+    # ineligible + unknown eligibility. A view states only the first reason it
+    # meets. None: no such column, or not counted; empty: no row was excluded.
+    exclusion_reason_counts: tuple[tuple[str, int], ...] | None = None
 
     @property
     def measurement_status(self) -> str:
@@ -156,6 +198,11 @@ class ModelReadyInventory:
             "unknown_eligibility_row_count": self.unknown_eligibility_row_count,
             "eligible_unlabeled_row_count": self.eligible_unlabeled_row_count,
             "quality_measured_row_count": self.quality_measured_row_count,
+            "exclusion_reason_counts": (
+                None
+                if self.exclusion_reason_counts is None
+                else dict(self.exclusion_reason_counts)
+            ),
             "installer_sha256": self.installer_sha256,
             "source_snapshot_sha256": self.source_snapshot_sha256,
             "measurement_status": self.measurement_status,
@@ -395,6 +442,17 @@ class PostgresModelReadySource:
             if "tenant_id" in spec.required_columns
             else "NULL::text AS tenant_id"
         )
+        exclusion_code = (
+            _EXCLUSION_CODE_SQL if "exclusion_reason" in columns else "NULL::text"
+        )
+        # Text, because the clients disagree about how a JSON value is returned.
+        exclusion_counts = (
+            "(SELECT coalesce(jsonb_object_agg(exclusion_code, row_count), '{}')::text "
+            "FROM (SELECT exclusion_code, count(*) AS row_count FROM scoped "
+            "WHERE is_training_eligible IS NOT TRUE GROUP BY exclusion_code) AS by_code)"
+            if "exclusion_reason" in columns
+            else "NULL::text"
+        )
         stats = (
             self._query_inventory_stats(
                 spec,
@@ -404,7 +462,7 @@ class PostgresModelReadySource:
                 f"entity_id, source_snapshot_ids, is_training_eligible, "
                 f"{spec.label_column} IS NOT NULL AS has_label, "
                 f"data_quality_score IS NOT NULL AND confidence IS NOT NULL "
-                f"AS has_quality "
+                f"AS has_quality, {exclusion_code} AS exclusion_code "
                 f"FROM {spec.relation} "
                 f"WHERE view_name = ? AND view_version = ?"
                 f"), scoped_stats AS ("
@@ -423,7 +481,8 @@ class PostgresModelReadySource:
                 f"), source_ids AS ("
                 f"SELECT DISTINCT unnest(source_snapshot_ids) AS source_snapshot_id "
                 f"FROM eligible"
-                f") SELECT scoped_stats.*, labeled_stats.* FROM scoped_stats CROSS JOIN ("
+                f") SELECT scoped_stats.*, labeled_stats.*, "
+                f"{exclusion_counts} AS exclusion_reason_counts FROM scoped_stats CROSS JOIN ("
                 f"SELECT count(*) AS labeled_count, "
                 f"count(*) FILTER (WHERE temporal_fifth <= 3) AS train_count, "
                 f"count(*) FILTER (WHERE temporal_fifth = 4) AS validation_count, "
@@ -492,6 +551,11 @@ class PostgresModelReadySource:
             quality_measured_row_count=quality_measured_count,
             installer_sha256=installer_sha256,
             source_snapshot_sha256=stats.get("source_snapshot_sha256"),
+            exclusion_reason_counts=(
+                tuple(sorted(json.loads(stats["exclusion_reason_counts"]).items()))
+                if stats.get("exclusion_reason_counts") is not None
+                else None
+            ),
         )
 
     def _read_contract(
@@ -1305,6 +1369,7 @@ def _blob_to_object(bucket: str, key: str, blob: Any) -> GcsObject:
 
 
 __all__ = [
+    "EXCLUSION_REASON_CODES",
     "INVENTORY_STATEMENT_TIMEOUT_MS",
     "GcsArtifactStore",
     "GcsObject",

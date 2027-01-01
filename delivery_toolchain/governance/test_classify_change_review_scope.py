@@ -8,7 +8,9 @@ import yaml
 from delivery_toolchain.governance import classify_change_review_scope as scope
 
 CI_JOBS = yaml.safe_load((scope.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
-PRODUCT_ONLY = "${{ needs.change-scope.outputs.scope != 'development_tooling' }}"
+# `reuse_run` is set only for a dev push whose commit already passed these jobs.
+NOT_REUSED = "needs.change-scope.outputs.reuse_run == ''"
+PRODUCT_ONLY = f"${{{{ needs.change-scope.outputs.scope != 'development_tooling' && {NOT_REUSED} }}}}"
 
 
 def orchestrator_shard_files(prefix: str) -> list[str]:
@@ -175,7 +177,7 @@ def test_e2e_tooling_paths_are_exactly_the_files_the_orchestrator_shards_run() -
     """A tooling-only change skips every product lane, so only shard-owned files may qualify."""
     manifest = scope.load_manifest()
     shard_files = orchestrator_shard_files("tests/e2e/")
-    assert CI_JOBS["orchestrator-shard"].get("if") is None
+    assert CI_JOBS["orchestrator-shard"].get("if") == f"${{{{ {NOT_REUSED} }}}}"
     assert shard_files and len(shard_files) == len(set(shard_files))
 
     tooling = [
