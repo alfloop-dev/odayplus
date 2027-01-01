@@ -379,6 +379,15 @@ def generate_keypair() -> tuple[bytes, bytes]:
 # ---------------------------------------------------------------------------
 
 
+def leases_for_task(records: list[dict[str, Any]], task_id: str) -> list[dict[str, Any]]:
+    """Return the records of one complete listing whose lease names *task_id*."""
+    return [
+        record for record in records
+        if isinstance(record.get("lease"), dict)
+        and str(record["lease"].get("task_id") or "").strip() == task_id
+    ]
+
+
 class _GCSLeaseStateStore:
     """GCS-backed CAS store shared by Supervisor and hosted release runners.
 
@@ -576,14 +585,6 @@ class _GCSLeaseStateStore:
                 f"cannot list lease records in {self._uri}: incomplete lease history"
             ) from exc
 
-    def find_leases_for_task(self, task_id: str) -> list[dict[str, Any]]:
-        matching: list[dict[str, Any]] = []
-        for record in self.list_records():
-            stored_lease = record.get("lease")
-            if isinstance(stored_lease, dict) and str(stored_lease.get("task_id") or "").strip() == task_id:
-                matching.append(record)
-        return matching
-
 
 class LeaseStateStore:
     """Durable Supervisor-owned CAS store for lease lifecycle state.
@@ -659,14 +660,7 @@ class LeaseStateStore:
             ) from exc
 
     def find_leases_for_task(self, task_id: str) -> list[dict[str, Any]]:
-        if self._remote is not None:
-            return self._remote.find_leases_for_task(task_id)
-        matching: list[dict[str, Any]] = []
-        for record in self.list_records():
-            stored_lease = record.get("lease")
-            if isinstance(stored_lease, dict) and str(stored_lease.get("task_id") or "").strip() == task_id:
-                matching.append(record)
-        return matching
+        return leases_for_task(self.list_records(), task_id)
 
     def get(self, lease_id: str) -> dict[str, Any] | None:
         if self._remote is not None:

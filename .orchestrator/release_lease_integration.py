@@ -63,6 +63,7 @@ from delivery_toolchain.release.release_lease import (
     _validity_window_errors,
     build_receipt,
     json_values_equal,
+    leases_for_task,
     lineage_recovery_errors,
     load_private_key_material,
     load_public_key,
@@ -98,6 +99,14 @@ _REF_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 # The only withdrawal values Human/Ops has recorded; any other status just refuses.
 _WITHDRAWN_REQUEST_STATUSES = ("revoked", "withdrawn")
 _LINEAGE_DIGEST_FIELD = f"{LINEAGE_RECOVERY_FIELD}_digest"
+_REQUEST_DIGEST_FIELD = "request_digest"
+_REQUEST_BINDING_FIELD = "request_binding_digest"
+# Only this writer emits these; the origin/dev writer it replaces emits none of them.
+_WRITER_RECORD_FIELDS = (_REQUEST_DIGEST_FIELD, _REQUEST_BINDING_FIELD, _LINEAGE_DIGEST_FIELD)
+_WRITER_RECEIPT_FIELDS = (
+    "owned_lease_receipts", "related_lease_ids", "lease_state_uncertain",
+    "issuance_not_attempted", "reservation_not_attempted",
+)
 _NO_RETRY_STATES = ("issued", "dispatched", "dispatch_unknown", "expired_before_dispatch", "blocked")
 # Refusals that had no receipt to live in, so that each is logged once per process.
 _REPORTED_KEPT_EVIDENCE: set[tuple[str, str, str]] = set()
@@ -189,6 +198,39 @@ def _request_snapshot_digest(request: Any) -> str | None:
         return _stable_digest(sanitized, ensure_ascii=True)
     except (TypeError, ValueError, UnicodeEncodeError):
         return None
+
+
+def _request_binding_digest(fingerprint: Any, request_digest: Any) -> str:
+    """Tie the approval's identity to the complete request it was written for.
+
+    The fingerprint covers the card, the approval, its nonce and the release, and
+    request_digest covers the rest of the authorization. Both are taken from the
+    request itself when the record is written, and nothing ever rebuilds this from
+    a stored record. No authorization text is kept.
+    """
+    return _stable_digest({"request_fingerprint": fingerprint, _REQUEST_DIGEST_FIELD: request_digest})
+
+
+def _keeps_its_request(record: dict[str, Any], request: dict[str, Any] | None = None) -> bool:
+    """Return True when *record* still names the request it was written for.
+
+    The one rule for the live reservation and for history. Given the live *request*,
+    the record must be that request's too; only an approval withdrawn since may
+    differ, and only in its status. Records of earlier writers bound no request.
+    """
+    receipt = record.get("receipt")
+    if not any(field in record for field in _WRITER_RECORD_FIELDS) and not (
+        isinstance(receipt, dict) and any(field in receipt for field in _WRITER_RECEIPT_FIELDS)
+    ):
+        return True
+    digest = record.get(_REQUEST_DIGEST_FIELD)
+    if not isinstance(digest, str) or record.get(_REQUEST_BINDING_FIELD) != _request_binding_digest(
+        record.get("request_fingerprint"), digest
+    ):
+        return False
+    return request is None or digest == _request_snapshot_digest(request) or (
+        request.get("status") != "approved" and digest == _request_snapshot_digest(dict(request, status="approved"))
+    )
 
 
 def issuer_settings(config: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
@@ -773,13 +815,8 @@ def _receipt_is_replaceable(task: dict[str, Any], fingerprint: str) -> bool:
             }
             if not all(key in current and json_values_equal(current[key], value) for key, value in expected.items()):
                 return False
-            if "request_digest" in current:
-                req_digest = _request_snapshot_digest(request)
-                if req_digest != current["request_digest"] and not (
-                    request.get("status") != "approved"
-                    and _request_snapshot_digest(dict(request, status="approved")) == current["request_digest"]
-                ):
-                    return False
+            if not _keeps_its_request(current, request):
+                return False
         return current.get("state") in ("issuing", *_NO_RETRY_STATES)
     return _issuance_history(task) is not None
 
@@ -1278,7 +1315,8 @@ def _issuance_record(
         record[_LINEAGE_DIGEST_FIELD] = _stable_digest(request[LINEAGE_RECOVERY_FIELD])
     digest = _request_snapshot_digest(request)
     if digest is not None:
-        record["request_digest"] = digest
+        record[_REQUEST_DIGEST_FIELD] = digest
+        record[_REQUEST_BINDING_FIELD] = _request_binding_digest(fingerprint, digest)
     return record
 
 
@@ -1743,6 +1781,7 @@ def _revalidate_reserved_admission(
         return None
     _, reconciled_task, _ = mid
     reconciled_history = deepcopy(reconciled_task.get(ISSUANCE_HISTORY_FIELD, []))
+    stored: list[dict[str, Any]] = []
     snapshots: list[dict[str, Any]] = []
     records: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     reconciled_ids: list[str] = []
@@ -1759,6 +1798,8 @@ def _revalidate_reserved_admission(
                 snapshots,
                 records,
                 state_uri=settings["state_uri"],
+                stored=stored,
+                fingerprint=fingerprint,
                 pending_lease_id=pending_lease_id,
                 expected_lease_id=durable_record["lease_id"] if durable_record is not None else None,
             )
@@ -1834,6 +1875,7 @@ def _revalidate_reserved_admission(
     except Exception:
         reconciliation = _LeaseReconciliation(snapshots, public_key=public_key)
         lookup_failed = True
+    reconciliation.stored = stored
     conflicts: list[str] = []
     if lookup_failed:
         reconciliation.unowned_errors.insert(0, _LEASE_LOOKUP_FAILED)
@@ -2143,6 +2185,8 @@ def _history_receipts(
         if not isinstance(receipt, dict):
             malformed = True
             continue
+        # A record that lost its request settles nothing, whatever it says happened.
+        malformed = malformed or not _keeps_its_request(entry)
         lease_id = receipt.get("lease_id")
         raw_related = receipt.get("related_lease_ids", [])
         if not isinstance(raw_related, list):
@@ -2200,12 +2244,14 @@ def _names_its_own_approval(entry: dict[str, Any], task_id: str, state_uri: Any)
 
     Only a request that passed request_errors is ever reserved, and its fingerprint
     covers the card, the approval, its nonce and the whole release. A damaged field
-    breaks one or the other. An original could only have gone to the named store.
+    breaks one or the other, and the binding covers what the fingerprint does not.
+    An original could only have gone to the named store.
     """
     lineage = {LINEAGE_RECOVERY_FIELD: entry[_LINEAGE_DIGEST_FIELD]} if _LINEAGE_DIGEST_FIELD in entry else {}
     release = dict(entry, action=DEFAULT_ACTION)
     return (
-        "request_digest" in entry and entry.get("task_id") == task_id and entry.get("state_uri") == state_uri
+        _REQUEST_DIGEST_FIELD in entry and _keeps_its_request(entry)
+        and entry.get("task_id") == task_id and entry.get("state_uri") == state_uri
         and isinstance(entry.get("approval_id"), str) and bool(entry["approval_id"].strip())
         and not _release_identity_errors(release)
         and entry.get("request_fingerprint") == _identity_fingerprint(
@@ -2214,14 +2260,15 @@ def _names_its_own_approval(entry: dict[str, Any], task_id: str, state_uri: Any)
 
 
 def _never_written(
-    entries: list[dict[str, Any]], task_id: str, state_uri: Any, state_store: LeaseStateStore,
+    entries: list[dict[str, Any]], task_id: str, state_uri: Any, stored: list[dict[str, Any]],
 ) -> bool:
     """Return True when every reservation ended before its original could be written.
 
     Both native backends write only after the original's id and digest were committed
     to the reservation, and a replaced reservation can no longer take that commit.
     An intact reservation of this writer without them therefore never wrote, as long
-    as no stored record, a damaged or unlisted one included, names its approval.
+    as no record in *stored*, damaged ones included, names its approval. That is the
+    complete listing this reconciliation was judged on, never a second one.
     Searching by a damaged identity finds nothing, so that search proves nothing.
     Earlier writers had no such checkpoint and recorded no request_digest.
     """
@@ -2234,13 +2281,16 @@ def _never_written(
             and not any(k in receipt for k in ("related_lease_ids", "owned_lease_receipts", "lease_state_uncertain"))
         ):
             return False
-    named = [
-        source for row in state_store.list_records() for source in (row, row.get("lease")) if isinstance(source, dict)
-    ]
     return not any(
         source.get(field) == entry[field]
-        for entry in entries for source in named for field in ("request_fingerprint", "approval_nonce_digest")
+        for entry in entries for row in stored for source in _record_sources(row)
+        for field in ("request_fingerprint", "approval_nonce_digest")
     )
+
+
+def _record_sources(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """The parts of a durable record that can name an approval: its envelope and its lease."""
+    return [source for source in (record, record.get("lease")) if isinstance(source, dict)]
 
 
 def _claimed_lease_ids(record: dict[str, Any]) -> list[str]:
@@ -2314,12 +2364,16 @@ def _reconciled_durable_records(
     reconciled: list[tuple[dict[str, Any], list[dict[str, Any]]]],
     *,
     state_uri: Any,
+    stored: list[dict[str, Any]],
+    fingerprint: str,
     pending_lease_id: str | None = None,
     expected_lease_id: str | None = None,
 ) -> tuple[bool, bool]:
     """Read every durable lease of the task twice and keep what both reads support.
 
-    Adds every record seen to *snapshots* and every reconciled record, with the
+    The store is listed once, into *stored*; every question about it, by task,
+    lease id, fingerprint or nonce, is answered from that one listing.
+    Adds every record of the task to *snapshots* and every reconciled record, with the
     receipts that name it, to *reconciled*. Returns whether any evidence is
     contradictory or missing, and whether a direct read failed: that refuses, but
     it does not hide what the other reads settled. One lease
@@ -2328,13 +2382,10 @@ def _reconciled_durable_records(
     is a conflict. A contradictory record refuses, but it is evidence of nothing:
     it is never counted as an active lease and never justifies a revocation.
     """
-    listed_records = state_store.find_leases_for_task(task_id)
+    stored.extend(state_store.list_records())
+    listed_records = leases_for_task(stored, task_id)
     snapshots.extend(listed_records)
     history_receipts, unresolved, uncertain = _history_receipts(task, task_id, state_uri)
-    claimed_ids = [_claimed_lease_ids(record) for record in listed_records]
-    claims = Counter(lease_id for ids in claimed_ids for lease_id in set(ids))
-    if pending_lease_id is not None and any(pending_lease_id in ids for ids in claimed_ids):
-        uncertain = True
     listed: dict[str, list[dict[str, Any]]] = {lease_id: [] for lease_id in history_receipts}
     if (
         isinstance(expected_lease_id, str)
@@ -2380,6 +2431,23 @@ def _reconciled_durable_records(
             uncertain = state_store.get(pending_lease_id) is not None or uncertain
         except Exception:
             lookup_failed = True
+    # A damaged record may no longer name the task. It is still this task's evidence
+    # when it names a lease or an approval the board knows.
+    known_ids = {*listed, pending_lease_id} - {None}
+    fingerprints = {fingerprint, *(entry["request_fingerprint"] for entry in _issuance_history(task) or [])}
+    strays = [
+        row for row in stored
+        if not any(row is record for record in listed_records) and (
+            not known_ids.isdisjoint(_claimed_lease_ids(row))
+            or any(source.get("request_fingerprint") == value for source in _record_sources(row) for value in fingerprints)
+        )
+    ]
+    snapshots.extend(strays)
+    listed_records = [*listed_records, *strays]
+    claimed_ids = [_claimed_lease_ids(record) for record in listed_records]
+    claims = Counter(lease_id for ids in claimed_ids for lease_id in set(ids))
+    if pending_lease_id is not None and any(pending_lease_id in ids for ids in claimed_ids):
+        uncertain = True
     for record, ids in zip(listed_records, claimed_ids, strict=True):
         known_id = next((lease_id for lease_id in ids if lease_id in history_receipts), None)
         if known_id is None and len(ids) == 2 and ids[0] == ids[1] and claims[ids[0]] == 1:
@@ -2397,7 +2465,8 @@ def _reconciled_durable_records(
             continue
         if latest is not None:
             snapshots.append(latest)
-        if latest is None or len(rows) > 1 or not all(_is_same_or_transitioned(row, latest) for row in rows):
+        # The listing is complete, so a record only the later read finds contradicts it.
+        if latest is None or len(rows) != 1 or not all(_is_same_or_transitioned(row, latest) for row in rows):
             uncertain = True
         else:
             receipts = list(history_receipts.get(lease_id, []))
@@ -2442,10 +2511,7 @@ def _reconciled_durable_records(
             # classification below, just as for an explicitly named original.
             receipts.append(pointer)
     if unmatched and not lookup_failed:
-        try:
-            uncertain = not _never_written(unmatched, task_id, state_uri, state_store) or uncertain
-        except Exception:
-            lookup_failed = True
+        uncertain = not _never_written(unmatched, task_id, state_uri, stored) or uncertain
     return uncertain, lookup_failed
 
 
@@ -2740,6 +2806,8 @@ class _LeaseReconciliation:
     active_unowned_count: int = 0
     confirmed_current_ids: list[str] = dataclass_field(default_factory=list)
     public_key: Any = None
+    # The one complete listing all of this was judged on.
+    stored: list[dict[str, Any]] = dataclass_field(default_factory=list)
     # The owned_errors that verified originals prove.
     confirmed: list[str] = dataclass_field(default_factory=list)
 
@@ -3003,11 +3071,7 @@ def process_release_lease_issuance(
         unwritten = not is_issuing_recovery
         if not (unwritten or unsettled or owned_records or _HISTORICAL_RECORD_CORRUPTED in unowned_conflicts):
             # Interrupted before its checkpoint, an issuance ends like any refusal before a write.
-            try:
-                unwritten = _never_written([reservation], task_id, settings["state_uri"], state_store)
-            except Exception:
-                unsettled = True
-                unowned_conflicts.insert(0, _LEASE_LOOKUP_FAILED)
+            unwritten = _never_written([reservation], task_id, settings["state_uri"], reconciliation.stored)
         refusal_context = dict(reservation_context, owned_records=known_owned_records,
                                issuance_not_attempted=unwritten)
         recovery_uncertain = not unwritten and (
