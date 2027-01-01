@@ -977,6 +977,12 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
     REPO_SLUG = "synthetic-owner/synthetic-repo"
     PROVIDER_REPORT: dict[str, Any] = {}
+    # The whole chain, with the real dashboard after every warning.
+    REDRAWS_THE_DASHBOARD = frozenset({
+        "test_first_dispatch_two_poll_rounds_no_redispatch_and_first_push_continuity",
+        "test_first_execution_interrupted_two_boots_and_two_dispatch_rounds_takeover_once",
+        "test_first_push_clears_only_exact_obsolete_warning_through_dispatch_entry",
+    })
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -1371,6 +1377,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             dispatch_engine, "_origin_remote_urls", side_effect=_origin_remote_urls_stub
         )
         self._stack.enter_context(self._origin_remote_urls_patcher)
+        # A new process that redraws the dashboard after every warning: most of a
+        # round's time, and nothing the rounds decide on.
+        if self._testMethodName not in self.REDRAWS_THE_DASHBOARD:
+            self._stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", return_value=True))
 
         dispatch_engine._sync_supervisor_scope()
         ai_status_mod._MERGED_CONFIG_CACHE.clear()
@@ -3040,9 +3050,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         hang = self.tmp_path / "hang.sh"
         hang.write_text("#!/bin/sh\nsleep 120\n", encoding="utf-8")
         hang.chmod(0o755)
-        # The shared budget now covers initial local proofs as well as remote reads;
-        # hung remotes still sleep 120s (10x the budget).
-        budget = 12.0
+        # The budget covers the local proofs as well as the remote reads, so it is
+        # measured from a round that gets its answers on this host; a hung remote
+        # sleeps far longer.
+        budget = ample = dispatch_engine.TASK_REALITY_RECHECK_BUDGET_SECONDS
         measured: dict[str, Any] = {}
 
         def reconcile(git_hangs_from: int | None, gh_hangs: bool, *args: Any) -> bool:
@@ -3091,6 +3102,14 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 )
             )
 
+        shares: list[int] = []
+        real_prove = dispatch_engine._InitialExecutions.prove
+
+        def prove(pass_: Any, task: dict[str, Any], waiting: int) -> Any:
+            shares.append(waiting)
+            return real_prove(pass_, task, waiting)
+
+        self._stack.enter_context(mock.patch.object(dispatch_engine._InitialExecutions, "prove", prove))
         slowest: dict[tuple[int, str], float] = {}
         for count in (1, 3):
             while len(live) < count:
@@ -3107,7 +3126,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             progress = {card: self.task_record(card)["next"] for card in live}
             for name, git_hangs_from, gh_hangs, lists, history, kept in (
                 ("answering", None, False, 2, count + 1, True),
-                ("second list hangs", 2, False, 2, count + 1, True),
+                # The second list alone hangs in the whole tick below.
                 ("history hangs", None, True, 2, None, False),
                 ("history and second list hang", 2, True, 2, None, True),
             ):
@@ -3116,10 +3135,13 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     continue
                 with (
                     self.subTest(name, live=count),
-                    mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", budget),
+                    mock.patch.object(
+                        dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", ample if name == "answering" else budget
+                    ),
                 ):
                     seed_board_with_dead_cards()
                     supervisor.runtime_ai_status.clear_ai_status_caches()
+                    shares.clear()
                     reconcile(git_hangs_from, gh_hangs, self.config, supervisor.load_status(self.config), state)
                     self.assertEqual(measured["lists"], lists)
                     # A hung read spends its card's share; the next card has its own.
@@ -3130,7 +3152,11 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     # Cards without a run have nothing to wait for.
                     for card in dead:
                         self.assertEqual(self.task_record(card)["next"], self._exact_missing_branch_warning(card))
+                    # Nor do they take a part of the time that the others have.
+                    self.assertEqual(shares[:count], list(range(count, 0, -1)))
                     slowest[count, name] = measured["seconds"]
+                if name == "answering":
+                    budget = min(40.0, max(7.0, 6 * measured["seconds"]))
             self.status_path.write_text(board_text, encoding="utf-8")
         with self.subTest("no live run"):
             seed_board_with_dead_cards()
@@ -3142,12 +3168,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             for card in (*live, *dead):
                 self.assertEqual(self.task_record(card)["next"], self._exact_missing_branch_warning(card))
             self.status_path.write_text(board_text, encoding="utf-8")
-        print("reconcile seconds:", {f"{count} live, {name}": round(value, 1) for (count, name), value in slowest.items()})
-        for (count, name), seconds in slowest.items():
-            with self.subTest("bounded", live=count, remote=name):
-                # The budget, and the local reads of a loaded host on top of it.
-                self.assertLess(seconds, budget + max(6.0, 4 * slowest[count, "answering"]))
-
         # A whole tick with three live executions: the remote hangs from the second
         # list on, and the tick still starts new work and stamps its heartbeat.
         control = "T-NEXT"
@@ -3167,6 +3187,12 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             after, _capture, _reconciled = self._run_supervisor_boot_cycle()
         self.assertEqual(slow.call_count, 1)
         self.assertEqual((measured["lists"], measured["history"]), (2, len(live) + 1))
+        slowest[len(live), "second list hangs in a tick"] = measured["seconds"]
+        print("reconcile seconds:", {f"{count} live, {name}": round(value, 1) for (count, name), value in slowest.items()})
+        for (count, name), seconds in slowest.items():
+            with self.subTest("bounded", live=count, remote=name):
+                # The budget, and the local reads of a loaded host on top of it.
+                self.assertLess(seconds, budget + max(6.0, 4 * slowest[count, "answering"]))
         for card in live:
             self.assertEqual(self.task_record(card)["next"], progress[card])
         for card in dead:

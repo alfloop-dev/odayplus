@@ -1516,6 +1516,10 @@ def reconcile_task_reality(
         if str(task["status"]).lower() == "in_progress" and not task_reality.task_has_delivery_evidence(task)
     ]
     at_first = first_executions(proof_end)
+    # Only what has to be read takes a share of the time: a card without a
+    # recorded run must not make that of a running one shorter.
+    with contextlib.suppress(Exception):
+        starting = [task for task in starting if at_first.recorded(task, at_first.queue_events)]
     proven: dict[str, _InitialExecution] = {}
     for index, task in enumerate(starting):
         with contextlib.suppress(Exception):
