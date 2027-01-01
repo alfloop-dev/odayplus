@@ -7,7 +7,7 @@
 | compare.sh | 完整入口：取出兩版、依 lockfile 建環境、產生資料、依序執行、對帳 | `5e7c00575c37f774ba495c04cf736732fedf7e26d08c042d0a61a605d00b92c5` |
 | seed_bench.py | 只由原始碼產生兩份輸入檔，`_seed_db` 為原函式原文 | `96926e104541961d3ad32a29ff7b8f55f9fefc77c76425b041372f7de8b5e78a` |
 | bench2.py | 與 8284228819 相同，未改 | `f52054656a79886af9d7add9c23c5137ddb21138cd56a7aa57c1949f610542ce` |
-| reconcile.py | 同一入口對帳 JSON／CSV 的末次有效同輪配對、負載與五秒成功，拒絕空來源與跨來源撞名，含 `--self-test` | `00272a87101169455fee223142ef7af0c5520c57613617cc696b8a44b655c1be` |
+| reconcile.py | 同一入口對帳 JSON／CSV 的末次有效同輪配對、負載與五秒成功，於任何輸出前拒絕空來源、跨來源撞名與同輪重複 last_valid，含 `--self-test` | `10f913995183512bf3d6c59098661dd9b47078a1ef41717b2b820be034b077cd` |
 | run_e2e.sh | 兩個指定瀏覽器案例的執行腳本，原檔未改 | `4e4ea24da9b700fae1f65fb22160c63b7a27cabf39bdc26923fb77ab1e0a1848` |
 
 由本檔還原並執行（需要 git、uv 與 repo clone，不需要任何既有暫存檔）。extract.py 只接受上表檔名，任何雜湊不符即停止且不寫檔：
@@ -20,7 +20,7 @@ python3 "$PWD/bench/reconcile.py" original-requests.csv rebuild-requests.csv
 bash "$PWD/bench/compare.sh" <repo clone> "$PWD/work"
 ```
 
-每個 CLI 來源須有請求資料；空目錄、零請求 JSON、空 CSV 或僅表頭 CSV 會指出缺件並 exit 2，與有效來源混讀也拒絕。每個 dataset 標籤只能來自一個 CLI 來源；不同來源標籤相同（含同名 out 目錄、同名無標籤 CSV、保留標籤的匯出重讀）明確拒絕為 ambiguous dataset，exit 2，不輸出部分報表或 CSV。目錄名稱／檔名只是顯示標籤，不作為合併來源的依據。單一來源內的既有配對與多 dataset CSV 匯出重讀維持不變；來源拆開後不能靠原標籤重新合併。
+每個 CLI 來源須有請求資料；空目錄、零請求 JSON、空 CSV 或僅表頭 CSV 會指出缺件並 exit 2，與有效來源混讀也拒絕。每個 dataset 標籤只能來自一個 CLI 來源；不同來源標籤相同（含同名 out 目錄、同名無標籤 CSV、保留標籤的匯出重讀）明確拒絕為 ambiguous dataset，exit 2，不輸出部分報表或 CSV。目錄名稱／檔名只是顯示標籤，不作為合併來源的依據。同一 `(dataset, run, scenario, round)` 的 history 若有多筆 `last_valid=1`，無論是否缺少對照 run，皆在 `read_sources → validate` 階段重用 `select_history` 唯一性規則並於寫入任何 stdout 或 CSV 前拒絕（exit 2、stdout 空白、不建立或覆寫目標 CSV）。單一來源內的既有配對與多 dataset CSV 匯出重讀維持不變；來源拆開後不能靠原標籤重新合併。
 
 <details><summary>compare.sh</summary>
 
@@ -504,6 +504,8 @@ python reconcile.py --self-test
 Legacy CSV timings are rounded observations, not recovered raw precision.
 Every source must contain requests. Dataset labels must belong to exactly one
 source per invocation, including exported CSV; ambiguous inputs are refused.
+Duplicate last_valid history rows within a (dataset, run, scenario, round) are
+refused before any stdout or CSV output, even when comparison runs are absent.
 """
 import argparse
 import csv
@@ -587,7 +589,7 @@ def outcome(row):
 
 
 def validate(records):
-    index = {}
+    index, history_groups = {}, {}
     for r in records:
         key = (r["dataset"], r["run"], r["rid"])
         if key in index:
@@ -597,6 +599,11 @@ def validate(records):
             raise ValueError(f"unexpected request id: {key}")
         if not re.fullmatch(r"[1-9][0-9]*-(?:base|fixed)-(?:keep|cancel)", r["run"]):
             raise ValueError(f"unexpected run: {key}")
+        accepted(r)
+        if "-h" in r["rid"]:
+            history_groups.setdefault((r["dataset"], r["run"], r["rid"][0], r["rid"][1]), []).append(r)
+    for rows in history_groups.values():
+        select_history(rows)
     return index
 
 
@@ -637,7 +644,7 @@ def read_sources(sources):
 def select_history(rows):
     last = [r for r in rows if r["last_valid"] == "1"]
     if len(last) > 1:
-        raise ValueError(f"multiple last_valid: {[(r['run'], r['rid']) for r in last]}")
+        raise ValueError(f"multiple last_valid: {[(r['dataset'], r['run'], r['rid']) for r in last]}")
     return last[0] if last else None
 
 
@@ -774,7 +781,18 @@ class ReconciliationTests(unittest.TestCase):
         b["dataset"] = "test"; b["rid"] = "r0-h4"
         with self.assertRaisesRegex(ValueError, "multiple last_valid"):
             select_history([a, b])
+        with self.assertRaisesRegex(ValueError, "multiple last_valid"):
+            validate([a, b])
         self.assertIsNone(select_history([]))
+        # Cross-round, cross-scenario, cross-run and cross-dataset last_valid stay isolated.
+        isolated = [
+            self.row(dataset="test", run="1-fixed-cancel", rid="r0-h5", last_valid="1"),
+            self.row(dataset="test", run="1-fixed-cancel", rid="r1-h5", last_valid="1"),
+            self.row(dataset="test", run="1-fixed-cancel", rid="o0-h2", last_valid="1"),
+            self.row(dataset="test", run="1-base-keep", rid="r0-h5", last_valid="1"),
+            self.row(dataset="other", run="1-fixed-cancel", rid="r0-h5", last_valid="1"),
+        ]
+        self.assertEqual(len(validate(isolated)), 5)
 
     def test_json_precision_and_observation(self):
         import tempfile
@@ -936,8 +954,97 @@ class ReconciliationTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("duplicate request key", result.stderr)
 
+    def write_json_run(self, directory, run_name, rows):
+        directory.mkdir(parents=True, exist_ok=True)
+        payload = {"requests": [
+            {"rid": r["rid"], "last_valid": r["last_valid"] == "1", "cancel_attempted": False,
+             "client": r["client"], "status": int(r["client_status"]) if r["client_status"] else None,
+             "ms": float(r["client_ms"]), "server": None}
+            for r in rows
+        ]}
+        (directory / f"{run_name}.json").write_text(json.dumps(payload))
+
+    def test_cli_duplicate_last_valid_rejected_before_output(self):
+        import tempfile
+        sentinel = "keep-existing-csv\n"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bad_rows = [
+                self.row(dataset="bad", run="1-fixed-cancel", rid="r0-h4", last_valid="1"),
+                self.row(dataset="bad", run="1-fixed-cancel", rid="r0-h5", last_valid="1"),
+            ]
+            pair_rows = [self.row(dataset="bad", run="1-base-keep", rid="r0-h5", last_valid="1")]
+            valid_json = root / "valid-json"
+            self.write_json_run(valid_json, "1-fixed-cancel", [self.row(dataset="valid-json", run="1-fixed-cancel", rid="r0-h5", last_valid="1")])
+            valid_csv = root / "valid-csv.csv"
+            self.write_csv(valid_csv, [self.row(dataset="valid-csv", run="1-fixed-cancel", rid="r0-h5", last_valid="1")])
+
+            cases = []
+            for label, with_pair in (("json-no-pair", False), ("json-with-pair", True)):
+                d = root / label
+                self.write_json_run(d, "1-fixed-cancel", bad_rows)
+                if with_pair:
+                    self.write_json_run(d, "1-base-keep", pair_rows)
+                cases.append((label, d))
+            for col_name, cols in (("full", COLUMNS), ("legacy", LEGACY_COLUMNS)):
+                for label, with_pair in ((f"csv-{col_name}-no-pair", False), (f"csv-{col_name}-with-pair", True)):
+                    p = root / f"{label}.csv"
+                    self.write_csv(p, bad_rows + (pair_rows if with_pair else []), cols)
+                    cases.append((label, p))
+
+            invocations = [(label, (src,)) for label, src in cases]
+            # Mixed multi-source in both orders: JSON+JSON, CSV+CSV, JSON+CSV.
+            for bad_src in (root / "json-no-pair", root / "json-with-pair"):
+                invocations.append((f"{bad_src.name}+valid-json", (bad_src, valid_json)))
+                invocations.append((f"valid-json+{bad_src.name}", (valid_json, bad_src)))
+                invocations.append((f"{bad_src.name}+valid-csv", (bad_src, valid_csv)))
+                invocations.append((f"valid-csv+{bad_src.name}", (valid_csv, bad_src)))
+            for bad_src in (root / "csv-full-no-pair.csv", root / "csv-full-with-pair.csv"):
+                invocations.append((f"{bad_src.stem}+valid-csv", (bad_src, valid_csv)))
+                invocations.append((f"valid-csv+{bad_src.stem}", (valid_csv, bad_src)))
+                invocations.append((f"{bad_src.stem}+valid-json", (bad_src, valid_json)))
+                invocations.append((f"valid-json+{bad_src.stem}", (valid_json, bad_src)))
+
+            for idx, (label, inputs) in enumerate(invocations):
+                new_csv = root / f"absent-{idx}.csv"
+                existing_csv = root / f"existing-{idx}.csv"
+                existing_csv.write_text(sentinel)
+                for target, is_existing in ((new_csv, False), (existing_csv, True)):
+                    with self.subTest(case=label, existing=is_existing):
+                        result = self.cli(*inputs, "--csv", target)
+                        self.assertNotEqual(result.returncode, 0, f"{label}: expected nonzero")
+                        self.assertIn("multiple last_valid", result.stderr)
+                        self.assertEqual(result.stdout, "")
+                        if is_existing:
+                            self.assertEqual(target.read_text(), sentinel)
+                        else:
+                            self.assertFalse(target.exists())
+
+    def test_cli_valid_missing_comparison_and_cross_round_isolation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            src = root / "single.csv"
+            export = root / "export.csv"
+            rows = [
+                self.row(dataset="single", run="1-fixed-cancel", rid="r0-h5", last_valid="1"),
+                self.row(dataset="single", run="1-fixed-cancel", rid="r1-h5", last_valid="1"),
+                self.row(dataset="single", run="1-fixed-cancel", rid="o0-h2", last_valid="1"),
+            ]
+            self.write_csv(src, rows)
+            result = self.cli(src, "--csv", export)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("MISSING RUN 1-base-keep", result.stdout)
+            self.assertEqual(result.stdout.count("| matched |"), 0)
+            reread = self.cli(export)
+            self.assertEqual(reread.returncode, 0, reread.stderr)
+            self.assertEqual(reread.stdout, result.stdout)
+
 
 def main():
+    import contextlib
+    import io
+    import sys
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sources", nargs="*")
     parser.add_argument("--csv", type=Path)
@@ -950,13 +1057,16 @@ def main():
         parser.error("at least one source required")
     try:
         records = read_sources(args.sources)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            render(records)
+        if args.csv:
+            with args.csv.open("w", newline="") as f:
+                writer = csv.DictWriter(f, COLUMNS, lineterminator="\n")
+                writer.writeheader(); writer.writerows(records)
     except (ValueError, OSError, KeyError, TypeError) as error:
         parser.error(str(error))
-    if args.csv:
-        with args.csv.open("w", newline="") as f:
-            writer = csv.DictWriter(f, COLUMNS, lineterminator="\n")
-            writer.writeheader(); writer.writerows(records)
-    render(records)
+    sys.stdout.write(out.getvalue())
     return 0
 
 
