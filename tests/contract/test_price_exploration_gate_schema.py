@@ -119,7 +119,7 @@ class TestExplorationGateSchema:
                     (gate_id, tenant_id, budget_limit, effective_from, effective_to, approved_by,
                      approval_decision_id, approval_id, rollback_condition, decision_policy_version_id)
                 VALUES
-                    (%s, %s, 1000.00, '2026-01-01 00:00:00+00', '2026-12-31 23:59:59+00', 'pricing_manager',
+                    (%s, %s, 1000.00, CURRENT_TIMESTAMP - INTERVAL '1 day', CURRENT_TIMESTAMP + INTERVAL '1 day', 'pricing_manager',
                      %s, %s, 'gross_margin_drop > 0.05', %s)
                 """,
                 (gate_id, TENANT_A, dec_id, appr_id, policy_v_id),
@@ -223,7 +223,7 @@ class TestExplorationGateSchema:
                     (gate_id, tenant_id, budget_limit, effective_from, effective_to, approved_by,
                      approval_decision_id, approval_id, rollback_condition, decision_policy_version_id)
                 VALUES
-                    (%s, %s, 500.00, '2026-01-01 00:00:00+00', '2026-12-31 23:59:59+00', 'pricing_manager',
+                    (%s, %s, 500.00, CURRENT_TIMESTAMP - INTERVAL '1 day', CURRENT_TIMESTAMP + INTERVAL '1 day', 'pricing_manager',
                      %s, %s, 'gross_margin_drop > 0.05', %s)
                 """,
                 (gate_id, TENANT_A, dec_id, appr_id, policy_v_id),
@@ -313,3 +313,76 @@ class TestExplorationGateSchema:
                     "UPDATE pricing.exploration_gates SET revoked_at = NULL WHERE gate_id = %s",
                     (gate_id,),
                 )
+
+    def test_expired_gate_rejects_decision_and_preserves_budget(self, gate_db) -> None:
+        psycopg = gate_db.server.psycopg
+        gate_id = str(uuid4())
+        dec_id = str(uuid4())
+        appr_id = str(uuid4())
+        exp_dec_1 = str(uuid4())
+        policy_v_id = f"four-light-policy-v1:{TENANT_A}"
+
+        with gate_db.connect(autocommit=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow.decisions (decision_id, entity_type, entity_id, policy_version_id, created_by)
+                VALUES (%s, 'price_plan', 'plan-expired', %s, 'admin')
+                """,
+                (dec_id, policy_v_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow.approvals (approval_id, decision_id, approver_id, approval_status, approved_at)
+                VALUES (%s, %s, 'pricing_manager', 'approved', CURRENT_TIMESTAMP)
+                """,
+                (appr_id, dec_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO pricing.exploration_gates
+                    (gate_id, tenant_id, budget_limit, effective_from, effective_to, approved_by,
+                     approval_decision_id, approval_id, rollback_condition, decision_policy_version_id)
+                VALUES
+                    (%s, %s, 500.00, CURRENT_TIMESTAMP - INTERVAL '2 days', CURRENT_TIMESTAMP - INTERVAL '1 day',
+                     'pricing_manager', %s, %s, 'gross_margin_drop > 0.05', %s)
+                """,
+                (gate_id, TENANT_A, dec_id, appr_id, policy_v_id),
+            )
+
+            consumed = conn.execute(
+                "SELECT budget_consumed FROM pricing.exploration_gates WHERE gate_id = %s", (gate_id,)
+            ).fetchone()[0]
+            assert consumed == 0
+
+            conn.execute(
+                """
+                INSERT INTO workflow.decisions (decision_id, entity_type, entity_id, policy_version_id, created_by)
+                VALUES (%s, 'price_exploration', 'item-expired', %s, 'bandit')
+                """,
+                (exp_dec_1, policy_v_id),
+            )
+            with pytest.raises(psycopg.errors.CheckViolation) as exc_info:
+                conn.execute(
+                    """
+                    INSERT INTO pricing.exploration_decisions
+                        (decision_id, gate_id, tenant_id, sku_id, baseline_price, explored_price, budget_consumed, algorithm)
+                    VALUES
+                        (%s, %s, %s, 'sku-expired', 20.00, 22.00, 100.00, 'THOMPSON_SAMPLING')
+                    """,
+                    (exp_dec_1, gate_id, TENANT_A),
+                )
+            assert exc_info.value.sqlstate == "23514"
+            assert (
+                f"exploration_decisions_accrue_budget: gate {gate_id} is not active for tenant {TENANT_A}"
+                in str(exc_info.value)
+            )
+
+            consumed = conn.execute(
+                "SELECT budget_consumed FROM pricing.exploration_gates WHERE gate_id = %s", (gate_id,)
+            ).fetchone()[0]
+            assert consumed == 0
+
+            decision_count = conn.execute(
+                "SELECT COUNT(*) FROM pricing.exploration_decisions WHERE gate_id = %s", (gate_id,)
+            ).fetchone()[0]
+            assert decision_count == 0
