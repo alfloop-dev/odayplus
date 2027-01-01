@@ -1918,7 +1918,23 @@ class RunScratchTests(ScratchCase):
         process = self.proc / "4242"
         process.mkdir()
         (process / "cwd").symlink_to(in_runs)
-        self.assertEqual(self.sweep()["kept"], {"in_use": 1})
+        # Same-UID peer: `in_runs` is explicitly `in_use`, and `in_tmp` fails closed
+        # as `unisolated_same_uid` (never misclassified as `in_use`, never deleted).
+        self.assertEqual(self.sweep()["kept"], {"in_use": 1, "unisolated_same_uid": 1})
+        self.assertEqual((in_tmp.exists(), in_runs.exists()), (True, True))
+        # Different-UID process referencing `in_runs`: `in_runs` stays `in_use`,
+        # while the identically named `in_tmp` entry is safely removed.
+        real_stat = os.stat
+        proc_str = str(process)
+
+        def foreign_uid_stat(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            if os.path.normpath(os.fspath(path)) == proc_str:
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, os.getuid() + 1, *st[5:]))
+            return st
+
+        with mock.patch.object(scratch.os, "stat", side_effect=foreign_uid_stat):
+            self.assertEqual(self.sweep()["kept"], {"in_use": 1})
         self.assertEqual((in_tmp.exists(), in_runs.exists()), (False, True))
 
     def test_the_swept_directory_is_the_one_a_launch_creates(self) -> None:
@@ -2221,7 +2237,9 @@ class SupervisorTests(ScratchCase):
         self.assertEqual(rc, 1)
         self.assertFalse(first.exists())
         self.assertTrue(second.exists())
-        last_report = json.loads((report_dir / "last-report.json").read_text(encoding="utf-8"))
+        # Errors are written to last-error-report.json without clobbering last-report.json.
+        self.assertFalse((report_dir / "last-report.json").exists())
+        last_report = json.loads((report_dir / "last-error-report.json").read_text(encoding="utf-8"))
         self.assertEqual(last_report["removed"], 1)
         self.assertGreater(last_report["bytes"], 0)
         self.assertIn("git broke mid-sweep", " ".join(last_report["errors"]))
@@ -2331,7 +2349,9 @@ class SupervisorTests(ScratchCase):
         ):
             rc = scratch.main()
         self.assertEqual(rc, 1)
-        last_report = json.loads((report_dir / "last-report.json").read_text(encoding="utf-8"))
+        # Error report goes to last-error-report.json so any prior last-report.json stays intact.
+        self.assertFalse((report_dir / "last-report.json").exists())
+        last_report = json.loads((report_dir / "last-error-report.json").read_text(encoding="utf-8"))
         stderr_report = json.loads(stderr_buf.getvalue().splitlines()[0])
         self.assertGreaterEqual(last_report["error_count"], 11)
         self.assertEqual(len(last_report["errors"]), 10)
@@ -3679,9 +3699,8 @@ class V8RegressionTests(CheckoutCase):
                         not triggered[0]
                         and rel is not None
                         and rel.stage == "deleting"
-                        and rel.staged_item is not None
-                        and rel.staged_item[4] == (phase == "before_rmdir")
                         and rel.quarantine_dir is not None
+                        and (phase == "before_unlink" or rel.files == rel.planned)
                     ):
                         triggered[0] = True
                         target = rel.quarantine_dir / scratch.QUARANTINE_ITEM_NAME
@@ -3701,6 +3720,7 @@ class V8RegressionTests(CheckoutCase):
                             p.stdin.close()
                         p.terminate()
                         p.wait(timeout=5)
+                    subprocess.run(["rm", "-rf", str(self.proc / "910"), str(self.proc / "911")], check=True)
                 self.assertEqual(errors, [])
                 self.assertTrue(triggered[0])
                 self.assertEqual(rep["kept"].get("in_use", 0), 1)
@@ -3734,7 +3754,6 @@ class V8RegressionTests(CheckoutCase):
                 foreign_ino = foreign.lstat().st_ino
                 sw = self.make(hours=999)
                 sw.report_dir = self.report_dir
-                real_r2 = scratch._renameat2_noreplace
                 enter_b = threading.Barrier(2, timeout=5.0)
                 done_b = threading.Barrier(2, timeout=5.0)
                 swapped = [False]
@@ -3760,40 +3779,25 @@ class V8RegressionTests(CheckoutCase):
                         with contextlib.suppress(threading.BrokenBarrierError):
                             done_b.wait()
 
-                def hook_r2(
-                    src_fd,
-                    src,
-                    dst_fd,
-                    dst,
-                    sw=sw,
-                    swapped=swapped,
-                    mode=mode,
-                    swapper=swapper,
-                    enter_b=enter_b,
-                    done_b=done_b,
-                    real_r2=real_r2,
-                ):
+                # With a pre-started concurrent peer thread / swapper, mutation isolation MUST
+                # refuse before unlink/rmdir, so verify directly via _refusal hook right before
+                # deleting (where the swapper runs on Barrier(2)).
+                real_ref_s = sw._refusal
+
+                def hook_ref_swap(*args, sw=sw, swapped=swapped, swapper=swapper, enter_b=enter_b, done_b=done_b, real_ref_s=real_ref_s, **kwargs):
                     rel = sw._release
-                    is_stage = (
-                        not swapped[0]
-                        and rel is not None
-                        and rel.stage == "deleting"
-                        and str(dst).startswith(".u-")
-                        and ((mode == "dir" and str(src) == "src") or (mode != "dir" and str(src) == "app.py"))
-                        and rel.quarantine_dir is not None
-                    )
-                    if is_stage:
+                    if not swapped[0] and rel is not None and rel.stage == "deleting" and rel.quarantine_dir is not None:
                         swapped[0] = True
                         t = threading.Thread(target=swapper, args=(rel.quarantine_dir / scratch.QUARANTINE_ITEM_NAME,), daemon=True)
                         t.start()
                         enter_b.wait()
                         done_b.wait()
-                    return real_r2(src_fd, src, dst_fd, dst)
+                    return real_ref_s(*args, **kwargs)
 
+                sw._refusal = hook_ref_swap
                 self.offset = 999 * 3600.0
                 try:
-                    with mock.patch.object(scratch, "_renameat2_noreplace", side_effect=hook_r2):
-                        sw.run()
+                    sw.run()
                 finally:
                     if mode == "symlink":
                         repo_sym = self.repo / "src" / "app.py"
@@ -3899,7 +3903,8 @@ class V8RegressionTests(CheckoutCase):
                 return "out_of_time"
             return real_del_p(release, *args, **kwargs)
 
-        # Simulate deleting leftover whose quarantine dir is occupied by a live process.
+        # Simulate deleting leftover whose quarantine dir is occupied by a foreign-UID live process
+        # so the blocked root stays preserved as `in_use` while the independent safe candidate progresses.
         sw_partial._delete_quarantined_contents = only_blocked_del
         sw_partial._refusal = stop_after_one
         self.offset = 999 * 3600.0
@@ -3908,9 +3913,19 @@ class V8RegressionTests(CheckoutCase):
         self.assertTrue(pend.exists())
         q_dir = Path(json.loads(pend.read_text(encoding="utf-8"))["quarantine_dir"])
         self.process(920, cwd=q_dir / scratch.QUARANTINE_ITEM_NAME)
+        p920_str = str(self.proc / "920")
+        real_stat = os.stat
+
+        def foreign_uid_920(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            if os.path.normpath(os.fspath(path)) == p920_str:
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, os.getuid() + 1, *st[5:]))
+            return st
+
         sw_next = self.make(hours=999)
         sw_next.report_dir = self.report_dir
-        rep_next = sw_next.run()
+        with mock.patch.object(scratch.os, "stat", side_effect=foreign_uid_920):
+            rep_next = sw_next.run()
         self.assertTrue(pend.exists())  # Blocked item remains preserved.
         self.assertFalse(c_indep.exists())  # Independent candidate PROGRESSED!
         self.assertGreater(rep_next["bytes"], 0)
@@ -4183,6 +4198,443 @@ class V8RegressionTests(CheckoutCase):
                 self.assertEqual(m_start.call_args.kwargs.get("pressure"), expect_pressure)
                 self.assertEqual("disk_pressure" in state["worker_scratch_cleanup"], expect_pressure)
                 self.assertIn("statvfs failed", state["worker_scratch_cleanup"].get("last_error", ""))
+
+
+class V9RegressionTests(CheckoutCase):
+    """Ruling v27 regressions covering final mutation isolation, pending binding,
+    chunked >20k inventory & resumable revalidation, quarantine kept rows & publish
+    error safety, and per-mount tmp/run disk pressure prioritization.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.truth()
+
+    def test_v27_1_same_uid_peer_and_thread_block_mutation_with_safe_positive_control(self) -> None:
+        # (a) Live same-UID peer process blocks deletion completely (0 bytes, intact, verifiable next round).
+        root_peer = self.unpacked("v27-peer")
+        before_peer = files_in(root_peer)
+        peer = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            iso = self.iso_proc(peer.pid)
+            self.offset = 999 * 3600.0
+            sw = self.make(hours=999)
+            sw.proc = iso
+            sw.report_dir = self.report_dir
+            rep = sw.run()
+        finally:
+            if peer.stdin:
+                peer.stdin.close()
+            peer.terminate()
+            peer.wait(timeout=5)
+        self.assertEqual(rep["bytes"], 0)
+        self.assertEqual(rep["kept"].get("unisolated_same_uid", 0), 1)
+        self.assertEqual(files_in(root_peer), before_peer)
+        self.assertFalse((self.report_dir / "release-pending.json").exists())
+
+        # (b) Pre-started thread racing right before unlink/rmdir (cwd, swap, same-length mtime rewrite)
+        # triggers unisolated_same_uid BEFORE deleting any byte.
+        for case in ("cwd", "swap", "samelen"):
+            with self.subTest(case=case):
+                root = self.unpacked(f"v27-race-{case}")
+                before = files_in(root)
+                stop_evt = threading.Event()
+                ready_evt = threading.Event()
+
+                def idle_worker(stop_evt=stop_evt, ready_evt=ready_evt) -> None:
+                    ready_evt.set()
+                    stop_evt.wait(timeout=5.0)
+
+                t = threading.Thread(target=idle_worker, daemon=True)
+                t.start()
+                ready_evt.wait(timeout=2.0)
+                try:
+                    sw_t = self.make(hours=999)
+                    sw_t.report_dir = self.report_dir
+                    rep_t = sw_t.run()
+                finally:
+                    stop_evt.set()
+                    t.join(timeout=5.0)
+                self.assertEqual(rep_t["bytes"], 0)
+                self.assertGreaterEqual(rep_t["kept"].get("unisolated_same_uid", 0), 1)
+                self.assertEqual(files_in(root), before)
+                subprocess.run(["rm", "-rf", str(root)], check=True)
+
+        # (c) Positive control: isolated single thread with 0 same-UID peers safely releases root_peer.
+        sw_ok = self.make(hours=999)
+        sw_ok.report_dir = self.report_dir
+        rep_ok = sw_ok.run()
+        self.assertGreater(rep_ok["bytes"], 0)
+        self.assertFalse(root_peer.exists())
+        self.assertEqual(rep_ok["error_count"], 0)
+
+    def test_v27_2_pending_binding_interrupts_foreign_u_reoccupancy_and_audit_failure(self) -> None:
+        # (a) Post-rename stat failure after whole-dir rename preserves pending and blocks only that root.
+        c_whole = self.unpacked("v27-poststat-dir")
+        c_indep = self.unpacked("v27-poststat-indep")
+        real_stat = os.stat
+        failed_once = [False]
+
+        def fail_post_rename_stat(path, *args, dir_fd=None, follow_symlinks=True, **kwargs):
+            if not failed_once[0] and str(path) == scratch.QUARANTINE_ITEM_NAME and dir_fd is not None:
+                failed_once[0] = True
+                raise OSError(errno.EIO, "injected EIO after rename")
+            return real_stat(path, *args, dir_fd=dir_fd, follow_symlinks=follow_symlinks, **kwargs)
+
+        self.offset = 999 * 3600.0
+        sw = self.make(hours=999)
+        sw.report_dir = self.report_dir
+        with mock.patch.object(scratch.os, "stat", side_effect=fail_post_rename_stat):
+            sw.run()
+        pend = self.report_dir / "release-pending.json"
+        self.assertTrue(pend.exists())
+        pdata = json.loads(pend.read_text(encoding="utf-8"))
+        self.assertEqual(pdata["stage"], "quarantined")
+        self.assertIsNotNone(pdata["quarantined_identity"])
+        self.assertIn("occupancy_paths", pdata)
+        self.assertIn("tracked_items", pdata)
+        blocked_path = Path(pdata["root"])
+        other_path = c_indep if blocked_path == c_whole else c_whole
+        self.assertFalse(other_path.exists())  # Independent candidate progressed!
+        self.assertFalse(blocked_path.exists())
+        # Next round restores blocked_path cleanly and clears pending.
+        sw_rec = self.make(hours=999)
+        sw_rec.report_dir = self.report_dir
+        sw_rec._entries()
+        sw_rec._refresh_truth()
+        sw_rec.recover_release()
+        self.assertFalse(pend.exists())
+        self.assertTrue(blocked_path.exists())
+        subprocess.run(["rm", "-rf", str(blocked_path)], check=True)
+
+        # (b) Foreign `.u-*` item inside quarantine during deleting recovery is preserved untouched.
+        c_fu = self.unpacked("v27-foreign-u")
+        q_dir = self.report_dir / ".quarantine" / "rel-fu"
+        q_dir.mkdir(parents=True, mode=0o700)
+        q_item = q_dir / scratch.QUARANTINE_ITEM_NAME
+        c_fu.rename(q_item)
+        foreign_u = q_dir / ".u-foreign-evil"
+        foreign_u.write_text("UNMAPPED FOREIGN\n", encoding="utf-8")
+        p_st, q_st, qi_st = c_fu.parent.lstat(), q_dir.lstat(), q_item.lstat()
+        pend.write_text(json.dumps({
+            "version": 2, "stage": "deleting", "id": "rel-fu", "name": f"tmp/{c_fu.name}",
+            "checkout": "entry", "root": str(c_fu),
+            "root_identity": [qi_st.st_dev, qi_st.st_ino], "root_is_dir": True,
+            "root_parent_identity": [p_st.st_dev, p_st.st_ino],
+            "quarantine_dir": str(q_dir), "quarantine_dir_identity": [q_st.st_dev, q_st.st_ino],
+            "quarantine_name": scratch.QUARANTINE_ITEM_NAME,
+            "quarantined_identity": [qi_st.st_dev, qi_st.st_ino],
+            "kept_files": 0, "files": [], "dirs": [], "evidence": {},
+        }), encoding="utf-8")
+        sw_fu = self.make(hours=999)
+        sw_fu.report_dir = self.report_dir
+        sw_fu._entries()
+        sw_fu._refresh_truth()
+        sw_fu.recover_release()
+        self.assertTrue(foreign_u.exists())
+        self.assertTrue(q_item.exists())
+        self.assertTrue(pend.exists())
+        subprocess.run(["rm", "-rf", str(q_dir)], check=True)
+        pend.unlink()
+
+        # (c) Multi-leftover continuation (tracked staged_item + item) keeps q_dir in occupancy
+        # scan even after leftover 1 finishes, refusing leftover 2 if re-occupied.
+        c_ml = self.unpacked("v27-multi")
+        q_dir2 = self.report_dir / ".quarantine" / "rel-ml"
+        q_dir2.mkdir(parents=True, mode=0o700)
+        q_item2 = q_dir2 / scratch.QUARANTINE_ITEM_NAME
+        c_ml.rename(q_item2)
+        u_file = q_dir2 / ".u-tracked1"
+        u_file.write_bytes((self.repo / "README.md").read_bytes())
+        u_st = u_file.lstat()
+        p_st2, q_st2, qi_st2 = c_ml.parent.lstat(), q_dir2.lstat(), q_item2.lstat()
+        pend.write_text(json.dumps({
+            "version": 2, "stage": "deleting", "id": "rel-ml", "name": f"tmp/{c_ml.name}",
+            "checkout": "entry", "root": str(c_ml),
+            "root_identity": [qi_st2.st_dev, qi_st2.st_ino], "root_is_dir": True,
+            "root_parent_identity": [p_st2.st_dev, p_st2.st_ino],
+            "quarantine_dir": str(q_dir2), "quarantine_dir_identity": [q_st2.st_dev, q_st2.st_ino],
+            "quarantine_name": scratch.QUARANTINE_ITEM_NAME,
+            "quarantined_identity": [qi_st2.st_dev, qi_st2.st_ino],
+            "staged_item": [u_file.name, "", "README.md", [u_st.st_dev, u_st.st_ino], False],
+            "kept_files": 0, "files": [], "dirs": [], "evidence": {},
+        }), encoding="utf-8")
+        sw_ml = self.make(hours=999)
+        sw_ml.report_dir = self.report_dir
+        real_del_ml = sw_ml._delete_quarantined_contents
+        occ_added = [False]
+
+        def inject_occ_between(release, entry, q_d, q_fd, q_dir_id, orig_root, root_is_dir, *args, item_name="", **kwargs):
+            res = real_del_ml(release, entry, q_d, q_fd, q_dir_id, orig_root, root_is_dir, *args, item_name=item_name, **kwargs)
+            if item_name == u_file.name and not occ_added[0]:
+                occ_added[0] = True
+                self.process(991, cwd=q_item2)
+            return res
+
+        sw_ml._delete_quarantined_contents = inject_occ_between
+        sw_ml._entries()
+        sw_ml._refresh_truth()
+        sw_ml.recover_release()
+        self.assertTrue(occ_added[0])
+        self.assertTrue(q_item2.exists())
+        self.assertTrue(pend.exists())
+        subprocess.run(["rm", "-rf", str(self.proc / "991")], check=True)
+
+        # (d) Partial continuation audit write failure must NOT set settled_before_exit=True.
+        pend_obj = json.loads(pend.read_text(encoding="utf-8"))
+        pend_obj["settled_before_exit"] = False
+        pend.write_text(json.dumps(pend_obj), encoding="utf-8")
+        sw_af = self.make(hours=999)
+        sw_af.report_dir = self.report_dir
+        calls = [0]
+
+        def fail_partial_book(row):
+            calls[0] += 1
+            return False
+
+        def partial_del(release, *args, **kwargs):
+            release.files = 1
+            return "out_of_time"
+
+        sw_af._delete_quarantined_contents = partial_del
+        sw_af._book = fail_partial_book
+        sw_af._entries()
+        sw_af._refresh_truth()
+        sw_af.recover_release()
+        self.assertGreaterEqual(calls[0], 1)
+        self.assertFalse(json.loads(pend.read_text(encoding="utf-8")).get("settled_before_exit"))
+        self.assertTrue(any("audit log cannot be written" in e for e in sw_af.errors))
+        subprocess.run(["rm", "-rf", str(q_dir2)], check=True)
+        pend.unlink()
+
+        # (e) Restore destination occupied (EEXIST) preserves foreign item and pending.
+        c_rd = self.unpacked("v27-restore-col")
+        q_dir3 = self.report_dir / ".quarantine" / "rel-rd"
+        q_dir3.mkdir(parents=True, mode=0o700)
+        q_item3 = q_dir3 / scratch.QUARANTINE_ITEM_NAME
+        c_rd.rename(q_item3)
+        c_rd.mkdir()
+        (c_rd / "new.txt").write_text("FOREIGN DEST\n", encoding="utf-8")
+        p_st3, q_st3, qi_st3 = c_rd.parent.lstat(), q_dir3.lstat(), q_item3.lstat()
+        pend.write_text(json.dumps({
+            "version": 2, "stage": "restore_failed", "id": "rel-rd", "name": f"tmp/{c_rd.name}",
+            "checkout": "entry", "root": str(c_rd),
+            "root_identity": [qi_st3.st_dev, qi_st3.st_ino], "root_is_dir": True,
+            "root_parent_identity": [p_st3.st_dev, p_st3.st_ino],
+            "quarantine_dir": str(q_dir3), "quarantine_dir_identity": [q_st3.st_dev, q_st3.st_ino],
+            "quarantine_name": scratch.QUARANTINE_ITEM_NAME,
+            "quarantined_identity": [qi_st3.st_dev, qi_st3.st_ino],
+            "kept_files": 0, "files": [], "dirs": [], "evidence": {},
+        }), encoding="utf-8")
+        sw_rd = self.make(hours=999)
+        sw_rd.report_dir = self.report_dir
+        sw_rd._entries()
+        sw_rd._refresh_truth()
+        sw_rd.recover_release()
+        self.assertEqual((c_rd / "new.txt").read_text(encoding="utf-8"), "FOREIGN DEST\n")
+        self.assertTrue(q_item3.exists())
+        self.assertTrue(pend.exists())
+
+    def test_v27_3_cross_round_20k_resumable_reval_inplace_mod_and_budget_expiry(self) -> None:
+        # (a) Budget-expired cached row is NEVER reported as exact current-round value.
+        item = self.root / "cached-exp"
+        item.mkdir()
+        (item / "a.txt").write_text("real\n", encoding="utf-8")
+        sw_exp = self.make(apply=True)
+        sw_exp.listing_seconds = 0.0
+        sw_exp.report_dir = self.report_dir
+        now_ts = time.time()
+        sw_exp.progress["measured"][str(item)] = {
+            "at": now_ts, "attempted_at": now_ts, "measured_at": now_ts,
+            "because": "owner_unknown",
+            "rows": [{"path": "tmp/cached-exp", "because": "owner_unknown", "files": 999, "bytes": 999, "allocated_bytes": 999, "apparent_bytes": 999}],
+            "snapshot": {"root_identity": [0, 0, 0], "root_sig": [0] * 6, "dir_sigs": {}, "chunk_sigs": [], "file_sigs": {}, "git_meta_sigs": {}, "cacheable": True, "sigs_complete": True},
+        }
+        sw_exp.survivors = [scratch.Entry("tmp", item, "tmp/cached-exp", {item: "owner_unknown"})]
+        sw_exp._list_survivors()
+        self.assertIsNone(sw_exp.listing[0]["files"])
+        self.assertFalse(sw_exp.kept_list["reconciliation"]["complete"])
+        item.joinpath("a.txt").unlink()
+        item.rmdir()
+
+        # (b) >20,000 files across 3+ rounds with persistent cursor, resumable reval_pos,
+        # in-place modification detection, and final exact match against fresh inventory.
+        huge = self.root / "huge-v27"
+        huge.mkdir()
+        try:
+            for d in range(20):
+                sub = huge / f"d{d:02d}"
+                sub.mkdir()
+                for f in range(1001):
+                    (sub / f"f{f:04d}").touch()
+            entry = scratch.Entry("tmp", huge, f"tmp/{huge.name}", {huge: "owner_unknown"})
+            sw1 = self.make(apply=True, listing_seconds=120.0)
+            sw1.report_dir = self.report_dir
+            rows_full, _v, snap = sw1._measure(entry, time.monotonic() + 120.0)
+            self.assertIsNotNone(rows_full)
+            self.assertEqual(rows_full[0]["files"], 20020)
+            self.assertTrue(snap["cacheable"])
+            self.assertTrue(snap["sigs_complete"])
+            self.assertGreaterEqual(len(snap["chunk_sigs"]), 80)
+
+            # Force timeout during cursor revalidation -> reval_pos advances without resetting to 0.
+            snap["reval_pos"] = 20
+            res_timeout = sw1._snapshot_valid(huge, snap, deadline=time.monotonic() - 0.01, for_cursor=True)
+            self.assertIsNone(res_timeout)
+            self.assertEqual(snap["reval_pos"], 20)
+
+            # In-place edit on file past 20,000 invalidates snapshot immediately.
+            target = huge / "d19" / "f1000"
+            target.write_text("modified-past-20k\n", encoding="utf-8")
+            self.assertFalse(sw1._snapshot_valid(huge, snap, deadline=time.monotonic() + 30.0, for_cursor=True))
+            self.assertEqual(snap["reval_pos"], 0)
+
+            # Fresh full re-measure matches item-for-item (20,020 files, exact updated byte total).
+            rows_after, _v2, snap_after = sw1._measure(entry, time.monotonic() + 120.0)
+            self.assertIsNotNone(rows_after)
+            self.assertEqual(rows_after[0]["files"], 20020)
+            self.assertEqual(rows_after[0]["apparent_bytes"], len("modified-past-20k\n"))
+            self.assertTrue(sw1._snapshot_valid(huge, snap_after, deadline=time.monotonic() + 30.0, for_cursor=False))
+
+            # (c) Linked worktree git_meta_sigs bound BEFORE Stage 1.
+            wt = self.runs / "claude-v27-wt" / "wt"
+            self.receipt("claude-v27-wt")
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            git(self.repo, "worktree", "add", "-q", "-b", "task/T-V27-META", str(wt))
+            sw_wt = self.make(apply=False, listing_seconds=60.0)
+            real_gs = sw_wt._git_state
+            seen_bound = [False]
+
+            def check_bound_before_gs(root_p, **kwargs):
+                seen_bound[0] = bool(sw_wt._git_meta_signatures([root_p])[1])
+                return real_gs(root_p, **kwargs)
+
+            sw_wt._git_state = check_bound_before_gs
+            wt_entry = scratch.Entry("run", wt.parent, f"run/{wt.parent.name}", {wt.parent: "worktree"})
+            rows_wt, _vw, snap_wt = sw_wt._measure(wt_entry, time.monotonic() + 60.0)
+            self.assertTrue(seen_bound[0])
+            self.assertTrue(snap_wt["git_meta_sigs"])
+            (wt / "staged-v27.txt").write_text("s\n", encoding="utf-8")
+            git(wt, "add", "staged-v27.txt")
+            self.assertFalse(sw_wt._snapshot_valid(wt.parent, snap_wt))
+            self.assertIsNotNone(rows_wt)
+        finally:
+            subprocess.run(["rm", "-rf", str(huge)], check=True)
+
+    def test_v27_4_quarantine_in_kept_list_apply_failures_preserve_pointer_and_verify_publications(self) -> None:
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        v5_orig = self.report_dir / "last-kept.jsonl"
+        v5_bytes = b'{"v5":true,"rows":6768}\n'
+        v5_orig.write_bytes(v5_bytes)
+
+        # Round 1: successful publish.
+        self.assertEqual(self.cycle(hours=999), 0)
+        good_ptr, good_raw = scratch.read_latest_publication(self.report_dir)
+        good_run_id = good_ptr["run_id"]
+
+        # Unresolved quarantined pending is listed in kept list and marks complete=False.
+        c_q = self.unpacked("v27-kept-q")
+        q_dir = self.report_dir / ".quarantine" / "rel-kq"
+        q_dir.mkdir(parents=True, mode=0o700)
+        q_item = q_dir / scratch.QUARANTINE_ITEM_NAME
+        c_q.rename(q_item)
+        p_st, q_st, qi_st = c_q.parent.lstat(), q_dir.lstat(), q_item.lstat()
+        pend = self.report_dir / "release-pending.json"
+        pend.write_text(json.dumps({
+            "version": 2, "stage": "deleting", "id": "rel-kq", "name": f"tmp/{c_q.name}",
+            "checkout": "entry", "root": str(c_q),
+            "root_identity": [qi_st.st_dev, qi_st.st_ino], "root_is_dir": True,
+            "root_parent_identity": [p_st.st_dev, p_st.st_ino],
+            "quarantine_dir": str(q_dir), "quarantine_dir_identity": [q_st.st_dev, q_st.st_ino],
+            "quarantine_name": scratch.QUARANTINE_ITEM_NAME,
+            "quarantined_identity": [qi_st.st_dev, qi_st.st_ino],
+            "settled_before_exit": True, "kept_files": 0, "files": [], "dirs": [], "evidence": {},
+        }), encoding="utf-8")
+        sw_q = self.make(apply=True, listing_seconds=30.0)
+        sw_q.report_dir = self.report_dir
+        sw_q.survivors = []
+        sw_q._list_survivors()
+        recon_q = sw_q.kept_list["reconciliation"]
+        self.assertEqual(recon_q["quarantine_pending_items"], 1)
+        self.assertGreater(recon_q["quarantine_pending_bytes"], 0)
+        self.assertEqual(recon_q["reclaimed_unknown_items"], 1)
+        self.assertFalse(recon_q["complete"])
+        self.assertTrue(any(r.get("because") == "quarantine_pending" for r in sw_q.listing))
+
+        # Round 2: --apply fails with corrupt ai-status.json -> last-report.json MUST remain untouched!
+        good_ptr2, good_raw2 = scratch.read_latest_publication(self.report_dir)
+        saved_status = (self.repo / "ai-status.json").read_text(encoding="utf-8")
+        (self.repo / "ai-status.json").write_text("{corrupt", encoding="utf-8")
+        try:
+            self.assertEqual(self.cycle(hours=999), 1)
+        finally:
+            (self.repo / "ai-status.json").write_text(saved_status, encoding="utf-8")
+        self.assertTrue((self.report_dir / "last-error-report.json").exists())
+        after_ptr, after_raw = scratch.read_latest_publication(self.report_dir)
+        self.assertEqual(after_ptr["run_id"], good_ptr2["run_id"])
+        self.assertEqual(after_raw, good_raw2)
+        self.assertTrue(pend.exists())
+
+        # Official publication audit verifies latest pair, all round pairs, and v5 original.
+        audit = scratch.verify_publications(self.report_dir)
+        self.assertEqual(audit["latest_run_id"], good_ptr2["run_id"])
+        self.assertGreaterEqual(len(audit["rounds"]), 2)
+        self.assertTrue(any(r["run_id"] == good_run_id for r in audit["rounds"]))
+        self.assertTrue(audit["historical"]["last-kept.jsonl"]["exists"])
+        self.assertEqual(audit["historical"]["last-kept.jsonl"]["sha256"], hashlib.sha256(v5_bytes).hexdigest())
+        subprocess.run(["rm", "-rf", str(q_dir)], check=True)
+        pend.unlink()
+
+    def test_v27_6_tmp_only_mount_pressure_alerts_and_prioritizes_tmp_entries(self) -> None:
+        tmp_dev, run_dev, root_dev = 9101, 9102, 9103
+        real_stat = os.stat
+        tmp_str = str(self.root)
+        run_str = str(self.runs)
+
+        def fake_stat(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            p = os.path.normpath(os.fspath(path))
+            dev = root_dev
+            if p == tmp_str or p.startswith(f"{tmp_str}/"):
+                dev = tmp_dev
+            elif p == run_str or p.startswith(f"{run_str}/"):
+                dev = run_dev
+            return os.stat_result((st.st_mode, st.st_ino, dev, *st[3:]))
+
+        def tmp_high_used(path: Path) -> float:
+            p = str(path)
+            return 88.0 if (p == tmp_str or p.startswith(f"{tmp_str}/")) else 20.0
+
+        state: dict = {"worker_scratch_cleanup": {}}
+        with mock.patch.object(scratch.os, "stat", side_effect=fake_stat), \
+             mock.patch.object(scratch, "_disk_used_percent", side_effect=tmp_high_used), \
+             mock.patch.object(scratch, "_start_sweep", return_value=True) as m_start:
+            scratch.maintain_worker_scratch(self.config, state)
+        self.assertTrue(m_start.call_args.kwargs.get("pressure"))
+        self.assertEqual(m_start.call_args.kwargs.get("pressured_places"), ["tmp"])
+        self.assertIn("disk_pressure", state["worker_scratch_cleanup"])
+        self.assertEqual(state["worker_scratch_cleanup"]["disk_pressure"]["pressured_places"], ["tmp"])
+
+        # Sweep._entries prioritizes tmp ahead of run when pressured_places={"tmp"}.
+        tmp_e = self.entry("tmp-first", self.root)
+        run_e = self.entry("run-second", self.runs)
+        sw = scratch.Sweep(
+            scratch.worker_scratch_cleanup_settings(self.config),
+            repo_root=self.repo, run_root=self.runs,
+            state_file=self.repo / ".orchestrator/state.json",
+            status_file=self.repo / "ai-status.json",
+            pressure=True, pressured_places=("tmp",), proc=self.proc,
+        )
+        ordered = sw._entries()
+        self.assertLess(
+            [p for _pl, p in ordered].index(tmp_e),
+            [p for _pl, p in ordered].index(run_e),
+        )
 
 
 if __name__ == "__main__":

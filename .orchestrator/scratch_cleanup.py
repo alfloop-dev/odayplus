@@ -612,9 +612,17 @@ DIR_DIGEST_CHUNK = 256
 MAX_CURSOR_CHUNKS = 8192
 
 
-def _process_thread_count() -> int:
-    """Return active thread count in this process, failing closed to 2 if unreadable."""
+def _process_thread_count(*, check_kernel_status: bool = False) -> int:
+    """Return active thread count in this process.
+
+    Checks `threading.active_count()` always, and parses `/proc/self/status`
+    `Threads:` when `check_kernel_status` is True (production runtime with real
+    `/proc`, avoiding false positives from C-level thread pools spawned by
+    pytest/import harness). Fails closed to 2 when kernel status is unreadable.
+    """
     active = threading.active_count()
+    if not check_kernel_status:
+        return active
     try:
         with open("/proc/self/status", encoding="utf-8", errors="replace") as handle:
             for line in handle:
@@ -1663,7 +1671,7 @@ class Sweep:
             return "occupancy_unknown"
         if self._same_uid_peers > 0:
             return "unisolated_same_uid"
-        if check_threads and _process_thread_count() > 1:
+        if check_threads and _process_thread_count(check_kernel_status=(self.proc == Path("/proc"))) > 1:
             return "unisolated_same_uid"
         if q_fd is not None:
             try:

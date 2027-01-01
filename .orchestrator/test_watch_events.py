@@ -75,7 +75,8 @@ class WatcherBookkeepingTests(unittest.TestCase):
         self.assertIn("只有同一 SHA 的 CI 全部通過後才可 approve", reviewer_message)
         self.assertIn("預期審查分支或 exact submitted head", reviewer_message)
         self.assertIn("審查工作區為唯讀核對", reviewer_message)
-        self.assertIn("重用已核實的唯讀工作樹", reviewer_message)
+        self.assertIn("未綁定 submitted SHA", reviewer_message)
+        self.assertIn("git diff <canonical-source-base>...HEAD", reviewer_message)
         self.assertIn("git show", reviewer_message)
         self.assertIn("禁止以 `git archive`", reviewer_message)
         self.assertIn("不得共用可寫暫存", reviewer_message)
@@ -94,7 +95,7 @@ class WatcherBookkeepingTests(unittest.TestCase):
         self.assertIn("a" * 40, status_review_msg)
         self.assertIn("重用已核實的唯讀工作樹", status_review_msg)
         self.assertIn(f"git show {'a' * 40}:<path>", status_review_msg)
-        self.assertIn(f"git diff <source_base>...{'a' * 40}", status_review_msg)
+        self.assertIn(f"git diff <canonical-source-base>...{'a' * 40}", status_review_msg)
         self.assertNotIn("git diff origin/dev...", status_review_msg)
         self.assertIn("若送審 SHA 與先前不同", status_review_msg)
         with_range_msg = watch_events.render_wakeup_message(
@@ -1571,19 +1572,332 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
 
         # Every round reached verified terminal status=completed and exit_code=0.
-        self.assertEqual([(t["status"], t["exit_code"]) for t in terminals], [("completed", 0)] * 3)
+        # Round 4 (watcher queue-to-start switch): watcher queues merged deleted-branch SHA2,
+        # then board switches to merged deleted-branch SHA3 before process_queue runs.
+        # Because watcher binds review_head, the stale SHA2 event is skipped; re-scan then
+        # launches on SHA3 reusing the same worktree with exact diff and 0 copies.
+        run3.update(
+            status=term3["status"],
+            runner_status=term3["status"],
+            exit_code=term3["exit_code"],
+            finished_at=term3["finished_at"],
+        )
+        git("checkout", "--detach", sha2)
+        (repo / "src" / "app.py").write_text("v3-merged\n", encoding="utf-8")
+        git("commit", "-am", "v3-merged")
+        sha3 = git("rev-parse", "HEAD")
+        git("push", "origin", f"HEAD:refs/heads/task/{self.TASK}")
+        git("checkout", "dev")
+        git("merge", "-q", "--no-ff", "-X", "theirs", sha3, "-m", f"merge {self.TASK} v3")
+        merge_sha3 = git("rev-parse", "HEAD")
+        git("push", "origin", "dev")
+        git("push", "origin", "--delete", f"task/{self.TASK}")
+        (repo / "src" / "app.py").write_text("v4-dev-moved\n", encoding="utf-8")
+        git("commit", "-am", "advance dev beyond merged sha3")
+        git("push", "origin", "dev")
+        self.command(self.OWNER, "re_review", self.TASK, "Watcher queue-to-start sha2")
+        self.edit(lambda _s, task, base=source_base, head=sha2, mc=merge_sha: task["review_submission"].update(
+            remote_sha=head, source_base=base, source_head=head,
+            merged_at="2026-12-14T16:00:00Z", merge_commit=mc,
+        ))
+        ai_status.resolve_task_sha.return_value = None
+        ai_status.resolve_task_checkout_sha.return_value = sha2
+        ai_status.task_pr_ci_status.return_value = ("MERGED", "success")
+        with mock.patch.dict(os.environ, {"TMPDIR": str(iso_tmpdir)}), \
+             mock.patch.object(adapters_base, "runtime_log_path", side_effect=real_log_path), \
+             mock.patch.object(supervisor, "build_adapter", return_value=real_adapter), \
+             mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE):
+            self.scan(runtime, replay=True)
+            # Switch board to merged deleted-branch SHA3 BEFORE process_queue launches.
+            self.command(self.OWNER, "re_review", self.TASK, "Watcher switch to sha3")
+            self.edit(lambda _s, task, base=source_base, head=sha3, mc=merge_sha3: task["review_submission"].update(
+                remote_sha=head, source_base=base, source_head=head,
+                merged_at="2026-12-14T17:00:00Z", merge_commit=mc,
+            ))
+            ai_status.resolve_task_checkout_sha.return_value = sha3
+            supervisor.process_queue(self.config, runtime, {})
+            # Stale SHA2 event must have been skipped (last run is still run3).
+            self.assertEqual(self.last_run(runtime)["run_id"], run3["run_id"])
+            # Re-scan now queues SHA3 and launches cleanly on SHA3.
+            self.scan(runtime, replay=True)
+            supervisor.process_queue(self.config, runtime, {})
+            run4 = self.last_run(runtime)
+            self.assertNotEqual(run4["run_id"], run3["run_id"])
+            rec4, term4 = wait_receipt(run4)
+            terminals.append(term4)
+            ws4 = Path(rec4["cwd"])
+            s4 = Path(rec4["scratch_dir"])
+            self.assertEqual(ws4, ws1)
+            self.assertEqual(git("rev-parse", "HEAD", cwd=ws4), sha3)
+            self.assertEqual((ws4 / "src" / "app.py").read_text(encoding="utf-8"), "v3-merged\n")
+            self.assertEqual(rec4["show_out"], "v3-merged")
+            self.assertIn("+v3-merged", rec4["diff_out"])
+            self.assertNotIn("v4-dev-moved", rec4["diff_out"])
+            self.assertTrue(re.fullmatch(rf"git diff {source_base}\.\.\.{sha3}", rec4["diff_cmd"] or ""))
+            c4, b4 = copy_metrics(s4)
+            self.assertEqual({p.name for p in s4.iterdir()}, expected_scratch_files)
+            workspaces.append(ws4)
+            scratch_dirs.append(s4)
+            round_copies.append(c4)
+            round_bytes.append(b4)
+            note_bytes.append((s4 / "review-note.txt").lstat().st_size)
+            wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
+
+        self.assertEqual([(t["status"], t["exit_code"]) for t in terminals], [("completed", 0)] * 4)
         # Zero copies or root-level archives in every adapter-allocated ORCH_SCRATCH_DIR and isolated TMPDIR.
-        self.assertEqual(round_copies, [0, 0, 0])
-        self.assertEqual(round_bytes, [0, 0, 0])
+        self.assertEqual(round_copies, [0, 0, 0, 0])
+        self.assertEqual(round_bytes, [0, 0, 0, 0])
         self.assertEqual(list(iso_tmpdir.iterdir()), [])
-        self.assertEqual(wt_counts, [1, 1, 1])
+        self.assertEqual(wt_counts, [1, 1, 1, 1])
         self.assertEqual(len(set(workspaces)), 1)
-        self.assertEqual(len(set(scratch_dirs)), 3)
+        self.assertEqual(len(set(scratch_dirs)), 4)
         self.assertTrue(all(0 < nb < 256 for nb in note_bytes))
         self.assertTrue(all(p.parent.name == "scratch" and p.name.startswith("codex-") for p in scratch_dirs))
-        self.assertTrue((scratch_dirs[0] / "review-note.txt").exists())
-        self.assertTrue((scratch_dirs[1] / "review-note.txt").exists())
-        self.assertTrue((scratch_dirs[2] / "review-note.txt").exists())
+        for sd in scratch_dirs:
+            self.assertTrue((sd / "review-note.txt").exists())
+
+    def test_missing_source_binding_never_emits_board_sha_diff_command(self) -> None:
+        """When a review event omits submitted_sha, render_wakeup_message must NOT invent one from ai-status.json."""
+        self.fresh()
+        self.board(watcher=True)
+        self.edit(lambda state, task: (
+            state.update(tasks=[task]),
+            task["review_submission"].update(
+                remote_sha="1" * 40,
+                source_base="0" * 40,
+                source_head="1" * 40,
+                merged_at="2027-01-01T00:00:00Z",
+                merge_commit="2" * 40,
+            ),
+        ))
+        event = {
+            "task_id": self.TASK,
+            "reason": "review_ready_dispatch",
+            "target_agent": "codex",
+            "task": {"id": self.TASK, "status": "review"},
+        }
+        msg = watch_events.render_wakeup_message(self.config, event, "codex")
+        self.assertNotIn("1" * 40, msg)
+        self.assertNotIn("0" * 40, msg)
+        self.assertIn("git rev-parse HEAD", msg)
+        self.assertIn("git diff <canonical-source-base>...HEAD", msg)
+        self.assertIn("git show HEAD:<path>", msg)
+
+    def test_direct_dispatch_merged_deleted_branch_switch_matches_worktree_and_diff(self) -> None:
+        """Direct dispatch (no review_head in event) switching between two merged deleted-branch
+        SHAs between queueing and launch must lock the worktree to the latest canonical SHA,
+        never emit a stale fixed diff command, reach completed/exit_code=0, and produce 0 copies.
+        """
+        import time
+
+        import adapters.base as adapters_base
+        import dispatch_engine
+        from adapters.codex import CodexAdapter
+
+        self.fresh()
+        runtime = self.board(watcher=True)
+        root = ai_status.STATUS_ROOT
+        repo = root / "direct-repo"
+        repo.mkdir()
+        remote = root / "direct-origin.git"
+        iso_tmpdir = root / "direct-tmpdir"
+        iso_tmpdir.mkdir()
+        logs_dir = root / "direct-logs"
+        logs_dir.mkdir()
+        fake_codex = root / "fake-codex-direct"
+        fake_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, re, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "cwd = os.getcwd()\n"
+            "scratch = Path(os.environ['ORCH_SCRATCH_DIR'])\n"
+            "run_id = os.environ['ORCH_RUN_ID']\n"
+            "prompt = sys.argv[-1]\n"
+            "fixed_diff = re.search(r'git diff ([0-9a-f]{40}\\.\\.\\.[0-9a-f]{40})', prompt)\n"
+            "head_sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()\n"
+            "app_text = (Path(cwd) / 'src' / 'app.py').read_text(encoding='utf-8')\n"
+            "base_sha = os.environ['TEST_SOURCE_BASE']\n"
+            "actual_diff = subprocess.run(['git', 'diff', f'{base_sha}...HEAD'], cwd=cwd, check=True, capture_output=True, text=True).stdout\n"
+            "(scratch / 'review-note.txt').write_text(f'{run_id} {head_sha}\\n', encoding='utf-8')\n"
+            "(scratch / 'adapter-receipt.json').write_text(json.dumps({\n"
+            "    'run_id': run_id, 'scratch_dir': str(scratch), 'cwd': cwd,\n"
+            "    'head_sha': head_sha, 'app_text': app_text,\n"
+            "    'fixed_diff_cmd': fixed_diff.group(0) if fixed_diff else None,\n"
+            "    'actual_diff': actual_diff, 'prompt': prompt,\n"
+            "}), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_codex, 0o755)
+
+        def git(*args: str, cwd: Path = repo) -> str:
+            return subprocess.run(
+                ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        git("init", "--bare", str(remote))
+        git("init", "-b", "dev")
+        git("config", "user.name", "Direct Dispatch Test")
+        git("config", "user.email", "direct@example.com")
+        (repo / "src").mkdir()
+        (repo / "src" / "app.py").write_text("base\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "base")
+        source_base = git("rev-parse", "HEAD")
+
+        # Merged deleted-branch SHA1.
+        git("checkout", "-b", f"task/{self.TASK}")
+        (repo / "src" / "app.py").write_text("v1\n", encoding="utf-8")
+        git("commit", "-am", "v1")
+        sha1 = git("rev-parse", "HEAD")
+        git("remote", "add", "origin", str(remote))
+        git("push", "origin", "dev", f"task/{self.TASK}")
+        git("checkout", "dev")
+        git("merge", "-q", "--no-ff", sha1, "-m", "merge v1")
+        merge1 = git("rev-parse", "HEAD")
+        git("push", "origin", "dev")
+        git("push", "origin", "--delete", f"task/{self.TASK}")
+        git("branch", "-D", f"task/{self.TASK}")
+
+        # Merged deleted-branch SHA2 + dev moves ahead.
+        git("checkout", "-b", f"task/{self.TASK}", sha1)
+        (repo / "src" / "app.py").write_text("v2\n", encoding="utf-8")
+        git("commit", "-am", "v2")
+        sha2 = git("rev-parse", "HEAD")
+        git("push", "origin", f"task/{self.TASK}")
+        git("checkout", "dev")
+        git("merge", "-q", "--no-ff", sha2, "-m", "merge v2")
+        merge2 = git("rev-parse", "HEAD")
+        git("push", "origin", "dev")
+        git("push", "origin", "--delete", f"task/{self.TASK}")
+        git("branch", "-D", f"task/{self.TASK}")
+        (repo / "src" / "app.py").write_text("v3-dev-moved\n", encoding="utf-8")
+        git("commit", "-am", "advance dev")
+        git("push", "origin", "dev")
+
+        self.config["coordination"]["repositories"] = {
+            "pantheon": {"local_path": str(repo), "default_branch": "dev"},
+        }
+        self.config["worker_worktrees"] = {"root": str(root / "direct-workspaces")}
+        self.config.setdefault("providers", {}).setdefault("codex", {}).setdefault("codex", {})
+        self.config["providers"]["codex"]["codex"]["cli"] = str(fake_codex)
+        self.config["providers"]["codex"]["codex"]["dangerously_bypass"] = False
+
+        # Both SHA1 and SHA2 are already merged with deleted task branches.
+        ai_status.resolve_task_sha.return_value = None
+        ai_status.resolve_task_checkout_sha.return_value = sha1
+        ai_status.task_pr_ci_status.return_value = ("MERGED", "success")
+
+        # Start board at merged deleted-branch SHA1.
+        self.edit(lambda state, task, b=source_base, h=sha1, m=merge1: (
+            state.update(tasks=[task], handoffs=[h0 for h0 in state["handoffs"] if h0["task_id"] == self.TASK]),
+            task["review_submission"].update(
+                remote_sha=h, source_base=b, source_head=h,
+                merged_at="2027-01-01T00:00:00Z", merge_commit=m,
+            ),
+        ))
+
+        def wait_receipt(run_info: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+            status_path = Path(run_info["runner_status_path"])
+            scratch_dir = status_path.parents[1] / "scratch" / run_info["run_id"]
+            receipt_path = scratch_dir / "adapter-receipt.json"
+            deadline = time.monotonic() + 20.0
+            terminal = None
+            while time.monotonic() < deadline:
+                if status_path.exists():
+                    try:
+                        st = json.loads(status_path.read_text(encoding="utf-8"))
+                    except ValueError:
+                        st = {}
+                    if st.get("status") in {"completed", "failed"}:
+                        terminal = st
+                        break
+                time.sleep(0.02)
+            self.assertIsNotNone(terminal)
+            assert terminal is not None
+            self.assertEqual(terminal.get("status"), "completed", terminal)
+            self.assertEqual(terminal.get("exit_code"), 0, terminal)
+            return json.loads(receipt_path.read_text(encoding="utf-8")), terminal
+
+        def real_log_path(prefix: str, target: str) -> Path:
+            return logs_dir / f"{prefix}-{target}-{time.time_ns()}.log"
+
+        def enqueue_direct(strip_review_head: bool) -> tuple[dict[str, Any], str]:
+            status_doc = watch_events.load_status(self.config)
+            task_cur = next(t for t in status_doc["tasks"] if t["id"] == self.TASK)
+            reviewer_display = str(task_cur.get("reviewer") or "").strip()
+            reviewer_id = reviewer_display.lower()
+            ev = dispatch_engine.build_dispatch_event(
+                task_cur,
+                reviewer_display,
+                "review_ready_dispatch",
+                {self.TASK: task_cur},
+            )
+            if strip_review_head:
+                ev["task"].pop("review_head", None)
+            rendered = watch_events.render_wakeup_message(self.config, ev, reviewer_id)
+            self.assertTrue(watch_events.queue_delivery_event(self.config, ev))
+            runtime["queue"] = watch_events.load_runtime_state(self.config)["queue"]
+            return ev, rendered
+
+        real_adapter = CodexAdapter(config=self.config, provider_capabilities={})
+        with mock.patch.dict(os.environ, {"TMPDIR": str(iso_tmpdir), "TEST_SOURCE_BASE": source_base}), \
+             mock.patch.object(adapters_base, "runtime_log_path", side_effect=real_log_path), \
+             mock.patch.object(supervisor, "build_adapter", return_value=real_adapter), \
+             mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE):
+            # Round 1: direct dispatch for merged deleted-branch SHA1.
+            _ev1, msg1 = enqueue_direct(strip_review_head=True)
+            self.assertNotIn(sha1, msg1)
+            self.assertIn("git diff <canonical-source-base>...HEAD", msg1)
+            supervisor.process_queue(self.config, runtime, {})
+            run1 = self.last_run(runtime)
+            rec1, term1 = wait_receipt(run1)
+            ws1 = Path(rec1["cwd"])
+            self.assertEqual((term1["status"], term1["exit_code"]), ("completed", 0))
+            self.assertEqual(rec1["head_sha"], sha1)
+            self.assertEqual(rec1["app_text"], "v1\n")
+            self.assertIsNone(rec1["fixed_diff_cmd"])
+            self.assertEqual({p.name for p in Path(rec1["scratch_dir"]).iterdir()}, {"review-note.txt", "adapter-receipt.json"})
+
+            # Round 2: same-SHA re-review of SHA1 via direct dispatch reuses ws1 with 0 copies.
+            run1.update(status=term1["status"], runner_status=term1["status"], exit_code=term1["exit_code"], finished_at=term1["finished_at"])
+            _ev2, msg2 = enqueue_direct(strip_review_head=True)
+            self.assertNotIn(sha1, msg2)
+            supervisor.process_queue(self.config, runtime, {})
+            run2 = self.last_run(runtime)
+            rec2, term2 = wait_receipt(run2)
+            self.assertEqual((term2["status"], term2["exit_code"]), ("completed", 0))
+            self.assertEqual(Path(rec2["cwd"]), ws1)
+            self.assertEqual(rec2["head_sha"], sha1)
+            self.assertEqual(rec2["app_text"], "v1\n")
+            self.assertEqual({p.name for p in Path(rec2["scratch_dir"]).iterdir()}, {"review-note.txt", "adapter-receipt.json"})
+
+            # Round 3: queue direct dispatch for merged deleted-branch SHA1 (no review_head),
+            # then switch board to merged deleted-branch SHA2 BETWEEN queueing and launch.
+            run2.update(status=term2["status"], runner_status=term2["status"], exit_code=term2["exit_code"], finished_at=term2["finished_at"])
+            _ev3, msg3 = enqueue_direct(strip_review_head=True)
+            self.assertNotIn(sha1, msg3)
+            self.assertNotIn(f"{source_base}...{sha1}", msg3)
+            self.assertIn("git diff <canonical-source-base>...HEAD", msg3)
+            self.edit(lambda _state, task, b=source_base, h=sha2, m=merge2: task["review_submission"].update(
+                remote_sha=h, source_base=b, source_head=h,
+                merged_at="2027-01-01T01:00:00Z", merge_commit=m,
+            ))
+            ai_status.resolve_task_checkout_sha.return_value = sha2
+            supervisor.process_queue(self.config, runtime, {})
+            run3 = self.last_run(runtime)
+            rec3, term3 = wait_receipt(run3)
+
+        self.assertEqual((term3["status"], term3["exit_code"]), ("completed", 0))
+        self.assertEqual(Path(rec3["cwd"]), ws1)
+        self.assertEqual(rec3["head_sha"], sha2)
+        self.assertEqual(rec3["app_text"], "v2\n")
+        self.assertIsNone(rec3["fixed_diff_cmd"])
+        self.assertNotIn(sha1, rec3["prompt"])
+        self.assertIn("+v2", rec3["actual_diff"])
+        self.assertNotIn("v3-dev-moved", rec3["actual_diff"])
+        self.assertEqual({p.name for p in Path(rec3["scratch_dir"]).iterdir()}, {"review-note.txt", "adapter-receipt.json"})
+        self.assertEqual(len({rec1["scratch_dir"], rec2["scratch_dir"], rec3["scratch_dir"]}), 3)
+        self.assertEqual(list(iso_tmpdir.iterdir()), [])
 
 
 if __name__ == "__main__":
