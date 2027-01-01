@@ -22,6 +22,7 @@ import runtime_state
 import supervisor
 import supervisor_watchdog
 import test_worker_settlement_paths as settlement_paths
+import worktree_cleanliness
 
 
 class LoadRuntimeStateTests(unittest.TestCase):
@@ -3471,6 +3472,45 @@ def test_queue_that_arrives_slowly_is_refused_at_the_deadline(tmp_path):
         stop.set()
         writer.join(timeout=10)
     assert not writer.is_alive()
+
+
+@pytest.mark.parametrize(
+    "arrives",
+    [None, b'{"event_id": "evt-', b'{"event_id": "evt-1"}\n', b'{"event_id": "\xff"}\n'],
+    ids=["nothing, not even a writer", "half a row", "every row but the end of the file", "bytes that are no text"],
+)
+def test_queue_read_that_blocks_ends_at_the_deadline_and_reads_again_later(tmp_path, arrives):
+    """One open or one read that does not return, with nothing in between to look at a clock."""
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    os.mkfifo(path)
+    name = ("event queue", str(path))
+    # Open for both, so that neither end waits here. Until it is closed, the
+    # reader gets no end of file; without it, its own open does not return.
+    pipe = None if arrives is None else os.open(path, os.O_RDWR)
+    try:
+        if pipe is not None:
+            os.write(pipe, arrives)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            runtime_state.load_event_queue(config, deadline=started + 0.5)
+        assert 0.5 <= time.monotonic() - started < 5
+        late = worktree_cleanliness._LATE_CALLS[name]
+        assert late.is_alive()
+        # While it hangs, the next round neither waits for it nor joins it.
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            runtime_state.load_event_queue(config, deadline=started + 60)
+        assert time.monotonic() - started < 5
+        assert worktree_cleanliness._LATE_CALLS[name] is late
+    finally:
+        if pipe is None:
+            pipe = os.open(path, os.O_RDWR)
+        os.close(pipe)
+    late.join(timeout=30)
+    assert not late.is_alive()
+    path.unlink()
+    path.write_text(_jsonl(_rows("a\u2028b")), encoding="utf-8")
+    assert runtime_state.load_event_queue(config, deadline=time.monotonic() + 60) == _rows("a\u2028b")
 
 
 @pytest.mark.parametrize("budget", [None, 60])

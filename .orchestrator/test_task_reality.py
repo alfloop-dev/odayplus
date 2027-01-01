@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock as mock
@@ -2702,6 +2703,66 @@ class DriverTests(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertIs(self.dispatch_engine._may_postdate_list(updates, listed_at), expected)
+
+    def test_slow_repositories_in_front_do_not_starve_an_open_pr_behind_them(self) -> None:
+        import runtime_state
+        from multi_repo_registry import resolve_task_repository
+
+        config, _ = self._local_repo_config()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        real_monotonic = time.monotonic
+        for name, budget in (("they answer late", 240.0), ("they do not answer", 12.0)):
+            with self.subTest(name):
+                # Each says something else of its repository, so none shares an answer.
+                slow = [
+                    _task(id=f"T-SLOW-{i}", status="review", branch="dev", artifacts=[f".orchestrator/slow-{i}-{budget}"])
+                    for i in range(3)
+                ]
+                behind = _task(
+                    id="T-OPEN-PR", status="in_progress", branch="task/T-OLD", pr_number=602,
+                    artifacts=[".orchestrator/dispatch_engine.py"], next="Keep this note",
+                )
+                status = {"tasks": [*slow, behind]}
+                skipped = [0.0]
+
+                def resolve(settings, task, _blocks=name == "they do not answer", _skipped=skipped):
+                    if task["id"].startswith("T-SLOW"):
+                        if _blocks:
+                            release.wait(60)
+                        else:
+                            _skipped[0] += 0.15 * 240.0  # more than all repositories may use
+                    return resolve_task_repository(settings, task)
+
+                state = runtime_state.default_state()
+                rounds, seen = 0, []
+                with (
+                    mock.patch("multi_repo_registry.resolve_task_repository", side_effect=resolve),
+                    mock.patch.object(
+                        time, "monotonic", side_effect=lambda _skipped=skipped: real_monotonic() + _skipped[0]
+                    ),
+                    mock.patch.object(self.dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", budget),
+                    mock.patch.object(self.dispatch_engine, "_remote_branch_names", return_value={"dev"}),
+                    mock.patch.object(
+                        self.dispatch_engine, "_pull_request_record",
+                        return_value=_pr(number=602, state="OPEN", headRefName="task/T-NEW"),
+                    ),
+                    mock.patch.object(self.dispatch_engine, "write_activity_log", create=True),
+                    mock.patch.object(self.dispatch_engine, "commit_canonical_task_transition"),
+                ):
+                    while behind["branch"] != "task/T-NEW" and rounds < 6:
+                        before = deepcopy(state)
+                        self.dispatch_engine.reconcile_task_reality(config, status, state)
+                        rounds += 1
+                        seen.append(state["task_reality"]["pr_cursor"])
+                        # Restarted from disk, where a writer that read before this
+                        # round saves after it.
+                        saved = runtime_state.merge_runtime_states(before, deepcopy(state))
+                        state = runtime_state.merge_runtime_states(saved, before)
+                        self.assertEqual(state["task_reality"]["pr_cursor"], seen[-1])
+                self.assertEqual(behind["branch"], "task/T-NEW", seen)
+                self.assertEqual(behind["next"], "Keep this note")
+                self.assertLessEqual(rounds, 4, seen)
 
     def test_reconcile_skips_historical_done_cards_and_keeps_branch_facts_on_unknown_pr(self) -> None:
         config, _ = self._local_repo_config()

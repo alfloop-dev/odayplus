@@ -10,6 +10,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1500,6 +1502,34 @@ class GitHubBusProcessTests(unittest.TestCase):
                 github_bus.run_gh(["auth", "status"], allow_offline=False)
 
             self.assertEqual(run_gh_process.call_args.kwargs["gh_binary"], str(vendored))
+
+    def test_run_gh_does_not_wait_for_a_lookup_that_hangs(self) -> None:
+        release, lookups = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def resolve() -> str:
+            lookups.append(threading.current_thread())
+            release.wait(60)
+            return "gh"
+
+        answer = subprocess.CompletedProcess(["gh"], 0, "[]", "")
+        with (
+            mock.patch.object(github_bus, "resolve_gh_binary", side_effect=resolve),
+            mock.patch.object(github_bus, "run_gh_process", return_value=answer) as running,
+        ):
+            # The second does not even wait its time out: the first still hangs.
+            for budget in (0.3, 60.0):
+                started = time.monotonic()
+                with self.assertRaises(github_bus.GitHubBusOffline):
+                    github_bus.run_gh(["api", "x"], deadline=started + budget, config={})
+                self.assertLess(time.monotonic() - started, 5.0)
+            self.assertEqual(len(lookups), 1)
+            release.set()
+            lookups[0].join(30)
+            self.assertFalse(lookups[0].is_alive())
+            # What it found came too late and starts nothing.
+            running.assert_not_called()
+            self.assertIs(github_bus.run_gh(["api", "x"], deadline=time.monotonic() + 60, config={}), answer)
 
     def test_run_gh_deadline_covers_finding_the_cli_and_reading_its_answer(self) -> None:
         answer = subprocess.CompletedProcess(["gh"], 0, "[]", "")

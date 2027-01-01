@@ -32,6 +32,7 @@ from common import (
     write_json,
 )
 from dispatch_policy import REASON_OWNED_IN_PROGRESS, REASON_OWNED_READY, ready_dispatch_settings
+from worktree_cleanliness import call_before
 
 
 def default_state() -> dict[str, Any]:
@@ -1887,13 +1888,18 @@ def load_event_queue(config: dict[str, Any], *, deadline: float | None = None) -
     would cut a valid row in two. A row that does not parse may still be being
     written, and is read again a few times before its error is raised.
 
-    ``deadline`` is a ``time.monotonic`` value that reading, parsing and waiting
-    share. The file is read in pieces, so that one long row does not hide the
-    clock. Whatever is known once it is reached comes too late: this raises
-    ``TimeoutError`` instead of returning rows, an empty queue or the error of a
-    row. Until then the outcome is what it would be without one.
+    ``deadline`` is a ``time.monotonic`` value that opening, reading, decoding,
+    parsing and waiting share, also while one of them does not return
+    (``call_before``). Whatever is known once it is reached comes too late: this
+    raises ``TimeoutError`` instead of returning rows, an empty queue or the
+    error of a row. Until then the outcome is what it would be without one.
     """
     path = config_path(config, "event_queue")
+    return call_before(deadline, lambda: _read_event_queue(path, deadline), name=("event queue", str(path)))
+
+
+def _read_event_queue(path: Path, deadline: float | None) -> list[dict[str, Any]]:
+    """``load_event_queue`` itself. It reads in pieces and looks at the clock, so that one left behind ends soon."""
 
     def check_deadline() -> None:
         if deadline is not None and time.monotonic() >= deadline:
@@ -1905,6 +1911,7 @@ def load_event_queue(config: dict[str, Any], *, deadline: float | None = None) -
             while piece := handle.read(EVENT_QUEUE_READ_BYTES):
                 check_deadline()
                 pieces.append(piece)
+        check_deadline()
         text = b"".join(pieces).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         rows: list[dict[str, Any]] = []
         for raw_line in text.split("\n"):

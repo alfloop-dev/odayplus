@@ -46,6 +46,7 @@ from multi_repo_registry import (
 )
 from runtime_state import enqueue_event
 from watch_events import render_wakeup_message
+from worktree_cleanliness import call_before
 
 COMMENT_MARKER = "<!-- pantheon-bus -->"
 BUS_END_MARKER = "<!-- /pantheon-bus -->"
@@ -515,7 +516,10 @@ def run_gh(
 
     if deadline is not None and time.monotonic() >= deadline:
         raise timed_out(0)
-    gh_binary = resolve_gh_binary()
+    try:
+        gh_binary = call_before(deadline, resolve_gh_binary, name="gh lookup")
+    except TimeoutError as exc:
+        raise timed_out(0) from exc
     if not gh_binary:
         raise GitHubBusError("GitHub CLI `gh` is not installed.")
     timeout_seconds = 8.0

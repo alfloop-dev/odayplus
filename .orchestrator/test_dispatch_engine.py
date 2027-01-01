@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Iterable, Mapping
@@ -39,6 +40,7 @@ import task_reality
 import worker_failure_policy
 import worker_lifecycle
 import worker_workspace
+import worktree_cleanliness
 
 
 class RunningAssignmentPredicateTests(unittest.TestCase):
@@ -2810,16 +2812,20 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(self.task_record(task_id)["next"], note)
         self.assertTrue(lease["remote_branch_observed_at"])
 
-        # The branch list is older than the push; the second read decides.
+        # The second list decides. Without one, the first does for a push that it
+        # was late enough to show, and not for one that came after it.
+        time.sleep(1.1)
         board = self.read_board()
         blocker = {"task_id": task_id, "status": "open", "owner": "Codex", "waiting_for": "Human/Ops", "message": "x"}
         for name, reread, before, blockers, after, *status in (
-            ("lookup failed", None, note, [], note),
-            ("lookup failed, blocked card", None, note, [blocker], note, "blocked"),
+            ("lookup failed, pushed since", None, note, [], note),
+            ("lookup failed, pushed since, open blocker", None, note, [blocker], note),
+            ("lookup failed, pushed since, old warning", None, warning, [], warning),
+            ("lookup failed", None, note, [], warning),
+            ("lookup failed, blocked card", None, note, [blocker], warning, "blocked"),
             ("confirmed present, blocked card", {branch}, note, [blocker], note, "blocked"),
             ("confirmed absent, blocked card", set(), note, [blocker], warning, "blocked"),
-            ("lookup failed, open blocker", None, note, [blocker], note),
-            ("lookup failed, old warning", None, warning, [], warning),
+            ("lookup failed, open blocker", None, note, [blocker], warning),
             ("confirmed present", {branch}, note, [], note),
             ("confirmed present, old warning", {branch}, warning, [], None),
             ("confirmed present, old warning, open blocker", {branch}, warning, [blocker], warning),
@@ -2832,10 +2838,19 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 record.update(next=before, status=status[0] if status else "in_progress")
                 case_board["blockers"] = blockers
                 self.write_board(case_board)
-                with mock.patch.object(
-                    dispatch_engine, "_remote_branch_names", side_effect=[stale_heads, reread]
-                ) as reads:
+                answers = iter([stale_heads, reread])
+
+                def lists(*_args, _since="pushed since" in name, _answers=answers):
+                    answer = next(_answers)
+                    if _since and answer is stale_heads:
+                        self._forget_pushes(ctx)
+                        push()
+                    return answer
+
+                with mock.patch.object(dispatch_engine, "_remote_branch_names", side_effect=lists) as reads:
                     self._reality_round(case_state)
+                if "pushed since" in name:
+                    time.sleep(1.1)
                 self.assertEqual(reads.call_count, 2)
                 self.assertEqual(self.task_record(task_id).get("next"), after)
                 self.assertEqual(self.read_board()["blockers"], blockers)
@@ -2882,6 +2897,29 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         def nothing(_state) -> None:
             return None
 
+        def new_allocation(state) -> None:
+            state["worker_worktrees"]["leases"][task_id][runtime_state.LEASE_ALLOCATION_ID_FIELD] = "wlease-other"
+
+        queue_text = self.event_queue_path.read_text(encoding="utf-8")
+
+        def prune_event(_state) -> None:
+            kept = [event for event in self.read_events() if event["event_id"] != event_id]
+            self.event_queue_path.write_text("".join(json.dumps(event) + "\n" for event in kept), encoding="utf-8")
+
+        # What ``resume_claude_worker`` leaves: the same run, its id on a later
+        # runner's command line, and a new lease.
+        later = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(600)", "/later/worker_runner.py", "--run-id", run_id]
+        )
+        self.addCleanup(later.wait)
+        self.addCleanup(later.kill)
+
+        def replaced_process(**fields):
+            return run_field(
+                pid=later.pid, lease_acquired_at=common.isoformat_utc(datetime.now(UTC)),
+                lease_expires_at="2099-01-01T00:00:00Z", **fields,
+            )
+
         def poll(
             at: str, change, *, activity: str = "complete", unanswered: tuple[str, ...] = ()
         ) -> tuple[str, bool]:
@@ -2895,6 +2933,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             self.assertEqual(reads, ["list 1", own_record, "list 2", "recent"])
             observed = "remote_branch_observed_at" in state["worker_worktrees"]["leases"][task_id]
             # Back to a branch nobody ever pushed.
+            self.event_queue_path.write_text(queue_text, encoding="utf-8")
             self._git("checkout", branch, cwd=ctx["worktree_path"])
             self._forget_pushes(ctx)
             return self.task_record(task_id)["next"], observed
@@ -2910,11 +2949,22 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("event moved to another run", record_field(run_id="run-other", lease_owner="run-other")),
             ("a second run holds the event", second_holder),
             ("the worktree was leased anew", new_lease),
+            ("the lease is another allocation", new_allocation),
+            ("the event was pruned", prune_event),
+            ("another process under the same run id", replaced_process()),
+            ("another process under the same run id, as old as it", run_field(pid=later.pid)),
+            ("the run was resumed", run_field(resume_count=1)),
             ("the checkout left the branch", leave_branch),
         ):
             for at in (own_record, "list 2", "recent") if name == "process exited" else ("recent",):
                 with self.subTest(name, during=at):
                     self.assertEqual(poll(at, change), (warning, False))
+            # Without a record or a second list, the first list stands for a card
+            # whose first execution is not proven to go on.
+            with self.subTest(name, unanswered="list 2"):
+                self.assertEqual(
+                    poll("recent", change, activity="unreadable", unanswered=("list 2",)), (warning, False)
+                )
         # Pushed and deleted at any moment before the record's last answer: it
         # was published, it is gone, and the lease remembers that.
         for at in (own_record, "list 2", "recent"):
@@ -3338,6 +3388,161 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
 
+    def test_a_first_execution_that_cannot_be_read_costs_the_others_nothing(self) -> None:
+        self._read_beside_a_checkout_that_does_not_answer(
+            ("before anything is proven", False, False, "list 1", (False, False)),
+            ("before the last proof", False, False, "recent", (None, False)),
+        )
+
+    def test_a_published_card_that_cannot_be_read_costs_the_others_nothing(self) -> None:
+        self._read_beside_a_checkout_that_does_not_answer(
+            ("published", True, False, "list 1", (True, False)),
+            ("published, and its lease says so", True, True, "list 1", (True, False)),
+        )
+
+    def _read_beside_a_checkout_that_does_not_answer(self, *cases: tuple[Any, ...]) -> None:
+        """Through the dispatch entry, with two leases, two checkouts and reads that really block."""
+        slow = self.launch_first_dispatch_before_first_push("T-A-SLOW", progress_note="Slow disk")
+        healthy = self.launch_first_dispatch_before_first_push(
+            "T-B-HEALTHY", progress_note="Healthy", state=slow["state"]
+        )
+        self._seed_tasks(self._make_task("T-C-DELIVERED", status="blocked", pr_number=78))
+        self._pr_record_stub.side_effect = lambda number, *_args, **_limits: None
+        state, place = healthy["state"], slow["worktree_path"].resolve()
+        board = self.status_path.read_text(encoding="utf-8")
+        runs = {run_id: worker["pid"] for run_id, worker in state["workers"].items()}
+        reading: list[threading.Thread] = []
+        real = worktree_cleanliness.git_metadata_source_refusal
+
+        def dispatch_round(of: dict[str, Any]) -> None:
+            supervisor.runtime_ai_status.clear_ai_status_caches()
+            self.run_dispatch_round(of)
+
+        self.enterContext(mock.patch.object(self, "_reality_round", dispatch_round))
+        self.enterContext(mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 40.0))
+        marker = runtime_state.REMOTE_BRANCH_OBSERVED_FIELD
+        unproven, excused = (False, False), (False, True)
+        for name, published, marked, stuck_from, of_slow in cases:
+            with self.subTest(name):
+                self._forget_pushes(slow)
+                self.status_path.write_text(board, encoding="utf-8")
+                after, release = copy.deepcopy(state), threading.Event()
+                if published:
+                    self._git("push", "origin", f"HEAD:refs/heads/{slow['branch']}", cwd=place)
+                if marked:
+                    after["worker_worktrees"]["leases"]["T-A-SLOW"][marker] = "2026-12-31T00:00:00Z"
+                armed: list[bool] = []
+
+                def refusal(cwd, _armed=armed, _release=release, **kwargs):
+                    if _armed and Path(cwd).resolve() == place and threading.current_thread() not in reading:
+                        reading.append(threading.current_thread())
+                        _release.wait(120)
+                    return real(cwd, **kwargs)
+
+                reading.clear()
+                try:
+                    with (
+                        mock.patch.object(worktree_cleanliness, "git_metadata_source_refusal", refusal),
+                        mock.patch.object(worker_workspace, "git_metadata_source_refusal", refusal),
+                    ):
+                        started = time.monotonic()
+                        _reads, judged = self._watched_round(
+                            after, after={stuck_from: lambda _armed=armed: _armed.append(True)}
+                        )
+                        spent = time.monotonic() - started
+                        self.assertLess(spent, 60.0)
+                        # A lease that remembers it is not asked again.
+                        self.assertEqual(len(reading), 0 if marked else 1)
+                        self.assertEqual(
+                            judged, {"T-A-SLOW": of_slow, "T-B-HEALTHY": excused, "T-C-DELIVERED": unproven}
+                        )
+                finally:
+                    release.set()
+                    for thread in reading:
+                        thread.join(60)
+                        self.assertFalse(thread.is_alive())
+                warned = self._exact_missing_branch_warning("T-A-SLOW")
+                self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
+                self.assertEqual(self.task_record("T-A-SLOW")["next"], warned if of_slow == unproven else "Slow disk")
+                self.assertIn("could not be verified", self.task_record("T-C-DELIVERED")["next"])
+                # What came too late is not remembered; the next round reads it anew.
+                leases = after["worker_worktrees"]["leases"]
+                self.assertEqual(marker in leases["T-A-SLOW"], marked)
+                _reads, judged = self._watched_round(after)
+                self.assertEqual(judged["T-A-SLOW"], (True, False) if published else excused)
+                self.assertEqual(judged["T-B-HEALTHY"], excused)
+                self.assertEqual(marker in leases["T-A-SLOW"], published)
+                self.assertNotIn(marker, leases["T-B-HEALTHY"])
+                self.assertEqual({run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs)
+        self._reset_pr_stubs()
+        self._cleanup_active_workers(timeout=5.0)
+        self._assert_no_checkout_leakage()
+
+    def test_git_never_follows_what_changed_in_a_checkout_after_it_was_read(self) -> None:
+        ctx = self.launch_first_dispatch_before_first_push("T-SWITCHED", progress_note="Working")
+        checkout = ctx["worktree_path"].resolve()
+        admin = Path(ctx["state"]["worker_worktrees"]["leases"]["T-SWITCHED"][
+            runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD
+        ]["admin"])
+        elsewhere = self.tmp_path / "elsewhere"
+        elsewhere.write_text("[core]\n", encoding="utf-8")
+        protected = self.tmp_path / "tests" / "sources" / "x"
+        protected.parent.mkdir(parents=True)
+        protected.write_text("[core]\n", encoding="utf-8")
+        shared = self.repo_root / ".git" / "config"
+        real_trace, real_git = dispatch_engine._local_origin_publication_trace, subprocess.run
+
+        def alias(path: Path):
+            return lambda: (path.unlink(missing_ok=True), path.symlink_to(elsewhere))
+
+        def rewritten(path: Path, text: str):
+            return lambda: path.write_text(text, encoding="utf-8")
+
+        for name, path, change in (
+            ("configuration", admin / "config.worktree", alias(admin / "config.worktree")),
+            ("HEAD", admin / "HEAD", alias(admin / "HEAD")),
+            ("another branch", admin / "HEAD", rewritten(admin / "HEAD", "ref: refs/heads/dev\n")),
+            ("common directory", admin / "commondir", rewritten(admin / "commondir", str(self.origin_path) + "\n")),
+            ("link", checkout / ".git", alias(checkout / ".git")),
+            (
+                "protected include", shared,
+                rewritten(shared, shared.read_text(encoding="utf-8") + f"[include]\n\tpath = {protected}\n"),
+            ),
+        ):
+            for proof in (1, 2):
+                with self.subTest(name, proof=proof):
+                    before = path.read_bytes() if path.exists() else None
+                    traces, asked = [], []
+
+                    def trace(place, *args, _change=change, _traces=traces, _proof=proof, **kwargs):
+                        found = real_trace(place, *args, **kwargs)
+                        _traces.append(found)
+                        if len(_traces) == _proof:
+                            _change()
+                        return found
+
+                    def git(command, *args, _traces=traces, _asked=asked, _proof=proof, **kwargs):
+                        here = Path(kwargs.get("cwd") or ".").resolve() == checkout
+                        if len(_traces) >= _proof and command[:1] == ["git"] and here:
+                            _asked.append(command)
+                        return real_git(command, *args, **kwargs)
+
+                    try:
+                        with (
+                            mock.patch.object(dispatch_engine, "_local_origin_publication_trace", trace),
+                            mock.patch.object(subprocess, "run", git),
+                        ):
+                            _reads, judged = self._watched_round(copy.deepcopy(ctx["state"]))
+                    finally:
+                        path.unlink(missing_ok=True)
+                        if before is not None:
+                            path.write_bytes(before)
+                    self.assertEqual(asked, [])
+                    self.assertEqual(len(traces), proof)
+                    self.assertEqual(judged, {"T-SWITCHED": (False, False)})
+        self._cleanup_active_workers(timeout=5.0)
+        self._assert_no_checkout_leakage()
+
     def test_pushes_with_a_tracking_ref_around_the_last_reads_of_two_checkouts(self) -> None:
         self._push_and_delete_around_the_last_reads("tracking")
 
@@ -3389,7 +3594,15 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         def push_both() -> None:
             push(other, ctx)
 
+        # Without the second list, the moment of the first one decides.
+        alone = {"unanswered": ["list 2"]}
         for name, hooks, activity, now, seen, then in (
+            ("no second list, pushed after the first", {"after": {"list 1": lambda: push(ctx)}, **alone}, None, note, True, note),
+            ("no second list, both pushed after the first", {"after": {"list 1": push_both}, **alone}, None, note, True, note),
+            ("no second list, gone after the first", {"after": {"list 1": push_and_delete}, **alone}, None, warning, True, warning),
+            ("no second list, gone before the first", {"before": {"list 1": push_and_delete}, **alone}, None, warning, True, warning),
+            ("no second list, gone before the first, pushed earlier", {"before": {"list 1": push_and_delete}, **alone}, -5, warning, True, warning),
+            ("no second list, gone before the first, pushed in its second", {"before": {"list 1": push_and_delete}, **alone}, 1, note, True, warning),
             ("pushed before the second list", {"before": {"list 2": lambda: push(ctx)}}, None, note, True, note),
             ("pushed right after it", {"after": {"list 2": lambda: push(ctx)}}, None, note, True, note),
             ("both pushed right after it", {"after": {"list 2": push_both}}, None, note, True, note),
@@ -3401,7 +3614,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             # GitHub does not show the deletion yet. A push in a second before
             # the list's was there to be listed; one in the same may not have been.
             ("gone before it, pushed earlier", {"before": {"list 2": push_and_delete}}, -5, warning, True, warning),
-            ("gone before it, pushed in its second", {"before": {"list 2": push_and_delete}}, 0, note, True, warning),
+            ("gone before it, pushed in its second", {"before": {"list 2": push_and_delete}}, 1, note, True, warning),
         ):
             with self.subTest(name):
                 self._forget_pushes(ctx, other)
@@ -3425,7 +3638,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 ):
                     reads, judged = self._watched_round(after, **hooks)
                 self.assertEqual(len(reads), 5)
-                other_pushed = name.startswith("both")
+                other_pushed = "both pushed" in name
                 self.assertEqual(self.task_record(ctx["task_id"])["next"], now)
                 self.assertEqual(observed(after, ctx), seen)
                 self.assertEqual(judged["T-OTHER"], (None, False) if other_pushed else (False, True))
@@ -6828,6 +7041,37 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(
             self.task_record("T-SILENT-GIT")["next"], self._exact_missing_branch_warning("T-SILENT-GIT")
         )
+
+        # The same when not Git but the disk does not answer: the scan of what Git
+        # would open. What it finds in the end comes too late for the lease.
+        wrapper.unlink()
+        release, scans = threading.Event(), []
+        self.addCleanup(release.set)
+        real_refusal = worker_workspace.git_metadata_source_refusal
+
+        def stuck(place, **kwargs):
+            if sys._getframe(2).f_code.co_name == "lease_identity":
+                scans.append(threading.current_thread())
+                release.wait(60)
+            return real_refusal(place, **kwargs)
+
+        started = time.monotonic()
+        with (
+            mock.patch.object(worker_workspace, "LEASE_IDENTITY_TIMEOUT_SECONDS", 1.0),
+            mock.patch.object(worker_workspace, "git_metadata_source_refusal", stuck),
+        ):
+            ctx = self.launch_first_dispatch_before_first_push("T-SILENT-DISK", state=ctx["state"])
+        self.assertLess(time.monotonic() - started, 55.0)
+        self.assertEqual(len(scans), 1)
+        self.assertTrue(scans[0].is_alive())
+        release.set()
+        scans[0].join(30)
+        self.assertFalse(scans[0].is_alive())
+        for holder in (
+            ctx["state"]["worker_worktrees"]["leases"]["T-SILENT-DISK"],
+            ctx["state"]["workers"][ctx["run_id"]]["request_snapshot"]["metadata"],
+        ):
+            self.assertNotIn(runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD, holder)
         self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
 

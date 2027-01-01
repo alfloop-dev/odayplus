@@ -8,6 +8,7 @@ same question of Git instead of maintaining three subtly different allowlists.
 from __future__ import annotations
 
 import argparse
+import contextvars
 import errno
 import hashlib
 import json
@@ -20,11 +21,11 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 # --- task-scoped protected paths -------------------------------------------
 #
@@ -549,20 +550,56 @@ def _is_ref_name(name: str) -> bool:
     return bool(_REF_NAME.fullmatch(name)) and ".." not in name and "@{" not in name and not name.endswith(".")
 
 
-_METADATA_DEADLINE_LOCAL = threading.local()
+#: The deadline and the environment that Git metadata commands run with here, and on any thread started from here.
+_GIT_METADATA_CONTROLS: contextvars.ContextVar[tuple[float | None, dict[str, str] | None]] = contextvars.ContextVar(
+    "_GIT_METADATA_CONTROLS", default=(None, None)
+)
+
+#: Calls that had not come back when their caller stopped waiting, by name.
+_LATE_CALLS: dict[Any, threading.Thread] = {}
 
 
-def _active_git_metadata_controls() -> tuple[float | None, dict[str, str] | None]:
-    stack = getattr(_METADATA_DEADLINE_LOCAL, "stack", None)
-    if not stack:
-        return None, None
-    return stack[-1]
+def call_before(deadline: float | None, call: Callable[[], Any], *, name: Any) -> Any:
+    """What ``call`` returns or raises, or TimeoutError once ``deadline`` (``time.monotonic``) is reached.
+
+    Nothing can interrupt a file system that does not answer, and looking at the
+    clock between two reads does not shorten one of them. So with a deadline the
+    call runs on a thread of its own. One that comes too late is left behind:
+    nobody waits for it and nobody sees its answer, and until it is over, no
+    other call of the same ``name`` joins it. Without a deadline it runs here.
+    """
+    if deadline is None:
+        return call()
+    expired = TimeoutError(f"deadline exceeded: {name}")
+    late = _LATE_CALLS.get(name)
+    if time.monotonic() >= deadline or (late is not None and late.is_alive()):
+        raise expired
+    outcome: list[tuple[bool, Any]] = []
+
+    def run() -> None:
+        try:
+            outcome.append((True, call()))
+        except BaseException as error:  # the caller's to handle, on its own thread
+            outcome.append((False, error))
+
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True)
+    thread.start()
+    thread.join(max(0.0, deadline - time.monotonic()))
+    if not outcome or time.monotonic() >= deadline:
+        for gone in [key for key, waiting in _LATE_CALLS.items() if not waiting.is_alive()]:
+            del _LATE_CALLS[gone]
+        if thread.is_alive():
+            _LATE_CALLS[name] = thread
+        raise expired
+    answered, answer = outcome[0]
+    if answered:
+        return answer
+    raise answer
 
 
 def active_git_metadata_deadline() -> float | None:
-    """Return the active thread-local deadline for git metadata commands, or None."""
-    deadline, _env = _active_git_metadata_controls()
-    return deadline
+    """Return the deadline in effect for git metadata commands, or None."""
+    return _GIT_METADATA_CONTROLS.get()[0]
 
 
 def _remaining_metadata_timeout(deadline: float | None) -> float | None:
@@ -577,29 +614,16 @@ def bounded_git_metadata(
     deadline: float | None = None,
     env: dict[str, str] | None = None,
 ) -> Iterator[None]:
-    """Bound git metadata and config-parser subprocesses on the current thread."""
-    if deadline is None and env is None:
-        yield
-        return
-    stack = getattr(_METADATA_DEADLINE_LOCAL, "stack", None)
-    if stack is None:
-        stack = []
-        _METADATA_DEADLINE_LOCAL.stack = stack
-    parent_deadline, parent_env = stack[-1] if stack else (None, None)
-    effective_deadline = (
-        deadline
-        if parent_deadline is None
-        else (parent_deadline if deadline is None else min(parent_deadline, deadline))
+    """Bound git metadata and config-parser subprocesses; an outer bound still holds."""
+    outer_deadline, outer_env = _GIT_METADATA_CONTROLS.get()
+    deadlines = [bound for bound in (outer_deadline, deadline) if bound is not None]
+    token = _GIT_METADATA_CONTROLS.set(
+        (min(deadlines, default=None), {**(outer_env or {}), **(env or {})} or None)
     )
-    if parent_env is None and env is None:
-        effective_env = None
-    else:
-        effective_env = {**(parent_env or {}), **(env or {})}
-    stack.append((effective_deadline, effective_env))
     try:
         yield
     finally:
-        stack.pop()
+        _GIT_METADATA_CONTROLS.reset(token)
 
 
 def _config_values(data: bytes, keys: str, *, number: bool = False) -> list[tuple[str, str]] | None:
@@ -613,7 +637,7 @@ def _config_values(data: bytes, keys: str, *, number: bool = False) -> list[tupl
     with ``--no-includes`` (standard input follows them otherwise), so it
     lists what an include names and opens none of it.
     """
-    deadline, env_overrides = _active_git_metadata_controls()
+    deadline, env_overrides = _GIT_METADATA_CONTROLS.get()
     remaining = _remaining_metadata_timeout(deadline)
     if remaining is not None and remaining <= 0:
         return None
@@ -1801,7 +1825,7 @@ def _git_metadata_input(
 
     ``excludes_file`` is the one ``_exclude_sources`` judged, or None for none at all.
     """
-    deadline, env_overrides = _active_git_metadata_controls()
+    deadline, env_overrides = _GIT_METADATA_CONTROLS.get()
     remaining = _remaining_metadata_timeout(deadline)
     if remaining is not None and remaining <= 0:
         return None
@@ -2010,7 +2034,7 @@ class ProtectedMetadataInspection:
 
 
 def _git_metadata(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes] | None:
-    deadline, env_overrides = _active_git_metadata_controls()
+    deadline, env_overrides = _GIT_METADATA_CONTROLS.get()
     remaining = _remaining_metadata_timeout(deadline)
     if remaining is not None and remaining <= 0:
         return None

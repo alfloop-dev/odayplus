@@ -935,39 +935,28 @@ def _file_identity(path: Path) -> tuple[int, ...] | None:
 
 
 def _checkout_state(
-    registration: _Registration,
     common_dir: Path,
+    checkout: Path,
     branch: str,
     *,
     protected_paths: tuple[str, ...] = (),
     deadline: float | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[Any, ...] | None:
-    """All that an answer of Git about ``branch`` in this proven checkout rests on; None unless it is on ``branch``.
+    """All that an answer of Git about ``branch`` in ``checkout`` rests on, its registration first; None unless it is on ``branch``.
 
     The same state before and after a few questions means that they were all
     asked of one checkout: both links between it and its registration, the
     ``commondir`` and the HEAD in there, every configuration file in effect with
-    what each includes, there or not, and the refs of the branch. Git is asked
-    for the configuration first; the files are looked at after that, without it.
+    what each includes, there or not, and the refs of the branch. All but the
+    configuration is proven by the plain files alone, and only then may Git
+    follow what they lead to (``_proven_registration``).
     """
-    with _bounded_git_metadata(deadline=deadline, env=env):
-        listed = worktree_cleanliness._git_metadata(
-            registration.checkout, "config", "--list", "--show-origin", "--includes", "-z"
-        )
-    if listed is None or listed.returncode != 0:
+    registration = _proven_registration(
+        common_dir, checkout, protected_paths=protected_paths, deadline=deadline, env=env
+    ).registration
+    if registration is None or registration.recorded != registration.checkout:
         return None
-    files = {common_dir / "config", registration.admin / "config.worktree"}
-    fields = [os.fsdecode(field) for field in listed.stdout.split(b"\0")]
-    for origin, setting in zip(fields[::2], fields[1::2], strict=False):
-        if not origin.startswith("file:"):
-            continue
-        source = registration.checkout / origin.removeprefix("file:")
-        key, _, value = setting.partition("\n")
-        files.add(source)
-        if key == "include.path" or (key.startswith("includeif.") and key.endswith(".path")):
-            files.add(source.parent / os.path.expanduser(value))
-    refs = (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}", "packed-refs")
     try:
         places = worktree_cleanliness._git_directories(registration.checkout, None, protected_paths)
         if (
@@ -976,20 +965,32 @@ def _checkout_state(
             or places.common_dir is None
             or places.git_dir.resolve() != registration.admin
             or places.common_dir.resolve() != common_dir
-            or registration.checkout.lstat().st_ino != registration.checkout_inode
         ):
             return None
         with _registration_handle(registration) as handle:
-            if handle is None:
+            if handle is None or os.fsdecode(read_plain_git_file("HEAD", dir_fd=handle)).rstrip("\n") != (
+                f"ref: refs/heads/{branch}"
+            ):
                 return None
-            back = git_registration_target(registration.admin, read_plain_git_file("gitdir", dir_fd=handle))
-            head = os.fsdecode(read_plain_git_file("HEAD", dir_fd=handle))
-        if back.name != ".git" or back.parent.resolve() != registration.checkout:
+        with _bounded_git_metadata(deadline=deadline, env=env):
+            listed = worktree_cleanliness._git_metadata(
+                registration.checkout, "config", "--list", "--show-origin", "--includes", "-z"
+            )
+        if listed is None or listed.returncode != 0:
             return None
-        if head.rstrip("\n") != f"ref: refs/heads/{branch}":
-            return None
-        watched = sorted({*files, *(common_dir / ref for ref in refs)})
-        return listed.stdout, tuple((str(path), _file_identity(path)) for path in watched)
+        files = {registration.checkout / ".git", common_dir / "config"}
+        files |= {registration.admin / name for name in ("gitdir", "commondir", "HEAD", "config.worktree")}
+        files |= {common_dir / ref for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}", "packed-refs")}
+        fields = [os.fsdecode(field) for field in listed.stdout.split(b"\0")]
+        for origin, setting in zip(fields[::2], fields[1::2], strict=False):
+            if not origin.startswith("file:"):
+                continue
+            source = registration.checkout / origin.removeprefix("file:")
+            key, _, value = setting.partition("\n")
+            files.add(source)
+            if key == "include.path" or (key.startswith("includeif.") and key.endswith(".path")):
+                files.add(source.parent / os.path.expanduser(value))
+        return registration, listed.stdout, tuple((str(path), _file_identity(path)) for path in sorted(files))
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -5470,19 +5471,24 @@ def _lease_worker_workspace(
     # Only a later excuse for an unpublished branch needs this identity, so a Git
     # that does not answer costs the launch no more than these seconds.
     identity_deadline = time.monotonic() + LEASE_IDENTITY_TIMEOUT_SECONDS
-    common_dir = _common_dir(repo_root, deadline=identity_deadline)
-    registration_proof = (
-        _proven_registration(
-            common_dir, worktree_path, protected_paths=protected_paths, deadline=identity_deadline
+
+    def lease_identity() -> dict[str, Any] | None:
+        common_dir = _common_dir(repo_root, deadline=identity_deadline)
+        registration = (
+            _proven_registration(
+                common_dir, worktree_path, protected_paths=protected_paths, deadline=identity_deadline
+            ).registration
+            if common_dir is not None
+            else None
         )
-        if common_dir is not None
-        else _LinkProof("unknown")
-    )
-    registration_identity = (
-        _registration_identity(registration_proof.registration)
-        if registration_proof.registration is not None
-        else None
-    )
+        return _registration_identity(registration) if registration is not None else None
+
+    try:
+        registration_identity = worktree_cleanliness.call_before(
+            identity_deadline, lease_identity, name=("lease identity", str(worktree_path))
+        )
+    except TimeoutError:
+        registration_identity = None
     request.metadata.update(
         {
             "workspace_mode": "isolated_worktree",
