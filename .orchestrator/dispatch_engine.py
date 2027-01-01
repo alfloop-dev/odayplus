@@ -10,8 +10,9 @@ import json
 import os
 import re
 import secrets
+import select
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from functools import cached_property
 from pathlib import Path
@@ -988,6 +989,29 @@ class _InitialRun(NamedTuple):
     ends_at: datetime
 
 
+@contextlib.contextmanager
+def _watched_process(pid: int) -> Iterator[int | None]:
+    """A handle on the process that has ``pid`` now, whoever gets that number later; None when there is none."""
+    try:
+        handle = os.pidfd_open(pid)
+    except OSError:
+        yield None
+        return
+    try:
+        yield handle
+    finally:
+        os.close(handle)
+
+
+def _has_ended(process: int | None) -> bool:
+    """Whether the process of a ``_watched_process`` handle is over. The kernel says so at once: no file is read."""
+    if process is None:
+        return True
+    poll = select.poll()
+    poll.register(process, select.POLLIN)
+    return bool(poll.poll(0))
+
+
 def _recorded_initial_run(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -1178,7 +1202,8 @@ class _InitialExecution(NamedTuple):
     run: _InitialRun
     #: The checkout carries the trace of a push of the branch to origin; None when it was not read in time.
     pushed: bool | None
-    #: What that was read from (``worker_workspace._checkout_state``).
+    #: What that was read from (``worker_workspace._checkout_state``), and what says that no other checkout
+    #: holds the branch (``_branch_holder_files``).
     checkout: tuple[Any, ...] | None
 
 
@@ -1208,8 +1233,12 @@ class _InitialExecutions:
     ) -> None:
         self.config, self.state, self.task_map, self.bindings = config, state, task_map, bindings
         self.root, self.repository, self.deadline = root, repository, deadline
-        self._repositories: dict[tuple[Any, ...], tuple[Path, list[dict[str, str]]] | None] = {}
+        self._repositories: dict[tuple[Any, ...], tuple[Path, list[dict[str, str]], tuple[Any, ...]] | None] = {}
         self._verified_places: dict[tuple[Path, tuple[str, ...]], bool] = {}
+        #: The runs whose checkout showed the trace of a push in this pass. Whether a
+        #: run still holds its branch is another question: a trace that is gone again,
+        #: or a lease that ended, does not undo that it was there.
+        self.seen_pushed: set[_InitialRun] = set()
 
     @cached_property
     def _queue(self) -> tuple[Any, list[dict[str, Any]] | None]:
@@ -1224,44 +1253,51 @@ class _InitialExecutions:
     def still(self, execution: _InitialExecution, deadline: float) -> _InitialExecution | None:
         """``execution`` as it is now, or None when its run is over, lost a lease or is not the queue's any more.
 
-        A look at a few files says so, which leaves little time for anything else to
-        end. Only a queue or a checkout that is not the one that was read is read
-        again. What can end by itself, the process and the leases, comes last.
-        TimeoutError once ``deadline`` is reached, except for the checkout: that
-        leaves ``pushed`` None.
+        All of it held together when its process was read, which can block: the queue
+        and the checkouts that were read before that are still the same after it. If
+        not, they are read again and so is the process, a few times at most. What can
+        end by itself, the process and the leases, is asked of the kernel and the clock
+        at the very end, which waits for nothing. TimeoutError once ``deadline`` is
+        reached, except for the checkout: that leaves ``pushed`` unknown.
         """
         self.deadline = deadline
         run = execution.run
         task = self.task_map[run.task_id]
-        while True:
-            while runtime_state.event_queue_file_state(self.config, deadline=deadline) != self._queue[0]:
-                del self._queue
-            seen = execution.checkout
-            if seen is None:
-                break
-            try:
-                if call_before(
-                    _share_end(deadline, 2),
-                    lambda seen=seen: worker_workspace._checkout_unchanged(seen),
-                    name=("checkout files", run.task_id),
-                ):
-                    break
-            except TimeoutError:
-                execution = _InitialExecution(run, None, None)
-                break
-            self._repositories, self._verified_places = {}, {}
-            again = self.prove(task, 2)
-            if again is None or again.run != run:
-                return None
-            execution = again
-        held = self.recorded(task, deadline) == run and run.ends_at > datetime.now(UTC)
-        return execution if held else None
+        with _watched_process(run.process[0]) as process:
+            held = False
+            for _attempt in range(INITIAL_EXECUTION_READS + 1):
+                same_queue = runtime_state.event_queue_file_state(self.config, deadline=deadline) == self._queue[0]
+                if not same_queue:
+                    del self._queue
+                same_checkout = execution.checkout is None
+                if not same_checkout:
+                    try:
+                        same_checkout = call_before(
+                            _share_end(deadline, 2),
+                            lambda seen=execution.checkout: worker_workspace._checkout_unchanged(seen),
+                            name=("checkout files", run.task_id),
+                        )
+                    except TimeoutError:
+                        execution, same_checkout = _InitialExecution(run, None, None), True
+                if held and same_queue and same_checkout:
+                    return execution if not _has_ended(process) and run.ends_at > datetime.now(UTC) else None
+                if not same_checkout:
+                    self._repositories, self._verified_places = {}, {}
+                    again = self.prove(task, 2)
+                    if again is None or again.run != run:
+                        return None
+                    execution = again
+                held = self.recorded(task, deadline) == run
+                if not held:
+                    return None
+        return None
 
     def _checkouts(
         self, root: Path, protected_paths: tuple[str, ...], repository_id: str, deadline: float
-    ) -> tuple[Path, list[dict[str, str]]] | None:
+    ) -> tuple[Path, list[dict[str, str]], tuple[Any, ...]] | None:
         """The common directory and the worktrees of ``root``, if the registry has it under ``repository_id`` now.
 
+        With them comes what tells later whether that list still holds.
         Only that entry is looked at: where others lead to has no say in it.
         """
         from multi_repo_registry import repository_local_path
@@ -1273,10 +1309,13 @@ class _InitialExecutions:
         ):
             return None
         common_dir = worker_workspace._common_dir(root, env=env, deadline=deadline)
-        listed = common_dir and worker_workspace._git_worktree_records(
+        if common_dir is None:
+            return None
+        holders = worker_workspace._branch_holder_files(common_dir)
+        listed = worker_workspace._git_worktree_records(
             root, env=env, timeout=worker_workspace._remaining_timeout(deadline)
         )
-        return (common_dir, listed) if common_dir and listed else None
+        return (common_dir, listed, holders) if listed else None
 
     def recorded(self, task: dict[str, Any], deadline: float) -> _InitialRun | None:
         """The card's first run by the queue, the records in memory and its process; TimeoutError when that takes too long."""
@@ -1338,6 +1377,7 @@ class _InitialExecutions:
         root: Path,
         common_dir: Path,
         records: list[dict[str, str]],
+        holders: tuple[Any, ...],
         protected_paths: tuple[str, ...],
         deadline: float,
     ) -> tuple[bool, tuple[Any, ...]] | None:
@@ -1358,8 +1398,13 @@ class _InitialExecutions:
             if read is None:
                 return None
             pushed, before, after = read
+            if pushed and before[:2] == after[:2]:
+                # Of this checkout, which led to this repository all along. The push itself may
+                # be what changed: that the next read finds it gone does not undo it.
+                self.seen_pushed.add(run)
             if before == after:
-                return pushed, after
+                registration, settings, files = after
+                return pushed, (registration, settings, files + holders)
         return None
 
     def _read_checkout(
@@ -1746,12 +1791,13 @@ def reconcile_task_reality(
             return _on_origin(listed, listed_at, *read), False
         if task_id in now:
             confirm(task_id, end, len(now))
+        if task_id in proven and not proven[task_id].pushed and proven[task_id].run in at_last.seen_pushed:
+            # Pushed after the last list, whatever became of the trace or the run since.
+            return None, False
         if task_id not in now:
             return (None if task_id in led_astray else False), False
         # Judged once, so it takes no part of the time of those behind it.
         (run, pushed, _), pushed_now = proven[task_id], now.pop(task_id).pushed
-        if pushed_now and not pushed:
-            return None, False
         unpublished = not pushed and _never_published(branch, run.queued_at, earlier[task_id], recent)
         if unpublished and pushed_now is not None:
             return False, True

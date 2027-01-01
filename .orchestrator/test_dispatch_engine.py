@@ -6,6 +6,7 @@ import functools
 import itertools
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -3030,10 +3031,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     self.assertEqual(poll(at, change), (warning, False))
             # Without a record or a second list, the first list stands for a card
             # whose first execution is not proven to go on.
-            if name not in {
-                "queue lease expired", "the lease is another allocation", "the event was pruned",
-                "another process under the same run id",
-            }:
+            if name not in {"queue lease expired", "the event was pruned"}:
                 continue
             with self.subTest(name, unanswered="list 2"):
                 self.assertEqual(
@@ -3498,6 +3496,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         clone, alias = self.tmp_path / "deleting-clone", self.tmp_path / "origin-by-url.git"
         self._git("clone", self.origin_path, clone, cwd=self.tmp_path)
         alias.symlink_to(self.origin_path)
+        spare, added = self.tmp_path / "spare-checkout", self.tmp_path / "added-checkout"
+        self._git("worktree", "add", "--detach", spare, cwd=self.repo_root)
         warned = self._exact_missing_branch_warning("T-A-SLOW")
         # A lease that holds something else in the place of a name proves nothing for
         # its own card, whichever it is, and nothing against the other one.
@@ -3518,11 +3518,12 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 self.assertEqual({run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs)
         # The queue is read before the checkouts are, and replaced while the last proof
         # reads one of them, which then answers in time. Whichever card that is, no card
-        # is excused by an event that is gone, and one whose event is kept still is.
+        # is excused by an event that is gone, and one whose event is kept still is. That the
+        # slow card's own goes is among the cases below.
         queue_text, real_checkout = self.event_queue_path.read_text(encoding="utf-8"), worker_workspace._checkout_state
         both = (slow, healthy)
         for read, removed in (
-            (slow, (slow,)), (slow, (healthy,)), (healthy, (slow,)), (healthy, both), (healthy, ()),
+            (slow, (healthy,)), (healthy, both), (healthy, ()),
         ):
             with self.subTest("queue replaced", read=read["task_id"], removed=[ctx["task_id"] for ctx in removed]):
                 self.status_path.write_text(board, encoding="utf-8")
@@ -3554,18 +3555,21 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     )
                 self.assertEqual({run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs)
         # What excuses the slow card ends after it was proven for the last time and while
-        # another read is under way: the healthy card's checkout, its process, or the queue
-        # file. All answers are in time and nothing else changes. Wherever the card is on the
-        # board, it is missed from then on, the other one is not, and neither starts again.
+        # another read is under way: its own process, or the healthy card's checkout or
+        # process, or the queue file. All answers are in time and nothing else changes.
+        # Wherever the card is on the board, it is missed from then on, the other one is
+        # not, and neither starts again.
         real_bytes, real_file_state = Path.read_bytes, runtime_state.event_queue_file_state
         slow_head = Path(state["worker_worktrees"]["leases"]["T-A-SLOW"][
             runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD
         ]["admin"]) / "HEAD"
+        spare_head = Path(self._git("rev-parse", "--absolute-git-dir", cwd=spare)) / "HEAD"
         on_branch, detached = slow_head.read_text(encoding="utf-8"), self._git("rev-parse", "HEAD", cwd=place) + "\n"
         names = {ctx["worktree_path"].resolve(): f"checkout of {ctx['task_id']}" for ctx in both}
         names |= {Path(f"/proc/{ctx['pid']}/cmdline"): f"process of {ctx['task_id']}" for ctx in both}
-        real_unchanged = worker_workspace._checkout_unchanged
+        real_unchanged, real_ended = worker_workspace._checkout_unchanged, dispatch_engine._has_ended
         its_process, moved = Path(f"/proc/{slow['pid']}/cmdline"), place.with_name("moved-away")
+        on_origin = f"HEAD:refs/heads/{slow['branch']}"
 
         class Clock(datetime):
             ahead = timedelta()
@@ -3574,19 +3578,64 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             def now(cls, tz=None):
                 return datetime.now(tz) + cls.ahead
 
-        # Each is looked at for the last proof (1), once all are proven (2), and when it is judged (3).
-        others_checkout = ("checkout of T-B-HEALTHY", 1)
-        others_process, others_last_process = (("process of T-B-HEALTHY", time_) for time_ in (2, 3))
+        def drop_event() -> None:
+            events = self.read_events()
+            runtime_state.replace_event_queue(
+                self.config, original_events=events,
+                retained_events=[event for event in events if event["event_id"] != slow["event_id"]],
+            )
+
+        def lose_push() -> None:
+            self._git("push", "origin", f":refs/heads/{slow['branch']}", cwd=clone)
+            self._git("update-ref", "-d", f"refs/remotes/origin/{slow['branch']}")
+
+        def expire() -> None:
+            Clock.ahead = timedelta(hours=2)
+
+        happens = {
+            "run": expire,
+            "queue record": expire,
+            "event": drop_event,
+            "checkout": lambda: slow_head.write_text(detached, encoding="utf-8"),
+            "checkout moved": lambda: (place.rename(moved), place.symlink_to(moved)),
+            "process": lambda: None,
+            # Git lets nobody do this by accident, and lets everybody do it with a flag.
+            "another checkout takes the branch": lambda: spare_head.write_text(on_branch, encoding="utf-8"),
+            "another checkout is added on the branch": lambda: self._git(
+                "worktree", "add", "--force", added, slow["branch"], cwd=self.repo_root
+            ),
+            "nothing, but HEAD is written again": lambda: slow_head.write_text(on_branch, encoding="utf-8"),
+            "nothing, but another checkout is added": lambda: self._git(
+                "worktree", "add", "--detach", added, cwd=self.repo_root
+            ),
+            # It was pushed when all remote reads were over, and the last proof saw the trace.
+            "the first push": lose_push,
+            "the first push, and the run": lambda: (lose_push(), expire()),
+        }
+        # Each is looked at for the last proof (1), once all are proven (2), and when it is judged (3),
+        # the queue file before and after the process each time.
+        own, others, others_checkout = "process of T-A-SLOW", "process of T-B-HEALTHY", "checkout of T-B-HEALTHY"
         for first, ends, (during, number) in (
-            ("T-A-SLOW", "run", ("process of T-A-SLOW", 2)),
-            ("T-A-SLOW", "run", ("process of T-A-SLOW", 3)),
-            ("T-A-SLOW", "queue record", others_process),
-            *(("T-A-SLOW", ends, others_checkout) for ends in ("checkout", "process")),
-            *(("T-A-SLOW", ends, others_process) for ends in ("checkout", "checkout moved", "process")),
-            *(("T-A-SLOW", ends, ("queue file", 4)) for ends in ("run", "checkout", "process")),
-            *(("T-A-SLOW", ends, others_process) for ends in ("nothing", "nothing, but HEAD is written again")),
-            *(("T-B-HEALTHY", ends, others_last_process) for ends in ("run", "checkout", "process")),
-            *(("T-B-HEALTHY", ends, ("queue file", 5)) for ends in ("queue record", "checkout", "process")),
+            ("T-A-SLOW", "run", (own, 3)),
+            ("T-B-HEALTHY", "queue record", (own, 3)),
+            *(
+                (first, ends, during)
+                for first in ("T-A-SLOW", "T-B-HEALTHY")
+                for ends, during in (
+                    ("event", (own, 3)), ("checkout", (own, 3)),
+                    ("another checkout takes the branch", (others, 2)), ("the first push", (others, 2)),
+                )
+            ),
+            ("T-A-SLOW", "another checkout is added on the branch", (others, 2)),
+            ("T-B-HEALTHY", "nothing, but another checkout is added", (others, 2)),
+            ("T-A-SLOW", "process", (others_checkout, 1)),
+            *(
+                ("T-A-SLOW", ends, (others, 2))
+                for ends in ("checkout moved", "nothing, but HEAD is written again", "the first push, and the run")
+            ),
+            ("T-B-HEALTHY", "process", (others, 3)),
+            *(("T-A-SLOW", ends, ("queue file", 7)) for ends in ("run", "checkout")),
+            *(("T-B-HEALTHY", ends, ("queue file", 9)) for ends in ("checkout", "process")),
         ):
             with self.subTest("ends for the slow card", first=first, ends=ends, during=during, number=number):
                 ordered = json.loads(board)
@@ -3599,10 +3648,16 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         ("run", after["workers"][ctx["run_id"]]),
                         ("queue record", after["queue"]["events"][ctx["event_id"]]),
                     ):
-                        soon = ctx is slow and name == ends
+                        soon = ctx is slow and ends.endswith(name)
                         holder["lease_expires_at"] = common.isoformat_utc(
                             datetime.now(UTC) + timedelta(hours=1 if soon else 3)
                         )
+                pushed = ends.startswith("the first push")
+
+                def arm(_armed=armed, _pushed=pushed) -> None:
+                    if _pushed:
+                        self._git("push", "origin", on_origin, cwd=place)
+                    _armed.append(True)
 
                 def look(
                     name: str, _looks=looks, _armed=armed, _ended=ended, _ends=ends, _at=(during, number)
@@ -3612,15 +3667,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     _looks.append(name)
                     if (name, _looks.count(name)) == _at:
                         _ended.append(_ends)
-                        if _ends in {"run", "queue record"}:
-                            Clock.ahead = timedelta(hours=2)
-                        elif _ends == "checkout":
-                            slow_head.write_text(detached, encoding="utf-8")
-                        elif _ends == "checkout moved":
-                            place.rename(moved)
-                            place.symlink_to(moved)
-                        elif _ends == "nothing, but HEAD is written again":
-                            slow_head.write_text(on_branch, encoding="utf-8")
+                        happens[_ends]()
 
                 def read_bytes(path, _look=look, _ended=ended):
                     if path == its_process and _ended == ["process"]:
@@ -3629,6 +3676,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     if path in names:
                         _look(names[path])
                     return answer
+
+                def has_ended(process, _ended=ended):
+                    of = re.search(r"^Pid:\t(\d+)$", Path(f"/proc/self/fdinfo/{process}").read_text(), re.M)
+                    return real_ended(process) or (_ended == ["process"] and int(of[1]) == slow["pid"])
 
                 def checkout_state(common_dir, checkout, *args, _look=look, **limits):
                     answer = real_checkout(common_dir, checkout, *args, **limits)
@@ -3643,33 +3694,52 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 try:
                     with (
                         mock.patch.object(Path, "read_bytes", read_bytes),
+                        mock.patch.object(dispatch_engine, "_has_ended", has_ended),
                         mock.patch.object(worker_workspace, "_checkout_state", checkout_state),
                         mock.patch.object(runtime_state, "event_queue_file_state", file_state),
                         mock.patch.object(supervisor, "datetime", Clock),
                         mock.patch.object(dispatch_engine, "datetime", Clock),
+                        # Nothing blocks here, and some of it takes Git a moment.
+                        mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 120.0),
                     ):
-                        for hooks in ({"recent": lambda _armed=armed: _armed.append(True)}, None):
+                        for round_, hooks in enumerate(({"recent": arm}, None), 1):
                             _reads, judged = self._watched_round(after, after=hooks)
                             self.assertEqual(ended, [ends], looks)
-                            kept = ends.startswith("nothing")
-                            self.assertEqual(
-                                judged,
-                                {
-                                    "T-A-SLOW": excused if kept else unproven, "T-B-HEALTHY": excused,
-                                    "T-C-DELIVERED": unproven,
-                                },
+                            # The push came after both lists: no list says that it did not happen. That it
+                            # is gone again, the next round reads.
+                            of_slow = (
+                                excused if ends.startswith("nothing")
+                                else (None, False) if pushed and round_ == 1 else unproven
                             )
-                            self.assertEqual(self.task_record("T-A-SLOW")["next"], "Slow disk" if kept else warned)
+                            self.assertEqual(
+                                judged, {"T-A-SLOW": of_slow, "T-B-HEALTHY": excused, "T-C-DELIVERED": unproven}
+                            )
+                            self.assertEqual(
+                                self.task_record("T-A-SLOW")["next"], warned if of_slow == unproven else "Slow disk"
+                            )
                             self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
+                            self.assertEqual(
+                                marker in after["worker_worktrees"]["leases"]["T-A-SLOW"],
+                                ends == "the first push" and round_ == 2,
+                            )
                             self.assertEqual(
                                 {run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs
                             )
-                            self.assertEqual(self.event_queue_path.read_text(encoding="utf-8"), queue_text)
+                            self.assertEqual(
+                                [event["event_id"] for event in self.read_events()],
+                                [ctx["event_id"] for ctx in both if ctx is not slow or ends != "event"],
+                            )
                 finally:
                     slow_head.write_text(on_branch, encoding="utf-8")
+                    spare_head.write_text(detached, encoding="utf-8")
+                    self.event_queue_path.write_text(queue_text, encoding="utf-8")
                     if moved.exists():
                         place.unlink()
                         moved.rename(place)
+                    if added.exists():
+                        self._git("worktree", "remove", "--force", added, cwd=self.repo_root)
+                    if pushed:
+                        self._forget_pushes(slow)
         for name, published, stuck_from, of_slow in (
             ("before anything is proven", False, "list 1", (False, False)),
             ("before the last proof", False, "recent", (None, False)),
@@ -3761,6 +3831,19 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._reset_pr_stubs()
         self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
+
+    def test_a_watched_process_has_ended_once_it_exits_whoever_collects_it(self) -> None:
+        with subprocess.Popen(["sleep", "60"]) as process:
+            with dispatch_engine._watched_process(process.pid) as handle:
+                self.assertFalse(dispatch_engine._has_ended(handle))
+                process.kill()
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+                self.assertTrue(dispatch_engine._has_ended(handle))
+                process.wait()
+                self.assertTrue(dispatch_engine._has_ended(handle))
+        with dispatch_engine._watched_process(process.pid) as handle:
+            self.assertIsNone(handle)
+            self.assertTrue(dispatch_engine._has_ended(handle))
 
     def test_git_never_follows_what_changed_in_a_checkout_after_it_was_read(self) -> None:
         ctx = self.launch_first_dispatch_before_first_push("T-SWITCHED", progress_note="Working")
@@ -3910,6 +3993,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     ("unknown kind", "activity_type", "something_new"),
                     ("deletion that names a commit", "activity_type", "branch_deletion"),
                 )
+                # Each where it could pass for the other outcome.
+                if (where == "on it") == (field == "activity_type")
             ),
             # Nothing read before says so, and the next round does.
             ("gone after every read", {"after": {"recent": push_and_delete}}, None, note, False, warning),
@@ -5834,102 +5919,12 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(self.task_record(ident_id)["delivery"], {"verified_head": sha_a})
 
-        # Sub-scenario 3C: active live worker — write a native progress note FIRST, then
-        # break ONE credential at a time while the worker stays alive (event mismatch,
-        # branch mismatch, expired lease) so an unconditional note-preservation shortcut
-        # cannot pass these negative controls.
-        self.write_board({**self.read_board(), "tasks": []})
-        evt_drift_note = "Active event drift native progress before first push"
-        evt_drift_ctx = self.launch_first_dispatch_before_first_push(
-            "T-ACTIVE-EVENT-DRIFT",
-            progress_note=evt_drift_note,
-        )
-        evt_drift_state = evt_drift_ctx["state"]
-        evt_drift_id = evt_drift_ctx["task_id"]
-        evt_drift_run_id = evt_drift_ctx["run_id"]
-        evt_drift_event_id = evt_drift_ctx["event_id"]
-        self.assertEqual(self.task_record(evt_drift_id)["next"], evt_drift_note)
-        # Preserve real started event and worker.queue_event_id; corrupt ONLY lease binding.
-        evt_drift_state["worker_worktrees"]["leases"][evt_drift_id]["last_queue_event_id"] = "evt-mismatched"
-        self.assertEqual(
-            evt_drift_state["workers"][evt_drift_run_id]["queue_event_id"], evt_drift_event_id
-        )
-        self.assertEqual(evt_drift_state["queue"]["events"][evt_drift_event_id]["status"], "started")
-        evt_drift_state.pop("task_reality_reconciled_at", None)
-        supervisor.dispatch_ready_tasks(
-            self.config, evt_drift_state, provider_report=self.PROVIDER_REPORT
-        )
-        self.assertEqual(evt_drift_state["workers"][evt_drift_run_id]["status"], "running")
-        self.assertEqual(
-            evt_drift_state["workers"][evt_drift_run_id]["queue_event_id"], evt_drift_event_id
-        )
-        self.assertEqual(evt_drift_state["queue"]["events"][evt_drift_event_id]["status"], "started")
-        self.assertTrue(supervisor.pid_is_alive(evt_drift_ctx["pid"]))
-        self.assertTrue(supervisor.pid_is_alive(evt_drift_ctx["child_pid"]))
-        self.assertEqual(
-            self.task_record(evt_drift_id)["next"],
-            self._exact_missing_branch_warning(evt_drift_id),
-        )
-        self.assertTrue(
-            any(
-                e["type"] == "task_reality_unresolved" and e.get("task_id") == evt_drift_id
-                for e in self.read_logs()
-            )
-        )
-        self.assertEqual(
-            [e["event_id"] for e in self.read_events() if e.get("task_id") == evt_drift_id],
-            [evt_drift_event_id],
-        )
-        self.assertNotIn(f"task/{evt_drift_id}", self._remote_heads())
-        self.assertEqual(self.task_record(evt_drift_id)["branch"], f"task/{evt_drift_id}")
-        self.assertEqual(self.task_record(evt_drift_id)["status"], "in_progress")
-        self.assertFalse(task_reality.task_has_delivery_evidence(self.task_record(evt_drift_id)))
-        self._terminate_tracked_worker(evt_drift_ctx["pid"], evt_drift_ctx["child_pid"], timeout=5.0)
-
-        # Active worker — branch credential mismatch with native progress note written first.
-        self.write_board({**self.read_board(), "tasks": []})
-        branch_drift_note = "Active branch drift native progress before first push"
-        branch_drift_ctx = self.launch_first_dispatch_before_first_push(
-            "T-ACTIVE-BRANCH-DRIFT",
-            progress_note=branch_drift_note,
-        )
-        branch_drift_state = branch_drift_ctx["state"]
-        self.assertEqual(self.task_record("T-ACTIVE-BRANCH-DRIFT")["next"], branch_drift_note)
-        self._git("checkout", "-B", "wrong-active-branch", cwd=branch_drift_ctx["worktree_path"])
-        branch_drift_state.pop("task_reality_reconciled_at", None)
-        supervisor.dispatch_ready_tasks(
-            self.config, branch_drift_state, provider_report=self.PROVIDER_REPORT
-        )
-        self.assertEqual(branch_drift_state["workers"][branch_drift_ctx["run_id"]]["status"], "running")
-        self.assertTrue(supervisor.pid_is_alive(branch_drift_ctx["pid"]))
-        self.assertTrue(supervisor.pid_is_alive(branch_drift_ctx["child_pid"]))
-        self.assertEqual(
-            self.task_record("T-ACTIVE-BRANCH-DRIFT")["next"],
-            self._exact_missing_branch_warning("T-ACTIVE-BRANCH-DRIFT"),
-        )
-        self.assertTrue(
-            any(
-                e["type"] == "task_reality_unresolved" and e.get("task_id") == "T-ACTIVE-BRANCH-DRIFT"
-                for e in self.read_logs()
-            )
-        )
-        self.assertNotIn("task/T-ACTIVE-BRANCH-DRIFT", self._remote_heads())
-        self.assertNotIn("wrong-active-branch", self._remote_heads())
-        self.assertEqual(
-            self._git("branch", "--show-current", cwd=branch_drift_ctx["worktree_path"]),
-            "wrong-active-branch",
-        )
-        self.assertEqual(
-            [e["event_id"] for e in self.read_events() if e.get("task_id") == "T-ACTIVE-BRANCH-DRIFT"],
-            [branch_drift_ctx["event_id"]],
-        )
-        self.assertEqual(self.task_record("T-ACTIVE-BRANCH-DRIFT")["branch"], "task/T-ACTIVE-BRANCH-DRIFT")
-        self._terminate_tracked_worker(
-            branch_drift_ctx["pid"], branch_drift_ctx["child_pid"], timeout=5.0
-        )
-
-        # Post-stop recovery case (progress_note=None to avoid review_churn decision hold):
-        # branch mismatch triggers takeover refusal (`wrong_branch`) in process_queue.
+        # Sub-scenario 3C: a live worker on another branch is missed, then after its stop
+        # the takeover is refused (`wrong_branch`) in process_queue. No progress note, to
+        # avoid the review_churn decision hold. That a live worker with a note is missed
+        # once its event, branch or lease does not match is in
+        # test_every_first_execution_fact_is_required_to_keep_unpublished_progress and in
+        # test_a_card_that_cannot_be_read_costs_the_others_nothing.
         self.write_board({**self.read_board(), "tasks": []})
         mismatch_ctx = self.launch_first_dispatch_before_first_push(
             "T-MISMATCH",

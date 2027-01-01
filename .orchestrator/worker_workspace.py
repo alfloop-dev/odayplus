@@ -985,6 +985,22 @@ def _checkout_state(
         return None
 
 
+def _branch_holder_files(common_dir: Path) -> tuple[tuple[str, tuple[int, ...] | None], ...]:
+    """What changes whenever another checkout is registered, removed, moved or put on another branch.
+
+    Read before Git lists the worktrees and still the same later, it says that the
+    list holds: which checkouts there are, where each is, and what each HEAD names.
+    """
+    registrations = common_dir / "worktrees"
+    files = [common_dir / "HEAD", registrations]
+    seen = [(str(path), _file_identity(path)) for path in files]
+    with contextlib.suppress(FileNotFoundError), os.scandir(registrations) as entries:
+        for entry in entries:
+            for name in ("HEAD", "gitdir"):
+                seen.append((os.path.join(entry.path, name), _file_identity(Path(entry.path, name))))
+    return tuple(seen)
+
+
 def _checkout_unchanged(state: tuple[Any, ...]) -> bool:
     """Whether every file a ``_checkout_state`` rests on is still the one it was, without Git or reading any."""
     registration, _settings, files = state
