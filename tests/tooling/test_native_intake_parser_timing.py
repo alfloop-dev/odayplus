@@ -2089,6 +2089,36 @@ def _junit_outcome(elements) -> tuple[str | None, str]:
     return next(((tag, outcome) for tag, outcome in _JUNIT_OUTCOMES if tag in elements), (None, "passed"))
 
 
+def _junit_testcases(seen: dict[str, str]) -> list[tuple[str, str | None]]:
+    """What pytest writes for one node with these phases: each testcase's outcome and, for an error, its phase.
+
+    One testcase, except that a failed call is closed before its failed teardown opens a second one.
+    """
+    elements = {phase: _PHASE_ELEMENTS.get((phase, seen.get(phase))) for phase in ("setup", "call", "teardown")}
+    both = (elements["call"], elements["teardown"]) == ("failure", "error")
+    return [(_junit_outcome({elements[p] for p in part})[1], next((p for p in part if elements[p] == "error"), None))
+        for part in ((("setup", "call"), ("teardown",)) if both else (tuple(elements),))]
+
+
+_FAILED_TWICE = _junit_testcases({"setup": "passed", "call": "failed", "teardown": "failed"})
+
+
+def _are_testcases(written: list[dict], expected: list[tuple[str, str | None]]) -> bool:
+    """An error phase which JUnit's message did not name contradicts nothing."""
+    return [c["outcome"] for c in written] == [outcome for outcome, _ in expected] and all(
+        c.get("error_phase") in (phase, None, UNKNOWN) for c, (_, phase) in zip(written, expected, strict=True))
+
+
+def _node_case(written: list[dict]) -> dict | None:
+    """One node's own result, or None if pytest cannot have written these for one execution of it.
+
+    Of two testcases the first is the call's; the second also has what the teardown recorded.
+    """
+    if len(written) != 1 and not _are_testcases(written, _FAILED_TWICE):
+        return None
+    return {**written[0], "properties": {k: v for c in written for k, v in (c["properties"] or {}).items()}}
+
+
 def _parse_junit(raw: bytes) -> tuple[list[dict], dict[str, int], dict[str, str]] | None:
     """Reduce in-memory JUnit to allow-listed cases; also return values the audit must not find."""
     try:
@@ -2593,43 +2623,49 @@ def _read_timing_file(path: Path, reasons: list[str]) -> list[dict]:
     return [] if dropped else rows  # a partly rejected receipt cannot prove a measurement
 
 
-def _junit_contradictions(rows: list[dict], raw: dict, cases: dict[str, dict], junit_counts: dict[str, int]) -> list[str]:
-    """Where the exit receipt's JUnit and the timing file's phases cannot be the same execution."""
-    if raw.get("counts") is None or raw.get("cases") is None:
-        return []  # absent, which contradicts nothing; missing_junit_* already says so
-    phases: dict[str, dict[str, str]] = {}
-    for row in rows:
-        if row["type"] == "phase":
-            phases.setdefault(row["node_ref"], {})[row["phase"]] = row["outcome"]
-    expected = {}
-    for ref, seen in phases.items():
-        written = [{_PHASE_ELEMENTS[end] for end in seen.items() if end in _PHASE_ELEMENTS}]
-        if (seen.get("call"), seen.get("teardown")) == ("failed", "failed"):
-            written = [{"failure"}, {"error"}]  # pytest closes the failed call and opens a second testcase
-        expected[ref] = [_junit_outcome(elements)[1] for elements in written]
+def _readable_case(case: dict | None) -> bool:
+    return case is not None and None not in (case["classname"], case["name"], case["outcome"])
+
+
+def _result_contradictions(raw: dict, exit_code: int | None, testcases: dict[str, list[dict]], junit_counts: dict[str, int],
+        phases: dict[str, dict[str, str]] | None) -> list[str]:
+    """Where the exit code, JUnit and the timing file's phases (None: no such file) cannot be one execution's.
+
+    Absent evidence contradicts nothing; missing_junit_* already says so.
+    """
     found = []
-    totals = Counter(outcome for outcomes in expected.values() for outcome in outcomes)
-    if any(totals[k] != junit_counts[k] for k in _OUTCOMES):
-        found.append("junit_phase_counts_mismatch")
-    if any(ref in cases and [cases[ref]["outcome"]] != outcomes for ref, outcomes in expected.items()):
-        found.append("junit_phase_outcome_mismatch")
-    return found
+    failures = {"phase": any("failed" in seen.values() for seen in phases.values())} if phases else {}
+    if raw.get("counts") is not None and raw.get("cases") is not None:
+        if not all(map(_readable_case, raw["cases"])):
+            return ["malformed_junit_case"]  # the rejected part may be what differs
+        failures["junit"] = junit_counts["failure"] + junit_counts["setup_error"] > 0
+        if raw["counts"] != junit_counts:
+            found.append("junit_counts_mismatch")
+        if phases is not None:
+            if set(phases) != set(testcases):
+                found.append("junit_phase_nodes_mismatch")
+            if not all(_are_testcases(testcases[ref], _junit_testcases(seen)) for ref, seen in phases.items() if ref in testcases):
+                found.append("junit_phase_outcome_mismatch")
+    return found + [f"exit_code_{source}_mismatch" for source, failed in failures.items()
+        if (exit_code == 0 and failed) or (exit_code == 1 and not failed)]
 
 
 def _judge_receipts(path: Path, raw: dict, spec: dict, exit_code: int | None, exit_status: str, identity_mismatch: bool,
-        cases: dict[str, dict], junit_counts: dict[str, int], reasons: list[str]) -> tuple[dict, list[dict]]:
+        testcases: dict[str, list[dict]], junit_counts: dict[str, int],
+        reasons: list[str]) -> tuple[dict, list[dict], dict[str, dict[str, str]]]:
     """Decide ONCE whether this group's receipts may be read; every later field follows from it.
 
     bound: timing file, PostgreSQL version and exit code are provably one execution's.
     single_only: nothing contradicts, but proof is missing (an older receipt, or no probe).
         Readable alone, never paired.
     untrusted: contradictory, or without an integer exit code or a timing file which ends in its
-        one session record. No timing row is returned, so nothing from it can reach the summary.
+        one session record. No timing row or phase is returned, so nothing from it can reach the summary.
     """
     plugin, present = spec["expects_plugin_receipt"], path.exists()
     missing: list[str] = []
     refused: list[str] = []
     rows: list[dict] = []
+    phases: dict[str, dict[str, str]] = {}
     if plugin and not present:
         refused.append("missing_probe_receipt")
     elif not plugin:
@@ -2651,23 +2687,33 @@ def _judge_receipts(path: Path, raw: dict, spec: dict, exit_code: int | None, ex
             refused.append("receipt_sha256_mismatch")
         if rows and not missing and raw["pg_server_version_num"] != _single_pg_version(_receipt_pg_versions(rows)):
             refused.append("exit_pg_version_mismatch")
+        recorded = [row for row in rows if row["type"] == "phase"]
+        for row in recorded:
+            phases.setdefault(row["node_ref"], {})[row["phase"]] = row["outcome"]
+        if sum(map(len, phases.values())) != len(recorded):
+            refused.append("duplicate_node_phase")
+        if any(count > 1 for count in Counter(row["node_ref"] for row in rows if row["type"] == "test").values()):
+            refused.append("duplicate_test_nodes")
         # Only one session record, written last, shows that this file is the whole execution.
         sessions = [row for row in rows if row["type"] == "session"]
         if rows and len(sessions) != 1:
             refused.append("duplicate_session_record" if sessions else "missing_session_record")
         elif rows and rows[-1] is not sessions[0]:
             refused.append("session_not_last_record")
-        elif rows and exit_code is not None and sessions[0]["exitstatus"] != exit_code:
-            refused.append("session_exit_mismatch")
-        refused += _junit_contradictions(rows, raw, cases, junit_counts) if rows else []
+        elif rows:
+            if exit_code is not None and sessions[0]["exitstatus"] != exit_code:
+                refused.append("session_exit_mismatch")
+            if sessions[0]["phase_counts"] != dict(Counter(f"{row['phase']}:{row['outcome']}" for row in recorded)):
+                refused.append("phase_counts_mismatch")
+    refused += _result_contradictions(raw, exit_code, testcases, junit_counts, phases if rows else None)
     for reason in refused:
         _add_unique_reason(reasons, reason)
     # Both already have their own reason in the summary.
     refused += ["process_timeout" if exit_status == "timeout" else "exit_code_unknown"] * (exit_code is None)
     refused += ["identity_mismatch"] * identity_mismatch
     trust = "untrusted" if refused else "single_only" if missing else "bound"
-    return {"expected": plugin, "trust": trust, "proven": trust == "bound", "reasons": [*missing, *refused]}, \
-        [] if refused else rows
+    binding = {"expected": plugin, "trust": trust, "proven": trust == "bound", "reasons": [*missing, *refused]}
+    return (binding, [], {}) if refused else (binding, rows, phases)
 
 
 def _check_tooling(raw: dict, exit_code: int | None, actual: Counter, valid: list[dict], reasons: list[str]) -> None:
@@ -2687,57 +2733,39 @@ def _check_tooling(raw: dict, exit_code: int | None, actual: Counter, valid: lis
         _add_unique_reason(reasons, "tooling_6ms_control_not_passed")
 
 
-def _check_junit(raw: dict, spec: dict, exit_code: int | None, reasons: list[str]) -> tuple[dict[str, dict], dict[str, int]]:
-    """Validate JUnit identity/counts; return {node_ref: case} only for an exact node match."""
-    counts, cases = raw.get("counts"), raw.get("cases")
-    if counts is None:
-        _add_unique_reason(reasons, "missing_junit_counts")
-    if cases is None:
-        _add_unique_reason(reasons, "missing_junit_cases")
-        cases = []
-    valid = [c for c in cases if c is not None and c["outcome"] is not None]
-    if len(valid) != len(cases):
-        _add_unique_reason(reasons, "malformed_junit_case")
+def _check_junit(raw: dict, spec: dict, exit_code: int | None,
+        reasons: list[str]) -> tuple[dict[str, list[dict]], dict[str, int]]:
+    """Validate JUnit identity; return every node's own testcases, in the order pytest wrote them, and the totals."""
+    for field in ("counts", "cases"):
+        if raw.get(field) is None:
+            _add_unique_reason(reasons, f"missing_junit_{field}")
+    valid = [c for c in raw.get("cases") or [] if _readable_case(c)]
     recomputed = {k: sum(c["outcome"] == k for c in valid) for k in _OUTCOMES}
-    if counts is not None and counts != recomputed:
-        _add_unique_reason(reasons, "junit_counts_mismatch")
-    actual = Counter((c["classname"], c["name"]) for c in valid)
-    if any(None in key for key in actual):
-        _add_unique_reason(reasons, "missing_junit_classname")
+    written: dict[tuple[str, str], list[dict]] = {}
+    for case in valid:
+        written.setdefault((case["classname"], case["name"]), []).append(case)
+    actual = Counter({identity: 1 if _node_case(own) else len(own) for identity, own in written.items()})
     if any(count > 1 for count in actual.values()):
         _add_unique_reason(reasons, "junit_duplicate_nodes")
     if spec["expected_nodes"] is None:
         _check_tooling(raw, exit_code, actual, valid, reasons)
-        return {}, recomputed
-    expected = {(_expected_junit_classname(n), n.split("::", 1)[-1]): _node_ref(n) for n in spec["expected_nodes"]}
-    if set(expected) - set(actual):
-        _add_unique_reason(reasons, "junit_missing_expected_nodes")
-    if set(actual) - set(expected):
-        _add_unique_reason(reasons, "junit_unexpected_nodes")
-    if actual != Counter(expected.keys()):
-        return {}, recomputed
-    return {expected[c["classname"], c["name"]]: c for c in valid}, recomputed
+    else:
+        expected = {(_expected_junit_classname(n), n.split("::", 1)[-1]) for n in spec["expected_nodes"]}
+        if expected - set(actual):
+            _add_unique_reason(reasons, "junit_missing_expected_nodes")
+        if set(actual) - expected:
+            _add_unique_reason(reasons, "junit_unexpected_nodes")
+    return {_node_ref(f"{classname.replace('.', '/')}.py::{name}"): own for (classname, name), own in written.items()}, recomputed
 
 
-def _check_phases(rows: list[dict], session: dict, refs: dict[str, str],
-        reasons: list[str]) -> tuple[Counter, dict[str, str]]:
-    totals = Counter(f"{r['phase']}:{r['outcome']}" for r in rows)
-    if session["phase_counts"] != dict(totals):
-        _add_unique_reason(reasons, "phase_counts_mismatch")
-    observed = Counter((r["node_ref"], r["phase"]) for r in rows)
-    seen = {ref for ref, _ in observed}
-    if seen - set(refs):
+def _check_phases(phases: dict[str, dict[str, str]], refs: dict[str, str], reasons: list[str]) -> None:
+    if set(phases) - set(refs):
         _add_unique_reason(reasons, "unexpected_phase_nodes")
-    if set(refs) - seen:
+    if set(refs) - set(phases):
         _add_unique_reason(reasons, "missing_phase_nodes")
-    if any(count > 1 for count in observed.values()):
-        _add_unique_reason(reasons, "duplicate_node_phase")
-    outcomes = {(r["node_ref"], r["phase"]): r["outcome"] for r in rows}
-    for ref in refs:
-        setup = outcomes.get((ref, "setup"))
-        if setup is None or (ref, "teardown") not in outcomes or (setup == "passed" and (ref, "call") not in outcomes):
+    for seen in (phases.get(ref, {}) for ref in refs):
+        if not {"setup", "teardown", *(["call"] if seen.get("setup") == "passed" else [])} <= set(seen):
             _add_unique_reason(reasons, "missing_node_phase")
-    return totals, {ref: outcome for (ref, phase), outcome in outcomes.items() if phase == "call"}
 
 
 def _check_sampler(record: dict, spec: dict, audit: dict, reasons: list[str]) -> None:
@@ -2914,28 +2942,27 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
         _add_unique_reason(reasons, "process_timeout" if exit_status == "timeout" else "exit_code_unknown")
     elif exit_code not in (0, 1):
         _add_unique_reason(reasons, f"abnormal_exit_code:{exit_code}")
-    cases, counts = _check_junit(raw, spec, exit_code, reasons)
+    testcases, counts = _check_junit(raw, spec, exit_code, reasons)
     junit_known = raw.get("counts") is not None and raw.get("cases") is not None
 
     receipt_path = output_dir / f"{label}.jsonl"
     receipt_present = receipt_path.exists()
     refs = _expected_node_refs_for_spec(spec)
-    binding, rows = _judge_receipts(
-        receipt_path, raw, spec, exit_code, exit_status, identity_mismatch, cases, counts, reasons)
+    binding, rows, phases = _judge_receipts(
+        receipt_path, raw, spec, exit_code, exit_status, identity_mismatch, testcases, counts, reasons)
+    cases = {ref: _node_case(written) for ref, written in testcases.items()}
     untrusted = binding["trust"] == "untrusted"
     versions = UNKNOWN if untrusted else _receipt_pg_versions(rows)
-    session, records, calls = None, {}, {}
+    session, records = None, {}
     timed = plugin and not untrusted
     if timed:
         session = rows[-1]  # judged above: the only one
-        phase_totals, calls = _check_phases([r for r in rows if r["type"] == "phase"], session, refs, reasons)
+        _check_phases(phases, refs, reasons)
+        calls = {ref: seen["call"] for ref, seen in phases.items() if "call" in seen}
         tests = [r for r in rows if r["type"] == "test"]
-        for ref, count in Counter(r["node_ref"] for r in tests).items():
-            if count > 1:
-                _add_unique_reason(reasons, "duplicate_test_nodes")
-            if ref not in refs:
-                _add_unique_reason(reasons, "unexpected_test_nodes")
         records = {r["node_ref"]: r for r in tests}
+        if set(records) - set(refs):
+            _add_unique_reason(reasons, "unexpected_test_nodes")
         if set(refs) - set(records):
             _add_unique_reason(reasons, "missing_test_nodes")
         for record in tests:
@@ -2945,22 +2972,16 @@ def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> d
                 if op["id"] <= 0 or op["id"] in known or (op["parent"] is not None and op["parent"] not in known):
                     _add_unique_reason(reasons, "malformed_operation_record")
                 known.add(op["id"])
-    if not plugin:
-        calls = {ref: {"failure": "failed"}.get(c["outcome"], c["outcome"]) for ref, c in cases.items()
-            if c["outcome"] in ("passed", "failure")}
-
     if timed:
-        effective = phase_totals["call:passed"] + phase_totals["call:failed"]
-        setup_errors, teardown_errors = phase_totals["setup:failed"], phase_totals["teardown:failed"]
+        effective = sum(outcome in ("passed", "failed") for outcome in calls.values())
+        setup_errors, teardown_errors = (
+            sum(seen.get(phase) == "failed" for seen in phases.values()) for phase in ("setup", "teardown"))
     else:
+        calls = {ref: {"failure": "failed"}.get(c["outcome"], c["outcome"]) for ref, c in cases.items()
+            if c and c["outcome"] in ("passed", "failure")}
         effective = counts["passed"] + counts["failure"]
         teardown_errors = sum(1 for c in raw.get("cases") or [] if c and c.get("error_phase") == "teardown")
         setup_errors = counts["setup_error"] - teardown_errors
-    failed_items = counts["failure"] + counts["setup_error"] + teardown_errors
-    if exit_code == 0 and failed_items:
-        _add_unique_reason(reasons, "exit_code_junit_mismatch")
-    if exit_code == 1 and junit_known and not failed_items:
-        _add_unique_reason(reasons, "nonzero_exit_without_test_failure")
     if not (timed or junit_known):
         pass  # nothing was counted; missing_junit_* already says so
     elif effective == 0:
@@ -3629,6 +3650,8 @@ def _write_synthetic_group(
         resolved_props = (properties_by_node or {}).get(nodeid, properties)
         case = {"classname": _expected_junit_classname(nodeid), "name": nodeid.split("::", 1)[-1],
             "outcome": outcomes[idx], "properties": resolved_props}
+        if outcomes[idx] == "setup_error":
+            case["error_phase"] = "teardown" if teardown_error and idx == len(selected_nodes) - 1 else "setup"
         if error_class_by_node and nodeid in error_class_by_node:
             if error_class_by_node[nodeid] is not None:
                 case["error_class"] = error_class_by_node[nodeid]
@@ -3901,12 +3924,15 @@ def test_matrix_sources_are_fresh_exact_commits_and_reject_substitution(tmp_path
 
 STAND_IN_PRODUCT_TESTS = '''
 import json, pytest
+# Every teardown fails as well, so moving the failed call to another node changes no total.
+FAILED_CALL = {"call_and_teardown_failure": "changed_replay", "failed_call_moved": "key_after_enqueue"}.get(MODE)
+def admit(): pass
 @pytest.fixture
 def outer(request):  # ends last, whatever became of the setup or call after it
     yield
     if MODE == "mixed_ends" and "disabled" in request.node.name:
         pytest.skip("raw exception detail")
-    assert MODE not in ("mixed_ends", "call_and_teardown_failure"), "raw exception detail"
+    assert MODE != "mixed_ends" and FAILED_CALL is None, "raw exception detail"
 @pytest.fixture
 def case(record_property, outer, request):
     if MODE == "mixed_ends" and "key_after" in request.node.name:
@@ -3923,28 +3949,31 @@ def case(record_property, outer, request):
 def test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost(case, record_property, fault):
     record_property("parser_admission_fault_reached", json.dumps([fault]))
     record_property("parser_admission_fault_rollback_unchanged", True)
+    admit()
+    assert FAILED_CALL != fault, "raw exception detail"
 @pytest.mark.parametrize("defect", ["changed_replay"])
 def test_closed_human_input_and_exact_replay_intent(case, defect):
-    assert MODE != "call_and_teardown_failure", "raw exception detail"
+    if FAILED_CALL == defect:
+        raise ValueError("raw exception detail")
 @pytest.mark.parametrize("value", [None], ids=["disabled-True"])
 def test_request_and_replay_require_both_current_human_and_current_manual_source(case, value): pass
 '''
 
 
-@pytest.mark.parametrize("mode,exit_code,counts,reason", [
-    # With the probe: skipped setup and failed teardown, both failed, passed call and skipped teardown.
-    ("mixed_ends", 1, {"passed": 0, "failure": 0, "setup_error": 2, "skipped": 1}, "teardown_errors:2"),
-    # A failed call whose teardown fails too is two testcases.
-    ("call_and_teardown_failure", 1, {"passed": 0, "failure": 1, "setup_error": 3, "skipped": 0}, "teardown_errors:3"),
-    ("normal", 0, {"passed": 3, "failure": 0, "setup_error": 0, "skipped": 0}, None),
-    ("teardown_failure", 1, {"passed": 0, "failure": 0, "setup_error": 3, "skipped": 0}, "teardown_errors:3"),
-    ("connection_failure", 0, {"passed": 0, "failure": 0, "setup_error": 0, "skipped": 3}, "skipped_cases:3"),
+@pytest.mark.parametrize("mode,label,exit_code,counts,reason", [
+    # Skipped setup and failed teardown, both failed, passed call and skipped teardown.
+    ("mixed_ends", "candidate-sampler-off", 1, {"passed": 0, "failure": 0, "setup_error": 2, "skipped": 1}, "teardown_errors:2"),
+    # A failed call whose teardown fails too is two testcases; without the probe only JUnit has that call.
+    ("call_and_teardown_failure", "candidate-unloaded", 1, {"passed": 0, "failure": 1, "setup_error": 3, "skipped": 0},
+        "teardown_errors:3"),
+    ("normal", "candidate-unloaded", 0, {"passed": 3, "failure": 0, "setup_error": 0, "skipped": 0}, None),
+    ("teardown_failure", "candidate-unloaded", 1, {"passed": 0, "failure": 0, "setup_error": 3, "skipped": 0}, "teardown_errors:3"),
+    ("connection_failure", "candidate-unloaded", 0, {"passed": 0, "failure": 0, "setup_error": 0, "skipped": 3}, "skipped_cases:3"),
 ])
 def test_matrix_cli_runs_real_pytest_from_relative_paths_without_raw_output(
-        tmp_path, monkeypatch, capsys, mode, exit_code, counts, reason):
+        tmp_path, monkeypatch, capsys, mode, label, exit_code, counts, reason):
     repo, caller = tmp_path / "repo", tmp_path / "caller"
-    probed = mode in ("mixed_ends", "call_and_teardown_failure")
-    label = "candidate-sampler-off" if probed else "candidate-unloaded"
+    probed = label != "candidate-unloaded"
     _commit_matrix_repository(repo, monkeypatch, f"MODE = {mode!r}\n" + STAND_IN_PRODUCT_TESTS, _stand_in_product_classes())
     caller.mkdir()
     monkeypatch.chdir(caller)
@@ -3965,6 +3994,10 @@ def test_matrix_cli_runs_real_pytest_from_relative_paths_without_raw_output(
     assert rc == (0 if reason is None else 1)
     reasons = summary["runs"][0]["sampling"]["reasons"]
     assert reasons == [] if reason is None else reason in reasons
+    assert "junit_duplicate_nodes" not in reasons  # two testcases, when pytest itself wrote them for one node
+    if mode == "call_and_teardown_failure":  # a teardown error alone does not say how the call ended
+        assert [(n["call_outcome"], n["case_error_class"]) for n in summary["runs"][0]["nodes"]] == [
+            (None, "AssertionError"), ("failed", "ValueError"), (None, "AssertionError")]
     # What pytest itself wrote for one execution never contradicts that execution's phases.
     assert summary["runs"][0]["run_binding"]["trust"] == ("bound" if probed else "single_only")
     assert not list(caller.rglob("*.xml")) and not list(caller.rglob("*.log"))
@@ -4296,18 +4329,6 @@ def test_matrix_summary_rejects_invalid_rollback_control_and_pg_version_pair_mis
             (),
         ),
         (
-            "exit-zero-with-failure",
-            {"exit_code": 0, "passed": 0, "failed": 1},
-            {"rollback_control_exit_not_nonzero"},
-            ("exit_code_junit_mismatch",),
-        ),
-        (
-            "exit-one-with-pass",
-            {"exit_code": 1, "passed": 1, "failed": 0},
-            {"rollback_control_call_not_failed"},
-            ("nonzero_exit_without_test_failure",),
-        ),
-        (
             "exit-two-with-failure",
             {"exit_code": 2, "passed": 0, "failed": 1},
             {"rollback_control_exit_not_nonzero"},
@@ -4504,7 +4525,7 @@ def test_matrix_other_batchs_timing_never_reaches_the_summary(tmp_path, legacy):
     assert run["test_exit"] == {"exit_code": 1, "status": "nonzero", "passed": 0, "failed": 3, "setup_error": 0, "skipped": 0}
     assert not any(r.startswith(("setup_errors", "partial_calls")) for r in run["sampling"]["reasons"])
     # Older files have no ID to compare, but these two results cannot be one execution's either.
-    assert set(run["run_binding"]["reasons"]) >= ({"junit_phase_counts_mismatch", "junit_phase_outcome_mismatch"} if legacy
+    assert set(run["run_binding"]["reasons"]) >= ({"junit_phase_outcome_mismatch"} if legacy
         else {"run_id_mismatch", "receipt_sha256_mismatch"})
 
 
@@ -4530,6 +4551,11 @@ def _assert_unread(summary: dict, label: str) -> None:
     assert completeness["measurement_complete"] is completeness["selected_scope_complete"] is False
 
 
+def _matrix_cases(*outcomes: str, nodes=MATRIX_NODES, error_phase: str | None = None) -> list[dict]:
+    return [{"classname": _expected_junit_classname(n), "name": n.split("::", 1)[-1], "outcome": outcome, "properties": {},
+        **({"error_phase": error_phase} if outcome == "setup_error" else {})} for n, outcome in zip(nodes, outcomes, strict=True)]
+
+
 @pytest.mark.parametrize("group,trust,status,reason", [
     ({}, "bound", "nonzero", None),
     ({"exit_code": 0, "passed": 3, "failed": 0}, "bound", "passed", None),
@@ -4542,6 +4568,26 @@ def _assert_unread(summary: dict, label: str) -> None:
     ({"write_session": False, "legacy": True}, "untrusted", "nonzero", "missing_session_record"),
     ({"extra_session": True}, "untrusted", "nonzero", "duplicate_session_record"),
     ({"trailing_after_session": True}, "untrusted", "nonzero", "session_not_last_record"),
+    # Contradictions known without any run ID: an older receipt is refused for them as well.
+    *(({**group, "legacy": legacy}, "untrusted", status, reason) for legacy in (False, True) for group, status, reason in (
+        ({"session_phase_counts": {"call:failed": 2}}, "nonzero", "phase_counts_mismatch"),
+        ({"exit_code": 0}, "passed", "exit_code_junit_mismatch"),
+        ({"exit_code": 0, "exit_fields": {"counts": None, "cases": None}}, "passed", "exit_code_phase_mismatch"),
+        ({"passed": 3, "failed": 0}, "nonzero", "exit_code_junit_mismatch"),
+        ({"exit_fields": {"counts": {"passed": 1, "failure": 2, "setup_error": 0, "skipped": 0}}}, "nonzero",
+            "junit_counts_mismatch"),
+        # The same totals, by node: another failure, a node twice instead of the third, the other end's error.
+        ({"passed": 2, "failed": 1, "cases_override": _matrix_cases("failure", "passed", "passed")}, "nonzero",
+            "junit_phase_outcome_mismatch"),
+        ({"cases_override": _matrix_cases(*["failure"] * 3, nodes=[*MATRIX_NODES[:2], MATRIX_NODES[1]])}, "nonzero",
+            "junit_phase_nodes_mismatch"),
+        ({"passed": 2, "failed": 0, "setup_error": 1, "teardown_error": 1,
+            "cases_override": _matrix_cases("passed", "passed", "setup_error", error_phase="setup")}, "nonzero",
+            "junit_phase_outcome_mismatch"),
+        *(({"nodes": [*MATRIX_NODES, MATRIX_NODES[0]], "failed": 4}, "nonzero", duplicate)
+            for duplicate in ("duplicate_node_phase", "duplicate_test_nodes")))),
+    # Unreadable is not contradictory, but a partly rejected JUnit proves no result either.
+    ({"cases_override": _matrix_cases("failure", "failure", "other")}, "untrusted", "nonzero", "malformed_junit_case"),
     ({"exit_fields": {"probe_sha256": "f" * 64}}, "untrusted", "nonzero", "identity_mismatch"),
     ({"write_receipt": False}, "untrusted", "nonzero", "missing_probe_receipt"),
     ({"extra_jsonl_field": {"unlisted": 1}}, "untrusted", "nonzero", "unreadable_probe_receipt"),
@@ -4579,7 +4625,9 @@ def test_matrix_trust_in_a_receipt_decides_every_field_below_it(tmp_path, group,
         ["baseline-4ms", *[label] * (status == "nonzero")], [label] * (status == "timeout"), [label] * (status == UNKNOWN))
     assert {c["exit_code"] for c in summary["matrix_cells"] if c["label"] == label} == {shown}
     junit = (run["test_exit"]["passed"], run["test_exit"]["failed"])
-    assert junit == ((UNKNOWN, UNKNOWN) if written["counts"] is None else (group.get("passed", 0), group["failed"]))
+    outcomes = Counter(c["outcome"] for c in written["cases"] or ())
+    assert junit == ((UNKNOWN, UNKNOWN) if written["counts"] is None else (outcomes["passed"], outcomes["failure"]))
+    assert run["counts"] == written["counts"]  # as written, next to whatever contradicts it
     assert run["sampling"]["complete"] is (trust != "untrusted") and rc == (0 if trust == "bound" else 1)
     if trust == "untrusted":
         _assert_unread(summary, label)
@@ -4596,6 +4644,12 @@ def test_matrix_untrusted_group_establishes_no_control(tmp_path, label):
     assert all(c["established"] is True for c in _summarize_one(tmp_path / "trusted", label, **group)["controls"])
     fields = {"exit_code": ...} if label == "candidate-unloaded" else {"run_id": "e" * 32}
     _assert_unread(_summarize_one(tmp_path / "untrusted", label, **group, exit_fields=fields), label)
+    # An exit code its own JUnit contradicts, with or without the probe; the code itself is kept.
+    other = 1 - group.get("exit_code", 0)
+    summary = _summarize_one(tmp_path / "other-exit", label, **{**group, "exit_code": other})
+    _assert_unread(summary, label)
+    assert "exit_code_junit_mismatch" in summary["runs"][0]["run_binding"]["reasons"]
+    assert summary["test_exit_summary"]["by_label"] == {label: other}
 
 
 def test_matrix_run_killed_by_the_runner_is_the_only_timeout(tmp_path, monkeypatch):
@@ -4696,15 +4750,20 @@ STAND_IN_SERVER_VERSIONS = {
 STAND_IN_OBSERVED_TESTS = '''
 from pathlib import Path
 from types import SimpleNamespace
+from shared.infrastructure.persistence.job_queue import DurableJobQueue
+def admit():
+    with PROBE.observe("parser_admit"):
+        DurableJobQueue().enqueue(SimpleNamespace(job_type="native-intake-parser"))
 @pytest.fixture(autouse=True)
 def observed(request):
+    global PROBE
     group = f"{Path('product.txt').read_text()}-{request.config.getoption('parser_timing_delay_ms'):g}"
-    probe = request.config.pluginmanager.get_plugin("parser-timing-receipts").probe
-    with probe.observe("parser_admit"):
+    PROBE = request.config.pluginmanager.get_plugin("parser-timing-receipts").probe
+    with PROBE.observe("parser_admit"):
         for version in VERSIONS[group]:
             info = SimpleNamespace(backend_pid=1, server_version=version)
             connection = type("Connection", (), {"info": info})()
-            probe.execute(lambda *a: None, SimpleNamespace(connection=connection), "SELECT 1")
+            PROBE.execute(lambda *a: None, SimpleNamespace(connection=connection), "SELECT 1")
 '''
 
 
@@ -4751,6 +4810,61 @@ def test_matrix_runner_binds_each_group_to_its_own_run_and_measured_version(tmp_
     assert summary["test_exit_summary"]["by_label"] == {"baseline-4ms": 0, "candidate-4ms": 0}
 
 
+def _as_legacy(directory: Path, label: str) -> None:
+    """The same execution's receipts as they were written before run IDs."""
+    timing, exit_path = directory / f"{label}.jsonl", directory / f"{label}-exit.json"
+    rows = [json.loads(line) for line in timing.read_text(encoding="utf-8").splitlines()]
+    timing.write_text("".join(json.dumps({k: v for k, v in row.items() if k != "connections"}) + "\n"
+        for row in rows if row["type"] != "run"), encoding="utf-8")
+    record = json.loads(exit_path.read_text(encoding="utf-8"))
+    exit_path.write_text(json.dumps({k: v for k, v in record.items() if k not in ("run_id", "receipt_sha256")}),
+        encoding="utf-8")
+
+
+def test_matrix_failed_call_moved_to_another_node_is_another_batch(tmp_path, monkeypatch):
+    """Real pytest: every teardown fails, and one node's call too. Only which node differs, so all totals agree."""
+    repo, label, labels = tmp_path / "repo", "candidate-4ms", ["baseline-4ms", "candidate-4ms"]
+    _commit_matrix_repository(repo, monkeypatch, "import os\nMODE = os.environ['STAND_IN_MODE']\n"
+        f"VERSIONS = {STAND_IN_SERVER_VERSIONS!r}\n" + STAND_IN_PRODUCT_TESTS + STAND_IN_OBSERVED_TESTS,
+        _stand_in_product_classes())
+    monkeypatch.setattr(sys.modules[__name__], "_postgresql_preflight", lambda *_: {"server_version_num": 160009})
+    for mode in ("call_and_teardown_failure", "failed_call_moved"):
+        monkeypatch.setenv("STAND_IN_MODE", mode)
+        assert run_matrix_cli(["--output-dir", str(tmp_path / mode), "--archive-root", str(tmp_path / f"{mode}-src"),
+            "--repo", str(repo), "--dsn", "postgresql://u@127.0.0.1:1/x", *labels]) == 1
+    first, second = tmp_path / "call_and_teardown_failure", tmp_path / "failed_call_moved"
+    counts = {"passed": 0, "failure": 1, "setup_error": 3, "skipped": 0}
+    for legacy in (False, True):
+        # Each batch on its own: every node keeps its own call, error, enqueue and rollback evidence.
+        for source, calls, errors in (
+            (first, ["passed", "failed", "passed"], ["AssertionError", "ValueError", "AssertionError"]),
+            (second, ["failed", "passed", "passed"], ["AssertionError"] * 3),
+        ):
+            whole = _copy_batch(source, tmp_path / f"{source.name}-{legacy}")
+            if legacy:
+                _as_legacy(whole, label)
+            _, summary = _summarize_cli(whole)
+            run, (pair,) = summary["runs"][1], summary["paired_comparisons"]
+            assert run["counts"] == counts and run["exit_code"] == 1
+            assert run["run_binding"]["trust"] == ("single_only" if legacy else "bound")
+            assert pair["pg_version_matched"] is (None if legacy else True)
+            assert [n["call_outcome"] for n in run["nodes"]] == calls
+            assert [n["case_error_class"] for n in run["nodes"]] == errors
+            assert (run["nodes"][0]["rollback"], run["nodes"][0]["parser_enqueue_completed"]) == ("unchanged", True)
+            assert not {r for r in run["sampling"]["reasons"] if r.startswith(("junit_", "missing_rollback"))}
+        # The first batch's exit and JUnit beside the second batch's timing.
+        crossed = _copy_batch(first, tmp_path / f"crossed-{legacy}", receipts_from=second, label=label)
+        if legacy:
+            _as_legacy(crossed, label)
+        rc, summary = _summarize_cli(crossed)
+        _assert_unread(summary, label)
+        run, (pair,) = summary["runs"][1], summary["paired_comparisons"]
+        assert rc == 1 and pair["pg_version_matched"] is None
+        assert "junit_phase_outcome_mismatch" in run["run_binding"]["reasons"]
+        assert run["counts"] == counts and run["exit_code"] == 1  # the exit receipt's own evidence is kept
+        assert [n["call_outcome"] for n in run["nodes"]] == [None, "failed", None]
+
+
 def _tooling_receipt(*, drop_run: str | None = None, drop_everywhere: str | None = None, add: str | None = None) -> dict:
     """Whole-file receipt fields with one named node removed from, or added to, the run."""
     whole = [{"classname": classname, "name": name} for classname, name in _whole_tooling_file()]
@@ -4793,6 +4907,14 @@ def test_matrix_tooling_group_is_complete_only_as_the_whole_passing_file(tmp_pat
     skipped["exit_fields"]["counts"].update(passed=len(_whole_tooling_file()) - 1, skipped=1)
     summary = _summarize_one(tmp_path / "skipped-6ms", "tooling", **skipped)
     assert set(summary["runs"][0]["sampling"]["reasons"]) == {"skipped_cases:1", control}
+    # A failed test whose teardown fails too is still one collected node.
+    both = _tooling_receipt()
+    last = both["cases_override"][-1]
+    last["outcome"] = "failure"
+    both["cases_override"].append({**last, "outcome": "setup_error", "error_phase": "teardown"})
+    both["exit_fields"]["counts"].update(passed=len(_whole_tooling_file()) - 1, failure=1, setup_error=1)
+    summary = _summarize_one(tmp_path / "failed-twice", "tooling", exit_code=1, **both)
+    assert set(summary["runs"][0]["sampling"]["reasons"]) == {"tooling_exit_not_zero:1", "teardown_errors:1"}
     # Product groups keep a non-zero exit apart from measurement completeness.
     summary = _summarize_one(tmp_path / "product", "baseline-4ms", exit_code=1, passed=0, failed=3)
     assert summary["runs"][0]["exit_code"] == 1 and summary["runs"][0]["sampling"]["complete"] is True
@@ -4990,16 +5112,6 @@ def test_matrix_summary_enforces_operation_attribution_by_group_contract(tmp_pat
 
 def test_matrix_summary_rejects_missing_receipt_and_contract_mismatches(tmp_path):
     cases = [
-        (
-            "phase-counts-mismatch",
-            {"exit_code": 0, "passed": 3, "session_phase_counts": {"call:passed": 2}},
-            "phase_counts_mismatch",
-        ),
-        (
-            "exit-zero-with-failure",
-            {"exit_code": 0, "passed": 2, "failed": 1},
-            "exit_code_junit_mismatch",
-        ),
         ("abnormal-exit-code", {"exit_code": 2, "passed": 3}, "abnormal_exit_code:2"),
         (
             "teardown-error",
@@ -5014,13 +5126,6 @@ def test_matrix_summary_rejects_missing_receipt_and_contract_mismatches(tmp_path
         assert run_matrix_cli(["--summarize-only", "--output-dir", str(d)]) == 1, name
         summary = json.loads((d / "deidentified-summary.json").read_text(encoding="utf-8"))
         assert expected_reason in summary["runs"][0]["sampling"]["reasons"], (name, summary["runs"][0]["sampling"])
-
-    # JUnit vs phase per-node outcome mismatch (same aggregate counts).
-    swapped_cases = [{"classname": _expected_junit_classname(node), "name": node.split("::", 1)[-1], "outcome": outcome,
-        "properties": {}} for node, outcome in zip(MATRIX_NODES, ("failure", "passed", "passed"), strict=True)]
-    swap_summary = _summarize_one(tmp_path / "junit-phase-swap", "candidate-0ms", exit_code=1, passed=2, failed=1,
-        cases_override=swapped_cases)
-    assert "junit_phase_outcome_mismatch" in swap_summary["runs"][0]["sampling"]["reasons"]
 
 
 def test_matrix_summary_detects_missing_group_in_full_run(tmp_path):
