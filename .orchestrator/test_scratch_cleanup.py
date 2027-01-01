@@ -2,9 +2,10 @@
 """Acceptance tests for reclaiming worker scratch space.
 
 Nothing owned worker-runtime/scratch or the checkouts workers copy to /tmp, so
-both grew until the disk filled. The cases that matter are the ways a sweep does damage: deleting what a
-live process, an active run or a registered worktree still uses, or deleting
-commits that exist nowhere else.
+both grew until the disk filled. The cases that matter are the ways a sweep does
+damage: deleting what a live process, an open card or a registered worktree still
+uses, deleting content that exists nowhere else, or leaving no true record of
+what it deleted.
 """
 from __future__ import annotations
 
@@ -19,7 +20,9 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 import unittest
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,6 +43,9 @@ GIT_ENV = {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
 }
+
+
+SAVED = "x" * 128
 
 
 def git(cwd: Path, *args: str) -> None:
@@ -63,7 +69,11 @@ class ScratchCase(unittest.TestCase):
         home.start()
         self.addCleanup(home.stop)
         git(self.repo, "init", "-q", "-b", "main")
-        git(self.repo, "commit", "-q", "--allow-empty", "-m", "seed")
+        (self.repo / ".gitignore").write_text(
+            ".venv\n__pycache__\n*.receipt\n.orchestrator\n/ai-*\n", encoding="utf-8",
+        )
+        (self.repo / "saved.txt").write_text(SAVED, encoding="utf-8")
+        self.publish()
         # Entries are created now; the clock moves instead, because a ctime
         # cannot be set back and the sweep honours ctime.
         self.offset = 0.0
@@ -85,32 +95,118 @@ class ScratchCase(unittest.TestCase):
             "worker_scratch_cleanup": {"enabled": True, "root": str(self.root)},
         }
 
-    def entry(self, name: str, root: Path | None = None) -> Path:
+    def publish(self) -> None:
+        """Commit what the repository holds and have a remote branch reach it."""
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "published")
+        git(self.repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
+
+    def entry(self, name: str, root: Path | None = None, text: str = SAVED) -> Path:
+        """A leftover. By default a pushed commit holds its one file."""
         path = (root or self.root) / name
         path.mkdir(parents=True)
-        (path / "file").write_text("x" * 128, encoding="utf-8")
+        (path / "file").write_text(text, encoding="utf-8")
         return path
+
+    def receipt(self, run: str, task: str | None = "T-1", **fields) -> None:
+        """What worker_runner leaves for every run it started."""
+        path = self.runs.with_name("status") / f"{run}.json"
+        path.parent.mkdir(exist_ok=True)
+        prompt = "你被喚醒了。\n\n" + (f"Task ID: {task}\n" if task else "") + "原因: owned\n"
+        path.write_text(json.dumps({
+            "run_id": run, "status": "completed", "command": ["claude", "-p", prompt],
+            "started_at": "2026-12-31T01:00:00Z", "finished_at": "2026-12-31T02:00:00Z", **fields,
+        }), encoding="utf-8")
+
+    def truth(self, state=None, documents=(), tasks=None) -> None:
+        """Write the runtime state and the board a sweep reads."""
+        (self.repo / ".orchestrator/state.json").write_text(json.dumps(state or {}), encoding="utf-8")
+        board = [{"id": task, "status": status} for task, status in (tasks or {"T-1": "done"}).items()]
+        (self.repo / "ai-status.json").write_text(
+            json.dumps({"tasks": board, "notes": [json.loads(text) for text in documents]}), encoding="utf-8",
+        )
+
+    def make(self, **settings) -> scratch.Sweep:
+        self.config["worker_scratch_cleanup"].update(settings)
+        return scratch.Sweep(
+            scratch.worker_scratch_cleanup_settings(self.config), repo_root=self.repo, run_root=self.runs,
+            state_file=self.repo / ".orchestrator/state.json", status_file=self.repo / "ai-status.json",
+            apply=True, proc=self.proc,
+        )
 
     def sweep(
         self, *, hours: float = 30.0, state=None, documents=(), tasks=None, apply=True, failures=0, **settings,
     ):
         self.offset = hours * 3600.0
-        self.config["worker_scratch_cleanup"].update(settings)
-        sweep = scratch.Sweep(
-            scratch.worker_scratch_cleanup_settings(self.config),
-            repo_root=self.repo, run_root=self.runs, state=state or {}, documents=documents, apply=apply, proc=self.proc,
-            task_status=tasks,
-        )
+        self.truth(state, documents, tasks)
+        sweep = self.make(**settings)
+        sweep.apply = apply
         report = sweep.run()
         self.assertEqual(len(report["errors"]), failures, report["errors"])
         return report
+
+    @property
+    def report_dir(self) -> Path:
+        return self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
+
+    def rows(self) -> list[dict]:
+        logs = sorted(self.report_dir.glob("[0-9]*.jsonl"))
+        return [json.loads(line) for log in logs for line in log.read_text(encoding="utf-8").splitlines()]
+
+    def cycle(self, inject: str = "", hours: float = 30.0, proc: Path | None = None) -> int:
+        """One sweep the way the supervisor starts it: `maintain_worker_scratch` and a process of its own.
+
+        `inject` runs in that process before its `main`, with the module as `sc`.
+        Forking skips a second of imports; `SupervisorTests` start the real command.
+        """
+        self.offset = hours * 3600.0
+        started: list[int] = []
+        real = subprocess.Popen
+
+        def launch(args, *, stderr, **_kwargs):
+            started.append(os.fork())
+            if started[0]:
+                return mock.Mock(poll=lambda: None)
+            code = 70
+            try:
+                subprocess.Popen = real
+                os.dup2(stderr.fileno(), 2)
+                os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+                sys.stdout, sys.stderr = open(1, "w", closefd=False), open(2, "w", closefd=False)  # noqa: SIM115
+                sys.argv = args[1:]
+                scratch.Sweep.__init__.__kwdefaults__["proc"] = proc or self.proc
+                exec(inject, {  # noqa: S102
+                    "sc": scratch, "os": os, "signal": signal, "subprocess": subprocess, "sys": sys, "Path": Path,
+                })
+                code = scratch.main()
+            except BaseException:
+                traceback.print_exc()
+            finally:
+                sys.stderr.flush()
+                os._exit(code)
+
+        with (
+            mock.patch.object(scratch.subprocess, "Popen", side_effect=launch),
+            mock.patch.object(scratch.os, "nice", lambda _by: 0),
+        ):
+            scratch.maintain_worker_scratch(self.config, {})
+        self.assertEqual(len(started), 1)
+        return os.waitstatus_to_exitcode(os.waitpid(started[0], 0)[1])
+
+
+def files_in(root: Path) -> dict[str, int]:
+    """Every file below `root` with the space it takes."""
+    return {
+        str(path.relative_to(root)): path.lstat().st_blocks * 512
+        for path in root.rglob("*") if path.is_symlink() or not path.is_dir()
+    }
 
 
 class SweepTests(ScratchCase):
     def test_idle_entry_is_removed_and_reported(self) -> None:
         path = self.entry("round-1")
         loose = self.root / "notes.txt"
-        loose.write_text("x", encoding="utf-8")
+        loose.write_text(SAVED, encoding="utf-8")
         report = self.sweep()
         self.assertFalse(path.exists() or loose.exists())
         self.assertEqual(report["removed"], 2)
@@ -120,6 +216,23 @@ class SweepTests(ScratchCase):
         path = self.entry("round-1")
         self.assertEqual(self.sweep(hours=23)["kept"], {"recent": 1})
         self.assertTrue(path.exists())
+
+    def test_what_no_pushed_commit_holds_is_kept_and_listed(self) -> None:
+        """Whatever its name, layout or age: nothing can tell it from somebody's only copy."""
+        kinds = {"note": "only here\n", "pytest-of-else": "log\n"}
+        for name, text in kinds.items():
+            self.entry(name, text=text)
+        (self.root / "loose.txt").write_text("only here\n", encoding="utf-8")
+        (self.root / "partly").mkdir()
+        (self.root / "partly/saved").write_text(SAVED, encoding="utf-8")
+        (self.root / "partly/new").write_text("only here\n", encoding="utf-8")
+        for hours in (30, 999):
+            report = self.sweep(hours=hours)
+            self.assertEqual((report["removed"], report["kept"]), (0, {"unproven": 4}))
+        undecided = report["undecided"]
+        self.assertEqual((undecided["count"], undecided["largest"][0]["name"]), (4, "tmp/partly"))
+        self.assertEqual({item["because"] for item in undecided["largest"]}, {"unproven"})
+        self.assertEqual(len(files_in(self.root)), 5)
 
     def test_old_mtimes_from_an_unpacked_archive_do_not_make_it_idle(self) -> None:
         path = self.entry("unpacked")
@@ -182,7 +295,7 @@ class SweepTests(ScratchCase):
         other = self.repo.parent / "other"
         git(self.repo, "clone", "-q", str(self.repo), str(other))
         git(other, "worktree", "add", "-q", "--detach", str(self.root / "tree"))
-        self.assertEqual(self.sweep(hours=9999)["kept"], {"git_worktree": 1})
+        self.assertEqual(self.sweep(hours=9999)["kept"], {"git_checkout": 1})
 
     def test_unreadable_worktree_list_stops_the_sweep(self) -> None:
         path = self.entry("round-1")
@@ -191,39 +304,41 @@ class SweepTests(ScratchCase):
             self.sweep()
         self.assertTrue(path.exists())
 
-    def test_unsaved_git_work_is_kept_past_all_idle_thresholds(self) -> None:
-        clone = self.root / "clone"
-        git(self.repo, "clone", "-q", str(self.repo), str(clone))
-        dirty = self.root / "dirty"
-        git(self.repo, "clone", "-q", str(self.repo), str(dirty))
-        (dirty / "new.txt").write_text("x", encoding="utf-8")
-        modified = self.root / "modified"
-        git(self.repo, "clone", "-q", str(self.repo), str(modified))
-        (modified / "tracked.txt").write_text("v1\n", encoding="utf-8")
-        git(modified, "add", "tracked.txt")
-        git(modified, "commit", "-q", "-m", "tracked")
-        git(self.repo, "fetch", "-q", str(modified), "HEAD:refs/remotes/origin/tracked")
-        (modified / "tracked.txt").write_text("v2\n", encoding="utf-8")
-        stashed = self.root / "stashed"
-        git(self.repo, "clone", "-q", str(self.repo), str(stashed))
-        (stashed / "s.txt").write_text("s\n", encoding="utf-8")
-        git(stashed, "add", "s.txt")
-        git(stashed, "commit", "-q", "-m", "s")
-        git(self.repo, "fetch", "-q", str(stashed), "HEAD:refs/remotes/origin/stashed")
-        (stashed / "s.txt").write_text("s-wip\n", encoding="utf-8")
-        git(stashed, "stash", "push", "-q")
-        ahead = self.root / "ahead"
-        git(self.repo, "clone", "-q", str(self.repo), str(ahead))
-        git(ahead, "commit", "-q", "--allow-empty", "-m", "local only")
-        # Age only starts the check; unsaved git work stays protected past 72h too.
-        self.assertEqual(self.sweep(hours=30)["kept"], {"unsaved_git": 4})
-        self.assertFalse(clone.exists())
-        for hours in (80, 999):
+    def test_a_repository_of_its_own_is_kept_past_all_idle_thresholds(self) -> None:
+        """Tags, reflogs, stashes, settings and hooks are not in any pushed commit."""
+        def untracked(root: Path) -> None:
+            (root / "new.txt").write_text("x", encoding="utf-8")
+
+        def modified(root: Path) -> None:
+            (root / "saved.txt").write_text("changed\n", encoding="utf-8")
+
+        def stashed(root: Path) -> None:
+            modified(root)
+            git(root, "stash", "push", "-q")
+
+        def ahead(root: Path) -> None:
+            git(root, "commit", "-q", "--allow-empty", "-m", "local only")
+
+        def only_tagged(root: Path) -> None:
+            ahead(root)
+            git(root, "tag", "keep")
+            git(root, "reset", "-q", "--hard", "HEAD~1")
+
+        def only_in_reflog(root: Path) -> None:
+            ahead(root)
+            git(root, "reset", "-q", "--hard", "HEAD~1")
+
+        changes = (untracked, modified, stashed, ahead, only_tagged, only_in_reflog)
+        for change in changes:
+            root = self.root / change.__name__ / "a/b/c/d/e"
+            git(self.repo, "clone", "-q", str(self.repo), str(root))
+            change(root)
+        before = files_in(self.root)
+        for hours in (30, 80, 999):
             with self.subTest(hours=hours):
                 report = self.sweep(hours=hours)
-                self.assertEqual((report["removed"], report["kept"]), (0, {"unsaved_git": 4}))
-                for path in (dirty, modified, stashed, ahead):
-                    self.assertTrue(path.exists())
+                self.assertEqual((report["removed"], report["kept"]), (0, {"git_checkout": len(changes)}))
+                self.assertEqual(files_in(self.root), before)
 
     def test_path_mentioned_by_the_board_is_kept_past_all_idle_thresholds(self) -> None:
         path = self.entry("evidence")
@@ -235,36 +350,35 @@ class SweepTests(ScratchCase):
         self.assertEqual(self.sweep(hours=80, documents=[])["removed"], 1)
         self.assertFalse(path.exists())
 
-    def test_symlink_is_removed_without_touching_its_target(self) -> None:
+    def test_links_are_kept_unless_a_commit_holds_them(self) -> None:
         target = self.repo.parent / "target"
         target.mkdir()
-        (target / "keep").write_text("x", encoding="utf-8")
+        (target / "keep").write_text(SAVED, encoding="utf-8")
         (self.root / "link").symlink_to(target)
-        self.assertEqual(self.sweep()["removed"], 1)
-        self.assertTrue((target / "keep").exists())
-
-    def test_read_only_directories_are_removed(self) -> None:
-        path = self.entry("modcache")
-        path.chmod(0o500)
-        self.sweep()
-        self.assertFalse(path.exists())
+        inside = self.entry("inside")
+        (inside / "latest").symlink_to("file")
+        self.assertEqual(self.sweep(hours=999)["kept"], {"external_symlink": 1, "unproven": 1})
+        os.symlink("file", self.repo / "latest")
+        self.publish()
+        self.assertEqual(self.sweep(hours=999)["removed"], 1)
+        self.assertEqual((inside.exists(), (target / "keep").exists()), (False, True))
 
     def test_an_entry_that_cannot_be_removed_does_not_stop_the_sweep(self) -> None:
-        """A container leaves files of another account: the entry's own rmdir then fails."""
+        """A container leaves files of another account: deleting them then fails."""
         stuck, later = self.entry("stuck"), self.entry("later")
         os.utime(stuck, (1, 1))  # The sweep starts with the oldest.
-        real = os.rmdir
+        real = Path.unlink
 
-        def rmdir(path, *args, **kwargs):
-            if os.fspath(path) == str(stuck):
-                raise OSError(errno.ENOTEMPTY, "Directory not empty", str(stuck))
+        def unlink(path, *args, **kwargs):
+            if path.parent == stuck:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
             return real(path, *args, **kwargs)
 
-        with mock.patch.object(os, "rmdir", rmdir):
+        with mock.patch.object(Path, "unlink", unlink):
             report = self.sweep(failures=1)
-        self.assertEqual((report["removed"], report["kept"]), (1, {"failed": 1}))
-        self.assertIn("not fully removed", report["errors"][0])
-        self.assertEqual((stuck.exists(), later.exists()), (True, False))
+        self.assertEqual((report["removed"], report["kept"]), (1, {"changed": 1}))
+        self.assertIn("Permission denied", report["errors"][0])
+        self.assertEqual((files_in(stuck), later.exists()), ({"file": 4096}, False))
 
     def test_newest_pytest_runs_are_kept(self) -> None:
         base = f"pytest-of-{getpass.getuser()}"
@@ -333,7 +447,7 @@ class SweepTests(ScratchCase):
         git(origin_repo, "worktree", "add", "-q", "--detach", str(ext_wt))
         gitdir_file = next((origin_repo / ".git/worktrees").glob("*/gitdir"))
         gitdir_file.write_text(os.path.relpath(ext_wt / ".git", gitdir_file.parent) + "\n", encoding="utf-8")
-        self.assertEqual(self.sweep(hours=9999)["kept"], {"git_worktree": 1})
+        self.assertEqual(self.sweep(hours=9999)["kept"], {"git_checkout": 1})
         self.assertTrue(origin_repo.exists())
 
     def test_missing_pytest_base_does_not_crash_sweep(self) -> None:
@@ -354,34 +468,27 @@ class SweepTests(ScratchCase):
         self.assertFalse(other.exists())
 
 
-class CheckoutTests(ScratchCase):
-    """A finished run's project checkouts go early; anything only they hold does not."""
-
+class CheckoutCase(ScratchCase):
     FILES = {"README.md": "project\n", "src/app.py": "print(1)\n", "src/empty.py": "", "docs/a.md": "a\n"}
 
     def setUp(self) -> None:
         super().setUp()
-        for name, text in self.FILES.items():
-            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
-            (self.repo / name).write_text(text, encoding="utf-8")
-        (self.repo / ".gitignore").write_text(".venv\n__pycache__\n*.receipt\n.orchestrator\n", encoding="utf-8")
-        git(self.repo, "add", ".")
-        git(self.repo, "commit", "-q", "-m", "project")
-        git(self.repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
-        self.run_dir = self.entry("claude-1", self.runs)
-        self.state = {"workers": {"claude-1": self.worker("2026-12-31T01:00:00Z")}}
+        (self.repo / "saved.txt").unlink()
+        self.fill(self.repo)
+        self.publish()
+        # The round's own notes keep the entry, so its checkouts are judged on their own.
+        self.run_dir = self.entry("claude-1", self.runs, text="what this round found\n")
+        self.receipt("claude-1")
 
-    @staticmethod
-    def worker(created: str, **fields) -> dict:
-        return {"status": "completed", "task_id": "T-1", "logical_agent_id": "claude", "created_at": created, **fields}
+    def fill(self, root: Path, files: dict[str, str] | None = None) -> Path:
+        for name, text in (files or self.FILES).items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text, encoding="utf-8")
+        return root
 
     def unpacked(self, name: str = "base") -> Path:
         """What `git archive | tar x` leaves: the files of a commit without its history."""
-        root = self.run_dir / name
-        for file, text in self.FILES.items():
-            (root / file).parent.mkdir(parents=True, exist_ok=True)
-            (root / file).write_text(text, encoding="utf-8")
-        return root
+        return self.fill(self.run_dir / name)
 
     def worktree(self, name: str = "tree") -> Path:
         root = self.run_dir / name
@@ -396,7 +503,16 @@ class CheckoutTests(ScratchCase):
         (process / "environ").write_bytes(environ.encode() + b"\0")
 
     def release(self, hours: float = 2.0, **kwargs):
-        return self.sweep(hours=hours, state=kwargs.pop("state", self.state), **kwargs)
+        return self.sweep(hours=hours, **kwargs)
+
+    def whole_and_partial(self) -> Iterator[tuple[str, Path]]:
+        """The same files as an entry that goes whole and as a checkout that goes file by file."""
+        yield "entry", self.fill(self.root / "whole")
+        yield "files", self.unpacked()
+
+
+class CheckoutTests(CheckoutCase):
+    """A finished run's project checkouts go early; anything only they hold does not."""
 
     def test_checkout_goes_an_hour_after_the_run_and_the_rest_stays(self) -> None:
         roots = [self.unpacked("round/base"), self.unpacked("round/candidate")]
@@ -410,29 +526,48 @@ class CheckoutTests(ScratchCase):
     def test_dry_run_only_counts(self) -> None:
         root = self.unpacked()
         self.assertEqual(self.release(apply=False)["copies"], 1)
-        self.assertEqual(sum(path.is_file() for path in root.rglob("*")), len(self.FILES))
+        self.assertEqual(len(files_in(root)), len(self.FILES))
 
     def test_a_file_no_pushed_commit_holds_is_kept(self) -> None:
         root = self.unpacked()
         (root / "src/app.py").write_text("print(2)\n", encoding="utf-8")
         (root / "src/new_test.py").write_text("only here\n", encoding="utf-8")
-        self.release()
-        left = sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
-        self.assertEqual(left, ["src/app.py", "src/new_test.py"])
+        (root / "src/__pycache__").mkdir()
+        (root / "src/__pycache__/notes.pyc").write_text("not compiled from anything\n", encoding="utf-8")
+        for hours in (2, 30, 80, 999):
+            report = self.release(hours=hours)
+            self.assertEqual(set(files_in(root)), {"src/app.py", "src/new_test.py", "src/__pycache__/notes.pyc"})
+            self.assertEqual(report["removed"], 0)
+
+    def test_a_partial_copy_is_judged_by_its_content_not_its_layout(self) -> None:
+        """What an interrupted cleanup or unpacking leaves looks like no checkout at all."""
+        for place, parent in (("tmp", self.root), ("run", self.run_dir.parent)):
+            root = parent / "part-2"
+            self.receipt("part-2")
+            self.fill(root, {".orchestrator/only_here.py": "unsaved\n", ".orchestrator/app.py": "print(1)\n"})
+            for hours in (30, 80, 999):
+                with self.subTest(place=place, hours=hours):
+                    self.release(hours=hours)
+                    self.assertEqual(set(files_in(root)), {".orchestrator/only_here.py", ".orchestrator/app.py"})
+            (root / ".orchestrator/only_here.py").unlink()
+            self.release(hours=30)
+            self.assertFalse(root.exists())
 
     def test_a_file_only_a_local_commit_holds_is_kept(self) -> None:
         (self.repo / "src/local.py").write_text("not pushed\n", encoding="utf-8")
         git(self.repo, "add", ".")
         git(self.repo, "commit", "-q", "-m", "local only")
+        git(self.repo, "tag", "local")
         root = self.unpacked()
         (root / "src/local.py").write_text("not pushed\n", encoding="utf-8")
         self.release()
-        self.assertEqual([path.name for path in root.rglob("*") if path.is_file()], ["local.py"])
+        self.assertEqual(set(files_in(root)), {"src/local.py"})
 
     def test_nothing_goes_when_git_cannot_list_what_is_pushed(self) -> None:
         root = self.unpacked()
         git(self.repo, "update-ref", "-d", "refs/remotes/origin/dev")
         self.assertEqual(self.release()["copies"], 0)
+        git(self.repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
         real = scratch.Sweep._git
 
         def broken(sweep_self, *args, **kwargs):
@@ -442,43 +577,44 @@ class CheckoutTests(ScratchCase):
 
         with mock.patch.object(scratch.Sweep, "_git", broken):
             self.assertEqual(self.release(failures=1)["copies"], 0)
-        self.assertTrue((root / "src/app.py").exists())
+        self.assertEqual(len(files_in(root)), len(self.FILES))
 
-    def test_protected_bodies_are_kept_unopened(self) -> None:
+    def test_protected_bodies_are_never_opened_nor_shown_to_git(self) -> None:
         protected = ("docs/old/tests/sources/body.txt", "tests/test_listing_production_asset.py.txt")
-        for name in protected:
-            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
-            (self.repo / name).write_text("closed\n", encoding="utf-8")
-        git(self.repo, "add", ".")
-        git(self.repo, "commit", "-q", "-m", "protected")
-        git(self.repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
-        root = self.unpacked()
-        for name in protected:
-            (root / name).parent.mkdir(parents=True, exist_ok=True)
-            (root / name).write_text("closed\n", encoding="utf-8")
-        opened: list[str] = []
-        real = scratch._blob_id
-        with mock.patch.object(
-            scratch, "_blob_id", lambda path, info: (opened.append(str(path.relative_to(root))), real(path, info))[1],
+        self.fill(self.repo, dict.fromkeys(protected, "closed\n"))
+        self.publish()
+        root = self.fill(self.unpacked(), dict.fromkeys(protected, "closed\n"))
+        tree = self.worktree()
+        whole = self.fill(self.root / "other", {protected[0]: "closed\n", "README.md": "project\n"})
+        opened: list[Path] = []
+        asked: list[str] = []
+        real_blob, real_git = scratch._blob_id, scratch.Sweep._git
+
+        def watched(sweep_self, *args, **kwargs):
+            asked.append(args[1])
+            return real_git(sweep_self, *args, **kwargs)
+
+        with (
+            mock.patch.object(scratch, "_blob_id", lambda path, info: (opened.append(path), real_blob(path, info))[1]),
+            mock.patch.object(scratch.Sweep, "_git", watched),
         ):
-            self.assertEqual(self.release()["copies"], 1)
-        self.assertEqual(sorted(opened), sorted(self.FILES))
-        self.assertTrue(all((root / name).exists() for name in protected))
+            report = self.release(hours=80)
+        self.assertEqual({str(path.relative_to(root)) for path in opened}, set(self.FILES))
+        self.assertNotIn(str(tree), asked)
+        self.assertEqual((report["copies"], len(files_in(tree)), len(files_in(whole))), (1, len(self.FILES) + 4, 2))
+        self.assertEqual(set(files_in(root)), set(protected))
 
     def test_links_to_the_outside_are_never_followed(self) -> None:
-        outside = self.repo.parent / "outside"
-        outside.mkdir()
-        for name, text in self.FILES.items():
-            (outside / Path(name).name).write_text(text, encoding="utf-8")
+        outside = self.fill(self.repo.parent / "outside")
         root = self.unpacked()
         (root / "vendored").symlink_to(outside)
-        (root / "src/link.py").symlink_to(outside / "app.py")
+        (root / "src/link.py").symlink_to(outside / "src/app.py")
         (self.run_dir / "linked").symlink_to(self.repo)
-        self.release()
-        self.assertEqual(len(list(outside.iterdir())), len(self.FILES))
+        for hours in (2, 30, 80):
+            self.release(hours=hours)
+        self.assertEqual(len(files_in(outside)), len(self.FILES))
         self.assertTrue((self.repo / "src/app.py").exists())
-        self.assertTrue((root / "src/link.py").is_symlink())
-        self.assertFalse((root / "src/app.py").exists())
+        self.assertEqual(set(files_in(root)), {"vendored", "src/link.py"})
 
     def test_a_checkout_in_use_is_kept(self) -> None:
         root = self.unpacked()
@@ -506,102 +642,238 @@ class CheckoutTests(ScratchCase):
         self.assertEqual(self.release(hours=999)["kept"], {"in_use": 1})
         self.assertTrue(second.exists())
 
-    def test_a_run_that_returns_during_the_comparison_loses_nothing(self) -> None:
-        root = self.unpacked()
+    def test_an_entry_taken_during_the_comparison_loses_nothing(self) -> None:
         real = scratch._blob_id
+        for pid, (kind, root) in enumerate(self.whole_and_partial(), 1):
+            def hash_then_attach(path, info, pid=pid, root=root):
+                if root in path.parents and not (self.proc / str(pid)).exists():
+                    self.process(pid, cwd=root)
+                return real(path, info)
 
-        def hash_then_attach(path, info):
-            if not (self.proc / "1").exists():
-                self.process(1, cwd=root)
-            return real(path, info)
+            with self.subTest(kind=kind), mock.patch.object(scratch, "_blob_id", hash_then_attach):
+                self.release(hours=30)
+                self.assertEqual(len(files_in(root)), len(self.FILES))
 
-        with mock.patch.object(scratch, "_blob_id", hash_then_attach):
-            self.assertEqual(self.release()["copies"], 0)
-        self.assertEqual(sum(path.is_file() for path in root.rglob("*")), len(self.FILES))
+    def test_the_first_sign_of_use_ends_it_without_another_deletion(self) -> None:
+        """No clock moves here: a process table even milliseconds old is not good enough."""
+        for kind, root in self.whole_and_partial():
+            for after in range(1, len(self.FILES) + 3):  # Every file, then every directory but the last.
+                with self.subTest(kind=kind, after=after):
+                    self.fill(root)
+                    deleted: list[Path] = []
+                    real = {"unlink": Path.unlink, "rmdir": Path.rmdir}
 
-    def test_deleting_stops_when_somebody_comes_back(self) -> None:
-        root = self.unpacked()
-        real_unlink, real_clock = Path.unlink, time.monotonic
-        late = [0.0]
+                    def then_attach(name, real=real, deleted=deleted, root=root, after=after):
+                        def act(path, *args, **kwargs):
+                            real[name](path, *args, **kwargs)
+                            if path == root or root in path.parents:
+                                deleted.append(path)
+                                if len(deleted) == after:
+                                    self.process(after, cwd=root)
+                        return act
 
-        def unlink_then_attach(path, *args, **kwargs):
-            real_unlink(path, *args, **kwargs)
-            if not late[0]:
-                self.process(1, cwd=root)
-                late[0] = 6.0
+                    with (
+                        mock.patch.object(Path, "unlink", then_attach("unlink")),
+                        mock.patch.object(Path, "rmdir", then_attach("rmdir")),
+                    ):
+                        report = self.release(hours=30)
+                    self.assertEqual(len(deleted), after)
+                    self.assertTrue(root.is_dir())
+                    self.assertEqual(len(files_in(root)), max(0, len(self.FILES) - after))
+                    self.assertEqual((report["partial"], report["removed"], report["kept"]["in_use"]), (1, 0, 1))
+                    subprocess.run(["rm", "-rf", str(self.proc / str(after)), str(root)], check=True)
 
-        with (
-            mock.patch.object(Path, "unlink", unlink_then_attach),
-            mock.patch.object(scratch.time, "monotonic", lambda: real_clock() + late[0]),
-        ):
-            self.release()
-        self.assertEqual(sum(path.is_file() for path in root.rglob("*")), len(self.FILES) - 1)
+    def test_changes_during_the_deletion_are_seen(self) -> None:
+        """The outermost directory shows none of these."""
+        def rewritten(root: Path) -> None:
+            (root / "src/empty.py").write_text("now it holds work\n", encoding="utf-8")
 
-    def test_a_file_written_after_it_was_read_is_kept(self) -> None:
-        root = self.unpacked()
-        real = scratch._blob_id
+        def added(root: Path) -> None:
+            (root / "src/new.py").write_text("came late\n", encoding="utf-8")
 
-        def hash_then_write(path, info):
-            blob = real(path, info)
-            if path.name == "app.py":
-                path.write_text("print(3)\n", encoding="utf-8")
-            return blob
+        def moved_away(root: Path) -> None:
+            outside = self.repo.parent / f"moved-{root.parent.name}"
+            (root / "src").rename(outside)
+            (root / "src").symlink_to(outside)
 
-        with mock.patch.object(scratch, "_blob_id", hash_then_write):
-            self.release()
-        self.assertEqual((root / "src/app.py").read_text(encoding="utf-8"), "print(3)\n")
+        expected = {rewritten: {"src/empty.py"}, added: {"src/new.py"}, moved_away: {"src"}}
+        real = scratch.Sweep._delete_file
+        for kind, parent in (("entry", self.root), ("files", self.run_dir)):
+            for change, left in expected.items():
+                with self.subTest(kind=kind, change=change.__name__):
+                    root = self.fill(parent / change.__name__)
+                    done: list[Path] = []
 
-    def test_all_runs_of_an_open_task_are_kept_across_all_ages(self) -> None:
-        first_root = self.unpacked("base")
-        second_dir = self.entry("claude-2", self.runs)
-        self.state["workers"]["claude-2"] = self.worker("2026-12-31T03:00:00Z")
-        second_root = second_dir / "base"
-        for file, text in self.FILES.items():
-            (second_root / file).parent.mkdir(parents=True, exist_ok=True)
-            (second_root / file).write_text(text, encoding="utf-8")
-        codex_dir = self.entry("codex-1", self.runs)
-        self.state["workers"]["codex-1"] = self.worker("2026-12-31T02:00:00Z", logical_agent_id="codex")
-        codex_root = codex_dir / "base"
-        for file, text in self.FILES.items():
-            (codex_root / file).parent.mkdir(parents=True, exist_ok=True)
-            (codex_root / file).write_text(text, encoding="utf-8")
+                    def delete_then_change(sweep_self, release, path, *args, root=root, change=change, done=done):
+                        if not done:
+                            done.append(path)
+                            change(root)
+                        return real(sweep_self, release, path, *args)
+
+                    with mock.patch.object(scratch.Sweep, "_delete_file", delete_then_change):
+                        report = self.release(hours=30)
+                    self.assertEqual(set(files_in(root)), left)
+                    if change is moved_away:
+                        self.assertEqual(len(files_in(self.repo.parent / f"moved-{root.parent.name}")), 2)
+                    self.assertEqual(report["removed"], 0)
+
+    def test_a_mount_or_a_registration_that_appears_ends_it(self) -> None:
+        mounts = [[]]
+        added = self.repo / ".git/worktrees/late"
+        changes = {
+            "mount": lambda root: mounts[0].append(f"{root}/src"),
+            "worktree": lambda root: (added.mkdir(parents=True), (added / "gitdir").write_text(f"{root}/src/.git\n"),
+                                      (added / "commondir").write_text("../..\n"), (added / "HEAD").write_text("ref: refs/heads/main\n")),
+        }
+        for reason, change in changes.items():
+            for kind, parent in (("entry", self.root), ("files", self.run_dir)):
+                with self.subTest(reason=reason, kind=kind):
+                    root = self.fill(parent / reason)
+                    real, done = Path.unlink, []
+
+                    def unlink_then_change(path, *args, real=real, done=done, change=change, root=root, **kwargs):
+                        real(path, *args, **kwargs)
+                        if not done and root in path.parents:
+                            done.append(path)
+                            change(root)
+
+                    with (
+                        mock.patch.object(Path, "unlink", unlink_then_change),
+                        mock.patch.object(scratch._MOUNTS, "points", lambda: mounts[0]),
+                    ):
+                        report = self.release(hours=30)
+                    self.assertEqual((len(files_in(root)), report["kept"].get(reason)), (len(self.FILES) - 1, 1))
+                    mounts[0] = []
+                    subprocess.run(["rm", "-rf", str(added)], check=True)
+
+    def test_the_mount_list_is_read_again_only_when_the_kernel_reports_a_change(self) -> None:
+        listed = self.repo.parent / "mountinfo"
+        line = "36 35 98:0 /mnt1 {} rw,noatime master:1 - ext3 /dev/root rw\n"
+        listed.write_text(line.format("/"), encoding="utf-8")
+        mounts = scratch._Mounts(str(listed))
+        self.assertEqual(mounts.points(), ["/"])
+        listed.write_text(line.format("/") + line.format("/a\\040b"), encoding="utf-8")
+        self.assertEqual(mounts.points(), ["/"])
+        mounts._watch = (mounts._watch[0], mock.Mock(poll=lambda _timeout: [(0, 0)]))
+        self.assertEqual(mounts.points(), ["/", "/a b"])
+        self.assertIn("/proc", scratch._Mounts().points())
+
+    def test_every_round_of_an_open_task_is_kept_across_all_ages(self) -> None:
+        """History keeps 200 runs, so most rounds are known by their receipts alone."""
+        roots = [self.unpacked()]
+        for run_id in ("claude-2", "codex-1"):
+            roots.append(self.fill(self.entry(run_id, self.runs) / "base"))
+            self.receipt(run_id)
+        recorded = {"workers": {"claude-2": {"status": "completed", "task_id": "T-1"}}}
         for status in ("in_progress", "review", "review_approved", "blocked", "todo", "", "unknown"):
-            for hours in (2.0, 30.0, 80.0):
+            for hours in (2, 30, 80, 999):
                 with self.subTest(status=status, hours=hours):
-                    report = self.release(hours=hours, tasks={"T-1": status})
+                    report = self.release(hours=hours, tasks={"T-1": status}, state=recorded)
                     self.assertEqual((report["removed"], report["copies"], report["kept"]), (0, 0, {"open_task": 3}))
-                    for r in (first_root, second_root, codex_root):
-                        self.assertTrue(r.exists())
-        # Once the task is terminal (`done`), all three runs can release their pushed checkouts.
-        report = self.release(hours=2.0, tasks={"T-1": "done"})
-        self.assertEqual((report["copies"], report["removed"]), (3, 0))
-        for r in (first_root, second_root, codex_root):
-            self.assertFalse(r.exists())
+        self.assertEqual(self.release(tasks={"T-1": "done"}, state=recorded)["copies"], 3)
+        self.assertFalse(any(root.exists() for root in roots))
 
-    def test_running_unrecorded_and_mentioned_checkouts_are_kept(self) -> None:
+    def test_a_round_gives_its_copies_back_once_a_later_one_ended(self) -> None:
+        """Two rounds of one card. While anything is going, or under review, both stay whole."""
+        rounds = {
+            "claude-20261231T010000Z-aaaaaaaa": ("2026-12-31T01:00:00Z", "2026-12-31T02:00:00Z"),
+            "claude-20261231T030000Z-bbbbbbbb": ("2026-12-31T03:00:00Z", "2026-12-31T04:00:00Z"),
+            "codex-20261231T021000Z-cccccccc": ("2026-12-31T02:10:00Z", "2026-12-31T02:40:00Z"),
+        }
+        copies = {}
+        for run_id, (started, finished) in rounds.items():
+            self.receipt(run_id, started_at=started, finished_at=finished)
+            entry = self.entry(run_id, self.runs, text="what this round found\n")
+            copies[run_id] = [self.fill(entry / name) for name in ("baseline", "candidate")]
+        first, second, review = copies
+
+        def held() -> int:
+            return sum(root.exists() for roots in copies.values() for root in roots)
+
+        self.receipt(second, status="running", started_at=rounds[second][0], finished_at=None)
+        self.release(hours=99, tasks={"T-1": "blocked"})
+        self.assertEqual(held(), 6, "a round is going")
+        self.receipt(second, started_at=rounds[second][0], finished_at=rounds[second][1])
+        for status in ("in_progress", "review", "review_approved", "unknown"):
+            self.release(hours=99, tasks={"T-1": status})
+            self.assertEqual(held(), 6, status)
+        going = {"workers": {"pi-20261231T050000Z-dddddddd": {"status": "waiting_approval", "task_id": "T-1"}}}
+        self.release(hours=99, tasks={"T-1": "blocked"}, state=going)
+        self.assertEqual(held(), 6, "a round without scratch is going")
+        report = self.release(hours=99, tasks={"T-1": "blocked"})
+        self.assertEqual((held(), report["copies"], report["removed"]), (4, 2, 0))
+        self.assertFalse(any(root.exists() for root in copies[first]))
+        self.assertTrue(all(root.exists() for run_id in (second, review) for root in copies[run_id]))
+        self.release(hours=2, tasks={"T-1": "done"})
+        self.assertEqual(held(), 0)
+        self.assertTrue(all((self.runs / run_id / "file").exists() for run_id in rounds))
+
+    def test_a_run_or_a_card_that_cannot_be_told_is_kept(self) -> None:
         root = self.unpacked()
-        running = {"workers": {"claude-1": self.worker("2026-12-31T01:00:00Z", status="running")}}
-        self.assertEqual(self.release(hours=99, state=running)["copies"], 0)
-        self.assertEqual(self.release(hours=2, state={})["copies"], 0)
-        note = json.dumps({"next": f"compare with {root}"})
-        report = self.release(hours=30, documents=[note])
-        self.assertEqual((report["copies"], report["kept"]), (0, {"mentioned": 1, "checkout_mentioned": 1}))
-        self.assertTrue((root / "src/app.py").exists())
+        ended = {"status": "completed", "task_id": "T-1"}
+        cases = {
+            "running": ({}, {"claude-1": {**ended, "status": "running"}}, "active_run"),
+            "strange state": ({}, {"claude-1": {**ended, "status": "mystery"}}, "active_run"),
+            "no record": ({}, {"claude-1": "?"}, "active_run"),
+            "still going by its receipt": ({"status": "running", "finished_at": None}, {"claude-1": ended}, "active_run"),
+            "no end": ({"finished_at": None}, {}, "run_unknown"),
+            "strange receipt": ({"status": "mystery"}, {}, "run_unknown"),
+            "another run": ({"run_id": "claude-9"}, {}, "run_unknown"),
+            "no card": ({"task": None}, {}, "task_unknown"),
+            "another card": ({"task": "T-2"}, {"claude-1": ended}, "task_unknown"),
+            "two cards": ({"command": ["Task ID: T-1", "Task ID: T-2"]}, {}, "task_unknown"),
+            "a card nobody knows": ({"task": "T-9"}, {}, "task_unknown"),
+        }
+        for label, (fields, workers, reason) in cases.items():
+            with self.subTest(label):
+                self.receipt("claude-1", **fields)
+                for hours in (2, 999):
+                    report = self.release(hours=hours, state={"workers": workers})
+                    self.assertEqual(report["kept"], {reason: 1})
+                self.assertEqual(report["undecided"]["count"], int(reason.endswith("unknown")))
+        (self.runs.with_name("status") / "claude-1.json").write_text("{half a rec", encoding="utf-8")
+        self.assertEqual(self.release(hours=999)["kept"], {"run_unknown": 1})
+        self.assertEqual(len(files_in(root)), len(self.FILES))
 
-    def test_a_clean_worktree_of_a_pushed_commit_is_removed_by_git(self) -> None:
+    def test_an_archived_card_is_done(self) -> None:
+        root = self.unpacked()
+        self.receipt("claude-1", task="T-OLD")
+        archive = self.repo / "ai-task-archive/tasks/T-OLD.json"
+        archive.parent.mkdir(parents=True)
+        for status, copies in (("in_progress", 0), ("done", 1)):
+            archive.write_text(json.dumps({"task_id": "T-OLD", "task": {"id": "T-OLD", "status": status}}), encoding="utf-8")
+            self.assertEqual(self.release()["copies"], copies)
+        self.assertFalse(root.exists())
+
+    def test_a_mentioned_checkout_is_kept(self) -> None:
+        for mention in ("round/base", "round/base/src/app.py", "round", "."):
+            with self.subTest(mention=mention):
+                root = self.unpacked("round/base")
+                note = json.dumps({"next": f"compare with {self.run_dir / mention}."})
+                for hours in (2, 999):
+                    self.assertEqual(self.release(hours=hours, documents=[note])["copies"], 0)
+                self.assertEqual(len(files_in(root)), len(self.FILES))
+        # A log beside it is no reason to keep it.
+        note = json.dumps({"next": f"see {self.run_dir}/file"})
+        self.assertEqual(self.release(documents=[note])["copies"], 1)
+
+    def test_a_clean_worktree_of_a_pushed_commit_is_removed_with_its_registration(self) -> None:
         root = self.worktree()
-        (root / "src/__pycache__").mkdir()
-        (root / "src/__pycache__/app.pyc").write_bytes(b"x")
         # Launches leave protected paths out of a checkout this way.
         git(root, "update-index", "--skip-worktree", "docs/a.md")
         (root / "docs/a.md").unlink()
+        other = self.repo.parent / "unplugged"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(other))
+        other.rename(self.repo.parent / "elsewhere")  # Missing for now. Its registration is not ours to drop.
+        self.assertEqual(self.release(hours=0.5)["copies"], 0)
         report = self.release()
-        self.assertEqual((report["copies"], report["kept"]), (1, {"worktree": 1}))
+        self.assertEqual((report["copies"], report["partial"], report["kept"]), (1, 0, {"worktree": 1}))
         self.assertFalse(root.exists())
         listed = subprocess.run(
             ["git", "-C", str(self.repo), "worktree", "list"], check=True, capture_output=True, text=True,
         ).stdout
         self.assertNotIn(str(root), listed)
+        self.assertIn(str(other), listed)
 
     def test_a_worktree_with_anything_unsaved_is_kept(self) -> None:
         def modified(root: Path) -> None:
@@ -613,8 +885,25 @@ class CheckoutTests(ScratchCase):
         def ignored_receipt(root: Path) -> None:
             (root / "final.receipt").write_text("x", encoding="utf-8")
 
+        def in_a_cache(root: Path) -> None:
+            (root / "node_modules").mkdir()
+            (root / "node_modules/notes.txt").write_text("x", encoding="utf-8")
+
         def unpushed(root: Path) -> None:
             git(root, "commit", "-q", "--allow-empty", "-m", "local only")
+
+        def only_tagged(root: Path) -> None:
+            unpushed(root)
+            git(root, "tag", "keep")
+
+        def only_in_reflog(root: Path) -> None:
+            unpushed(root)
+            git(root, "reset", "-q", "--hard", "HEAD~1")
+
+        def only_staged(root: Path) -> None:
+            modified(root)
+            git(root, "add", "src/app.py")
+            (root / "src/app.py").write_text(self.FILES["src/app.py"], encoding="utf-8")
 
         def hidden(root: Path) -> None:
             git(root, "update-index", "--assume-unchanged", "src/app.py")
@@ -627,12 +916,33 @@ class CheckoutTests(ScratchCase):
         def locked(root: Path) -> None:
             git(self.repo, "worktree", "lock", str(root))
 
-        for change in (modified, untracked, ignored_receipt, unpushed, hidden, skipped, locked):
+        for change in (
+            modified, untracked, ignored_receipt, in_a_cache, unpushed, only_tagged, only_in_reflog, only_staged,
+            hidden, skipped, locked,
+        ):
             with self.subTest(change=change.__name__):
                 root = self.worktree(change.__name__)
                 change(root)
-                self.assertEqual(self.release()["copies"], 0)
-                self.assertTrue((root / "src/app.py").exists())
+                before = files_in(root)
+                for hours in (2, 999):
+                    self.assertEqual(self.release(hours=hours)["copies"], 0)
+                self.assertEqual(files_in(root), before)
+                git(self.repo, "worktree", "remove", "--force", "--force", str(root))
+
+    def test_a_commit_made_while_a_worktree_goes_ends_it(self) -> None:
+        root = self.worktree()
+        real, done = Path.unlink, []
+
+        def unlink_then_commit(path, *args, **kwargs):
+            real(path, *args, **kwargs)
+            if not done and root in path.parents:
+                done.append(path)
+                git(root, "commit", "-q", "--allow-empty", "-m", "local only")
+
+        with mock.patch.object(Path, "unlink", unlink_then_commit):
+            report = self.release()
+        self.assertEqual((report["partial"], report["kept"]["changed"]), (1, 1))
+        self.assertEqual(len(files_in(root)), len(self.FILES) + 1)  # With .git and .gitignore, less one.
 
     def test_a_worktree_outside_run_scratch_is_not_touched(self) -> None:
         root = self.root / "desk"
@@ -640,416 +950,241 @@ class CheckoutTests(ScratchCase):
         self.assertEqual(self.release(hours=999)["copies"], 0)
         self.assertTrue(root.exists())
 
-    def test_non_git_checkout_with_unproven_file_is_kept_across_all_ages_and_sweeps(self) -> None:
-        # Remove the unrelated seed run dir so removed==0 asserts purely on the copy under test.
-        (self.run_dir / "file").unlink()
-        self.run_dir.rmdir()
-        for place, parent in (("tmp", self.root), ("run", self.runs)):
-            for unproven_rel in ("src/unproven.py", "extra-top-level.txt"):
-                with self.subTest(place=place, unproven_rel=unproven_rel):
-                    copy_dir = parent / f"nogit-{place}-{Path(unproven_rel).stem}"
-                    for file, text in self.FILES.items():
-                        (copy_dir / file).parent.mkdir(parents=True, exist_ok=True)
-                        (copy_dir / file).write_text(text, encoding="utf-8")
-                    unproven = copy_dir / unproven_rel
-                    unproven.parent.mkdir(parents=True, exist_ok=True)
-                    unproven.write_text("only here\n", encoding="utf-8")
-                    # First sweep at 30h (> idle_hours) proves file-by-file and leaves unproven file + skeleton.
-                    first = self.release(hours=30.0)
-                    self.assertEqual(first["removed"], 0)
-                    self.assertTrue(unproven.exists())
-                    self.assertEqual(unproven.read_text(encoding="utf-8"), "only here\n")
-                    # Second sweep at 80h (> protected_idle_hours) must NOT whole-delete the skeleton.
-                    second = self.release(hours=80.0)
-                    self.assertEqual((second["removed"], second["copies"]), (0, 0))
-                    self.assertTrue(unproven.exists())
-                    # Clean up fixture before next subTest.
-                    for p in sorted(copy_dir.rglob("*"), reverse=True):
-                        p.unlink() if p.is_file() or p.is_symlink() else p.rmdir()
-                    copy_dir.rmdir()
-
-    def test_non_git_checkout_guarded_direct_and_all_pushed_positive_case(self) -> None:
-        # Unproven copy via direct _guarded() at 30h and 80h
-        dirty = self.root / "dirty-copy"
-        for file, text in self.FILES.items():
-            (dirty / file).parent.mkdir(parents=True, exist_ok=True)
-            (dirty / file).write_text(text, encoding="utf-8")
-        unproven = dirty / "src/only_local.py"
-        unproven.write_text("keep me\n", encoding="utf-8")
-        # Clean copy where every file is in origin
-        clean = self.root / "clean-copy"
-        for file, text in self.FILES.items():
-            (clean / file).parent.mkdir(parents=True, exist_ok=True)
-            (clean / file).write_text(text, encoding="utf-8")
-        for hours in (30.0, 80.0):
-            self.offset = hours * 3600.0
-            sw = scratch.Sweep(
-                scratch.worker_scratch_cleanup_settings(self.config),
-                repo_root=self.repo, run_root=self.runs, state={}, apply=True, proc=self.proc,
-            )
-            sw._guarded(dirty, "tmp/dirty-copy")
-            self.assertEqual(sw.removed, 0)
-            self.assertTrue(unproven.exists())
-            self.assertEqual(sw.kept.get("checkout_unsaved"), 1)
-        # Clean copy is safely released via file-by-file proof, never bypassed.
-        self.offset = 30.0 * 3600.0
-        sw_clean = scratch.Sweep(
-            scratch.worker_scratch_cleanup_settings(self.config),
-            repo_root=self.repo, run_root=self.runs, state={}, apply=True, proc=self.proc,
-        )
-        sw_clean._guarded(clean, "tmp/clean-copy")
-        self.assertEqual((sw_clean.removed, sw_clean.copies, sw_clean.kept), (0, 1, {}))
-        self.assertFalse(clean.exists())
-
-    def test_protected_body_and_external_symlink_in_non_git_copy_kept_past_80h(self) -> None:
-        outside = self.repo.parent / "outside-ext"
-        outside.mkdir()
-        ext_file = outside / "secret.txt"
-        ext_file.write_text("outside\n", encoding="utf-8")
-        copy_dir = self.root / "mixed-copy"
-        for file, text in self.FILES.items():
-            (copy_dir / file).parent.mkdir(parents=True, exist_ok=True)
-            (copy_dir / file).write_text(text, encoding="utf-8")
-        protected = copy_dir / "docs/old/tests/sources/body.txt"
-        protected.parent.mkdir(parents=True, exist_ok=True)
-        protected.write_text("closed\n", encoding="utf-8")
-        link = copy_dir / "src/ext.txt"
-        link.symlink_to(ext_file)
-        opened: list[str] = []
-        real_blob = scratch._blob_id
-        with mock.patch.object(
-            scratch, "_blob_id", lambda p, info: (opened.append(str(p.relative_to(copy_dir))), real_blob(p, info))[1],
-        ):
-            self.release(hours=30.0)
-            self.release(hours=80.0)
-        self.assertFalse(any("tests/sources" in item for item in opened))
-        self.assertTrue(protected.exists())
-        self.assertTrue(link.is_symlink())
-        self.assertTrue(ext_file.exists())
-
-    def test_deep_nested_git_and_non_git_checkouts_are_protected(self) -> None:
-        deep_git = self.root / "a/b/c/d/e/repo"
-        deep_git.parent.mkdir(parents=True)
-        git(self.repo, "clone", "-q", str(self.repo), str(deep_git))
-        (deep_git / "local.txt").write_text("unsaved\n", encoding="utf-8")
-        deep_nogit = self.root / "x/y/z/w/v/copy"
-        for file, text in self.FILES.items():
-            (deep_nogit / file).parent.mkdir(parents=True, exist_ok=True)
-            (deep_nogit / file).write_text(text, encoding="utf-8")
-        deep_unproven = deep_nogit / "src/unproven.py"
-        deep_unproven.write_text("keep\n", encoding="utf-8")
-        self.release(hours=80.0)
-        self.assertTrue((deep_git / "local.txt").exists())
-        self.assertTrue(deep_unproven.exists())
-
-    def test_mid_sweep_status_flip_and_truth_query_failures_fail_closed(self) -> None:
-        state_file = self.repo / ".orchestrator/state.json"
-        status_file = self.repo / "ai-status.json"
-        state_data = {"workers": {"claude-1": self.worker("2026-12-31T01:00:00Z")}}
-        state_file.write_text(json.dumps(state_data), encoding="utf-8")
-        status_file.write_text(json.dumps({"tasks": [{"id": "T-1", "status": "done"}]}), encoding="utf-8")
-        root = self.unpacked()
-        real_blob = scratch._blob_id
-
-        def flip_to_in_progress(path, info):
-            status_file.write_text(json.dumps({"tasks": [{"id": "T-1", "status": "in_progress"}]}), encoding="utf-8")
-            return real_blob(path, info)
-
-        with mock.patch.object(scratch, "_blob_id", flip_to_in_progress):
-            self.offset = 30.0 * 3600.0
-            sw = scratch.Sweep(
-                scratch.worker_scratch_cleanup_settings(self.config),
-                repo_root=self.repo, run_root=self.runs, state=state_data,
-                state_file=state_file, status_file=status_file, apply=True, proc=self.proc,
-            )
-            sw.run()
-        self.assertTrue((root / "src/app.py").exists())
-        # Corrupt status_file mid-sweep fails closed with state_unknown.
-        status_file.write_text("{broken json", encoding="utf-8")
-        sw_bad = scratch.Sweep(
-            scratch.worker_scratch_cleanup_settings(self.config),
-            repo_root=self.repo, run_root=self.runs, state=state_data,
-            state_file=state_file, status_file=status_file, apply=True, proc=self.proc,
-        )
-        rep_bad = sw_bad.run()
-        self.assertEqual((rep_bad["removed"], rep_bad["copies"], rep_bad["kept"]), (0, 0, {"state_unknown": 1}))
-        self.assertTrue((root / "src/app.py").exists())
-        # Invalid schema ("tasks" not a list) and missing status_file also fail closed.
-        status_file.write_text(json.dumps({"tasks": "not-a-list"}), encoding="utf-8")
-        sw_schema = scratch.Sweep(
-            scratch.worker_scratch_cleanup_settings(self.config),
-            repo_root=self.repo, run_root=self.runs, state=state_data,
-            state_file=state_file, status_file=status_file, apply=True, proc=self.proc,
-        )
-        self.assertEqual(sw_schema.run()["kept"], {"state_unknown": 1})
-        # Unknown worker status fails closed as active_run.
-        unknown_worker = {"workers": {"claude-1": self.worker("2026-12-31T01:00:00Z", status="mystery")}}
-        self.assertEqual(self.release(hours=80.0, state=unknown_worker)["kept"], {"active_run": 1})
-        self.assertTrue((root / "src/app.py").exists())
-
-    def test_six_original_negative_cases_hold_past_both_idle_thresholds(self) -> None:
-        outside = self.repo.parent / "neg-outside"
-        outside.mkdir()
-        (outside / "keep.txt").write_text("external\n", encoding="utf-8")
-        # 1. in_use
-        used = self.entry("neg-used")
-        self.process(777, cwd=used)
-        # 2. uncommitted modification (git clone)
-        mod = self.root / "neg-mod"
-        git(self.repo, "clone", "-q", str(self.repo), str(mod))
-        (mod / "src/app.py").write_text("dirty\n", encoding="utf-8")
-        # 3. unpushed commit (git clone)
-        unpushed = self.root / "neg-unpushed"
-        git(self.repo, "clone", "-q", str(self.repo), str(unpushed))
-        git(unpushed, "commit", "-q", "--allow-empty", "-m", "local")
-        # 4. non-git copy with one file not in git
-        nogit = self.root / "neg-nogit"
-        for file, text in self.FILES.items():
-            (nogit / file).parent.mkdir(parents=True, exist_ok=True)
-            (nogit / file).write_text(text, encoding="utf-8")
-        (nogit / "src/untracked.py").write_text("not in git\n", encoding="utf-8")
-        # 5. directory holding symlink pointing outside
-        symdir = self.entry("neg-symdir")
-        (symdir / "ext").symlink_to(outside)
-        # 6. becomes in_use mid-cleanup
-        racing = self.root / "neg-racing"
-        for file, text in self.FILES.items():
-            (racing / file).parent.mkdir(parents=True, exist_ok=True)
-            (racing / file).write_text(text, encoding="utf-8")
-        real_blob = scratch._blob_id
-
-        def race_attach(path, info):
-            if racing in path.parents and not (self.proc / "888").exists():
-                self.process(888, cwd=racing)
-            return real_blob(path, info)
-
-        for hours in (30.0, 80.0):
-            with self.subTest(hours=hours), mock.patch.object(scratch, "_blob_id", race_attach):
-                self.release(hours=hours)
-            self.assertTrue((used / "file").exists())
-            self.assertTrue(mod.exists())
-            self.assertTrue(unpushed.exists())
-            self.assertTrue((nogit / "src/untracked.py").exists())
-            self.assertTrue((symdir / "ext").is_symlink())
-            self.assertTrue((outside / "keep.txt").exists())
-            self.assertEqual(sum(p.is_file() for p in racing.rglob("*")), len(self.FILES))
-
-    def test_mid_release_files_interruption_logs_consistent_counts(self) -> None:
-        report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
-        report_dir.mkdir(parents=True)
-        root = self.unpacked("partial-exc")
-        (root / "src/unproven.py").write_text("stay\n", encoding="utf-8")
-        total_files = sum(p.is_file() for p in root.rglob("*"))
-        self.config["worker_scratch_cleanup"].update(idle_hours=0, protected_idle_hours=0)
-        state_file = self.repo / ".orchestrator/state.json"
-        status_file = self.repo / "ai-status.json"
-        state_file.write_text(json.dumps(self.state), encoding="utf-8")
-        status_file.write_text(json.dumps({"tasks": [{"id": "T-1", "status": "done"}]}), encoding="utf-8")
-        request = {
-            "settings": scratch.worker_scratch_cleanup_settings(self.config),
-            "repo_root": str(self.repo),
-            "run_scratch_root": str(self.runs),
-            "state_file": str(state_file),
-            "status_file": str(status_file),
-            "report_dir": str(report_dir),
+    def test_board_and_runtime_are_read_again_while_deleting(self) -> None:
+        """A card that is taken up again, or records nobody can read, end it at once."""
+        board, state = self.repo / "ai-status.json", self.repo / ".orchestrator/state.json"
+        changes = {
+            "open_task": lambda: board.write_text('{"tasks": [{"id": "T-1", "status": "in_progress"}]}'),
+            "active_run": lambda: state.write_text('{"workers": {"claude-1": {"status": "running"}}}'),
+            "state_unknown": lambda: board.write_text('{"tasks": "not-a-list"}'),
+            "state_unknown ": lambda: state.write_text("{broken"),
+            "state_unknown  ": lambda: board.unlink(),
         }
-        real_unlink = Path.unlink
-        unlinked = 0
+        real = Path.unlink
+        for reason, change in changes.items():
+            with self.subTest(reason=reason):
+                root, done = self.unpacked(reason.replace(" ", "_")), []
 
-        def fail_on_second(path, *args, **kwargs):
-            nonlocal unlinked
-            if root in path.parents:
-                unlinked += 1
-                if unlinked == 2:
-                    raise RuntimeError("boom mid release")
-            return real_unlink(path, *args, **kwargs)
+                def unlink_then_change(path, *args, root=root, done=done, change=change, **kwargs):
+                    real(path, *args, **kwargs)
+                    if not done and root in path.parents:
+                        done.append(path)
+                        change()
 
-        argv = ["scratch_cleanup.py", "--request", json.dumps(request), "--apply"]
-        with (
-            mock.patch.object(Path, "unlink", fail_on_second),
-            mock.patch.object(scratch.os, "nice", lambda _inc: 0),
-            mock.patch.object(sys, "argv", argv),
-            contextlib.redirect_stderr(io.StringIO()),
-        ):
-            rc = scratch.main()
-        self.assertEqual(rc, 1)
-        remaining = sum(p.is_file() for p in root.rglob("*"))
-        deleted = total_files - remaining
-        self.assertEqual(deleted, 1)
-        report = json.loads((report_dir / "last-report.json").read_text(encoding="utf-8"))
-        self.assertEqual(report["copies"], 1)
-        self.assertEqual(report["errors"][0], "RuntimeError: boom mid release")
-        rows = [
-            json.loads(line)
-            for line in next(report_dir.glob("[0-9]*.jsonl")).read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        self.assertEqual(len(rows), 1)
-        self.assertIs(rows[0]["partial"], True)
-        self.assertEqual(rows[0]["files"], deleted)
-        self.assertEqual(rows[0]["kept_files"], remaining)
-        self.assertEqual(rows[0]["files"] + rows[0]["kept_files"], total_files)
-        self.assertEqual(rows[0]["bytes"], report["bytes"])
+                with mock.patch.object(Path, "unlink", unlink_then_change):
+                    report = self.release(failures=int("unknown" in reason))
+                self.assertEqual(len(files_in(root)), len(self.FILES) - 1)
+                self.assertEqual((report["partial"], report["kept"][reason.strip()]), (1, 1))
+                subprocess.run(["rm", "-rf", str(root)], check=True)
 
-    def test_mid_release_files_attach_logs_exact_file_counts(self) -> None:
-        report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
-        report_dir.mkdir(parents=True)
-        root = self.unpacked("partial-attach")
-        (root / "src/unproven.py").write_text("stay\n", encoding="utf-8")
-        total_files = sum(p.is_file() for p in root.rglob("*"))
-        real_unlink, real_clock = Path.unlink, time.monotonic
-        late = [0.0]
-
-        def attach_after_first(path, *args, **kwargs):
-            real_unlink(path, *args, **kwargs)
-            if not late[0]:
-                self.process(555, cwd=root)
-                late[0] = 6.0
-
-        self.offset = 2.0 * 3600.0
-        with (
-            mock.patch.object(Path, "unlink", attach_after_first),
-            mock.patch.object(scratch.time, "monotonic", lambda: real_clock() + late[0]),
-        ):
-            sw = scratch.Sweep(
-                scratch.worker_scratch_cleanup_settings(self.config),
-                repo_root=self.repo, run_root=self.runs, state=self.state,
-                apply=True, proc=self.proc, report_dir=report_dir,
-            )
-            sw.run()
-        remaining = sum(p.is_file() for p in root.rglob("*"))
-        deleted = total_files - remaining
-        self.assertEqual(deleted, 1)
-        rows = [
-            json.loads(line)
-            for line in next(report_dir.glob("[0-9]*.jsonl")).read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["files"], deleted)
-        self.assertEqual(rows[0]["kept_files"], remaining)
-        self.assertEqual(rows[0]["files"] + rows[0]["kept_files"], total_files)
-
-    def test_mid_release_files_sigterm_flushes_partial_audit_record(self) -> None:
-        report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
-        report_dir.mkdir(parents=True)
-        root = self.unpacked("partial-sigterm")
-        # Add many pushed files so SIGTERM reliably lands mid-release.
-        for idx in range(250):
-            rel = f"bulk/f-{idx:03d}.txt"
-            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
-            (self.repo / rel).write_text(f"bulk-{idx}\n", encoding="utf-8")
-            (root / rel).parent.mkdir(parents=True, exist_ok=True)
-            (root / rel).write_text(f"bulk-{idx}\n", encoding="utf-8")
-        git(self.repo, "add", "bulk")
-        git(self.repo, "commit", "-q", "-m", "bulk")
-        git(self.repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
-        total_files = sum(p.is_file() for p in root.rglob("*"))
-        self.config["worker_scratch_cleanup"].update(idle_hours=0, protected_idle_hours=0)
-        state_file = self.repo / ".orchestrator/state.json"
-        status_file = self.repo / "ai-status.json"
-        state_file.write_text(json.dumps(self.state), encoding="utf-8")
-        status_file.write_text(json.dumps({"tasks": [{"id": "T-1", "status": "done"}]}), encoding="utf-8")
-        request = {
-            "settings": scratch.worker_scratch_cleanup_settings(self.config),
-            "repo_root": str(self.repo),
-            "run_scratch_root": str(self.runs),
-            "state_file": str(state_file),
-            "status_file": str(status_file),
-            "report_dir": str(report_dir),
-        }
-        # Wrapper signals stdout once 3 files are unlinked and pauses inside unlink so
-        # SIGTERM deterministically hits the deferred-SIGTERM critical section under any load.
-        wrapper = (
-            "import sys, time\n"
-            "from pathlib import Path\n"
-            f"sys.path.insert(0, {str(THIS_DIR)!r})\n"
-            "import scratch_cleanup as sc\n"
-            "_orig = Path.unlink\n"
-            "_n = [0]\n"
-            f"_root = Path({str(root)!r})\n"
-            "def _slow(self, *a, **kw):\n"
-            "    _orig(self, *a, **kw)\n"
-            "    if _root in self.parents:\n"
-            "        _n[0] += 1\n"
-            "        if _n[0] == 3:\n"
-            "            print('READY', flush=True)\n"
-            "            time.sleep(0.5)\n"
-            "        elif _n[0] > 3:\n"
-            "            time.sleep(0.1)\n"
-            "Path.unlink = _slow\n"
-            "raise SystemExit(sc.main())\n"
-        )
-        proc = subprocess.Popen(
-            [sys.executable, "-c", wrapper, "--request", json.dumps(request), "--apply"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-
-        def cleanup_proc() -> None:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    stream.close()
-
-        self.addCleanup(cleanup_proc)
-        assert proc.stdout is not None and proc.stderr is not None
-        ready = proc.stdout.readline().strip()
-        self.assertEqual(ready, "READY", proc.stderr.read() if not ready else "")
-        proc.terminate()
-        rc = proc.wait(timeout=15)
-        self.assertEqual(rc, -signal.SIGTERM)
-        self.assertFalse((report_dir / "last-report.json").exists())
-        remaining = sum(p.is_file() for p in root.rglob("*"))
-        deleted = total_files - remaining
-        self.assertGreaterEqual(deleted, 1)
-        self.assertLess(deleted, total_files)
-        rows = [
-            json.loads(line)
-            for line in next(report_dir.glob("[0-9]*.jsonl")).read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        self.assertEqual(len(rows), 1)
-        self.assertIs(rows[0]["partial"], True)
-        self.assertEqual(rows[0]["files"], deleted)
-        self.assertEqual(rows[0]["kept_files"], remaining)
-        self.assertEqual(rows[0]["files"] + rows[0]["kept_files"], total_files)
-
-    def test_pytest_run_holding_non_git_checkout_is_kept_and_counted(self) -> None:
+    def test_pytest_run_holding_an_unsaved_checkout_is_kept_and_listed(self) -> None:
         base = f"pytest-of-{getpass.getuser()}"
-        # Keep 3 newer dummy runs so pytest-1 is eligible for sweeping.
-        for number in (2, 3, 4):
+        for number in (1, 2, 3, 4):
             self.entry(f"{base}/pytest-{number}")
-        pytest_old = self.root / base / "pytest-1"
-        copy_dir = pytest_old / "test_case0" / "checkout"
-        for file, text in self.FILES.items():
-            (copy_dir / file).parent.mkdir(parents=True, exist_ok=True)
-            (copy_dir / file).write_text(text, encoding="utf-8")
-        unproven = copy_dir / "src/unproven.py"
-        unproven.write_text("keep inside pytest dir\n", encoding="utf-8")
-        for hours in (30.0, 80.0):
-            with self.subTest(hours=hours):
-                report = self.release(hours=hours)
-                self.assertTrue(unproven.exists())
-                self.assertEqual(report["kept"].get("checkout_unsaved"), 1)
+        root = self.fill(self.root / base / "pytest-1/test_case0/checkout")
+        (root / "src/unproven.py").write_text("keep inside pytest dir\n", encoding="utf-8")
+        for hours in (30, 80):
+            report = self.release(hours=hours)
+            self.assertEqual(set(files_in(root)), {"src/unproven.py"})
+            self.assertIn(f"tmp/{base}/pytest-1", [item["name"] for item in report["undecided"]["largest"]])
 
-    def test_clones_with_unsaved_work_or_a_stash_are_kept_whole(self) -> None:
-        clone = self.run_dir / "clone"
-        git(self.repo, "clone", "-q", str(self.repo), str(clone))
-        (clone / "src/app.py").write_text("print(2)\n", encoding="utf-8")
-        git(clone, "stash", "push", "-q")
-        nested = self.unpacked() / "fixture"
-        git(self.repo, "clone", "-q", str(self.repo), str(nested))
-        report = self.release(hours=30)
-        self.assertEqual((report["removed"], report["kept"]), (0, {"unsaved_git": 1}))
-        for root in (clone, nested):
-            self.assertTrue((root / "docs/a.md").exists())
+    def test_thousands_of_files_do_not_reread_the_board_for_each(self) -> None:
+        count = 1200
+        self.fill(self.repo, {f"bulk/{index % 40}/{index}.txt": f"{index}\n" for index in range(count)})
+        self.publish()
+        root = self.unpacked()
+        subprocess.run(["cp", "-r", str(self.repo / "bulk"), str(root / "bulk")], check=True)
+        report = self.release()
+        self.assertEqual((report["copies"], report["partial"], root.exists()), (1, 0, False))
+        self.assertGreater(report["process_scans"], count)
+        self.assertEqual({key: report["parses"][key] for key in ("state", "board", "receipt")}, {"state": 1, "board": 1, "receipt": 1})
+
+
+class AuditTests(CheckoutCase):
+    """Runs the sweep as the supervisor does and compares its record with the disk."""
+
+    SMALL = {name: CheckoutCase.FILES[name] for name in ("README.md", "src/app.py")}
+
+    # Ends the child right before or after its Nth step that changes the disk or the record.
+    INTERRUPT = """
+step = [0]
+def hit():
+    step[0] += 1
+    if step[0] == {at}:
+        os.kill(os.getpid(), signal.{signal})
+def around(owner, name):
+    real = getattr(owner, name)
+    def act(*args, **kwargs):
+        hit()
+        result = real(*args, **kwargs)
+        hit()
+        return result
+    setattr(owner, name, act)
+around(Path, "unlink")
+around(Path, "rmdir")
+around(sc, "write_json")
+around(sc.Sweep, "_append_log")
+"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.truth()
+
+    def settle(self, root: Path, before: dict[str, int], rows: list[dict]) -> None:
+        """What the audit says went is exactly what is missing."""
+        left = files_in(root) if root.is_dir() else {}
+        gone = {name: size for name, size in before.items() if name not in left}
+        self.assertEqual(sum(row["files"] for row in rows), len(gone))
+        self.assertEqual(sum(row["bytes"] for row in rows), sum(gone.values()))
+        if rows:
+            self.assertEqual(rows[-1]["kept_files"], len(left))
+        self.assertEqual(len({row["id"] for row in rows}), len(rows))
+
+    def interrupted_everywhere(self, signal_name: str, kind: str) -> None:
+        ended = set()
+        for at in range(1, 60):
+            root = self.fill((self.run_dir if kind == "files" else self.root) / f"{kind}-{at}", self.SMALL)
+            if kind == "files":
+                (root / "src/only_here.py").write_text("stays\n", encoding="utf-8")
+            name = f"run/claude-1/{root.name}" if kind == "files" else f"tmp/{root.name}"
+            before = files_in(root)
+            code = self.cycle(self.INTERRUPT.format(at=at, signal=signal_name))
+            with self.subTest(at=at):
+                if signal_name == "SIGTERM":  # Its record is complete when it ends.
+                    self.settle(root, before, [row for row in self.rows() if row["name"] == name])
+                finished = code == 0
+                self.assertEqual(code, 0 if finished else -getattr(signal, signal_name))
+                self.assertEqual(self.cycle(), 0)
+                rows = [row for row in self.rows() if row["name"] == name]
+                self.settle(root, before, rows)
+                for row in rows[:-1]:
+                    self.assertTrue(row["partial"], row)
+                    self.assertIn(row["stopped"], {"terminated", "killed"})
+                self.assertFalse((self.report_dir / "release-pending.json").exists())
+                self.assertEqual(set(files_in(root)) if root.is_dir() else set(), {"src/only_here.py"} if kind == "files" else set())
+                ended.add(len(rows))
+            if finished:
+                break
+        self.assertTrue(finished, "every step was interrupted once")
+        self.assertGreater(at, 2 * len(self.SMALL) + 4)
+        self.assertEqual(ended, {1, 2})
+
+    def test_sigterm_at_every_step_of_a_checkout(self) -> None:
+        self.interrupted_everywhere("SIGTERM", "files")
+
+    def test_sigterm_at_every_step_of_a_whole_entry(self) -> None:
+        self.interrupted_everywhere("SIGTERM", "entry")
+
+    def test_sigkill_at_every_step_is_settled_by_the_next_sweep(self) -> None:
+        self.interrupted_everywhere("SIGKILL", "files")
+
+    def test_a_real_process_that_comes_back_stops_it_and_is_on_record(self) -> None:
+        """Right after the first deletion, well inside the seconds a cached answer used to last."""
+        inject = """
+real = Path.unlink
+def unlink(path, *args, **kwargs):
+    real(path, *args, **kwargs)
+    if {root!r} in str(path) and not hasattr(sc, "guest"):
+        sc.guest = subprocess.Popen(["sleep", "60"], cwd={root!r}, stdin=subprocess.DEVNULL, start_new_session=True)
+        Path({pid!r}).write_text(str(sc.guest.pid))
+Path.unlink = unlink
+"""
+        for kind, root in self.whole_and_partial():
+            with self.subTest(kind=kind):
+                before = files_in(root)
+                pid = self.repo.parent / f"{kind}.pid"
+                try:
+                    self.assertEqual(self.cycle(inject.format(root=str(root), pid=str(pid)), proc=Path("/proc")), 0)
+                finally:
+                    os.kill(int(pid.read_text()), signal.SIGTERM)
+                rows = [row for row in self.rows() if row["checkout"] == kind]
+                self.settle(root, before, rows)
+                self.assertEqual(len(files_in(root)), len(self.FILES) - 1)
+                self.assertEqual((len(rows), rows[0]["partial"], rows[0]["stopped"]), (1, True, "in_use"))
+                self.assertEqual(json.loads((self.report_dir / "last-report.json").read_text())["partial"], 1)
+
+    def test_an_error_and_running_out_of_time_are_on_record(self) -> None:
+        raises = """
+real = sc.Sweep._delete_file
+def delete(self, release, *args):
+    if release.files == 2:
+        {then}
+    return real(self, release, *args)
+sc.Sweep._delete_file = delete
+"""
+        for then, code, stopped, left in (
+            ("raise RuntimeError('boom')", 1, "interrupted", 2),
+            ("self.deadline = 0.0", 0, "out_of_time", 1),
+        ):
+            with self.subTest(stopped):
+                root = self.unpacked(stopped)
+                before = files_in(root)
+                self.assertEqual(self.cycle(raises.format(then=then)), code)
+                rows = [row for row in self.rows() if row["name"].endswith(stopped)]
+                self.settle(root, before, rows)
+                self.assertEqual((rows[0]["partial"], rows[0]["stopped"], len(files_in(root))), (True, stopped, left))
+                report = json.loads((self.report_dir / "last-report.json").read_text())
+                self.assertEqual((report["copies"], report["partial"], report["bytes"]), (1, 1, rows[0]["bytes"]))
+                subprocess.run(["rm", "-rf", str(root)], check=True)
+
+    def test_nothing_is_deleted_without_a_record(self) -> None:
+        root = self.unpacked()
+        self.report_dir.mkdir()
+        (self.report_dir / "release-pending.json").write_text("{half a rec", encoding="utf-8")
+        self.assertEqual(self.cycle(), 0)
+        self.assertEqual(len(files_in(root)), len(self.FILES))
+        self.assertEqual(json.loads((self.report_dir / "last-report.json").read_text())["kept"]["audit_unwritable"], 1)
+        # A line that could not be written is settled from the record later.
+        (self.report_dir / "release-pending.json").unlink()
+        before = files_in(root)
+        self.assertEqual(self.cycle("sc.Sweep._append_log = lambda self, entry: False"), 0)
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.cycle(), 0)
+        self.settle(root, before, [row for row in self.rows() if row["checkout"] == "files"])
+
+    def test_a_line_a_kill_cut_short_neither_counts_nor_spoils_the_next(self) -> None:
+        root = self.unpacked()
+        before = files_in(root)
+        self.assertEqual(self.cycle(self.INTERRUPT.format(at=3 + 2 * len(self.FILES), signal="SIGKILL")), -signal.SIGKILL)
+        release = json.loads((self.report_dir / "release-pending.json").read_text())["id"]
+        log = self.report_dir / "20270101.jsonl"
+        log.write_text(f'{{"ts": "x", "id": "{release}", "byt', encoding="utf-8")
+        self.assertEqual(self.cycle(), 0)
+        rows = []
+        for path in self.report_dir.glob("[0-9]*.jsonl"):
+            for line in path.read_text().splitlines():
+                with contextlib.suppress(ValueError):
+                    rows.append(json.loads(line))
+        self.settle(root, before, [row for row in rows if row["checkout"] == "files"])
+
+    def test_a_kill_between_a_worktree_and_its_registration_is_finished(self) -> None:
+        root = self.worktree()
+        inject = (
+            "real = sc.Sweep._git\n"
+            "def git(self, *args, **kwargs):\n"
+            "    if 'remove' in args: os.kill(os.getpid(), signal.SIGKILL)\n"
+            "    return real(self, *args, **kwargs)\n"
+            "sc.Sweep._git = git"
+        )
+        self.assertEqual(self.cycle(inject), -signal.SIGKILL)
+        self.assertFalse(root.exists())
+        self.assertEqual(self.cycle(), 0)
+        self.assertEqual(list((self.repo / ".git/worktrees").glob("*")), [])
+        row = next(row for row in self.rows() if row["checkout"] == "worktree")
+        self.assertEqual((row["files"], row["recovered"]), (len(self.FILES) + 1, True))
+
+    def test_evidence_of_the_run_is_part_of_the_record(self) -> None:
+        self.unpacked()
+        self.assertEqual(self.cycle(), 0)
+        row = next(row for row in self.rows() if row["checkout"] == "files")
+        self.assertEqual((row["task"], row["task_status"], row["run_finished_at"]), ("T-1", "done", "2026-12-31T02:00:00Z"))
+        self.assertGreaterEqual(row["checks"], row["files"] + row["dirs"])
 
 
 class RunScratchTests(ScratchCase):
     def test_an_active_run_keeps_its_scratch_until_it_ends(self) -> None:
         path = self.entry("claude-1", self.runs)
+        self.receipt("claude-1")
         for status in ("running", "waiting_approval", "suspended_approval", "retry_backoff"):
             with self.subTest(status=status):
                 state = {"workers": {"claude-1": {"status": status}}}
@@ -1059,25 +1194,29 @@ class RunScratchTests(ScratchCase):
         self.assertEqual(self.sweep(hours=25, state=ended)["removed"], 1)
         self.assertFalse(path.exists())
 
-    def test_a_run_the_state_no_longer_records_is_reclaimed(self) -> None:
+    def test_a_run_the_state_no_longer_records_is_known_by_its_receipt(self) -> None:
         path = self.entry("claude-forgotten", self.runs)
+        self.assertEqual(self.sweep(hours=999)["kept"], {"run_unknown": 1})
+        self.receipt("claude-forgotten")
+        self.assertEqual(self.sweep(hours=999, tasks={"T-1": "review"})["kept"], {"open_task": 1})
         self.assertEqual(self.sweep()["removed"], 1)
         self.assertFalse(path.exists())
 
     def test_the_same_guards_apply_to_run_scratch(self) -> None:
-        clone = self.runs / "claude-1" / "clone"
-        git(self.repo, "clone", "-q", str(self.repo), str(clone))
-        (clone / "new.txt").write_text("x", encoding="utf-8")
+        for name in ("claude-1", "claude-2", "claude-3"):
+            self.receipt(name)
+        git(self.repo, "clone", "-q", str(self.repo), str(self.runs / "claude-1" / "clone"))
         named = self.entry("claude-2", self.runs)
         used = self.entry("claude-3", self.runs)
         process = self.proc / "4242"
         process.mkdir()
         (process / "cwd").symlink_to(used)
         report = self.sweep(documents=[json.dumps({"next": f"see {named}/file"})])
-        self.assertEqual(report["kept"], {"unsaved_git": 1, "mentioned": 1, "in_use": 1})
+        self.assertEqual(report["kept"], {"git_checkout": 1, "mentioned": 1, "in_use": 1})
 
     def test_equal_names_in_the_two_places_are_told_apart(self) -> None:
         in_tmp, in_runs = self.entry("same"), self.entry("same", self.runs)
+        self.receipt("same")
         process = self.proc / "4242"
         process.mkdir()
         (process / "cwd").symlink_to(in_runs)
@@ -1224,54 +1363,20 @@ class SupervisorTests(ScratchCase):
         self.assertIn("no fork", state["worker_scratch_cleanup"]["last_error"])
 
     def test_child_process_end_to_end_protects_open_task_and_unproven_copy(self) -> None:
-        # Open task with two completed rounds (same agent) + one different agent
-        state_data = {
-            "workers": {
-                "claude-old": {"status": "completed", "task_id": "T-OPEN", "logical_agent_id": "claude", "created_at": "2026-12-31T01:00:00Z"},
-                "claude-new": {"status": "completed", "task_id": "T-OPEN", "logical_agent_id": "claude", "created_at": "2026-12-31T02:00:00Z"},
-                "codex-old": {"status": "completed", "task_id": "T-OPEN", "logical_agent_id": "codex", "created_at": "2026-12-31T01:30:00Z"},
-                "claude-done": {"status": "completed", "task_id": "T-DONE", "logical_agent_id": "claude", "created_at": "2026-12-31T01:00:00Z"},
-            }
-        }
-        status_data = {"tasks": [{"id": "T-OPEN", "status": "review"}, {"id": "T-DONE", "status": "done"}]}
-        (self.repo / ".orchestrator/state.json").write_text(json.dumps(state_data), encoding="utf-8")
-        (self.repo / "ai-status.json").write_text(json.dumps(status_data), encoding="utf-8")
-        for rid in state_data["workers"]:
-            rdir = self.entry(rid, self.runs)
-            (rdir / "log.txt").write_text("evidence\n", encoding="utf-8")
-        # Non-git copies in tmp/ (one with an unproven file, one fully pushed)
-        (self.repo / "src").mkdir(exist_ok=True)
-        (self.repo / "src/a.py").write_text("print(1)\n", encoding="utf-8")
-        (self.repo / "docs").mkdir(exist_ok=True)
-        (self.repo / "docs/d.md").write_text("d\n", encoding="utf-8")
-        git(self.repo, "add", "src/a.py", "docs/d.md")
-        git(self.repo, "commit", "-q", "-m", "tree-e2e")
-        git(self.repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
-        nogit = self.root / "nogit-e2e"
-        self.config["worker_scratch_cleanup"].update(idle_hours=0, protected_idle_hours=0)
-        for dest, extra in ((nogit, True), (self.root / "clean-e2e", False)):
-            for rel, txt in (("src/a.py", "print(1)\n"), ("docs/d.md", "d\n")):
-                (dest / rel).parent.mkdir(parents=True, exist_ok=True)
-                (dest / rel).write_text(txt, encoding="utf-8")
-            if extra:
-                (dest / "src/unproven.py").write_text("stay\n", encoding="utf-8")
-        started: list[subprocess.Popen] = []
-        real_popen = subprocess.Popen
-
-        def launch(*args, **kwargs):
-            started.append(real_popen(*args, **kwargs))
-            return started[-1]
-
-        sup_state: dict = {}
-        with mock.patch.object(scratch.subprocess, "Popen", side_effect=launch):
-            scratch.maintain_worker_scratch(self.config, sup_state)
-        report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
-        self.assertEqual(started[0].wait(timeout=60), 0, (report_dir / "stderr.log").read_text())
-        for rid in ("claude-old", "claude-new", "codex-old"):
-            self.assertTrue((self.runs / rid / "log.txt").exists(), rid)
-        self.assertFalse((self.runs / "claude-done").exists())
-        self.assertTrue((nogit / "src/unproven.py").exists())
-        self.assertFalse((self.root / "clean-e2e").exists())
+        for run_id, task in (("claude-old", "T-OPEN"), ("claude-new", "T-OPEN"), ("codex-old", "T-OPEN"), ("claude-done", "T-DONE")):
+            self.entry(run_id, self.runs)
+            self.receipt(run_id, task=task)
+        # History has dropped all but one of these runs.
+        self.truth(
+            {"workers": {"claude-new": {"status": "completed", "task_id": "T-OPEN"}}},
+            tasks={"T-OPEN": "review", "T-DONE": "done"},
+        )
+        partial, clean = self.entry("partial"), self.entry("clean")
+        (partial / ".orchestrator").mkdir()
+        (partial / ".orchestrator/only_here.py").write_text("stay\n", encoding="utf-8")
+        self.assertEqual(self.cycle(hours=999), 0, (self.report_dir / "stderr.log").read_text())
+        self.assertEqual(sorted(path.name for path in self.runs.iterdir()), ["claude-new", "claude-old", "codex-old"])
+        self.assertEqual((set(files_in(partial)), clean.exists()), ({"file", ".orchestrator/only_here.py"}, False))
 
     def test_child_process_sweeps_and_the_next_tick_collects_its_report(self) -> None:
         old = self.entry("round-1")
@@ -1460,7 +1565,7 @@ class SupervisorTests(ScratchCase):
         argv = ["scratch_cleanup.py", "--request", json.dumps(request), "--apply"]
         stderr_buf = io.StringIO()
         with (
-            mock.patch.object(scratch.Sweep, "_remove", staticmethod(lambda _path: None)),
+            mock.patch.object(Path, "unlink", mock.Mock(side_effect=PermissionError("no"))),
             mock.patch.object(scratch.Sweep, "_registered_worktrees", fail_after_ten_errors),
             mock.patch.object(scratch.os, "nice", lambda _inc: 0),
             mock.patch.object(sys, "argv", argv),
@@ -1537,7 +1642,6 @@ class SupervisorTests(ScratchCase):
             self.assertIs(row["applied"], True)
             self.assertIn("ts", row)
             self.assertGreater(row["bytes"], 0)
-            self.assertIn("idle_hours", row)
 
 
 if __name__ == "__main__":
