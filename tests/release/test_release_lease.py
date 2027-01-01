@@ -452,8 +452,13 @@ def gcs_store(monkeypatch):
             assert name == "lease-bucket"
             return Bucket()
 
+        def list_blobs(self, _bucket: Bucket, *, prefix: str) -> list[Blob]:
+            return [Blob(name) for name in sorted(records) if name.startswith(prefix)]
+
     from google.cloud import storage
 
+    # An operator's shell may export a token; the store then passes it to the client.
+    monkeypatch.delenv("ODP_RELEASE_LEASE_GCS_ACCESS_TOKEN", raising=False)
     monkeypatch.setattr(storage, "Client", Client)
     return LeaseStateStore("gs://lease-bucket/release-leases"), records, Blob
 
@@ -627,6 +632,8 @@ def test_gcs_state_store_fails_closed_when_bucket_is_missing(monkeypatch) -> Non
 
     from google.cloud import storage
 
+    # An operator's shell may export a token; the store then passes it to the client.
+    monkeypatch.delenv("ODP_RELEASE_LEASE_GCS_ACCESS_TOKEN", raising=False)
     monkeypatch.setattr(storage, "Client", Client)
     with pytest.raises(LeaseStateError, match="bucket does not exist"):
         LeaseStateStore("gs://missing-bucket/leases", require_existing=True)
@@ -1017,6 +1024,22 @@ def test_a_failed_listing_is_never_an_empty_history(tmp_path, keys, monkeypatch,
         assert store.list_records() == complete and not failed
     except LeaseStateError as exc:
         assert failed and "incomplete lease history" in str(exc) and "test-only-denied" not in str(exc)
+
+
+@pytest.mark.parametrize("backend", ["local", "gcs"])
+def test_a_listing_reports_the_key_a_record_is_stored_under(keys, store, gcs_store, backend) -> None:
+    """Not the id the record claims, and nothing of it reaches the record itself."""
+    if backend == "gcs":
+        store = gcs_store[0]
+    lease = issued(keys[0], store)
+    record, elsewhere = store.get(lease["lease_id"]), "lease-" + "e" * 32
+    if backend == "local":
+        store._path(elsewhere).write_text(json.dumps(record), encoding="utf-8")
+    else:
+        store._remote._blob(elsewhere).upload_from_string(json.dumps(record), if_generation_match=0)
+    assert sorted(store.list_keyed_records(), key=lambda row: row[0]) == sorted(
+        [(lease["lease_id"], record), (elsewhere, record)], key=lambda row: row[0])
+    assert store.list_records() == [record, record] == store.find_leases_for_task(lease["task_id"])
 
 
 @pytest.mark.parametrize("damage", ["not_a_directory", "symlink_loop"])

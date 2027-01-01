@@ -559,11 +559,11 @@ class _GCSLeaseStateStore:
             ) from exc
         return record
 
-    def list_records(self) -> list[dict[str, Any]]:
+    def list_keyed_records(self) -> list[tuple[str, dict[str, Any]]]:
         prefix = f"{self._prefix}/" if self._prefix else ""
         try:
             blobs = self._client.list_blobs(self._bucket, prefix=prefix)
-            records: list[dict[str, Any]] = []
+            records: list[tuple[str, dict[str, Any]]] = []
             for blob in blobs:
                 name = blob.name[len(prefix):] if prefix and blob.name.startswith(prefix) else blob.name
                 if "/" in name or not name.endswith(".json"):
@@ -576,7 +576,7 @@ class _GCSLeaseStateStore:
                     # NotFound is legitimate for a direct get, but not after
                     # enumeration has established that this record exists.
                     raise LeaseStateError("incomplete lease history: an enumerated record is missing")
-                records.append(record)
+                records.append((lease_id, record))
             return records
         except Exception as exc:
             # Provider errors can carry request details; the public admission
@@ -632,10 +632,15 @@ class LeaseStateStore:
             raise LeaseStateError(f"lease_id {lease_id!r} is not a valid lease identifier")
         return self._dir / f"{lease_id}.json"
 
-    def list_records(self) -> list[dict[str, Any]]:
+    def list_keyed_records(self) -> list[tuple[str, dict[str, Any]]]:
+        """Return every record with the key it is stored under: the object or file name.
+
+        The ids inside a record are only what it claims. The key is where it was
+        found, and it is returned beside the record, never written into it.
+        """
         if self._remote is not None:
-            return self._remote.list_records()
-        records: list[dict[str, Any]] = []
+            return self._remote.list_keyed_records()
+        records: list[tuple[str, dict[str, Any]]] = []
         try:
             # One listing, whose errors surface. Path.glob() reports an
             # unreadable directory as an empty one.
@@ -652,12 +657,16 @@ class LeaseStateStore:
                 record = self.get(lease_id)
                 if record is None:
                     raise LeaseStateError("incomplete lease history: an enumerated record is missing")
-                records.append(record)
+                records.append((lease_id, record))
             return records
         except OSError as exc:
             raise LeaseStateError(
                 f"cannot list lease records in {self._dir}: incomplete lease history"
             ) from exc
+
+    def list_records(self) -> list[dict[str, Any]]:
+        """Return the records of the same listing, for readers that do not ask where they are stored."""
+        return [record for _, record in self.list_keyed_records()]
 
     def find_leases_for_task(self, task_id: str) -> list[dict[str, Any]]:
         return leases_for_task(self.list_records(), task_id)

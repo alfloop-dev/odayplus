@@ -24,7 +24,6 @@ import hashlib
 import json
 import re
 import subprocess
-from collections import Counter
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -1809,7 +1808,7 @@ def _revalidate_reserved_admission(
         return None
     _, reconciled_task, _ = mid
     reconciled_history = deepcopy(reconciled_task.get(ISSUANCE_HISTORY_FIELD, []))
-    stored: list[dict[str, Any]] = []
+    stored: list[tuple[str, dict[str, Any]]] = []
     snapshots: list[dict[str, Any]] = []
     records: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     reconciled_ids: list[str] = []
@@ -2291,7 +2290,7 @@ def _names_its_own_approval(entry: dict[str, Any], task_id: str, state_uri: Any)
 
 
 def _never_written(
-    entries: list[dict[str, Any]], task_id: str, state_uri: Any, stored: list[dict[str, Any]],
+    entries: list[dict[str, Any]], task_id: str, state_uri: Any, stored: list[tuple[str, dict[str, Any]]],
     verification_key: Callable[[], Any],
 ) -> bool:
     """Return True when every reservation ended before its original could be written.
@@ -2329,22 +2328,22 @@ def _names(row: dict[str, Any], entries: list[dict[str, Any]], *fields: str) -> 
 
 
 def _is_complete_for_another_task(
-    row: dict[str, Any], entries: list[dict[str, Any]], task_id: str, lease_ids: set[str],
+    key: str, row: dict[str, Any], entries: list[dict[str, Any]], task_id: str, lease_ids: set[str],
 ) -> bool:
-    """Return True for a whole record of another task that repeats nothing but a nonce of *entries*."""
-    lease, ids = row.get("lease"), _claimed_lease_ids(row)
+    """Return True for a whole record of another task, under its own *key*, that repeats nothing but a nonce of *entries*."""
+    lease = row.get("lease")
     return (
         isinstance(lease, dict) and isinstance(lease.get("task_id"), str) and lease["task_id"].strip() not in ("", task_id)
-        and len(ids) == 2 and all(isinstance(lease.get(field), str) for field in _APPROVAL_FIELDS)
+        and _claimed_lease_ids(row) == [key, key] and all(isinstance(lease.get(field), str) for field in _APPROVAL_FIELDS)
         and _record_envelope_matches(row, lease)
-        and lease_ids.isdisjoint(ids) and not _names(row, entries, "request_fingerprint")
+        and key not in lease_ids and not _names(row, entries, "request_fingerprint")
     )
 
 
 def _records_naming(
-    stored: list[dict[str, Any]], entries: list[dict[str, Any]], task_id: str, verification_key: Callable[[], Any],
-    *, lease_ids: set[str] = frozenset(),
-) -> list[dict[str, Any]]:
+    stored: list[tuple[str, dict[str, Any]]], entries: list[dict[str, Any]], task_id: str,
+    verification_key: Callable[[], Any], *, lease_ids: set[str] = frozenset(),
+) -> list[tuple[str, dict[str, Any]]]:
     """Return every listed record that is evidence of *entries*: the one rule for that question.
 
     Any single identity is enough, in the envelope or in the lease: the fingerprint,
@@ -2353,17 +2352,17 @@ def _records_naming(
     judged by the nonce check, and says nothing about what this task wrote.
     """
     return [
-        row for row in stored
+        (key, row) for key, row in stored
         if (not lease_ids.isdisjoint(_claimed_lease_ids(row)) or _names(row, entries, "request_fingerprint", "approval_nonce_digest"))
         and not (
-            _is_complete_for_another_task(row, entries, task_id, lease_ids)
+            _is_complete_for_another_task(key, row, entries, task_id, lease_ids)
             and verification_key() is not None and not _signature_is_unverified(row["lease"], verification_key())
         )
     ]
 
 
 def _claimed_lease_ids(record: dict[str, Any]) -> list[str]:
-    """Return the lease ids a durable record names: its own key, then its payload's."""
+    """Return the lease ids a durable record claims: its envelope's, then its payload's. Neither is its key."""
     payload = record.get("lease")
     ids = (record.get("lease_id"), payload.get("lease_id") if isinstance(payload, dict) else None)
     return [lease_id for lease_id in ids if isinstance(lease_id, str) and LEASE_ID_PATTERN.fullmatch(lease_id)]
@@ -2433,7 +2432,7 @@ def _reconciled_durable_records(
     reconciled: list[tuple[dict[str, Any], list[dict[str, Any]]]],
     *,
     state_uri: Any,
-    stored: list[dict[str, Any]],
+    stored: list[tuple[str, dict[str, Any]]],
     verification_key: Callable[[], Any],
     pending_lease_id: str | None = None,
     expected_lease_id: str | None = None,
@@ -2446,14 +2445,16 @@ def _reconciled_durable_records(
     receipts that name it, to *reconciled*. Returns whether any evidence is
     contradictory or missing, and whether a direct read failed: that refuses, but
     it does not hide what the other reads settled. One lease
-    id is one lease, this approval's own included: the listing and the later
+    id is one lease, this approval's own included, stored under that id and nowhere
+    else: a record listed under another key is not the one a direct read finds, even
+    when their contents agree. The listing and the later
     direct read may straddle a native transition, and anything else that differs
     is a conflict. A contradictory record refuses, but it is evidence of nothing:
     it is never counted as an active lease and never justifies a revocation.
     """
-    stored.extend(state_store.list_records())
-    listed_records = leases_for_task(stored, task_id)
-    snapshots.extend(listed_records)
+    stored.extend(state_store.list_keyed_records())
+    own_records = [(key, row) for key, row in stored if leases_for_task([row], task_id)]
+    snapshots.extend(row for _, row in own_records)
     history_receipts, unresolved, uncertain = _history_receipts(task, task_id, state_uri)
     listed: dict[str, list[dict[str, Any]]] = {lease_id: [] for lease_id in history_receipts}
     if (
@@ -2503,31 +2504,29 @@ def _reconciled_durable_records(
     # A damaged record may no longer name the task. It is still this task's evidence, and
     # it joins that lease's listing: a second row, or one its direct read contradicts.
     entries = [entry for entry in (current, *(_issuance_history(task) or [])) if isinstance(entry, dict)]
-    known_ids = {*listed, *(lease_id for row in listed_records for lease_id in _claimed_lease_ids(row)),
+    known_ids = {*listed, *(lease_id for _, row in own_records for lease_id in _claimed_lease_ids(row)),
                  *([pending_lease_id] if pending_lease_id is not None else [])}
-    strays = [
-        row for row in _records_naming(stored, entries, task_id, verification_key, lease_ids=known_ids)
-        if not any(row is record for record in listed_records)
-    ]
-    for row in strays:
-        if _is_complete_for_another_task(row, entries, task_id, known_ids):
+    for key, row in _records_naming(stored, entries, task_id, verification_key, lease_ids=known_ids):
+        if leases_for_task([row], task_id):
+            continue
+        if _is_complete_for_another_task(key, row, entries, task_id, known_ids):
             # Not proven to be that task's own. The native classifier says why.
             reconciled.append((row, []))
         else:
             snapshots.append(row)
-            listed_records.append(row)
-    claimed_ids = [_claimed_lease_ids(record) for record in listed_records]
-    claims = Counter(lease_id for ids in claimed_ids for lease_id in set(ids))
-    if pending_lease_id is not None and any(pending_lease_id in ids for ids in claimed_ids):
-        uncertain = True
-    for record, ids in zip(listed_records, claimed_ids, strict=True):
-        known_id = next((lease_id for lease_id in ids if lease_id in history_receipts), None)
-        if known_id is None and len(ids) == 2 and ids[0] == ids[1] and claims[ids[0]] == 1:
-            known_id = ids[0]
-        if known_id is None:
+            own_records.append((key, row))
+    # A record belongs to the key it is stored under. One that claims another id, or claims
+    # its own too little to be trusted without a receipt, settles nothing for either.
+    contested: set[str] = set()
+    for key, row in own_records:
+        claims = _claimed_lease_ids(row)
+        if pending_lease_id in (key, *claims):
             uncertain = True
+        if {key, *claims} == {key} and (key in history_receipts or len(claims) == 2):
+            listed.setdefault(key, []).append(row)
         else:
-            listed.setdefault(known_id, []).append(record)
+            uncertain = True
+            contested.update((key, *claims))
 
     for lease_id, rows in listed.items():
         try:
@@ -2538,7 +2537,7 @@ def _reconciled_durable_records(
         if latest is not None:
             snapshots.append(latest)
         # The listing is complete, so a record only the later read finds contradicts it.
-        if latest is None or len(rows) != 1 or not all(_is_same_or_transitioned(row, latest) for row in rows):
+        if latest is None or lease_id in contested or len(rows) != 1 or not _is_same_or_transitioned(rows[0], latest):
             uncertain = True
         else:
             receipts = list(history_receipts.get(lease_id, []))
@@ -2879,7 +2878,7 @@ class _LeaseReconciliation:
     confirmed_current_ids: list[str] = dataclass_field(default_factory=list)
     public_key: Any = None
     # The one complete listing all of this was judged on.
-    stored: list[dict[str, Any]] = dataclass_field(default_factory=list)
+    stored: list[tuple[str, dict[str, Any]]] = dataclass_field(default_factory=list)
     # The owned_errors that verified originals prove.
     confirmed: list[str] = dataclass_field(default_factory=list)
 

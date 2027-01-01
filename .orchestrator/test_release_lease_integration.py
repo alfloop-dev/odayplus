@@ -2123,7 +2123,7 @@ def test_state_store_list_or_read_failure_records_blocked_without_crashing_or_si
     def failing_list():
         raise LeaseStateError("GCS list_blobs permission denied")
 
-    monkeypatch.setattr(harness["store"], "list_records", failing_list)
+    monkeypatch.setattr(harness["store"], "list_keyed_records", failing_list)
 
     dispatches: list[dict] = []
     assert _run(
@@ -2589,7 +2589,7 @@ def test_durable_state_lookup_error_uses_safe_sentinel_not_raw_exception(
     def failing_list():
         raise LeaseStateError(raw_exception_text)
 
-    monkeypatch.setattr(harness["store"], "list_records", failing_list)
+    monkeypatch.setattr(harness["store"], "list_keyed_records", failing_list)
 
     dispatches: list[dict] = []
     assert _run(
@@ -3770,7 +3770,7 @@ def test_default_entry_listing_and_direct_read_straddle_a_transition(
     issued_a = store.get(lease_a["lease_id"])
     if change in {"rolled_back", "listed_twice"}:
         store.consume(lease_a, consumed_by="test-runner")
-    native_list = store.list_records
+    native_list = store.list_keyed_records
     fired: list[str] = []
 
     def list_then_change():
@@ -3785,7 +3785,7 @@ def test_default_entry_listing_and_direct_read_straddle_a_transition(
         elif change == "deleted":
             store._path(lease_a["lease_id"]).unlink()
         elif change == "listed_twice":
-            listed.append(issued_a)
+            listed.append((lease_a["lease_id"], issued_a))
         else:
             store.consume(lease_a, consumed_by="test-runner")
             if change == "consumed_other_issuer":
@@ -3797,7 +3797,7 @@ def test_default_entry_listing_and_direct_read_straddle_a_transition(
         return listed
 
     before = _store_snapshot(harness)
-    monkeypatch.setattr(store, "list_records", list_then_change)
+    monkeypatch.setattr(store, "list_keyed_records", list_then_change)
     assert default_entry["run"](now=later)
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     after = _store_snapshot(harness)
@@ -4101,8 +4101,8 @@ def test_default_entry_one_current_lease_seen_twice_is_not_a_duplicate(
         _interrupt_issuance(harness, request, NOW)
     store = harness["store"]
     if shape == "listed_twice":
-        native_list = store.list_records
-        monkeypatch.setattr(store, "list_records", lambda: native_list() * 2)
+        native_list = store.list_keyed_records
+        monkeypatch.setattr(store, "list_keyed_records", lambda: native_list() * 2)
     else:
         copy_id = "lease-" + "f" * 32
         store._path(copy_id).write_text(json.dumps(dict(store.get(lease_id), lease_id=copy_id)), encoding="utf-8")
@@ -4213,18 +4213,18 @@ def test_default_entry_current_lease_snapshots_must_agree(
     store = harness["store"]
     intact, twin = copy.deepcopy(store.get(lease["lease_id"])), _unread_twin(harness, lease, change)
     listed, direct = (intact, twin) if damaged_side == "direct" else (twin, intact)
-    native_list = store.list_records
+    native_list = store.list_keyed_records
     fired: list[str] = []
 
-    def list_records():
+    def list_keyed_records():
         rows = native_list()
         if fired:
             return rows
         fired.append(change)
         _write_record(harness, lease["lease_id"], direct)
-        return [copy.deepcopy(listed) if r["lease_id"] == lease["lease_id"] else r for r in rows]
+        return [(key, copy.deepcopy(listed) if key == lease["lease_id"] else row) for key, row in rows]
 
-    monkeypatch.setattr(store, "list_records", list_records)
+    monkeypatch.setattr(store, "list_keyed_records", list_keyed_records)
     revocations = _count_revocations(harness, monkeypatch)
     assert default_entry["run"]()
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
@@ -4276,11 +4276,11 @@ def test_default_entry_current_lease_leaves_issued_between_reads(
         if change in {"consumed", "revoked", "deleted"}:
             expected = [_NO_ACTIVE_LEASE, *expected]
     store = harness["store"]
-    native_list, native_get = store.list_records, store.get
+    native_list, native_get = store.list_keyed_records, store.get
     twin = None if change == "lookup_failed" else _unread_twin(harness, lease, change)
     armed: list[str] = []
 
-    def list_records():
+    def list_keyed_records():
         rows = native_list()
         if change == "lookup_failed":
             armed.append(change)
@@ -4294,11 +4294,11 @@ def test_default_entry_current_lease_leaves_issued_between_reads(
             raise LeaseStateError("test-only-transient")
         return native_get(lease_id)
 
-    monkeypatch.setattr(store, "list_records", list_records)
+    monkeypatch.setattr(store, "list_keyed_records", list_keyed_records)
     monkeypatch.setattr(store, "get", get)
     revocations = _count_revocations(harness, monkeypatch)
     assert default_entry["run"]()
-    monkeypatch.setattr(store, "list_records", native_list)
+    monkeypatch.setattr(store, "list_keyed_records", native_list)
     monkeypatch.setattr(store, "get", native_get)
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
@@ -4434,6 +4434,8 @@ def isolated_native_store(harness: dict, monkeypatch: pytest.MonkeyPatch, reques
             def list_blobs(self, bucket, *, prefix):
                 return [Blob(name) for name in sorted(records) if name.startswith(prefix)]
 
+        # An operator's shell may export a token; the store then passes it to the client.
+        monkeypatch.delenv("ODP_RELEASE_LEASE_GCS_ACCESS_TOKEN", raising=False)
         monkeypatch.setattr(storage, "Client", Client)
         store = LeaseStateStore(harness["config"]["release_lease_issuer"]["state_uri"], require_existing=True)
         harness["store"] = store

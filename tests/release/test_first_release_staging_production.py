@@ -1463,6 +1463,8 @@ def mocked_history_gcs(monkeypatch: pytest.MonkeyPatch) -> dict:
 
     from google.cloud import storage
 
+    # An operator's shell may export a token; the store then passes it to the client.
+    monkeypatch.delenv("ODP_RELEASE_LEASE_GCS_ACCESS_TOKEN", raising=False)
     monkeypatch.setattr(storage, "Client", Client)
     return state
 
