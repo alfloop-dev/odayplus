@@ -1,0 +1,431 @@
+{
+  "data_label": "SIMULATED",
+  "card": "ODP-PRODUCTION-MODEL-REGISTRY-001-DEV-6",
+  "parent_card": "ODP-PRODUCTION-MODEL-REGISTRY-001",
+  "approval": {
+    "source": "local Agy conversation 9e06a40c-19ec-4f21-9105-3b011d45493c (not in the repository); line numbers are 0-based",
+    "parent_card_transcription": "note v41, 2026-12-30T15:20:50Z",
+    "messages": [
+      {
+        "line": 289,
+        "at": "2026-12-26T03:51:55Z",
+        "type": "PLANNER_RESPONSE",
+        "content_sha256": "3cc336810564c134adf6042e45f1f6a0f6427bca5cbe94d71b4a3bd2f8d6d091"
+      },
+      {
+        "line": 290,
+        "at": "2026-12-26T03:58:05Z",
+        "type": "USER_INPUT",
+        "content_sha256": "c9b58c1ad0e2196766dd00d0da0d0994f0d43628ddb2d8b27cfeb08229038e97"
+      },
+      {
+        "line": 1365,
+        "at": "2026-12-30T08:42:37Z",
+        "type": "PLANNER_RESPONSE",
+        "content_sha256": "58dcdad6f17f2f4c3205a9b3b86eb3b858cf0960e53d40065af157b56dc7a2be"
+      },
+      {
+        "line": 1366,
+        "at": "2026-12-30T15:16:57Z",
+        "type": "USER_INPUT",
+        "content_sha256": "b6f631529da18de11756d0bbf7c9265dc9d4a3fd182ea1c543aba715edc32c2e"
+      },
+      {
+        "line": 1391,
+        "at": "2026-12-30T15:21:17Z",
+        "type": "PLANNER_RESPONSE",
+        "content_sha256": "a277e5a87cddb79a151414ab87b8d56d4f190fc864645bd66e1680c073811386"
+      },
+      {
+        "line": 1400,
+        "at": "2026-12-30T15:36:48Z",
+        "type": "PLANNER_RESPONSE",
+        "content_sha256": "32d4399e135651afc8f5b8e3be76459f45b6d5de76e07946cf4465ebce9f685f"
+      },
+      {
+        "line": 1401,
+        "at": "2026-12-30T21:01:08Z",
+        "type": "USER_INPUT",
+        "content_sha256": "664e169d3a61043d0d6a157bc664f738bfff64e835484ac43ac5d0e40b88ec37"
+      },
+      {
+        "line": 1658,
+        "at": "2026-12-31T03:29:18Z",
+        "type": "PLANNER_RESPONSE",
+        "content_sha256": "b2a022e30443ba1b675cae2b4c046981c06f5abc9e89f3d99447d5c1d3abb95c"
+      },
+      {
+        "line": 1659,
+        "at": "2026-12-31T06:57:43Z",
+        "type": "USER_INPUT",
+        "content_sha256": "92f2203df48a14f9bbb2b6ca9c4743d09131243f092ee1f33d63f2413f7c40e5"
+      }
+    ],
+    "covers": [
+      "Dev install-views",
+      "Dev forecastops action=train, DEV candidate registration only"
+    ],
+    "does_not_cover": [
+      "promotion to SHADOW, staging or production",
+      "dropping views to reinstall older SQL"
+    ]
+  },
+  "install": {
+    "run_id": 52994987512,
+    "attempt": 1,
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52994987512",
+    "workflow": "seed-dev-forecast-train",
+    "event": "workflow_dispatch",
+    "ref": "seed-dev-data-backfill",
+    "tool_sha": "5bbd59136af8673d0e8d5e4bc6494ff0ccdc9716",
+    "dev_sha": "fc41ea3aa7a27fc76865821946f01bae950d3dc2",
+    "inputs": {
+      "ACTION": "install-views",
+      "MODEL": "all",
+      "MODEL_VERSIONS": "",
+      "TRAIN_START": "2025-10-13T00:00:00Z",
+      "TRAIN_END": "2026-01-14T00:00:00Z"
+    },
+    "created_at": "2026-12-31T15:57:23Z",
+    "updated_at": "2026-12-31T16:01:04Z",
+    "conclusion": "success",
+    "log_sha256": "ee5c360e10fe5197feac636519ace475d01952b792bc4d6bb95df0198301b94e",
+    "result_line": "RESULT: OK (install-views)",
+    "contract_version": "2026-12-31.1",
+    "installer_sha256": "6df11ccd14c3a980df8195dbabd154fbc420346ec6029ade557894c9b009e473",
+    "distinct_installer_digests": 1,
+    "active_view_versions": {
+      "model_ready.candidate_site_view": "candidate-site-view-v2",
+      "model_ready.forecast_training_view": "forecast-training-view-v4",
+      "model_ready.heatzone_training_view": "heatzone-training-view-v2"
+    },
+    "expected": {
+      "contract_version": "2026-12-31.1",
+      "installer_sha256": "6df11ccd14c3a980df8195dbabd154fbc420346ec6029ade557894c9b009e473",
+      "computed_from": "fc41ea3aa7a27fc76865821946f01bae950d3dc2:product_ops/modeling/sql/model_ready_views.sql"
+    },
+    "matches": true,
+    "previous_install": {
+      "run_id": 52891270056,
+      "installer_sha256": "5699546cb65154bad9ef5f641535be24532a5bc7fc903da79506784f3a16c9fa"
+    }
+  },
+  "inventory": {
+    "run_id": 52995675836,
+    "attempt": 1,
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52995675836",
+    "workflow": "seed-dev-forecast-train",
+    "event": "workflow_dispatch",
+    "ref": "seed-dev-data-backfill",
+    "tool_sha": "5bbd59136af8673d0e8d5e4bc6494ff0ccdc9716",
+    "dev_sha": "fc41ea3aa7a27fc76865821946f01bae950d3dc2",
+    "inputs": {
+      "ACTION": "inventory",
+      "MODEL": "all",
+      "MODEL_VERSIONS": "",
+      "TRAIN_START": "2025-10-13T00:00:00Z",
+      "TRAIN_END": "2026-01-14T00:00:00Z"
+    },
+    "created_at": "2026-12-31T16:02:01Z",
+    "updated_at": "2026-12-31T16:05:33Z",
+    "conclusion": "failure",
+    "log_sha256": "a1a88c7e71e08a493514d9b034ac9219192de2aa36bb0b8eb2cf7b54bceefbd7",
+    "result_line": "RESULT: FAILED (inventory)",
+    "exit_note": "rc=2 because not every model is trainable; every model returned a receipt",
+    "models": {
+      "forecastops": {
+        "contract_version": "forecast-training-view-v4",
+        "contract_trainable": true,
+        "relation_exists": true,
+        "measurement_status": "COMPLETE",
+        "total_row_count": 16194,
+        "eligible_row_count": 3555,
+        "labeled_row_count": 3555,
+        "ineligible_row_count": 12639,
+        "unknown_eligibility_row_count": 0,
+        "eligible_unlabeled_row_count": 0,
+        "quality_measured_row_count": 3555,
+        "minimum_rows": 90,
+        "trainable": true,
+        "blocked_reason": null,
+        "temporal_min": "2026-04-07",
+        "temporal_max": "2026-12-30",
+        "source_snapshot_count": 8996,
+        "source_snapshot_sha256": "7696ef1eeac80799632b424d9e1bb8e41d2c1adbf89aa9f105a2d74f76699898",
+        "installer_sha256": "6df11ccd14c3a980df8195dbabd154fbc420346ec6029ade557894c9b009e473"
+      },
+      "avm": {
+        "contract_version": "valuation-view-v1",
+        "contract_trainable": false,
+        "relation_exists": false,
+        "measurement_status": "NOT_QUERIED",
+        "total_row_count": null,
+        "eligible_row_count": 0,
+        "labeled_row_count": 0,
+        "ineligible_row_count": null,
+        "unknown_eligibility_row_count": null,
+        "eligible_unlabeled_row_count": null,
+        "quality_measured_row_count": null,
+        "minimum_rows": 120,
+        "trainable": false,
+        "blocked_reason": "MATURE_REALIZED_TRANSACTION_OUTCOME_RELATION_MISSING",
+        "temporal_min": null,
+        "temporal_max": null,
+        "source_snapshot_count": null,
+        "source_snapshot_sha256": null,
+        "installer_sha256": "6df11ccd14c3a980df8195dbabd154fbc420346ec6029ade557894c9b009e473"
+      },
+      "listing_property_avm": {
+        "contract_version": "listing-property-valuation-view-v2",
+        "contract_trainable": true,
+        "relation_exists": true,
+        "measurement_status": "COMPLETE",
+        "total_row_count": 0,
+        "eligible_row_count": 0,
+        "labeled_row_count": 0,
+        "ineligible_row_count": 0,
+        "unknown_eligibility_row_count": 0,
+        "eligible_unlabeled_row_count": 0,
+        "quality_measured_row_count": 0,
+        "minimum_rows": 120,
+        "trainable": false,
+        "blocked_reason": null,
+        "temporal_min": null,
+        "temporal_max": null,
+        "source_snapshot_count": 0,
+        "source_snapshot_sha256": null,
+        "installer_sha256": "6df11ccd14c3a980df8195dbabd154fbc420346ec6029ade557894c9b009e473"
+      },
+      "sitescore": {
+        "contract_version": "candidate-site-view-v2",
+        "contract_trainable": true,
+        "relation_exists": true,
+        "measurement_status": "COMPLETE",
+        "total_row_count": 765,
+        "eligible_row_count": 0,
+        "labeled_row_count": 0,
+        "ineligible_row_count": 765,
+        "unknown_eligibility_row_count": 0,
+        "eligible_unlabeled_row_count": 0,
+        "quality_measured_row_count": 0,
+        "minimum_rows": 200,
+        "trainable": false,
+        "blocked_reason": null,
+        "temporal_min": null,
+        "temporal_max": null,
+        "source_snapshot_count": 0,
+        "source_snapshot_sha256": null,
+        "installer_sha256": "6df11ccd14c3a980df8195dbabd154fbc420346ec6029ade557894c9b009e473"
+      },
+      "heatzone": {
+        "contract_version": "heatzone-training-view-v2",
+        "contract_trainable": true,
+        "relation_exists": true,
+        "measurement_status": "COMPLETE",
+        "total_row_count": 21672,
+        "eligible_row_count": 0,
+        "labeled_row_count": 0,
+        "ineligible_row_count": 21672,
+        "unknown_eligibility_row_count": 0,
+        "eligible_unlabeled_row_count": 0,
+        "quality_measured_row_count": 0,
+        "minimum_rows": 200,
+        "trainable": false,
+        "blocked_reason": null,
+        "temporal_min": null,
+        "temporal_max": null,
+        "source_snapshot_count": 0,
+        "source_snapshot_sha256": null,
+        "installer_sha256": "6df11ccd14c3a980df8195dbabd154fbc420346ec6029ade557894c9b009e473"
+      },
+      "avm-liquidity": {
+        "contract_version": "avm-liquidity-training-view-v1",
+        "contract_trainable": false,
+        "relation_exists": false,
+        "measurement_status": "NOT_QUERIED",
+        "total_row_count": null,
+        "eligible_row_count": 0,
+        "labeled_row_count": 0,
+        "ineligible_row_count": null,
+        "unknown_eligibility_row_count": null,
+        "eligible_unlabeled_row_count": null,
+        "quality_measured_row_count": null,
+        "minimum_rows": 150,
+        "trainable": false,
+        "blocked_reason": "OFFICIAL_SALE_OUTCOME_HAS_NO_MARKETING_INTERVAL",
+        "temporal_min": null,
+        "temporal_max": null,
+        "source_snapshot_count": null,
+        "source_snapshot_sha256": null,
+        "installer_sha256": "6df11ccd14c3a980df8195dbabd154fbc420346ec6029ade557894c9b009e473"
+      }
+    }
+  },
+  "forecast_view_rows": {
+    "run_id": 52997965018,
+    "attempt": 1,
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52997965018",
+    "workflow": "seed-dev-forecast-probe",
+    "event": "workflow_dispatch",
+    "ref": "seed-dev-data-backfill",
+    "tool_sha": "5bbd59136af8673d0e8d5e4bc6494ff0ccdc9716",
+    "dev_sha": null,
+    "inputs": {},
+    "created_at": "2026-12-31T16:17:03Z",
+    "updated_at": "2026-12-31T16:18:38Z",
+    "conclusion": "success",
+    "log_sha256": "a9ca3548638b185521481c80654b192ffb2b7a09539a167abd4bc769aa515dbf",
+    "result_line": null,
+    "tenant": "SIMULATED demo tenant d4fe5181",
+    "by_reason": [
+      {
+        "eligible": false,
+        "reason": "SOURCE_RUN_NOT_COMPLETE",
+        "rows": 5327
+      },
+      {
+        "eligible": true,
+        "reason": "-",
+        "rows": 3555
+      },
+      {
+        "eligible": false,
+        "reason": "INSUFFICIENT_28_DAY_HISTORY",
+        "rows": 449
+      },
+      {
+        "eligible": false,
+        "reason": "PRIOR_SOURCE_NOT_COMPLETE",
+        "rows": 419
+      }
+    ]
+  },
+  "training": {
+    "run_id": 52996816605,
+    "attempt": 1,
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52996816605",
+    "workflow": "seed-dev-forecast-train",
+    "event": "workflow_dispatch",
+    "ref": "seed-dev-data-backfill",
+    "tool_sha": "5bbd59136af8673d0e8d5e4bc6494ff0ccdc9716",
+    "dev_sha": "fc41ea3aa7a27fc76865821946f01bae950d3dc2",
+    "inputs": {
+      "ACTION": "train",
+      "MODEL": "forecastops",
+      "MODEL_VERSIONS": "dev-forecast-20261231-1",
+      "TRAIN_START": "2026-04-07T00:00:00Z",
+      "TRAIN_END": "2026-12-31T00:00:00Z"
+    },
+    "created_at": "2026-12-31T16:09:34Z",
+    "updated_at": "2026-12-31T16:12:42Z",
+    "conclusion": "failure",
+    "log_sha256": "0a06fd94dc69e83078f918eb5521331924fa25f3194467d900d39430666c89f1",
+    "result_line": "RESULT: FAILED (training dev-forecast-20261231-1 refused or failed)",
+    "attempts": 1,
+    "version": "dev-forecast-20261231-1",
+    "admission": {
+      "trainable": true,
+      "labeled_row_count": 3555,
+      "quality_measured_row_count": 3555,
+      "source_snapshot_sha256": "7696ef1eeac80799632b424d9e1bb8e41d2c1adbf89aa9f105a2d74f76699898"
+    },
+    "result": "REFUSED",
+    "status": "failed-closed",
+    "error": "ModelReadyDataError",
+    "message": "temporal split produced an undersized available training partition (0 available row(s), 7382 immature row(s) or unavailable features/predictions excluded at holdout cutoff 2026-10-16T00:00:00+00:00)",
+    "model_fitted": false,
+    "candidate_registered": false,
+    "dataset_snapshot_id": null,
+    "metrics": null,
+    "model_card": null,
+    "mlflow_version": null,
+    "artifact_sha256": null,
+    "null_note": "the driver prints none of these for a refused run; the FAILED backtest receipt and dataset snapshot id in the Dev database were not read back"
+  },
+  "registry": {
+    "before": {
+      "run_id": 52996302086,
+      "attempt": 1,
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52996302086",
+      "workflow": "seed-dev-forecast-train",
+      "event": "workflow_dispatch",
+      "ref": "seed-dev-data-backfill",
+      "tool_sha": "5bbd59136af8673d0e8d5e4bc6494ff0ccdc9716",
+      "dev_sha": "fc41ea3aa7a27fc76865821946f01bae950d3dc2",
+      "inputs": {
+        "ACTION": "state",
+        "MODEL": "forecastops",
+        "MODEL_VERSIONS": "",
+        "TRAIN_START": "2025-10-13T00:00:00Z",
+        "TRAIN_END": "2026-01-14T00:00:00Z"
+      },
+      "created_at": "2026-12-31T16:06:07Z",
+      "updated_at": "2026-12-31T16:08:58Z",
+      "conclusion": "success",
+      "log_sha256": "2c8caf1caaf7d1bf42887f27dc71cc7629896c350472caa38ab0607927ab9cfc",
+      "result_line": "RESULT: OK (state)"
+    },
+    "after": {
+      "run_id": 52997434193,
+      "attempt": 1,
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52997434193",
+      "workflow": "seed-dev-forecast-train",
+      "event": "workflow_dispatch",
+      "ref": "seed-dev-data-backfill",
+      "tool_sha": "5bbd59136af8673d0e8d5e4bc6494ff0ccdc9716",
+      "dev_sha": "fc41ea3aa7a27fc76865821946f01bae950d3dc2",
+      "inputs": {
+        "ACTION": "state",
+        "MODEL": "forecastops",
+        "MODEL_VERSIONS": "",
+        "TRAIN_START": "2025-10-13T00:00:00Z",
+        "TRAIN_END": "2026-01-14T00:00:00Z"
+      },
+      "created_at": "2026-12-31T16:13:36Z",
+      "updated_at": "2026-12-31T16:16:13Z",
+      "conclusion": "success",
+      "log_sha256": "d8408f4cd09c48d523810065335d7035e1aef383dbeef4fe02a871827ba4313e",
+      "result_line": "RESULT: OK (state)"
+    },
+    "output_identical": true,
+    "candidate_present_after": false,
+    "lines_after": [
+      "DURABLE dev-forecast-20261115-1 stage= shadow approved_by= True requested_by= github-actions:dev-forecast-train release_id= model-release-0e3b940e-73a8-446a-ac00-b93145ae1cd6",
+      "DURABLE dev-forecast-20261115-2 stage= production approved_by= True requested_by= github-actions:dev-forecast-train release_id= model-release-35330442-bb8a-4046-8cca-2912b1b2a39b",
+      "ALIAS champion durable= dev-forecast-20261115-2 remote= dev-forecast-20261115-2",
+      "ALIAS challenger durable= None remote= None",
+      "ALIAS shadow durable= dev-forecast-20261115-1 remote= dev-forecast-20261115-1",
+      "ALIAS canary durable= None remote= None",
+      "ALIAS production durable= dev-forecast-20261115-2 remote= dev-forecast-20261115-2",
+      "ALIAS previous_production durable= None remote= None",
+      "ALIAS archived durable= None remote= None",
+      "REMOTE v4 dev-forecast-20261115-2 stage= Production aliases= []",
+      "REMOTE v3 dev-forecast-20261115-1 stage= Staging aliases= []"
+    ]
+  },
+  "availability_evidence": {
+    "run_id": 48322890446,
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/48322890446",
+    "action": "diagnose",
+    "dev_sha": "21be48827beb47dd2b740841abf41819858753c4",
+    "read_at": "2026-12-09",
+    "earliest_transaction_ingested_at": {
+      "d4fe5181 (all 3555 eligible rows)": "2026-11-11T12:26:02.522684Z",
+      "48312d29": "2026-12-09T03:54:23.548228Z"
+    },
+    "sitescore_reasons_2026_12_09": {
+      "IDENTITY_LINEAGE_INCOMPLETE": 295,
+      "OPENED_ON_MISSING": 470
+    },
+    "heatzone_rows_2026_12_09": 0
+  },
+  "not_measured": {
+    "forecast.other_tenants_reasons": {
+      "rows": 6444,
+      "note": "all ineligible; the probe reads the demo tenant only"
+    },
+    "sitescore.current_reason_distribution": "unknown: only action=diagnose prints it, and that action also prints account names into a public log",
+    "heatzone.current_reason_distribution": "unknown: same",
+    "forecast.per_store_day_availability": "unknown: no existing read-only entry prints it"
+  }
+}

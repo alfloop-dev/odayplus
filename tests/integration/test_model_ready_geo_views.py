@@ -34,8 +34,14 @@ from product_ops.modeling.install_views import (
     ModelReadyViewInstaller,
     ModelReadyViewInstallError,
 )
-from product_ops.modeling.release import BoundedModelTrainingRelease, prepare_model_rows
+from product_ops.modeling.release import (
+    BoundedModelTrainingRelease,
+    ProductionResources,
+    prepare_model_rows,
+)
+from product_ops.modeling.release import main as release_main
 from product_ops.modeling.storage import (
+    EXCLUSION_REASON_CODES,
     INVENTORY_STATEMENT_TIMEOUT_MS,
     LoadedModelReadyRows,
     ModelReadyDataError,
@@ -187,6 +193,10 @@ def test_inventory_distinguishes_empty_ineligible_and_missing_labels(inventory_s
         assert item.eligible_row_count == item.labeled_row_count + item.eligible_unlabeled_row_count
     assert excluded.ineligible_row_count == excluded.unknown_eligibility_row_count == 1
     assert len(client.stats_calls) == 3
+    # This relation has no exclusion_reason: the reasons stay unknown, never "none".
+    for item in (empty, excluded, unlabeled):
+        assert item.to_dict()["exclusion_reason_counts"] is None
+        assert item.measurement_status == "COMPLETE"
 
 
 @pytest.mark.parametrize("inventory_source", tuple(MODEL_SPECS), indirect=True)
@@ -293,9 +303,81 @@ def test_inventory_unqueried_denominator_is_unknown_not_zero(inventory_source, c
     assert not inventory.ready
     assert inventory.eligible_row_count == inventory.labeled_row_count == 0  # Legacy contract.
     for field in ("total_row_count", "ineligible_row_count", "unknown_eligibility_row_count",
-                  "eligible_unlabeled_row_count"):
+                  "eligible_unlabeled_row_count", "exclusion_reason_counts"):
         assert inventory.to_dict()[field] is None
     assert client.stats_calls == []
+
+
+def test_exclusion_codes_are_exactly_those_the_installed_views_state() -> None:
+    cases = re.findall(
+        r"\bCASE\b((?:(?!\bCASE\b).)*?)\bEND AS exclusion_reason\b", MODEL_READY_SQL, re.DOTALL
+    )
+    assert len(cases) == MODEL_READY_SQL.count("AS exclusion_reason") == 4
+    assert set(EXCLUSION_REASON_CODES) == {
+        code for case in cases for code in re.findall(r"\bTHEN\s+'([^']*)'", case)
+    }
+
+
+@pytest.mark.parametrize("inventory_source", tuple(MODEL_SPECS), indirect=True)
+def test_inventory_counts_only_fixed_exclusion_codes_without_echoing_other_text(
+    inventory_source,
+) -> None:
+    spec, client, seed = inventory_source
+    source = PostgresModelReadySource(client)
+    seed({})
+    before = source.inventory(spec).to_dict()
+    assert before["exclusion_reason_counts"] is None
+
+    client.execute(f"ALTER TABLE {spec.relation} ADD COLUMN exclusion_reason text")
+    measured_none = source.inventory(spec).to_dict()
+    assert measured_none["exclusion_reason_counts"] == {}
+    # Reading the reasons changes no other fact, readiness included.
+    new = {"exclusion_reason_counts", "available_columns"}
+    assert {k: v for k, v in measured_none.items() if k not in new} == {
+        k: v for k, v in before.items() if k not in new
+    }
+
+    private = (
+        "tenant-secret-name", "store-secret-name", "owner@example.invalid",
+        "LABEL_NOT_MATURE owner@example.invalid", "label_not_mature", "OTHER_REASON",
+        "REASON_NOT_STATED", "",
+    )
+    no, unknown = {"is_training_eligible": False}, {"is_training_eligible": None}
+    seed(
+        # An eligible row is not an exclusion, whatever text it carries.
+        {"exclusion_reason": "LABEL_NOT_MATURE"},
+        {"exclusion_reason": private[2]},
+        {**no, "exclusion_reason": "LABEL_NOT_MATURE"},
+        {**unknown, "exclusion_reason": "LABEL_NOT_MATURE"},
+        {**no, "exclusion_reason": "OPENED_ON_MISSING", spec.label_column: None},
+        {**no, "exclusion_reason": None},
+        {**unknown, "exclusion_reason": None},
+        {**unknown, "exclusion_reason": None},
+        *({**no, "exclusion_reason": text} for text in private),
+        {**no, "exclusion_reason": "GEO_IDENTITY_MISSING", "view_version": "other-version"},
+        {**no, "exclusion_reason": "GEO_IDENTITY_MISSING", "view_name": "other_view"},
+    )
+    client.stats_calls.clear()
+    item = source.inventory(spec).to_dict()
+    assert len(client.stats_calls) == 1
+    assert item["exclusion_reason_counts"] == {
+        "LABEL_NOT_MATURE": 2,
+        "OPENED_ON_MISSING": 1,
+        "OTHER_REASON": len(private),
+        "REASON_NOT_STATED": 3,
+    }
+    assert sum(item["exclusion_reason_counts"].values()) == (
+        item["ineligible_row_count"] + item["unknown_eligibility_row_count"]
+    )
+    assert item["measurement_status"] == "COMPLETE" and item["ready"] is True
+    printed = json.dumps(item)
+    for text in ("secret-name", "example.invalid", "tenant-0", "entity-0", "label_not_mature"):
+        assert text not in printed
+
+    # The reasons come from the one materialized scan that every other count uses.
+    sql, params = client.stats_calls[0]
+    plan = client.query_one("EXPLAIN (FORMAT JSON) " + sql, params)["QUERY PLAN"]
+    assert json.dumps(plan).count(f'"Relation Name": "{spec.relation.split(".")[1]}"') == 1
 
 
 def _install_minimal_authoritative_schema(connection) -> None:
@@ -363,6 +445,8 @@ def _install_minimal_authoritative_schema(connection) -> None:
             resumed_from TEXT,
             final_cursor TEXT,
             source_checksum TEXT,
+            raw_checksum TEXT,
+            canonical_checksum TEXT,
             window_start TIMESTAMPTZ,
             window_end TIMESTAMPTZ,
             started_at TIMESTAMPTZ NOT NULL,
@@ -375,6 +459,7 @@ def _install_minimal_authoritative_schema(connection) -> None:
             source_snapshot_id UUID NOT NULL,
             source_kind TEXT NOT NULL,
             source_id TEXT NOT NULL,
+            content_sha256 TEXT NOT NULL DEFAULT repeat('0', 64),
             run_id UUID NOT NULL,
             tenant_id UUID NOT NULL,
             canonical_table TEXT NOT NULL,
@@ -3417,7 +3502,7 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
                         daily_runs=healthy_daily_runs,
                     )
                 healthy_inventory = source.inventory(spec)
-                # Loadable, but the canonical view measures no confidence.
+                # Loadable, but these runs recorded no digests to measure.
                 assert healthy_inventory.loadable is True
                 assert healthy_inventory.ready is False
                 assert healthy_inventory.quality_measured_row_count == 0
@@ -8038,3 +8123,141 @@ def test_geo_view_inventory_timeout_fails_closed_without_zeroing_counts(
         assert run["phase_events"][-1]["phase"] == "stats_sql_error"
         assert run["phase_events"][-1]["sqlstate"] == "57014"
         assert run["timeout_settings"] == ["40", "40", "40"]
+
+
+def _release_inventory(database, model_key: str, monkeypatch, capsys) -> tuple[dict[str, Any], str]:
+    """The operator's own command over the production engine, on the scratch database."""
+    from psycopg.conninfo import make_conninfo
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
+
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+
+    for name, value in {
+        # Accepted by the settings but never opened: the engine below has its own pool.
+        "ODAY_DATABASE_URL": "postgresql://runtime-user@10.20.30.40:5432/oday_models",
+        "MLFLOW_TRACKING_URI": "https://mlflow.simulated.internal",
+        "ODP_MODEL_ARTIFACT_ROOT": "gs://oday-simulated-models/releases",
+        "ODP_RELEASE_COMMIT_SHA": "0123456789abcdef",
+        "ODP_MODEL_TRAINING_ACTOR": "simulated-operator",
+    }.items():
+        monkeypatch.setenv(name, value)
+    engine = PostgresEngine(
+        "postgresql://isolated@127.0.0.1/isolated",
+        pool=ConnectionPool(
+            make_conninfo(**{**database.server.admin_params, "dbname": database.dbname}),
+            min_size=1, max_size=1, kwargs={"row_factory": dict_row}, open=True,
+        ),
+        bootstrap=False, validate_schema=False,
+    )
+    application = BoundedModelTrainingRelease(
+        source=PostgresModelReadySource(engine),
+        service=None,  # type: ignore[arg-type]
+        artifact_store=None,  # type: ignore[arg-type]
+        git_sha="0123456789abcdef",
+        actor="simulated-operator",
+    )
+    capsys.readouterr()
+    code = release_main(
+        ["inventory", "--model", model_key],
+        resource_builder=lambda _settings: ProductionResources(engine, application),
+    )
+    printed, errors = capsys.readouterr()
+    assert not errors
+    (item,) = json.loads(printed)["models"]
+    assert code == (0 if item["trainable"] else 2)
+    return item, printed
+
+
+@pytest.mark.parametrize("model_key", ("sitescore", "heatzone"))
+def test_release_inventory_command_explains_why_geo_rows_are_excluded(
+    intake_blank_db, monkeypatch, capsys, model_key
+) -> None:
+    spec = MODEL_SPECS[model_key]
+    private = "account-owner@example.invalid"
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        ModelReadyViewInstaller(_PsycopgInstallationClient(connection)).install()
+
+        def read() -> tuple[dict[str, Any], str]:
+            item, printed = _release_inventory(intake_blank_db, model_key, monkeypatch, capsys)
+            # An independent read of the same view, never a second product query.
+            by_reason = dict(
+                connection.execute(
+                    f"SELECT exclusion_reason, count(*) FROM {spec.relation} "
+                    "WHERE is_training_eligible IS NOT TRUE GROUP BY exclusion_reason"
+                ).fetchall()
+            )
+            if None in by_reason:
+                by_reason["REASON_NOT_STATED"] = by_reason.pop(None)
+            assert item["exclusion_reason_counts"] == by_reason
+            assert sum(by_reason.values()) == (
+                item["ineligible_row_count"] + item["unknown_eligibility_row_count"]
+            )
+            return item, printed
+
+        # Counted, and nothing was there to exclude.
+        empty, _ = read()
+        assert empty["total_row_count"] == 0
+        assert empty["exclusion_reason_counts"] == {}
+        assert empty["measurement_status"] == "COMPLETE" and empty["ready"] is False
+
+        tenant_a, target_a, _, _, _ = _seed_point_in_time_history(connection)
+        if model_key == "sitescore":
+            _insert_store(connection, tenant="a", store="unopened", opened_on=None)
+            # Too early for 90 proven days before it; too late for 90 after it.
+            for store, days in (("early", -10), ("late", 30)):
+                _insert_store(
+                    connection, tenant="b", store=store, opened_on=ORIGIN + timedelta(days=days)
+                )
+            # A label order that the source only observes in the future.
+            label = _id("transaction:a-label")
+            future = datetime(2999, 1, 1, tzinfo=UTC)
+            connection.execute(
+                "UPDATE core.transactions SET observation_time = %s, ingested_at = %s "
+                "WHERE transaction_id = %s", (future, future, label),
+            )
+            connection.execute(
+                "UPDATE data_plane.canonical_lineage SET projected_at = %s "
+                "WHERE canonical_id = %s", (future, label),
+            )
+        else:
+            # On the next origin the target store's place begins at the cutoff itself.
+            connection.execute(
+                "UPDATE data_plane.place_geography SET valid_from = %s WHERE store_id = %s",
+                (_at(ORIGIN + timedelta(days=1), 0), target_a),
+            )
+        # Names a person could recognize, in every free-text column the views read.
+        connection.execute(
+            "UPDATE data_plane.place_geography SET city = %s, district = %s", (private, private)
+        )
+        connection.execute("UPDATE core.stores SET store_format_code = %s", (private,))
+
+        item, printed = read()
+        counts = item["exclusion_reason_counts"]
+        if model_key == "sitescore":
+            assert counts == {
+                # The three oldest stores opened hours before their first known place.
+                "GEO_IDENTITY_MISSING": 3,
+                "LABEL_90D_PARTITION_COVERAGE_INCOMPLETE": 1,
+                "LABEL_NOT_MATURE": 1,
+                "OPENED_ON_MISSING": 1,
+                "PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE": 1,
+            }
+        else:
+            assert counts["IDENTITY_LINEAGE_NOT_POINT_IN_TIME"] == 1
+            assert counts["PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE"] > 0
+            assert counts["LABEL_28D_PARTITION_COVERAGE_INCOMPLETE"] > 0
+        assert item["eligible_row_count"] > 0
+        assert item["measurement_status"] == "COMPLETE" and item["ready"] is True
+        rows = connection.execute(
+            f"SELECT DISTINCT tenant_id::text, entity_id FROM {spec.relation}"
+        ).fetchall()
+        identities = {part for row in rows for part in row}
+        identities |= {
+            str(value) for row in connection.execute("SELECT store_id FROM core.stores").fetchall()
+            for value in row
+        }
+        assert str(tenant_a) in identities and str(target_a) in identities
+        assert private not in printed
+        assert not [value for value in identities if value in printed]

@@ -204,11 +204,13 @@ class StagingIaCCIWorkflowCollectionTests(unittest.TestCase):
         # The required check reports the shards on every run, never skipped.
         self.assertEqual(self.jobs["orchestrator"].get("if"), "always()")
         orchestrator = self.jobs[ORCHESTRATOR_SHARD_JOB]
-        # The orchestrator shards must run unconditionally on all PRs/pushes so development_tooling
-        # (including infra/terraform/) changes are never skipped.
-        self.assertNotIn(
-            "if",
-            orchestrator,
+        # The orchestrator shards must run on every PR, merge group and push so development_tooling
+        # (including infra/terraform/) changes are never skipped. The one exception is a dev push
+        # whose exact commit already passed all of them in the merge queue; the output is empty
+        # everywhere else, and the change scope never appears in the condition.
+        self.assertEqual(
+            orchestrator.get("if"),
+            "${{ needs.change-scope.outputs.reuse_run == '' }}",
             "orchestrator job must not have an 'if' skip condition that bypasses development tooling",
         )
 
