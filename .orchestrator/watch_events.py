@@ -90,6 +90,15 @@ def stale_role_notification_reason(
     not consulted, so dropping a wake neither repeats nor forgets one.
     """
     reason = str(event.get("reason") or "").lower()
+    task_id = str(event.get("task_id") or "")
+    task = task_map.get(task_id)
+    queued = (event.get("metadata") or {}).get("task") or event.get("task") or {}
+    # Preserve the meaning of an observed range, not just its head. A head can
+    # stay constant while its review base changes. Legacy unbound envelopes
+    # cannot supply a definite range (nor may rendering fill one from today).
+    if task and (queued.get("source_base") or queued.get("source_head")):
+        if _review_submission_binding(queued) != _review_submission_binding(task):
+            return "the submitted source range changed since this notification was queued."
     if reason == HANDOFF_REASON:
         handoff = (event.get("metadata") or {}).get("handoff")
         if not isinstance(handoff, dict):
@@ -101,8 +110,6 @@ def stale_role_notification_reason(
         ) != normalize_agent_id(str(event.get("target_agent") or "")):
             return "event does not address its original handoff."
         return None
-    task_id = str(event.get("task_id") or "")
-    task = task_map.get(task_id)
     if not task:
         return "task is not on the board."
     current = build_task_status_event(
@@ -423,34 +430,8 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
             or submission.get("remote_sha")
             or ""
         ).strip()
-        # dispatch_engine.build_dispatch_event strips review_submission down to
-        # review_head/pre_review_at; ONLY look up source_base/source_head from the
-        # canonical status record when the event ITSELF carries a submitted_sha
-        # matching the board record. Never invent a fixed SHA or diff command
-        # from the current board when submitted_sha is missing (merged deleted-branch
-        # tasks can switch between queueing and launch).
-        if submitted_sha and (not source_base or not source_head) and task_id and isinstance(config.get("paths"), dict):
-            try:
-                status_doc = load_status(config)
-                tasks_path = (config.get("schema") or {}).get("tasks_path", "tasks")
-                task_id_field = (config.get("schema") or {}).get("task_id_field", "id")
-                board_task = next(
-                    (
-                        item for item in (status_doc.get(tasks_path) or [])
-                        if isinstance(item, dict) and str(item.get(task_id_field) or "").strip() == task_id
-                    ),
-                    None,
-                )
-                board_sub = board_task.get("review_submission") if isinstance(board_task, dict) else None
-                if isinstance(board_sub, dict):
-                    b_base = str(board_sub.get("source_base") or "").strip()
-                    b_head = str(board_sub.get("source_head") or "").strip()
-                    b_remote = str(board_sub.get("remote_sha") or "").strip()
-                    if b_base and b_head and submitted_sha in {b_head, b_remote}:
-                        source_base = source_base or b_base
-                        source_head = source_head or b_head
-            except (KeyError, OSError, TypeError, ValueError):
-                pass
+        # Only the queued event binds this range. A matching SHA on today's
+        # board does not prove the old notification observed today's base.
         if submitted_sha:
             sha_ref = submitted_sha
             diff_cmd = (

@@ -2045,7 +2045,7 @@ class SupervisorTests(ScratchCase):
         self.assertNotIn("disk_pressure", state["worker_scratch_cleanup"])
         self.assertIn("disk full", state["worker_scratch_cleanup"]["last_error"])
 
-    def test_build_cache_is_pruned_only_under_pressure(self) -> None:
+    def test_v41_no_automatic_docker_mutation(self) -> None:
         (self.repo / ".orchestrator/state.json").write_text('{"workers": {}}', encoding="utf-8")
         (self.repo / "ai-status.json").write_text('{"tasks": []}', encoding="utf-8")
         report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
@@ -2062,20 +2062,46 @@ class SupervisorTests(ScratchCase):
             commands.append(args)
             return subprocess.CompletedProcess(args, 0, "id\ttrue\nTotal:\t1.5GB\n", "")
 
-        for extra, expected in (({}, 0), ({"pressure": True}, 1)):
+        for mode in ("normal", "tmp_pressure", "bad_board", "unisolated"):
+            self.truth()
+            if mode == "bad_board":
+                (self.repo / "ai-status.json").write_text("{", encoding="utf-8")
+            extra = {} if mode == "normal" else {"pressure": True, "pressured_places": ["tmp"]}
             argv = ["scratch_cleanup.py", "--request", json.dumps({**request, **extra}), "--apply"]
             with (
                 mock.patch.object(scratch.subprocess, "run", run),
                 mock.patch.object(scratch.os, "nice", lambda _inc: 0),
                 mock.patch.object(sys, "argv", argv),
                 contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+                mock.patch.object(scratch.Sweep.__init__, "__kwdefaults__", {**scratch.Sweep.__init__.__kwdefaults__, "proc": self.proc}),
+                mock.patch.object(scratch.Sweep, "_mutation_isolation_refusal", return_value="unisolated_same_uid" if mode == "unisolated" else None),
             ):
-                self.assertEqual(scratch.main(), 0)
-            self.assertEqual(len(commands), expected)
-        self.assertEqual(commands[0][:3], ["docker", "builder", "prune"])
-        self.assertIn("until=2h", commands[0])
+                with self.subTest(mode=mode):
+                    self.assertEqual(scratch.main(), 1 if mode == "bad_board" else 0)
+                    self.assertEqual(commands, [])
         report = json.loads((report_dir / "last-report.json").read_text(encoding="utf-8"))
-        self.assertEqual(report["build_cache"], "Total: 1.5GB")
+        self.assertNotIn("build_cache", report)
+
+    def test_v41_nonobject_capability_does_not_interrupt_ticks(self) -> None:
+        self.report_dir.mkdir(parents=True)
+        path = self.report_dir / "last-report.json"
+        for capability in ("broken", [1], 3, False, []):
+            with self.subTest(capability=capability):
+                state = {}
+                path.write_text(json.dumps({"isolation_capability": capability}), encoding="utf-8")
+                self.disk_used = 85.0
+                with mock.patch.object(scratch, "_start_sweep", return_value=False):
+                    for _ in range(2):
+                        supervisor.maintain_worker_scratch(self.config, state)
+                    record = state["worker_scratch_cleanup"]
+                    self.assertIn("last_error", record)
+                    self.assertEqual(record["report_stamp"], path.stat().st_mtime_ns)
+                    self.assertEqual(record["disk_pressure"]["used_percent"], 85.0)
+                    path.write_text(json.dumps({"removed": 1, "bytes": 128}), encoding="utf-8")
+                    supervisor.maintain_worker_scratch(self.config, state)
+                    self.assertEqual(record["last_report"]["removed"], 1)
+                    self.assertNotIn("last_error", record)
 
     def test_launch_failure_is_recorded_and_not_retried_every_tick(self) -> None:
         state: dict = {}
@@ -5152,7 +5178,13 @@ class V10RegressionTests(CheckoutCase):
         after_ptr, after_raw = scratch.read_latest_publication(self.report_dir)
         self.assertEqual(after_ptr["run_id"], good_ptr["run_id"])
         self.assertEqual(after_raw, good_raw)
-        self.assertTrue((self.report_dir / "release-pending.json").exists())
+        pending = self.report_dir / "release-pending.json"
+        self.assertTrue(pending.exists())
+        original_pending = pending.read_bytes()
+        # No manual reconciliation: the next formal --apply must retain unbooked evidence.
+        self.assertEqual(self.cycle(hours=999), 0)
+        self.assertEqual(pending.read_bytes(), original_pending)
+        self.assertFalse(any(not row.get("partial") for row in self.rows()))
 
         # Quarantine accounting: sparse file (apparent != allocated), hardlink dedup, submount, unreadable orphan base.
         q_acc = self.report_dir / ".quarantine" / "rel-v30-acc"
@@ -5187,33 +5219,89 @@ class V10RegressionTests(CheckoutCase):
         self.assertTrue(any(r.get("submount_excluded") for r in sw_acc.listing))
         self.assertTrue(any(r.get("pending_stage") == "orphan_unreadable" and r.get("unreadable") for r in sw_acc.listing))
         subprocess.run(["rm", "-rf", str(q_acc)], check=True)
-        (self.report_dir / "release-pending.json").unlink(missing_ok=True)
+
+    def test_v41_empty_quarantine_requires_audit_and_final_identity(self) -> None:
+        for fault in ("unbooked", "missing", "swap", "occupied", "isolation", "rmdir", "complete"):
+            with self.subTest(fault=fault):
+                root = self.entry("empty-" + fault)
+                q_dir = self.report_dir / ".quarantine" / ("empty-" + fault)
+                q_dir.mkdir(mode=0o700, parents=True)
+                item = q_dir / scratch.QUARANTINE_ITEM_NAME
+                root.rename(item)
+                pending = self._write_deleting_pending("empty-" + fault, root, q_dir, item)
+                (item / "file").unlink()
+                item.rmdir()
+                sw = self.make()
+                sw.report_dir = self.report_dir
+                if fault not in {"unbooked", "missing"}:
+                    self.assertTrue(sw._append_log({"id": "empty-" + fault, "name": "test", "checkout": "entry", "bytes": 128}))
+                if fault == "missing":
+                    q_dir.rmdir()
+                real_listdir, real_rmdir = os.listdir, os.rmdir
+                changed = []
+
+                def listdir(path, real_listdir=real_listdir, q_dir=q_dir, changed=changed, fault=fault):
+                    result = real_listdir(path)
+                    if isinstance(path, int) and os.fstat(path).st_ino == q_dir.lstat().st_ino and not changed:
+                        changed.append(True)
+                        if fault == "swap":
+                            q_dir.rename(q_dir.with_name(q_dir.name + "-original"))
+                            q_dir.mkdir(mode=0o700)
+                    return result
+
+                def rmdir(path, *args, fault=fault, real_rmdir=real_rmdir, **kwargs):
+                    if fault == "rmdir":
+                        raise OSError(errno.EIO, "injected")
+                    return real_rmdir(path, *args, **kwargs)
+
+                with mock.patch.object(scratch.os, "listdir", side_effect=listdir), \
+                     mock.patch.object(scratch.os, "rmdir", side_effect=rmdir), \
+                     mock.patch.object(sw, "busy", return_value={"__quarantine__"} if fault == "occupied" else set()), \
+                     mock.patch.object(sw, "_mutation_isolation_refusal", return_value="unisolated_same_uid" if fault == "isolation" else None):
+                    sw.recover_release()
+                if fault == "complete":
+                    self.assertFalse(pending.exists())
+                    self.assertFalse(q_dir.exists())
+                    count = len(self.rows())
+                    sw.recover_release()
+                    self.assertEqual(len(self.rows()), count)
+                else:
+                    self.assertTrue(pending.exists())
+                    self.assertEqual(q_dir.exists(), fault != "missing")
+                # Each subcase has its own isolated evidence directory.
+                if pending.exists():
+                    pending.rename(pending.with_name(fault + "-preserved.json"))
 
     def test_v30_6_cross_round_pressure_priority_and_anti_starvation(self) -> None:
         tmp_hi = self.entry("tmp-hi", self.root)
         tmp_hi_2 = self.entry("tmp-hi-2", self.root)
-        run_lo = self.entry("run-lo", self.runs)
+        run_lo = self.run_dir
 
-        # Round 1 truncated after visiting tmp-hi: next round MUST still put visited tmp-hi
-        # and unvisited tmp-hi-2 ahead of unvisited low-pressure run-lo, with unvisited tmp-hi-2 first.
-        sw = scratch.Sweep(
-            scratch.worker_scratch_cleanup_settings(self.config),
-            repo_root=self.repo, run_root=self.runs,
-            state_file=self.repo / ".orchestrator/state.json",
-            status_file=self.repo / "ai-status.json",
-            pressure=True, pressured_places=("tmp",), proc=self.proc,
-        )
-        sw.progress["visited"][str(tmp_hi)] = 100.0
-        order1 = [p for _pl, p in sw._entries() if p in {tmp_hi, tmp_hi_2, run_lo}]
-        self.assertEqual(order1, [tmp_hi_2, tmp_hi, run_lo])
+        excluded = self.entry("node-compile-cache-v41", self.root)
+        reached = []
+        for _round in range(3):
+            sw = scratch.Sweep(
+                scratch.worker_scratch_cleanup_settings(self.config),
+                repo_root=self.repo, run_root=self.runs,
+                state_file=self.repo / ".orchestrator/state.json",
+                status_file=self.repo / "ai-status.json", report_dir=self.report_dir, apply=True,
+                pressure=True, pressured_places=("tmp",), proc=self.proc,
+            )
+            guarded = sw._guarded
+            this_round = []
 
-        # Once ALL high-pressure items have visited > 0 and low-pressure remained unreached for a
-        # full truncated round, the anti-starvation breaker grants one fair turn to unvisited run-lo.
-        sw.progress["visited"][str(tmp_hi_2)] = 110.0
-        sw.progress["meta"]["pressured_starve_rounds"] = 1
-        order_starve = [p for _pl, p in sw._entries() if p in {tmp_hi, tmp_hi_2, run_lo}]
-        self.assertEqual(order_starve[0], run_lo)
-        self.assertTrue(sw._starvation_turn_granted)
+            def one_candidate(place, path, this_round=this_round, guarded=guarded, sw=sw):
+                this_round.append(path)
+                guarded(place, path)
+                sw.deadline = 0  # deterministic truncation after one real candidate
+
+            sw._guarded = one_candidate
+            sw.run()
+            reached.extend(this_round)
+            persisted = json.loads(sw._progress_path.read_text(encoding="utf-8"))
+            self.assertTrue(all(str(p) in persisted["visited"] for p in reached))
+        self.assertEqual(reached, [tmp_hi, tmp_hi_2, run_lo])
+        self.assertTrue(excluded.exists())
 
 
 if __name__ == "__main__":

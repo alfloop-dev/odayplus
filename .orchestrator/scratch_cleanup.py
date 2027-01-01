@@ -99,7 +99,6 @@ PRESSURE_INTERVAL_SECONDS = 1800.0
 PRESSURE_REPEAT_SECONDS = 6 * 3600.0
 # Each image build leaves a 1.3 GB copy of the context that only an identical
 # context can reuse. The package caches are used by every build, so they stay.
-BUILD_CACHE_UNUSED = "2h"
 
 # How long a checkout must be unchanged after its run ended.
 COPY_IDLE_HOURS = 1.0
@@ -245,7 +244,7 @@ def _note_disk_pressure(
         "type": "disk_pressure",
         "message": (
             f"Disk {used:.1f}% used{place_note} (warning at {PRESSURE_USED_PERCENT:.0f}%): "
-            "reclaiming build cache and finished checkouts first"
+            "checking reconstructible scratch first; Docker changes require separate authorization"
         ),
         "disk_used_percent": round(used, 1),
         **({"pressured_places": places_list} if places_list else {}),
@@ -400,6 +399,8 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
         if not isinstance(report, dict):
             raise ValueError("last-report.json must be a JSON object")
         capability = report.get("isolation_capability")
+        if capability is not None and not isinstance(capability, dict):
+            raise ValueError("isolation_capability must be a JSON object or null")
         if any(report.get(key) for key in ("removed", "copies", "partial", "errors")) or capability:
             event = {
                 "type": "worker_scratch_cleanup",
@@ -415,7 +416,7 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
                 ),
                 **{key: report.get(key) for key in (
                     "removed", "copies", "partial", "bytes", "kept", "kept_list", "undecided", "errors", "truncated",
-                    "build_cache", "isolation_capability",
+                    "isolation_capability",
                 )},
             }
     except FileNotFoundError:
@@ -852,7 +853,6 @@ class Sweep:
         self.kept_list: dict[str, Any] = {}
         self.kept: dict[str, int] = {}
         self.errors: list[str] = []
-        self.build_cache: str | None = None
         self.removed = self.copies = self.partial = self.bytes = 0
         self.truncated = False
 
@@ -3145,27 +3145,56 @@ class Sweep:
                 return  # Keep pending and quarantine dir until audit log succeeds.
             if self.apply and not unfinished_parked and release.quarantine_dir is not None:
                 try:
-                    os.rmdir(release.quarantine_dir)
-                except OSError as exc:
-                    still_there = True
-                    if exc.errno == errno.ENOENT:
-                        try:
-                            os.lstat(release.quarantine_dir)
-                        except FileNotFoundError:
-                            still_there = False
-                        except OSError:
-                            still_there = True
-                    if still_there:
-                        release.restore_failed = True
-                        self._note_error(f"{release.name}: cannot remove empty quarantine dir: {exc}")
-                        self._persist_pending(release)
-                        self._blocked_pending_roots.add(release.root)
-                        return
+                    self._remove_empty_quarantine(release.quarantine_dir, release.quarantine_dir_identity)
+                except (OSError, ValueError) as exc:
+                    release.restore_failed = True
+                    self._note_error(f"{release.name}: cannot remove empty quarantine dir: {exc}")
+                    self._persist_pending(release)
+                    self._blocked_pending_roots.add(release.root)
+                    return
             if self.apply and pending_target is not None and not unfinished_parked:
                 try:
                     pending_target.unlink(missing_ok=True)
                 except OSError as exc:  # The next release settles it before touching this root.
                     self._note_error(f"{release.name}: {exc}")
+
+    def _remove_empty_quarantine(
+        self, path: Path, identity: tuple[int, int] | None, *, q_fd: int | None = None,
+    ) -> None:
+        """Remove only the original empty name under verified writer isolation.
+
+        Shared by normal settlement and pending recovery. An old open fd alone
+        does not authorize a path-based rmdir of a replacement directory.
+        """
+        if identity is None:
+            raise ValueError("quarantine identity missing; preserved")
+        with contextlib.ExitStack() as stack:
+            parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, parent_fd)
+            if q_fd is None:
+                q_fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                stack.callback(os.close, q_fd)
+            if os.listdir(q_fd):
+                raise ValueError("quarantine not empty; preserved")
+            extras = self._extra_busy_roots[:]
+            self._extra_busy_roots.append(str(path))
+            try:
+                busy = self.busy(refresh=True)
+                if "__quarantine__" in busy or _holds_mount(path):
+                    raise ValueError("quarantine occupied or mounted; preserved")
+                reason = self._mutation_isolation_refusal(q_fd, identity, check_threads=True)
+                if reason is not None:
+                    raise ValueError(f"quarantine removal refused ({reason}); preserved")
+                with _uninterrupted():
+                    if (
+                        not self._is_in_place(path, q_fd, {path: identity})
+                        or os.path.realpath(path.parent) != str(path.parent)
+                        or not self._verify_parked_dir(parent_fd, path.name, identity)
+                    ):
+                        raise ValueError("quarantine name/identity changed; preserved")
+                    os.rmdir(path.name, dir_fd=parent_fd)
+            finally:
+                self._extra_busy_roots[:] = extras
 
     def _remember(self, release: Release, *, unfinished: bool) -> None:
         """Keep what an unfinished deletion did, so that no later sweep takes it for somebody's change."""
@@ -3328,25 +3357,12 @@ class Sweep:
                     raise ValueError("pending release quarantine identity changed; preserved for reconciliation")
 
             def remove_empty_q_dir() -> None:
-                if q_fd is None:
-                    return
-                if os.listdir(q_fd):
-                    block_root()
-                    raise ValueError("pending release quarantine not empty after recovery; preserved")
-                try:
-                    os.rmdir(q_dir)
-                except OSError as exc:
-                    still_there = True
-                    if exc.errno == errno.ENOENT:
-                        try:
-                            os.lstat(q_dir)
-                        except FileNotFoundError:
-                            still_there = False
-                        except OSError:
-                            still_there = True
-                    if still_there:
+                if q_fd is not None:
+                    try:
+                        self._remove_empty_quarantine(q_dir, q_dir_id, q_fd=q_fd)
+                    except (OSError, ValueError):
                         block_root()
-                        raise ValueError(f"pending release quarantine rmdir failed ({exc}); preserved") from exc
+                        raise
 
             # Parse persisted nested files/dirs manifest strictly.
             def parse_manifest() -> tuple[dict[str, tuple[int, int]], dict[str, tuple[int, int]]] | None:
@@ -3488,15 +3504,15 @@ class Sweep:
 
             if stage == "deleting":
                 book_unknown_once({})
-                if not q_exists or q_fd is None:
-                    if self._is_booked_complete(record["id"]):
-                        pending.unlink()
-                        return
-                    book_unknown_once({"quarantine_missing": True})
-                    block_root()
-                    raise ValueError("pending release quarantine missing without complete audit booking; preserved")
-                leftovers = sorted(os.listdir(q_fd))
+                leftovers = sorted(os.listdir(q_fd)) if q_fd is not None else []
                 if not leftovers:
+                    # Empty and missing are the same accounting boundary: absence
+                    # cannot prove a deletion was durably booked. Partial/unknown
+                    # rows and settled_before_exit are NOT complete receipts.
+                    if not self._is_booked_complete(record["id"]):
+                        book_unknown_once({"quarantine_missing": not q_exists})
+                        block_root()
+                        raise ValueError("pending release quarantine empty/missing without complete audit booking; preserved")
                     remove_empty_q_dir()
                     pending.unlink()
                     return
@@ -4353,6 +4369,9 @@ class Sweep:
         for place, path in entries:
             is_low = self._pressure_rank(place) == 1
             if place == "tmp" and any(fnmatch.fnmatchcase(path.name, pattern) for pattern in exclude):
+                # A classified exclusion is visited too; otherwise it can keep
+                # the high-pressure mount perpetually incomplete and starve low mounts.
+                self._begin(path)
                 self.keep("excluded")
                 self._survives(Entry(place, path, f"{place}/{path.name}"), "excluded")
             elif self._out_of_time():
@@ -5548,8 +5567,6 @@ class Sweep:
             "error_count": len(self.errors),
             "errors": self.errors[:10],
         }
-        if self.build_cache is not None:
-            payload["build_cache"] = self.build_cache
         isolation_reasons = {"occupancy_unknown", "unisolated_same_uid"}
         stops = {reason: self.kept[reason] for reason in sorted(isolation_reasons) if self.kept.get(reason)}
         if stops:
@@ -5570,20 +5587,6 @@ class Sweep:
                 "required_capability": "provable writer isolation; no host permission changes are authorized",
             }
         return payload
-
-
-def prune_build_cache() -> str:
-    """Drop container build cache nothing used lately. The builder keeps what a build is using."""
-    try:
-        result = subprocess.run(
-            # --force only answers the confirmation prompt.
-            ["docker", "builder", "prune", "--force", "--filter", f"until={BUILD_CACHE_UNUSED}"],
-            capture_output=True, text=True, errors="replace", check=False, timeout=600,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return f"failed: {exc}"[:160]
-    lines = (result.stdout if result.returncode == 0 else f"failed: {result.stderr}").strip().splitlines()
-    return " ".join(lines[-1].split())[:160] if lines else ""
 
 
 def read_latest_publication(report_dir: Path, *, manual: bool = False) -> tuple[dict[str, Any], bytes]:
@@ -5735,7 +5738,6 @@ def main() -> int:
     try:
         os.nice(10)
         pressure = bool(request.get("pressure"))
-        build_cache = {"build_cache": prune_build_cache()} if args.apply and pressure else {}
         try:
             sweep = Sweep(
                 request["settings"],
@@ -5752,9 +5754,7 @@ def main() -> int:
             )
             if args.apply:
                 prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
-            if build_cache:
-                sweep.build_cache = build_cache["build_cache"]
-            report = {**sweep.run(), **build_cache}
+            report = sweep.run()
         except Exception as exc:
             error_text = f"{type(exc).__name__}: {exc}"[:240]
             if sweep is not None:

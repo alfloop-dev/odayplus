@@ -992,6 +992,19 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 self.assertEqual(len(self.agents(self.TASK)), launched)
                 self.assertEqual(runtime["workers"][run["run_id"]]["status"], "superseded")
 
+    def test_v41_queued_source_range_change_is_stale(self) -> None:
+        for field in ("source_base", "source_head", "remote_sha"):
+            with self.subTest(field=field):
+                self.fresh()
+                runtime = self.board()
+                self.scan(runtime, replay=True)
+                events = runtime_state.load_event_queue(self.config)
+                event = next(e for e in events if (e["task_id"], e["reason"]) == (self.TASK, "status:review"))
+                runtime_state.replace_event_queue(self.config, original_events=events, retained_events=[event])
+                self.edit(lambda _state, task, field=field: task["review_submission"].update({field: "c" * 40}))
+                supervisor.process_queue(self.config, runtime, {})
+                self.assertEqual(self.launched, [])
+
     def test_notification_requests_use_the_review_dispatch_contract(self) -> None:
         for reason in ("status:review", "handoff_pending"):
             with self.subTest(reason=reason):
@@ -1726,6 +1739,12 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         self.assertIn("git rev-parse HEAD", msg)
         self.assertIn("git diff <canonical-source-base>...HEAD", msg)
         self.assertIn("git show HEAD:<path>", msg)
+        # A SHA-only old notification cannot acquire today's source_base even
+        # when its SHA still matches the board: the base may have changed alone.
+        event["task"]["review_head"] = "1" * 40
+        msg = watch_events.render_wakeup_message(self.config, event, "codex")
+        self.assertNotIn("0" * 40, msg)
+        self.assertIn("git diff <canonical-source-base>..." + "1" * 40, msg)
 
     def test_direct_dispatch_merged_deleted_branch_switch_matches_worktree_and_diff(self) -> None:
         """Direct dispatch (no review_head in event) switching between two merged deleted-branch
@@ -1775,7 +1794,8 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             "    'app_text': app_text,\n"
             "    'fixed_diff_cmd': fixed_diff.group(0) if fixed_diff else None,\n"
             "    'actual_diff': actual_diff, 'prompt': prompt,\n"
-            "}), encoding='utf-8')\n",
+            "}), encoding='utf-8')\n"
+            "sys.exit(0 if head_sha == source_head else 42)\n",
             encoding="utf-8",
         )
         os.chmod(fake_codex, 0o755)
@@ -1853,7 +1873,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             ),
         ))
 
-        def wait_receipt(run_info: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        def wait_receipt(run_info: dict[str, Any], expected_exit: int = 0) -> tuple[dict[str, Any], dict[str, Any]]:
             status_path = Path(run_info["runner_status_path"])
             scratch_dir = status_path.parents[1] / "scratch" / run_info["run_id"]
             receipt_path = scratch_dir / "adapter-receipt.json"
@@ -1871,8 +1891,8 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertIsNotNone(terminal)
             assert terminal is not None
-            self.assertEqual(terminal.get("status"), "completed", terminal)
-            self.assertEqual(terminal.get("exit_code"), 0, terminal)
+            self.assertEqual(terminal.get("status"), "completed" if expected_exit == 0 else "failed", terminal)
+            self.assertEqual(terminal.get("exit_code"), expected_exit, terminal)
             return json.loads(receipt_path.read_text(encoding="utf-8")), terminal
 
         def real_log_path(prefix: str, target: str) -> Path:
@@ -1962,6 +1982,35 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         self.assertEqual({p.name for p in Path(rec3["scratch_dir"]).iterdir()}, {"review-note.txt", "adapter-receipt.json"})
         self.assertEqual(len({rec1["scratch_dir"], rec2["scratch_dir"], rec3["scratch_dir"]}), 3)
         self.assertEqual(list(iso_tmpdir.iterdir()), [])
+
+        # Executable cross-owner counterexample (#2259 / #2270): change source
+        # AFTER the real workspace pins SHA2, BEFORE the real adapter starts.
+        # The strict CLI records HEAD and refuses mismatch (42). This is NOT a safe launch.
+        run3.update(status=term3["status"], runner_status=term3["status"], exit_code=0, finished_at=term3["finished_at"])
+        enqueue_direct(strip_review_head=True)
+
+        def prepare_then_switch(*args, **kwargs):
+            result = _PREPARE_WORKSPACE(*args, **kwargs)
+            self.assertTrue(result[0], result)
+            self.edit(lambda _state, task: task["review_submission"].update(
+                remote_sha=sha1, source_head=sha1, source_base=source_base_1, merge_commit=merge1,
+            ))
+            ai_status.resolve_task_checkout_sha.return_value = sha1
+            return result
+
+        with mock.patch.dict(os.environ, {"TMPDIR": str(iso_tmpdir), "PANTHEON_STATUS_ROOT": str(root)}), \
+             mock.patch.object(adapters_base, "runtime_log_path", side_effect=real_log_path), \
+             mock.patch.object(supervisor, "build_adapter", return_value=real_adapter), \
+             mock.patch.object(supervisor, "prepare_worker_workspace", side_effect=prepare_then_switch):
+            supervisor.process_queue(self.config, runtime, {})
+            rec4, term4 = wait_receipt(self.last_run(runtime), expected_exit=42)
+        self.assertEqual(rec4["head_sha"], sha2)
+        self.assertEqual(rec4["source_head"], sha1)
+        self.assertEqual(rec4["source_base"], source_base_1)
+        self.assertIn("+v1", rec4["actual_diff"])
+        self.assertEqual(term4["exit_code"], 42)
+        self.assertEqual({p.name for p in Path(rec4["scratch_dir"]).iterdir()}, {"review-note.txt", "adapter-receipt.json"})
+        self.assertEqual(list(iso_tmpdir.iterdir()), [])  # zero full-copy bytes
 
 
 if __name__ == "__main__":
