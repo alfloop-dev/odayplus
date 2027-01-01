@@ -2683,45 +2683,290 @@ def _wait_supported(op: dict, query: dict, sampler: dict) -> bool:
         and wait["status"] == ("sampled_lock" if "Lock" in seen else "sampled_no_lock" if 0 < known == samples else UNKNOWN)
 
 
-def _alone(query: dict, others: list[tuple[float, float]]) -> tuple[float, float]:
-    """The first and last moment at which this SQL was the only one on its connection; reversed if there is none."""
-    start, end = query["execute_start_ms"], query["execute_end_ms"]
-    for since, until in sorted(others):
-        start = math.nextafter(until, math.inf) if since <= start <= until else start
-    for since, until in sorted(others, key=lambda other: other[1], reverse=True):
-        end = math.nextafter(since, -math.inf) if since <= end <= until else end
-    return start, end
+def _subtract_intervals(span: tuple[float, float], peers: list[tuple[float, float]]) -> tuple[tuple[float, float], ...]:
+    """Closed sub-intervals of span not intersecting any peer execute interval on the same connection."""
+    pieces = [span]
+    for o_start, o_end in peers:
+        kept: list[tuple[float, float]] = []
+        for lo, hi in pieces:
+            if o_end < lo or o_start > hi:
+                kept.append((lo, hi))
+                continue
+            if lo < o_start:
+                left_hi = math.nextafter(o_start, -math.inf)
+                if lo <= left_hi:
+                    kept.append((lo, left_hi))
+            if o_end < hi:
+                right_lo = math.nextafter(o_end, math.inf)
+                if right_lo <= hi:
+                    kept.append((right_lo, hi))
+        pieces = kept
+        if not pieces:
+            break
+    return tuple(pieces)
 
 
-def _overdrawn(spans: dict[int, tuple[float, float, int]], attempts: int) -> set[int]:
-    """The SQLs whose samples, with those of SQLs which ran strictly apart from it and from each other, outnumber the attempts."""
-    before: dict[int, int] = {}
-    after: dict[int, int] = {}
-    for key, (start, _, n) in sorted(spans.items(), key=lambda span: span[1][1]):
-        before[key] = n + max((before[other] for other, (_, end, _) in spans.items() if end < start), default=0)
-    for key, (_, end, n) in sorted(spans.items(), key=lambda span: span[1][0], reverse=True):
-        after[key] = n + max((after[other] for other, (start, _, _) in spans.items() if start > end), default=0)
-    return {key for key, (_, _, n) in spans.items() if before[key] + after[key] - n > attempts}
+def _regions_disjoint(left: tuple[tuple[float, float], ...], right: tuple[tuple[float, float], ...]) -> bool:
+    return all(b < c or d < a for a, b in left for c, d in right)
+
+
+def _point_in_region(point: float, region: tuple[tuple[float, float], ...]) -> bool:
+    return any(lo <= point <= hi for lo, hi in region)
+
+
+def _greedy_single_intervals(
+    demands: list[tuple[tuple[tuple[float, float], ...], int]],
+    limit: int | None = None,
+) -> int:
+    """Exact minimum attempts to satisfy single-piece interval demands (weighted interval stabbing)."""
+    ordered = sorted(((region[0][0], region[0][1], count) for region, count in demands), key=lambda item: item[1])
+    placed: list[tuple[float, int]] = []
+    total = 0
+    for lo, hi, need in ordered:
+        covered = sum(count for point, count in placed if point >= lo)
+        if covered < need:
+            add = need - covered
+            total += add
+            if limit is not None and total > limit:
+                return limit + 1
+            placed.append((hi, add))
+    return total
+
+
+def _maximal_masks(masks: list[int]) -> list[int]:
+    unique = sorted({m for m in masks if m}, key=lambda m: m.bit_count(), reverse=True)
+    kept: list[int] = []
+    for mask in unique:
+        if not any((mask & existing) == mask for existing in kept):
+            kept.append(mask)
+    return kept
+
+
+def _solve_component(
+    comp: list[tuple[tuple[tuple[float, float], ...], int]],
+    limit: int | None,
+) -> int:
+    if len(comp) == 1:
+        need = comp[0][1]
+        return need if limit is None or need <= limit else limit + 1
+    if limit is not None and limit <= 0:
+        return limit + 1
+    if all(len(region) == 1 for region, _ in comp):
+        return _greedy_single_intervals(comp, limit)
+    points = sorted({lo for region, _ in comp for lo, _ in region})
+    masks = _maximal_masks([
+        sum(1 << i for i, (region, _) in enumerate(comp) if _point_in_region(point, region))
+        for point in points
+    ])
+    initial_best = limit + 1 if limit is not None else sum(need for _, need in comp) + 1
+
+    def greedy_upper(active_rem: list[int], active_masks: list[int], current_best: int) -> int:
+        rem = list(active_rem)
+        used = 0
+        while True:
+            alive = [i for i, v in enumerate(rem) if v > 0]
+            if not alive:
+                return used
+            best_mask = 0
+            best_cover = 0
+            for m in active_masks:
+                cover = sum(1 for i in alive if (m >> i) & 1)
+                if cover > best_cover:
+                    best_cover = cover
+                    best_mask = m
+            if best_cover == 0:
+                return current_best
+            min_need = min(rem[i] for i in alive if (best_mask >> i) & 1)
+            step = max(1, min_need // 2)
+            used += step
+            if used >= current_best:
+                return current_best
+            for i in alive:
+                if (best_mask >> i) & 1:
+                    rem[i] -= step
+
+    def solve(rem: tuple[int, ...], active_masks: tuple[int, ...], used: int, best: int) -> int:
+        cur = list(rem)
+        cur_masks = list(active_masks)
+        while True:
+            if used >= best:
+                return best
+            alive = [i for i, v in enumerate(cur) if v > 0]
+            if not alive:
+                return used
+            # Project onto alive demands and drop dominated masks.
+            alive_mask = sum(1 << i for i in alive)
+            cur_masks = _maximal_masks([m & alive_mask for m in cur_masks])
+            if not cur_masks:
+                return best
+            forced = False
+            for i in alive:
+                covering = [m for m in cur_masks if (m >> i) & 1]
+                if not covering:
+                    return best
+                if len(covering) == 1:
+                    mask = covering[0]
+                    take = cur[i]
+                    used += take
+                    if used >= best:
+                        return best
+                    for j in alive:
+                        if (mask >> j) & 1:
+                            cur[j] -= take
+                    forced = True
+                    break
+            if not forced:
+                break
+        if all(len(comp[i][0]) == 1 for i in alive):
+            extra = _greedy_single_intervals([comp[i] for i in alive], best - used - 1)
+            return min(best, used + extra)
+        lb_max = max(cur[i] for i in alive)
+        max_deg = max(m.bit_count() for m in cur_masks)
+        lb_deg = math.ceil(sum(cur[i] for i in alive) / max_deg)
+        single = [(comp[i][0], cur[i]) for i in alive if len(comp[i][0]) == 1]
+        lb_single = _greedy_single_intervals(single) if single else 0
+        lb = max(lb_max, lb_deg, lb_single)
+        if used + lb >= best:
+            return best
+        ub = used + greedy_upper(cur, cur_masks, best - used)
+        if ub < best:
+            best = ub
+        if used + lb >= best:
+            return best
+        multi = [i for i in alive if len(comp[i][0]) > 1]
+        branch_i = min(multi, key=lambda i: sum(1 for m in cur_masks if (m >> i) & 1))
+        covering = [m for m in cur_masks if (m >> branch_i) & 1]
+        pick = max(covering, key=lambda m: (m.bit_count(), sum(cur[j] for j in alive if (m >> j) & 1)))
+        after_inc = tuple(v - 1 if (pick >> j) & 1 else v for j, v in enumerate(cur))
+        best = solve(after_inc, tuple(cur_masks), used + 1, best)
+        if used + lb >= best:
+            return best
+        without_pick = tuple(m for m in cur_masks if m != pick)
+        return solve(tuple(cur), without_pick, used, best)
+
+    opt = solve(tuple(need for _, need in comp), tuple(masks), 0, initial_best)
+    return min(opt, limit + 1) if limit is not None else opt
+
+
+def _min_attempts(
+    demands: list[tuple[tuple[tuple[float, float], ...], int]],
+    limit: int | None = None,
+) -> int:
+    """Minimum sampler attempts needed to satisfy all (region, count) demands simultaneously."""
+    active = [(region, count) for region, count in demands if count > 0]
+    if not active:
+        return 0
+    # Connected components via sweep-line over all interval pieces.
+    parent = list(range(len(active)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    pieces = sorted((lo, hi, idx) for idx, (region, _) in enumerate(active) for lo, hi in region)
+    cur_idx = pieces[0][2]
+    max_hi = pieces[0][1]
+    for lo, hi, idx in pieces[1:]:
+        if lo <= max_hi:
+            union(cur_idx, idx)
+            if hi > max_hi:
+                max_hi = hi
+        else:
+            cur_idx = idx
+            max_hi = hi
+    groups: dict[int, list[tuple[tuple[tuple[float, float], ...], int]]] = {}
+    for idx, demand in enumerate(active):
+        groups.setdefault(find(idx), []).append(demand)
+    total = 0
+    for comp in groups.values():
+        rem_limit = None if limit is None else limit - total
+        total += _solve_component(comp, rem_limit)
+        if limit is not None and total > limit:
+            return limit + 1
+    return total
 
 
 def _read_waits(record: dict) -> dict[int, str | None]:
     """The only reader of waits, for the nodes, the operations and the controls: each SQL's status by id(query).
 
     None if the probe cannot have written it, by the SQL's own fields or beside the test's other ones: one attempt is one
-    interval of one sampler, so SQLs which ran apart share none, and only the one SQL of a connection can have a known one.
+    interval of one sampler, so known and total sample demands must be jointly satisfiable across the full attributable
+    sub-intervals on each connection.
     """
     sampler, own = record["sampler"], [(op, query) for op in record["operations"] for query in op["queries"]]
     waits = {id(query): query["wait"]["status"] if _wait_supported(op, query, sampler) else None for op, query in own}
     sampled = [query for _, query in own if waits[id(query)] and query["wait"]["samples"]]
     ran = [(query, (query["execute_start_ms"], math.inf if query["execute_end_ms"] is None else query["execute_end_ms"]))
-        for _, query in own if query["execute_start_ms"] is not None]
-    known = {id(query): (*_alone(query, [span for other, span in ran if other is not query
-        and other["connection"] == query["connection"]]), query["wait"]["known_samples"])
-        for query in sampled if query["wait"]["known_samples"]}
-    never_alone = {key for key, (start, end, _) in known.items() if start > end}
-    refused = never_alone | _overdrawn({key: span for key, span in known.items() if key not in never_alone}, sampler["attempts"]) \
-        | _overdrawn({id(query): (query["execute_start_ms"], query["execute_end_ms"], query["wait"]["samples"])
-            for query in sampled}, sampler["attempts"])
+        for _, query in own
+        if query["execute_start_ms"] is not None
+        and (query["execute_end_ms"] is None or query["execute_start_ms"] <= query["execute_end_ms"])]
+    attempts = sampler["attempts"]
+    refused: set[int] = set()
+    demands_by_q: dict[int, list[tuple[tuple[tuple[float, float], ...], int]]] = {}
+    for query in sampled:
+        qid = id(query)
+        wait = query["wait"]
+        samples, known, unknown = wait["samples"], wait["known_samples"], wait["unknown_samples"]
+        full = ((query["execute_start_ms"], query["execute_end_ms"]),)
+        alone = _subtract_intervals(full[0], [span for other, span in ran if other is not query
+            and other["connection"] == query["connection"]]) if known else ()
+        if samples > attempts or (known and not alone):
+            refused.add(qid)
+            continue
+        demands: list[tuple[tuple[tuple[float, float], ...], int]] = []
+        if known > 0:
+            demands.append((alone, known))
+        if unknown > 0:
+            demands.append((full, samples))
+        demands_by_q[qid] = demands
+
+    def demands_of(qids) -> list[tuple[tuple[tuple[float, float], ...], int]]:
+        return [demand for qid in qids for demand in demands_by_q[qid]]
+
+    active = list(demands_by_q)
+    if _min_attempts(demands_of(active), limit=attempts) <= attempts:
+        return {**waits, **dict.fromkeys(refused)}
+
+    # Stage A: individually incompatible with disjoint peer demands (order-independent).
+    for qid in active:
+        for region, count in demands_by_q[qid]:
+            disjoint = [
+                other_demand
+                for other_id in active if other_id != qid
+                for other_demand in demands_by_q[other_id]
+                if _regions_disjoint(region, other_demand[0])
+            ]
+            if count + _min_attempts(disjoint, limit=attempts - count) > attempts:
+                refused.add(qid)
+                break
+
+    # Stage B: remaining joint infeasibility (e.g. cyclic multi-piece conflicts).
+    while True:
+        remaining = [qid for qid in active if qid not in refused]
+        base = _min_attempts(demands_of(remaining))
+        if base <= attempts:
+            break
+        drop = {
+            qid for qid in remaining
+            if _min_attempts(demands_of([other for other in remaining if other != qid]), limit=base - 1) < base
+        }
+        if not drop:
+            cand_points = {lo for qid in remaining for region, _ in demands_by_q[qid] for lo, _ in region}
+            universal = {
+                qid for qid in remaining
+                if all(count == 1 and all(_point_in_region(pt, region) for pt in cand_points)
+                       for region, count in demands_by_q[qid])
+            }
+            drop = set(remaining) - universal if universal else set(remaining)
+        refused |= drop
+
     return {**waits, **dict.fromkeys(refused)}
 
 
@@ -4601,20 +4846,20 @@ def test_matrix_wait_controls_need_samples_which_the_probe_can_have_taken(tmp_pa
         ("lock_wait", "cancelled-out", {"known_samples": 0, "categories": {"Lock": 1, "IO": -1}, "unknown_samples": 1}, {}, False),
         ("lock_wait", "negative-unknown", {"known_samples": 2, "categories": {"Lock": 2}, "unknown_samples": -1}, {}, False),
         ("lock_wait", "unknown-beside-lock", {"samples": 2, "known_samples": 2, "categories": {"Lock": 1, "unknown": 1}}, {}, False),
-        ("lock_wait", "more-than-taken", {"samples": 10, "known_samples": 10, "categories": {"Lock": 10}}, {}, False),
+        ("lock_wait", "more-than-taken", {"samples": 17, "known_samples": 17, "categories": {"Lock": 17}}, {}, False),
         ("lock_wait", "lock-not-stopped", {}, off, False),
         ("no_lock", "known", {}, {}, True),
         ("no_lock", "unknown-as-known", {"categories": {"unknown": 1}}, {}, False),
         ("no_lock", "cancelled-out-too", {"categories": {"no_wait_observed": 2, "IO": -1}}, {}, False),
         ("no_lock", "known-not-stopped", {}, off, False),
-        ("no_lock", "fewer-attempts-than-sqls-apart", {}, {"sampler_attempts": 1}, False),
+        ("no_lock", "fewer-attempts-than-sqls-apart", {}, {"sampler_attempts": 2}, False),
     ):
         refused = _make_synthetic_operation(1, "parser_admit", lock=True, sqlstate=sqlstate, until_ms=300.0)
         free = _synthetic_operations(MATRIX_GROUP_BY_LABEL["candidate-controls"], _PURE_RETURN_NODE)
         for query in refused["queries"][-1:] if control == "lock_wait" else [op["queries"][0] for op in free]:
             query["wait"].update(change)
         stuck = sampler is off
-        summary = _summarize_one(tmp_path / name, "candidate-controls", **{"sampler_attempts": 9, **sampler},
+        summary = _summarize_one(tmp_path / name, "candidate-controls", **{"sampler_attempts": 16, **sampler},
             operations_by_node={_LOCK_WAIT_NODE: [refused], _PURE_RETURN_NODE: free})
         run = summary["runs"][0]
         node, other = run["nodes"][1:] if control == "lock_wait" else run["nodes"][:0:-1]
@@ -4647,9 +4892,13 @@ def test_matrix_lock_wait_control_needs_an_interval_which_one_sampler_can_have_s
         # One attempt samples every SQL which runs then, but knows none of two on one connection.
         ("two-connections", 2, (12.0, 250.0), lock, 1, no_lock, True),
         ("covered-by-its-own-connection", 1, (12.0, 300.0), lock, 2, {}, False),
-        ("partly-covered", 1, (12.0, 250.0), lock, 1, {}, True),
+        ("partly-covered", 1, (12.0, 250.0), lock, 1, {}, False),
+        ("partly-covered-two-attempts", 1, (12.0, 250.0), lock, 2, {}, True),
         ("partly-covered-both-known", 1, (12.0, 250.0), lock, 2, no_lock, True),
         ("partly-covered-both-known-one-attempt", 1, (12.0, 250.0), lock, 1, no_lock, False),
+        ("touching-same-connection-one-attempt", 1, (12.0, 30.0), lock, 1, {}, False),
+        ("touching-same-connection-two-attempts", 1, (12.0, 30.0), lock, 2, {}, True),
+        ("touching-two-connections-one-attempt", 2, (12.0, 30.0), lock, 1, no_lock, True),
         ("reversed", 1, other, lock[::-1], 9, {}, False),
         ("before-its-own-start", 1, other, (5.0, 300.0), 9, {}, False),
         ("other-reversed", 1, other[::-1], lock, 9, {}, True),  # the refused SQL's own interval still holds
@@ -4674,6 +4923,176 @@ def test_matrix_lock_wait_control_needs_an_interval_which_one_sampler_can_have_s
         assert seen["query_errors"] == [op["error"]] and node["rollback"] == "asserted_by_original_test"
         assert seen["longest_execute"]["execute_ms"] == max(query["execute_ms"] for query in op["queries"])
         assert node["expiry"] == {"cause": UNKNOWN, "evidence": None, "sqlstate": sqlstate}, name
+
+
+@pytest.mark.parametrize("sqlstate", ["57014", "55P03"])
+def test_matrix_joint_wait_attribution_rejects_impossible_samples_and_keeps_valid_ones(tmp_path, sqlstate):
+    """Internal same-connection overlap, order swaps, unrelated valid observers, and cross-node independence."""
+    def set_span(q, start, end):
+        q.update(start_ms=max(11.0, min(start, end)), execute_start_ms=start, execute_end_ms=end,
+            execute_ms=abs(end - start), end_ms=max(start, end))
+
+    no_lock = {"status": "sampled_no_lock", "samples": 1, "known_samples": 1,
+        "categories": {"no_wait_observed": 1}, "unknown_samples": 0, "lock_wait_ms": None}
+    no_sample = {"status": "unknown", "samples": 0, "known_samples": 0,
+        "categories": {}, "unknown_samples": 0, "lock_wait_ms": None}
+
+    def build_internal(order=(0, 1, 2), b_samples=1, add_spanning=False):
+        op = _make_synthetic_operation(1, "parser_admit", lock=True, sqlstate=sqlstate, until_ms=300.0)
+        q_b, q_a = op["queries"]
+        set_span(q_a, 30.0, 300.0)
+        q_a["connection"] = 1
+        set_span(q_b, 100.0, 200.0)
+        q_b["connection"] = 1
+        if b_samples == 0:
+            q_b["wait"] = dict(no_sample)
+        q_c = {**q_b, "id": 3, "connection": 2, "category": "other", "stage": None, "error": None, "wait": dict(no_lock)}
+        set_span(q_c, 125.0, 175.0)
+        queries = [[q_a, q_b, q_c][i] for i in order]
+        if add_spanning:
+            q_d = {**q_c, "id": 4, "connection": 3, "wait": dict(no_lock)}
+            set_span(q_d, 11.0, 400.0)
+            queries.append(q_d)
+        op["queries"] = queries
+        op["sql_count"] = len(queries)
+        op["execute_ms"] = sum(q["execute_ms"] for q in queries)
+        return op
+
+    for name, order, b_samples, add_spanning, attempts, established in (
+        ("internal-1", (0, 1, 2), 1, False, 1, False),
+        ("internal-2", (0, 1, 2), 1, False, 2, True),
+        ("internal-reordered-cba", (2, 1, 0), 1, False, 1, False),
+        ("internal-reordered-bac", (1, 0, 2), 1, False, 1, False),
+        ("internal-b-zero-samples-1", (0, 1, 2), 0, False, 1, False),
+        ("internal-b-zero-samples-2", (0, 1, 2), 0, False, 2, True),
+        ("internal-with-spanning-valid", (0, 1, 2), 1, True, 1, False),
+    ):
+        op = build_internal(order, b_samples, add_spanning)
+        summary = _summarize_one(tmp_path / name, "candidate-controls", sampler_attempts=attempts,
+            operations_by_node={_LOCK_WAIT_NODE: [op]})
+        run = summary["runs"][0]
+        node, seen = run["nodes"][1], run["operations"][0]
+        assert node["control"] == {"name": "lock_wait", "established": established,
+            "reasons": [] if established else ["no_lock_sample_on_the_refused_sql"]}, name
+        assert node["measurement_reasons"] == ([] if established else ["wait_not_supported_by_samples"]), name
+        expected_lock = 1 if established else 0
+        expected_no_lock = 1 if (established or add_spanning) else 0
+        assert node["waits"].get("sampled_lock", 0) == seen["wait_counts"].get("sampled_lock", 0) == expected_lock, name
+        assert node["waits"].get("sampled_no_lock", 0) == seen["wait_counts"].get("sampled_no_lock", 0) == expected_no_lock, name
+        expected_longest_wait = "sampled_no_lock" if add_spanning else "sampled_lock" if established else "unknown"
+        assert seen["longest_execute"]["wait"] == expected_longest_wait, name
+        assert seen["longest_execute"]["execute_ms"] == (389.0 if add_spanning else 270.0), name
+        assert seen["query_errors"] == [op["error"]] and node["rollback"] == "asserted_by_original_test", name
+        assert node["expiry"] == {"cause": UNKNOWN, "evidence": None, "sqlstate": sqlstate}, name
+
+    # Cross-order swap for mixed known/unknown on same connection.
+    for attempts, established in ((1, False), (2, True)):
+        op = _make_synthetic_operation(1, "parser_admit", lock=True, sqlstate=sqlstate, until_ms=300.0)
+        set_span(op["queries"][0], 12.0, 250.0)
+        set_span(op["queries"][1], 30.0, 300.0)
+        op["queries"].reverse()
+        op["execute_ms"] = sum(q["execute_ms"] for q in op["queries"])
+        summary = _summarize_one(tmp_path / f"mixed-swapped-{attempts}", "candidate-controls",
+            sampler_attempts=attempts, operations_by_node={_LOCK_WAIT_NODE: [op]})
+        node = summary["runs"][0]["nodes"][1]
+        assert node["control"]["established"] is established
+        assert node["waits"].get("sampled_lock", 0) == int(established)
+
+    # Cross-connection endpoint-touching blocked by a third zero-sample peer on conn1.
+    for attempts, established in ((1, False), (2, True)):
+        op = _make_synthetic_operation(1, "parser_admit", lock=True, sqlstate=sqlstate, until_ms=300.0)
+        q_c, q_a = op["queries"]
+        set_span(q_c, 12.0, 30.0)
+        q_c["connection"] = 2
+        q_c["wait"] = dict(no_lock)
+        set_span(q_a, 30.0, 300.0)
+        q_a["connection"] = 1
+        q_p = {**q_c, "id": 3, "connection": 1, "wait": dict(no_sample)}
+        set_span(q_p, 29.0, 31.0)
+        op["queries"] = [q_a, q_c, q_p]
+        op["sql_count"] = 3
+        op["execute_ms"] = sum(q["execute_ms"] for q in op["queries"])
+        summary = _summarize_one(tmp_path / f"touch-blocked-{attempts}", "candidate-controls",
+            sampler_attempts=attempts, operations_by_node={_LOCK_WAIT_NODE: [op]})
+        node = summary["runs"][0]["nodes"][1]
+        assert node["control"]["established"] is established
+        assert node["waits"].get("sampled_lock", 0) == int(established)
+
+    # Unrelated valid conn2 query survives an individually impossible conn1 query, and no_lock stays established.
+    for bad_name, bad_span, bad_wait in (
+        ("covered", (12.0, 300.0), {}),
+        ("over-attempts", (12.0, 20.0), {"samples": 5, "known_samples": 5, "categories": {"Lock": 5}}),
+    ):
+        op = _make_synthetic_operation(1, "parser_admit", lock=True, sqlstate=sqlstate, until_ms=300.0)
+        set_span(op["queries"][0], *bad_span)
+        set_span(op["queries"][1], 30.0, 300.0)
+        op["queries"][1]["wait"].update(bad_wait)
+        q_valid = {**op["queries"][0], "id": 3, "connection": 2, "category": "other", "stage": None,
+            "error": None, "wait": dict(no_lock)}
+        set_span(q_valid, 500.0, 520.0)
+        op["queries"].append(q_valid)
+        op["sql_count"] = 3
+        op["execute_ms"] = sum(q["execute_ms"] for q in op["queries"])
+        free = _synthetic_operations(MATRIX_GROUP_BY_LABEL["candidate-controls"], _PURE_RETURN_NODE)
+        summary = _summarize_one(tmp_path / f"indiv-{bad_name}", "candidate-controls", sampler_attempts=2,
+            operations_by_node={_LOCK_WAIT_NODE: [op], _PURE_RETURN_NODE: free})
+        locked, pure = summary["runs"][0]["nodes"][1:]
+        # Verify valid conn2 query survives an individually impossible conn1 query.
+        assert locked["control"]["established"] is False
+        assert locked["waits"].get("sampled_no_lock", 0) == 1
+
+    # Separate valid no_lock node stays established when lock_wait node fails with invalid waits.
+    bad_op = build_internal((0, 1, 2), 1, False)
+    free = _synthetic_operations(MATRIX_GROUP_BY_LABEL["candidate-controls"], _PURE_RETURN_NODE)
+    for op in free:
+        for q in op["queries"]:
+            set_span(q, q["execute_start_ms"] + 500.0, q["execute_end_ms"] + 500.0)
+    summary = _summarize_one(tmp_path / "cross-node-indep", "candidate-controls", sampler_attempts=16,
+        operations_by_node={_LOCK_WAIT_NODE: [bad_op], _PURE_RETURN_NODE: free})
+    locked, pure = summary["runs"][0]["nodes"][1:]
+    assert locked["control"]["established"] is True
+    assert pure["control"]["established"] is True
+    bad_op_impossible = _make_synthetic_operation(1, "parser_admit", lock=True, sqlstate=sqlstate, until_ms=300.0)
+    set_span(bad_op_impossible["queries"][0], 12.0, 300.0)
+    set_span(bad_op_impossible["queries"][1], 30.0, 300.0)
+    summary = _summarize_one(tmp_path / "cross-node-fail", "candidate-controls", sampler_attempts=16,
+        operations_by_node={_LOCK_WAIT_NODE: [bad_op_impossible], _PURE_RETURN_NODE: free})
+    locked, pure = summary["runs"][0]["nodes"][1:]
+    assert locked["control"]["established"] is False
+    assert pure["control"]["established"] is True
+
+
+def test_read_waits_cyclic_multipiece_triangle_keeps_spanning_valid_query():
+    """Three pairwise-overlapping 2-piece known demands need 2 attempts; a spanning query stays valid at 1."""
+    def q(qid, conn, start, end, wait):
+        return {"id": qid, "connection": conn, "start_ms": start, "injection_start_ms": None,
+            "injection_end_ms": None, "injected_ms": 0.0, "execute_start_ms": start, "execute_end_ms": end,
+            "execute_ms": end - start, "observer_ms": 0.0, "end_ms": end, "error": None, "wait": wait}
+
+    def no_lock():
+        return {"status": "sampled_no_lock", "samples": 1, "known_samples": 1,
+            "categories": {"no_wait_observed": 1}, "unknown_samples": 0, "lock_wait_ms": None}
+
+    def empty():
+        return {"status": "unknown", "samples": 0, "known_samples": 0,
+            "categories": {}, "unknown_samples": 0, "lock_wait_ms": None}
+
+    # q1 alone: [0,21); q2 alone: [10,21) u (29,40]; q3 alone: [0,10) u (29,40]; q4 spans all candidate points.
+    # Pairwise overlaps are non-empty (q1&q2=[10,21), q2&q3=(29,40], q1&q3=[0,10)), while q1&q2&q3 is empty.
+    queries = [
+        q(1, 1, 0.0, 30.0, no_lock()), q(10, 1, 21.0, 30.0, empty()),
+        q(2, 2, 10.0, 40.0, no_lock()), q(20, 2, 21.0, 29.0, empty()),
+        q(3, 3, 0.0, 40.0, no_lock()), q(30, 3, 10.0, 29.0, empty()),
+        q(4, 4, 0.0, 40.0, no_lock()),
+    ]
+    for attempts, expect_triangle in ((1, None), (2, "sampled_no_lock")):
+        rec = {"sampler": {"mode": "live", "stopped": True, "attempts": attempts, "errors": []},
+            "operations": [{"id": 1, "kind": "parser_admit", "phase": "call", "start_ms": 0.0, "end_ms": 50.0, "queries": queries}]}
+        waits = _read_waits(rec)
+        assert waits[id(queries[0])] == expect_triangle
+        assert waits[id(queries[2])] == expect_triangle
+        assert waits[id(queries[4])] == expect_triangle
+        assert waits[id(queries[6])] == "sampled_no_lock"
 
 
 def test_matrix_a_sampler_which_did_not_stop_establishes_no_sampling_control(tmp_path):
