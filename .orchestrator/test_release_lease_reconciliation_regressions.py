@@ -872,7 +872,7 @@ def test_final_refusal_keeps_the_original_whatever_the_release_binding(
 
 @pytest.mark.parametrize("path", _PATHS)
 @pytest.mark.parametrize("status_value, company", [
-    *((value, company) for value in ("withdrawn", "revoked") for company in ("alone", "note", "approved_at", "receipt", "history")),
+    *((value, company) for value in ("withdrawn", "revoked") for company in ("alone", "note", "approved_at", "receipt", "history", "history_at_commit")),
     *(("withdrawn", company) for company in ("original", "original_cas", "original_used", "dependency", "task_removed")),
     *((value, "alone") for value in ("on-hold", "Withdrawn", None)),
 ])
@@ -890,11 +890,20 @@ def test_a_withdrawal_after_the_issued_receipt_is_refused_and_retires_only_its_o
     if path == "recovery":
         _lease_for(harness, request, NOW)
         _interrupt_issuance(harness, request, NOW)
-    native_get, native_revoke, board, originals = store.get, store.revoke, [], []
+    native_get, native_revoke, board, originals, committing = store.get, store.revoke, [], [], []
+
+    def commit(config, status):
+        landed = harness["commit"](config, status)
+        issued = status["tasks"][1][bridge.ISSUANCE_FIELD]
+        if company == "history_at_commit" and issued["state"] == "issued" and not board:
+            # Already on the board when the last admission starts, so all of its reads agree.
+            committing.append(True)
+            get(issued["receipt"]["lease_id"])
+        return landed
 
     def get(lease_id):
         row = native_get(lease_id)
-        if board:
+        if board or (company == "history_at_commit" and not committing):
             return row
         status = _read_status(harness)
         task = status["tasks"][1]
@@ -909,7 +918,7 @@ def test_a_withdrawal_after_the_issued_receipt_is_refused_and_retires_only_its_o
             task[bridge.REQUEST_FIELD]["approved_at"] = (NOW - timedelta(seconds=1)).isoformat()
         elif company == "receipt":
             issued["operator_audit"] = "competing-writer"
-        elif company == "history":
+        elif company.startswith("history"):
             # A complete receipt, but not the history this approval was reserved with.
             task[bridge.ISSUANCE_HISTORY_FIELD].append(copy.deepcopy(task[bridge.ISSUANCE_HISTORY_FIELD][0]))
         elif company == "task_removed":
@@ -934,7 +943,7 @@ def test_a_withdrawal_after_the_issued_receipt_is_refused_and_retires_only_its_o
             refused_cas.append(lease["lease_id"])
             return counted(lease, **kwargs)
         monkeypatch.setattr(store, "revoke", racing_revoke)
-    assert default_entry["run"]()
+    assert default_entry["run"](commit=commit)
     assert len(board) == 1 and len(originals) == 1
     own = originals[0]
     replaced = company in ("approved_at", "receipt", "task_removed")
@@ -959,7 +968,7 @@ def test_a_withdrawal_after_the_issued_receipt_is_refused_and_retires_only_its_o
         record = task[bridge.ISSUANCE_FIELD]
         assert record["state"] == "blocked" and record["dispatch"] == "blocked"
         assert _UNCLASSIFIED in record["receipt"]["errors"] and record["receipt"]["admitted"] is False
-        assert (_HISTORICAL_CORRUPTED in record["receipt"]["errors"]) is (company in ("history", "original"))
+        assert (_HISTORICAL_CORRUPTED in record["receipt"]["errors"]) is (company in ("history", "history_at_commit", "original"))
         assert record["receipt"]["lease_id"] == own["lease_id"] and bridge._recognizable_issuance(record)
         assert {k: v for k, v in task.items() if k != bridge.ISSUANCE_FIELD} == {
             k: v for k, v in seen.items() if k != bridge.ISSUANCE_FIELD}
