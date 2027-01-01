@@ -472,7 +472,7 @@ def _pull_request_record(
         return None
     state = str(payload.get("state") or "").strip().upper()
     payload["merged"] = state == "MERGED" and bool(str(payload.get("mergedAt") or "").strip())
-    return payload
+    return payload if deadline is None or time.monotonic() < deadline else None
 
 
 def task_reality_reconcile_is_due(

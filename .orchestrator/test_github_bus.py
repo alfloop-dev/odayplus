@@ -1501,6 +1501,50 @@ class GitHubBusProcessTests(unittest.TestCase):
 
             self.assertEqual(run_gh_process.call_args.kwargs["gh_binary"], str(vendored))
 
+    def test_run_gh_deadline_covers_finding_the_cli_and_reading_its_answer(self) -> None:
+        answer = subprocess.CompletedProcess(["gh"], 0, "[]", "")
+        for name, resolve_takes, answer_takes, configured, expected in (
+            ("in time", 1, 1, 8, 8),
+            ("the deadline is nearer than the configured timeout", 4, 1, 8, 6),
+            ("no configured timeout", 4, 1, 0, 6),
+            ("finding the CLI took all of it", 10, 0, 8, None),
+            ("the answer came after it", 1, 9, 8, 8),
+        ):
+            clock = [100.0]
+
+            def resolve(_clock=clock, _takes=resolve_takes) -> str:
+                _clock[0] += _takes
+                return "gh"
+
+            def run(_args, *, timeout_seconds, gh_binary, _clock=clock, _takes=answer_takes):
+                _clock[0] += _takes
+                return answer
+
+            with (
+                self.subTest(name),
+                mock.patch.object(github_bus.time, "monotonic", side_effect=lambda _clock=clock: _clock[0]),
+                mock.patch.object(github_bus, "resolve_gh_binary", side_effect=resolve) as resolving,
+                # The caller's configuration is used; the file is not read again.
+                mock.patch.object(github_bus, "load_config", side_effect=AssertionError("read under a deadline")),
+                mock.patch.object(github_bus, "run_gh_process", side_effect=run) as running,
+            ):
+                arguments = {"deadline": 110.0, "config": {"github_bus": {"command_timeout_seconds": configured}}}
+                if resolve_takes + answer_takes < 10:
+                    self.assertIs(github_bus.run_gh(["api", "x"], **arguments), answer)
+                else:
+                    with self.assertRaises(github_bus.GitHubBusOffline):
+                        github_bus.run_gh(["api", "x"], **arguments)
+                self.assertEqual(
+                    [call.kwargs["timeout_seconds"] for call in running.call_args_list],
+                    [] if expected is None else [expected],
+                )
+                # Once it is over, nothing is even looked for.
+                clock[0] = 110.0
+                resolving.reset_mock()
+                with self.assertRaises(github_bus.GitHubBusError):
+                    github_bus.run_gh(["api", "x"], allow_offline=False, **arguments)
+                resolving.assert_not_called()
+
 
 class GitHubCoordinationCommandTests(unittest.TestCase):
     def setUp(self) -> None:

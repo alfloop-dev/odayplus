@@ -5,9 +5,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock as mock
 from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
 
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -2505,7 +2507,7 @@ class DriverTests(unittest.TestCase):
                 }
                 warn_before = deepcopy(t_warn)
 
-                def fake_pr(pr_number: int, _repo: str):
+                def fake_pr(pr_number: int, _repo: str, **_limits):
                     if pr_number == 99:
                         return _pr(number=99, state="CLOSED", merged=False, headRefName="task/T-CLOSED")
                     return None
@@ -2563,7 +2565,7 @@ class DriverTests(unittest.TestCase):
         )
         status = {"tasks": [approved_missing, review_present, repairable]}
 
-        def fake_pr(pr_number: int, _repository: str):
+        def fake_pr(pr_number: int, _repository: str, **_limits):
             if pr_number == 70:
                 return None
             if pr_number == 71:
@@ -2626,6 +2628,81 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(review_present, review_before)
         self.assertEqual(repairable, repairable_after_first)
 
+    def test_a_remote_answer_that_comes_or_is_parsed_after_the_deadline_is_refused(self) -> None:
+        import common
+        import github_bus
+
+        engine = self.dispatch_engine
+        self.enterContext(mock.patch.object(common, "ROOT", Path(self.enterContext(tempfile.TemporaryDirectory()))))
+        heads = f"{'a' * 40}\trefs/heads/dev\n"
+        updates = [{"ref": "refs/heads/dev", "timestamp": "2026-01-01T00:00:00Z"}]
+        record = {"number": 7, "state": "OPEN", "mergedAt": None, "headRefName": "dev"}
+        slug = "alfloop-dev/oday-plus"
+        real_loads, real_parse = json.loads, github_bus.parse_remote_head_names
+        for name, ask, output, expected in (
+            ("branches", lambda: engine._remote_branch_names(10.0), heads, {"dev"}),
+            ("activity", lambda: engine._branch_activity({}, slug, 110.0), json.dumps(updates), updates),
+            (
+                "pull request",
+                lambda: engine._pull_request_record(7, slug, deadline=110.0, config={}),
+                json.dumps(record),
+                {**record, "merged": False},
+            ),
+        ):
+            for late in (None, "answer", "parsing"):
+                clock = [100.0]
+
+                def pass_time(stage, _clock=clock, _late=late):
+                    if stage == _late:
+                        _clock[0] = 110.0
+
+                def answer(args, _output=output, _pass=pass_time, **_kwargs):
+                    _pass("answer")
+                    return subprocess.CompletedProcess(args, 0, _output, "")
+
+                def loads(text, _pass=pass_time, **kwargs):
+                    _pass("parsing")
+                    return real_loads(text, **kwargs)
+
+                def parse(text, _pass=pass_time):
+                    _pass("parsing")
+                    return real_parse(text)
+
+                with (
+                    self.subTest(name, late=late),
+                    mock.patch.object(time, "monotonic", side_effect=lambda _clock=clock: _clock[0]),
+                    mock.patch.object(github_bus, "resolve_gh_binary", return_value="gh"),
+                    mock.patch.object(github_bus, "run_gh_process", side_effect=answer),
+                    mock.patch.object(github_bus, "run_git_network_process", side_effect=answer),
+                    mock.patch.object(github_bus, "parse_remote_head_names", side_effect=parse),
+                    mock.patch.object(json, "loads", side_effect=loads),
+                ):
+                    self.assertEqual(ask(), None if late else expected)
+
+    def test_a_push_may_postdate_a_list_only_from_the_second_it_was_asked_for(self) -> None:
+        listed_at = datetime(2027, 1, 1, 12, 0, 30, 500_000, tzinfo=UTC)
+
+        def update(second: int | None, kind: str = "push") -> dict:
+            stamp = None if second is None else f"2027-01-01T12:00:{second:02d}Z"
+            return {"activity_type": kind, "timestamp": stamp, "after": ("0" if "deletion" in kind else "a") * 40}
+
+        deletion = "branch_deletion"
+        for name, updates, expected in (
+            ("a second earlier", [update(29)], False),
+            # GitHub names the second alone: before or after the list, nobody can say.
+            ("the same second", [update(30)], True),
+            ("later", [update(31)], True),
+            ("deleted later", [update(31, deletion), update(30)], False),
+            ("deleted in the same second", [update(30, deletion), update(30)], False),
+            ("pushed again in the same second", [update(30), update(30, deletion)], True),
+            ("out of order", [update(29, deletion), update(31)], True),
+            ("undated push", [update(None)], True),
+            ("undated deletion", [update(None, deletion)], False),
+            ("unknown kind", [update(31, "something_new")], False),
+        ):
+            with self.subTest(name):
+                self.assertIs(self.dispatch_engine._may_postdate_list(updates, listed_at), expected)
+
     def test_reconcile_skips_historical_done_cards_and_keeps_branch_facts_on_unknown_pr(self) -> None:
         config, _ = self._local_repo_config()
         done_task = _task(id="T-DONE-PR", status="done", branch="task/T-DONE-PR", pr_number=501)
@@ -2661,10 +2738,11 @@ class DriverTests(unittest.TestCase):
         queried_rounds: list[list[int]] = []
         current_round: list[int] = []
 
-        def fake_pr(pr_number: int, _repo: str):
+        def fake_pr(pr_number: int, _repo: str, *, deadline: float, config: dict):
             current_round.append(pr_number)
             if pr_number == 601:
-                self.dispatch_engine._mark_pr_record_timed_out()
+                # It uses up all the time that the PRs have.
+                late[0] += max(0.0, deadline - time.monotonic())
                 return None
             if pr_number == 602:
                 return _pr(number=602, state="CLOSED", merged=False, headRefName="task/T-HEALTHY-PR-B")
@@ -2674,6 +2752,9 @@ class DriverTests(unittest.TestCase):
         # is still reported with "its PR status could not be verified", and the
         # existing-branch PR card stays untouched.
         sv = self.dispatch_engine._supervisor_module()
+        late, real_monotonic = [0.0], time.monotonic
+        self.enterContext(mock.patch.object(time, "monotonic", side_effect=lambda: real_monotonic() + late[0]))
+        self.enterContext(mock.patch.object(self.dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 240.0))
         current_round = []
         with mock.patch.object(
             self.dispatch_engine, "_remote_branch_names", return_value={"dev"}

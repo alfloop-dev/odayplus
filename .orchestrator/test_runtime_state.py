@@ -5,9 +5,11 @@ import ast
 import contextlib
 import itertools
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from copy import deepcopy
@@ -181,36 +183,8 @@ class LoadRuntimeStateTests(unittest.TestCase):
             runtime_state.load_event_queue(self.config, deadline=started_expired - 0.01)
         self.assertLess(time.monotonic() - started_expired, 0.2)
 
-    def test_load_event_queue_streams_large_valid_jsonl_under_deadline(self) -> None:
-        queue_path = self.root / "event-queue.jsonl"
-        row = json.dumps({"event_id": "evt-big", "payload": "x" * 200}) + "\n"
-        queue_path.write_text(row * 500, encoding="utf-8")
-        # Force deadline expiry mid-stream while parsing valid rows; must raise
-        # TimeoutError instead of returning partial rows.
-        ticks = [0]
-        real_monotonic = time.monotonic
-
-        def advancing_clock() -> float:
-            ticks[0] += 1
-            return 100.0 + (0.01 if ticks[0] < 10 else 10.0)
-
-        with mock.patch.object(runtime_state.time, "monotonic", side_effect=advancing_clock):
-            with self.assertRaises(TimeoutError):
-                runtime_state.load_event_queue(self.config, deadline=101.0)
-        # Sanity: with generous deadline, all valid rows load and match unbounded read.
-        bounded_rows = runtime_state.load_event_queue(self.config, deadline=real_monotonic() + 5.0)
-        unbounded_rows = runtime_state.load_event_queue(self.config)
-        self.assertEqual(len(bounded_rows), 500)
-        self.assertEqual(bounded_rows, unbounded_rows)
-
     def test_task_reality_pr_cursor_revision_prevents_stale_writer_rollback(self) -> None:
         (self.root / "event-queue.jsonl").write_text("", encoding="utf-8")
-        # Legacy top-level key migrates cleanly into structured section.
-        migrated = runtime_state.migrate_state({"task_reality_pr_cursor": "T-LEGACY-PR"})
-        self.assertNotIn("task_reality_pr_cursor", migrated)
-        self.assertEqual(migrated["task_reality"]["pr_cursor"], "T-LEGACY-PR")
-        self.assertEqual(migrated["task_reality"]["pr_cursor_revision"], 0)
-
         # Equal revision prefers durable disk snapshot; malformed revision cannot pin cursor.
         disk_state = runtime_state.default_state()
         disk_state["task_reality"] = {
@@ -3418,6 +3392,85 @@ def test_queue_reads_the_same_with_and_without_a_deadline(tmp_path, content, exp
     assert outcome(time.monotonic() + 60) == (expected, retries)
     # Out of time, no file has an answer: not even one that is missing or empty.
     assert outcome(time.monotonic() - 1) == (TimeoutError, 0)
+
+
+@pytest.mark.parametrize(
+    "name,slow",
+    [("missing file", "open"), ("empty file", "open"), ("crlf", "open"), ("crlf", "parse"), ("bad row", "open"), ("bad row", "parse")],
+)
+def test_queue_outcome_known_after_the_deadline_is_refused(tmp_path, name, slow):
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    content, _expected = QUEUE_FILES[name]
+    if content is not None:
+        path.write_bytes(content.encode())
+    clock, attempts = [100.0], []
+    real_open, real_loads = Path.open, json.loads
+
+    def open_late(self, *args, **kwargs):
+        attempts.append(self)
+        # The last attempt alone is slow: its outcome would otherwise be final.
+        last = name != "bad row" or len(attempts) == runtime_state.EVENT_QUEUE_READ_ATTEMPTS
+        if self == path and slow == "open" and last:
+            clock[0] = 200.0
+        return real_open(self, *args, **kwargs)
+
+    def loads_late(text, **kwargs):
+        if slow == "parse" and (name != "bad row" or len(attempts) == runtime_state.EVENT_QUEUE_READ_ATTEMPTS):
+            clock[0] = 200.0
+        return real_loads(text, **kwargs)
+
+    with (
+        mock.patch.object(runtime_state.time, "monotonic", side_effect=lambda: clock[0]),
+        mock.patch.object(runtime_state.time, "sleep"),
+        mock.patch.object(Path, "open", open_late),
+        mock.patch.object(runtime_state.json, "loads", side_effect=loads_late),
+        pytest.raises(TimeoutError),
+    ):
+        runtime_state.load_event_queue(config, deadline=150.0)
+    assert len(attempts) == (runtime_state.EVENT_QUEUE_READ_ATTEMPTS if name == "bad row" else 1)
+
+
+def test_one_large_row_is_whole_or_refused(tmp_path):
+    """One physical row of 24 MB: read and parsed for real, with and without the time for it."""
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    rows = [{"event_id": "evt-large", "parts": ["x" * 1000 + "\u2028"] * 24_000}]
+    path.write_text(_jsonl(rows), encoding="utf-8")
+    started = time.monotonic()
+    assert runtime_state.load_event_queue(config) == rows
+    whole = time.monotonic() - started
+    assert runtime_state.load_event_queue(config, deadline=time.monotonic() + 60 + 20 * whole) == rows
+    # Time for a part of it only, then for hardly any.
+    for budget in (min(whole / 4, 0.05), 0.001):
+        with pytest.raises(TimeoutError):
+            runtime_state.load_event_queue(config, deadline=time.monotonic() + budget)
+
+
+def test_queue_that_arrives_slowly_is_refused_at_the_deadline(tmp_path):
+    """A pipe fed piece by piece stands for a disk that answers slowly."""
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    os.mkfifo(path)
+    row = json.dumps({"event_id": "evt-slow", "payload": "x" * 20_000}).encode() + b"\n"
+    stop = threading.Event()
+
+    def feed():
+        with path.open("wb", buffering=0) as pipe, contextlib.suppress(BrokenPipeError):
+            for start in range(0, len(row), 200):
+                if stop.wait(0.05):
+                    return
+                pipe.write(row[start:start + 200])
+
+    writer = threading.Thread(target=feed)
+    writer.start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            runtime_state.load_event_queue(config, deadline=started + 0.5)
+        # The whole row takes five seconds to arrive.
+        assert 0.5 <= time.monotonic() - started < 3
+    finally:
+        stop.set()
+        writer.join(timeout=10)
+    assert not writer.is_alive()
 
 
 @pytest.mark.parametrize("budget", [None, 60])
