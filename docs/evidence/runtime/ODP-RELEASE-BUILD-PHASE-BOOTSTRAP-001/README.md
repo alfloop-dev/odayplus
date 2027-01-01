@@ -159,11 +159,20 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
    ```
 
    這四個來源參數只用來核對，不會被採用；`issue` 也不接受 `--status`、`--registry`、
-   `--manifest`、`--archive-dir` 或 `--release-sha`。缺件、格式不符、設定未啟用或沒有該環境、
-   核准缺失／過期／撤銷／nonce 已使用、歷史損毀或退役庫未確認、repository／ref／紀錄庫與設定不同、
-   遠端現值不是核准的 commit、該 commit 不是 candidate 的 evidence-only descendant，或該 commit
-   的 registry／manifest 與核准不符時，都在開啟紀錄庫、載入私鑰、寫入與派送之前拒絕；
-   寫入前會再查一次遠端、證據與 canonical 核准。registry 判斷的是實際簽署的
+   `--manifest`、`--archive-dir` 或 `--release-sha`。以下兩類拒絕都保證**零新增耐久租約與零派送**：
+
+   - **開啟紀錄庫、載入私鑰、寫入與派送之前拒絕**：缺件、格式不符、可信看板根目錄或設定檔衝突
+     （例如 `ORCH_STATUS_ROOT`／`PANTHEON_STATUS_ROOT` 不一致、`ORCH_CONFIG_PATH` 偏離 canonical
+     root、或 `paths.status_file`／`paths.activity_log` 指向他處）、缺少獨立驗證公鑰、設定未啟用或
+     沒有該環境、核准缺失／過期／撤銷／nonce 已使用、可辨識歷史損毀、repository／ref／紀錄庫與
+     設定不同、遠端現值不是核准的 commit（立即停止讀取該 commit 證據）、該 commit 不是 candidate 的
+     evidence-only descendant（忽略本機 `git replace`），或該 commit 的 registry／manifest 與核准不符。
+   - **開啟可信紀錄庫對帳或驗證簽署金鑰身分後拒絕**：退役庫狀態確認（仍有效、已消耗、跨環境、
+     無法驗證、原庫歸屬缺失／`null`、找不到原紀錄）或簽署私鑰與獨立驗證公鑰不符時，須開啟可信庫
+     （含 `retired_state_uris`）唯讀查證，並允許在看板保留 canonical `blocked` 拒絕收據，但絕不寫入
+     任何新增耐久租約或觸發派送。
+
+   寫入前會再查一次遠端、證據、簽章與 canonical 核准。registry 判斷的是實際簽署的
    `--dispatch-ref-sha`。成功簽發後會寫回 canonical `issued` 收據，防止 Supervisor 或再次
    執行 CLI 重複簽發。repository 依 GitHub 規則不分大小寫；ref 與 SHA 必須完全相同。
 3. **deploy dispatch**：`phase=deploy`、四個 `*_image` 填入 handoff 的
@@ -190,18 +199,21 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
 
 #### 1. 開始暫停窗口
 
-全部成立才可以往下做：
+必須**先凍結新請求、在原設定排清在途工作，最後才停用並重查**（全部成立才可以往下做）：
 
-- 停止建立新的 `release_lease_request`，並以一次正常載入套用
-  `release_lease_issuer.enabled: false`。**注意**：`enabled: false` 只會停用 Supervisor
-  與升級後的新版 `release_lease.py issue`；**切換前的舊版（`origin/dev`）
-  `.orchestrator/release_lease.py issue` 不會讀取 `enabled`**，切換前的舊 ref 也仍保留
-  舊驗證端。因此暫停窗口必須另外**明確凍結舊版人工 `release_lease.py issue` 與手動
-  `Runtime Release` `phase=deploy` dispatch**，不得把 `enabled: false` 當作舊 CLI 已停用。
-- 核對在途工作：沒有任何卡片的 `release_lease_issuance.state` 是 `issuing`，也沒有執行中或
-  排隊中的 `Runtime Release` deploy run。`issuing` 預留須先用原設定跑到結束；設定一改，它會原樣
-  保留並拒絕續行，不會搬到另一個紀錄庫。
-- 每個使用中的紀錄庫裡，尚未消耗的 lease 都已過期或已撤銷（見第 5 節）。
+1. **凍結新增請求與舊入口**（此時**維持原設定與 `enabled: true`**）：停止建立新的
+   `release_lease_request`，並**明確凍結舊版人工 `release_lease.py issue` 與手動
+   `Runtime Release` `phase=deploy` dispatch**。**注意**：`enabled: false` 只會停用 Supervisor
+   與升級後的新版 `release_lease.py issue`；**切換前的舊版（`origin/dev`）
+   `.orchestrator/release_lease.py issue` 不會讀取 `enabled`**，切換前的舊 ref 也仍保留
+   舊驗證端，因此不得把 `enabled: false` 當作舊 CLI 已停用。
+2. **在原設定下排清在途工作**：讓任何既有的 `release_lease_issuance.state == issuing` 預留先用
+   原設定（`enabled: true`）跑到結束——提前切到 `enabled: false` 或修改設定會連恢復都不執行，
+   讓預留卡住並原樣保留。同時等待所有執行中或排隊中的 `Runtime Release` deploy run 結束，並確認
+   每個使用中的紀錄庫裡尚未消耗的 lease 都已過期或已撤銷（見第 5 節）。
+3. **停用並重查**：在確認在途排清後，才以一次正常載入套用 `release_lease_issuer.enabled: false`，
+   並**重新核對一次**：無 `issuing` 預留、無執行中或排隊中的 deploy run、無仍有效未消耗的 lease。
+   重查全數通過後才可執行切換或回復。
 
 #### 2. 逐一核對每個啟用 ref 的版本
 

@@ -33,6 +33,7 @@ mutual exclusion) remain separate responsibilities and are not replaced here.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import fcntl
 import hashlib
@@ -43,6 +44,7 @@ import re
 import secrets
 import stat
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic
@@ -515,6 +517,7 @@ class _GCSLeaseStateStore:
     def record_issued(
         self, lease: dict[str, Any], *, issued_by: str,
         before_write: Callable[[dict[str, Any]], bool] | None = None,
+        write_guard: Callable[[dict[str, Any]], AbstractContextManager[bool]] | None = None,
     ) -> dict[str, Any]:
         record = {
             "lease_id": lease["lease_id"],
@@ -534,20 +537,28 @@ class _GCSLeaseStateStore:
         payload = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
         if before_write is not None and not before_write(copy.deepcopy(record)):
             raise LeaseIssuanceError(["lease issuance reservation was not committed"])
-        try:
-            self._blob(lease["lease_id"]).upload_from_string(
-                payload,
-                content_type="application/json",
-                if_generation_match=0,
-            )
-        except Exception as exc:
-            if exc.__class__.__name__ == "PreconditionFailed":
+        guard = (
+            write_guard(copy.deepcopy(record))
+            if write_guard is not None
+            else contextlib.nullcontext(True)
+        )
+        with guard as allowed:
+            if not allowed:
+                raise LeaseIssuanceError(["lease issuance reservation was not committed"])
+            try:
+                self._blob(lease["lease_id"]).upload_from_string(
+                    payload,
+                    content_type="application/json",
+                    if_generation_match=0,
+                )
+            except Exception as exc:
+                if exc.__class__.__name__ == "PreconditionFailed":
+                    raise LeaseStateError(
+                        f"lease {lease['lease_id']} already exists in the durable state store"
+                    ) from exc
                 raise LeaseStateError(
-                    f"lease {lease['lease_id']} already exists in the durable state store"
+                    f"cannot record lease state in {self._uri}: {exc}"
                 ) from exc
-            raise LeaseStateError(
-                f"cannot record lease state in {self._uri}: {exc}"
-            ) from exc
         return record
 
     def consume(self, lease: dict[str, Any], *, consumed_by: str) -> dict[str, Any]:
@@ -741,6 +752,7 @@ class LeaseStateStore:
     def record_issued(
         self, lease: dict[str, Any], *, issued_by: str = "supervisor",
         before_write: Callable[[dict[str, Any]], bool] | None = None,
+        write_guard: Callable[[dict[str, Any]], AbstractContextManager[bool]] | None = None,
     ) -> dict[str, Any]:
         """Persist once, after the caller has durably bound the exact first record.
 
@@ -750,7 +762,9 @@ class LeaseStateStore:
         """
 
         if self._remote is not None:
-            return self._remote.record_issued(lease, issued_by=issued_by, before_write=before_write)
+            return self._remote.record_issued(
+                lease, issued_by=issued_by, before_write=before_write, write_guard=write_guard,
+            )
 
         path = self._path(lease["lease_id"])
         record = {
@@ -771,21 +785,29 @@ class LeaseStateStore:
         payload = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
         if before_write is not None and not before_write(copy.deepcopy(record)):
             raise LeaseIssuanceError(["lease issuance reservation was not committed"])
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError as exc:
-            raise LeaseStateError(
-                f"lease {lease['lease_id']} already exists in the durable state store"
-            ) from exc
-        except OSError as exc:
-            raise LeaseStateError(f"cannot record lease state at {path}: {exc}") from exc
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-        except OSError as exc:
-            raise LeaseStateError(f"cannot record lease state at {path}: {exc}") from exc
+        guard = (
+            write_guard(copy.deepcopy(record))
+            if write_guard is not None
+            else contextlib.nullcontext(True)
+        )
+        with guard as allowed:
+            if not allowed:
+                raise LeaseIssuanceError(["lease issuance reservation was not committed"])
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError as exc:
+                raise LeaseStateError(
+                    f"lease {lease['lease_id']} already exists in the durable state store"
+                ) from exc
+            except OSError as exc:
+                raise LeaseStateError(f"cannot record lease state at {path}: {exc}") from exc
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except OSError as exc:
+                raise LeaseStateError(f"cannot record lease state at {path}: {exc}") from exc
         return record
 
     def consume(self, lease: dict[str, Any], *, consumed_by: str) -> dict[str, Any]:

@@ -1313,8 +1313,22 @@ def test_cutover_instructions_name_every_store_and_never_allow_one_side_first() 
         "--lineage-state-uri names the staging lease store itself",
         "無法驗證新版簽署租約的簽章",
         "所有在現用庫或退役庫留有新版",
+        "零新增耐久租約與零派送",
+        "開啟可信紀錄庫對帳或驗證簽署金鑰身分後拒絕",
+        "保留 canonical `blocked` 拒絕收據",
+        "凍結新增請求與舊入口",
+        "在原設定下排清在途工作",
+        "停用並重查",
+        "提前切到 `enabled: false` 或修改設定會連恢復都不執行",
     ):
         assert required in readme, required
+    # Verify safe cutover/rollback order: freeze -> drain under original config -> disable -> recheck.
+    window = readme.split("#### 1. 開始暫停窗口", 1)[1].split("#### 2.", 1)[0]
+    freeze_pos = window.index("凍結新增請求與舊入口")
+    drain_pos = window.index("在原設定下排清在途工作")
+    disable_pos = window.index("套用 `release_lease_issuer.enabled: false`")
+    recheck_pos = window.index("重新核對一次")
+    assert freeze_pos < drain_pos < disable_pos < recheck_pos
     commands = [
         block.split("```", 1)[0].replace("\\\n", " ") for block in readme.split("```bash\n")[1:]
     ]

@@ -31,16 +31,22 @@ that pretended otherwise would be the same shape-only fiction this replaces.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import os
 import sys
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+THIS_DIR = Path(__file__).resolve().parent
+ROOT = THIS_DIR.parent
+SCRIPTS_DIR = ROOT / "scripts"
+for _entry in (str(ROOT), str(THIS_DIR), str(SCRIPTS_DIR)):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
 
 from task_archive import (  # noqa: E402
     TERMINAL_OUTCOME_SUPERSEDED,
@@ -375,6 +381,7 @@ def issue_release_lease(
     dispatch_ref_sha: str | None = None,
     lineage_recovery: dict[str, Any] | None = None,
     before_write: Callable[[dict[str, Any]], bool] | None = None,
+    write_guard: Callable[[dict[str, Any]], AbstractContextManager[bool]] | None = None,
 ) -> dict[str, Any]:
     """Mint a lease and return its complete first durable issuance snapshot.
 
@@ -434,7 +441,18 @@ def issue_release_lease(
         dispatch_ref_sha=dispatch_ref_sha,
         lineage_recovery=lineage_recovery,
     )
-    return state_store.record_issued(lease, issued_by=ISSUER_NAME, before_write=before_write)
+    record_kwargs: dict[str, Any] = {
+        "issued_by": ISSUER_NAME,
+        "before_write": before_write,
+    }
+    if write_guard is not None:
+        sig = inspect.signature(state_store.record_issued)
+        if "write_guard" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        ):
+            record_kwargs["write_guard"] = write_guard
+    return state_store.record_issued(lease, **record_kwargs)
 
 
 def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
@@ -458,14 +476,25 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _cmd_issue(args: argparse.Namespace) -> int:
     # Imported here because the Supervisor bridge imports this module.
-    from common import ConfigError, load_config
-    from release_lease_integration import issue_manual_release_lease
-    from status_transition import commit_canonical_task_transition
+    from common import ConfigError
+    from release_lease_integration import (
+        issue_manual_release_lease,
+        load_private_key_from_secret_reference,
+        load_trusted_issuer_config,
+    )
+    from supervisor import commit_canonical_task_transition
 
     try:
-        config = load_config()
+        config = load_trusted_issuer_config(ROOT)
     except ConfigError as exc:
         return _print_blocked([str(exc)])
+
+    def _private_key_loader(secret_reference: str):
+        if args.private_key_file is not None:
+            return load_private_key(key_path=args.private_key_file)
+        if os.environ.get("ODP_RELEASE_LEASE_PRIVATE_KEY"):
+            return load_private_key()
+        return load_private_key_from_secret_reference(secret_reference)
 
     lease, errors = issue_manual_release_lease(
         config,
@@ -478,7 +507,7 @@ def _cmd_issue(args: argparse.Namespace) -> int:
         allowed_action=args.action,
         ttl_seconds=args.ttl_seconds,
         commit_status=commit_canonical_task_transition,
-        private_key_loader=lambda _: load_private_key(key_path=args.private_key_file),
+        private_key_loader=_private_key_loader,
         state_store_factory=LeaseStateStore,
     )
     if lease is None or errors:

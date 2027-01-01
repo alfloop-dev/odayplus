@@ -76,10 +76,12 @@ to keep secret, and one it does not have to share at all:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import json
 import os
 import sys
+import threading
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -138,6 +140,32 @@ DEPLOYABLE_ENVIRONMENTS = ("dev", "staging", "production")
 PASSING_RECEIPT_RESULT = "pass"
 NOT_APPLICABLE_STATUS = "not-applicable"
 VERIFIER_NAME = "delivery_toolchain/release/check_runtime_admission.py"
+
+_REPLACE_GUARD_LOCK = threading.Lock()
+_replace_guard_count = 0
+_saved_no_replace_env: str | None = None
+
+
+@contextlib.contextmanager
+def without_git_replace_objects():
+    """Run git ancestry and evidence checks against original, unreplaced objects."""
+    global _replace_guard_count, _saved_no_replace_env
+    with _REPLACE_GUARD_LOCK:
+        if _replace_guard_count == 0:
+            _saved_no_replace_env = os.environ.get("GIT_NO_REPLACE_OBJECTS")
+            os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+        _replace_guard_count += 1
+    try:
+        yield
+    finally:
+        with _REPLACE_GUARD_LOCK:
+            _replace_guard_count -= 1
+            if _replace_guard_count == 0:
+                if _saved_no_replace_env is None:
+                    os.environ.pop("GIT_NO_REPLACE_OBJECTS", None)
+                else:
+                    os.environ["GIT_NO_REPLACE_OBJECTS"] = _saved_no_replace_env
+                _saved_no_replace_env = None
 
 
 def _staging_snapshot_source_errors(manifest: dict[str, Any]) -> list[str]:
@@ -232,7 +260,8 @@ def registry_admission_errors(
         errors.append(f"registry candidate_sha {candidate_sha!r} is not a valid SHA")
         candidate_sha = None
     elif SHA_PATTERN.fullmatch(release_sha):
-        errors.extend(check_candidate_ancestry(candidate_sha, release_sha, root))
+        with without_git_replace_objects():
+            errors.extend(check_candidate_ancestry(candidate_sha, release_sha, root))
 
     errors.extend(_gate_admission_errors(registry, environment, candidate_sha))
     return errors
