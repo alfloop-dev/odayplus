@@ -2,6 +2,67 @@
 
 量測時間為 2027-01-01（UTC）。容量以 GiB 計；Docker 自報的數字為 GB。
 
+## v12／裁定 v41：復原次輪與啟動邊界修正（隔離工程交付，非結案）
+
+接續退修提交 `4733843bdf114d417b83d1a2471a6bf6faa35a53`、原分支及 PR #2322。live canonical lease 為 `pi-20270101T212323Z-4d5649e6`，先前同卡 worker 均 completed；接手時遠端／HEAD 相同、工作區乾淨，已包含 `origin/dev=359b6d61e0`。保留原始提交、CSV 與歷史證據；只改核准五檔，不碰 #2264 清冊、#2259 工作樹／派工、#2270 lifecycle 或 watchdog。
+
+**以下覆蓋 v11 過度樂觀的來源一致性／完整復原結論。** 舊測試通過不代表準備後換版安全；也不代表空 quarantine 已完整入帳。本輪沒有現場清理、Docker／服務操作、權限變更、讀取非受控程序環境或部署。維持 v33 選 C；真實隔離能力仍未取得。
+
+### 先重現、後修正
+
+修前測試直接使用退修版既有 `maintain_worker_scratch → _start_sweep → main --apply`、`Sweep.run`、watcher queue／supervisor／真實 workspace 與 adapter 入口，僅替換受控磁碟／proc／故障注入；沒有解包整庫或新增第二套產品流程。首次 pressure 測試的路徑屬性／apply 夾具錯誤另留原 log，不當成功證據；修正夾具後才核對正式持久進度。
+
+| v41 群組／驗收 | 修前實際結果 | 本輪修正及修後結果 |
+|---|---|---|
+| 1；3、9 報表容錯 | truthy 非物件 capability 越出例外處理；false／空陣列被默默接受 | `_collect_report` 驗型別並走原 ValueError／stamp 路徑。字串、陣列、整數、false 各連續兩 tick 不重拋，正常報表接回、清除舊 error，85% 預警仍記錄 |
+| 2；2、3、7、9 稽核復原 | item 刪除後 audit 失敗的下一次正式 --apply 清掉 pending；空目錄換名、占用、隔離失效也能清帳 | 空／遺失 quarantine 統一走 `_is_booked_complete`；已知 partial＋完整 continuation 可結算，任何 unknown 舊增量仍未結。稽核失敗後連跑，不手清收據；完整對照再跑不重複入帳 |
+| 2；2、7 最後目錄變更 | 復原只看舊 fd 的空內容，按原路徑 rmdir 可刪到替換目錄 | 正常 settlement／restore／pending 共用 `_remove_empty_quarantine`；重核開啟 fd、原名稱、父路徑、空內容、掛載、即時占用及隔離，再以 dir_fd rmdir。換名、重新占用、隔離失效、新內容、rmdir 失敗均保留 pending；復原內容仍完整 |
+| 3；6 跨掛載公平性 | 一個預設 excluded 項令高壓集合永不完整；三輪仍重訪高壓，低壓未獲機會 | excluded 分類也經既有 `_begin` 記 visited。正式 `Sweep.run` 每輪只容一個可訪候選，讀寫真實 progress.json，三輪順序為高壓 A、高壓 B、低壓候選；不手填 visited／meta。保留 85% 預警與 watchdog 門檻 |
+| 4；5 來源失效與副本 | 只換 base 的舊通知仍啟動；SHA-only 提示會從今日看板補舊來源 | watcher 原失效判定比較已觀測完整來源 tuple；只換 base、source_head 或 remote SHA 的排隊通知被略過。移除 render 的看板補值；缺來源時只給佔位範圍，不宣稱已知差異 |
+| 5；6、8 Docker 副作用 | 任一高壓掛載即進 Docker builder prune，包括 bad board／無隔離輪次 | 刪除新增 prune 函式、常數、呼叫、報表欄位與舊測試假設。正式 main 的正常、獨立 tmp 高壓、壞看板及到期但無隔離候選，攔截所有 Docker 命令，均為 0；無隔離原件保留 |
+
+兩整檔同時重驗歷次占用／未提交／未推送／無 Git 未保存／外部連結負例、真正變更屏障、巢狀換入、SIGKILL／SIGTERM、三輪 20,020 檔盤點與 Git／分塊失效、重驗逾時、發布失敗舊配對、硬連結／稀疏／掛載／不可讀殘留。保留六類負例及所有歷史未知量，不把失效快取當精確量。修正舊測試把「原件已還原」等同「可刪空隔離區」的斷言；同 UID guest 仍活著時 pending 必須保留。
+
+### 啟動接點：可執行反例與責任交接（仍未整合）
+
+- watcher 常態四輪：同版、重審同版、合併刪枝換版、排隊後換 SHA；直接派工前三輪亦有同版與已合併刪枝換版。真實小型 repo／workspace／CodexAdapter／runner，逐輪核對實際 HEAD、看板 source_base/head、實際 diff、terminal status／exit 0。各輪完整副本與 archive 增量 **0 bytes**，必要筆記與 adapter 收據不計為副本。
+- **未把缺綁定當成功綁定**：supervisor 仍會在通知轉派工時丟掉 source_base/head；提示現在沒有精確 diff。假 CLI 明確讀回看板並量實際差異，且強制 HEAD == source_head 才 exit 0；不再靠只算看板差異冒充工作樹正確。這些正常輪次不證明啟動窗口已安全。
+- 可重驗交接：`uv run pytest .orchestrator/test_watch_events.py -k direct_dispatch_merged_deleted`。該既有測試新增第四輪，在真實 `_PREPARE_WORKSPACE` 返回之後才把 SHA2 換成已合併刪枝 SHA1／另一基底。**實際 HEAD=SHA2、source_head=SHA1、base=base1、diff 含 +v1，runner failed／exit 42**，收據存在、完整副本增量 0。測試通過的意思是精確重現此缺口，不是安全啟動。
+- 交 `ODP-ORCH-FIRST-PUSH-STATUS-261227-DEV-4`（#2259）與 `DEV-FIX-AEBA4BAAA1DAE23E`（#2270）：通知轉換保留觀測範圍，準備完成與 adapter 啟動前把 actual HEAD／原事件完整來源一起重核，變更就拒啟而非用今日看板重新解讀。責任點為 `supervisor.role_notification_execution_event/stale_dispatch_skip_message`、`worker_workspace` 與 `worker_lifecycle`；本候選未搶改。已在本卡 canonical note 記錄交接，待原寫入者釋放後協調整合。
+
+### 驗證、差異量與收據
+
+程式最終錨點 `5c930a4c92d7e8ce909bf9f05b64b571fde2e2f4`；scratch 全檔於同一程式內容執行，watcher／相關回歸於該錨點執行，之後只新增本節證據。原 shell exit 與 JUnit 為完成收據；不以 grep passed 等待或為統計重跑。
+
+| 命令 | 方法／子案例（JUnit 合計） | exit／失敗／略過 | pytest 耗時（shell elapsed） |
+|---|---:|---|---:|
+| `uv run pytest .orchestrator/test_scratch_cleanup.py --junitxml=...` | 157／269（426） | 0／0／0 | 76.486s（81s） |
+| `uv run pytest .orchestrator/test_watch_events.py --junitxml=...` | 26／100（126） | 0／0／0 | 460.234s（467s） |
+| `uv run pytest .orchestrator/test_supervisor.py -k 'worker_prompt or maintain_worker_scratch or scratch' --junitxml=...` | 7／13（20） | 0／0／0 | 3.990s（9s）；823 deselected |
+| `uv run pytest .orchestrator/test_supervisor_watchdog.py .orchestrator/test_supervisor_scope_injection.py .orchestrator/test_worktree_cleanliness.py --junitxml=...` | 114／447（561） | 0／0／0 | 50.696s（57s） |
+| `uv run ruff check`（四檔）、`git diff --check`、`uv run python delivery_toolchain/governance/check_code_boundaries.py` | 4 檔／1,789 檔 | 均 0 | 合計 41s |
+
+共 304 方法（v11 為 301）；scratch 190 個既有 fork warnings、watchdog 1 個。與 v11 的 239.835／768.437s 相比本次 76.486／460.234s，主機負載不同，**不能宣稱相同比率效能提升**。本輪四程式檔相對退修版 +313/-169；其中產品程式淨減 21 行（scratch +91/-93、watch +11/-30），沒有新增檔案或第二流程。刪除自動 Docker 專屬程式、重複 rmdir 分支、手填排程成功測試及來源補值；用原測試多輪取代重複模擬。
+
+收據根：`/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/pi-20270101T212323Z-4d5649e6/`。原 log／xml／shell `.exit` 與中途失敗均保留。
+
+| 收據 | SHA256 |
+|---|---|
+| `v41-before-scratch.log` | `a0fbedb12516c06ed9478b5f3f93e4ea9a2f1c0d12e4af4d41079200c6a2d3f3` |
+| `v41-before-recovery-pressure.log` | `12a1890fcdd828076c102c484eedd170c8ae0137853c03d905a821a378abf59b` |
+| `v41-before-watch.log` | `14968e461a7ef36588fe5a94d68762b5f66ca70a4c31f607916e972b96b589f6` |
+| `v41-before-startup.log` | `423b1d0e014eb1eab96f4420f7b344c2615be505dd574b756ac884826ca74f2d` |
+| `v41-scratch-verified.xml` | `9472dd19c6f26465c905c5d6d5756faf61a0d745b638d22843f6e1f8be39b2d0` |
+| `v41-watch-verified.xml` | `235779b573e73034c72982fc45d56f24b358c97a9a573d1b82fea1178e6c4c62` |
+| `v41-supervisor-verified.xml` | `8f7490a3ced001a71557fc84d4db54e498e4a1c99e576c516b7321ec7093d63d` |
+| `v41-guards-verified.xml` | `8ed80800e72078f83426277dc4a6202d5317b5c5bc755c07178a69cace1cb343` |
+
+舊 #2322／4733843b 的檢查實查僅 **task-review-gate=FAILURE**；Actions 均 SUCCESS／條件 SKIPPED（原 `pr2322-checks.json` 留存），不是測試 CI 失敗。新提交仍必須經正式 task_finalize 推送／原子送審、必要 CI 與 Codex 同版獨審；本文件不預稱通過。
+
+**逐項外部保留（不得 done）**：驗收 1/4 的新版現場全量盤點與未知來源核實；2/3/7 的真實隔離、安全回收與現場恢復；5 的上述啟動整合與實際模型重審增量；8 的 Docker 快取／63 個來源不明磁碟區逐項歸屬及授權處置；9 的新版啟用前後實際用量／連續每日成長、必要 CI 及獨審。v4/v5 歷史 excluded 23.7、recent 10.3、unsaved_git 7.2、mentioned 2.7 GiB 與原 CSV 保持歷史身分；本輪未重新量現場，**現場安全回收量／每日改善均未知**，不得拿測試或舊報表代替。驗收 10 的禁止部署、停他人程序與改角色政策仍有效。
+
+---
+
 ## v11／裁定 v33：安全工程增量，不是現場回收或全卡結案
 
 Pi 沿原分支、PR #2322 與 `471647ba8e2ee270d766fda2b8ec2b40122f1b57` 接續；live canonical lease 指向本次 `pi-20270101T200353Z-56a84499`，前任 completed，接手時 HEAD 與遠端一致且工作樹乾淨。正常 fetch／同步後 `origin/dev=359b6d61e0` 已在候選內，沒有 reset、另開候選或重做 v30 第 2–6 組。以下 v11 為本輪新增結論，後文 v1–v10、CSV、歷史誤刪與未知界線均保留。
