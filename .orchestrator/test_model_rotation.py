@@ -1867,6 +1867,21 @@ def test_unproven_recovery_leaves_every_cooldown(tmp_path, case):
     assert mr._STATE_PATH.read_bytes() == stored
 
 
+@pytest.mark.parametrize("replaced", [False, True])
+def test_named_account_still_requires_the_dispatched_profile(tmp_path, replaced):
+    """An explicit account name keeps the same cooldown key across a profile swap."""
+    h = RecoveryHarness(tmp_path)
+    h.providers["antigravity5"]["quota_group"] = "agy-main"
+    for pool in mr.POOLS:
+        mr.record_exhaustion(h.config, "antigravity5", 7200, pool=pool)
+    h.dispatch()
+    if replaced:
+        h.settings["config_home"] = str(h.path / "replaced")
+    h.settle()
+    assert bool(mr.pool_cooldown_until(h.config, "antigravity5", "gemini")) is replaced
+    assert mr.pool_cooldown_until(h.config, "antigravity5", "claude")
+
+
 @pytest.mark.parametrize("outcome", [{"exit_code": 1}, {"exit_code": 75}, {"progressed": False}])
 def test_unsuccessful_exit_leaves_every_cooldown(tmp_path, outcome):
     h = RecoveryHarness(tmp_path)
