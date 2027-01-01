@@ -724,7 +724,6 @@ def _radar_principal(
     roles: frozenset[Role] | None = None,
     region_ids: frozenset[str] = frozenset(),
     brand_ids: frozenset[str] = frozenset(),
-    heat_zone_ids: frozenset[str] = frozenset(),
 ) -> Principal:
     return Principal(
         subject_id=subject,
@@ -734,7 +733,6 @@ def _radar_principal(
             tenant_id=tenant,
             region_ids=region_ids,
             brand_ids=brand_ids,
-            heat_zone_ids=heat_zone_ids,
             clearance=clearance,
         ),
     )
@@ -979,189 +977,133 @@ def test_radar_photo_and_history_of_another_tenant_are_not_readable(radar: _Rada
     assert (refused.status_code, refused.json()["detail"]) == (404, "LISTING_PHOTO_NOT_FOUND")
 
 
+class _RadarReads:
+    """Compare the list, history and photo routes over the rows as stored.
+
+    Only observes: snapshots are counted and the rows handed out are compared
+    with what they were, so a single read can neither build nor change one.
+    """
+
+    def __init__(self, radar: _Radar, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.radar, self.snapshots = radar, 0
+        self.handed_out: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        snapshot, get_listing = NetworkListingService.snapshot, NetworkListingService.get_listing
+
+        def counted(service: NetworkListingService, **arguments: Any) -> dict[str, Any]:
+            self.snapshots += 1
+            return snapshot(service, **arguments)
+
+        def observed(service: NetworkListingService, listing_id: str) -> dict[str, Any] | None:
+            row = get_listing(service, listing_id)
+            if row is not None:
+                self.handed_out.append((row, deepcopy(row)))
+            return row
+
+        monkeypatch.setattr(NetworkListingService, "snapshot", counted)
+        monkeypatch.setattr(NetworkListingService, "get_listing", observed)
+
+    def store(self, listing_id: str, **metadata: Any) -> None:
+        """Persist listing metadata, then serve it from a reopened database."""
+        self.radar.service(RADAR_TENANT)._intakes.save_listing_metadata(listing_id, metadata)
+        self.radar.reopen()
+
+    def as_seen_by(self, principal: Principal, listing_id: str, content: bytes) -> tuple[bool, int, int]:
+        self.radar.principal, self.snapshots = principal, 0
+        listings = self.radar.client.get("/network-listings").json()["listings"]
+        assert self.snapshots == 1
+        history = self.radar.client.get(f"/network-listings/listings/{listing_id}/history")
+        photo = self.radar.content(listing_id, content)
+        assert self.snapshots == 1, "a single listing read built a full snapshot"
+        assert all(row == before for row, before in self.handed_out)
+        return listing_id in [row["id"] for row in listings], history.status_code, photo.status_code
+
+
+_SCOPED_VIEWER = {"roles": frozenset({Role.SITE_REVIEWER, Role.OPERATOR_VIEWER}),
+                  "region_ids": frozenset({"north"}), "brand_ids": frozenset({"brand-a"})}
+_SHOWN, _HIDDEN = (True, 200, 200), (False, 404, 404)
+
+
+@pytest.mark.parametrize(("stored", "scoped", "unrestricted"), [
+    ({"regionId": "north", "brandId": "brand-a"}, _SHOWN, _SHOWN),
+    # The unrestricted reader of the same row proves the tenant did not hide it.
+    ({"brandId": "brand-a"}, _HIDDEN, _SHOWN),
+    ({"regionId": "north"}, _HIDDEN, _SHOWN),
+    ({"regionId": "south", "brandId": "brand-a"}, _HIDDEN, _SHOWN),
+    ({"regionId": "north", "brandId": "brand-b"}, _HIDDEN, _SHOWN),
+    # Complete scope evidence proves only the tenant hides these two.
+    ({"regionId": "north", "brandId": "brand-a", "tenantId": None}, _HIDDEN, _HIDDEN),
+    ({"regionId": "north", "brandId": "brand-a", "tenantId": RADAR_OTHER_TENANT}, _HIDDEN, _HIDDEN),
+], ids=["in-scope", "no-region", "no-brand", "other-region", "other-brand", "no-tenant", "other-tenant"])
+def test_radar_history_and_photo_show_a_stored_row_exactly_when_the_list_does(
+    radar: _Radar, monkeypatch: pytest.MonkeyPatch, stored: dict[str, Any],
+    scoped: tuple[bool, int, int], unrestricted: tuple[bool, int, int],
+) -> None:
+    listing_id = radar.create(1, [radar.photo(JPEG_A)])
+    reads = _RadarReads(radar, monkeypatch)
+    reads.store(listing_id, **stored)
+
+    assert reads.as_seen_by(_radar_principal(**_SCOPED_VIEWER), listing_id, JPEG_A) == scoped
+    assert reads.as_seen_by(_radar_principal(), listing_id, JPEG_A) == unrestricted
+    assert reads.as_seen_by(_radar_principal(tenant=RADAR_OTHER_TENANT), listing_id, JPEG_A) == _HIDDEN
+
+
+@pytest.mark.parametrize("damage", ["decision-time-without-zone", "two-decisions-one-identity"])
+def test_radar_reports_a_stored_version_it_cannot_assemble_as_unavailable(
+    radar: _Radar, monkeypatch: pytest.MonkeyPatch, damage: str,
+) -> None:
+    intake_id = radar.submit(1, [radar.photo(JPEG_A)])
+    listing_id = radar.write(intake_id, "decide", action="create")["matchResult"]["targetListingId"]
+    reads = _RadarReads(radar, monkeypatch)
+    assert reads.as_seen_by(_radar_principal(), listing_id, JPEG_A) == _SHOWN
+
+    intakes = radar.service(RADAR_TENANT)._intakes
+    intake = intakes.get_intake(intake_id)
+    decision = intake["auditEvents"][-1]
+    if damage == "decision-time-without-zone":
+        decision["occurredAt"] = "2026-12-01T00:00:30"
+    else:
+        intake["auditEvents"].append({**decision, "occurredAt": "2026-12-01T00:00:59Z"})
+    intakes.save_intake(intake)
+    radar.reopen()
+
+    # Still a listed row: the reader may see it, its versions cannot be told.
+    assert reads.as_seen_by(_radar_principal(), listing_id, JPEG_A) == (True, 503, 503)
+    for response in (radar.client.get(f"/network-listings/listings/{listing_id}/history"),
+                     radar.content(listing_id, JPEG_A)):
+        assert response.json()["detail"] == "LISTING_HISTORY_UNAVAILABLE"
+    # A reader who may not see the row is not told that it exists.
+    assert reads.as_seen_by(_radar_principal(tenant=RADAR_OTHER_TENANT), listing_id, JPEG_A) == _HIDDEN
+
+
 def test_radar_history_follows_the_list_visibility_and_clearance(
     radar: _Radar, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     listing_id = radar.create(1, [radar.photo(JPEG_A)])
-    snapshot_calls = 0
-    orig_snapshot = NetworkListingService.snapshot
+    reads = _RadarReads(radar, monkeypatch)
+    reads.store(listing_id, owner=RADAR_SUBMITTER, submitter=RADAR_SUBMITTER)
 
-    def spy_snapshot(self: NetworkListingService, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        nonlocal snapshot_calls
-        snapshot_calls += 1
-        return orig_snapshot(self, *args, **kwargs)
+    # Staff read their own rows; a manager role lifts that restriction.
+    staff = _radar_principal(RADAR_STAFF, Role.EXPANSION_USER)
+    assert reads.as_seen_by(staff, listing_id, JPEG_A) == _HIDDEN
+    assert reads.as_seen_by(_radar_principal(RADAR_SUBMITTER, Role.EXPANSION_USER), listing_id, JPEG_A) == _SHOWN
+    both = _radar_principal(RADAR_STAFF, roles=frozenset({Role.EXPANSION_USER, Role.SITE_REVIEWER}))
+    assert reads.as_seen_by(both, listing_id, JPEG_A) == _SHOWN
 
-    monkeypatch.setattr(NetworkListingService, "snapshot", spy_snapshot)
-
-    # Non-owner staff: absent from list, denied on history and photo, zero snapshots for single reads
-    radar.principal = _radar_principal(RADAR_STAFF, Role.EXPANSION_USER)
-    assert radar.client.get("/network-listings").json()["listings"] == []
-    assert snapshot_calls == 1
-    snapshot_calls = 0
-    assert radar.client.get(f"/network-listings/listings/{listing_id}/history").status_code == 404
-    assert radar.content(listing_id, JPEG_A).status_code == 404
-    assert snapshot_calls == 0
-
-    # Owner staff: visible in list, allowed on history and photo, zero snapshots for single reads
-    scoped_service = radar.service(RADAR_TENANT)
-    meta = scoped_service._intakes.get_listing_metadata(listing_id)
-    meta["owner"] = RADAR_SUBMITTER
-    meta["submitter"] = RADAR_SUBMITTER
-    scoped_service._intakes.save_listing_metadata(listing_id, meta)
-    radar.principal = _radar_principal(RADAR_SUBMITTER, Role.EXPANSION_USER)
-    assert [row["id"] for row in radar.client.get("/network-listings").json()["listings"]] == [listing_id]
-    assert snapshot_calls == 1
-    snapshot_calls = 0
-    assert radar.client.get(f"/network-listings/listings/{listing_id}/history").status_code == 200
-    assert radar.content(listing_id, JPEG_A).status_code == 200
-    assert snapshot_calls == 0
-
-    # PUBLIC clearance: masks photo source and confidential fields, denies photo bytes
-    radar.principal = _radar_principal(clearance=DataClassification.PUBLIC)
+    public = _radar_principal(clearance=DataClassification.PUBLIC)
+    assert reads.as_seen_by(public, listing_id, JPEG_A) == (True, 200, 403)
     masked = radar.history(listing_id)
     assert masked["photos"]["current"]["photos"][0]["objectUri"] is None
     assert {row["field"]: (row["after"], row["masked"]) for row in masked["versions"][0]["changes"]} == {
         "address": (None, True), "rent": (None, True), "areaPing": (None, True), "floor": (None, True),
         "listingStatus": ("active", False)}
-    assert radar.content(listing_id, JPEG_A).status_code == 403
-    assert snapshot_calls == 0
 
-    # INTERNAL clearance: masks photo source and denies photo bytes, keeps non-confidential diffs
-    radar.principal = _radar_principal(clearance=DataClassification.INTERNAL)
-    internal = radar.history(listing_id)
-    assert internal["photos"]["current"]["photos"][0]["objectUri"] is None
-    assert {row["field"]: (row["after"], row["masked"]) for row in internal["versions"][0]["changes"]} == {
+    internal = _radar_principal(clearance=DataClassification.INTERNAL)
+    assert reads.as_seen_by(internal, listing_id, JPEG_A) == (True, 200, 403)
+    shown = radar.history(listing_id)
+    assert shown["photos"]["current"]["photos"][0]["objectUri"] is None
+    assert {row["field"]: (row["after"], row["masked"]) for row in shown["versions"][0]["changes"]} == {
         "address": ("台北市信義區松仁路96號", False), "rent": (58000, False),
         "areaPing": (23.25, False), "floor": ("1F", False), "listingStatus": ("active", False)}
-    assert radar.content(listing_id, JPEG_A).status_code == 403
-    assert snapshot_calls == 0
-
-
-def test_radar_history_and_photo_avoid_full_snapshots_and_preserve_tenant_scope_and_immutability(
-    radar: _Radar, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    listing_id = radar.create(1, [radar.photo(JPEG_A)])
-    scoped_service = radar.service(RADAR_TENANT)
-    meta = scoped_service._intakes.get_listing_metadata(listing_id)
-    meta["regionId"] = "north"
-    meta["brandId"] = "brand-a"
-    scoped_service._intakes.save_listing_metadata(listing_id, meta)
-
-    missing_tenant_id = radar.create(2, [radar.photo(JPEG_B)], source="b",
-                                     address="台北市大安區仁愛路10號", rent=62000)
-
-    snapshot_calls = 0
-    orig_snapshot = NetworkListingService.snapshot
-    orig_get_listing = NetworkListingService.get_listing
-    recorded_raw_before: list[dict[str, Any]] = []
-    recorded_raw_refs: list[dict[str, Any]] = []
-
-    def spy_snapshot(self: NetworkListingService, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        nonlocal snapshot_calls
-        snapshot_calls += 1
-        return orig_snapshot(self, *args, **kwargs)
-
-    def spy_get_listing(self: NetworkListingService, target_id: str) -> dict[str, Any] | None:
-        raw = orig_get_listing(self, target_id)
-        if raw is not None and target_id == missing_tenant_id:
-            # Strip tenantId only on the returned record while service._tenant_id remains RADAR_TENANT
-            # to prove single-listing visibility does not fall back to _listing_photos's self._tenant_id.
-            stripped = {k: v for k, v in raw.items() if k != "tenantId"}
-            return stripped
-        if raw is not None:
-            recorded_raw_before.append(deepcopy(raw))
-            recorded_raw_refs.append(raw)
-        return raw
-
-    monkeypatch.setattr(NetworkListingService, "snapshot", spy_snapshot)
-    monkeypatch.setattr(NetworkListingService, "get_listing", spy_get_listing)
-
-    # Matching region + brand scope viewer: allowed on list, history, and photo with 0 snapshots
-    radar.principal = _radar_principal(
-        roles=frozenset({Role.SITE_REVIEWER, Role.OPERATOR_VIEWER}),
-        region_ids=frozenset({"north"}),
-        brand_ids=frozenset({"brand-a"}),
-    )
-    assert [row["id"] for row in radar.client.get("/network-listings").json()["listings"]] == [listing_id]
-    assert snapshot_calls == 1
-    snapshot_calls = 0
-    assert radar.client.get(f"/network-listings/listings/{listing_id}/history").status_code == 200
-    assert radar.content(listing_id, JPEG_A).status_code == 200
-    assert snapshot_calls == 0
-    assert recorded_raw_before and recorded_raw_refs == recorded_raw_before
-
-    # Mismatched region restriction: absent from list, 404 on history and photo, 0 snapshots
-    radar.principal = _radar_principal(
-        roles=frozenset({Role.SITE_REVIEWER, Role.OPERATOR_VIEWER}),
-        region_ids=frozenset({"south"}),
-        brand_ids=frozenset({"brand-a"}),
-    )
-    assert radar.client.get("/network-listings").json()["listings"] == []
-    assert snapshot_calls == 1
-    snapshot_calls = 0
-    assert radar.client.get(f"/network-listings/listings/{listing_id}/history").status_code == 404
-    assert radar.content(listing_id, JPEG_A).status_code == 404
-    assert snapshot_calls == 0
-
-    # Mismatched brand restriction: absent from list, 404 on history and photo, 0 snapshots
-    radar.principal = _radar_principal(
-        roles=frozenset({Role.SITE_REVIEWER, Role.OPERATOR_VIEWER}),
-        region_ids=frozenset({"north"}),
-        brand_ids=frozenset({"brand-b"}),
-    )
-    assert radar.client.get("/network-listings").json()["listings"] == []
-    assert snapshot_calls == 1
-    snapshot_calls = 0
-    assert radar.client.get(f"/network-listings/listings/{listing_id}/history").status_code == 404
-    assert radar.content(listing_id, JPEG_A).status_code == 404
-    assert snapshot_calls == 0
-
-    # Missing region/brand metadata on a restricted viewer: denied on list, history, and photo
-    radar.principal = _radar_principal(
-        roles=frozenset({Role.SITE_REVIEWER, Role.OPERATOR_VIEWER}),
-        region_ids=frozenset({"north"}),
-        brand_ids=frozenset({"brand-a"}),
-    )
-    assert radar.client.get(f"/network-listings/listings/{missing_tenant_id}/history").status_code == 404
-    assert radar.content(missing_tenant_id, JPEG_B).status_code == 404
-    assert snapshot_calls == 0
-
-    # Missing tenantId on stored record must be denied even for unrestricted manager in same tenant
-    radar.principal = _radar_principal()
-    assert radar.client.get(f"/network-listings/listings/{missing_tenant_id}/history").status_code == 404
-    assert radar.content(missing_tenant_id, JPEG_B).status_code == 404
-    assert snapshot_calls == 0
-
-    # Version unavailable error semantics preserved with 0 snapshots
-    def raise_unavailable(self: NetworkListingService, **_kwargs: Any) -> dict[str, Any]:
-        raise network_listings.NetworkListingVersionUnavailable("LISTING_HISTORY_UNAVAILABLE")
-
-    monkeypatch.setattr(NetworkListingService, "listing_history", raise_unavailable)
-    monkeypatch.setattr(NetworkListingService, "listing_photo_content", raise_unavailable)
-    h_resp = radar.client.get(f"/network-listings/listings/{listing_id}/history")
-    p_resp = radar.content(listing_id, JPEG_A)
-    assert (h_resp.status_code, h_resp.json()["detail"]) == (503, "LISTING_HISTORY_UNAVAILABLE")
-    assert (p_resp.status_code, p_resp.json()["detail"]) == (503, "LISTING_HISTORY_UNAVAILABLE")
-    assert snapshot_calls == 0
-
-
-def test_radar_cross_tenant_history_uses_zero_snapshots(
-    radar: _Radar, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    listing_id = radar.create(1, [radar.photo(JPEG_A)])
-    snapshot_calls = 0
-    orig_snapshot = NetworkListingService.snapshot
-
-    def spy_snapshot(self: NetworkListingService, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        nonlocal snapshot_calls
-        snapshot_calls += 1
-        return orig_snapshot(self, *args, **kwargs)
-
-    monkeypatch.setattr(NetworkListingService, "snapshot", spy_snapshot)
-    radar.principal = _radar_principal(tenant=RADAR_OTHER_TENANT)
-    assert radar.client.get(f"/network-listings/listings/{listing_id}/history").status_code == 404
-    assert radar.content(listing_id, JPEG_A).status_code == 404
-    assert snapshot_calls == 0
 
 
 def test_radar_photo_that_no_longer_matches_its_record_is_refused(radar: _Radar) -> None:

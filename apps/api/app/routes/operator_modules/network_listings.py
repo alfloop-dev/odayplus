@@ -71,7 +71,6 @@ from modules.opsboard.application.network_listings import (
 from modules.opsboard.application.network_read_scope import (
     project_intake_record,
     project_listing_snapshot,
-    record_in_scope,
 )
 from modules.opsboard.application.operator_actor import operator_actor
 from shared.api.errors import ErrorResponse
@@ -552,7 +551,9 @@ def create_network_listings_sub_router(
             state = RetryState(False, item.get("failure") is not None or item.get("stage") == "FAILED")
         return state.available is True if retryable else state.available is False and state.failed is True
 
-    def is_staff_viewer(principal: Principal, operator_role_id: str | None) -> bool:
+    def visible_rows(principal: Principal, operator_role_id: str | None,
+                     snap: dict[str, Any]) -> dict[str, Any]:
+        """Keep the listing and intake rows this caller may see on the Radar."""
         is_manager = principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE) or operator_role_id in (
             "expansion-manager",
             "expansionManager",
@@ -560,7 +561,7 @@ def create_network_listings_sub_router(
             "siteReviewer",
             "executive",
         )
-        return (
+        is_staff = (
             principal.has_role(Role.EXPANSION_USER)
             or operator_role_id
             in (
@@ -571,10 +572,7 @@ def create_network_listings_sub_router(
             )
         ) and not is_manager
 
-    def visible_rows(principal: Principal, operator_role_id: str | None,
-                     snap: dict[str, Any]) -> dict[str, Any]:
-        """Keep the listing and intake rows this caller may see on the Radar."""
-        if is_staff_viewer(principal, operator_role_id):
+        if is_staff:
             if "listings" in snap:
                 snap["listings"] = [
                     lst for lst in snap["listings"] if is_record_owner(principal, lst)
@@ -590,32 +588,6 @@ def create_network_listings_sub_router(
             snap = project_listing_snapshot(principal, snap)
         return snap
 
-    def listing_is_visible(
-        principal: Principal,
-        operator_role_id: str | None,
-        listing: Any,
-    ) -> bool:
-        """Return whether one stored listing row appears on this caller's Radar.
-
-        Mirrors ``snapshot(tenant_id=principal.tenant_id)`` + ``visible_rows``
-        without building a full snapshot or mutating the raw dict returned by
-        ``get_listing``.
-        """
-        if not isinstance(listing, dict):
-            return False
-        visible_tenant = (
-            principal.tenant_id.strip()
-            if isinstance(principal.tenant_id, str)
-            else ""
-        )
-        if not visible_tenant or listing.get("tenantId") != visible_tenant:
-            return False
-        if is_staff_viewer(principal, operator_role_id) and not is_record_owner(principal, listing):
-            return False
-        if collection_rows_are_scope_projected(principal) and not record_in_scope(principal, listing):
-            return False
-        return True
-
     def read_visible_listing(request: Request, listing_id: str, correlation_id: str | None,
                              method: str, **arguments: Any) -> tuple[Principal, dict[str, Any]]:
         """Read one listing's evidence only if the Radar list shows it to this caller."""
@@ -624,10 +596,13 @@ def create_network_listings_sub_router(
         authorize_intake_action(principal, "view", operator_role_id=operator_role_id, audit_log=audit_log,
                                 correlation_id=correlation_id, tenant_id=principal.tenant_id)
         owner = active_service(request)
+        # The same partition snapshot() applies before visible_rows: a row that
+        # records no tenant, or another one, is not on this caller's Radar.
+        tenant_id = (principal.tenant_id or "").strip()
         listing = owner.get_listing(listing_id)
-        if listing is None or listing.get("id") != listing_id or not listing_is_visible(
-            principal, operator_role_id, listing
-        ):
+        rows = [listing] if listing and tenant_id and listing.get("tenantId") == tenant_id else []
+        snap = visible_rows(principal, operator_role_id, {"listings": rows})
+        if not any(row.get("id") == listing_id for row in snap["listings"]):
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"listing {listing_id} not found")
         try:
             return principal, getattr(owner, method)(principal=principal, listing_id=listing_id, **arguments)

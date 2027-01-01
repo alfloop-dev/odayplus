@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildNetworkFindAreasViewModel } from "../../networkFindAreasViewModel";
 import type { Listing } from "../../types";
@@ -679,8 +679,39 @@ describe("ListingHistoryDetail cancellation signals", () => {
       ok: true,
       value: makeHistory(makeState({ listingId: LISTING_1, status: "HAS_PHOTO", label: "有圖" })),
     });
-    await Promise.resolve();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(screen.getByTestId("listing-photo-status")).toHaveTextContent("無圖");
+  });
+
+  it("retries with a fresh request and keeps the answer of the replaced one out", async () => {
+    const calls: Array<{ signal?: AbortSignal; answer: (value: ListingHistoryResult<ListingHistory>) => void }> = [];
+    const reader: ListingHistoryReader = {
+      read: vi.fn((_id: string, options?: { signal?: AbortSignal }) =>
+        new Promise<ListingHistoryResult<ListingHistory>>((answer) => { calls.push({ signal: options?.signal, answer }); })),
+      photo: vi.fn(),
+    };
+    const answerOf = (listingId: string, label: string) => ({
+      ok: true as const,
+      value: makeHistory(makeState({ listingId, status: "NO_PHOTO", label, photos: [] })),
+    });
+    renderPanel([makeListing(LISTING_1, "一號"), makeListing(LISTING_2, "二號")], reader);
+    calls[0].answer({ ok: false, denied: false, message: "照片與更新歷程讀取失敗" });
+    fireEvent.click(await screen.findByRole("button", { name: "重新讀取" }));
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0].signal?.aborted).toBe(true);
+    expect(calls[1].signal?.aborted).toBe(false);
+
+    // Leaving and coming back replaces the retry; only the last request counts.
+    fireEvent.click(screen.getByTestId(`listing-row-${LISTING_2}`));
+    fireEvent.click(screen.getByTestId(`listing-row-${LISTING_1}`));
+    expect(calls.map((call) => call.signal?.aborted)).toEqual([true, true, true, false]);
+    calls[3].answer(answerOf(LISTING_1, "最新回應"));
+    await waitFor(() => expect(screen.getByTestId("listing-photo-status")).toHaveTextContent("最新回應"));
+    calls[1].answer(answerOf(LISTING_1, "過期回應"));
+    calls[2].answer(answerOf(LISTING_2, "過期回應"));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(screen.getByTestId("listing-photo-status")).toHaveTextContent("最新回應");
   });
 
   it("aborts the previous reader's request when the reader identity refreshes", () => {
