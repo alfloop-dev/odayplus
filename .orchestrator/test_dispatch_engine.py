@@ -3025,6 +3025,11 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 with self.subTest("pushed", during=at, activity=activity):
                     seen = at != "recent" or activity == "complete"
                     self.assertEqual(poll(at, push, activity=activity), (note, seen))
+        with self.subTest("pushed, and leased anew before origin said so"):
+            # GitHub was asked for the first allocation: the later one learns nothing.
+            self.assertEqual(
+                poll("recent", lambda state: (push(), new_allocation(state)))[1], False
+            )
         with self.subTest("neither a record nor a second list"):
             self.assertEqual(poll("never", nothing, activity="unreadable", unanswered=("list 2",)), (note, False))
 
