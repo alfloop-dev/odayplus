@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -714,10 +715,27 @@ def _digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def _radar_principal(subject: str = RADAR_REVIEWER, role: Role = Role.SITE_REVIEWER, tenant: str = RADAR_TENANT,
-                     clearance: DataClassification = DataClassification.CONFIDENTIAL) -> Principal:
-    return Principal(subject_id=subject, roles=frozenset({role}), authenticated=True,
-                     scope=Scope(tenant_id=tenant, clearance=clearance))
+def _radar_principal(
+    subject: str = RADAR_REVIEWER,
+    role: Role = Role.SITE_REVIEWER,
+    tenant: str = RADAR_TENANT,
+    clearance: DataClassification = DataClassification.CONFIDENTIAL,
+    *,
+    roles: frozenset[Role] | None = None,
+    region_ids: frozenset[str] = frozenset(),
+    brand_ids: frozenset[str] = frozenset(),
+) -> Principal:
+    return Principal(
+        subject_id=subject,
+        roles=roles if roles is not None else frozenset({role}),
+        authenticated=True,
+        scope=Scope(
+            tenant_id=tenant,
+            region_ids=region_ids,
+            brand_ids=brand_ids,
+            clearance=clearance,
+        ),
+    )
 
 
 class _Radar:
@@ -959,21 +977,133 @@ def test_radar_photo_and_history_of_another_tenant_are_not_readable(radar: _Rada
     assert (refused.status_code, refused.json()["detail"]) == (404, "LISTING_PHOTO_NOT_FOUND")
 
 
-def test_radar_history_follows_the_list_visibility_and_clearance(radar: _Radar) -> None:
+class _RadarReads:
+    """Compare the list, history and photo routes over the rows as stored.
+
+    Only observes: snapshots are counted and the rows handed out are compared
+    with what they were, so a single read can neither build nor change one.
+    """
+
+    def __init__(self, radar: _Radar, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.radar, self.snapshots = radar, 0
+        self.handed_out: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        snapshot, get_listing = NetworkListingService.snapshot, NetworkListingService.get_listing
+
+        def counted(service: NetworkListingService, **arguments: Any) -> dict[str, Any]:
+            self.snapshots += 1
+            return snapshot(service, **arguments)
+
+        def observed(service: NetworkListingService, listing_id: str) -> dict[str, Any] | None:
+            row = get_listing(service, listing_id)
+            if row is not None:
+                self.handed_out.append((row, deepcopy(row)))
+            return row
+
+        monkeypatch.setattr(NetworkListingService, "snapshot", counted)
+        monkeypatch.setattr(NetworkListingService, "get_listing", observed)
+
+    def store(self, listing_id: str, **metadata: Any) -> None:
+        """Persist listing metadata, then serve it from a reopened database."""
+        self.radar.service(RADAR_TENANT)._intakes.save_listing_metadata(listing_id, metadata)
+        self.radar.reopen()
+
+    def as_seen_by(self, principal: Principal, listing_id: str, content: bytes) -> tuple[bool, int, int]:
+        self.radar.principal, self.snapshots = principal, 0
+        listings = self.radar.client.get("/network-listings").json()["listings"]
+        assert self.snapshots == 1
+        history = self.radar.client.get(f"/network-listings/listings/{listing_id}/history")
+        photo = self.radar.content(listing_id, content)
+        assert self.snapshots == 1, "a single listing read built a full snapshot"
+        assert all(row == before for row, before in self.handed_out)
+        return listing_id in [row["id"] for row in listings], history.status_code, photo.status_code
+
+
+_SCOPED_VIEWER = {"roles": frozenset({Role.SITE_REVIEWER, Role.OPERATOR_VIEWER}),
+                  "region_ids": frozenset({"north"}), "brand_ids": frozenset({"brand-a"})}
+_SHOWN, _HIDDEN = (True, 200, 200), (False, 404, 404)
+
+
+@pytest.mark.parametrize(("stored", "scoped", "unrestricted"), [
+    ({"regionId": "north", "brandId": "brand-a"}, _SHOWN, _SHOWN),
+    # The unrestricted reader of the same row proves the tenant did not hide it.
+    ({"brandId": "brand-a"}, _HIDDEN, _SHOWN),
+    ({"regionId": "north"}, _HIDDEN, _SHOWN),
+    ({"regionId": "south", "brandId": "brand-a"}, _HIDDEN, _SHOWN),
+    ({"regionId": "north", "brandId": "brand-b"}, _HIDDEN, _SHOWN),
+    # Complete scope evidence proves only the tenant hides these two.
+    ({"regionId": "north", "brandId": "brand-a", "tenantId": None}, _HIDDEN, _HIDDEN),
+    ({"regionId": "north", "brandId": "brand-a", "tenantId": RADAR_OTHER_TENANT}, _HIDDEN, _HIDDEN),
+], ids=["in-scope", "no-region", "no-brand", "other-region", "other-brand", "no-tenant", "other-tenant"])
+def test_radar_history_and_photo_show_a_stored_row_exactly_when_the_list_does(
+    radar: _Radar, monkeypatch: pytest.MonkeyPatch, stored: dict[str, Any],
+    scoped: tuple[bool, int, int], unrestricted: tuple[bool, int, int],
+) -> None:
     listing_id = radar.create(1, [radar.photo(JPEG_A)])
+    reads = _RadarReads(radar, monkeypatch)
+    reads.store(listing_id, **stored)
 
-    radar.principal = _radar_principal(RADAR_STAFF, Role.EXPANSION_USER)
-    assert radar.client.get("/network-listings").json()["listings"] == []
-    assert radar.client.get(f"/network-listings/listings/{listing_id}/history").status_code == 404
-    assert radar.content(listing_id, JPEG_A).status_code == 404
+    assert reads.as_seen_by(_radar_principal(**_SCOPED_VIEWER), listing_id, JPEG_A) == scoped
+    assert reads.as_seen_by(_radar_principal(), listing_id, JPEG_A) == unrestricted
+    assert reads.as_seen_by(_radar_principal(tenant=RADAR_OTHER_TENANT), listing_id, JPEG_A) == _HIDDEN
 
-    radar.principal = _radar_principal(clearance=DataClassification.PUBLIC)
+
+@pytest.mark.parametrize("damage", ["decision-time-without-zone", "two-decisions-one-identity"])
+def test_radar_reports_a_stored_version_it_cannot_assemble_as_unavailable(
+    radar: _Radar, monkeypatch: pytest.MonkeyPatch, damage: str,
+) -> None:
+    intake_id = radar.submit(1, [radar.photo(JPEG_A)])
+    listing_id = radar.write(intake_id, "decide", action="create")["matchResult"]["targetListingId"]
+    reads = _RadarReads(radar, monkeypatch)
+    assert reads.as_seen_by(_radar_principal(), listing_id, JPEG_A) == _SHOWN
+
+    intakes = radar.service(RADAR_TENANT)._intakes
+    intake = intakes.get_intake(intake_id)
+    decision = intake["auditEvents"][-1]
+    if damage == "decision-time-without-zone":
+        decision["occurredAt"] = "2026-12-01T00:00:30"
+    else:
+        intake["auditEvents"].append({**decision, "occurredAt": "2026-12-01T00:00:59Z"})
+    intakes.save_intake(intake)
+    radar.reopen()
+
+    # Still a listed row: the reader may see it, its versions cannot be told.
+    assert reads.as_seen_by(_radar_principal(), listing_id, JPEG_A) == (True, 503, 503)
+    for response in (radar.client.get(f"/network-listings/listings/{listing_id}/history"),
+                     radar.content(listing_id, JPEG_A)):
+        assert response.json()["detail"] == "LISTING_HISTORY_UNAVAILABLE"
+    # A reader who may not see the row is not told that it exists.
+    assert reads.as_seen_by(_radar_principal(tenant=RADAR_OTHER_TENANT), listing_id, JPEG_A) == _HIDDEN
+
+
+def test_radar_history_follows_the_list_visibility_and_clearance(
+    radar: _Radar, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listing_id = radar.create(1, [radar.photo(JPEG_A)])
+    reads = _RadarReads(radar, monkeypatch)
+    reads.store(listing_id, owner=RADAR_SUBMITTER, submitter=RADAR_SUBMITTER)
+
+    # Staff read their own rows; a manager role lifts that restriction.
+    staff = _radar_principal(RADAR_STAFF, Role.EXPANSION_USER)
+    assert reads.as_seen_by(staff, listing_id, JPEG_A) == _HIDDEN
+    assert reads.as_seen_by(_radar_principal(RADAR_SUBMITTER, Role.EXPANSION_USER), listing_id, JPEG_A) == _SHOWN
+    both = _radar_principal(RADAR_STAFF, roles=frozenset({Role.EXPANSION_USER, Role.SITE_REVIEWER}))
+    assert reads.as_seen_by(both, listing_id, JPEG_A) == _SHOWN
+
+    public = _radar_principal(clearance=DataClassification.PUBLIC)
+    assert reads.as_seen_by(public, listing_id, JPEG_A) == (True, 200, 403)
     masked = radar.history(listing_id)
     assert masked["photos"]["current"]["photos"][0]["objectUri"] is None
     assert {row["field"]: (row["after"], row["masked"]) for row in masked["versions"][0]["changes"]} == {
         "address": (None, True), "rent": (None, True), "areaPing": (None, True), "floor": (None, True),
         "listingStatus": ("active", False)}
-    assert radar.content(listing_id, JPEG_A).status_code == 403
+
+    internal = _radar_principal(clearance=DataClassification.INTERNAL)
+    assert reads.as_seen_by(internal, listing_id, JPEG_A) == (True, 200, 403)
+    shown = radar.history(listing_id)
+    assert shown["photos"]["current"]["photos"][0]["objectUri"] is None
+    assert {row["field"]: (row["after"], row["masked"]) for row in shown["versions"][0]["changes"]} == {
+        "address": ("台北市信義區松仁路96號", False), "rent": (58000, False),
+        "areaPing": (23.25, False), "floor": ("1F", False), "listingStatus": ("active", False)}
 
 
 def test_radar_photo_that_no_longer_matches_its_record_is_refused(radar: _Radar) -> None:

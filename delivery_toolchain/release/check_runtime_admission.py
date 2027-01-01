@@ -413,11 +413,21 @@ def initial_release_admission_errors(
             store = None
     if store is not None and not lineage_errors:
         try:
-            records = store.list_records()
+            keyed_records = store.list_keyed_records()
         except LeaseStateError as exc:
             lineage_errors.append(
                 f"cannot read {INITIAL_RELEASE_LINEAGE_TARGET} lease history: {exc}"
             )
+        else:
+            # A record settles the lineage only for the key it is stored under. What it
+            # claims decides which exception applies, so check the source of that first.
+            lineage_errors.extend(
+                f"durable lease record #{index} is stored under another lease id than it "
+                "carries; refusing an initial-release admission rather than guessing"
+                for index, (key, record) in enumerate(keyed_records)
+                if any(source.get("lease_id", key) != key for source in (record, record.get("lease")) if isinstance(source, dict))
+            )
+            records = [record for _, record in keyed_records]
     if lineage_errors:
         errors.extend(error for error in lineage_errors if error not in errors)
         return errors
