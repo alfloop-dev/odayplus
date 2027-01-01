@@ -216,11 +216,13 @@ def _keeps_its_request(record: dict[str, Any], request: dict[str, Any] | None = 
 
     The one rule for the live reservation and for history. Given the live *request*,
     the record must be that request's too; only an approval withdrawn since may
-    differ, and only in its status. Records of earlier writers bound no request.
+    differ, and only in its status. Records of earlier writers bound no request,
+    and a reservation of theirs stays one when this writer checkpoints an original on it.
     """
     receipt = record.get("receipt")
-    if not any(field in record for field in _WRITER_RECORD_FIELDS) and not (
-        isinstance(receipt, dict) and any(field in receipt for field in _WRITER_RECEIPT_FIELDS)
+    if not any(field in record for field in _WRITER_RECORD_FIELDS) and (
+        record.get("state") == "issuing" or not isinstance(receipt, dict)
+        or not any(field in receipt for field in _WRITER_RECEIPT_FIELDS)
     ):
         return True
     digest = record.get(_REQUEST_DIGEST_FIELD)
@@ -2432,15 +2434,13 @@ def _reconciled_durable_records(
         except Exception:
             lookup_failed = True
     # A damaged record may no longer name the task. It is still this task's evidence
-    # when it names a lease or an approval the board knows.
-    known_ids = {*listed, pending_lease_id} - {None}
+    # when it names an approval the board knows. One that only names a known lease id
+    # is missing from that lease's listing below, which its direct read then contradicts.
     fingerprints = {fingerprint, *(entry["request_fingerprint"] for entry in _issuance_history(task) or [])}
     strays = [
         row for row in stored
-        if not any(row is record for record in listed_records) and (
-            not known_ids.isdisjoint(_claimed_lease_ids(row))
-            or any(source.get("request_fingerprint") == value for source in _record_sources(row) for value in fingerprints)
-        )
+        if not any(row is record for record in listed_records)
+        and any(source.get("request_fingerprint") == value for source in _record_sources(row) for value in fingerprints)
     ]
     snapshots.extend(strays)
     listed_records = [*listed_records, *strays]

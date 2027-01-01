@@ -3796,8 +3796,8 @@ def test_default_entry_listing_and_direct_read_straddle_a_transition(
                 _rewrite_record(harness, lease_a["lease_id"], lease=resigned)
         return listed
 
-    monkeypatch.setattr(store, "list_records", list_then_change)
     before = _store_snapshot(harness)
+    monkeypatch.setattr(store, "list_records", list_then_change)
     assert default_entry["run"](now=later)
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     after = _store_snapshot(harness)
@@ -4298,6 +4298,8 @@ def test_default_entry_current_lease_leaves_issued_between_reads(
     monkeypatch.setattr(store, "get", get)
     revocations = _count_revocations(harness, monkeypatch)
     assert default_entry["run"]()
+    monkeypatch.setattr(store, "list_records", native_list)
+    monkeypatch.setattr(store, "get", native_get)
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
     assert record["receipt"]["errors"] == expected
