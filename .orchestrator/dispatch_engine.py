@@ -9,6 +9,7 @@ import itertools
 import json
 import os
 import re
+import secrets
 import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -414,8 +415,10 @@ def _remote_branch_names(timeout_seconds: float, source: tuple[str | None, str])
     `origin` has to lead there (``_OriginElsewhere``). What is asked is then the
     very URL that was looked at, whatever `origin` or a rewriting rule says by the
     time Git connects: an answer from elsewhere could not be told from one from
-    here. Git rewrites a URL once, so the name that only this command knows leads
-    to that URL and no further.
+    here. The configuration can name another place for any URL, as a remote of that
+    name or by rewriting it, but not for one behind a prefix made up for this list.
+    Git takes the prefix off, which is the one rewriting it does, and has to confirm
+    that this leaves the URL.
     """
     import subprocess
 
@@ -429,8 +432,18 @@ def _remote_branch_names(timeout_seconds: float, source: tuple[str | None, str])
             url = _origin_url() or ""
         if _github_origin_identity(url) != source:
             raise _OriginElsewhere
+        prefix = f"{secrets.token_hex(16)}:"
+        list_of = ("-c", f"url..insteadOf={prefix}", "ls-remote")
+        failed, leads_to = worker_workspace._git_output(
+            _root, *list_of, "--get-url", prefix + url,
+            env=worker_workspace.NO_NETWORK_GIT_ENV, timeout=worker_workspace._remaining_timeout(deadline),
+        )
+        if failed:
+            return None
+        if leads_to != url:
+            raise _OriginElsewhere
         proc = run_git_network_process(
-            ["-C", str(_root), "-c", f"url.{url}.insteadOf=verified-origin:", "ls-remote", "--heads", "verified-origin:"],
+            ["-C", str(_root), *list_of, "--heads", prefix + url],
             timeout_seconds=max(0.0, deadline - time.monotonic()),
         )
         return set(parse_remote_head_names(proc.stdout or "")) if proc.returncode == 0 else None
@@ -965,6 +978,8 @@ class _InitialRun(NamedTuple):
     process: tuple[int, int]
     #: When its run and its queue record were leased, and until when.
     leased: tuple[Any, ...]
+    #: When the first of the two leases ends. Whoever relies on the run looks at the clock then.
+    ends_at: datetime
 
 
 def _recorded_initial_run(
@@ -1128,6 +1143,7 @@ def _recorded_initial_run(
         task_id, run_id, event_id, queued_at, allocation_id, branch, path, str(launch_head),
         str(lease["repository_id"]), json.dumps(registration, sort_keys=True), process,
         tuple(holder.get(field) for holder in (worker, record) for field in ("lease_acquired_at", "lease_expires_at")),
+        min(expiries),
     )
 
 
@@ -1197,7 +1213,7 @@ class _InitialExecutions:
     def queue_events(self) -> list[dict[str, Any]] | None:
         return self._queue[1]
 
-    def still_recorded(self, runs: dict[str, _InitialRun], deadline: float) -> set[str]:
+    def still_recorded(self, runs: dict[str, _InitialRun], deadline: float) -> dict[str, _InitialRun]:
         """Which cards' runs the records bear out at the very end, by the queue that is under its path by then.
 
         A card whose records do not answer in time costs the others nothing. The
@@ -1214,10 +1230,10 @@ class _InitialExecutions:
                         if self.recorded(self.task_map[task_id], _share_end(deadline, len(runs) - index + 1)) == run:
                             held[task_id] = run
                 if runtime_state.event_queue_file_state(self.config, deadline=deadline) == self._queue[0]:
-                    return set(held)
+                    return held
                 runs = held
                 del self._queue
-        return set()
+        return {}
 
     def _checkouts(
         self, root: Path, protected_paths: tuple[str, ...], repository_id: str, deadline: float
@@ -1695,7 +1711,8 @@ def reconcile_task_reality(
             own = earlier.get(task_id)
             read = (own, updates_of(branch)) if relisted else (None, own, updates_of(branch))
             return _on_origin(listed, listed_at, *read), False
-        if task_id not in still:
+        # Its records were confirmed, but leases end also while another card's are read.
+        if task_id not in still or still[task_id].ends_at <= datetime.now(UTC):
             return (None if task_id in led_astray else False), False
         (run, pushed), pushed_now = proven[task_id], now[task_id].pushed
         if pushed_now and not pushed:
@@ -1709,13 +1726,10 @@ def reconcile_task_reality(
 
     def probe(task: dict[str, Any]) -> dict[str, Any]:
         task_id = str(task[task_id_field])
-        branch_exists, unpublished = branch_state(task)
         # A route bound to a committed merge_group recovery cause is that
         # recovery's admission record, not a stale merge attempt; a recovery
         # the cause rule cannot resolve keeps it as evidence, fail-closed.
         reality: dict[str, Any] = {
-            "branch_exists": branch_exists,
-            "unpublished_initial_execution": unpublished,
             "merge_group_recovery": runtime_ai_status.merge_group_route_recovery_hold(
                 task, status.get("handoffs")
             ),
@@ -1730,6 +1744,8 @@ def reconcile_task_reality(
             board_readable
             and runtime_ai_status.waiting_for_is_historical_resolved_pointer(task, status)
         )
+        # Last, as what excuses a missing branch can end at any time.
+        reality["branch_exists"], reality["unpublished_initial_execution"] = branch_state(task)
         return reality
 
     results = task_reality.reconcile_tasks(tasks, probe=probe)

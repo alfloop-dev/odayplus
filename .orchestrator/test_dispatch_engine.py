@@ -3077,15 +3077,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         with self.subTest("neither a record nor a second list"):
             self.assertEqual(poll("never", nothing, activity="unreadable", unanswered=("list 2",)), (note, False))
 
-        # The same with nothing simulated: leases that run out, and a process that
-        # exits, while the remote is being read.
-        with self.subTest("leases ran out for real"):
-            def let_it_expire(state) -> None:
-                soon = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=1)
-                run_field(lease_expires_at=common.isoformat_utc(soon))(state)
-                time.sleep(max(0.0, (soon - datetime.now(UTC)).total_seconds()) + 0.1)
-
-            self.assertEqual(poll(own_record, let_it_expire), (warning, False))
+        # The same with nothing simulated: a process that exits while the remote is being read.
         with self.subTest("process exited for real"):
             self.assertEqual(
                 poll(
@@ -3561,7 +3553,78 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         self._exact_missing_branch_warning(card) if ctx in removed else note,
                     )
                 self.assertEqual({run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs)
-        real_bytes, its_process = Path.read_bytes, Path(f"/proc/{slow['pid']}/cmdline")
+        # A lease ends while the last records are read: those of its own card, of the card after
+        # it, or the look at the queue file. Nothing else changes and all answers are in time.
+        # Its card is missed from then on, the other one is not, and neither starts again.
+        real_bytes, real_file_state = Path.read_bytes, runtime_state.event_queue_file_state
+
+        class Clock(datetime):
+            ahead = timedelta()
+
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + cls.ahead
+
+        for ends, during in (
+            ("run", "T-A-SLOW"), ("run", "T-B-HEALTHY"), ("run", "queue file"),
+            ("queue record", "T-A-SLOW"), ("queue record", "T-B-HEALTHY"), ("neither", "T-B-HEALTHY"),
+        ):
+            with self.subTest("lease ends", of=ends, during=during):
+                self.status_path.write_text(board, encoding="utf-8")
+                after, last_reads, armed = copy.deepcopy(state), [], []
+                Clock.ahead = timedelta()
+                for ctx in both:
+                    for name, holder in (
+                        ("run", after["workers"][ctx["run_id"]]),
+                        ("queue record", after["queue"]["events"][ctx["event_id"]]),
+                    ):
+                        soon = ctx is slow and name == ends
+                        holder["lease_expires_at"] = common.isoformat_utc(
+                            datetime.now(UTC) + timedelta(hours=1 if soon else 3)
+                        )
+
+                def was_read(name: str, _reads=last_reads, _armed=armed, _during=during) -> None:
+                    if _armed:
+                        _reads.append(name)
+                        if name == _during and _reads.count(name) == 2:
+                            Clock.ahead = timedelta(hours=2)
+
+                def read_bytes(path, _was_read=was_read):
+                    answer = real_bytes(path)
+                    for ctx in both:
+                        if path == Path(f"/proc/{ctx['pid']}/cmdline"):
+                            _was_read(ctx["task_id"])
+                    return answer
+
+                def file_state(*args, _was_read=was_read, **kwargs):
+                    answer = real_file_state(*args, **kwargs)
+                    _was_read("queue file")
+                    return answer
+
+                with (
+                    mock.patch.object(Path, "read_bytes", read_bytes),
+                    mock.patch.object(runtime_state, "event_queue_file_state", file_state),
+                    mock.patch.object(supervisor, "datetime", Clock),
+                    mock.patch.object(dispatch_engine, "datetime", Clock),
+                ):
+                    for hooks in ({"recent": lambda _armed=armed: _armed.append(True)}, None):
+                        _reads, judged = self._watched_round(after, after=hooks)
+                        armed.clear()
+                        self.assertEqual(
+                            judged,
+                            {
+                                "T-A-SLOW": excused if ends == "neither" else unproven, "T-B-HEALTHY": excused,
+                                "T-C-DELIVERED": unproven,
+                            },
+                        )
+                        self.assertEqual(
+                            self.task_record("T-A-SLOW")["next"], "Slow disk" if ends == "neither" else warned
+                        )
+                        self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
+                        self.assertEqual({run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs)
+                        self.assertEqual(self.event_queue_path.read_text(encoding="utf-8"), queue_text)
+                self.assertEqual(last_reads[:6], ["queue file", *(["T-A-SLOW", "T-B-HEALTHY"] * 2), "queue file"])
+        its_process = Path(f"/proc/{slow['pid']}/cmdline")
         for name, published, stuck_from, of_slow in (
             ("before anything is proven", False, "list 1", (False, False)),
             ("before the last proof", False, "recent", (None, False)),
@@ -3918,7 +3981,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
     def test_failure_during_final_local_tracking_or_upstream_check_denies_exemption(self) -> None:
         note = "Working towards first push"
         ctx = self.launch_first_dispatch_before_first_push("T-FINAL-LOCAL", progress_note=note)
-        task_id, branch, run_id, event_id = (ctx[key] for key in ("task_id", "branch", "run_id", "event_id"))
+        task_id, branch, run_id = (ctx[key] for key in ("task_id", "branch", "run_id"))
         warning = self._exact_missing_branch_warning(task_id)
         board_text = self.status_path.read_text(encoding="utf-8")
         real_git_output = worker_workspace._git_output
@@ -3945,18 +4008,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         final_index = clean_counts["config"]
 
         for label, target_cmd, mutate in (
-            ("worker lease expires during final upstream read", "config", lambda st: (
-                (lambda soon: (
-                    st["workers"][run_id].update(lease_expires_at=common.isoformat_utc(soon)),
-                    time.sleep(max(0.0, (soon - datetime.now(UTC)).total_seconds()) + 0.1),
-                ))(datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=1))
-            )),
-            ("queue lease expires during final upstream read", "config", lambda st: (
-                (lambda soon: (
-                    st["queue"]["events"][event_id].update(lease_expires_at=common.isoformat_utc(soon)),
-                    time.sleep(max(0.0, (soon - datetime.now(UTC)).total_seconds()) + 0.1),
-                ))(datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=1))
-            )),
             ("process exits during final tracking read", "for-each-ref", lambda st: st["workers"][run_id].update(pid=None)),
             ("process exits during final upstream read", "config", lambda st: st["workers"][run_id].update(pid=None)),
         ):
@@ -7732,47 +7783,79 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
             return {"network": led_astray}
 
+        repository = f"https://github.com/{self.REPO_SLUG}.git"
+        asked_for: list[str] = []
+
+        def remember(args, **kwargs):
+            asked_for.append(args[-1].replace(repository, own_url))
+            return network(args, **kwargs)
+
+        def claim_what_was_asked_for() -> None:
+            """Whatever an earlier list asked for, as a remote of that name and by rewriting it or its prefix."""
+            for name in asked_for:
+                self._git("config", f"remote.{name}.url", mirror)
+                for start in (name, name.partition(":")[0] + ":"):
+                    self._git("config", "--add", f"url.{mirror}.insteadOf", start)
+
+        by_url = self.tmp_path / "origin=by=url.git"
+        by_url.symlink_to(self.origin_path)
+
+        def serve(url: str, place: Path) -> dict[str, Any]:
+            return {"network": lambda args, **kw: network([arg.replace(url, str(place)) for arg in args], **kw)}
+
+        def another_answer(cwd, *args, **kwargs):
+            return (0, str(mirror)) if "--get-url" in args else git_output(cwd, *args, **kwargs)
+
+        git_output, git_config = worker_workspace._git_output, self.repo_root / ".git" / "config"
+        configured = git_config.read_bytes()
+        with_userinfo, over_ssh = f"https://o=auth@github.com/{self.REPO_SLUG}.git", f"git@github.com:{self.REPO_SLUG}.git"
         for label, start, hooks, of_card, of_others in (
             ("all along", mirror, {}, unknown, None),
             ("another host", f"https://gitlab.example.com/{self.REPO_SLUG}.git", {}, unknown, None),
             ("no URL", f"https://[github.com/{self.REPO_SLUG}.git", {}, unknown, None),
+            ("Git would ask elsewhere", own_url, {"git": another_answer}, unknown, None),
             ("corrected after the first list", mirror, {"after": {"list 1": lambda: lead_to(own_url)}}, unknown, None),
-            ("before the first list", own_url, {"before": {"list 1": lambda: lead_to(mirror)}}, unknown, None),
             ("after the first list", own_url, {"after": {"list 1": lambda: lead_to(mirror)}}, unknown, True),
-            ("before the second list", own_url, {"before": {"list 2": lambda: lead_to(mirror)}}, unknown, True),
             ("while the first list is read", own_url, while_read(1, lead_to), excused, True),
             ("while the second list is read", own_url, while_read(2, lead_to), excused, True),
             ("rewritten while the first list is read", own_url, while_read(1, rewrite_to), excused, True),
             ("rewritten while the second list is read", own_url, while_read(2, rewrite_to), excused, True),
+            ("never", own_url, {"network": remember}, excused, True),
+            ("for the names that were asked for", own_url, {"config": claim_what_was_asked_for}, excused, True),
+            # Every URL of this repository can be asked, whatever is in it.
+            ("never, with an equals sign in the URL", with_userinfo, serve(with_userinfo, by_url), excused, True),
+            ("never, over SSH", over_ssh, serve(over_ssh, self.origin_path), excused, True),
         ):
-            # An alarm that was there before must not be cleared by a namesake's branch.
-            for before in (note, warning):
-                with self.subTest(namesake=label, before=before):
-                    board = copy.deepcopy(seeded)
-                    next(task for task in board["tasks"] if task["id"] == task_id)["next"] = before
-                    self.write_board(board)
-                    after = copy.deepcopy(state)
-                    lead_to(start)
-                    try:
-                        with mock.patch.object(
+            # The mirror would clear this card's alarm, and raise one for the other card.
+            with self.subTest(namesake=label):
+                board = copy.deepcopy(seeded)
+                next(task for task in board["tasks"] if task["id"] == task_id)["next"] = warning
+                self.write_board(board)
+                after = copy.deepcopy(state)
+                lead_to(start)
+                hooks.get("config", lambda: None)()
+                try:
+                    with (
+                        mock.patch.object(
                             github_bus, "run_git_network_process", side_effect=hooks.get("network", network)
-                        ):
-                            _reads, judged = self._watched_round(
-                                after, before=hooks.get("before"), after=hooks.get("after")
-                            )
-                    finally:
-                        lead_to(own_url)
-                    self.assertEqual(
-                        judged,
-                        {
-                            task_id: of_card, "T-HERE-ONLY": (of_others, False),
-                            "T-CLOSED-PR": (None if of_others is None else False, False),
-                        },
-                    )
-                    self.assertNotIn(field, after["worker_worktrees"]["leases"][task_id])
-                    self.assertEqual(self.task_record(task_id)["next"], before)
-                    self.assertEqual(self.task_record("T-HERE-ONLY")["next"], "Published")
-                    self.assertIn("is closed without merging", self.task_record("T-CLOSED-PR")["next"])
+                        ),
+                        mock.patch.object(worker_workspace, "_git_output", hooks.get("git", git_output)),
+                    ):
+                        _reads, judged = self._watched_round(after, after=hooks.get("after"))
+                finally:
+                    git_config.write_bytes(configured)
+                self.assertEqual(
+                    judged,
+                    {
+                        task_id: of_card, "T-HERE-ONLY": (of_others, False),
+                        "T-CLOSED-PR": (None if of_others is None else False, False),
+                    },
+                )
+                self.assertNotIn(field, after["worker_worktrees"]["leases"][task_id])
+                self.assertEqual(self.task_record(task_id)["next"], warning)
+                self.assertEqual(self.task_record("T-HERE-ONLY")["next"], "Published")
+                self.assertIn("is closed without merging", self.task_record("T-CLOSED-PR")["next"])
+        self.assertEqual(len(asked_for), 2)
         self._reset_pr_stubs()
         self.status_path.write_text(board_text, encoding="utf-8")
         runtime_state.save_runtime_state(self.config, after)
