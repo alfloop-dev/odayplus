@@ -29,6 +29,7 @@ import github_bus
 import github_cloud_relay
 import github_reconciliation
 import status_transition
+import worker_workspace
 from check_task_delivery_identity import inspect_delivery_identity
 from common import load_jsonl
 from github_command_parser import GitHubCommand
@@ -1564,13 +1565,24 @@ class GitHubBusProcessTests(unittest.TestCase):
             except github_bus.GitHubBusOffline:
                 return "late"
 
-        def git_call(budget):
+        url = "https://github.com/o/r"
+
+        def source_call(budget):
             # There is no repository here, so an answer in time is None as well.
-            with mock.patch.object(dispatch_engine, "_origin_url", return_value="https://github.com/o/r"):
-                return dispatch_engine._remote_branch_names(budget, ("github.com", "o/r"))
+            with mock.patch.object(dispatch_engine, "_origin_url", return_value=url):
+                try:
+                    return dispatch_engine._remote_branch_names(budget, ("github.com", "o/r"))
+                except dispatch_engine._OriginElsewhere:
+                    return "unverified"
+
+        def git_call(budget):
+            with mock.patch.object(worker_workspace, "_git_output", return_value=(0, url)):
+                return source_call(budget)
 
         for stage in ("file", "start", "output"):
-            for ask, late in ((gh_call, "late"), (git_call, None)):
+            # Git starts here to say where the list would come from, before it asks there.
+            source = [(source_call, "unverified")] if stage == "start" else []
+            for ask, late in ((gh_call, "late"), (git_call, None), *source):
                 with self.subTest(stage=stage, ask=ask.__name__):
                     release, waiting = threading.Event(), []
 
@@ -1593,7 +1605,7 @@ class GitHubBusProcessTests(unittest.TestCase):
                     ):
                         try:
                             # The second call does not join the first one, which still hangs.
-                            for budget in (2.0 if stage == "output" else 0.3, 60.0):
+                            for budget in (2.0 if stage == "output" or ask is source_call else 0.3, 60.0):
                                 started = time.monotonic()
                                 self.assertEqual(ask(budget), late)
                                 self.assertLess(time.monotonic() - started, 10.0)

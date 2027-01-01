@@ -3553,10 +3553,18 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         self._exact_missing_branch_warning(card) if ctx in removed else note,
                     )
                 self.assertEqual({run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs)
-        # A lease ends while the last records are read: those of its own card, of the card after
-        # it, or the look at the queue file. Nothing else changes and all answers are in time.
-        # Its card is missed from then on, the other one is not, and neither starts again.
+        # What excuses the slow card ends after it was proven for the last time and while
+        # another read is under way: the healthy card's checkout, its process, or the queue
+        # file. All answers are in time and nothing else changes. Wherever the card is on the
+        # board, it is missed from then on, the other one is not, and neither starts again.
         real_bytes, real_file_state = Path.read_bytes, runtime_state.event_queue_file_state
+        slow_head = Path(state["worker_worktrees"]["leases"]["T-A-SLOW"][
+            runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD
+        ]["admin"]) / "HEAD"
+        on_branch, detached = slow_head.read_text(encoding="utf-8"), self._git("rev-parse", "HEAD", cwd=place) + "\n"
+        names = {ctx["worktree_path"].resolve(): f"checkout of {ctx['task_id']}" for ctx in both}
+        names |= {Path(f"/proc/{ctx['pid']}/cmdline"): f"process of {ctx['task_id']}" for ctx in both}
+        its_process = Path(f"/proc/{slow['pid']}/cmdline")
 
         class Clock(datetime):
             ahead = timedelta()
@@ -3565,13 +3573,25 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             def now(cls, tz=None):
                 return datetime.now(tz) + cls.ahead
 
-        for ends, during in (
-            ("run", "T-A-SLOW"), ("run", "T-B-HEALTHY"), ("run", "queue file"),
-            ("queue record", "T-A-SLOW"), ("queue record", "T-B-HEALTHY"), ("neither", "T-B-HEALTHY"),
+        # Each is looked at for the last proof (1), once all are proven (2), and when it is judged (3).
+        others_checkout = ("checkout of T-B-HEALTHY", 1)
+        others_process, others_last_process = (("process of T-B-HEALTHY", time_) for time_ in (2, 3))
+        for first, ends, (during, number) in (
+            ("T-A-SLOW", "run", ("process of T-A-SLOW", 2)),
+            ("T-A-SLOW", "run", ("process of T-A-SLOW", 3)),
+            ("T-A-SLOW", "queue record", others_process),
+            *(("T-A-SLOW", ends, others_checkout) for ends in ("checkout", "process")),
+            *(("T-A-SLOW", ends, others_process) for ends in ("checkout", "process")),
+            *(("T-A-SLOW", ends, ("queue file", 4)) for ends in ("run", "checkout", "process")),
+            *(("T-A-SLOW", ends, others_process) for ends in ("nothing", "nothing, but HEAD is written again")),
+            *(("T-B-HEALTHY", ends, others_last_process) for ends in ("run", "checkout", "process")),
+            *(("T-B-HEALTHY", ends, ("queue file", 5)) for ends in ("queue record", "checkout", "process")),
         ):
-            with self.subTest("lease ends", of=ends, during=during):
-                self.status_path.write_text(board, encoding="utf-8")
-                after, last_reads, armed = copy.deepcopy(state), [], []
+            with self.subTest("ends for the slow card", first=first, ends=ends, during=during, number=number):
+                ordered = json.loads(board)
+                ordered["tasks"].sort(key=lambda task, _first=first: task["id"] != _first)
+                self.write_board(ordered)
+                after, looks, armed, ended = copy.deepcopy(state), [], [], []
                 Clock.ahead = timedelta()
                 for ctx in both:
                     for name, holder in (
@@ -3583,48 +3603,66 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                             datetime.now(UTC) + timedelta(hours=1 if soon else 3)
                         )
 
-                def was_read(name: str, _reads=last_reads, _armed=armed, _during=during) -> None:
-                    if _armed:
-                        _reads.append(name)
-                        if name == _during and _reads.count(name) == 2:
+                def look(
+                    name: str, _looks=looks, _armed=armed, _ended=ended, _ends=ends, _at=(during, number)
+                ) -> None:
+                    if not _armed or _ended:
+                        return
+                    _looks.append(name)
+                    if (name, _looks.count(name)) == _at:
+                        _ended.append(_ends)
+                        if _ends in {"run", "queue record"}:
                             Clock.ahead = timedelta(hours=2)
+                        elif _ends == "checkout":
+                            slow_head.write_text(detached, encoding="utf-8")
+                        elif _ends == "nothing, but HEAD is written again":
+                            slow_head.write_text(on_branch, encoding="utf-8")
 
-                def read_bytes(path, _was_read=was_read):
+                def read_bytes(path, _look=look, _ended=ended):
+                    if path == its_process and _ended == ["process"]:
+                        raise ProcessLookupError(path)
                     answer = real_bytes(path)
-                    for ctx in both:
-                        if path == Path(f"/proc/{ctx['pid']}/cmdline"):
-                            _was_read(ctx["task_id"])
+                    if path in names:
+                        _look(names[path])
                     return answer
 
-                def file_state(*args, _was_read=was_read, **kwargs):
+                def checkout_state(common_dir, checkout, *args, _look=look, **limits):
+                    answer = real_checkout(common_dir, checkout, *args, **limits)
+                    _look(names[checkout])
+                    return answer
+
+                def file_state(*args, _look=look, **kwargs):
                     answer = real_file_state(*args, **kwargs)
-                    _was_read("queue file")
+                    _look("queue file")
                     return answer
 
-                with (
-                    mock.patch.object(Path, "read_bytes", read_bytes),
-                    mock.patch.object(runtime_state, "event_queue_file_state", file_state),
-                    mock.patch.object(supervisor, "datetime", Clock),
-                    mock.patch.object(dispatch_engine, "datetime", Clock),
-                ):
-                    for hooks in ({"recent": lambda _armed=armed: _armed.append(True)}, None):
-                        _reads, judged = self._watched_round(after, after=hooks)
-                        armed.clear()
-                        self.assertEqual(
-                            judged,
-                            {
-                                "T-A-SLOW": excused if ends == "neither" else unproven, "T-B-HEALTHY": excused,
-                                "T-C-DELIVERED": unproven,
-                            },
-                        )
-                        self.assertEqual(
-                            self.task_record("T-A-SLOW")["next"], "Slow disk" if ends == "neither" else warned
-                        )
-                        self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
-                        self.assertEqual({run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs)
-                        self.assertEqual(self.event_queue_path.read_text(encoding="utf-8"), queue_text)
-                self.assertEqual(last_reads[:6], ["queue file", *(["T-A-SLOW", "T-B-HEALTHY"] * 2), "queue file"])
-        its_process = Path(f"/proc/{slow['pid']}/cmdline")
+                try:
+                    with (
+                        mock.patch.object(Path, "read_bytes", read_bytes),
+                        mock.patch.object(worker_workspace, "_checkout_state", checkout_state),
+                        mock.patch.object(runtime_state, "event_queue_file_state", file_state),
+                        mock.patch.object(supervisor, "datetime", Clock),
+                        mock.patch.object(dispatch_engine, "datetime", Clock),
+                    ):
+                        for hooks in ({"recent": lambda _armed=armed: _armed.append(True)}, None):
+                            _reads, judged = self._watched_round(after, after=hooks)
+                            self.assertEqual(ended, [ends], looks)
+                            kept = ends.startswith("nothing")
+                            self.assertEqual(
+                                judged,
+                                {
+                                    "T-A-SLOW": excused if kept else unproven, "T-B-HEALTHY": excused,
+                                    "T-C-DELIVERED": unproven,
+                                },
+                            )
+                            self.assertEqual(self.task_record("T-A-SLOW")["next"], "Slow disk" if kept else warned)
+                            self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
+                            self.assertEqual(
+                                {run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs
+                            )
+                            self.assertEqual(self.event_queue_path.read_text(encoding="utf-8"), queue_text)
+                finally:
+                    slow_head.write_text(on_branch, encoding="utf-8")
         for name, published, stuck_from, of_slow in (
             ("before anything is proven", False, "list 1", (False, False)),
             ("before the last proof", False, "recent", (None, False)),
@@ -7803,8 +7841,17 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         def serve(url: str, place: Path) -> dict[str, Any]:
             return {"network": lambda args, **kw: network([arg.replace(url, str(place)) for arg in args], **kw)}
 
-        def another_answer(cwd, *args, **kwargs):
-            return (0, str(mirror)) if "--get-url" in args else git_output(cwd, *args, **kwargs)
+        def resolving(*answers: Any) -> dict[str, Any]:
+            """What Git says of where a list would be read from, in turn; the last one from then on, None for the truth."""
+            left = list(answers)
+
+            def answer(cwd, *args, **kwargs):
+                said = (left.pop(0) if len(left) > 1 else left[0]) if "--get-url" in args else None
+                if isinstance(said, Exception):
+                    raise said
+                return said or git_output(cwd, *args, **kwargs)
+
+            return {"git": answer}
 
         git_output, git_config = worker_workspace._git_output, self.repo_root / ".git" / "config"
         configured = git_config.read_bytes()
@@ -7813,7 +7860,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("all along", mirror, {}, unknown, None),
             ("another host", f"https://gitlab.example.com/{self.REPO_SLUG}.git", {}, unknown, None),
             ("no URL", f"https://[github.com/{self.REPO_SLUG}.git", {}, unknown, None),
-            ("Git would ask elsewhere", own_url, {"git": another_answer}, unknown, None),
+            ("Git would ask elsewhere", own_url, resolving((0, str(mirror))), unknown, None),
+            ("Git cannot say where it would ask", own_url, resolving((128, "")), unknown, None),
+            ("Git does not say in time", own_url, resolving(TimeoutError()), unknown, None),
+            ("Git cannot say so for the second list", own_url, resolving(None, (128, "")), excused, True),
             ("corrected after the first list", mirror, {"after": {"list 1": lambda: lead_to(own_url)}}, unknown, None),
             ("after the first list", own_url, {"after": {"list 1": lambda: lead_to(mirror)}}, unknown, True),
             ("while the first list is read", own_url, while_read(1, lead_to), excused, True),
@@ -7856,6 +7906,14 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 self.assertEqual(self.task_record("T-HERE-ONLY")["next"], "Published")
                 self.assertIn("is closed without merging", self.task_record("T-CLOSED-PR")["next"])
         self.assertEqual(len(asked_for), 2)
+        with self.subTest("the repository itself does not answer"):
+            # Unlike a source nobody can verify, this ends the round before anything is judged.
+            self.write_board(seeded)
+            failed = subprocess.CompletedProcess([], 128, "", "no answer")
+            with mock.patch.object(github_bus, "run_git_network_process", return_value=failed) as asked:
+                self.assertEqual(self._watched_round(copy.deepcopy(state)), (["list 1"], {}))
+            self.assertEqual(asked.call_count, 1)
+            self.assertEqual(self.read_board(), seeded)
         self._reset_pr_stubs()
         self.status_path.write_text(board_text, encoding="utf-8")
         runtime_state.save_runtime_state(self.config, after)

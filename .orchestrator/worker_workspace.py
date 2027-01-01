@@ -985,6 +985,19 @@ def _checkout_state(
         return None
 
 
+def _checkout_unchanged(state: tuple[Any, ...]) -> bool:
+    """Whether every file a ``_checkout_state`` rests on is still the one it was, without Git or reading any."""
+    registration, _settings, files = state
+    try:
+        return (
+            registration.checkout.lstat().st_ino == registration.checkout_inode
+            and registration.admin.lstat().st_ino == registration.inode
+            and all(_file_identity(Path(path)) == seen for path, seen in files)
+        )
+    except OSError:
+        return False
+
+
 def _lock_reason(handle: int) -> str | None:
     """The lock reason in the registration directory ``handle``; None when unlocked."""
     try:
