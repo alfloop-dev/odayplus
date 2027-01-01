@@ -15,6 +15,7 @@ from modules.listing.application.native_intake_assisted_entry_policy import (
 )
 from modules.listing.application.native_intake_job_runtime import native_intake_uuid
 from modules.listing.application.native_intake_producer_discovery import native_producer_discovery
+from modules.listing.application.native_intake_requester_authority import _check_pure_boundary
 from modules.listing.application.native_intake_retrieval_policy import canonical_sha256
 from modules.listing.application.native_intake_source_policy import NativeIntakeSourcePolicyOwner
 from modules.listing.application.native_intake_source_policy_recheck_history import (
@@ -179,5 +180,5 @@ class NativeAssistedEntrySourceProof:
                 or classified.effective_policy not in allowed_policies
                 or classified.valid_until is None):
             raise NativeAssistedEntryConflict("NATIVE_ASSISTED_CURRENT_MANUAL_APPROVAL_REQUIRED")
-        before()
+        _check_pure_boundary(before)
         return source, classified

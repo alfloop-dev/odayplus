@@ -14,8 +14,8 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
-from psycopg import sql
-from psycopg.errors import ObjectInUse
+from psycopg import Cursor, sql
+from psycopg.errors import LockNotAvailable, ObjectInUse, QueryCanceled
 
 from modules.external_data.application import native_manual_json_parser as provider
 from modules.external_data.application.native_intake_process import NativeIORejected
@@ -265,6 +265,126 @@ def test_parser_budget_sets_both_actual_local_timeouts_and_expiry_preserves_them
         assert (before.deadline, before._monotonic_deadline) == original
 
 
+def test_admission_and_replay_do_not_query_sql_for_consecutive_pure_returns(
+        parser_admission_case, monkeypatch, record_property):
+    """Observe the real cursor seam, including the three raw identity reads.
+
+    Instrumenting engine instances disables native closed-row readers. This
+    probe leaves those readers and every actual SQL budget callback intact.
+    No parameters, source content or credentials are recorded.
+    """
+    execute = Cursor.execute
+    receipts = []
+    for operation in ("new", "replay"):
+        observations = []
+
+        def observe(cursor, statement, *args, _observations=observations, **kwargs):
+            start = time.monotonic()
+            try:
+                return execute(cursor, statement, *args, **kwargs)
+            finally:
+                _observations.append((str(statement), (time.monotonic() - start) * 1000))
+
+        start = time.monotonic()
+        with monkeypatch.context() as patch:
+            patch.setattr(Cursor, "execute", observe)
+            receipts.append(admit(parser_admission_case))
+        duration = (time.monotonic() - start) * 1000
+        budget_sql = ["WITH observed AS MATERIALIZED" in statement for statement, _ in observations]
+        record_property("parser_admission_" + operation, json.dumps({
+            "duration_ms": duration, "sql_count": len(observations),
+            "deadline_sql_count": sum(budget_sql), "sql_ms": sum(ms for _, ms in observations)}))
+        assert any(budget_sql), "The actual SQL timeout guard must still run"
+        assert not any(left and right for left, right in zip(budget_sql, budget_sql[1:], strict=False)), (
+            "Closed proof return points repeated SQL deadline observations without intervening SQL")
+    assert receipts[0] == receipts[1]
+
+
+def test_admission_lock_wait_uses_the_original_root_and_rolls_back(parser_admission_case, record_property):
+    case = parser_admission_case
+    _, ids, database, result, _, _, _ = case
+    original = persisted(case)
+    with database.connect(autocommit=False) as blocker:
+        blocker.execute("SELECT intake_id FROM intake.intakes WHERE tenant_id=%s AND intake_id=%s FOR UPDATE",
+            (ids["tenant"], result["intake_id"]))
+        start = time.monotonic()
+        with pytest.raises((LockNotAvailable, QueryCanceled)) as caught:
+            admit(case)
+        record_property("parser_admission_lock_wait", json.dumps({
+            "duration_ms": (time.monotonic() - start) * 1000, "sqlstate": caught.value.sqlstate}))
+        assert caught.value.sqlstate in {"55P03", "57014"}
+    assert persisted(case) == original
+
+
+@pytest.mark.parametrize("boundary", ["after_enqueue", "after_final_confirmation"])
+def test_admission_original_deadline_expires_after_writes_without_partial_commit(
+        parser_admission_case, monkeypatch, boundary):
+    case = parser_admission_case
+    owner = case[0]
+    original = persisted(case)
+    target, method = (owner.queue, "enqueue") if boundary == "after_enqueue" else (owner, "_confirm")
+    perform = getattr(target, method)
+
+    def expire(*args, **kwargs):
+        value = perform(*args, **kwargs)
+        # Delay the same actual root, including the final pure return check.
+        # Never patch/extend either clock, timeout or deadline.
+        time.sleep(.800)
+        return value
+
+    monkeypatch.setattr(target, method, expire)
+    with pytest.raises(NativeParserConflict, match="^NATIVE_PARSER_ROOT_DEADLINE_EXPIRED$"):
+        admit(case)
+    assert persisted(case) == original
+
+
+@pytest.mark.parametrize("operation", ["new", "replay"])
+def test_final_admission_check_retains_the_earlier_source_deadline(
+        parser_admission_case, monkeypatch, operation):
+    case = parser_admission_case
+    owner, _, database, _, _, _, _ = case
+    with database.connect() as connection:
+        connection.execute("UPDATE intake.source_registry SET assisted_entry_review_expires_at="
+            "clock_timestamp()+interval '2 seconds' WHERE source_id LIKE 'native-parser-%'")
+    if operation == "replay":
+        admit(case)
+    original = persisted(case)
+    # The replay must retain its original source binding. Let the SAME real
+    # approval approach expiry outside either command; do not rewrite its
+    # timestamp between admission and replay or patch either root clock.
+    with database.connect() as connection:
+        remaining = connection.execute("SELECT EXTRACT(EPOCH FROM "
+            "(assisted_entry_review_expires_at-clock_timestamp())) FROM intake.source_registry "
+            "WHERE source_id LIKE 'native-parser-%'").fetchone()[0]
+    time.sleep(max(0, float(remaining) - .600))
+    confirm = owner._confirm
+    reached = []
+
+    def expire_source(*args, **kwargs):
+        confirm(*args, **kwargs)
+        before = args[-1]
+        # Wait for the real SQL source bound, not the later monotonic root.
+        # Neither deadline is changed, renewed or patched by this control.
+        remaining = (before.deadline - owner.clock._clock()).total_seconds()
+        time.sleep(max(0, remaining) + .010)
+        assert time.monotonic() < before._monotonic_deadline
+        reached.append(True)
+
+    monkeypatch.setattr(owner, "_confirm", expire_source)
+    with pytest.raises(NativeParserConflict, match="^NATIVE_PARSER_ROOT_DEADLINE_EXPIRED$"):
+        admit(case)
+    assert reached == [True], "The final SQL check, not an earlier check, must refuse source expiry"
+    assert persisted(case) == original
+
+
+def test_admission_version_conflict_writes_nothing(parser_admission_case):
+    case = parser_admission_case
+    original = persisted(case)
+    with pytest.raises(NativeParserConflict, match="^NATIVE_PARSER_INTAKE_VERSION_CONFLICT$"):
+        admit(case, expected_version=case[3]["version"] + 1)
+    assert persisted(case) == original
+
+
 def test_admission_reserves_one_run_and_two_jobs_without_mutating_input_or_intake(parser_admission_case):
     case = parser_admission_case
     owner, ids, _, result, release, _, _ = case
@@ -335,12 +455,15 @@ def test_missing_prerequisite_creates_no_run_job_or_positive_event(parser_admiss
 
 
 @pytest.mark.parametrize("fault", ["audit", "key_after_enqueue"])
-def test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost(parser_admission_case, monkeypatch, fault):
+def test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost(
+        parser_admission_case, monkeypatch, record_property, fault):
     case = parser_admission_case
     owner = case[0]
     original = persisted(case)
+    reached = []
     if fault == "audit":
         def unavailable(*args, **kwargs):
+            reached.append(fault)
             raise CanonicalAuditUnavailable("Synthetic admission audit unavailable")
         monkeypatch.setattr(owner.graph.audit_sink, "persist", unavailable)
     else:
@@ -349,12 +472,19 @@ def test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lo
         def revoke(*args, **kwargs):
             value = enqueue(*args, **kwargs)
             if args and args[0].job_type == JOB_TYPE:
+                reached.append(fault)
                 monkeypatch.delenv(SIGNING_KEY_ENV)
             return value
         monkeypatch.setattr(owner.queue, "enqueue", revoke)
-    with pytest.raises((CanonicalAuditUnavailable, NativeParserUnavailable)):
-        admit(case)
-    assert persisted(case) == original
+    try:
+        with pytest.raises((CanonicalAuditUnavailable, NativeParserUnavailable)):
+            admit(case)
+    finally:
+        record_property("parser_admission_fault_reached", json.dumps(reached))
+        unchanged = persisted(case) == original
+        record_property("parser_admission_fault_rollback_unchanged", unchanged)
+        assert unchanged
+    assert reached == [fault], "An earlier refusal must not stand in for the injected fault"
 
 
 def test_original_admission_remains_readable_after_all_positive_parser_settings_are_removed(parser_admission_case, monkeypatch):

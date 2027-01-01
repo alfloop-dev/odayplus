@@ -198,7 +198,8 @@ class NativeIntakeSourcePolicyOwner:
         except KeyError as error:
             raise NativeIntakeSourcePolicyConflict("NATIVE_SOURCE_POLICY_TARGET_UNSUPPORTED") from error
 
-    def _event(self, tenant: str, event_id: str, *, before: Callable[[], None] | None = None) -> tuple[dict, dict, str, dict]:
+    def _event(self, tenant: str, event_id: str, *, before: Callable[[], None] | None = None,
+               allow_recheck: bool = True) -> tuple[dict, dict, str, dict]:
         view = self._producer_reads(before if before is not None else _native_producer_noop)
         discovery = native_producer_discovery(view, tenant, _uuid(event_id))
         row = (discovery.event() if discovery is not None else view.native_one(
@@ -206,6 +207,12 @@ class NativeIntakeSourcePolicyOwner:
             " FROM workflow.outbox_events WHERE tenant_id=? AND event_id=?", (tenant, _uuid(event_id)),
             columns=NATIVE_OUTBOX_PROOF_COLUMNS))
         event = _object(row["payload"])
+        if not allow_recheck and event.get("actor_ref") != "native-intake-identity":
+            from modules.listing.application.native_intake_source_policy_recheck import (
+                NativeIntakeSourcePolicyRecheckConflict,
+            )
+
+            raise NativeIntakeSourcePolicyRecheckConflict("NATIVE_RECHECK_ROOT_NOT_IDENTITY")
         if event.get("actor_ref") == "native-intake-source-policy-recheck":
             if discovery is not None:
                 discovery.finish()
@@ -383,7 +390,11 @@ class NativeIntakeSourcePolicyOwner:
                     raise NativeIntakeSourcePolicyConflict("NATIVE_SOURCE_POLICY_RESERVATION_CONFLICT")
                 before()
                 receipt = self._admission_receipt(prior, payload)
-                before()
+                from modules.listing.application.native_intake_requester_authority import (
+                    _check_pure_boundary,
+                )
+
+                _check_pure_boundary(before)
                 return receipt
             at, audit_id = self._clock(), str(uuid4())
             deadline = entry + timedelta(seconds=policy["deadline_seconds"])
@@ -751,7 +762,11 @@ class NativeIntakeSourcePolicyOwner:
                 return replace(classified, target_state="QUARANTINED", effective_policy="POLICY_UNKNOWN",
                     reason_code="MANUAL_SOURCE_TENANT_SCOPE_UNVERIFIED", permission="intake.quarantine",
                     audit_action="intake.quarantined.v1", valid_until=None)
-        before()
+        from modules.listing.application.native_intake_requester_authority import (
+            _check_pure_boundary,
+        )
+
+        _check_pure_boundary(before)
         return classified
 
     def _resolve(self, intake: dict, job: dict, current) -> tuple[dict, Any, dict]:

@@ -24,6 +24,7 @@ from modules.listing.application.native_intake_assisted_entry_source import (
     NativeAssistedSourceParent,
 )
 from modules.listing.application.native_intake_job_runtime import native_intake_uuid
+from modules.listing.application.native_intake_requester_authority import _check_pure_boundary
 from modules.listing.application.native_intake_retrieval import audited_value_matches
 from modules.listing.application.native_intake_retrieval_policy import canonical_sha256
 from shared.domain.events import validate_event
@@ -170,7 +171,7 @@ class NativeAssistedEntryRequestProof:
                 or parent.event_sha256 != data["source_policy_event_sha256"]
                 or parent.root_identity_event_id != data["root_identity_event_id"]):
             _reject()
-        before()
+        _check_pure_boundary(before)
         return event, audit, parent
 
     def read(self, tenant: str, intake_id: str, request_id: str, *, before) -> NativeAssistedHumanRequest:
@@ -233,7 +234,7 @@ class NativeAssistedEntryRequestProof:
         if (command.sha256 != data["command_sha256"] or command.fields.sha256 != data["fields_sha256"]
                 or command.correction_reason() != next(iter(reasons)) or command.reason != audit["reason"]):
             _reject()
-        before()
+        _check_pure_boundary(before)
         request = NativeAssistedHumanRequest(event, canonical_sha256(event), request_receipt(event), command, tuple(rows))
         # This parent is the actual result just authenticated above in this
         # same call/root. It grants no current human/source/lease authority.

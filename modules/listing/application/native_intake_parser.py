@@ -34,6 +34,7 @@ from modules.listing.application.native_intake_parser_prerequisites import (
 )
 from modules.listing.application.native_intake_parser_runs import CanonicalNativeParserRunRepository
 from modules.listing.application.native_intake_pending_commands import NativeIntakePendingCommands
+from modules.listing.application.native_intake_requester_authority import _check_pure_boundary
 from modules.listing.application.native_intake_retrieval_policy import (
     canonical_json,
     canonical_sha256,
@@ -187,10 +188,13 @@ class NativeIntakeParserOwner:
                 {**receipt, "native_parser_admission": original,
                     "native_parser_provenance": parser_admission_provenance(payload)}, at=at,
                 audit_id=audit_id, causation=context.original.parent_event_id)
-            before()
+            _check_pure_boundary(before)
             # Reconstruct current prerequisites at the last positive boundary;
             # no initial context becomes a cached authority grant.
             self._confirm(intake, release_id, 1, binding, context.attempt_token, before)
+            # The SQL bound also includes source valid_until, which can be
+            # earlier than the original monotonic root. Retain this final
+            # observation even though there is no further business SQL.
             before()
             return receipt
 

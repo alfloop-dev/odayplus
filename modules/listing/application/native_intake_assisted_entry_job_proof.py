@@ -16,6 +16,7 @@ from modules.listing.application.native_intake_assisted_entry_request_proof impo
     _object,
     _time,
 )
+from modules.listing.application.native_intake_requester_authority import _check_pure_boundary
 from modules.listing.application.native_intake_retrieval import audited_value_matches
 from modules.listing.application.native_intake_retrieval_policy import canonical_sha256
 
@@ -107,7 +108,7 @@ class NativeAssistedEntryJobProof:
         if audit is None or not audited_value_matches(_object(audit["after_value"]),
                 {**receipt, "native_assisted_provenance": assisted_job_provenance(payload)}):
             raise NativeAssistedEntryConflict("NATIVE_ASSISTED_JOB_ADMISSION_AUDIT_CONFLICT")
-        before()
+        _check_pure_boundary(before)
         return receipt, request, parent
 
     def acceptance(self, job, *, before, _history_rows=None):
@@ -162,7 +163,7 @@ class NativeAssistedEntryJobProof:
                     "job_id": job["job_id"], "status": "QUEUED" if receipt["attempt"] == 1 else "RETRYING"}
                 or _time(audit["occurred_at"]) != _time(receipt["accepted_at"])):
             raise NativeAssistedEntryConflict("NATIVE_ASSISTED_ACCEPTANCE_AUDIT_REJECTED")
-        before()
+        _check_pure_boundary(before)
         return receipt
 
     def retry(self, job, *, before):
@@ -207,5 +208,5 @@ class NativeAssistedEntryJobProof:
                 or _object(audit["before_value"]) != {"job_id": job["job_id"], "status": "RUNNING"}
                 or _time(audit["occurred_at"]) != _time(receipt["prepared_at"])):
             raise NativeAssistedEntryConflict("NATIVE_ASSISTED_RETRY_AUDIT_REJECTED")
-        before()
+        _check_pure_boundary(before)
         return receipt

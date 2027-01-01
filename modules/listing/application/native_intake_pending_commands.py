@@ -20,6 +20,7 @@ from modules.listing.application.native_intake_assisted_entry_request_proof impo
     _object,
     _time,
 )
+from modules.listing.application.native_intake_requester_authority import _check_pure_boundary
 from modules.listing.application.native_intake_retrieval import audited_value_matches
 from modules.listing.application.native_intake_retrieval_policy import canonical_sha256
 from shared.domain.events import validate_event
@@ -232,7 +233,7 @@ class NativeIntakePendingCommands:
                     "command_sha256": cancellation_command_sha256(data, audit["reason"]),
                     "idempotency_key_sha256": key_sha})):
             raise NativeAssistedEntryConflict("NATIVE_COMMAND_WITHDRAWAL_AUDIT_CONFLICT")
-        before()
+        _check_pure_boundary(before)
         return event, audit
 
     def require_not_withdrawn(self, original, kind, before):
@@ -390,8 +391,10 @@ class NativeIntakePendingCommands:
                     withdrawn = evidence.withdrawal(original, kind, lambda: None)
                     if withdrawn is None or withdrawn[0]["payload"]["job_id"] is not None:
                         raise NativeAssistedEntryConflict("NATIVE_COMMAND_COMPETING_PENDING_REQUEST")
+            if len(rows) < PROOF_BATCH_SIZE:
+                break
             cursor_time, cursor_id = rows[-1]["journal_occurred_at"], rows[-1]["journal_request_id"]
-        before()
+        _check_pure_boundary(before)
 
     @staticmethod
     def settled_pair(job, delivery):
