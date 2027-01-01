@@ -2,6 +2,8 @@
 
 PR #2324。共用問題 listing-history-read-contention，原卡 ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227。合併後交回原卡同步 dev，並執行正式完整產品 E2E。F11 正式驗收保留。
 
+v26 補件由 Antigravity3 沿 `task/DEV-FIX-707C73B7A9DFA95F` 的 `cf2061f098` 續作 PR #2324（reviewer Codex 不變）。已 fetch 確認 `origin/dev`（`359b6d61e0`）仍為本分支祖先，五個產品與測試檔對 `58612a9d7d` 無差異。本輪只修 `tools.md` 內唯一 `reconcile.py`、內嵌回歸與本頁及 `SHA256SUMS`，未重跑負載或新增工具。詳見第 11 節；第 9 節生成輸出重算逐字相同。
+
 v16 補件由 Pi 依 helper lease generation 1 接回 9af4683eed／PR #2324（原 owner Antigravity、reviewer Codex 不變）。本輪正常 fetch，origin/dev 仍為 359b6d61e0，且為本分支祖先。只改 tools.md 內唯一 reconcile.py 的來源讀取、驗證、內建回歸，並同步本頁與 SHA256SUMS。來源拒絕規則與本輪收據見第 10 節；第 9 節生成輸出經本輪重算逐字相同。
 
 v11 補件由 Pi 依 helper lease generation 1 接回 a864ad55／PR #2324。已 fetch 並確認 origin/dev 359b6d61e0 是本分支祖先（前輪 a2e47860bd 已正常合併），工作樹乾淨。五個產品與測試檔案仍與 58612a9d7d 完全相同；本輪只修正既有 reconcile.py 與證據，不另建產品或統計入口。現行完整逐輪對照見第 9 節。
@@ -48,7 +50,7 @@ NEW=$(mktemp -d)
 sed -n '/^<!-- file:extract.py -->$/,/^<!-- end -->$/p' evidence.md | sed '1,3d' | sed '/^```$/,$d' > "$NEW/extract.py"
 echo "1520c98a287c8c0af02d4728648186d7e95bd7e3f7c2d8a786b91ec6f0e7b250  $NEW/extract.py" | sha256sum -c
 python3 "$NEW/extract.py" tools.md "$NEW/bench"
-python3 "$NEW/bench/reconcile.py" --self-test                # 現行 11 個回歸方法，含來源 CLI、邊界與失敗類別
+python3 "$NEW/bench/reconcile.py" --self-test                # 現行 13 個回歸方法，含輸出前重複 last_valid、來源 CLI、邊界與失敗類別
 python3 "$NEW/bench/reconcile.py" original-requests.csv rebuild-requests.csv # 第 9 節，資料集不合併
 bash "$NEW/bench/compare.sh" <repo clone> "$NEW/work"        # 約 7 分鐘，重跑整個對照
 ```
@@ -786,3 +788,37 @@ Standalone has no history by design. Missing comparison runs are reported, never
 | 合併後完整產品負載與 F11 | 仍交甘特圖原卡同步 dev、同 SHA 兩寬度正式完整 E2E 及獨審；F11 人工遠端視覺驗收保留，不以隔離對照替代 |
 
 前四輪退修與隔離量測限制全部保留，不更改外部留言、原卡或 parser 原卡。沿原 PR #2324 送新 SHA 交 Codex，請第一輪列完整驗收清單及同類問題。
+
+### 11. v26 輸出前重複 `last_valid` 拒絕與正式 CLI 回歸（2027-01-01 20:26–20:30Z）
+
+**退修前重現（`cf2061f098` 原 `reconcile.py`，SHA256 `00272a87101169455fee223142ef7af0c5520c57613617cc696b8a44b655c1be`）。** 以同一個 `1-fixed-cancel.json` 的 `r0-h4`、`r0-h5` 同時標記 `"last_valid": true`，在隔離暫存目錄執行正式 CLI 並帶 `--csv`：
+
+| 情境 | returncode | stdout 行數 | CSV 是否建立 | CSV 資料列數 | stderr |
+|---|---|---|---|---|---|
+| 僅 `1-fixed-cancel.json`（無對照 run） | 0 | 21 | 是 | 2 | 空 |
+| `1-fixed-cancel.json` + `1-base-keep.json`（有對照 run） | 1 | 31 | 是 | 3 | `ValueError: multiple last_valid: [('1-fixed-cancel', 'r0-h4'), ('1-fixed-cancel', 'r0-h5')]` |
+
+**根因與修正。** 原 `validate`（`tools.md:589`）只檢查請求鍵唯一性，未驗證同輪 `last_valid` 唯一性；`render`（`tools.md:703`）遇到缺少對照 run 直接跳過，導致 `select_history` 未被呼叫；`main`（`tools.md:955`）又在 `render` 前就寫出 CSV。已在唯一既有 `reconcile.py` 完成最小修正，不另建工具、不改產品與其他四個工具：
+
+- `validate(records)` 逐筆呼叫 `accepted(r)` 檢查相容性，並將 history（`"-h" in r["rid"]`）依 `(dataset, run, scenario_prefix, round_)` 分組，直接重用 `select_history(rows)` 拒絕任何同輪重複 `last_valid`，不再依賴配對渲染。
+- `select_history(rows)` 錯誤訊息補帶 `dataset`（仍含 `multiple last_valid`），便於多來源定位。
+- `main()` 將 `render(records)` 緩衝於 `io.StringIO()`；`read_sources` 與 `render` 皆成功後才寫入 `args.csv` 與 stdout，拒絕時 exit 2、stdout 空白、不建立新 CSV 且不覆寫既有目標檔。
+
+**空目錄還原、自測與重現反例重驗。** `extract.py` 雜湊仍為 `1520c98a287c8c0af02d4728648186d7e95bd7e3f7c2d8a786b91ec6f0e7b250`；五個工具於新目錄還原通過。`reconcile.py` 現行 SHA256 為 `10f913995183512bf3d6c59098661dd9b47078a1ef41717b2b820be034b077cd`，其餘四個工具雜湊不變。`reconcile.py --self-test` 13 個方法全部通過（18.136 秒，exit 0）。
+
+| 覆蓋項目 | 結果 |
+|---|---|
+| 原重現情境（無對照／有對照）×（不存在 CSV／既有哨兵 CSV） | 4 次皆 exit 2、stderr 指出 `multiple last_valid`、stdout 長度 0、新檔未建立、既有哨兵內容逐字不變 |
+| `test_cli_duplicate_last_valid_rejected_before_output` | JSON 目錄、CSV（`COLUMNS` 與 `LEGACY_COLUMNS`）、有無對照 run、混合多來源（JSON+JSON、CSV+CSV、JSON+CSV 雙向順序），皆測不存在與既有哨兵 CSV，全數通過 |
+| `test_cli_valid_missing_comparison_and_cross_round_isolation` | 正常缺對照 run（`r0-h5`、`r1-h5`、`o0-h2` 各標 `last_valid=1`）exit 0、列出 `MISSING RUN 1-base-keep`、匯出重讀 stdout 逐字相同 |
+| 既有 `validate`／`select_history` 與來源隔離／空來源／精度／未知與失敗分母回歸 | 全部維持通過（13/13），跨輪／跨情境／跨 run／跨 dataset 獨立不互相衝突 |
+
+**留存資料對帳核對。** 以還原的現行 `reconcile.py` 執行 `original-requests.csv rebuild-requests.csv --csv joined.csv`，輸出與第 9 節逐位元相同（0 diff）；`joined.csv` 共 1098 筆、180 組 `matched` 配對，匯出重讀 stdout 亦逐位元相同。原始基準 90/90、修正 84/90、部署組合 30/30，重建批次分列（基準 30/30、修正 60/60、部署組合 30/30）。未重跑負載量測。
+
+**產品回歸實跑（anchor `b30ca621f025`）。** 五個產品與測試檔對 `58612a9d7d` 的 diff 仍為空。以第 6 節原命令同步實跑：
+- API：`tests/integration/test_listing_platform_observations.py` — `33 passed, 1 warning in 38.35s`，JUnit `tests=33 failures=0 errors=0 skipped=0`，`exit 0`（僅既有 `StarletteDeprecationWarning`）。
+- UI：`features/operator/network/__tests__/ListingPhotoHistory.test.tsx` — `29 passed (29)`，10.03s，JUnit `tests=29 failures=0 errors=0 skipped=0`，`exit 0`。
+
+**原 PR #2324 剩餘失敗檢查查明。** 對 `cf2061f098f1e0eeb2084836b835cc84f288cc32` 查詢 `gh pr view 2324` 與 `gh pr checks 2324`：共 35 項檢查，33 項 `SUCCESS`、1 項 `SKIPPED`（`Request automatic dev release after checks`）、唯一 1 項 `FAILURE` 為 `task-review-gate`（v26 獨審退修狀態）。CI run [53186487682/1](https://github.com/alfloop-dev/odayplus/actions/runs/53186487682) 已 `completed / success`（含 `product`、`orchestrator`、`product-e2e-gate`、`product-e2e-acceptance`）。不得沿用舊簽核或舊 SHA 的 CI 成功作為新提交通過依據；本輪最終 SHA 推送後仍須完成新 CI 與 Codex 同分支獨審。
+
+**七份交付檔雜湊。** 本頁更新後重新產生並執行 `sha256sum -c SHA256SUMS` 全數通過；五份未改動證據檔（`ci-342-1029.json`、`original-requests.csv`、`playwright-342-1029.json`、`playwright-terminal.txt`、`rebuild-requests.csv`）維持原雜湊。
