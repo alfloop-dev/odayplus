@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from unittest import mock
 
 import model_rotation as mr
+import pytest
 import supervisor as sv
 
 UTC = UTC
@@ -1723,3 +1724,288 @@ class CooldownLifecycleTests(unittest.TestCase):
         self.assertIsNone(mr.active_pool(self.config, "antigravity5"))
         self.assertEqual(worker["metadata"][mr.WORKER_MODEL_KEY], "gpt-oss-120b-medium")
 
+
+
+# --- Verified recovery lifts only the cooldown its worker was sent past -------
+
+
+class RecoveryHarness:
+    """One real dispatch -> settle round for a recovering account.
+
+    Two accounts, each with both model families cooling for hours. Only the
+    process launch and the status files are replaced; dispatch binding, polling,
+    the account recovery and the cooldown store are the production code.
+    """
+
+    def __init__(self, tmp_path):
+        _isolate(tmp_path)
+        self.path = pathlib.Path(tmp_path)
+        self.config = _adapter_config(tmp_path)
+        self.config["paths"]["activity_log"] = str(self.path / "activity.jsonl")
+        self.config["account_pools"] = {
+            pool: {"max_concurrent": 2, "enabled": True} for pool in ("agy_main", "agy_other")
+        }
+        self.config["ready_dispatcher"] = {"worker_terminal_statuses": ["done", "review_approved"]}
+        self.agents = self.config["agents"]
+        self.providers = self.config["providers"]
+        self.agents["antigravity5"]["account_pool"] = "agy_main"
+        self.agents["antigravity6"] = {**self.agents["antigravity5"], "id": "antigravity6",
+                                       "provider": "antigravity6", "account_pool": "agy_other"}
+        self.providers["antigravity6"] = json.loads(json.dumps(self.providers["antigravity5"]))
+        self.settings = self.providers["antigravity5"]["antigravity"]
+        self.providers["antigravity6"]["antigravity"]["config_home"] = str(self.path / "home-ag6")
+        for provider in ("antigravity5", "antigravity6"):
+            for pool in mr.POOLS:
+                mr.record_exhaustion(self.config, provider, 7200, pool=pool)
+        self.account = {"state": "cooldown", "effective_concurrency": 0, "generation": 5,
+                        "failure_kind": "quota_terminal", "last_failure_at": "2026-12-30T10:00:00Z",
+                        "next_probe_at": "2026-12-30T11:00:00Z", "last_worker_run_id": "failed"}
+        self.state = {"workers": {}, "queue": {"events": {"event": {"status": "started"}}},
+                      "account_pool_runtime": {"agy_main": self.account}}
+        self.task = {"id": "ODP-TEST-ROT", "owner": "Codex", "reviewer": "Antigravity5", "status": "review"}
+        self.before = self.cooling()
+
+    def cooling(self):
+        return {(provider, pool): mr.pool_cooldown_until(self.config, provider, pool)
+                for provider in ("antigravity5", "antigravity6") for pool in mr.POOLS}
+
+    def dispatch(self, run_id="canary"):
+        from adapters.base import DeliveryRequest
+
+        assert sv.account_pool_runtime_state(self.config, self.state, "antigravity5")[0] == "recovering"
+        request = DeliveryRequest(agent_id="antigravity5", provider="antigravity5", delivery_mode="antigravity",
+                                  message="wake", task_id=self.task["id"], reason="review_ready_dispatch",
+                                  metadata={"logical_agent_id": "antigravity5"})
+        result, self.spawn = _deliver(self.config, self.path)
+        result.run_id = run_id
+        with mock.patch.object(sv, "build_adapter") as adapter, self.quiet():
+            adapter.return_value.deliver.return_value = result
+            ok, started, _ = sv.start_worker_for_request(
+                self.config, self.state, {}, request, queue_event_id="event", attempt_count=1,
+                event_id_for_log="event")
+        assert ok and started == run_id
+        # The supervisor reloads this record from disk before it settles the run.
+        self.worker = self.state["workers"][run_id] = json.loads(json.dumps(self.state["workers"][run_id]))
+        return self.worker
+
+    def quiet(self):
+        return mock.patch.multiple(
+            sv, write_activity_log=mock.DEFAULT, write_failure_evidence=mock.Mock(return_value=None),
+            record_worker_runtime_measurement=mock.DEFAULT, save_runtime_state=mock.DEFAULT,
+            load_approval_state=mock.Mock(return_value={"pending": [], "history": []}),
+            load_status=mock.Mock(side_effect=lambda *_a, **_k: {"tasks": [self.task]}),
+            pid_is_alive=mock.Mock(return_value=False))
+
+    def settle(self, *, exit_code=0, progressed=True):
+        if progressed and not exit_code:
+            self.task["status"] = "in_progress"
+        self.worker.update(status="running", exit_code=exit_code,
+                           runner_status="failed" if exit_code else "completed")
+        with self.quiet() as patched:
+            assert sv.poll_workers(self.config, self.state, {})
+            self.events = [call.args[1] for call in patched["write_activity_log"].call_args_list]
+
+
+def test_verified_recovery_lifts_only_the_dispatched_pool(tmp_path):
+    h = RecoveryHarness(tmp_path)
+    assert all(h.before.values())
+    worker = h.dispatch()
+    assert worker[mr.WORKER_POOL_KEY] == "gemini"
+    assert h.cooling() == h.before  # Launching proves nothing yet.
+    h.settle()
+    assert worker["status"] == "completed"
+    assert h.account["state"] == "healthy"
+    assert h.cooling() == {**h.before, ("antigravity5", "gemini"): None}
+    assert [e["recovered_model_pool"] for e in h.events if e["type"] == "account_pool_recovered"] == ["gemini"]
+    # Selection reads the same record: Gemini is usable, Claude still waits.
+    assert mr.resolve_active_selection(h.config, "antigravity5")["pool"] == "gemini"
+    with pytest.raises(mr.ModelCooldownWait):
+        mr.resolve_active_selection(h.config, "antigravity5", task={"priority": "P0"})
+    assert mr.active_pool(h.config, "antigravity6") is None
+
+
+def _same_deadline_failure(h, pool="gemini"):
+    """A later quota failure that lands on exactly the same deadline."""
+    until = mr.pool_cooldown_until(h.config, "antigravity5", pool)
+    mr.record_exhaustion(h.config, "antigravity5", 7200, pool=pool, now=until - timedelta(seconds=7200))
+    assert mr.pool_cooldown_until(h.config, "antigravity5", pool) == until
+
+
+REFUSED_AFTER_DISPATCH = {
+    "newer_account_generation": lambda h: h.account.update(generation=6),
+    "newer_account_failure": lambda h: h.account.update(last_failure_at="2026-12-30T10:30:00Z"),
+    "missing_recovery_epochs": lambda h: h.worker.pop("dispatched_recovery_epochs"),
+    "dispatched_while_healthy": lambda h: h.worker.update(dispatched_pool_state="healthy"),
+    "account_pool_changed": lambda h: h.worker.update(account_pool="agy_other"),
+    "profile_changed": lambda h: h.settings.update(config_home=str(h.path / "replaced")),
+    "agent_moved_to_other_provider": lambda h: h.agents["antigravity5"].update(provider="antigravity6"),
+    "rotation_disabled": lambda h: h.settings["model_rotation"].update(enabled=False),
+    "pool_mirror_differs": lambda h: h.worker.update({mr.WORKER_POOL_KEY: "claude"}),
+    "model_mirror_differs": lambda h: h.worker.update({mr.WORKER_MODEL_KEY: "gemini-other"}),
+    "model_bills_other_pool": lambda h: (
+        h.worker.update({mr.WORKER_MODEL_KEY: "claude-opus-5-5-high"}),
+        h.worker["metadata"].update({mr.WORKER_MODEL_KEY: "claude-opus-5-5-high"})),
+    "pool_relabelled": lambda h: (
+        h.worker.update({mr.WORKER_POOL_KEY: "claude", mr.WORKER_MODEL_KEY: "claude-opus-5-5-high"}),
+        h.worker["metadata"].update({mr.WORKER_POOL_KEY: "claude",
+                                     mr.WORKER_MODEL_KEY: "claude-opus-5-5-high"})),
+    "model_unknown": lambda h: (
+        h.worker.pop(mr.WORKER_MODEL_KEY), h.worker["metadata"].pop(mr.WORKER_MODEL_KEY)),
+    "legacy_worker_without_binding": lambda h: h.worker["metadata"].pop(mr.WORKER_COOLDOWN_KEY),
+    "malformed_binding": lambda h: h.worker["metadata"].update({mr.WORKER_COOLDOWN_KEY: "gemini"}),
+    "same_pool_failed_again": _same_deadline_failure,
+}
+
+
+@pytest.mark.parametrize("case", REFUSED_AFTER_DISPATCH)
+def test_unproven_recovery_leaves_every_cooldown(tmp_path, case):
+    h = RecoveryHarness(tmp_path)
+    h.dispatch()
+    REFUSED_AFTER_DISPATCH[case](h)
+    stored = mr._STATE_PATH.read_bytes()
+    h.settle()
+    assert mr._STATE_PATH.read_bytes() == stored
+
+
+@pytest.mark.parametrize("outcome", [{"exit_code": 1}, {"exit_code": 75}, {"progressed": False}])
+def test_unsuccessful_exit_leaves_every_cooldown(tmp_path, outcome):
+    h = RecoveryHarness(tmp_path)
+    worker = h.dispatch()
+    stored = mr._STATE_PATH.read_bytes()
+    h.settle(**outcome)
+    assert worker["status"] == "failed"
+    assert h.account["state"] == "recovering"
+    assert mr._STATE_PATH.read_bytes() == stored
+
+
+@pytest.mark.parametrize("evidence", [
+    {"runner_status": None}, {"runner_status": "failed"}, {"exit_code": 1}, {"exit_code": None},
+    {"runner_signal": "SIGTERM"}, "unpersisted", "no_exit_code",
+])
+def test_account_promotion_without_runner_proof_keeps_model_cooldown(tmp_path, evidence):
+    """The discussion-planning exit reaches the same call without a runner check."""
+    h = RecoveryHarness(tmp_path)
+    worker = h.dispatch()
+    worker.update(status="completed", runner_status="completed", exit_code=0)
+    if evidence == "unpersisted":
+        h.state["workers"].clear()
+    elif evidence == "no_exit_code":
+        del worker["exit_code"]
+    else:
+        worker.update(evidence)
+    with h.quiet():
+        sv.record_account_pool_canary_success(h.config, h.state, worker)
+    assert h.cooling() == h.before
+
+
+def test_other_pool_failure_during_the_run_is_kept(tmp_path):
+    h = RecoveryHarness(tmp_path)
+    h.dispatch()
+    mr.record_exhaustion(h.config, "antigravity5", 14400, pool="claude")
+    claude = mr.pool_cooldown_until(h.config, "antigravity5", "claude")
+    assert claude > h.before["antigravity5", "claude"]
+    h.settle()
+    assert h.cooling() == {**h.before, ("antigravity5", "gemini"): None, ("antigravity5", "claude"): claude}
+
+
+def test_old_success_cannot_lift_a_failure_recorded_after_recovery(tmp_path):
+    h = RecoveryHarness(tmp_path)
+    old = json.loads(json.dumps(h.dispatch()))
+    until = h.before["antigravity5", "gemini"]
+    h.settle()
+    # Same deadline again, after the first record was lifted.
+    mr.record_exhaustion(h.config, "antigravity5", 7200, pool="gemini", now=until - timedelta(seconds=7200))
+    assert mr.clear_recovered_cooldown(h.config, "antigravity5", old) is None
+    assert mr.pool_cooldown_until(h.config, "antigravity5", "gemini") == until
+
+
+def test_store_write_error_keeps_cooldown_and_still_settles_the_worker(tmp_path):
+    h = RecoveryHarness(tmp_path)
+    worker = h.dispatch()
+    with mock.patch.object(mr, "_write_state_unlocked", side_effect=OSError("disk full")):
+        h.settle()
+    assert worker["status"] == "completed"
+    assert h.account["state"] == "healthy"
+    assert h.cooling() == h.before
+    assert [e["model_cooldown_error"] for e in h.events if e["type"] == "account_pool_recovered"]
+
+
+def test_records_without_epochs_are_recoverable_and_gain_one(tmp_path):
+    """State written by the previous version has deadlines only."""
+    h = RecoveryHarness(tmp_path)
+    stored = json.loads(mr._STATE_PATH.read_text())
+    for entry in stored.values():
+        for pool in mr.POOLS:
+            del entry[f"{pool}_epoch"]
+    mr._STATE_PATH.write_text(json.dumps(stored))
+    old = json.loads(json.dumps(h.dispatch()))
+    _same_deadline_failure(h)
+    assert mr.clear_recovered_cooldown(h.config, "antigravity5", old) is None
+    h.dispatch("second")
+    h.settle()
+    assert h.cooling() == {**h.before, ("antigravity5", "gemini"): None}
+
+
+_CONCURRENT_WRITER = """
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import model_rotation as mr
+mr._STATE_PATH = pathlib.Path(sys.argv[2])
+config, action, provider, pool, worker = json.loads(sys.argv[3])
+print("ready", flush=True)
+sys.stdin.readline()
+if action == "clear":
+    print(mr.clear_recovered_cooldown(config, provider, worker))
+else:
+    mr.record_exhaustion(config, provider, 14400, pool=pool)
+"""
+
+
+def test_concurrent_clears_and_failures_are_not_lost(tmp_path):
+    """Separate processes lift one pool while others record same/cross-pool failures."""
+    h = RecoveryHarness(tmp_path)
+    worker = h.dispatch()
+    work = [("clear", "antigravity5", "gemini", worker)] * 3 + [
+        ("fail", "antigravity5", "claude", None),
+        ("fail", "antigravity6", "gemini", None),
+        ("fail", "antigravity6", "claude", None),
+        ("fail", "antigravity6", "claude", None),
+    ]
+    processes = [subprocess.Popen(
+        [sys.executable, "-c", _CONCURRENT_WRITER, str(pathlib.Path(mr.__file__).parent), str(mr._STATE_PATH),
+         json.dumps([h.config, *item])],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for item in work]
+    try:
+        for process in processes:
+            assert process.stdout.readline() == "ready\n"
+        for process in processes:
+            process.stdin.write("go\n")
+            process.stdin.flush()
+        outputs = [process.communicate(timeout=60)[0].strip() for process in processes]
+    finally:
+        for process in processes:
+            process.kill()
+            process.wait()
+    assert [process.returncode for process in processes] == [0] * len(processes)
+    assert sorted(outputs[:3]) == ["None", "None", "gemini"]  # Lifted exactly once.
+    after = h.cooling()
+    assert after.pop(("antigravity5", "gemini")) is None
+    assert all(until > h.before[key] for key, until in after.items())
+    stored = json.loads(mr._STATE_PATH.read_text())
+    epochs = {(p, pool): stored[mr.cooldown_scope(h.config, p)][f"{pool}_epoch"] for p, pool in h.before}
+    assert epochs == {("antigravity5", "gemini"): 1, ("antigravity5", "claude"): 2,
+                      ("antigravity6", "gemini"): 2, ("antigravity6", "claude"): 3}
+
+
+def test_failure_racing_the_clear_always_survives(tmp_path):
+    """Same pool: whichever takes the lock first, the newer failure stands."""
+    for index, failure_first in enumerate((True, False)):
+        root = tmp_path / str(index)
+        root.mkdir()
+        h = RecoveryHarness(root)
+        worker = h.dispatch()
+        steps = [lambda h=h: mr.record_exhaustion(h.config, "antigravity5", 14400, pool="gemini"),
+                 lambda h=h, w=worker: mr.clear_recovered_cooldown(h.config, "antigravity5", w)]
+        for step in steps if failure_first else reversed(steps):
+            step()
+        assert mr.pool_cooldown_until(h.config, "antigravity5", "gemini") > h.before["antigravity5", "gemini"]

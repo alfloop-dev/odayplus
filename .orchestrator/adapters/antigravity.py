@@ -246,5 +246,10 @@ class AntigravityAdapter(BaseAdapter):
                 model_rotation.WORKER_MODEL_KEY: model,
                 model_rotation.WORKER_MODEL_RISK_TIER_KEY: selection.get("risk_tier"),
                 model_rotation.WORKER_MODEL_REASON_KEY: selection.get("selection_reason"),
+                # Read before the process starts, so a failure recorded while
+                # this worker runs can never look like the one it was sent past.
+                model_rotation.WORKER_COOLDOWN_KEY: model_rotation.dispatch_cooldown_record(
+                    self.config, provider_id, dispatched_pool
+                ),
             },
         )
