@@ -403,9 +403,12 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
             or ""
         ).strip()
         # dispatch_engine.build_dispatch_event strips review_submission down to
-        # review_head/pre_review_at; look up the immutable source range from the
-        # canonical status record when it matches the observed submitted SHA.
-        if (not source_base or not source_head) and task_id and isinstance(config.get("paths"), dict):
+        # review_head/pre_review_at; ONLY look up source_base/source_head from the
+        # canonical status record when the event ITSELF carries a submitted_sha
+        # matching the board record. Never invent a fixed SHA or diff command
+        # from the current board when submitted_sha is missing (merged deleted-branch
+        # tasks can switch between queueing and launch).
+        if submitted_sha and (not source_base or not source_head) and task_id and isinstance(config.get("paths"), dict):
             try:
                 status_doc = load_status(config)
                 tasks_path = (config.get("schema") or {}).get("tasks_path", "tasks")
@@ -422,27 +425,37 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
                     b_base = str(board_sub.get("source_base") or "").strip()
                     b_head = str(board_sub.get("source_head") or "").strip()
                     b_remote = str(board_sub.get("remote_sha") or "").strip()
-                    if b_base and b_head and (not submitted_sha or submitted_sha in {b_head, b_remote}):
+                    if b_base and b_head and submitted_sha in {b_head, b_remote}:
                         source_base = source_base or b_base
                         source_head = source_head or b_head
-                        submitted_sha = submitted_sha or b_head
             except (KeyError, OSError, TypeError, ValueError):
                 pass
-        sha_ref = submitted_sha or "<submitted-sha>"
-        diff_cmd = (
-            f"git diff {source_base}...{source_head}"
-            if (source_base and source_head)
-            else f"git diff <source_base>...{sha_ref}"
-        )
+        if submitted_sha:
+            sha_ref = submitted_sha
+            diff_cmd = (
+                f"git diff {source_base}...{source_head}"
+                if (source_base and source_head)
+                else f"git diff <canonical-source-base>...{sha_ref}"
+            )
+            source_guidance = (
+                f"- 同任務同 SHA（`{sha_ref}`）重審時，重用已核實的唯讀工作樹並使用唯讀 Git 查詢"
+                f"（`git show {sha_ref}:<path>`、`{diff_cmd}`、`git ls-tree -r {sha_ref}`）；"
+                "禁止以 `git archive`、`cp -r` 或 `git clone` 解包或複製完整專案副本到 `$ORCH_SCRATCH_DIR` 或 `/tmp`。\n"
+            )
+        else:
+            source_guidance = (
+                "- 此事件未綁定 submitted SHA；請先於已核實的唯讀工作樹核對 `git rev-parse HEAD` "
+                "與 canonical `ai-status.json` 的 `review_submission`（`source_base` / `source_head`）一致，"
+                "再以唯讀 Git 查詢核對（`git show HEAD:<path>`、`git diff <canonical-source-base>...HEAD`、`git ls-tree -r HEAD`）；"
+                "禁止依臆測的固定 SHA 產生差異指令，亦禁止以 `git archive`、`cp -r` 或 `git clone` 解包或複製完整專案副本到 `$ORCH_SCRATCH_DIR` 或 `/tmp`。\n"
+            )
         branch_work_guardrails = (
             "進入 task 審查前，先確認你在正確的審查狀態上：\n"
             f"- 預期審查分支或 exact submitted head：`{branch_name}`（若為 merged PR 則為 exact submitted source 鎖定狀態）。\n"
             f"- 如果目前工作區狀態不對，優先使用 `./delivery_toolchain/git/task_start.sh \"{task_id}\"` 核對，不要手寫臨時 branch 規則。\n"
             "- 審查工作區為唯讀核對；如果 working tree 有未 commit diff，回報 blocker，不要 stash、不要繼續。\n"
-            f"- 同任務同 SHA（`{sha_ref}`）重審時，重用已核實的唯讀工作樹並使用唯讀 Git 查詢"
-            f"（`git show {sha_ref}:<path>`、`{diff_cmd}`、`git ls-tree -r {sha_ref}`）；"
-            "禁止以 `git archive`、`cp -r` 或 `git clone` 解包或複製完整專案副本到 `$ORCH_SCRATCH_DIR` 或 `/tmp`。\n"
-            "- 每輪 `$ORCH_SCRATCH_DIR` 保持獨立可寫，僅存放小型審查筆記、差異摘要或測試紀錄；不得共用可寫暫存或刪除他輪暫存。\n"
+            + source_guidance
+            + "- 每輪 `$ORCH_SCRATCH_DIR` 保持獨立可寫，僅存放小型審查筆記、差異摘要或測試紀錄；不得共用可寫暫存或刪除他輪暫存。\n"
             "- 若送審 SHA 與先前不同，仍於已核實的工作樹以唯讀 Git 查詢核對新 SHA 與差異，不得解包完整副本。\n"
             "- 不得修改程式碼或推送新 commit；依上述規則執行 pre_review、approve 或 reopen。"
         )
