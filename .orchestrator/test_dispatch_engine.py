@@ -4039,8 +4039,12 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
         gc.disable()
         try:
-            with self.assertRaises(TimeoutError):
+            # Not ``assertRaises``: that clears the very frames which could keep it.
+            try:
                 worktree_cleanliness.call_before(time.monotonic() + 0.5, slowly, name="a late watch")
+                self.fail("it was waited for")
+            except TimeoutError:
+                pass
             waiting = worktree_cleanliness._LATE_CALLS["a late watch"]
             os.fstat(made[0])
             late.set()
