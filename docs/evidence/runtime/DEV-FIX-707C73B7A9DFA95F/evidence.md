@@ -2,7 +2,7 @@
 
 PR #2324。共用問題 listing-history-read-contention，原卡 ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227。合併後交回原卡同步 dev，並執行正式完整產品 E2E。F11 正式驗收保留。
 
-本輪先把 origin/dev 359b6d61e0 正常合併進分支（a2e47860bd，無衝突），再加入本目錄的檔案。五個產品與測試檔案與 58612a9d7d 完全相同，所以下面的量測仍適用。
+v11 補件由 Pi 依 helper lease generation 1 接回 a864ad55／PR #2324。已 fetch 並確認 origin/dev 359b6d61e0 是本分支祖先（前輪 a2e47860bd 已正常合併），工作樹乾淨。五個產品與測試檔案仍與 58612a9d7d 完全相同；本輪只修正既有 reconcile.py 與證據，不另建產品或統計入口。現行完整逐輪對照見第 9 節。
 
 ### 1. 更正與結論
 **更正 PR 留言 8284228819。** 該留言第 4 節的三句因果敘述撤回，以本頁為準：
@@ -14,7 +14,7 @@ PR #2324。共用問題 listing-history-read-contention，原卡 ODP-P10-GANTT-V
 | 「主機爭用本身就足以造成逾時」 | 撤回。PSI 是整台主機在該輪的觀察值，不能證明延遲的原因。 |
 
 **可以確定的**
-- 單筆 history 與照片讀取不再建立全量快照，取件與可見性投影的時間隨之消失。
+- 單筆 history 與照片讀取不再建立全量快照，多餘的全量取件與投影工作已移除；單筆 get_listing 與可見性投影仍存在，不是零耗時。
 - 切換物件、讀取者或卸載時，瀏覽器會取消被取代的 history 請求，過期結果不會覆蓋新資料。
 - 五秒內完成的 decide：原始批次修正版 84/90、基準 90/90，其中上線組合（修正且會取消）30/30。重建批次修正版 60/60、基準 30/30。兩批不合併。
 
@@ -46,8 +46,8 @@ NEW=$(mktemp -d)
 sed -n '/^<!-- file:extract.py -->$/,/^<!-- end -->$/p' evidence.md | sed '1,3d' | sed '/^```$/,$d' > "$NEW/extract.py"
 echo "1520c98a287c8c0af02d4728648186d7e95bd7e3f7c2d8a786b91ec6f0e7b250  $NEW/extract.py" | sha256sum -c
 python3 "$NEW/extract.py" tools.md "$NEW/bench"
-python3 "$NEW/bench/reconcile.py" original-requests.csv      # 第 3、4 節的原始表格
-python3 "$NEW/bench/reconcile.py" rebuild-requests.csv       # 第 3、4 節的重建表格
+python3 "$NEW/bench/reconcile.py" --self-test                # 7 個回歸方法，含所有指定邊界與失敗類別
+python3 "$NEW/bench/reconcile.py" original-requests.csv rebuild-requests.csv # 第 9 節，資料集不合併
 bash "$NEW/bench/compare.sh" <repo clone> "$NEW/work"        # 約 7 分鐘，重跑整個對照
 ```
 
@@ -85,7 +85,7 @@ for name, body in blocks:
 
 <details><summary>原件 13 個檔案的雜湊（接手時全部核對相符）</summary>
 
-本目錄的 `tools.md`、兩份 CSV、三份瀏覽器紀錄與原件逐位元相同。`evidence.md` 是原件加上本輪的更正與補驗，所以雜湊不同。其餘六個程式檔由上面的指令還原。
+下表保留接手時的歷史雜湊，不是現行工具的清單。兩份 CSV、三份瀏覽器紀錄仍與原件逐位元相同。v11 修改了 `tools.md` 內唯一的 reconcile.py 與本頁；現行工具雜湊在 tools.md 表頭，交付檔案雜湊以 SHA256SUMS 為準。extract.py 與其他四個工具未改。
 
 ```text
 f52054656a79886af9d7add9c23c5137ddb21138cd56a7aa57c1949f610542ce  bench2.py
@@ -113,7 +113,7 @@ d963e873c217777af950943af5d5dae09523e0d6d86c9c25055270ef3b12ec6a  reconcile.py
 | bench-shared-seed.json | `4d1d52df…ff075a` | `b1cf68f7…c9414ee` |
 | 內容摘要 | `a5ea7a16…b4bab5e` | `a5ea7a16…b4bab5e` |
 
-**本輪還原核對。** 在空目錄只用本目錄的檔案還原，五個工具與原件逐位元相同，用還原的 `seed_bench.py` 重建的兩份輸入與內容摘要都等於上表的重建值，兩份 CSV 重新對帳的結果與第 4 節的表格相同，退出碼皆為 0。完整的 compare.sh 在前一輪以空環境實跑過，本輪沒有重跑。
+**還原核對。** 前輪從空目錄還原並用 seed_bench.py 重建的兩份輸入與內容摘要皆符合上表。v11 再從空目錄還原現行五工具；四個未改工具逐位元相同，reconcile.py 核對新雜湊。自測、兩份 CSV 的共同入口對帳及重新匯出／讀回皆 exit 0。另以還原的 seed_bench.py、Python 3.12.14、SQLite 3.53.1 在新空目錄重建輸入，exit 0：DB `cd5a56422cba07c85e6396b10ae8128cd33a1bdceee1724feaaec062e6f9999e`、seed JSON `b1cf68f7381194e9a0b7bd4eeed225b7f47954945d841f5df80805930c9414ee`、內容摘要 `a5ea7a1625ac93d912b057272c913cc80d3cad7a3b840845eedb2716ab4bab5e`，三者全符合前輪值。第 9 節是同一對帳入口的完整輸出。完整 compare.sh 前輪已從空環境實跑，本輪不重跑負載，也不把靜態重算或 seed 重建算成新量測。
 
 ### 3. 五秒內完成的 decide
 
@@ -126,7 +126,7 @@ d963e873c217777af950943af5d5dae09523e0d6d86c9c25055270ef3b12ec6a  reconcile.py
 | 基準合計 | 90/90 | 30/30 |
 | 修正合計 | 84/90 | 60/60 |
 
-兩批分開計算，不合併。所有有 HTTP 回應的請求都是 200，沒有未知終態。
+兩批分開計算，不合併。所有非取消的客戶端請求皆為 HTTP 200；無服務端受理觀測的請求另列未知，不等於確定未到達。原 CSV 已取整的時間不反推精度；本批 decide 無 5000 ms 臨界值，HTTP 200 且確定小於 5000 ms 的結果仍為 84/90、90/90、30/30，逐筆差異為零。原始 732 筆也與原 JSON 逐鍵核對，180 筆 decide 的分類一致。
 
 **六筆超限**（全部在「修正，不取消」，終態皆為 HTTP 200，客戶端期限由量測腳本事後以 5000 ms 判定）
 
@@ -143,8 +143,8 @@ d963e873c217777af950943af5d5dae09523e0d6d86c9c25055270ef3b12ec6a  reconcile.py
 - 六筆的原因都無法由這些資料判定。重建的兩輪沒有再出現，目前沒有可重現的本卡退步。樣本只有每組 30 筆，不能證明不會再發生。
 - 這是隔離資料的結果，不算 Gantt 完整負載通過。
 
-### 4. 逐輪對帳：取消與服務端終態
-取消只結束客戶端等待。已送到服務端的請求仍會執行完成，原始與重建都沒有例外。快速切換情境合計：
+### 4. 全體請求負載（前輪輸出存檔，現行結果見第 9 節）
+以下表格保留前輪摘要供差異核對，不是末次有效請求配對。原欄「未到服務端」一律更正為「未觀測受理／未知」，不能證明未到達。已觀測到的服務端紀錄皆 finished 且 200；取消只結束客戶端等待，不能推論未觀測請求的終態。第 9 節重新按紀錄存在判斷受理，與 finished 分列，且階段中位數明標為全體負載，不充當末次有效對照。快速切換情境合計：
 
 | 批次與組合 | 發出 | 嘗試取消 | 客戶端取消 | 客戶端 200 | 服務端受理且完成 | 未到服務端 |
 |---|---|---|---|---|---|---|
@@ -154,7 +154,7 @@ d963e873c217777af950943af5d5dae09523e0d6d86c9c25055270ef3b12ec6a  reconcile.py
 
 重建有兩筆（1-fixed-cancel 的 r2-h1、r3-h2）呼叫了取消但仍收到 200，所以嘗試數與實際取消數分列。這是量測腳本的 Python 客戶端，原因未再追查，不代表瀏覽器行為。
 
-下表的階段欄為每筆 history 的中位數 ms。
+下表階段欄是所有已受理 history 的舊版中位數 ms，非 last_valid。現行入口改用 Decimal，舊表部分末位 0.01 ms 的差異只是顯示取整；不得用兩表顯示值推論原始精度。
 
 **重建**
 
@@ -258,13 +258,15 @@ d963e873c217777af950943af5d5dae09523e0d6d86c9c25055270ef3b12ec6a  reconcile.py
 
 本機追蹤紀錄中的 history：:342 共 7 筆，4 筆 net::ERR_ABORTED（其中 1 筆已收到 200 標頭）、2 筆 200、1 筆在案例結束時沒有終態。:1029 共 9 筆，5 筆 net::ERR_ABORTED、4 筆 200。成功的 decide 為 1208 與 1561 ms。
 
-### 6. 回歸（合併 dev 後的 a2e47860bd，本輪實跑）
-`test_listing_platform_observations.py` 33 通過（radar 24，其餘 9），`ListingPhotoHistory.test.tsx` 29 通過。略過皆為 0，退出碼皆為 0。
+### 6. 回歸（v11 anchor 48fd39000f59，產品檔未改，本輪實跑）
+2027-01-01 17:33Z 實跑：API 33 通過（radar 24，其餘 9，36.64 秒），UI 29 通過（48.03 秒）。略過皆為 0，退出碼皆為 0。由原 shell 的同步退出碼與 JUnit 判定，非輪詢摘要。產品與測試五檔對 58612a9d7d 的 diff 為空。
 
 ```bash
-python -m pytest tests/integration/test_listing_platform_observations.py
-cd apps/web && npx vitest run features/operator/network/__tests__/ListingPhotoHistory.test.tsx
+MLFLOW_DISABLE_AGENT_HINT=1 uv run --python 3.12 pytest tests/integration/test_listing_platform_observations.py --junitxml="$ORCH_SCRATCH_DIR/api-junit.xml"
+cd apps/web && npx vitest run features/operator/network/__tests__/ListingPhotoHistory.test.tsx --reporter=default --reporter=junit --outputFile.junit="$ORCH_SCRATCH_DIR/ui-junit.xml"
 ```
+
+首次未指定 Python 的 `uv run pytest` 在安裝依賴前 exit 2：系統選到 CPython 3.14，但 pgserver 0.1.4 只有 cp312 wheel，沒有啟動測試。明確用專案既有 Python 3.12 後如上通過；不是產品失敗或放寬斷言。
 
 | 要求 | 測試 |
 |---|---|
@@ -340,7 +342,9 @@ cd apps/web && npx vitest run features/operator/network/__tests__/ListingPhotoHi
 - 指定案例在修正版有 3 次未通過，基準為 0 次。3 次都在先後執行的組別，其中 1 次在 `admit`，2 次在更早的上游工作。同時執行的 5 輪兩版皆通過。這裡的樣本不足以比較失敗率。
 - 交回原生 parser 原卡 DEV-FIX-B35D37E9077FD32D-DEV（PR #2264）：`admit` 與 `_accept` 在主機壓力 60% 以上時接近或用盡 750 ms。本卡不改其檔案。
 
-新 SHA 的 CI 結果以 PR #2324 的檢查為準。本頁隨該 SHA 提交，無法事先記載。
+**v11 追查 53168577922/1。** 此 run 的 head 是 a864ad553dfa2fceaa0cd7dc83df029799d97a42；前輪審查時尚在執行，2027-01-01 17:34Z 查得 completed / success。product-db (0/1/2)、product-node、product-api-contract、product-security、orchestrator、product-e2e-acceptance 與 product-e2e-gate 都 success；最後結束的 product-lint-unit (2)（job 164645323614）為 7244 passed、398 subtests passed，exit success。沒有失敗的 CI job／step。容器清理列印的 PG ERROR/FATAL 不是測試失敗收據，不能當成前一輪 fixture 逾時重現。Request automatic dev release after checks 為 skipped，不是失敗。
+
+PR 的 task-review-gate 在 v11 退修後為 failure，是既有獨審未核准的狀態，非 product-db 的彙總失敗；不繞過。新 SHA 推送後仍須跑必要 CI 並送 Codex 獨審；舊 SHA 的 success 不冒充新 SHA 通過。
 
 <details><summary>重跑方式與計時外掛</summary>
 
@@ -450,3 +454,284 @@ def pytest_runtest_setup(item):
 - 每次 service 呼叫仍在租戶鎖內重載狀態並重建 service。這在 resolver 層，不屬本卡。
 - 原生 parser 的期限問題由 DEV-FIX-B35D37E9077FD32D-DEV（PR #2264）處理，本卡未改其檔案，也未放寬期限。
 - 完整產品負載由 ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227 在合併後驗證，F11 正式驗收保留。
+
+### 9. v11 現行逐鍵結果（唯一 reconcile.py 的生成輸出）
+
+配對鍵是資料集、批次（run 前綴）、情境、情境內輪次與請求序號。使用 last_valid 選末次有效 history，再取同輪 `-d`，跨版本要求相同 history 序號。重複完整鍵或多個 last_valid 立即拒絕；缺紀錄與缺對照明列，不跨輪補齊。standalone 本來沒有 history，獨立保留 decide 分母。
+
+- 優先核對重建批次 1 的 base-keep 對 fixed-cancel：r0-h5 至 r4-h5 雙端皆 HTTP 200、服務端 finished=1，逐輪快照為 1→0；同輪 decide 皆 1/1。完整逐輪取件／可見性／組裝和 decide 耗時在下面，不以所有 history 中位數替代。
+- 兩份資料共有 1098 筆（732＋366），其中 warm-up 18 筆僅保存、不計正式分母；270 個 decide 與 810 個 history。對照有 180 組（含 60 組 standalone、120 組 last_valid history），無重複鍵、無缺單側請求、無序號錯配。對照分母不跨組相加：同一 decide 可能同時出現在部署組合與控制組。
+- 原始批次 3、4 缺 fixed-cancel 與 base-cancel；重建批次 1、2 缺 base-cancel。因此缺少的六個「比較組」明列 MISSING RUN。可比的所有批次與三個情境均列出；不借用其他批次。
+- 成功只算 client=http、HTTP 200、未取整 ms <5000。4999.9 通過；5000 與 5000.1 不通過；快速非 200、缺終態、取消均不能當達標。原 CSV 的 5000 若出現會列 unknown-boundary，不反推取整前數字。新 JSON→CSV 保留原始計時並標 timing_precision=raw，受理另存 server_observed。
+- 舊 original CSV 有九筆 `not_received` 哨兵與補零欄位，它不是 HTTP 狀態或受理紀錄。已對原 out/、out3/ 共 732 筆 JSON 逐鍵核對：九筆 server 都是 None；180 筆 decide 的 raw/CSV 達標分類全部一致。reconcile.py 只對這個已知缺紀錄編碼保留未知，其他無標頭但有 server 紀錄仍算受理，finished 獨立判斷。
+- 九筆原始未知：1-base-cancel r1-h3、r1-h4；2-base-cancel r3-h1、r3-h2、r3-h3、r4-h0、r4-h1、r4-h3；2-fixed-cancel r4-h4。重建五筆未知：1-fixed-cancel r3-h3、r3-h4、r4-h2、r4-h3、r4-h4。都不能報成確定未到達。修正前後受理／完成計數相同，只更正未知語意。
+- 既有六筆超限與第 3 節逐筆一致：1-fixed-keep r3-d；4-fixed-keep s1-d、s4-d、o0-d、o1-d、o2-d。原始修正 84/90、基準 90/90、部署組合 30/30 均不變；重建修正 60/60、基準 30/30 亦不變。仍不能宣稱正式超時已消失。
+- 自測包含 4999.9／5000／5000.1、快速 503、缺終態、已受理無標頭且未完成、完全缺紀錄、取消、原始缺紀錄哨兵、重複鍵、多 last_valid、跨資料集隔離、缺配對及序號錯配。7 個測試方法全部通過；自測初版缺件訊息斷言曾失敗（預期字串漏寫 decide），已修正斷言並重跑通過，未改產品測試斷言。
+
+以下由空目錄還原的現行工具直接生成，沒有另一套統計實作：
+
+<!-- generated: reconcile.py original-requests.csv rebuild-requests.csv -->
+Timing: raw JSON retains unrounded ms; legacy CSV is rounded; HTTP 200 AND <5000ms required.
+Server acceptance = observed record; completion = finished; absent record = unknown (NOT proven unreceived).
+All-request load below excludes warm-up. Phase medians are LOAD only, not last_valid comparisons.
+
+| dataset | run | scenario | decide pass/issued | decide late/non200/unknown | history issued/attempt/cancel/http200/unknown | history accepted/finished/finished200/unobserved | snapshots | fetch/visibility/assemble medians ms |
+|---|---|---|---|---|---|---|---|---|
+| original-requests | 1-base-cancel | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| original-requests | 1-base-cancel | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 15 | 32.00/140.00/0.75 |
+| original-requests | 1-base-cancel | rapid | 5/5 | 0/0/0 | 30/25/25/5/0 | 28/28/28/2 | 28 | 24.00/98.00/0.75 |
+| original-requests | 1-base-keep | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| original-requests | 1-base-keep | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 15 | 23.00/101.00/0.77 |
+| original-requests | 1-base-keep | rapid | 5/5 | 0/0/0 | 30/0/0/30/0 | 30/30/30/0 | 30 | 24.00/91.00/0.74 |
+| original-requests | 1-fixed-cancel | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| original-requests | 1-fixed-cancel | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 0 | 0.01/0.18/0.70 |
+| original-requests | 1-fixed-cancel | rapid | 5/5 | 0/0/0 | 30/25/25/5/0 | 30/30/30/0 | 0 | 0.01/0.19/0.72 |
+| original-requests | 1-fixed-keep | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| original-requests | 1-fixed-keep | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 0 | 0.01/0.28/1.03 |
+| original-requests | 1-fixed-keep | rapid | 4/5 | 1/0/0 | 30/0/0/30/0 | 30/30/30/0 | 0 | 0.02/0.28/1.08 |
+| original-requests | 2-base-cancel | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| original-requests | 2-base-cancel | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 15 | 24.00/101.00/0.91 |
+| original-requests | 2-base-cancel | rapid | 5/5 | 0/0/0 | 30/25/25/5/0 | 24/24/24/6 | 24 | 24.00/113.00/0.93 |
+| original-requests | 2-base-keep | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| original-requests | 2-base-keep | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 15 | 31.00/143.00/0.79 |
+| original-requests | 2-base-keep | rapid | 5/5 | 0/0/0 | 30/0/0/30/0 | 30/30/30/0 | 30 | 25.00/116.00/0.76 |
+| original-requests | 2-fixed-cancel | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| original-requests | 2-fixed-cancel | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 0 | 0.01/0.23/0.92 |
+| original-requests | 2-fixed-cancel | rapid | 5/5 | 0/0/0 | 30/25/25/5/0 | 29/29/29/1 | 0 | 0.02/0.25/0.97 |
+| original-requests | 2-fixed-keep | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| original-requests | 2-fixed-keep | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 0 | 0.01/0.25/1.03 |
+| original-requests | 2-fixed-keep | rapid | 5/5 | 0/0/0 | 30/0/0/30/0 | 30/30/30/0 | 0 | 0.02/0.25/1.08 |
+| original-requests | 3-base-keep | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| original-requests | 3-base-keep | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 15 | 31.00/141.00/0.93 |
+| original-requests | 3-base-keep | rapid | 5/5 | 0/0/0 | 30/0/0/30/0 | 30/30/30/0 | 30 | 31.00/137.00/0.93 |
+| original-requests | 3-fixed-keep | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| original-requests | 3-fixed-keep | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 0 | 0.01/0.26/0.92 |
+| original-requests | 3-fixed-keep | rapid | 5/5 | 0/0/0 | 30/0/0/30/0 | 30/30/30/0 | 0 | 0.02/0.26/0.94 |
+| original-requests | 4-base-keep | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| original-requests | 4-base-keep | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 15 | 26.00/122.00/0.79 |
+| original-requests | 4-base-keep | rapid | 5/5 | 0/0/0 | 30/0/0/30/0 | 30/30/30/0 | 30 | 39.00/163.00/1.00 |
+| original-requests | 4-fixed-keep | standalone | 3/5 | 2/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| original-requests | 4-fixed-keep | overlap | 2/5 | 3/0/0 | 15/0/0/15/0 | 15/15/15/0 | 0 | 0.01/0.27/1.11 |
+| original-requests | 4-fixed-keep | rapid | 5/5 | 0/0/0 | 30/0/0/30/0 | 30/30/30/0 | 0 | 0.02/0.25/0.95 |
+
+original-requests totals (pass/issued): base-cancel=30/30, base-keep=60/60, fixed-cancel=30/30, fixed-keep=54/60
+- original-requests/1-fixed-keep/r3-d: late; http:200;srv:200/finished=1; client=5822ms, server=5816, load=759, build=991, decide=599
+- original-requests/4-fixed-keep/s1-d: late; http:200;srv:200/finished=1; client=6221ms, server=6190, load=1509, build=3701, decide=90
+- original-requests/4-fixed-keep/s4-d: late; http:200;srv:200/finished=1; client=8924ms, server=8915, load=1314, build=4658, decide=440
+- original-requests/4-fixed-keep/o0-d: late; http:200;srv:200/finished=1; client=13693ms, server=13510, load=2048, build=2909, decide=35
+- original-requests/4-fixed-keep/o1-d: late; http:200;srv:200/finished=1; client=11533ms, server=11428, load=434, build=1271, decide=77
+- original-requests/4-fixed-keep/o2-d: late; http:200;srv:200/finished=1; client=17228ms, server=16848, load=1300, build=1609, decide=111
+
+| rebuild-requests | 1-base-keep | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| rebuild-requests | 1-base-keep | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 15 | 35.86/123.89/0.74 |
+| rebuild-requests | 1-base-keep | rapid | 5/5 | 0/0/0 | 30/0/0/30/0 | 30/30/30/0 | 30 | 36.98/145.56/0.94 |
+| rebuild-requests | 1-fixed-cancel | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| rebuild-requests | 1-fixed-cancel | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 0 | 0.01/0.19/0.67 |
+| rebuild-requests | 1-fixed-cancel | rapid | 5/5 | 0/0/0 | 30/25/23/7/0 | 25/25/25/5 | 0 | 0.01/0.22/0.91 |
+| rebuild-requests | 1-fixed-keep | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| rebuild-requests | 1-fixed-keep | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 0 | 0.01/0.20/0.66 |
+| rebuild-requests | 1-fixed-keep | rapid | 5/5 | 0/0/0 | 30/0/0/30/0 | 30/30/30/0 | 0 | 0.02/0.26/0.93 |
+| rebuild-requests | 2-base-keep | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| rebuild-requests | 2-base-keep | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 15 | 35.46/150.64/0.90 |
+| rebuild-requests | 2-base-keep | rapid | 5/5 | 0/0/0 | 30/0/0/30/0 | 30/30/30/0 | 30 | 21.90/87.54/0.68 |
+| rebuild-requests | 2-fixed-cancel | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| rebuild-requests | 2-fixed-cancel | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 0 | 0.01/0.23/0.89 |
+| rebuild-requests | 2-fixed-cancel | rapid | 5/5 | 0/0/0 | 30/25/25/5/0 | 30/30/30/0 | 0 | 0.02/0.22/0.72 |
+| rebuild-requests | 2-fixed-keep | standalone | 5/5 | 0/0/0 | 0/0/0/0/0 | 0/0/0/0 | 0 | -/-/- |
+| rebuild-requests | 2-fixed-keep | overlap | 5/5 | 0/0/0 | 15/0/0/15/0 | 15/15/15/0 | 0 | 0.01/0.23/0.70 |
+| rebuild-requests | 2-fixed-keep | rapid | 5/5 | 0/0/0 | 30/0/0/30/0 | 30/30/30/0 | 0 | 0.01/0.18/0.68 |
+
+rebuild-requests totals (pass/issued): base-keep=30/30, fixed-cancel=30/30, fixed-keep=30/30
+
+
+## Matched last_valid + same-round decide (no cross-dataset/batch/request pairing)
+Each side: history rid; client/server terminal; fetch/visibility/assemble ms; snapshot calls; decide rid; client/server terminal; client/decide-body ms; pass/issued.
+Standalone has no history by design. Missing comparison runs are reported, never borrowed from another batch.
+| dataset/batch | comparison A:B | scenario/round | A | B | pair |
+|---|---|---|---|---|---|
+| original-requests/1 | base-keep:fixed-cancel | standalone/0 | no-history; s0-d;http:200;srv:200/finished=1;418/14;1/1(pass) | no-history; s0-d;http:200;srv:200/finished=1;375/17;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | standalone/1 | no-history; s1-d;http:200;srv:200/finished=1;532/11;1/1(pass) | no-history; s1-d;http:200;srv:200/finished=1;529/13;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | standalone/2 | no-history; s2-d;http:200;srv:200/finished=1;546/14;1/1(pass) | no-history; s2-d;http:200;srv:200/finished=1;528/202;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | standalone/3 | no-history; s3-d;http:200;srv:200/finished=1;368/13;1/1(pass) | no-history; s3-d;http:200;srv:200/finished=1;348/13;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | standalone/4 | no-history; s4-d;http:200;srv:200/finished=1;574/14;1/1(pass) | no-history; s4-d;http:200;srv:200/finished=1;653/12;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | overlap/0 | o0-h2;http:200;srv:200/finished=1;25/323/0.75;snap=1; o0-d;http:200;srv:200/finished=1;1570/12;1/1(pass) | o0-h2;http:200;srv:200/finished=1;0.01/0.24/0.65;snap=0; o0-d;http:200;srv:200/finished=1;1706/14;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | overlap/1 | o1-h2;http:200;srv:200/finished=1;20/314/0.72;snap=1; o1-d;http:200;srv:200/finished=1;1420/14;1/1(pass) | o1-h2;http:200;srv:200/finished=1;0.01/0.19/0.94;snap=0; o1-d;http:200;srv:200/finished=1;1280/13;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | overlap/2 | o2-h2;http:200;srv:200/finished=1;22/78/0.96;snap=1; o2-d;http:200;srv:200/finished=1;1782/24;1/1(pass) | o2-h2;http:200;srv:200/finished=1;0.01/0.17/0.69;snap=0; o2-d;http:200;srv:200/finished=1;1478/13;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | overlap/3 | o3-h2;http:200;srv:200/finished=1;21/340/0.91;snap=1; o3-d;http:200;srv:200/finished=1;2738/23;1/1(pass) | o3-h2;http:200;srv:200/finished=1;0.01/0.18/0.61;snap=0; o3-d;http:200;srv:200/finished=1;1379/13;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | overlap/4 | o4-h2;http:200;srv:200/finished=1;272/101/0.92;snap=1; o4-d;http:200;srv:200/finished=1;2377/24;1/1(pass) | o4-h2;http:200;srv:200/finished=1;0.01/0.17/0.71;snap=0; o4-d;http:200;srv:200/finished=1;1280/13;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | rapid/0 | r0-h5;http:200;srv:200/finished=1;33/138/0.73;snap=1; r0-d;http:200;srv:200/finished=1;3011/23;1/1(pass) | r0-h5;http:200;srv:200/finished=1;0.01/0.19/0.77;snap=0; r0-d;http:200;srv:200/finished=1;1654/13;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | rapid/1 | r1-h5;http:200;srv:200/finished=1;24/93/0.69;snap=1; r1-d;http:200;srv:200/finished=1;2586/17;1/1(pass) | r1-h5;http:200;srv:200/finished=1;0.01/0.17/0.76;snap=0; r1-d;http:200;srv:200/finished=1;1898/13;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | rapid/2 | r2-h5;http:200;srv:200/finished=1;22/83/0.74;snap=1; r2-d;http:200;srv:200/finished=1;2291/16;1/1(pass) | r2-h5;http:200;srv:200/finished=1;0.02/0.2/0.93;snap=0; r2-d;http:200;srv:200/finished=1;2174/27;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | rapid/3 | r3-h5;http:200;srv:200/finished=1;21/87/0.7;snap=1; r3-d;http:200;srv:200/finished=1;2190/15;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.03/0.25/0.74;snap=0; r3-d;http:200;srv:200/finished=1;1831/15;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-cancel | rapid/4 | r4-h5;http:200;srv:200/finished=1;25/94/0.71;snap=1; r4-d;http:200;srv:200/finished=1;2459/17;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.03/0.24/0.9;snap=0; r4-d;http:200;srv:200/finished=1;1802/13;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | standalone/0 | no-history; s0-d;http:200;srv:200/finished=1;418/14;1/1(pass) | no-history; s0-d;http:200;srv:200/finished=1;328/13;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | standalone/1 | no-history; s1-d;http:200;srv:200/finished=1;532/11;1/1(pass) | no-history; s1-d;http:200;srv:200/finished=1;567/14;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | standalone/2 | no-history; s2-d;http:200;srv:200/finished=1;546/14;1/1(pass) | no-history; s2-d;http:200;srv:200/finished=1;558/204;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | standalone/3 | no-history; s3-d;http:200;srv:200/finished=1;368/13;1/1(pass) | no-history; s3-d;http:200;srv:200/finished=1;382/13;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | standalone/4 | no-history; s4-d;http:200;srv:200/finished=1;574/14;1/1(pass) | no-history; s4-d;http:200;srv:200/finished=1;676/13;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | overlap/0 | o0-h2;http:200;srv:200/finished=1;25/323/0.75;snap=1; o0-d;http:200;srv:200/finished=1;1570/12;1/1(pass) | o0-h2;http:200;srv:200/finished=1;0.01/0.19/2.66;snap=0; o0-d;http:200;srv:200/finished=1;1736/21;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | overlap/1 | o1-h2;http:200;srv:200/finished=1;20/314/0.72;snap=1; o1-d;http:200;srv:200/finished=1;1420/14;1/1(pass) | o1-h2;http:200;srv:200/finished=1;0.01/0.59/3.05;snap=0; o1-d;http:200;srv:200/finished=1;4810/49;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | overlap/2 | o2-h2;http:200;srv:200/finished=1;22/78/0.96;snap=1; o2-d;http:200;srv:200/finished=1;1782/24;1/1(pass) | o2-h2;http:200;srv:200/finished=1;0.01/1.6/1.01;snap=0; o2-d;http:200;srv:200/finished=1;4097/29;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | overlap/3 | o3-h2;http:200;srv:200/finished=1;21/340/0.91;snap=1; o3-d;http:200;srv:200/finished=1;2738/23;1/1(pass) | o3-h2;http:200;srv:200/finished=1;0.01/0.43/1.09;snap=0; o3-d;http:200;srv:200/finished=1;4172/37;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | overlap/4 | o4-h2;http:200;srv:200/finished=1;272/101/0.92;snap=1; o4-d;http:200;srv:200/finished=1;2377/24;1/1(pass) | o4-h2;http:200;srv:200/finished=1;0.02/1.16/0.96;snap=0; o4-d;http:200;srv:200/finished=1;4789/36;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | rapid/0 | r0-h5;http:200;srv:200/finished=1;33/138/0.73;snap=1; r0-d;http:200;srv:200/finished=1;3011/23;1/1(pass) | r0-h5;http:200;srv:200/finished=1;0.01/0.66/0.98;snap=0; r0-d;http:200;srv:200/finished=1;4039/474;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | rapid/1 | r1-h5;http:200;srv:200/finished=1;24/93/0.69;snap=1; r1-d;http:200;srv:200/finished=1;2586/17;1/1(pass) | r1-h5;http:200;srv:200/finished=1;0.02/2/1.01;snap=0; r1-d;http:200;srv:200/finished=1;4337/65;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | rapid/2 | r2-h5;http:200;srv:200/finished=1;22/83/0.74;snap=1; r2-d;http:200;srv:200/finished=1;2291/16;1/1(pass) | r2-h5;http:200;srv:200/finished=1;0.1/0.32/1.06;snap=0; r2-d;http:200;srv:200/finished=1;3926/36;1/1(pass) | matched |
+| original-requests/1 | base-keep:fixed-keep | rapid/3 | r3-h5;http:200;srv:200/finished=1;21/87/0.7;snap=1; r3-d;http:200;srv:200/finished=1;2190/15;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.02/1.25/1.08;snap=0; r3-d;http:200;srv:200/finished=1;5822/599;0/1(late) | matched |
+| original-requests/1 | base-keep:fixed-keep | rapid/4 | r4-h5;http:200;srv:200/finished=1;25/94/0.71;snap=1; r4-d;http:200;srv:200/finished=1;2459/17;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.02/0.26/1.09;snap=0; r4-d;http:200;srv:200/finished=1;3914/44;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | standalone/0 | no-history; s0-d;http:200;srv:200/finished=1;2840/147;1/1(pass) | no-history; s0-d;http:200;srv:200/finished=1;375/17;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | standalone/1 | no-history; s1-d;http:200;srv:200/finished=1;3003/68;1/1(pass) | no-history; s1-d;http:200;srv:200/finished=1;529/13;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | standalone/2 | no-history; s2-d;http:200;srv:200/finished=1;3858/32;1/1(pass) | no-history; s2-d;http:200;srv:200/finished=1;528/202;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | standalone/3 | no-history; s3-d;http:200;srv:200/finished=1;1173/27;1/1(pass) | no-history; s3-d;http:200;srv:200/finished=1;348/13;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | standalone/4 | no-history; s4-d;http:200;srv:200/finished=1;1678/51;1/1(pass) | no-history; s4-d;http:200;srv:200/finished=1;653/12;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | overlap/0 | o0-h2;http:200;srv:200/finished=1;34/435/0.98;snap=1; o0-d;http:200;srv:200/finished=1;3127/23;1/1(pass) | o0-h2;http:200;srv:200/finished=1;0.01/0.24/0.65;snap=0; o0-d;http:200;srv:200/finished=1;1706/14;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | overlap/1 | o1-h2;http:200;srv:200/finished=1;35/414/0.75;snap=1; o1-d;http:200;srv:200/finished=1;2685/15;1/1(pass) | o1-h2;http:200;srv:200/finished=1;0.01/0.19/0.94;snap=0; o1-d;http:200;srv:200/finished=1;1280/13;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | overlap/2 | o2-h2;http:200;srv:200/finished=1;24/95/0.88;snap=1; o2-d;http:200;srv:200/finished=1;2220/26;1/1(pass) | o2-h2;http:200;srv:200/finished=1;0.01/0.17/0.69;snap=0; o2-d;http:200;srv:200/finished=1;1478/13;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | overlap/3 | o3-h2;http:200;srv:200/finished=1;21/74/0.97;snap=1; o3-d;http:200;srv:200/finished=1;2186/14;1/1(pass) | o3-h2;http:200;srv:200/finished=1;0.01/0.18/0.61;snap=0; o3-d;http:200;srv:200/finished=1;1379/13;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | overlap/4 | o4-h2;http:200;srv:200/finished=1;20/83/0.63;snap=1; o4-d;http:200;srv:200/finished=1;1799/14;1/1(pass) | o4-h2;http:200;srv:200/finished=1;0.01/0.17/0.71;snap=0; o4-d;http:200;srv:200/finished=1;1280/13;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | rapid/0 | r0-h5;http:200;srv:200/finished=1;22/75/0.94;snap=1; r0-d;http:200;srv:200/finished=1;2352/17;1/1(pass) | r0-h5;http:200;srv:200/finished=1;0.01/0.19/0.77;snap=0; r0-d;http:200;srv:200/finished=1;1654/13;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | rapid/1 | r1-h5;http:200;srv:200/finished=1;37/142/0.97;snap=1; r1-d;http:200;srv:200/finished=1;2183/17;1/1(pass) | r1-h5;http:200;srv:200/finished=1;0.01/0.17/0.76;snap=0; r1-d;http:200;srv:200/finished=1;1898/13;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | rapid/2 | r2-h5;http:200;srv:200/finished=1;25/93/0.76;snap=1; r2-d;http:200;srv:200/finished=1;2871/16;1/1(pass) | r2-h5;http:200;srv:200/finished=1;0.02/0.2/0.93;snap=0; r2-d;http:200;srv:200/finished=1;2174/27;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | rapid/3 | r3-h5;http:200;srv:200/finished=1;22/86/0.71;snap=1; r3-d;http:200;srv:200/finished=1;2544/16;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.03/0.25/0.74;snap=0; r3-d;http:200;srv:200/finished=1;1831/15;1/1(pass) | matched |
+| original-requests/1 | base-cancel:fixed-cancel | rapid/4 | r4-h5;http:200;srv:200/finished=1;21/78/0.75;snap=1; r4-d;http:200;srv:200/finished=1;2210/14;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.03/0.24/0.9;snap=0; r4-d;http:200;srv:200/finished=1;1802/13;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | standalone/0 | no-history; s0-d;http:200;srv:200/finished=1;408/14;1/1(pass) | no-history; s0-d;http:200;srv:200/finished=1;543/26;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | standalone/1 | no-history; s1-d;http:200;srv:200/finished=1;728/19;1/1(pass) | no-history; s1-d;http:200;srv:200/finished=1;705/14;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | standalone/2 | no-history; s2-d;http:200;srv:200/finished=1;632/19;1/1(pass) | no-history; s2-d;http:200;srv:200/finished=1;870/267;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | standalone/3 | no-history; s3-d;http:200;srv:200/finished=1;463/14;1/1(pass) | no-history; s3-d;http:200;srv:200/finished=1;587/22;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | standalone/4 | no-history; s4-d;http:200;srv:200/finished=1;748/23;1/1(pass) | no-history; s4-d;http:200;srv:200/finished=1;846/19;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | overlap/0 | o0-h2;http:200;srv:200/finished=1;36/445/0.98;snap=1; o0-d;http:200;srv:200/finished=1;2537/24;1/1(pass) | o0-h2;http:200;srv:200/finished=1;0/0.16/1.02;snap=0; o0-d;http:200;srv:200/finished=1;2430/25;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | overlap/1 | o1-h2;http:200;srv:200/finished=1;40/143/0.7;snap=1; o1-d;http:200;srv:200/finished=1;1933/15;1/1(pass) | o1-h2;http:200;srv:200/finished=1;0.01/0.25/0.67;snap=0; o1-d;http:200;srv:200/finished=1;1981/14;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | overlap/2 | o2-h2;http:200;srv:200/finished=1;31/85/0.89;snap=1; o2-d;http:200;srv:200/finished=1;1794/19;1/1(pass) | o2-h2;http:200;srv:200/finished=1;0.01/0.19/0.89;snap=0; o2-d;http:200;srv:200/finished=1;1481/15;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | overlap/3 | o3-h2;http:200;srv:200/finished=1;22/116/0.72;snap=1; o3-d;http:200;srv:200/finished=1;2313/14;1/1(pass) | o3-h2;http:200;srv:200/finished=1;0.02/0.24/0.94;snap=0; o3-d;http:200;srv:200/finished=1;2010/19;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | overlap/4 | o4-h2;http:200;srv:200/finished=1;21/118/0.79;snap=1; o4-d;http:200;srv:200/finished=1;2176/15;1/1(pass) | o4-h2;http:200;srv:200/finished=1;0.01/0.21/0.68;snap=0; o4-d;http:200;srv:200/finished=1;2026/206;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | rapid/0 | r0-h5;http:200;srv:200/finished=1;22/96/0.68;snap=1; r0-d;http:200;srv:200/finished=1;2459/19;1/1(pass) | r0-h5;http:200;srv:200/finished=1;0.01/0.36/0.91;snap=0; r0-d;http:200;srv:200/finished=1;1898/20;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | rapid/1 | r1-h5;http:200;srv:200/finished=1;33/114/0.76;snap=1; r1-d;http:200;srv:200/finished=1;2719/20;1/1(pass) | r1-h5;http:200;srv:200/finished=1;0.01/0.22/1.29;snap=0; r1-d;http:200;srv:200/finished=1;2806/22;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | rapid/2 | r2-h5;http:200;srv:200/finished=1;39/113/0.75;snap=1; r2-d;http:200;srv:200/finished=1;2654/14;1/1(pass) | r2-h5;http:200;srv:200/finished=1;0.03/0.22/0.97;snap=0; r2-d;http:200;srv:200/finished=1;2528/24;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | rapid/3 | r3-h5;http:200;srv:200/finished=1;40/343/1;snap=1; r3-d;http:200;srv:200/finished=1;2964/34;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.04/0.22/1.09;snap=0; r3-d;http:200;srv:200/finished=1;2546/27;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-cancel | rapid/4 | r4-h5;http:200;srv:200/finished=1;38/158/0.74;snap=1; r4-d;http:200;srv:200/finished=1;3759/23;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.04/0.28/0.98;snap=0; r4-d;http:200;srv:200/finished=1;2664/27;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | standalone/0 | no-history; s0-d;http:200;srv:200/finished=1;408/14;1/1(pass) | no-history; s0-d;http:200;srv:200/finished=1;983/25;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | standalone/1 | no-history; s1-d;http:200;srv:200/finished=1;728/19;1/1(pass) | no-history; s1-d;http:200;srv:200/finished=1;1902/29;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | standalone/2 | no-history; s2-d;http:200;srv:200/finished=1;632/19;1/1(pass) | no-history; s2-d;http:200;srv:200/finished=1;1536/554;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | standalone/3 | no-history; s3-d;http:200;srv:200/finished=1;463/14;1/1(pass) | no-history; s3-d;http:200;srv:200/finished=1;694/29;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | standalone/4 | no-history; s4-d;http:200;srv:200/finished=1;748/23;1/1(pass) | no-history; s4-d;http:200;srv:200/finished=1;1018/24;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | overlap/0 | o0-h2;http:200;srv:200/finished=1;36/445/0.98;snap=1; o0-d;http:200;srv:200/finished=1;2537/24;1/1(pass) | o0-h2;http:200;srv:200/finished=1;0.01/0.25/1.03;snap=0; o0-d;http:200;srv:200/finished=1;1879/19;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | overlap/1 | o1-h2;http:200;srv:200/finished=1;40/143/0.7;snap=1; o1-d;http:200;srv:200/finished=1;1933/15;1/1(pass) | o1-h2;http:200;srv:200/finished=1;0.01/0.24/1.1;snap=0; o1-d;http:200;srv:200/finished=1;2740/420;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | overlap/2 | o2-h2;http:200;srv:200/finished=1;31/85/0.89;snap=1; o2-d;http:200;srv:200/finished=1;1794/19;1/1(pass) | o2-h2;http:200;srv:200/finished=1;0.01/0.25/2.05;snap=0; o2-d;http:200;srv:200/finished=1;3258/23;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | overlap/3 | o3-h2;http:200;srv:200/finished=1;22/116/0.72;snap=1; o3-d;http:200;srv:200/finished=1;2313/14;1/1(pass) | o3-h2;http:200;srv:200/finished=1;0.02/0.23/0.95;snap=0; o3-d;http:200;srv:200/finished=1;3121/24;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | overlap/4 | o4-h2;http:200;srv:200/finished=1;21/118/0.79;snap=1; o4-d;http:200;srv:200/finished=1;2176/15;1/1(pass) | o4-h2;http:200;srv:200/finished=1;0.02/0.24/1.04;snap=0; o4-d;http:200;srv:200/finished=1;3340/24;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | rapid/0 | r0-h5;http:200;srv:200/finished=1;22/96/0.68;snap=1; r0-d;http:200;srv:200/finished=1;2459/19;1/1(pass) | r0-h5;http:200;srv:200/finished=1;0.01/0.25/1.27;snap=0; r0-d;http:200;srv:200/finished=1;3838/64;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | rapid/1 | r1-h5;http:200;srv:200/finished=1;33/114/0.76;snap=1; r1-d;http:200;srv:200/finished=1;2719/20;1/1(pass) | r1-h5;http:200;srv:200/finished=1;0.02/0.24/0.98;snap=0; r1-d;http:200;srv:200/finished=1;3686/35;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | rapid/2 | r2-h5;http:200;srv:200/finished=1;39/113/0.75;snap=1; r2-d;http:200;srv:200/finished=1;2654/14;1/1(pass) | r2-h5;http:200;srv:200/finished=1;0.02/0.24/0.98;snap=0; r2-d;http:200;srv:200/finished=1;3846/39;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | rapid/3 | r3-h5;http:200;srv:200/finished=1;40/343/1;snap=1; r3-d;http:200;srv:200/finished=1;2964/34;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.03/0.23/3.06;snap=0; r3-d;http:200;srv:200/finished=1;4129/42;1/1(pass) | matched |
+| original-requests/2 | base-keep:fixed-keep | rapid/4 | r4-h5;http:200;srv:200/finished=1;38/158/0.74;snap=1; r4-d;http:200;srv:200/finished=1;3759/23;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.03/0.23/2.93;snap=0; r4-d;http:200;srv:200/finished=1;4206/45;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | standalone/0 | no-history; s0-d;http:200;srv:200/finished=1;356/13;1/1(pass) | no-history; s0-d;http:200;srv:200/finished=1;543/26;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | standalone/1 | no-history; s1-d;http:200;srv:200/finished=1;640/16;1/1(pass) | no-history; s1-d;http:200;srv:200/finished=1;705/14;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | standalone/2 | no-history; s2-d;http:200;srv:200/finished=1;682/13;1/1(pass) | no-history; s2-d;http:200;srv:200/finished=1;870/267;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | standalone/3 | no-history; s3-d;http:200;srv:200/finished=1;465/14;1/1(pass) | no-history; s3-d;http:200;srv:200/finished=1;587/22;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | standalone/4 | no-history; s4-d;http:200;srv:200/finished=1;625/16;1/1(pass) | no-history; s4-d;http:200;srv:200/finished=1;846/19;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | overlap/0 | o0-h2;http:200;srv:200/finished=1;22/152/0.84;snap=1; o0-d;http:200;srv:200/finished=1;2047/24;1/1(pass) | o0-h2;http:200;srv:200/finished=1;0/0.16/1.02;snap=0; o0-d;http:200;srv:200/finished=1;2430/25;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | overlap/1 | o1-h2;http:200;srv:200/finished=1;28/83/0.99;snap=1; o1-d;http:200;srv:200/finished=1;2233/25;1/1(pass) | o1-h2;http:200;srv:200/finished=1;0.01/0.25/0.67;snap=0; o1-d;http:200;srv:200/finished=1;1981/14;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | overlap/2 | o2-h2;http:200;srv:200/finished=1;23/107/0.64;snap=1; o2-d;http:200;srv:200/finished=1;1881/14;1/1(pass) | o2-h2;http:200;srv:200/finished=1;0.01/0.19/0.89;snap=0; o2-d;http:200;srv:200/finished=1;1481/15;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | overlap/3 | o3-h2;http:200;srv:200/finished=1;20/117/0.91;snap=1; o3-d;http:200;srv:200/finished=1;2552/27;1/1(pass) | o3-h2;http:200;srv:200/finished=1;0.02/0.24/0.94;snap=0; o3-d;http:200;srv:200/finished=1;2010/19;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | overlap/4 | o4-h2;http:200;srv:200/finished=1;25/81/0.93;snap=1; o4-d;http:200;srv:200/finished=1;2011/25;1/1(pass) | o4-h2;http:200;srv:200/finished=1;0.01/0.21/0.68;snap=0; o4-d;http:200;srv:200/finished=1;2026/206;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | rapid/0 | r0-h5;http:200;srv:200/finished=1;22/87/0.65;snap=1; r0-d;http:200;srv:200/finished=1;2507/16;1/1(pass) | r0-h5;http:200;srv:200/finished=1;0.01/0.36/0.91;snap=0; r0-d;http:200;srv:200/finished=1;1898/20;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | rapid/1 | r1-h5;http:200;srv:200/finished=1;21/291/0.69;snap=1; r1-d;http:200;srv:200/finished=1;2480/14;1/1(pass) | r1-h5;http:200;srv:200/finished=1;0.01/0.22/1.29;snap=0; r1-d;http:200;srv:200/finished=1;2806/22;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | rapid/2 | r2-h5;http:200;srv:200/finished=1;24/109/0.81;snap=1; r2-d;http:200;srv:200/finished=1;2553/25;1/1(pass) | r2-h5;http:200;srv:200/finished=1;0.03/0.22/0.97;snap=0; r2-d;http:200;srv:200/finished=1;2528/24;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | rapid/3 | r3-h5;http:200;srv:200/finished=1;41/177/0.95;snap=1; r3-d;http:200;srv:200/finished=1;3036/28;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.04/0.22/1.09;snap=0; r3-d;http:200;srv:200/finished=1;2546/27;1/1(pass) | matched |
+| original-requests/2 | base-cancel:fixed-cancel | rapid/4 | r4-h5;http:200;srv:200/finished=1;549/263/0.95;snap=1; r4-d;http:200;srv:200/finished=1;3843/29;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.04/0.28/0.98;snap=0; r4-d;http:200;srv:200/finished=1;2664/27;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-cancel | ALL | - | - | MISSING RUN 3-fixed-cancel |
+| original-requests/3 | base-keep:fixed-keep | standalone/0 | no-history; s0-d;http:200;srv:200/finished=1;500/20;1/1(pass) | no-history; s0-d;http:200;srv:200/finished=1;416/15;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | standalone/1 | no-history; s1-d;http:200;srv:200/finished=1;820/20;1/1(pass) | no-history; s1-d;http:200;srv:200/finished=1;678/20;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | standalone/2 | no-history; s2-d;http:200;srv:200/finished=1;821/21;1/1(pass) | no-history; s2-d;http:200;srv:200/finished=1;774/228;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | standalone/3 | no-history; s3-d;http:200;srv:200/finished=1;453/15;1/1(pass) | no-history; s3-d;http:200;srv:200/finished=1;506/17;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | standalone/4 | no-history; s4-d;http:200;srv:200/finished=1;823/21;1/1(pass) | no-history; s4-d;http:200;srv:200/finished=1;706/15;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | overlap/0 | o0-h2;http:200;srv:200/finished=1;35/123/1.05;snap=1; o0-d;http:200;srv:200/finished=1;2585/21;1/1(pass) | o0-h2;http:200;srv:200/finished=1;0/0.41/0.92;snap=0; o0-d;http:200;srv:200/finished=1;2152/21;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | overlap/1 | o1-h2;http:200;srv:200/finished=1;37/115/0.93;snap=1; o1-d;http:200;srv:200/finished=1;2364/19;1/1(pass) | o1-h2;http:200;srv:200/finished=1;0.01/0.27/0.92;snap=0; o1-d;http:200;srv:200/finished=1;2151/22;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | overlap/2 | o2-h2;http:200;srv:200/finished=1;39/145/1.12;snap=1; o2-d;http:200;srv:200/finished=1;1976/20;1/1(pass) | o2-h2;http:200;srv:200/finished=1;0.01/0.23/0.9;snap=0; o2-d;http:200;srv:200/finished=1;1954/15;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | overlap/3 | o3-h2;http:200;srv:200/finished=1;29/367/0.93;snap=1; o3-d;http:200;srv:200/finished=1;2750/23;1/1(pass) | o3-h2;http:200;srv:200/finished=1;0.02/0.25/0.95;snap=0; o3-d;http:200;srv:200/finished=1;2184/16;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | overlap/4 | o4-h2;http:200;srv:200/finished=1;30/357/0.93;snap=1; o4-d;http:200;srv:200/finished=1;2574/21;1/1(pass) | o4-h2;http:200;srv:200/finished=1;0.02/0.26/1.03;snap=0; o4-d;http:200;srv:200/finished=1;1524/21;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | rapid/0 | r0-h5;http:200;srv:200/finished=1;32/380/1.15;snap=1; r0-d;http:200;srv:200/finished=1;3027/19;1/1(pass) | r0-h5;http:200;srv:200/finished=1;0.01/0.24/0.9;snap=0; r0-d;http:200;srv:200/finished=1;2504/20;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | rapid/1 | r1-h5;http:200;srv:200/finished=1;30/100/0.7;snap=1; r1-d;http:200;srv:200/finished=1;3030/21;1/1(pass) | r1-h5;http:200;srv:200/finished=1;0.01/0.29/0.69;snap=0; r1-d;http:200;srv:200/finished=1;2280/24;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | rapid/2 | r2-h5;http:200;srv:200/finished=1;34/142/0.82;snap=1; r2-d;http:200;srv:200/finished=1;3117/16;1/1(pass) | r2-h5;http:200;srv:200/finished=1;0.02/0.28/0.68;snap=0; r2-d;http:200;srv:200/finished=1;2099/20;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | rapid/3 | r3-h5;http:200;srv:200/finished=1;39/146/0.99;snap=1; r3-d;http:200;srv:200/finished=1;3302/22;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.03/0.29/1;snap=0; r3-d;http:200;srv:200/finished=1;2161/25;1/1(pass) | matched |
+| original-requests/3 | base-keep:fixed-keep | rapid/4 | r4-h5;http:200;srv:200/finished=1;43/123/1.01;snap=1; r4-d;http:200;srv:200/finished=1;3441/20;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.03/0.19/0.7;snap=0; r4-d;http:200;srv:200/finished=1;2406/24;1/1(pass) | matched |
+| original-requests/3 | base-cancel:fixed-cancel | ALL | - | - | MISSING RUN 3-base-cancel,3-fixed-cancel |
+| original-requests/4 | base-keep:fixed-cancel | ALL | - | - | MISSING RUN 4-fixed-cancel |
+| original-requests/4 | base-keep:fixed-keep | standalone/0 | no-history; s0-d;http:200;srv:200/finished=1;519/22;1/1(pass) | no-history; s0-d;http:200;srv:200/finished=1;4319/98;1/1(pass) | matched |
+| original-requests/4 | base-keep:fixed-keep | standalone/1 | no-history; s1-d;http:200;srv:200/finished=1;650/14;1/1(pass) | no-history; s1-d;http:200;srv:200/finished=1;6221/90;0/1(late) | matched |
+| original-requests/4 | base-keep:fixed-keep | standalone/2 | no-history; s2-d;http:200;srv:200/finished=1;756/18;1/1(pass) | no-history; s2-d;http:200;srv:200/finished=1;2520/491;1/1(pass) | matched |
+| original-requests/4 | base-keep:fixed-keep | standalone/3 | no-history; s3-d;http:200;srv:200/finished=1;448/16;1/1(pass) | no-history; s3-d;http:200;srv:200/finished=1;1886/95;1/1(pass) | matched |
+| original-requests/4 | base-keep:fixed-keep | standalone/4 | no-history; s4-d;http:200;srv:200/finished=1;773/22;1/1(pass) | no-history; s4-d;http:200;srv:200/finished=1;8924/440;0/1(late) | matched |
+| original-requests/4 | base-keep:fixed-keep | overlap/0 | o0-h2;http:200;srv:200/finished=1;30/122/0.67;snap=1; o0-d;http:200;srv:200/finished=1;2467/17;1/1(pass) | o0-h2;http:200;srv:200/finished=1;0.01/0.26/4.77;snap=0; o0-d;http:200;srv:200/finished=1;13693/35;0/1(late) | matched |
+| original-requests/4 | base-keep:fixed-keep | overlap/1 | o1-h2;http:200;srv:200/finished=1;25/110/0.65;snap=1; o1-d;http:200;srv:200/finished=1;1433/14;1/1(pass) | o1-h2;http:200;srv:200/finished=1;0.03/0.27/0.94;snap=0; o1-d;http:200;srv:200/finished=1;11533/77;0/1(late) | matched |
+| original-requests/4 | base-keep:fixed-keep | overlap/2 | o2-h2;http:200;srv:200/finished=1;26/97/0.79;snap=1; o2-d;http:200;srv:200/finished=1;1797/16;1/1(pass) | o2-h2;http:200;srv:200/finished=1;0.1/0.84/1.11;snap=0; o2-d;http:200;srv:200/finished=1;17228/111;0/1(late) | matched |
+| original-requests/4 | base-keep:fixed-keep | overlap/3 | o3-h2;http:200;srv:200/finished=1;37/119/0.97;snap=1; o3-d;http:200;srv:200/finished=1;2585/22;1/1(pass) | o3-h2;http:200;srv:200/finished=1;0.03/0.24/1;snap=0; o3-d;http:200;srv:200/finished=1;3743/27;1/1(pass) | matched |
+| original-requests/4 | base-keep:fixed-keep | overlap/4 | o4-h2;http:200;srv:200/finished=1;28/135/0.75;snap=1; o4-d;http:200;srv:200/finished=1;2334/24;1/1(pass) | o4-h2;http:200;srv:200/finished=1;0.02/0.24/0.9;snap=0; o4-d;http:200;srv:200/finished=1;2723/30;1/1(pass) | matched |
+| original-requests/4 | base-keep:fixed-keep | rapid/0 | r0-h5;http:200;srv:200/finished=1;42/224/1.15;snap=1; r0-d;http:200;srv:200/finished=1;3886/42;1/1(pass) | r0-h5;http:200;srv:200/finished=1;0.01/0.25/0.91;snap=0; r0-d;http:200;srv:200/finished=1;2655/21;1/1(pass) | matched |
+| original-requests/4 | base-keep:fixed-keep | rapid/1 | r1-h5;http:200;srv:200/finished=1;37/156/1.03;snap=1; r1-d;http:200;srv:200/finished=1;3715/18;1/1(pass) | r1-h5;http:200;srv:200/finished=1;0.01/0.34/1.1;snap=0; r1-d;http:200;srv:200/finished=1;2497/22;1/1(pass) | matched |
+| original-requests/4 | base-keep:fixed-keep | rapid/2 | r2-h5;http:200;srv:200/finished=1;36/156/3.76;snap=1; r2-d;http:200;srv:200/finished=1;3218/26;1/1(pass) | r2-h5;http:200;srv:200/finished=1;0.02/0.18/0.93;snap=0; r2-d;http:200;srv:200/finished=1;2020/23;1/1(pass) | matched |
+| original-requests/4 | base-keep:fixed-keep | rapid/3 | r3-h5;http:200;srv:200/finished=1;38/522/1.05;snap=1; r3-d;http:200;srv:200/finished=1;4111/36;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.02/0.22/1;snap=0; r3-d;http:200;srv:200/finished=1;2808/23;1/1(pass) | matched |
+| original-requests/4 | base-keep:fixed-keep | rapid/4 | r4-h5;http:200;srv:200/finished=1;42/190/1.01;snap=1; r4-d;http:200;srv:200/finished=1;4138/28;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.03/0.22/0.64;snap=0; r4-d;http:200;srv:200/finished=1;2600/23;1/1(pass) | matched |
+| original-requests/4 | base-cancel:fixed-cancel | ALL | - | - | MISSING RUN 4-base-cancel,4-fixed-cancel |
+| rebuild-requests/1 | base-keep:fixed-cancel | standalone/0 | no-history; s0-d;http:200;srv:200/finished=1;413/20;1/1(pass) | no-history; s0-d;http:200;srv:200/finished=1;335/12;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | standalone/1 | no-history; s1-d;http:200;srv:200/finished=1;582/15;1/1(pass) | no-history; s1-d;http:200;srv:200/finished=1;534/13;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | standalone/2 | no-history; s2-d;http:200;srv:200/finished=1;556/11;1/1(pass) | no-history; s2-d;http:200;srv:200/finished=1;543/201;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | standalone/3 | no-history; s3-d;http:200;srv:200/finished=1;357/14;1/1(pass) | no-history; s3-d;http:200;srv:200/finished=1;356/14;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | standalone/4 | no-history; s4-d;http:200;srv:200/finished=1;669/17;1/1(pass) | no-history; s4-d;http:200;srv:200/finished=1;553/16;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | overlap/0 | o0-h2;http:200;srv:200/finished=1;22.96/88.79/0.67;snap=1; o0-d;http:200;srv:200/finished=1;1847/21;1/1(pass) | o0-h2;http:200;srv:200/finished=1;0.01/0.17/0.72;snap=0; o0-d;http:200;srv:200/finished=1;1326/18;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | overlap/1 | o1-h2;http:200;srv:200/finished=1;214.02/84.44/1.07;snap=1; o1-d;http:200;srv:200/finished=1;2282/14;1/1(pass) | o1-h2;http:200;srv:200/finished=1;0.01/0.17/0.66;snap=0; o1-d;http:200;srv:200/finished=1;1578/11;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | overlap/2 | o2-h2;http:200;srv:200/finished=1;35.01/123.89/0.67;snap=1; o2-d;http:200;srv:200/finished=1;2428/14;1/1(pass) | o2-h2;http:200;srv:200/finished=1;0.01/0.24/0.78;snap=0; o2-d;http:200;srv:200/finished=1;1664/16;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | overlap/3 | o3-h2;http:200;srv:200/finished=1;40.01/182.58/0.63;snap=1; o3-d;http:200;srv:200/finished=1;2693/15;1/1(pass) | o3-h2;http:200;srv:200/finished=1;0.02/0.34/0.65;snap=0; o3-d;http:200;srv:200/finished=1;1846/17;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | overlap/4 | o4-h2;http:200;srv:200/finished=1;37.03/113.94/0.95;snap=1; o4-d;http:200;srv:200/finished=1;2270/13;1/1(pass) | o4-h2;http:200;srv:200/finished=1;0.01/0.16/0.63;snap=0; o4-d;http:200;srv:200/finished=1;1111/13;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | rapid/0 | r0-h5;http:200;srv:200/finished=1;34.47/139.81/0.83;snap=1; r0-d;http:200;srv:200/finished=1;2954/15;1/1(pass) | r0-h5;http:200;srv:200/finished=1;0.01/0.16/0.67;snap=0; r0-d;http:200;srv:200/finished=1;1522/207;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | rapid/1 | r1-h5;http:200;srv:200/finished=1;70.16/120.85/0.95;snap=1; r1-d;http:200;srv:200/finished=1;3300/25;1/1(pass) | r1-h5;http:200;srv:200/finished=1;0.01/0.17/0.62;snap=0; r1-d;http:200;srv:200/finished=1;2114/19;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | rapid/2 | r2-h5;http:200;srv:200/finished=1;31.93/139.4/0.91;snap=1; r2-d;http:200;srv:200/finished=1;3845/27;1/1(pass) | r2-h5;http:200;srv:200/finished=1;0.02/0.25/0.94;snap=0; r2-d;http:200;srv:200/finished=1;2247/22;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | rapid/3 | r3-h5;http:200;srv:200/finished=1;45.49/155.52/1.19;snap=1; r3-d;http:200;srv:200/finished=1;3858/26;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.04/0.25/0.94;snap=0; r3-d;http:200;srv:200/finished=1;2129/23;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-cancel | rapid/4 | r4-h5;http:200;srv:200/finished=1;39.01/151.68/1.01;snap=1; r4-d;http:200;srv:200/finished=1;3526/22;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.03/0.22/1.07;snap=0; r4-d;http:200;srv:200/finished=1;1865/310;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | standalone/0 | no-history; s0-d;http:200;srv:200/finished=1;413/20;1/1(pass) | no-history; s0-d;http:200;srv:200/finished=1;356/15;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | standalone/1 | no-history; s1-d;http:200;srv:200/finished=1;582/15;1/1(pass) | no-history; s1-d;http:200;srv:200/finished=1;590/14;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | standalone/2 | no-history; s2-d;http:200;srv:200/finished=1;556/11;1/1(pass) | no-history; s2-d;http:200;srv:200/finished=1;779/281;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | standalone/3 | no-history; s3-d;http:200;srv:200/finished=1;357/14;1/1(pass) | no-history; s3-d;http:200;srv:200/finished=1;387/13;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | standalone/4 | no-history; s4-d;http:200;srv:200/finished=1;669/17;1/1(pass) | no-history; s4-d;http:200;srv:200/finished=1;549/12;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | overlap/0 | o0-h2;http:200;srv:200/finished=1;22.96/88.79/0.67;snap=1; o0-d;http:200;srv:200/finished=1;1847/21;1/1(pass) | o0-h2;http:200;srv:200/finished=1;0.01/0.2/0.63;snap=0; o0-d;http:200;srv:200/finished=1;1560/14;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | overlap/1 | o1-h2;http:200;srv:200/finished=1;214.02/84.44/1.07;snap=1; o1-d;http:200;srv:200/finished=1;2282/14;1/1(pass) | o1-h2;http:200;srv:200/finished=1;0.01/0.17/0.65;snap=0; o1-d;http:200;srv:200/finished=1;1547/14;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | overlap/2 | o2-h2;http:200;srv:200/finished=1;35.01/123.89/0.67;snap=1; o2-d;http:200;srv:200/finished=1;2428/14;1/1(pass) | o2-h2;http:200;srv:200/finished=1;0.01/0.18/0.64;snap=0; o2-d;http:200;srv:200/finished=1;1578/19;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | overlap/3 | o3-h2;http:200;srv:200/finished=1;40.01/182.58/0.63;snap=1; o3-d;http:200;srv:200/finished=1;2693/15;1/1(pass) | o3-h2;http:200;srv:200/finished=1;0.01/0.17/0.62;snap=0; o3-d;http:200;srv:200/finished=1;1897/15;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | overlap/4 | o4-h2;http:200;srv:200/finished=1;37.03/113.94/0.95;snap=1; o4-d;http:200;srv:200/finished=1;2270/13;1/1(pass) | o4-h2;http:200;srv:200/finished=1;0.02/0.21/0.69;snap=0; o4-d;http:200;srv:200/finished=1;1416/15;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | rapid/0 | r0-h5;http:200;srv:200/finished=1;34.47/139.81/0.83;snap=1; r0-d;http:200;srv:200/finished=1;2954/15;1/1(pass) | r0-h5;http:200;srv:200/finished=1;0.01/0.18/0.67;snap=0; r0-d;http:200;srv:200/finished=1;1667/12;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | rapid/1 | r1-h5;http:200;srv:200/finished=1;70.16/120.85/0.95;snap=1; r1-d;http:200;srv:200/finished=1;3300/25;1/1(pass) | r1-h5;http:200;srv:200/finished=1;0.04/0.26/0.96;snap=0; r1-d;http:200;srv:200/finished=1;2317/15;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | rapid/2 | r2-h5;http:200;srv:200/finished=1;31.93/139.4/0.91;snap=1; r2-d;http:200;srv:200/finished=1;3845/27;1/1(pass) | r2-h5;http:200;srv:200/finished=1;0.02/0.24/1.02;snap=0; r2-d;http:200;srv:200/finished=1;3119/24;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | rapid/3 | r3-h5;http:200;srv:200/finished=1;45.49/155.52/1.19;snap=1; r3-d;http:200;srv:200/finished=1;3858/26;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.02/0.24/0.92;snap=0; r3-d;http:200;srv:200/finished=1;2495/23;1/1(pass) | matched |
+| rebuild-requests/1 | base-keep:fixed-keep | rapid/4 | r4-h5;http:200;srv:200/finished=1;39.01/151.68/1.01;snap=1; r4-d;http:200;srv:200/finished=1;3526/22;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.03/0.2/0.93;snap=0; r4-d;http:200;srv:200/finished=1;2556/36;1/1(pass) | matched |
+| rebuild-requests/1 | base-cancel:fixed-cancel | ALL | - | - | MISSING RUN 1-base-cancel |
+| rebuild-requests/2 | base-keep:fixed-cancel | standalone/0 | no-history; s0-d;http:200;srv:200/finished=1;346/14;1/1(pass) | no-history; s0-d;http:200;srv:200/finished=1;419/19;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | standalone/1 | no-history; s1-d;http:200;srv:200/finished=1;607/20;1/1(pass) | no-history; s1-d;http:200;srv:200/finished=1;611/13;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | standalone/2 | no-history; s2-d;http:200;srv:200/finished=1;548/196;1/1(pass) | no-history; s2-d;http:200;srv:200/finished=1;692/238;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | standalone/3 | no-history; s3-d;http:200;srv:200/finished=1;442/23;1/1(pass) | no-history; s3-d;http:200;srv:200/finished=1;486/15;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | standalone/4 | no-history; s4-d;http:200;srv:200/finished=1;712/13;1/1(pass) | no-history; s4-d;http:200;srv:200/finished=1;707/21;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | overlap/0 | o0-h2;http:200;srv:200/finished=1;39.51/150.64/0.67;snap=1; o0-d;http:200;srv:200/finished=1;2979/19;1/1(pass) | o0-h2;http:200;srv:200/finished=1;0.01/0.26/0.93;snap=0; o0-d;http:200;srv:200/finished=1;2392/23;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | overlap/1 | o1-h2;http:200;srv:200/finished=1;36.56/157.61/0.93;snap=1; o1-d;http:200;srv:200/finished=1;2535/24;1/1(pass) | o1-h2;http:200;srv:200/finished=1;0.01/0.25/0.87;snap=0; o1-d;http:200;srv:200/finished=1;1560/13;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | overlap/2 | o2-h2;http:200;srv:200/finished=1;28.43/110.06/0.92;snap=1; o2-d;http:200;srv:200/finished=1;2041/24;1/1(pass) | o2-h2;http:200;srv:200/finished=1;0.01/0.16/0.89;snap=0; o2-d;http:200;srv:200/finished=1;1463/19;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | overlap/3 | o3-h2;http:200;srv:200/finished=1;30.75/382.08/0.69;snap=1; o3-d;http:200;srv:200/finished=1;2634/27;1/1(pass) | o3-h2;http:200;srv:200/finished=1;0.02/0.22/0.7;snap=0; o3-d;http:200;srv:200/finished=1;1956/22;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | overlap/4 | o4-h2;http:200;srv:200/finished=1;32.21/91.24/0.67;snap=1; o4-d;http:200;srv:200/finished=1;1839/16;1/1(pass) | o4-h2;http:200;srv:200/finished=1;0.02/0.17/0.75;snap=0; o4-d;http:200;srv:200/finished=1;1601/23;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | rapid/0 | r0-h5;http:200;srv:200/finished=1;21.5/122.56/0.67;snap=1; r0-d;http:200;srv:200/finished=1;2474/15;1/1(pass) | r0-h5;http:200;srv:200/finished=1;0.01/0.29/0.64;snap=0; r0-d;http:200;srv:200/finished=1;2061/14;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | rapid/1 | r1-h5;http:200;srv:200/finished=1;20.79/78.7/0.67;snap=1; r1-d;http:200;srv:200/finished=1;2369/14;1/1(pass) | r1-h5;http:200;srv:200/finished=1;0.04/0.25/0.67;snap=0; r1-d;http:200;srv:200/finished=1;1805/18;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | rapid/2 | r2-h5;http:200;srv:200/finished=1;20.42/77.03/0.67;snap=1; r2-d;http:200;srv:200/finished=1;2232/15;1/1(pass) | r2-h5;http:200;srv:200/finished=1;0.02/0.17/0.73;snap=0; r2-d;http:200;srv:200/finished=1;1851/15;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | rapid/3 | r3-h5;http:200;srv:200/finished=1;20.93/82.0/0.7;snap=1; r3-d;http:200;srv:200/finished=1;2267/15;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.02/0.16/0.68;snap=0; r3-d;http:200;srv:200/finished=1;1580/12;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-cancel | rapid/4 | r4-h5;http:200;srv:200/finished=1;27.44/75.37/0.76;snap=1; r4-d;http:200;srv:200/finished=1;2221/15;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.02/0.36/0.83;snap=0; r4-d;http:200;srv:200/finished=1;2400/15;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | standalone/0 | no-history; s0-d;http:200;srv:200/finished=1;346/14;1/1(pass) | no-history; s0-d;http:200;srv:200/finished=1;546/21;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | standalone/1 | no-history; s1-d;http:200;srv:200/finished=1;607/20;1/1(pass) | no-history; s1-d;http:200;srv:200/finished=1;907/21;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | standalone/2 | no-history; s2-d;http:200;srv:200/finished=1;548/196;1/1(pass) | no-history; s2-d;http:200;srv:200/finished=1;788/240;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | standalone/3 | no-history; s3-d;http:200;srv:200/finished=1;442/23;1/1(pass) | no-history; s3-d;http:200;srv:200/finished=1;518/19;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | standalone/4 | no-history; s4-d;http:200;srv:200/finished=1;712/13;1/1(pass) | no-history; s4-d;http:200;srv:200/finished=1;787/23;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | overlap/0 | o0-h2;http:200;srv:200/finished=1;39.51/150.64/0.67;snap=1; o0-d;http:200;srv:200/finished=1;2979/19;1/1(pass) | o0-h2;http:200;srv:200/finished=1;0.01/0.23/0.85;snap=0; o0-d;http:200;srv:200/finished=1;2025/14;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | overlap/1 | o1-h2;http:200;srv:200/finished=1;36.56/157.61/0.93;snap=1; o1-d;http:200;srv:200/finished=1;2535/24;1/1(pass) | o1-h2;http:200;srv:200/finished=1;0.01/0.18/0.65;snap=0; o1-d;http:200;srv:200/finished=1;1668/12;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | overlap/2 | o2-h2;http:200;srv:200/finished=1;28.43/110.06/0.92;snap=1; o2-d;http:200;srv:200/finished=1;2041/24;1/1(pass) | o2-h2;http:200;srv:200/finished=1;0.01/0.23/0.65;snap=0; o2-d;http:200;srv:200/finished=1;1592/21;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | overlap/3 | o3-h2;http:200;srv:200/finished=1;30.75/382.08/0.69;snap=1; o3-d;http:200;srv:200/finished=1;2634/27;1/1(pass) | o3-h2;http:200;srv:200/finished=1;0.01/0.18/0.62;snap=0; o3-d;http:200;srv:200/finished=1;1591/14;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | overlap/4 | o4-h2;http:200;srv:200/finished=1;32.21/91.24/0.67;snap=1; o4-d;http:200;srv:200/finished=1;1839/16;1/1(pass) | o4-h2;http:200;srv:200/finished=1;0.02/0.23/0.66;snap=0; o4-d;http:200;srv:200/finished=1;1513/18;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | rapid/0 | r0-h5;http:200;srv:200/finished=1;21.5/122.56/0.67;snap=1; r0-d;http:200;srv:200/finished=1;2474/15;1/1(pass) | r0-h5;http:200;srv:200/finished=1;0.01/0.19/0.65;snap=0; r0-d;http:200;srv:200/finished=1;1648/13;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | rapid/1 | r1-h5;http:200;srv:200/finished=1;20.79/78.7/0.67;snap=1; r1-d;http:200;srv:200/finished=1;2369/14;1/1(pass) | r1-h5;http:200;srv:200/finished=1;0.01/0.2/0.63;snap=0; r1-d;http:200;srv:200/finished=1;1596/12;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | rapid/2 | r2-h5;http:200;srv:200/finished=1;20.42/77.03/0.67;snap=1; r2-d;http:200;srv:200/finished=1;2232/15;1/1(pass) | r2-h5;http:200;srv:200/finished=1;0.02/0.51/0.8;snap=0; r2-d;http:200;srv:200/finished=1;1626/13;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | rapid/3 | r3-h5;http:200;srv:200/finished=1;20.93/82.0/0.7;snap=1; r3-d;http:200;srv:200/finished=1;2267/15;1/1(pass) | r3-h5;http:200;srv:200/finished=1;0.02/0.21/0.74;snap=0; r3-d;http:200;srv:200/finished=1;1849/12;1/1(pass) | matched |
+| rebuild-requests/2 | base-keep:fixed-keep | rapid/4 | r4-h5;http:200;srv:200/finished=1;27.44/75.37/0.76;snap=1; r4-d;http:200;srv:200/finished=1;2221/15;1/1(pass) | r4-h5;http:200;srv:200/finished=1;0.03/0.17/0.68;snap=0; r4-d;http:200;srv:200/finished=1;1638/17;1/1(pass) | matched |
+| rebuild-requests/2 | base-cancel:fixed-cancel | ALL | - | - | MISSING RUN 2-base-cancel |

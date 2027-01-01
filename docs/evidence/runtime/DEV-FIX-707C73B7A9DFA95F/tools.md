@@ -7,7 +7,7 @@
 | compare.sh | 完整入口：取出兩版、依 lockfile 建環境、產生資料、依序執行、對帳 | `5e7c00575c37f774ba495c04cf736732fedf7e26d08c042d0a61a605d00b92c5` |
 | seed_bench.py | 只由原始碼產生兩份輸入檔，`_seed_db` 為原函式原文 | `96926e104541961d3ad32a29ff7b8f55f9fefc77c76425b041372f7de8b5e78a` |
 | bench2.py | 與 8284228819 相同，未改 | `f52054656a79886af9d7add9c23c5137ddb21138cd56a7aa57c1949f610542ce` |
-| reconcile.py | 同一入口對帳 JSON／CSV 的末次有效同輪配對、負載與五秒成功，含 `--self-test` | `817740e238f08d6c3d5ad2e9ed0274658cf217c94999c16d05905c619b9dc282` |
+| reconcile.py | 同一入口對帳 JSON／CSV 的末次有效同輪配對、負載與五秒成功，含 `--self-test` | `f1314661c816f8006f589cf7091441c4eb8fa6524e52e0c72e6a65054a7462f6` |
 | run_e2e.sh | 兩個指定瀏覽器案例的執行腳本，原檔未改 | `4e4ea24da9b700fae1f65fb22160c63b7a27cabf39bdc26923fb77ab1e0a1848` |
 
 由本檔還原並執行（需要 git、uv 與 repo clone，不需要任何既有暫存檔）。extract.py 只接受上表檔名，任何雜湊不符即停止且不寫檔：
@@ -15,6 +15,8 @@
 ```bash
 set -e
 python3 extract.py tools.md "$PWD/bench"
+python3 "$PWD/bench/reconcile.py" --self-test
+python3 "$PWD/bench/reconcile.py" original-requests.csv rebuild-requests.csv
 bash "$PWD/bench/compare.sh" <repo clone> "$PWD/work"
 ```
 
@@ -549,7 +551,15 @@ def accepted(row):
     # Old CSV has no explicit flag. Any retained server field proves a record
     # existed, even when no response header or finished timestamp was observed.
     explicit = row.get("server_observed", "")
-    return explicit == "1" if explicit else any(row.get(k, "") != "" for k in SERVER_COLUMNS)
+    if explicit:
+        return explicit == "1"
+    # The original CSV exporter used this sentinel plus synthetic zero phase
+    # cells for server=None. It is NOT an HTTP status or an acceptance record.
+    if row.get("server_status") == "not_received":
+        if row.get("server_finished") or any(row.get(k, "") not in ("", "0") for k in SERVER_COLUMNS[2:]):
+            raise ValueError("contradictory legacy absent-server record")
+        return False
+    return any(row.get(k, "") != "" for k in SERVER_COLUMNS)
 
 
 def outcome(row):
@@ -711,6 +721,11 @@ class ReconciliationTests(unittest.TestCase):
         self.assertTrue(accepted(r))
         r["server_finished"] = ""
         self.assertFalse(accepted(r)); self.assertIn("unobserved", terminal(r))
+        r.update(dict.fromkeys(SERVER_COLUMNS[2:], "0"), server_status="not_received")
+        self.assertFalse(accepted(r))
+        r["server_finished"] = "1"
+        with self.assertRaisesRegex(ValueError, "contradictory"):
+            accepted(r)
 
     def test_duplicate_and_dataset_isolation(self):
         a = self.row(); b = dict(a)
