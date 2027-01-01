@@ -419,6 +419,27 @@ class CheckoutTests(ScratchCase):
             self.assertEqual(self.release(failures=1)["copies"], 0)
         self.assertTrue((root / "src/app.py").exists())
 
+    def test_protected_bodies_are_kept_unopened(self) -> None:
+        protected = ("docs/old/tests/sources/body.txt", "tests/test_listing_production_asset.py.txt")
+        for name in protected:
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text("closed\n", encoding="utf-8")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "protected")
+        git(self.repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
+        root = self.unpacked()
+        for name in protected:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text("closed\n", encoding="utf-8")
+        opened: list[str] = []
+        real = scratch._blob_id
+        with mock.patch.object(
+            scratch, "_blob_id", lambda path, info: (opened.append(str(path.relative_to(root))), real(path, info))[1],
+        ):
+            self.assertEqual(self.release()["copies"], 1)
+        self.assertEqual(sorted(opened), sorted(self.FILES))
+        self.assertTrue(all((root / name).exists() for name in protected))
+
     def test_links_to_the_outside_are_never_followed(self) -> None:
         outside = self.repo.parent / "outside"
         outside.mkdir()

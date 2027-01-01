@@ -51,6 +51,7 @@ from common import (
     write_json,
 )
 from runtime_state import ACTIVE_WORKER_STATUSES
+from worktree_cleanliness import in_protected_body_domain
 
 # Owned by something else: the desktop, the login session, an agent CLI's live
 # session store, or worktree housekeeping.
@@ -745,6 +746,9 @@ class Sweep:
             directories.append(directory)
             for child in children:
                 path = Path(child.path)
+                if in_protected_body_domain(path.relative_to(root)):
+                    kept += 1  # Nobody may open these, not even to compare them.
+                    continue
                 try:
                     if child.is_dir(follow_symlinks=False):
                         if child.name not in REBUILDABLE_DIRS or child.name == "__pycache__":
