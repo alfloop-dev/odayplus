@@ -1,0 +1,179 @@
+{
+ "config": {
+  "argv": [
+   "/usr/bin/node",
+   "<worktree>/node_modules/.bin/playwright",
+   "test",
+   "tests/e2e/operator-network-assisted-intake.spec.ts",
+   "--project=chromium",
+   "--workers=1",
+   "--retries=0",
+   "--trace=on",
+   "--reporter=list,json",
+   "--output=<scratch>/pw-out",
+   "--grep",
+   "retained correct and decide writes carry retry-stable idempotency keys|retained decisions and corrections survive page reload and a fresh browser context"
+  ],
+  "configFile": "<worktree>/playwright.config.ts",
+  "rootDir": "<worktree>/tests/e2e",
+  "failOnFlakyTests": false,
+  "forbidOnly": false,
+  "fullyParallel": true,
+  "globalSetup": null,
+  "globalTeardown": null,
+  "globalTimeout": 0,
+  "grep": {},
+  "grepInvert": null,
+  "maxFailures": 0,
+  "metadata": {
+   "actualWorkers": 1
+  },
+  "preserveOutput": "always",
+  "projects": [
+   {
+    "outputDir": "<scratch>/pw-out",
+    "repeatEach": 1,
+    "retries": 0,
+    "metadata": {
+     "actualWorkers": 1
+    },
+    "id": "chromium",
+    "name": "chromium",
+    "testDir": "<worktree>/tests/e2e",
+    "testIgnore": [],
+    "testMatch": [
+     "**/*.@(spec|test).?(c|m)[jt]s?(x)"
+    ],
+    "timeout": 30000
+   }
+  ],
+  "quiet": false,
+  "reporter": [
+   [
+    "list"
+   ],
+   [
+    "json"
+   ]
+  ],
+  "reportSlowTests": {
+   "max": 5,
+   "threshold": 300000
+  },
+  "shard": null,
+  "tags": [],
+  "updateSnapshots": "missing",
+  "updateSourceMethod": "patch",
+  "version": "1.61.1",
+  "workers": 1,
+  "webServer": null
+ },
+ "suites": [
+  {
+   "title": "operator-network-assisted-intake.spec.ts",
+   "file": "operator-network-assisted-intake.spec.ts",
+   "column": 0,
+   "line": 0,
+   "specs": [],
+   "suites": [
+    {
+     "title": "Assisted Listing Intake — Package 7 product surfaces",
+     "file": "operator-network-assisted-intake.spec.ts",
+     "line": 141,
+     "column": 6,
+     "specs": [
+      {
+       "title": "retained correct and decide writes carry retry-stable idempotency keys",
+       "ok": true,
+       "tags": [],
+       "tests": [
+        {
+         "timeout": 120000,
+         "annotations": [],
+         "expectedStatus": "passed",
+         "projectId": "chromium",
+         "projectName": "chromium",
+         "results": [
+          {
+           "workerIndex": 0,
+           "parallelIndex": 0,
+           "status": "passed",
+           "duration": 14034,
+           "errors": [],
+           "stdout": [],
+           "stderr": [],
+           "retry": 0,
+           "startTime": "2027-01-01T15:15:39.400Z",
+           "annotations": [],
+           "attachments": [
+            {
+             "name": "trace",
+             "contentType": "application/zip",
+             "path": "<scratch>/pw-out/operator-network-assisted--bd3bb-try-stable-idempotency-keys-chromium/trace.zip"
+            }
+           ]
+          }
+         ],
+         "status": "expected"
+        }
+       ],
+       "id": "8987acac86e58a63db95-c13255ae4e87a073975e",
+       "file": "operator-network-assisted-intake.spec.ts",
+       "line": 342,
+       "column": 7
+      },
+      {
+       "title": "retained decisions and corrections survive page reload and a fresh browser context",
+       "ok": true,
+       "tags": [],
+       "tests": [
+        {
+         "timeout": 120000,
+         "annotations": [],
+         "expectedStatus": "passed",
+         "projectId": "chromium",
+         "projectName": "chromium",
+         "results": [
+          {
+           "workerIndex": 0,
+           "parallelIndex": 0,
+           "status": "passed",
+           "duration": 22940,
+           "errors": [],
+           "stdout": [],
+           "stderr": [],
+           "retry": 0,
+           "startTime": "2027-01-01T15:15:55.352Z",
+           "annotations": [],
+           "attachments": [
+            {
+             "name": "trace",
+             "contentType": "application/zip",
+             "path": "<scratch>/pw-out/operator-network-assisted--0e72a-and-a-fresh-browser-context-chromium/trace.zip"
+            }
+           ]
+          }
+         ],
+         "status": "expected"
+        }
+       ],
+       "id": "8987acac86e58a63db95-4b85fbb42c6e59c8e52a",
+       "file": "operator-network-assisted-intake.spec.ts",
+       "line": 1029,
+       "column": 7
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "errors": [],
+ "stats": {
+  "startTime": "2027-01-01T15:15:36.451Z",
+  "duration": 42814.883,
+  "expected": 2,
+  "skipped": 0,
+  "unexpected": 0,
+  "flaky": 0
+ }
+}

@@ -54,7 +54,10 @@ export interface ListingPhotoHistoryProps {
   current?: ListingPhotoState | null;
   history?: readonly ListingPhotoState[] | null;
   /** Reads the bytes of a currently usable photo; omitted, only references show. */
-  loadPhoto?: (contentSha256: string) => ReturnType<ListingHistoryReader["photo"]>;
+  loadPhoto?: (
+    contentSha256: string,
+    options?: { signal?: AbortSignal },
+  ) => ReturnType<ListingHistoryReader["photo"]>;
   /** Why `current` is absent, when that is known. */
   notice?: { text: string; onRetry?: () => void };
 }
@@ -181,13 +184,19 @@ function PhotoImage({ contentSha256, initiallyLoaded, loadPhoto }: {
 }) {
   const [state, setState] = useState<PhotoImageState>({ kind: "idle" });
   const sequence = useRef(0), url = useRef<string | null>(null);
+  const controllerRef = useRef<AbortController | null>(null);
   const release = () => { if (url.current) URL.revokeObjectURL(url.current); url.current = null; };
+  const abortCurrent = () => { controllerRef.current?.abort(); controllerRef.current = null; };
   async function load() {
     const read = ++sequence.current;
+    abortCurrent();
+    const controller = new AbortController();
+    controllerRef.current = controller;
     release();
     setState({ kind: "loading" });
-    const result = await loadPhoto(contentSha256);
-    if (read !== sequence.current) return;
+    const result = await loadPhoto(contentSha256, { signal: controller.signal });
+    if (read !== sequence.current || controller.signal.aborted) return;
+    if (controllerRef.current === controller) controllerRef.current = null;
     if (result.ok) {
       url.current = URL.createObjectURL(result.value);
       setState({ kind: "ready", url: url.current });
@@ -198,7 +207,7 @@ function PhotoImage({ contentSha256, initiallyLoaded, loadPhoto }: {
   useEffect(() => {
     if (initiallyLoaded) void load();
     else setState({ kind: "idle" });
-    return () => { ++sequence.current; release(); };
+    return () => { ++sequence.current; abortCurrent(); release(); };
   }, [contentSha256, loadPhoto]);
 
   if (state.kind === "ready") {
@@ -470,16 +479,20 @@ export function ListingHistoryDetail({ listingId, reader }: { listingId: string;
   const [read, setRead] = useState<{ reader: ListingHistoryReader; listingId: string; value: ListingHistory | null; error: string | null } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const loadPhoto = useMemo<ListingPhotoHistoryProps["loadPhoto"]>(
-    () => reader ? (contentSha256) => reader.photo(listingId, contentSha256) : undefined, [listingId, reader]);
+    () => reader ? (contentSha256, options) => reader.photo(listingId, contentSha256, options) : undefined, [listingId, reader]);
   useEffect(() => {
     if (!reader) return;
     let cancelled = false;
+    const controller = new AbortController();
     setRead(null);
-    void reader.read(listingId).then((result) => {
-      if (cancelled || (!result.ok && "superseded" in result)) return;
+    void reader.read(listingId, { signal: controller.signal }).then((result) => {
+      if (cancelled || controller.signal.aborted || (!result.ok && "superseded" in result)) return;
       setRead({ reader, listingId, value: result.ok ? result.value : null, error: result.ok ? null : result.message });
     });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [attempt, listingId, reader]);
 
   if (!reader) return <ListingPhotoHistory listingId={listingId} />;
