@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import collections
 import contextlib
 import copy
+import ctypes
 import errno
 import functools
+import gc
 import itertools
 import json
 import os
@@ -2806,6 +2809,16 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             self._reality_round(state)
         return reads, judged
 
+    @staticmethod
+    def _write_unrelated(place: Path, times: int = 1) -> None:
+        """What other checkouts do all the time in directories that are watched for something else."""
+        locks = [place / "index.lock", place / "ORIG_HEAD.lock"]
+        for _ in range(times):
+            for path in locks:
+                os.close(os.open(path, os.O_CREAT | os.O_WRONLY))
+        for path in locks:
+            path.unlink()
+
     def _forget_pushes(self, *contexts: dict[str, Any]) -> None:
         """Back to branches that nobody ever pushed, on origin, in its record and in their checkouts."""
         if not self.origin_activity_path.exists():
@@ -3544,6 +3557,28 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         real_unchanged, real_ended = worker_workspace._checkout_unchanged, dispatch_engine._has_ended
         its_process, moved = Path(f"/proc/{slow['pid']}/cmdline"), place.with_name("moved-away")
         on_origin = f"HEAD:refs/heads/{slow['branch']}"
+        # Only the slow card's checkout includes this file, whose directory is not there either.
+        self._git("config", "extensions.worktreeConfig", "true")
+        later = self.tmp_path / "later" / "in" / "settings"
+        later.parent.parent.mkdir()
+        self._git("config", f"includeIf.gitdir:{slow_head.parent}.path", later)
+        foreign = f'[remote "origin"]\n\tpushurl = {self.tmp_path / "elsewhere.git"}\n'
+        main_settings = self.repo_root / ".git" / "config.worktree"
+        main_before = main_settings.read_text(encoding="utf-8") if main_settings.exists() else ""
+        real_cdll, real_read, real_watch = ctypes.CDLL, os.read, worker_workspace._FileWatch
+
+        def write_later() -> None:
+            later.parent.mkdir(exist_ok=True)
+            later.write_text(foreign, encoding="utf-8")
+
+        def watching() -> collections.Counter[str]:
+            """How many watches and process handles this process has open."""
+            kinds: collections.Counter[str] = collections.Counter()
+            for handle in os.listdir("/proc/self/fd"):
+                with contextlib.suppress(OSError):
+                    leads_to = os.readlink(f"/proc/self/fd/{handle}")
+                    kinds.update(kind for kind in ("inotify", "pidfd") if kind in leads_to)
+            return kinds
 
         class Clock(datetime):
             ahead = timedelta()
@@ -3586,6 +3621,20 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             # It was pushed when all remote reads were over, and the last proof saw the trace.
             "the first push": lose_push,
             "the first push, and the run": lambda: (lose_push(), expire()),
+            # The directory comes while the watch is made, the file only now.
+            "another origin, by an included file": write_later,
+            "another origin, by the main checkout": lambda: main_settings.write_text(foreign, encoding="utf-8"),
+            "nothing, but the main checkout is configured": lambda: main_settings.write_text(
+                main_before + "[user]\n\tname = Somebody\n", encoding="utf-8"
+            ),
+            "nothing, but others keep writing": lambda: self._write_unrelated(spare_head.parent, 3000),
+            "its own configuration, again and again": lambda: slow_head.with_name("config.worktree").write_text(
+                "[user]\n\tname = Somebody\n", encoding="utf-8"
+            ),
+            # The kernel watches nothing for the slow card, or did not at once.
+            "event, unwatched": drop_event,
+            "nothing, but it is unwatched at once": lambda: None,
+            "the first push, unwatched": lose_push,
         }
         # Each at the last look of that kind in a round in which nothing ends, which the first
         # round of either order counts: nothing that is read later would show it.
@@ -3596,11 +3645,20 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 (first, ends, during)
                 for first in ("T-A-SLOW", "T-B-HEALTHY")
                 for ends, during in (
-                    ("nothing", ""), ("checkout", own[0]), ("event", own[1]), ("another checkout takes the branch", own[1]),
-                    ("another checkout is added on the branch", own[1]), ("event", others[1]), ("run", others[1]),
+                    ("nothing", ""), ("another checkout takes the branch", own[1]), ("event", others[1]), ("run", others[1]),
                     ("another checkout takes the branch", others[1]), ("the first push", others[0]),
+                    ("another origin, by an included file", others[1]),
+                    ("another origin, by the main checkout", others[1]),
+                    ("nothing, but others keep writing", others[1]), ("event, unwatched", others[1]),
                 )
             ),
+            ("T-A-SLOW", "nothing, but the main checkout is configured", others[1]),
+            ("T-B-HEALTHY", "its own configuration, again and again", own[1]),
+            ("T-A-SLOW", "nothing, but it is unwatched at once", others[1]),
+            ("T-A-SLOW", "the first push, unwatched", others[0]),
+            ("T-A-SLOW", "checkout", own[0]),
+            ("T-B-HEALTHY", "event", own[1]),
+            ("T-A-SLOW", "another checkout is added on the branch", own[1]),
             ("T-A-SLOW", "queue record", own[0]),
             ("T-B-HEALTHY", "nothing, but another checkout is added", others[0]),
             ("T-B-HEALTHY", "nothing, but the queue is written again", "checkout of T-B-HEALTHY"),
@@ -3626,7 +3684,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         holder["lease_expires_at"] = common.isoformat_utc(
                             datetime.now(UTC) + timedelta(hours=1 if soon else 3)
                         )
-                pushed = ends.startswith("the first push")
+                pushed, before_, handles = ends.startswith("the first push"), watching(), []
+                repeats, floods = ends.endswith("again and again"), ends.endswith("keep writing")
+                refused, unrelated = [], []
 
                 def arm(_armed=armed, _pushed=pushed) -> None:
                     if _pushed:
@@ -3635,9 +3695,12 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
                 def look(
                     name: str, _looks=looks, _armed=armed, _ended=ended, _ends=ends,
-                    _at=(first, during),
+                    _at=(first, during), _handles=handles, _repeats=repeats, _before=before_,
                 ) -> None:
+                    _handles.append(watching() - _before)
                     if not _armed or _ended:
+                        if _ended and _repeats and name == _at[1]:
+                            happens[_ends]()
                         return
                     _looks.append(name)
                     if name == _at[1] and _looks.count(name) == last[_at]:
@@ -3671,6 +3734,34 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     _look("queue file")
                     return answer
 
+                class Kernel:
+                    def __init__(self, *args, **kwargs) -> None:
+                        self._library = real_cdll(*args, **kwargs)
+
+                    def __getattr__(self, name):
+                        return getattr(self._library, name)
+
+                    def inotify_add_watch(self, handle, directory, mask, _armed=armed, _ends=ends) -> int:
+                        answer = self._library.inotify_add_watch(handle, directory, mask)
+                        if answer < 0 and _armed and _ends.endswith("included file") and directory == os.fsencode(later.parent):
+                            later.parent.mkdir(exist_ok=True)
+                        return answer
+
+                def file_watch(files, directories=(), _ends=ends, _refused=refused):
+                    files = list(files)
+                    if "unwatched" in _ends and place / ".git" in files and not (_refused and _ends.endswith("at once")):
+                        _refused.append(place)
+                        raise OSError(errno.EMFILE, "no more")
+                    return real_watch(files, directories)
+
+                def read(handle, size, _ended=ended, _floods=floods, _unrelated=unrelated):
+                    answer = real_read(handle, size)
+                    if _floods and _ended and "inotify" in os.readlink(f"/proc/self/fd/{handle}"):
+                        _unrelated.append(len(answer))
+                        self.assertLess(len(_unrelated), 500, "it reads on for as long as others write")
+                        self._write_unrelated(spare_head.parent)
+                    return answer
+
                 try:
                     with (
                         mock.patch.object(Path, "read_bytes", read_bytes),
@@ -3678,6 +3769,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         mock.patch.object(worker_workspace, "_checkout_state", checkout_state),
                         mock.patch.object(worker_workspace, "_checkout_unchanged", unchanged),
                         mock.patch.object(runtime_state, "event_queue_file_state", file_state),
+                        mock.patch.object(ctypes, "CDLL", Kernel),
+                        mock.patch.object(worker_workspace, "_FileWatch", file_watch),
+                        mock.patch.object(os, "read", read),
                         mock.patch.object(supervisor, "datetime", Clock),
                         mock.patch.object(dispatch_engine, "datetime", Clock),
                         # Nothing blocks here, and some of it takes Git a moment.
@@ -3694,28 +3788,44 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                                 excused if ends.startswith("nothing")
                                 else (None, False) if pushed and round_ == 1 else unproven
                             )
+                            # Where the main checkout leads counts for both.
+                            of_healthy = unproven if ends == "another origin, by the main checkout" else excused
                             self.assertEqual(
-                                judged, {"T-A-SLOW": of_slow, "T-B-HEALTHY": excused, "T-C-DELIVERED": unproven}
+                                judged, {"T-A-SLOW": of_slow, "T-B-HEALTHY": of_healthy, "T-C-DELIVERED": unproven}
                             )
                             self.assertEqual(
                                 self.task_record("T-A-SLOW")["next"], warned if of_slow == unproven else "Slow disk"
                             )
-                            self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
+                            self.assertEqual(
+                                self.task_record("T-B-HEALTHY")["next"],
+                                "Healthy" if of_healthy == excused
+                                else self._exact_missing_branch_warning("T-B-HEALTHY"),
+                            )
+                            # One watch and one process a card, however often it is proven anew.
+                            self.assertLessEqual(max(seen["inotify"] for seen in handles), 2)
+                            self.assertLessEqual(max(seen["pidfd"] for seen in handles), 2)
+                            self.assertEqual(watching(), before_)
+                            self.assertEqual(bool(refused), "unwatched" in ends)
+                            # More than one batch, and it came to an end.
+                            self.assertEqual(len(unrelated) > 1, floods)
                             self.assertEqual(
                                 marker in after["worker_worktrees"]["leases"]["T-A-SLOW"],
-                                ends == "the first push" and round_ == 2,
+                                ends in {"the first push", "the first push, unwatched"} and round_ == 2,
                             )
                             self.assertEqual(
                                 {run_id: worker["pid"] for run_id, worker in after["workers"].items()}, runs
                             )
                             self.assertEqual(
                                 [event["event_id"] for event in self.read_events()],
-                                [ctx["event_id"] for ctx in both if ctx is not slow or ends != "event"],
+                                [ctx["event_id"] for ctx in both if ctx is not slow or not ends.startswith("event")],
                             )
                 finally:
                     slow_head.write_text(on_branch, encoding="utf-8")
+                    slow_head.with_name("config.worktree").unlink(missing_ok=True)
                     spare_head.write_text(detached, encoding="utf-8")
                     self.event_queue_path.write_text(queue_text, encoding="utf-8")
+                    main_settings.write_text(main_before, encoding="utf-8")
+                    shutil.rmtree(later.parent, ignore_errors=True)
                     if moved.exists():
                         place.unlink()
                         moved.rename(place)
@@ -3796,6 +3906,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     return real_unchanged(seen)
 
                 reading.clear()
+                handles_before = watching()
                 try:
                     with (
                         mock.patch.object(worktree_cleanliness, "git_metadata_source_refusal", refusal),
@@ -3826,6 +3937,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         self.assertFalse(thread.is_alive())
                     if traced:
                         self._git("update-ref", "-d", tracking)
+                # What came too late kept nothing open.
+                self.assertEqual(watching(), handles_before)
                 if traced:
                     self.assertNotIn(slow["event_id"], [event["event_id"] for event in self.read_events()])
                     self.event_queue_path.write_text(queue_text, encoding="utf-8")
@@ -3877,8 +3990,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         settings.parent.mkdir(parents=True)
         whole.mkdir()
         target = self.tmp_path / "target"
-        link = place / "in" / "link"
-        link.symlink_to(target)
+        link, between = place / "in" / "link", self.tmp_path / "between"
+        between.symlink_to(target)
+        link.symlink_to(between)
 
         def fill() -> None:
             settings.write_text("one", encoding="utf-8")
@@ -3898,6 +4012,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("moved away and back", put_back, True),
             ("removed", settings.unlink, True),
             ("what a link leads to", lambda: target.write_text("two", encoding="utf-8"), True),
+            ("a link on the way there", lambda: (between.unlink(), between.symlink_to(target)), True),
             ("a directory above it, moved", lambda: place.rename(self.tmp_path / "moved"), True),
             ("one that was not there", lambda: (absent.parent.mkdir(), absent.write_text("x", encoding="utf-8")), True),
             ("an entry of a whole directory", lambda: (whole / "entry").mkdir(), True),
@@ -3911,6 +4026,32 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     change()
                     self.assertEqual(watch.changed(), reported)
                     self.assertEqual(watch.changed(), reported)
+        # One that comes too late is closed when it comes, whether anybody collects garbage or not.
+        late, made = threading.Event(), []
+
+        def slowly() -> worker_workspace._FileWatch:
+            watch = worker_workspace._FileWatch([settings])
+            made.append(watch._handle)
+            late.wait(30)
+            return watch
+
+        gc.disable()
+        try:
+            with self.assertRaises(TimeoutError):
+                worktree_cleanliness.call_before(time.monotonic() + 0.5, slowly, name="a late watch")
+            waiting = worktree_cleanliness._LATE_CALLS["a late watch"]
+            os.fstat(made[0])
+            late.set()
+            waiting.join(30)
+            with self.assertRaises(OSError):
+                os.fstat(made[0])
+        finally:
+            gc.enable()
+        # What was not read in time may be a change. Without anything to read there is none.
+        with contextlib.closing(worker_workspace._FileWatch([settings])) as watch:
+            self.assertFalse(watch.changed(time.monotonic() - 1))
+            (place / "in" / "beside").write_text("y", encoding="utf-8")
+            self.assertTrue(watch.changed(time.monotonic() - 1))
 
     def test_git_never_follows_what_changed_in_a_checkout_after_it_was_read(self) -> None:
         ctx = self.launch_first_dispatch_before_first_push("T-SWITCHED", progress_note="Working")
@@ -4228,11 +4369,28 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 )
                 self.assertEqual(self.task_record("T-BESIDE")["next"], "Beside")
                 self.assertEqual({run: worker["pid"] for run, worker in state["workers"].items()}, runs)
-        # When the kernel watches nothing, nobody can say that a first execution goes on.
+        # When the kernel watches nothing for a card, nobody can say that its first execution goes
+        # on, and nothing excuses it. Whether its branch is missing is for origin to say: both
+        # lists do, and the first one alone is older than what the run may have pushed.
         self._forget_pushes(ctx)
-        with mock.patch.object(worker_workspace, "_FileWatch", side_effect=OSError(errno.EMFILE, "no more")):
-            _reads, judged = self._watched_round(copy.deepcopy(other["state"]))
-        self.assertEqual(judged, {task_id: open_, "T-BESIDE": open_})
+        real_watch = worker_workspace._FileWatch
+
+        def file_watch(files, directories=()):
+            files = list(files)
+            if checkout.resolve() / ".git" in files:
+                raise OSError(errno.EMFILE, "no more")
+            return real_watch(files, directories)
+
+        for unanswered, now in ((("list 2",), open_), ((), missing)):
+            with self.subTest("unwatched", unanswered=unanswered):
+                board = self.read_board()
+                next(task for task in board["tasks"] if task["id"] == task_id)["next"] = note
+                self.write_board(board)
+                with mock.patch.object(worker_workspace, "_FileWatch", file_watch):
+                    _reads, judged = self._watched_round(copy.deepcopy(other["state"]), unanswered=unanswered)
+                self.assertEqual(judged, {task_id: now, "T-BESIDE": excused})
+                self.assertEqual(self.task_record(task_id)["next"], note if now == open_ else warning)
+                self.assertEqual(self.task_record("T-BESIDE")["next"], "Beside")
         self._forget_pushes(ctx)
         self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
@@ -6757,6 +6915,20 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         real_gh, real_reconcile = github_bus.run_gh_process, dispatch_engine.reconcile_task_reality
         real_round, real_bytes = self._reality_round, Path.read_bytes
         its_process = Path(f"/proc/{slow['pid']}/cmdline")
+        real_changed, real_read = worker_workspace._FileWatch.changed, os.read
+        batches: list[int] = []
+
+        # Others write all the time, also while it is read what they wrote.
+        def changed(watch, *args):
+            self._write_unrelated(self.repo_root / ".git", 1500)
+            return real_changed(watch, *args)
+
+        def read(handle, size):
+            answer = real_read(handle, size)
+            if "inotify" in os.readlink(f"/proc/self/fd/{handle}"):
+                batches.append(len(answer))
+                self._write_unrelated(self.repo_root / ".git")
+            return answer
 
         def hang(what: str) -> None:
             if not release.is_set():
@@ -6842,6 +7014,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             mock.patch.object(multi_repo_registry, "resolve_repository", resolve),
             mock.patch.object(github_bus, "run_gh_process", gh),
             mock.patch.object(tempfile, "TemporaryFile", temporary_file),
+            mock.patch.object(worker_workspace._FileWatch, "changed", changed),
+            mock.patch.object(os, "read", read),
             mock.patch.object(Path, "read_bytes", read_bytes),
             mock.patch.object(dispatch_engine, "reconcile_task_reality", reconcile),
             mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 20.0),
@@ -6858,6 +7032,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         lambda _state: booted.append(self._run_supervisor_boot_cycle()[0]), "oday_data_platform", history
                     )
                     self.assertEqual(judged, {"T-A-UNREAD": (False, False), "T-B-HEALTHY": (False, True)})
+                    self.assertTrue(batches)
+                    batches.clear()
                     # Whose disk this pass has no business with is not even looked at.
                     self.assertEqual([what for what, _thread in stuck], [waited_for])
                     self.assertEqual(self.task_record("T-A-UNREAD")["next"], warned)

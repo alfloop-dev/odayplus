@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import ctypes
 import errno
+import fcntl
 import glob
 import hashlib
 import itertools
@@ -19,6 +20,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import termios
 import threading
 import time
 from collections.abc import Iterable, Iterator
@@ -939,6 +941,62 @@ def _user_git_configurations() -> list[Path]:
     return [Path(place) for place in places if os.path.isabs(place)]
 
 
+def _configuration(place: Path, git_dir: Path, common_dir: Path) -> tuple[bytes, set[Path]] | None:
+    """The settings in effect in the checkout ``place``, and every file that decides them, there or not.
+
+    The caller has proven before that Git may be asked there.
+    """
+    listed = worktree_cleanliness._git_metadata(place, "config", "--list", "--show-origin", "--includes", "-z")
+    if listed is None or listed.returncode != 0:
+        return None
+    files = {common_dir / "config", *_user_git_configurations()}
+    files |= {git_dir / name for name in ("gitdir", "commondir", "HEAD", "config.worktree")}
+    if not (place / ".git").is_dir():
+        files.add(place / ".git")
+    fields = [os.fsdecode(field) for field in listed.stdout.split(b"\0")]
+    for origin, setting in zip(fields[::2], fields[1::2], strict=False):
+        if not origin.startswith("file:"):
+            continue
+        source = place / origin.removeprefix("file:")
+        key, _, value = setting.partition("\n")
+        files.add(source)
+        if key == "include.path" or (key.startswith("includeif.") and key.endswith(".path")):
+            files.add(source.parent / os.path.expanduser(value))
+    # A configuration file may be a link, and then what it leads to counts as well.
+    return listed.stdout, files | {Path(os.path.realpath(path)) for path in files}
+
+
+def _file_identities(files: Iterable[Path]) -> tuple[tuple[str, tuple[int, ...] | None], ...]:
+    return tuple((str(path), _file_identity(path)) for path in files)
+
+
+def _configuration_sources(
+    place: Path, *, protected_paths: tuple[str, ...] = (), deadline: float | None = None, env: dict[str, str] | None = None
+) -> tuple[tuple[str, tuple[int, ...] | None], ...] | None:
+    """The files that say where the remotes of ``place`` lead, as they are before that is asked; None when unproven.
+
+    Listed again after they were looked at, so none that counts by then is left out.
+    """
+    try:
+        with _bounded_git_metadata(deadline=deadline, env=env):
+            if git_metadata_source_refusal(place, protected_paths=protected_paths):
+                return None
+            places = worktree_cleanliness._git_directories(place, None, protected_paths)
+            if places.refusal or places.git_dir is None or places.common_dir is None:
+                return None
+            found = _configuration(place, places.git_dir, places.common_dir)
+            for _attempt in range(3):
+                if found is None:
+                    return None
+                seen = _file_identities(sorted(found[1]))
+                before, found = found, _configuration(place, places.git_dir, places.common_dir)
+                if found == before:
+                    return seen
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
 def _checkout_state(
     common_dir: Path,
     checkout: Path,
@@ -979,32 +1037,11 @@ def _checkout_state(
             ):
                 return None
         with _bounded_git_metadata(deadline=deadline, env=env):
-            listed = worktree_cleanliness._git_metadata(
-                registration.checkout, "config", "--list", "--show-origin", "--includes", "-z"
-            )
-        if listed is None or listed.returncode != 0:
+            found = _configuration(registration.checkout, registration.admin, common_dir)
+        if found is None:
             return None
-        files = {registration.checkout / ".git", common_dir / "config"}
-        files |= {registration.admin / name for name in ("gitdir", "commondir", "HEAD", "config.worktree")}
-        files.update(_user_git_configurations())
         refs = [common_dir / ref for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}", "packed-refs")]
-        fields = [os.fsdecode(field) for field in listed.stdout.split(b"\0")]
-        for origin, setting in zip(fields[::2], fields[1::2], strict=False):
-            if not origin.startswith("file:"):
-                continue
-            source = registration.checkout / origin.removeprefix("file:")
-            key, _, value = setting.partition("\n")
-            files.add(source)
-            if key == "include.path" or (key.startswith("includeif.") and key.endswith(".path")):
-                files.add(source.parent / os.path.expanduser(value))
-        # A configuration file may be a link, and then what it leads to counts as well.
-        files |= {Path(os.path.realpath(path)) for path in files}
-        return (
-            registration,
-            listed.stdout,
-            tuple((str(path), _file_identity(path)) for path in sorted(files)),
-            tuple((str(path), _file_identity(path)) for path in refs),
-        )
+        return registration, found[0], _file_identities(sorted(found[1])), _file_identities(refs)
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -1053,7 +1090,11 @@ class _FileWatch:
     _LOST = 0x400 | 0x800 | 0x2000 | 0x4000 | 0x8000
 
     def __init__(self, files: Iterable[Path], directories: Iterable[Path] = ()) -> None:
-        """Watch ``files``, and every entry of ``directories``."""
+        """Watch ``files``, and every entry of ``directories``.
+
+        Every directory is watched before anything in it, so what appears in between
+        is either there to be watched or reported.
+        """
         self._handle = -1
         libc = ctypes.CDLL(None, use_errno=True)
         self._handle = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
@@ -1064,27 +1105,49 @@ class _FileWatch:
         self._changed = False
         steps: dict[str, set[bytes] | None] = {}
         for path in files:
-            for place in {os.path.abspath(path), os.path.realpath(path)}:
-                while place != (above := os.path.dirname(place)):
-                    steps.setdefault(above, set()).add(os.fsencode(os.path.basename(place)))
-                    place = above
+            for above, name in self._steps(path):
+                steps.setdefault(above, set()).add(name)
         steps.update((os.path.realpath(directory), None) for directory in directories)
-        for directory, names in steps.items():
+        for directory, names in sorted(steps.items(), key=lambda step: len(Path(step[0]).parts)):
             watch = libc.inotify_add_watch(self._handle, os.fsencode(directory), self._CHANGES)
             if watch >= 0:
                 known = self._names.get(watch, set())
                 self._names[watch] = None if names is None or known is None else known | names
             elif (error := ctypes.get_errno()) not in {errno.ENOENT, errno.ENOTDIR}:
                 # What is not there is reported where it would appear.
+                self.close()
                 raise OSError(error, "inotify_add_watch", directory)
 
-    def changed(self) -> bool:
-        """Whether any of it changed since this was made, or may have."""
-        while not self._changed:
-            try:
-                reported = os.read(self._handle, 1 << 16)
-            except BlockingIOError:
-                return False
+    @staticmethod
+    def _steps(path: Path) -> Iterator[tuple[str, bytes]]:
+        """Each directory the kernel goes through on the way to ``path`` and the name it takes there, every link included."""
+        ways, links = {os.path.abspath(path), os.path.realpath(path)}, 0
+        while ways:
+            place, rest = ways.pop(), ""
+            while place != (above := os.path.dirname(place)):
+                name = os.path.basename(place)
+                yield above, os.fsencode(name)
+                with contextlib.suppress(OSError):
+                    target = os.readlink(place)
+                    links += 1
+                    if links <= 40:  # as many as the kernel follows
+                        ways.add(os.path.normpath(os.path.join(above, target, rest)))
+                place, rest = above, os.path.join(name, rest)
+
+    def changed(self, deadline: float | None = None) -> bool:
+        """Whether any of it changed since this was made and until now, or may have.
+
+        Only what is reported by now is read, never what comes in meanwhile, and the
+        kernel keeps no more than a fixed number. What is not read by ``deadline`` may
+        be a change.
+        """
+        waiting = struct.unpack("i", fcntl.ioctl(self._handle, termios.FIONREAD, bytes(4)))[0]
+        while waiting > 0 and not self._changed:
+            if deadline is not None and time.monotonic() >= deadline:
+                self._changed = True
+                break
+            reported = os.read(self._handle, 1 << 16)
+            waiting -= len(reported)
             at = 0
             while at < len(reported):
                 watch, mask, _cookie, length = struct.unpack_from("iIII", reported, at)
@@ -1092,7 +1155,7 @@ class _FileWatch:
                 at += 16 + length
                 names = self._names.get(watch, set())
                 self._changed |= bool(mask & self._LOST) or (bool(name) and (names is None or name in names))
-        return True
+        return self._changed
 
     def close(self) -> None:
         handle, self._handle = self._handle, -1
@@ -1110,13 +1173,12 @@ def _watch_checkout(state: tuple[Any, ...] | None, *others: Path) -> tuple[_File
     as the watch reports nothing. The watch is None when the kernel allows none.
     """
     files = [] if state is None else list(itertools.chain(*state[2:]))
-    try:
+    watch = None
+    with contextlib.suppress(OSError):
         watch = _FileWatch(
             [*others, *(Path(path) for path, _seen in files)],
             [Path(path) for path, seen in files if seen and stat.S_ISDIR(seen[0])],
         )
-    except OSError:
-        watch = None
     return watch, state is None or _checkout_unchanged(state)
 
 

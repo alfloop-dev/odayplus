@@ -805,9 +805,14 @@ def _verified_github_history_repository(
     checkout_path: Path | None = None,
     protected_paths: tuple[str, ...] = (),
     deadline: float | None = None,
-    verified_places: dict[tuple[Path, tuple[str, ...]], bool] | None = None,
+    verified_places: dict[tuple[Path, tuple[str, ...]], tuple[Any, ...] | None] | None = None,
 ) -> bool:
-    """Confirm local roots, leased checkout origin URLs, and registry binding match one GitHub repo."""
+    """Confirm local roots, leased checkout origin URLs, and registry binding match one GitHub repo.
+
+    ``verified_places`` keeps the files that each answer rests on
+    (``worker_workspace._configuration_sources``), or None for a place that leads
+    elsewhere. Those of ``checkout_path`` are its caller's to compare.
+    """
     from multi_repo_registry import normalized_repository_slug
 
     github_host = _github_api_host()
@@ -827,16 +832,23 @@ def _verified_github_history_repository(
         places = dict.fromkeys(
             Path(place).resolve() for place in (repo_root, binding.root, checkout_path) if place is not None
         )
+        leased = None if checkout_path is None else Path(checkout_path).resolve()
     except (OSError, RuntimeError, ValueError):
         return False
     verified = {} if verified_places is None else verified_places
     for place in places:
         if (place, protected_paths) not in verified:
-            urls = _origin_remote_urls(place, protected_paths=protected_paths, deadline=deadline)
-            verified[place, protected_paths] = urls is not None and all(
+            sources = () if place == leased else worker_workspace._configuration_sources(
+                place, protected_paths=protected_paths, deadline=deadline, env=worker_workspace.NO_NETWORK_GIT_ENV
+            )
+            urls = None if sources is None else _origin_remote_urls(
+                place, protected_paths=protected_paths, deadline=deadline
+            )
+            leads_here = urls is not None and all(
                 _github_origin_identity(url) == expected_identity for url in (*urls[0], *urls[1])
             )
-        if not verified[place, protected_paths]:
+            verified[place, protected_paths] = sources if leads_here else None
+        if verified[place, protected_paths] is None:
             return False
     return True
 
@@ -1202,8 +1214,8 @@ class _InitialExecution(NamedTuple):
     run: _InitialRun
     #: The checkout carries the trace of a push of the branch to origin; None when it was not read in time.
     pushed: bool | None
-    #: What that was read from (``worker_workspace._checkout_state``), and what says that no other checkout
-    #: holds the branch (``_branch_holder_files``).
+    #: What that was read from (``worker_workspace._checkout_state``), what says that no other checkout holds
+    #: the branch (``_branch_holder_files``), and what says where the repository's own origin leads.
     checkout: tuple[Any, ...] | None
 
 
@@ -1234,14 +1246,16 @@ class _InitialExecutions:
         self.config, self.state, self.task_map, self.bindings = config, state, task_map, bindings
         self.root, self.repository, self.deadline = root, repository, deadline
         self._repositories: dict[tuple[Any, ...], tuple[Path, list[dict[str, str]], tuple[Any, ...]] | None] = {}
-        self._verified_places: dict[tuple[Path, tuple[str, ...]], bool] = {}
+        self._verified_places: dict[tuple[Path, tuple[str, ...]], tuple[Any, ...] | None] = {}
         #: The runs whose checkout showed the trace of a push in this pass, in an answer that
         #: came in time. Whether a run still holds its branch is another question: a trace
         #: that is gone again, or a lease that ended, does not undo that it was there. False
         #: when the checkout may have led elsewhere at that moment: then it proves nothing.
         self.traces: dict[_InitialRun, bool] = {}
-        self._held: dict[str, tuple[_InitialRun, worker_workspace._FileWatch | None, int | None]] = {}
-        self._open = contextlib.ExitStack()
+        #: With what each held execution is watched by, and what gives that back.
+        self._held: dict[
+            str, tuple[_InitialRun, worker_workspace._FileWatch, int | None, contextlib.ExitStack]
+        ] = {}
 
     @cached_property
     def _queue(self) -> tuple[Any, list[dict[str, Any]] | None]:
@@ -1259,56 +1273,62 @@ class _InitialExecutions:
         All it rests on is watched first and compared after that, so it goes on for as
         long as ``holds`` says so, which waits for nothing: whatever is read after
         this, and however long it takes, no change is missed. An execution that
-        changed is proven anew and not held yet. TimeoutError once ``deadline`` is
-        reached, except for the checkout: that leaves ``pushed`` unknown.
+        changed is proven anew and not held yet, and neither is one that the kernel
+        does not watch: nobody can say that it goes on. TimeoutError once ``deadline``
+        is reached, except for the checkout: that leaves ``pushed`` unknown.
         """
         self.deadline = deadline
         run, seen = execution.run, execution.checkout
         task = self.task_map[run.task_id]
-        self._held.pop(run.task_id, None)
+        self._release(run.task_id)
         queue = runtime_state.config_path(self.config, "event_queue")
-        try:
-            watch, unchanged = call_before(
-                _share_end(deadline, 2),
-                lambda: worker_workspace._watch_checkout(seen, queue),
-                name=("checkout files" if seen else "event queue watch", run.task_id),
-            )
-        except TimeoutError:
-            if seen is None:
-                raise
-            return _InitialExecution(run, None, None)
-        if not unchanged:
-            self._repositories, self._verified_places = {}, {}
-            again = self.prove(task, 2)
-            return again if again is not None and again.run == run else None
-        if runtime_state.event_queue_file_state(self.config, deadline=deadline) != self._queue[0]:
-            del self._queue
-        holding = self._open.enter_context(contextlib.ExitStack())
-        process = holding.enter_context(_watched_process(run.process[0]))
-        if self.recorded(task, deadline) != run:
-            return None
-        if watch is None:
-            # Nobody can say that it goes on, so it excuses nothing and accuses nobody.
-            execution = _InitialExecution(run, None, None)
-        else:
-            holding.callback(watch.close)
-        self._held[run.task_id] = (run, watch, process)
+        with contextlib.ExitStack() as holding:
+            try:
+                watch, unchanged = call_before(
+                    _share_end(deadline, 2),
+                    lambda: worker_workspace._watch_checkout(seen, queue),
+                    name=("checkout files" if seen else "event queue watch", run.task_id),
+                )
+            except TimeoutError:
+                if seen is None:
+                    raise
+                return _InitialExecution(run, None, None)
+            if watch is not None:
+                holding.callback(watch.close)
+            if not unchanged:
+                holding.close()
+                self._repositories, self._verified_places = {}, {}
+                again = self.prove(task, 2)
+                return again if again is not None and again.run == run else None
+            if runtime_state.event_queue_file_state(self.config, deadline=deadline) != self._queue[0]:
+                del self._queue
+            process = holding.enter_context(_watched_process(run.process[0]))
+            if self.recorded(task, deadline) != run:
+                return None
+            if watch is not None:
+                self._held[run.task_id] = (run, watch, process, holding.pop_all())
         return execution
 
-    def holds(self, task_id: str) -> bool:
-        """Whether nothing that the card's held execution rests on has changed or ended up to this moment."""
+    def holds(self, task_id: str, deadline: float) -> bool:
+        """Whether nothing that the card's held execution rests on has changed or ended up to this moment.
+
+        One that does not hold is not watched any longer.
+        """
         if task_id not in self._held:
             return False
-        run, watch, process = self._held[task_id]
-        return (
-            not (watch is not None and watch.changed())
-            and not _has_ended(process)
-            and run.ends_at > datetime.now(UTC)
-        )
+        run, watch, process, _holding = self._held[task_id]
+        if not watch.changed(deadline) and not _has_ended(process) and run.ends_at > datetime.now(UTC):
+            return True
+        self._release(task_id)
+        return False
+
+    def _release(self, task_id: str) -> None:
+        if task_id in self._held:
+            self._held.pop(task_id)[-1].close()
 
     def close(self) -> None:
-        self._held.clear()
-        self._open.close()
+        for task_id in list(self._held):
+            self._release(task_id)
 
     def _checkouts(
         self, root: Path, protected_paths: tuple[str, ...], repository_id: str, deadline: float
@@ -1403,7 +1423,7 @@ class _InitialExecutions:
         holders: tuple[Any, ...],
         protected_paths: tuple[str, ...],
         deadline: float,
-        verified: dict[tuple[Path, tuple[str, ...]], bool],
+        verified: dict[tuple[Path, tuple[str, ...]], tuple[Any, ...] | None],
     ) -> tuple[tuple[bool, tuple[Any, ...]] | None, bool | None]:
         """``(proof, trace)`` of the run's checkout, which alone holds its branch.
 
@@ -1434,7 +1454,11 @@ class _InitialExecutions:
                 # that the next read finds it gone does not undo it.
                 trace = trace or before[:3] == after[:3]
             if before == after:
-                return (pushed, (*after, holders)), trace
+                origins = [
+                    files for (place, paths), files in verified.items()
+                    if files is not None and place != checkout and paths == protected_paths
+                ]
+                return (pushed, (*after, holders, *origins)), trace
         return None, trace
 
     def _read_checkout(
@@ -1444,7 +1468,7 @@ class _InitialExecutions:
         common_dir: Path,
         protected_paths: tuple[str, ...],
         deadline: float,
-        verified: dict[tuple[Path, tuple[str, ...]], bool],
+        verified: dict[tuple[Path, tuple[str, ...]], tuple[Any, ...] | None],
     ) -> tuple[bool, tuple[Any, ...], tuple[Any, ...]] | None:
         """``(pushed, before, after)``: a push trace, and the state of the checkout before and after it was read.
 
@@ -1800,18 +1824,21 @@ def reconcile_task_reality(
     # The cards are judged by what holds for all of them at one moment: when each was
     # asked in a row, without waiting for anything, and none had changed. What changed
     # while another card was read is read again before that, a few times at most, and a
-    # card that is still changing then is not proven.
+    # card that is still changing then, or that the kernel does not watch, is not proven.
+    unsettled: set[str] = set()
     with contextlib.closing(at_last):
         for attempt in range(INITIAL_EXECUTION_READS + 2):
-            changed_since = [task_id for task_id in now if not at_last.holds(task_id)]
+            changed_since = [task_id for task_id in now if not at_last.holds(task_id, end)]
             if not changed_since:
                 break
             for index, task_id in enumerate(changed_since):
                 execution = now.pop(task_id)
+                if attempt > INITIAL_EXECUTION_READS:
+                    unsettled.add(task_id)
+                    continue
                 with contextlib.suppress(Exception):
-                    if attempt <= INITIAL_EXECUTION_READS and (
-                        held := at_last.hold(execution, _share_end(end, len(changed_since) - index))
-                    ) is not None:
+                    held = at_last.hold(execution, _share_end(end, len(changed_since) - index))
+                    if held is not None:
                         now[task_id] = held
     traces: dict[str, bool] = {}
     for run, trace in (*at_first.traces.items(), *at_last.traces.items()):
@@ -1835,7 +1862,9 @@ def reconcile_task_reality(
             # Pushed while this round was reading, whatever became of the trace or the run since.
             return None, False
         if task_id not in now:
-            return (None if task_id in led_astray else False), False
+            # Nothing excuses it here, which says nothing of origin: that it is missing there
+            # the lists say, unless the last one is older than what its run may have pushed.
+            return (None if task_id in led_astray or (task_id in unsettled and not relisted) else False), False
         unpublished = not pushed and _never_published(
             branch, now[task_id].run.queued_at, earlier[task_id], recent
         )

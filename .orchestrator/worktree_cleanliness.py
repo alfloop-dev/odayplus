@@ -567,13 +567,13 @@ def call_before(deadline: float | None, call: Callable[[], Any], *, name: Any) -
     call runs on a thread of its own. One that comes too late is left behind:
     nobody waits for it and nobody sees its answer, and until it is over, no
     other call of the same ``name`` joins it. Without a deadline it runs here.
+    Nothing refers to what came too late once that call is over, so it is gone at once.
     """
     if deadline is None:
         return call()
-    expired = TimeoutError(f"deadline exceeded: {name}")
     late = _LATE_CALLS.get(name)
     if time.monotonic() >= deadline or (late is not None and late.is_alive()):
-        raise expired
+        raise TimeoutError(f"deadline exceeded: {name}")
     outcome: list[tuple[bool, Any]] = []
 
     def run() -> None:
@@ -590,7 +590,8 @@ def call_before(deadline: float | None, call: Callable[[], Any], *, name: Any) -
             del _LATE_CALLS[gone]
         if thread.is_alive():
             _LATE_CALLS[name] = thread
-        raise expired
+        # Kept in no variable: that would keep this frame, and a late answer with it, alive.
+        raise TimeoutError(f"deadline exceeded: {name}")
     answered, answer = outcome[0]
     if answered:
         return answer
