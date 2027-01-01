@@ -3714,18 +3714,23 @@ class Sweep:
         return False
 
     def _is_booked_complete(self, release_id: str) -> bool:
+        complete = False
         for log in self.report_dir.glob("[0-9]*.jsonl") if self.report_dir else ():
             for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
                 with contextlib.suppress(ValueError):
-                    if release_id in line:
-                        row = json.loads(line)
-                        if (
-                            row.get("id") == release_id
-                            and not row.get("partial")
-                            and not row.get("reclaimed_unknown")
-                        ):
-                            return True
-        return False
+                    if release_id not in line:
+                        continue
+                    row = json.loads(line)
+                    if not isinstance(row, dict) or release_id not in (row.get("id"), row.get("continued_from")):
+                        continue
+                    # A known partial plus its fully booked continuation is
+                    # complete. An unknown earlier delta is not, even if the
+                    # remainder finished and has a complete receipt of its own.
+                    if row.get("reclaimed_unknown"):
+                        return False
+                    if not row.get("partial"):
+                        complete = True
+        return complete
 
     def _append_log(self, entry: dict[str, Any]) -> bool:
         """Put one audit line on disk; False when it is not there."""

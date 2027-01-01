@@ -2068,8 +2068,10 @@ class SupervisorTests(ScratchCase):
             commands.append(args)
             return subprocess.CompletedProcess(args, 0, "id\ttrue\nTotal:\t1.5GB\n", "")
 
+        self.offset = 999 * 3600.0
         for mode in ("normal", "tmp_pressure", "bad_board", "unisolated"):
             self.truth()
+            candidate = self.entry("docker-boundary-" + mode)
             if mode == "bad_board":
                 (self.repo / "ai-status.json").write_text("{", encoding="utf-8")
             extra = {} if mode == "normal" else {"pressure": True, "pressured_places": ["tmp"]}
@@ -2086,8 +2088,10 @@ class SupervisorTests(ScratchCase):
                 with self.subTest(mode=mode):
                     self.assertEqual(scratch.main(), 1 if mode == "bad_board" else 0)
                     self.assertEqual(commands, [])
+                    self.assertEqual(candidate.exists(), mode in {"bad_board", "unisolated"})
         report = json.loads((report_dir / "last-report.json").read_text(encoding="utf-8"))
         self.assertNotIn("build_cache", report)
+        self.assertEqual(report["isolation_capability"]["status"], "missing_same_uid_isolation")
 
     def test_v41_nonobject_capability_does_not_interrupt_ticks(self) -> None:
         self.report_dir.mkdir(parents=True)
@@ -5232,7 +5236,7 @@ class V10RegressionTests(CheckoutCase):
         subprocess.run(["rm", "-rf", str(q_acc)], check=True)
 
     def test_v41_empty_quarantine_requires_audit_and_final_identity(self) -> None:
-        for fault in ("unbooked", "missing", "swap", "occupied", "isolation", "rmdir", "complete"):
+        for fault in ("unbooked", "missing", "swap", "occupied", "isolation", "rmdir", "filled", "complete", "continued", "missing_complete"):
             with self.subTest(fault=fault):
                 root = self.entry("empty-" + fault)
                 q_dir = self.report_dir / ".quarantine" / ("empty-" + fault)
@@ -5245,8 +5249,12 @@ class V10RegressionTests(CheckoutCase):
                 sw = self.make()
                 sw.report_dir = self.report_dir
                 if fault not in {"unbooked", "missing"}:
-                    self.assertTrue(sw._append_log({"id": "empty-" + fault, "name": "test", "checkout": "entry", "bytes": 128}))
-                if fault == "missing":
+                    self.assertTrue(sw._append_log({"id": "empty-" + fault, "name": "test", "checkout": "entry", "bytes": 128, "partial": fault == "continued"}))
+                if fault == "continued":
+                    self.assertTrue(sw._append_log({"id": "continuation", "continued_from": "empty-" + fault, "bytes": 64}))
+                if fault == "filled":
+                    (q_dir / "unknown").write_text("preserve me", encoding="utf-8")
+                if fault in {"missing", "missing_complete"}:
                     q_dir.rmdir()
                 real_listdir, real_rmdir = os.listdir, os.rmdir
                 changed = []
@@ -5270,7 +5278,7 @@ class V10RegressionTests(CheckoutCase):
                      mock.patch.object(sw, "busy", return_value={"__quarantine__"} if fault == "occupied" else set()), \
                      mock.patch.object(sw, "_mutation_isolation_refusal", return_value="unisolated_same_uid" if fault == "isolation" else None):
                     sw.recover_release()
-                if fault == "complete":
+                if fault in {"complete", "continued", "missing_complete"}:
                     self.assertFalse(pending.exists())
                     self.assertFalse(q_dir.exists())
                     count = len(self.rows())
