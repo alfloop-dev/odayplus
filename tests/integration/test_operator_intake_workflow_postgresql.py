@@ -35,8 +35,10 @@ from tests.integration.test_intake_registry_calendar_postgresql import (
     _seed_identities,
     _upgrade,
 )
-from tests.support.intake_score_synthetic import enqueue_linked_intake_job
-from tests.support.listing_search_integration import execute_claimed_listing_search
+from tests.support.intake_score_synthetic import (
+    claim_linked_intake_job,
+    enqueue_linked_intake_job,
+)
 
 pytestmark = pytest.mark.requires_live_env
 BASE = "/api/v1/operator/network-listings"
@@ -300,15 +302,7 @@ def _synthetic_approved_policy(monkeypatch):
 def _claim_intake_job(bundle, job_id):
     # Canonical audit delivery has higher queue priority. Claim those local
     # synthetic rows without executing any delivery, then take this intake job.
-    for _ in range(10):
-        job = bundle.job_queue.claim_next(worker_id="isolated-intake-test")
-        assert job is not None
-        if job.job_id == job_id:
-            return job
-        if execute_claimed_listing_search(bundle, job):
-            continue
-        assert job.job_type == "canonical-audit-delivery"
-    raise AssertionError("Intake job was not claimable")
+    return claim_linked_intake_job(bundle, job_id, worker_id="isolated-intake-test")
 
 
 def _seed_historical_submission(
@@ -519,7 +513,8 @@ def test_retained_preparation_rolls_back_workflow_replay_and_queue(bridge_databa
 
 
 def test_linked_job_retry_after_restart_is_atomic_and_idempotent(bridge_database, monkeypatch):
-    from shared.jobs.queue import JobStatus
+    from shared.jobs.queue import JobDeliveryState, JobStatus
+    from tests.support.intake_score_synthetic import intake_retry_evidence
 
     _synthetic_approved_policy(monkeypatch)
     bundle = _bundle(bridge_database, monkeypatch)
@@ -536,7 +531,20 @@ def test_linked_job_retry_after_restart_is_atomic_and_idempotent(bridge_database
             store.intakes[iid]["state"] = "FAILED"
             store.intakes[iid]["version"] += 1
             store.flush()
-        bundle.job_queue.update_status(job_id, JobStatus.FAILED)
+        claimed = _claim_intake_job(bundle, job_id)
+        assert claimed.job_id == job_id and claimed.attempts > 0
+        bundle.job_queue.update_status(
+            job_id,
+            JobStatus.FAILED,
+            delivery_state=JobDeliveryState.DEAD_LETTER,
+            expected_version=claimed.version,
+            fence_token=claimed.fence_token,
+            expected_status=JobStatus.RUNNING,
+        )
+        job_before = bundle.job_queue.get(job_id)
+        assert job_before is not None and job_before.attempts > 0
+        assert job_before.status == JobStatus.FAILED
+        assert job_before.delivery_state == JobDeliveryState.DEAD_LETTER
     finally:
         bundle.engine.close()
     bundle = _bundle(bridge_database, monkeypatch)
@@ -548,12 +556,19 @@ def test_linked_job_retry_after_restart_is_atomic_and_idempotent(bridge_database
         assert response.json()["version"] == 3 and response.json()["stage"] == "SUBMITTED"
         assert response.json()["jobId"] == job_id
         job_after = bundle.job_queue.get(job_id)
+        assert job_after is not None
         assert job_after.status == JobStatus.QUEUED
+        assert job_after.delivery_state is None
+        assert job_after.attempts == 0
+        assert job_after.version == job_before.version + 1
         after = _snapshot(bundle)
+        evidence_after = intake_retry_evidence(bundle, iid)
+        assert len(evidence_after["jobs"]) == 1
         replay = client.post(f"{BASE}/intake/{iid}/retry", json={}, headers=headers)
         assert replay.status_code == 200 and replay.json() == response.json()
         assert _snapshot(bundle) == after
-        assert bundle.job_queue.get(job_id).version == job_after.version
+        assert bundle.job_queue.get(job_id) == job_after
+        assert intake_retry_evidence(bundle, iid) == evidence_after
     finally:
         bundle.engine.close()
 
@@ -593,6 +608,7 @@ def test_browser_linked_failure_fixture_retries_its_own_job_once(intake_blank_db
         job_id, [job] = before["job_id"], before["jobs"]
         assert (before["stage"], before["version"]) == ("FAILED", 1)
         assert job["job_id"] == job_id and (job["status"], job["delivery_state"]) == ("failed", "dead_letter")
+        assert job["attempts"] > 0
         assert before["retry_audits"] == before["retry_receipts"] == []
         assert bundle.job_queue.get(job_id).payload["intake_id"] == linked
         record = client.get(f"{BASE}/intake/{linked}", headers=headers()).json()

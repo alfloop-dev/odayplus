@@ -186,7 +186,12 @@ def create_app():
 
     def delivered_job(evidence):
         """The job one drain executes: the promotion's score job, else the case's own retrieval job."""
-        return evidence["job"] or next(iter(evidence["intake_retry"]["jobs"]), None)
+        if evidence["job"]:
+            return evidence["job"]
+        jobs = evidence["intake_retry"]["jobs"]
+        if len(jobs) > 1:
+            raise HTTPException(409, "Expected at most one linked intake retrieval job")
+        return jobs[0] if jobs else None
 
     @app.get("/_synthetic/health")
     def health():

@@ -32,7 +32,7 @@ from shared.infrastructure.persistence.assisted_listing_intake import apply_upgr
 from shared.infrastructure.persistence.operator_intake_workflow import (
     OperatorIntakeWorkflowRepository,
 )
-from shared.jobs.queue import JobDeliveryState, JobRequest, JobStatus
+from shared.jobs.queue import AUDIT_DELIVERY_JOB_TYPES, JobDeliveryState, JobRequest, JobStatus
 from tests.intake_registry_fixture import (
     APPROVER,
     MANAGER,
@@ -1360,6 +1360,24 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
 INTAKE_JOB_TYPE = "assisted-listing-intake"
 
 
+def claim_linked_intake_job(bundle, job_id, *, worker_id="isolated-intake-test"):
+    """Claim one queued intake job through the real queue so attempts > 0."""
+    from tests.support.listing_search_integration import execute_claimed_listing_search
+
+    for _ in range(100):
+        claimed = bundle.job_queue.claim_next(worker_id=worker_id)
+        assert claimed is not None
+        if claimed.job_id == job_id:
+            assert claimed.attempts > 0 and claimed.status == JobStatus.RUNNING
+            return claimed
+        if execute_claimed_listing_search(bundle, claimed):
+            continue
+        assert claimed.job_type in AUDIT_DELIVERY_JOB_TYPES, (
+            f"Unexpected queued job {claimed.job_id} of type {claimed.job_type}"
+        )
+    raise AssertionError(f"Intake job {job_id} was not claimable")
+
+
 def enqueue_linked_intake_job(bundle, record, *, actor_key):
     """Queue the retrieval job of one retained submission and record its id on the case.
 
@@ -1518,10 +1536,25 @@ def ready_scenario(database_url, bundle, client, *,
             "parserVersion": None, "auditEvents": [], **history,
         }
         if linked_job:
-            # The state the worker leaves when its delivery attempts are used up.
+            # Claim the queued job first so the failed state reflects a real
+            # attempt (attempts > 0) before the retry resets attempts to 0.
             job = enqueue_linked_intake_job(bundle, record, actor_key=scenario_id)
-            bundle.job_queue.update_status(job.job_id, JobStatus.FAILED, delivery_state=JobDeliveryState.DEAD_LETTER,
-                                           error_message=history["failure"]["summary"])
+            claimed = claim_linked_intake_job(bundle, job.job_id, worker_id="synthetic-browser-retained-failure")
+            assert claimed.job_id == job.job_id and claimed.attempts > 0
+            bundle.job_queue.update_status(
+                claimed.job_id,
+                JobStatus.FAILED,
+                delivery_state=JobDeliveryState.DEAD_LETTER,
+                expected_version=claimed.version,
+                fence_token=claimed.fence_token,
+                expected_status=JobStatus.RUNNING,
+                error_message=history["failure"]["summary"],
+            )
+            failed_job = bundle.job_queue.get(job.job_id)
+            assert failed_job is not None and failed_job.job_id == job.job_id
+            assert failed_job.status == JobStatus.FAILED
+            assert failed_job.delivery_state == JobDeliveryState.DEAD_LETTER
+            assert failed_job.attempts > 0
         repository.save_intake(record)
     base = "/api/v1/operator/network-listings/intake"
     retained = client.get(f"{base}/{iid}", headers=headers())

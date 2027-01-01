@@ -313,10 +313,10 @@ export async function openPgScenario(page: Page, options: {
 
 /**
  * Reload once and return, in the given order, the response to the first GET the
- * new document issued for each exact path. Callers keep their own status, body
- * and identity assertions.
+ * new document issued matching each predicate. Callers keep their own status,
+ * body and identity assertions.
  */
-export async function reloadAndRead(page: Page, paths: readonly string[]) {
+async function reloadAndObserve(page: Page, matchers: readonly { predicate: (request: Request) => boolean; label: string }[]) {
   // The old document keeps reading until the new one commits, and its response
   // bodies are discarded at that commit. Adopt only a GET issued afterwards.
   const issuedAfterReload = new Set<import("@playwright/test").Request>();
@@ -334,18 +334,26 @@ export async function reloadAndRead(page: Page, paths: readonly string[]) {
   page.on("response", observeResponse);
   page.on("framenavigated", observeCommit);
   page.on("request", observeRequest);
-  const observers = paths.map((path) => observeGet(page, (request) =>
-    issuedAfterReload.has(request) && new URL(request.url()).pathname === path, `reloadAndRead(${path})`));
+  const observers = matchers.map(({ predicate, label }) => observeGet(page, (request) =>
+    issuedAfterReload.has(request) && predicate(request), label));
   try {
-    const reads = Promise.all(observers.map((observer) => observer.wait().then((observed) => observed.response)));
-    const [responses] = await Promise.all([reads, page.reload()]);
-    return responses;
+    const reads = Promise.all(observers.map((observer) => observer.wait()));
+    const [observed] = await Promise.all([reads, page.reload()]);
+    return observed;
   } finally {
     for (const observer of observers) observer.cancel();
     page.off("response", observeResponse);
     page.off("framenavigated", observeCommit);
     page.off("request", observeRequest);
   }
+}
+
+export async function reloadAndRead(page: Page, paths: readonly string[]) {
+  const observed = await reloadAndObserve(page, paths.map((path) => ({
+    predicate: (request) => new URL(request.url()).pathname === path,
+    label: `reloadAndRead(${path})`,
+  })));
+  return observed.map((entry) => entry.response);
 }
 
 export const pgIntakePath = (scenario: PgScenario) => `/api/v1/operator/network-listings/intake/${scenario.intake_id}`;
@@ -376,7 +384,14 @@ export async function readPgRetry(api: APIRequestContext, scenario: PgScenario):
 /** The one job of a failed case after exactly one accepted retry; nothing else may have changed. */
 export function queuedOnce(failed: PgRetryEvidence): PgRetryEvidence {
   expect(failed).toMatchObject({ stage: "FAILED", retry_audits: [], retry_receipts: [] });
-  expect(failed.jobs).toEqual([expect.objectContaining({ job_id: failed.job_id, status: "failed" })]);
+  expect(failed.job_id).toBeTruthy();
+  expect(failed.jobs).toHaveLength(1);
+  expect(failed.jobs).toEqual([expect.objectContaining({
+    job_id: failed.job_id,
+    status: "failed",
+    delivery_state: "dead_letter",
+  })]);
+  expect(failed.jobs[0].attempts).toBeGreaterThan(0);
   const receipt = { job_id: failed.job_id, stage: "SUBMITTED" };
   return { stage: "SUBMITTED", version: failed.version + 1, job_id: failed.job_id,
     jobs: [{ job_id: failed.job_id!, status: "queued", delivery_state: null, attempts: 0, version: failed.jobs[0].version + 1 }],
@@ -397,24 +412,73 @@ export async function deliverPgRetry(api: APIRequestContext, scenario: PgScenari
   const delivered = (await drained.json()).intake_retry as PgRetryEvidence;
   expect(delivered).toMatchObject({ stage: "QUARANTINED", version: queued.version + 1, job_id: queued.job_id,
     retry_audits: queued.retry_audits, retry_receipts: queued.retry_receipts });
-  expect(delivered.jobs).toEqual([expect.objectContaining({ job_id: queued.job_id, status: "succeeded", attempts: 1 })]);
+  expect(delivered.jobs).toHaveLength(1);
+  expect(delivered.jobs).toEqual([expect.objectContaining({
+    job_id: queued.job_id,
+    status: "succeeded",
+    delivery_state: null,
+    attempts: 1,
+  })]);
+  expect(delivered.jobs[0].version).toBeGreaterThan(queued.jobs[0].version);
   return delivered;
 }
 
-/** Use the inbox's own retry filter and wait for the page of rows it asked for. */
-export async function filterPgInboxByRetry(page: Page, retryable: "true" | "false") {
-  const listing = observeGet(page, (request) => {
-    const url = new URL(request.url());
-    return url.pathname === "/api/v1/operator/network-listings/intake" && url.searchParams.get("retryable") === retryable;
-  }, `filterPgInboxByRetry(${retryable})`);
+export type PgInboxPage = { items: Array<{ id: string; stage: string; retryAvailable?: boolean }> };
+
+const isPgInboxRetryRequest = (retryable: "true" | "false") => (request: Request) => {
+  const url = new URL(request.url());
+  return url.pathname === "/api/v1/operator/network-listings/intake"
+    && url.searchParams.get("retryable") === retryable;
+};
+
+/** Wait until the inbox has left loading and rendered either its empty state or rows. */
+export async function expectPgInboxRendered(page: Page, items: readonly { id: string }[]) {
+  await expect(page.getByTestId("intake-inbox-loading")).toHaveCount(0);
+  if (items.length === 0) {
+    await expect(page.getByTestId("intake-inbox-empty")).toBeVisible();
+    await expect(page.getByTestId("intake-table")).toHaveCount(0);
+  } else {
+    await expect(page.getByTestId("intake-table")).toBeVisible();
+    await expect(page.getByTestId(`intake-inbox-row-${items[0].id}`)).toBeVisible();
+  }
+}
+
+async function readRenderedPgInbox(page: Page, observed: ObservedGet, label: string): Promise<PgInboxPage> {
+  expect(observed.response.status(), `${getFailureContext(observed, label)}\n${await observed.response.text()}`).toBe(200);
+  const body = await observed.response.json() as PgInboxPage;
+  await expectPgInboxRendered(page, body.items);
+  return body;
+}
+
+/** Pre-register observation of one retryable-filtered inbox GET and its rendered state. */
+export function observePgInboxByRetry(page: Page, retryable: "true" | "false", label: string) {
+  const pending = observeGet(page, isPgInboxRetryRequest(retryable), label);
+  return {
+    async waitRendered(): Promise<PgInboxPage> {
+      const observed = await pending.wait();
+      return readRenderedPgInbox(page, observed, label);
+    },
+    cancel: pending.cancel,
+  };
+}
+
+/** Use the inbox's own retry filter and wait for the page of rows it asked for and rendered. */
+export async function filterPgInboxByRetry(page: Page, retryable: "true" | "false"): Promise<PgInboxPage> {
+  const label = `filterPgInboxByRetry(${retryable})`;
+  const pending = observePgInboxByRetry(page, retryable, label);
   try {
     await page.getByTestId("intake-filter-retryable").selectOption(retryable);
-    const observed = await listing.wait();
-    expect(observed.response.status(), `${getFailureContext(observed, "filterPgInboxByRetry")}\n${await observed.response.text()}`).toBe(200);
+    return await pending.waitRendered();
   } finally {
-    listing.cancel();
+    pending.cancel();
   }
-  await expect(page.getByTestId("intake-table")).toBeVisible();
+}
+
+/** Reload once while observing the new document's retryable-filtered inbox GET and rendered state. */
+export async function reloadPgInboxByRetry(page: Page, retryable: "true" | "false"): Promise<PgInboxPage> {
+  const label = `reloadPgInboxByRetry(${retryable})`;
+  const [observed] = await reloadAndObserve(page, [{ predicate: isPgInboxRetryRequest(retryable), label }]);
+  return readRenderedPgInbox(page, observed, label);
 }
 
 /** Enter the actual Radar with a measured, durable listing; no UI route stub. */
