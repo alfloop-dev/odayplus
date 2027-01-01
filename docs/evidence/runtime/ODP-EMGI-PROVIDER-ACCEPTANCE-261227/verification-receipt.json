@@ -1,0 +1,40 @@
+{
+  "task_id": "ODP-EMGI-PROVIDER-ACCEPTANCE-261227",
+  "tested_head_sha": "149a076475962f3b42569d886d83ead24ed8b56e",
+  "command": "UV_PYTHON=3.12 uv run --frozen pytest -q tests/integration/test_market_data_facade.py tests/integration/test_live_geocode_provider_adapter.py tests/unit/test_network_listing_geocode_adoption.py",
+  "argv": [
+    "uv",
+    "run",
+    "--frozen",
+    "pytest",
+    "-q",
+    "tests/integration/test_market_data_facade.py",
+    "tests/integration/test_live_geocode_provider_adapter.py",
+    "tests/unit/test_network_listing_geocode_adoption.py"
+  ],
+  "environment_overrides": {
+    "UV_PYTHON": "3.12"
+  },
+  "test_selection": [
+    "tests/integration/test_market_data_facade.py",
+    "tests/integration/test_live_geocode_provider_adapter.py",
+    "tests/unit/test_network_listing_geocode_adoption.py"
+  ],
+  "retry_reason": "Previous identical selection reached pytest progress but was interrupted by an undersized 600s runner limit. Retry the same head and selection with a 1800s limit and synchronous child wait/process-group cleanup; no broader suite.",
+  "prior_receipts": [
+    "python314-bootstrap-receipt.json",
+    "timeout-receipt.json"
+  ],
+  "started_at": "2026-12-26T22:30:12.998397+00:00",
+  "finished_at": "2026-12-26T22:37:07.453282+00:00",
+  "duration_seconds": 414.455,
+  "terminal_status": "passed",
+  "exit_code": 0,
+  "pid": 3402200,
+  "exit_receipt_source": "Synchronous Popen.wait on the captured original child; timeout/signal is interrupted regardless of returncode",
+  "log_path": "docs/evidence/runtime/ODP-EMGI-PROVIDER-ACCEPTANCE-261227/pytest.log",
+  "log_sha256": "e4dad95c81b8291e78c57b624b9dae822e64b2fe45591106b379c7203b36b67b",
+  "scope": "Offline synthetic/local-store/provider-double tests only; no live acceptance",
+  "sources_enabled": false,
+  "live_acceptance_passed": false
+}

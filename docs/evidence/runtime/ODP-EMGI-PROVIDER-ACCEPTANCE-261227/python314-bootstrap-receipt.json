@@ -1,0 +1,32 @@
+{
+  "task_id": "ODP-EMGI-PROVIDER-ACCEPTANCE-261227",
+  "tested_head_sha": "149a076475962f3b42569d886d83ead24ed8b56e",
+  "command": "uv run --frozen pytest -q tests/integration/test_market_data_facade.py tests/integration/test_live_geocode_provider_adapter.py tests/unit/test_network_listing_geocode_adoption.py",
+  "argv": [
+    "uv",
+    "run",
+    "--frozen",
+    "pytest",
+    "-q",
+    "tests/integration/test_market_data_facade.py",
+    "tests/integration/test_live_geocode_provider_adapter.py",
+    "tests/unit/test_network_listing_geocode_adoption.py"
+  ],
+  "test_selection": [
+    "tests/integration/test_market_data_facade.py",
+    "tests/integration/test_live_geocode_provider_adapter.py",
+    "tests/unit/test_network_listing_geocode_adoption.py"
+  ],
+  "started_at": "2026-12-26T22:16:47.042329+00:00",
+  "finished_at": "2026-12-26T22:16:47.950325+00:00",
+  "duration_seconds": 0.908,
+  "terminal_status": "failed",
+  "exit_code": 2,
+  "exit_receipt_source": "subprocess.run synchronous CompletedProcess.returncode; timeout is interrupted, never pass",
+  "log_path": "docs/evidence/runtime/ODP-EMGI-PROVIDER-ACCEPTANCE-261227/python314-bootstrap.log",
+  "failure_stage": "uv dependency bootstrap; pytest did not start (cp314 selected; pgserver requires cp312)",
+  "log_sha256": "eedf2c49f51a90a1d79b03324f60243069f3a9d513c5af126287dee2c37a8d45",
+  "scope": "Offline synthetic/local-store/provider-double tests only; no live acceptance",
+  "sources_enabled": false,
+  "live_acceptance_passed": false
+}
