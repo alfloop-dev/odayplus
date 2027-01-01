@@ -1,0 +1,73 @@
+path,bytes_now,kept_because,unsaved
+tmp/dev14r10-ck,5192622080,recent,"old: 0 modified, 1 untracked; repo: HEAD not pushed"
+tmp/claude-1001,3963768832,excluded,
+tmp/codex-scratch,3038715904,excluded,
+tmp/pytest-of-lupin,2727755776,in_use,"pytest-6867/test_dispatch_ref_ancestry_rea0/repo: 0 modified, 3 untracked; pytest-6867/test_dispatch_ref_ancestry_rea0/repo: HEAD not pushed; pytest-6867/test_resolve_ref_sha_resolves_0/repo: HEAD not pushed; pytest-6867/test_resolve_ref_sha_refuses_a2/repo: HEAD not pushed; pytest-6867/test_unreadable_remote_blocks_0/repo: HEAD not pushed"
+run/pi-20261229T100928Z-630a67dc,2076344320,in_use,"verify: 40 modified, 0 untracked"
+run/codex-20261227T031802Z-51715f5f,1708920832,in_use,
+run/codex-20261214T030110Z-d9a8f529,1650016256,recent,
+run/codex-20261227T014104Z-a3048f3a,1645772800,in_use,
+tmp/odp-step58-codex-review.okUfqyFY,1644744704,recent,
+tmp/odp-bluegreen-cli.deSYih,1635225600,in_use,".: 2540 modified, 0 untracked"
+run/claude2-20261231T032214Z-05876ba7,1486721024,unsaved_git,"replay: HEAD not pushed; sweep: 1 modified, 0 untracked; old: 3 modified, 1 untracked"
+run/claude-20270101T061043Z-13bf858e,1456140288,recent,
+run/claude2-20261230T112952Z-2d7666f1,988520448,in_use,"combo42: HEAD not pushed; old42: 1 modified, 0 untracked"
+run/claude-20261215T021752Z-2690f060,938504192,unsaved_git,"cmp-base: 4 modified, 3 untracked; cmp-head: 4 modified, 8 untracked"
+run/claude-20261227T142421Z-560a0ee3,797028352,unsaved_git,"clone: 0 modified, 1 untracked; clone: HEAD not pushed; bt-anc/test_candidate_ancestry_refuse2/repo: HEAD not pushed; bt-anc/test_cli_expected_sha_ancestry0/repo: HEAD not pushed; bt-anc/test_candidate_ancestry_refuse4/repo: HEAD not pushed; bt-anc/test_cli_expected_sha_ancestry5/repo: HEAD not pushed; bt-anc/test_cli_expected_sha_ancestry3/repo: HEAD not pushed"
+run/claude-20261230T030250Z-d901b881,789164032,mentioned,
+tmp/rel-sim.6vdV,773550080,unsaved_git,r: HEAD not pushed
+run/claude2-20261230T034108Z-d645a8dc,765296640,in_use,combo-2225: HEAD not pushed
+run/claude2-20261230T053911Z-180e1761,746397696,in_use,combo-2225: HEAD not pushed
+tmp/oday-resume-261229.NjbNeYRR,596889600,in_use,
+tmp/dpf-crt-full-8b021ce4a7506e1dfbbfcb00555097ea4eac6da6,539013120,recent,
+run/claude-20261230T082439Z-10329ba7,530296832,unsaved_git,combo: HEAD not pushed
+tmp/claude2-dpf-verify-a2731c8,528531456,recent,
+tmp/intake-full-jLoW,526864384,recent,
+run/claude2-20261230T102211Z-8335cc10,513515520,in_use,combo42: HEAD not pushed
+run/claude2-20261230T174100Z-f8b8c535,499400704,unsaved_git,"old: 0 modified, 1 untracked"
+tmp/dfix42,498683904,in_use,compose-c3: HEAD not pushed
+tmp/dev14-r15,497721344,recent,"base: 2 modified, 0 untracked"
+run/claude2-20261230T003940Z-119127af,497139712,in_use,combo: HEAD not pushed
+tmp/dev-fix-42bd4f72-compose-c2,492490752,in_use,.: HEAD not pushed
+run/antigravity-20261229T215525Z-963d668d,490315776,in_use,combo-dev-fix-42bd4f72d30cbab6: HEAD not pushed
+tmp/b8be-base,486977536,recent,
+tmp/w07-clone-261222,486973440,recent,
+tmp/dev4_old,483295232,in_use,".: 3 modified, 0 untracked"
+tmp/tmp.3Bh6VN4kOa,480620544,unsaved_git,".: 0 modified, 1 untracked"
+tmp/odp_mqvb_base,480563200,in_use,
+run/antigravity-20261225T151208Z-3127f667,479244288,unsaved_git,"verify-apply/repo: 0 modified, 48 untracked; action: HEAD not pushed"
+run/claude-20261222T021124Z-b054f11d,478932992,in_use,"odp-4ops-base-8d201c73: 0 modified, 2 untracked"
+tmp/odp-1950-r49,478154752,in_use,
+run/claude2-20261226T140243Z-4a907b9b,478056448,in_use,"pre: 0 modified, 2 untracked"
+tmp/emgi19-base,477642752,in_use,".: 2 modified, 0 untracked"
+tmp/rr-dev-base,477523968,in_use,
+run/claude-20261215T093541Z-7b310a2c,470679552,in_use,
+tmp/odp-sorc-devcheck,464392192,in_use,
+tmp/playwright-transform-cache-1001,289251328,recent,
+run/claude2-20261228T192439Z-202f5be6,286666752,mentioned,
+run/claude2-20261231T210704Z-830994ca,251961344,recent,
+run/pi-20261011T123304Z-4828185c,243077120,unsaved_git,"acceptance-checkout: 0 modified, 2 untracked"
+run/codex-20261230T102232Z-8fceddba,230236160,unsaved_git,"reviewer-pytest/test_common_base_merge_rejects4/origin: HEAD not pushed; reviewer-pytest/test_collector_rejects_strict_5/repo: 0 modified, 1 untracked; reviewer-pytest/test_collector_rejects_strict_5/repo: HEAD not pushed; reviewer-pytest/test_tested_source_merged_as_e2/origin: HEAD not pushed; reviewer-pytest/test_collector_rejects_strict_3/repo: 0 modified, 1 untracked; reviewer-pytest/test_collector_rejects_strict_3/repo: HEAD not pushed"
+run/claude-20261231T150821Z-46491bf2,189849600,recent,
+run/claude-20261230T145206Z-3c70668e,187961344,mentioned,
+run/pi-20261227T172937Z-a2ac2a25,177549312,in_use,"verify: 869 modified, 1 untracked"
+run/claude-20261226T231605Z-863330ba,177385472,unsaved_git,"check: 5825 modified, 46 untracked"
+run/claude2-20261224T101020Z-b4d115d9,177029120,in_use,"reread-check-68185e66: 864 modified, 0 untracked"
+run/claude-20261010T121924Z-50e0b161,165146624,in_use,"ab-base: 4 modified, 2 untracked"
+run/claude-20261226T214748Z-72339644,162742272,unsaved_git,"check: 5825 modified, 38 untracked; check: HEAD not pushed"
+tmp/wt-seed-backfill,155389952,in_use,".: 0 modified, 2 untracked"
+tmp/oday-order-step58-qc9njzcb,154071040,in_use,
+run/claude-20270101T051144Z-15d20e7d,147005440,active_run,
+run/claude2-20270101T020542Z-04c62cd3,145608704,recent,
+run/claude-20261230T191856Z-259bd2a4,144375808,mentioned,
+run/claude2-20261231T190243Z-652d1a69,137449472,recent,
+run/codex-20261229T102230Z-11e8ab3a,134111232,unsaved_git,"review-parallel-tmp/popen-gw0/test_tracked_body_is_never_mat0/seed: HEAD not pushed; review-parallel-tmp/popen-gw0/test_tracked_body_is_never_mat0/checkout: 0 modified, 1 untracked; review-parallel-tmp/popen-gw0/test_clean_commits_pass_the_pr0/seed: HEAD not pushed; review-parallel-tmp/popen-gw0/test_clean_commits_pass_the_pr0/checkout: 0 modified, 1 untracked; review-parallel-tmp/popen-gw0/test_denial_proof_fails_closed3/seed: HEAD not pushed; review-parallel-tmp/popen-gw0/test_denial_proof_fails_closed3/checkout: 0 modified, 1 untracked"
+run/claude-20270101T023558Z-6c2250b3,129630208,in_use,
+run/claude-20261231T231616Z-cc960b67,120782848,recent,
+run/claude2-20261230T071637Z-6a9b23e9,116838400,unsaved_git,tmpims1b1_l/src: HEAD not pushed
+run/claude-20261230T092254Z-15c561fc,114294784,mentioned,
+run/claude-20261227T031251Z-12391344,108077056,mentioned,
+tmp/intake-pg16-diag3-evf35o4o,106876928,in_use,
+tmp/intake-pg16-probe-_824pn9o,106872832,in_use,
+run/claude-20270101T030731Z-aa964d02,59248640,in_use,
+run/claude-20270101T015732Z-dbfb6817,58351616,recent,real/test_matrix_failed_call_moved_0/repo: HEAD not pushed
