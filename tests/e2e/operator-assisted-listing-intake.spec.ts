@@ -1366,12 +1366,18 @@ test("retained retryable retrieval failure exposes code, correlation, recovery a
   // ``lost`` loses the answer to the first press, keeps the first real refresh
   // pending, and presses the real button again with the same key; ``stale`` was
   // retried by another session after this page was read. Both must leave the
-  // job queued once.
+  // job queued once. Both use this one page, so the faults ``lost`` injects must
+  // be gone before its own reload and before ``stale``: ``intercepted`` counts
+  // every request they took over, ``released`` is that count once removed.
+  const listPath = "/api/v1/operator/network-listings/intake";
+  const isListUrl = (url: URL) => url.pathname === listPath;
+  const intercepted = { retry: 0, list: 0 };
+  let released = { ...intercepted };
   for (const situation of ["lost", "stale"] as const) {
     const linked = await openPgScenario(page, { retainedHistory: "linked-retrieval-failure" });
     try {
-      const listPath = "/api/v1/operator/network-listings/intake";
       const path = `${pgIntakePath(linked.scenario)}/retry`;
+      const isRetryUrl = (url: URL) => url.pathname === path;
       const failed = await readPgRetry(linked.api, linked.scenario);
       const queued = queuedOnce(failed);
       await expect(page.getByTestId("intake-detail-header")).toContainText(`版本 v${failed.version}`);
@@ -1407,6 +1413,7 @@ test("retained retryable retrieval failure exposes code, correlation, recovery a
         const heldRefreshStatuses: number[] = [];
         let postReplayRefresh: ReturnType<typeof observeGet> | null = null;
         const retryRoute = async (route: import("@playwright/test").Route) => {
+          intercepted.retry += 1;
           if (route.request().method() !== "POST") {
             await route.continue();
             return;
@@ -1417,7 +1424,7 @@ test("retained retryable retrieval failure exposes code, correlation, recovery a
           await route.abort("failed");
           resolveCommitted({ status: upstream.status(), body });
         };
-        const refreshRoute = async (route: import("@playwright/test").Route) => {
+        const holdOrContinue = async (route: import("@playwright/test").Route) => {
           if (route.request().method() !== "GET" || !holdRefresh) {
             await route.continue();
             return;
@@ -1427,15 +1434,18 @@ test("retained retryable retrieval failure exposes code, correlation, recovery a
           heldRefreshRequests.add(route.request());
           resolveRefreshStarted();
           await refreshGate;
-          try {
-            await route.fulfill({ response: upstream });
-          } catch (error) {
-            if (!String(error).includes("already handled")) throw error;
-          }
+          await route.fulfill({ response: upstream });
+        };
+        const refreshesInFlight: Promise<void>[] = [];
+        const refreshRoute = (route: import("@playwright/test").Route) => {
+          intercepted.list += 1;
+          const handling = holdOrContinue(route);
+          refreshesInFlight.push(handling);
+          return handling;
         };
         try {
-          await page.route((url) => url.pathname === path, retryRoute, { times: 1 });
-          await page.route((url) => url.pathname === listPath, refreshRoute);
+          await page.route(isRetryUrl, retryRoute, { times: 1 });
+          await page.route(isListUrl, refreshRoute);
           await retry.click();
           const answer = await committed;
           expect(answer.status, JSON.stringify(answer.body)).toBe(200);
@@ -1476,10 +1486,17 @@ test("retained retryable retrieval failure exposes code, correlation, recovery a
           holdRefresh = false;
           releaseRefresh();
           postReplayRefresh?.cancel();
-          await page.unroute((url) => url.pathname === path, retryRoute).catch(() => undefined);
-          await page.unroute((url) => url.pathname === listPath, refreshRoute).catch(() => undefined);
           page.off("request", observe);
+          // Playwright passes a request still held here on by itself once its route is
+          // removed, so let every handler finish first. It finds a route by the matcher
+          // it was registered with: an equal new function would remove nothing.
+          await Promise.allSettled(refreshesInFlight);
+          await Promise.all([page.unroute(isRetryUrl, retryRoute), page.unroute(isListUrl, refreshRoute)]);
         }
+        // Both faults did happen: one lost answer and at least the one held refresh.
+        released = { ...intercepted };
+        expect(released.retry).toBe(1);
+        expect(released.list).toBeGreaterThanOrEqual(heldRefreshStatuses.length);
         await expect(page.getByTestId("intake-detail-stage")).toHaveText("已送出");
         await expect(page.getByTestId("intake-detail-header")).toContainText(`版本 v${failed.version + 1}`);
         await expect(retry).toHaveCount(0);
@@ -1494,13 +1511,18 @@ test("retained retryable retrieval failure exposes code, correlation, recovery a
         const elsewhere = await sendPgRetry(linked.api, linked.scenario, `other-session-${linked.scenario.scenario_id}`);
         expect(elsewhere.status(), await elsewhere.text()).toBe(200);
         receipt = await elsewhere.json();
-        const [refused] = await Promise.all([
-          page.waitForResponse((response) => response.request().method() === "POST"
-            && new URL(response.url()).pathname === path),
-          retry.click(),
-        ]);
-        expect(refused.status(), await refused.text()).toBe(409);
-        expect((await refused.json()).detail).toBe("INTAKE_JOB_NOT_RETRYABLE");
+        const reread = observeGet(page, (request) => isListUrl(new URL(request.url())), "stale.reread");
+        try {
+          const [refused] = await Promise.all([
+            page.waitForResponse((response) => response.request().method() === "POST"
+              && new URL(response.url()).pathname === path),
+            retry.click(),
+          ]);
+          expect(refused.status(), await refused.text()).toBe(409);
+          expect((await refused.json()).detail).toBe("INTAKE_JOB_NOT_RETRYABLE");
+          const { response } = await reread.wait();
+          expect(response.status(), await response.text()).toBe(200);
+        } finally { reread.cancel(); }
         expect(receipt).toMatchObject({ id: linked.scenario.intake_id, jobId: failed.job_id,
           stage: "SUBMITTED", version: failed.version + 1 });
         // The page says what happened, rereads the case and stops offering what the command would refuse.
@@ -1514,8 +1536,13 @@ test("retained retryable retrieval failure exposes code, correlation, recovery a
         expect(keys[0]).toBeTruthy();
         page.off("request", observe);
       }
-      expect(await reloadPgIntake(page, linked.scenario)).toMatchObject({ id: linked.scenario.intake_id,
+      const [caseRead, listRead] = await reloadAndRead(page, [pgIntakePath(linked.scenario), listPath]);
+      expect(caseRead.status(), await caseRead.text()).toBe(200);
+      expect(await caseRead.json()).toMatchObject({ id: linked.scenario.intake_id,
         jobId: failed.job_id, stage: "SUBMITTED", version: failed.version + 1, retryAvailable: false });
+      expect(listRead.status(), await listRead.text()).toBe(200);
+      expect(intercepted, `${situation}: a removed fault still took over a request`).toEqual(released);
+      expect(await readPgRetry(linked.api, linked.scenario)).toEqual(queued);
       await expect(page.getByTestId("intake-detail-stage")).toHaveText("已送出");
       await expect(page.getByTestId("intake-detail-header")).toContainText(`版本 v${failed.version + 1}`);
       await expect(retry).toHaveCount(0);
@@ -1526,6 +1553,7 @@ test("retained retryable retrieval failure exposes code, correlation, recovery a
         jobId: failed.job_id, stage: "QUARANTINED", version: delivered.version, retryAvailable: false });
       await expect(page.getByTestId("intake-detail-stage")).toHaveText("已隔離");
       await expect(retry).toHaveCount(0);
+      expect(intercepted, `${situation}: a removed fault still took over a request`).toEqual(released);
     } finally { await linked.api.dispose(); }
   }
 });
