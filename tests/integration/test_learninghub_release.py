@@ -172,6 +172,13 @@ def test_disabled_model_release_has_no_effects(
         )
         assert response.status_code == 422, response.text
         assert message in response.json()["detail"]
+        # The API caller sees which evidence is missing, for SiteScore only.
+        gaps = response.json()["detail"].partition("; evidence gaps: ")[2]
+        assert bool(gaps) is (model_key == "sitescore")
+        if gaps:
+            assert "MODEL_READY_RECEIPT_NOT_V2" in gaps
+            assert "SITESCORE_LABEL_AUTHORITY_APPROVAL_MISSING" in gaps
+            assert ("ROLLBACK_TARGET_" in gaps) is (release_type is not ReleaseType.SHADOW)
     assert _release_state(service, spec.model_name) == before
 
 
