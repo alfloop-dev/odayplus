@@ -3089,14 +3089,14 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._assert_no_checkout_leakage()
 
     def test_remote_reads_share_one_deadline_however_many_first_executions_are_live(self) -> None:
-        # Every real `git ls-remote` of this process and its children goes through
-        # this wrapper, whichever helper starts it.
+        # Every real list that Git reads from a remote for this process and its children
+        # goes through this wrapper, whichever helper starts it. `--get-url` reads none.
         calls, hang_from = self.tmp_path / "ls-remote.log", self.tmp_path / "hang-from"
         wrapper = self.bin_dir / "git"
         real_git = shutil.which("git")
         wrapper.write_text(
             "#!/bin/sh\n"
-            'case " $* " in *" ls-remote "*)\n'
+            'case " $* " in *" ls-remote --get-url "*);; *" ls-remote "*)\n'
             f'  echo "$*" >> "{calls}"\n'
             f'  if [ -f "{hang_from}" ] && [ "$(wc -l < "{calls}")" -ge "$(cat "{hang_from}")" ]; then sleep 120; fi;;\n'
             "esac\n"
