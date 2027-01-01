@@ -1387,42 +1387,74 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         ai_status.resolve_task_sha.return_value = sha1
         ai_status.resolve_task_checkout_sha.return_value = sha1
 
-        def copy_metrics(rdir: Path) -> tuple[int, int]:
-            copy_dirs = [p for p in rdir.iterdir() if p.is_dir()]
-            total_bytes = sum(
-                p.lstat().st_blocks * 512
-                for d in copy_dirs for p in d.rglob("*") if p.is_file()
-            )
-            return len(copy_dirs), total_bytes
+        expected_scratch_files = frozenset({"review-note.txt", "adapter-receipt.json"})
 
-        def wait_receipt(run_info: dict[str, Any]) -> dict[str, Any]:
+        def copy_metrics(rdir: Path) -> tuple[int, int]:
+            unexpected = [p for p in rdir.iterdir() if p.name not in expected_scratch_files]
+            total_bytes = 0
+            for item in unexpected:
+                if item.is_dir() and not item.is_symlink():
+                    total_bytes += sum(
+                        max(p.lstat().st_size, p.lstat().st_blocks * 512)
+                        for p in item.rglob("*") if p.is_file() or p.is_symlink()
+                    )
+                else:
+                    st = item.lstat()
+                    total_bytes += max(st.st_size, st.st_blocks * 512)
+            return len(unexpected), total_bytes
+
+        # Sanity-check that copy_metrics detects root-level archives (e.g. repo.tar.gz).
+        probe_dir = root / "archive-metric-probe"
+        probe_dir.mkdir()
+        (probe_dir / "repo.tar.gz").write_bytes(b"archive-bytes" * 40)
+        self.assertEqual(copy_metrics(probe_dir)[0], 1)
+        self.assertGreater(copy_metrics(probe_dir)[1], 0)
+        (probe_dir / "repo.tar.gz").unlink()
+        probe_dir.rmdir()
+
+        def wait_receipt(run_info: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
             status_path = Path(run_info["runner_status_path"])
             scratch_dir = status_path.parents[1] / "scratch" / run_info["run_id"]
             receipt_path = scratch_dir / "adapter-receipt.json"
-            deadline = time.monotonic() + 15.0
-            while not receipt_path.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertTrue(receipt_path.exists(), f"fake codex did not write {receipt_path}")
-            # Wait briefly for runner to mark terminal status.
+            deadline = time.monotonic() + 20.0
+            terminal: dict[str, Any] | None = None
             while time.monotonic() < deadline:
                 if status_path.exists():
-                    st = json.loads(status_path.read_text(encoding="utf-8"))
+                    try:
+                        st = json.loads(status_path.read_text(encoding="utf-8"))
+                    except ValueError:
+                        st = {}
                     if st.get("status") in {"completed", "failed"}:
-                        self.assertEqual(st.get("status"), "completed", st)
+                        terminal = st
                         break
                 time.sleep(0.02)
-            return json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertIsNotNone(terminal, f"runner did not reach terminal status for {run_info['run_id']}")
+            assert terminal is not None
+            self.assertEqual(terminal.get("status"), "completed", terminal)
+            self.assertEqual(terminal.get("exit_code"), 0, terminal)
+            self.assertTrue(bool(terminal.get("finished_at")), terminal)
+            self.assertTrue(receipt_path.exists(), f"fake codex did not write {receipt_path}")
+            return json.loads(receipt_path.read_text(encoding="utf-8")), terminal
 
         def real_log_path(prefix: str, target: str) -> Path:
             return logs_dir / f"{prefix}-{target}-{time.time_ns()}.log"
 
         real_adapter = CodexAdapter(config=self.config, provider_capabilities={})
+        captured_requests: list[Any] = []
+        real_deliver = real_adapter.deliver
+
+        def capture_deliver(request: Any, *args: Any, **kwargs: Any) -> Any:
+            captured_requests.append(request)
+            return real_deliver(request, *args, **kwargs)
+
+        real_adapter.deliver = capture_deliver
         workspaces: list[Path] = []
         scratch_dirs: list[Path] = []
         round_copies: list[int] = []
         round_bytes: list[int] = []
         note_bytes: list[int] = []
         wt_counts: list[int] = []
+        terminals: list[dict[str, Any]] = []
 
         with mock.patch.dict(os.environ, {"TMPDIR": str(iso_tmpdir)}), \
              mock.patch.object(adapters_base, "runtime_log_path", side_effect=real_log_path), \
@@ -1432,7 +1464,8 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.scan(runtime, replay=True)
             supervisor.process_queue(self.config, runtime, {})
             run1 = self.last_run(runtime)
-            rec1 = wait_receipt(run1)
+            rec1, term1 = wait_receipt(run1)
+            terminals.append(term1)
             ws1 = Path(rec1["cwd"])
             s1 = Path(rec1["scratch_dir"])
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws1), sha1)
@@ -1440,6 +1473,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertIn("+v1", rec1["diff_out"])
             self.assertEqual(rec1["tmpdir"], str(iso_tmpdir))
             c1, b1 = copy_metrics(s1)
+            self.assertEqual({p.name for p in s1.iterdir()}, expected_scratch_files)
             workspaces.append(ws1)
             scratch_dirs.append(s1)
             round_copies.append(c1)
@@ -1448,12 +1482,18 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
 
             # Round 2: same task and SAME SHA1 re-review.
-            run1["status"] = "completed"
+            run1.update(
+                status=term1["status"],
+                runner_status=term1["status"],
+                exit_code=term1["exit_code"],
+                finished_at=term1["finished_at"],
+            )
             self.command(self.OWNER, "re_review", self.TASK, "Same SHA second review")
             self.scan(runtime, replay=True)
             supervisor.process_queue(self.config, runtime, {})
             run2 = self.last_run(runtime)
-            rec2 = wait_receipt(run2)
+            rec2, term2 = wait_receipt(run2)
+            terminals.append(term2)
             ws2 = Path(rec2["cwd"])
             s2 = Path(rec2["scratch_dir"])
             self.assertEqual(ws2, ws1)
@@ -1461,6 +1501,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual(rec2["show_out"], "v1")
             self.assertIn("+v1", rec2["diff_out"])
             c2, b2 = copy_metrics(s2)
+            self.assertEqual({p.name for p in s2.iterdir()}, expected_scratch_files)
             workspaces.append(ws2)
             scratch_dirs.append(s2)
             round_copies.append(c2)
@@ -1468,8 +1509,14 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             note_bytes.append((s2 / "review-note.txt").lstat().st_size)
             wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
 
-            # Round 3: DIFFERENT SHA2, merged onto origin/dev to verify exact-source diff stays non-empty.
-            run2["status"] = "completed"
+            # Round 3: DIFFERENT SHA2, truly MERGED PR (task branch deleted, dev moved ahead)
+            # exercising exact-source workspace lock and non-empty source_base...source_head diff.
+            run2.update(
+                status=term2["status"],
+                runner_status=term2["status"],
+                exit_code=term2["exit_code"],
+                finished_at=term2["finished_at"],
+            )
             git("checkout", "--detach", sha1)
             (repo / "src" / "app.py").write_text("v2\n", encoding="utf-8")
             git("commit", "-am", "v2")
@@ -1477,26 +1524,45 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             git("push", "origin", f"HEAD:refs/heads/task/{self.TASK}")
             git("checkout", "dev")
             git("merge", "-q", "--no-ff", sha2, "-m", f"merge {self.TASK}")
+            merge_sha = git("rev-parse", "HEAD")
             git("push", "origin", "dev")
+            # Simulate post-merge state: remote & local task branch deleted and dev moved past merge_sha.
+            git("push", "origin", "--delete", f"task/{self.TASK}")
+            if git("rev-parse", "--abbrev-ref", "HEAD", cwd=ws1) == f"task/{self.TASK}":
+                git("checkout", "-q", "--detach", sha1, cwd=ws1)
+            git("branch", "-D", f"task/{self.TASK}")
+            (repo / "src" / "app.py").write_text("v3-dev-moved\n", encoding="utf-8")
+            git("commit", "-am", "advance dev beyond merged sha2")
+            git("push", "origin", "dev")
+            self.assertNotEqual(git("rev-parse", "origin/dev"), merge_sha)
+            self.assertNotEqual(git("rev-parse", "origin/dev"), sha2)
             self.assertEqual(git("diff", f"origin/dev...{sha2}"), "")
-            self.edit(lambda _s, task, base=source_base, head=sha2: task["review_submission"].update(
+            self.command(self.OWNER, "re_review", self.TASK, "Merged exact-source review")
+            self.edit(lambda _s, task, base=source_base, head=sha2, mc=merge_sha: task["review_submission"].update(
                 remote_sha=head, source_base=base, source_head=head,
+                merged_at="2026-12-14T16:00:00Z", merge_commit=mc,
             ))
-            ai_status.resolve_task_sha.return_value = sha2
+            ai_status.resolve_task_sha.return_value = None
             ai_status.resolve_task_checkout_sha.return_value = sha2
-            self.command(self.OWNER, "re_review", self.TASK, "New SHA review")
+            ai_status.task_pr_ci_status.return_value = ("MERGED", "success")
             self.scan(runtime, replay=True)
             supervisor.process_queue(self.config, runtime, {})
             run3 = self.last_run(runtime)
-            rec3 = wait_receipt(run3)
+            rec3, term3 = wait_receipt(run3)
+            terminals.append(term3)
             ws3 = Path(rec3["cwd"])
             s3 = Path(rec3["scratch_dir"])
             self.assertEqual(ws3, ws1)
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws3), sha2)
+            self.assertEqual((ws3 / "src" / "app.py").read_text(encoding="utf-8"), "v2\n")
             self.assertEqual(rec3["show_out"], "v2")
             self.assertIn("+v2", rec3["diff_out"])
+            self.assertNotIn("v3-dev-moved", rec3["diff_out"])
             self.assertTrue(re.fullmatch(rf"git diff {source_base}\.\.\.{sha2}", rec3["diff_cmd"] or ""))
+            self.assertTrue(captured_requests[-1].metadata.get("review_head_immutable"))
+            self.assertEqual(captured_requests[-1].metadata.get("review_head"), sha2)
             c3, b3 = copy_metrics(s3)
+            self.assertEqual({p.name for p in s3.iterdir()}, expected_scratch_files)
             workspaces.append(ws3)
             scratch_dirs.append(s3)
             round_copies.append(c3)
@@ -1504,7 +1570,9 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             note_bytes.append((s3 / "review-note.txt").lstat().st_size)
             wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
 
-        # Zero copies in every adapter-allocated ORCH_SCRATCH_DIR and isolated TMPDIR.
+        # Every round reached verified terminal status=completed and exit_code=0.
+        self.assertEqual([(t["status"], t["exit_code"]) for t in terminals], [("completed", 0)] * 3)
+        # Zero copies or root-level archives in every adapter-allocated ORCH_SCRATCH_DIR and isolated TMPDIR.
         self.assertEqual(round_copies, [0, 0, 0])
         self.assertEqual(round_bytes, [0, 0, 0])
         self.assertEqual(list(iso_tmpdir.iterdir()), [])

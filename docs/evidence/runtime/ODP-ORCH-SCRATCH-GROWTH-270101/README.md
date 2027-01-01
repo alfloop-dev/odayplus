@@ -1,6 +1,72 @@
 # ODP-ORCH-SCRATCH-GROWTH-270101：worker 暫存清理與自動清理修正
 
 量測時間為 2027-01-01（UTC）。容量以 GiB 計；Docker 自報的數字為 GB。
+v8（裁定 v24，接續 `62b55c0d877c296c1d6a73ecb681fc0b209d47db` 與 PR `#2322`）由 `Antigravity4` 執行（保留協作作者紀錄與 `Codex` 獨審），**嚴格維持 v14、v19、v24 現場限制**：僅在隔離暫存目錄與測試倉庫驗證，未對現場執行清理、`--apply`、`--write-kept-list`、Docker 操作、服務操作、其他工作樹改動或真實程序環境讀取；亦未碰觸 `#2264` 持有的 `docs/audits/code-boundary-inventory.csv`、`supervisor_watchdog.py`、`supervisor.py`、`adapters/*`、`worker_workspace.py` 或任何既有 CSV。**目前的規則以「v8」各節為準**，v1–v7 歷史紀錄、v4（13,155 列）與 v5（6,768 列）清單原件、歷史誤刪已知／未知界線、告警、前後用量、每日成長與保留清單皆完整保留。
+
+## v8 修前重現與修後對照（`62b55c0d` → v8，隔離資料）
+
+以 `$ORCH_SCRATCH_DIR/repro_v24.py`（未寫入專案樹，不輸出真實程序環境或機密）對未修改 `62b55c0d`（`repro_v24_before.json`）與修正後 v8（`repro_v24_after.json`）執行同一組 REOPEN #7 六大類重現（磁碟 98%，5.6 GiB 可用，全程僅用小型隔離夾具）：
+
+| 類別（裁定 v24／REOPEN #7） | `62b55c0d`（修前） | v8（修後） |
+|---|---|---|
+| 1a. `deleting` 收據寫入後注入隔離區 `cwd` | 仍刪 8,192 bytes，`survives=false` | `kept={"in_use": 1}`，`survives=true`，`removed_bytes=0` |
+| 1b. 最終 `unlink` 前置換外來檔案 | 外來檔案遭誤刪（`foreign_preserved=false`） | 改為逐項移至 `.u-<nonce>` 暫名並重驗身分／租約／雜湊，外來檔案完整保留（`foreign_preserved=true`） |
+| 1c. 兩次租約間等長原地改寫並保留 `mtime` | 未保存內容遭刪（8,192 bytes，`survives=false`） | staging 前核對 `st_ctime_ns`，staging 後於 `F_WRLCK` 下重算雜湊，`kept={"changed": 1}`，`survives=true`，`removed_bytes=0` |
+| 2. 正常期限於 `deleting` 階段耗盡，且另有獨立安全候選 | `c1_restored=false`、`pending` 留存、`c2_progressed=false` | 0 刪除時整份還原（`c1_restored=true`、`pending=false`）；部分刪除／未結 `pending` 採 per-item 封鎖，不阻擋獨立安全候選推進 |
+| 3. `>20,000` 筆游標延續、期限受限重驗、Git 管理資料失效與 linked worktree `stash` | `cursor_resumable` 缺失；linked worktree `stashes=0` | 新增 `cursor_resumable` 與期限受限 `_snapshot_valid`；linked worktree 實查 `stash list` 回傳 `1`（失敗則 `None`/`stash_unknown`） |
+| 4. 歷史 `last-kept.jsonl` 覆寫與 `prune_sweep_logs` 誤刪 `runs/*` | `v5_preserved=false`；`runs` 2→0 | `last-kept.jsonl` 永不覆寫（`v5_preserved=true`）；`prune_sweep_logs` 僅清逾期 `[0-9]*.jsonl`（`runs` 2→2） |
+| 5. 正式 `CodexAdapter` 三輪測試（終態、`exit_code`、根目錄封存、merged exact-source） | 缺 `exit_code` 與 `MERGED` PR 檢查（舊版 `rdir.iterdir()` 僅計子目錄） | 強制驗證 `status="completed"`、`exit_code=0`、`finished_at`、全部根目錄封存，以及 Round 3 刪枝＋`origin/dev` 前進後的 merged exact-source 路徑 |
+| 6. 次要掛載 `statvfs` 失敗時 `ROOT` 預警 | `pressure=false`、`warned=false` | 逐掛載獨立 try/except 保留可用結果，次要掛載失敗仍觸發 `ROOT` 85% 預警（`pressure=true`、`warned=true`）並保留 `last_error` |
+
+## v8 改了什麼（僅改核准 4 檔：`.orchestrator/scratch_cleanup.py`、`.orchestrator/test_scratch_cleanup.py`、`.orchestrator/test_watch_events.py` 與本檔；`watch_events.py` 未動）
+
+1. **移除重複掃描／錯誤假設並封閉最後變更窗口（REOPEN #7 #1）**：刪除重複的 `_verify_quarantined_subtree()`（改單一迭代式 `_verify_quarantined_item()` 每次僅開關一個目錄 fd，並回傳 `(err, verified_files[(rel, st, blob)], verified_dirs, dir_ids)`）及未使用方法 `Release.parked`／`Release.parked_dir`；移除「`0o700` 可隔離同 UID」的錯誤假設註解。`_refusal()` 同步註冊隔離區原始與解析路徑至 `_extra_busy_roots`（`_names_from_candidate`／`_names_in_process` 一併納入 `scratch_roots`）。新增 `_open_verified_quarantine_parent()`（逐層核對祖先 inode）與 `_restore_staged_item()`（原子 `renameat2(RENAME_NOREPLACE)`）。`_delete_quarantined_contents()` 統一單檔與目錄刪除流程：逐項以 `_renameat2_noreplace` 移至隔離區內 `.u-<nonce>`（移名前檢查 `st_ctime_ns`，已於本輪移除之硬連結 inode 豁免 `ctime` 變動但仍強制重雜湊），在持有 `F_WRLCK` 租約下重算完整 blob 雜湊並重呼 `refusal()`，最後於 `_uninterrupted()` 內核對身分與租約才按暫名 `unlink`／`rmdir`。
+2. **整合正常期限 0 刪除還原與逐項 pending 續作（REOPEN #7 #2）**：`Release` 新增 `staged_item`、`dir_ids`、`pending_file`、`settled_before_exit`、`continued_from`。`settle_release()` 先還原殘留 `staged_item`，只要 `files == 0 and dirs == 0 and staged_item is None`（即使 `deleting_started` 為 True）一律將隔離單位還原回原路徑；若復原衝突或已部分刪除則寫入該項 pending 並只將該 root 加入 `_blocked_pending_roots`。`recover_release()` 獨立處理 `release-pending.json` 與 `pending/*.json`（僅損毀無法解析之 JSON 會設 `_global_pending_corrupt` 全域停刪）；對 `deleting` 階段殘留，先以 `_begin(root)` 約束預算並補記一次 `bytes=0, reclaimed_unknown=True`（若未 `settled_before_exit`），僅在重新驗證 `refusal()`、已發布物件與逐項雜湊／租約全數通過後可核實續作，否則保留 pending 與殘留且放行其他獨立安全候選。
+3. **盤點延續、期限受限重驗與 Git 管理資料失效（REOPEN #7 #3）**：將 `cursor_resumable` 與 `cacheable` 分離，超過 `MAX_SNAPSHOT_FILES`（20,000）的游標仍可跨輪續作而不重置。`_snapshot_valid(..., deadline=..., for_cursor=...)` 改回傳 `bool | None`（逾時回 `None` 保留游標並輪替，不誤丟棄），並於 `_list_survivors()` 在呼叫重驗前即檢查剩餘期限。新增 `_git_meta_signatures()`（含 `nonlocal complete` 修正）追蹤 canonical `refs/remotes/origin` 與 linked worktree 的 `HEAD`、`index`、`packed-refs`、`refs`、`refs/stash`、`logs/refs/stash`。`_git_state()` 對 linked worktree 改實查 `stash list`（失敗回 `stashes=None`、`unknown="stash_unknown"`）。
+4. **保全 v4／v5 原件與單一原子發布點（REOPEN #7 #4）**：`_write_list()` 永不寫入或覆寫 `last-kept.jsonl`／`last-manual-kept.jsonl`，改寫不可變 `runs/<run_id>-{kept.jsonl,summary.json}` 並於 `publish.lock` 下單次原子替換（含目錄 `fsync`）`last-report.json`（`--apply`）或 `last-manual-summary.json`（`--write-kept-list`）；新增 `read_latest_publication()` 作為單一驗證讀取點。移除 `main()` 中重複覆寫 `last-report.json` 的區塊，確保部分發布失敗保留上一筆有效指標並以 exit 1 返回。`prune_sweep_logs()` 僅清除逾期 `[0-9]*.jsonl`，絕不刪除 `runs/` 或 `last-kept.jsonl`。
+5. **正式 `CodexAdapter` 三輪測試補強（REOPEN #7 #5）**：`test_watch_events.py::test_two_round_same_sha_and_different_sha_review_dispatch_reuse_worktree` 強制等待 `worker_runner.py` 寫出終態 `status="completed"`、`exit_code=0` 與非空 `finished_at`（逾時即失敗）；`copy_metrics()` 檢查 `ORCH_SCRATCH_DIR` 全部項目（含根目錄 `.tar.gz` 等單檔封存，並附合成封存自檢）；Round 3 刪除遠端與本機 `task/` 分支並讓 `origin/dev` 超前 `merge_sha`、設定 `merged_at`/`merge_commit`、`resolve_task_sha=None`、`task_pr_ci_status=("MERGED", "success")`，透過包裝 `real_adapter.deliver` 核對 `review_head_immutable=True`、`review_head==sha2`、`HEAD==sha2`、`src/app.py=="v2\n"`、非空 `source_base...sha2` 差異且不含 `v3-dev-moved`。
+6. **逐掛載壓力預警（REOPEN #7 #6）**：`maintain_worker_scratch()` 對 `_disk_pressure_paths(config)` 逐項獨立量測 `statvfs`，次要掛載失敗仍以已成功量得的 `ROOT` 使用率觸發 85% 預警與 30 分鐘壓力週期，同時保留錯誤於 `last_error`。未修改 `supervisor_watchdog.py`（維持 `95.0%`、`min_disk_free_gb`、`max_load_1m`）。
+
+## v8 驗收 5：正式 `CodexAdapter` 三輪審查實測
+
+| 輪次 | 情境 | 終態與退出碼 | 工作樹重用 / 數量 | 新增副本或根目錄封存 | 隔離 `TMPDIR` | 差異驗證 |
+|---|---|---|---|---:|---|---|
+| Round 1 | `T-REVIEW` / `SHA1` | `completed` / `exit_code=0` | `ws1`（`HEAD==SHA1`）/ 1 | 0 / 0 bytes | 空 | `git show`=`v1`、`git diff source_base...SHA1` 含 `+v1` |
+| Round 2 | 同任務同 `SHA1` 重審 | `completed` / `exit_code=0` | `ws2==ws1`（`HEAD==SHA1`）/ 1 | 0 / 0 bytes | 空 | `git show`=`v1`、`git diff source_base...SHA1` 含 `+v1` |
+| Round 3 | `SHA2`（已 `--no-ff` 合入、刪枝且 `origin/dev` 前進） | `completed` / `exit_code=0` | `ws3==ws1`（`HEAD==SHA2`、`review_head_immutable=True`）/ 1 | 0 / 0 bytes | 空 | `origin/dev...SHA2` 為空；`git diff source_base...SHA2` 含 `+v2` 且不含 `v3-dev-moved` |
+
+## 驗證（v8 隔離測試、回歸與舊版 CI 查核）
+
+- **舊版 `62b55c0d` CI 實查（Run `53168792242`）**：已完成，`conclusion: "success"`（15 項 `success`、10 項依條件 `skipped`、0 項 `failure`；退修前唯一失敗狀態為 `task-review-gate`）。
+
+| 檢查／測試 | 實跑數 | 失敗／錯誤／略過 | 耗時 | 備註 |
+|---|---:|---:|---:|---|
+| `repro_v24.py`（`62b55c0d` → v8） | 8 子項 | 修前 7/8 重現（另靜態核對確認 `62b55c0d` 缺 `exit_code`／`MERGED`）→ 修後 0/8 | ~10s | 存於 `$ORCH_SCRATCH_DIR/repro_v24_{before,after}.json` |
+| `uv run pytest .orchestrator/test_scratch_cleanup.py -k "V8RegressionTests or V7RegressionTests or V6RegressionTests or V5RegressionTests"` | 38 | 0 / 0 / 0 | 27s | 31 fork warnings（既有 harness）；含 Barrier(2) cwd/換名/等長改寫、>20,020 筆游標、並行讀寫與次要掛載失敗 |
+| `uv run pytest .orchestrator/test_scratch_cleanup.py` | 144 | 0 / 0 / 0 | 2m37s（含上列 V5–V8） | 182 fork warnings（既有 harness）；含 `ProgressTests` 跨輪隔離續作 |
+| `uv run pytest .orchestrator/test_watch_events.py -k "test_two_round_same_sha_and_different_sha_review_dispatch_reuse_worktree"` | 1 | 0 / 0 / 0 | 9.12s（real 13.69s） | 正式 `CodexAdapter` 三輪終態／退出碼／根目錄封存／merged exact-source |
+| `uv run pytest .orchestrator/test_watch_events.py` | 23 | 0 / 0 / 0 | real 5m42.77s | 全檔通過 |
+| `uv run pytest .orchestrator/test_supervisor.py -k "worker_prompt or maintain_worker_scratch or scratch"` | 7 | 0 / 0 / 0 | real 9.78s | supervisor scratch 接線回歸 |
+| `uv run pytest .orchestrator/test_supervisor_watchdog.py .orchestrator/test_supervisor_scope_injection.py .orchestrator/test_worktree_cleanliness.py` | 114 | 0 / 0 / 0 | real 55.41s | 1 fork warning |
+| `uv run ruff check`（4 檔）＋ `git diff --check` ＋ `check_code_boundaries.py`（1,789 檔） | 4 檔 / 1,789 檔 | 0 / 0 / 0 | <5s | 全數通過 |
+
+- **差異規模**：相較 `62b55c0d` 本輪修改 `scratch_cleanup.py`、`test_scratch_cleanup.py`、`test_watch_events.py`（`3 files changed, 1680 insertions(+), 423 deletions(-)`）加上本檔 v8 章節；磁碟維持 98%（5.6 GiB 可用），未造成任何暫存膨脹。
+- **尚未上線項目**：線上派工器仍需待合併後由 Ops 切換 runtime 生效；現場清理、Docker 操作與服務切換依 v14／v19／v24 維持不執行。
+
+### 裁定 v24【完整盤點】逐項對照
+
+- **驗收 1（逐份盤點、占用與 Git 狀態）**：`_git_state()` 對 linked worktree 實查 `stash list`（失敗明列 `unknown`）；`_git_meta_signatures()` 涵蓋 `HEAD`、`index`、`refs`、`stash`、`refs/remotes/origin`；`_extra_busy_roots` 覆蓋隔離區原始與解析路徑。
+- **驗收 2（未保存內容與可達提交證明）**：移除重複 `_verify_quarantined_subtree()`，改逐項 `.u-<nonce>` staging＋移名前 `st_ctime_ns` 核對＋持有 `F_WRLCK` 重雜湊＋移後 `refusal()`，兩次租約間等長改寫零誤刪。
+- **驗收 3（工作樹與歷史證據保護）**：現用工作樹、`v4`／`v5` 原件（`last-kept.jsonl` 永不覆寫）、`runs/` 不可變對照（不納入 `prune_sweep_logs()`）與未結 pending 皆完整保留；復原以 `RENAME_NOREPLACE` 拒絕覆蓋。
+- **驗收 4（四類占用及跨輪清理進度）**：修正 `>20,000` 筆 `cursor_resumable` 續作、期限受限 `_snapshot_valid()`、正常期限 0 刪除還原與 per-item pending（不阻塞獨立安全候選）。
+- **驗收 5（正式審查副本減量）**：正式 `CodexAdapter` 三輪實測皆取得 `completed`、`exit_code=0`、0 副本與 0 根目錄封存，驗證同版重審、換版與 true merged exact-source 路徑。
+- **驗收 6（磁碟預警與壓力模式）**：逐掛載保留成功用量，次要掛載 `statvfs` 失敗仍觸發 `ROOT` 85% 預警與壓力週期；watchdog 保護門檻未動。
+- **驗收 7（六類保留負例及最後變更窗口）**：保留原六類負例，新增 `V8RegressionTests` 的 `Barrier(2)` `cwd`、換名、等長保留 `mtime` 改寫、正常期限與中斷續作回歸。
+- **驗收 9（前後用量、每日成長、保留清單與交付查核）**：沿用既有每日用量及歷史已知／未知對帳，新增單一原子發布點、`read_latest_publication()` 並行讀寫一致性、部分發布失敗不毀損舊指標、舊版 CI 實查與新版全套驗證。
+- **已完成（Docker 快取與磁碟區界線、部署與角色政策限制）**：維持既有 README／CSV 紀錄與 v14／v19／v24 現場限制，未修改 watchdog、部署或角色政策。
+
+---
+
 v7（裁定 v21，接續 `d4340df010ec9736a55e254d60725c04e56343ad` 與 PR `#2322`）由 `Antigravity` 經原生唯一租約執行（保留協作作者紀錄與 `Codex` 獨審），**嚴格維持 v14 現場限制**：僅在隔離暫存目錄與測試倉庫驗證，未對現場執行清理、`--apply`、`--write-kept-list`、Docker 清理、服務操作、其他工作樹或真實程序環境；亦未碰觸 `#2264` 持有的共用清冊 `docs/audits/code-boundary-inventory.csv`、`supervisor_watchdog.py`、`supervisor.py`、`adapters/*`、`templates/*`、`worker_workspace.py` 或任何既有 CSV。**目前的規則以「v7」各節為準**，v1–v6 歷史紀錄、v4（13,155 列）與 v5（6,768 列）清單原件、歷史誤刪已知／未知界線、告警、前後用量、每日成長與保留清單皆完整保留。
 
 ## v7 修前重現與修後對照（`d4340df0` → v7，隔離資料）

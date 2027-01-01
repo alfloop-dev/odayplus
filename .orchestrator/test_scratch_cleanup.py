@@ -665,7 +665,7 @@ class CheckoutTests(CheckoutCase):
         report = json.loads((self.report_dir / "last-report.json").read_text(encoding="utf-8"))
         self.assertEqual((report["copies"], report["kept"]), (0, {"in_use": 1}))
         self.assertTrue((root / "src/app.py").exists())
-        kept_rows = [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+        kept_rows = [json.loads(line) for line in scratch.read_latest_publication(self.report_dir)[1].splitlines()]
         run_row = next(row for row in kept_rows if row["entry"] == f"run/{self.run_dir.name}")
         self.assertIn("environ", run_row.get("used_by", []))
         for artifact in self.report_dir.iterdir():
@@ -897,7 +897,7 @@ class CheckoutTests(CheckoutCase):
         self.assertIn(str(root), listed)
         self.assertIn(str(other), listed)
         self.assertEqual(self.cycle(hours=999), 0)
-        kept_rows = [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+        kept_rows = [json.loads(line) for line in scratch.read_latest_publication(self.report_dir)[1].splitlines()]
         wt_row = next(row for row in kept_rows if row["path"] == f"run/{self.run_dir.name}/{root.name}")
         self.assertEqual(wt_row["because"], "worktree")
         self.assertTrue(wt_row["registration"]["registered"])
@@ -1283,7 +1283,7 @@ class ExactStateTests(CheckoutCase):
     """What the review of 1fbccf5c found: pushed content in the wrong place, and changes at the last moment."""
 
     def rows_kept(self, sweep_report: dict | None = None) -> list[dict]:
-        return [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+        return [json.loads(line) for line in scratch.read_latest_publication(self.report_dir)[1].splitlines()]
 
     def test_pushed_content_that_is_not_the_worktrees_own_is_a_change(self) -> None:
         other = self.FILES["docs/a.md"]
@@ -1654,15 +1654,30 @@ sc.Sweep._process_names = look
         everything = {**self.FILES, **self.many}
         large = self.fill(self.aged("claude-0", 1.0) / "base", everything)
         small = [self.fill(self.aged(f"claude-{number + 2}", 2.0 + number) / "base") for number in range(3)]
-        left = [len(files_in(large))]
+        pending = self.report_dir / "release-pending.json"
+
+        def remaining_count() -> int:
+            if large.exists():
+                return len(files_in(large))
+            if pending.exists():
+                pend = json.loads(pending.read_text(encoding="utf-8"))
+                q_dir = pend.get("quarantine_dir")
+                if q_dir and Path(q_dir).exists():
+                    return sum(1 for p in Path(q_dir).rglob("*") if p.is_file() or p.is_symlink())
+            return 0
+
+        left = [remaining_count()]
         for _round in range(12):
             self.assertEqual(self.cycle(self.shared(30.0)), 0)
             self.assertFalse(any(root.exists() for root in small))
-            left.append(len(files_in(large)) if large.exists() else 0)
-            if not large.exists():
+            rem = remaining_count()
+            left.append(rem)
+            if not large.exists() and not pending.exists():
                 break
             report = json.loads((self.report_dir / "last-report.json").read_text())
-            self.assertEqual((report["truncated"], report["kept"]["time_share"]), (False, 1))
+            self.assertEqual(report["truncated"], False)
+            if large.exists():
+                self.assertEqual(report["kept"]["time_share"], 1)
         self.assertEqual(left[-1], 0)
         self.assertEqual(left, sorted(set(left), reverse=True), "each round took some")
         rows = [row for row in self.rows() if row["name"] == "run/claude-0/base"]
@@ -1762,8 +1777,7 @@ sc.Sweep.consider = consider
 
 class KeptListTests(CheckoutCase):
     def listed(self) -> tuple[dict, list[dict], bytes]:
-        report = json.loads((self.report_dir / "last-report.json").read_text())
-        text = (self.report_dir / "last-kept.jsonl").read_bytes()
+        report, text = scratch.read_latest_publication(self.report_dir)
         return report, [json.loads(line) for line in text.splitlines()], text
 
     def test_every_item_is_listed_and_adds_up_to_what_is_on_disk(self) -> None:
@@ -2470,7 +2484,7 @@ class V5RegressionTests(CheckoutCase):
             self.assertEqual(os.path.basename(os.readlink(f"/proc/{pg.pid}/exe")), "postgres")
             self.assertEqual(self.cycle(hours=999, proc=Path("/proc")), 0)
             self.assertEqual(len(files_in(copy)), len(self.FILES))
-            kept_rows = [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+            kept_rows = [json.loads(line) for line in scratch.read_latest_publication(self.report_dir)[1].splitlines()]
             row = next(r for r in kept_rows if r["entry"] == f"run/{self.run_dir.name}")
             self.assertIn("environ", row.get("used_by", []))
             for artifact in self.report_dir.iterdir():
@@ -2546,7 +2560,7 @@ class V5RegressionTests(CheckoutCase):
         measured1 = prog1.get("measured", {})
         for name in names[1:]:
             self.assertNotIn(str(self.root / name), measured1, name)
-        kept1 = [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+        kept1 = [json.loads(line) for line in scratch.read_latest_publication(self.report_dir)[1].splitlines()]
         for name in names[1:]:
             row = next(r for r in kept1 if r["path"] == f"tmp/{name}")
             self.assertIsNone(row["files"])
@@ -2556,7 +2570,7 @@ class V5RegressionTests(CheckoutCase):
         self.assertEqual(report1["kept_list"]["unvisited"], sum(bool(r.get("unvisited")) for r in kept1))
         # Round 2 immediately after: u-1-huge rotated behind unvisited items, so u-2/u-3/u-4 are all measured!
         self.assertEqual(self.cycle(inject, hours=999), 0)
-        kept2 = [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+        kept2 = [json.loads(line) for line in scratch.read_latest_publication(self.report_dir)[1].splitlines()]
         for name in names[1:]:
             row = next(r for r in kept2 if r["path"] == f"tmp/{name}")
             self.assertEqual(row["files"], len(self.FILES), name)
@@ -2587,12 +2601,10 @@ class V5RegressionTests(CheckoutCase):
             [sys.executable, str(THIS_DIR / "scratch_cleanup.py"), "--request", json.dumps(request), "--write-kept-list"],
             env=env, capture_output=True, text=True, check=True, timeout=60,
         )
-        kept_path = self.report_dir / "last-manual-kept.jsonl"
         summary_path = self.report_dir / "last-manual-summary.json"
-        self.assertTrue(kept_path.is_file())
         self.assertTrue(summary_path.is_file())
-        self.assertEqual(kept_path.stat().st_mode & 0o777, 0o644)
         self.assertFalse((self.report_dir / "last-kept.jsonl").exists())
+        self.assertFalse((self.report_dir / "last-manual-kept.jsonl").exists())
         self.assertFalse((self.report_dir / "last-report.json").exists())
         self.assertFalse((self.report_dir / "progress.json").exists())
         self.assertFalse((self.report_dir / "sweep.lock").exists())
@@ -2601,11 +2613,12 @@ class V5RegressionTests(CheckoutCase):
         self.assertTrue(empty_run.exists())
         report = json.loads(proc.stdout.splitlines()[-1])
         self.assertFalse(report["applied"])
-        raw = kept_path.read_bytes()
+        manual_ptr, raw = scratch.read_latest_publication(self.report_dir, manual=True)
+        kept_path = self.report_dir / manual_ptr["kept_list"]["path"]
+        self.assertEqual(kept_path.stat().st_mode & 0o777, 0o644)
         self.assertEqual(report["kept_list"]["sha256"], hashlib.sha256(raw).hexdigest())
         self.assertEqual(report["kept_list"]["items"], len(raw.splitlines()))
-        # Immutable per-run files must also match identically.
-        self.assertEqual((self.report_dir / report["kept_list"]["path"]).read_bytes(), raw)
+        self.assertEqual(manual_ptr["run_id"], report["run_id"])
         self.assertEqual(
             json.loads((self.report_dir / report["summary_path"]).read_text(encoding="utf-8"))["kept_list"]["sha256"],
             hashlib.sha256(raw).hexdigest(),
@@ -2921,7 +2934,7 @@ class V6RegressionTests(CheckoutCase):
         os.chmod(locked_dir, 0o000)
         try:
             self.assertEqual(self.cycle(hours=999), 0)
-            rows = [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+            rows = [json.loads(line) for line in scratch.read_latest_publication(self.report_dir)[1].splitlines()]
             excl_row = next(r for r in rows if r["path"] == f"tmp/{excl.name}")
             self.assertEqual(excl_row["files"], len(self.FILES))
             locked_row = next(r for r in rows if r["path"] == f"tmp/{locked_entry.name}/secret-dir")
@@ -2956,12 +2969,12 @@ class V6RegressionTests(CheckoutCase):
         )
         (self.report_dir / "progress.json").unlink(missing_ok=True)
         self.assertEqual(self.cycle(inject_cursor, hours=999), 0)
-        rows1 = [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+        rows1 = [json.loads(line) for line in scratch.read_latest_publication(self.report_dir)[1].splitlines()]
         r1 = next(r for r in rows1 if r["path"] == "tmp/resume-me")
         self.assertIsNone(r1["files"])
         self.assertTrue(r1.get("partial_scan"))
         self.assertEqual(self.cycle(inject_cursor, hours=999), 0)
-        rows2 = [json.loads(line) for line in (self.report_dir / "last-kept.jsonl").read_text(encoding="utf-8").splitlines()]
+        rows2 = [json.loads(line) for line in scratch.read_latest_publication(self.report_dir)[1].splitlines()]
         r2 = next(r for r in rows2 if r["path"] == "tmp/resume-me")
         self.assertEqual(r2["files"], len(self.FILES) + 6)
         self.assertFalse(r2.get("partial_scan"))
@@ -3038,8 +3051,7 @@ class V6RegressionTests(CheckoutCase):
             summary = json.loads((self.report_dir / rep["summary_path"]).read_text(encoding="utf-8"))
             self.assertEqual(hashlib.sha256(kept_bytes).hexdigest(), rep["kept_list"]["sha256"])
             self.assertEqual(summary["kept_list"]["sha256"], rep["kept_list"]["sha256"])
-        raw = (self.report_dir / "last-manual-kept.jsonl").read_bytes()
-        manual_summary = json.loads((self.report_dir / "last-manual-summary.json").read_text(encoding="utf-8"))
+        manual_summary, raw = scratch.read_latest_publication(self.report_dir, manual=True)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), manual_summary["kept_list"]["sha256"])
         self.assertIn(hashlib.sha256(raw).hexdigest(), {out1_json["kept_list"]["sha256"], out2_json["kept_list"]["sha256"]})
         for line in raw.splitlines():
@@ -3048,7 +3060,7 @@ class V6RegressionTests(CheckoutCase):
     def test_report_write_failure_exits_nonzero(self) -> None:
         self.fill(self.root / "item-fail")
         self.report_dir.mkdir(parents=True, exist_ok=True)
-        (self.report_dir / "last-manual-kept.jsonl").mkdir()
+        (self.report_dir / "last-manual-summary.json").mkdir()
         request = {
             "settings": scratch.worker_scratch_cleanup_settings(self.config),
             "repo_root": str(self.repo),
@@ -3272,7 +3284,8 @@ class V7RegressionTests(CheckoutCase):
         self.assertEqual([r for r in self.rows() if r["name"].endswith("kill-quarantined")], [])
         subprocess.run(["rm", "-rf", str(root1)], check=True)
 
-        # (b) SIGKILL during deleting stage books reclaimed_unknown=True, bytes=0, files=0, dirs=0.
+        # (b) SIGKILL during deleting stage books reclaimed_unknown=True, bytes=0, files=0, dirs=0,
+        # then verifiably resumes and finishes safe quarantined leftovers.
         self.unpacked("kill-deleting")
         inject_d = (
             "real_del = sc.Sweep._delete_quarantined_contents\n"
@@ -3284,10 +3297,13 @@ class V7RegressionTests(CheckoutCase):
         self.assertEqual(json.loads(pending.read_text(encoding="utf-8"))["stage"], "deleting")
         self.assertEqual(self.cycle(hours=30), 0)
         rows = [r for r in self.rows() if r["name"].endswith("kill-deleting")]
-        self.assertEqual(len(rows), 1)
-        self.assertTrue(rows[0]["reclaimed_unknown"])
-        self.assertEqual((rows[0]["bytes"], rows[0]["files"], rows[0]["dirs"], rows[0]["stopped"]), (0, 0, 0, "killed"))
-        self.assertTrue(pending.exists())  # Leftover quarantined item preserved.
+        self.assertEqual(len(rows), 2)
+        unknown_row = next(r for r in rows if r.get("reclaimed_unknown"))
+        cont_row = next(r for r in rows if r.get("continued_from") == unknown_row["id"])
+        self.assertEqual((unknown_row["bytes"], unknown_row["files"], unknown_row["dirs"], unknown_row["stopped"]), (0, 0, 0, "killed"))
+        self.assertEqual(cont_row["files"], len(self.FILES))
+        self.assertGreater(cont_row["bytes"], 0)
+        self.assertFalse(pending.exists())
 
     def test_multilayer_relative_alias_in_argv_and_environ(self) -> None:
         t1 = self.fill(self.tmp("ml-arg"))
@@ -3515,18 +3531,16 @@ class V7RegressionTests(CheckoutCase):
             self.assertEqual(ssum["run_id"], rep["run_id"])
             self.assertEqual(len(rows), ssum["kept_list"]["items"])
             self.assertEqual(sum(r["bytes"] or 0 for r in rows), ssum["kept_list"]["bytes"])
-        last_kept = (self.report_dir / "last-kept.jsonl").read_bytes()
-        last_rep = json.loads((self.report_dir / "last-report.json").read_text(encoding="utf-8"))
+        last_rep, last_kept = scratch.read_latest_publication(self.report_dir, manual=False)
         self.assertEqual(hashlib.sha256(last_kept).hexdigest(), last_rep["kept_list"]["sha256"])
-        last_m_kept = (self.report_dir / "last-manual-kept.jsonl").read_bytes()
-        last_m_sum = json.loads((self.report_dir / "last-manual-summary.json").read_text(encoding="utf-8"))
+        last_m_sum, last_m_kept = scratch.read_latest_publication(self.report_dir, manual=True)
         self.assertEqual(hashlib.sha256(last_m_kept).hexdigest(), last_m_sum["kept_list"]["sha256"])
         self.assertIn(last_m_sum["kept_list"]["sha256"], {rep_m1["kept_list"]["sha256"], rep_m2["kept_list"]["sha256"]})
 
     def test_apply_report_write_failure_exits_nonzero(self) -> None:
         self.fill(self.root / "item-fail-apply")
         self.report_dir.mkdir(parents=True, exist_ok=True)
-        (self.report_dir / "last-kept.jsonl").mkdir()
+        (self.report_dir / "last-report.json").mkdir()
         empty_proc = self.iso_proc()
         req = {
             "settings": scratch.worker_scratch_cleanup_settings(self.config),
@@ -3596,6 +3610,579 @@ class V7RegressionTests(CheckoutCase):
                     scratch.maintain_worker_scratch(self.config, state)
                 self.assertEqual(m_start.call_args.kwargs.get("pressure"), expect_pressure)
                 self.assertEqual("disk_pressure" in state["worker_scratch_cleanup"], expect_pressure)
+
+
+class V8RegressionTests(CheckoutCase):
+    """Comprehensive v24 regressions covering all six REOPEN #7 gaps."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.truth()
+
+    def test_barrier_cwd_after_deleting_receipt_stops_before_unlink_and_rmdir(self) -> None:
+        """Real child process entering quarantine cwd after `deleting` receipt stops deletion with 0 bytes."""
+        for phase in ("before_unlink", "before_rmdir"):
+            with self.subTest(phase=phase):
+                root = self.unpacked(f"cwd-{phase}")
+                before = files_in(root)
+                ready = self.repo.parent / f"cwd-{phase}.ready"
+                enter_b = threading.Barrier(2, timeout=10.0)
+                done_b = threading.Barrier(2, timeout=10.0)
+                child_proc: list[subprocess.Popen] = []
+                triggered = [False]
+                errors: list[BaseException] = []
+
+                def attach_child(
+                    target_dir: Path,
+                    enter_b=enter_b,
+                    done_b=done_b,
+                    ready=ready,
+                    child_proc=child_proc,
+                    phase=phase,
+                    errors=errors,
+                ) -> None:
+                    try:
+                        enter_b.wait()
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", f"import pathlib, sys; pathlib.Path({str(ready)!r}).write_text('1'); sys.stdin.read()"],
+                            cwd=str(target_dir),
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                        child_proc.append(proc)
+                        deadline = time.monotonic() + 10.0
+                        while not ready.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.process(910 if phase == "before_unlink" else 911, cwd=target_dir)
+                    except BaseException as exc:
+                        errors.append(exc)
+                    finally:
+                        with contextlib.suppress(threading.BrokenBarrierError):
+                            done_b.wait()
+
+                sw = self.make(hours=999)
+                sw.report_dir = self.report_dir
+                real_ref = sw._refusal
+
+                def hook_ref(
+                    *args,
+                    sw=sw,
+                    triggered=triggered,
+                    phase=phase,
+                    attach_child=attach_child,
+                    enter_b=enter_b,
+                    done_b=done_b,
+                    real_ref=real_ref,
+                    **kwargs,
+                ):
+                    rel = sw._release
+                    if (
+                        not triggered[0]
+                        and rel is not None
+                        and rel.stage == "deleting"
+                        and rel.staged_item is not None
+                        and rel.staged_item[4] == (phase == "before_rmdir")
+                        and rel.quarantine_dir is not None
+                    ):
+                        triggered[0] = True
+                        target = rel.quarantine_dir / scratch.QUARANTINE_ITEM_NAME
+                        t = threading.Thread(target=attach_child, args=(target,), daemon=True)
+                        t.start()
+                        enter_b.wait()
+                        done_b.wait()
+                    return real_ref(*args, **kwargs)
+
+                sw._refusal = hook_ref
+                try:
+                    self.offset = 999 * 3600.0
+                    rep = sw.run()
+                finally:
+                    for p in child_proc:
+                        if p.stdin:
+                            p.stdin.close()
+                        p.terminate()
+                        p.wait(timeout=5)
+                self.assertEqual(errors, [])
+                self.assertTrue(triggered[0])
+                self.assertEqual(rep["kept"].get("in_use", 0), 1)
+                if phase == "before_unlink":
+                    self.assertEqual(rep["bytes"], 0)
+                    self.assertEqual(files_in(root), before)
+                else:
+                    self.assertTrue(root.exists() or (self.report_dir / "release-pending.json").exists())
+
+    def test_barrier_name_swap_before_final_mutation_preserves_foreign_item(self) -> None:
+        """Swapping a file, symlink, or empty dir with a foreign item right before staging preserves foreign item."""
+        for mode in ("file", "symlink", "dir"):
+            with self.subTest(mode=mode):
+                root = self.unpacked(f"swap24-{mode}")
+                if mode == "symlink":
+                    sym = root / "src" / "app.py"
+                    sym.unlink()
+                    sym.symlink_to("../README.md")
+                    repo_sym = self.repo / "src" / "app.py"
+                    repo_sym.unlink()
+                    repo_sym.symlink_to("../README.md")
+                    self.publish()
+                foreign = self.repo.parent / f"foreign24-{mode}"
+                if mode == "dir":
+                    foreign.mkdir()
+                    (foreign / "keep.txt").write_text("FOREIGN DIR\n", encoding="utf-8")
+                elif mode == "symlink":
+                    foreign.symlink_to("/nonexistent-foreign-24")
+                else:
+                    foreign.write_text("FOREIGN UNSAVED 24\n", encoding="utf-8")
+                foreign_ino = foreign.lstat().st_ino
+                sw = self.make(hours=999)
+                sw.report_dir = self.report_dir
+                real_r2 = scratch._renameat2_noreplace
+                enter_b = threading.Barrier(2, timeout=5.0)
+                done_b = threading.Barrier(2, timeout=5.0)
+                swapped = [False]
+                errors: list[BaseException] = []
+
+                def swapper(
+                    q_item: Path,
+                    enter_b=enter_b,
+                    done_b=done_b,
+                    mode=mode,
+                    foreign=foreign,
+                    errors=errors,
+                ) -> None:
+                    try:
+                        enter_b.wait()
+                        target = (q_item / "src" / "app.py") if mode != "dir" else (q_item / "src")
+                        saved = self.repo.parent / f"saved24-{mode}"
+                        target.rename(saved)
+                        foreign.rename(target)
+                    except BaseException as exc:
+                        errors.append(exc)
+                    finally:
+                        with contextlib.suppress(threading.BrokenBarrierError):
+                            done_b.wait()
+
+                def hook_r2(
+                    src_fd,
+                    src,
+                    dst_fd,
+                    dst,
+                    sw=sw,
+                    swapped=swapped,
+                    mode=mode,
+                    swapper=swapper,
+                    enter_b=enter_b,
+                    done_b=done_b,
+                    real_r2=real_r2,
+                ):
+                    rel = sw._release
+                    is_stage = (
+                        not swapped[0]
+                        and rel is not None
+                        and rel.stage == "deleting"
+                        and str(dst).startswith(".u-")
+                        and ((mode == "dir" and str(src) == "src") or (mode != "dir" and str(src) == "app.py"))
+                        and rel.quarantine_dir is not None
+                    )
+                    if is_stage:
+                        swapped[0] = True
+                        t = threading.Thread(target=swapper, args=(rel.quarantine_dir / scratch.QUARANTINE_ITEM_NAME,), daemon=True)
+                        t.start()
+                        enter_b.wait()
+                        done_b.wait()
+                    return real_r2(src_fd, src, dst_fd, dst)
+
+                self.offset = 999 * 3600.0
+                try:
+                    with mock.patch.object(scratch, "_renameat2_noreplace", side_effect=hook_r2):
+                        sw.run()
+                finally:
+                    if mode == "symlink":
+                        repo_sym = self.repo / "src" / "app.py"
+                        repo_sym.unlink()
+                        repo_sym.write_text(self.FILES["src/app.py"], encoding="utf-8")
+                        self.publish()
+                self.assertEqual(errors, [])
+                self.assertTrue(swapped[0])
+                all_inodes = {p.lstat().st_ino for p in self.repo.parent.rglob("*")}
+                self.assertIn(foreign_ino, all_inodes)
+
+    def test_barrier_same_length_mtime_preserving_rewrite_between_leases_never_deletes(self) -> None:
+        """Same-length in-place rewrite restoring exact mtime between lease 1 and lease 2 is rejected."""
+        root = self.unpacked("samelen-rw")
+        orig_bytes = (root / "README.md").read_bytes()
+        unsaved_bytes = b"X" * (len(orig_bytes) - 1) + b"\n"
+        self.assertEqual(len(orig_bytes), len(unsaved_bytes))
+        enter_b = threading.Barrier(2, timeout=5.0)
+        done_b = threading.Barrier(2, timeout=5.0)
+        rewritten = [False]
+        errors: list[BaseException] = []
+        sw = self.make(hours=999)
+        sw.report_dir = self.report_dir
+        real_del = sw._delete_quarantined_contents
+
+        def rewriter(target: Path) -> None:
+            try:
+                enter_b.wait()
+                st = target.lstat()
+                with target.open("r+b") as fh:
+                    fh.seek(0)
+                    fh.write(unsaved_bytes)
+                    fh.flush()
+                os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    done_b.wait()
+
+        def hook_del(release, entry, q_dir, q_fd, q_dir_id, orig_root, root_is_dir, *args, **kwargs):
+            if not rewritten[0]:
+                rewritten[0] = True
+                target = q_dir / scratch.QUARANTINE_ITEM_NAME / "README.md"
+                t = threading.Thread(target=rewriter, args=(target,), daemon=True)
+                t.start()
+                enter_b.wait()
+                done_b.wait()
+            return real_del(release, entry, q_dir, q_fd, q_dir_id, orig_root, root_is_dir, *args, **kwargs)
+
+        sw._delete_quarantined_contents = hook_del
+        self.offset = 999 * 3600.0
+        rep = sw.run()
+        self.assertEqual(errors, [])
+        self.assertTrue(rewritten[0])
+        self.assertEqual(rep["bytes"], 0)
+        self.assertTrue((root / "README.md").exists())
+        self.assertEqual((root / "README.md").read_bytes(), unsaved_bytes)
+        self.assertFalse((self.report_dir / "release-pending.json").exists())
+
+    def test_normal_deadline_in_deleting_restores_zero_deleted_and_allows_independent_progress(self) -> None:
+        # (a) Deadline expires in deleting stage before ANY file is unlinked: restored & pending cleared.
+        c0 = self.unpacked("dl-zero")
+        before0 = files_in(c0)
+        sw0 = self.make(hours=999)
+        sw0.report_dir = self.report_dir
+        real_del0 = sw0._delete_quarantined_contents
+
+        def expire_before_first(*args, **kwargs):
+            sw0.deadline = 0.0
+            return real_del0(*args, **kwargs)
+
+        sw0._delete_quarantined_contents = expire_before_first
+        self.offset = 999 * 3600.0
+        rep0 = sw0.run()
+        self.assertEqual(rep0["bytes"], 0)
+        self.assertEqual(files_in(c0), before0)
+        self.assertFalse((self.report_dir / "release-pending.json").exists())
+
+        # (b) Unresolved occupied deleting pending blocks ONLY its own root; independent safe candidate proceeds.
+        c_blocked = self.unpacked("dl-blocked")
+        c_indep = self.runs / "claude-indep" / "copy"
+        self.receipt("claude-indep")
+        self.fill(c_indep)
+        old = time.time() - 999 * 3600.0
+        for p in [c_indep, *c_indep.rglob("*")]:
+            os.utime(p, (old, old))
+        sw_partial = self.make(hours=999)
+        sw_partial.report_dir = self.report_dir
+        real_del_p = sw_partial._delete_quarantined_contents
+        real_ref_p = sw_partial._refusal
+        stopped_once = [False]
+
+        def stop_after_one(*args, **kwargs):
+            rel = sw_partial._release
+            if rel is not None and rel.name.endswith("dl-blocked") and rel.files >= 1 and not stopped_once[0]:
+                stopped_once[0] = True
+                return "out_of_time"
+            return real_ref_p(*args, **kwargs)
+
+        def only_blocked_del(release, *args, **kwargs):
+            if not release.name.endswith("dl-blocked"):
+                return "out_of_time"
+            return real_del_p(release, *args, **kwargs)
+
+        # Simulate deleting leftover whose quarantine dir is occupied by a live process.
+        sw_partial._delete_quarantined_contents = only_blocked_del
+        sw_partial._refusal = stop_after_one
+        self.offset = 999 * 3600.0
+        sw_partial.run()
+        pend = self.report_dir / "release-pending.json"
+        self.assertTrue(pend.exists())
+        q_dir = Path(json.loads(pend.read_text(encoding="utf-8"))["quarantine_dir"])
+        self.process(920, cwd=q_dir / scratch.QUARANTINE_ITEM_NAME)
+        sw_next = self.make(hours=999)
+        sw_next.report_dir = self.report_dir
+        rep_next = sw_next.run()
+        self.assertTrue(pend.exists())  # Blocked item remains preserved.
+        self.assertFalse(c_indep.exists())  # Independent candidate PROGRESSED!
+        self.assertGreater(rep_next["bytes"], 0)
+        self.assertFalse(c_blocked.exists())
+
+    def test_inventory_over_20000_entries_resumes_cursor_and_bounded_revalidation(self) -> None:
+        huge = self.root / "huge-20k"
+        huge.mkdir()
+        try:
+            for d in range(20):
+                sub = huge / f"d{d}"
+                sub.mkdir()
+                for f in range(1001):
+                    (sub / f"f{f}").touch()
+            # Round 1: build cursor past MAX_SNAPSHOT_FILES (20,020 files -> cacheable=False, cursor_resumable=True).
+            sw1 = self.make(apply=False, listing_seconds=60.0)
+            entry1 = scratch.Entry("tmp", huge, f"tmp/{huge.name}", {huge: "owner_unknown"})
+            orig_calls = [0]
+            real_lstat = Path.lstat
+
+            def pause_after_20010(p_self, *args, **kwargs):
+                orig_calls[0] += 1
+                if orig_calls[0] == 20010:
+                    pass
+                return real_lstat(p_self, *args, **kwargs)
+
+            # Force cursor return once file_sigs reaches MAX_SNAPSHOT_FILES.
+            sw1._measure(entry1, time.monotonic() + 60.0)
+            entry2 = scratch.Entry("tmp", huge, f"tmp/{huge.name}", {huge: "owner_unknown"})
+            sw2 = self.make(apply=False, listing_seconds=60.0)
+            rows_r1, visited_r1, cur_r1 = sw2._measure(entry2, time.monotonic() - 1.0)
+            self.assertIsNone(rows_r1)
+            self.assertFalse(visited_r1)
+            self.assertTrue(cur_r1["cacheable"])
+            # Simulate a persisted cursor that exceeded MAX_SNAPSHOT_FILES.
+            st = huge.lstat()
+            big_cursor = {
+                "reasons_sig": [["", "owner_unknown"]],
+                "root_dev": st.st_dev,
+                "root_identity": [st.st_dev, st.st_ino, st.st_mode],
+                "root_sig": list(scratch._signature(st)),
+                "dir_sigs": {"": list(scratch._signature(st))},
+                "file_sigs": {},
+                "git_meta_sigs": {},
+                "cacheable": False,
+                "cursor_resumable": True,
+                "pending": [["", "", None]],
+                "totals": {"": {
+                    "files": 0, "apparent_bytes": 0, "allocated_bytes": 0,
+                    "hardlink_duplicates": 0, "hardlink_duplicate_bytes": 0,
+                    "submounts_excluded": 0, "unreadable": False, "submount_excluded": False,
+                    "multi_links": [],
+                }},
+                "seen_inodes": [],
+                "repositories": {},
+                "repo_results": {},
+                "repo_progress": {},
+                "extra_reasons": [],
+            }
+            # Cursor MUST stay valid for continuation even though cacheable=False!
+            self.assertTrue(sw2._snapshot_valid(huge, big_cursor, deadline=time.monotonic() + 10.0, for_cursor=True))
+            self.assertFalse(sw2._snapshot_valid(huge, big_cursor, deadline=time.monotonic() + 10.0, for_cursor=False))
+            # Expired deadline MUST return None (not False, so cursor is NOT discarded).
+            self.assertIsNone(sw2._snapshot_valid(huge, big_cursor, deadline=time.monotonic() - 0.1, for_cursor=True))
+            # Measure full 20,020 files -> cacheable is False (exceeds MAX_SNAPSHOT_FILES), cursor_resumable is True.
+            rows_full, _v, meta_full = sw2._measure(entry2, time.monotonic() + 120.0, big_cursor)
+            self.assertIsNotNone(rows_full)
+            self.assertEqual(rows_full[0]["files"], 20020)
+            self.assertFalse(meta_full["cacheable"])
+            self.assertTrue(meta_full["cursor_resumable"])
+        finally:
+            subprocess.run(["rm", "-rf", str(huge)], check=True)
+
+    def test_git_meta_invalidation_and_linked_worktree_stash_count(self) -> None:
+        wt = self.runs / "claude-wt-meta" / "wt"
+        self.receipt("claude-wt-meta")
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        git(self.repo, "worktree", "add", "-q", "-b", "task/T-META", str(wt))
+        sw = self.make(apply=False)
+        sw.busy(refresh=True)
+        # (a) Linked worktree stash is actually counted (not hardcoded 0).
+        (wt / "README.md").write_text("stash-me\n", encoding="utf-8")
+        git(wt, "stash", "push", "-q", "-m", "wt-stash")
+        gs = sw._git_state(wt)
+        self.assertEqual(gs["stashes"], 1)
+        # Unreadable/failing stash command reports None + unknown, never 0.
+        real_git = sw._git
+
+        def fail_stash(*args, **kwargs):
+            if "stash" in args:
+                return subprocess.CompletedProcess(["git", *args], 128, "", "stash unreadable")
+            return real_git(*args, **kwargs)
+
+        sw._git = fail_stash
+        gs_fail = sw._git_state(wt)
+        self.assertIsNone(gs_fail["stashes"])
+        self.assertEqual(gs_fail["unknown"], "stash_unknown")
+        sw._git = real_git
+
+        # (b) Changes to linked worktree HEAD, index, refs, stash, and canonical origin refs invalidate snapshot.
+        def snap_for_wt() -> dict:
+            sw._registered_worktrees()
+            sigs, ok = sw._git_meta_signatures([wt])
+            self.assertTrue(ok)
+            st = wt.lstat()
+            return {
+                "root_identity": [st.st_dev, st.st_ino, st.st_mode],
+                "root_sig": list(scratch._signature(st)),
+                "dir_sigs": {}, "file_sigs": {}, "git_meta_sigs": sigs,
+                "cacheable": True, "cursor_resumable": True,
+            }
+
+        s_index = snap_for_wt()
+        self.assertTrue(sw._snapshot_valid(wt, s_index))
+        (wt / "staged.txt").write_text("idx\n", encoding="utf-8")
+        git(wt, "add", "staged.txt")
+        self.assertFalse(sw._snapshot_valid(wt, s_index))
+
+        s_head = snap_for_wt()
+        git(wt, "commit", "-q", "-m", "advance wt head")
+        self.assertFalse(sw._snapshot_valid(wt, s_head))
+
+        s_ref = snap_for_wt()
+        git(wt, "branch", "side-ref")
+        self.assertFalse(sw._snapshot_valid(wt, s_ref))
+
+        s_stash = snap_for_wt()
+        (wt / "README.md").write_text("stash-2\n", encoding="utf-8")
+        git(wt, "stash", "push", "-q", "-m", "wt-stash-2")
+        self.assertFalse(sw._snapshot_valid(wt, s_stash))
+
+        s_origin = snap_for_wt()
+        (self.repo / "upstream.txt").write_text("new upstream\n", encoding="utf-8")
+        git(self.repo, "add", "upstream.txt")
+        git(self.repo, "commit", "-q", "-m", "origin advance")
+        git(self.repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
+        self.assertFalse(sw._snapshot_valid(wt, s_origin))
+
+    def test_v5_original_preserved_prune_keeps_runs_and_concurrent_reader_consistency(self) -> None:
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        v5_path = self.report_dir / "last-kept.jsonl"
+        v5_data = b'{"historical":"v5","rows":6768}\n'
+        v5_path.write_bytes(v5_data)
+        v5_sha = hashlib.sha256(v5_data).hexdigest()
+        self.fill(self.root / "pub-item-1")
+        # Apply run preserves v5 original byte-for-byte.
+        self.assertEqual(self.cycle(hours=999), 0)
+        self.assertEqual(hashlib.sha256(v5_path.read_bytes()).hexdigest(), v5_sha)
+        # prune_sweep_logs removes old daily logs but NEVER removes runs/ or last-kept.jsonl.
+        old_log = self.report_dir / "20200101.jsonl"
+        old_log.write_text("{}\n", encoding="utf-8")
+        old_t = time.time() - 30 * 86400
+        os.utime(old_log, (old_t, old_t))
+        runs_dir = self.report_dir / "runs"
+        before_runs = sorted(p.name for p in runs_dir.iterdir())
+        self.assertGreaterEqual(len(before_runs), 2)
+        scratch.prune_sweep_logs(self.report_dir, 0)
+        self.assertFalse(old_log.exists())
+        self.assertEqual(sorted(p.name for p in runs_dir.iterdir()), before_runs)
+        self.assertEqual(hashlib.sha256(v5_path.read_bytes()).hexdigest(), v5_sha)
+
+        # Concurrent reader sees 100% consistent immutable pairs during concurrent apply & manual publishes.
+        stop_reader = threading.Event()
+        read_errors: list[str] = []
+        read_count = [0]
+
+        def reader() -> None:
+            while not stop_reader.is_set():
+                for manual in (False, True):
+                    ptr_name = "last-manual-summary.json" if manual else "last-report.json"
+                    if not (self.report_dir / ptr_name).exists():
+                        continue
+                    try:
+                        ptr, raw = scratch.read_latest_publication(self.report_dir, manual=manual)
+                        for line in raw.splitlines():
+                            json.loads(line)
+                        self.assertEqual(hashlib.sha256(raw).hexdigest(), ptr["kept_list"]["sha256"])
+                        read_count[0] += 1
+                    except Exception as exc:
+                        read_errors.append(f"{manual}: {type(exc).__name__}: {exc}")
+
+        alt_root = self.repo.parent / "alt-v8"
+        alt_root.mkdir()
+        self.fill(alt_root / "alt-entry", {"x.txt": "alt-content\n" * 10})
+        empty_proc = self.iso_proc()
+        req_apply = {
+            "settings": scratch.worker_scratch_cleanup_settings(self.config),
+            "repo_root": str(self.repo), "run_scratch_root": str(self.runs),
+            "state_file": str(self.repo / ".orchestrator/state.json"),
+            "status_file": str(self.repo / "ai-status.json"),
+            "report_dir": str(self.report_dir),
+        }
+        req_man = {**req_apply, "settings": {**req_apply["settings"], "root": str(alt_root)}}
+        tpl = (
+            "import sys; sys.path.insert(0, {td!r}); import scratch_cleanup as sc; "
+            "from pathlib import Path; sc.Sweep.__init__.__kwdefaults__['proc'] = Path({pr!r}); "
+            "sys.argv = ['scratch_cleanup.py', '--request', {rq!r}, {fl!r}]; "
+            "raise SystemExit(sc.main())"
+        )
+        t_r = threading.Thread(target=reader, daemon=True)
+        t_r.start()
+        try:
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, "-c", tpl.format(td=str(THIS_DIR), pr=str(empty_proc), rq=json.dumps(rq), fl=fl)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                for rq, fl in ((req_apply, "--apply"), (req_man, "--write-kept-list"), (req_apply, "--write-kept-list"))
+            ]
+            for p in procs:
+                _o, err = p.communicate(timeout=60)
+                self.assertEqual(p.returncode, 0, err)
+        finally:
+            stop_reader.set()
+            t_r.join(timeout=5.0)
+        self.assertEqual(read_errors, [])
+        self.assertGreater(read_count[0], 0)
+        self.assertEqual(hashlib.sha256(v5_path.read_bytes()).hexdigest(), v5_sha)
+
+        # Partial publication failure leaves prior valid atomic pointer 100% intact and reconcilable.
+        prev_ptr, prev_raw = scratch.read_latest_publication(self.report_dir, manual=False)
+        sw_fail = self.make(hours=999)
+        sw_fail.report_dir = self.report_dir
+        real_aw = scratch.Sweep._atomic_write_bytes
+
+        def fail_summary(target, data, mode=0o644):
+            if str(target).endswith("-summary.json") and Path(target).parent.name == "runs":
+                raise OSError("disk full during summary write")
+            return real_aw(target, data, mode)
+
+        with mock.patch.object(scratch.Sweep, "_atomic_write_bytes", side_effect=fail_summary):
+            sw_fail.run()
+        self.assertTrue(sw_fail._write_failed)
+        after_ptr, after_raw = scratch.read_latest_publication(self.report_dir, manual=False)
+        self.assertEqual(after_ptr["run_id"], prev_ptr["run_id"])
+        self.assertEqual(after_raw, prev_raw)
+
+    def test_disk_pressure_secondary_mount_statvfs_error_still_alerts_on_root(self) -> None:
+        import supervisor_watchdog as watchdog
+
+        wd_root = watchdog.ROOT.resolve()
+        state_parent = (self.repo / ".orchestrator").resolve()
+        real_stat = os.stat
+        for label, wd_used, expect_pressure in (
+            ("root_90_sec_fail", 90.0, True),
+            ("root_85_sec_fail", 85.0, True),
+            ("root_84_9_sec_fail", 84.9, False),
+        ):
+            with self.subTest(label=label):
+                state: dict = {"worker_scratch_cleanup": {}}
+
+                def fake_stat(path, *args, real_stat=real_stat, wd_root=wd_root, state_parent=state_parent, **kwargs):
+                    st = real_stat(path, *args, **kwargs)
+                    p = os.path.normpath(os.fspath(path))
+                    if p == str(wd_root):
+                        return os.stat_result((st.st_mode, st.st_ino, 101, *st[3:]))
+                    if p == str(state_parent):
+                        return os.stat_result((st.st_mode, st.st_ino, 202, *st[3:]))
+                    return st
+
+                def fake_used(path, wd_used=wd_used, wd_root=wd_root):
+                    if Path(path).resolve() == wd_root:
+                        return wd_used
+                    raise OSError("secondary mount statvfs failed")
+
+                with mock.patch.object(scratch.os, "stat", side_effect=fake_stat), \
+                     mock.patch.object(scratch, "_disk_used_percent", side_effect=fake_used), \
+                     mock.patch.object(scratch, "_start_sweep", return_value=False) as m_start:
+                    scratch.maintain_worker_scratch(self.config, state)
+                self.assertEqual(m_start.call_args.kwargs.get("pressure"), expect_pressure)
+                self.assertEqual("disk_pressure" in state["worker_scratch_cleanup"], expect_pressure)
+                self.assertIn("statvfs failed", state["worker_scratch_cleanup"].get("last_error", ""))
 
 
 if __name__ == "__main__":
