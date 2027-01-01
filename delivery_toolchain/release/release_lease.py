@@ -37,6 +37,7 @@ import copy
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -186,6 +187,33 @@ def canonical_bytes(lease: dict[str, Any]) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
+
+
+def json_values_equal(left: Any, right: Any) -> bool:
+    """Compare complete JSON observations without Python's bool/int/float coercion.
+
+    Unlike canonical_bytes this includes unsigned envelope and audit fields.
+    Both reconciliation and native CAS must judge the same exact observation.
+    """
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            isinstance(key, str) and json_values_equal(value, right[key])
+            for key, value in left.items()
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            json_values_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, float):
+        return (
+            math.isfinite(left)
+            and math.isfinite(right)
+            and left == right
+            and math.copysign(1.0, left) == math.copysign(1.0, right)
+        )
+    return left == right and (left is None or type(left) in (str, bool, int))
 
 
 def public_key_id(public_key: Ed25519PublicKey) -> str:
@@ -351,6 +379,15 @@ def generate_keypair() -> tuple[bytes, bytes]:
 # ---------------------------------------------------------------------------
 
 
+def leases_for_task(records: list[dict[str, Any]], task_id: str) -> list[dict[str, Any]]:
+    """Return the records of one complete listing whose lease names *task_id*."""
+    return [
+        record for record in records
+        if isinstance(record.get("lease"), dict)
+        and str(record["lease"].get("task_id") or "").strip() == task_id
+    ]
+
+
 class _GCSLeaseStateStore:
     """GCS-backed CAS store shared by Supervisor and hosted release runners.
 
@@ -433,7 +470,10 @@ class _GCSLeaseStateStore:
         result = self._read(lease_id)
         return result[0] if result else None
 
-    def record_issued(self, lease: dict[str, Any], *, issued_by: str) -> dict[str, Any]:
+    def record_issued(
+        self, lease: dict[str, Any], *, issued_by: str,
+        before_write: Callable[[dict[str, Any]], bool] | None = None,
+    ) -> dict[str, Any]:
         record = {
             "lease_id": lease["lease_id"],
             "state": STATE_ISSUED,
@@ -450,6 +490,8 @@ class _GCSLeaseStateStore:
             "lease": lease,
         }
         payload = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
+        if before_write is not None and not before_write(copy.deepcopy(record)):
+            raise LeaseIssuanceError(["lease issuance reservation was not committed"])
         try:
             self._blob(lease["lease_id"]).upload_from_string(
                 payload,
@@ -469,11 +511,14 @@ class _GCSLeaseStateStore:
     def consume(self, lease: dict[str, Any], *, consumed_by: str) -> dict[str, Any]:
         return self._transition(lease, STATE_CONSUMED, "consumed_by", consumed_by)
 
-    def revoke(self, lease: dict[str, Any], *, reason: str) -> dict[str, Any]:
-        return self._transition(lease, STATE_REVOKED, "revoked_reason", reason)
+    def revoke(
+        self, lease: dict[str, Any], *, reason: str, expected_record: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return self._transition(lease, STATE_REVOKED, "revoked_reason", reason, expected_record=expected_record)
 
     def _transition(
-        self, lease: dict[str, Any], to_state: str, actor_field: str, actor: str
+        self, lease: dict[str, Any], to_state: str, actor_field: str, actor: str,
+        *, expected_record: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         lease_id = lease.get("lease_id")
         if not isinstance(lease_id, str):
@@ -482,6 +527,8 @@ class _GCSLeaseStateStore:
         if result is None:
             raise LeaseStateError(f"lease {lease_id} is not present in the durable state store")
         record, generation = result
+        if expected_record is not None and not json_values_equal(record, expected_record):
+            raise LeaseStateError("lease record changed since reconciliation; refusing transition")
         if record.get("state") != STATE_ISSUED:
             raise LeaseStateError(
                 f"lease {lease_id} is {record.get('state')!r}, not {STATE_ISSUED!r}; "
@@ -512,11 +559,11 @@ class _GCSLeaseStateStore:
             ) from exc
         return record
 
-    def list_records(self) -> list[dict[str, Any]]:
+    def list_keyed_records(self) -> list[tuple[str, dict[str, Any]]]:
         prefix = f"{self._prefix}/" if self._prefix else ""
         try:
             blobs = self._client.list_blobs(self._bucket, prefix=prefix)
-            records: list[dict[str, Any]] = []
+            records: list[tuple[str, dict[str, Any]]] = []
             for blob in blobs:
                 name = blob.name[len(prefix):] if prefix and blob.name.startswith(prefix) else blob.name
                 if "/" in name or not name.endswith(".json"):
@@ -529,7 +576,7 @@ class _GCSLeaseStateStore:
                     # NotFound is legitimate for a direct get, but not after
                     # enumeration has established that this record exists.
                     raise LeaseStateError("incomplete lease history: an enumerated record is missing")
-                records.append(record)
+                records.append((lease_id, record))
             return records
         except Exception as exc:
             # Provider errors can carry request details; the public admission
@@ -537,14 +584,6 @@ class _GCSLeaseStateStore:
             raise LeaseStateError(
                 f"cannot list lease records in {self._uri}: incomplete lease history"
             ) from exc
-
-    def find_leases_for_task(self, task_id: str) -> list[dict[str, Any]]:
-        matching: list[dict[str, Any]] = []
-        for record in self.list_records():
-            stored_lease = record.get("lease")
-            if isinstance(stored_lease, dict) and str(stored_lease.get("task_id") or "").strip() == task_id:
-                matching.append(record)
-        return matching
 
 
 class LeaseStateStore:
@@ -593,16 +632,24 @@ class LeaseStateStore:
             raise LeaseStateError(f"lease_id {lease_id!r} is not a valid lease identifier")
         return self._dir / f"{lease_id}.json"
 
-    def list_records(self) -> list[dict[str, Any]]:
+    def list_keyed_records(self) -> list[tuple[str, dict[str, Any]]]:
+        """Return every record with the key it is stored under: the object or file name.
+
+        The ids inside a record are only what it claims. The key is where it was
+        found, and it is returned beside the record, never written into it.
+        """
         if self._remote is not None:
-            return self._remote.list_records()
-        records: list[dict[str, Any]] = []
+            return self._remote.list_keyed_records()
+        records: list[tuple[str, dict[str, Any]]] = []
         try:
-            for path in sorted(self._dir.glob("*.json")):
-                lease_id = path.stem
-                if not LEASE_ID_PATTERN.fullmatch(lease_id):
+            # One listing, whose errors surface. Path.glob() reports an
+            # unreadable directory as an empty one.
+            for name in sorted(os.listdir(self._dir)):
+                lease_id = name.removesuffix(".json")
+                if lease_id == name or not LEASE_ID_PATTERN.fullmatch(lease_id):
                     continue
-                # is_file() hides a disappearance between glob and stat as a
+                path = self._path(lease_id)
+                # is_file() hides a disappearance between listing and stat as a
                 # non-record. Keep real non-files filtered, but fail closed
                 # when metadata for an enumerated eligible name is lost.
                 if not stat.S_ISREG(path.stat().st_mode):
@@ -610,22 +657,19 @@ class LeaseStateStore:
                 record = self.get(lease_id)
                 if record is None:
                     raise LeaseStateError("incomplete lease history: an enumerated record is missing")
-                records.append(record)
+                records.append((lease_id, record))
             return records
         except OSError as exc:
             raise LeaseStateError(
                 f"cannot list lease records in {self._dir}: incomplete lease history"
             ) from exc
 
+    def list_records(self) -> list[dict[str, Any]]:
+        """Return the records of the same listing, for readers that do not ask where they are stored."""
+        return [record for _, record in self.list_keyed_records()]
+
     def find_leases_for_task(self, task_id: str) -> list[dict[str, Any]]:
-        if self._remote is not None:
-            return self._remote.find_leases_for_task(task_id)
-        matching: list[dict[str, Any]] = []
-        for record in self.list_records():
-            stored_lease = record.get("lease")
-            if isinstance(stored_lease, dict) and str(stored_lease.get("task_id") or "").strip() == task_id:
-                matching.append(record)
-        return matching
+        return leases_for_task(self.list_records(), task_id)
 
     def get(self, lease_id: str) -> dict[str, Any] | None:
         if self._remote is not None:
@@ -634,10 +678,10 @@ class LeaseStateStore:
             path = self._path(lease_id)
         except LeaseStateError:
             return None
-        if not path.exists():
-            return None
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None  # Only a missing file is absence; exists() hides ENOTDIR and ELOOP too.
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             # Bytes that are not UTF-8 are as unreadable as bytes that are not
             # JSON. Left unwrapped, UnicodeDecodeError escapes every caller that
@@ -652,11 +696,19 @@ class LeaseStateStore:
             raise LeaseStateError(f"lease state record {path} is malformed")
         return record
 
-    def record_issued(self, lease: dict[str, Any], *, issued_by: str = "supervisor") -> dict[str, Any]:
-        """Persist a freshly minted lease. Fails closed if the id already exists."""
+    def record_issued(
+        self, lease: dict[str, Any], *, issued_by: str = "supervisor",
+        before_write: Callable[[dict[str, Any]], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Persist once, after the caller has durably bound the exact first record.
+
+        The optional checkpoint receives the native envelope before any write;
+        refusal means no write was attempted. It never receives authority to
+        replace an existing record or to bypass the store's creation CAS.
+        """
 
         if self._remote is not None:
-            return self._remote.record_issued(lease, issued_by=issued_by)
+            return self._remote.record_issued(lease, issued_by=issued_by, before_write=before_write)
 
         path = self._path(lease["lease_id"])
         record = {
@@ -675,6 +727,8 @@ class LeaseStateStore:
             "lease": lease,
         }
         payload = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
+        if before_write is not None and not before_write(copy.deepcopy(record)):
+            raise LeaseIssuanceError(["lease issuance reservation was not committed"])
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError as exc:
@@ -705,17 +759,24 @@ class LeaseStateStore:
             actor=consumed_by,
         )
 
-    def revoke(self, lease: dict[str, Any], *, reason: str) -> dict[str, Any]:
-        """CAS `issued` -> `revoked`. A revoked lease can never be consumed."""
+    def revoke(
+        self, lease: dict[str, Any], *, reason: str, expected_record: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """CAS `issued` -> `revoked`, optionally bound to a complete observed record.
+
+        Compare inside the file lock or against the GCS generation being written,
+        not in a separate get before the transition's own read.
+        """
 
         if self._remote is not None:
-            return self._remote.revoke(lease, reason=reason)
+            return self._remote.revoke(lease, reason=reason, expected_record=expected_record)
 
         return self._transition(
             lease,
             to_state=STATE_REVOKED,
             actor_field="revoked_reason",
             actor=reason,
+            expected_record=expected_record,
         )
 
     def _transition(
@@ -725,6 +786,7 @@ class LeaseStateStore:
         to_state: str,
         actor_field: str,
         actor: str,
+        expected_record: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         lease_id = lease.get("lease_id")
         if not isinstance(lease_id, str):
@@ -733,16 +795,18 @@ class LeaseStateStore:
         if not path.exists():
             raise LeaseStateError(f"lease {lease_id} is not present in the durable state store")
 
-        with open(path, "r+", encoding="utf-8") as handle:
+        with open(path, "r+b") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
                 try:
-                    record = json.loads(handle.read())
+                    record = json.loads(handle.read().decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise LeaseStateError(f"lease state record {path} is unreadable: {exc}") from exc
                 if not isinstance(record, dict):
                     raise LeaseStateError(f"lease state record {path} is malformed")
 
+                if expected_record is not None and not json_values_equal(record, expected_record):
+                    raise LeaseStateError("lease record changed since reconciliation; refusing transition")
                 current = record.get("state")
                 if current != STATE_ISSUED:
                     raise LeaseStateError(
@@ -758,9 +822,16 @@ class LeaseStateStore:
                 record["state"] = to_state
                 record[f"{to_state}_at"] = _utc_now().isoformat()
                 record[actor_field] = actor
+                # Validate the COMPLETE record (signature and transition data
+                # included) before touching the original bytes. canonical_bytes
+                # deliberately excludes the signature and cannot prove this.
+                try:
+                    payload = (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+                except (TypeError, ValueError, UnicodeEncodeError) as exc:
+                    raise LeaseStateError("lease record cannot be serialized as UTF-8") from exc
                 handle.seek(0)
                 handle.truncate()
-                handle.write(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+                handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
             finally:
@@ -1034,7 +1105,7 @@ def verify_lease(
     errors: list[str] = []
     check_time = (now or _utc_now()).astimezone(UTC)
 
-    if lease.get("schema_version") != LEASE_SCHEMA_VERSION:
+    if not json_values_equal(lease.get("schema_version"), LEASE_SCHEMA_VERSION):
         errors.append(
             f"lease.schema_version must be {LEASE_SCHEMA_VERSION}; "
             "actual value does not match"
@@ -1125,12 +1196,14 @@ def _validity_window_errors(lease: dict[str, Any], check_time: datetime) -> list
         errors.append(
             f"lease validity window exceeds the maximum {MAX_TTL_SECONDS} seconds"
         )
+    invalid = bool(errors)
     if check_time < issued_at - timedelta(seconds=NOT_BEFORE_SKEW_SECONDS):
         errors.append(
             f"lease is not valid until {lease['issued_at']}; current time is "
             f"{check_time.isoformat()}"
         )
-    if check_time > expires_at:
+    if not invalid and check_time > expires_at:
+        # Only a window the issuer could have granted can be said to have run out.
         errors.append(
             f"lease expired at {lease['expires_at']}; current time is {check_time.isoformat()}"
         )

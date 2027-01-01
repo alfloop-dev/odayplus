@@ -14,7 +14,13 @@ from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
-from release_lease import dependency_errors, issue_release_lease, main
+from release_lease import (
+    ARCHIVE_UNREADABLE,
+    dependency_errors,
+    issue_release_lease,
+    main,
+    resolve_archived_dependency_states,
+)
 from task_archive import archive_task_path
 
 from delivery_toolchain.release.release_lease import (
@@ -152,7 +158,9 @@ def issue(supervisor: dict, **overrides) -> dict:
         "root": supervisor["tmp_path"],
     }
     kwargs.update(overrides)
-    return issue_release_lease(**kwargs)
+    record = issue_release_lease(**kwargs)
+    assert record == store.get(record["lease_id"])
+    return record["lease"]
 
 
 # --------------------------------------------------------------------------
@@ -164,11 +172,10 @@ def test_a_satisfied_dependency_graph_is_no_blocker() -> None:
     assert dependency_errors(build_status(), TASK_ID) == []
 
 
-def test_an_unfinished_dependency_blocks_issuance() -> None:
-    errors = dependency_errors(build_status(dependency_status="in_progress"), TASK_ID)
-    assert errors == [
-        f"dependency {DEPENDENCY_ID} of {TASK_ID} is 'in_progress', expected 'done'"
-    ]
+@pytest.mark.parametrize("status", ["todo", "in_progress", "review_approved", "cancelled", "completed", "unknown_status"])
+def test_an_unfinished_dependency_blocks_issuance(status: str) -> None:
+    errors = dependency_errors(build_status(dependency_status=status), TASK_ID)
+    assert errors == [f"dependency {DEPENDENCY_ID} of {TASK_ID} is {status!r}, expected 'done'"]
 
 
 def test_an_unresolvable_dependency_is_a_blocker_not_a_pass() -> None:
@@ -237,6 +244,146 @@ def test_a_dependency_completed_before_archival_still_resolves(tmp_path: Path) -
     write_archive_snapshot(archive, ARCHIVED_ID, "done")
     status = build_status(depends_on=[ARCHIVED_ID])
     assert dependency_errors(status, TASK_ID, archive_dir=archive) == []
+
+
+def test_superseded_and_invalidated_dependencies_follow_canonical_archive_rules(tmp_path: Path) -> None:
+    import hashlib
+
+    from task_archive import archive_correction_path
+
+    board_sup = build_status(depends_on=["SUP-BOARD"])
+    board_sup["tasks"].append({"id": "SUP-BOARD", "status": "done", "terminal_outcome": "superseded"})
+    errors = dependency_errors(board_sup, TASK_ID)
+    assert any("is 'superseded', expected 'done'" in e for e in errors)
+
+    archive = tmp_path / "tasks"
+    corr_dir = tmp_path / "corrections"
+    archive.mkdir()
+    corr_dir.mkdir()
+
+    sup_path = archive / archive_task_path("SUP-ARCH").name
+    sup_path.write_text(
+        json.dumps({
+            "version": 1,
+            "task_id": "SUP-ARCH",
+            "terminal_status": "done",
+            "terminal_outcome": "superseded",
+            "task": {"id": "SUP-ARCH", "status": "done", "terminal_outcome": "superseded"},
+        }),
+        encoding="utf-8",
+    )
+    errors = dependency_errors(build_status(depends_on=["SUP-ARCH"]), TASK_ID, archive_dir=archive)
+    assert any("is 'superseded', expected 'done'" in e for e in errors)
+
+    inv_path = write_archive_snapshot(archive, "INV-ARCH", "done")
+    inv_bytes = inv_path.read_bytes()
+    (corr_dir / archive_correction_path("INV-ARCH").name).write_text(
+        json.dumps({
+            "schema_version": 1,
+            "type": "archive_recovery_invalidation",
+            "task_id": "INV-ARCH",
+            "actor": "test-actor",
+            "coordination_task_id": "COORD-001",
+            "reason": "invalidated in test",
+            "evidence_ref": "test-ref",
+            "invalidated_at": "2026-09-04T12:00:00Z",
+            "snapshot_sha256": hashlib.sha256(inv_bytes).hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    errors = dependency_errors(build_status(depends_on=["INV-ARCH"]), TASK_ID, archive_dir=archive)
+    assert any("is 'blocked', expected 'done'" in e for e in errors)
+
+    # Evidence that exists but cannot be read is told apart from an unarchived id.
+    write_archive_snapshot(archive, "CORR-TEXT", "done")
+    (corr_dir / archive_correction_path("CORR-TEXT").name).write_text("{bad-json", encoding="utf-8")
+    write_archive_snapshot(archive, "CORR-DIR", "done")
+    (corr_dir / archive_correction_path("CORR-DIR").name).mkdir()
+    (archive / archive_task_path("SNAP-TEXT").name).write_text("{bad-json", encoding="utf-8")
+    (archive / archive_task_path("SNAP-DIR").name).mkdir()
+    loop = archive / archive_task_path("SNAP-LOOP").name
+    loop.symlink_to(loop)
+    for dependency, unreadable in [
+        ("CORR-TEXT", True), ("CORR-DIR", True), ("SNAP-TEXT", True), ("SNAP-DIR", True), ("SNAP-LOOP", True), ("ABSENT", False),
+    ]:
+        status = build_status(depends_on=[dependency])
+        for kwargs in (
+            {"archive_dir": archive},
+            {"archived_states": resolve_archived_dependency_states(status, TASK_ID, archive)},
+        ):
+            errors = dependency_errors(status, TASK_ID, **kwargs)
+            assert len(errors) == 1 and (ARCHIVE_UNREADABLE in errors[0]) is unreadable, dependency
+            assert ("cannot be resolved" in errors[0]) is not unreadable
+
+
+# What the canonical archive and correction writers record, and one change to it.
+_ARCHIVE_CHANGES = {
+    "intact": ({}, None),
+    # Writers before the envelope left fields out; a missing field contradicts nothing.
+    "no_envelope_identity": ({"task_id": ...}, None),
+    "no_nested_identity": ({"task": {"status": "done"}}, None),
+    "no_terminal_status": ({"terminal_status": ...}, None),
+    "no_nested_status": ({"task": {"id": ARCHIVED_ID}}, None),
+    "no_nested_task": ({"task": ...}, None),
+    "envelope_names_another": ({"task_id": "ODP-ELSE-001"}, ARCHIVE_UNREADABLE),
+    "envelope_identity_null": ({"task_id": None}, ARCHIVE_UNREADABLE),
+    "nested_names_another": ({"task": {"id": "ODP-ELSE-001", "status": "done"}}, ARCHIVE_UNREADABLE),
+    "both_name_another": ({"task_id": "ODP-ELSE-001", "task": {"id": "ODP-ELSE-001", "status": "done"}}, ARCHIVE_UNREADABLE),
+    "terminal_only_in_nested": ({"terminal_status": "in_progress"}, ARCHIVE_UNREADABLE),
+    "terminal_only_in_envelope": ({"task": {"id": ARCHIVED_ID, "status": "in_progress"}}, ARCHIVE_UNREADABLE),
+}
+_CORRECTION_CHANGES = {
+    "intact": ({}, "is 'blocked', expected 'done'"),
+    **{name: (change, ARCHIVE_UNREADABLE) for name, change in {
+        "schema_true": {"schema_version": True}, "schema_text": {"schema_version": "1"}, "schema_float": {"schema_version": 1.0},
+        "schema_other": {"schema_version": 2}, "time_object": {"invalidated_at": {"at": "2026-09-04"}},
+        "time_number": {"invalidated_at": 7}, "time_missing": {"invalidated_at": ...}, "reason_list": {"reason": ["x"]},
+        "names_another": {"task_id": "ODP-ELSE-001"}, "other_snapshot": {"snapshot_sha256": "0" * 64},
+    }.items()},
+}
+
+
+@pytest.mark.parametrize("target, name", [
+    *(("archive", name) for name in _ARCHIVE_CHANGES), *(("correction", name) for name in _CORRECTION_CHANGES),
+])
+def test_an_archive_or_correction_that_contradicts_itself_is_unreadable(tmp_path: Path, target: str, name: str) -> None:
+    import hashlib
+
+    from task_archive import archive_correction_path
+
+    def changed(record: dict, change: dict) -> dict:
+        return {key: value for key, value in {**record, **change}.items() if value is not ...}
+
+    archive, corrections = tmp_path / "tasks", tmp_path / "corrections"
+    archive.mkdir()
+    corrections.mkdir()
+    change, expected = (_ARCHIVE_CHANGES if target == "archive" else _CORRECTION_CHANGES)[name]
+    snapshot = write_archive_snapshot(archive, ARCHIVED_ID, "done")
+    if target == "archive":
+        snapshot.write_text(json.dumps(changed(json.loads(snapshot.read_text()), change)))
+    else:
+        (corrections / archive_correction_path(ARCHIVED_ID).name).write_text(json.dumps(changed({
+            "schema_version": 1, "type": "archive_recovery_invalidation", "task_id": ARCHIVED_ID, "actor": "test-actor",
+            "coordination_task_id": "COORD-001", "reason": "test", "evidence_ref": "test-ref",
+            "invalidated_at": "2026-09-04T12:00:00Z", "snapshot_sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+        }, change)))
+    errors = dependency_errors(build_status(depends_on=[ARCHIVED_ID]), TASK_ID, archive_dir=archive)
+    assert [expected in error for error in errors] == ([] if expected is None else [True])
+
+
+@pytest.mark.parametrize("bad_release", ["bad-str", ["list"], 123, True])
+def test_issuance_errors_handles_non_object_registry_release(bad_release: object) -> None:
+    from release_lease import issuance_errors
+
+    errors = issuance_errors(
+        status=build_status(),
+        registry={"schema_version": "2.0.0", "release": bad_release},
+        manifest=None,
+        manifest_errors=["manifest unavailable"],
+        task_id=TASK_ID,
+        target_environment="dev",
+    )
+    assert isinstance(errors, list) and errors
 
 
 def test_an_archived_dependency_that_never_finished_still_blocks(tmp_path: Path) -> None:
