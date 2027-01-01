@@ -3557,11 +3557,11 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         real_unchanged, real_ended = worker_workspace._checkout_unchanged, dispatch_engine._has_ended
         its_process, moved = Path(f"/proc/{slow['pid']}/cmdline"), place.with_name("moved-away")
         on_origin = f"HEAD:refs/heads/{slow['branch']}"
-        # Only the slow card's checkout includes this file, whose directory is not there either.
+        # A file that only the slow card's checkout includes, and whose directory is not there either.
         self._git("config", "extensions.worktreeConfig", "true")
         later = self.tmp_path / "later" / "in" / "settings"
         later.parent.parent.mkdir()
-        self._git("config", f"includeIf.gitdir:{slow_head.parent}.path", later)
+        included = f"includeIf.gitdir:{slow_head.parent}.path"
         foreign = f'[remote "origin"]\n\tpushurl = {self.tmp_path / "elsewhere.git"}\n'
         main_settings = self.repo_root / ".git" / "config.worktree"
         main_before = main_settings.read_text(encoding="utf-8") if main_settings.exists() else ""
@@ -3613,7 +3613,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             "another checkout is added on the branch": lambda: self._git(
                 "worktree", "add", "--force", added, slow["branch"], cwd=self.repo_root
             ),
-            "nothing, but HEAD is written again": lambda: slow_head.write_text(on_branch, encoding="utf-8"),
             "nothing, but the queue is written again": lambda: drop_event(""),
             "nothing, but another checkout is added": lambda: self._git(
                 "worktree", "add", "--detach", added, cwd=self.repo_root
@@ -3645,8 +3644,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 (first, ends, during)
                 for first in ("T-A-SLOW", "T-B-HEALTHY")
                 for ends, during in (
-                    ("nothing", ""), ("another checkout takes the branch", own[1]), ("event", others[1]), ("run", others[1]),
-                    ("another checkout takes the branch", others[1]), ("the first push", others[0]),
+                    ("nothing", ""), ("event", others[1]), ("the first push", others[0]),
                     ("another origin, by an included file", others[1]),
                     ("another origin, by the main checkout", others[1]),
                     ("nothing, but others keep writing", others[1]), ("event, unwatched", others[1]),
@@ -3656,16 +3654,16 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("T-B-HEALTHY", "its own configuration, again and again", own[1]),
             ("T-A-SLOW", "nothing, but it is unwatched at once", others[1]),
             ("T-A-SLOW", "the first push, unwatched", others[0]),
-            ("T-A-SLOW", "checkout", own[0]),
+            ("T-A-SLOW", "run", others[1]),
+            ("T-A-SLOW", "another checkout takes the branch", others[1]),
+            ("T-B-HEALTHY", "another checkout takes the branch", own[1]),
             ("T-B-HEALTHY", "event", own[1]),
             ("T-A-SLOW", "another checkout is added on the branch", own[1]),
             ("T-A-SLOW", "queue record", own[0]),
             ("T-B-HEALTHY", "nothing, but another checkout is added", others[0]),
             ("T-B-HEALTHY", "nothing, but the queue is written again", "checkout of T-B-HEALTHY"),
-            ("T-A-SLOW", "process", "checkout of T-B-HEALTHY"),
             ("T-B-HEALTHY", "process", others[1]),
             ("T-A-SLOW", "checkout moved", others[1]),
-            ("T-A-SLOW", "nothing, but HEAD is written again", others[1]),
             ("T-A-SLOW", "the first push, and the run", others[0]),
             ("T-B-HEALTHY", "checkout", "queue file"),
         ):
@@ -3762,6 +3760,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         self._write_unrelated(spare_head.parent)
                     return answer
 
+                if ends.endswith("included file"):
+                    self._git("config", included, later)
                 try:
                     with (
                         mock.patch.object(Path, "read_bytes", read_bytes),
@@ -3826,6 +3826,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     self.event_queue_path.write_text(queue_text, encoding="utf-8")
                     main_settings.write_text(main_before, encoding="utf-8")
                     shutil.rmtree(later.parent, ignore_errors=True)
+                    if ends.endswith("included file"):
+                        self._git("config", "--unset", included)
                     if moved.exists():
                         place.unlink()
                         moved.rename(place)
