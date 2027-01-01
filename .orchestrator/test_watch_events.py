@@ -1304,7 +1304,6 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
 
     def test_two_round_same_sha_and_different_sha_review_dispatch_reuse_worktree(self) -> None:
         """Formal watcher + supervisor + prepare_worker_workspace + real CodexAdapter reuse one worktree."""
-        import re
         import time
 
         import adapters.base as adapters_base
@@ -1361,10 +1360,10 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         git("config", "user.name", "Review Reuse Test")
         git("config", "user.email", "reuse@example.com")
         (repo / "src").mkdir()
-        (repo / "src" / "app.py").write_text("base\n", encoding="utf-8")
+        (repo / "src" / "app.py").write_text("base1\n", encoding="utf-8")
         git("add", ".")
-        git("commit", "-m", "base")
-        source_base = git("rev-parse", "HEAD")
+        git("commit", "-m", "base1")
+        source_base_1 = git("rev-parse", "HEAD")
         git("checkout", "-b", f"task/{self.TASK}")
         (repo / "src" / "app.py").write_text("v1\n", encoding="utf-8")
         git("commit", "-am", "v1")
@@ -1381,8 +1380,15 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         self.config["providers"]["codex"].setdefault("codex", {})
         self.config["providers"]["codex"]["codex"]["cli"] = str(fake_codex)
         self.config["providers"]["codex"]["codex"]["dangerously_bypass"] = False
-        self.edit(lambda state, task, base=source_base, head=sha1: (
-            state.update(tasks=[task], handoffs=[h for h in state["handoffs"] if h["task_id"] == self.TASK]),
+        # Seed watcher baseline with no handoff and task in_progress, then transition to
+        # review so ALL 4 rounds run via normal `self.scan(runtime, replay=False)`!
+        self.edit(lambda state, task, base=source_base_1, head=sha1: (
+            state.update(tasks=[{**task, "status": "in_progress"}], handoffs=[]),
+        ))
+        self.scan(runtime, replay=False)
+        self.edit(lambda state, task, base=source_base_1, head=sha1: (
+            task.update(status="review"),
+            state.update(tasks=[task], handoffs=[]),
             task["review_submission"].update(remote_sha=head, source_base=base, source_head=head),
         ))
         ai_status.resolve_task_sha.return_value = sha1
@@ -1461,8 +1467,8 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
              mock.patch.object(adapters_base, "runtime_log_path", side_effect=real_log_path), \
              mock.patch.object(supervisor, "build_adapter", return_value=real_adapter), \
              mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE):
-            # Round 1 (SHA1)
-            self.scan(runtime, replay=True)
+            # Round 1 (SHA1, source_base_1) via normal watcher scan (replay=False)
+            self.scan(runtime, replay=False)
             supervisor.process_queue(self.config, runtime, {})
             run1 = self.last_run(runtime)
             rec1, term1 = wait_receipt(run1)
@@ -1471,6 +1477,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             s1 = Path(rec1["scratch_dir"])
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws1), sha1)
             self.assertEqual(rec1["show_out"], "v1")
+            self.assertEqual(rec1["diff_cmd"], f"git diff {source_base_1}...{sha1}")
             self.assertIn("+v1", rec1["diff_out"])
             self.assertEqual(rec1["tmpdir"], str(iso_tmpdir))
             c1, b1 = copy_metrics(s1)
@@ -1482,7 +1489,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             note_bytes.append((s1 / "review-note.txt").lstat().st_size)
             wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
 
-            # Round 2: same task and SAME SHA1 re-review.
+            # Round 2: same task and SAME SHA1 re-review (via handoff from re_review + normal scan).
             run1.update(
                 status=term1["status"],
                 runner_status=term1["status"],
@@ -1490,7 +1497,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 finished_at=term1["finished_at"],
             )
             self.command(self.OWNER, "re_review", self.TASK, "Same SHA second review")
-            self.scan(runtime, replay=True)
+            self.scan(runtime, replay=False)
             supervisor.process_queue(self.config, runtime, {})
             run2 = self.last_run(runtime)
             rec2, term2 = wait_receipt(run2)
@@ -1500,6 +1507,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual(ws2, ws1)
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws2), sha1)
             self.assertEqual(rec2["show_out"], "v1")
+            self.assertEqual(rec2["diff_cmd"], f"git diff {source_base_1}...{sha1}")
             self.assertIn("+v1", rec2["diff_out"])
             c2, b2 = copy_metrics(s2)
             self.assertEqual({p.name for p in s2.iterdir()}, expected_scratch_files)
@@ -1510,18 +1518,28 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             note_bytes.append((s2 / "review-note.txt").lstat().st_size)
             wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
 
-            # Round 3: DIFFERENT SHA2, truly MERGED PR (task branch deleted, dev moved ahead)
-            # exercising exact-source workspace lock and non-empty source_base...source_head diff.
+            # Round 3: DIFFERENT source_base_2 and DIFFERENT SHA2, truly MERGED PR (task branch
+            # deleted, dev moved ahead) — PURE SHA+source_base change while staying in status=review
+            # (NO status flip, NO new handoff, NO replay=True)!
             run2.update(
                 status=term2["status"],
                 runner_status=term2["status"],
                 exit_code=term2["exit_code"],
                 finished_at=term2["finished_at"],
             )
-            git("checkout", "--detach", sha1)
+            git("checkout", "dev")
+            git("merge", "-q", "--no-ff", sha1, "-m", f"merge {self.TASK} v1")
+            (repo / "src" / "base_only.txt").write_text("base2-marker\n", encoding="utf-8")
+            git("add", "src/base_only.txt")
+            git("commit", "-m", "advance dev to source_base_2")
+            source_base_2 = git("rev-parse", "HEAD")
+            self.assertNotEqual(source_base_2, source_base_1)
+            git("push", "origin", "dev")
+            git("checkout", "-b", f"task/{self.TASK}-v2", source_base_2)
             (repo / "src" / "app.py").write_text("v2\n", encoding="utf-8")
             git("commit", "-am", "v2")
             sha2 = git("rev-parse", "HEAD")
+            git("push", "origin", "--delete", f"task/{self.TASK}")
             git("push", "origin", f"HEAD:refs/heads/task/{self.TASK}")
             git("checkout", "dev")
             git("merge", "-q", "--no-ff", sha2, "-m", f"merge {self.TASK}")
@@ -1532,23 +1550,28 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             if git("rev-parse", "--abbrev-ref", "HEAD", cwd=ws1) == f"task/{self.TASK}":
                 git("checkout", "-q", "--detach", sha1, cwd=ws1)
             git("branch", "-D", f"task/{self.TASK}")
+            git("branch", "-D", f"task/{self.TASK}-v2")
             (repo / "src" / "app.py").write_text("v3-dev-moved\n", encoding="utf-8")
             git("commit", "-am", "advance dev beyond merged sha2")
             git("push", "origin", "dev")
             self.assertNotEqual(git("rev-parse", "origin/dev"), merge_sha)
             self.assertNotEqual(git("rev-parse", "origin/dev"), sha2)
             self.assertEqual(git("diff", f"origin/dev...{sha2}"), "")
-            self.command(self.OWNER, "re_review", self.TASK, "Merged exact-source review")
-            self.edit(lambda _s, task, base=source_base, head=sha2, mc=merge_sha: task["review_submission"].update(
-                remote_sha=head, source_base=base, source_head=head,
-                merged_at="2026-12-14T16:00:00Z", merge_commit=mc,
+            # Pure review_submission update staying in status=review with NO handoffs!
+            self.edit(lambda state, task, base=source_base_2, head=sha2, mc=merge_sha: (
+                state.update(handoffs=[]),
+                task["review_submission"].update(
+                    remote_sha=head, source_base=base, source_head=head,
+                    merged_at="2026-12-14T16:00:00Z", merge_commit=mc,
+                ),
             ))
             ai_status.resolve_task_sha.return_value = None
             ai_status.resolve_task_checkout_sha.return_value = sha2
             ai_status.task_pr_ci_status.return_value = ("MERGED", "success")
-            self.scan(runtime, replay=True)
+            self.scan(runtime, replay=False)
             supervisor.process_queue(self.config, runtime, {})
             run3 = self.last_run(runtime)
+            self.assertNotEqual(run3["run_id"], run2["run_id"])
             rec3, term3 = wait_receipt(run3)
             terminals.append(term3)
             ws3 = Path(rec3["cwd"])
@@ -1557,9 +1580,10 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws3), sha2)
             self.assertEqual((ws3 / "src" / "app.py").read_text(encoding="utf-8"), "v2\n")
             self.assertEqual(rec3["show_out"], "v2")
+            self.assertEqual(rec3["diff_cmd"], f"git diff {source_base_2}...{sha2}")
             self.assertIn("+v2", rec3["diff_out"])
+            self.assertNotIn("base2-marker", rec3["diff_out"])
             self.assertNotIn("v3-dev-moved", rec3["diff_out"])
-            self.assertTrue(re.fullmatch(rf"git diff {source_base}\.\.\.{sha2}", rec3["diff_cmd"] or ""))
             self.assertTrue(captured_requests[-1].metadata.get("review_head_immutable"))
             self.assertEqual(captured_requests[-1].metadata.get("review_head"), sha2)
             c3, b3 = copy_metrics(s3)
@@ -1571,55 +1595,74 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             note_bytes.append((s3 / "review-note.txt").lstat().st_size)
             wt_counts.append(len([ln for ln in git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]) - 1)
 
-        # Every round reached verified terminal status=completed and exit_code=0.
-        # Round 4 (watcher queue-to-start switch): watcher queues merged deleted-branch SHA2,
-        # then board switches to merged deleted-branch SHA3 before process_queue runs.
-        # Because watcher binds review_head, the stale SHA2 event is skipped; re-scan then
-        # launches on SHA3 reusing the same worktree with exact diff and 0 copies.
+        # Round 4 (watcher queue-to-start pure SHA+source_base switch, replay=False):
+        # Advance dev to source_base_3, branch merged deleted-branch SHA3.
+        # Normal scan queues a replacement SHA2b, then board switches to SHA3 before process_queue runs.
+        # Because watcher binds review_head, the stale SHA2b event is skipped; normal re-scan then
+        # launches on SHA3 reusing the same worktree with exact source_base_3...SHA3 diff and 0 copies.
         run3.update(
             status=term3["status"],
             runner_status=term3["status"],
             exit_code=term3["exit_code"],
             finished_at=term3["finished_at"],
         )
-        git("checkout", "--detach", sha2)
+        git("checkout", "dev")
+        (repo / "src" / "base3_only.txt").write_text("base3-marker\n", encoding="utf-8")
+        git("add", "src/base3_only.txt")
+        git("commit", "-m", "advance dev to source_base_3")
+        source_base_3 = git("rev-parse", "HEAD")
+        self.assertNotEqual(source_base_3, source_base_2)
+        git("push", "origin", "dev")
+        git("checkout", "-b", f"task/{self.TASK}-v3", source_base_3)
         (repo / "src" / "app.py").write_text("v3-merged\n", encoding="utf-8")
         git("commit", "-am", "v3-merged")
         sha3 = git("rev-parse", "HEAD")
         git("push", "origin", f"HEAD:refs/heads/task/{self.TASK}")
         git("checkout", "dev")
-        git("merge", "-q", "--no-ff", "-X", "theirs", sha3, "-m", f"merge {self.TASK} v3")
+        git("merge", "-q", "--no-ff", sha3, "-m", f"merge {self.TASK} v3")
         merge_sha3 = git("rev-parse", "HEAD")
         git("push", "origin", "dev")
         git("push", "origin", "--delete", f"task/{self.TASK}")
+        git("branch", "-D", f"task/{self.TASK}-v3")
         (repo / "src" / "app.py").write_text("v4-dev-moved\n", encoding="utf-8")
         git("commit", "-am", "advance dev beyond merged sha3")
         git("push", "origin", "dev")
-        self.command(self.OWNER, "re_review", self.TASK, "Watcher queue-to-start sha2")
-        self.edit(lambda _s, task, base=source_base, head=sha2, mc=merge_sha: task["review_submission"].update(
-            remote_sha=head, source_base=base, source_head=head,
-            merged_at="2026-12-14T16:00:00Z", merge_commit=mc,
+        # Queue SHA2b (distinct review_head from SHA2) via normal scan (replay=False).
+        git("checkout", "--detach", sha2)
+        (repo / "src" / "app.py").write_text("v2b-queued\n", encoding="utf-8")
+        git("commit", "-am", "v2b-queued")
+        sha2b = git("rev-parse", "HEAD")
+        git("push", "origin", f"HEAD:refs/heads/task/{self.TASK}")
+        git("checkout", "dev")
+        self.edit(lambda state, task, base=source_base_2, head=sha2b, mc=merge_sha: (
+            state.update(handoffs=[]),
+            task["review_submission"].update(
+                remote_sha=head, source_base=base, source_head=head,
+                merged_at="2026-12-14T16:30:00Z", merge_commit=mc,
+            ),
         ))
         ai_status.resolve_task_sha.return_value = None
-        ai_status.resolve_task_checkout_sha.return_value = sha2
+        ai_status.resolve_task_checkout_sha.return_value = sha2b
         ai_status.task_pr_ci_status.return_value = ("MERGED", "success")
         with mock.patch.dict(os.environ, {"TMPDIR": str(iso_tmpdir)}), \
              mock.patch.object(adapters_base, "runtime_log_path", side_effect=real_log_path), \
              mock.patch.object(supervisor, "build_adapter", return_value=real_adapter), \
              mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE):
-            self.scan(runtime, replay=True)
-            # Switch board to merged deleted-branch SHA3 BEFORE process_queue launches.
-            self.command(self.OWNER, "re_review", self.TASK, "Watcher switch to sha3")
-            self.edit(lambda _s, task, base=source_base, head=sha3, mc=merge_sha3: task["review_submission"].update(
-                remote_sha=head, source_base=base, source_head=head,
-                merged_at="2026-12-14T17:00:00Z", merge_commit=mc,
+            self.scan(runtime, replay=False)
+            # Switch board to merged deleted-branch SHA3 (source_base_3) BEFORE process_queue launches.
+            self.edit(lambda state, task, base=source_base_3, head=sha3, mc=merge_sha3: (
+                state.update(handoffs=[]),
+                task["review_submission"].update(
+                    remote_sha=head, source_base=base, source_head=head,
+                    merged_at="2026-12-14T17:00:00Z", merge_commit=mc,
+                ),
             ))
             ai_status.resolve_task_checkout_sha.return_value = sha3
             supervisor.process_queue(self.config, runtime, {})
-            # Stale SHA2 event must have been skipped (last run is still run3).
+            # Stale SHA2b event must have been skipped (last run is still run3).
             self.assertEqual(self.last_run(runtime)["run_id"], run3["run_id"])
-            # Re-scan now queues SHA3 and launches cleanly on SHA3.
-            self.scan(runtime, replay=True)
+            # Normal re-scan (replay=False) now queues SHA3 and launches cleanly on SHA3.
+            self.scan(runtime, replay=False)
             supervisor.process_queue(self.config, runtime, {})
             run4 = self.last_run(runtime)
             self.assertNotEqual(run4["run_id"], run3["run_id"])
@@ -1631,9 +1674,10 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws4), sha3)
             self.assertEqual((ws4 / "src" / "app.py").read_text(encoding="utf-8"), "v3-merged\n")
             self.assertEqual(rec4["show_out"], "v3-merged")
+            self.assertEqual(rec4["diff_cmd"], f"git diff {source_base_3}...{sha3}")
             self.assertIn("+v3-merged", rec4["diff_out"])
+            self.assertNotIn("base3-marker", rec4["diff_out"])
             self.assertNotIn("v4-dev-moved", rec4["diff_out"])
-            self.assertTrue(re.fullmatch(rf"git diff {source_base}\.\.\.{sha3}", rec4["diff_cmd"] or ""))
             c4, b4 = copy_metrics(s4)
             self.assertEqual({p.name for p in s4.iterdir()}, expected_scratch_files)
             workspaces.append(ws4)
@@ -1716,12 +1760,19 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             "fixed_diff = re.search(r'git diff ([0-9a-f]{40}\\.\\.\\.[0-9a-f]{40})', prompt)\n"
             "head_sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()\n"
             "app_text = (Path(cwd) / 'src' / 'app.py').read_text(encoding='utf-8')\n"
-            "base_sha = os.environ['TEST_SOURCE_BASE']\n"
-            "actual_diff = subprocess.run(['git', 'diff', f'{base_sha}...HEAD'], cwd=cwd, check=True, capture_output=True, text=True).stdout\n"
+            "# Resolve canonical source_base/source_head from ai-status.json (NO fixed TEST_SOURCE_BASE env var!).\n"
+            "status_root = Path(os.environ['PANTHEON_STATUS_ROOT'])\n"
+            "board = json.loads((status_root / 'ai-status.json').read_text(encoding='utf-8'))\n"
+            "task = next(t for t in board['tasks'] if t['id'] == " + repr(self.TASK) + ")\n"
+            "sub = task['review_submission']\n"
+            "base_sha = sub['source_base']\n"
+            "source_head = sub['source_head']\n"
+            "actual_diff = subprocess.run(['git', 'diff', f'{base_sha}...{source_head}'], cwd=cwd, check=True, capture_output=True, text=True).stdout\n"
             "(scratch / 'review-note.txt').write_text(f'{run_id} {head_sha}\\n', encoding='utf-8')\n"
             "(scratch / 'adapter-receipt.json').write_text(json.dumps({\n"
             "    'run_id': run_id, 'scratch_dir': str(scratch), 'cwd': cwd,\n"
-            "    'head_sha': head_sha, 'app_text': app_text,\n"
+            "    'head_sha': head_sha, 'source_base': base_sha, 'source_head': source_head,\n"
+            "    'app_text': app_text,\n"
             "    'fixed_diff_cmd': fixed_diff.group(0) if fixed_diff else None,\n"
             "    'actual_diff': actual_diff, 'prompt': prompt,\n"
             "}), encoding='utf-8')\n",
@@ -1739,12 +1790,12 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         git("config", "user.name", "Direct Dispatch Test")
         git("config", "user.email", "direct@example.com")
         (repo / "src").mkdir()
-        (repo / "src" / "app.py").write_text("base\n", encoding="utf-8")
+        (repo / "src" / "app.py").write_text("base1\n", encoding="utf-8")
         git("add", ".")
-        git("commit", "-m", "base")
-        source_base = git("rev-parse", "HEAD")
+        git("commit", "-m", "base1")
+        source_base_1 = git("rev-parse", "HEAD")
 
-        # Merged deleted-branch SHA1.
+        # Merged deleted-branch SHA1 branched from source_base_1.
         git("checkout", "-b", f"task/{self.TASK}")
         (repo / "src" / "app.py").write_text("v1\n", encoding="utf-8")
         git("commit", "-am", "v1")
@@ -1758,8 +1809,14 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         git("push", "origin", "--delete", f"task/{self.TASK}")
         git("branch", "-D", f"task/{self.TASK}")
 
-        # Merged deleted-branch SHA2 + dev moves ahead.
-        git("checkout", "-b", f"task/{self.TASK}", sha1)
+        # Advance dev to DISTINCT source_base_2, then branch merged deleted-branch SHA2.
+        (repo / "src" / "base2_only.txt").write_text("base2-direct\n", encoding="utf-8")
+        git("add", "src/base2_only.txt")
+        git("commit", "-m", "advance dev to source_base_2")
+        source_base_2 = git("rev-parse", "HEAD")
+        self.assertNotEqual(source_base_2, source_base_1)
+        git("push", "origin", "dev")
+        git("checkout", "-b", f"task/{self.TASK}", source_base_2)
         (repo / "src" / "app.py").write_text("v2\n", encoding="utf-8")
         git("commit", "-am", "v2")
         sha2 = git("rev-parse", "HEAD")
@@ -1787,8 +1844,8 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         ai_status.resolve_task_checkout_sha.return_value = sha1
         ai_status.task_pr_ci_status.return_value = ("MERGED", "success")
 
-        # Start board at merged deleted-branch SHA1.
-        self.edit(lambda state, task, b=source_base, h=sha1, m=merge1: (
+        # Start board at merged deleted-branch SHA1 (source_base_1).
+        self.edit(lambda state, task, b=source_base_1, h=sha1, m=merge1: (
             state.update(tasks=[task], handoffs=[h0 for h0 in state["handoffs"] if h0["task_id"] == self.TASK]),
             task["review_submission"].update(
                 remote_sha=h, source_base=b, source_head=h,
@@ -1840,11 +1897,11 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             return ev, rendered
 
         real_adapter = CodexAdapter(config=self.config, provider_capabilities={})
-        with mock.patch.dict(os.environ, {"TMPDIR": str(iso_tmpdir), "TEST_SOURCE_BASE": source_base}), \
+        with mock.patch.dict(os.environ, {"TMPDIR": str(iso_tmpdir), "PANTHEON_STATUS_ROOT": str(root)}), \
              mock.patch.object(adapters_base, "runtime_log_path", side_effect=real_log_path), \
              mock.patch.object(supervisor, "build_adapter", return_value=real_adapter), \
              mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE):
-            # Round 1: direct dispatch for merged deleted-branch SHA1.
+            # Round 1: direct dispatch for merged deleted-branch SHA1 (source_base_1).
             _ev1, msg1 = enqueue_direct(strip_review_head=True)
             self.assertNotIn(sha1, msg1)
             self.assertIn("git diff <canonical-source-base>...HEAD", msg1)
@@ -1854,8 +1911,11 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             ws1 = Path(rec1["cwd"])
             self.assertEqual((term1["status"], term1["exit_code"]), ("completed", 0))
             self.assertEqual(rec1["head_sha"], sha1)
+            self.assertEqual(rec1["source_base"], source_base_1)
+            self.assertEqual(rec1["source_head"], sha1)
             self.assertEqual(rec1["app_text"], "v1\n")
             self.assertIsNone(rec1["fixed_diff_cmd"])
+            self.assertIn("+v1", rec1["actual_diff"])
             self.assertEqual({p.name for p in Path(rec1["scratch_dir"]).iterdir()}, {"review-note.txt", "adapter-receipt.json"})
 
             # Round 2: same-SHA re-review of SHA1 via direct dispatch reuses ws1 with 0 copies.
@@ -1868,17 +1928,18 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual((term2["status"], term2["exit_code"]), ("completed", 0))
             self.assertEqual(Path(rec2["cwd"]), ws1)
             self.assertEqual(rec2["head_sha"], sha1)
+            self.assertEqual(rec2["source_base"], source_base_1)
             self.assertEqual(rec2["app_text"], "v1\n")
             self.assertEqual({p.name for p in Path(rec2["scratch_dir"]).iterdir()}, {"review-note.txt", "adapter-receipt.json"})
 
             # Round 3: queue direct dispatch for merged deleted-branch SHA1 (no review_head),
-            # then switch board to merged deleted-branch SHA2 BETWEEN queueing and launch.
+            # then switch board to merged deleted-branch SHA2 (source_base_2) BETWEEN queueing and launch.
             run2.update(status=term2["status"], runner_status=term2["status"], exit_code=term2["exit_code"], finished_at=term2["finished_at"])
             _ev3, msg3 = enqueue_direct(strip_review_head=True)
             self.assertNotIn(sha1, msg3)
-            self.assertNotIn(f"{source_base}...{sha1}", msg3)
+            self.assertNotIn(f"{source_base_1}...{sha1}", msg3)
             self.assertIn("git diff <canonical-source-base>...HEAD", msg3)
-            self.edit(lambda _state, task, b=source_base, h=sha2, m=merge2: task["review_submission"].update(
+            self.edit(lambda _state, task, b=source_base_2, h=sha2, m=merge2: task["review_submission"].update(
                 remote_sha=h, source_base=b, source_head=h,
                 merged_at="2027-01-01T01:00:00Z", merge_commit=m,
             ))
@@ -1890,10 +1951,13 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         self.assertEqual((term3["status"], term3["exit_code"]), ("completed", 0))
         self.assertEqual(Path(rec3["cwd"]), ws1)
         self.assertEqual(rec3["head_sha"], sha2)
+        self.assertEqual(rec3["source_base"], source_base_2)
+        self.assertEqual(rec3["source_head"], sha2)
         self.assertEqual(rec3["app_text"], "v2\n")
         self.assertIsNone(rec3["fixed_diff_cmd"])
         self.assertNotIn(sha1, rec3["prompt"])
         self.assertIn("+v2", rec3["actual_diff"])
+        self.assertNotIn("base2-direct", rec3["actual_diff"])
         self.assertNotIn("v3-dev-moved", rec3["actual_diff"])
         self.assertEqual({p.name for p in Path(rec3["scratch_dir"]).iterdir()}, {"review-note.txt", "adapter-receipt.json"})
         self.assertEqual(len({rec1["scratch_dir"], rec2["scratch_dir"], rec3["scratch_dir"]}), 3)

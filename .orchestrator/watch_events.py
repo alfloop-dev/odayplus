@@ -177,11 +177,27 @@ def resolve_target_for_waiting_status(status_value: str, config: dict[str, Any])
     return None
 
 
+def _review_submission_binding(task: dict[str, Any]) -> tuple[str, str, str]:
+    """Return `(review_head, source_base, source_head)` for a task snapshot or board record."""
+    sub = task.get("review_submission") if isinstance(task.get("review_submission"), dict) else {}
+    source_base = str(task.get("source_base") or sub.get("source_base") or "").strip()
+    source_head = str(task.get("source_head") or sub.get("source_head") or "").strip()
+    review_head = str(task.get("review_head") or sub.get("remote_sha") or source_head or "").strip()
+    return (review_head, source_base, source_head)
+
+
 def build_task_status_event(task_id: str, task: dict[str, Any], new_status: str, config: dict[str, Any]) -> dict[str, Any] | None:
     lower_status = new_status.lower()
     if lower_status in review_statuses(config) and task.get("reviewer"):
+        review_head, source_base, source_head = _review_submission_binding(task)
+        head_ref = source_head or review_head
+        key = f"{task_id}:status:{lower_status}:{task.get('reviewer')}"
+        if source_base:
+            key = f"{key}:{source_base}:{head_ref}"
+        elif head_ref:
+            key = f"{key}:{head_ref}"
         return {
-            "key": f"{task_id}:status:{lower_status}:{task.get('reviewer')}",
+            "key": key,
             "task_id": task_id,
             "target_agent": task.get("reviewer"),
             "reason": f"status:{new_status}",
@@ -272,7 +288,12 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
 
         new_status = str(task.get("status") or "")
         old_status = str(old_task.get("status") or "")
-        if new_status == old_status:
+        review_binding_changed = (
+            new_status.lower() in review_statuses(config)
+            and new_status == old_status
+            and _review_submission_binding(task) != _review_submission_binding(old_task)
+        )
+        if new_status == old_status and not review_binding_changed:
             continue
 
         event = build_task_status_event(task_id, task, new_status, config)

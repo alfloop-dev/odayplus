@@ -1,6 +1,70 @@
 # ODP-ORCH-SCRATCH-GROWTH-270101：worker 暫存清理與自動清理修正
 
 量測時間為 2027-01-01（UTC）。容量以 GiB 計；Docker 自報的數字為 GB。
+v10（裁定 v30，接續 `b1d2f7c5ac6981961186a3e4bbf9b8af000fa6df` 與 PR `#2322`）由 `Antigravity5` 執行（保留協作作者紀錄與 `Codex` 獨審），**嚴格維持 v14、v19、v24、v27、v30 現場限制**：僅在隔離暫存目錄與測試倉庫驗證，未執行現場清理、Docker 或服務操作、讀取真實程序環境、改動其他工作樹或放寬 `supervisor_watchdog.py`；亦未碰觸 `#2264` 持有的 `docs/audits/code-boundary-inventory.csv` 或 `#2259` 持有的派工與工作樹檔案。**目前的規則與驗收界線以「v10」各節為準**，v1–v9 歷史紀錄與既有 CSV 原件完整保留。
+
+## v10 修前重現與修後對照（`b1d2f7c5` → v10，隔離資料同腳本對比）
+
+以同一支 `$ORCH_SCRATCH_DIR/repro_v30.py`（未寫入專案樹，不讀真實程序環境）分別對 `b1d2f7c5` 快照（`$ORCH_SCRATCH_DIR/b1d2f7c5_snap` → `repro_v30_before.json`）與修正後 v10（`repro_v30_after.json`）執行全部 6 組重現與核心能力實測：
+
+| 群組（裁定 v30／第 9 輪退修） | `b1d2f7c5`（修前） | v10（修後） |
+|---|---|---|
+| 1. 正式父子啟動拓撲（真實 `/proc`） | `child_rc=0`、`bytes=0`、`kept={"occupancy_unknown": 1}`、`cand_exists=true` | 維持 fail-closed（`bytes=0`、`kept={"occupancy_unknown": 1}`）；另於合成同 UID 節點回 `unisolated_same_uid` 並附 `isolation_capability` 診斷（**見下節誠實回報**） |
+| 2a. 續刪接受巢狀未追蹤／換入項目 | `extra_pub_deleted=true`、`pending_cleared=true` | `extra_pub_deleted=false`、`pending_cleared=false`（`allowed_files`/`allowed_dirs` 逐層核對） |
+| 2b. 復原 `rmdir(q_dir)` 失敗仍清 `pending` | `pending_cleared_despite_rmdir_fail=true` | `pending_cleared_despite_rmdir_fail=false`（`q_dir` 與 `pending` 皆保留） |
+| 2c. `deleting` 隔離區遺失且無完整稽核仍清 `pending` | `pending_cleared_without_complete_booking=true` | `pending_cleared_without_complete_booking=false`（需 `_is_booked_complete` 通過） |
+| 3. 跨輪盤點：前 chunk 改寫／單檔 `stat` 失敗 | `chunk0_edit_missed=true`、`stat_fail_parent_files=1`、`cursor_resumable=true`、`sigs_complete=true` | `chunk0_edit_missed=false`、`stat_fail_parent_files=null`、`cursor_resumable=false`、`sigs_complete=false` |
+| 4. `--apply` 稽核失敗退出與覆寫；隔離 sparse 量測 | `audit_fail_rc=0`、`overwrote_last_report=true`、`apparent=0 == allocated=0` | `audit_fail_rc=1`、`overwrote_last_report=false`、`apparent=1048576`、`allocated=0` |
+| 5. Watcher 常態掃描純 SHA／`source_base` 變化 | `events_emitted=0` | `events_emitted=1`（新事件鍵綁定 `source_base:source_head`） |
+| 6. 跨輪截斷後 `visited` 壓過高壓掛載 | `["run-lo", "tmp-hi"]`（`false`） | `["tmp-hi", "run-lo"]`（`true`） |
+
+## v10 第一項誠實回報：Linux 7.0.0 單一 UID 隔離能力缺口（`blocker` 等待 `Orchestrator` 裁示）
+
+依裁定 v30「若既有環境無可證明的正例，具體回報缺少的隔離能力，不得以假程序表宣稱完成」，以下為本機（`Linux 7.0.0-1017-gcp`、`uid=1001(lupin)`、`kernel.apparmor_restrict_unprivileged_userns=1`）實測結果：
+
+1. **正式父子啟動拓撲（真實 `/proc`）兩層阻斷**：
+   - 第一層：`occupancy_unknown`（真實主機 `/proc` 存在不可讀之同 UID 程序節點，於 `consider()` 即保守保留，不讀環境內容）。
+   - 第二層：即使所有同 UID 程序節點皆可讀，正式父程序 `supervisor.py` 仍與子程序 `scratch_cleanup.py --apply` 同屬 `uid=1001`，依法規不得只排除父 PID 或以 `0o700` 推論隔離，因此必回 `unisolated_same_uid` 並於 `report()` 輸出 `isolation_capability`。
+2. **核心原語實測結果（`repro_v30.py::probe_kernel_capabilities`）**：
+   - `F_SETLEASE(F_WRLCK)`（一般檔）：可擋 `open`/`truncate`（並已新增 `SIGURG` 破租偵測），但**不擋 `os.rename(foreign, leaf)`**（`file_setlease_blocks_rename=false`、`got_sig=0`）。
+   - `F_SETLEASE`（目錄）：核心回傳 **`EINVAL`（`errno=22`）**。
+   - Linux 7.0 `F_SETDELEG(F_WRLCK)`（一般檔）：會**阻斷自身 `os.unlink()`**（`file_setdeleg_blocks_self_unlink=true`），釋放後重開競態窗口。
+   - Linux 7.0 `F_SETDELEG(F_RDLCK)`（目錄）：**不偵測 `chdir`（`cwd`）**（`dir_setdeleg_rdlck_notices_chdir=false`）。
+   - `unshare -Ur`：受 `apparmor_restrict_unprivileged_userns=1` 限制回傳 **`rc=1`（`EPERM`）**；`bwrap --unshare-user` 仍映射回主機 UID 1001，不提供 DAC 隔離。
+   - Linux 無 `funlink(fd)` / `unlink_if_inode` / `rmdir_if_no_cwd` 系統呼叫。
+3. **跨 UID 正例對照已驗證**：`V9RegressionTests.test_v27_1_same_uid_peer_and_distinct_uid_parent_with_real_barrier_races`（以存活之**異 UID** 父程序，而非空 `/proc`）證實可安全釋放（`bytes > 0`、`error_count = 0`）。
+4. **交 `Orchestrator`／使用者決策的三個選項**：
+   - **選項 A**：提供獨立 cleanup UID／受控 helper 服務，讓隔離區取得真正的 DAC 寫入者隔離（建議長期解）。
+   - **選項 B**：明確核准調整規則，接受非 root 單一 UID Linux 下「`F_SETLEASE` + `SIGURG` + `dir_fd` + 原子隔離」的剩餘同 UID 競態邊界。
+   - **選項 C**：維持 fail-closed 唯讀盤點、85% 磁碟預警、審查工作樹重用減量，由 Ops 依保留清單核准清理。
+
+## v10 完成之修正（第 2–6 項，僅改核准 5 檔）
+
+1. **`.orchestrator/scratch_cleanup.py`（第 1–4、6 項）**：
+   - 第 1 項：`_delete_quarantined_contents()` 加入 `SIGURG` 破租旗標（於 hash 後、`refusal()` 後、`_uninterrupted()` `unlink` 前檢查）；`report()` 於 `unisolated_same_uid > 0` 附結構化 `isolation_capability`。
+   - 第 2 項：`pending_files` 增記 `S_IFMT`；`_verify_quarantined_item()` 與 `_recover_one_pending()` 強制遞迴核對 `allowed_files`/`allowed_dirs`（含 tracked `staged_item` 之 `orig_rel`），拒刪任何巢狀新增、換入或巢狀 `.u-*`；`_put_back()` 搬回後重核身分與來源清空；`_recover_one_pending()` 以 `os.lstat()` 區分 `exists`/`missing`/`unreachable`，移除 `os.rmdir(q_dir)` 靜默吞錯；`settle_release()` 將 `os.rmdir(q_dir)` 延至 `_book()` 成功之後；新增 `_is_booked_complete()` 保護 `deleting` 遺失隔離區。
+   - 第 3 項：`_snapshot_valid()` 統一 `git_meta -> dir_count -> dir -> chunk -> file` 單一可續作序列並追蹤 `reval_full_pass`；`_measure()` 收尾前以 `reval_pos=0, for_cursor=True` 執行完整未中斷一致性核對（保留原 `git_meta_sigs` 比對，不誤拒有效 `cacheable=False, cursor_resumable=True` 游標）；單檔 `stat` 失敗標記 `sigs_complete=False, cursor_resumable=False` 及父桶 `incomplete_scan`/`unreadable`（`files=None`）；`_list_survivors()` 不保存不可續作游標。
+   - 第 4 項：`_append_log`/`_persist_pending`/`_book` 失敗設 `_audit_failed=True, _write_failed=True`，阻擋 `_write_list()` 發布，且 `main()` 略過日誌修剪、寫 `last-error-report.json` 並以 exit `1` 返回；`_collect_pending_quarantine_rows()` 分列 `apparent_bytes` 與 `allocated_bytes`、跨項硬連結去重、排除子掛載，且對不可讀孤立掃描根目錄補記 `orphan_unreadable` 未知列。
+   - 第 6 項：新增 `progress["meta"]`（`load_progress()` 不以 `lexists` 過濾）；`_entries()` 改為高壓掛載優先、同壓力內依 `visited` 公平排序，並於高壓項目皆已訪問且低壓連續截斷未觸達時提供單輪防飢餓輪替。
+2. **`.orchestrator/watch_events.py`（第 5 項）**：新增 `_review_submission_binding(task)`（`(review_head, source_base, source_head)`），納入 `build_task_status_event()` 事件鍵與 `compute_events()` 變更偵測，使停留於 `status="review"` 的純 SHA／`source_base` 切換在常態掃描（`replay=False`）即可產生替代事件。
+
+## v10 驗證結果與 PR `#2322`（`b1d2f7c5`）檢查名稱
+
+- **PR `#2322` 舊 SHA `b1d2f7c5` 檢查實查**：唯一失敗檢查為 **`task-review-gate`（`FAILURE`：`Review rejected or reopened. Task status is in_progress`）**；其餘 GitHub Actions 15 項全數 `SUCCESS`、10 項依條件 `SKIPPED`。
+
+| 檢查／測試（隔離資料） | 實跑數 | 失敗／錯誤／略過 | 耗時 | 備註 |
+|---|---:|---:|---:|---|
+| `repro_v30.py`（`b1d2f7c5_snap` → v10） | 6 組 + kernel probe | 第 2–6 組修前全重現 → 修後全通過；第 1 組誠實回報主機缺口 | ~18s | 存於 `$ORCH_SCRATCH_DIR/repro_v30_{before,after}.json` |
+| `uv run pytest .orchestrator/test_scratch_cleanup.py -q` | 154 | 0 / 0 / 0 | 2m4s | 187 fork warnings（既有 harness）；含 `V10RegressionTests` 真實 `Barrier(2)` `samelen`/`swap`/`cwd`、3 輪 20,020 檔真實游標、稽核失敗退出 `1` 與跨輪高壓優先／防飢餓 |
+| `uv run pytest .orchestrator/test_watch_events.py -q` | 25 | 0 / 0 / 0 | 8m42s | 含常態掃描 `replay=False` 4 輪（3 組不同 `source_base`、純 SHA 換版、排隊切換、合併刪枝）與移除 `TEST_SOURCE_BASE` 之直接派工 3 輪 |
+| `uv run pytest .orchestrator/test_supervisor.py -k "worker_prompt or maintain_worker_scratch or scratch" -q` + `watchdog`/`scope`/`cleanliness` | 7 + 114 | 0 / 0 / 0 | 1m20s | 1 fork warning（既有 harness） |
+| `uv run ruff check`（4 檔）+ `git diff --check` | 4 檔 | 0 / 0 / 0 | <5s | 修正兩處未用變數／import 後通過 |
+| `python3 delivery_toolchain/governance/check_code_boundaries.py` | 1,789 檔 | 0 / 0 / 0 | 40s | 全數通過（其後僅於 `scratch_cleanup.py` 調整 2 行 `reval_pos=0, for_cursor=True`） |
+
+- **免責聲明**：以上皆為隔離暫存測試與模擬倉庫結果，**不是現場主機清理成效**；現場清理、Docker、服務操作與角色政策皆未執行或變更。
+
+---
+
 v9（裁定 v27，接續 `afe83488239492ee2983ee637e753cb272e2d727` 與 PR `#2322`）由 `Antigravity5` 經原生唯一租約執行（保留協作作者紀錄與 `Codex` 獨審），**嚴格維持 v14、v19、v24、v27 現場限制**：僅在隔離暫存目錄與測試倉庫驗證，未執行現場清理、`--apply`、`--write-kept-list`、Docker 或服務操作、讀取真實程序環境或改動其他工作樹；亦未碰觸 `#2264` 持有的 `docs/audits/code-boundary-inventory.csv`、`#2259` 持有的 `dispatch_engine.py`／`worker_workspace.py`、`supervisor.py`、`supervisor_watchdog.py`、`adapters/*` 或任何既有 CSV。**目前的規則以「v9」各節為準**，v1–v8 歷史紀錄、v4（13,155 列）與 v5（6,768 列）原件、歷史誤刪已知／未知界線、告警、前後用量、每日成長與保留清單皆完整保留。
 
 ## v9 修前重現與修後對照（`afe83488` → v9，隔離資料同腳本對比）
