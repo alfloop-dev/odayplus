@@ -87,6 +87,7 @@ from modules.opsboard.audit.application.evidence_general_preview import (
 )
 from modules.opsboard.audit.application.evidence_general_read import ledger_observer_coverage
 from modules.opsboard.audit.application.sitescore_evidence import SiteScoreEvidenceDenied
+from product_ops.modeling.install_views import MODEL_READY_SQL_PATH
 from product_ops.modeling.model_ready_receipt import build_receipt, write_receipt
 from product_ops.modeling.release import BoundedModelTrainingRelease
 from product_ops.modeling.storage import ModelReadyInventory
@@ -248,9 +249,14 @@ def _compose_contracts(receipt: dict, monkeypatch):
 
 
 def _release(source: _InventorySource) -> BoundedModelTrainingRelease:
-    # No service or artifact store: anything that reaches them fails loudly.
+    # The release rule reads this empty repository. There is no other service and
+    # no artifact store: anything that reaches them fails loudly.
     return BoundedModelTrainingRelease(
-        source=source, service=None, artifact_store=None, git_sha="a" * 40, actor="requester"
+        source=source,
+        service=SimpleNamespace(repository=InMemoryLearningHubRepository()),
+        artifact_store=None,
+        git_sha="a" * 40,
+        actor="requester",
     )
 
 
@@ -1598,6 +1604,7 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
         columns=SITESCORE.required_columns,
         rows=rows,
         observed_at=observed_at,
+        installer_sha256=hashlib.sha256(MODEL_READY_SQL_PATH.read_bytes()).hexdigest(),
     )
     shared_source = _SharedSiteScoreSource(
         PostgresModelReadySource(client), observed_at=observed_at
@@ -1741,6 +1748,14 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
         assert service.registry._get_remote_alias(name, alias) is None
     before_artifacts = copy.deepcopy(transport.objects)
     before_cards = [repository.get_model_card(name, v) for v in ("sim-1", "sim-2")]
+    # The offline source has no database clock. Bind the rest of the receipt that
+    # measured these rows, so the rule compares it with what train() persisted.
+    bound = copy.deepcopy(receipt)
+    bound["observation"] = {
+        "clock": "DATABASE", "isolation": "repeatable read", "snapshot": "10:10:",
+    }
+    bound = _load(bound, tmp_path)
+    monkeypatch.setattr(model_ready_receipt, "load_model_ready_receipt", lambda: bound)
     for version in ("sim-1", "sim-2"):
         for release_type in ("shadow", "canary", "full", "rollback"):
             approval = _release_approval(
@@ -1755,11 +1770,20 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
             assert validated["model_version"] == version
             # Complete generic approval still cannot bypass #2204. This is a
             # missing production-admission proof, not a successful SHADOW/FULL.
-            with pytest.raises(ModelTrainingConfigurationError, match=SITESCORE.production_block_reason):
+            with pytest.raises(
+                ModelTrainingConfigurationError, match=SITESCORE.production_block_reason
+            ) as refused:
                 release.promote(
                     spec=SITESCORE, version=version, approval_payload=approval,
                     rollback_target="sim-1" if version == "sim-2" else None,
                 )
+            # Everything the real training run persisted matches the receipt.
+            assert release_regression._reported_gaps(str(refused.value)) == {
+                "MODEL_READY_SOURCE_SIMULATED",
+                "CANDIDATE_DATA_ORIGIN_SIMULATED_DEV_ONLY",
+                "SITESCORE_LABEL_AUTHORITY_APPROVAL_MISSING",
+                *(() if release_type == "shadow" else ("ROLLBACK_TARGET_MISSING",)),
+            }
     after_repo_aliases = {alias: repository.get_alias(name, alias) for alias in ModelAlias}
     after_mlflow_aliases = dict(mlflow_client.get_registered_model(name).aliases)
     assert after_repo_aliases == before_repo_aliases
