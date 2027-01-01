@@ -1,4 +1,5 @@
 """Recovery provenance must be captured before adapter delivery."""
+import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -191,3 +192,120 @@ def test_missing_worker_auth_cannot_be_inferred_from_current_credentials(tmp_pat
     ):
         assert supervisor.record_account_pool_canary_success(config, state, worker) is expected
     assert entry["state"] == ("healthy" if expected else "recovering")
+
+
+def independent_fixture(tmp_path, monkeypatch, *, secondary_account="fixture-codex2"):
+    """Two separately paused Codex providers, each launched from its own synthetic profile."""
+    config, state = fixture(tmp_path)
+    for provider, account in (("codex", "fixture-codex"), ("codex2", secondary_account)):
+        home = tmp_path / provider
+        home.mkdir()
+        (home / "auth.json").write_text(json.dumps({"account_id": account}))
+        config["providers"][provider] = {"delivery_mode": "codex", "codex": {"codex_home": str(home)}}
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    config["agents"]["secondary_slot"] = dict(config["agents"]["codex2"], id="secondary_slot",
+                                              dispatch_slot_for_pool="pool_b")
+    primary = supervisor.provider_auth_identity_hash(config, "codex")
+    # The same profile resolved as the canonical provider gives the expected identity.
+    reference = {"providers": {"codex": config["providers"]["codex2"]}}
+    secondary = supervisor.provider_auth_identity_hash(reference, "codex")
+    assert primary and secondary
+    state["provider_guardrails"]["dispatch_pauses"]["codex"].update(
+        auth_identity_hash=primary, blocked_until="2099-01-01T00:00:00Z")
+    state["account_pool_runtime"]["pool_a"].update(
+        auth_identity_hash=primary, next_probe_at="2099-01-01T00:00:00Z")
+    state["account_pool_runtime"]["pool_b"].update(
+        state="recovering", effective_concurrency=1, generation=3, auth_identity_hash=secondary)
+    return config, state, primary, secondary
+
+
+@pytest.mark.parametrize("scenario", [
+    "success", "rotated", "stale_generation", "missing_evidence",
+    "unbound", "bound_after_dispatch", "failed_exit", "no_progress",
+])
+def test_independent_codex_provider_recovers_only_its_admitted_account(tmp_path, monkeypatch, scenario):
+    config, state, primary, secondary = independent_fixture(tmp_path, monkeypatch)
+    assert primary != secondary
+    profile = config["providers"]["codex2"]["codex"]
+    bound_home = profile["codex_home"]
+    if scenario in {"unbound", "bound_after_dispatch"}:
+        del profile["codex_home"]
+    pause = dict(state["provider_guardrails"]["dispatch_pauses"]["codex"])
+    primary_pool = dict(state["account_pool_runtime"]["pool_a"])
+    pool = state["account_pool_runtime"]["pool_b"]
+    config["agents"]["codex2"]["display_name"] = "Codex2"
+    config["ready_dispatcher"] = {"worker_terminal_statuses": ["done", "review_approved"]}
+    state["queue"] = {"events": {"event": {"status": "started"}}}
+    task = {"id": "fixture-task", "owner": "Codex", "reviewer": "Codex2", "status": "review"}
+    request = DeliveryRequest(agent_id="secondary_slot", provider="codex2", delivery_mode="codex",
+                              message="fixture", task_id=task["id"], reason="review_ready_dispatch",
+                              metadata={"dispatch_slot_id": "secondary_slot", "logical_agent_id": "codex2"})
+    result = DeliveryResult(ok=True, adapter="codex", mode="codex", target="fixture", auto_delivered=True,
+                            manual_confirmation_required=False, run_id="independent")
+    with (
+        mock.patch.object(supervisor, "build_adapter") as adapter,
+        mock.patch.object(supervisor, "write_activity_log"),
+        mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
+        mock.patch.object(supervisor, "record_worker_runtime_measurement"),
+        mock.patch.object(supervisor, "save_runtime_state"),
+        mock.patch.object(supervisor, "load_approval_state", return_value={"pending": [], "history": []}),
+        mock.patch.object(supervisor, "load_status", return_value={"tasks": [task]}),
+        mock.patch.object(supervisor, "pid_is_alive", return_value=False),
+    ):
+        adapter.return_value.deliver.return_value = result
+        assert supervisor.current_provider_dispatch_pause(state, "codex2", config) is None
+        ok, run_id, _ = supervisor.start_worker_for_request(
+            config, state, {}, request, queue_event_id="event", attempt_count=1, event_id_for_log="event"
+        )
+        assert ok
+        worker = state["workers"][run_id]
+        assert worker["account_pool"] == "pool_b"
+        assert worker["auth_identity_hash"] == (None if "bound" in scenario else secondary)
+
+        if scenario == "rotated":
+            (tmp_path / "codex2" / "auth.json").write_text(json.dumps({"account_id": "rotated"}))
+        elif scenario == "stale_generation":
+            pool["generation"] += 1
+        elif scenario == "missing_evidence":
+            del worker["auth_identity_hash"]
+        elif scenario == "bound_after_dispatch":
+            profile["codex_home"] = bound_home
+        # Settle through the real exit path: only a reached postcondition is a success.
+        failed = scenario == "failed_exit"
+        if not failed and scenario != "no_progress":
+            task["status"] = "in_progress"
+        worker.update(status="running", runner_status="failed" if failed else "completed", exit_code=int(failed))
+        assert supervisor.poll_workers(config, state, {})
+
+    assert worker["status"] == ("failed" if scenario in {"failed_exit", "no_progress"} else "completed")
+    recovered = scenario == "success"
+    assert (pool["state"], pool["effective_concurrency"]) == (("healthy", 2) if recovered else ("recovering", 1))
+    # The primary account keeps its own pause and cooldown throughout.
+    assert state["account_pool_runtime"]["pool_a"] == primary_pool
+    assert supervisor.current_provider_dispatch_pause(state, "codex", config) == pause
+
+
+def test_separate_codex_providers_on_one_account_keep_the_shared_canary_fence(tmp_path, monkeypatch):
+    config, state, primary, secondary = independent_fixture(tmp_path, monkeypatch, secondary_account="fixture-codex")
+    assert primary == secondary
+    pools = state["account_pool_runtime"]
+    pools["pool_a"].update(state="recovering", effective_concurrency=1)
+    pools["pool_b"] = {"state": "healthy", "effective_concurrency": 2}
+    assert supervisor.account_pool_effective_concurrency(config, state, "codex") == 1
+    assert supervisor.account_pool_effective_concurrency(config, state, "secondary_slot") == 0
+    assert pools["pool_b"]["state"] == "recovering"
+
+
+def test_unbound_provider_does_not_claim_default_codex_identity(tmp_path, monkeypatch):
+    (tmp_path / "auth.json").write_text(json.dumps({"account_id": "fixture-default"}))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    config = {"providers": {
+        "codex": {"delivery_mode": "codex", "codex": {"codex_home": str(tmp_path)}},
+        "other": {"delivery_mode": "codex"},
+        # The adapter never launches from a provider-level home, so it proves nothing.
+        "misplaced": {"delivery_mode": "codex", "codex_home": str(tmp_path)},
+        "unrelated": {"delivery_mode": "file_inbox", "codex": {"codex_home": str(tmp_path)}},
+    }}
+    assert supervisor.provider_auth_identity_hash(config, "codex")
+    for key in ("unknown", "other", "misplaced", "unrelated"):
+        assert supervisor.provider_auth_identity_hash(config, key) is None
