@@ -191,7 +191,14 @@ class ScratchCase(unittest.TestCase):
         ):
             scratch.maintain_worker_scratch(self.config, {})
         self.assertEqual(len(started), 1)
-        return os.waitstatus_to_exitcode(os.waitpid(started[0], 0)[1])
+        deadline = time.monotonic() + 120.0
+        while True:
+            ended, status = os.waitpid(started[0], os.WNOHANG)
+            if ended:
+                return os.waitstatus_to_exitcode(status)
+            if time.monotonic() > deadline:
+                os.kill(started[0], signal.SIGKILL)  # Ours, and not reaped yet.
+            time.sleep(0.005)
 
 
 def files_in(root: Path) -> dict[str, int]:
@@ -534,9 +541,10 @@ class CheckoutTests(CheckoutCase):
         (root / "src/new_test.py").write_text("only here\n", encoding="utf-8")
         (root / "src/__pycache__").mkdir()
         (root / "src/__pycache__/notes.pyc").write_text("not compiled from anything\n", encoding="utf-8")
+        (root / "src/notes.pyc").write_text("nor this\n", encoding="utf-8")
         for hours in (2, 30, 80, 999):
             report = self.release(hours=hours)
-            self.assertEqual(set(files_in(root)), {"src/app.py", "src/new_test.py", "src/__pycache__/notes.pyc"})
+            self.assertEqual(set(files_in(root)), {"src/app.py", "src/new_test.py", "src/notes.pyc", "src/__pycache__/notes.pyc"})
             self.assertEqual(report["removed"], 0)
 
     def test_a_partial_copy_is_judged_by_its_content_not_its_layout(self) -> None:
@@ -1115,6 +1123,7 @@ sc.Sweep._delete_file = delete
         for then, code, stopped, left in (
             ("raise RuntimeError('boom')", 1, "interrupted", 2),
             ("self.deadline = 0.0", 0, "out_of_time", 1),
+            ("sc.RELEASE_SECONDS = 0.0", 0, "time_share", 1),
         ):
             with self.subTest(stopped):
                 root = self.unpacked(stopped)
@@ -1125,6 +1134,7 @@ sc.Sweep._delete_file = delete
                 self.assertEqual((rows[0]["partial"], rows[0]["stopped"], len(files_in(root))), (True, stopped, left))
                 report = json.loads((self.report_dir / "last-report.json").read_text())
                 self.assertEqual((report["copies"], report["partial"], report["bytes"]), (1, 1, rows[0]["bytes"]))
+                self.assertEqual(report["truncated"], stopped == "out_of_time")
                 subprocess.run(["rm", "-rf", str(root)], check=True)
 
     def test_nothing_is_deleted_without_a_record(self) -> None:

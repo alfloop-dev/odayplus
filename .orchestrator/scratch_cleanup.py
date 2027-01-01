@@ -104,6 +104,10 @@ ENDED_RECEIPT_STATUSES = frozenset({"completed", "failed"})
 # A card nobody works on or reviews. Every other card that is not done keeps all its rounds whole.
 PARKED_TASK_STATUSES = frozenset({"blocked", "todo"})
 UNDECIDED_LISTED = 20
+# The process table is read before every single deletion, 0.1 to 0.2 seconds on a
+# busy host, and the 800 largest of a checkout's 5,900 files are 90 % of it. One
+# that takes longer is finished by a later sweep instead of using up this one.
+RELEASE_SECONDS = 300.0
 
 
 def worker_scratch_cleanup_settings(config: dict[str, Any]) -> dict[str, Any]:
@@ -1056,10 +1060,13 @@ class Sweep:
         """
         root = tree.root
         own_git = registration is not None
+        started = time.monotonic()
 
         def refusal() -> str | None:
             if self._out_of_time():
                 return "out_of_time"
+            if time.monotonic() - started >= RELEASE_SECONDS:
+                return "time_share"
             release.checks += 1
             if registration is not None and _signatures(registration[1]) != registration[1]:
                 return "changed"
