@@ -4144,6 +4144,12 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         task_id, branch, checkout = ctx["task_id"], ctx["branch"], ctx["worktree_path"]
         warning = self._exact_missing_branch_warning(task_id)
         real_trace = dispatch_engine._local_origin_publication_trace
+
+        def dispatch_round(of: dict[str, Any]) -> None:
+            supervisor.runtime_ai_status.clear_ai_status_caches()
+            self.run_dispatch_round(of)
+
+        self.enterContext(mock.patch.object(self, "_reality_round", dispatch_round))
         queue_text, shared = self.event_queue_path.read_text(encoding="utf-8"), self.repo_root / ".git" / "config"
         settings, tracking = shared.read_text(encoding="utf-8"), f"refs/remotes/origin/{branch}"
         open_, excused, missing = (None, False), (False, True), (False, False)
