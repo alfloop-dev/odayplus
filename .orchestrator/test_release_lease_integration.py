@@ -6664,9 +6664,9 @@ _BAD_MAPPINGS = {
     "source_is_a_sha": (lambda m: {**m, "staging": {**m["staging"], "dispatch_ref": "a" * 40}}, "environments.staging.dispatch_ref"),
     "source_is_not_text": (lambda m: {**m, "staging": {**m["staging"], "dispatch_ref": 7}}, "environments.staging.dispatch_ref"),
     "unknown_field": (lambda m: {**m, "staging": {**m["staging"], "github_repository": "a/b"}}, "environments.staging"),
-    "production_store_shared": (
+    "environments_share_store": (
         lambda m: {**m, "staging": {**m["staging"], "state_uri": m["production"]["state_uri"] + "/"}},
-        "environments.production.state_uri"),
+        "must not share a store with"),
 }
 
 
@@ -6683,9 +6683,15 @@ def test_an_unusable_mapping_disables_the_issuer(harness: dict, two_environments
     assert _activity(harness)[-1]["type"] == "release_lease_issuer_configuration_blocked"
 
 
-def test_dev_and_staging_may_share_a_store_and_the_single_values_are_not_used(harness: dict, two_environments: dict) -> None:
+def test_distinct_mapped_environments_succeed_while_single_values_are_unused(
+    harness: dict, two_environments: dict,
+) -> None:
     issuer = two_environments["issuer"]
-    issuer["environments"]["dev"] = {**_ENVIRONMENTS["staging"], "dispatch_ref": "dev"}
+    issuer["environments"] = {
+        "dev": {"state_uri": "gs://unit-test-dev/release-leases", "dispatch_ref": "dev"},
+        "staging": {"state_uri": "gs://unit-test-staging/release-leases", "dispatch_ref": "release/staging"},
+        "production": {"state_uri": "gs://unit-test-production/release-leases", "dispatch_ref": "release/production"},
+    }
     issuer.update(state_uri="", dispatch_ref="")
     settings, errors = bridge.issuer_settings(harness["config"])
     assert errors == [] and settings["environments"] == issuer["environments"]
@@ -6693,7 +6699,7 @@ def test_dev_and_staging_may_share_a_store_and_the_single_values_are_not_used(ha
 
 
 # --------------------------------------------------------------------------
-# Codex v3 regression coverage (Findings #1, #2, #3, #4)
+# Codex v3/v6 regression coverage
 # --------------------------------------------------------------------------
 
 
@@ -6703,28 +6709,178 @@ def test_store_identity_helper_is_removed_and_uses_shared_gcs_parser() -> None:
 
 
 @pytest.mark.parametrize(
-    "alias_uri",
+    ("env_a", "env_b"),
     [
-        "gs://unit-test-production/release-leases?env=staging",
-        "gs://unit-test-production/release-leases#staging",
-        "gs://unit-test-production/release-leases?env=staging#frag",
-        "gs://unit-test-production/release-leases/",
-        "gs://unit-test-production//release-leases///",
-        "gs://unit-test-production//release-leases///?env=staging",
+        ("dev", "staging"),
+        ("dev", "production"),
+        ("staging", "production"),
     ],
 )
-@pytest.mark.parametrize("other_env", ["dev", "staging"])
-def test_gcs_store_aliases_sharing_production_store_are_rejected(
-    harness: dict, two_environments: dict, alias_uri: str, other_env: str,
+@pytest.mark.parametrize(
+    "alias_suffix",
+    [
+        "",
+        "/",
+        "//",
+        "?env=other",
+        "#other",
+        "///?env=other#frag",
+    ],
+)
+def test_all_explicit_environment_pairs_reject_shared_or_aliased_stores(
+    harness: dict, two_environments: dict, env_a: str, env_b: str, alias_suffix: str,
 ) -> None:
     env = two_environments
-    env["issuer"]["environments"][other_env] = {
-        "state_uri": alias_uri,
-        "dispatch_ref": f"release/{other_env}",
+    shared_base = "gs://unit-test-shared/release-leases"
+    alias_uri = (
+        f"gs://unit-test-shared//release-leases{alias_suffix}"
+        if alias_suffix.startswith("/")
+        else f"{shared_base}{alias_suffix}"
+    )
+    env["issuer"]["environments"] = {
+        env_a: {"state_uri": shared_base, "dispatch_ref": f"release/{env_a}"},
+        env_b: {"state_uri": alias_uri, "dispatch_ref": f"release/{env_b}"},
     }
     settings, errors = bridge.issuer_settings(harness["config"])
     assert settings is None
-    assert any("environments.production.state_uri" in e for e in errors), errors
+    assert any("must not share a store with" in e for e in errors), errors
+    before = harness["status_path"].read_bytes()
+    assert not env["run"](loader=lambda _: pytest.fail("shared store mapping must not load key"))
+    assert harness["status_path"].read_bytes() == before
+    assert env["opened"] == [] and env["dispatched"] == []
+    assert _activity(harness)[-1]["type"] == "release_lease_issuer_configuration_blocked"
+
+
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "GS://unit-test/leases",
+        "Gs://unit-test/leases",
+        "gs:unit-test/leases",
+        "GS:unit-test/leases",
+        "gs://[bad/leases",
+        "GS://[bad/leases",
+        "gs://[::1]/leases",
+        "gs://user@unit-test/leases",
+        "gs://unit-test:443/leases",
+        "gs://BADBUCKET/leases",
+    ],
+)
+@pytest.mark.parametrize("mode", ["single", "mapped"])
+def test_invalid_gcs_uris_including_uppercase_and_bracket_authority_are_safely_rejected(
+    harness: dict, two_environments: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    bad_uri: str, mode: str,
+) -> None:
+    env = two_environments
+    cwd = tmp_path / "isolated-cwd"
+    cwd.mkdir(exist_ok=True)
+    monkeypatch.chdir(cwd)
+    if mode == "single":
+        env["issuer"].pop("environments", None)
+        env["issuer"]["state_uri"] = bad_uri
+    else:
+        env["issuer"]["environments"]["staging"]["state_uri"] = bad_uri
+
+    # Never raises ValueError; always returns safe configuration errors.
+    settings, errors = bridge.issuer_settings(harness["config"])
+    assert settings is None and errors
+    before = harness["status_path"].read_bytes()
+    # Returns False cleanly so the Supervisor continues subsequent dispatch work.
+    assert env["run"](loader=lambda _: pytest.fail("invalid URI must not load key")) is False
+    assert harness["status_path"].read_bytes() == before
+    assert env["opened"] == [] and env["dispatched"] == []
+    assert list(cwd.iterdir()) == []
+    assert _activity(harness)[-1]["type"] == "release_lease_issuer_configuration_blocked"
+
+
+def test_approval_replaced_after_pin_before_readback_retires_with_pinned_sha_and_zero_side_effects(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Finding ②: replacement between pinning SHA and post_pin keeps SHA in refusal receipts."""
+    env = two_environments
+    pinned = harness["request"]["candidate_sha"]
+    injected = []
+
+    def commit(config, candidate):
+        # Match the real Supervisor's revision-checked commit so a later task
+        # in the same cycle cannot clobber the retired reservation from a stale
+        # loop snapshot.
+        if candidate.get("_status_write_revision") != _read_status(harness).get("_status_write_revision"):
+            return False
+        candidate["_status_write_revision"] = uuid.uuid4().hex
+        result = harness["commit"](config, candidate)
+        if not injected and result:
+            task = next(t for t in candidate["tasks"] if t["id"] == TASK_ID)
+            issuance = task.get(bridge.ISSUANCE_FIELD) or {}
+            if issuance.get("state") == "issuing" and issuance.get("dispatch_ref_sha") == pinned:
+                injected.append(True)
+                # Another writer replaces the approval while keeping our pinned reservation.
+                on_disk = _read_status(harness)
+                live = next(t for t in on_disk["tasks"] if t["id"] == TASK_ID)
+                live[bridge.REQUEST_FIELD] = dict(
+                    live[bridge.REQUEST_FIELD],
+                    approval_id="approval-new",
+                    nonce="nonce-new",
+                )
+                on_disk["_status_write_revision"] = uuid.uuid4().hex
+                harness["status_path"].write_text(json.dumps(on_disk), encoding="utf-8")
+        return result
+
+    assert env["run"](
+        commit=commit,
+        loader=lambda _: pytest.fail("replaced approval after pin must not load key or sign"),
+    )
+    assert injected
+    after = _read_status(harness)
+    live = next(t for t in after["tasks"] if t["id"] == TASK_ID)
+    record = live[bridge.ISSUANCE_FIELD]
+    assert record["state"] == "blocked"
+    assert record["dispatch_ref_sha"] == pinned
+    assert record["receipt"]["dispatch_ref_sha"] == pinned
+    assert record["receipt"]["issuance_not_attempted"] is True
+    assert bridge._AUTHORIZATION_CHANGED in record["receipt"]["errors"]
+    assert live[bridge.REQUEST_FIELD]["approval_id"] == "approval-new"
+    assert live[bridge.REQUEST_FIELD]["nonce"] == "nonce-new"
+    assert env["ids"]("staging") == [] and env["dispatched"] == []
+    blocked_events = [row for row in _activity(harness) if row["type"] == "release_lease_issue_blocked"]
+    assert blocked_events and blocked_events[-1]["dispatch_ref_sha"] == pinned
+
+    # A subsequent cycle archives the retired refusal and dispatches the new approval once.
+    assert env["settle"]()
+    staging_dispatches = [c for c in env["dispatched"] if c["environment"] == "staging"]
+    assert len(staging_dispatches) == 1
+    assert staging_dispatches[0]["lease"]["approval_id"] == "approval-new"
+
+
+def test_approval_replaced_before_presign_admission_retires_with_pinned_sha_and_zero_side_effects(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Finding ②: replacement right after key load before pre-sign admission preserves pinned SHA."""
+    env = two_environments
+    pinned = harness["request"]["candidate_sha"]
+
+    def loader(_secret_ref):
+        on_disk = _read_status(harness)
+        live = next(t for t in on_disk["tasks"] if t["id"] == TASK_ID)
+        live[bridge.REQUEST_FIELD] = dict(
+            live[bridge.REQUEST_FIELD],
+            approval_id="approval-after-key",
+            nonce="nonce-after-key",
+        )
+        harness["status_path"].write_text(json.dumps(on_disk), encoding="utf-8")
+        return harness["private_key"]
+
+    assert env["run"](loader=loader)
+    after = _read_status(harness)
+    live = next(t for t in after["tasks"] if t["id"] == TASK_ID)
+    record = live[bridge.ISSUANCE_FIELD]
+    assert record["state"] == "blocked"
+    assert record["dispatch_ref_sha"] == pinned
+    assert record["receipt"]["dispatch_ref_sha"] == pinned
+    assert record["receipt"]["issuance_not_attempted"] is True
+    assert bridge._AUTHORIZATION_CHANGED in record["receipt"]["errors"]
+    assert live[bridge.REQUEST_FIELD]["approval_id"] == "approval-after-key"
+    assert env["ids"]("staging") == [] and env["dispatched"] == []
 
 
 @pytest.mark.parametrize(

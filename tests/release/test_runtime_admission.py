@@ -1200,3 +1200,46 @@ def test_require_dispatch_binding_refuses_legacy_unbound_lease_and_missing_cli_a
     receipt2 = json.loads(legacy["receipt_path"].read_text(encoding="utf-8"))
     assert any("lease.dispatch_ref_sha" in e for e in receipt2["errors"])
     assert legacy["store"].get(legacy["lease"]["lease_id"])["state"] == STATE_ISSUED
+
+
+@pytest.mark.parametrize("dropped_field", ["github_repository", "dispatch_ref", "dispatch_ref_sha"])
+def test_partial_dispatch_binding_lease_is_refused_unspent_even_without_require_flag(
+    tmp_path: Path, dropped_field: str,
+) -> None:
+    from delivery_toolchain.release.check_runtime_admission import admit_release
+    from delivery_toolchain.release.release_lease import sign_lease
+
+    repo, candidate, e1, _ = _evidence_chain(tmp_path)
+    bound = _make_bound_release(
+        tmp_path,
+        candidate,
+        e1,
+        github_repository="example/odayplus",
+        dispatch_ref="release/dev",
+        dispatch_ref_sha=e1,
+    )
+    partial = dict(bound["lease"])
+    partial.pop(dropped_field)
+    partial["signature"] = sign_lease(partial, private_key=bound["private_key"])
+    # Replace stored record with the partial lease to isolate admission binding check.
+    record_path = bound["store"]._path(partial["lease_id"])
+    stored = json.loads(record_path.read_text(encoding="utf-8"))
+    stored["lease"] = partial
+    record_path.write_text(json.dumps(stored), encoding="utf-8")
+
+    admitted, errors, _ = admit_release(
+        bound["registry"],
+        partial,
+        release_sha=e1,
+        environment="dev",
+        task_id=TASK_ID,
+        public_key=bound["public_key"],
+        state_store=bound["store"],
+        manifest=bound["manifest"],
+        manifest_digest=bound["manifest"]["manifest_digest"],
+        consumed_by="run-partial",
+        root=repo,
+    )
+    assert not admitted
+    assert any(dropped_field in e for e in errors), errors
+    assert bound["store"].get(partial["lease_id"])["state"] == STATE_ISSUED

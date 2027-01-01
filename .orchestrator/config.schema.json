@@ -1110,7 +1110,7 @@
         },
         "environments": {
           "type": "object",
-          "description": "Trusted store and source per target environment. When present, a request uses only the entry of its own target_environment, an environment without one is refused, and the single state_uri and dispatch_ref are not used. Production's state_uri must not be another environment's. Omit it to keep the single values.",
+          "description": "Trusted store and source per target environment. When present, a request uses only the entry of its own target_environment, an environment without one is refused, and the single state_uri and dispatch_ref are not used. No two mapped environments may share a normalized state_uri store. Omit it to keep the single values.",
           "minProperties": 1,
           "properties": {
             "dev": {

@@ -557,9 +557,14 @@ def admit_release(
     expected_dispatch_ref_sha: str | None = None
     expected_github_repository: str | None = None
     expected_dispatch_ref: str | None = None
-    if require_dispatch_binding or "dispatch_ref_sha" in lease_dict:
+    any_dispatch_binding = (
+        require_dispatch_binding
+        or dispatch_repository is not None
+        or dispatch_ref is not None
+        or any(field in lease_dict for field in ("github_repository", "dispatch_ref", "dispatch_ref_sha"))
+    )
+    if any_dispatch_binding:
         expected_dispatch_ref_sha = release_sha
-    if require_dispatch_binding or dispatch_repository is not None or "github_repository" in lease_dict:
         repo = (dispatch_repository or "").strip()
         if not repo or not REPOSITORY_PATTERN.fullmatch(repo):
             extra.append(
@@ -569,7 +574,6 @@ def admit_release(
                 expected_github_repository = repo
         else:
             expected_github_repository = repo
-    if require_dispatch_binding or dispatch_ref is not None or "dispatch_ref" in lease_dict:
         ref = (dispatch_ref or "").strip()
         if not ref or SHA_PATTERN.fullmatch(ref) or not DISPATCH_REF_PATTERN.fullmatch(ref):
             extra.append(

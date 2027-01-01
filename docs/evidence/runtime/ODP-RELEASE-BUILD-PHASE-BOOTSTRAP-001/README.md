@@ -140,11 +140,45 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
 1. **build dispatch**：`phase=build`、`release_sha=<candidate>`、四個
    `*_image` 留空、`release_lease` 留空。產出 artifact
    `runtime-release-images-<sha>` 與 `runtime-release-manifest-<sha>`。
-2. Supervisor 讀取 manifest，以 `.orchestrator/release_lease.py issue` 簽發綁定
-   該 `manifest_digest` 的 lease。
+2. Supervisor 讀取 manifest，以 `.orchestrator/release_lease.py issue`（或
+   Supervisor 正常派工迴圈的 `release_lease_integration`）簽發綁定該
+   `manifest_digest` **與完整可信派送來源**的 lease：必須同時提供
+   `--github-repository`、`--dispatch-ref` 與 `--dispatch-ref-sha`（缺件、
+   格式不符、與 `--release-sha` 不一致或未通過 `candidate_sha` ancestry
+   檢查時，會在載入私鑰與寫入耐久紀錄庫前直接拒絕）。
 3. **deploy dispatch**：`phase=deploy`、四個 `*_image` 填入 handoff 的
    immutable reference、`release_lease` 帶入簽章文件。`build` job 依 `if`
-   被 skip，`admission` 驗證 lease 並比對 component，`deploy` 以 digest 部署。
+   被 skip；`admission` 由受信任的 `github.repository`、`github.ref_name`
+   與 `github.sha` 搭配 `--require-dispatch-binding` 交由
+   `check_runtime_admission.py` 驗證 lease 的完整來源綁定並比對 component
+   （workflow 不提供任何未簽署的來源覆寫 input；來源 ref 移動即使仍為
+   evidence-only descendant 也會在消耗前拒絕），通過後 `deploy` 以 digest 部署。
+
+### 來源綁定與多環境隔離的同版切換、在途與舊租約處置與回復條件
+
+- **同版切換**：workflow（`.github/workflows/deploy-dev.yml` 與
+  `delivery_toolchain/release/check_runtime_admission.py`）與簽發端
+  （Supervisor / `.orchestrator/release_lease.py`）須同版切換（或先升級
+  簽發端再切換 workflow），並確認沒有在途 `issuing` 預留與待消耗舊租約。
+  多環境隔離以 `release_lease_issuer.environments` 為每個啟用環境指定互不重複
+  的正規化 `gs://bucket/prefix` 與 `dispatch_ref`（任意兩個明確映射環境不得
+  共用同一正規化 bucket/prefix，含斜線、query 與 fragment 別名）；省略
+  `environments` 時仍維持既有單值 `state_uri`/`dispatch_ref` 行為。
+- **在途預留與舊租約處置（禁止降級放行）**：`deploy-dev.yml` 固定傳入
+  `--require-dispatch-binding`，**嚴禁**移除該檢查或對未綁定來源的舊租約
+  降級放行。尚未消耗的舊版未綁定租約須等待過期或以
+  `.orchestrator/release_lease.py revoke <lease_id> --reason "<原因>"` 明確
+  撤銷後，再以新的核准與完整來源綁定重簽。未釘住 `github_repository` 或
+  `dispatch_ref_sha` 的舊版 `issuing` 預留由新版 Supervisor 原樣保留並以
+  設定不符拒絕，不推測來源、不覆寫既有證據亦不重簽。
+- **回復條件**：僅需退回單值環境設定時，於無在途 `issuing` 預留的前提下
+  移除 `release_lease_issuer.environments`、保留有效單值 `state_uri` 與
+  `dispatch_ref`，再經一次正常設定載入生效。若要完整退回來源綁定切換前的
+  基線，必須在無在途預留與未消耗新版租約時**同版**回復 workflow 與簽發端，
+  不得只回復單側或移除 `--require-dispatch-binding`。
+- **既有核准與防護邊界不變**：Human/Ops 單次 nonce 核准、GitHub environment
+  `required_reviewers`、staged gate registry、manifest 與 component digest
+  綁定、`concurrency` 與耐久 CAS 單次消耗全部維持不變。
 
 ## 可重跑性：為什麼 manifest 不含時間與 run id
 

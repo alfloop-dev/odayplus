@@ -313,15 +313,20 @@ def _environment_settings(raw: Any) -> tuple[dict[str, dict[str, str]], list[str
             errors.append(f"{label}.state_uri must be an existing gs://bucket/prefix CAS store")
         errors.extend(_dispatch_ref_errors(values["dispatch_ref"], f"{label}.dispatch_ref"))
         environments[name] = values
-    # Production's store is its release lineage: a lease of any other environment in it
-    # makes admission refuse. dev and staging share one store today and may go on doing so.
-    production = environments.get("production")
-    production_store = _parse_valid_state_uri(production["state_uri"]) if production is not None else None
-    if production_store is not None and any(
-        name != "production" and _parse_valid_state_uri(entry["state_uri"]) == production_store
-        for name, entry in environments.items()
-    ):
-        errors.append("environments.production.state_uri must not be the store of another environment")
+    # Every explicitly mapped environment must own a distinct normalized GCS
+    # store; omitting ``environments`` keeps the legacy single-value behavior.
+    seen_stores: dict[tuple[str, str], str] = {}
+    for name, entry in environments.items():
+        store = _parse_valid_state_uri(entry["state_uri"])
+        if store is None:
+            continue
+        owner = seen_stores.get(store)
+        if owner is not None:
+            errors.append(
+                f"environments.{name}.state_uri must not share a store with environments.{owner}.state_uri"
+            )
+        else:
+            seen_stores[store] = name
     return environments, errors
 
 
@@ -2217,6 +2222,11 @@ def _record_blocked(
         else:
             commit_expected_request = expected_request
             commit_expected_history = expected_history
+        effective_ref_sha = dispatch_ref_sha
+        if effective_ref_sha is None and isinstance(expected_issuance, dict):
+            saved_ref_sha = expected_issuance.get("dispatch_ref_sha")
+            if isinstance(saved_ref_sha, str) and SHA_PATTERN.fullmatch(saved_ref_sha):
+                effective_ref_sha = saved_ref_sha
         record = _issuance_record(
             state="blocked",
             task_id=task_id,
@@ -2229,7 +2239,7 @@ def _record_blocked(
                 issued_at=_utc(),
                 github_repository=settings.get("github_repository"),
                 dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
-                dispatch_ref_sha=dispatch_ref_sha,
+                dispatch_ref_sha=effective_ref_sha,
             ),
             updated_at=_utc(),
         )
@@ -3331,17 +3341,26 @@ def process_release_lease_issuance(
 
         def retire_replaced(live: dict[str, Any], seen=known_owned_records, tid=task_id,
                             fp=fingerprint, req=reserved_request, cfg_settings=settings,
-                            context=reservation_context) -> bool:
+                            context=reservation_context,
+                            dispatch_ref_sha: str | None = None) -> bool:
             """Settle our own unwritten reservation once a newer authorization displaced it.
 
             Nothing was signed, so this refusal is final. The CAS still names our
             exact reservation: another writer's reservation, request, history and
             notes are all kept.
             """
+            saved_ref_sha = dispatch_ref_sha
+            if saved_ref_sha is None:
+                expected_issuance = context.get("expected_issuance")
+                if isinstance(expected_issuance, dict):
+                    candidate_sha = expected_issuance.get("dispatch_ref_sha")
+                    if isinstance(candidate_sha, str) and SHA_PATTERN.fullmatch(candidate_sha):
+                        saved_ref_sha = candidate_sha
             return _record_blocked(
                 config, live, {"id": tid}, req, fp, cfg_settings, [_AUTHORIZATION_CHANGED],
                 commit_status=commit_status, current_time=current_time, owned_records=seen,
-                issuance_not_attempted=True, retire_unwritten=True, **context,
+                issuance_not_attempted=True, retire_unwritten=True,
+                dispatch_ref_sha=saved_ref_sha, **context,
             )
 
         reserved = _status_still_reserved(config, task_id=task_id, fingerprint=fingerprint, **reservation_context)
@@ -3474,7 +3493,7 @@ def process_release_lease_issuance(
             # Re-sync the snapshot after checkpointing pinned_ref_sha.
             post_pin = _status_still_reserved(config, task_id=task_id, fingerprint=fingerprint, **reservation_context)
             if post_pin is None:
-                changed = retire_replaced(status) or changed
+                changed = retire_replaced(status, dispatch_ref_sha=pinned_ref_sha) or changed
                 continue
             status, task, request = post_pin
         if durable_record is None:
@@ -3506,7 +3525,7 @@ def process_release_lease_issuance(
             )
             if admission is None:
                 del private_key
-                changed = retire_replaced(status) or changed
+                changed = retire_replaced(status, dispatch_ref_sha=pinned_ref_sha) or changed
                 continue
             status, task, request, ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = admission
             known_lease_ids.extend(reconciled_ids)

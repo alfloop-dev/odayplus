@@ -156,6 +156,9 @@ def issue(supervisor: dict, **overrides) -> dict:
         "private_key": supervisor["private_key"],
         "state_store": store,
         "root": supervisor["tmp_path"],
+        "github_repository": "example/odayplus",
+        "dispatch_ref": "dev",
+        "dispatch_ref_sha": CANDIDATE_SHA,
     }
     kwargs.update(overrides)
     record = issue_release_lease(**kwargs)
@@ -543,6 +546,18 @@ def cli_issue_args(supervisor: dict, output: Path, **extra) -> list[str]:
         "--output",
         str(output),
     ]
+    if extra.get("include_dispatch_binding", True):
+        github_repository = extra.get("github_repository", "example/odayplus")
+        dispatch_ref = extra.get("dispatch_ref", "dev")
+        dispatch_ref_sha = extra.get("dispatch_ref_sha", CANDIDATE_SHA)
+        if github_repository is not None:
+            argv.extend(["--github-repository", github_repository])
+        if dispatch_ref is not None:
+            argv.extend(["--dispatch-ref", dispatch_ref])
+        if dispatch_ref_sha is not None:
+            argv.extend(["--dispatch-ref-sha", dispatch_ref_sha])
+    if extra.get("release_sha") is not None:
+        argv.extend(["--release-sha", extra["release_sha"]])
     return argv
 
 
@@ -597,20 +612,20 @@ def test_cli_show_fails_closed_for_an_unknown_lease(supervisor, capsys) -> None:
 def test_cli_issue_propagates_signed_dispatch_binding(supervisor, monkeypatch) -> None:
     monkeypatch.chdir(supervisor["tmp_path"])
     output = supervisor["tmp_path"] / "bound-lease.json"
-    dispatch_sha = "d" * 40
-    args = [
-        *cli_issue_args(supervisor, output),
-        "--github-repository", "example/odayplus",
-        "--dispatch-ref", "release/staging",
-        "--dispatch-ref-sha", dispatch_sha,
-    ]
+    args = cli_issue_args(
+        supervisor,
+        output,
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=CANDIDATE_SHA,
+    )
     assert main(args) == 0
 
     lease = json.loads(output.read_text(encoding="utf-8"))
     store = LeaseStateStore(supervisor["state_dir"], require_existing=True)
     assert lease["github_repository"] == "example/odayplus"
     assert lease["dispatch_ref"] == "release/staging"
-    assert lease["dispatch_ref_sha"] == dispatch_sha
+    assert lease["dispatch_ref_sha"] == CANDIDATE_SHA
     assert verify_lease(
         lease,
         public_key=supervisor["public_key"],
@@ -621,7 +636,7 @@ def test_cli_issue_propagates_signed_dispatch_binding(supervisor, monkeypatch) -
         expected_environment="dev",
         expected_github_repository="example/odayplus",
         expected_dispatch_ref="release/staging",
-        expected_dispatch_ref_sha=dispatch_sha,
+        expected_dispatch_ref_sha=CANDIDATE_SHA,
     ) == []
     assert any(
         "lease.dispatch_ref_sha" in e
@@ -632,3 +647,220 @@ def test_cli_issue_propagates_signed_dispatch_binding(supervisor, monkeypatch) -
             expected_dispatch_ref_sha="f" * 40,
         )
     )
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        {"include_dispatch_binding": False},
+        {"github_repository": None},
+        {"dispatch_ref": None},
+        {"dispatch_ref_sha": None},
+        {"github_repository": None, "dispatch_ref": None},
+        {"github_repository": "bad-repo"},
+        {"dispatch_ref": "a" * 40},
+        {"dispatch_ref_sha": "not-a-sha"},
+    ],
+)
+def test_cli_and_programmatic_issue_refuse_missing_or_malformed_dispatch_binding_before_store_write(
+    supervisor, capsys, missing: dict,
+) -> None:
+    output = supervisor["tmp_path"] / "refused-lease.json"
+    assert main(cli_issue_args(supervisor, output, **missing)) == 1
+    assert not output.exists()
+    assert not supervisor["state_dir"].exists()
+    assert "release lease issuance blocked" in capsys.readouterr().err
+
+    store = LeaseStateStore(supervisor["state_dir"])
+    with pytest.raises(LeaseIssuanceError):
+        issue(
+            supervisor,
+            state_store=store,
+            **(
+                {"github_repository": None, "dispatch_ref": None, "dispatch_ref_sha": None}
+                if missing.get("include_dispatch_binding") is False
+                else missing
+            ),
+        )
+    assert list(store.directory.glob("*.json")) == []
+
+
+def test_cli_issue_refuses_mismatched_release_sha_and_dispatch_ref_sha_before_store_write(
+    supervisor, capsys,
+) -> None:
+    output = supervisor["tmp_path"] / "mismatched.json"
+    assert main(
+        cli_issue_args(
+            supervisor,
+            output,
+            release_sha="1" * 40,
+            dispatch_ref_sha="2" * 40,
+        )
+    ) == 1
+    assert not output.exists()
+    assert not supervisor["state_dir"].exists()
+    assert "--release-sha must match --dispatch-ref-sha" in capsys.readouterr().err
+
+
+def test_cli_issue_to_admission_cutover_contract_refuses_descendant_drift_and_legacy_lease(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import subprocess
+
+    from delivery_toolchain.release.check_runtime_admission import (
+        main as admission_main,
+    )
+    from delivery_toolchain.release.release_lease import build_lease, load_private_key
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
+
+    git("init")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("print('candidate')\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "candidate")
+    candidate = git("rev-parse", "HEAD")
+
+    (repo / "docs" / "evidence" / "gates").mkdir(parents=True)
+    (repo / "docs" / "evidence" / "gates" / "e1.md").write_text("e1\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "evidence 1")
+    e1 = git("rev-parse", "HEAD")
+
+    (repo / "docs" / "evidence" / "gates" / "e2.md").write_text("e2\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "evidence 2")
+    e2 = git("rev-parse", "HEAD")
+
+    monkeypatch.chdir(repo)
+
+    # Point check_candidate_ancestry at the isolated temp git repo while keeping
+    # the real CLI and admission code paths intact.
+    import delivery_toolchain.release.check_runtime_admission as admission_mod
+    from delivery_toolchain.e2e.check_release_gate_registry import (
+        check_candidate_ancestry as real_ancestry,
+    )
+
+    monkeypatch.setattr(
+        admission_mod,
+        "check_candidate_ancestry",
+        lambda c, e, _root: real_ancestry(c, e, repo),
+    )
+
+    private_pem, public_pem = generate_keypair()
+    priv_path = tmp_path / "lease.key"
+    pub_path = tmp_path / "lease.pub"
+    priv_path.write_bytes(private_pem)
+    pub_path.write_bytes(public_pem)
+
+    manifest = build_manifest(candidate_sha=candidate)
+    manifest["data_snapshot"] = {
+        "id": "snap-test-001",
+        "uri": "gs://odayplus-snapshots/masked/snap-test-001.tar.gz",
+        "object_generation": 123,
+        "content_sha256": "sha256:" + "d" * 64,
+        "data_contract_digest": manifest["data_contract_digest"],
+        "masked": True,
+    }
+    manifest["rollback_release"] = {
+        "release_id": "odp-prev-001",
+        "candidate_sha": "0" * 40,
+        "manifest_digest": "sha256:" + "e" * 64,
+        "components": {
+            "api": {"image": "ghcr.io/example/api@sha256:" + "2" * 64},
+            "web": {"image": "ghcr.io/example/web@sha256:" + "3" * 64},
+        },
+        "data_snapshot": {
+            "id": "snap-prev-001",
+            "uri": "gs://odayplus-snapshots/masked/snap-prev-001.tar.gz",
+            "object_generation": 122,
+            "content_sha256": "sha256:" + "f" * 64,
+            "data_contract_digest": manifest["data_contract_digest"],
+            "masked": True,
+        },
+    }
+    manifest["manifest_digest"] = compute_manifest_digest(manifest)
+    manifest_path = tmp_path / "RELEASE_MANIFEST.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    registry = build_registry(manifest)
+    registry_path = tmp_path / "RELEASE_GATE_REGISTRY.json"
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    status_path = tmp_path / "ai-status.json"
+    status_path.write_text(json.dumps(build_status()), encoding="utf-8")
+    state_dir = tmp_path / "release-leases"
+
+    # Non-descendant dispatch_ref_sha refused before touching store.
+    bad_out = tmp_path / "bad.json"
+    assert main([
+        "issue", "--task-id", TASK_ID, "--environment", "dev",
+        "--status", str(status_path), "--registry", str(registry_path),
+        "--manifest", str(manifest_path), "--state-dir", str(state_dir),
+        "--private-key-file", str(priv_path), "--output", str(bad_out),
+        "--github-repository", "example/odayplus", "--dispatch-ref", "release/dev",
+        "--dispatch-ref-sha", "f" * 40,
+    ]) == 1
+    assert not bad_out.exists()
+    assert not state_dir.exists()
+
+    # Valid CLI issue bound to E1 succeeds.
+    bound_out = tmp_path / "bound.json"
+    assert main([
+        "issue", "--task-id", TASK_ID, "--environment", "dev",
+        "--status", str(status_path), "--registry", str(registry_path),
+        "--manifest", str(manifest_path), "--state-dir", str(state_dir),
+        "--private-key-file", str(priv_path), "--output", str(bound_out),
+        "--github-repository", "example/odayplus", "--dispatch-ref", "release/dev",
+        "--dispatch-ref-sha", e1,
+    ]) == 0
+    store = LeaseStateStore(state_dir, require_existing=True)
+    bound_lease = json.loads(bound_out.read_text(encoding="utf-8"))
+    assert bound_lease["dispatch_ref_sha"] == e1
+
+    receipt_path = tmp_path / "receipt.json"
+    common_admit = [
+        "--environment", "dev", "--task-id", TASK_ID,
+        "--lease-state-dir", str(state_dir), "--public-key-file", str(pub_path),
+        "--registry", str(registry_path), "--manifest", str(manifest_path),
+        "--manifest-digest", manifest["manifest_digest"], "--require-manifest-digest",
+        "--dispatch-repository", "example/odayplus", "--dispatch-ref", "release/dev",
+        "--require-dispatch-binding", "--receipt", str(receipt_path),
+    ]
+
+    # Compatible descendant E2 refused without consuming the lease.
+    assert admission_main(["--sha", e2, "--lease-file", str(bound_out), *common_admit]) == 1
+    e2_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert any("lease.dispatch_ref_sha" in e for e in e2_receipt["errors"]), e2_receipt["errors"]
+    assert store.get(bound_lease["lease_id"])["state"] == STATE_ISSUED
+
+    # Exact E1 admitted and consumed once; replay refused.
+    assert admission_main(["--sha", e1, "--lease-file", str(bound_out), *common_admit]) == 0
+    assert store.get(bound_lease["lease_id"])["state"] == "consumed"
+    assert admission_main(["--sha", e1, "--lease-file", str(bound_out), *common_admit]) == 1
+
+    # Legacy unbound lease refused under --require-dispatch-binding without downgrade.
+    legacy = build_lease(
+        task_id=TASK_ID, release_id=manifest["release_id"],
+        candidate_sha=candidate, manifest_digest=manifest["manifest_digest"],
+        target_environment="dev", allowed_action="deploy",
+        private_key=load_private_key(key_path=priv_path),
+    )
+    store.record_issued(legacy)
+    legacy_path = tmp_path / "legacy.json"
+    legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
+    assert admission_main(["--sha", e1, "--lease-file", str(legacy_path), *common_admit]) == 1
+    legacy_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert any("lease.dispatch_ref_sha" in e for e in legacy_receipt["errors"]), legacy_receipt["errors"]
+    assert store.get(legacy["lease_id"])["state"] == STATE_ISSUED

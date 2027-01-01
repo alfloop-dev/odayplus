@@ -1089,6 +1089,16 @@ def test_parse_gcs_state_uri_matches_backend_semantics(uri, require_prefix, expe
         "https://bucket/leases",
         "/tmp/local/leases",
         "",
+        "GS://bucket/leases",
+        "Gs://bucket/leases",
+        "gs:bucket/leases",
+        "GS:bucket/leases",
+        "gs://[bad/leases",
+        "GS://[bad/leases",
+        "gs://[::1]/leases",
+        "gs://user@bucket/leases",
+        "gs://bucket:443/leases",
+        "gs://BADBUCKET/leases",
     ],
 )
 def test_parse_gcs_state_uri_rejects_invalid_or_prefixless_uri(uri) -> None:
@@ -1096,6 +1106,30 @@ def test_parse_gcs_state_uri_rejects_invalid_or_prefixless_uri(uri) -> None:
 
     with pytest.raises(LeaseStateError):
         parse_gcs_state_uri(uri, require_prefix=True)
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "GS://bucket/leases",
+        "Gs://bucket/leases",
+        "gs:bucket/leases",
+        "GS:bucket/leases",
+        "gs://[bad/leases",
+        "GS://[bad/leases",
+        "gs://[::1]/leases",
+        "gs://user@bucket/leases",
+        "gs://bucket:443/leases",
+        "gs://BADBUCKET/leases",
+    ],
+)
+def test_lease_state_store_never_falls_back_to_local_for_invalid_or_uppercase_gcs_uri(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uri: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(LeaseStateError):
+        LeaseStateStore(uri, require_existing=False)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_gcs_store_directory_uses_canonical_parsed_uri(monkeypatch) -> None:
@@ -1239,3 +1273,34 @@ def test_build_receipt_omits_dispatch_binding_keys_for_legacy_leases() -> None:
     )
     for field in ("github_repository", "dispatch_ref", "dispatch_ref_sha"):
         assert field not in receipt
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"github_repository": "example/odayplus"},
+        {"dispatch_ref": "release/staging"},
+        {"dispatch_ref_sha": "d" * 40},
+        {"github_repository": "example/odayplus", "dispatch_ref": "release/staging"},
+        {"github_repository": "example/odayplus", "dispatch_ref_sha": "d" * 40},
+        {"dispatch_ref": "release/staging", "dispatch_ref_sha": "d" * 40},
+    ],
+)
+def test_partial_dispatch_binding_is_refused_at_build_and_verify(keys, store, kwargs) -> None:
+    private_key, public_key = keys
+    with pytest.raises(LeaseIssuanceError):
+        make_lease(private_key, **kwargs)
+
+    # Also verify a partial lease signed directly bypasses nothing at verify time.
+    from delivery_toolchain.release.release_lease import sign_lease
+
+    lease = make_lease(private_key)
+    lease.update(kwargs)
+    lease["signature"] = sign_lease(lease, private_key=private_key)
+    store.record_issued(lease)
+    errors = verify_lease(lease, public_key=public_key, state_store=store, **expectations())
+    assert any(
+        field in error
+        for error in errors
+        for field in ("lease.github_repository", "lease.dispatch_ref", "lease.dispatch_ref_sha")
+    ), errors

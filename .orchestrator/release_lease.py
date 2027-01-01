@@ -64,6 +64,7 @@ from delivery_toolchain.release.release_lease import (  # noqa: E402
     LeaseIssuanceError,
     LeaseStateStore,
     build_lease,
+    dispatch_binding_errors,
     load_private_key,
 )
 from delivery_toolchain.release.release_manifest import load_manifest  # noqa: E402
@@ -388,17 +389,33 @@ def issue_release_lease(
     The CLI exposes only its nested lease, never the state-store envelope.
     """
 
-    errors = issuance_errors(
-        status=status,
-        registry=registry,
-        manifest=manifest,
-        manifest_errors=manifest_errors,
-        task_id=task_id,
-        target_environment=target_environment,
-        release_sha=release_sha,
-        archive_dir=archive_dir,
-        root=root,
+    binding_errors = dispatch_binding_errors(
+        github_repository=github_repository,
+        dispatch_ref=dispatch_ref,
+        dispatch_ref_sha=dispatch_ref_sha,
+        required=True,
     )
+    effective_release_sha = release_sha
+    if (
+        effective_release_sha is None
+        and isinstance(dispatch_ref_sha, str)
+        and SHA_PATTERN.fullmatch(dispatch_ref_sha)
+    ):
+        effective_release_sha = dispatch_ref_sha
+    errors = [
+        *binding_errors,
+        *issuance_errors(
+            status=status,
+            registry=registry,
+            manifest=manifest,
+            manifest_errors=manifest_errors,
+            task_id=task_id,
+            target_environment=target_environment,
+            release_sha=effective_release_sha,
+            archive_dir=archive_dir,
+            root=root,
+        ),
+    ]
     if errors:
         raise LeaseIssuanceError(errors)
 
@@ -453,7 +470,19 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
 def _cmd_issue(args: argparse.Namespace) -> int:
     status, status_errors = _load_json(args.status, "Supervisor status document")
     registry, registry_errors = _load_json(args.registry, "release gate registry")
-    blockers = status_errors + registry_errors
+    binding_errors = dispatch_binding_errors(
+        github_repository=args.github_repository,
+        dispatch_ref=args.dispatch_ref,
+        dispatch_ref_sha=args.dispatch_ref_sha,
+        required=True,
+    )
+    if (
+        args.release_sha is not None
+        and args.dispatch_ref_sha is not None
+        and args.release_sha != args.dispatch_ref_sha
+    ):
+        binding_errors.append("--release-sha must match --dispatch-ref-sha when both are supplied")
+    blockers = status_errors + registry_errors + binding_errors
     if blockers:
         return _print_blocked(blockers)
 
@@ -468,6 +497,21 @@ def _cmd_issue(args: argparse.Namespace) -> int:
     )
 
     try:
+        # Validate every precondition before loading the signing key or creating
+        # a local state directory.
+        precheck_errors = issuance_errors(
+            status=status,
+            registry=registry,
+            manifest=manifest,
+            manifest_errors=manifest_errors,
+            task_id=args.task_id,
+            target_environment=args.environment,
+            release_sha=args.release_sha or args.dispatch_ref_sha,
+            archive_dir=args.archive_dir,
+            root=ROOT,
+        )
+        if precheck_errors:
+            return _print_blocked(precheck_errors)
         private_key = load_private_key(key_path=args.private_key_file)
         state_store = LeaseStateStore(args.state_dir)
         record = issue_release_lease(
@@ -481,7 +525,7 @@ def _cmd_issue(args: argparse.Namespace) -> int:
             state_store=state_store,
             allowed_action=args.action,
             ttl_seconds=args.ttl_seconds,
-            release_sha=args.release_sha,
+            release_sha=args.release_sha or args.dispatch_ref_sha,
             archive_dir=args.archive_dir,
             github_repository=args.github_repository,
             dispatch_ref=args.dispatch_ref,

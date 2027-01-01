@@ -90,6 +90,8 @@ RUN_ID_PATTERN = re.compile(r"^[1-9][0-9]{0,18}$")
 DATABASE_TARGET_DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 DISPATCH_REF_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
+_GCS_SCHEME_PREFIX = re.compile(r"^[gG][sS]:")
+_GCS_BUCKET_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
 # A Supervisor-signed exception to the initial-release lineage rule, bound to
 # one incident (alfloop-dev/odayplus#1783): production consumed a lease for a
@@ -393,19 +395,27 @@ def leases_for_task(records: list[dict[str, Any]], task_id: str) -> list[dict[st
     ]
 
 
+def is_gcs_state_uri(uri: Any) -> bool:
+    """Return True when *uri* attempts to address GCS (any case of ``gs:``)."""
+    return isinstance(uri, str) and bool(_GCS_SCHEME_PREFIX.match(uri))
+
+
 def parse_gcs_state_uri(uri: str, *, require_prefix: bool = False) -> tuple[str, str]:
     """Parse a GCS lease-store URI using the exact backend bucket/prefix semantics.
 
     ``urlsplit`` ignores query strings and fragments and ``strip('/')`` folds
     leading/trailing slashes around the object prefix. Both the issuer's
     isolation check and ``_GCSLeaseStateStore`` call this single parser so an
-    alias URI can never bypass environment separation.
+    alias URI can never bypass environment separation or fall back to local disk.
     """
 
-    if not isinstance(uri, str):
+    if not isinstance(uri, str) or not uri.startswith("gs://"):
         raise LeaseStateError("GCS lease state must use a gs://bucket/prefix URI")
-    parsed = urlsplit(uri)
-    if parsed.scheme != "gs" or not parsed.netloc:
+    try:
+        parsed = urlsplit(uri)
+    except ValueError as exc:
+        raise LeaseStateError("GCS lease state must use a gs://bucket/prefix URI") from exc
+    if parsed.scheme != "gs" or not parsed.netloc or not _GCS_BUCKET_PATTERN.fullmatch(parsed.netloc):
         raise LeaseStateError("GCS lease state must use a gs://bucket/prefix URI")
     bucket = parsed.netloc
     prefix = parsed.path.strip("/")
@@ -624,7 +634,7 @@ class LeaseStateStore:
         raw_state_dir = str(state_dir)
         self._remote = (
             _GCSLeaseStateStore(raw_state_dir, require_existing=require_existing)
-            if raw_state_dir.startswith("gs://")
+            if is_gcs_state_uri(raw_state_dir)
             else None
         )
         if self._remote is not None:
@@ -942,6 +952,32 @@ def build_lease(
     return lease
 
 
+def dispatch_binding_errors(
+    *,
+    github_repository: Any,
+    dispatch_ref: Any,
+    dispatch_ref_sha: Any,
+    required: bool = False,
+    label: str = "",
+) -> list[str]:
+    """Validate the signed dispatch source binding fields as one all-or-none contract."""
+    if not required and github_repository is None and dispatch_ref is None and dispatch_ref_sha is None:
+        return []
+    prefix = f"{label}." if label else ""
+    errors: list[str] = []
+    if not isinstance(github_repository, str) or not REPOSITORY_PATTERN.fullmatch(github_repository):
+        errors.append(f"{prefix}github_repository must be an owner/repository identifier")
+    if (
+        not isinstance(dispatch_ref, str)
+        or not DISPATCH_REF_PATTERN.fullmatch(dispatch_ref)
+        or SHA_PATTERN.fullmatch(dispatch_ref)
+    ):
+        errors.append(f"{prefix}dispatch_ref must be a git branch or tag reference, not a commit SHA")
+    if not isinstance(dispatch_ref_sha, str) or not SHA_PATTERN.fullmatch(dispatch_ref_sha):
+        errors.append(f"{prefix}dispatch_ref_sha must be an exact 40-character lowercase git SHA")
+    return errors
+
+
 def _issuance_field_errors(
     *,
     task_id: str,
@@ -984,20 +1020,14 @@ def _issuance_field_errors(
         errors.append("approval_id must be a non-empty string")
     if approval_nonce_digest is not None and (not isinstance(approval_nonce_digest, str) or not SHA256_DIGEST_PATTERN.fullmatch(approval_nonce_digest)):
         errors.append("approval_nonce_digest must be a sha256:<64 lowercase hex> digest")
-    if github_repository is not None and (
-        not isinstance(github_repository, str) or not REPOSITORY_PATTERN.fullmatch(github_repository)
-    ):
-        errors.append("github_repository must be an owner/repository identifier")
-    if dispatch_ref is not None and (
-        not isinstance(dispatch_ref, str)
-        or not DISPATCH_REF_PATTERN.fullmatch(dispatch_ref)
-        or SHA_PATTERN.fullmatch(dispatch_ref)
-    ):
-        errors.append("dispatch_ref must be a git branch or tag reference, not a commit SHA")
-    if dispatch_ref_sha is not None and (
-        not isinstance(dispatch_ref_sha, str) or not SHA_PATTERN.fullmatch(dispatch_ref_sha)
-    ):
-        errors.append("dispatch_ref_sha must be an exact 40-character lowercase git SHA")
+    errors.extend(
+        dispatch_binding_errors(
+            github_repository=github_repository,
+            dispatch_ref=dispatch_ref,
+            dispatch_ref_sha=dispatch_ref_sha,
+            required=False,
+        )
+    )
     if lineage_recovery is not None:
         errors.extend(
             lineage_recovery_errors(
@@ -1223,22 +1253,16 @@ def _field_format_errors(lease: dict[str, Any]) -> list[str]:
         errors.append("lease.approval_nonce_digest must be a sha256:<64 lowercase hex> digest")
     if "approval_id" in lease and (not isinstance(lease.get("approval_id"), str) or not str(lease.get("approval_id")).strip()):
         errors.append("lease.approval_id must be a non-empty string")
-    if "github_repository" in lease and (
-        not isinstance(lease.get("github_repository"), str)
-        or not REPOSITORY_PATTERN.fullmatch(lease["github_repository"])
-    ):
-        errors.append("lease.github_repository must be an owner/repository identifier")
-    if "dispatch_ref" in lease and (
-        not isinstance(lease.get("dispatch_ref"), str)
-        or not DISPATCH_REF_PATTERN.fullmatch(lease["dispatch_ref"])
-        or SHA_PATTERN.fullmatch(lease["dispatch_ref"])
-    ):
-        errors.append("lease.dispatch_ref must be a git branch or tag reference, not a commit SHA")
-    if "dispatch_ref_sha" in lease and (
-        not isinstance(lease.get("dispatch_ref_sha"), str)
-        or not SHA_PATTERN.fullmatch(lease["dispatch_ref_sha"])
-    ):
-        errors.append("lease.dispatch_ref_sha must be an exact 40-character lowercase git SHA")
+    if any(field in lease for field in ("github_repository", "dispatch_ref", "dispatch_ref_sha")):
+        errors.extend(
+            dispatch_binding_errors(
+                github_repository=lease.get("github_repository"),
+                dispatch_ref=lease.get("dispatch_ref"),
+                dispatch_ref_sha=lease.get("dispatch_ref_sha"),
+                required=True,
+                label="lease",
+            )
+        )
     if LINEAGE_RECOVERY_FIELD in lease:
         errors.extend(
             lineage_recovery_errors(
@@ -1564,7 +1588,9 @@ __all__ = [
     "build_receipt",
     "canonical_bytes",
     "canonical_payload",
+    "dispatch_binding_errors",
     "generate_keypair",
+    "is_gcs_state_uri",
     "load_lease",
     "load_private_key",
     "load_private_key_material",
