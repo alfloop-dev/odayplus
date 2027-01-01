@@ -481,23 +481,35 @@ class CheckoutTests(ScratchCase):
         self.assertEqual(self.release(hours=999)["kept"], {"in_use": 1})
         self.assertTrue(second.exists())
 
-    def test_release_stops_when_somebody_comes_back(self) -> None:
+    def test_a_run_that_returns_during_the_comparison_loses_nothing(self) -> None:
         root = self.unpacked()
         real = scratch._blob_id
-        hashed: list[Path] = []
 
         def hash_then_attach(path, info):
-            hashed.append(path)
-            if len(hashed) == 2:
+            if not (self.proc / "1").exists():
                 self.process(1, cwd=root)
-                self.addCleanup(setattr, scratch.time, "monotonic", scratch.time.monotonic)
-                later = scratch.time.monotonic() + 6
-                scratch.time.monotonic = lambda: later
             return real(path, info)
 
         with mock.patch.object(scratch, "_blob_id", hash_then_attach):
-            report = self.release()
-        self.assertEqual(report["errors"], [])
+            self.assertEqual(self.release()["copies"], 0)
+        self.assertEqual(sum(path.is_file() for path in root.rglob("*")), len(self.FILES))
+
+    def test_deleting_stops_when_somebody_comes_back(self) -> None:
+        root = self.unpacked()
+        real_unlink, real_clock = Path.unlink, time.monotonic
+        late = [0.0]
+
+        def unlink_then_attach(path, *args, **kwargs):
+            real_unlink(path, *args, **kwargs)
+            if not late[0]:
+                self.process(1, cwd=root)
+                late[0] = 6.0
+
+        with (
+            mock.patch.object(Path, "unlink", unlink_then_attach),
+            mock.patch.object(scratch.time, "monotonic", lambda: real_clock() + late[0]),
+        ):
+            self.release()
         self.assertEqual(sum(path.is_file() for path in root.rglob("*")), len(self.FILES) - 1)
 
     def test_a_file_written_after_it_was_read_is_kept(self) -> None:

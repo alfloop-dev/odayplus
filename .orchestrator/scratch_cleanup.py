@@ -730,8 +730,13 @@ class Sweep:
             return False
 
     def _release_files(self, root: Path, name: str) -> tuple[int, int, int]:
-        """(files removed, bytes, files kept). Whatever no pushed commit holds stays where it is."""
+        """(files removed, bytes, files kept). Whatever no pushed commit holds stays where it is.
+
+        Comparing takes minutes on a busy host and deleting a second, so all of
+        the comparing comes first and a run that returns meanwhile loses nothing.
+        """
         published = self._published()
+        proven: list[tuple[Path, os.stat_result]] = []
         removed = size = kept = 0
         directories: list[Path] = []
         pending = [root]
@@ -762,23 +767,30 @@ class Sweep:
                     if not compiled and _blob_id(path, info) not in published:
                         kept += 1
                         continue
-                    self.busy(max_age=5.0)
-                    if name in self._held:
-                        return removed, size, kept  # Somebody came back.
-                    now = path.lstat()
-                    if (now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns) != (
-                        info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
-                    ):
-                        kept += 1
-                        continue
-                    if self.apply:
-                        path.unlink()
+                    proven.append((path, info))
                 except OSError:
                     kept += 1
+        if proven:
+            self.busy(refresh=True)
+        for path, info in proven:
+            self.busy(max_age=5.0)
+            if name in self._held:
+                return removed, size, kept  # Somebody came back.
+            try:
+                now = path.lstat()
+                if (now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns) != (
+                    info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                ):
+                    kept += 1
                     continue
-                removed += 1
-                if info.st_nlink == 1:
-                    size += info.st_blocks * 512
+                if self.apply:
+                    path.unlink()
+            except OSError:
+                kept += 1
+                continue
+            removed += 1
+            if info.st_nlink == 1:
+                size += info.st_blocks * 512
         if self.apply:
             for directory in reversed(directories):
                 try:
