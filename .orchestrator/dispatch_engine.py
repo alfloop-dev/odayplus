@@ -1210,6 +1210,8 @@ class _InitialExecutions:
         """
         from multi_repo_registry import canonical_repository_id_for_root
 
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("no time left for this pass")
         task_id = str(task.get("id") or "")
         binding = self.bindings.get(task_id)
         if binding is None or not binding.resolved:
