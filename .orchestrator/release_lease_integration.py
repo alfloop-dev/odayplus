@@ -97,6 +97,7 @@ _MANIFEST_RUN_ID = re.compile(r"^[1-9][0-9]{0,18}$")
 _REF_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 # The only withdrawal values Human/Ops has recorded; any other status just refuses.
 _WITHDRAWN_REQUEST_STATUSES = ("revoked", "withdrawn")
+_LINEAGE_DIGEST_FIELD = f"{LINEAGE_RECOVERY_FIELD}_digest"
 _NO_RETRY_STATES = ("issued", "dispatched", "dispatch_unknown", "expired_before_dispatch", "blocked")
 # Refusals that had no receipt to live in, so that each is logged once per process.
 _REPORTED_KEPT_EVIDENCE: set[tuple[str, str, str]] = set()
@@ -303,22 +304,27 @@ def request_fingerprint(task_id: str, request: dict[str, Any]) -> str:
     it keeps the fingerprint it always had.
     """
 
-    identity: dict[str, Any] = {
-        "task_id": task_id,
-        "approval_id": str(request.get("approval_id") or ""),
-        "approval_nonce_digest": _safe_digest(request.get("nonce")),
-        "candidate_sha": str(request.get("candidate_sha") or ""),
-        "manifest_digest": str(request.get("manifest_digest") or ""),
-        "target_environment": str(request.get("target_environment") or ""),
-        "action": str(request.get("action") or ""),
-        "manifest_run_id": str(request.get("manifest_run_id") or ""),
-    }
+    lineage = {}
     if LINEAGE_RECOVERY_FIELD in request:
         binding = request.get(LINEAGE_RECOVERY_FIELD)
-        identity[LINEAGE_RECOVERY_FIELD] = (
-            _stable_digest(binding) if isinstance(binding, dict) else repr(binding)
-        )
-    return _stable_digest(identity)
+        lineage[LINEAGE_RECOVERY_FIELD] = _stable_digest(binding) if isinstance(binding, dict) else repr(binding)
+    return _identity_fingerprint(task_id, request, _safe_digest(request.get("nonce")), lineage)
+
+
+def _identity_fingerprint(
+    task_id: str, source: dict[str, Any], nonce_digest: str | None, lineage: dict[str, Any],
+) -> str:
+    return _stable_digest({
+        "task_id": task_id,
+        "approval_id": str(source.get("approval_id") or ""),
+        "approval_nonce_digest": nonce_digest,
+        "candidate_sha": str(source.get("candidate_sha") or ""),
+        "manifest_digest": str(source.get("manifest_digest") or ""),
+        "target_environment": str(source.get("target_environment") or ""),
+        "action": str(source.get("action") or ""),
+        "manifest_run_id": str(source.get("manifest_run_id") or ""),
+        **lineage,
+    })
 
 
 def _parse_aware_timestamp(value: Any) -> datetime | None:
@@ -417,18 +423,7 @@ def request_errors(
     nonce = str(request.get("nonce") or "").strip()
     if not nonce or len(nonce) > 256:
         errors.append("release_lease_request.nonce is required and must be at most 256 characters")
-    candidate_sha = request.get("candidate_sha")
-    if not isinstance(candidate_sha, str) or not SHA_PATTERN.fullmatch(candidate_sha):
-        errors.append("release_lease_request.candidate_sha must be an exact 40-character lowercase SHA")
-    manifest_digest = request.get("manifest_digest")
-    if not isinstance(manifest_digest, str) or not SHA256_DIGEST_PATTERN.fullmatch(manifest_digest):
-        errors.append("release_lease_request.manifest_digest must be a sha256:<64 lowercase hex> digest")
-    if str(request.get("target_environment") or "") not in {"dev", "staging", "production"}:
-        errors.append("release_lease_request.target_environment must be dev, staging, or production")
-    if str(request.get("action") or "") != DEFAULT_ACTION:
-        errors.append("release_lease_request.action must be deploy")
-    if not _MANIFEST_RUN_ID.fullmatch(str(request.get("manifest_run_id") or "")):
-        errors.append("release_lease_request.manifest_run_id must be a positive GitHub Actions run id")
+    errors.extend(_release_identity_errors(request))
     if LINEAGE_RECOVERY_FIELD in request:
         # Shape only, by the same rule the lease itself is minted and verified
         # with; whether it matches a consumed record is decided at admission.
@@ -452,6 +447,24 @@ def request_errors(
             errors.append("release_lease_request.expires_at must be after approved_at")
         elif expires_at <= now:
             errors.append(_REQUEST_LAPSED)
+    return errors
+
+
+def _release_identity_errors(request: dict[str, Any]) -> list[str]:
+    """Judge the exact release a request, or the reservation made from it, names."""
+    errors: list[str] = []
+    candidate_sha = request.get("candidate_sha")
+    if not isinstance(candidate_sha, str) or not SHA_PATTERN.fullmatch(candidate_sha):
+        errors.append("release_lease_request.candidate_sha must be an exact 40-character lowercase SHA")
+    manifest_digest = request.get("manifest_digest")
+    if not isinstance(manifest_digest, str) or not SHA256_DIGEST_PATTERN.fullmatch(manifest_digest):
+        errors.append("release_lease_request.manifest_digest must be a sha256:<64 lowercase hex> digest")
+    if str(request.get("target_environment") or "") not in {"dev", "staging", "production"}:
+        errors.append("release_lease_request.target_environment must be dev, staging, or production")
+    if str(request.get("action") or "") != DEFAULT_ACTION:
+        errors.append("release_lease_request.action must be deploy")
+    if not _MANIFEST_RUN_ID.fullmatch(str(request.get("manifest_run_id") or "")):
+        errors.append("release_lease_request.manifest_run_id must be a positive GitHub Actions run id")
     return errors
 
 
@@ -1260,6 +1273,9 @@ def _issuance_record(
         "updated_at": updated_at.replace(microsecond=0).isoformat(),
         "receipt": receipt,
     }
+    if isinstance(request.get(LINEAGE_RECOVERY_FIELD), dict):
+        # The fingerprint covers this binding, so the record names it to stay verifiable.
+        record[_LINEAGE_DIGEST_FIELD] = _stable_digest(request[LINEAGE_RECOVERY_FIELD])
     digest = _request_snapshot_digest(request)
     if digest is not None:
         record["request_digest"] = digest
@@ -1611,12 +1627,13 @@ def _status_still_reserved(
     issuance = task.get(ISSUANCE_FIELD)
     compared_request = expected_request
     if (
-        allow_withdrawn and expected_state == "issuing" and isinstance(expected_request, dict)
+        allow_withdrawn and isinstance(expected_request, dict)
         and isinstance(request, dict) and request.get("status") != "approved"
     ):
         # Withdrawal of this exact approval permits only its existing refusal
-        # and cleanup path. All other request fields, receipt and history stay
-        # pinned. An issued receipt never gets this exception for dispatch.
+        # and cleanup path, before and after the issued receipt alike. All other
+        # request fields and the receipt stay pinned, and a request that is not
+        # approved is always refused, so this never leads to a dispatch.
         compared_request = dict(expected_request, status=request.get("status"))
     if (
         not isinstance(request, dict)
@@ -1657,6 +1674,7 @@ def _revalidate_reserved_admission(
     allow_withdrawn: bool = True,
     is_prewrite: bool = False,
     seen_originals: list[dict[str, Any]] | None = None,
+    reserved_history: list[Any] | None = None,
 ) -> tuple[
     dict[str, Any],
     dict[str, Any],
@@ -1740,6 +1758,7 @@ def _revalidate_reserved_admission(
                 reconciled_task,
                 snapshots,
                 records,
+                state_uri=settings["state_uri"],
                 pending_lease_id=pending_lease_id,
                 expected_lease_id=durable_record["lease_id"] if durable_record is not None else None,
             )
@@ -1801,7 +1820,12 @@ def _revalidate_reserved_admission(
     if latest is None:
         return None
     status, task, request = latest
-    if not json_values_equal(task.get(ISSUANCE_HISTORY_FIELD, []), reconciled_history):
+    history = task.get(ISSUANCE_HISTORY_FIELD, [])
+    if not json_values_equal(history, reconciled_history) or (
+        # A withdrawal retires an original only on the exact history it was reserved with.
+        reserved_history is not None and request.get("status") != "approved"
+        and not json_values_equal(history, reserved_history)
+    ):
         history_uncertain = True
     try:
         reconciliation = _classify_approval_leases(
@@ -2101,7 +2125,7 @@ def _has_exact_lease_ownership(
 
 
 def _history_receipts(
-    task: dict[str, Any],
+    task: dict[str, Any], task_id: str, state_uri: Any,
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], bool]:
     """Collect lookup pointers and approvals whose write outcome needs evidence.
 
@@ -2163,7 +2187,7 @@ def _history_receipts(
             continue
         # A refusal without a nonce digest never held a reservation to write for.
         if entry.get("state") != "blocked" or receipt.get("lease_state_uncertain") or not (
-            receipt.get("issuance_not_attempted") is True
+            (receipt.get("issuance_not_attempted") is True and _names_its_own_approval(entry, task_id, state_uri))
             or receipt.get("reservation_not_attempted") is True
             or entry.get("approval_nonce_digest", "missing") is None
         ):
@@ -2171,20 +2195,41 @@ def _history_receipts(
     return by_lease_id, unresolved, malformed
 
 
-def _never_written(entries: list[dict[str, Any]], task_id: str, state_store: LeaseStateStore) -> bool:
+def _names_its_own_approval(entry: dict[str, Any], task_id: str, state_uri: Any) -> bool:
+    """Return True when a receipt of this writer still names the approval it reserved.
+
+    Only a request that passed request_errors is ever reserved, and its fingerprint
+    covers the card, the approval, its nonce and the whole release. A damaged field
+    breaks one or the other. An original could only have gone to the named store.
+    """
+    lineage = {LINEAGE_RECOVERY_FIELD: entry[_LINEAGE_DIGEST_FIELD]} if _LINEAGE_DIGEST_FIELD in entry else {}
+    release = dict(entry, action=DEFAULT_ACTION)
+    return (
+        "request_digest" in entry and entry.get("task_id") == task_id and entry.get("state_uri") == state_uri
+        and isinstance(entry.get("approval_id"), str) and bool(entry["approval_id"].strip())
+        and not _release_identity_errors(release)
+        and entry.get("request_fingerprint") == _identity_fingerprint(
+            task_id, release, entry.get("approval_nonce_digest"), lineage)
+    )
+
+
+def _never_written(
+    entries: list[dict[str, Any]], task_id: str, state_uri: Any, state_store: LeaseStateStore,
+) -> bool:
     """Return True when every reservation ended before its original could be written.
 
     Both native backends write only after the original's id and digest were committed
     to the reservation, and a replaced reservation can no longer take that commit.
     An intact reservation of this writer without them therefore never wrote, as long
     as no stored record, a damaged or unlisted one included, names its approval.
+    Searching by a damaged identity finds nothing, so that search proves nothing.
     Earlier writers had no such checkpoint and recorded no request_digest.
     """
     for entry in entries:
         receipt = entry.get("receipt")
         if not (
-            _recognizable_issuance(entry) and entry["state"] == "issuing" and entry.get("task_id") == task_id
-            and "request_digest" in entry and all(k in receipt for k in (*_APPROVAL_FIELDS, LINEAGE_RECOVERY_FIELD))
+            _recognizable_issuance(entry) and entry["state"] == "issuing"
+            and _names_its_own_approval(entry, task_id, state_uri) and all(k in receipt for k in (*_APPROVAL_FIELDS, LINEAGE_RECOVERY_FIELD))
             and receipt["lease_id"] is None
             and not any(k in receipt for k in ("related_lease_ids", "owned_lease_receipts", "lease_state_uncertain"))
         ):
@@ -2268,6 +2313,7 @@ def _reconciled_durable_records(
     snapshots: list[dict[str, Any]],
     reconciled: list[tuple[dict[str, Any], list[dict[str, Any]]]],
     *,
+    state_uri: Any,
     pending_lease_id: str | None = None,
     expected_lease_id: str | None = None,
 ) -> tuple[bool, bool]:
@@ -2284,7 +2330,7 @@ def _reconciled_durable_records(
     """
     listed_records = state_store.find_leases_for_task(task_id)
     snapshots.extend(listed_records)
-    history_receipts, unresolved, uncertain = _history_receipts(task)
+    history_receipts, unresolved, uncertain = _history_receipts(task, task_id, state_uri)
     claimed_ids = [_claimed_lease_ids(record) for record in listed_records]
     claims = Counter(lease_id for ids in claimed_ids for lease_id in set(ids))
     if pending_lease_id is not None and any(pending_lease_id in ids for ids in claimed_ids):
@@ -2397,7 +2443,7 @@ def _reconciled_durable_records(
             receipts.append(pointer)
     if unmatched and not lookup_failed:
         try:
-            uncertain = not _never_written(unmatched, task_id, state_store) or uncertain
+            uncertain = not _never_written(unmatched, task_id, state_uri, state_store) or uncertain
         except Exception:
             lookup_failed = True
     return uncertain, lookup_failed
@@ -2958,7 +3004,7 @@ def process_release_lease_issuance(
         if not (unwritten or unsettled or owned_records or _HISTORICAL_RECORD_CORRUPTED in unowned_conflicts):
             # Interrupted before its checkpoint, an issuance ends like any refusal before a write.
             try:
-                unwritten = _never_written([reservation], task_id, state_store)
+                unwritten = _never_written([reservation], task_id, settings["state_uri"], state_store)
             except Exception:
                 unsettled = True
                 unowned_conflicts.insert(0, _LEASE_LOOKUP_FAILED)
@@ -3283,11 +3329,13 @@ def process_release_lease_issuance(
             durable_record=durable_record,
             public_key=public_key or lease_public_key,
             is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
+            reserved_history=reserved_history,
         )
         if post_admission is None:
             # A competing canonical writer is not a completed admission check.
             # Neither its authorization nor the latest release binding has been
             # established, so retain the original as well as its board update.
+            # A withdrawal of this same approval is no such writer: it is refused below.
             continue
         status, task, request, post_ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = post_admission
         issued_record = deepcopy(expected_issuance)

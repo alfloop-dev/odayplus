@@ -4450,7 +4450,7 @@ def isolated_native_store(harness: dict, monkeypatch: pytest.MonkeyPatch, reques
 
 
 @pytest.mark.parametrize("path", _PATHS)
-@pytest.mark.parametrize("change", ["withdrawn", "request_replaced", "receipt_replaced", "task_removed"])
+@pytest.mark.parametrize("change", ["request_replaced", "receipt_replaced", "task_removed"])
 def test_default_entry_final_durable_read_reloads_exact_authorization(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
     path: str, change: str,
@@ -4468,9 +4468,7 @@ def test_default_entry_final_durable_read_reloads_exact_authorization(
         status = _read_status(harness)
         task = status["tasks"][1]
         if not competing and task.get(bridge.ISSUANCE_FIELD, {}).get("state") == "issued":
-            if change == "withdrawn":
-                task[bridge.REQUEST_FIELD]["status"] = "withdrawn"
-            elif change == "request_replaced":
+            if change == "request_replaced":
                 # Same fingerprint, different exact authorization.
                 task[bridge.REQUEST_FIELD]["approved_at"] = (NOW - timedelta(seconds=1)).isoformat()
             elif change == "receipt_replaced":
