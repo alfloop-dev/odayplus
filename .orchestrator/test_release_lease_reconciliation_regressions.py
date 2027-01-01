@@ -4216,6 +4216,11 @@ def test_one_surviving_identity_makes_a_damaged_record_this_tasks_evidence(
     requests = {"c": _approve(harness, "c", NOW - timedelta(minutes=10))}
     _assert_settled(harness, default_entry, now=NOW - timedelta(minutes=10), expected=None, calls=["secret", "dispatch"])
     lease_c = default_entry["dispatched"][0]
+    if whose == "absent":
+        # A refusal in the history has no nonce digest either. Two missing values are not a match.
+        _approve(harness, "without-a-nonce", NOW, nonce=None)
+        assert default_entry["run"]()
+        assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["approval_nonce_digest"] is None
     requests["a"] = _approve(harness, "a", NOW)
     _die_during_issuance(harness, default_entry, store, monkeypatch, at="reserved")
     requests["b"] = dict(requests["a"], approval_id="approval-b", nonce="nonce-b")

@@ -30,6 +30,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -244,11 +245,9 @@ def _keeps_its_request(record: dict[str, Any], request: dict[str, Any] | None = 
     if _CHECKPOINT_SOURCE_FIELD in record:
         source = record[_CHECKPOINT_SOURCE_FIELD]
         digest = source.get(_REQUEST_DIGEST_FIELD) if isinstance(source, dict) else None
-        bound = (
-            record.get("state") == "issuing" and isinstance(receipt, dict) and "owned_lease_receipts" in receipt
-            and not any(field in record for field in _WRITER_RECORD_FIELDS if field != _CHECKPOINT_SOURCE_FIELD)
-            and json_values_equal(source, _checkpoint_source(record, digest))
-        )
+        # The digest covers the whole reservation, so its state or an added field cannot differ either.
+        bound = isinstance(receipt, dict) and "owned_lease_receipts" in receipt and json_values_equal(
+            source, _checkpoint_source(record, digest))
     else:
         digest = record.get(_REQUEST_DIGEST_FIELD)
         bound = record.get(_REQUEST_BINDING_FIELD) == _request_binding_digest(record.get("request_fingerprint"), digest)
@@ -1818,8 +1817,9 @@ def _revalidate_reserved_admission(
     durable_errors: list[str] = []
     history_uncertain = False
     lookup_failed = state_store is None
-    if initial_admission:
-        public_key = _resolve_public_key(public_key_loader, settings)
+    # Resolved once, and after the store reads unless one of them has to be verified to be placed.
+    verification_key = cache(
+        lambda: _resolve_public_key(public_key_loader, settings) if initial_admission else public_key)
     if state_store is not None:
         try:
             history_uncertain, lookup_failed = _reconciled_durable_records(
@@ -1830,7 +1830,7 @@ def _revalidate_reserved_admission(
                 records,
                 state_uri=settings["state_uri"],
                 stored=stored,
-                public_key=public_key,
+                verification_key=verification_key,
                 pending_lease_id=pending_lease_id,
                 expected_lease_id=durable_record["lease_id"] if durable_record is not None else None,
             )
@@ -1868,6 +1868,8 @@ def _revalidate_reserved_admission(
                     _CURRENT_LEASE_CONFLICT,
                     _CURRENT_LEASE_USED if used else _HISTORICAL_RECORD_CORRUPTED,
                 ])
+    if initial_admission:
+        public_key = verification_key()
     if not is_prewrite and not lookup_failed:
         if originals and (expected_issuance is None or expected_request is None or not _checkpoint_owned_records(
             config, task_id=task_id, fingerprint=fingerprint, records=originals,
@@ -2289,7 +2291,8 @@ def _names_its_own_approval(entry: dict[str, Any], task_id: str, state_uri: Any)
 
 
 def _never_written(
-    entries: list[dict[str, Any]], task_id: str, state_uri: Any, stored: list[dict[str, Any]], public_key: Any,
+    entries: list[dict[str, Any]], task_id: str, state_uri: Any, stored: list[dict[str, Any]],
+    verification_key: Callable[[], Any],
 ) -> bool:
     """Return True when every reservation ended before its original could be written.
 
@@ -2310,7 +2313,7 @@ def _never_written(
             and not any(k in receipt for k in ("related_lease_ids", "owned_lease_receipts", "lease_state_uncertain"))
         ):
             return False
-    return not _records_naming(stored, entries, task_id, public_key)
+    return not _records_naming(stored, entries, task_id, verification_key)
 
 
 def _names(row: dict[str, Any], entries: list[dict[str, Any]], *fields: str) -> bool:
@@ -2339,7 +2342,7 @@ def _is_complete_for_another_task(
 
 
 def _records_naming(
-    stored: list[dict[str, Any]], entries: list[dict[str, Any]], task_id: str, public_key: Any,
+    stored: list[dict[str, Any]], entries: list[dict[str, Any]], task_id: str, verification_key: Callable[[], Any],
     *, lease_ids: set[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Return every listed record that is evidence of *entries*: the one rule for that question.
@@ -2354,7 +2357,7 @@ def _records_naming(
         if (not lease_ids.isdisjoint(_claimed_lease_ids(row)) or _names(row, entries, "request_fingerprint", "approval_nonce_digest"))
         and not (
             _is_complete_for_another_task(row, entries, task_id, lease_ids)
-            and public_key is not None and not _signature_is_unverified(row["lease"], public_key)
+            and verification_key() is not None and not _signature_is_unverified(row["lease"], verification_key())
         )
     ]
 
@@ -2431,7 +2434,7 @@ def _reconciled_durable_records(
     *,
     state_uri: Any,
     stored: list[dict[str, Any]],
-    public_key: Any,
+    verification_key: Callable[[], Any],
     pending_lease_id: str | None = None,
     expected_lease_id: str | None = None,
 ) -> tuple[bool, bool]:
@@ -2503,7 +2506,7 @@ def _reconciled_durable_records(
     known_ids = {*listed, *(lease_id for row in listed_records for lease_id in _claimed_lease_ids(row)),
                  *([pending_lease_id] if pending_lease_id is not None else [])}
     strays = [
-        row for row in _records_naming(stored, entries, task_id, public_key, lease_ids=known_ids)
+        row for row in _records_naming(stored, entries, task_id, verification_key, lease_ids=known_ids)
         if not any(row is record for record in listed_records)
     ]
     for row in strays:
@@ -2580,7 +2583,7 @@ def _reconciled_durable_records(
             # classification below, just as for an explicitly named original.
             receipts.append(pointer)
     if unmatched and not lookup_failed:
-        uncertain = not _never_written(unmatched, task_id, state_uri, stored, public_key) or uncertain
+        uncertain = not _never_written(unmatched, task_id, state_uri, stored, verification_key) or uncertain
     return uncertain, lookup_failed
 
 
@@ -3140,7 +3143,8 @@ def process_release_lease_issuance(
         unwritten = not is_issuing_recovery
         if not (unwritten or unsettled or owned_records or _HISTORICAL_RECORD_CORRUPTED in unowned_conflicts):
             # Interrupted before its checkpoint, an issuance ends like any refusal before a write.
-            unwritten = _never_written([reservation], task_id, settings["state_uri"], reconciliation.stored, public_key)
+            unwritten = _never_written(
+                [reservation], task_id, settings["state_uri"], reconciliation.stored, lambda key=public_key: key)
         refusal_context = dict(reservation_context, owned_records=known_owned_records,
                                issuance_not_attempted=unwritten)
         recovery_uncertain = not unwritten and (
