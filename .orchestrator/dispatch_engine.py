@@ -1629,8 +1629,9 @@ def reconcile_task_reality(
         if isinstance(lease := leases.get(str(task[task_id_field])), dict)
         and not lease.get(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD)
     ]
+    marks_end = min(overall_deadline, time.monotonic() + budget * 0.1)
     for index, (task, branch, allocation_id, lease) in enumerate(unmarked):
-        task_id, until = str(task[task_id_field]), _share_end(overall_deadline, len(unmarked) - index)
+        task_id, until = str(task[task_id_field]), _share_end(marks_end, len(unmarked) - index)
         with contextlib.suppress(TimeoutError):
             if call_before(
                 until,

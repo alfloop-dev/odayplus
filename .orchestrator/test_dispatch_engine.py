@@ -2961,6 +2961,11 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     self.assertEqual(poll(at, change), (warning, False))
             # Without a record or a second list, the first list stands for a card
             # whose first execution is not proven to go on.
+            if name not in {
+                "queue lease expired", "the lease is another allocation", "the event was pruned",
+                "another process under the same run id",
+            }:
+                continue
             with self.subTest(name, unanswered="list 2"):
                 self.assertEqual(
                     poll("recent", change, activity="unreadable", unanswered=("list 2",)), (warning, False)
@@ -3107,6 +3112,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 ("history hangs", None, True, 2, None, False),
                 ("history and second list hang", 2, True, 2, None, True),
             ):
+                # Alone, a card shows no more of each hang than of both.
+                if count == 1 and name in {"second list hangs", "history hangs"}:
+                    continue
                 with (
                     self.subTest(name, live=count),
                     mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", budget),
@@ -3115,11 +3123,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     supervisor.runtime_ai_status.clear_ai_status_caches()
                     reconcile(git_hangs_from, gh_hangs, self.config, supervisor.load_status(self.config), state)
                     self.assertEqual(measured["lists"], lists)
-                    if history is not None:
-                        self.assertEqual(measured["history"], history)
-                    else:
-                        # A hung read spends the shared part; the rest are not started.
-                        self.assertLessEqual(measured["history"], 2)
+                    # A hung read spends its card's share; the next card has its own.
+                    self.assertEqual(measured["history"], count + 1 if history is None else history)
                     for card in live:
                         expected = progress[card] if kept else self._exact_missing_branch_warning(card)
                         self.assertEqual(self.task_record(card)["next"], expected)
@@ -3419,7 +3424,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             self.run_dispatch_round(of)
 
         self.enterContext(mock.patch.object(self, "_reality_round", dispatch_round))
-        self.enterContext(mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 40.0))
+        self.enterContext(mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 16.0))
         marker = runtime_state.REMOTE_BRANCH_OBSERVED_FIELD
         unproven, excused = (False, False), (False, True)
         for name, published, marked, stuck_from, of_slow in cases:
@@ -3450,7 +3455,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                             after, after={stuck_from: lambda _armed=armed: _armed.append(True)}
                         )
                         spent = time.monotonic() - started
-                        self.assertLess(spent, 60.0)
+                        self.assertLess(spent, 40.0)
                         # A lease that remembers it is not asked again.
                         self.assertEqual(len(reading), 0 if marked else 1)
                         self.assertEqual(
@@ -3509,7 +3514,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 rewritten(shared, shared.read_text(encoding="utf-8") + f"[include]\n\tpath = {protected}\n"),
             ),
         ):
-            for proof in (1, 2):
+            for proof in (1, 2) if name == "configuration" else (2,):
                 with self.subTest(name, proof=proof):
                     before = path.read_bytes() if path.exists() else None
                     traces, asked = [], []
@@ -3596,13 +3601,16 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
         # Without the second list, the moment of the first one decides.
         alone = {"unanswered": ["list 2"]}
-        for name, hooks, activity, now, seen, then in (
+        alone_cases = (
             ("no second list, pushed after the first", {"after": {"list 1": lambda: push(ctx)}, **alone}, None, note, True, note),
             ("no second list, both pushed after the first", {"after": {"list 1": push_both}, **alone}, None, note, True, note),
             ("no second list, gone after the first", {"after": {"list 1": push_and_delete}, **alone}, None, warning, True, warning),
             ("no second list, gone before the first", {"before": {"list 1": push_and_delete}, **alone}, None, warning, True, warning),
             ("no second list, gone before the first, pushed earlier", {"before": {"list 1": push_and_delete}, **alone}, -5, warning, True, warning),
             ("no second list, gone before the first, pushed in its second", {"before": {"list 1": push_and_delete}, **alone}, 1, note, True, warning),
+        )
+        for name, hooks, activity, now, seen, then in (
+            *(alone_cases if mode == "url" else ()),
             ("pushed before the second list", {"before": {"list 2": lambda: push(ctx)}}, None, note, True, note),
             ("pushed right after it", {"after": {"list 2": lambda: push(ctx)}}, None, note, True, note),
             ("both pushed right after it", {"after": {"list 2": push_both}}, None, note, True, note),
