@@ -4967,8 +4967,8 @@ def test_matrix_tooling_group_is_complete_only_as_the_whole_passing_file(tmp_pat
     both["exit_fields"]["counts"].update(passed=len(_whole_tooling_file()) - 1, failure=1, setup_error=1)
     summary = _summarize_one(tmp_path / "failed-twice", "tooling", exit_code=1, **both)
     assert set(summary["runs"][0]["sampling"]["reasons"]) == {"tooling_exit_not_zero:1", "teardown_errors:1"}
-    (control_result,) = _summarize_one(tmp_path / "unloaded", "candidate-unloaded", exit_fields={"cases": None})["controls"]
-    assert (control_result["established"], control_result["reasons"]) == (False, ["call_unknown"])
+    unread = _summarize_one(tmp_path / "unloaded", "candidate-unloaded", exit_fields={"cases": None})["controls"]
+    assert [(c["established"], c["reasons"]) for c in unread] == [(False, ["call_unknown"])] * 3
     # Product groups keep a non-zero exit apart from measurement completeness.
     summary = _summarize_one(tmp_path / "product", "baseline-4ms", exit_code=1, passed=0, failed=3)
     assert summary["runs"][0]["exit_code"] == 1 and summary["runs"][0]["sampling"]["complete"] is True
