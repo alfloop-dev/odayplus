@@ -15,7 +15,11 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from shared.governance.decision_policy import DecisionPolicy
 
-from models.model_ready.contracts import MODEL_SPECS
+from models.model_ready.contracts import (
+    MODEL_SPECS,
+    blocked_release_message,
+    release_evidence_gaps,
+)
 from models.shared_ml import (
     ArtifactKind,
     ArtifactStore,
@@ -1019,6 +1023,7 @@ class LearningHubService:
             )
             self._assert_model_release_enabled(
                 model_name=model_name,
+                version=version,
                 release_type=release_type,
                 current_production_version=version,
                 rollback_target=rollback_target,
@@ -1194,6 +1199,7 @@ class LearningHubService:
             release_type = ReleaseType(saga.command["release_type"])
             self._assert_model_release_enabled(
                 model_name=saga.model_name,
+                version=str(saga.command["version"]),
                 release_type=release_type,
                 current_production_version=(
                     str(saga.command["version"])
@@ -3018,6 +3024,7 @@ class LearningHubService:
         self,
         *,
         model_name: str,
+        version: str,
         release_type: ReleaseType,
         current_production_version: str | None = None,
         rollback_target: str | None = None,
@@ -3027,15 +3034,18 @@ class LearningHubService:
         spec = self._disabled_model_spec(model_name)
         if spec is None:
             return
-        reason = spec.production_block_reason or "PRODUCTION_RELEASE_NOT_ENABLED"
-        blocked_message = (
-            f"{spec.key} production release is BLOCKED: {reason}; "
-            "training and backtest artifacts may not receive release aliases"
-        )
+        blocked_message = blocked_release_message(spec)
         # ROLLBACK may restore only the committed previous production version
         # proven by completed FULL/ROLLBACK receipts; never trust an alias alone.
         if release_type is not ReleaseType.ROLLBACK:
-            raise LearningHubError(blocked_message)
+            gaps = release_evidence_gaps(
+                spec,
+                self.repository,
+                version=version,
+                release_type=release_type.value,
+                rollback_target=rollback_target,
+            )
+            raise LearningHubError(blocked_release_message(spec, gaps))
         if check_remote_aliases:
             for alias in (
                 ModelAlias.PRODUCTION,
@@ -3127,6 +3137,7 @@ class LearningHubService:
             raise LearningHubError("release requires approved model card")
         self._assert_model_release_enabled(
             model_name=model_version.model_name,
+            version=model_version.version,
             release_type=release_type,
             current_production_version=(
                 model_version.version if release_type is ReleaseType.ROLLBACK else None

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import json
 import math
 import sys
@@ -75,8 +74,14 @@ from .contracts import (
     ModelSpec,
     ModelTrainingConfigurationError,
     ProductionTrainingSettings,
+    blocked_release_message,
+    compress_snapshot,
+    release_evidence_gaps,
     require_approval_document,
 )
+from .contracts import canonical_json as _canonical_json
+from .contracts import content_snapshot_id as _content_snapshot_id
+from .contracts import snapshot_payload as _snapshot_payload
 from .forecast_training import ForecastHorizonContractError, expand_forecast_horizon_rows
 from .storage import (
     GcsArtifactStore,
@@ -417,7 +422,7 @@ class BoundedModelTrainingRelease:
             model_name=spec.model_name,
             version=version,
             kind="dataset_snapshot",
-            data=gzip.compress(snapshot_payload, compresslevel=9, mtime=0),
+            data=compress_snapshot(snapshot_payload),
             content_type="application/gzip",
             metadata={
                 "dataset_snapshot_id": snapshot_id,
@@ -690,15 +695,22 @@ class BoundedModelTrainingRelease:
         approval_payload: dict[str, object],
         rollback_target: str | None,
     ) -> dict[str, Any]:
-        if not spec.production_release_enabled:
-            reason = (
-                spec.production_block_reason
-                or "PRODUCTION_RELEASE_NOT_ENABLED"
+        # Before anything is written. The approval document only says which release
+        # is requested here; it cannot vouch for the labels behind the model.
+        requested_type = str(approval_payload.get("release_type") or "").strip().upper()
+        gaps = (
+            release_evidence_gaps(
+                spec,
+                self.service.repository,
+                version=version,
+                release_type=requested_type,
+                rollback_target=rollback_target,
             )
-            raise ModelTrainingConfigurationError(
-                f"{spec.key} production release is BLOCKED: {reason}; "
-                "training and backtest artifacts may not receive release aliases"
-            )
+            if spec.key == "sitescore"
+            else ()
+        )
+        if gaps or not spec.production_release_enabled:
+            raise ModelTrainingConfigurationError(blocked_release_message(spec, gaps))
         approval = require_approval_document(
             approval_payload,
             model_name=spec.model_name,
@@ -2663,39 +2675,6 @@ def _model_card(
         ),
         approvals=(),
     )
-
-
-def _snapshot_payload(rows: Sequence[Mapping[str, Any]]) -> bytes:
-    return b"\n".join(_canonical_json(row) for row in rows) + b"\n"
-
-
-def _content_snapshot_id(payload: bytes) -> str:
-    """Bind the snapshot id to every stored value, labels and features included.
-
-    The shared default id covers lineage and timestamps only, so a corrected or
-    broken reload of the same sources would overwrite the earlier snapshot.
-    """
-    return f"ds_{compute_content_digest(payload).removeprefix('sha256:')[:32]}"
-
-
-def _canonical_json(payload: Any) -> bytes:
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=_json_default,
-        allow_nan=False,
-    ).encode()
-
-
-def _json_default(value: Any) -> str:
-    if isinstance(value, (date, datetime)):
-        return value.isoformat()
-    if isinstance(value, Decimal):
-        return str(value)
-    if isinstance(value, UUID):
-        return str(value)
-    raise TypeError(f"{type(value).__name__} is not JSON serializable")
 
 
 def _timestamp(value: Any) -> datetime:
