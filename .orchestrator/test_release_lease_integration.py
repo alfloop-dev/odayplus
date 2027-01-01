@@ -2654,7 +2654,7 @@ _SIGNED_BAD_WINDOWS = {
         ("noncanonical_expired_state", "durable lease state is unknown"),
         ("noncanonical_expired_state_active", "durable lease state is unknown"),
         ("before_expiry", "another approval has an active durable lease"),
-        ("at_expiry", "another approval has an active durable lease"),
+        ("at_expiry", None),
         ("after_expiry", None),
         ("naive_issued", "historical lease timestamps cannot establish expiry"),
         ("naive_expires", "historical lease timestamps cannot establish expiry"),
@@ -2756,7 +2756,8 @@ def test_default_entry_new_approval_after_dispatched_history(
             else timedelta(microseconds=1)
         )
         old_expiry = old_issued + timedelta(seconds=MAX_TTL_SECONDS) + ttl_offset
-        later = old_expiry + (timedelta(microseconds=1) if condition.endswith("_expired") else timedelta(0))
+        # A window ends at its expires_at, so the last active instant is just before it.
+        later = old_expiry + timedelta(microseconds=1 if condition.endswith("_expired") else -1)
     if condition in {"missing_key", "identity_mismatch_task_id_missing_key", "consumed_missing_key", "revoked_missing_key"}:
         monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
     elif condition == "invalid_key":
