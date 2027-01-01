@@ -3564,7 +3564,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         on_branch, detached = slow_head.read_text(encoding="utf-8"), self._git("rev-parse", "HEAD", cwd=place) + "\n"
         names = {ctx["worktree_path"].resolve(): f"checkout of {ctx['task_id']}" for ctx in both}
         names |= {Path(f"/proc/{ctx['pid']}/cmdline"): f"process of {ctx['task_id']}" for ctx in both}
-        its_process = Path(f"/proc/{slow['pid']}/cmdline")
+        its_process, moved = Path(f"/proc/{slow['pid']}/cmdline"), place.with_name("moved-away")
 
         class Clock(datetime):
             ahead = timedelta()
@@ -3581,7 +3581,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("T-A-SLOW", "run", ("process of T-A-SLOW", 3)),
             ("T-A-SLOW", "queue record", others_process),
             *(("T-A-SLOW", ends, others_checkout) for ends in ("checkout", "process")),
-            *(("T-A-SLOW", ends, others_process) for ends in ("checkout", "process")),
+            *(("T-A-SLOW", ends, others_process) for ends in ("checkout", "checkout moved", "process")),
             *(("T-A-SLOW", ends, ("queue file", 4)) for ends in ("run", "checkout", "process")),
             *(("T-A-SLOW", ends, others_process) for ends in ("nothing", "nothing, but HEAD is written again")),
             *(("T-B-HEALTHY", ends, others_last_process) for ends in ("run", "checkout", "process")),
@@ -3615,6 +3615,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                             Clock.ahead = timedelta(hours=2)
                         elif _ends == "checkout":
                             slow_head.write_text(detached, encoding="utf-8")
+                        elif _ends == "checkout moved":
+                            place.rename(moved)
+                            place.symlink_to(moved)
                         elif _ends == "nothing, but HEAD is written again":
                             slow_head.write_text(on_branch, encoding="utf-8")
 
@@ -3628,7 +3631,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
                 def checkout_state(common_dir, checkout, *args, _look=look, **limits):
                     answer = real_checkout(common_dir, checkout, *args, **limits)
-                    _look(names[checkout])
+                    _look(names.get(checkout, "elsewhere"))
                     return answer
 
                 def file_state(*args, _look=look, **kwargs):
@@ -3663,6 +3666,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                             self.assertEqual(self.event_queue_path.read_text(encoding="utf-8"), queue_text)
                 finally:
                     slow_head.write_text(on_branch, encoding="utf-8")
+                    if moved.exists():
+                        place.unlink()
+                        moved.rename(place)
         for name, published, stuck_from, of_slow in (
             ("before anything is proven", False, "list 1", (False, False)),
             ("before the last proof", False, "recent", (None, False)),
