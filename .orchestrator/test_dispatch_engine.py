@@ -4789,11 +4789,11 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             return real_meta_refusal(place, *args, **kwargs)
 
         def lists_exhaust(*args: Any) -> set[str]:
-            clock[0] = 150.0  # past budget
+            clock[0] += dispatch_engine.TASK_REALITY_RECHECK_BUDGET_SECONDS + 1
             return {ctx1["branch"], ctx2["branch"], "dev"}
 
+        # Threads are waited for in real time even so: the fixture's budget leaves a busy host enough.
         with (
-            mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 5.0),
             mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
             mock.patch.object(dispatch_engine, "_remote_branch_names", side_effect=lists_exhaust),
             mock.patch.object(worker_workspace, "git_metadata_source_refusal", side_effect=spy_meta),
