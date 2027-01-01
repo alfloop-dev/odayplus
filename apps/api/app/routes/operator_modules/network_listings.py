@@ -596,9 +596,13 @@ def create_network_listings_sub_router(
         authorize_intake_action(principal, "view", operator_role_id=operator_role_id, audit_log=audit_log,
                                 correlation_id=correlation_id, tenant_id=principal.tenant_id)
         owner = active_service(request)
-        snap = visible_rows(principal, operator_role_id, owner.snapshot(
-            correlation_id=correlation_id, tenant_id=principal.tenant_id))
-        if not any(row.get("id") == listing_id for row in snap.get("listings", [])):
+        # The same partition snapshot() applies before visible_rows: a row that
+        # records no tenant, or another one, is not on this caller's Radar.
+        tenant_id = (principal.tenant_id or "").strip()
+        listing = owner.get_listing(listing_id)
+        rows = [listing] if listing and tenant_id and listing.get("tenantId") == tenant_id else []
+        snap = visible_rows(principal, operator_role_id, {"listings": rows})
+        if not any(row.get("id") == listing_id for row in snap["listings"]):
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"listing {listing_id} not found")
         try:
             return principal, getattr(owner, method)(principal=principal, listing_id=listing_id, **arguments)

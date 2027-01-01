@@ -1,0 +1,5 @@
+Running 2 tests using 1 worker
+  ✓  1 [chromium] › tests/e2e/operator-network-assisted-intake.spec.ts:342:7 › Assisted Listing Intake — Package 7 product surfaces › retained correct and decide writes carry retry-stable idempotency keys (14.0s)
+  ✓  2 [chromium] › tests/e2e/operator-network-assisted-intake.spec.ts:1029:7 › Assisted Listing Intake — Package 7 product surfaces › retained decisions and corrections survive page reload and a fresh browser context (22.9s)
+  2 passed (42.8s)
+exit=0
