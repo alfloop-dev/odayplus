@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import errno
 import fcntl
 import fnmatch
@@ -53,6 +54,7 @@ from typing import Any
 
 import task_archive
 from common import (
+    ROOT,
     config_path,
     load_config,
     parse_utc_timestamp,
@@ -177,6 +179,30 @@ def _disk_used_percent(path: Path) -> float:
     return 100.0 * (1.0 - usage.f_bavail / usage.f_blocks) if usage.f_blocks else 0.0
 
 
+def _disk_pressure_paths(config: dict[str, Any]) -> list[Path]:
+    """Paths to measure for early disk pressure, always including watchdog ROOT."""
+    candidates: list[Path] = [ROOT]
+    for resolver in (
+        lambda: repo_root_for_config(config),
+        lambda: config_path(config, "state_file").parent,
+    ):
+        with contextlib.suppress(KeyError, OSError, TypeError, ValueError):
+            candidates.append(resolver())
+    chosen: list[Path] = []
+    seen_devs: set[int] = set()
+    for path in candidates:
+        try:
+            dev = os.stat(path).st_dev
+        except OSError:
+            if path == ROOT:
+                chosen.append(path)
+            continue
+        if dev not in seen_devs:
+            seen_devs.add(dev)
+            chosen.append(path)
+    return chosen or [ROOT]
+
+
 def _note_disk_pressure(config: dict[str, Any], record: dict[str, Any], used: float) -> bool:
     """Warn when the disk gets close to the watchdog limit, and again while it stays there."""
     if used < PRESSURE_USED_PERCENT:
@@ -221,7 +247,8 @@ def maintain_worker_scratch(config: dict[str, Any], state: dict[str, Any]) -> bo
             changed = True
     pressure = False
     try:
-        used = _disk_used_percent(config_path(config, "state_file").parent)
+        pressure_paths = _disk_pressure_paths(config)
+        used = max(_disk_used_percent(path) for path in pressure_paths)
         pressure = used >= PRESSURE_USED_PERCENT
         changed = _note_disk_pressure(config, record, used) or changed
     except (KeyError, OSError, TypeError, ValueError) as exc:
@@ -455,6 +482,24 @@ class _Mounts:
 _MOUNTS = _Mounts()
 
 
+_RENAME_NOREPLACE = 1
+_LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
+_LIBC.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+_LIBC.renameat2.restype = ctypes.c_int
+QUARANTINE_PREFIX = ".scratch-cleanup-q-"
+QUARANTINE_ITEM_NAME = "item"
+MAX_SNAPSHOT_FILES = 20000
+MAX_GIT_STAGE_ATTEMPTS = 2
+
+
+def _renameat2_noreplace(src_dir_fd: int, src: str, dst_dir_fd: int, dst: str) -> None:
+    """Atomically rename `src` to `dst` without ever replacing an existing destination."""
+    rc = _LIBC.renameat2(src_dir_fd, os.fsencode(src), dst_dir_fd, os.fsencode(dst), _RENAME_NOREPLACE)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), dst)
+
+
 def _raise(error: OSError) -> None:
     raise error
 
@@ -516,7 +561,7 @@ Proven = tuple[Path, os.stat_result, str]
 
 @dataclass
 class _ParkedItem:
-    """Identity proof for an item temporarily parked away from its original name."""
+    """Identity proof for an item moved into a private quarantine directory or parked away."""
 
     parked: str
     target: Path
@@ -524,6 +569,8 @@ class _ParkedItem:
     content_state: tuple[int, ...] | None
     is_dir: bool
     parent_identity: tuple[int, int]
+    quarantine_dir: Path | None = None
+    quarantine_dir_identity: tuple[int, int] | None = None
 
 
 @dataclass
@@ -545,6 +592,17 @@ class Release:
     checks: int = 0  # How often `_refusal` was asked, each time with a new look at the process table.
     deleted: list[str] = field(default_factory=list)
     parked_now: _ParkedItem | None = None
+    stage: str = "pre_quarantine"
+    deleting_started: bool = False
+    restore_failed: bool = False
+    root_identity: tuple[int, int] | None = None
+    root_is_dir: bool = True
+    root_parent_identity: tuple[int, int] | None = None
+    quarantine_dir: Path | None = None
+    quarantine_dir_identity: tuple[int, int] | None = None
+    quarantined_identity: tuple[int, int] | None = None
+    pending_files: list[list[Any]] = field(default_factory=list)
+    pending_dirs: list[list[Any]] = field(default_factory=list)
 
     def parked(self, number: int) -> str:
         """The name a file has for the moment between leaving its place and being deleted."""
@@ -595,9 +653,11 @@ class Sweep:
         self.report_dir = report_dir
         self.write_kept_list = write_kept_list
         self.listing_seconds = listing_seconds
+        self.run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.uid = os.getuid()
         self.deadline = time.monotonic() + settings["max_runtime_seconds"]
         self._share_end = self.deadline
+        self._extra_busy_roots: list[str] = []
         # Every name is kept as "<place>/<entry>", because the two places can
         # hold entries with the same name.
         self._places = [("tmp", str(self.root)), ("run", str(self.run_root))]
@@ -641,6 +701,7 @@ class Sweep:
         self.kept_list: dict[str, Any] = {}
         self.kept: dict[str, int] = {}
         self.errors: list[str] = []
+        self.build_cache: str | None = None
         self.removed = self.copies = self.partial = self.bytes = 0
         self.truncated = False
 
@@ -986,7 +1047,14 @@ class Sweep:
         if len(path) > 4096 or "\0" in path:
             cache[path] = path
             return path
-        if missing is not None and path.startswith("/") and ".." not in path and "/./" not in path:
+        if (
+            missing is not None
+            and path.startswith("/")
+            and ".." not in path
+            and "/./" not in path
+            and not path.endswith("/.")
+            and "//" not in path
+        ):
             parts = [part for part in path.split("/") if part]
             prefix = ""
             resolved = "/"
@@ -1221,10 +1289,11 @@ class Sweep:
                         ):
                             continue
                     elif not cwd_in_scratch and not self._has_dotdot_segment(cand):
-                        trimmed = cand[2:] if cand.startswith("./") else cand
-                        first_seg = trimmed.split("/", 1)[0]
+                        parts = [seg for seg in cand.split("/") if seg and seg != "."]
+                        first_seg = parts[0] if parts else ""
                         if (
-                            cwd_entries is not None
+                            first_seg
+                            and cwd_entries is not None
                             and cwd_real_entries is not None
                             and first_seg not in cwd_entries
                             and first_seg not in cwd_real_entries
@@ -1244,11 +1313,17 @@ class Sweep:
         return found
 
     def _entry_from_path(self, path: str) -> set[str]:
-        """The entry an absolute path lies in."""
+        """The entry an absolute path lies in (plus active quarantine sentinel if matched)."""
         path = self._spelled(path)
-        return {
-            f"{place}/{path[len(root) + 1:].split('/', 1)[0]}" for place, root in self._places if path.startswith(f"{root}/")
+        found = {
+            f"{place}/{path[len(root) + 1:].split('/', 1)[0]}"
+            for place, root in self._places
+            if path.startswith(f"{root}/")
         }
+        for extra_root in self._extra_busy_roots:
+            if path == extra_root or path.startswith(f"{extra_root}/"):
+                found.add("__quarantine__")
+        return found
 
     def busy(self, *, refresh: bool = False) -> set[str]:
         """Entries a live process refers to. Half a minute old will do to skip one, never to delete one."""
@@ -1264,29 +1339,13 @@ class Sweep:
         self._busy = (time.monotonic(), names)
         return names
 
-    def _has_elevated_caps(self, process: str) -> bool:
-        try:
-            with open(process + "status", encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    if line.startswith("CapPrm:"):
-                        return int(line.split(":", 1)[1].strip(), 16) != 0
-        except (OSError, ValueError):
-            return False
-        return False
-
     def _is_kernel_restricted(self, process: str, sub: str, proc_uid: int) -> bool:
-        """True only when OS privilege boundaries prevent reading `sub` of a live process."""
-        if proc_uid != self.uid:
-            return True
-        if self.proc != Path("/proc"):
-            return False
-        try:
-            entry_uid = os.lstat(process + sub).st_uid
-        except OSError:
-            return False
-        if entry_uid != self.uid:
-            return True
-        return self._has_elevated_caps(process)
+        """True only when a live process belongs to a different UID.
+
+        Same-UID unreadable entries (e.g. root-owned nodes on nondumpable
+        processes) must fail closed as `occupancy_unknown`.
+        """
+        return proc_uid != self.uid
 
     def _note_occupancy_error(self, label: str) -> None:
         if self._occupancy_error is None:
@@ -1352,8 +1411,7 @@ class Sweep:
                     target = os.readlink(process + link)
                 except OSError as exc:
                     if (
-                        link != "exe"
-                        and exc.errno not in (errno.ENOENT, errno.ESRCH)
+                        exc.errno not in (errno.ENOENT, errno.ESRCH)
                         and not self._is_kernel_restricted(process, link, proc_uid)
                     ):
                         self._note_occupancy_error(f"{category}_unreadable: {type(exc).__name__}")
@@ -1420,7 +1478,10 @@ class Sweep:
     def _registered_worktrees(self) -> set[str]:
         """Entries that hold a registered worktree, listed again whenever a registration changed."""
         if self._common_dir is None:
-            result = self._git("-C", str(self.repo_root), "rev-parse", "--path-format=absolute", "--git-common-dir")
+            result = self._git(
+                "-C", str(self.repo_root), "rev-parse", "--path-format=absolute", "--git-common-dir",
+                deadline=self.deadline,
+            )
             if result.returncode != 0:
                 raise RuntimeError(f"cannot list worktrees: {result.stderr.strip()[:160]}")
             self._common_dir = Path(result.stdout.rstrip("\n"))
@@ -1432,7 +1493,10 @@ class Sweep:
         seen = (found, _signatures(f"{registrations}/{name}{end}" for name in found for end in ("", "/gitdir")))
         if self._worktree_names[0] == seen:
             return self._worktree_names[1]
-        result = self._git("-C", str(self.repo_root), "worktree", "list", "--porcelain", "-z", timeout=60)
+        result = self._git(
+            "-C", str(self.repo_root), "worktree", "list", "--porcelain", "-z",
+            timeout=60, deadline=self.deadline,
+        )
         if result.returncode != 0:
             # Without the list a live worktree looks like litter. Stop.
             raise RuntimeError(f"cannot list worktrees: {result.stderr.strip()[:160]}")
@@ -1446,7 +1510,7 @@ class Sweep:
     def _refusal(self, place: str, entry: Path, name: str, root: Path, *, whole: bool) -> str | None:
         """Why `root` in `entry` must not be touched right now.
 
-        The one check before and after parking every file or directory deletion.
+        The one check before and after quarantining an item.
         Registered worktrees are unconditionally refused.
         """
         if not self._refresh_truth():
@@ -1461,7 +1525,17 @@ class Sweep:
         parked_item = self._release.parked_now if self._release is not None else None
         parked_name: str | None = None
         added_known = False
-        if parked_item is not None and parked_item.target == entry:
+        added_extra = False
+        if parked_item is not None and parked_item.quarantine_dir is not None:
+            q_str = str(parked_item.quarantine_dir)
+            if q_str not in self._extra_busy_roots:
+                self._extra_busy_roots.append(q_str)
+                added_extra = True
+            if _holds_mount(parked_item.quarantine_dir / parked_item.parked):
+                if added_extra:
+                    self._extra_busy_roots.remove(q_str)
+                return "mount"
+        elif parked_item is not None and parked_item.target == entry:
             parked_name = f"{place}/{parked_item.parked}"
             known_place = self._known.setdefault(place, set())
             if parked_item.parked not in known_place:
@@ -1472,12 +1546,21 @@ class Sweep:
         finally:
             if added_known and parked_item is not None:
                 self._known.get(place, set()).discard(parked_item.parked)
-        if self._occupancy_error is not None:
-            return "occupancy_unknown"
-        if name in (names if whole else self._held) or (parked_name is not None and parked_name in self._held):
+            if added_extra and parked_item is not None and parked_item.quarantine_dir is not None:
+                q_str = str(parked_item.quarantine_dir)
+                if q_str in self._extra_busy_roots:
+                    self._extra_busy_roots.remove(q_str)
+        # Positive occupancy matches always take precedence over `occupancy_unknown`.
+        if (
+            name in (names if whole else self._held)
+            or (parked_name is not None and parked_name in self._held)
+            or "__quarantine__" in self._held
+        ):
             return self._busy_reason(name)
         if any(path == str(root) or path.startswith(f"{root}/") for path in self._worktrees):
             return "worktree"
+        if self._occupancy_error is not None:
+            return "occupancy_unknown"
         return None
 
     # -- what an entry holds
@@ -1670,7 +1753,7 @@ class Sweep:
         if self._project is None:
             names, dirs = set(), set()
             try:
-                result = self._git("-C", str(self.repo_root), "ls-tree", "-z", "HEAD")
+                result = self._git("-C", str(self.repo_root), "ls-tree", "-z", "HEAD", deadline=self.deadline)
                 if result.returncode != 0:
                     raise OSError(result.stderr.strip()[:160])
                 for line in filter(None, result.stdout.split("\0")):
@@ -1747,12 +1830,73 @@ class Sweep:
 
     # -- deleting
 
-    def _delete(self, entry: Entry, tree: Tree, proven: list[Proven], *, whole: bool) -> str | None:
-        """Delete `proven` and the directories that leaves empty. The only place anything is deleted.
+    def _make_quarantine_dir(self, release_id: str, parent: Path, parent_dev: int) -> tuple[Path, tuple[int, int]]:
+        """Create a private 0o700 quarantine directory on the same filesystem as `parent`."""
+        if self.report_dir is not None:
+            try:
+                self.report_dir.mkdir(parents=True, exist_ok=True)
+                if os.stat(self.report_dir).st_dev == parent_dev:
+                    q_base = self.report_dir / ".quarantine"
+                    q_base.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    os.chmod(q_base, 0o700)
+                    q_dir = q_base / release_id
+                    os.mkdir(q_dir, mode=0o700)
+                    q_st = q_dir.lstat()
+                    return q_dir, (q_st.st_dev, q_st.st_ino)
+            except OSError:
+                pass
+        q_dir = parent / f"{QUARANTINE_PREFIX}{release_id}"
+        os.mkdir(q_dir, mode=0o700)
+        q_st = q_dir.lstat()
+        return q_dir, (q_st.st_dev, q_st.st_ino)
 
-        Registered worktrees are never deleted here. Asks `_refusal` before and
-        after parking each single file or directory; the first refusal restores
-        the parked item and stops the release immediately.
+    def _pending_payload(self, release: Release) -> dict[str, Any]:
+        return {
+            "version": 2,
+            "stage": release.stage,
+            "id": release.id,
+            "name": release.name,
+            "checkout": release.kind,
+            "root": str(release.root),
+            "root_identity": list(release.root_identity) if release.root_identity is not None else None,
+            "root_is_dir": release.root_is_dir,
+            "root_parent_identity": list(release.root_parent_identity) if release.root_parent_identity is not None else None,
+            "quarantine_dir": str(release.quarantine_dir) if release.quarantine_dir is not None else None,
+            "quarantine_dir_identity": (
+                list(release.quarantine_dir_identity) if release.quarantine_dir_identity is not None else None
+            ),
+            "quarantine_name": QUARANTINE_ITEM_NAME,
+            "quarantined_identity": (
+                list(release.quarantined_identity) if release.quarantined_identity is not None else None
+            ),
+            "restore_failed": release.restore_failed,
+            "planned_files": release.planned,
+            "kept_files": release.kept_files,
+            "evidence": release.evidence,
+            "reclaimed_files": release.files,
+            "reclaimed_dirs": release.dirs,
+            "reclaimed_bytes": release.bytes,
+            "files": release.pending_files,
+            "dirs": release.pending_dirs,
+        }
+
+    def _persist_pending(self, release: Release) -> bool:
+        if not self.apply or self._pending_path is None:
+            return True
+        try:
+            write_json(self._pending_path, self._pending_payload(release))
+            return True
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            self._note_error(f"{release.name}: cannot persist release-pending.json: {type(exc).__name__}: {exc}")
+            return False
+
+    def _delete(self, entry: Entry, tree: Tree, proven: list[Proven], *, whole: bool) -> str | None:
+        """Delete `proven` only as a whole unit via a private 0o700 quarantine directory.
+
+        Registered worktrees are never deleted here. Nothing inside the unit is
+        unlinked until the whole unit has been atomically moved into quarantine,
+        re-checked against process occupancy/mounts/board/task truth, and
+        completely re-verified against pushed Git objects with exclusive leases.
         """
         root = tree.root
 
@@ -1774,36 +1918,555 @@ class Sweep:
             self.keep(reason)
             return reason
         release.evidence = self._owner(entry.place, entry.path)
-        dirs_to_record = [path for path, _known in reversed(tree.dirs)]
-        if not self._record_release(release, [path for path, _info, _blob in proven], dirs_to_record):
-            self.keep("audit_unwritable")
-            return "audit_unwritable"
 
-        def delete() -> str | None:
+        if not self.apply:
+            self._release = release
             identity = {**dict(tree.dirs), **tree.outside}
-            changed = False
-            for number, item in enumerate(proven):
-                deleted, reason = self._delete_file(release, number, item, identity, refusal)
-                if reason is not None:
-                    return reason
-                if deleted:
-                    entry.deleted.add(item[0])
-                else:
-                    changed = True
-                    tree.kept[item[0]] = "changed"
-            reason = self._delete_directories(release, tree, identity, refusal)
-            if whole and self.apply and reason is None:
-                changed = os.path.lexists(root)
-            return reason or ("changed" if changed else None)
 
-        reason = "interrupted"
+            def dry_run() -> str | None:
+                changed = False
+                for number, item in enumerate(proven):
+                    deleted, stop_r = self._delete_file(release, number, item, identity, refusal)
+                    if stop_r is not None:
+                        return stop_r
+                    if deleted:
+                        entry.deleted.add(item[0])
+                    else:
+                        changed = True
+                        tree.kept[item[0]] = "changed"
+                stop_r = self._delete_directories(release, tree, identity, refusal)
+                return stop_r or ("changed" if changed else None)
+
+            reason = "interrupted"
+            try:
+                reason = dry_run()
+            finally:
+                self.settle_release(reason)
+            if reason is not None:
+                self.keep(reason)
+            return reason
+
+        # Apply path: settle any leftover pending record first.
+        if self._pending_path is not None:
+            try:
+                self.recover_release()
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                self._note_error(f"{release.name}: cannot settle earlier release: {type(exc).__name__}: {exc}")
+                self.keep("audit_unwritable")
+                return "audit_unwritable"
+
         try:
-            reason = delete()
+            parent_fd = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            self.keep("changed")
+            return "changed"
+        q_dir: Path | None = None
+        q_fd: int | None = None
+        try:
+            expected_parent_id = tree.outside.get(root.parent)
+            if expected_parent_id is None or not self._is_in_place(root.parent, parent_fd, tree.outside):
+                self.keep("changed")
+                return "changed"
+            try:
+                root_stat = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError:
+                self.keep("changed")
+                return "changed"
+            root_id = (root_stat.st_dev, root_stat.st_ino)
+            root_is_dir = stat.S_ISDIR(root_stat.st_mode)
+            if root_is_dir:
+                known_dir_id = dict(tree.dirs).get(root)
+                if known_dir_id is not None and root_id != known_dir_id:
+                    self.keep("changed")
+                    return "changed"
+            elif len(proven) == 1 and proven[0][0] == root:
+                if _content_state(root_stat) != _content_state(proven[0][1]):
+                    self.keep("changed")
+                    return "changed"
+
+            release.root_identity = root_id
+            release.root_is_dir = root_is_dir
+            release.root_parent_identity = expected_parent_id
+            release.pending_files = []
+            for path, info, _blob in proven:
+                rel = "" if path == root else str(path)[len(str(root)) + 1:]
+                release.pending_files.append([
+                    rel, info.st_blocks * 512 if info.st_nlink == 1 else 0, info.st_dev, info.st_ino,
+                ])
+            release.pending_dirs = []
+            for d_path, d_id in reversed(tree.dirs):
+                rel_d = "" if d_path == root else str(d_path)[len(str(root)) + 1:]
+                release.pending_dirs.append([rel_d, d_id[0], d_id[1]])
+
+            try:
+                q_dir, q_dir_id = self._make_quarantine_dir(release.id, root.parent, root_stat.st_dev)
+                q_fd = os.open(q_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError as exc:
+                self._note_error(f"{release.name}: cannot create quarantine dir: {exc}")
+                if q_dir is not None:
+                    with contextlib.suppress(OSError):
+                        os.rmdir(q_dir)
+                self.keep("audit_unwritable")
+                return "audit_unwritable"
+            q_stat = os.fstat(q_fd)
+            if (q_stat.st_dev, q_stat.st_ino) != q_dir_id:
+                with contextlib.suppress(OSError):
+                    os.rmdir(q_dir)
+                self.keep("changed")
+                return "changed"
+            release.quarantine_dir = q_dir
+            release.quarantine_dir_identity = q_dir_id
+            release.stage = "pre_quarantine"
+
+            if not self._persist_pending(release):
+                with contextlib.suppress(OSError):
+                    os.rmdir(q_dir)
+                self.keep("audit_unwritable")
+                return "audit_unwritable"
+            self._release = release
+
+            # Atomically move the whole unit out of its original name into private quarantine.
+            try:
+                with _uninterrupted():
+                    if not self._is_in_place(root.parent, parent_fd, {root.parent: expected_parent_id}):
+                        raise OSError(errno.ESTALE, "parent directory replaced", str(root.parent))
+                    cur_stat = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
+                    if (cur_stat.st_dev, cur_stat.st_ino) != root_id or stat.S_ISDIR(cur_stat.st_mode) != root_is_dir:
+                        raise OSError(errno.ESTALE, "root identity changed", str(root))
+                    _renameat2_noreplace(parent_fd, root.name, q_fd, QUARANTINE_ITEM_NAME)
+                    q_item_stat = os.stat(QUARANTINE_ITEM_NAME, dir_fd=q_fd, follow_symlinks=False)
+                    actual_id = (q_item_stat.st_dev, q_item_stat.st_ino)
+                    actual_is_dir = stat.S_ISDIR(q_item_stat.st_mode)
+                    release.quarantined_identity = actual_id
+                    release.stage = "quarantined"
+                    release.parked_now = _ParkedItem(
+                        parked=QUARANTINE_ITEM_NAME,
+                        target=root,
+                        identity=actual_id,
+                        content_state=_content_state(q_item_stat) if not actual_is_dir else None,
+                        is_dir=actual_is_dir,
+                        parent_identity=expected_parent_id,
+                        quarantine_dir=q_dir,
+                        quarantine_dir_identity=q_dir_id,
+                    )
+            except OSError:
+                release.parked_now = None
+                with contextlib.suppress(OSError):
+                    os.rmdir(q_dir)
+                if self._pending_path is not None:
+                    with contextlib.suppress(OSError):
+                        self._pending_path.unlink(missing_ok=True)
+                self._release = None
+                self.keep("changed")
+                return "changed"
+
+            def run_in_quarantine() -> str | None:
+                if not self._persist_pending(release):
+                    self._restore_parked(release, parent_fd, src_dir_fd=q_fd)
+                    return "audit_unwritable"
+                assert release.parked_now is not None
+                if release.parked_now.identity != root_id or release.parked_now.is_dir != root_is_dir:
+                    self._restore_parked(release, parent_fd, src_dir_fd=q_fd)
+                    return "changed"
+                # Re-check occupancy (including quarantine path), mentions, mounts, board/task truth.
+                stop_r = refusal()
+                if stop_r is not None:
+                    self._restore_parked(release, parent_fd, src_dir_fd=q_fd)
+                    return stop_r
+                # Re-verify entire quarantined unit against pushed objects with exclusive leases.
+                published = self._published(deadline=self.deadline) if proven else frozenset()
+                if published is None:
+                    self._restore_parked(release, parent_fd, src_dir_fd=q_fd)
+                    return "published_objects_unknown"
+                verify_err, verified_files, verified_dirs = self._verify_quarantined_item(
+                    q_dir, q_fd, q_dir_id, root, root_id, root_is_dir, published,
+                )
+                if verify_err is not None:
+                    self._restore_parked(release, parent_fd, src_dir_fd=q_fd)
+                    return verify_err
+                # Final refusal check right before entering the deleting stage (still 0 files deleted).
+                stop_r = refusal()
+                if stop_r is not None:
+                    self._restore_parked(release, parent_fd, src_dir_fd=q_fd)
+                    return stop_r
+                # Enter deleting stage and record it on disk before removing a single byte.
+                release.stage = "deleting"
+                release.deleting_started = True
+                if not self._persist_pending(release):
+                    release.deleting_started = False
+                    release.stage = "quarantined"
+                    self._restore_parked(release, parent_fd, src_dir_fd=q_fd)
+                    return "audit_unwritable"
+                return self._delete_quarantined_contents(
+                    release, entry, q_dir, q_fd, q_dir_id, root, root_is_dir, verified_files, verified_dirs, refusal,
+                )
+
+            reason = "interrupted"
+            try:
+                reason = run_in_quarantine()
+            finally:
+                self.settle_release(reason)
+            if reason is None:
+                entry.gone = (root == entry.path)
+            else:
+                self.keep(reason)
+            return reason
         finally:
-            self.settle_release(reason)
-        if reason is not None:
-            self.keep(reason)
-        return reason
+            if q_fd is not None:
+                os.close(q_fd)
+            os.close(parent_fd)
+
+    def _verify_quarantined_item(
+        self,
+        q_dir: Path,
+        q_fd: int,
+        q_dir_id: tuple[int, int],
+        orig_root: Path,
+        root_id: tuple[int, int],
+        root_is_dir: bool,
+        published: frozenset[str],
+    ) -> tuple[str | None, list[tuple[str, os.stat_result]], list[tuple[str, tuple[int, int]]]]:
+        """Re-walk quarantined item with O_NOFOLLOW, leases, and blob verification.
+
+        Returns `(error_or_None, files[(rel, stat)], dirs_bottom_up[(rel, (dev, ino))])`.
+        """
+        q_st = os.fstat(q_fd)
+        if (q_st.st_dev, q_st.st_ino) != q_dir_id:
+            return "changed", [], []
+        try:
+            item_st = os.stat(QUARANTINE_ITEM_NAME, dir_fd=q_fd, follow_symlinks=False)
+        except OSError:
+            return "changed", [], []
+        if (item_st.st_dev, item_st.st_ino) != root_id or stat.S_ISDIR(item_st.st_mode) != root_is_dir:
+            return "changed", [], []
+        q_item_path = q_dir / QUARANTINE_ITEM_NAME
+        if _holds_mount(q_item_path):
+            return "mount", [], []
+
+        def check_leaf(dir_fd: int, leaf_name: str, orig_path: Path, st: os.stat_result) -> str | None:
+            if in_protected_body_domain(self._relative(orig_path)):
+                return "protected_body"
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    raw = os.readlink(leaf_name, dir_fd=dir_fd)
+                    bound = orig_root.parent if orig_path == orig_root else orig_root
+                    target = Path(os.path.join(orig_path.parent, raw)).resolve(strict=False)
+                    if target != bound.resolve(strict=False) and bound.resolve(strict=False) not in target.parents:
+                        return "external_symlink"
+                    if _link_id(raw) not in published:
+                        return "unproven"
+                except (OSError, RuntimeError):
+                    return "unreadable"
+                return None
+            if stat.S_ISREG(st.st_mode):
+                fd: int | None = None
+                try:
+                    fd = os.open(leaf_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                    try:
+                        fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
+                        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                    except OSError as exc:
+                        if exc.errno == errno.EAGAIN:
+                            return "in_use"
+                        raise
+                    fst = os.fstat(fd)
+                    if _content_state(fst) != _content_state(st):
+                        return "changed"
+                    blob = _hash_content(fd, fst.st_size, self._tick)
+                    if blob not in published:
+                        return "unproven"
+                except _Stop as stop:
+                    return str(stop)
+                except OSError:
+                    return "changed"
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+                return None
+            return "special_file"
+
+        if not root_is_dir:
+            err = check_leaf(q_fd, QUARANTINE_ITEM_NAME, orig_root, item_st)
+            return err, ([] if err else [("", item_st)]), []
+
+        verified_files: list[tuple[str, os.stat_result]] = []
+        verified_dirs: list[tuple[str, tuple[int, int]]] = []
+        pending: list[tuple[str, int, tuple[int, int]]] = []
+        try:
+            root_fd = os.open(QUARANTINE_ITEM_NAME, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=q_fd)
+        except OSError:
+            return "changed", [], []
+        open_fds: list[int] = [root_fd]
+        try:
+            r_fst = os.fstat(root_fd)
+            if (r_fst.st_dev, r_fst.st_ino) != root_id:
+                return "changed", [], []
+            pending.append(("", root_fd, root_id))
+            # Recursive stack walk opening directories with O_NOFOLLOW.
+            walk_stack: list[tuple[str, int, tuple[int, int]]] = [("", root_fd, root_id)]
+            while walk_stack:
+                self._tick()
+                rel_dir, cur_fd, cur_id = walk_stack.pop()
+                verified_dirs.append((rel_dir, cur_id))
+                try:
+                    names = sorted(os.listdir(cur_fd))
+                except OSError:
+                    return "unreadable", [], []
+                if ".git" in names:
+                    return "git_checkout", [], []
+                for name in names:
+                    child_rel = name if rel_dir == "" else f"{rel_dir}/{name}"
+                    orig_child = orig_root / child_rel
+                    if in_protected_body_domain(self._relative(orig_child)):
+                        return "protected_body", [], []
+                    try:
+                        cst = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+                    except OSError:
+                        return "changed", [], []
+                    if stat.S_ISDIR(cst.st_mode):
+                        if name in UNSEARCHED_DIRS:
+                            return "unproven", [], []
+                        if cst.st_dev != root_id[0]:
+                            return "mount", [], []
+                        if _holds_mount(q_item_path / child_rel):
+                            return "mount", [], []
+                        try:
+                            sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                        except OSError:
+                            return "changed", [], []
+                        sub_fst = os.fstat(sub_fd)
+                        if (sub_fst.st_dev, sub_fst.st_ino) != (cst.st_dev, cst.st_ino):
+                            os.close(sub_fd)
+                            return "changed", [], []
+                        if len(open_fds) < 128:
+                            open_fds.append(sub_fd)
+                            walk_stack.append((child_rel, sub_fd, (cst.st_dev, cst.st_ino)))
+                        else:
+                            # Close sub_fd and walk via path segment reopen to stay under FD limits.
+                            os.close(sub_fd)
+                            sub_err, sub_f, sub_d = self._verify_quarantined_subtree(
+                                q_fd, child_rel, orig_root, (cst.st_dev, cst.st_ino), published,
+                            )
+                            if sub_err is not None:
+                                return sub_err, [], []
+                            verified_files.extend(sub_f)
+                            verified_dirs.extend(sub_d)
+                    else:
+                        err = check_leaf(cur_fd, name, orig_child, cst)
+                        if err is not None:
+                            return err, [], []
+                        verified_files.append((child_rel, cst))
+            verified_dirs.reverse()
+            return None, verified_files, verified_dirs
+        except _Stop as stop:
+            return str(stop), [], []
+        finally:
+            for fd in open_fds:
+                os.close(fd)
+
+    def _verify_quarantined_subtree(
+        self,
+        q_fd: int,
+        rel_root: str,
+        orig_root: Path,
+        expected_id: tuple[int, int],
+        published: frozenset[str],
+    ) -> tuple[str | None, list[tuple[str, os.stat_result]], list[tuple[str, tuple[int, int]]]]:
+        """Walk a deep quarantined directory subtree without holding >128 FDs open."""
+        def open_rel_dir(rel: str) -> tuple[int, tuple[int, int]]:
+            fd = os.open(QUARANTINE_ITEM_NAME, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=q_fd)
+            try:
+                for seg in (s for s in rel.split("/") if s):
+                    nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    os.close(fd)
+                    fd = nxt
+                st = os.fstat(fd)
+                return fd, (st.st_dev, st.st_ino)
+            except OSError:
+                os.close(fd)
+                raise
+
+        verified_files: list[tuple[str, os.stat_result]] = []
+        verified_dirs: list[tuple[str, tuple[int, int]]] = []
+        stack: list[tuple[str, tuple[int, int]]] = [(rel_root, expected_id)]
+        while stack:
+            self._tick()
+            cur_rel, cur_id = stack.pop()
+            try:
+                cur_fd, actual_id = open_rel_dir(cur_rel)
+            except OSError:
+                return "changed", [], []
+            try:
+                if actual_id != cur_id:
+                    return "changed", [], []
+                verified_dirs.append((cur_rel, cur_id))
+                names = sorted(os.listdir(cur_fd))
+                if ".git" in names:
+                    return "git_checkout", [], []
+                for name in names:
+                    child_rel = f"{cur_rel}/{name}"
+                    orig_child = orig_root / child_rel
+                    if in_protected_body_domain(self._relative(orig_child)):
+                        return "protected_body", [], []
+                    cst = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+                    if stat.S_ISDIR(cst.st_mode):
+                        if name in UNSEARCHED_DIRS:
+                            return "unproven", [], []
+                        if cst.st_dev != expected_id[0]:
+                            return "mount", [], []
+                        stack.append((child_rel, (cst.st_dev, cst.st_ino)))
+                    elif stat.S_ISLNK(cst.st_mode):
+                        raw = os.readlink(name, dir_fd=cur_fd)
+                        target = Path(os.path.join(orig_child.parent, raw)).resolve(strict=False)
+                        bound = orig_root.resolve(strict=False)
+                        if target != bound and bound not in target.parents:
+                            return "external_symlink", [], []
+                        if _link_id(raw) not in published:
+                            return "unproven", [], []
+                        verified_files.append((child_rel, cst))
+                    elif stat.S_ISREG(cst.st_mode):
+                        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur_fd)
+                        try:
+                            fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
+                            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                            fst = os.fstat(fd)
+                            if _content_state(fst) != _content_state(cst):
+                                return "changed", [], []
+                            if _hash_content(fd, fst.st_size, self._tick) not in published:
+                                return "unproven", [], []
+                        except OSError as exc:
+                            return ("in_use" if exc.errno == errno.EAGAIN else "changed"), [], []
+                        finally:
+                            os.close(fd)
+                        verified_files.append((child_rel, cst))
+                    else:
+                        return "special_file", [], []
+            except OSError:
+                return "changed", [], []
+            finally:
+                os.close(cur_fd)
+        verified_dirs.reverse()
+        return None, verified_files, verified_dirs
+
+    def _open_quarantine_parent(self, q_fd: int, rel_path: str, *, is_root_item: bool = False) -> tuple[int, str]:
+        """Open parent dir fd inside quarantine and return `(dir_fd, leaf_name)`."""
+        if is_root_item or rel_path == "":
+            return os.dup(q_fd), QUARANTINE_ITEM_NAME
+        parts = rel_path.split("/")
+        fd = os.open(QUARANTINE_ITEM_NAME, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=q_fd)
+        try:
+            for seg in parts[:-1]:
+                nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = nxt
+            return fd, parts[-1]
+        except OSError:
+            os.close(fd)
+            raise
+
+    def _delete_quarantined_contents(
+        self,
+        release: Release,
+        entry: Entry,
+        q_dir: Path,
+        q_fd: int,
+        q_dir_id: tuple[int, int],
+        orig_root: Path,
+        root_is_dir: bool,
+        verified_files: list[tuple[str, os.stat_result]],
+        verified_dirs: list[tuple[str, tuple[int, int]]],
+        refusal: Callable[[], str | None],
+    ) -> str | None:
+        """Delete already-verified files and empty directories inside private quarantine."""
+        q_st = os.fstat(q_fd)
+        if (q_st.st_dev, q_st.st_ino) != q_dir_id:
+            return "changed"
+        if not root_is_dir:
+            _rel, info = verified_files[0]
+            handle: int | None = None
+            try:
+                if stat.S_ISREG(info.st_mode):
+                    handle = os.open(QUARANTINE_ITEM_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=q_fd)
+                    fcntl.fcntl(handle, fcntl.F_SETSIG, signal.SIGURG)
+                    fcntl.fcntl(handle, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                with _uninterrupted():
+                    cur = os.stat(QUARANTINE_ITEM_NAME, dir_fd=q_fd, follow_symlinks=False)
+                    if _content_state(cur) != _content_state(info):
+                        return "changed"
+                    if handle is not None and _content_state(os.fstat(handle)) != _content_state(cur):
+                        return "changed"
+                    os.unlink(QUARANTINE_ITEM_NAME, dir_fd=q_fd)
+                    release.files += 1
+                    release.deleted.append(orig_root.name)
+                    release.bytes += info.st_blocks * 512 if info.st_nlink == 1 else 0
+                    release.parked_now = None
+                    with contextlib.suppress(OSError):
+                        os.rmdir(q_dir)
+                entry.deleted.add(orig_root)
+                return None
+            except OSError as exc:
+                return "in_use" if exc.errno == errno.EAGAIN else "changed"
+            finally:
+                if handle is not None:
+                    os.close(handle)
+
+        # Directory root: remove verified files first, checking identity and lease before each unlink.
+        for rel_file, info in verified_files:
+            try:
+                self._tick()
+            except _Stop as stop:
+                return str(stop)
+            pfd: int | None = None
+            handle = None
+            try:
+                pfd, leaf = self._open_quarantine_parent(q_fd, rel_file)
+                if stat.S_ISREG(info.st_mode):
+                    handle = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pfd)
+                    fcntl.fcntl(handle, fcntl.F_SETSIG, signal.SIGURG)
+                    fcntl.fcntl(handle, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                with _uninterrupted():
+                    cur = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
+                    if _content_state(cur) != _content_state(info):
+                        return "changed"
+                    if handle is not None and _content_state(os.fstat(handle)) != _content_state(cur):
+                        return "changed"
+                    os.unlink(leaf, dir_fd=pfd)
+                    release.files += 1
+                    release.deleted.append(rel_file)
+                    release.bytes += info.st_blocks * 512 if info.st_nlink == 1 else 0
+                entry.deleted.add(orig_root / rel_file)
+            except OSError as exc:
+                return "in_use" if exc.errno == errno.EAGAIN else "changed"
+            finally:
+                if handle is not None:
+                    os.close(handle)
+                if pfd is not None:
+                    os.close(pfd)
+
+        # Remove verified empty directories bottom-up.
+        for rel_dir, expected_id in verified_dirs:
+            try:
+                self._tick()
+            except _Stop as stop:
+                return str(stop)
+            pfd = None
+            try:
+                pfd, leaf = self._open_quarantine_parent(q_fd, rel_dir, is_root_item=(rel_dir == ""))
+                with _uninterrupted():
+                    if not self._verify_parked_dir(pfd, leaf, expected_id):
+                        return "changed"
+                    os.rmdir(leaf, dir_fd=pfd)
+                    release.dirs += 1
+                    if rel_dir == "":
+                        release.parked_now = None
+                        with contextlib.suppress(OSError):
+                            os.rmdir(q_dir)
+            except OSError:
+                return "changed"
+            finally:
+                if pfd is not None:
+                    os.close(pfd)
+        return None
 
     def _delete_file(
         self, release: Release, number: int, item: Proven, identity: dict[Path, tuple[int, int]],
@@ -1964,18 +2627,29 @@ class Sweep:
             self._restore_parked(release, folder)
             raise
 
-    def _restore_parked(self, release: Release, folder: int) -> None:
+    def _restore_parked(self, release: Release, folder: int, *, src_dir_fd: int | None = None) -> bool:
         with _uninterrupted():
             parked_item = release.parked_now
-            if parked_item is not None:
-                self._put_back(
-                    parked_item.parked,
-                    parked_item.target,
-                    folder,
-                    expected_identity=parked_item.identity,
-                    expected_is_dir=parked_item.is_dir,
-                )
+            if parked_item is None:
+                return True
+            ok = self._put_back(
+                parked_item.parked,
+                parked_item.target,
+                folder,
+                src_dir_fd=src_dir_fd,
+                expected_identity=parked_item.identity,
+                expected_is_dir=parked_item.is_dir,
+            )
+            if ok:
                 release.parked_now = None
+                release.restore_failed = False
+                if parked_item.quarantine_dir is not None:
+                    with contextlib.suppress(OSError):
+                        os.rmdir(parked_item.quarantine_dir)
+                return True
+            # Never drop parked_now when restore failed: caller must keep pending record.
+            release.restore_failed = True
+            return False
 
     def _put_back(
         self,
@@ -1983,12 +2657,14 @@ class Sweep:
         path: Path,
         folder: int,
         *,
+        src_dir_fd: int | None = None,
         expected_identity: tuple[int, int] | None = None,
         expected_is_dir: bool | None = None,
     ) -> bool:
-        """Give a file or directory its name again without replacing destination or touching a swapped item."""
+        """Atomically restore a file or directory without ever overwriting an existing destination."""
+        src_fd = folder if src_dir_fd is None else src_dir_fd
         try:
-            st = os.stat(parked, dir_fd=folder, follow_symlinks=False)
+            st = os.stat(parked, dir_fd=src_fd, follow_symlinks=False)
             if expected_identity is not None and (st.st_dev, st.st_ino) != expected_identity:
                 self._note_error(f"{path} stays as {parked}: parked identity changed")
                 return False
@@ -1996,16 +2672,7 @@ class Sweep:
             if expected_is_dir is not None and is_dir != expected_is_dir:
                 self._note_error(f"{path} stays as {parked}: parked type changed")
                 return False
-            if is_dir:
-                try:
-                    os.stat(path.name, dir_fd=folder, follow_symlinks=False)
-                except FileNotFoundError:
-                    os.rename(parked, path.name, src_dir_fd=folder, dst_dir_fd=folder)
-                    return True
-                self._note_error(f"{path} stays as {parked}: destination exists")
-                return False
-            os.link(parked, path.name, src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=False)
-            os.unlink(parked, dir_fd=folder)
+            _renameat2_noreplace(src_fd, parked, folder, path.name)
             return True
         except OSError as exc:
             self._note_error(f"{path} stays as {parked}: {exc}")
@@ -2142,35 +2809,55 @@ class Sweep:
         return True
 
     def settle_release(self, reason: str | None) -> None:
-        """Restore any parked item, then put the release on record with what it really did."""
+        """Restore any un-deleted parked/quarantined item, persist pending on failure, then book actuals."""
         with _uninterrupted():
             release, self._release = self._release, None
             if release is None:
                 return
-            if release.parked_now is not None:
+            if release.parked_now is not None and not release.deleting_started:
                 parked_item = release.parked_now
-                release.parked_now = None
+                parent_fd: int | None = None
+                src_fd: int | None = None
                 try:
-                    folder = os.open(parked_item.target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                except OSError as exc:
-                    self._note_error(f"{parked_item.target} stays as {parked_item.parked}: {exc}")
-                else:
-                    try:
-                        if self._is_in_place(parked_item.target.parent, folder, {parked_item.target.parent: parked_item.parent_identity}):
-                            if os.path.lexists(parked_item.target.parent / parked_item.parked):
-                                self._put_back(
-                                    parked_item.parked,
-                                    parked_item.target,
-                                    folder,
-                                    expected_identity=parked_item.identity,
-                                    expected_is_dir=parked_item.is_dir,
-                                )
+                    parent_fd = os.open(parked_item.target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    if not self._is_in_place(parked_item.target.parent, parent_fd, {parked_item.target.parent: parked_item.parent_identity}):
+                        release.restore_failed = True
+                        self._note_error(f"{parked_item.target} stays as {parked_item.parked}: parent identity changed")
+                    else:
+                        if parked_item.quarantine_dir is not None:
+                            src_fd = os.open(parked_item.quarantine_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                            q_st = os.fstat(src_fd)
+                            if parked_item.quarantine_dir_identity is not None and (q_st.st_dev, q_st.st_ino) != parked_item.quarantine_dir_identity:
+                                release.restore_failed = True
+                                self._note_error(f"{parked_item.target} stays in quarantine: quarantine dir identity changed")
+                                os.close(src_fd)
+                                src_fd = None
                         else:
-                            self._note_error(f"{parked_item.target} stays as {parked_item.parked}: parent identity changed")
-                    finally:
-                        os.close(folder)
+                            src_fd = os.dup(parent_fd)
+                        if src_fd is not None:
+                            try:
+                                os.stat(parked_item.parked, dir_fd=src_fd, follow_symlinks=False)
+                                self._restore_parked(release, parent_fd, src_dir_fd=src_fd)
+                            except FileNotFoundError:
+                                release.parked_now = None
+                                if parked_item.quarantine_dir is not None:
+                                    with contextlib.suppress(OSError):
+                                        os.rmdir(parked_item.quarantine_dir)
+                except OSError as exc:
+                    release.restore_failed = True
+                    self._note_error(f"{parked_item.target} stays as {parked_item.parked}: {exc}")
+                finally:
+                    if src_fd is not None:
+                        os.close(src_fd)
+                    if parent_fd is not None:
+                        os.close(parent_fd)
+
+            unfinished_parked = release.parked_now is not None or release.restore_failed
+            if self.apply and unfinished_parked:
+                release.stage = "deleting" if release.deleting_started else "restore_failed"
+                self._persist_pending(release)
             if self.apply:
-                self._remember(release, unfinished=reason is not None or not release.compared)
+                self._remember(release, unfinished=reason is not None or not release.compared or unfinished_parked)
             if release.files or release.dirs:
                 row = {
                     "id": release.id, "name": release.name, "checkout": release.kind, "bytes": release.bytes,
@@ -2178,11 +2865,11 @@ class Sweep:
                     "kept_files": release.kept_files + release.planned - release.files,
                     "checks": release.checks, **release.evidence,
                 }
-                if reason is not None:
-                    row |= {"partial": True, "stopped": reason}
+                if reason is not None or unfinished_parked:
+                    row |= {"partial": True, "stopped": reason or "restore_failed"}
                 if not self._book(row):
-                    return  # The record stays, and the next release or sweep settles it.
-            if self.apply and self._pending_path is not None:
+                    return  # Keep pending until audit log succeeds.
+            if self.apply and self._pending_path is not None and not unfinished_parked:
                 try:
                     self._pending_path.unlink(missing_ok=True)
                 except OSError as exc:  # The next release settles it before it deletes anything.
@@ -2224,80 +2911,142 @@ class Sweep:
         return any(path == Path(root) or Path(root) in path.parents for _place, root in self._places)
 
     def recover_release(self) -> None:
-        """Settle a release a kill left behind, verifying all identities before moving anything."""
+        """Settle a release left behind by a kill or restore failure.
+
+        Never infers reclaimed bytes/files/dirs from missing paths. Unknown
+        reclaimed amounts are booked as 0 with `reclaimed_unknown: true`, and
+        `release-pending.json` is preserved until every parked/quarantined item
+        is provably restored or cleanly settled.
+        """
         pending = self._pending_path
         if pending is None or not pending.exists():
             return
         record = json.loads(pending.read_text(encoding="utf-8"))
         root = Path(record["root"])
         raw_files = record.get("files") or []
-        raw_dirs = record.get("dirs") or []
+        evidence = record.get("evidence") or {}
 
-        def missing_counts() -> tuple[list[int], list[str]]:
-            gone_f = [
-                int(entry[1]) for entry in raw_files
-                if isinstance(entry, list) and len(entry) >= 2 and not os.path.lexists(root / str(entry[0]))
-            ]
-            gone_d: list[str] = []
-            for entry in raw_dirs:
-                rel_d = str(entry[0]) if isinstance(entry, list) and entry else str(entry)
-                target_d = root if rel_d == "" else root / rel_d
-                if not os.path.lexists(target_d):
-                    gone_d.append(rel_d)
-            return gone_f, gone_d
+        def book_unknown_once(extra: dict[str, Any]) -> None:
+            if self._is_booked(record["id"]):
+                return
+            row = {
+                "id": record["id"],
+                "name": record["name"],
+                "checkout": record["checkout"],
+                "bytes": 0,
+                "files": 0,
+                "dirs": 0,
+                "kept_files": record.get("kept_files", 0) + len(raw_files),
+                **evidence,
+                "partial": True,
+                "stopped": "killed",
+                "recovered": True,
+                "reclaimed_unknown": True,
+                **extra,
+            }
+            if not self._book(row):
+                raise OSError("the audit log cannot be written")
 
-        def book_once(extra: dict[str, Any]) -> None:
-            gone_f, gone_d = missing_counts()
-            if not self._is_booked(record["id"]) and (gone_f or gone_d or not os.path.lexists(root)):
-                row = {
-                    "id": record["id"], "name": record["name"], "checkout": record["checkout"],
-                    "bytes": sum(gone_f), "files": len(gone_f), "dirs": len(gone_d),
-                    "kept_files": record["kept_files"] + len(raw_files) - len(gone_f),
-                    **record["evidence"], "partial": True, "stopped": "killed", "recovered": True,
-                    **extra,
-                }
-                if not self._book(row):
-                    raise OSError("the audit log cannot be written")
-
+        is_legacy = record.get("version") != 2 or record.get("checkout") == "worktree"
         root_id = self._parse_identity_pair(record.get("root_identity"))
         parent_id = self._parse_identity_pair(record.get("root_parent_identity"))
-        is_legacy_worktree = record.get("checkout") == "worktree"
-        has_identity_fields = (
-            not is_legacy_worktree
-            and root_id is not None
-            and parent_id is not None
-            and self._in_scratch_places(root)
-        )
-        identity_changed = False
-        if has_identity_fields:
-            try:
-                p_info = root.parent.lstat()
-                if os.path.realpath(root.parent) != str(root.parent) or (p_info.st_dev, p_info.st_ino) != parent_id:
-                    identity_changed = True
-                if not identity_changed and os.path.lexists(root):
-                    r_info = root.lstat()
-                    if os.path.realpath(root) != str(root) or (r_info.st_dev, r_info.st_ino) != root_id:
-                        identity_changed = True
-            except OSError:
-                identity_changed = True
-        if not has_identity_fields or identity_changed:
-            # Never touch or move parked items before root and parent identities are proven.
-            book_once({"identity_unverified": True})
-            msg = (
-                "pending release root/parent identity changed; preserved for reconciliation"
-                if identity_changed
-                else "pending release lacks verified identity; preserved for reconciliation"
-            )
-            raise ValueError(msg)
-        assert root_id is not None and parent_id is not None
-        complete = self._put_back_parked(record, root, parent_id, root_id)
-        if not complete:
-            book_once({"recovery_incomplete": True})
-            raise ValueError("pending release recovery incomplete; preserved for reconciliation")
-        book_once({})
-        if record["checkout"] == "files" and os.path.lexists(root):
-            self.progress["touched"].setdefault(str(root), [])
-        pending.unlink()
+        if is_legacy or root_id is None or parent_id is None or not self._in_scratch_places(root):
+            book_unknown_once({"identity_unverified": True})
+            raise ValueError("pending release lacks verified identity; preserved for reconciliation")
+
+        q_dir_raw = record.get("quarantine_dir")
+        q_dir_id = self._parse_identity_pair(record.get("quarantine_dir_identity"))
+        q_item_name = str(record.get("quarantine_name") or QUARANTINE_ITEM_NAME)
+        q_item_id = self._parse_identity_pair(record.get("quarantined_identity"))
+        stage = str(record.get("stage") or "")
+        q_dir = Path(q_dir_raw) if isinstance(q_dir_raw, str) and q_dir_raw else None
+
+        # Verify parent identity first without moving anything.
+        try:
+            parent_fd = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            book_unknown_once({"identity_unverified": True})
+            raise ValueError("pending release parent identity changed; preserved for reconciliation") from None
+        q_fd: int | None = None
+        try:
+            if not self._is_in_place(root.parent, parent_fd, {root.parent: parent_id}):
+                book_unknown_once({"identity_unverified": True})
+                raise ValueError("pending release root/parent identity changed; preserved for reconciliation")
+            if q_dir is None or q_dir_id is None:
+                book_unknown_once({"identity_unverified": True})
+                raise ValueError("pending release quarantine identity missing; preserved for reconciliation")
+
+            q_exists = os.path.lexists(q_dir)
+            if q_exists:
+                try:
+                    q_fd = os.open(q_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    q_st = os.fstat(q_fd)
+                except OSError:
+                    book_unknown_once({"identity_unverified": True})
+                    raise ValueError("pending release quarantine unreadable; preserved for reconciliation") from None
+                if (q_st.st_dev, q_st.st_ino) != q_dir_id or os.path.realpath(q_dir) != str(q_dir):
+                    book_unknown_once({"identity_unverified": True})
+                    raise ValueError("pending release quarantine identity changed; preserved for reconciliation")
+
+            q_item_exists = False
+            if q_fd is not None:
+                try:
+                    q_item_st = os.stat(q_item_name, dir_fd=q_fd, follow_symlinks=False)
+                    q_item_exists = True
+                    expected_item_id = q_item_id or root_id
+                    if (q_item_st.st_dev, q_item_st.st_ino) != expected_item_id:
+                        book_unknown_once({"identity_unverified": True})
+                        raise ValueError("pending release quarantined item identity changed; preserved for reconciliation")
+                except FileNotFoundError:
+                    q_item_exists = False
+
+            if stage in {"pre_quarantine", "quarantined", "restore_failed"}:
+                if q_item_exists and q_fd is not None:
+                    expected_item_id = q_item_id or root_id
+                    ok = self._put_back(
+                        q_item_name,
+                        root,
+                        parent_fd,
+                        src_dir_fd=q_fd,
+                        expected_identity=expected_item_id,
+                        expected_is_dir=bool(record.get("root_is_dir", True)),
+                    )
+                    if not ok:
+                        raise ValueError("pending release recovery incomplete; destination occupied or restore failed")
+                    with contextlib.suppress(OSError):
+                        os.rmdir(q_dir)
+                    pending.unlink()
+                    return
+                # Quarantine item already gone: confirm root still matches original identity.
+                try:
+                    r_st = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
+                    if (r_st.st_dev, r_st.st_ino) == root_id:
+                        if q_exists:
+                            with contextlib.suppress(OSError):
+                                os.rmdir(q_dir)
+                        pending.unlink()
+                        return
+                except FileNotFoundError:
+                    pass
+                book_unknown_once({"recovery_incomplete": True})
+                raise ValueError("pending release item missing unexpectedly; preserved for reconciliation")
+
+            if stage == "deleting":
+                book_unknown_once({})
+                if q_item_exists:
+                    raise ValueError("pending release deleting stage has quarantined leftovers; preserved for reconciliation")
+                if q_exists:
+                    with contextlib.suppress(OSError):
+                        os.rmdir(q_dir)
+                pending.unlink()
+                return
+
+            book_unknown_once({"identity_unverified": True})
+            raise ValueError(f"pending release has unknown stage {stage!r}; preserved for reconciliation")
+        finally:
+            if q_fd is not None:
+                os.close(q_fd)
+            os.close(parent_fd)
 
     def _put_back_parked(
         self,
@@ -2406,14 +3155,69 @@ class Sweep:
     def _progress_path(self) -> Path | None:
         return self.report_dir / "progress.json" if self.report_dir else None
 
+    @staticmethod
+    def _root_identity(path: Path) -> list[int] | None:
+        try:
+            st = path.lstat()
+            return [st.st_dev, st.st_ino, st.st_mode]
+        except OSError:
+            return None
+
+    @staticmethod
+    def _snapshot_valid(root: Path, snapshot: dict[str, Any] | None) -> bool:
+        """Verify bound root identity, scanned directories, and scanned file signatures."""
+        if not isinstance(snapshot, dict) or not snapshot.get("cacheable", True):
+            return False
+        expected_root_id = snapshot.get("root_identity")
+        expected_root_sig = snapshot.get("root_sig")
+        if not isinstance(expected_root_id, list) or not isinstance(expected_root_sig, list):
+            return False
+        try:
+            st = root.lstat()
+        except OSError:
+            return False
+        if [st.st_dev, st.st_ino, st.st_mode] != expected_root_id or list(_signature(st)) != expected_root_sig:
+            return False
+        dir_sigs = snapshot.get("dir_sigs")
+        if isinstance(dir_sigs, dict):
+            for rel_d, exp_sig in dir_sigs.items():
+                target = root if rel_d == "" else root / rel_d
+                try:
+                    cur_st = target.lstat()
+                except OSError:
+                    return False
+                if list(_signature(cur_st)) != exp_sig:
+                    return False
+        file_sigs = snapshot.get("file_sigs")
+        if isinstance(file_sigs, dict):
+            for rel_f, exp_sig in file_sigs.items():
+                target = root / rel_f
+                try:
+                    cur_st = target.lstat()
+                except OSError:
+                    return False
+                cur_sig = [cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns, cur_st.st_ctime_ns]
+                if cur_sig != exp_sig:
+                    return False
+        return True
+
     def load_progress(self) -> None:
-        """Without it every entry is looked at again, in the order of age."""
+        """Load cross-sweep progress, discarding entries whose root identity no longer matches."""
         if self._progress_path is None:
             return
         try:
             known = json.loads(self._progress_path.read_text(encoding="utf-8"))
             for key, value in self.progress.items():
-                if isinstance(known.get(key), dict):
+                if not isinstance(known.get(key), dict):
+                    continue
+                if key == "measured":
+                    for path_s, item in known[key].items():
+                        if not os.path.lexists(path_s) or not isinstance(item, dict):
+                            continue
+                        if "root_identity" in item and self._root_identity(Path(path_s)) != item["root_identity"]:
+                            continue
+                        value[path_s] = item
+                else:
                     value.update({path: item for path, item in known[key].items() if os.path.lexists(path)})
         except FileNotFoundError:
             pass
@@ -2468,13 +3272,13 @@ class Sweep:
             stays(reason)
             return False
         busy_names = self.busy()
-        if self._occupancy_error is not None:
-            stays("occupancy_unknown")
-            return False
         if entry.name in busy_names:
             reason = self._busy_reason(entry.name)
             stays(reason)
             return reason != "in_use"
+        if self._occupancy_error is not None:
+            stays("occupancy_unknown")
+            return False
         if _holds_mount(path):
             stays("mount")
             return False
@@ -2531,8 +3335,13 @@ class Sweep:
                     entry.gone = True
 
     def _release_checkout(self, entry: Entry, root: Path, own_git: bool) -> tuple[str | None, dict[Path, str]]:
-        """(why the checkout stays, what in it stays for a reason of its own)."""
-        # Registered worktrees and standalone clones are always kept whole; never dismantle them.
+        """Release a non-Git checkout only when 100% of its contents are proven published.
+
+        Registered worktrees and standalone clones are always kept whole.
+        Unsafe in-place partial file-by-file dismantling is abandoned: if any
+        file is unproven or time expires before proof finishes, keep the whole
+        checkout untouched.
+        """
         if own_git:
             if str(root) in self._worktrees:
                 self.keep("worktree")
@@ -2548,18 +3357,20 @@ class Sweep:
             self.keep("checkout_recent")
             return "checkout_recent", {}
         tree = self._tree(root, own_git=False)
+        if tree.kept:
+            self.keep("checkout_unsaved")
+            return tree.kept.get(root, "beside_unsaved"), tree.kept
         if not self._is_from_its_run(entry, tree):
             self.keep("owner_unknown")
             return "owner_unknown", {}
-        proven = self._prove(tree, partly=True)
-        unsaved = not proven and (bool(tree.kept) or not tree.dirs)
-        if unsaved:
+        proven = self._prove(tree, partly=False)
+        if tree.kept:
+            if "time_share" in tree.kept.values():
+                self.keep("time_share")
+                return "time_share", tree.kept
             self.keep("checkout_unsaved")
             return tree.kept.get(root, "beside_unsaved"), tree.kept
         reason = self._delete(entry, tree, proven, whole=False)
-        if reason is None and "time_share" in tree.kept.values():
-            reason = "time_share"
-            self.keep(reason)
         return reason, tree.kept
 
     def _guarded(self, place: str, path: Path) -> None:
@@ -2607,6 +3418,8 @@ class Sweep:
             if not os.path.isdir(root):
                 continue
             for child in os.scandir(root):
+                if child.name.startswith(QUARANTINE_PREFIX):
+                    continue
                 self._known[place].add(child.name)
                 try:
                     info = child.stat(follow_symlinks=False)
@@ -2698,6 +3511,15 @@ class Sweep:
             only = entry.reasons[entry.path] if len(entry.reasons) == 1 else None
             cached_rows = known.get("rows") if (only is not None and known.get("because") == only) else None
             saved_cursor = known.get("cursor")
+            # Validate bound root identity and scanned content before reusing cache or cursor.
+            if cached_rows is not None and not self._snapshot_valid(entry.path, known.get("snapshot")):
+                cached_rows = None
+                known.pop("rows", None)
+                known.pop("measured_at", None)
+                known.pop("snapshot", None)
+            if saved_cursor is not None and not self._snapshot_valid(entry.path, saved_cursor):
+                saved_cursor = None
+                known.pop("cursor", None)
             unvisited = False
             partial_scan = False
             needs_measure = (
@@ -2712,29 +3534,41 @@ class Sweep:
                     unvisited = saved_cursor is None
                     partial_scan = saved_cursor is not None
                 else:
-                    item_end = min(end, time.monotonic() + LISTING_ITEM_SECONDS) if bounded else float("inf")
+                    base_cap = LISTING_ITEM_SECONDS
+                    if saved_cursor is not None:
+                        max_attempts = max(
+                            (int(p.get("attempts") or 0) for p in (saved_cursor.get("repo_progress") or {}).values()),
+                            default=0,
+                        )
+                        if max_attempts > 0:
+                            base_cap = LISTING_ITEM_SECONDS * (2 ** min(max_attempts, 3))
+                    item_end = min(end, time.monotonic() + base_cap) if bounded else float("inf")
                     if saved_cursor is not None:
                         fresh, visited_any, next_cursor = self._measure(entry, item_end, saved_cursor)
                     else:
                         fresh, visited_any, next_cursor = self._measure(entry, item_end)
                     if fresh is not None:
                         now_ts = time.time()
+                        snap = next_cursor if isinstance(next_cursor, dict) and "root_identity" in next_cursor else None
                         known = {
                             "at": now_ts,
                             "attempted_at": now_ts,
                             "measured_at": now_ts,
                             "because": only,
                             "rows": fresh,
+                            **({"root_identity": snap["root_identity"], "snapshot": snap} if snap is not None else {}),
                         }
                         cached_rows = fresh
                     elif visited_any:
                         # Rotate behind unvisited items and persist cursor so large items resume next round.
                         known = {
-                            **{k: v for k, v in known.items() if k not in ("measured_at", "rows")},
+                            **{k: v for k, v in known.items() if k not in ("measured_at", "rows", "snapshot")},
                             "attempted_at": time.time(),
                         }
                         if next_cursor is not None:
                             known["cursor"] = next_cursor
+                            if "root_identity" in next_cursor:
+                                known["root_identity"] = next_cursor["root_identity"]
                         partial_scan = True
                         cached_rows = None
                     else:
@@ -2748,10 +3582,12 @@ class Sweep:
                 ]
             measured.pop(key, None)
             if known:
-                if only is not None and cached_rows is not None:
+                if only is not None and cached_rows is not None and (known.get("snapshot") or {}).get("cacheable", False):
                     measured[key] = known
                 elif "cursor" in known:
                     kept_state = {"attempted_at": known["attempted_at"], "cursor": known["cursor"]}
+                    if "root_identity" in known:
+                        kept_state["root_identity"] = known["root_identity"]
                     measured[key] = kept_state
                 elif "attempted_at" in known:
                     measured[key] = {"attempted_at": known["attempted_at"]}
@@ -2760,9 +3596,45 @@ class Sweep:
             use_kinds = sorted(self._use_kinds.get(entry.name) or ())
             enriched = []
             for row in rows:
-                extra = {"used_by": use_kinds} if (row["because"] == "in_use" and use_kinds) else {}
-                enriched.append({"entry": entry.name, **row, **extra, **self._with_branch(owner, row)})
+                row_copy = dict(row)
+                if row_copy.get("files") is None and "git" not in row_copy:
+                    if row_copy.get("unreadable"):
+                        unknown_tag = "unreadable"
+                    elif row_copy.get("submount_excluded"):
+                        unknown_tag = "submount_excluded"
+                    elif row_copy.get("partial_scan"):
+                        unknown_tag = "partial_scan"
+                    elif row_copy.get("unvisited"):
+                        unknown_tag = "unvisited"
+                    else:
+                        unknown_tag = "unmeasured"
+                    row_copy["git"] = {"unknown": unknown_tag}
+                extra = {"used_by": use_kinds} if (row_copy["because"] == "in_use" and use_kinds) else {}
+                enriched.append({"entry": entry.name, **row_copy, **extra, **self._with_branch(owner, row_copy)})
             self.listing += enriched
+
+        # Cross-entry hardlink deduplication so shared inodes across scratch entries count once.
+        sweep_seen_inodes: set[tuple[int, int]] = set()
+        for row in self.listing:
+            links = row.pop("_multi_links", None)
+            if not links or row.get("files") is None:
+                continue
+            alloc = int(row.get("allocated_bytes") or 0)
+            dup_count = int(row.get("hardlink_duplicates") or 0)
+            dup_bytes = int(row.get("hardlink_duplicate_bytes") or 0)
+            for dev, ino, size_bytes in links:
+                ikey = (int(dev), int(ino))
+                if ikey in sweep_seen_inodes:
+                    alloc -= int(size_bytes)
+                    dup_count += 1
+                    dup_bytes += int(size_bytes)
+                else:
+                    sweep_seen_inodes.add(ikey)
+            alloc = max(0, alloc)
+            row["allocated_bytes"] = alloc
+            row["bytes"] = alloc
+            row["hardlink_duplicates"] = dup_count
+            row["hardlink_duplicate_bytes"] = dup_bytes
         self._write_list()
 
     def _shown(self, path: Path) -> str:
@@ -2804,6 +3676,7 @@ class Sweep:
                 "submounts_excluded": 0,
                 "unreadable": False,
                 "submount_excluded": False,
+                "multi_links": [],
             }
 
         reasons_sig = sorted([rel_of(p), r] for p, r in entry.reasons.items())
@@ -2813,7 +3686,8 @@ class Sweep:
                 entry.reasons.setdefault(path_of(rel_p), reason)
         else:
             try:
-                root_dev = entry.path.lstat().st_dev
+                root_st = entry.path.lstat()
+                root_dev = root_st.st_dev
             except OSError:
                 entry.reasons.setdefault(entry.path, "unreadable")
                 return [
@@ -2825,16 +3699,23 @@ class Sweep:
                         "allocated_bytes": None,
                         "apparent_bytes": None,
                         "unreadable": True,
+                        "git": {"unknown": "unreadable"},
                     }
                 ], True, None
             state = {
                 "reasons_sig": reasons_sig,
                 "root_dev": root_dev,
+                "root_identity": [root_st.st_dev, root_st.st_ino, root_st.st_mode],
+                "root_sig": list(_signature(root_st)),
+                "dir_sigs": {"": list(_signature(root_st))},
+                "file_sigs": {},
+                "cacheable": True,
                 "pending": [["", "", None]],
                 "totals": {rel_of(p): new_bucket() for p in entry.reasons},
                 "seen_inodes": [],
                 "repositories": {},
                 "repo_results": {},
+                "repo_progress": {},
                 "extra_reasons": [],
             }
 
@@ -2848,6 +3729,9 @@ class Sweep:
         seen_inodes: set[tuple[int, int]] = {(pair[0], pair[1]) for pair in state["seen_inodes"]}
         repositories: dict[str, bool] = state["repositories"]
         repo_results: dict[str, dict[str, Any]] = state["repo_results"]
+        repo_progress: dict[str, dict[str, Any]] = state.setdefault("repo_progress", {})
+        dir_sigs: dict[str, list[int]] = state.setdefault("dir_sigs", {})
+        file_sigs: dict[str, list[int]] = state.setdefault("file_sigs", {})
         extra_reasons: list[list[str]] = state["extra_reasons"]
         root_dev = int(state["root_dev"])
         visited_any = False
@@ -2864,10 +3748,13 @@ class Sweep:
             path = path_of(rel_path)
             if rel_path in totals:
                 rel_item = rel_path
-            item_path = path_of(rel_item)
             try:
                 info = path.lstat()
                 if stat.S_ISDIR(info.st_mode):
+                    if len(dir_sigs) < MAX_SNAPSHOT_FILES:
+                        dir_sigs[rel_path] = list(_signature(info))
+                    else:
+                        state["cacheable"] = False
                     if mount_points is None:
                         totals.setdefault(rel_path, new_bucket())["unreadable"] = True
                         entry.reasons.setdefault(path, "unreadable")
@@ -2886,16 +3773,23 @@ class Sweep:
                         extra_reasons.append([rel_path, "mount"])
                         continue
                     names = sorted(os.listdir(path))
-                    if ".git" in names and entry.reasons.get(item_path) not in SETTLED_REASONS:
-                        entry.reasons.setdefault(path, entry.reasons[item_path])
-                        extra_reasons.append([rel_path, entry.reasons[path]])
-                        rel_item = rel_repo = rel_path
-                        totals.setdefault(rel_path, new_bucket())
+                    # Unified Git status collection for ALL kept reasons (including excluded/in_use/open_task/recent).
+                    if ".git" in names:
+                        if rel_path != "" and rel_path not in totals:
+                            entry.reasons.setdefault(path, entry.reasons[path_of(rel_item)])
+                            extra_reasons.append([rel_path, entry.reasons[path]])
+                            rel_item = rel_path
+                            totals.setdefault(rel_path, new_bucket())
+                        rel_repo = rel_path
                         repositories.setdefault(rel_path, False)
                     for name in reversed(names):
                         child_rel = name if rel_path == "" else f"{rel_path}/{name}"
                         pending.append([child_rel, rel_item, rel_repo])
                 elif path not in entry.deleted:
+                    if len(file_sigs) < MAX_SNAPSHOT_FILES:
+                        file_sigs[rel_path] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+                    else:
+                        state["cacheable"] = False
                     bucket = totals.setdefault(rel_item, new_bucket())
                     apparent = info.st_size
                     alloc = info.st_blocks * 512
@@ -2909,6 +3803,7 @@ class Sweep:
                         else:
                             seen_inodes.add(inode_key)
                             bucket["allocated_bytes"] += alloc
+                            bucket.setdefault("multi_links", []).append([info.st_dev, info.st_ino, alloc])
                     else:
                         bucket["allocated_bytes"] += alloc
             except FileNotFoundError:
@@ -2923,7 +3818,7 @@ class Sweep:
                     if ".git" not in path.relative_to(repo_path).parts:
                         repositories[rel_repo] |= in_protected_body_domain(self._relative(path))
 
-        # Walk complete; collect read-only git state obeying remaining budget.
+        # Walk complete; collect read-only git state in resumable stages obeying remaining budget.
         for rel_repo in sorted(repositories):
             if rel_repo in repo_results:
                 continue
@@ -2934,10 +3829,31 @@ class Sweep:
             reg_info = self._worktree_registration_info(repo_path)
             if repositories[rel_repo]:
                 git_info: dict[str, Any] = {"unknown": "protected_body"}
-            else:
-                git_info = self._git_state(repo_path, deadline=end if end != float("inf") else None)
-                if git_info.get("unknown") == "no time" and end != float("inf"):
+                repo_results[rel_repo] = {"registration": reg_info, "git": git_info}
+                continue
+            prog = repo_progress.setdefault(rel_repo, {})
+            git_info = self._git_state(
+                repo_path,
+                deadline=end if end != float("inf") else None,
+                progress=prog,
+            )
+            if git_info.get("unknown") == "no time" and end != float("inf"):
+                attempts = int(prog.get("attempts") or 0) + 1
+                prog["attempts"] = attempts
+                if attempts < MAX_GIT_STAGE_ATTEMPTS:
                     return None, visited_any, save_cursor()
+                # Retry cap reached: mark explicitly incomplete so the row completes with real byte counts.
+                partial_fields = {
+                    k: v for k, v in (prog.get("partial") or {}).items()
+                    if k in ("branch", "commit", "changed", "untracked", "ignored", "stashes", "unpushed")
+                }
+                git_info = {
+                    **partial_fields,
+                    "unknown": "git_query_incomplete",
+                    "incomplete": True,
+                    "stage": prog.get("failed_stage") or "unknown",
+                    "attempts": attempts,
+                }
             repo_results[rel_repo] = {"registration": reg_info, "git": git_info}
 
         rows = []
@@ -2955,6 +3871,7 @@ class Sweep:
             ):
                 continue
             if bucket["unreadable"] or bucket["submount_excluded"]:
+                unknown_tag = "unreadable" if bucket["unreadable"] else "submount_excluded"
                 row: dict[str, Any] = {
                     "path": self._shown(path),
                     "because": because,
@@ -2962,6 +3879,7 @@ class Sweep:
                     "bytes": None,
                     "allocated_bytes": None,
                     "apparent_bytes": None,
+                    "git": {"unknown": unknown_tag},
                 }
                 if bucket["unreadable"]:
                     row["unreadable"] = True
@@ -2979,14 +3897,33 @@ class Sweep:
                     "hardlink_duplicate_bytes": bucket["hardlink_duplicate_bytes"],
                     "submounts_excluded": bucket["submounts_excluded"],
                 }
+                if bucket.get("multi_links"):
+                    row["_multi_links"] = bucket["multi_links"]
             if rel_p in repositories and rel_p in repo_results:
                 row["registration"] = repo_results[rel_p]["registration"]
                 row["git"] = repo_results[rel_p]["git"]
+                if repo_results[rel_p]["git"].get("incomplete"):
+                    row["git_incomplete"] = True
             rows.append(row)
-        return rows, visited_any, None
+        snapshot_meta = {
+            "root_identity": state["root_identity"],
+            "root_sig": state["root_sig"],
+            "dir_sigs": dir_sigs,
+            "file_sigs": file_sigs,
+            "cacheable": bool(state.get("cacheable", True)),
+        }
+        return rows, visited_any, snapshot_meta
 
-    def _git_state(self, root: Path, *, deadline: float | None = None) -> dict[str, Any]:
-        """What a repository holds that no pushed commit does, in numbers. Nothing in it is changed."""
+    def _git_state(
+        self,
+        root: Path,
+        *,
+        deadline: float | None = None,
+        progress: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """What a repository holds that no pushed commit does, in numbers, in resumable stages."""
+        prog = progress if progress is not None else {}
+        partial: dict[str, Any] = prog.setdefault("partial", {})
         try:
             refusal = git_metadata_source_refusal(root)
             if refusal is not None:
@@ -3001,48 +3938,97 @@ class Sweep:
                     raise OSError(result.stderr.strip()[:160])
                 return result.stdout
 
-            counts = Counter(dict.fromkeys(("changed", "untracked", "ignored"), 0))
-            state: dict[str, Any] = {"branch": None, "commit": None}
-            lines = iter(ask("status", "--porcelain=v2", "--branch", "--untracked-files=all", "--ignored", "-z").split("\0"))
-            for line in lines:
-                if line.startswith("# branch.oid "):
-                    state["commit"] = line.split(" ", 2)[2]
-                elif line.startswith("# branch.head "):
-                    state["branch"] = line.split(" ", 2)[2]
-                elif line[:2] in {"1 ", "2 ", "u "}:
-                    counts["changed"] += 1
-                    if line[0] == "2":
-                        next(lines, None)  # The name before the rename.
-                elif line[:2] in {"? ", "! "}:
-                    counts["untracked" if line[0] == "?" else "ignored"] += 1
-            tips = {state["commit"]: "HEAD"}
-            stashes = 0
-            if (root / ".git").is_dir():  # A linked worktree shares all its refs, and they stay.
-                for line in ask("for-each-ref", "--format=%(objectname) %(refname)").splitlines():
-                    tip, _space, ref = line.partition(" ")
-                    if ref == "refs/stash":
-                        stashes = len(ask("stash", "list").splitlines())
-                    elif not ref.startswith("refs/remotes/"):
-                        tips.setdefault(tip, ref)
+            # Stage 1: status (branch, commit, changed/untracked/ignored counts).
+            if not prog.get("status_done"):
+                prog["failed_stage"] = "status"
+                counts = Counter(dict.fromkeys(("changed", "untracked", "ignored"), 0))
+                state: dict[str, Any] = {"branch": None, "commit": None}
+                lines = iter(ask("status", "--porcelain=v2", "--branch", "--untracked-files=all", "--ignored", "-z").split("\0"))
+                for line in lines:
+                    if line.startswith("# branch.oid "):
+                        state["commit"] = line.split(" ", 2)[2]
+                    elif line.startswith("# branch.head "):
+                        state["branch"] = line.split(" ", 2)[2]
+                    elif line[:2] in {"1 ", "2 ", "u "}:
+                        counts["changed"] += 1
+                        if line[0] == "2":
+                            next(lines, None)  # The name before the rename.
+                    elif line[:2] in {"? ", "! "}:
+                        counts["untracked" if line[0] == "?" else "ignored"] += 1
+                partial.update(state)
+                partial.update(counts)
+                prog["status_done"] = True
+                prog["tips"] = {state["commit"]: "HEAD"} if state.get("commit") else {}
+                prog["stashes"] = 0
+
+            # Stage 2: local refs & stashes.
+            if not prog.get("refs_done"):
+                prog["failed_stage"] = "refs"
+                tips: dict[str, str] = dict(prog.get("tips") or {})
+                stashes = int(prog.get("stashes") or 0)
+                if (root / ".git").is_dir():  # A linked worktree shares all its refs, and they stay.
+                    for line in ask("for-each-ref", "--format=%(objectname) %(refname)").splitlines():
+                        tip, _space, ref = line.partition(" ")
+                        if ref == "refs/stash":
+                            stashes = len(ask("stash", "list").splitlines())
+                        elif not ref.startswith("refs/remotes/"):
+                            tips.setdefault(tip, ref)
+                prog["tips"] = tips
+                prog["stashes"] = stashes
+                partial["stashes"] = stashes
+                prog["refs_done"] = True
+
+            # Stage 3: compare tips against pushed objects.
+            prog["failed_stage"] = "published"
+            tips = dict(prog.get("tips") or {})
+            stashes = int(prog.get("stashes") or 0)
             published = self._published(deadline=deadline)
             if published is None:
-                unknown = "no time" if (deadline is not None and time.monotonic() >= deadline) else "published_objects_unknown"
-                return {**state, **counts, "stashes": stashes, "unpushed": None, "unknown": unknown}
-            state["unpushed"] = sum(tip not in published for tip in tips)
-            return {**state, **counts, "stashes": stashes}
+                if deadline is not None and time.monotonic() >= deadline:
+                    return {"unknown": "no time"}
+                return {**partial, "stashes": stashes, "unpushed": None, "unknown": "published_objects_unknown"}
+            unpushed = sum(tip not in published for tip in tips)
+            prog["published_done"] = True
+            prog.pop("failed_stage", None)
+            return {**partial, "stashes": stashes, "unpushed": unpushed}
         except subprocess.TimeoutExpired:
             return {"unknown": "no time"}
         except (OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
             return {"unknown": f"{type(exc).__name__}: {exc}"[:160]}
 
+    @staticmethod
+    def _atomic_write_bytes(target: Path, data: bytes, mode: int = 0o644) -> None:
+        tmp_path: Path | None = None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target.parent,
+                prefix=f".{target.name}.{os.getpid()}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_path, mode)
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+
     def _write_list(self) -> None:
-        """Put the whole list on disk atomically with unique temp file and reconciled totals."""
+        """Publish immutable per-run list & summary and atomically update latest pointers."""
         reasons: dict[str, dict[str, int]] = {}
         for row in self.listing:
             total = reasons.setdefault(row["because"], {
                 "items": 0, "files": 0, "bytes": 0, "allocated_bytes": 0, "apparent_bytes": 0,
                 "unmeasured": 0, "unvisited": 0, "partial_scans": 0, "unreadable": 0,
                 "hardlink_duplicates": 0, "hardlink_duplicate_bytes": 0, "submounts_excluded": 0,
+                "git_incomplete": 0,
             })
             total["items"] += 1
             is_unmeasured = row["files"] is None
@@ -3058,19 +4044,28 @@ class Sweep:
             total["unreadable"] += int(bool(row.get("unreadable")))
             total["hardlink_duplicates"] += int(row.get("hardlink_duplicates") or 0)
             total["hardlink_duplicate_bytes"] += int(row.get("hardlink_duplicate_bytes") or 0)
-            total["submounts_excluded"] += int(row.get("submounts_excluded") or 0) + int(bool(row.get("submount_excluded")))
+            # Count each nested submount exactly once (on its own submount_excluded row).
+            total["submounts_excluded"] += int(bool(row.get("submount_excluded")))
+            total["git_incomplete"] += int(bool(row.get("git_incomplete")))
         text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in self.listing).encode("utf-8", "backslashreplace")
         summary_keys = (
             "items", "files", "bytes", "allocated_bytes", "apparent_bytes",
             "unmeasured", "unvisited", "partial_scans", "unreadable",
             "hardlink_duplicates", "hardlink_duplicate_bytes", "submounts_excluded",
+            "git_incomplete",
         )
         totals = {key: sum(total[key] for total in reasons.values()) for key in summary_keys}
+        kept_rel = f"runs/{self.run_id}-kept.jsonl"
+        summary_rel = f"runs/{self.run_id}-summary.json"
         self.kept_list = {
+            "run_id": self.run_id,
+            "path": kept_rel,
+            "summary_path": summary_rel,
             **totals,
             "reasons": reasons,
             "sha256": hashlib.sha256(text).hexdigest(),
             "reconciliation": {
+                "run_id": self.run_id,
                 "scope": "one_filesystem_no_submounts",
                 "measured_items": totals["items"] - totals["unmeasured"],
                 "unmeasured_items": totals["unmeasured"],
@@ -3082,39 +4077,43 @@ class Sweep:
                 "hardlink_duplicates": totals["hardlink_duplicates"],
                 "hardlink_duplicate_bytes": totals["hardlink_duplicate_bytes"],
                 "submounts_excluded": totals["submounts_excluded"],
-                "complete": totals["unmeasured"] == 0,
+                "git_incomplete_items": totals["git_incomplete"],
+                "complete": totals["unmeasured"] == 0 and totals["git_incomplete"] == 0,
             },
         }
         if (self.apply or self.write_kept_list) and self.report_dir is not None:
-            tmp_path: Path | None = None
             try:
                 self.report_dir.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(
-                    mode="wb",
-                    dir=self.report_dir,
-                    prefix=f".last-kept.{os.getpid()}.",
-                    suffix=".tmp",
-                    delete=False,
-                ) as handle:
-                    tmp_path = Path(handle.name)
-                    handle.write(text)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.chmod(tmp_path, 0o644)
-                os.replace(tmp_path, self.report_dir / "last-kept.jsonl")
-                tmp_path = None
+                runs_dir = self.report_dir / "runs"
+                runs_dir.mkdir(parents=True, exist_ok=True)
+                # 1. Immutable per-run kept list (never overwritten by concurrent runs).
+                self._atomic_write_bytes(runs_dir / f"{self.run_id}-kept.jsonl", text)
                 self.kept_list["written"] = True
+                # 2. Immutable per-run summary referencing that exact kept list & sha256.
+                summary_payload = self.report()
+                summary_bytes = (json.dumps(summary_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                self._atomic_write_bytes(runs_dir / f"{self.run_id}-summary.json", summary_bytes)
+                # 3. Atomically update latest pointer pair under publish.lock so list and summary never mismatch.
+                lock_path = self.report_dir / "publish.lock"
+                with lock_path.open("ab") as plock:
+                    fcntl.flock(plock, fcntl.LOCK_EX)
+                    if self.apply:
+                        self._atomic_write_bytes(self.report_dir / "last-kept.jsonl", text)
+                        self._atomic_write_bytes(self.report_dir / "last-report.json", summary_bytes)
+                    else:
+                        # Strictly read-only manual publish: never overwrite apply's last-kept.jsonl or last-report.json.
+                        self._atomic_write_bytes(self.report_dir / "last-manual-kept.jsonl", text)
+                        self._atomic_write_bytes(self.report_dir / "last-manual-summary.json", summary_bytes)
             except OSError as exc:
-                if tmp_path is not None:
-                    with contextlib.suppress(OSError):
-                        tmp_path.unlink(missing_ok=True)
                 self._write_failed = True
                 self.kept_list["written"] = False
                 self._note_error(f"list of what stays: {exc}")
 
     def report(self) -> dict[str, Any]:
         undecided = [row for row in self.listing if row["because"] not in SETTLED_REASONS]
-        return {
+        payload: dict[str, Any] = {
+            "run_id": self.run_id,
+            "summary_path": f"runs/{self.run_id}-summary.json",
             "finished_at": utc_now(),
             "applied": self.apply,
             "removed": self.removed,
@@ -3133,6 +4132,9 @@ class Sweep:
             "error_count": len(self.errors),
             "errors": self.errors[:10],
         }
+        if self.build_cache is not None:
+            payload["build_cache"] = self.build_cache
+        return payload
 
 
 def prune_build_cache() -> str:
@@ -3150,9 +4152,14 @@ def prune_build_cache() -> str:
 
 
 def prune_sweep_logs(report_dir: Path, retention_days: float) -> None:
-    """Remove expired daily sweep audit logs."""
+    """Remove expired daily sweep audit logs and immutable per-run reports."""
     cutoff = time.time() - retention_days * 86400.0
-    for old in report_dir.glob("[0-9]*.jsonl"):
+    targets = list(report_dir.glob("[0-9]*.jsonl"))
+    runs_dir = report_dir / "runs"
+    if runs_dir.is_dir():
+        targets.extend(runs_dir.glob("*-kept.jsonl"))
+        targets.extend(runs_dir.glob("*-summary.json"))
+    for old in targets:
         try:
             mtime = old.stat().st_mtime
         except FileNotFoundError:
@@ -3237,6 +4244,8 @@ def main() -> int:
             )
             if args.apply:
                 prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+            if build_cache:
+                sweep.build_cache = build_cache["build_cache"]
             report = {**sweep.run(), **build_cache}
         except Exception as exc:
             error_text = f"{type(exc).__name__}: {exc}"[:240]
@@ -3259,13 +4268,14 @@ def main() -> int:
         report_write_failed = False
         if args.apply and report_dir is not None:
             prune_sweep_logs(report_dir, request["settings"]["log_retention_days"])
-            try:
-                write_json(report_dir / "last-report.json", report)
-            except OSError as exc:
-                report_write_failed = True
-                sweep._note_error(f"last-report.json: {exc}")
-                report["errors"] = sweep.errors[:10]
-                report["error_count"] = len(sweep.errors)
+            if not (report_dir / "last-report.json").exists() or sweep._write_failed:
+                try:
+                    write_json(report_dir / "last-report.json", report)
+                except OSError as exc:
+                    report_write_failed = True
+                    sweep._note_error(f"last-report.json: {exc}")
+                    report["errors"] = sweep.errors[:10]
+                    report["error_count"] = len(sweep.errors)
         else:
             for row in sweep.entries:
                 print(json.dumps({"would_delete": row}))
