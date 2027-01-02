@@ -7006,16 +7006,20 @@ def test_store_identity_helper_is_removed_and_uses_shared_gcs_parser() -> None:
     ],
 )
 def test_all_explicit_environment_pairs_reject_shared_or_aliased_stores(
-    harness: dict, two_environments: dict, env_a: str, env_b: str, alias_suffix: str, caplog,
+    harness: dict, default_entry: dict, monkeypatch: pytest.MonkeyPatch,
+    env_a: str, env_b: str, alias_suffix: str, caplog,
 ) -> None:
-    env = two_environments
+    # Invalid settings must stop before source/store access. Building the real
+    # multi-commit fixture here would only hide that boundary and repeat its cost.
+    monkeypatch.setattr(bridge, "LeaseStateStore", lambda *a, **kw: pytest.fail("invalid settings must not open a store"))
+    issuer = harness["config"]["release_lease_issuer"]
     shared_base = "gs://unit-test-shared/release-leases"
     alias_uri = (
         f"gs://unit-test-shared//release-leases{alias_suffix}"
         if alias_suffix.startswith("/")
         else f"{shared_base}{alias_suffix}"
     )
-    env["issuer"]["environments"] = {
+    issuer["environments"] = {
         env_a: {"state_uri": shared_base, "dispatch_ref": f"release/{env_a}"},
         env_b: {"state_uri": alias_uri, "dispatch_ref": f"release/{env_b}"},
     }
@@ -7023,9 +7027,15 @@ def test_all_explicit_environment_pairs_reject_shared_or_aliased_stores(
     assert settings is None
     assert any("must not share a store with" in e for e in errors), errors
     before = harness["status_path"].read_bytes()
-    assert not env["run"](loader=lambda _: pytest.fail("shared store mapping must not load key"))
+    config_before = copy.deepcopy(harness["config"])
+    evidence_dir = harness["root"] / "docs/evidence/gates"
+    evidence_before = {p: p.read_bytes() for p in evidence_dir.iterdir()}
+    assert not default_entry["run"]()
     assert harness["status_path"].read_bytes() == before
-    assert env["opened"] == [] and env["dispatched"] == []
+    assert harness["config"] == config_before
+    assert {p: p.read_bytes() for p in evidence_dir.iterdir()} == evidence_before
+    assert default_entry["calls"] == [] and default_entry["dispatched"] == []
+    assert harness["store"].list_records() == []
     assert _activity(harness) == []
     assert "Release lease issuer configuration is invalid" in caplog.text
 
@@ -7047,27 +7057,35 @@ def test_all_explicit_environment_pairs_reject_shared_or_aliased_stores(
 )
 @pytest.mark.parametrize("mode", ["single", "mapped"])
 def test_invalid_gcs_uris_including_uppercase_and_bracket_authority_are_safely_rejected(
-    harness: dict, two_environments: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    harness: dict, default_entry: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     bad_uri: str, mode: str, caplog,
 ) -> None:
-    env = two_environments
+    monkeypatch.setattr(bridge, "LeaseStateStore", lambda *a, **kw: pytest.fail("invalid URI must not open a store"))
+    issuer = harness["config"]["release_lease_issuer"]
+    issuer["environments"] = copy.deepcopy(_ENVIRONMENTS)
     cwd = tmp_path / "isolated-cwd"
     cwd.mkdir(exist_ok=True)
     monkeypatch.chdir(cwd)
     if mode == "single":
-        env["issuer"].pop("environments", None)
-        env["issuer"]["state_uri"] = bad_uri
+        issuer.pop("environments", None)
+        issuer["state_uri"] = bad_uri
     else:
-        env["issuer"]["environments"]["staging"]["state_uri"] = bad_uri
+        issuer["environments"]["staging"]["state_uri"] = bad_uri
 
     # Never raises ValueError; always returns safe configuration errors.
     settings, errors = bridge.issuer_settings(harness["config"])
     assert settings is None and errors
     before = harness["status_path"].read_bytes()
     # Returns False cleanly so the Supervisor continues subsequent dispatch work.
-    assert env["run"](loader=lambda _: pytest.fail("invalid URI must not load key")) is False
+    config_before = copy.deepcopy(harness["config"])
+    evidence_dir = harness["root"] / "docs/evidence/gates"
+    evidence_before = {p: p.read_bytes() for p in evidence_dir.iterdir()}
+    assert default_entry["run"]() is False
     assert harness["status_path"].read_bytes() == before
-    assert env["opened"] == [] and env["dispatched"] == []
+    assert harness["config"] == config_before
+    assert {p: p.read_bytes() for p in evidence_dir.iterdir()} == evidence_before
+    assert default_entry["calls"] == [] and default_entry["dispatched"] == []
+    assert harness["store"].list_records() == []
     assert list(cwd.iterdir()) == []
     assert _activity(harness) == []
     assert "Release lease issuer configuration is invalid" in caplog.text
@@ -7173,20 +7191,20 @@ def test_approval_replaced_before_presign_admission_retires_with_pinned_sha_and_
     ],
 )
 def test_prefixless_gcs_uris_are_rejected(
-    harness: dict, two_environments: dict, prefixless_uri: str,
+    harness: dict, prefixless_uri: str,
 ) -> None:
-    env = two_environments
-    env["issuer"]["environments"]["staging"]["state_uri"] = prefixless_uri
+    issuer = harness["config"]["release_lease_issuer"]
+    issuer["environments"] = copy.deepcopy(_ENVIRONMENTS)
+    issuer["environments"]["staging"]["state_uri"] = prefixless_uri
     settings, errors = bridge.issuer_settings(harness["config"])
     assert settings is None
     assert any("environments.staging.state_uri" in e for e in errors), errors
 
 
 def test_distinct_prefixes_in_same_bucket_remain_isolated(
-    harness: dict, two_environments: dict,
+    harness: dict,
 ) -> None:
-    env = two_environments
-    env["issuer"]["environments"] = {
+    harness["config"]["release_lease_issuer"]["environments"] = {
         "staging": {"state_uri": "gs://shared-bucket/staging-leases", "dispatch_ref": "release/staging"},
         "production": {"state_uri": "gs://shared-bucket/production-leases", "dispatch_ref": "release/production"},
     }

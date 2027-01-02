@@ -481,10 +481,71 @@ scope 被要求（build 從不執行 migration job，在 build 要求它會是�
 完整逐節點起訖、收集清單、逐檔耗時及原退出收據存於
 `/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/pi-20270102T131153Z-ac52f75a/`：
 `measure.py`、`shard_probe.py`、`summarize.py`、`base-full/`、`candidate-full/`。
-候選全分片及後續獨立 integration／issuer／reconciliation、前後相鄰檔的對照尚在執行，
-結果須由其原 parent receipt 核實，不以進度字串或測試數推定完成。正式分片與同版必要 CI
-尚未通過，因此此處不是送審、核准或完成證明；CI 分配仍由
-`ODP-CI-FULL-AFTER-REVIEW-261227` 唯一寫入，`github_bus` 仍由 #2259 唯一寫入。
+兩版完整分片的原 parent 收據已完成（`full-comparison-receipt.json`）：
+
+| 完整分片 | 收集 | 完成節點 | 初始化秒 | 原 uv exit | 秒（含有界收尾） | JUnit |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 基準 `217a34e073` | 7124 | 1115 | 102.656 | 143 | 915.123 | 未產生 |
+| 候選 `36a5c7c4` | 7550 | 956 | 18.965 | 143 | 915.181 | 未產生 |
+
+候選停在既有 `test_finalize_repeat_wake.py::test_interrupted_run_keeps_its_existing_retry[failed]`，
+同樣尚未進入 release 三檔。兩次都達 900 秒測試程序上限，沒有成功或完整 JUnit；
+不得用已完成節點數冒充全組結果，也不能比較兩版未執行部分的順序影響。初始冷／熱載入及
+主機負載不同，單次時間差不是因果證明。堆疊觀測分別涉及 Git／GitHub subprocess 等待與
+boot recovery 計算；不是前輪本機 github_bus 堆疊的重現，也沒有定位遠端 96% 的節點。
+
+逐檔資料在兩版的 `file-times.tsv`／`summary.json`，以下均僅加總**已完成節點**：
+
+| 檔案 | 基準秒 | 候選秒 |
+| --- | ---: | ---: |
+| test_dispatch_engine.py | 305.245 | 422.976 |
+| test_dispatch_progress.py | 116.405 | 133.650 |
+| test_finalize_repeat_wake.py（候選未完） | 52.991 | 96.471 |
+| test_github_bus.py（基準未完／候選未進入） | 74.087 | 未執行 |
+
+完整收集差集為候選新增 426、移除 0：integration 新增 336、issuer 新增 45、
+`test_release_lease.py` 的共用欄位參數新增 45（`collection-delta.json`）。
+完成全分片量測後才另開獨立單檔程序，每次最多兩個（基準／候選各一），使用同一已安裝依賴：
+
+| 單檔 | 基準 | 候選 `36a5c7c4` |
+| --- | --- | --- |
+| integration | 1570 節點，565.557 秒，exit 0，有 JUnit | 1906 選案／1656 完成，915.093 秒，達上限 exit 143，無 JUnit |
+| issuer | 56 節點，10.574 秒，exit 0，有 JUnit | 101 節點，104.450 秒，exit 0，有 JUnit |
+
+integration 中兩版同名的 1570 個已完成節點分別用 528.987／662.811 秒；候選另完成
+86 個新增節點、219.433 秒，尚有 250 個新增節點沒有完成收據。這組數據並未排除候選成本，
+也不能宣稱基準超時便與本卡無關。原始逐節點比較在 `integration-node-comparison.json`。
+
+### 已接回的測試初始化修正（不是逾時解決證明）
+
+44 個同庫別名、非法 URI、無 prefix 與不同 prefix 設定案例原本一律建立
+`two_environments` 的完整多提交 Git／remote／store fixture，即使其斷言只應走設定拒絕。
+改沿既有 `harness`、`default_entry` 與正式 `process_release_lease_issuance`，拒絕案例要求
+store 開啟即失敗，Secret／dispatch 呼叫清單保持空，保留看板、活動、工作目錄、設定及
+工作區證據不變斷言；不同合法 prefix 正例及全部參數、節點名稱均保留。
+需要固定提交或真實 ref 交錯的案例仍使用原 `two_environments`，沒有 mock 掉那些來源檢查。
+
+修後乾淨程序 `uri-fast/`：44 passed、0 skipped、exit 0、24.09 秒（含收集），有 JUnit；
+Ruff／diff check 通過。可與舊單檔實際完成的 41 個同名節點對照：節點時間由
+115.022 秒降至 3.843 秒（不含收集；負載不同，非保證加速比）。其餘三個舊節點無完成時間，
+不補造數字。修後另以乾淨程序 `new-priority/` 回驗 38 passed、0 skipped、exit 0、
+59.97 秒，有 JUnit：包括 issued CAS 後才故障、雙入口重疊恢復原租約一次、撤回／拒絕零新增、
+反向正常 writer CAS、最後授權與 create 共鎖、原始啟動宣告、環境交錯與映射正例。
+這只是移除已量到的昂貴初始化及指定回歸，尚未以新候選重跑完整正式分片。
+
+`followup.py` 的兩版 reconciliation、相鄰 `test_release_lease.py`／
+`test_role_provider_policy.py` 及候選 dispatch-progress 原 parent 收據仍待確認；
+它們使用的是**修前**固定候選 `36a5c7c4`，不能當作上述修正後版本的完整回歸。
+完整流程尚未到達這些檔案，跨檔順序與環境還原比較仍未完成。
+
+交回共用 CI owner 的單一分配建議（未實作、未證明足夠）：把既有
+`test_dispatch_engine.py`、`test_github_bus.py` 及 release 的 integration／issuer／
+reconciliation 五檔各給一個互斥分片，原 residual 排除這五檔；必要檢查名稱、15 分鐘上限、
+marker 與選案聯集不變，由原 union/no-duplicate 契約驗證。剩餘分片包含
+worktree-authority，沒有其本輪完成耗時，不能因 96% 就推定需修改該檔。
+`ODP-CI-FULL-AFTER-REVIEW-261227` 仍唯一寫入 `ci.yml` 及分片契約，#2259 唯一處理
+bus／transport 配對測試。本卡不提高 timeout、不略過、不另建 CI 判定。
+正式分片與同版必要 CI 尚未通過，因此此處不是送審、核准或完成證明。
 
 ## 這次**沒有**證明的事
 
