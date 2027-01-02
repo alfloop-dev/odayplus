@@ -948,6 +948,25 @@ def create_operator_router(
             ),
             exporter=lambda service: service.export_state(),
             transactional_mutations=True,
+            # With seed_fixtures=False (allow_test_reset=False), NetworkListingService.__init__
+            # performs no implicit writes, each call builds a fresh service instance backed by
+            # thread-local workflow state and pooled connections. Keep the tenant lock when
+            # allow_test_reset=True because fixture seeding writes on empty repositories.
+            concurrent_read_methods=(
+                {
+                    "snapshot",
+                    "get_listing",
+                    "_listing",
+                    "listing_history",
+                    "listing_photo_content",
+                    "read_intakes",
+                    "list_intakes",
+                    "get_intake",
+                    "admit_geocode_search",
+                }
+                if not allow_test_reset
+                else ()
+            ),
             mutating_methods={
                 "reset",
                 "convert_listing",

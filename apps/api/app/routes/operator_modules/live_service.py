@@ -21,9 +21,11 @@ AfterSave = Callable[[Any, str], None]
 class DurableTenantServiceResolver:
     """Resolve a fresh tenant aggregate for every service method invocation.
 
-    Mutations are serialized per tenant in-process.  A successful mutation
-    writes the complete aggregate, including its idempotency records, before
-    returning the response.
+    Mutations and non-opt-in methods are serialized per tenant in-process.
+    Explicitly declared ``concurrent_read_methods`` execute without the
+    per-tenant mutex on a fresh per-call service instance.  A successful
+    mutation writes the complete aggregate, including its idempotency records,
+    before returning the response.
     """
 
     def __init__(
@@ -33,6 +35,7 @@ class DurableTenantServiceResolver:
         factory: ServiceFactory,
         exporter: ServiceExporter,
         mutating_methods: Collection[str],
+        concurrent_read_methods: Collection[str] = (),
         after_save: AfterSave | None = None,
         transactional_mutations: bool = False,
     ) -> None:
@@ -40,6 +43,13 @@ class DurableTenantServiceResolver:
         self._factory = factory
         self._exporter = exporter
         self._mutating_methods = frozenset(mutating_methods)
+        self._concurrent_read_methods = frozenset(concurrent_read_methods)
+        overlap = self._mutating_methods & self._concurrent_read_methods
+        if overlap:
+            raise ValueError(
+                "Methods cannot be both mutating and concurrent reads: "
+                + ", ".join(sorted(overlap))
+            )
         self._after_save = after_save
         self._transactional_mutations = transactional_mutations
         self._locks: dict[str, RLock] = {}
@@ -65,7 +75,13 @@ class DurableTenantServiceResolver:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        with self._lock_for(partition_tenant_id), self._mutation_transaction(partition_tenant_id, method_name):
+        mutation = method_name in self._mutating_methods
+        lock = (
+            nullcontext()
+            if not mutation and method_name in self._concurrent_read_methods
+            else self._lock_for(partition_tenant_id)
+        )
+        with lock, self._mutation_transaction(partition_tenant_id, method_name):
             try:
                 persisted_state = self._repository.load(partition_tenant_id)
             except HTTPException:
@@ -81,7 +97,6 @@ class DurableTenantServiceResolver:
                 ) from exc
             try:
                 service = self._factory(persisted_state, partition_tenant_id)
-                mutation = method_name in self._mutating_methods
                 scope = (service.transaction_scope(self._repository.engine, partition_tenant_id)
                          if mutation and self._transactional_mutations else nullcontext())
             except HTTPException:
