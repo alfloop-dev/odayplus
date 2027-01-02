@@ -723,6 +723,7 @@ class NetworkListingService:
         *,
         initial_state: dict[str, Any] | None = None,
         seed_fixtures: bool = True,
+        single_call: bool = False,
         tenant_id: str | None = None,
         high_risk_write_guard: Callable[[str], None] | None = None,
         review_decision_repository: Any | None = None,
@@ -730,6 +731,10 @@ class NetworkListingService:
         job_queue: Any | None = None,
     ) -> None:
         self._seed_fixtures = seed_fixtures
+        # The live resolver builds one instance per call and proves that the rows
+        # loaded below belong together. A plain read then answers from them;
+        # reading some of them again could mix in a later command.
+        self._single_call = single_call
         self._high_risk_write_guard = high_risk_write_guard
         self._review_decision_repository = review_decision_repository
         self._feature_flags = feature_flags
@@ -1695,7 +1700,7 @@ class NetworkListingService:
 
     def _saved_geocoded_address_record(self, normalized_address: str) -> str | None:
         """Return the canonical record that already saves this address's coordinates."""
-        if not self._seed_fixtures:
+        if not self._seed_fixtures and not self._single_call:
             self._load_listings()
             self._load_candidates()
         visible_tenant = self._tenant_id or "tenant-a"
@@ -2794,7 +2799,8 @@ class NetworkListingService:
         *,
         tenant_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        self._load_intakes()
+        if not self._single_call:
+            self._load_intakes()
         self._state.setdefault("assistedIntakes", [])
         intakes = self._state["assistedIntakes"]
         visible_tenant = tenant_id.strip() if tenant_id and tenant_id.strip() else self._tenant_id
@@ -2805,7 +2811,8 @@ class NetworkListingService:
         return _copy(intakes)
 
     def get_intake(self, intake_id: str) -> dict[str, Any]:
-        self._load_intakes()
+        if not self._single_call:
+            self._load_intakes()
         self._state.setdefault("assistedIntakes", [])
         for intake in self._state["assistedIntakes"]:
             if intake["id"] == intake_id:
@@ -4289,9 +4296,9 @@ def search_geocode(
     """Admit, look up, then record one address search.
 
     ``service`` is a ``NetworkListingService`` or the tenant proxy of the live
-    resolver. The proxy locks the tenant for each method call, so the billable
-    HTTP lookup sits between two calls: no tenant lock or database transaction
-    is held while the provider answers.
+    resolver. Admission is a plain read there and takes no tenant lock; each
+    record call is its own locked transaction. The billable HTTP lookup sits
+    between them, so neither is held while the provider answers.
     """
     actor = {"actor_role_id": actor_role_id, "actor_name": actor_name}
     admitted = service.admit_geocode_search(address=address, **actor)

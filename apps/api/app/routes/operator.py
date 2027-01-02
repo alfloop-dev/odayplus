@@ -938,6 +938,7 @@ def create_operator_router(
                 # test-reset gate (ODP_E2E_MODE): production keeps the durable
                 # listing aggregate fail-closed empty until real intake writes.
                 seed_fixtures=allow_test_reset,
+                single_call=not allow_test_reset,
                 tenant_id=tenant_id,
                 high_risk_write_guard=listing_write_guard,
                 feature_flags=listing_write_flags,
@@ -948,25 +949,34 @@ def create_operator_router(
             ),
             exporter=lambda service: service.export_state(),
             transactional_mutations=True,
-            # With seed_fixtures=False (allow_test_reset=False), NetworkListingService.__init__
-            # performs no implicit writes, each call builds a fresh service instance backed by
-            # thread-local workflow state and pooled connections. Keep the tenant lock when
-            # allow_test_reset=True because fixture seeding writes on empty repositories.
-            concurrent_read_methods=(
-                {
-                    "snapshot",
-                    "get_listing",
-                    "_listing",
-                    "listing_history",
-                    "listing_photo_content",
-                    "read_intakes",
-                    "list_intakes",
-                    "get_intake",
-                    "admit_geocode_search",
-                }
-                if not allow_test_reset
-                else ()
-            ),
+            # None of these writes, and each answers from the rows its service
+            # loaded, so they run without the tenant lock. What each needs:
+            #   snapshot               Intakes, listings, candidates and audit
+            #                          events of one moment; counts must match.
+            #   get_listing, _listing  Listing row, address and metadata together.
+            #   listing_history        Photo history, current photo and versions
+            #                          from one set of Intakes and audit events.
+            #   listing_photo_content  The current photo of that same history; the
+            #                          bytes are then checked against its SHA-256.
+            #   get_intake, list_intakes, read_intakes
+            #                          Each case with its own assignment and SLA.
+            #                          The command checks grant and version again.
+            #   admit_geocode_search   Saved listings and candidates together.
+            # SQL revisions of a native listing are read in one transaction of
+            # their own; no command here writes them. Writers outside this
+            # resolver never took its lock. Fixture seeding does write on load,
+            # so the test-reset composition keeps every method serialized.
+            concurrent_read_methods=() if allow_test_reset else {
+                "snapshot",
+                "get_listing",
+                "_listing",
+                "listing_history",
+                "listing_photo_content",
+                "read_intakes",
+                "list_intakes",
+                "get_intake",
+                "admit_geocode_search",
+            },
             mutating_methods={
                 "reset",
                 "convert_listing",

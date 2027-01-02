@@ -5,12 +5,13 @@ legacy marker's SQL transaction boundary, not physical identity execution,
 producer-owned revision CAS, human acceptance, or production cloud delivery.
 """
 
+import hashlib
 import json
 import threading
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -3466,7 +3467,7 @@ def _conc_manager_headers(actor=APPROVER, *, tenant=TENANT, key=None, version=No
     return headers
 
 
-def _conc_seed_review_intake(bundle, *, tenant=TENANT, suffix="c"):
+def _conc_seed_review_intake(bundle, *, tenant=TENANT, suffix="c", rent=55000, photos=None):
     store = bundle.assisted_intake_store
     if tenant == TENANT:
         intake_id = _seed_historical_submission(bundle, f"https://rent.591.com.tw/{suffix}")["id"]
@@ -3527,8 +3528,8 @@ def _conc_seed_review_intake(bundle, *, tenant=TENANT, suffix="c"):
             "rent": {
                 "key": "rent",
                 "label": "rent",
-                "sourceValue": 55000,
-                "normalizedValue": 55000,
+                "sourceValue": rent,
+                "normalizedValue": rent,
                 "correctedValue": None,
                 "correctionReason": None,
                 "identity": True,
@@ -3555,6 +3556,10 @@ def _conc_seed_review_intake(bundle, *, tenant=TENANT, suffix="c"):
                 "lowConfidence": False,
             },
         }
+        if photos is not None:
+            row["operator_presentation"]["parsedFields"]["photos"] = {
+                "key": "photos", "normalizedValue": photos, "correctedValue": None,
+            }
         store.flush()
     return intake_id
 
@@ -3568,56 +3573,122 @@ def _conc_decide_body(action="create", reason="Isolated concurrency test decisio
     }
 
 
-def _conc_instrument_invoke(monkeypatch):
+class _ConcTimedLock:
+    """A lock the product chose, with the time each caller waited for it."""
+
+    def __init__(self, lock, waited) -> None:
+        self._lock, self._waited = lock, waited
+
+    def acquire(self, *args, **kwargs):
+        started = time.monotonic()
+        try:
+            return self._lock.acquire(*args, **kwargs)
+        finally:
+            self._waited(started)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+def _conc_measure(monkeypatch, bundle, resolver) -> list[dict]:
+    """Time the steps of each call while the product's own ``_invoke`` runs them.
+
+    Nothing here decides whether a lock is taken, so a resolver that locks every
+    read again is measured, and fails, as it is. ``engine_lock_ms`` is the wait
+    for the process-wide lock of the SQL engine and ``db_ms`` the time inside
+    PostgreSQL statements; both are parts of the steps around them.
+    """
+    import psycopg
+
     records: list[dict] = []
-    lock = threading.Lock()
-    original_invoke = DurableTenantServiceResolver._invoke
+    local = threading.local()
 
-    def timed(self, partition_tenant_id, method_name, *args, **kwargs):
-        t0 = time.monotonic()
-        mutation = method_name in self._mutating_methods
-        use_lock = (
-            nullcontext()
-            if not mutation and method_name in self._concurrent_read_methods
-            else self._lock_for(partition_tenant_id)
-        )
-        with use_lock:
-            t_lock = time.monotonic()
-            with self._mutation_transaction(partition_tenant_id, method_name):
-                t_tx = time.monotonic()
-                state = self._repository.load(partition_tenant_id)
-                t_load = time.monotonic()
-                svc = self._factory(state, partition_tenant_id)
-                t_factory = time.monotonic()
-                scope = (
-                    svc.transaction_scope(self._repository.engine, partition_tenant_id)
-                    if mutation and self._transactional_mutations
-                    else nullcontext()
-                )
-                with scope:
-                    result = self._invoke_service(
-                        svc, partition_tenant_id, method_name, args, kwargs
-                    )
-                t_svc = time.monotonic()
-            t_done = time.monotonic()
-        with lock:
-            records.append(
-                {
-                    "tenant": partition_tenant_id,
-                    "method": method_name,
-                    "lock_wait_ms": (t_lock - t0) * 1000,
-                    "tx_enter_ms": (t_tx - t_lock) * 1000,
-                    "load_ms": (t_load - t_tx) * 1000,
-                    "factory_ms": (t_factory - t_load) * 1000,
-                    "service_ms": (t_svc - t_factory) * 1000,
-                    "tx_commit_ms": (t_done - t_svc) * 1000,
-                    "total_ms": (t_done - t0) * 1000,
-                }
-            )
-        return result
+    def add(step: str, started: float) -> None:
+        record = getattr(local, "record", None)
+        if record is not None:
+            record[step] = record.get(step, 0.0) + (time.monotonic() - started) * 1000
 
-    monkeypatch.setattr(DurableTenantServiceResolver, "_invoke", timed)
-    return records, original_invoke
+    def timed(step: str, call):
+        def run(*args, **kwargs):
+            started = time.monotonic()
+            try:
+                return call(*args, **kwargs)
+            finally:
+                add(step, started)
+
+        return run
+
+    invoke, lock_for, transaction = resolver._invoke, resolver._lock_for, resolver._mutation_transaction
+
+    def recorded(tenant_id, method_name, *args, **kwargs):
+        started = time.monotonic()
+        local.record = {"tenant": tenant_id, "method": method_name}
+        records.append(local.record)
+        try:
+            return invoke(tenant_id, method_name, *args, **kwargs)
+        finally:
+            add("total_ms", started)
+            local.record = None
+
+    @contextmanager
+    def timed_transaction(tenant_id, method_name):
+        started = time.monotonic()
+        with transaction(tenant_id, method_name):
+            add("tx_enter_ms", started)
+            yield
+            started = time.monotonic()
+        add("tx_commit_ms", started)
+
+    monkeypatch.setattr(resolver, "_invoke", recorded)
+    monkeypatch.setattr(resolver, "_lock_for", lambda tenant_id: _ConcTimedLock(
+        lock_for(tenant_id), partial(add, "tenant_lock_ms")))
+    monkeypatch.setattr(resolver, "_mutation_transaction", timed_transaction)
+    monkeypatch.setattr(resolver._repository, "load", timed("load_ms", resolver._repository.load))
+    monkeypatch.setattr(resolver, "_factory", timed("factory_ms", resolver._factory))
+    monkeypatch.setattr(resolver, "_invoke_service", timed("service_ms", resolver._invoke_service))
+    monkeypatch.setattr(bundle.engine._lock, "_lock", _ConcTimedLock(
+        bundle.engine._lock._lock, partial(add, "engine_lock_ms")))
+    monkeypatch.setattr(psycopg.Connection, "execute", timed("db_ms", psycopg.Connection.execute))
+    return records
+
+
+def _conc_client(bundle, monkeypatch) -> tuple[TestClient, DurableTenantServiceResolver]:
+    """The production router composition and the listing resolver it built."""
+    captured: list[DurableTenantServiceResolver] = []
+    create = routes.create_network_listings_sub_router
+
+    def capture(*args, **kwargs):
+        captured.append(kwargs["service_resolver"])
+        return create(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routes, "create_network_listings_sub_router", capture)
+        client = TestClient(workflow._client(bundle).app, raise_server_exceptions=False)
+    resolver, = captured
+    return client, resolver
+
+
+def _conc_decide(client, intake_id, *, actor=APPROVER, tenant=TENANT, version=2, **body):
+    return client.post(
+        f"{BASE}/intake/{intake_id}/decide",
+        json={**_conc_decide_body(), **body},
+        headers=_conc_manager_headers(actor, tenant=tenant, version=version),
+    )
+
+
+def _conc_listing(client, bundle, *, actor=APPROVER, tenant=TENANT, suffix, photos=None) -> str:
+    """A listing created by the product's own decision."""
+    intake_id = _conc_seed_review_intake(bundle, tenant=tenant, suffix=suffix, photos=photos)
+    response = _conc_decide(client, intake_id, actor=actor, tenant=tenant)
+    assert response.status_code == 200, response.text
+    return response.json()["matchResult"]["targetListingId"]
 
 
 def _conc_persisted_intake(bundle, intake_id: str, tenant: str = TENANT) -> dict:
@@ -3638,139 +3709,350 @@ def _conc_business_snapshot(bundle) -> dict:
 
 
 @live
-@pytest.mark.parametrize("read_count", [4, 8])
+@pytest.mark.parametrize("read_count", [0, 4, 8])
 def test_postgres_decide_does_not_queue_behind_concurrent_same_tenant_slow_reads(
     intake_blank_db, monkeypatch, read_count
 ) -> None:
+    """Decisions finish while every read is still inside its method.
+
+    The proof is the order of events, not a duration: no read may return before
+    both decisions have. A resolver that locks each read lets only one of them
+    in, so the reads never all arrive.
+    """
+    _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    release = threading.Event()
+    try:
+        client, _ = _conc_client(bundle, monkeypatch)
+        seed_intake = _conc_seed_review_intake(bundle, suffix="held-seed")
+        seeded = _conc_decide(client, seed_intake)
+        assert seeded.status_code == 200, seeded.text
+        listing_id = seeded.json()["matchResult"]["targetListingId"]
+        target_intake = _conc_seed_review_intake(bundle, suffix="held-target")
+        other_intake = _conc_seed_review_intake(bundle, tenant=OTHER_TENANT, suffix="held-other")
+        other = {"actor": _CONC_OTHER_MANAGER, "tenant": OTHER_TENANT}
+        assert client.get(
+            f"{BASE}/intake/{target_intake}",
+            headers=_conc_manager_headers(_CONC_OTHER_MANAGER, tenant=OTHER_TENANT),
+        ).status_code == 404
+        assert _conc_decide(client, target_intake, **other).status_code == 404
+
+        inside = threading.Semaphore(0)
+        returned: list[str] = []
+
+        def held(method):
+            original = getattr(NetworkListingService, method)
+
+            def run(self, *args, **kwargs):
+                if method != "get_intake" or args == (seed_intake,):
+                    inside.release()
+                    assert release.wait(60), "held reads were never released"
+                return original(self, *args, **kwargs)
+
+            return run
+
+        for method in ("listing_history", "snapshot", "list_intakes", "get_intake"):
+            monkeypatch.setattr(NetworkListingService, method, held(method))
+        urls = [f"{BASE}/listings/{listing_id}/history", BASE, f"{BASE}/intake", f"{BASE}/intake/{seed_intake}"]
+
+        def read(index):
+            response = client.get(urls[index % len(urls)], headers=_conc_manager_headers(MANAGER))
+            returned.append("read")
+            return response
+
+        with ThreadPoolExecutor(max_workers=max(read_count, 1)) as pool:
+            try:
+                reads = [pool.submit(read, index) for index in range(read_count)]
+                for _ in reads:
+                    assert inside.acquire(timeout=20), "a slow read kept the other reads waiting"
+                decided = _conc_decide(client, target_intake)
+                other_decided = _conc_decide(client, other_intake, **other)
+                returned.append("decisions")
+            finally:
+                release.set()
+            responses = [future.result(timeout=60) for future in reads]
+
+        assert returned == ["decisions", *["read"] * read_count]
+        for response in (decided, other_decided):
+            assert response.status_code == 200, response.text
+            assert (response.json()["stage"], response.json()["version"]) == ("READY", 3)
+        assert [response.status_code for response in responses] == [200] * read_count
+        for intake_id, tenant in ((target_intake, TENANT), (other_intake, OTHER_TENANT)):
+            persisted = _conc_persisted_intake(bundle, intake_id, tenant)
+            assert (persisted["state"], persisted["version"]) == ("READY", 3)
+            assert [event["action"] for event in persisted["operator_presentation"]["auditEvents"]] == [
+                "intake.decide.create"]
+    finally:
+        release.set()
+        bundle.engine.close()
+
+
+@live
+def test_postgres_decide_timing_beside_slow_reads_is_recorded(
+    intake_blank_db, monkeypatch, record_property
+) -> None:
+    """Record where a decision spends its time beside 0, 4 and 8 slow reads.
+
+    Each read sleeps 0.3 s inside ``listing_history``, as in the diagnosis of the
+    original card. The durations are evidence and are never judged here, because
+    a busy host changes them; the test above proves the order. This file also
+    runs on a tree from before ``concurrent_read_methods``, for the same figures
+    there: run this test with ``-s`` on both and compare the ``CONC_TIMING`` lines.
+    """
     _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
     try:
-        client = workflow._client(bundle)
-        seed_intake = _conc_seed_review_intake(bundle, suffix=f"seed-{read_count}")
-        seed_resp = client.post(
-            f"{BASE}/intake/{seed_intake}/decide",
-            json=_conc_decide_body(reason="seed listing for history"),
-            headers=_conc_manager_headers(key=f"seed-{read_count}", version=2),
-        )
-        assert seed_resp.status_code == 200, seed_resp.text
-        listing_id = seed_resp.json()["matchResult"]["targetListingId"]
-
-        target_intake = _conc_seed_review_intake(bundle, suffix=f"target-{read_count}")
-        other_intake = _conc_seed_review_intake(
-            bundle, tenant=OTHER_TENANT, suffix=f"other-{read_count}"
-        )
-
-        assert (
-            client.get(
-                f"{BASE}/intake/{target_intake}",
-                headers=_conc_manager_headers(_CONC_OTHER_MANAGER, tenant=OTHER_TENANT),
-            ).status_code
-            == 404
-        )
-        assert (
-            client.post(
-                f"{BASE}/intake/{target_intake}/decide",
-                json=_conc_decide_body(reason="cross tenant denied"),
-                headers=_conc_manager_headers(_CONC_OTHER_MANAGER, tenant=OTHER_TENANT, version=2),
-            ).status_code
-            == 404
-        )
-
-        records, _ = _conc_instrument_invoke(monkeypatch)
-        orig_history = network_listings.NetworkListingService.listing_history
-        orig_snapshot = network_listings.NetworkListingService.snapshot
-        orig_list_intakes = network_listings.NetworkListingService.list_intakes
-        orig_get_intake = network_listings.NetworkListingService.get_intake
-
-        barrier = threading.Barrier(read_count, timeout=15)
-        release = threading.Event()
-        all_held = threading.Event()
-        entered_lock = threading.Lock()
-        entered_count = 0
-
-        def hold_reader():
-            nonlocal entered_count
-            with entered_lock:
-                entered_count += 1
-                if entered_count == read_count:
-                    all_held.set()
-            barrier.wait()
-            assert release.wait(15), "held reads were never released"
-
-        def paused_history(self, *, principal, listing_id):
-            hold_reader()
-            return orig_history(self, principal=principal, listing_id=listing_id)
-
-        def paused_snapshot(self, **kwargs):
-            hold_reader()
-            return orig_snapshot(self, **kwargs)
-
-        def paused_list_intakes(self, *args, **kwargs):
-            hold_reader()
-            return orig_list_intakes(self, *args, **kwargs)
-
-        def paused_get_intake(self, intake_id):
-            if intake_id == seed_intake:
-                hold_reader()
-            return orig_get_intake(self, intake_id)
-
-        monkeypatch.setattr(network_listings.NetworkListingService, "listing_history", paused_history)
-        monkeypatch.setattr(network_listings.NetworkListingService, "snapshot", paused_snapshot)
-        monkeypatch.setattr(network_listings.NetworkListingService, "list_intakes", paused_list_intakes)
-        monkeypatch.setattr(network_listings.NetworkListingService, "get_intake", paused_get_intake)
-
-        read_urls = [
-            f"{BASE}/listings/{listing_id}/history",
-            f"{BASE}",
-            f"{BASE}/intake",
-            f"{BASE}/intake/{seed_intake}",
+        client, resolver = _conc_client(bundle, monkeypatch)
+        managers = {TENANT: APPROVER, OTHER_TENANT: _CONC_OTHER_MANAGER}
+        listings = {
+            tenant: _conc_listing(client, bundle, actor=actor, tenant=tenant, suffix=f"timing-{actor[-3:]}")
+            for tenant, actor in managers.items()
+        }
+        targets = [
+            (tenant, reads, _conc_seed_review_intake(bundle, suffix=f"timing-{index}"))
+            for index, (tenant, reads) in enumerate((t, n) for t in managers for n in (0, 4, 8))
         ]
-        try:
-            with ThreadPoolExecutor(max_workers=read_count + 2) as pool:
-                read_futs = [
-                    pool.submit(
-                        client.get,
-                        read_urls[i % len(read_urls)],
-                        headers=_conc_manager_headers(MANAGER, key=f"rd-{read_count}-{i}"),
-                    )
-                    for i in range(read_count)
-                ]
-                assert all_held.wait(15), "not all concurrent reads reached barrier"
-                decide_resp = client.post(
-                    f"{BASE}/intake/{target_intake}/decide",
-                    json=_conc_decide_body(reason=f"decide while {read_count} reads held"),
-                    headers=_conc_manager_headers(key=f"dec-{read_count}", version=2),
-                )
-                other_resp = client.post(
-                    f"{BASE}/intake/{other_intake}/decide",
-                    json=_conc_decide_body(reason="other tenant unaffected"),
-                    headers=_conc_manager_headers(
-                        _CONC_OTHER_MANAGER,
-                        tenant=OTHER_TENANT,
-                        key=f"odec-{read_count}",
-                        version=2,
-                    ),
-                )
-                assert decide_resp.status_code == 200, decide_resp.text
-                assert other_resp.status_code == 200, other_resp.text
-                assert decide_resp.json()["stage"] == "READY"
-                assert decide_resp.json()["version"] == 3
-                release.set()
-                read_resps = [f.result(timeout=15) for f in read_futs]
-        finally:
-            release.set()
+        history = NetworkListingService.listing_history
 
-        assert all(r.status_code == 200 for r in read_resps), [r.status_code for r in read_resps]
-        decide_timings = [
-            r for r in records if r["method"] == "decide_intake" and r["tenant"] == TENANT
-        ]
-        assert len(decide_timings) == 1
-        assert decide_timings[0]["lock_wait_ms"] < 50.0, decide_timings[0]
+        def slow_history(self, **kwargs):
+            time.sleep(0.3)
+            return history(self, **kwargs)
 
-        persisted = _conc_persisted_intake(bundle, target_intake)
-        assert persisted["state"] == "READY"
-        assert persisted["version"] == 3
-        events = persisted["operator_presentation"]["auditEvents"]
-        assert [e["action"] for e in events] == ["intake.decide.create"]
+        monkeypatch.setattr(NetworkListingService, "listing_history", slow_history)
+        records = _conc_measure(monkeypatch, bundle, resolver)
+        measured_invoke = resolver._invoke
+        arrived = {"get_listing": threading.Semaphore(0), "listing_history": threading.Semaphore(0)}
+
+        def arriving(tenant_id, method_name, *args, **kwargs):
+            if method_name in arrived:
+                arrived[method_name].release()
+            return measured_invoke(tenant_id, method_name, *args, **kwargs)
+
+        monkeypatch.setattr(resolver, "_invoke", arriving)
+        for tenant, reads, intake_id in targets:
+            records.clear()
+            with ThreadPoolExecutor(max_workers=max(reads, 1)) as pool:
+                futures = [pool.submit(
+                    client.get, f"{BASE}/listings/{listings[tenant]}/history",
+                    headers=_conc_manager_headers(managers[tenant], tenant=tenant),
+                ) for _ in range(reads)]
+                # Every reader has called the resolver, and one of them its slow method.
+                for _ in futures:
+                    assert arrived["get_listing"].acquire(timeout=60)
+                if reads:
+                    assert arrived["listing_history"].acquire(timeout=60)
+                started = time.monotonic()
+                decided = _conc_decide(client, intake_id)
+                wall_ms = (time.monotonic() - started) * 1000
+                assert [future.result(timeout=60).status_code for future in futures] == [200] * reads
+            while arrived["listing_history"].acquire(blocking=False):
+                pass
+            assert decided.status_code == 200, decided.text
+            assert decided.json()["version"] == 3
+            events = _conc_persisted_intake(bundle, intake_id)["operator_presentation"]["auditEvents"]
+            assert [event["action"] for event in events] == ["intake.decide.create"]
+            steps = {record["method"]: {key: round(value, 1) for key, value in record.items()
+                                        if key.endswith("_ms")}
+                     for record in records if record["tenant"] == TENANT
+                     and record["method"] in {"get_intake", "decide_intake"}}
+            assert set(steps) == {"get_intake", "decide_intake"}
+            row = {"readers": "same-tenant" if tenant == TENANT else "other-tenant", "reads": reads,
+                   "decide_request_ms": round(wall_ms, 1), **steps}
+            record_property(f"{row['readers']}-{reads}", json.dumps(row))
+            print("CONC_TIMING", json.dumps(row), flush=True)
+    finally:
+        bundle.engine.close()
+
+
+# method, the later query it stops before, and the decision that commits there.
+_CONC_MOMENTS = {
+    "snapshot": [("snapshot", step, "create") for step in (
+        "_load_intakes", "_load_idempotency_cache", "_load_listings", "_load_candidates")],
+    "listing": [(method, "_load_listings", "revise") for method in (
+        "get_listing", "_listing", "listing_history", "listing_photo_content", "admit_geocode_search")],
+    "intake": [(method, step, "create") for method, step in (
+        ("get_intake", "_load_intakes"), ("list_intakes", "_load_intakes"),
+        ("read_intakes", "_load_intakes"), ("get_intake", "_load_listings"))],
+}
+
+
+@live
+@pytest.mark.parametrize("group", sorted(_CONC_MOMENTS))
+def test_postgres_every_concurrent_read_answers_from_one_moment(intake_blank_db, monkeypatch, group) -> None:
+    """A decision that commits while a read is loading is seen whole or not at all.
+
+    Each read stops before one of its later queries until a decision has
+    committed. Its service must then hold exactly the tenant's rows from before
+    or after that decision, for all nine methods, and so must its answer.
+    """
+    assert {method for cases in _CONC_MOMENTS.values() for method, _, _ in cases} == _CONC_EXPECTED_READS
+    from shared.infrastructure.object_store.client import InMemoryObjectStore
+
+    _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    resume = threading.Event()
+    try:
+        client, resolver = _conc_client(bundle, monkeypatch)
+        objects = InMemoryObjectStore()
+        monkeypatch.setattr(NetworkListingService, "_get_snapshot_service",
+                            lambda _self: SimpleNamespace(object_store=objects))
+
+        def photo(index):
+            content = b"\xff\xd8\xff\xe0" + f"synthetic-photo-{index}".encode()
+            digest = hashlib.sha256(content).hexdigest()
+            key = f"tenants/{TENANT}/listing-photos/{digest}.jpg"
+            objects.upload_object(TENANT, "taiwan-snapshots", key, content, "image/jpeg")
+            return {"object_uri": f"gs://taiwan-snapshots/{key}", "content_sha256": digest}
+
+        listing_id = _conc_listing(client, bundle, suffix="moment-seed", photos=[photo("seed")])
+        manager = Principal(subject_id=APPROVER, roles=frozenset({Role.SITE_REVIEWER}), authenticated=True,
+                            scope=Scope(tenant_id=TENANT))
+
+        def answer(method, intake_id, digest):
+            service = resolver(_conc_dummy_request(TENANT))
+            try:
+                return {
+                    "snapshot": lambda: service.snapshot(tenant_id=TENANT),
+                    "get_listing": lambda: service.get_listing(listing_id),
+                    "_listing": lambda: service._listing(listing_id),
+                    "listing_history": lambda: service.listing_history(principal=manager, listing_id=listing_id),
+                    "listing_photo_content": lambda: service.listing_photo_content(
+                        principal=manager, listing_id=listing_id, content_sha256=digest),
+                    "read_intakes": lambda: service.read_intakes(intake_id)[0],
+                    "list_intakes": lambda: service.list_intakes(tenant_id=TENANT),
+                    "get_intake": lambda: service.get_intake(intake_id),
+                    "admit_geocode_search": lambda: service.admit_geocode_search(
+                        address="台北市信義區松仁路1號", actor_role_id="site_reviewer", actor_name=APPROVER),
+                }[method]()
+            except network_listings.NetworkListingNotFound as exc:
+                return str(exc)
+
+        def rows():
+            return resolver._factory(resolver._repository.load(TENANT), TENANT).export_state()
+
+        local = threading.local()
+        paused = threading.Event()
+        served: list[dict] = []
+
+        def pausing(step):
+            original = getattr(NetworkListingService, step)
+
+            def run(self):
+                if getattr(local, "pause_before", None) == step:
+                    local.pause_before = None
+                    paused.set()
+                    assert resume.wait(60), "the paused read was never resumed"
+                return original(self)
+
+            return run
+
+        for step in ("_load_intakes", "_load_idempotency_cache", "_load_listings", "_load_candidates"):
+            monkeypatch.setattr(NetworkListingService, step, pausing(step))
+        invoke_service = resolver._invoke_service
+
+        def serving(service, tenant_id, method_name, args, kwargs):
+            if getattr(local, "reading", False):
+                served.append(service.export_state())
+            return invoke_service(service, tenant_id, method_name, args, kwargs)
+
+        monkeypatch.setattr(resolver, "_invoke_service", serving)
+
+        def read(method, step, intake_id, digest):
+            local.reading, local.pause_before = True, step
+            return answer(method, intake_id, digest)
+
+        # A read that answers alike before and after proves nothing by its answer.
+        unchanged = {("admit_geocode_search", "revise")}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for index, (method, step, action) in enumerate(_CONC_MOMENTS[group]):
+                case = (method, step, action)
+                evidence = photo(index)
+                intake_id = _conc_seed_review_intake(bundle, suffix=f"moment-{index}", rent=60000 + index, photos=[evidence])
+                before = rows(), answer(method, intake_id, evidence["content_sha256"])
+                paused.clear()
+                resume.clear()
+                served.clear()
+                reading = pool.submit(read, method, step, intake_id, evidence["content_sha256"])
+                assert paused.wait(60), case
+                decided = _conc_decide(client, intake_id, action=action, targetListingId=listing_id)
+                resume.set()
+                result = reading.result(timeout=60)
+                assert decided.status_code == 200, (case, decided.text)
+                after = rows(), answer(method, intake_id, evidence["content_sha256"])
+                assert before[0] != after[0], case
+                assert (before[1] == after[1]) is ((method, action) in unchanged), case
+                assert len(served) == 1 and served[0] in (before[0], after[0]), case
+                assert result in (before[1], after[1]), case
+
+                # Whatever the read showed, the version it showed cannot be written again.
+                settled = _business_rows(bundle.engine)["documents"]
+                assert _conc_decide(client, intake_id, action="reject").status_code == 409, case
+                assert _business_rows(bundle.engine)["documents"] == settled, case
+
+        history = answer("listing_history", None, None)
+        assert history["photos"]["current"] == history["photos"]["history"][-1]
+        digest = history["photos"]["current"]["photos"][0]["contentSha256"]
+        for path in ("history", f"photos/{digest}"):
+            url = f"{BASE}/listings/{listing_id}/{path}"
+            assert client.get(url, headers=_conc_manager_headers()).status_code == 200
+            assert client.get(url, headers=_conc_manager_headers(
+                _CONC_OTHER_MANAGER, tenant=OTHER_TENANT)).status_code == 404
+    finally:
+        resume.set()
+        bundle.engine.close()
+
+
+@live
+def test_postgres_read_that_keeps_meeting_commits_excludes_them_for_one_load(
+    intake_blank_db, monkeypatch
+) -> None:
+    """After repeated interleaving a read loads once under the command's own lock.
+
+    The lock covers that load only: the next decision waits for it, and then
+    completes while the read is still inside its slow method.
+    """
+    _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    try:
+        client, resolver = _conc_client(bundle, monkeypatch)
+        listing_id = _conc_listing(client, bundle, suffix="busy-seed")
+        intakes = [_conc_seed_review_intake(bundle, suffix=f"busy-{index}") for index in range(4)]
+        factory, reader = resolver._factory, threading.get_ident()
+        builds: list[int] = []
+        decisions: list = []
+        interfere = False
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def building(state, tenant_id):
+                service = factory(state, tenant_id)
+                if threading.get_ident() == reader:
+                    builds.append(len(builds))
+                    if interfere:
+                        decision = pool.submit(_conc_decide, client, intakes[len(decisions)])
+                        decisions.append(decision)
+                        if len(decisions) < len(intakes):
+                            assert decision.result(timeout=60).status_code == 200
+                        else:
+                            time.sleep(0.5)
+                            assert not decision.done(), "a decision committed during the locked load"
+                return service
+
+            monkeypatch.setattr(resolver, "_factory", building)
+            quiet = resolver(_conc_dummy_request(TENANT)).snapshot(tenant_id=TENANT)
+            assert builds == [0] and quiet["counts"]["listings"] == 1
+
+            snapshot = NetworkListingService.snapshot
+
+            def slow_snapshot(self, **kwargs):
+                assert decisions[-1].result(timeout=60).status_code == 200
+                return snapshot(self, **kwargs)
+
+            monkeypatch.setattr(NetworkListingService, "snapshot", slow_snapshot)
+            builds.clear()
+            interfere = True
+            shown = resolver(_conc_dummy_request(TENANT)).snapshot(tenant_id=TENANT)
+
+        assert builds == [0, 1, 2, 3]
+        stages = {row["id"]: row["stage"] for row in shown["assistedIntakes"]}
+        assert [stages[intake_id] for intake_id in intakes] == ["READY"] * 3 + ["NEEDS_REVIEW"]
+        assert shown["counts"]["listings"] == 4
+        assert listing_id in {row["id"] for row in shown["listings"]}
     finally:
         bundle.engine.close()
 
@@ -3929,17 +4211,7 @@ def test_postgres_decide_reauthorization_if_match_and_rollback_remain_enforced(
         assert stale.status_code == 409, stale.text
 
         before_save_fail = _conc_business_snapshot(bundle)
-        captured: list[DurableTenantServiceResolver] = []
-        orig_router = routes.create_network_listings_sub_router
-
-        def capture(*args, **kwargs):
-            captured.append(kwargs["service_resolver"])
-            return orig_router(*args, **kwargs)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(routes, "create_network_listings_sub_router", capture)
-            fail_client = TestClient(workflow._client(bundle).app, raise_server_exceptions=False)
-        resolver = captured[0]
+        fail_client, resolver = _conc_client(bundle, monkeypatch)
         orig_save = resolver._repository.save
 
         def boom_save(tenant, state):

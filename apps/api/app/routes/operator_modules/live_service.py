@@ -17,15 +17,22 @@ ServiceFactory = Callable[[dict[str, Any] | None, str], Any]
 ServiceExporter = Callable[[Any], dict[str, Any]]
 AfterSave = Callable[[Any, str], None]
 
+# How often a concurrent read loads its rows again after a command of the same
+# tenant committed in between, before it excludes commands for one load.
+_READ_LOADS = 3
+
 
 class DurableTenantServiceResolver:
     """Resolve a fresh tenant aggregate for every service method invocation.
 
-    Mutations and non-opt-in methods are serialized per tenant in-process.
-    Explicitly declared ``concurrent_read_methods`` execute without the
-    per-tenant mutex on a fresh per-call service instance.  A successful
-    mutation writes the complete aggregate, including its idempotency records,
-    before returning the response.
+    Methods are serialized per tenant in-process.  A successful mutation writes
+    the complete aggregate, including its idempotency records, before returning
+    the response.
+
+    ``concurrent_read_methods`` are the exception: they run without the tenant
+    lock, so a command never waits for them one by one.  Declare a method only
+    if it writes nothing and answers from the rows its fresh service loaded;
+    ``_read_service`` keeps those rows from mixing two commands.
     """
 
     def __init__(
@@ -75,47 +82,81 @@ class DurableTenantServiceResolver:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        mutation = method_name in self._mutating_methods
-        lock = (
-            nullcontext()
-            if not mutation and method_name in self._concurrent_read_methods
-            else self._lock_for(partition_tenant_id)
-        )
-        with lock, self._mutation_transaction(partition_tenant_id, method_name):
-            try:
-                persisted_state = self._repository.load(partition_tenant_id)
-            except HTTPException:
-                raise
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail={
-                        "code": "OPERATOR_DOMAIN_PERSISTENCE_UNAVAILABLE",
-                        "operation": f"{method_name}.load",
-                        "message": f"{type(exc).__name__}: {exc}",
-                    },
-                ) from exc
-            try:
-                service = self._factory(persisted_state, partition_tenant_id)
-                scope = (service.transaction_scope(self._repository.engine, partition_tenant_id)
-                         if mutation and self._transactional_mutations else nullcontext())
-            except HTTPException:
-                raise
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail={
-                        "code": "OPERATOR_DOMAIN_PERSISTENCE_UNAVAILABLE",
-                        "operation": f"{method_name}.bind",
-                        "message": f"{type(exc).__name__}: {exc}",
-                    },
-                ) from exc
+        if method_name in self._concurrent_read_methods:
+            service = self._read_service(partition_tenant_id, method_name)
+            return self._invoke_service(service, partition_tenant_id, method_name, args, kwargs)
+        with self._lock_for(partition_tenant_id), self._mutation_transaction(partition_tenant_id, method_name):
+            service, scope = self._bind(
+                partition_tenant_id, method_name, self._load(partition_tenant_id, method_name),
+            )
             with scope:
                 return self._invoke_service(service, partition_tenant_id, method_name, args, kwargs)
 
+    def _read_service(self, tenant_id: str, method_name: str) -> Any:
+        """Build a service whose rows all precede, or all follow, each command.
+
+        The rows come from several queries, and a command may commit between
+        two of them.  Every command saves the aggregate in the transaction of
+        its other writes, so an aggregate that is unchanged after the last
+        query proves that none did.  If commands keep committing, the last load
+        runs under the exclusion a command itself takes.  The method runs after
+        that lock is released, however slow it is.
+        """
+        state = self._load(tenant_id, method_name)
+        for _ in range(_READ_LOADS):
+            service, _ = self._bind(tenant_id, method_name, state)
+            loaded, state = state, self._load(tenant_id, method_name)
+            if state == loaded:
+                return service
+        with self._lock_for(tenant_id), self._tenant_transaction(tenant_id, method_name):
+            service, _ = self._bind(tenant_id, method_name, self._load(tenant_id, method_name))
+            return service
+
+    def _load(self, tenant_id: str, method_name: str) -> dict[str, Any] | None:
+        try:
+            return self._repository.load(tenant_id)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "OPERATOR_DOMAIN_PERSISTENCE_UNAVAILABLE",
+                    "operation": f"{method_name}.load",
+                    "message": f"{type(exc).__name__}: {exc}",
+                },
+            ) from exc
+
+    def _bind(self, tenant_id: str, method_name: str, state: dict[str, Any] | None) -> tuple[Any, Any]:
+        """Return the fresh service and the scope its method must run in."""
+        try:
+            service = self._factory(state, tenant_id)
+            scope = (service.transaction_scope(self._repository.engine, tenant_id)
+                     if method_name in self._mutating_methods and self._transactional_mutations
+                     else nullcontext())
+            return service, scope
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "OPERATOR_DOMAIN_PERSISTENCE_UNAVAILABLE",
+                    "operation": f"{method_name}.bind",
+                    "message": f"{type(exc).__name__}: {exc}",
+                },
+            ) from exc
+
     @contextmanager
     def _mutation_transaction(self, tenant_id: str, method_name: str):
-        if not self._transactional_mutations or method_name not in self._mutating_methods:
+        with (self._tenant_transaction(tenant_id, method_name)
+              if method_name in self._mutating_methods else nullcontext()):
+            yield
+
+    @contextmanager
+    def _tenant_transaction(self, tenant_id: str, method_name: str):
+        """Exclude every command of this tenant, in any process, until it ends."""
+        if not self._transactional_mutations:
             yield
             return
         engine = self._repository.engine
