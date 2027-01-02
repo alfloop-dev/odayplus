@@ -2,6 +2,41 @@
 
 量測時間為 2027-01-01（UTC）。容量以 GiB 計；Docker 自報的數字為 GB。
 
+## v14／裁定 v59：通知來源及 supervisor 啟動邊界增量（尚未整合直接 producer，非結案）
+
+沿原分支與 #2322 的 `8ea3179a5c0ac6f9c68e6a53ac9eb0ba30493eb3` 接續，保留 `d6e76e80bbe9` 及全部歷史。接手時工作樹乾淨、遠端一致；fetch／merge 確認已含 `origin/dev=3536b8917c251df80b4d5f8c8d68f9f3438715bc`。live 唯一 running 租約為 `pi-20270102T005559Z-be6d0b1c`，之前同卡 worker 均 completed。產品／測試 anchor：`f4c945c6cf4c`、`5726be736a5c`、`8eba94626102`。本輪只改既有 supervisor、watcher、配對 `test_watch_events.py` 與本文件，不並寫 #2259 的 producer／workspace、#2270 的 lifecycle／supervisor tests 或 #2264 清冊。
+
+### 已接回的正式流程
+
+- `watch_events.build_snapshot → role_notification_execution_event → build_request` 保留原通知的 `review_head/source_base/source_head/pre_review_at`，slot rebuild 仍使用同一觀測。缺欄位仍保持缺欄位，不由當前看板、source head 或預設 None 補證。
+- `stale_dispatch_skip_message` 共用 watcher 原有 `_review_submission_binding`，比對完整範圍與原 pre-review；原本只比 head 的分支已移除。render 亦使用同一範圍解析，不另建 matcher／事件生成器。
+- `process_queue` 保留原先 prepare 後的看板與 protection 重驗；`supervisor.start_worker_for_request` 在 `adapter.deliver` 前對準備好的 request 再讀最新看板、沿用同一 stale／權限與 `launch_protection_refusal`，最後讀實際 `workspace_path` 的 Git HEAD。缺證、換版、缺 HEAD 或 HEAD 與 source head 不符均不呼叫 adapter。原 repository、protected_paths、身分與租戶判斷未繞過；非審查啟動不增加 review 綁定要求。
+- watcher 的觀測鍵與變更偵測包含完整來源及 pre-review，僅換基底或替換同來源的 pre-review 也能產生後續合法事件，不由舊 seen key 永久吞掉。直接 dispatcher 的 signature 不在此卡寫入範圍，缺口見下節。
+
+### 實際 runner 與消費端契約的證據界線
+
+`test_two_round_same_sha_and_different_sha_review_dispatch_reuse_worktree` 以既有正式 watcher／queue／prepare／CodexAdapter 跑同 SHA 重審、不同來源且已合併刪枝的版本。第四輪在真實 prepare 之後切換來源，舊 adapter 呼叫零次，常態非 replay 掃描取得新版後恰一次。四次合法 runner 均取得 completed／exit 0；實際 HEAD、固定差異範圍及內容相符，四輪完整副本／封存增量各零位元組，僅一個重用 worktree，保留各輪獨立筆記。
+
+`test_direct_dispatch_merged_deleted_branch_switch_matches_worktree_and_diff` 的第四輪已由「錯版 runner exit 42」改成舊 adapter 呼叫零次、新來源恰一次、exit 0。**這是明示補齊原始 observed tuple 的測試夾具，只證明直接消費端契約，不是 raw producer 已整合。** 未 patch 或替代 production producer，也未在啟動時補猜來源。既有 raw producer 另由 `test_raw_direct_producer_missing_source_is_refused_not_reconstructed` 證明缺證時 workspace prepare 與 adapter 均零次。
+
+上述真實 workspace 案例使用原 `launch_protection_refusal`，不是永遠回傳 None 的保護替身。合成 request 的矩陣另涵蓋 watcher／直接消費端的同版、僅換基底、換 head、缺來源、缺 pre-review 及不可讀 checkout，還有 slot rebuild 不補證與正常非審查流程；合成結果不當成現場隔離或 producer 整合證明。
+
+### 尚未完成的直接 producer 接點
+
+已核對 `origin/dev=3536b8917c` 及 #2259 遠端 `29fed5707ab5c77bf645bb269400d9d474f4a7ce`：既有 `dispatch_engine.build_dispatch_event` 仍未保存 `source_base/source_head`；`ready_dispatch_signature` 未綁完整來源，在 merged／deleted branch 下僅換基底仍可能沿用同一 key。該卡 live 狀態仍 in_progress、owner Antigravity，未釋放寫入責任。
+
+已用 canonical `note` 回報原卡 **最小必要檔案為 `.orchestrator/dispatch_engine.py` 及其配對測試**：在原 producer 保存完整 observed tuple，並接回原 signature／去重路徑。不能以新看板補舊事件、恢復缺證放行、supervisor wrapper 另建 producer 或搶寫其他卡的檔案。原卡完成／釋放後需沿本分支正常整合，再以 raw 直接派工驗同版、只換基底、prepare 後換版、缺來源及非審查；目前不能宣稱正式直接派工通過或全卡可送審。
+
+### 本輪驗證與未驗項
+
+收據根：`/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/pi-20270102T005559Z-be6d0b1c/`。每個 pytest driver 直接保存原子程序的退出碼、耗時與 JUnit；不依 dots、摘要出現與否或程序命令列推定完成。中途測試及最終範圍結果會分列，不將在途測試算通過。
+
+本輪未執行現場清理、Docker 操作、服務切換、權限調整或真實程序環境讀取，未降低 watchdog 保護。`df` 曾顯示可用約 1.4 GiB／100%，只是當時整機診斷，不是候選清理成效。v52 正式 apply 跨期日誌復原、同 UID 安全停清、未知 Docker 資源及未保存內容保護均保留。
+
+**仍未驗收／不能結案**：raw 直接 producer 與 signature 整合、全部必要回歸綠燈、新 SHA 必要 CI 與 Codex 獨審、真實隔離能力與現場安全回收／恢復、63 個來源未明 Docker 磁碟區逐項歸屬、新版合法啟用前後分項用量及連續每日成長。歷史分類、CSV 與歷次退修原件保留；本輪不把測試回收量、消費端契約綠燈或舊 exit 42 當成整合完成。
+
+---
+
 ## v13／裁定 v54：v52 未結日誌保留增量；v51 接點待協調（未送審、非結案）
 
 本輪沿原分支、PR #2322、`3fc6f112caed675b51303d59039846b8fa7bc20e` 接續；接手乾淨，正常 fetch／merge 確認已包含 `origin/dev=3536b8917c251df80b4d5f8c8d68f9f3438715bc`。產品與測試 anchor 為 `d6e76e80bbe91b38a7c9b02c02dd9fae928012e6`。只修改既有 `prune_sweep_logs`、配對測試及本文件；未修改其他卡持有的 dispatch／workspace／lifecycle／supervisor tests、共用 CSV、watchdog、權限或服務。無現場清理、Docker 操作或現場用量採樣。

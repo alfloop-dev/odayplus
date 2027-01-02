@@ -6181,10 +6181,7 @@ def stale_dispatch_skip_message(
             return f"Skipped stale queued wake event for {event.get('task_id')}: its pre-review is missing or changed."
     head_field = {REASON_OWNED_FINALIZE: "approved_head"}.get(reason)
     if head_field and (head_field in dispatched or metadata.get("notification_reason")):
-        current_head = (
-            (task.get("review_submission") or {}).get("remote_sha")
-            if reason == REASON_REVIEW_READY else task.get("approved_head")
-        )
+        current_head = task.get("approved_head")
         if not dispatched.get(head_field) or dispatched[head_field] != current_head:
             return f"Skipped stale queued wake event for {event.get('task_id')}: missing or changed {head_field}."
     if reason == REASON_OWNED_FINALIZE and metadata.get("notification_reason"):
