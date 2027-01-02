@@ -4129,13 +4129,18 @@ def _process_single_release_task(
     fingerprint = request_fingerprint(task_id, request)
     known_lease_ids: list[str] = []
     previous = task.get(ISSUANCE_FIELD)
+    is_pending_recovery = (
+        isinstance(previous, dict)
+        and previous.get("request_fingerprint") == fingerprint
+        and _pending_issued_delivery(previous)
+    )
     is_issuing_recovery = (
         isinstance(previous, dict)
         and previous.get("request_fingerprint") == fingerprint
         and previous.get("state") == "issuing"
     )
     if isinstance(previous, dict) and previous.get("request_fingerprint") == fingerprint:
-        if previous.get("state") in _NO_RETRY_STATES and not _pending_issued_delivery(previous):
+        if previous.get("state") in _NO_RETRY_STATES and not is_pending_recovery:
             return False, None, [
                 f"release approval already reached terminal state {previous['state']!r}; "
                 "a new Human/Ops approval is required"
@@ -4169,7 +4174,7 @@ def _process_single_release_task(
             )))
         return False, None, [_ISSUER_SETTINGS_CHANGED]
 
-    if not is_issuing_recovery:
+    if not is_issuing_recovery and not is_pending_recovery:
         errors = request_errors(status, task, request, now=timestamp)
         spent, unknown = _nonce_reuse_errors(
             status, task_id, fingerprint, _safe_digest(request.get("nonce")), archive_dir=archive_dir, config=config
@@ -4184,7 +4189,7 @@ def _process_single_release_task(
             ) or changed
             return changed, None, _sanitize_errors(errors)
 
-    if isinstance(previous, dict) and previous.get("request_fingerprint") == fingerprint and _pending_issued_delivery(previous):
+    if is_pending_recovery:
         if not _settings_match_reservation(previous, settings):
             return False, None, [_ISSUER_SETTINGS_CHANGED]
         public_key = _resolve_public_key(public_key_loader, settings)
@@ -5052,7 +5057,7 @@ def issue_manual_release_lease(
 
     root = config_path(config, "status_file").parent
     archive_dir = root / "ai-task-archive/tasks"
-    if not is_issuing_recovery:
+    if not is_issuing_recovery and not (isinstance(previous, dict) and _pending_issued_delivery(previous)):
         pre_req_errors = request_errors(status, task, request, now=current_time())
         spent, unknown = _nonce_reuse_errors(
             status, task_id, fingerprint, _safe_digest(request.get("nonce")),

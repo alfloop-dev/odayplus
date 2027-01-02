@@ -182,8 +182,14 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
      任何新增耐久租約或觸發派送。
 
    寫入前會再查一次遠端、證據、簽章與 canonical 核准。registry 判斷的是實際簽署的
-   `--dispatch-ref-sha`。成功簽發後會寫回 canonical `issued` 收據，防止 Supervisor 或再次
-   執行 CLI 重複簽發。repository 依 GitHub 規則不分大小寫；ref 與 SHA 必須完全相同。
+   `--dispatch-ref-sha`。成功簽發後先寫回 canonical `issued`／`dispatch: pending` checkpoint。
+   若提交後的耐久查詢暫時失敗，保留原 checkpoint；兩入口重試只重新驗證原租約，不載入
+   簽署金鑰、不重新簽發。交付前必須以同一 canonical CAS 取得唯一交付權（既有
+   `dispatch_unknown`／`not_confirmed`），之後才交還人工 bearer 或呼叫自動派送。
+   人工交付完成記為 `issued`／`accepted`，自動成功則為 `dispatched`；已取得交付權卻
+   中斷或未收到回覆時保留不可重試的未知狀態，需人工對帳，不得自動再次交付。
+   沒有明示 pending 的舊 `issued` 收據仍不可重試。撤回、期限與身分拒絕保留原有關卡。
+   repository 依 GitHub 規則不分大小寫；ref 與 SHA 必須完全相同。
 3. **deploy dispatch**：`phase=deploy`、四個 `*_image` 填入 handoff 的
    immutable reference、`release_lease` 帶入簽章文件。`build` job 依 `if`
    被 skip；`admission` 由受信任的 `github.repository`、`github.ref_name`
