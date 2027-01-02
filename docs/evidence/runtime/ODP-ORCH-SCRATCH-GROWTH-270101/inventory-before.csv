@@ -1,0 +1,153 @@
+path,bytes,files,idle_hours,kept_because,run_status,task,task_status,used_by,git_checkouts,modified,untracked,unpushed,stash
+tmp/pantheon-worker-worktrees,21546396300,1380215,0.0,excluded,,,,bash:cmdline bash:environ bash:link claude:environ claude:link dash:environ dash:link node:environ node:link postgres:cmdline postgres:environ postgres:link python3.12:cmdline python3.12:environ python3.12:link registered-worktree sleep:environ sleep:link timeout:cmdline timeout:environ,35,0,0,0,0
+tmp/dev14r10-ck,3786579968,20652,8.2,recent,,,,,2,0,1,1,0
+run/claude-20270101T030731Z-aa964d02,2945904640,35667,3.5,in_use,superseded,DEV-FIX-B35D37E9077FD32D-DEV,blocked,postgres:environ,0,0,0,0,0
+tmp/pytest-of-lupin,2630107136,205946,0.0,in_use,,,,dash:environ dash:link node:environ node:link python3.12:environ python3.12:link,1966,0,3,5,0
+tmp/claude-1001,2416129482,79494,0.0,excluded,,,,bash:environ bash:link claude:link dash:environ node:environ postgres:cmdline postgres:environ postgres:link python3.12:environ python3.12:link registered-worktree sleep:environ sleep:link timeout:environ,2,0,0,0,0
+tmp/codex-scratch,1509360244,92923,0.1,excluded,,,,,3,0,0,0,0
+run/claude2-20261231T032214Z-05876ba7,1486721024,18257,25.1,unsaved_git,completed,ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221-DEV-14,,,3,4,1,1,0
+run/claude-20270101T050313Z-75cdc5c4,1480851456,17909,1.8,in_use,completed,DEV-FIX-B35D37E9077FD32D-DEV,blocked,postgres:environ python3.12:link,0,0,0,0,0
+run/claude-20270101T061043Z-13bf858e,1456140288,17845,0.3,recent,completed,DEV-FIX-B35D37E9077FD32D-DEV,blocked,,0,0,0,0,0
+tmp/oday-resume-261229.NjbNeYRR,1430503424,25116,62.6,in_use,,,,registered-worktree,1,0,0,0,0
+run/claude2-20261230T112952Z-2d7666f1,988520448,12540,43.4,in_use,,,,registered-worktree,2,1,0,1,0
+run/claude2-20261228T192439Z-202f5be6,964304896,11803,83.3,mentioned,,,,,0,0,0,0,0
+run/antigravity2-20261229T170934Z-0a3abe7f,959631360,11758,61.9,in_use,,,,,0,0,0,0,0
+run/claude-20261227T155114Z-5205d03e,959242240,11732,110.9,in_use,,,,postgres:environ,0,0,0,0,0
+run/claude-20261215T021752Z-2690f060,938504192,11586,98.8,unsaved_git,,,,,2,8,11,0,0
+run/claude-20261227T142421Z-560a0ee3,797028352,6472,74.1,unsaved_git,,,,,14,0,1,19,0
+run/claude-20261230T030250Z-d901b881,789164032,740,51.0,mentioned,,,,,0,0,0,0,0
+tmp/rel-sim.6vdV,773550080,5932,82.9,unsaved_git,,,,,1,0,0,1,0
+run/claude2-20261230T034108Z-d645a8dc,765296640,8260,50.4,in_use,,,,registered-worktree,1,0,0,1,0
+run/claude2-20261230T053911Z-180e1761,746397696,7831,48.8,in_use,,,,registered-worktree,1,0,0,1,0
+run/claude2-20261231T210704Z-830994ca,734392320,9349,10.0,recent,completed,ODP-SITESCORE-LABEL-PROMOTION-GATE-261227-DEV-2,,,0,0,0,0,0
+run/claude2-20261231T190243Z-652d1a69,619728896,6768,12.0,recent,completed,ODP-SITESCORE-LABEL-PROMOTION-GATE-261227-DEV-2,,,0,0,0,0,0
+run/pi-20261229T100928Z-630a67dc,546988608,48558,0.1,in_use,,,,registered-worktree,1,40,0,0,0
+run/claude-20270101T015732Z-dbfb6817,541192192,6627,0.2,recent,superseded,DEV-FIX-B35D37E9077FD32D-DEV,blocked,,1,0,0,3,0
+run/claude-20261230T082439Z-10329ba7,530296832,9188,46.5,unsaved_git,,,,,1,0,0,1,0
+run/claude2-20261230T102211Z-8335cc10,513515520,8100,44.8,in_use,,,,registered-worktree,1,0,0,1,0
+run/claude2-20261230T174100Z-f8b8c535,499400704,6453,37.2,unsaved_git,,,,,1,0,1,0,0
+tmp/dfix42,498683904,6890,58.5,in_use,,,,registered-worktree,1,0,0,1,0
+tmp/dev14-r15,497721344,6807,20.0,recent,,,,,1,2,0,0,0
+run/claude2-20261230T003940Z-119127af,497139712,6637,53.2,in_use,,,,registered-worktree,1,0,0,1,0
+tmp/dev-fix-42bd4f72-compose-c2,492490752,6448,61.3,in_use,,,,registered-worktree,1,0,0,1,0
+run/antigravity-20261229T215525Z-963d668d,490315776,6316,55.6,in_use,,,,registered-worktree,1,0,0,1,0
+run/pi-20261228T222201Z-efff9b28,487870464,6259,80.9,in_use,,,,registered-worktree,1,0,0,0,0
+tmp/b8be-base,486977536,5945,18.8,recent,,,,,0,0,0,0,0
+tmp/dev4_old,483295232,5893,0.1,in_use,,,,registered-worktree,1,3,0,0,0
+tmp/tmp.3Bh6VN4kOa,480620544,5901,82.9,unsaved_git,,,,,1,0,1,0,0
+tmp/odp_mqvb_base,480563200,6189,251.2,in_use,,,,registered-worktree,1,0,0,0,0
+run/antigravity-20261225T151208Z-3127f667,479244288,5961,98.8,unsaved_git,,,,,2,0,48,1,0
+run/claude-20261222T021124Z-b054f11d,478932992,5769,98.8,in_use,,,,registered-worktree,1,0,2,0,0
+tmp/odp-1950-r49,478154752,5846,132.1,in_use,,,,registered-worktree,1,0,0,0,0
+run/claude2-20261226T140243Z-4a907b9b,478056448,5858,74.1,in_use,,,,registered-worktree,1,0,2,0,0
+tmp/emgi19-base,477642752,6185,397.2,in_use,,,,registered-worktree,1,2,0,0,0
+tmp/rr-dev-base,477523968,5828,231.4,in_use,,,,registered-worktree,1,0,0,0,0
+run/claude-20261224T030109Z-7ea6c3a2,475521024,5813,98.8,in_use,,,,registered-worktree,1,0,0,0,0
+run/claude-20261215T093541Z-7b310a2c,470679552,5765,98.8,in_use,,,,registered-worktree,1,0,0,0,0
+run/claude2-20261215T010304Z-da3b7e94,467468288,5747,98.7,in_use,,,,registered-worktree,1,0,0,0,0
+tmp/odp-sorc-devcheck,464392192,5732,482.4,in_use,,,,registered-worktree,1,0,0,0,0
+run/claude-20261226T214748Z-72339644,323158016,9470,74.2,unsaved_git,,,,,1,5825,38,1,0
+tmp/playwright-transform-cache-1001,289251328,6654,0.3,recent,,,,,0,0,0,0,0
+run/pi-20261011T123304Z-4828185c,243077120,4468,98.7,unsaved_git,,,,,1,0,2,2,0
+run/codex-20261230T102232Z-8fceddba,230236160,6329,44.9,unsaved_git,,,,,147,0,2,10,0
+run/claude-20261231T150821Z-46491bf2,189849600,2305,13.8,recent,superseded,ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227,blocked,,0,0,0,0,0
+run/claude-20261230T145206Z-3c70668e,187961344,339,39.2,mentioned,,,,,0,0,0,0,0
+run/codex-20261227T031802Z-51715f5f,180954602,47116,0.1,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+run/pi-20261227T172937Z-a2ac2a25,177549312,4741,74.1,in_use,,,,registered-worktree,1,869,1,0,0
+run/claude-20261226T231605Z-863330ba,177385472,4751,74.1,unsaved_git,,,,,1,5825,46,0,0
+run/claude2-20261224T101020Z-b4d115d9,177029120,4802,98.7,in_use,,,,registered-worktree,1,864,0,0,0
+tmp/dpf-crt-full-8b021ce4a7506e1dfbbfcb00555097ea4eac6da6,167377879,17279,0.1,recent,,,,,0,0,0,0,0
+run/claude-20261010T121924Z-50e0b161,165146624,4418,1986.6,in_use,,,,registered-worktree,1,4,2,0,0
+tmp/claude2-dpf-verify-a2731c8,156896215,17072,0.1,recent,,,,,1,0,0,0,0
+tmp/wt-seed-backfill,155389952,4343,545.5,in_use,,,,registered-worktree,1,0,2,0,0
+tmp/oday-order-step58-qc9njzcb,154071040,4255,73.6,in_use,,,,registered-worktree,1,0,0,0,0
+tmp/intake-full-jLoW,147418071,17314,0.1,recent,,,,,1,0,0,0,0
+run/claude-20270101T051144Z-15d20e7d,147005440,1804,0.1,active_run,running,ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227,blocked,,0,0,0,0,0
+run/claude2-20270101T020542Z-04c62cd3,145608704,8549,3.9,recent,completed,ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221-DEV-15,in_progress,,0,0,0,0,0
+run/claude-20261230T191856Z-259bd2a4,144375808,214,34.5,mentioned,,,,,0,0,0,0,0
+run/codex-20261229T102230Z-11e8ab3a,134111232,9652,68.8,unsaved_git,,,,,175,0,3,15,0
+run/claude-20270101T023558Z-6c2250b3,129630208,1021,2.5,in_use,completed,ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227,blocked,python3.12:environ python3.12:link,0,0,0,0,0
+run/codex-20261214T030110Z-d9a8f529,120873450,42734,0.1,recent,,,,,0,0,0,0,0
+run/claude-20261231T231616Z-cc960b67,120782848,692,6.6,recent,completed,ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227,blocked,,0,0,0,0,0
+tmp/odp-bluegreen-cli.deSYih,118845934,44152,0.1,in_use,,,,registered-worktree,1,2540,0,0,0
+run/claude2-20261230T071637Z-6a9b23e9,116838400,525,47.4,unsaved_git,,,,,2,0,0,1,0
+run/codex-20261227T014104Z-a3048f3a,116417088,44218,0.1,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/odp-step58-codex-review.okUfqyFY,115388992,44200,0.1,recent,,,,,0,0,0,0,0
+tmp/w07-clone-261222,115338199,15289,0.1,recent,,,,,1,0,0,0,0
+run/claude-20261230T092254Z-15c561fc,114294784,285,45.2,mentioned,,,,,0,0,0,0,0
+run/claude-20261227T031251Z-12391344,108077056,327,74.1,mentioned,,,,,0,0,0,0,0
+tmp/intake-pg16-diag3-evf35o4o,106876928,1341,0.6,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-probe-_824pn9o,106872832,1341,0.6,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+run/claude-20261230T120959Z-4db3233b,101408768,347,42.7,mentioned,,,,,0,0,0,0,0
+run/claude-20261231T194130Z-f61b5772,97656832,596,10.7,recent,superseded,ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227,blocked,,0,0,0,0,0
+run/claude-20261223T022056Z-a62a15d5,94408704,3733,98.8,unsaved_git,,,,,1,0,0,1,0
+run/claude-20270101T014634Z-0a0d4ce4,92278784,1722,4.0,recent,superseded,ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227,blocked,,0,0,0,0,0
+run/claude-20261230T063638Z-0f131a1b,86142976,247,47.3,mentioned,,,,,0,0,0,0,0
+run/claude-20261230T082813Z-265e6b63,83853312,313,46.6,mentioned,,,,,0,0,0,0,0
+run/claude-20261230T104534Z-d1607ae1,82173952,120,43.6,mentioned,,,,,0,0,0,0,0
+run/claude2-20261231T073300Z-b5eeb5ed,68722688,203,23.5,recent,completed,DEV-FIX-B8BE93440BB7354F,in_progress,,0,0,0,0,0
+tmp/intake-pg16-37pvdm97,65961984,1398,0.8,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-n3at9m8p,65814528,1397,0.8,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-esvh62zn,65712128,1276,0.6,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-3o9y5e6u,65609728,1402,0.6,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-sibw_vst,65589248,1402,0.2,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-ufe_9nq1,65454080,1388,0.0,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+run/codex-20261214T031434Z-2b1b152b,65337834,42626,0.1,recent,,,,,0,0,0,0,0
+run/codex-20261214T025758Z-89a92a50,65260010,42621,0.1,recent,,,,,0,0,0,0,0
+tmp/intake-pg16-4h2omw4z,65220608,1276,0.3,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-s3zoa51d,65085440,1326,0.4,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-js3q7ueo,65081344,1332,0.0,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-6bx8hc7s,65077248,1325,0.3,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-r_4qnmtd,65040384,1325,0.0,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-b459v2o7,64970752,1326,0.2,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-rs3luoop,64970752,1326,0.0,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-_vg332jk,64737280,1322,0.8,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-4835vn2x,64233472,1281,0.6,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-7oiwrqs3,64155648,1280,0.4,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/data-plane-delete-pg16-fngyr6ps,63877120,1275,0.8,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+run/pi-20261227T180834Z-6b47f754,60174336,212,108.5,mentioned,,,,,0,0,0,0,0
+run/claude-20261230T130601Z-7f6db4b7,59092992,77,41.1,mentioned,,,,,0,0,0,0,0
+run/claude-20261231T122239Z-f187cc56,58957824,356,0.2,recent,completed,DEV-FIX-B35D37E9077FD32D-DEV,blocked,,0,0,0,0,0
+run/claude-20270101T010418Z-b4054b3a,57458688,316,5.9,recent,superseded,ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227,blocked,,0,0,0,0,0
+tmp/intake-pg16-i38nlnkf,57360384,975,20.3,recent,,,,,0,0,0,0,0
+tmp/intake-pg16-g8nqmz9y,57327616,975,20.3,recent,,,,,0,0,0,0,0
+tmp/intake-pg16-zyeukwl2,56832000,977,0.6,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-_f2gdb_h,56664064,979,0.5,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-f0jcmlal,56651776,977,0.9,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-d81z31ua,56639488,975,17.6,recent,,,,,0,0,0,0,0
+tmp/intake-pg16-2timyrkd,56635392,977,0.4,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-0rsmx95b,56631296,977,0.8,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-0yicrp6y,56627200,977,0.7,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-6gaepkjp,56619008,977,0.6,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-vcsyzpq2,56610816,977,0.9,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-swtse5u0,56594432,977,0.4,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-e2rj0z1r,56561664,977,0.3,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/tmp.tclRNdjAgF,50098176,101,4.4,recent,,,,,0,0,0,0,0
+tmp/intake-pg16-f2zpvtae,49147904,1397,0.0,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+run/claude-20261231T114731Z-b3451f58,42835968,1251,19.0,recent,completed,DEV-FIX-E85D1F2BE36DA7AB,,,0,0,0,0,0
+tmp/intake-pg16-j8k9wd6c,39845888,976,0.2,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/intake-pg16-ly2o4_mp,39829504,976,0.8,in_use,,,,postgres:cmdline postgres:environ postgres:link,0,0,0,0,0
+tmp/tmp602iz3on,39698432,973,8.6,recent,,,,,0,0,0,0,0
+run/antigravity2-20261226T172003Z-45dee0f0,36835328,1432,133.8,unsaved_git,,,,,2,5,19,0,0
+run/antigravity2-20261226T175904Z-80155caa,36642816,1422,133.4,unsaved_git,,,,,2,0,38,0,0
+run/claude-20261231T175946Z-8cd87895,36208640,955,12.1,recent,superseded,ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227,blocked,,0,0,0,0,0
+run/claude-20261231T032253Z-1f2bfee0,36167680,333,12.8,recent,completed,DEV-FIX-B35D37E9077FD32D-DEV,blocked,,0,0,0,0,0
+run/claude-20270101T032100Z-ae91b562,35926016,1081,3.5,recent,superseded,ODP-CODEX2-CANARY-ADMISSION-261230,,,0,0,0,0,0
+run/claude-20261231T071645Z-a82f2eed,34168832,251,19.8,recent,completed,DEV-FIX-B35D37E9077FD32D-DEV,blocked,,0,0,0,0,0
+run/claude-20261231T065402Z-4700ad10,31436800,169,22.8,recent,completed,ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227,blocked,,0,0,0,0,0
+run/claude-20261231T103017Z-985f9f38,30556160,506,20.0,recent,superseded,ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227,blocked,,0,0,0,0,0
+run/codex-20270101T062936Z-07e2fdf6,29798400,106,0.9,recent,completed,ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221-DEV-15,in_progress,,0,0,0,0,0
+run/claude-20261226T224350Z-f91754b0,29319168,1930,127.6,unsaved_git,,,,,13,0,3,7,0
+tmp/dev14v53,28221440,162,22.8,recent,,,,,0,0,0,0,0
+tmp/lease-b8be,27553792,554,22.1,recent,,,,,0,0,0,0,0
+run/codex-20261231T084958Z-6ba7ba01,26681344,100,22.6,recent,completed,ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221-DEV-14,,,0,0,0,0,0
+run/codex-20261231T114123Z-9efb3dc3,26673152,100,19.8,recent,completed,ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221-DEV-14,,,0,0,0,0,0
+run/pi-20261220T152347Z-1583a003,26628096,41,279.3,in_use,,,,postgres:environ,0,0,0,0,0
+run/claude-20261231T143112Z-75f19846,25935872,149,15.8,in_use,completed,DEV-FIX-B35D37E9077FD32D-DEV,blocked,postgres:environ,0,0,0,0,0
+run/antigravity-20261227T191833Z-b6ccf76e,25128960,3387,107.3,mentioned,,,,,0,0,0,0,0
+run/claude-20261231T211649Z-c0f50a8c,22142976,289,9.4,recent,superseded,DEV-FIX-A1DDB62CA4FB4959,,,0,0,0,0,0
+run/claude-20261231T162959Z-440d7201,15933440,337,14.3,recent,superseded,ODP-CI-REUSE-MERGE-GROUP-RESULT-261227,,,0,0,0,0,0
+run/claude-20261231T032235Z-7641b644,13520896,59,27.8,mentioned,completed,ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227,blocked,,0,0,0,0,0
+tmp/registry-dev5-run,12308480,26,17.4,recent,,,,,0,0,0,0,0
+run/claude2-20261225T114457Z-954ad0d3,11792384,173,163.6,unsaved_git,,,,,3,0,0,1,0
+run/claude-20261231T093402Z-3f9b5755,10964992,89,19.1,recent,superseded,ODP-PRODUCTION-MODEL-REGISTRY-001-DEV-5,,,0,0,0,0,0

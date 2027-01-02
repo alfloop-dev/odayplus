@@ -90,6 +90,19 @@ def stale_role_notification_reason(
     not consulted, so dropping a wake neither repeats nor forgets one.
     """
     reason = str(event.get("reason") or "").lower()
+    task_id = str(event.get("task_id") or "")
+    task = task_map.get(task_id)
+    queued = (event.get("metadata") or {}).get("task") or event.get("task") or {}
+    # Preserve the meaning of an observed range, not just its head. A head can
+    # stay constant while its review base changes. Legacy unbound envelopes
+    # cannot supply a definite range (nor may rendering fill one from today).
+    if task and (
+        str(task.get((config.get("schema") or {}).get("status_field", "status")) or "").lower() in review_statuses(config)
+        or queued.get("source_base") or queued.get("source_head")
+    ):
+        binding = _review_submission_binding(queued)
+        if not all(binding) or binding != _review_submission_binding(task):
+            return "the submitted source range is missing or changed since this notification was queued."
     if reason == HANDOFF_REASON:
         handoff = (event.get("metadata") or {}).get("handoff")
         if not isinstance(handoff, dict):
@@ -101,8 +114,6 @@ def stale_role_notification_reason(
         ) != normalize_agent_id(str(event.get("target_agent") or "")):
             return "event does not address its original handoff."
         return None
-    task_id = str(event.get("task_id") or "")
-    task = task_map.get(task_id)
     if not task:
         return "task is not on the board."
     current = build_task_status_event(
@@ -138,6 +149,10 @@ def build_snapshot(config: dict[str, Any], status: dict[str, Any]) -> dict[str, 
         if isinstance(submission, dict):
             snapshot["review_head"] = submission.get("remote_sha")
             snapshot["pre_review_at"] = (runtime_ai_status.current_pre_review(task) or {}).get("at")
+            if submission.get("source_base"):
+                snapshot["source_base"] = submission.get("source_base")
+            if submission.get("source_head"):
+                snapshot["source_head"] = submission.get("source_head")
         if task.get("approved_head"):
             snapshot["approved_head"] = task["approved_head"]
     pending = pending_handoffs(config, status)
@@ -173,11 +188,26 @@ def resolve_target_for_waiting_status(status_value: str, config: dict[str, Any])
     return None
 
 
+def _review_submission_binding(task: dict[str, Any]) -> tuple[str, str, str]:
+    """Return `(review_head, source_base, source_head)` for a task snapshot or board record."""
+    sub = task.get("review_submission") if isinstance(task.get("review_submission"), dict) else {}
+    source_base = str(task.get("source_base") or sub.get("source_base") or "").strip()
+    source_head = str(task.get("source_head") or sub.get("source_head") or "").strip()
+    review_head = str(task.get("review_head") or sub.get("remote_sha") or "").strip()
+    return (review_head, source_base, source_head)
+
+
 def build_task_status_event(task_id: str, task: dict[str, Any], new_status: str, config: dict[str, Any]) -> dict[str, Any] | None:
     lower_status = new_status.lower()
     if lower_status in review_statuses(config) and task.get("reviewer"):
+        review_head, source_base, source_head = _review_submission_binding(task)
+        # Every observed authority change gets its own queue identity. In
+        # particular a replaced pre-review or remote head with the same source
+        # range must not be swallowed by a retired event's seen key.
+        key = f"{task_id}:status:{lower_status}:{task.get('reviewer')}"
+        key += ":" + ":".join((review_head, source_base, source_head, str(task.get("pre_review_at") or "")))
         return {
-            "key": f"{task_id}:status:{lower_status}:{task.get('reviewer')}",
+            "key": key,
             "task_id": task_id,
             "target_agent": task.get("reviewer"),
             "reason": f"status:{new_status}",
@@ -268,7 +298,15 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
 
         new_status = str(task.get("status") or "")
         old_status = str(old_task.get("status") or "")
-        if new_status == old_status:
+        review_binding_changed = (
+            new_status.lower() in review_statuses(config)
+            and new_status == old_status
+            and (
+                _review_submission_binding(task) != _review_submission_binding(old_task)
+                or task.get("pre_review_at") != old_task.get("pre_review_at")
+            )
+        )
+        if new_status == old_status and not review_binding_changed:
             continue
 
         event = build_task_status_event(task_id, task, new_status, config)
@@ -389,11 +427,37 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
         )
         finalize_guardrails = ""
     elif normalized_reason in {"review_ready_dispatch", "status:review"}:
+        review_head, source_base, source_head = _review_submission_binding(task_payload)
+        submitted_sha = source_head or review_head
+        # Only the queued event binds this range. A matching SHA on today's
+        # board does not prove the old notification observed today's base.
+        if submitted_sha:
+            sha_ref = submitted_sha
+            diff_cmd = (
+                f"git diff {source_base}...{source_head}"
+                if (source_base and source_head)
+                else f"git diff <canonical-source-base>...{sha_ref}"
+            )
+            source_guidance = (
+                f"- 同任務同 SHA（`{sha_ref}`）重審時，重用已核實的唯讀工作樹並使用唯讀 Git 查詢"
+                f"（`git show {sha_ref}:<path>`、`{diff_cmd}`、`git ls-tree -r {sha_ref}`）；"
+                "禁止以 `git archive`、`cp -r` 或 `git clone` 解包或複製完整專案副本到 `$ORCH_SCRATCH_DIR` 或 `/tmp`。\n"
+            )
+        else:
+            source_guidance = (
+                "- 此事件未綁定 submitted SHA；請先於已核實的唯讀工作樹核對 `git rev-parse HEAD` "
+                "與 canonical `ai-status.json` 的 `review_submission`（`source_base` / `source_head`）一致，"
+                "再以唯讀 Git 查詢核對（`git show HEAD:<path>`、`git diff <canonical-source-base>...HEAD`、`git ls-tree -r HEAD`）；"
+                "禁止依臆測的固定 SHA 產生差異指令，亦禁止以 `git archive`、`cp -r` 或 `git clone` 解包或複製完整專案副本到 `$ORCH_SCRATCH_DIR` 或 `/tmp`。\n"
+            )
         branch_work_guardrails = (
             "進入 task 審查前，先確認你在正確的審查狀態上：\n"
             f"- 預期審查分支或 exact submitted head：`{branch_name}`（若為 merged PR 則為 exact submitted source 鎖定狀態）。\n"
             f"- 如果目前工作區狀態不對，優先使用 `./delivery_toolchain/git/task_start.sh \"{task_id}\"` 核對，不要手寫臨時 branch 規則。\n"
             "- 審查工作區為唯讀核對；如果 working tree 有未 commit diff，回報 blocker，不要 stash、不要繼續。\n"
+            + source_guidance
+            + "- 每輪 `$ORCH_SCRATCH_DIR` 保持獨立可寫，僅存放小型審查筆記、差異摘要或測試紀錄；不得共用可寫暫存或刪除他輪暫存。\n"
+            "- 若送審 SHA 與先前不同，仍於已核實的工作樹以唯讀 Git 查詢核對新 SHA 與差異，不得解包完整副本。\n"
             "- 不得修改程式碼或推送新 commit；依上述規則執行 pre_review、approve 或 reopen。"
         )
         finalize_guardrails = ""
