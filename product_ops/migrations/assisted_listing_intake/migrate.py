@@ -3222,7 +3222,7 @@ class IntakeMigrator:
                         listing_uuid,
                         decision_uuid,
                         "ODAY_G2",
-                        "NEW" if status in ("CANDIDATE", "new") else "REJECTED",
+                        "NEW" if status in ("CANDIDATE", "new", "NEW") else "REJECTED",
                     ),
                     tenant_id=i_tenant,
                     created_mapping=("candidate", c_id),

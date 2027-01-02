@@ -3960,3 +3960,47 @@ def test_cli_verify_fails_nonzero_and_persists_blocking_findings_pg(intake_blank
             "SELECT COUNT(*) FROM workflow.reconciliation_findings WHERE severity='BLOCKING' AND status='OPEN'"
         ).fetchone()[0]
         assert persisted >= 1
+
+
+def test_candidate_uppercase_new_status_persists_new_and_passes_resume_and_shadow(conn):
+    import sqlite3
+
+    tenant = "00000000-0000-0000-0000-000000000001"
+    intake = _shared_url_intake("IN-UPPER-NEW", "SRC-591", target_listing_id="L-UPPER-NEW")
+    listing = _shared_url_listing("L-UPPER-NEW", "SRC-591", "prov-upper-new")
+    candidate = {"id": "CS-UPPER-NEW", "listingId": "L-UPPER-NEW", "status": "NEW"}
+
+    # PostgreSQL
+    pg_m = IntakeMigrator(conn)
+    res = pg_m.backfill([intake], [listing], [candidate], tenant_id=tenant)
+    assert res["counts"]["candidates_mapped_records"] == 1
+    assert res["counts"]["candidates_quarantined"] == 0
+    _assert_candidate_denominator(res["counts"])
+    assert conn.execute("SELECT status FROM expansion.candidate_sites").fetchall() == [("NEW",)]
+    assert conn.execute("SELECT status FROM expansion.promotion_decisions").fetchall() == [("COMPLETED",)]
+
+    pg_resume = IntakeMigrator(conn).backfill([intake], [listing], [candidate], tenant_id=tenant, resume=True)
+    assert pg_resume["counts"]["candidates_mapped_records"] == 1
+    assert pg_resume["counts"]["candidates_quarantined"] == 0
+    _assert_candidate_denominator(pg_resume["counts"])
+    assert IntakeMigrator(conn).verify_shadow_comparison(tenant)["shadow_comparison_success"] is True
+
+    # Isolated SQLite
+    sq = sqlite3.connect(":memory:")
+    try:
+        sm = IntakeMigrator(sq)
+        sr = sm.backfill([intake], [listing], [candidate], tenant_id=tenant)
+        assert sr["counts"]["candidates_mapped_records"] == 1
+        assert sr["counts"]["candidates_quarantined"] == 0
+        _assert_candidate_denominator(sr["counts"])
+        assert sq.execute("SELECT status FROM candidate_sites").fetchall() == [("NEW",)]
+        assert sq.execute("SELECT status FROM promotion_decisions").fetchall() == [("COMPLETED",)]
+
+        sr_resume = IntakeMigrator(sq).backfill([intake], [listing], [candidate], tenant_id=tenant, resume=True)
+        assert sr_resume["counts"]["candidates_mapped_records"] == 1
+        assert sr_resume["counts"]["candidates_quarantined"] == 0
+        _assert_candidate_denominator(sr_resume["counts"])
+        assert IntakeMigrator(sq).verify_shadow_comparison(tenant)["shadow_comparison_success"] is True
+    finally:
+        sq.close()
+
