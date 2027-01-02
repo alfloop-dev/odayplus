@@ -4,7 +4,7 @@
 
 ## v14／裁定 v59：通知來源及 supervisor 啟動邊界增量（尚未整合直接 producer，非結案）
 
-沿原分支與 #2322 的 `8ea3179a5c0ac6f9c68e6a53ac9eb0ba30493eb3` 接續，保留 `d6e76e80bbe9` 及全部歷史。接手時工作樹乾淨、遠端一致；fetch／merge 確認已含 `origin/dev=3536b8917c251df80b4d5f8c8d68f9f3438715bc`。live 唯一 running 租約為 `pi-20270102T005559Z-be6d0b1c`，之前同卡 worker 均 completed。產品／測試 anchor：`f4c945c6cf4c`、`5726be736a5c`、`8eba94626102`。本輪只改既有 supervisor、watcher、配對 `test_watch_events.py` 與本文件，不並寫 #2259 的 producer／workspace、#2270 的 lifecycle／supervisor tests 或 #2264 清冊。
+沿原分支與 #2322 的 `8ea3179a5c0ac6f9c68e6a53ac9eb0ba30493eb3` 接續，保留 `d6e76e80bbe9` 及全部歷史。接手時工作樹乾淨、遠端一致；fetch／merge 確認已含 `origin/dev=3536b8917c251df80b4d5f8c8d68f9f3438715bc`。live 唯一 running 租約為 `pi-20270102T005559Z-be6d0b1c`，之前同卡 worker 均 completed。產品／測試 anchor：`f4c945c6cf4c`、`5726be736a5c`、`8eba94626102`、`0c707fb491b7`。本輪只改既有 supervisor、watcher、配對 `test_watch_events.py` 與本文件，不並寫 #2259 的 producer／workspace、#2270 的 lifecycle／supervisor tests 或 #2264 清冊。
 
 ### 已接回的正式流程
 
@@ -23,13 +23,56 @@
 
 ### 尚未完成的直接 producer 接點
 
-已核對 `origin/dev=3536b8917c` 及 #2259 遠端 `29fed5707ab5c77bf645bb269400d9d474f4a7ce`：既有 `dispatch_engine.build_dispatch_event` 仍未保存 `source_base/source_head`；`ready_dispatch_signature` 未綁完整來源，在 merged／deleted branch 下僅換基底仍可能沿用同一 key。該卡 live 狀態仍 in_progress、owner Antigravity，未釋放寫入責任。
+已核對 `origin/dev=3536b8917c` 及 #2259 遠端 `29fed5707ab5c77bf645bb269400d9d474f4a7ce`：既有 `dispatch_engine.build_dispatch_event` 仍未保存 `source_base/source_head`；`ready_dispatch_signature` 未綁完整來源，在 merged／deleted branch 下僅換基底仍可能沿用同一 key。初查時該卡 live 狀態為 in_progress、owner Antigravity。收尾再查最新遠端 `5408764f5b0f70590a04a03c40bd5bd2eb4a00ea`，上述兩個既有入口仍無 source 欄位；live 已 blocked，需 Supervisor 裁定 note v97，並非已授權本卡接管寫入。
 
 已用 canonical `note` 回報原卡 **最小必要檔案為 `.orchestrator/dispatch_engine.py` 及其配對測試**：在原 producer 保存完整 observed tuple，並接回原 signature／去重路徑。不能以新看板補舊事件、恢復缺證放行、supervisor wrapper 另建 producer 或搶寫其他卡的檔案。原卡完成／釋放後需沿本分支正常整合，再以 raw 直接派工驗同版、只換基底、prepare 後換版、缺來源及非審查；目前不能宣稱正式直接派工通過或全卡可送審。
 
 ### 本輪驗證與未驗項
 
-收據根：`/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/pi-20270102T005559Z-be6d0b1c/`。每個 pytest driver 直接保存原子程序的退出碼、耗時與 JUnit；不依 dots、摘要出現與否或程序命令列推定完成。中途測試及最終範圍結果會分列，不將在途測試算通過。
+收據根：`/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/pi-20270102T005559Z-be6d0b1c/`。完成判斷依原 driver 直接取得的退出碼，JUnit 只供診斷與統計；不依 dots、摘要出現與否或程序命令列推定完成。
+
+中途 `watch-full` 曾因正在使用的 shell driver 被修改而遺失原退出收據，不能由其已存在的 JUnit 冒充成功。觀察到的失敗另存 `watch-intermediate.xml`；該次額外續跑已停止，後續改用獨立、不再修改的 `verify-final.sh`，具 2400 秒上限與來源 hash。`watch-final-stable` 在 `d44a9bc3367e` 明確 exit 1／451 秒：摘要為 30 passed、80 subtests passed、36 failed，失敗分布於 9 個既有方法的後續 raw dispatcher／handoff 情境。**這不是 30 個方法完全通過的宣稱。** 正式 watcher 四輪與直接消費端契約 fixture 均通過，但完整重審、轉派及重試回歸尚未綠燈。
+
+`0c707fb491b7` 已修正 CI 真正發現的非審查 handoff 精簡 schema `status_field` KeyError，沿原有 `status` 預設讀取，不減少來源驗證；同一 stale gate 也接受既有 top-level observed task envelope。原失敗 `WorkerReassignmentTests::test_continuation_consumption_uses_covered_blocker_refs_and_gates_handoff_pending` 已在 delta 回歸通過，未改他卡持有測試。該最終產品 SHA 的 focused 原流程、缺證、slot rebuild、實際 runner 與非審查驗證為 **7 passed + 18 subtests passed，exit 0／52 秒**（`source-head-0c707.*`）；完整 watcher 亦已在該 SHA 取得 `watch-head-0c707.receipt`：**exit 1／332 秒，30 passed、80 subtests passed、36 failed**，並保存實際三檔來源 SHA256。9 個既有方法中仍有失敗子情境，不以 focused 綠燈替代。
+
+| 驗證 | 原 pytest 結果 | driver exit／秒 | 界線 |
+|---|---|---|---|
+| `test_scratch_cleanup.py` 整檔 | 159 passed、275 subtests passed | 0／224 | 含 v52 跨期復原與清理負例；本輪未再改清理實作 |
+| `test_worktree_authority.py` 獨立整檔 | 204 passed、554 subtests passed | 0／2002 | 原 child 完成收據，不再沿用前輪 timeout 未知；在本輪較早 checkpoint 開始，workspace／authority 實作未變 |
+| watchdog／scope injection／worktree cleanliness 三整檔 | 114 passed、447 subtests passed | 0／88 | watchdog 原保護不變 |
+| watcher 整檔，最終產品 `0c707fb491b7` | 30 passed、80 subtests passed、36 failed | 1／332 | 36 為子情境失敗，分布於 9 方法；未整合回歸不得稱通過 |
+| 最終來源／實際 runner focused | 7 passed、18 subtests passed；23 deselected | 0／52 | 正式 watcher 與明示上游契約的直接消費端正反例，不是 raw producer 通過 |
+| supervisor 相關範圍，含 CI 額外失敗反例 | 39 passed、21 subtests passed、3 failed；788 deselected | 1／20 | 非整份 supervisor；3 項缺合法 review 上下文的 provider／canary fixture 已回報 #2270，不放寬 gate |
+| ruff（三個修改的 Python 檔）／diff-check／boundary | 1789 檔邊界通過 | 0／30 | `checks-head-0c707.*`，最終來源小修後重驗 |
+
+supervisor 實跑的 `-k` 為 `worker_prompt or maintain_worker_scratch or scratch or start_worker or stale or process_queue or continuation_consumption_uses_covered_blocker_refs or real_dispatched_worker_records_provenance or same_second_preclear`；source focused 為 `launch_boundary_revalidates or conversion_preserves or notification_requests_use or raw_direct_producer or normal_nonreview or two_round_same or direct_dispatch_merged`。其餘表列檔案均為整檔，未重跑整份 supervisor，也未以 deselected 項計入通過。
+
+完整 watcher 待接回的 9 方法群組：pre-review／CI（`test_a_formal_review_that_decides_nothing_is_not_credited_with_the_earlier_pre_review`、`test_a_preliminary_review_is_not_repeated_on_its_head_before_ci_is_green`、`test_a_retry_keeps_the_pre_review_it_was_dispatched_with`、`test_a_wake_queued_before_the_pre_review_changed_starts_nothing`）；復原／原通知（`test_boot_recovery_and_retry_judge_a_notification_by_the_same_rule`、`test_due_notification_retry_cannot_borrow_the_next_submissions_authority`）；轉派／準備後換版（`test_reassignment_before_consumption_never_wakes_the_former_reviewer`、`test_reassignment_between_the_first_check_and_launch_stops_the_former_reviewer`、`test_same_roles_resubmitting_during_workspace_preparation_cannot_launch_the_old_request`）。不可刪除這些反例或以跳過測試取得綠燈。
+
+相對接手 `8ea3179a5c` 的產品／配對測試差異為 **+254/-94**（產品 +63/-36，測試 +191/-58），未另加產品 helper 或旁路。新測試取代舊 fixture 的 source 丟失／錯版 exit 42 成功假設；不把不同負載下耗時縮短視為效能成效。
+
+| 收據檔 | SHA256 |
+|---|---|
+| `authority.xml` | `d801eecac9cc69bbcf4a4048c60ebf88840427fd0c4971746a7e304a5a1fdbb0` |
+| `cleanup.xml` | `d1f9611f56d68a19fe5d1fc6ab11e20a436f21194fa27120941e83d5d59e014e` |
+| `guards.xml` | `1fd64f3543070d52e680f24a21230eb8a25ef10ce643ff25b5649e286e5f3880` |
+| `supervisor-delta.xml` | `96264d9bd0f104c49c2af5bd1cfeae031a526ed5d6a910517404e4cb2e550161` |
+| `source-head-0c707.xml` | `d2f472e1be65bbd9ea13e35edbe34d54093b57fbbb4a73988b66a3539bc7caff` |
+| `watch-head-0c707.xml` | `af5f75f2dc73f25d219223037e3e8dab52ee02c6c6450185bed1841fc2b917c4` |
+| `watch-head-0c707.receipt` | `0a2a7dca889152f12968732bfd6568ce1d4e40872d3918dfba3273228cfed712` |
+| `checks-head-0c707.log` | `a404cda9879c993eef9fba3d170f9d706c6834d2047e8a92561294284919ea58` |
+
+### CI 已讀回的實際缺口（不是僅看彙總）
+
+`d44a9bc3367e` 的 #2322／run `53228749331` 查詢時有 12 success、9 skipped、5 Actions failure、1 in progress，另 task-review-gate failure；尚非必要 CI 通過。已透過每個 completed job 的原始 log 核對：
+
+- `orchestrator-shard (supervisor)`：provider fixture 缺來源；continuation 的 `status_field` KeyError（已在 `0c707` 修正並實測）；另兩個 `QuotaClearAndCooldownRecoveryReviewTests` 的 review-ready fixture 未有合法看板／來源／checkout。後三個仍失敗的 fixture 由 #2270 持有，已回原卡。
+- `orchestrator-shard (dispatch-policy)`：兩個 stale review wake 案例在缺來源時仍預期放行；兩個 `_submitted_commit_missing` 的 native fleet 案例經 raw producer 提前拒絕，未到 workspace lease 判斷。須在 #2259 producer 與原測試責任接回後重驗，不能以取消 gate 解決。
+- `orchestrator-shard (watch-events)`：36 個子情境失敗，與本機完整 watcher 回歸一致，涉及後續 raw dispatcher、pre-review 終結後交接與轉派，不是兩個 real-adapter fixture 失敗。
+- `orchestrator-shard (ai-status)`：`NativeReassignmentHandoffTests::test_a_review_dispatch_queued_for_the_old_reviewer_before_the_assignment_is_dropped` 後續直接派工零次。
+- `orchestrator-shard (rest)`：`ReviewTransferPoolRecoveryTests::test_contention_with_simultaneous_queued_events_admits_one_and_never_duplicates` 預期一次、實際零次。
+
+上述都要在原 producer／fixture 整合後逐項重驗，不能由原因關聯推定已解決；未另建 generator、matcher、服務註冊、監看或復原流程。本輪不呼叫 `task_finalize.sh` 製造未整合的正式 review submission，也不宣稱 `review_approved` 或 done。
 
 本輪未執行現場清理、Docker 操作、服務切換、權限調整或真實程序環境讀取，未降低 watchdog 保護。`df` 曾顯示可用約 1.4 GiB／100%，只是當時整機診斷，不是候選清理成效。v52 正式 apply 跨期日誌復原、同 UID 安全停清、未知 Docker 資源及未保存內容保護均保留。
 
