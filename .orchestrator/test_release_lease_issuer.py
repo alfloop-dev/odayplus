@@ -255,6 +255,10 @@ def trust(
     monkeypatch.setattr(bridge, "_remote_ref_lines", remote)
     monkeypatch.setattr(issuer_module, "LeaseStateStore", open_store)
     monkeypatch.setattr(issuer_module, "load_private_key", count_key)
+    # Governed signer is an independent synthetic key source, not the operator's
+    # private-key flag or environment. Never contact live Secret Manager.
+    configured_key = load_key(key_path=tmp_path / "lease.key")
+    monkeypatch.setattr(bridge, "load_private_key_from_secret_reference", lambda ref: configured_key)
     if repo_root is not None:
         monkeypatch.setattr(issuer_module, "ROOT", repo_root)
     return {"configure": configure, "config_path": config_path, "settings": settings,
@@ -910,13 +914,20 @@ def test_cli_issue_without_a_configuration_is_refused(supervisor, capsys) -> Non
 
 
 def test_cli_issue_refuses_a_source_that_moves_before_the_write(supervisor, monkeypatch, capsys) -> None:
-    trusted, load_key = supervisor["trusted"], issuer_module.load_private_key
+    trusted, open_store = supervisor["trusted"], issuer_module.LeaseStateStore
 
-    def move(**kwargs):
-        trusted["tips"]["dev"] = "f" * 40
-        return load_key(**kwargs)
+    def moving_store(*args, **kwargs):
+        store = open_store(*args, **kwargs)
+        record_issued = store.record_issued
 
-    monkeypatch.setattr(issuer_module, "load_private_key", move)
+        def move(*record_args, **record_kwargs):
+            trusted["tips"]["dev"] = "f" * 40
+            return record_issued(*record_args, **record_kwargs)
+
+        monkeypatch.setattr(store, "record_issued", move)
+        return store
+
+    monkeypatch.setattr(issuer_module, "LeaseStateStore", moving_store)
     output = supervisor["tmp_path"] / "moved.json"
     assert main(cli_issue_args(supervisor, output)) == 1
     err = capsys.readouterr().err
@@ -1302,8 +1313,25 @@ def test_v15_clean_subprocess_cli_starts_and_handles_refusal_and_valid_issue(tmp
         encoding="utf-8",
     )
 
+    # A fixture-local executable stands in for the configured Secret Manager
+    # boundary. Unknown commands/references fail closed; no host gcloud or live
+    # credentials can be reached from this clean process.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_gcloud = bin_dir / "gcloud"
+    fake_gcloud.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        "expected = ['secrets', 'versions', 'access', 'latest', '--quiet', "
+        "'--project', '999999999999', '--secret', 'test-release-lease-key']\n"
+        "if sys.argv[1:] != expected: sys.exit(1)\n"
+        f"sys.stdout.buffer.write(pathlib.Path({str(priv_path)!r}).read_bytes())\n",
+        encoding="utf-8",
+    )
+    fake_gcloud.chmod(0o755)
+
     clean_env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(tmp_path),
         "PANTHEON_STATUS_ROOT": str(canonical_root),
         "ODP_RELEASE_LEASE_PUBLIC_KEY": public_pem.decode(),
@@ -1352,9 +1380,36 @@ def test_v15_clean_subprocess_cli_starts_and_handles_refusal_and_valid_issue(tmp
     env_wrong_pub = dict(clean_env, ODP_RELEASE_LEASE_PUBLIC_KEY=wrong_public_pem.decode())
     wrong_pub = subprocess.run(base_cmd, cwd=canonical_root, env=env_wrong_pub, capture_output=True, text=True, check=False)
     assert wrong_pub.returncode == 1, wrong_pub.stdout + wrong_pub.stderr
-    assert "key_id" in wrong_pub.stderr or "signature" in wrong_pub.stderr
+    assert bridge._VERIFICATION_MATERIAL_UNAVAILABLE in wrong_pub.stderr
     assert not out_file.exists()
     assert list(gcs_dir.rglob("*.json")) == []
+
+    # 1d. Both operator keys match EACH OTHER but not the configured signer.
+    wrong_private_pem, wrong_public_pem = generate_keypair()
+    wrong_private_path = tmp_path / "unconfigured.key"
+    wrong_private_path.write_bytes(wrong_private_pem)
+    for key_source in ("file", "environment"):
+        unauthorized_cmd = list(base_cmd)
+        index = unauthorized_cmd.index("--private-key-file")
+        unauthorized_env = dict(clean_env, ODP_RELEASE_LEASE_PUBLIC_KEY=wrong_public_pem.decode())
+        if key_source == "file":
+            unauthorized_cmd[index + 1] = str(wrong_private_path)
+        else:
+            del unauthorized_cmd[index:index + 2]
+            unauthorized_env["ODP_RELEASE_LEASE_PRIVATE_KEY"] = wrong_private_pem.decode()
+        board_before = (canonical_root / "ai-status.json").read_bytes()
+        activity = canonical_root / "ai-activity-log.jsonl"
+        activity_before = activity.read_bytes() if activity.exists() else None
+        unauthorized = subprocess.run(
+            unauthorized_cmd, cwd=canonical_root, env=unauthorized_env,
+            capture_output=True, text=True, check=False,
+        )
+        assert unauthorized.returncode == 1, unauthorized.stdout + unauthorized.stderr
+        assert bridge._VERIFICATION_MATERIAL_UNAVAILABLE in unauthorized.stderr
+        assert (canonical_root / "ai-status.json").read_bytes() == board_before
+        assert (activity.read_bytes() if activity.exists() else None) == activity_before
+        assert not out_file.exists() and list(gcs_dir.rglob("*.json")) == []
+        assert wrong_private_pem.decode().strip() not in unauthorized.stdout + unauthorized.stderr
 
     # 2. Valid request succeeds end-to-end in the clean subprocess.
     (canonical_root / "ai-status.json").write_text(
@@ -1447,7 +1502,7 @@ def test_v15_cli_requires_independent_public_key_and_refuses_wrong_signing_key_b
     args[args.index("--private-key-file") + 1] = str(wrong_priv_path)
     assert main(args) == 1
     err = capsys.readouterr().err
-    assert "key_id" in err or "signature" in err, err
+    assert bridge._VERIFICATION_MATERIAL_UNAVAILABLE in err, err
     assert not output.exists()
     assert not supervisor["state_dir"].exists() or list(supervisor["state_dir"].glob("*.json")) == []
 
@@ -1471,6 +1526,99 @@ def test_v15_cli_requires_independent_public_key_and_refuses_wrong_signing_key_b
     assert main(args_no_key) == 0
     assert seen_refs == [trusted["settings"]["secret_reference"]]
     assert output.is_file()
+
+
+@pytest.mark.parametrize("key_source", ["file", "environment", "configured"])
+def test_v26_cli_configured_identity_accepts_each_existing_key_interface(
+    supervisor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key_source: str,
+) -> None:
+    output = tmp_path / "authorized-lease.json"
+    args = cli_issue_args(supervisor, output)
+    idx = args.index("--private-key-file")
+    if key_source != "file":
+        del args[idx:idx + 2]
+    if key_source == "environment":
+        monkeypatch.setenv("ODP_RELEASE_LEASE_PRIVATE_KEY", supervisor["private_key_path"].read_text())
+    else:
+        monkeypatch.delenv("ODP_RELEASE_LEASE_PRIVATE_KEY", raising=False)
+    refs: list[str] = []
+    monkeypatch.setattr(
+        bridge, "load_private_key_from_secret_reference",
+        lambda ref: refs.append(ref) or supervisor["private_key"],
+    )
+    assert main(args) == 0
+    assert refs == [supervisor["trusted"]["settings"]["secret_reference"]]
+    lease = json.loads(output.read_text())
+    assert native_lease.signature_errors(lease, public_key=supervisor["public_key"]) == []
+    assert len(list(supervisor["state_dir"].glob("*.json"))) == 1
+    # Already-delivered nonce cannot get another bearer from either CLI mode.
+    assert main(args) == 1
+    assert refs == [supervisor["trusted"]["settings"]["secret_reference"]]
+    assert len(list(supervisor["state_dir"].glob("*.json"))) == 1
+
+
+@pytest.mark.parametrize("key_source", ["file", "environment"])
+def test_v26_cli_configured_signer_unavailable_is_not_an_offline_fallback(
+    supervisor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, key_source: str,
+) -> None:
+    output = tmp_path / "no-signer-lease.json"
+    args = cli_issue_args(supervisor, output)
+    if key_source == "environment":
+        idx = args.index("--private-key-file")
+        del args[idx:idx + 2]
+        monkeypatch.setenv("ODP_RELEASE_LEASE_PRIVATE_KEY", supervisor["private_key_path"].read_text())
+
+    def unavailable(ref):
+        raise bridge.SecretManagerAccessError("synthetic secret-bearing diagnostic")
+
+    monkeypatch.setattr(bridge, "load_private_key_from_secret_reference", unavailable)
+    before = supervisor["status_path"].read_bytes()
+    assert main(args) == 1
+    error = capsys.readouterr().err
+    assert bridge._VERIFICATION_MATERIAL_UNAVAILABLE in error
+    assert "secret-bearing" not in error
+    assert supervisor["status_path"].read_bytes() == before
+    assert not supervisor["activity_path"].exists()
+    assert supervisor["trusted"]["opened"] == []
+    assert not output.exists() and not supervisor["state_dir"].exists()
+
+
+@pytest.mark.parametrize("key_source", ["file", "environment"])
+def test_v26_cli_rejects_self_supplied_matching_keypair_before_reservation(
+    supervisor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, key_source: str,
+) -> None:
+    """Matching operator keys do not establish the configured Secret Manager identity."""
+    wrong_private, wrong_public = generate_keypair()
+    wrong_file = tmp_path / "unauthorized.key"
+    wrong_file.write_bytes(wrong_private)
+    output = tmp_path / "unauthorized-lease.json"
+    args = cli_issue_args(supervisor, output)
+    idx = args.index("--private-key-file")
+    if key_source == "file":
+        args[idx + 1] = str(wrong_file)
+    else:
+        del args[idx:idx + 2]
+        monkeypatch.setenv("ODP_RELEASE_LEASE_PRIVATE_KEY", wrong_private.decode())
+    monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", wrong_public.decode())
+    refs: list[str] = []
+    monkeypatch.setattr(
+        bridge, "load_private_key_from_secret_reference",
+        lambda ref: refs.append(ref) or supervisor["private_key"],
+    )
+    board_before = supervisor["status_path"].read_bytes()
+    activity_before = (
+        supervisor["activity_path"].read_bytes() if supervisor["activity_path"].exists() else None
+    )
+
+    assert main(args) == 1
+    assert bridge._VERIFICATION_MATERIAL_UNAVAILABLE in capsys.readouterr().err
+    assert refs == [supervisor["trusted"]["settings"]["secret_reference"]]
+    assert supervisor["trusted"]["opened"] == []
+    assert not output.exists() and not supervisor["state_dir"].exists()
+    assert supervisor["status_path"].read_bytes() == board_before
+    assert (
+        supervisor["activity_path"].read_bytes() if supervisor["activity_path"].exists() else None
+    ) == activity_before
 
 
 def test_v15_cli_source_refusal_stops_evidence_reads_and_ignores_git_replace(

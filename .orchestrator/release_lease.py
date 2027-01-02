@@ -38,6 +38,7 @@ import sys
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +75,8 @@ from delivery_toolchain.release.release_lease import (  # noqa: E402
     build_lease,
     dispatch_binding_errors,
     load_private_key,
+    load_public_key,
+    public_key_id,
 )
 
 DONE_STATUS = "done"
@@ -470,7 +473,10 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
         "--private-key-file",
         type=Path,
         default=None,
-        help="Ed25519 signing key; defaults to the ODP_RELEASE_LEASE_PRIVATE_KEY env var.",
+        help=(
+            "Optional Ed25519 offline key (or ODP_RELEASE_LEASE_PRIVATE_KEY); issue still "
+            "requires and verifies the configured Secret Manager signer identity."
+        ),
     )
 
 
@@ -489,12 +495,29 @@ def _cmd_issue(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         return _print_blocked([str(exc)])
 
+    has_override = args.private_key_file is not None or bool(os.environ.get("ODP_RELEASE_LEASE_PRIVATE_KEY"))
+
+    @cache
     def _private_key_loader(secret_reference: str):
-        if args.private_key_file is not None:
-            return load_private_key(key_path=args.private_key_file)
-        if os.environ.get("ODP_RELEASE_LEASE_PRIVATE_KEY"):
-            return load_private_key()
-        return load_private_key_from_secret_reference(secret_reference)
+        # An offline key is a convenience input, not an alternative authority.
+        # Pin it to the very same configured signer the Supervisor uses. Keep
+        # the key only in this invocation, never in a file/child environment.
+        configured_key = load_private_key_from_secret_reference(secret_reference)
+        if has_override:
+            override = load_private_key(key_path=args.private_key_file)
+            if public_key_id(override.public_key()) != public_key_id(configured_key.public_key()):
+                raise LeaseIssuanceError("offline signing key_id does not match the configured signer")
+        return configured_key
+
+    def _public_key_loader(secret_reference: str):
+        # The operator's mutually matching private/public pair cannot establish
+        # its own identity. The bridge calls this existing verification hook
+        # before opening a store or claiming the canonical approval.
+        public_key = load_public_key()
+        configured_key = _private_key_loader(secret_reference)
+        if public_key_id(public_key) != public_key_id(configured_key.public_key()):
+            raise LeaseIssuanceError("verification key_id does not match the configured signer")
+        return public_key
 
     lease, errors = issue_manual_release_lease(
         config,
@@ -508,6 +531,7 @@ def _cmd_issue(args: argparse.Namespace) -> int:
         ttl_seconds=args.ttl_seconds,
         commit_status=commit_canonical_task_transition,
         private_key_loader=_private_key_loader,
+        public_key_loader=_public_key_loader if has_override else None,
         state_store_factory=LeaseStateStore,
     )
     if lease is None or errors:

@@ -5079,10 +5079,6 @@ def issue_manual_release_lease(
         if pre_req_errors:
             return None, list(dict.fromkeys(pre_req_errors))
 
-    independent_public_key = _resolve_public_key(public_key_loader, effective_settings)
-    if independent_public_key is None:
-        return None, [_VERIFICATION_MATERIAL_UNAVAILABLE]
-
     candidate_sha = str(request.get("candidate_sha") or "")
     trusted, source_errors = trusted_dispatch_source(
         config,
@@ -5118,6 +5114,10 @@ def issue_manual_release_lease(
     ]
     if precheck_errors:
         return None, list(dict.fromkeys(precheck_errors))
+
+    independent_public_key = _resolve_public_key(public_key_loader, effective_settings)
+    if independent_public_key is None:
+        return None, [_VERIFICATION_MATERIAL_UNAVAILABLE]
 
     _, lease, refusal_errors = _process_single_release_task(
         config,

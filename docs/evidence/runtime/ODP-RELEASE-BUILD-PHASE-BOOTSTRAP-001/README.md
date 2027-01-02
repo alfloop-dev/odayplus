@@ -157,12 +157,18 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
      --dispatch-ref <該環境設定的 ref> \
      --dispatch-ref-sha <核准的 40 碼 commit> \
      --state-dir gs://<該環境的 bucket>/<prefix> \
-     --private-key-file <離線簽發金鑰> --output <lease.json>
+     --private-key-file <與設定 signer 相同的離線金鑰> --output <lease.json>
    ```
 
    **乾淨程序前置**：人工 `issue` 與 Supervisor **雙方**都要求獨立提供的驗證公鑰
    （`ODP_RELEASE_LEASE_PUBLIC_KEY`，內容須與 hosted admission 使用的
    `vars.ODP_RELEASE_LEASE_PUBLIC_KEY` 一致）；**嚴禁**由此次簽署私鑰自行推導驗證公鑰。
+   人工入口預設與 Supervisor 同樣使用可信設定的 `secret_reference`。若提供
+   `--private-key-file` 或 `ODP_RELEASE_LEASE_PRIVATE_KEY`，仍須能讀取該設定 signer，
+   並在開啟紀錄庫、預留 canonical 核准前核對其身分、離線私鑰及獨立驗證公鑰一致；
+   操作員自備的兩把相符金鑰不能代替設定 signer，Secret Manager 不可用也不降級為離線簽發。
+   設定 signer 的公鑰僅作身分比對，不取代獨立驗證公鑰。未提供離線私鑰的原租約恢復
+   不要求重新載入 signer 或重新簽署。
    建議兩入口均明示 `PANTHEON_STATUS_ROOT`；未宣告根目錄時，兩者沿用程式 checkout 的
    `.orchestrator/config.json`，不從 `--config` 或 `paths.status_file` 推測可信看板。明示的
    `ORCH_STATUS_ROOT`／`PANTHEON_STATUS_ROOT` 必須是有效絕對目錄且互相一致；兩個 config
