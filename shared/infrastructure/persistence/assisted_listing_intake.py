@@ -359,23 +359,17 @@ class DurableAssistedIntakeStore:
     def load_collections(self, tenant_id: str, names: Iterable[str]) -> dict[str, dict[str, Any]]:
         """Read the tenant's committed rows of ``names`` without binding them.
 
-        One statement reads them all, so they are from one moment: a command
-        that changes an assignment and its SLA is seen whole or not at all.
+        Each collection is its own query. A caller that compares them, such as
+        an assignment with its SLA, holds the command's locks or one snapshot.
         """
         loaded: dict[str, dict[str, Any]] = {name: {} for name in names}
-        by_collection = {_STATE_COLLECTIONS[name]: name for name in loaded}
-        marks = ", ".join("?" * len(by_collection))  # Only placeholders; every value is bound.
-        for row in self._engine.query(
-            f"SELECT collection, data FROM durable_documents WHERE collection IN ({marks}) "  # nosec B608
-            "ORDER BY ordinal", tuple(by_collection),
-        ):
-            persisted = pickle.loads(row["data"])
-            if not isinstance(persisted, dict) or persisted.get("_tenant_id") != tenant_id:
-                continue
-            name = by_collection[row["collection"]]
-            key = self._key_for(name, persisted)
-            if key is not None:
-                loaded[name][key] = self._unwrap(persisted)
+        for name, rows in loaded.items():
+            for persisted in self._store.list_all(_STATE_COLLECTIONS[name]):
+                if not isinstance(persisted, dict) or persisted.get("_tenant_id") != tenant_id:
+                    continue
+                key = self._key_for(name, persisted)
+                if key is not None:
+                    rows[key] = self._unwrap(persisted)
         return loaded
 
     def refresh(self, tenant_id: str) -> None:
