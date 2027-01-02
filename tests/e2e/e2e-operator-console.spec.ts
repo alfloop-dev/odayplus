@@ -20,6 +20,15 @@ test.afterEach(() => {
   releaseOperatorBackendLock();
 });
 
+// A hook, not a `finally`: a body stuck on a step never reaches its `finally`
+// when the test times out, but hooks still run then, with the page still open.
+let cleanUpStoreOpsRoute: (() => Promise<void>) | undefined;
+test.afterEach(async () => {
+  const cleanUp = cleanUpStoreOpsRoute;
+  cleanUpStoreOpsRoute = undefined;
+  await cleanUp?.();
+});
+
 // These three cases explicitly exercise the anonymous design/legacy fixture
 // path. Prove no authenticated account is present before replacing only its
 // session-discovery premise; no business API payload or authority is supplied.
@@ -43,10 +52,6 @@ test("ODP-OC-PREVIEW-001 design-preview-only smoke mounts iframe prototype and S
   });
 
   const browserErrors: string[] = [];
-  let resolveStoreOpsRequestStarted: (() => void) | undefined;
-  const storeOpsRequestStarted = new Promise<void>((resolve) => {
-    resolveStoreOpsRequestStarted = resolve;
-  });
   page.on("console", (message) => {
     if (message.type() === "error") {
       browserErrors.push(message.text());
@@ -54,22 +59,50 @@ test("ODP-OC-PREVIEW-001 design-preview-only smoke mounts iframe prototype and S
   });
   page.on("pageerror", (error) => browserErrors.push(error.message));
 
-  await page.route("**/api/v1/operator/store-ops/issues*", async (route) => {
-    resolveStoreOpsRequestStarted?.();
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        stores: [],
-        issues: [],
-        evidence: [],
-        auditEvents: [],
-        fourLightSummary: [],
-        count: 0,
-      }),
-    });
+  const storeOpsIssuesPattern = "**/api/v1/operator/store-ops/issues*";
+  const emptyStoreOpsPayload = {
+    stores: [],
+    issues: [],
+    evidence: [],
+    auditEvents: [],
+    fourLightSummary: [],
+    count: 0,
+  };
+  // Every intercepted GET is held until the fixture issue and its dialog have
+  // been checked, so the empty list cannot replace them halfway through.
+  let storeOpsRequestCount = 0;
+  let cleaningUp = false;
+  let releaseStoreOpsResponse!: () => void;
+  const storeOpsResponseReleased = new Promise<void>((resolve) => {
+    releaseStoreOpsResponse = resolve;
   });
+  const heldStoreOpsRoutes = new Set<Promise<void>>();
+  const answerStoreOpsIssues = (route: import("@playwright/test").Route) => {
+    storeOpsRequestCount += 1;
+    const answered = storeOpsResponseReleased
+      .then(() =>
+        cleaningUp
+          ? route.abort()
+          : route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify(emptyStoreOpsPayload),
+            }),
+      )
+      .finally(() => heldStoreOpsRoutes.delete(answered));
+    heldStoreOpsRoutes.add(answered);
+    return answered;
+  };
+  cleanUpStoreOpsRoute = async () => {
+    cleaningUp = true;
+    releaseStoreOpsResponse();
+    // Settle the handlers first: removing a route continues the requests they
+    // still hold, and their own answer would then be rejected as a second one.
+    await Promise.allSettled(heldStoreOpsRoutes);
+    await page.unroute(storeOpsIssuesPattern, answerStoreOpsIssues);
+    await Promise.allSettled(heldStoreOpsRoutes);
+  };
+  await page.route(storeOpsIssuesPattern, answerStoreOpsIssues);
 
   await page.addInitScript(() => {
     sessionStorage.removeItem("oday-plus-r3");
@@ -93,7 +126,13 @@ test("ODP-OC-PREVIEW-001 design-preview-only smoke mounts iframe prototype and S
   await expect(
     page.locator('[data-screen-label="Store Ops 門市營運"]'),
   ).toHaveAttribute("data-selected-issue-id", "ISS-1024");
-  await storeOpsRequestStarted;
+  // No limit of its own (0): the poll fails just before the test's deadline.
+  await expect
+    .poll(() => storeOpsRequestCount, {
+      message: "Store Ops issues GET reaches the intercepted route",
+      timeout: 0,
+    })
+    .toBeGreaterThan(0);
   await page
     .getByRole("button", { exact: true, name: "完成 Triage" })
     .last()
@@ -102,6 +141,25 @@ test("ODP-OC-PREVIEW-001 design-preview-only smoke mounts iframe prototype and S
     page.locator('[data-screen-label="Dialog Triage"]'),
   ).toBeVisible();
   await page.getByRole("button", { exact: true, name: "取消" }).click();
+  await expect(
+    page.locator('[data-screen-label="Dialog Triage"]'),
+  ).toBeHidden();
+
+  const emptyStoreOpsResponse = page.waitForResponse(
+    (response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname === "/api/v1/operator/store-ops/issues",
+  );
+  releaseStoreOpsResponse();
+  const storeOpsResponse = await emptyStoreOpsResponse;
+  expect(storeOpsResponse.status()).toBe(200);
+  expect(await storeOpsResponse.json()).toEqual(emptyStoreOpsPayload);
+  await expect(page.getByTestId("operator-data-unavailable")).toHaveAttribute(
+    "data-status",
+    "empty",
+  );
+  await cleanUpStoreOpsRoute();
+  expect(heldStoreOpsRoutes.size).toBe(0);
 
   await page.goto("/operator?ws=govern");
   await expect(page.getByTestId("governance-workspace")).toBeVisible();
@@ -545,8 +603,8 @@ test("ODP-OC-PROD-014 productization gate rejects iframe-only or non-API-backed 
   });
 
   await page.goto("/operator");
-  await page.waitForLoadState("domcontentloaded");
-  await page.waitForTimeout(1_000);
+  // The navigation shows before the session is known; workspace content only after.
+  await page.locator('[data-screen-label="Today 今日工作"]').waitFor();
 
   await page.getByRole("button", { name: /Store Ops|門市營運/ }).click();
   await expect(
