@@ -1,0 +1,456 @@
+{
+  "repositories": {
+    "odayplus_model_and_consumer": "4484d010f2725d5f3b37a1cf453d37c818ae9b44",
+    "odayplus_journey_and_ui": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+    "oday_data_platform": "52c5378c3fa465fbbd5fc52a1c164675078261e9",
+    "seed_dev_data_backfill": "0df15c8181e447b9f90a3029dc49571185664ee7",
+    "seed_tool_candidate": "a5c4aed26cd69992efb3b5dd52c942836cebeee9"
+  },
+  "dev_orders": {
+    "step_23_job": "https://github.com/alfloop-dev/odayplus/actions/runs/52046734122/job/160929295059",
+    "unsettled_runs_before_after": [
+      70,
+      69
+    ],
+    "section6_changes": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+    },
+    "unchanged_order_clocks": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+    },
+    "check_job": "https://github.com/alfloop-dev/odayplus/actions/runs/52059073485/job/160969564271",
+    "result": "2026-12-27T04:58:38.1722710Z RESULT: OK (read-only; source orders complete)",
+    "completed_steps_inclusive": [
+      1,
+      23
+    ],
+    "steps": 58,
+    "next_step": 24,
+    "unsettled_not_in_plan": [],
+    "planned_but_not_recorded": [],
+    "source_orders": {
+      "expected": 145,
+      "missing": 0,
+      "different_content": 0
+    },
+    "writes_by_this_check": false
+  },
+  "seed_driver": {
+    "candidate_pr": 2206,
+    "target": "seed-dev-data-backfill",
+    "patch_sha256": "796a1b9bf81397c201f0c0eff742c35243c22c9cdeb21763e37ad8319178fd0a",
+    "seed_parser": {
+      "passed": 13,
+      "failed": 16,
+      "loaded_parser_sha256": "ef4895e73075379b191f22fa66013e62aae13751c3a54b9b87fd49e395dab669"
+    },
+    "seed_parser_with_pythonpath": {
+      "passed": 13,
+      "failed": 16,
+      "loaded_parser_sha256": "ef4895e73075379b191f22fa66013e62aae13751c3a54b9b87fd49e395dab669"
+    },
+    "workflow_with_dev_overlay": {
+      "passed": 29,
+      "failed": 0,
+      "loaded_parser_sha256": "f21c6942981fb71fa1c5f439746b0091b5fea3449ccb8521bb621f5917410889"
+    },
+    "dev_training_executed": false
+  },
+  "simulated_manifest": {
+    "command": "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py --mode manifest --as-of 2026-12-02 --stores 10 --order-days 30 --seed 20261111 --include-default-scenarios --scratch <isolated-directory> --out <manifest.json>",
+    "manifest_version_sha256": "cfec0ef5fe1a3bcdbe965f93367364dbedd78f03bf6920a3f17201493788c27d",
+    "cohort_ledger_sha256": "95c5d1353e2d427a281713ff0d5438a281e214d14ce7354492b28c390b3a23cc",
+    "source_orders": 816,
+    "canonical_transactions": 816,
+    "order_lineage_rows": 816,
+    "order_quarantined_count": 0,
+    "every_order_landed_once": true,
+    "reconciled": true,
+    "replay_verified": true,
+    "proves_native_postgres_persistence": false,
+    "opening_only": {
+      "store_count": 360,
+      "comparison_only": true,
+      "present_in_manifest": true,
+      "trainable_sample_count": null
+    }
+  },
+  "model_tests": {
+    "scope": "Selected local tests only. The wider run was interrupted. All 31 initial failures were rechecked with Git history and an isolated writable artifact directory.",
+    "pinned_generator_recheck": "test_unified_simulated_cross_module_reconciliation_and_three_cohort_denominators",
+    "training_and_registry": {
+      "passed": 38,
+      "junit_sha256": "8e186a0824bcc064d70d83e047ba219e811e66c96f34140492e57cc78311ecf4",
+      "cases": {
+        "tests.integration.test_model_training_release": [
+          "test_train_cli_requires_a_valid_data_origin_before_opening_resources[missing]",
+          "test_train_cli_requires_a_valid_data_origin_before_opening_resources[unknown]",
+          "test_train_cli_hands_over_and_prints_the_declared_data_origin[simulated]",
+          "test_train_cli_hands_over_and_prints_the_declared_data_origin[real]",
+          "test_survival_temporal_validation_and_training_preserve_normalized_mae_semantics[none]",
+          "test_survival_temporal_validation_and_training_preserve_normalized_mae_semantics[snapshot_and_prediction]",
+          "test_survival_temporal_validation_and_training_preserve_normalized_mae_semantics[prediction]",
+          "test_holdout_maturity_and_survival_settlement_boundaries_reject_known_outcomes",
+          "test_non_forecast_sitescore_and_end_to_end_train_persist_traceable_evidence",
+          "test_forecast_train_receipt_traces_dataset_baseline_candidate_and_horizons[in-memory]",
+          "test_forecast_train_receipt_traces_dataset_baseline_candidate_and_horizons[durable-sqlite]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[absolute-threshold-in-memory]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[absolute-threshold-durable-sqlite]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[worse-than-baseline-in-memory]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[worse-than-baseline-durable-sqlite]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[missing-interval-in-memory]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[missing-interval-durable-sqlite]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[missing-baseline-interval-in-memory]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[missing-baseline-interval-durable-sqlite]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[zero-denominator-in-memory]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[zero-denominator-durable-sqlite]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[leakage-in-memory]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[leakage-durable-sqlite]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[insufficient-samples-in-memory]",
+          "test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted[insufficient-samples-durable-sqlite]"
+        ],
+        "tests.integration.test_forecastops_train_runtime_contract": [
+          "test_forecast_training_artifact_loads_and_scores_through_runtime[registered-before-view-upgrade]",
+          "test_forecast_training_artifact_loads_and_scores_through_runtime[current-view]",
+          "test_forecast_runtime_rejects_future_stale_and_gapped_history",
+          "test_forecast_daily_rows_expand_to_semantic_horizon_average_labels"
+        ],
+        "tests.integration.test_model_registry_artifacts": [
+          "test_full_lifecycle_promote_rollback_survives_restart",
+          "test_model_card_carries_required_links",
+          "test_registry_evidence_manifest_is_audit_complete",
+          "test_data_origin_label_reads_back_from_mlflow_and_follows_a_retrain[forecastops-to-real]",
+          "test_data_origin_label_reads_back_from_mlflow_and_follows_a_retrain[forecastops-to-simulated]",
+          "test_data_origin_label_reads_back_from_mlflow_and_follows_a_retrain[avm-liquidity-to-real]",
+          "test_data_origin_label_reads_back_from_mlflow_and_follows_a_retrain[avm-liquidity-to-simulated]",
+          "test_refused_retrain_never_relabels_the_registered_candidate[to-real]",
+          "test_refused_retrain_never_relabels_the_registered_candidate[to-simulated]"
+        ]
+      }
+    },
+    "warnings": [
+      "Starlette TestClient deprecation",
+      "MLflow model version stage deprecation"
+    ]
+  },
+  "dev_journeys": {
+    "run": "https://github.com/alfloop-dev/odayplus/actions/runs/52043670671",
+    "artifact": 17950902321,
+    "artifact_sha256": "93d3a4ecf06889027afb829362dacbc023ee4cbf5f26aca0b3c56e4c6a71628e",
+    "files_sha256": {
+      "deployment/live-e2e-gate.json": "33628de2a35abdfa8ea87b453ae31495de2fea4fe03c27a05ba60ba6a5462ba8",
+      "deployment/cloud-run-jobs/acceptance-prerequisite-counts.json": "73217cc2131a634a5aa2a43e295f316bd47db6064d8466e2b32be04e71d38a5c"
+    },
+    "release": "bf683659d769fc63d1bff33f550f8a67aa63e330",
+    "recorded_at": "2026-12-27T02:53:51Z",
+    "environment_checks_passed": 84,
+    "active_invited_by_role_per_tenant": [
+      {
+        "operations_manager": 1
+      },
+      {
+        "platform_admin": 5
+      }
+    ],
+    "completed_sitescore_decisions_per_tenant": [
+      0,
+      0
+    ],
+    "full_acceptance": {
+      "release_profile": "dev-admin",
+      "receipt_provided": false,
+      "status": "NOT_ADMITTED",
+      "journeys": {
+        "expansion": "NOT_ADMITTED",
+        "franchise": "NOT_ADMITTED",
+        "governance": "NOT_ADMITTED",
+        "growth": "NOT_ADMITTED",
+        "intake": "NOT_ADMITTED",
+        "operations": "NOT_ADMITTED"
+      }
+    },
+    "simulated_run_executed_on_dev": false,
+    "matching_screen_and_backend_receipts_found": {
+      "franchisee": false,
+      "network_market_intelligence": false
+    },
+    "invites_sent": 0,
+    "later_deployment": {
+      "run": 52062628538,
+      "release": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "observed_at_utc_minute": "2026-12-27T05:29Z",
+      "phase": "Validate release phase inputs",
+      "artifacts_at_observation": 0
+    }
+  },
+  "local_journey_checks": {
+    "runner_and_role_plan": {
+      "passed": 12,
+      "junit_sha256": "7dfcfde0874fb90f9504d17e7d4bc546fa74d67ceaf61793e6b7fc7c70fa7eff",
+      "cases": {
+        "tests.e2e.test_live_business_journeys": [
+          "test_all_six_journeys_pass_and_seal_a_verifiable_receipt",
+          "test_simulated_dev_admin_release_executes_through_the_live_runner",
+          "test_simulated_partial_selection_exits_zero_without_acceptance",
+          "test_simulated_never_executes_on_a_release_that_is_not_confined_to_dev[full]",
+          "test_simulated_never_executes_on_a_release_that_is_not_confined_to_dev[core-ops]",
+          "test_simulated_platform_admin_cannot_fill_a_business_slot",
+          "test_foreign_issue_is_read_by_its_owner_around_the_refusal",
+          "test_durable_quarantine_without_retrieval_satisfies_the_policy_probe[SOURCE_BLOCKED]",
+          "test_durable_quarantine_without_retrieval_satisfies_the_policy_probe[POLICY_UNKNOWN]"
+        ],
+        "tests.e2e.test_live_journey_evidence_coverage": [
+          "test_six_journey_17_slot_inventory_and_nine_invited_account_plan",
+          "test_simulated_ten_account_shared_plan_passes_all_17_slots_while_8_account_merge_blocks",
+          "test_acceptance_docs_stay_aligned_with_live_journey_definitions"
+        ]
+      }
+    },
+    "original_deploy_caller_retry": {
+      "passed": 1,
+      "junit_sha256": "262450a1b6852233235ff287be0ac8cd9f8a2108b90ae1cf2179ef5c083b9d86",
+      "cases": {
+        "tests.e2e.test_live_business_journeys": [
+          "test_original_deploy_caller_requires_full_verdict_before_commit[default-full-missing]"
+        ]
+      }
+    },
+    "web": {
+      "passed": 93,
+      "junit_sha256": "60181a73462148e574f9d1a154f15f2f1b70642c68a316d0ca4db8029ac9c580",
+      "files": {
+        "src/app/__tests__/productionRoutes.test.ts": 10,
+        "features/operator/network/__tests__/NetworkFindAreasGeocoder.test.tsx": 20,
+        "src/lib/api/__tests__/client.test.ts": 4,
+        "src/lib/auth/__tests__/proxy.test.ts": 59
+      }
+    },
+    "api": {
+      "passed": 6,
+      "junit_sha256": "d0223b81dbca789d40648d7856af64426038ddb6463300f069405c4a96160387",
+      "cases": {
+        "tests.integration.test_operator_live_domain_modules": [
+          "test_live_franchisee_routes_enforce_verified_store_scope_and_audit_denials",
+          "test_live_franchisee_selected_store_narrows_multi_store_repository_scope"
+        ],
+        "tests.contract.test_market_intelligence_api": [
+          "test_cross_tenant_access_denied_without_admin",
+          "test_candidate_compare_get_success",
+          "test_get_site_evidence_chain_success",
+          "test_get_coverage_surface_success"
+        ]
+      }
+    },
+    "complete_e2e_suite_finished": false,
+    "warnings": [
+      "Starlette TestClient deprecation",
+      "pytest record_property under xunit2"
+    ]
+  },
+  "collector": {
+    "audit_path": "docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json",
+    "audit_sha256": "628654d5656fd97e5baa11dcf87aed0c51024c884b7abd07367c2f938a43952b",
+    "live_evidence_status": "PENDING_AUTHORIZATION",
+    "sources_enabled": false,
+    "live_acceptance_passed": false,
+    "live_acceptance_gates": {
+      "real_acquisition_evidence_present": false,
+      "three_source_classes_live_verified": false,
+      "independent_host_admitted": false,
+      "cross_host_readback_evidence_present": false,
+      "real_screen_trace_evidence_present": false,
+      "live_stop_withdraw_verified": false,
+      "named_uat_and_go_approved": false
+    },
+    "acquisition": {
+      "NOT_ACQUIRED": 14,
+      "NO_REAL_ENDPOINT": 2
+    },
+    "pending_admissions": [
+      {
+        "item_id": "ADM-HOST-01",
+        "required_authority": "Ops / Infrastructure Owner",
+        "reentry_point": "src/oday_data_platform/external/collector/runtime/models.py"
+      },
+      {
+        "item_id": "ADM-CREDS-01",
+        "required_authority": "Security / Source Owner",
+        "reentry_point": "src/oday_data_platform/external/policy/activation.py"
+      },
+      {
+        "item_id": "ADM-OBLIGATIONS-01",
+        "required_authority": "Legal / Data Governance / Source Owners",
+        "reentry_point": "src/oday_data_platform/external/policy/activation.py"
+      },
+      {
+        "item_id": "ADM-STORAGE-01",
+        "required_authority": "Ops / Platform Owner",
+        "reentry_point": "src/oday_data_platform/external/collector/publication/service.py"
+      },
+      {
+        "item_id": "ADM-SOURCES-GAP-01",
+        "required_authority": "Product / Source Owners",
+        "reentry_point": "src/oday_data_platform/external/sources/acquisition_status.py"
+      },
+      {
+        "item_id": "ADM-NORMALIZER-01",
+        "required_authority": "DPF-SRC / Site Context Owners",
+        "reentry_point": "src/oday_data_platform/external/collector/intake/normalize.py"
+      },
+      {
+        "item_id": "ADM-CROSS-HOST-01",
+        "required_authority": "ODay Plus / Platform Owners",
+        "reentry_point": "docs/runbooks/emgi-collector-handoff.md"
+      },
+      {
+        "item_id": "ADM-UAT-GO-01",
+        "required_authority": "Named Human Approver",
+        "reentry_point": "docs/runbooks/emgi-collector-handoff.md"
+      }
+    ],
+    "offline_tests": {
+      "initial_passed": 1749,
+      "initial_timeouts": 4,
+      "repeated_timeouts": 4,
+      "same_limits_isolated_retry": {
+        "passed": 4,
+        "junit_sha256": "71cabd3fc3ed1fde55cf83993c86ec69bb9bc755d3f55d69bd5344b2d9dafc3f",
+        "cases": {
+          "tests.collector.test_runtime": [
+            "test_actual_child_runner_receipt_restart_and_crash_reconciliation[success]",
+            "test_actual_child_runner_receipt_restart_and_crash_reconciliation[crash_after_claim]",
+            "test_actual_generic_worker_module_stays_unconfigured_without_discovery",
+            "test_actual_single_job_entry_with_fixed_unit_bootstrap_and_parent_receipt[in_doubt-75]"
+          ]
+        }
+      },
+      "full_suite_rerun": false
+    },
+    "offline_readback": {
+      "source": "tdx_parking synthetic fixture",
+      "cross_process": true,
+      "relocated_product_store": true,
+      "superseded_copy_stays_withdrawn": true,
+      "cross_host": false,
+      "live": false,
+      "withdrawn_per_job": 3,
+      "second_withdraw_changes": 0,
+      "all_document_bytes_preserved": true,
+      "distinct_cases": 32,
+      "conditions": [
+        "approval_revoked",
+        "source_disabled",
+        "sources_off",
+        "suspended"
+      ],
+      "withdraw_status": [
+        "retracted",
+        "suspended"
+      ],
+      "reads_per_phase": [
+        {
+          "phase": "published",
+          "consumer": "served",
+          "reads": 8
+        },
+        {
+          "phase": "revoked_before_withdraw",
+          "consumer": "served",
+          "reads": 8
+        },
+        {
+          "phase": "suspended",
+          "consumer": "not_found",
+          "reads": 4
+        },
+        {
+          "phase": "restored_after_withdraw",
+          "consumer": "not_found",
+          "reads": 8
+        },
+        {
+          "phase": "retracted",
+          "consumer": "not_found",
+          "reads": 4
+        }
+      ],
+      "other_tenant_empty": 32,
+      "raw_matrix_sha256": "4d2295f189aa828aec813e319dec6f1bcf107a7dd60bd9bc0b6895c2ac3e80c8"
+    }
+  },
+  "postgres_readback": {
+    "command": "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py --mode readback --as-of 2026-12-02 --stores 10 --order-days 210 --seed 20261111 --include-default-scenarios --verify-rerun --admin-dsn <disposable-local-postgis> --scratch <isolated-directory> --out <receipt.json>",
+    "image": "postgis/postgis:16-3.5",
+    "image_id": "sha256:94146ac37bc61e2322f88016056c5920729cb8c64c8542ed590af8fc2abdac07",
+    "network": "none",
+    "transport": "private Unix socket",
+    "database": "disposable",
+    "exit_code": 1,
+    "exception": "DatasetQualityAdmissionError",
+    "stage": "DatasetSnapshotMaterializer.materialize",
+    "missing_measurement": "confidence",
+    "unique_rejected_records": 2957,
+    "rejected_by_weeks": {
+      "4": 1211,
+      "8": 951,
+      "12": 699,
+      "24": 96
+    },
+    "completed_output_receipt": false,
+    "persisted_snapshot": false,
+    "second_pass_executed": false,
+    "stderr_sha256": "5e524477bd7a7f5790e25ed3bbfe5c9f279c301f8712467d739d9ea69fd3ef67",
+    "quality_and_maturity_tests": {
+      "passed": 10,
+      "junit_sha256": "460bb112e62e2d42dc092e9a75e525108303a40ddb54d4268981da0942d72c89",
+      "cases": {
+        "tests.integration.test_seed_snapshot_compatibility": [
+          "test_forecast_horizon_mid_series_historical_correction_excludes_affected_origins_and_keeps_healthy",
+          "test_postgresql_mid_series_historical_correction_preserves_healthy_store_and_origin_rows",
+          "test_postgresql_forecast_historical_correction_exact_maturity_boundary_reaches_temporal_split"
+        ],
+        "tests.integration.test_model_ready_materialization": [
+          "test_postgresql_forecast_observation_status_having_contract_never_zero_fills_unknown_days",
+          "test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_idempotency",
+          "test_postgresql_quality_projection_preserves_unknown_through_loader_and_snapshot",
+          "test_rerun_idempotency_requires_a_nonempty_full_replay_of_the_same_batch",
+          "test_readback_main_exits_nonzero_when_rerun_is_not_idempotent"
+        ],
+        "tests.integration.test_forecastops_train_runtime_contract": [
+          "test_forecast_horizon_rejects_future_features_and_immature_horizon_labels",
+          "test_forecast_horizon_accepts_zero_net_revenue_and_rejects_non_finite_values"
+        ]
+      }
+    },
+    "fixture_only": {
+      "passed": 1,
+      "junit_sha256": "9cfa30515c195a064f34ec32bc2ecc23c994e345f624e33e370c1f86850277fa",
+      "cases": {
+        "tests.integration.test_seed_snapshot_compatibility": [
+          "test_postgresql_readback_cli_cross_module_snapshot_reuse_and_rerun_idempotency"
+        ]
+      },
+      "stores": 3,
+      "order_days": 210,
+      "confidence_injected_by_test": 0.8,
+      "production_measurement": false
+    },
+    "in_progress_statistics": {
+      "source": "pg_stat_user_tables.n_live_tup",
+      "estimated_raw_orders": 5742,
+      "estimated_transactions": 5742,
+      "reconciliation_complete": false
+    }
+  },
+  "task_notes_only": {
+    "ODP-DEV-SEED-TRAIN-ORIGIN-261227": "2026-12-27T04:49:21Z",
+    "ODP-DEV-ORDER-RUN-EXECUTION-261227": "2026-12-27T05:02:07Z",
+    "ODP-PRODUCTION-MODEL-REGISTRY-001": "2026-12-27T05:24:12Z",
+    "ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001": "2026-12-27T05:25:26Z"
+  }
+}

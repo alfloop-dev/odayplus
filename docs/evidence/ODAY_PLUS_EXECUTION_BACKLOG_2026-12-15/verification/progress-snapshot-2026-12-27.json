@@ -1,0 +1,443 @@
+{
+  "schema": "oday-progress-snapshot.v1",
+  "date": "2026-12-27",
+  "timezone": "Asia/Taipei",
+  "github_snapshot_utc": "2026-12-27T02:02Z",
+  "baselines": {
+    "alfloop-dev/odayplus": "bf683659d769fc63d1bff33f550f8a67aa63e330",
+    "alfloop-dev/oday-data-platform": "52c5378c3fa465fbbd5fc52a1c164675078261e9"
+  },
+  "prior_baselines": {
+    "alfloop-dev/odayplus": "ee8c9d1bd7cea3350153d0996cc42dd15fe42986",
+    "alfloop-dev/oday-data-platform": "e6a4c59ec83d6bf840a4021768b8d27d29ae814d"
+  },
+  "default_branch_main": "574dde52b56992b5088aedc74332e2e90fb40b44",
+  "scope": "兩個固定 dev 的相關合併與未合併候選。Dev 僅記錄同一份既有部署收據的彙總。",
+  "repositories": {
+    "alfloop-dev/odayplus": {
+      "first_parent_commits": 136,
+      "changed_files": 477,
+      "selected_merged_prs": {
+        "1931": {
+          "merge_sha": "f9c898e851eabd2b359b4085c2990f7ad6a9dccc",
+          "branch": "ODP-NETPLAN-MULTIPERIOD-001"
+        },
+        "1963": {
+          "merge_sha": "87d08723c1e425d41695e71c08032598628f5185",
+          "branch": "ODP-EXECUTION-BACKLOG-CLEANUP-261215"
+        },
+        "1996": {
+          "merge_sha": "7e9505012a339e62c5156ff78056723fd4589ba9",
+          "branch": "ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-4"
+        },
+        "1998": {
+          "merge_sha": "0679807da153803da6d0dfcbea967cd03761f1e3",
+          "branch": "fix/dev-web-growth-role-and-ssr-identity-261220"
+        },
+        "1999": {
+          "merge_sha": "e4ba41536007a0b4afbc3574d2baa26ebb8f6f18",
+          "branch": "DEV-FIX-3C0803795101B6E8"
+        },
+        "2002": {
+          "merge_sha": "38bd396a429c0ead1f48fd9ad670988c53d68ae7",
+          "branch": "feat/tiered-runtime-gates-261220"
+        },
+        "2003": {
+          "merge_sha": "a86495e2c977f264d7c746b43367e9725179051e",
+          "branch": "docs/oday-progress-handoff-20261220"
+        },
+        "2008": {
+          "merge_sha": "5b16f8c19a7fb73d34b6090eb0b2ac75205b24eb",
+          "branch": "fix/visual-gate-aliased-network-tab-261221"
+        },
+        "2013": {
+          "merge_sha": "b2b608628e30ddb111ecb3e26cb18a1998a92e35",
+          "branch": "ODP-SITESCORE-90D-MATURITY-261221"
+        },
+        "2015": {
+          "merge_sha": "266399b19b4ea1377b217269e75250951821be17",
+          "branch": "ODP-SIM-COHORT-RECONCILIATION-AMENDMENT-261221"
+        },
+        "2017": {
+          "merge_sha": "a163a0799db2a010ac45a8aae7a9ee35614d6564",
+          "branch": "ODP-MODEL-QUALITY-VALIDATION-BINDING-261221"
+        },
+        "2020": {
+          "merge_sha": "70995318b3d75870d5095901397fce758ae0502d",
+          "branch": "ODP-FOUR-OPS-DIMENSIONS-261221"
+        },
+        "2023": {
+          "merge_sha": "7e09d2cfc92c15d4e2ff7472117fbf7ee557bfff",
+          "branch": "ODP-SIMILAR-CONTROL-CONTEXT-MATCHING-261221"
+        },
+        "2025": {
+          "merge_sha": "0eaf3681ef0667ba4aab43e6c109b111ec31100d",
+          "branch": "ODP-EMGI-DATA-PLATFORM-TRANSPORT-261221"
+        },
+        "2027": {
+          "merge_sha": "d8c16438720378dd7f809d58ea50050aac6aada4",
+          "branch": "ODP-SITESCORE-V3-FEASIBILITY-ECONOMICS-WIRING-261221"
+        },
+        "2028": {
+          "merge_sha": "d5d423cfa8ac48e75c477b96ddff9eef13ae0a97",
+          "branch": "ODP-PRICEOPS-AUDIT-REASON-261221"
+        },
+        "2031": {
+          "merge_sha": "e30ea10f93945970a16be7a159a0516b503de292",
+          "branch": "ODP-NETWORK-FIND-AREAS-GEOCODER-WIRING-261221"
+        },
+        "2039": {
+          "merge_sha": "53ef0045dbdfb86ecb64b0acfe8b597d6b892ccc",
+          "branch": "ODP-FORECAST-ROOT-CAUSE-STAGE-C-261221"
+        },
+        "2040": {
+          "merge_sha": "713d84b345c6f46566f9808a3c02f87669613413",
+          "branch": "ODP-SERVICEOPS-EVENT-OUTCOME-BACKFILL-261221"
+        },
+        "2041": {
+          "merge_sha": "41049830f99bb60f3371663db4283f34385604f4",
+          "branch": "ODP-FORECAST-TURNING-POINT-SEMANTICS-261221"
+        },
+        "2050": {
+          "merge_sha": "7bace1c2220705f5f2f762710b543ed7348b4f54",
+          "branch": "ODP-LISTING-RADAR-PHOTOS-HISTORY-261221-DEV-2"
+        },
+        "2052": {
+          "merge_sha": "6faf46c71a83cd8a8002eb402ff7bc5fd7a85fce",
+          "branch": "ODP-INTAKE-CANONICAL-FRESHNESS-261221"
+        },
+        "2058": {
+          "merge_sha": "329e9c15589494fff828f7ee97cfaceb680352f5",
+          "branch": "ODP-DEV-ORDER-RUN-SETTLEMENT-261223"
+        },
+        "2061": {
+          "merge_sha": "7271e8974b8dfca76788befa58480614e5749f39",
+          "branch": "ODP-LISTING-RADAR-PHOTOS-HISTORY-261221"
+        },
+        "2063": {
+          "merge_sha": "a2eec582427701939110c5594342033979011fef",
+          "branch": "ODP-DELIVERABLE-REPORTS-AVM-ATTACHMENTS-261221"
+        },
+        "2064": {
+          "merge_sha": "7606ea9ed5f9b3ea9bd13e55069bbd8b1868a6bb",
+          "branch": "ODP-PRODUCTION-MODEL-REGISTRY-001-DEV-3"
+        },
+        "2065": {
+          "merge_sha": "bb90617e3f4cd98067b14c9b46a52ec55815af61",
+          "branch": "ODP-LEGACY-EXTERNAL-CUTOVER-RETIRE-261221-DEV"
+        },
+        "2070": {
+          "merge_sha": "53e530a4b8cd8e3b55bb2c9b68994fa933d3aa90",
+          "branch": "ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224"
+        },
+        "2072": {
+          "merge_sha": "372051b4a64353e24e3e5c3433594221f32affbc",
+          "branch": "ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221-DEV"
+        },
+        "2077": {
+          "merge_sha": "31c689082b46e0c7672c12d6680fb8fc0ae9ccbd",
+          "branch": "ODP-LEGACY-EXTERNAL-CUTOVER-RETIRE-261221"
+        },
+        "2088": {
+          "merge_sha": "38fabf44c96e6f8f27d14b5bf8d8eb919d0c76b9",
+          "branch": "ODP-INTAKE-SOURCE-FRESHNESS-POLICY-261224"
+        },
+        "2166": {
+          "merge_sha": "ffed3e00c26815cc3231f90f0936f91738941198",
+          "branch": "ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-12"
+        },
+        "2175": {
+          "merge_sha": "4a0586951a61a4c943096c878eb1b8d278c3df30",
+          "branch": "ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-15"
+        },
+        "2180": {
+          "merge_sha": "bf683659d769fc63d1bff33f550f8a67aa63e330",
+          "branch": "ODP-STAGING-ADMISSION-P10-20261226"
+        },
+        "2181": {
+          "merge_sha": "67a9487096d5691f282f0a3c36a2377240f352a9",
+          "branch": "ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221-DEV-12"
+        },
+        "2184": {
+          "merge_sha": "d31407a43f850d7cafad86b2691bf27f53d34bf8",
+          "branch": "ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221-DEV-13"
+        },
+        "2185": {
+          "merge_sha": "6141dc09a9b758f7840e0c635aa567a7a59ed7d6",
+          "branch": "ODP-EMGI-PROVIDER-ACCEPTANCE-261227-DEV"
+        },
+        "2194": {
+          "merge_sha": "0d737a2b7736e4e7506a3420e7e971cdac879d35",
+          "branch": "ODP-DEV-ORDER-RUN-EXECUTION-261227"
+        }
+      },
+      "selected_open_prs": {
+        "1891": {
+          "branch": "task/ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001",
+          "head": "65db5e7488167d593406cf55ed221f140ed033e6",
+          "base": "dev",
+          "updated_at": "2026-12-09T13:54:48Z"
+        },
+        "2037": {
+          "branch": "task/ODP-P10-REMOTE-VISUAL-APPROVAL-001",
+          "head": "c8bbfb4f03abcd96556d0cb1e79764f56f5fd51e",
+          "base": "dev",
+          "updated_at": "2026-12-22T08:58:44Z"
+        },
+        "2190": {
+          "branch": "task/ODP-SITESCORE-GATE2-REPORT-261227",
+          "head": "767228d8b17d6b7e4730748befaf848dab1de6d3",
+          "base": "dev",
+          "updated_at": "2026-12-27T01:56:24Z"
+        },
+        "2192": {
+          "branch": "task/ODP-SITESCORE-ACTIVATION-READINESS-261227",
+          "head": "d8770ca84ea88a362066957e59e5d05ca1f5b719",
+          "base": "dev",
+          "updated_at": "2026-12-27T01:56:28Z"
+        },
+        "2193": {
+          "branch": "task/ODP-EMGI-PROVIDER-ACCEPTANCE-261227",
+          "head": "ba76441d0c19d91f1cbbb2ce62edf000c4100754",
+          "base": "dev",
+          "updated_at": "2026-12-27T01:52:22Z"
+        },
+        "2195": {
+          "branch": "task/ODP-DEV-ORDER-DAY-RECOVERY-261227",
+          "head": "d08ed78d853a990c70babfabfd1ead9805385229",
+          "base": "dev",
+          "updated_at": "2026-12-27T01:44:01Z"
+        },
+        "2196": {
+          "branch": "task/ODP-DEV-SEED-TRAIN-ORIGIN-261227",
+          "head": "b895d171619dafc7ca42b0cc970e2ee37682c4a4",
+          "base": "dev",
+          "updated_at": "2026-12-27T01:49:56Z"
+        },
+        "2199": {
+          "branch": "task/ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-13",
+          "head": "7108fa47e1091537dae82a510be02a7f9988184f",
+          "base": "dev",
+          "updated_at": "2026-12-27T01:56:20Z"
+        }
+      }
+    },
+    "alfloop-dev/oday-data-platform": {
+      "first_parent_commits": 10,
+      "changed_files": 96,
+      "selected_merged_prs": {
+        "87": {
+          "merge_sha": "50bdc143525baa9a3ef226a708f9b8fa1c0ea268",
+          "branch": "DPF-COLLECTOR-DISPATCH-AUTHORIZATION-261221"
+        },
+        "88": {
+          "merge_sha": "75b7ed04c4581978fe595c6173fdcec8ceb41d43",
+          "branch": "DPF-DATA-PRODUCTS-DURABLE-PUBLISH-261221"
+        },
+        "89": {
+          "merge_sha": "cc9ad087ce0797f576a0ba8e6c9dcda1bd7fdc5d",
+          "branch": "DPF-EXTERNAL-SOURCES-REAL-ACQUISITION-261221"
+        },
+        "90": {
+          "merge_sha": "d6f19cefbf6563daf018e205e6fc7241605ddab0",
+          "branch": "DPF-COLLECTOR-RUNTIME-001"
+        },
+        "91": {
+          "merge_sha": "52b91cee15e42d0c1c71850a606aebb2dc219dbe",
+          "branch": "DPF-COLLECTOR-BUNDLE-001"
+        },
+        "92": {
+          "merge_sha": "0c623bfbe9aeaa6141a18768d1aa34936d79a423",
+          "branch": "DPF-COLLECTOR-INTAKE-001"
+        },
+        "93": {
+          "merge_sha": "38372ea7a6bf926874e3eafc71177478f7b48e68",
+          "branch": "DPF-COLLECTOR-PUBLISH-001"
+        },
+        "94": {
+          "merge_sha": "7cfa9ce2d4e38ec9f69651d0da92185ce8526da4",
+          "branch": "DPF-TRANSACTIONS-LOOKBACK-VERIFY-261227"
+        },
+        "95": {
+          "merge_sha": "bfe3736fdcc0a9e5ad31d6262d9f56e01f9342a7",
+          "branch": "DPF-EMGI-CROSS-HOST-READINESS-261227"
+        },
+        "97": {
+          "merge_sha": "52c5378c3fa465fbbd5fc52a1c164675078261e9",
+          "branch": "DPF-EMGI-PUBLICATION-FIXTURE-261227"
+        }
+      },
+      "selected_open_prs": {
+        "63": {
+          "branch": "task/DPF-EMGI-MASKED-RELEASE-SNAPSHOT-001",
+          "head": "0484f7b3d02ef0cb538dcb944f8212f5dd2452f9",
+          "base": "dev",
+          "updated_at": "2026-09-15T04:21:09Z"
+        },
+        "96": {
+          "branch": "task/DPF-TRANSACTIONS-PARTITION-RECOVERY-261227",
+          "head": "5b99a8ec98215ebebd8616e8f39a89e7561fed1c",
+          "base": "dev",
+          "updated_at": "2026-12-27T01:08:46Z"
+        }
+      }
+    }
+  },
+  "dev_admin": {
+    "run": {
+      "conclusion": "success",
+      "created_at": "2026-12-27T00:14:02Z",
+      "display_title": "Runtime Release dev auto 0d737a2b7736e4e7506a3420e7e971cdac879d35",
+      "head_sha": "0d737a2b7736e4e7506a3420e7e971cdac879d35",
+      "id": 52030009768,
+      "status": "completed"
+    },
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52030009768",
+    "artifact_id": 17945474127,
+    "artifact_sha256": "94b47a737e22b8ef8b608900455870056188e12c42442c3d803e6240e8e29a7b",
+    "files_sha256": {
+      "deployment/live-e2e-gate.json": "ab492c5a4bb17080c0bf42b80bcedaddb55bde94c76b72e92e62294c69258fd7",
+      "deployment/cloud-run-smoke.json": "ae8d67d378a0a78b1e085de687efeb2c25479d834f60fccd63a2ef7c753dc2e6",
+      "deployment/cloud-run-jobs/acceptance-prerequisite-counts.json": "ade6756f3865b86ae6766fe6fd93536eb643963c3c7db98acf02c96753cceac6"
+    },
+    "profile": {
+      "full_product_acceptance_claimed": false,
+      "model_readiness_claimed": false,
+      "name": "dev-admin"
+    },
+    "smoke_passed": 16,
+    "environment_checks_passed": 84,
+    "full_acceptance": {
+      "status": "NOT_ADMITTED",
+      "receipt_provided": false,
+      "journeys": {
+        "expansion": "NOT_ADMITTED",
+        "franchise": "NOT_ADMITTED",
+        "governance": "NOT_ADMITTED",
+        "growth": "NOT_ADMITTED",
+        "intake": "NOT_ADMITTED",
+        "operations": "NOT_ADMITTED"
+      },
+      "blocking_dependencies": [
+        "release-profile"
+      ]
+    },
+    "counts_recorded_at": "2026-12-27T00:54:25Z",
+    "completed_sitescore_decisions_per_tenant": [
+      0,
+      0
+    ],
+    "active_invited_accounts_by_role_total": {
+      "operations_manager": 1,
+      "platform_admin": 5
+    }
+  },
+  "data_platform": {
+    "task_id": "DPF-EMGI-CROSS-HOST-READINESS-261227",
+    "base_sha": "7cfa9ce2d4e38ec9f69651d0da92185ce8526da4",
+    "evaluated_at": "2026-12-27T00:00:00Z",
+    "live_evidence_status": "PENDING_AUTHORIZATION",
+    "live_acceptance_passed": false,
+    "live_acceptance_gates": {
+      "real_acquisition_evidence_present": false,
+      "three_source_classes_live_verified": false,
+      "independent_host_admitted": false,
+      "cross_host_readback_evidence_present": false,
+      "real_screen_trace_evidence_present": false,
+      "live_stop_withdraw_verified": false,
+      "named_uat_and_go_approved": false
+    },
+    "source_url": "https://github.com/alfloop-dev/oday-data-platform/blob/52c5378c3fa465fbbd5fc52a1c164675078261e9/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json",
+    "source_sha256": "628654d5656fd97e5baa11dcf87aed0c51024c884b7abd07367c2f938a43952b",
+    "acquisition_states": {
+      "NOT_ACQUIRED": 14,
+      "NO_REAL_ENDPOINT": 2
+    },
+    "normalizers": {
+      "intake_wired_site_context_not_site_scoped": 1,
+      "normalizer_unwired": 12,
+      "tdx_parking_offline_publishable_other_datasets_unwired": 1,
+      "intake_wired_always_partial_totals_unreconciled": 1,
+      "refused_source_restriction_no_raw": 1
+    },
+    "disabled": 16
+  },
+  "staging": {
+    "source": "https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/README.md",
+    "candidate": "6141dc09a9b758f7840e0c635aa567a7a59ed7d6",
+    "build": 51999207429,
+    "gate_0": "pass",
+    "gate_2": "pass_with_exceptions",
+    "blocked_gates": [
+      1,
+      3,
+      4,
+      5,
+      6
+    ]
+  },
+  "card_counts": {
+    "核對資料": 3,
+    "主機准入": 4,
+    "環境驗收": 14,
+    "來源准入": 1,
+    "保留回歸": 2,
+    "模型驗證": 4,
+    "補齊證據": 1,
+    "分組驗收": 2,
+    "遷移取證": 1,
+    "後續階段": 1,
+    "已完成": 1,
+    "發布條件": 2
+  },
+  "acceptance_revisions_by_one_based_index": {
+    "W01": [
+      1,
+      4
+    ],
+    "W02": [
+      2
+    ],
+    "W03": [
+      10
+    ],
+    "W04": [
+      1
+    ],
+    "W09": [
+      1
+    ],
+    "W10": [
+      3
+    ],
+    "W20": [
+      12
+    ],
+    "W21": [
+      1,
+      8,
+      14
+    ],
+    "W22": [
+      3,
+      4,
+      6,
+      7,
+      10,
+      12
+    ],
+    "W23": [
+      4
+    ],
+    "W25": [
+      3,
+      4
+    ],
+    "W27": [
+      1
+    ],
+    "W34": [
+      3
+    ]
+  }
+}

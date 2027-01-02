@@ -1,0 +1,145 @@
+{
+  "schema": "oday-document-verification.v1",
+  "date": "2026-12-27",
+  "timezone": "Asia/Taipei",
+  "scope": "現有工作卡、兩次部署收據與執行紀錄一致性。原快照與後續執行分開。",
+  "baselines": {
+    "alfloop-dev/odayplus": "bf683659d769fc63d1bff33f550f8a67aa63e330",
+    "alfloop-dev/oday-data-platform": "52c5378c3fa465fbbd5fc52a1c164675078261e9"
+  },
+  "cards": 36,
+  "updated_cards": [
+    "W01",
+    "W02",
+    "W03",
+    "W04",
+    "W05",
+    "W06",
+    "W07",
+    "W08",
+    "W09",
+    "W10",
+    "W11",
+    "W12",
+    "W13",
+    "W14",
+    "W15",
+    "W16",
+    "W17",
+    "W18",
+    "W19",
+    "W20",
+    "W21",
+    "W22",
+    "W23",
+    "W24",
+    "W25",
+    "W26",
+    "W27",
+    "W28",
+    "W29",
+    "W30",
+    "W31",
+    "W32",
+    "W33",
+    "W34",
+    "W35",
+    "W36"
+  ],
+  "source_subtasks": 16,
+  "capability_subtasks": 5,
+  "journeys": 6,
+  "existing_path_references": 288,
+  "verification_entries": 64,
+  "command_path_references": 94,
+  "local_relative_link_occurrences_excluding_this_receipt": 35,
+  "anchor_links": 111,
+  "pinned_path_links": 375,
+  "results": {
+    "markdown_json_consistency": "passed",
+    "dependency_graph": "acyclic",
+    "prior_acceptance_items": 208,
+    "current_acceptance_items": 211,
+    "acceptance_text_revisions": {
+      "W01": [
+        1,
+        4
+      ],
+      "W02": [
+        2
+      ],
+      "W03": [
+        10
+      ],
+      "W04": [
+        1
+      ],
+      "W09": [
+        1
+      ],
+      "W10": [
+        3
+      ],
+      "W20": [
+        12
+      ],
+      "W21": [
+        1,
+        8,
+        14
+      ],
+      "W22": [
+        3,
+        4,
+        6,
+        7,
+        10,
+        12
+      ],
+      "W23": [
+        4
+      ],
+      "W25": [
+        3,
+        4
+      ],
+      "W27": [
+        1
+      ],
+      "W34": [
+        3
+      ]
+    },
+    "collector_path_sets_equal_to_definitions": 4,
+    "collector_forbidden_path_overlap": 0,
+    "source_identity_and_states_match_dpf": true,
+    "cleanup_section_preserved": true,
+    "existing_artifact_digests_and_release_match": true,
+    "check_candidate_ancestry": {
+      "candidate": "6141dc09a9b758f7840e0c635aa567a7a59ed7d6",
+      "expected": "bf683659d769fc63d1bff33f550f8a67aa63e330",
+      "problems": []
+    },
+    "is_evidence_path": true,
+    "code_boundary_check": {
+      "command": "python3 -B delivery_toolchain/governance/check_code_boundaries.py",
+      "exit_code": 0,
+      "files": 1784
+    }
+  },
+  "files_sha256": {
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/README.md": "d18b6da839ce60f9c49ec6e0244f09d9c23966051845d7f3a0039a511fa7fc44",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/work-items.json": "f520f714944cbbb9297ecf0a2cf20a8677cda99a38a6b8d3714efdb7598f0a73",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/progress-review-2026-12-27.md": "d93c96f8ce50f04a0e6a2369fcc3f6a5bd558dc8b34bad72397facdf172d9bf2",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/progress-snapshot-2026-12-27.json": "a4bdb7569c5f0316c16d9ca480b685005c0903ab1cafe70877bc6d33b2a4ac7a",
+    "docs/evidence/WEB_API_BINDING_MATRIX.md": "b9a1d8bc29be6f5be264b663d2694bb0feae8d0386de5dd602b86e703e2775b9",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/execution-readback-2026-12-27.md": "0423e86ea2b909945c64236d5d369b04ff7dd2de068cf63d299d9c9ee0d67fb3",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/execution-readback-2026-12-27.json": "1b3e430d9ce301c1e44d3ec61131aa7574b512f5ad869e5a2d91611f3fc7bac0"
+  },
+  "product_tests_executed": true,
+  "runtime_operations_performed": true,
+  "task_registry_updated": true,
+  "independent_approval_claimed": false,
+  "task_updates": "notes_only",
+  "operational_scope": "Dev 訂單唯讀核對、隔離本機模擬與離線回歸，未執行啟用或部署。"
+}
