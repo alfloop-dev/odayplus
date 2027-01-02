@@ -966,6 +966,424 @@ class ReviewDispatchStateReloadTests(unittest.TestCase):
         self.assertFalse(changed)
         queue_delivery_event.assert_not_called()
 
+    def test_direct_review_dispatch_binds_observed_source_and_deduplicates_by_full_tuple(self) -> None:
+        self._isolate_supervisor_status_paths()
+        config: dict[str, Any] = {
+            "schema": {
+                "tasks_path": "tasks",
+                "task_id_field": "id",
+                "assignee_field": "owner",
+                "reviewer_field": "reviewer",
+            },
+            "ready_dispatcher": {
+                "enabled": True,
+                "review_statuses": ["review"],
+                "owned_statuses": ["in_progress", "todo"],
+                "finalize_statuses": ["review_approved"],
+                "active_worker_statuses": ["running"],
+                "helper_claim": {"enabled": False},
+                "max_dispatches_per_tick": 4,
+            },
+            "agents": {
+                "antigravity": {"id": "antigravity", "display_name": "Antigravity", "provider": "antigravity"},
+                "codex": {"id": "codex", "display_name": "Codex", "provider": "codex"},
+            },
+            "providers": {},
+        }
+        base_1 = "1" * 40
+        base_2 = "2" * 40
+        head_1 = "a" * 40
+        head_2 = "b" * 40
+        ts_1 = "2027-01-02T01:00:00Z"
+        ts_2 = "2027-01-02T01:05:00Z"
+        runtime = supervisor.runtime_ai_status
+
+        def make_review_task(
+            task_id: str = "REV-SRC-1",
+            *,
+            remote_sha: str | None = head_1,
+            source_base: str | None = base_1,
+            source_head: str | None = head_1,
+            merged: bool = False,
+            pre_review_at: str | None = None,
+            pre_review_stale: bool = False,
+        ) -> dict[str, Any]:
+            submission: dict[str, Any] = {
+                "pr_number": 2259,
+                "branch": f"task/{task_id}",
+                "base_branch": "dev",
+                "verified_at": "2027-01-02T00:50:00Z",
+                "source_authors": ["Antigravity"],
+                "submitted_by": "Antigravity",
+            }
+            if remote_sha is not None:
+                submission["remote_sha"] = remote_sha
+            if source_base is not None:
+                submission["source_base"] = source_base
+            if source_head is not None:
+                submission["source_head"] = source_head
+            if merged:
+                submission["merged_at"] = "2027-01-02T00:55:00Z"
+                submission["merge_commit"] = "9" * 40
+            task: dict[str, Any] = {
+                "id": task_id,
+                "status": "review",
+                "owner": "Antigravity",
+                "reviewer": "Codex",
+                "depends_on": [],
+                "branch": f"task/{task_id}",
+                "review_submission": submission,
+            }
+            if pre_review_at is not None:
+                binding = runtime.pre_review_binding(task)
+                if binding is not None and pre_review_stale:
+                    binding = {**binding, "remote_sha": "f" * 40}
+                task["pre_review"] = {
+                    "binding": binding,
+                    "at": pre_review_at,
+                    "message": "pre-review note",
+                }
+            return task
+
+        def queue_envelope(event: dict[str, Any], event_id: str = "evt-1") -> dict[str, Any]:
+            return {
+                "event_id": event_id,
+                "event_key": event["key"],
+                "task_id": event["task_id"],
+                "target_agent": "codex",
+                "target_display_name": "Codex",
+                "reason": event["reason"],
+                "metadata": {"task": copy.deepcopy(event["task"])},
+            }
+
+        def run_two_ticks(task: dict[str, Any], *, branch_head: str | None) -> list[dict[str, Any]]:
+            queued: list[dict[str, Any]] = []
+            seen_keys: set[str] = set()
+            state = runtime_state.default_state()
+            status = {"tasks": [task]}
+            with (
+                mock.patch.object(supervisor, "load_status", return_value=status),
+                mock.patch.object(supervisor, "load_event_queue", return_value=[]),
+                mock.patch.object(
+                    supervisor,
+                    "outstanding_delivery_indexes",
+                    side_effect=lambda _cfg, _st: (set(), set(), set(seen_keys)),
+                ),
+                mock.patch.object(supervisor, "scan_live_worker_pids_by_agent", return_value={}),
+                mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None),
+                mock.patch.object(supervisor, "normalize_mainline_task_assignment", return_value=False),
+                mock.patch.object(supervisor, "resolve_task_progress_head", return_value=branch_head),
+                mock.patch.object(runtime, "resolve_task_sha", return_value=branch_head),
+                mock.patch.object(runtime, "task_pr_ci_status", return_value=("OPEN", "success")),
+                mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False),
+                mock.patch.object(supervisor, "write_activity_log"),
+                mock.patch.object(supervisor, "console_log"),
+                mock.patch.object(
+                    supervisor,
+                    "queue_delivery_event",
+                    side_effect=lambda _cfg, evt: (queued.append(evt), seen_keys.add(evt["key"])) and True,
+                ),
+            ):
+                self.assertTrue(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+                self.assertFalse(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+            return queued
+
+        # 1. Same version (no pre-review): explicit pre_review_at=None, no branch_head in signature,
+        #    dispatches once across two ticks, lease block matches, and wake is not stale.
+        task_open = make_review_task()
+        task_map_open = {task_open["id"]: task_open}
+        with (
+            mock.patch.object(supervisor, "resolve_task_progress_head", return_value=head_1),
+            mock.patch.object(runtime, "resolve_task_sha", return_value=head_1),
+            mock.patch.object(runtime, "task_pr_ci_status", return_value=("OPEN", "success")),
+        ):
+            evt_open = dispatch_engine.build_dispatch_event(
+                task_open, "Codex", dispatch_policy.REASON_REVIEW_READY, task_map_open
+            )
+            sig_open = dispatch_engine.ready_dispatch_signature(
+                task_open, dispatch_policy.REASON_REVIEW_READY, task_map_open
+            )
+            parsed_sig_open = json.loads(sig_open)
+            self.assertEqual(evt_open["task"]["review_head"], head_1)
+            self.assertEqual(evt_open["task"]["source_base"], base_1)
+            self.assertEqual(evt_open["task"]["source_head"], head_1)
+            self.assertIn("pre_review_at", evt_open["task"])
+            self.assertIsNone(evt_open["task"]["pre_review_at"])
+            self.assertNotIn("branch_head", parsed_sig_open)
+            self.assertEqual(parsed_sig_open["review_head"], head_1)
+            self.assertEqual(parsed_sig_open["source_base"], base_1)
+            self.assertEqual(parsed_sig_open["source_head"], head_1)
+            self.assertIn("pre_review_at", parsed_sig_open)
+            self.assertIsNone(parsed_sig_open["pre_review_at"])
+            self.assertIsNone(
+                supervisor.stale_dispatch_skip_message(config, queue_envelope(evt_open), task_map_open)
+            )
+            block_state = {
+                "worker_worktree_lease_blocks": {
+                    common.normalize_agent_id(task_open["id"]): {
+                        "dispatch_signature": sig_open,
+                        "last_at": common.isoformat_utc(datetime.now(UTC)),
+                        "refresh_status": "dirty",
+                    }
+                }
+            }
+            self.assertTrue(
+                dispatch_engine.worktree_block_still_matches_dispatch(
+                    block_state, task_open, dispatch_policy.REASON_REVIEW_READY, task_map_open
+                )
+            )
+        queued_open = run_two_ticks(task_open, branch_head=head_1)
+        self.assertEqual(len(queued_open), 1)
+        self.assertEqual(queued_open[0]["key"], evt_open["key"])
+
+        # 2. Deleted / merged branch: pre_review_binding is None and branch_head is None,
+        #    yet observed source is preserved and key matches regardless of branch_head.
+        task_merged = make_review_task(merged=True)
+        task_map_merged = {task_merged["id"]: task_merged}
+        self.assertIsNone(runtime.pre_review_binding(task_merged))
+        with mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None):
+            evt_merged_none = dispatch_engine.build_dispatch_event(
+                task_merged, "Codex", dispatch_policy.REASON_REVIEW_READY, task_map_merged
+            )
+        with mock.patch.object(supervisor, "resolve_task_progress_head", return_value=head_1):
+            evt_merged_head = dispatch_engine.build_dispatch_event(
+                task_merged, "Codex", dispatch_policy.REASON_REVIEW_READY, task_map_merged
+            )
+        self.assertEqual(evt_merged_none["key"], evt_merged_head["key"])
+        self.assertEqual(evt_merged_none["task"]["review_head"], head_1)
+        self.assertEqual(evt_merged_none["task"]["source_base"], base_1)
+        self.assertEqual(evt_merged_none["task"]["source_head"], head_1)
+        self.assertIn("pre_review_at", evt_merged_none["task"])
+        self.assertIsNone(evt_merged_none["task"]["pre_review_at"])
+        self.assertEqual(evt_merged_none["key"], evt_open["key"])
+        queued_merged = run_two_ticks(task_merged, branch_head=None)
+        self.assertEqual(len(queued_merged), 1)
+        self.assertEqual(queued_merged[0]["key"], evt_merged_none["key"])
+
+        # 3. Base-only change (both deleted-branch and open-branch): new key, stale old event,
+        #    and previous lease block invalidated.
+        for label, is_merged, bhead in (("deleted_branch", True, None), ("open_branch", False, head_1)):
+            with self.subTest(case="base_only_change", mode=label):
+                t_before = make_review_task(merged=is_merged, source_base=base_1)
+                t_after = make_review_task(merged=is_merged, source_base=base_2)
+                with (
+                    mock.patch.object(supervisor, "resolve_task_progress_head", return_value=bhead),
+                    mock.patch.object(runtime, "resolve_task_sha", return_value=bhead),
+                    mock.patch.object(runtime, "task_pr_ci_status", return_value=("OPEN", "success")),
+                ):
+                    e_before = dispatch_engine.build_dispatch_event(
+                        t_before, "Codex", dispatch_policy.REASON_REVIEW_READY, {t_before["id"]: t_before}
+                    )
+                    e_after = dispatch_engine.build_dispatch_event(
+                        t_after, "Codex", dispatch_policy.REASON_REVIEW_READY, {t_after["id"]: t_after}
+                    )
+                    s_before = dispatch_engine.ready_dispatch_signature(
+                        t_before, dispatch_policy.REASON_REVIEW_READY, {t_before["id"]: t_before}
+                    )
+                    self.assertNotEqual(e_before["key"], e_after["key"])
+                    self.assertEqual(e_after["task"]["source_base"], base_2)
+                    self.assertIsNotNone(
+                        supervisor.stale_dispatch_skip_message(
+                            config, queue_envelope(e_before), {t_after["id"]: t_after}
+                        )
+                    )
+                    b_state = {
+                        "worker_worktree_lease_blocks": {
+                            common.normalize_agent_id(t_after["id"]): {
+                                "dispatch_signature": s_before,
+                                "last_at": common.isoformat_utc(datetime.now(UTC)),
+                                "refresh_status": "dirty",
+                            }
+                        }
+                    }
+                    self.assertFalse(
+                        dispatch_engine.worktree_block_still_matches_dispatch(
+                            b_state, t_after, dispatch_policy.REASON_REVIEW_READY, {t_after["id"]: t_after}
+                        )
+                    )
+
+        # 4. Commit change: new key, old event stale, old lease block invalidated.
+        t_head2 = make_review_task(remote_sha=head_2, source_head=head_2)
+        with (
+            mock.patch.object(supervisor, "resolve_task_progress_head", return_value=head_2),
+            mock.patch.object(runtime, "resolve_task_sha", return_value=head_2),
+            mock.patch.object(runtime, "task_pr_ci_status", return_value=("OPEN", "success")),
+        ):
+            evt_head2 = dispatch_engine.build_dispatch_event(
+                t_head2, "Codex", dispatch_policy.REASON_REVIEW_READY, {t_head2["id"]: t_head2}
+            )
+            self.assertNotEqual(evt_open["key"], evt_head2["key"])
+            self.assertEqual(evt_head2["task"]["review_head"], head_2)
+            self.assertEqual(evt_head2["task"]["source_head"], head_2)
+            self.assertIsNotNone(
+                supervisor.stale_dispatch_skip_message(
+                    config, queue_envelope(evt_open), {t_head2["id"]: t_head2}
+                )
+            )
+            self.assertFalse(
+                dispatch_engine.worktree_block_still_matches_dispatch(
+                    block_state, t_head2, dispatch_policy.REASON_REVIEW_READY, {t_head2["id"]: t_head2}
+                )
+            )
+
+        # 5. Pre-review transitions (None -> ts_1 -> ts_2 -> None) and stale pre_review stays None.
+        t_pre_1 = make_review_task(pre_review_at=ts_1)
+        t_pre_2 = make_review_task(pre_review_at=ts_2)
+        t_pre_stale = make_review_task(pre_review_at=ts_1, pre_review_stale=True)
+        with (
+            mock.patch.object(supervisor, "resolve_task_progress_head", return_value=head_1),
+            mock.patch.object(runtime, "resolve_task_sha", return_value=head_1),
+            mock.patch.object(runtime, "task_pr_ci_status", return_value=("OPEN", "success")),
+        ):
+            evt_pre_1 = dispatch_engine.build_dispatch_event(
+                t_pre_1, "Codex", dispatch_policy.REASON_REVIEW_READY, {t_pre_1["id"]: t_pre_1}
+            )
+            evt_pre_2 = dispatch_engine.build_dispatch_event(
+                t_pre_2, "Codex", dispatch_policy.REASON_REVIEW_READY, {t_pre_2["id"]: t_pre_2}
+            )
+            evt_pre_stale = dispatch_engine.build_dispatch_event(
+                t_pre_stale, "Codex", dispatch_policy.REASON_REVIEW_READY, {t_pre_stale["id"]: t_pre_stale}
+            )
+            self.assertEqual(evt_pre_1["task"]["pre_review_at"], ts_1)
+            self.assertEqual(evt_pre_2["task"]["pre_review_at"], ts_2)
+            self.assertIn("pre_review_at", evt_pre_stale["task"])
+            self.assertIsNone(evt_pre_stale["task"]["pre_review_at"])
+            self.assertEqual(evt_pre_stale["key"], evt_open["key"])
+            self.assertEqual(len({evt_open["key"], evt_pre_1["key"], evt_pre_2["key"]}), 3)
+            self.assertIsNotNone(
+                supervisor.stale_dispatch_skip_message(
+                    config, queue_envelope(evt_open), {t_pre_1["id"]: t_pre_1}
+                )
+            )
+            self.assertIsNotNone(
+                supervisor.stale_dispatch_skip_message(
+                    config, queue_envelope(evt_pre_1), {t_pre_2["id"]: t_pre_2}
+                )
+            )
+            self.assertIsNotNone(
+                supervisor.stale_dispatch_skip_message(
+                    config, queue_envelope(evt_pre_1), task_map_open
+                )
+            )
+            self.assertFalse(
+                dispatch_engine.worktree_block_still_matches_dispatch(
+                    block_state, t_pre_1, dispatch_policy.REASON_REVIEW_READY, {t_pre_1["id"]: t_pre_1}
+                )
+            )
+
+        # 6. Single-observation atomicity: build_dispatch_event queries current_pre_review once.
+        seen_calls = 0
+
+        def flip_pre_review(_task: dict[str, Any]) -> dict[str, Any] | None:
+            nonlocal seen_calls
+            seen_calls += 1
+            return {"at": ts_1 if seen_calls == 1 else ts_2}
+
+        with mock.patch.object(runtime, "current_pre_review", side_effect=flip_pre_review):
+            evt_atomic = dispatch_engine.build_dispatch_event(
+                task_open, "Codex", dispatch_policy.REASON_REVIEW_READY, task_map_open
+            )
+        self.assertEqual(seen_calls, 1)
+        self.assertEqual(evt_atomic["task"]["pre_review_at"], ts_1)
+        sig_payload = json.loads(evt_atomic["key"].split(":", 4)[4])
+        self.assertEqual(sig_payload["pre_review_at"], ts_1)
+
+        # 7. Missing/blank source fields remain None (never fabricated from pre_review_binding
+        #    or branch_head) and are rejected by stale_dispatch_skip_message.
+        missing_cases = [
+            ("missing_source_base", make_review_task(source_base=None), ("source_base",)),
+            ("missing_source_head", make_review_task(source_head=None), ("source_head",)),
+            ("missing_remote_sha", make_review_task(remote_sha=None), ("review_head",)),
+            ("blank_source_base", make_review_task(source_base="   "), ("source_base",)),
+            ("blank_source_head", make_review_task(source_head=""), ("source_head",)),
+            ("blank_remote_sha", make_review_task(remote_sha="  "), ("review_head",)),
+            (
+                "absent_submission",
+                {
+                    "id": "REV-NO-SUB",
+                    "status": "review",
+                    "owner": "Antigravity",
+                    "reviewer": "Codex",
+                    "depends_on": [],
+                    "branch": "task/REV-NO-SUB",
+                },
+                ("review_head", "source_base", "source_head"),
+            ),
+        ]
+        for label, bad_task, expected_none_fields in missing_cases:
+            with self.subTest(case="missing_source", label=label):
+                if label in {"missing_source_base", "blank_source_base"}:
+                    self.assertIsNotNone(runtime.pre_review_binding(bad_task))
+                with (
+                    mock.patch.object(supervisor, "resolve_task_progress_head", return_value=head_1),
+                    mock.patch.object(runtime, "resolve_task_sha", return_value=head_1),
+                    mock.patch.object(runtime, "task_pr_ci_status", return_value=("OPEN", "success")),
+                ):
+                    evt_bad = dispatch_engine.build_dispatch_event(
+                        bad_task, "Codex", dispatch_policy.REASON_REVIEW_READY, {bad_task["id"]: bad_task}
+                    )
+                    for field in expected_none_fields:
+                        self.assertIn(field, evt_bad["task"])
+                        self.assertIsNone(evt_bad["task"][field])
+                    self.assertIn("pre_review_at", evt_bad["task"])
+                    self.assertIsNone(evt_bad["task"]["pre_review_at"])
+                    self.assertIsNotNone(
+                        supervisor.stale_dispatch_skip_message(
+                            config, queue_envelope(evt_bad), {bad_task["id"]: bad_task}
+                        )
+                    )
+                    self.assertIsNotNone(
+                        dispatch_engine.stale_dispatch_skip_message(
+                            config, queue_envelope(evt_bad), {bad_task["id"]: bad_task}
+                        )
+                    )
+
+        # 8. Non-review events stay on branch_head and do not emit review source fields.
+        non_review_cases = [
+            ("owned_ready_dispatch", "todo", "Antigravity", {}),
+            ("owned_in_progress_dispatch", "in_progress", "Antigravity", {}),
+            ("owned_finalize_dispatch", "review_approved", "Antigravity", {"approved_head": head_1}),
+            (
+                "helper_claim_dispatch",
+                "in_progress",
+                "Codex",
+                {
+                    "helper_execution_lease": {
+                        "claimed_by": "Codex",
+                        "original_owner": "Antigravity",
+                        "generation": 1,
+                        "claimed_at": ts_1,
+                        "lease_expires_at": "2027-01-02T03:00:00Z",
+                    }
+                },
+            ),
+        ]
+        for reason, status_val, target, extra in non_review_cases:
+            with self.subTest(case="non_review", reason=reason):
+                nr_task: dict[str, Any] = {
+                    "id": f"NR-{reason}",
+                    "status": status_val,
+                    "owner": "Antigravity",
+                    "reviewer": "Codex",
+                    "depends_on": [],
+                    **extra,
+                }
+                with mock.patch.object(supervisor, "resolve_task_progress_head", return_value=head_1):
+                    evt_1 = dispatch_engine.build_dispatch_event(nr_task, target, reason, {nr_task["id"]: nr_task})
+                    sig_1 = json.loads(
+                        dispatch_engine.ready_dispatch_signature(nr_task, reason, {nr_task["id"]: nr_task})
+                    )
+                with mock.patch.object(supervisor, "resolve_task_progress_head", return_value=head_2):
+                    sig_2 = json.loads(
+                        dispatch_engine.ready_dispatch_signature(nr_task, reason, {nr_task["id"]: nr_task})
+                    )
+                self.assertEqual(sig_1["branch_head"], head_1)
+                self.assertEqual(sig_2["branch_head"], head_2)
+                self.assertNotEqual(sig_1, sig_2)
+                for review_field in ("review_head", "source_base", "source_head", "pre_review_at"):
+                    self.assertNotIn(review_field, evt_1["task"])
+                    self.assertNotIn(review_field, sig_1)
+
 
 class FirstPushRuntimeIntegrationTests(unittest.TestCase):
     """End-to-end first-push lifecycle across real dispatcher, queue, and boot recovery.
@@ -8512,67 +8930,68 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         # --- Item 3: push invalidates watch, then re-verification times out -> keep unknown, do NOT overwrite ---
         real_hold = dispatch_engine._InitialExecutions.hold
         real_call_before = dispatch_engine.call_before
-        for late_target in ("queue", "proc"):
-            with self.subTest(item=3, late_target=late_target):
-                after = reset_card_state((task_a, task_b))
-                pushed = [False]
-                timed_out = [False]
-                in_last_proof = [False]
+        for order in ((task_a, task_b), (task_b, task_a)):
+            for late_target in ("queue", "proc"):
+                with self.subTest(item=3, order=order, late_target=late_target):
+                    after = reset_card_state(order)
+                    pushed = [False]
+                    timed_out = [False]
+                    in_last_proof = [False]
 
-                def push_on_hold(
-                    self_exec,
-                    execution,
-                    deadline,
-                    _in_last=in_last_proof,
-                    _pushed=pushed,
-                    _late_target=late_target,
-                ):
-                    res = real_hold(self_exec, execution, deadline)
-                    if _in_last[0] and not _pushed[0] and execution.run.task_id == task_b:
-                        _pushed[0] = True
-                        self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=ctx_a["worktree_path"])
-                        if _late_target == "queue":
-                            self.event_queue_path.write_text(queue_text, encoding="utf-8")
-                    return res
+                    def push_on_hold(
+                        self_exec,
+                        execution,
+                        deadline,
+                        _in_last=in_last_proof,
+                        _pushed=pushed,
+                        _late_target=late_target,
+                    ):
+                        res = real_hold(self_exec, execution, deadline)
+                        if _in_last[0] and not _pushed[0] and execution.run.task_id == task_b:
+                            _pushed[0] = True
+                            self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=ctx_a["worktree_path"])
+                            if _late_target == "queue":
+                                self.event_queue_path.write_text(queue_text, encoding="utf-8")
+                        return res
 
-                def queue_timeout(
-                    *args, _late_target=late_target, _pushed=pushed, _timed_out=timed_out, **kwargs
-                ):
-                    if _late_target == "queue" and _pushed[0] and not _timed_out[0]:
-                        _timed_out[0] = True
-                        raise TimeoutError("queue recheck timeout")
-                    return real_queue(*args, **kwargs)
+                    def queue_timeout(
+                        *args, _late_target=late_target, _pushed=pushed, _timed_out=timed_out, **kwargs
+                    ):
+                        if _late_target == "queue" and _pushed[0] and not _timed_out[0]:
+                            _timed_out[0] = True
+                            raise TimeoutError("queue recheck timeout")
+                        return real_queue(*args, **kwargs)
 
-                def call_before_timeout(
-                    deadline, fn, *, name, _late_target=late_target, _pushed=pushed, _timed_out=timed_out
-                ):
-                    if _late_target == "proc" and _pushed[0] and name == ("records", task_a):
-                        _timed_out[0] = True
-                        raise TimeoutError("proc recheck timeout")
-                    return real_call_before(deadline, fn, name=name)
+                    def call_before_timeout(
+                        deadline, fn, *, name, _late_target=late_target, _pushed=pushed, _timed_out=timed_out
+                    ):
+                        if _late_target == "proc" and _pushed[0] and name == ("records", task_a):
+                            _timed_out[0] = True
+                            raise TimeoutError("proc recheck timeout")
+                        return real_call_before(deadline, fn, name=name)
 
-                with (
-                    mock.patch.object(dispatch_engine._InitialExecutions, "hold", push_on_hold),
-                    mock.patch.object(supervisor, "load_event_queue", side_effect=queue_timeout),
-                    mock.patch.object(dispatch_engine, "call_before", side_effect=call_before_timeout),
-                ):
-                    reads, judged = self._watched_round(
-                        after, after={"recent": lambda _in_last=in_last_proof: _in_last.__setitem__(0, True)}
-                    )
-                self.assertEqual(len(reads), 5)
-                self.assertTrue(pushed[0] and timed_out[0])
-                self.assertEqual(judged[task_a], (None, False))
-                self.assertEqual(self.task_record(task_a)["next"], note_a)
-                self.assertEqual(judged[task_b], (False, True))
-                self.assertEqual(self.task_record(task_b)["next"], note_b)
-                # Round 2: branch is now visible on origin, preserves progress, records marker, zero redispatch.
-                _reads2, judged2 = self._watched_round(after)
-                self.assertEqual(judged2[task_a], (True, False))
-                self.assertEqual(self.task_record(task_a)["next"], note_a)
-                self.assertIn(marker, after["worker_worktrees"]["leases"][task_a])
-                self.assertEqual(judged2[task_b], (False, True))
-                self.assertEqual(self.task_record(task_b)["next"], note_b)
-                self.assertEqual({r: w["pid"] for r, w in after["workers"].items()}, runs)
+                    with (
+                        mock.patch.object(dispatch_engine._InitialExecutions, "hold", push_on_hold),
+                        mock.patch.object(supervisor, "load_event_queue", side_effect=queue_timeout),
+                        mock.patch.object(dispatch_engine, "call_before", side_effect=call_before_timeout),
+                    ):
+                        reads, judged = self._watched_round(
+                            after, after={"recent": lambda _in_last=in_last_proof: _in_last.__setitem__(0, True)}
+                        )
+                    self.assertEqual(len(reads), 5)
+                    self.assertTrue(pushed[0] and timed_out[0])
+                    self.assertEqual(judged[task_a], (None, False))
+                    self.assertEqual(self.task_record(task_a)["next"], note_a)
+                    self.assertEqual(judged[task_b], (False, True))
+                    self.assertEqual(self.task_record(task_b)["next"], note_b)
+                    # Round 2: branch is now visible on origin, preserves progress, records marker, zero redispatch.
+                    _reads2, judged2 = self._watched_round(after)
+                    self.assertEqual(judged2[task_a], (True, False))
+                    self.assertEqual(self.task_record(task_a)["next"], note_a)
+                    self.assertIn(marker, after["worker_worktrees"]["leases"][task_a])
+                    self.assertEqual(judged2[task_b], (False, True))
+                    self.assertEqual(self.task_record(task_b)["next"], note_b)
+                    self.assertEqual({r: w["pid"] for r, w in after["workers"].items()}, runs)
 
         # --- Item 4: same slug on another GH host (GH_HOST unset, default gh host = enterprise) ---
         zero = "0" * 40

@@ -4682,9 +4682,48 @@ def _dispatch_branch_head(task: dict[str, Any], task_id: str) -> str | None:
     return resolve_task_progress_head(task_id)
 
 
-@_entrypoint
+def _observed_review_submission(task: dict[str, Any]) -> dict[str, Any]:
+    """Read the observed review submission binding from one canonical task record.
 
-def ready_dispatch_signature(task: dict[str, Any], reason: str, task_map: dict[str, dict[str, Any]]) -> str:
+    Extracts ``remote_sha`` (as ``review_head``), ``source_base``, and
+    ``source_head`` directly from ``task["review_submission"]`` plus
+    ``pre_review_at`` from ``runtime_ai_status.current_pre_review(task)``
+    (explicitly ``None`` when no current pre-review holds). Missing or blank
+    fields remain ``None`` and are never fabricated from ``pre_review_binding``
+    or branch heads.
+    """
+    submission = task.get("review_submission")
+    if not isinstance(submission, dict):
+        submission = {}
+
+    def _observed_str(value: Any) -> str | None:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return None
+
+    note = runtime_ai_status.current_pre_review(task)
+    raw_pre_review_at = note.get("at") if isinstance(note, dict) else None
+    pre_review_at = (
+        raw_pre_review_at.strip() or None
+        if isinstance(raw_pre_review_at, str)
+        else raw_pre_review_at
+    )
+    return {
+        "review_head": _observed_str(submission.get("remote_sha")),
+        "source_base": _observed_str(submission.get("source_base")),
+        "source_head": _observed_str(submission.get("source_head")),
+        "pre_review_at": pre_review_at,
+    }
+
+
+def _ready_dispatch_signature(
+    task: dict[str, Any],
+    reason: str,
+    task_map: dict[str, dict[str, Any]],
+    *,
+    observed_review: dict[str, Any] | None = None,
+) -> str:
     # `last_update` is deliberately excluded. Notes, status-check retries, and
     # generated-view synchronization may update that timestamp after a wake is
     # queued without changing who may execute the task. Role/status/dependency
@@ -4693,31 +4732,38 @@ def ready_dispatch_signature(task: dict[str, Any], reason: str, task_map: dict[s
     # immutable approved head, so a dependency edge update must not invalidate
     # or duplicate that closeout event.
     #
-    # `branch_head` is included so that a worktree lease block recorded against
-    # an old branch head invalidates the moment the head changes (new push,
-    # worktree cleanup). Without it, the block's dispatch_signature matched
-    # forever — even after the underlying problem was fixed — and the task sat
-    # blocked for the full debounce window (30 min / 1 h escalated) instead of
-    # recovering immediately. `resolve_task_progress_head` is cached per-tick
-    # and fails open (returns None), so the cost is one `git ls-remote` per
-    # task per supervisor cycle, not per signature call.
-    task_id = str(task.get("id") or "")
-    try:
-        branch_head = _dispatch_branch_head(task, task_id) if task_id else None
-    except Exception:
-        branch_head = None
-    signature = {
+    # Review-ready dispatches bind the full observed submission tuple
+    # (`review_head`, `source_base`, `source_head`, `pre_review_at`) instead of
+    # `branch_head`, so a deleted/merged branch still keeps its exact source
+    # identity and a base-only change always produces a new key.
+    #
+    # For non-review dispatches, `branch_head` is included so that a worktree
+    # lease block recorded against an old branch head invalidates the moment
+    # the head changes (new push, worktree cleanup). Without it, the block's
+    # dispatch_signature matched forever — even after the underlying problem was
+    # fixed — and the task sat blocked for the full debounce window (30 min /
+    # 1 h escalated) instead of recovering immediately.
+    signature: dict[str, Any] = {
         "task_id": task.get("id"),
         "status": task.get("status"),
         "reason": reason,
         "owner": task.get("owner"),
         "reviewer": task.get("reviewer"),
-        "branch_head": branch_head,
     }
     if reason == REASON_REVIEW_READY:
-        note = runtime_ai_status.current_pre_review(task)
-        if note:
-            signature["pre_review_at"] = note["at"]
+        observed = (
+            observed_review
+            if observed_review is not None
+            else _observed_review_submission(task)
+        )
+        signature.update(observed)
+    else:
+        task_id = str(task.get("id") or "")
+        try:
+            branch_head = _dispatch_branch_head(task, task_id) if task_id else None
+        except Exception:
+            branch_head = None
+        signature["branch_head"] = branch_head
     if reason == REASON_HELPER_CLAIM:
         claim = task.get("helper_execution_lease") or {}
         signature["helper_claim"] = {
@@ -4732,6 +4778,12 @@ def ready_dispatch_signature(task: dict[str, Any], reason: str, task_map: dict[s
             }
         )
     return json.dumps(signature, sort_keys=True, ensure_ascii=True)
+
+
+@_entrypoint
+
+def ready_dispatch_signature(task: dict[str, Any], reason: str, task_map: dict[str, dict[str, Any]]) -> str:
+    return _ready_dispatch_signature(task, reason, task_map)
 
 LEASE_BLOCK_RETRY_AFTER_SECONDS = 1800.0
 # An escalated block retries far more slowly, but it does still retry. See
@@ -5080,14 +5132,15 @@ def build_dispatch_event(task: dict[str, Any], target_agent: str, reason: str, t
     ):
         if key in task:
             task_payload[key] = task.get(key)
+    observed_review: dict[str, Any] | None = None
     if reason == REASON_REVIEW_READY:
-        binding = runtime_ai_status.pre_review_binding(task)
-        if binding:
-            task_payload["review_head"] = binding["remote_sha"]
-            task_payload["pre_review_at"] = (runtime_ai_status.current_pre_review(task) or {}).get("at")
+        observed_review = _observed_review_submission(task)
+        task_payload.update(observed_review)
     if reason == REASON_OWNED_FINALIZE:
         task_payload["finalize_conditions"] = finalize_conditions(task, task_map)
-    signature = ready_dispatch_signature(task, reason, task_map)
+    signature = _ready_dispatch_signature(
+        task, reason, task_map, observed_review=observed_review
+    )
     return {
         "key": f"dispatcher:{target_agent}:{task.get('id')}:{reason}:{signature}",
         "task_id": task.get("id"),
@@ -6122,6 +6175,9 @@ def dispatch_ready_tasks(
                 continue
 
             event = build_dispatch_event(live_task, target_agent, reason, task_map)
+            if event["key"] in pending_event_keys:
+                agent_deferred_task_ids.add(task_id)
+                continue
             if reason == REASON_OWNED_FINALIZE:
                 event["task"]["finalize_conditions"]["pr_ci"] = finalize_pr_ci.get(task_id)
             if queue_dispatch_event_safely(config, event):
