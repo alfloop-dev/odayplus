@@ -5,8 +5,10 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -21,7 +23,6 @@ from common import (
     approval_tool_input_signature,
     config_path,
     load_json,
-    load_jsonl,
     load_status,
     new_runtime_id,
     normalize_agent_id,
@@ -31,6 +32,7 @@ from common import (
     write_json,
 )
 from dispatch_policy import REASON_OWNED_IN_PROGRESS, REASON_OWNED_READY, ready_dispatch_settings
+from worktree_cleanliness import call_before
 
 
 def default_state() -> dict[str, Any]:
@@ -49,6 +51,11 @@ def default_state() -> dict[str, Any]:
             "dispatch_cursor": 0,
             "dispatch_cursor_revision": 0,
             "dispatch_cursor_updated_at": None,
+        },
+        "task_reality": {
+            "pr_cursor": None,
+            "pr_cursor_revision": 0,
+            "pr_cursor_updated_at": None,
         },
         "queue": {
             "events": {},
@@ -150,6 +157,20 @@ LOOP_PROGRESS: ContextVar[Callable[[], None] | None] = ContextVar(
 )
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 
+#: On a worktree lease: when a poll first learned that the leased branch had been
+#: on origin, from its branch list or from GitHub's record of updates.
+REMOTE_BRANCH_OBSERVED_FIELD = "remote_branch_observed_at"
+
+#: Unique generation identity written on each worktree lease allocation so a
+#: same-second, identical-field replacement never inherits an earlier observation.
+LEASE_ALLOCATION_ID_FIELD = "lease_allocation_id"
+
+#: Native checkout/registration filesystem identity from `_proven_registration`
+#: so a same-path, same-branch, same-base recreation cannot inherit an old lease.
+LEASE_REGISTRATION_IDENTITY_FIELD = "worktree_registration_identity"
+
+_EVENT_ID_TS_RE = re.compile(r"^evt-(\d{8}T\d{6}Z)-[0-9a-fA-F]{8}$")
+
 
 def _record_digest(record: Any) -> str:
     return hashlib.sha256(json.dumps(record, sort_keys=True, default=str).encode("utf-8")).hexdigest()
@@ -175,6 +196,7 @@ def _remember_read_base(
         **(record_digests if record_digests is not None else _read_record_digests(state)),
         "supervisor": deepcopy(state["supervisor"]),
         "handoff_blocks": deepcopy(state["worker_worktrees"]["handoff_blocks"]),
+        "leases": _lease_versions(state["worker_worktrees"]["leases"]),
         # The runs that had no final outcome yet when they were read.
         "open_workers": [
             run_id
@@ -255,6 +277,26 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     else:
         cursor_updated_at = None
     ready_dispatcher["dispatch_cursor_updated_at"] = cursor_updated_at
+    task_reality_state = state.get("task_reality")
+    if not isinstance(task_reality_state, dict):
+        task_reality_state = {}
+        state["task_reality"] = task_reality_state
+    raw_pr_cursor = task_reality_state.get("pr_cursor")
+    task_reality_state["pr_cursor"] = (
+        raw_pr_cursor.strip() if isinstance(raw_pr_cursor, str) and raw_pr_cursor.strip() else None
+    )
+    task_reality_state["pr_cursor_revision"] = _nonnegative_cursor_revision(
+        task_reality_state.get("pr_cursor_revision", 0)
+    )
+    pr_cursor_updated_at = task_reality_state.get("pr_cursor_updated_at")
+    if isinstance(pr_cursor_updated_at, str) and pr_cursor_updated_at:
+        try:
+            datetime.fromisoformat(pr_cursor_updated_at.replace("Z", "+00:00"))
+        except ValueError:
+            pr_cursor_updated_at = None
+    else:
+        pr_cursor_updated_at = None
+    task_reality_state["pr_cursor_updated_at"] = pr_cursor_updated_at
     state.setdefault("queue", {})
     state["queue"].setdefault("events", {})
     state.setdefault("workers", {})
@@ -833,7 +875,7 @@ def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     state = migrate_state(load_json(config_path(config, "state_file"), default=default_state()))
     # As read from disk: what loading derives below is a change of this writer's own.
     record_digests = _read_record_digests(state)
-    queued_events = load_jsonl(config_path(config, "event_queue"))
+    queued_events = load_event_queue(config)
     _rebuild_queue_records(state, queued_events)
 
     pending_approval_runs = _pending_approval_run_ids(config)
@@ -1381,33 +1423,116 @@ def _merge_account_pool_runtime(
     return merged_pools
 
 
-def _merge_handoff_blocks(
-    base: dict[str, Any], disk: dict[str, Any], mem: dict[str, Any]
+def _merge_by_read_base(
+    base: dict[str, Any],
+    disk: dict[str, Any],
+    mem: dict[str, Any],
+    *,
+    changed_at: str = "sealed_at",
+    version: Callable[[Any], Any] = lambda record: record,
 ) -> dict[str, Any]:
     """Merge per card against what this writer read: only a real change counts.
 
-    A writer that did not touch a block has nothing to say about it, so its save
+    A writer that did not touch a record has nothing to say about it, so its save
     neither restores one that was replaced or cleared since nor drops a new one.
+    ``base`` holds what ``version`` returned for each record when it was read.
     """
     merged: dict[str, Any] = {}
     for task_id in {**disk, **mem}:
         read, theirs, ours = base.get(task_id), disk.get(task_id), mem.get(task_id)
-        if ours == read:
-            block = theirs
-        elif theirs == read:
-            block = ours
+        if version(ours) == read:
+            record = theirs
+        elif version(theirs) == read:
+            record = ours
         elif ours and theirs:
-            our_time, their_time = _proven_time(ours.get("sealed_at")), _proven_time(theirs.get("sealed_at"))
-            block = ours if our_time and their_time and our_time > their_time else theirs
+            our_time, their_time = _proven_time(ours.get(changed_at)), _proven_time(theirs.get(changed_at))
+            record = ours if our_time and their_time and our_time > their_time else theirs
         else:
-            # One side cleared the old block, the other sealed new work.
-            block = theirs or ours
-        if block:
-            merged[task_id] = deepcopy(block)
+            # One side cleared the old record, the other wrote a new one.
+            record = theirs or ours
+        if record:
+            merged[task_id] = deepcopy(record)
+    return merged
+
+
+def _lease_version(lease: Any) -> Any:
+    """A worktree lease without the observation a poll may add to it later."""
+    if not isinstance(lease, dict):
+        return lease
+    return {key: value for key, value in lease.items() if key != REMOTE_BRANCH_OBSERVED_FIELD}
+
+
+def _same_lease_generation(first: Any, second: Any) -> bool:
+    """True only when both records name the same lease allocation generation."""
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False
+    first_id = first.get(LEASE_ALLOCATION_ID_FIELD)
+    second_id = second.get(LEASE_ALLOCATION_ID_FIELD)
+    if (
+        not isinstance(first_id, str)
+        or not first_id.strip()
+        or not isinstance(second_id, str)
+        or first_id != second_id
+    ):
+        return False
+    return _lease_version(first) == _lease_version(second)
+
+
+def _lease_versions(leases: Any) -> dict[str, Any]:
+    return {task_id: _lease_version(lease) for task_id, lease in leases.items()} if isinstance(leases, dict) else {}
+
+
+def _merge_worktree_leases(base: dict[str, Any] | None, disk: Any, mem: Any) -> dict[str, Any]:
+    """Merge worktree leases, keeping what any writer saw published under each.
+
+    That a branch was on origin stays true for its lease however old the snapshot
+    is that gets saved next. It is a fact about that one lease generation, which
+    is recognised by its ``lease_allocation_id`` together with everything its
+    allocation recorded: another task does not inherit it, and neither does a
+    later lease of the same task, even one made for the same event in the same
+    second with identical fields. Without a ``base`` the writer's own leases
+    stand, retaining only observations belonging to the exact same generation.
+    """
+    disk = {task_id: lease for task_id, lease in disk.items() if isinstance(lease, dict)} if isinstance(disk, dict) else {}
+    mem = {task_id: lease for task_id, lease in mem.items() if isinstance(lease, dict)} if isinstance(mem, dict) else {}
+    if base is None:
+        merged = {task_id: deepcopy(lease) for task_id, lease in mem.items()}
+    else:
+        merged = _merge_by_read_base(base, disk, mem, changed_at="last_used_at", version=_lease_version)
+    for task_id, lease in merged.items():
+        seen = [
+            other[REMOTE_BRANCH_OBSERVED_FIELD]
+            for other in (disk.get(task_id), mem.get(task_id))
+            if other
+            and other.get(REMOTE_BRANCH_OBSERVED_FIELD)
+            and _same_lease_generation(other, lease)
+        ]
+        if seen:
+            lease[REMOTE_BRANCH_OBSERVED_FIELD] = min(seen, key=str)
     return merged
 
 
 SAFE_MODE_FIELDS = ("safe_mode_until", "safe_mode_reason", "safe_mode_started_at", "safe_mode_start_id")
+
+
+def _merge_revisioned_section(
+    disk_state: dict[str, Any],
+    merged: dict[str, Any],
+    section_key: str,
+    revision_key: str,
+) -> None:
+    """Keep the durable section unless the in-memory copy carries a strictly newer revision."""
+    disk_section = disk_state.get(section_key)
+    mem_section = merged.get(section_key)
+    if isinstance(disk_section, dict):
+        disk_revision = _nonnegative_cursor_revision(disk_section.get(revision_key, 0))
+        mem_revision = (
+            _nonnegative_cursor_revision(mem_section.get(revision_key, 0))
+            if isinstance(mem_section, dict)
+            else 0
+        )
+        if not isinstance(mem_section, dict) or disk_revision >= mem_revision:
+            merged[section_key] = deepcopy(disk_section)
 
 
 def current_boot_id() -> str | None:
@@ -1506,24 +1631,11 @@ def merge_runtime_states(
         return disk_state
     merged = migrate_state(in_mem_state)
 
-    # The singleton loop owns the round-robin cursor. A monotonic revision,
-    # advanced atomically with that cursor, prevents an older snapshot from
-    # rolling scheduling fairness backward. The timestamp is informational.
-    disk_dispatcher = disk_state.get("ready_dispatcher")
-    mem_dispatcher = merged.get("ready_dispatcher")
-    if isinstance(disk_dispatcher, dict):
-        disk_revision = _nonnegative_cursor_revision(
-            disk_dispatcher.get("dispatch_cursor_revision", 0)
-        )
-        mem_revision = (
-            _nonnegative_cursor_revision(
-                mem_dispatcher.get("dispatch_cursor_revision", 0)
-            )
-            if isinstance(mem_dispatcher, dict)
-            else 0
-        )
-        if not isinstance(mem_dispatcher, dict) or disk_revision >= mem_revision:
-            merged["ready_dispatcher"] = deepcopy(disk_dispatcher)
+    # The singleton loop owns the round-robin cursor and task-reality PR
+    # rotation cursor. Monotonic revisions prevent older snapshots from rolling
+    # scheduling or PR-probe fairness backward. Timestamps are informational.
+    _merge_revisioned_section(disk_state, merged, "ready_dispatcher", "dispatch_cursor_revision")
+    _merge_revisioned_section(disk_state, merged, "task_reality", "pr_cursor_revision")
 
     # Only the watchdog enters safe mode or takes it back. Everyone else saves
     # what they read earlier, which may be neither: a safe mode withdrawn since
@@ -1537,7 +1649,13 @@ def merge_runtime_states(
         base_sup = migrate_state({"supervisor": raw_base_sup})["supervisor"] if isinstance(raw_base_sup, dict) else None
         merged["supervisor"] = _merge_supervisor_state(base_sup, disk_state["supervisor"], merged["supervisor"])
     mem_blocks = merged["worker_worktrees"]["handoff_blocks"]
-    merged["worker_worktrees"]["handoff_blocks"] = _merge_handoff_blocks(
+    mem_leases = merged["worker_worktrees"]["leases"]
+    merged["worker_worktrees"]["leases"] = _merge_worktree_leases(
+        read_base.get("leases"),
+        disk_state["worker_worktrees"]["leases"],
+        mem_leases,
+    )
+    merged["worker_worktrees"]["handoff_blocks"] = _merge_by_read_base(
         read_base.get("handoff_blocks") or {},
         disk_state["worker_worktrees"]["handoff_blocks"],
         mem_blocks,
@@ -1609,6 +1727,8 @@ def merge_runtime_states(
             (merged.get("provider_guardrails") or {}).get("cleared_pauses"),
         )
 
+    if "task_reality" in merged:
+        in_mem_state["task_reality"] = merged["task_reality"]
     if "supervisor" in merged:
         in_mem_state["supervisor"] = merged["supervisor"]
     if "workers" in merged:
@@ -1699,7 +1819,7 @@ def save_runtime_state(
         # concurrently appended event remains present because it is read from
         # the canonical queue at the latest point in the transaction.
         try:
-            queued_events = load_jsonl(config_path(config, "event_queue"))
+            queued_events = load_event_queue(config)
         except KeyError:
             queued_events = None
         pending_approval_runs = _pending_approval_run_ids(config)
@@ -1756,8 +1876,119 @@ def save_runtime_state(
     return None
 
 
-def load_event_queue(config: dict[str, Any]) -> list[dict[str, Any]]:
-    return load_jsonl(config_path(config, "event_queue"))
+EVENT_QUEUE_READ_ATTEMPTS = 10
+EVENT_QUEUE_READ_BYTES = 1 << 16
+
+
+def load_event_queue(config: dict[str, Any], *, deadline: float | None = None) -> list[dict[str, Any]]:
+    """Every event on the queue, by the one set of rules all its readers share.
+
+    A row ends at a line break in the file and nowhere else: the writer leaves
+    U+2028, U+2029 and U+0085 as they are inside a string, so ``str.splitlines``
+    would cut a valid row in two. A row that does not parse may still be being
+    written, and is read again a few times before its error is raised.
+
+    ``deadline`` is a ``time.monotonic`` value that opening, reading, decoding,
+    parsing and waiting share, also while one of them does not return
+    (``call_before``). Whatever is known once it is reached comes too late: this
+    raises ``TimeoutError`` instead of returning rows, an empty queue or the
+    error of a row. Until then the outcome is what it would be without one.
+
+    With one, the rows are those of the file that is under the path when they are
+    handed over: one that ``replace_event_queue`` put away while it was read is
+    given up for the new one. A read that did not come back stands in the way of
+    others of the same file only, and while that is still being waited for, its
+    number is not given to another.
+    """
+    path = config_path(config, "event_queue")
+    if deadline is None:
+        return _read_event_queue(path, None)
+    while True:
+        generation = call_before(deadline, lambda: _file_generation(path), name=("event queue file", str(path)))
+        rows = call_before(
+            deadline,
+            lambda generation=generation: _read_event_queue(path, deadline, generation),
+            name=("event queue", str(path), generation),
+        )
+        if rows is not None:
+            return rows
+
+
+def _file_generation(path: Path) -> tuple[int, int] | None:
+    """Which file is under ``path`` now, None when there is none."""
+    try:
+        found = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return found.st_dev, found.st_ino
+
+
+def event_queue_file_state(config: dict[str, Any], *, deadline: float) -> tuple[int, ...] | None:
+    """What tells the queue file that is under its path now from any other state of it; None when there is none.
+
+    Read before the rows and equal when they are used, it says that they still are
+    the queue. The number of a file that was put away may be given to a later one,
+    so its size and its last change count too. TimeoutError once ``deadline`` is reached.
+    """
+    path = config_path(config, "event_queue")
+
+    def look() -> tuple[int, ...] | None:
+        try:
+            found = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return found.st_dev, found.st_ino, found.st_size, found.st_ctime_ns
+
+    return call_before(deadline, look, name=("event queue file", str(path)))
+
+
+def _read_event_queue(
+    path: Path, deadline: float | None, generation: tuple[int, int] | None = None
+) -> list[dict[str, Any]] | None:
+    """``load_event_queue`` itself. It reads in pieces and looks at the clock, so that one left behind ends soon.
+
+    With a deadline it returns None once the file is no longer the one of
+    ``generation``. The file stays open until then, so that its number is its own.
+    """
+
+    def check_deadline() -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("event queue read deadline exceeded")
+
+    def read_rows() -> list[dict[str, Any]] | None:
+        pieces: list[bytes] = []
+        with path.open("rb", buffering=0) as handle:
+            opened = os.fstat(handle.fileno())
+            if deadline is not None and (opened.st_dev, opened.st_ino) != generation:
+                return None
+            while piece := handle.read(EVENT_QUEUE_READ_BYTES):
+                check_deadline()
+                pieces.append(piece)
+            check_deadline()
+            text = b"".join(pieces).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            rows: list[dict[str, Any]] = []
+            for raw_line in text.split("\n"):
+                check_deadline()
+                if line := raw_line.strip():
+                    rows.append(json.loads(line))
+            return rows if deadline is None or _file_generation(path) == generation else None
+
+    for attempt in range(1, EVENT_QUEUE_READ_ATTEMPTS + 1):
+        check_deadline()
+        try:
+            rows = read_rows()
+        except (FileNotFoundError, NotADirectoryError):
+            rows = [] if deadline is None or _file_generation(path) == generation is None else None
+        except json.JSONDecodeError:
+            check_deadline()
+            if attempt == EVENT_QUEUE_READ_ATTEMPTS:
+                raise
+            pause = 0.05 * attempt
+            time.sleep(pause if deadline is None else max(0.0, min(pause, deadline - time.monotonic())))
+            continue
+        check_deadline()
+        return rows
+    raise AssertionError("unreachable: the last attempt returns or raises")
 
 
 EVENT_REQUIRED_FIELDS = ("target_agent", "provider", "reason", "message")
@@ -1775,6 +2006,17 @@ def event_queue_transaction_lock(queue_path: Path):
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
+def _event_id_timestamp(event_id: str) -> str | None:
+    match = _EVENT_ID_TS_RE.match(event_id)
+    if not match:
+        return None
+    try:
+        parsed = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return parsed.isoformat().replace("+00:00", "Z")
+
+
 def _normalize_event(event: dict[str, Any]) -> dict[str, Any]:
     """Validate and complete the only event envelope accepted by the queue."""
     if not isinstance(event, dict):
@@ -1786,7 +2028,8 @@ def _normalize_event(event: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"queue event field {field} must be a non-empty string")
         payload[field] = value.strip()
     payload["event_id"] = str(payload.get("event_id") or new_runtime_id("evt")).strip()
-    payload["created_at"] = str(payload.get("created_at") or utc_now()).strip()
+    raw_created_at = str(payload.get("created_at") or "").strip()
+    payload["created_at"] = raw_created_at or _event_id_timestamp(payload["event_id"]) or utc_now()
     for field in ("context_files", "target_files"):
         value = payload.get(field)
         if value is None:
@@ -1821,7 +2064,7 @@ def replace_event_queue(
     original_ids = {str(event.get("event_id") or "") for event in original_events}
     retained_ids = {str(event.get("event_id") or "") for event in retained_events}
     with event_queue_transaction_lock(path):
-        current_events = load_jsonl(path)
+        current_events = load_event_queue(config)
         concurrent_events = [
             event
             for event in current_events

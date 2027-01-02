@@ -6,10 +6,11 @@ import contextlib
 import itertools
 import json
 import os
-import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -21,6 +22,7 @@ import runtime_state
 import supervisor
 import supervisor_watchdog
 import test_worker_settlement_paths as settlement_paths
+import worktree_cleanliness
 
 
 class LoadRuntimeStateTests(unittest.TestCase):
@@ -166,6 +168,78 @@ class LoadRuntimeStateTests(unittest.TestCase):
 
         self.assertNotIn("chair_rotation", state)
         self.assertNotIn("chair_review", state["supervisor"]["mode_occupancy"])
+
+    def test_load_event_queue_honors_deadline_on_corrupt_jsonl(self) -> None:
+        queue_path = self.root / "event-queue.jsonl"
+        queue_path.write_text("{corrupt json\n", encoding="utf-8")
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            runtime_state.load_event_queue(self.config, deadline=started + 0.25)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.8)
+
+        # Already-expired deadline raises immediately without touching the file loop.
+        started_expired = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            runtime_state.load_event_queue(self.config, deadline=started_expired - 0.01)
+        self.assertLess(time.monotonic() - started_expired, 0.2)
+
+    def test_task_reality_pr_cursor_revision_prevents_stale_writer_rollback(self) -> None:
+        (self.root / "event-queue.jsonl").write_text("", encoding="utf-8")
+        # Equal revision prefers durable disk snapshot; malformed revision cannot pin cursor.
+        disk_state = runtime_state.default_state()
+        disk_state["task_reality"] = {
+            "pr_cursor": "T-DISK",
+            "pr_cursor_revision": 4,
+            "pr_cursor_updated_at": "2026-12-30T10:00:00Z",
+        }
+        stale_mem = runtime_state.default_state()
+        stale_mem["task_reality"] = {
+            "pr_cursor": "T-STALE",
+            "pr_cursor_revision": 4,
+            "pr_cursor_updated_at": "2099-12-31T23:59:59Z",
+        }
+        merged_eq = runtime_state.merge_runtime_states(disk_state, stale_mem)
+        self.assertEqual(merged_eq["task_reality"]["pr_cursor"], "T-DISK")
+        self.assertEqual(merged_eq["task_reality"]["pr_cursor_revision"], 4)
+
+        bad_disk = runtime_state.default_state()
+        bad_disk["task_reality"] = {
+            "pr_cursor": "T-BAD",
+            "pr_cursor_revision": "oops",
+            "pr_cursor_updated_at": "2099-12-31T23:59:59Z",
+        }
+        valid_mem = runtime_state.default_state()
+        valid_mem["task_reality"] = {
+            "pr_cursor": "T-GOOD",
+            "pr_cursor_revision": 1,
+            "pr_cursor_updated_at": "2026-12-30T10:00:01Z",
+        }
+        merged_bad = runtime_state.merge_runtime_states(bad_disk, valid_mem)
+        self.assertEqual(merged_bad["task_reality"]["pr_cursor"], "T-GOOD")
+        self.assertEqual(merged_bad["task_reality"]["pr_cursor_revision"], 1)
+
+        # Cross-writer save_runtime_state: stale writer loaded before cursor advance
+        # cannot roll back disk state when saving afterwards.
+        initial = runtime_state.default_state()
+        initial["task_reality"] = {
+            "pr_cursor": "T-SLOW-1",
+            "pr_cursor_revision": 1,
+            "pr_cursor_updated_at": "2026-12-30T10:00:00Z",
+        }
+        runtime_state.save_runtime_state(self.config, initial)
+        stale_writer = runtime_state.load_runtime_state(self.config)
+        advancer = runtime_state.load_runtime_state(self.config)
+        advancer["task_reality"] = {
+            "pr_cursor": "T-HEALTHY-2",
+            "pr_cursor_revision": 2,
+            "pr_cursor_updated_at": "2026-12-30T10:00:05Z",
+        }
+        runtime_state.save_runtime_state(self.config, advancer)
+        runtime_state.save_runtime_state(self.config, stale_writer)
+        reloaded = runtime_state.load_runtime_state(self.config)
+        self.assertEqual(reloaded["task_reality"]["pr_cursor"], "T-HEALTHY-2")
+        self.assertEqual(reloaded["task_reality"]["pr_cursor_revision"], 2)
 
     def test_load_runtime_state_preserves_watchdog_safe_mode(self) -> None:
         self._write_json(
@@ -879,6 +953,8 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
             status_field="status", artifacts_field="artifacts", next_field="next", last_update_field="last_update"
         )
         self.others: list[dict] = []
+        if not hasattr(self, "_live_processes"):
+            self._live_processes: dict[int, subprocess.Popen] = {}
 
     # -- fixture ---------------------------------------------------------
 
@@ -960,10 +1036,44 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
             if event["reason"] == "owned_in_progress_dispatch" and event["event_id"] not in self.seeded
         ]
 
+    def _cleanup_process(self, process: subprocess.Popen) -> int | None:
+        self._live_processes.pop(process.pid, None)
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except OSError:
+            pass
+        if process.poll() is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                return process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                return process.wait(timeout=10)
+        return process.returncode
+
     def _live_process(self, *, cwd: Path | None = None) -> int:
-        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=cwd or self.root)
-        self.addCleanup(lambda: (process.kill(), process.wait()))
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            cwd=cwd or self.root,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self._live_processes[process.pid] = process
+        self.addCleanup(self._cleanup_process, process)
         return process.pid
+
+    def _terminate_live_process(self, pid: int) -> int | None:
+        process = self._live_processes.get(pid)
+        self.assertIsNotNone(process, f"expected tracked live process for pid={pid}")
+        return self._cleanup_process(process)
 
     def _live_runs(self, state: dict, count: int) -> set[str]:
         """Really running workers of other cards, which alone exceed the history budget."""
@@ -1133,6 +1243,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                     before = self._responsibility()
                     for watch, boot in ((False, False), (True, False), (False, True), (True, True)):
                         saved = self._tick(watch=watch, boot=boot)
+                        self.assertIsNone(self._live_processes[pid].poll())
                         self.assertTrue(supervisor.pid_is_alive(pid))
                         self.assertIn(saved["workers"]["run-2"]["status"], runtime_state.ACTIVE_WORKER_STATUSES)
                         if process_kind != "pid":
@@ -1146,8 +1257,10 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                         )
                         self._assert_never_returned(before)
 
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
+                    self.assertIsNone(self._live_processes[pid].poll())
+                    exit_code = self._terminate_live_process(pid)
+                    self.assertIsNotNone(exit_code)
+                    self.assertFalse(supervisor.pid_is_alive(pid))
                     for _ in range(2):
                         saved = self._tick()
                     self.assertFalse(
@@ -1203,6 +1316,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                     before = self._responsibility()
                     for watch, boot in ((False, False), (True, False), (False, True)):
                         saved = self._tick(watch=watch, boot=boot)
+                        self.assertIsNone(self._live_processes[pid].poll())
                         self.assertTrue(supervisor.pid_is_alive(pid))
                         self.assertEqual(saved["workers"]["run-2"]["status"], status)
                         self.assertTrue(supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"]))
@@ -1210,8 +1324,10 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                         self.assertEqual(self._activity("worker_reaped"), [])
                         self._assert_never_returned(before)
 
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
+                    self.assertIsNone(self._live_processes[pid].poll())
+                    exit_code = self._terminate_live_process(pid)
+                    self.assertIsNotNone(exit_code)
+                    self.assertFalse(supervisor.pid_is_alive(pid))
                     if lane == "reviewer" and status == "manual_pending":
                         # An active queue event keeps a dead manual_pending reviewer parked.
                         for _ in range(2):
@@ -1286,6 +1402,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
         before = self._responsibility()
         for watch, boot in ((False, False), (True, False), (False, True)):
             saved = self._tick(watch=watch, boot=boot)
+            self.assertIsNone(self._live_processes[pid].poll())
             self.assertTrue(supervisor.pid_is_alive(pid))
             self.assertEqual(saved["workers"]["run-2"]["status"], "suspended_approval")
             self.assertTrue(supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"]))
@@ -1293,8 +1410,10 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
             self.assertEqual(self._activity("worker_reaped"), [])
             self._assert_never_returned(before)
 
-        os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
+        self.assertIsNone(self._live_processes[pid].poll())
+        exit_code = self._terminate_live_process(pid)
+        self.assertIsNotNone(exit_code)
+        self.assertFalse(supervisor.pid_is_alive(pid))
         for _ in range(2):
             saved = self._tick()
         self.assertFalse(
@@ -1359,6 +1478,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                 before = self._responsibility()
                 for watch, boot in ((False, False), (True, False), (False, True), (True, True)):
                     saved = self._tick(watch=watch, boot=boot)
+                    self.assertIsNone(self._live_processes[pid].poll())
                     self.assertTrue(supervisor.pid_is_alive(pid))
                     self.assertIn("run-2", saved["workers"])
                     self.assertEqual(saved["workers"]["run-2"]["status"], "failed")
@@ -1368,8 +1488,10 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                     )
                     self._assert_never_returned(before)
 
-                os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
+                self.assertIsNone(self._live_processes[pid].poll())
+                exit_code = self._terminate_live_process(pid)
+                self.assertIsNotNone(exit_code)
+                self.assertFalse(supervisor.pid_is_alive(pid))
                 saved = self._tick(watch=True)
                 saved = self._tick(watch=False)
                 self._assert_returned_once(saved, "run-1")
@@ -1573,7 +1695,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
         ):
             with self.subTest(name):
                 blocks = [{"T": block} if block else {} for block in (base, disk, mem)]
-                self.assertEqual(runtime_state._merge_handoff_blocks(*blocks).get("T"), expected)
+                self.assertEqual(runtime_state._merge_by_read_base(*blocks).get("T"), expected)
 
     # -- bounded ---------------------------------------------------------
 
@@ -1617,6 +1739,201 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
             loaded = runtime_state.load_runtime_state(self.config)
             runtime_state.save_runtime_state(self.config, loaded)
             self.assertEqual(set(self._saved()["workers"]), {"run-1", "later-39"})
+
+
+class WorktreeLeasePublicationMergeTests(unittest.TestCase):
+    """What one writer saw published under a lease outlives every older snapshot."""
+
+    SEEN = "2026-12-29T01:00:00Z"
+    LATER = "2026-12-29T02:00:00Z"
+    OTHER_ALLOCATION = {
+        "base_sha": "b" * 40, "workspace_launch_head": "b" * 40, "repository_id": "odayplus", "base_ref": "origin/main",
+    }
+
+    def setUp(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        root = Path(tmpdir.name)
+        self.state_path = root / "state.json"
+        self.config = {"paths": {"state_file": str(self.state_path), "event_queue": str(root / "events.jsonl")}}
+        (root / "events.jsonl").write_text("", encoding="utf-8")
+
+    @staticmethod
+    def _lease(task_id: str = "T-1", **fields) -> dict:
+        return {
+            "task_id": task_id, "workspace_task_id": task_id,
+            "branch": f"task/{task_id}", "path": f"/worktrees/{task_id}",
+            "last_queue_event_id": f"evt-{task_id}", "last_used_at": "2026-12-29T00:00:00Z",
+            runtime_state.LEASE_ALLOCATION_ID_FIELD: f"wlease-{task_id}",
+            "repository_id": "pantheon", "base_ref": "origin/dev", "base_sha": "a" * 40,
+            "workspace_launch_head": "a" * 40, **fields,
+        }
+
+    def _seen(self, lease: dict, at: str = SEEN) -> dict:
+        return {**lease, runtime_state.REMOTE_BRANCH_OBSERVED_FIELD: at}
+
+    def _saved(self) -> dict:
+        return json.loads(self.state_path.read_text(encoding="utf-8"))["worker_worktrees"]["leases"]
+
+    def _write(self, change) -> None:
+        state = runtime_state.load_runtime_state(self.config)
+        change(state["worker_worktrees"]["leases"])
+        runtime_state.save_runtime_state(self.config, state)
+
+    def test_older_snapshots_neither_erase_nor_revive_nor_pass_on_an_observation(self) -> None:
+        old, other = self._lease(), self._lease("T-2")
+        new = self._lease(last_queue_event_id="evt-new", last_used_at="2026-12-29T03:00:00Z")
+        same_event_again = self._lease(last_used_at="2026-12-29T03:00:00Z")
+        for name, before, now in (
+            ("observed", {"T-1": old, "T-2": other}, {"T-1": self._seen(old), "T-2": other}),
+            ("observed, then leased again", {"T-1": self._seen(old)}, {"T-1": new}),
+            ("observed, then the same event ran again", {"T-1": self._seen(old)}, {"T-1": same_event_again}),
+            # A lease made for the same event, branch and path within the same second.
+            *(
+                (f"observed, then a new lease with another {field}", {"T-1": self._seen(old)},
+                 {"T-1": self._lease(**{field: value})})
+                for field, value in self.OTHER_ALLOCATION.items()
+            ),
+            ("observed, then cleared", {"T-1": self._seen(old), "T-2": other}, {"T-2": other}),
+            ("leased and observed since", {"T-2": other}, {"T-1": self._seen(old), "T-2": other}),
+        ):
+            for writer in ("ordinary", "watchdog"):
+                with self.subTest(name, writer=writer):
+                    self.state_path.unlink(missing_ok=True)
+                    self._write(lambda leases, before=before: leases.update(deepcopy(before)))
+                    if writer == "ordinary":
+                        stale = runtime_state.load_runtime_state(self.config)
+                    else:
+                        stale, error = supervisor_watchdog.load_runtime_state_file(self.config)
+                        self.assertIsNone(error)
+
+                    def supervise(leases, now=now) -> None:
+                        leases.clear()
+                        leases.update(deepcopy(now))
+
+                    self._write(supervise)
+                    self.assertEqual(self._saved(), now)
+                    for _ in range(2):
+                        if writer == "ordinary":
+                            runtime_state.save_runtime_state(self.config, stale)
+                        else:
+                            supervisor_watchdog.enter_watchdog_safe_mode(
+                                self.config, stale, datetime.now(UTC), {"safe_mode_seconds": 60}, "fixture"
+                            )
+                        self.assertEqual(self._saved(), now)
+                        self.assertEqual(
+                            runtime_state.load_runtime_state(self.config)["worker_worktrees"]["leases"], now
+                        )
+
+    def test_interleaved_writers_of_one_lease_keep_the_first_observation(self) -> None:
+        lease, other = self._lease(), self._lease("T-2")
+        self._write(lambda leases: leases.update({"T-1": lease, "T-2": other}))
+        state = runtime_state.load_runtime_state(self.config)
+        self._write(lambda leases: leases.update({"T-1": self._seen(lease, self.LATER)}))
+        state["worker_worktrees"]["leases"]["T-2"] = self._seen(other)
+        runtime_state.save_runtime_state(self.config, state)
+        self.assertEqual(self._saved(), {"T-1": self._seen(lease, self.LATER), "T-2": self._seen(other)})
+        # The first observation stands, and the saving writer sees the result.
+        self._write(lambda leases: leases["T-1"].update({runtime_state.REMOTE_BRANCH_OBSERVED_FIELD: self.SEEN}))
+        runtime_state.save_runtime_state(self.config, state)
+        self.assertEqual(state["worker_worktrees"]["leases"]["T-1"], self._seen(lease))
+        self.assertEqual(
+            runtime_state.load_runtime_state(self.config)["worker_worktrees"]["leases"], self._saved()
+        )
+        # Its own clearing stands as well.
+        state["worker_worktrees"]["leases"].pop("T-1")
+        runtime_state.save_runtime_state(self.config, state)
+        self.assertEqual(self._saved(), {"T-2": self._seen(other)})
+
+    def test_a_new_lease_made_in_the_same_second_does_not_inherit_an_observation(self) -> None:
+        """The writer leases anew while another one records what it saw under the old lease."""
+        old = self._lease()
+        for field, value in self.OTHER_ALLOCATION.items():
+            for read_before in (True, False):
+                with self.subTest(field, read_before=read_before):
+                    self.state_path.unlink(missing_ok=True)
+                    self._write(lambda leases: leases.update({"T-1": old}))
+                    state = (
+                        runtime_state.load_runtime_state(self.config) if read_before else runtime_state.default_state()
+                    )
+                    self._write(lambda leases: leases.update({"T-1": self._seen(old)}))
+                    new = self._lease(**{field: value})
+                    state["worker_worktrees"]["leases"]["T-1"] = deepcopy(new)
+                    for _ in range(2):
+                        runtime_state.save_runtime_state(self.config, state)
+                        self.assertEqual(self._saved(), {"T-1": new})
+                        state = runtime_state.load_runtime_state(self.config)
+                    # What is seen under the new lease is its own, and stays.
+                    state["worker_worktrees"]["leases"]["T-1"] = self._seen(new, self.LATER)
+                    runtime_state.save_runtime_state(self.config, state)
+                    self.assertEqual(self._saved(), {"T-1": self._seen(new, self.LATER)})
+
+    def test_a_writer_that_read_nothing_still_keeps_the_observation(self) -> None:
+        self._write(lambda leases: leases.update({"T-1": self._seen(self._lease()), "T-2": self._lease("T-2")}))
+        state = runtime_state.default_state()
+        state["worker_worktrees"]["leases"]["T-1"] = self._lease()
+        runtime_state.save_runtime_state(self.config, state)
+        self.assertEqual(self._saved(), {"T-1": self._seen(self._lease())})
+
+    def test_same_second_identical_value_replacement_does_not_inherit_observation(self) -> None:
+        """A rebuilt lease with identical fields in the same second is a new generation."""
+        old = self._lease()
+        new = self._lease(**{runtime_state.LEASE_ALLOCATION_ID_FIELD: "wlease-T-1-rebuilt"})
+        self.assertEqual(
+            {k: v for k, v in old.items() if k != runtime_state.LEASE_ALLOCATION_ID_FIELD},
+            {k: v for k, v in new.items() if k != runtime_state.LEASE_ALLOCATION_ID_FIELD},
+        )
+        for read_before in (True, False):
+            with self.subTest(read_before=read_before):
+                self.state_path.unlink(missing_ok=True)
+                self._write(lambda leases: leases.update({"T-1": self._seen(old)}))
+                state = (
+                    runtime_state.load_runtime_state(self.config) if read_before else runtime_state.default_state()
+                )
+                state["worker_worktrees"]["leases"]["T-1"] = deepcopy(new)
+                runtime_state.save_runtime_state(self.config, state)
+                self.assertEqual(self._saved(), {"T-1": new})
+                reloaded = runtime_state.load_runtime_state(self.config)
+                self.assertEqual(reloaded["worker_worktrees"]["leases"], {"T-1": new})
+                # A stale watchdog save carrying the old observation cannot pollute the new generation.
+                stale_wd = runtime_state.load_runtime_state(self.config)
+                stale_wd["worker_worktrees"]["leases"]["T-1"] = self._seen(old)
+                stale_wd.pop(runtime_state.READ_BASE_KEY, None)
+                supervisor_watchdog.enter_watchdog_safe_mode(
+                    self.config, stale_wd, datetime.now(UTC), {"safe_mode_seconds": 60}, "fixture"
+                )
+                self.assertEqual(self._saved(), {"T-1": new})
+
+    def test_legacy_leases_without_allocation_id_do_not_inherit_observation(self) -> None:
+        old = self._lease()
+        old.pop(runtime_state.LEASE_ALLOCATION_ID_FIELD)
+        self._write(lambda leases: leases.update({"T-1": self._seen(old)}))
+        fresh = runtime_state.default_state()
+        fresh["worker_worktrees"]["leases"]["T-1"] = deepcopy(old)
+        runtime_state.save_runtime_state(self.config, fresh)
+        self.assertEqual(self._saved(), {"T-1": old})
+        reloaded = runtime_state.load_runtime_state(self.config)
+        self.assertNotIn(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, reloaded["worker_worktrees"]["leases"]["T-1"])
+
+    def test_replaced_registration_identity_does_not_inherit_observation(self) -> None:
+        reg_old = {"admin": "/repo/.git/worktrees/t1", "device": 1, "inode": 100, "checkout_inode": 200}
+        reg_new = {"admin": "/repo/.git/worktrees/t1", "device": 1, "inode": 101, "checkout_inode": 201}
+        old = self._lease(**{runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD: reg_old})
+        new = self._lease(**{runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD: reg_new})
+        self._write(lambda leases: leases.update({"T-1": self._seen(old)}))
+        state = runtime_state.load_runtime_state(self.config)
+        state["worker_worktrees"]["leases"]["T-1"] = deepcopy(new)
+        runtime_state.save_runtime_state(self.config, state)
+        saved = self._saved()["T-1"]
+        self.assertEqual(saved[runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD], reg_new)
+        self.assertNotIn(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, saved)
+
+    def test_malformed_leases_do_not_stop_a_save(self) -> None:
+        for disk, mem in ((["x"], {}), ({"T-1": "x"}, {"T-1": self._lease()}), ({}, None)):
+            with self.subTest(disk=disk, mem=mem):
+                self.assertEqual(
+                    runtime_state._merge_worktree_leases(None, disk, mem), mem or {}
+                )
 
 
 class TopLevelStateKeyPersistenceTests(unittest.TestCase):
@@ -3025,3 +3342,342 @@ def test_provider_expiry_does_not_allow_pre_failure_healthy_to_bypass_canary(tmp
     ):
         capacity = supervisor.account_pool_effective_concurrency(config, restored, 'codex')
     assert capacity <= 1, restored['account_pool_runtime']['pool_a']
+
+
+# U+2028, U+2029 and U+0085 end a line for str.splitlines but not for a file.
+UNICODE_LINE_BREAKS = ("\u2028", "\u2029", "\x85")
+
+
+def _queue_config(tmp_path):
+    return {"paths": {"state_file": str(tmp_path / "state.json"), "event_queue": str(tmp_path / "event-queue.jsonl")}}
+
+
+def _rows(*messages):
+    return [{"event_id": f"evt-{index}", "message": message} for index, message in enumerate(messages)]
+
+
+def _jsonl(rows, end="\n"):
+    return end.join(json.dumps(row, ensure_ascii=False) for row in rows) + end
+
+
+QUEUE_FILES = {
+    "missing file": (None, []),
+    "empty file": ("", []),
+    "blank lines": ("\n" + _jsonl(_rows("a", "b"), end="\n   \n\n"), _rows("a", "b")),
+    "crlf": (_jsonl(_rows("a", "b"), end="\r\n"), _rows("a", "b")),
+    "no final line break": (_jsonl(_rows("a", "b")).rstrip("\n"), _rows("a", "b")),
+    "U+2028": (_jsonl(_rows("a\u2028b", "c")), _rows("a\u2028b", "c")),
+    "U+2029": (_jsonl(_rows("a\u2029b", "c")), _rows("a\u2029b", "c")),
+    "U+0085": (_jsonl(_rows("a\x85b", "c")), _rows("a\x85b", "c")),
+    "bad row": (_jsonl(_rows("a")) + "{bad\n" + _jsonl(_rows("b")), json.JSONDecodeError),
+    "not utf-8": (b'{"event_id": "\xff"}\n', UnicodeDecodeError),
+}
+
+
+@pytest.mark.parametrize("content,expected", QUEUE_FILES.values(), ids=QUEUE_FILES.keys())
+def test_queue_reads_the_same_with_and_without_a_deadline(tmp_path, content, expected):
+    config = _queue_config(tmp_path)
+    if content is not None:
+        (tmp_path / "event-queue.jsonl").write_bytes(content if isinstance(content, bytes) else content.encode())
+
+    def outcome(deadline):
+        with mock.patch.object(runtime_state.time, "sleep") as sleep:
+            try:
+                result = runtime_state.load_event_queue(config, deadline=deadline)
+            except Exception as exc:
+                result = type(exc)
+        return result, sleep.call_count
+
+    retries = 9 if expected is json.JSONDecodeError else 0
+    assert outcome(None) == (expected, retries)
+    assert outcome(time.monotonic() + 60) == (expected, retries)
+    # Out of time, no file has an answer: not even one that is missing or empty.
+    assert outcome(time.monotonic() - 1) == (TimeoutError, 0)
+
+
+@pytest.mark.parametrize(
+    "name,slow",
+    [("missing file", "open"), ("empty file", "open"), ("crlf", "open"), ("crlf", "parse"), ("bad row", "open"), ("bad row", "parse")],
+)
+def test_queue_outcome_known_after_the_deadline_is_refused(tmp_path, name, slow):
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    content, _expected = QUEUE_FILES[name]
+    if content is not None:
+        path.write_bytes(content.encode())
+    clock, attempts = [100.0], []
+    real_open, real_loads = Path.open, json.loads
+
+    def open_late(self, *args, **kwargs):
+        attempts.append(self)
+        # The last attempt alone is slow: its outcome would otherwise be final.
+        last = name != "bad row" or len(attempts) == runtime_state.EVENT_QUEUE_READ_ATTEMPTS
+        if self == path and slow == "open" and last:
+            clock[0] = 200.0
+        return real_open(self, *args, **kwargs)
+
+    def loads_late(text, **kwargs):
+        if slow == "parse" and (name != "bad row" or len(attempts) == runtime_state.EVENT_QUEUE_READ_ATTEMPTS):
+            clock[0] = 200.0
+        return real_loads(text, **kwargs)
+
+    with (
+        mock.patch.object(runtime_state.time, "monotonic", side_effect=lambda: clock[0]),
+        mock.patch.object(runtime_state.time, "sleep"),
+        mock.patch.object(Path, "open", open_late),
+        mock.patch.object(runtime_state.json, "loads", side_effect=loads_late),
+        pytest.raises(TimeoutError),
+    ):
+        runtime_state.load_event_queue(config, deadline=150.0)
+    assert len(attempts) == (runtime_state.EVENT_QUEUE_READ_ATTEMPTS if name == "bad row" else 1)
+
+
+def test_one_large_row_is_whole_or_refused(tmp_path):
+    """One physical row of 24 MB: read and parsed for real, with and without the time for it."""
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    rows = [{"event_id": "evt-large", "parts": ["x" * 1000 + "\u2028"] * 24_000}]
+    path.write_text(_jsonl(rows), encoding="utf-8")
+    started = time.monotonic()
+    assert runtime_state.load_event_queue(config) == rows
+    whole = time.monotonic() - started
+    assert runtime_state.load_event_queue(config, deadline=time.monotonic() + 60 + 20 * whole) == rows
+    # Time for a part of it only, then for hardly any.
+    for budget in (min(whole / 4, 0.05), 0.001):
+        with pytest.raises(TimeoutError):
+            runtime_state.load_event_queue(config, deadline=time.monotonic() + budget)
+
+
+def test_queue_that_arrives_slowly_is_refused_at_the_deadline(tmp_path):
+    """A pipe fed piece by piece stands for a disk that answers slowly."""
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    os.mkfifo(path)
+    row = json.dumps({"event_id": "evt-slow", "payload": "x" * 20_000}).encode() + b"\n"
+    stop = threading.Event()
+
+    def feed():
+        with path.open("wb", buffering=0) as pipe, contextlib.suppress(BrokenPipeError):
+            for start in range(0, len(row), 200):
+                if stop.wait(0.05):
+                    return
+                pipe.write(row[start:start + 200])
+
+    writer = threading.Thread(target=feed)
+    writer.start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            runtime_state.load_event_queue(config, deadline=started + 0.5)
+        # The whole row takes five seconds to arrive.
+        assert 0.5 <= time.monotonic() - started < 3
+    finally:
+        stop.set()
+        writer.join(timeout=10)
+    assert not writer.is_alive()
+
+
+@pytest.mark.parametrize(
+    "arrives",
+    [None, b'{"event_id": "evt-', b'{"event_id": "evt-1"}\n', b'{"event_id": "\xff"}\n'],
+    ids=["nothing, not even a writer", "half a row", "every row but the end of the file", "bytes that are no text"],
+)
+def test_queue_read_that_blocks_ends_at_the_deadline_and_reads_again_later(tmp_path, arrives):
+    """One open or one read that does not return, with nothing in between to look at a clock."""
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    os.mkfifo(path)
+    found = path.stat()
+    name = ("event queue", str(path), (found.st_dev, found.st_ino))
+    # Open for both, so that neither end waits here. Until it is closed, the
+    # reader gets no end of file; without it, its own open does not return.
+    pipe = None if arrives is None else os.open(path, os.O_RDWR)
+    try:
+        if pipe is not None:
+            os.write(pipe, arrives)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            runtime_state.load_event_queue(config, deadline=started + 0.5)
+        assert 0.5 <= time.monotonic() - started < 5
+        late = worktree_cleanliness._LATE_CALLS[name]
+        assert late.is_alive()
+        # While it hangs, the next round neither waits for it nor joins it.
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            runtime_state.load_event_queue(config, deadline=started + 60)
+        assert time.monotonic() - started < 5
+        assert worktree_cleanliness._LATE_CALLS[name] is late
+    finally:
+        if pipe is None:
+            pipe = os.open(path, os.O_RDWR)
+        os.close(pipe)
+    late.join(timeout=30)
+    assert not late.is_alive()
+    path.unlink()
+    path.write_text(_jsonl(_rows("a\u2028b")), encoding="utf-8")
+    assert runtime_state.load_event_queue(config, deadline=time.monotonic() + 60) == _rows("a\u2028b")
+
+
+@pytest.mark.parametrize("stalled_in", ["open of a pipe", "read of a pipe", "open of a file"])
+def test_queue_that_was_replaced_is_read_while_the_old_one_still_hangs(tmp_path, stalled_in):
+    """The file under the path is a new one: whoever still waits for the old one does not stand in its way."""
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    old, kept, appended = _rows("old", "kept\u2028", "appended")
+    release, readers, pipe = threading.Event(), [], None
+    real_open, snapshot = Path.open, contextlib.nullcontext()
+    if stalled_in == "open of a file":
+        path.write_text(_jsonl([old, kept]), encoding="utf-8")
+    else:
+        os.mkfifo(path)
+        # Whoever compacts the queue has read it before: here no second reader
+        # could, without giving the first one its end of the file as well.
+        snapshot = mock.patch.object(runtime_state, "load_event_queue", return_value=[old, kept])
+        if stalled_in == "read of a pipe":
+            pipe = os.open(path, os.O_RDWR)
+            os.write(pipe, _jsonl([old]).encode())
+
+    def open_queue(self, *args, **kwargs):
+        if self == path and args[:1] == ("rb",) and threading.current_thread() is not threading.main_thread():
+            readers.append(threading.current_thread())
+            if stalled_in == "open of a file" and len(readers) == 1:
+                release.wait(60)
+        return real_open(self, *args, **kwargs)
+
+    def late_reads():
+        return [thread for thread in readers if thread.is_alive()]
+
+    hanging = os.open(path, os.O_RDONLY | os.O_NONBLOCK) if stalled_in == "open of a pipe" else None
+    try:
+        with mock.patch.object(Path, "open", open_queue):
+            for budget in (0.5, 60):
+                with pytest.raises(TimeoutError):
+                    runtime_state.load_event_queue(config, deadline=time.monotonic() + budget)
+                # One and the same file is waited for once.
+                assert len(readers) == len(late_reads()) == 1
+            with snapshot:
+                runtime_state.replace_event_queue(config, original_events=[old, kept], retained_events=[kept])
+            for expected in ([kept], [kept, appended]):
+                assert runtime_state.load_event_queue(config, deadline=time.monotonic() + 30) == expected
+                assert late_reads() == readers[:1]
+                assert runtime_state.load_event_queue(config) == expected
+                with path.open("a", encoding="utf-8") as queue:
+                    queue.write(_jsonl([appended]))
+    finally:
+        release.set()
+        if hanging is not None:
+            # The old pipe has no name any more; its reader goes on once there is a writer.
+            os.close(os.open(f"/proc/self/fd/{hanging}", os.O_WRONLY | os.O_NONBLOCK))
+            os.close(hanging)
+        if pipe is not None:
+            os.close(pipe)
+    for thread in readers:
+        thread.join(30)
+        assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("replaced", ["before it is opened", "after it was opened", "after its last row"])
+def test_queue_that_is_replaced_while_it_is_read_is_read_anew(tmp_path, replaced):
+    """All of it in time: only the file that is there at the end says which events are left."""
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    removed, kept = _rows("removed", "kept\u2028")
+    path.write_text(_jsonl([removed, kept]), encoding="utf-8")
+    real_open, real_loads, done = Path.open, json.loads, []
+
+    def replace(at):
+        if at == replaced and not done:
+            done.append(at)
+            runtime_state.replace_event_queue(config, original_events=[removed, kept], retained_events=[kept])
+
+    def open_queue(self, *args, **kwargs):
+        if self == path:
+            replace("before it is opened")
+        handle = real_open(self, *args, **kwargs)
+        if self == path:
+            replace("after it was opened")
+        return handle
+
+    def loads(text, **kwargs):
+        row = real_loads(text, **kwargs)
+        if row == kept:
+            replace("after its last row")
+        return row
+
+    with mock.patch.object(Path, "open", open_queue), mock.patch.object(runtime_state.json, "loads", loads):
+        assert runtime_state.load_event_queue(config, deadline=time.monotonic() + 60) == [kept]
+    assert done == [replaced]
+
+
+def test_the_state_of_the_queue_file_tells_whether_rows_read_before_are_still_the_queue(tmp_path):
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    removed, kept = _rows("one", "two")
+
+    def state():
+        return runtime_state.event_queue_file_state(config, deadline=time.monotonic() + 60)
+
+    seen = [state()]
+    assert seen == [None]
+    path.write_text(_jsonl([removed, kept]), encoding="utf-8")
+    first = state()
+    runtime_state.load_event_queue(config, deadline=time.monotonic() + 60)
+    assert state() == first is not None
+    seen.append(first)
+    # Two replacements may give the new file the number of the first one.
+    for before, after in (([removed, kept], [kept]), ([kept], [])):
+        runtime_state.replace_event_queue(config, original_events=before, retained_events=after)
+        seen.append(state())
+    for text in (_jsonl([removed]), _jsonl([kept])):
+        time.sleep(0.02)
+        path.write_text(text, encoding="utf-8")
+        seen.append(state())
+    assert len(set(seen)) == len(seen)
+    with pytest.raises(TimeoutError):
+        runtime_state.event_queue_file_state(config, deadline=time.monotonic())
+
+
+@pytest.mark.parametrize("budget", [None, 60])
+def test_queue_row_still_being_written_is_read_again(tmp_path, budget):
+    config, path, rows = _queue_config(tmp_path), tmp_path / "event-queue.jsonl", _rows("a", "b\u2028c")
+    whole = _jsonl(rows)
+    path.write_text(whole[:-5], encoding="utf-8")
+    with mock.patch.object(
+        runtime_state.time, "sleep", side_effect=lambda _: path.write_text(whole, encoding="utf-8")
+    ) as sleep:
+        deadline = None if budget is None else time.monotonic() + budget
+        assert runtime_state.load_event_queue(config, deadline=deadline) == rows
+    sleep.assert_called_once()
+
+
+def test_every_queue_reader_finds_an_event_with_unicode_line_breaks(tmp_path):
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+
+    def enqueue(task_id):
+        return runtime_state.enqueue_event(config, {
+            "task_id": task_id, "target_agent": "codex", "provider": "codex", "reason": "test",
+            "message": "x".join(["", *UNICODE_LINE_BREAKS, ""]),
+        })
+
+    first = enqueue("QUEUE-FIRST")
+    assert all(char in path.read_text(encoding="utf-8") for char in UNICODE_LINE_BREAKS)
+    state = runtime_state.load_runtime_state(config)
+    assert list(state["queue"]["events"]) == [first["event_id"]]
+    # Appended after this writer read the queue: only the save can have found it.
+    second = enqueue("QUEUE-SECOND")
+    runtime_state.queue_event_record(state, first["event_id"])["status"] = "started"
+    runtime_state.save_runtime_state(config, state)
+    assert {key: record["status"] for key, record in state["queue"]["events"].items()} == {
+        first["event_id"]: "started", second["event_id"]: "queued",
+    }
+    runtime_state.replace_event_queue(config, original_events=[first], retained_events=[])
+    assert runtime_state.load_event_queue(config) == [second]
+
+
+@pytest.mark.parametrize("entry", ["load_runtime_state", "save_runtime_state", "load_event_queue", "replace_event_queue"])
+def test_every_queue_reader_refuses_a_bad_row(tmp_path, entry):
+    config, path = _queue_config(tmp_path), tmp_path / "event-queue.jsonl"
+    call = {
+        "load_runtime_state": lambda: runtime_state.load_runtime_state(config),
+        "save_runtime_state": lambda: runtime_state.save_runtime_state(config, runtime_state.default_state()),
+        "load_event_queue": lambda: runtime_state.load_event_queue(config),
+        "replace_event_queue": lambda: runtime_state.replace_event_queue(config, original_events=[], retained_events=[]),
+    }[entry]
+    path.write_text("{bad\n", encoding="utf-8")
+    with mock.patch.object(runtime_state.time, "sleep"), pytest.raises(json.JSONDecodeError):
+        call()
+    assert path.read_text(encoding="utf-8") == "{bad\n"
+    assert not (tmp_path / "state.json").exists()

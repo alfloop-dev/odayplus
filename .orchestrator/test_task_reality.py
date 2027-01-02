@@ -5,9 +5,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import unittest.mock as mock
 from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
 
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -36,7 +39,13 @@ def _task(**overrides):
 
 
 def _pr(**overrides):
-    pr = {"number": 10, "state": "OPEN", "merged": False, "headRefName": "task/T-1"}
+    pr = {
+        "number": 10,
+        "state": "OPEN",
+        "merged": False,
+        "headRefName": "task/T-1",
+        "isCrossRepository": False,
+    }
     pr.update(overrides)
     return pr
 
@@ -64,6 +73,8 @@ def _board_verdict(task, *, blockers=(), handoffs=()):
 def _delivery_evidence_samples() -> dict[str, object]:
     return {
         "pr_number": 812,
+        "pr_url": "https://github.com/alfloop-dev/oday-plus/pull/812",
+        "pr": "https://github.com/alfloop-dev/oday-plus/pull/812",
         "review_submission": {"pr_number": 812, "remote_sha": HEAD},
         "approved_head": HEAD,
         "last_approved_head": HEAD,
@@ -88,7 +99,7 @@ class BranchDriftTests(unittest.TestCase):
         pr = _pr(number=927, headRefName="task/SINGLE-RUNTIME-RELEASE-0D1603CF")
 
         findings = task_reality.task_reality_findings(
-            task, pull_request=pr, branch_exists=False
+            task, pull_request=pr, branch_exists=False, pr_head_branch_exists=True
         )
         applied = task_reality.apply_task_reality_repairs(task, findings)
 
@@ -190,6 +201,8 @@ class BranchDriftTests(unittest.TestCase):
                     depends_on=[],
                     next="Assignment created",
                     pr_number=pr_value,
+                    pr_url="" if pr_value is None else "   ",
+                    pr=pr_value,
                     review_submission={},
                     approved_head="",
                     last_approved_head=None,
@@ -272,6 +285,7 @@ class BranchDriftTests(unittest.TestCase):
             return {
                 "pull_request": _pr(number=42, state="OPEN", headRefName="task/T-LIFE-V2"),
                 "branch_exists": t["branch"] in replacement_remote_branches,
+                "pr_head_branch_exists": "task/T-LIFE-V2" in replacement_remote_branches,
             }
 
         results = task_reality.reconcile_tasks([task], probe=replacement_probe)
@@ -366,6 +380,56 @@ class BranchDriftTests(unittest.TestCase):
         self.assertEqual(task, {k: v for k, v in before.items() if k != "next"})
         self.assertEqual(task_reality.reconcile_tasks([task], probe=probe), [])
 
+    def test_only_a_proven_unpublished_first_execution_keeps_its_progress(self) -> None:
+        proven = {"branch_exists": False, "pull_request": None, "unpublished_initial_execution": True}
+        progress = {"status": "in_progress", "next": "Worker progress"}
+
+        task = _todo_task(**progress)
+        for _ in range(2):
+            self.assertEqual(
+                task_reality.reconcile_tasks([task], probe=lambda t: {**_board_verdict(t), **proven}), []
+            )
+        self.assertEqual(task, _todo_task(**progress))
+
+        cases = [
+            ("no proof", {}, {"unpublished_initial_execution": False}),
+            ("proof is None", {}, {"unpublished_initial_execution": None}),
+            ("truthy string is no proof", {}, {"unpublished_initial_execution": "unpublished"}),
+            ("truthy number is no proof", {}, {"unpublished_initial_execution": 1}),
+            ("PR lookup malformed", {}, {"pull_request": False}),
+            ("PR closed", {}, {"pull_request": _pr(state="CLOSED")}),
+            ("blocked", {"status": "blocked"}, {}),
+            ("in review", {"status": "review"}, {}),
+            ("approved", {"status": "review_approved"}, {}),
+            ("open board blocker", {}, {"board_obligation_reason": "open blocker waiting for decision"}),
+            ("waiting for Human/Ops", {"waiting_for": "Human/Ops"}, {}),
+            ("task blocker field", {"blocker": "Awaiting credentials"}, {}),
+            ("dispatch hold", {"dispatch_hold_reason": "Awaiting human admission"}, {}),
+            *(
+                (f"delivery evidence {field}", {field: value}, {})
+                for field, value in _delivery_evidence_samples().items()
+            ),
+        ]
+        for name, overrides, reality in cases:
+            with self.subTest(case=name):
+                candidate = _todo_task(**{**progress, **overrides})
+                results = task_reality.reconcile_tasks(
+                    [candidate], probe=lambda t, reality=reality: {**_board_verdict(t), **proven, **reality}
+                )
+                self.assertIn("branch_missing", [f["kind"] for f in results[0]["findings"]])
+                self.assertIn("does not exist on the remote", results[0]["summary"])
+
+        # Omitted facts are unknown, not proof.
+        for missing_key in ("pull_request", "unpublished_initial_execution", "board_obligation_reason"):
+            with self.subTest(missing=missing_key):
+                def probe(t, missing_key=missing_key):
+                    reality = {**_board_verdict(t), **proven}
+                    reality.pop(missing_key)
+                    return reality
+
+                results = task_reality.reconcile_tasks([_todo_task(**progress)], probe=probe)
+                self.assertEqual([f["kind"] for f in results[0]["findings"]], ["branch_missing"])
+
     def test_warning_repair_requires_known_remote_and_single_former_cause(self) -> None:
         task = _todo_task(status="in_progress")
         missing = task_reality.task_reality_findings(
@@ -417,6 +481,45 @@ class BranchDriftTests(unittest.TestCase):
                 )
                 self.assertEqual(candidate, before)
                 self.assertFalse(any(r["applied"] for r in results))
+
+    def test_unknown_branch_preserves_existing_warning_and_native_progress(self) -> None:
+        task = _todo_task(status="in_progress")
+        missing = task_reality.task_reality_findings(
+            task, pull_request=None, branch_exists=False,
+        )
+        warning = task_reality.unrepairable_summary(task["id"], missing)
+
+        with_warning = {**task, "next": warning}
+        before_warning = deepcopy(with_warning)
+        self.assertEqual(
+            task_reality.reconcile_tasks(
+                [with_warning],
+                probe=lambda t: {
+                    **_board_verdict(t),
+                    "branch_exists": None,
+                    "pull_request": None,
+                    "unpublished_initial_execution": False,
+                },
+            ),
+            [],
+        )
+        self.assertEqual(with_warning, before_warning)
+
+        with_note = {**task, "next": "Local progress before remote check"}
+        before_note = deepcopy(with_note)
+        self.assertEqual(
+            task_reality.reconcile_tasks(
+                [with_note],
+                probe=lambda t: {
+                    **_board_verdict(t),
+                    "branch_exists": None,
+                    "pull_request": None,
+                    "unpublished_initial_execution": False,
+                },
+            ),
+            [],
+        )
+        self.assertEqual(with_note, before_note)
 
         def failing_probe(_t):
             raise RuntimeError("remote lookup failed")
@@ -870,7 +973,7 @@ class BranchDriftTests(unittest.TestCase):
         pr = _pr(number=822, state="CLOSED", headRefName="single-runtime-release-0d1603cf")
 
         findings = task_reality.task_reality_findings(
-            task, pull_request=pr, branch_exists=False
+            task, pull_request=pr, branch_exists=False, pr_head_branch_exists=True
         )
 
         branch_findings = [f for f in findings if f["kind"] == "branch_missing"]
@@ -1048,6 +1151,7 @@ class ScopeTests(unittest.TestCase):
             return {
                 "pull_request": _pr(number=99, headRefName="task/T-DRIFT"),
                 "branch_exists": False,
+                "pr_head_branch_exists": True,
             }
 
         results = task_reality.reconcile_tasks([clean, drifted], probe=probe)
@@ -1089,6 +1193,7 @@ class ScopeTests(unittest.TestCase):
             return {
                 "pull_request": _pr(number=61, state="OPEN", headRefName="task/T-NEW"),
                 "branch_exists": task["branch"] in remote_branches,
+                "pr_head_branch_exists": "task/T-NEW" in remote_branches,
             }
 
         repaired_first = task_reality.reconcile_tasks([repairable], probe=repair_probe)
@@ -1105,12 +1210,56 @@ class DriverTests(unittest.TestCase):
     def setUp(self) -> None:
         import dispatch_engine
 
+        # Loaded here, not first inside a case that patches `common.ROOT`: it would
+        # keep that case's deleted directory as its own ROOT for all later ones.
+        import github_bus  # noqa: F401
+
         self.dispatch_engine = dispatch_engine
 
     def _local_repo_config(self) -> tuple[dict, str]:
         slug = self.dispatch_engine._this_repository_slug()
         self.assertTrue(slug, "local checkout origin slug must resolve")
         return {"github_bus": {"repo": slug}}, str(slug)
+
+    def _serve_as_github(self, origin: Path, slug: str) -> None:
+        """Let the bare repository ``origin`` stand for ``slug`` on GitHub: its URL names it, and it answers for that."""
+        import github_bus
+
+        url = f"https://github.com/{slug}.git"
+        real_url, real_urls, real_network = (
+            self.dispatch_engine._origin_url,
+            self.dispatch_engine._origin_remote_urls,
+            github_bus.run_git_network_process,
+        )
+        self.enterContext(mock.patch.object(
+            self.dispatch_engine, "_origin_url",
+            side_effect=lambda: url if real_url() == str(origin) else real_url(),
+        ))
+
+        def _origin_remote_urls_stub(repo_root: Path, **kwargs):
+            urls = real_urls(repo_root, **kwargs)
+            if urls is None:
+                return None
+            fetch_urls, push_urls = urls
+            if len(fetch_urls) == 1 and len(push_urls) == 1:
+                try:
+                    if (
+                        Path(fetch_urls[0]).resolve() == origin.resolve()
+                        and Path(push_urls[0]).resolve() == origin.resolve()
+                    ):
+                        return (url,), (url,)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            return urls
+
+        self.enterContext(mock.patch.object(
+            self.dispatch_engine, "_origin_remote_urls",
+            side_effect=_origin_remote_urls_stub,
+        ))
+        self.enterContext(mock.patch.object(
+            github_bus, "run_git_network_process",
+            side_effect=lambda args, **kwargs: real_network([arg.replace(url, str(origin)) for arg in args], **kwargs),
+        ))
 
     def test_reconcile_is_due_when_it_has_never_run(self) -> None:
         self.assertTrue(self.dispatch_engine.task_reality_reconcile_is_due({}))
@@ -1307,7 +1456,7 @@ class DriverTests(unittest.TestCase):
         self.assertTrue(changed)
         self.assertFalse(changed_again)
         self.assertEqual(remote_branches.call_count, 2)
-        self.assertEqual(pr_probe.call_args_list, [mock.call(42, slug), mock.call(42, slug)])
+        self.assertEqual([call.args for call in pr_probe.call_args_list], [(42, slug), (42, slug)])
         self.assertIn("does not exist on the remote", task["next"])
         self.assertEqual(task["branch"], "task/T-LIFE")
         self.assertEqual(task["delivery"], {"verified_head": HEAD})
@@ -1336,6 +1485,7 @@ class DriverTests(unittest.TestCase):
             git("config", "user.name", "Synthetic test")
             git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
             git("remote", "add", "origin", origin)
+            self._serve_as_github(origin, "synthetic-owner/synthetic-repo")
             config = {
                 "github_bus": {"repo": "synthetic-owner/synthetic-repo"},
                 "repositories": {"pantheon": {
@@ -1521,6 +1671,7 @@ class DriverTests(unittest.TestCase):
             git("config", "user.name", "Synthetic test")
             git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
             git("remote", "add", "origin", origin)
+            self._serve_as_github(origin, "synthetic-owner/synthetic-repo")
 
             board = tmp_path / "board"
             scripts_dir = board / "scripts"
@@ -1873,6 +2024,7 @@ class DriverTests(unittest.TestCase):
             git("config", "user.name", "Synthetic test")
             git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
             git("remote", "add", "origin", origin)
+            self._serve_as_github(origin, "synthetic-owner/synthetic-repo")
 
             board = tmp_path / "board"
             scripts_dir = board / "scripts"
@@ -2046,6 +2198,7 @@ class DriverTests(unittest.TestCase):
             git("config", "user.name", "Synthetic test")
             git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
             git("remote", "add", "origin", origin)
+            self._serve_as_github(origin, "synthetic-owner/synthetic-repo")
 
             board = tmp_path / "board"
             scripts_dir = board / "scripts"
@@ -2210,6 +2363,7 @@ class DriverTests(unittest.TestCase):
             git("config", "user.name", "Synthetic test")
             git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
             git("remote", "add", "origin", origin)
+            self._serve_as_github(origin, "synthetic-owner/synthetic-repo")
 
             board = tmp_path / "board"
             scripts_dir = board / "scripts"
@@ -2412,7 +2566,7 @@ class DriverTests(unittest.TestCase):
                 }
                 warn_before = deepcopy(t_warn)
 
-                def fake_pr(pr_number: int, _repo: str):
+                def fake_pr(pr_number: int, _repo: str, **_limits):
                     if pr_number == 99:
                         return _pr(number=99, state="CLOSED", merged=False, headRefName="task/T-CLOSED")
                     return None
@@ -2470,7 +2624,7 @@ class DriverTests(unittest.TestCase):
         )
         status = {"tasks": [approved_missing, review_present, repairable]}
 
-        def fake_pr(pr_number: int, _repository: str):
+        def fake_pr(pr_number: int, _repository: str, **_limits):
             if pr_number == 70:
                 return None
             if pr_number == 71:
@@ -2532,6 +2686,522 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(approved_missing, approved_after_first)
         self.assertEqual(review_present, review_before)
         self.assertEqual(repairable, repairable_after_first)
+
+    def test_a_remote_answer_that_comes_or_is_parsed_after_the_deadline_is_refused(self) -> None:
+        import common
+        import github_bus
+
+        engine = self.dispatch_engine
+        self.enterContext(mock.patch.object(common, "ROOT", Path(self.enterContext(tempfile.TemporaryDirectory()))))
+        self.enterContext(mock.patch.object(engine, "_origin_url", return_value="https://github.com/alfloop-dev/oday-plus"))
+        heads = f"{'a' * 40}\trefs/heads/dev\n"
+        updates = [{"ref": "refs/heads/dev", "timestamp": "2026-01-01T00:00:00Z"}]
+        record = {
+            "number": 7,
+            "state": "OPEN",
+            "mergedAt": None,
+            "headRefName": "dev",
+            "isCrossRepository": False,
+            "headRepository": {"name": "oday-plus", "nameWithOwner": "alfloop-dev/oday-plus"},
+            "headRepositoryOwner": {"login": "alfloop-dev"},
+        }
+        slug = "alfloop-dev/oday-plus"
+        real_loads, real_parse = json.loads, github_bus.parse_remote_head_names
+        for name, ask, output, expected in (
+            ("branches", lambda: engine._remote_branch_names(10.0, ("github.com", slug)), heads, {"dev"}),
+            ("activity", lambda: engine._branch_activity({}, slug, 110.0), json.dumps(updates), updates),
+            (
+                "pull request",
+                lambda: engine._pull_request_record(7, slug, deadline=110.0, config={}),
+                json.dumps(record),
+                {**record, "merged": False, "baseRepository": slug, "headRepositoryMatchesBase": True},
+            ),
+        ):
+            for late in (None, "answer", "parsing"):
+                clock = [100.0]
+
+                def pass_time(stage, _clock=clock, _late=late):
+                    if stage == _late:
+                        _clock[0] = 110.0
+
+                def answer(args, _output=output, _pass=pass_time, **_kwargs):
+                    _pass("answer")
+                    return subprocess.CompletedProcess(args, 0, _output, "")
+
+                def loads(text, _pass=pass_time, **kwargs):
+                    _pass("parsing")
+                    return real_loads(text, **kwargs)
+
+                def parse(text, _pass=pass_time):
+                    _pass("parsing")
+                    return real_parse(text)
+
+                with (
+                    self.subTest(name, late=late),
+                    mock.patch.object(time, "monotonic", side_effect=lambda _clock=clock: _clock[0]),
+                    mock.patch.object(github_bus, "resolve_gh_binary", return_value="gh"),
+                    mock.patch.object(github_bus, "run_gh_process", side_effect=answer),
+                    mock.patch.object(github_bus, "run_git_network_process", side_effect=answer),
+                    mock.patch.object(github_bus, "parse_remote_head_names", side_effect=parse),
+                    mock.patch.object(json, "loads", side_effect=loads),
+                ):
+                    self.assertEqual(ask(), None if late else expected)
+
+    def test_what_was_seen_first_happened_first_and_a_second_orders_nothing(self) -> None:
+        # Asked for in second 30 and answered in 32.
+        listed_at = datetime(2027, 1, 1, 12, 0, 30, 500_000, tzinfo=UTC), datetime(2027, 1, 1, 12, 0, 32, 1, tzinfo=UTC)
+
+        def update(second: int | None, kind: str = "push", **fields) -> dict:
+            stamp = None if second is None else f"2027-01-01T12:00:{second:02d}Z"
+            after = ("0" if "deletion" in kind else "a") * 40
+            return {"activity_type": kind, "timestamp": stamp, "after": after, **fields}
+
+        def gone(second: int | None) -> dict:
+            return update(second, "branch_deletion")
+
+        for name, listed, before, after, expected in (
+            # A list without the branch, and a push GitHub named after it.
+            ("pushed a second earlier", False, None, [[update(29)]], False),
+            ("pushed in the same second", False, None, [[update(30)]], None),
+            ("pushed later", False, None, [[update(31)]], None),
+            ("pushed and deleted later", False, None, [[gone(31), update(30)]], False),
+            ("pushed again in the same second", False, None, [[update(30), gone(30)]], None),
+            ("out of order", False, None, [[gone(29), update(31)]], None),
+            ("undated push", False, None, [[update(None)]], None),
+            ("undated deletion", False, None, [[gone(None)]], False),
+            ("unknown kind", False, None, [[update(31, "something_new")]], False),
+            # A push that was known before the list is no excuse for it.
+            ("known, then gone in the same second", False, [update(30)], [[gone(30), update(30)]], False),
+            ("known, the deletion not yet", False, [update(30)], [[update(30)]], False),
+            ("known, nothing after", False, [update(31)], [None], False),
+            ("deletion known, pushed again", False, [gone(30)], [[update(30)]], None),
+            # A list with the branch, and a deletion GitHub named after it.
+            ("deleted after it", True, [update(30)], [[gone(33), update(30)]], False),
+            ("deleted after it, push not known", True, [], [[gone(33)]], False),
+            # GitHub may still lack a push that came after that deletion and before the list.
+            ("deleted in the second it was asked", True, [], [[gone(30)]], None),
+            ("deleted while it was answered", True, [update(30)], [[gone(32), update(30)]], None),
+            ("deleted before it, pushed again", True, None, [[gone(29)]], True),
+            ("the deletion was known", True, [gone(30)], [[gone(30)]], True),
+            ("older than what was known", True, [update(32)], [[gone(31)]], True),
+            ("undated deletion after it", True, None, [[gone(None)]], None),
+            ("pushed again after it", True, [update(30)], [[update(31), gone(30)]], True),
+            ("nothing recorded", True, None, [None], True),
+            # Not described in full: no deletion and no push, whatever it may have been.
+            *(
+                row
+                for what, half in (
+                    ("no commit", {"after": None}),
+                    ("no commit's name", {"after": "A" * 40}),
+                    ("unknown kind", {"activity_type": "something_new"}),
+                    ("no kind", {"activity_type": ["push"]}),
+                    ("a deletion that names a commit", {"activity_type": "branch_deletion"}),
+                    ("a push of nothing", {"after": "0" * 40}),
+                )
+                for row in (
+                    (f"{what}, listed", True, None, [[update(33, **half)]], None),
+                    (f"{what}, listed later", True, None, [[update(29, **half)]], True),
+                    (f"{what}, before a deletion", True, None, [[gone(34), update(33, **half)]], False),
+                    (f"{what}, after a deletion", True, None, [[update(34, **half), gone(33)]], None),
+                    (f"{what}, not listed", False, None, [[update(33, **half)]], False),
+                    (f"{what}, after a push", False, None, [[update(34, **half), update(33)]], None),
+                )
+            ),
+            # Two answers after the one list: the later second counts, or the answer
+            # that has both. Without either, nobody can say which was last.
+            ("pushed, then deleted", False, None, [[update(30)], [gone(30), update(30)]], False),
+            ("pushed or deleted last", False, None, [[update(30)], [gone(30)]], None),
+            ("pushed later than deleted", False, None, [[update(31)], [gone(30)]], None),
+            ("deleted later than pushed", False, None, [[gone(31)], [update(30)]], False),
+        ):
+            with self.subTest(name, listed=listed):
+                self.assertIs(self.dispatch_engine._on_origin(listed, listed_at, before, *after), expected)
+
+    def test_slow_repositories_in_front_do_not_starve_an_open_pr_behind_them(self) -> None:
+        import runtime_state
+        from multi_repo_registry import resolve_task_repository
+
+        config, _ = self._local_repo_config()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        real_monotonic = time.monotonic
+        for name, budget in (("they answer late", 240.0), ("they do not answer", 8.0)):
+            with self.subTest(name):
+                # Each says something else of its repository, so none shares an answer.
+                slow = [
+                    _task(id=f"T-SLOW-{i}", status="review", branch="dev", artifacts=[f".orchestrator/slow-{i}-{budget}"])
+                    for i in range(3)
+                ]
+                behind = _task(
+                    id="T-OPEN-PR", status="in_progress", branch="task/T-OLD", pr_number=602,
+                    artifacts=[".orchestrator/dispatch_engine.py"], next="Keep this note",
+                )
+                status = {"tasks": [*slow, behind]}
+                skipped = [0.0]
+
+                def resolve(settings, task, _blocks=name == "they do not answer", _skipped=skipped):
+                    if task["id"].startswith("T-SLOW"):
+                        if _blocks:
+                            release.wait(60)
+                        else:
+                            _skipped[0] += 0.15 * 240.0  # more than all repositories may use
+                    return resolve_task_repository(settings, task)
+
+                state = runtime_state.default_state()
+                rounds, seen = 0, []
+                with (
+                    mock.patch("multi_repo_registry.resolve_task_repository", side_effect=resolve),
+                    mock.patch.object(
+                        time, "monotonic", side_effect=lambda _skipped=skipped: real_monotonic() + _skipped[0]
+                    ),
+                    mock.patch.object(self.dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", budget),
+                    mock.patch.object(self.dispatch_engine, "_remote_branch_names", return_value={"dev", "task/T-NEW"}),
+                    mock.patch.object(
+                        self.dispatch_engine, "_pull_request_record",
+                        return_value=_pr(number=602, state="OPEN", headRefName="task/T-NEW"),
+                    ),
+                    mock.patch.object(self.dispatch_engine, "write_activity_log", create=True),
+                    mock.patch.object(self.dispatch_engine, "commit_canonical_task_transition"),
+                ):
+                    while behind["branch"] != "task/T-NEW" and rounds < 6:
+                        before = deepcopy(state)
+                        self.dispatch_engine.reconcile_task_reality(config, status, state)
+                        rounds += 1
+                        seen.append(state["task_reality"]["pr_cursor"])
+                        # Restarted from disk, where a writer that read before this
+                        # round saves after it.
+                        saved = runtime_state.merge_runtime_states(before, deepcopy(state))
+                        state = runtime_state.merge_runtime_states(saved, before)
+                        self.assertEqual(state["task_reality"]["pr_cursor"], seen[-1])
+                self.assertEqual(behind["branch"], "task/T-NEW", seen)
+                self.assertEqual(behind["next"], "Keep this note")
+                self.assertLessEqual(rounds, 4, seen)
+
+    def test_reconcile_skips_historical_done_cards_and_keeps_branch_facts_on_unknown_pr(self) -> None:
+        config, _ = self._local_repo_config()
+        done_task = _task(id="T-DONE-PR", status="done", branch="task/T-DONE-PR", pr_number=501)
+        active_pr_a = _task(
+            id="T-SLOW-PR-A",
+            status="in_progress",
+            branch="task/T-SLOW-PR-A",
+            pr_number=601,
+            next="Keep PR A note",
+        )
+        active_pr_b = _task(
+            id="T-HEALTHY-PR-B",
+            status="in_progress",
+            branch="task/T-HEALTHY-PR-B",
+            pr_number=602,
+            next="Keep PR B note",
+        )
+        active_pr_live = _task(
+            id="T-LIVE-PR-C",
+            status="in_progress",
+            branch="dev",
+            pr_number=603,
+            next="Keep live PR C note",
+        )
+        no_pr_missing = _todo_task(
+            id="T-NO-PR-MISS",
+            status="in_progress",
+            branch="task/T-NO-PR-MISS",
+            next="Old note",
+        )
+        status = {"tasks": [done_task, active_pr_a, active_pr_b, active_pr_live, no_pr_missing]}
+        state: dict = {}
+        queried_rounds: list[list[int]] = []
+        current_round: list[int] = []
+
+        def fake_pr(pr_number: int, _repo: str, *, deadline: float, config: dict, **_kwargs):
+            current_round.append(pr_number)
+            if pr_number == 601:
+                # It uses up all the time that the PRs have.
+                late[0] += max(0.0, deadline - time.monotonic())
+                return None
+            if pr_number == 602:
+                return _pr(number=602, state="CLOSED", merged=False, headRefName="task/T-HEALTHY-PR-B")
+            return _pr(number=pr_number, state="OPEN", headRefName="dev")
+
+        # Round 1: slow PR 601 times out first; PR 602's vanished delivered branch
+        # is still reported with "its PR status could not be verified", and the
+        # existing-branch PR card stays untouched.
+        sv = self.dispatch_engine._supervisor_module()
+        late, real_monotonic = [0.0], time.monotonic
+        self.enterContext(mock.patch.object(time, "monotonic", side_effect=lambda: real_monotonic() + late[0]))
+        self.enterContext(mock.patch.object(self.dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 240.0))
+        current_round = []
+        with mock.patch.object(
+            self.dispatch_engine, "_remote_branch_names", return_value={"dev"}
+        ), mock.patch.object(
+            self.dispatch_engine, "_pull_request_record", side_effect=fake_pr
+        ), mock.patch.object(
+            sv, "write_activity_log"
+        ), mock.patch.object(
+            sv, "commit_canonical_task_transition"
+        ), mock.patch.object(
+            self.dispatch_engine, "write_activity_log", create=True
+        ), mock.patch.object(
+            self.dispatch_engine, "commit_canonical_task_transition"
+        ):
+            changed1 = self.dispatch_engine.reconcile_task_reality(config, status, state)
+        queried_rounds.append(current_round)
+
+        self.assertTrue(changed1)
+        self.assertNotIn(501, queried_rounds[0])
+        self.assertEqual(queried_rounds[0][0], 601)
+        self.assertEqual(state.get("task_reality", {}).get("pr_cursor"), "T-HEALTHY-PR-B")
+        first_cursor_rev = state["task_reality"]["pr_cursor_revision"]
+        self.assertGreaterEqual(first_cursor_rev, 1)
+        self.assertIn("does not exist on the remote", active_pr_a["next"])
+        self.assertIn("its PR status could not be verified", active_pr_a["next"])
+        self.assertNotIn("no open PR names a replacement", active_pr_a["next"])
+        self.assertEqual(active_pr_live["next"], "Keep live PR C note")
+        self.assertIn("does not exist on the remote", no_pr_missing["next"])
+
+        # Round 2: cursor rotates directly to T-HEALTHY-PR-B (602) before slow 601.
+        current_round = []
+        active_pr_b["next"] = "Keep PR B note"
+        with mock.patch.object(
+            self.dispatch_engine, "_remote_branch_names", return_value={"dev"}
+        ), mock.patch.object(
+            self.dispatch_engine, "_pull_request_record", side_effect=fake_pr
+        ), mock.patch.object(
+            sv, "write_activity_log"
+        ), mock.patch.object(
+            sv, "commit_canonical_task_transition"
+        ), mock.patch.object(
+            self.dispatch_engine, "write_activity_log", create=True
+        ), mock.patch.object(
+            self.dispatch_engine, "commit_canonical_task_transition"
+        ):
+            changed2 = self.dispatch_engine.reconcile_task_reality(config, status, state)
+        queried_rounds.append(current_round)
+
+        self.assertTrue(changed2)
+        self.assertEqual(queried_rounds[1][0], 602)
+        self.assertGreater(state["task_reality"]["pr_cursor_revision"], first_cursor_rev)
+        self.assertIn("closed without merging", active_pr_b["next"])
+
+        # Direct task_reality_findings check for omitted pull_request (_UNSET).
+        findings_unset = task_reality.task_reality_findings(
+            _task(id="T-UNSET", status="in_progress", branch="task/T-UNSET", pr_number=700),
+            branch_exists=False,
+        )
+        self.assertEqual([f["kind"] for f in findings_unset], ["branch_missing"])
+        self.assertIn("its PR status could not be verified", findings_unset[0]["detail"])
+        self.assertNotIn("no open PR", findings_unset[0]["detail"])
+
+    def test_pr_url_and_legacy_pr_are_delivery_evidence_and_resolve_consistently(self) -> None:
+        config, slug = self._local_repo_config()
+        gh_url = f"https://github.com/{slug}/pull/88"
+        other_host_url = f"https://ghe.example.test/{slug}/pull/88"
+        other_repo_url = "https://github.com/other/repo/pull/88"
+        pr_closed = _pr(number=88, state="CLOSED", merged=False, headRefName="task/T-URL-CLOSED")
+
+        cases = [
+            ("pr_url only in_progress missing", {"pr_url": gh_url}, None, "branch_missing", "its PR status could not be verified"),
+            ("legacy pr url only missing", {"pr": gh_url}, None, "branch_missing", "its PR status could not be verified"),
+            ("legacy pr int only missing", {"pr": 88}, None, "branch_missing", "its PR status could not be verified"),
+            ("legacy pr hash string only", {"pr": "#88"}, None, "branch_missing", "its PR status could not be verified"),
+            ("pr_url closed PR", {"id": "T-URL-CLOSED", "branch": "task/T-URL-CLOSED", "pr_url": gh_url}, pr_closed, "pr_closed_unmerged", "closed without merging"),
+            ("legacy pr closed PR", {"id": "T-URL-CLOSED", "branch": "task/T-URL-CLOSED", "pr": gh_url}, pr_closed, "pr_closed_unmerged", "closed without merging"),
+            ("foreign host pr_url", {"pr_url": other_host_url}, pr_closed, "branch_missing", "its PR status could not be verified"),
+            ("foreign repo pr_url", {"pr_url": other_repo_url}, pr_closed, "branch_missing", "its PR status could not be verified"),
+            ("conflicting pr_number and pr_url", {"pr_number": 99, "pr_url": gh_url}, pr_closed, "branch_missing", "its PR status could not be verified"),
+            ("malformed pr_url", {"pr_url": "not-a-url"}, pr_closed, "branch_missing", "its PR status could not be verified"),
+        ]
+        for label, extra, pr_reply, expected_kind, expected_text in cases:
+            with self.subTest(label=label):
+                task = _todo_task(
+                    id=str(extra.get("id") or "T-URL"),
+                    status="in_progress",
+                    branch=str(extra.get("branch") or "task/T-URL"),
+                    next="Has PR",
+                    **{k: v for k, v in extra.items() if k not in {"id", "branch"}},
+                )
+                status = {"tasks": [task]}
+                with (
+                    mock.patch.object(self.dispatch_engine, "_remote_branch_names", return_value=set()),
+                    mock.patch.object(self.dispatch_engine, "_pull_request_record", return_value=pr_reply) as pr_mock,
+                    mock.patch.object(self.dispatch_engine, "write_activity_log", create=True),
+                    mock.patch.object(self.dispatch_engine, "commit_canonical_task_transition"),
+                ):
+                    changed = self.dispatch_engine.reconcile_task_reality(config, status)
+                self.assertTrue(changed)
+                self.assertIn(expected_text, task["next"])
+                if label in {"foreign host pr_url", "foreign repo pr_url", "conflicting pr_number and pr_url", "malformed pr_url"}:
+                    pr_mock.assert_not_called()
+                elif pr_reply is not None:
+                    pr_mock.assert_called_once()
+                    self.assertEqual(pr_mock.call_args.args[0], 88)
+                self.assertTrue(task_reality.task_has_delivery_evidence(task))
+                if expected_kind == "pr_closed_unmerged":
+                    self.assertIn("does not exist on the remote", task["next"])
+
+    def test_v100_pr_head_repo_branch_usability_and_overlong_pr_numbers(self) -> None:
+        slug = "alfloop-dev/oday-plus"
+        gh_url = f"https://github.com/{slug}/pull/88"
+        same_repo_pr = _pr(
+            number=88,
+            state="OPEN",
+            headRefName="task/T-REAL-HEAD",
+            isCrossRepository=False,
+            baseRepository=slug,
+            headRepository={"nameWithOwner": slug},
+            headRepositoryOwner={"login": "alfloop-dev"},
+            headRepositoryMatchesBase=True,
+        )
+        fork_pr = {
+            **same_repo_pr,
+            "isCrossRepository": True,
+            "headRepository": {"nameWithOwner": "fork-owner/oday-plus"},
+            "headRepositoryOwner": {"login": "fork-owner"},
+            "headRepositoryMatchesBase": False,
+        }
+        mismatched_repo_pr = {
+            **same_repo_pr,
+            "headRepository": {"nameWithOwner": "other/oday-plus"},
+            "headRepositoryMatchesBase": False,
+        }
+        missing_flag_pr = {k: v for k, v in same_repo_pr.items() if k != "isCrossRepository"}
+
+        for field in ("pr_url", "pr"):
+            for label, pr_rec, pr_head_exists, should_repair in (
+                ("same repo existing branch", same_repo_pr, True, True),
+                ("fork PR rejected", fork_pr, True, False),
+                ("mismatched head repo rejected", mismatched_repo_pr, True, False),
+                ("missing isCrossRepository rejected", missing_flag_pr, True, False),
+                ("nonexistent head branch rejected", same_repo_pr, False, False),
+                ("unknown head branch existence rejected", same_repo_pr, None, False),
+                ("unusable head branch @", {**same_repo_pr, "headRefName": "@"}, True, False),
+                ("unusable head branch HEAD", {**same_repo_pr, "headRefName": "HEAD"}, True, False),
+                ("unusable head branch dotdot", {**same_repo_pr, "headRefName": "task/a..b"}, True, False),
+                ("unusable head branch lock", {**same_repo_pr, "headRefName": "task/foo.lock"}, True, False),
+                ("unusable head branch dash", {**same_repo_pr, "headRefName": "-bad"}, True, False),
+            ):
+                with self.subTest(field=field, label=label):
+                    task = _todo_task(
+                        id="T-HEAD-CHK",
+                        status="in_progress",
+                        branch="task/T-MISSING",
+                        next="Working",
+                        **{field: gh_url},
+                    )
+                    results = task_reality.reconcile_tasks(
+                        [task],
+                        probe=lambda _t, _pr_rec=pr_rec, _exists=pr_head_exists: {
+                            "branch_exists": False,
+                            "pull_request": _pr_rec,
+                            "pr_head_branch_exists": _exists,
+                        },
+                    )
+                    if should_repair:
+                        self.assertEqual(task["branch"], "task/T-REAL-HEAD")
+                        self.assertEqual(task["next"], "Working")
+                        self.assertTrue(results[0]["applied"])
+                    else:
+                        self.assertEqual(task["branch"], "task/T-MISSING")
+                        self.assertEqual(results[0]["applied"], [])
+                        self.assertFalse(results[0]["findings"][0]["repairable"])
+
+        import threading
+        import time
+
+        import worker_workspace
+
+        self.assertFalse(worker_workspace.branch_name_is_usable("@"))
+        self.assertTrue(worker_workspace.branch_name_is_usable("task/T-REAL-HEAD"))
+
+        # Same-name, missing, unknown, closed, and cross-repo PR heads must never
+        # invoke branch_name_is_usable; probe-supplied usability must skip post-probe calls.
+        with mock.patch.object(task_reality, "branch_name_is_usable") as usable_spy:
+            for label, branch_name, pr_rec, pr_exists, pr_usable in (
+                ("same name", "task/T-REAL-HEAD", same_repo_pr, True, task_reality._UNSET),
+                ("missing head", "task/T-MISSING", same_repo_pr, False, task_reality._UNSET),
+                ("unknown head", "task/T-MISSING", same_repo_pr, None, task_reality._UNSET),
+                ("closed pr", "task/T-MISSING", {**same_repo_pr, "state": "CLOSED"}, True, task_reality._UNSET),
+                ("fork pr", "task/T-MISSING", fork_pr, True, task_reality._UNSET),
+                ("probe supplied usable", "task/T-MISSING", same_repo_pr, True, True),
+            ):
+                with self.subTest(skip_usable=label):
+                    candidate = _todo_task(
+                        id="T-SKIP-USABLE",
+                        status="in_progress",
+                        branch=branch_name,
+                        next="Working",
+                        pr_number=88,
+                    )
+                    probe_data = {
+                        "branch_exists": False,
+                        "pull_request": pr_rec,
+                        "pr_head_branch_exists": pr_exists,
+                    }
+                    if pr_usable is not task_reality._UNSET:
+                        probe_data["pr_head_branch_usable"] = pr_usable
+                    task_reality.reconcile_tasks([candidate], probe=lambda _t, _d=probe_data: _d)
+            usable_spy.assert_not_called()
+
+        # Bounded branch_name_is_usable returns False promptly when git blocks on startup or exit.
+        real_sub_run = subprocess.run
+        for block_mode in ("startup", "exit"):
+            with self.subTest(slow_check_ref_format=block_mode):
+                release = threading.Event()
+                started = threading.Event()
+
+                def hanging_run(cmd, *_a, _mode=block_mode, _release=release, _started=started, **_kw):
+                    if isinstance(cmd, list) and cmd[:2] == ["git", "check-ref-format"]:
+                        _started.set()
+                        if _mode == "startup":
+                            _release.wait(10.0)
+                            raise OSError("slow startup released")
+                        _release.wait(10.0)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return real_sub_run(cmd, *_a, **_kw)
+
+                branch_name = f"task/T-SLOW-{block_mode}"
+                t0 = time.monotonic()
+                try:
+                    with mock.patch.object(worker_workspace.subprocess, "run", side_effect=hanging_run):
+                        ok = worker_workspace.branch_name_is_usable(
+                            branch_name, deadline=time.monotonic() + 0.15
+                        )
+                finally:
+                    release.set()
+                self.assertTrue(started.is_set())
+                self.assertFalse(ok)
+                self.assertLess(time.monotonic() - t0, 2.0)
+
+        overlong = "9" * 5000
+        leading_zero_overlong = ("0" * 5000) + "88"
+        for label, task in (
+            ("pr_number overlong str", {"id": "T-OV1", "pr_number": overlong}),
+            ("pr_url overlong", {"id": "T-OV2", "pr_url": f"https://github.com/{slug}/pull/{overlong}"}),
+            ("legacy pr hash overlong", {"id": "T-OV3", "pr": f"#{overlong}"}),
+            ("legacy pr int overlong", {"id": "T-OV4", "pr": 10**30}),
+            ("pr_number int overlong", {"id": "T-OV5", "pr_number": 10**30}),
+            ("pr_number leading zeros overlong", {"id": "T-LZ1", "pr_number": leading_zero_overlong}),
+            ("pr_url leading zeros overlong", {"id": "T-LZ2", "pr_url": f"https://github.com/{slug}/pull/{leading_zero_overlong}"}),
+            ("legacy pr str leading zeros overlong", {"id": "T-LZ3", "pr": leading_zero_overlong}),
+            ("legacy pr hash leading zeros overlong", {"id": "T-LZ4", "pr": f"#{leading_zero_overlong}"}),
+            ("legacy pr dict leading zeros overlong", {"id": "T-LZ5", "pr": {"number": leading_zero_overlong}}),
+        ):
+            with self.subTest(overlong=label):
+                self.assertEqual(
+                    task_reality.task_pull_request_reference(task, repository=slug, host="github.com"),
+                    (True, None),
+                )
+                self.assertTrue(task_reality.task_has_delivery_evidence(task))
+
+        for label, task in (
+            ("pr_number normal int", {"id": "T-OK1", "pr_number": 88}),
+            ("pr_number short leading zero", {"id": "T-OK2", "pr_number": "088"}),
+            ("legacy pr hash short leading zero", {"id": "T-OK3", "pr": "#088"}),
+        ):
+            with self.subTest(valid_pr=label):
+                self.assertEqual(
+                    task_reality.task_pull_request_reference(task, repository=slug, host="github.com"),
+                    (True, 88),
+                )
 
 
 if __name__ == "__main__":

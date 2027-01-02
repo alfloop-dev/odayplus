@@ -8,6 +8,7 @@ same question of Git instead of maintaining three subtly different allowlists.
 from __future__ import annotations
 
 import argparse
+import contextvars
 import errno
 import hashlib
 import json
@@ -18,11 +19,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 # --- task-scoped protected paths -------------------------------------------
 #
@@ -547,6 +550,83 @@ def _is_ref_name(name: str) -> bool:
     return bool(_REF_NAME.fullmatch(name)) and ".." not in name and "@{" not in name and not name.endswith(".")
 
 
+#: The deadline and the environment that Git metadata commands run with here, and on any thread started from here.
+_GIT_METADATA_CONTROLS: contextvars.ContextVar[tuple[float | None, dict[str, str] | None]] = contextvars.ContextVar(
+    "_GIT_METADATA_CONTROLS", default=(None, None)
+)
+
+#: Calls that had not come back when their caller stopped waiting, by name.
+_LATE_CALLS: dict[Any, threading.Thread] = {}
+
+
+def call_before(deadline: float | None, call: Callable[[], Any], *, name: Any) -> Any:
+    """What ``call`` returns or raises, or TimeoutError once ``deadline`` (``time.monotonic``) is reached.
+
+    Nothing can interrupt a file system that does not answer, and looking at the
+    clock between two reads does not shorten one of them. So with a deadline the
+    call runs on a thread of its own. One that comes too late is left behind:
+    nobody waits for it and nobody sees its answer, and until it is over, no
+    other call of the same ``name`` joins it. Without a deadline it runs here.
+    Nothing refers to what came too late once that call is over, so it is gone at once.
+    """
+    if deadline is None:
+        return call()
+    late = _LATE_CALLS.get(name)
+    if time.monotonic() >= deadline or (late is not None and late.is_alive()):
+        raise TimeoutError(f"deadline exceeded: {name}")
+    outcome: list[tuple[bool, Any]] = []
+
+    def run() -> None:
+        try:
+            outcome.append((True, call()))
+        except BaseException as error:  # the caller's to handle, on its own thread
+            outcome.append((False, error))
+
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True)
+    thread.start()
+    thread.join(max(0.0, deadline - time.monotonic()))
+    if not outcome or time.monotonic() >= deadline:
+        for gone in [key for key, waiting in _LATE_CALLS.items() if not waiting.is_alive()]:
+            del _LATE_CALLS[gone]
+        if thread.is_alive():
+            _LATE_CALLS[name] = thread
+        # Kept in no variable: that would keep this frame, and a late answer with it, alive.
+        raise TimeoutError(f"deadline exceeded: {name}")
+    answered, answer = outcome[0]
+    if answered:
+        return answer
+    raise answer
+
+
+def active_git_metadata_deadline() -> float | None:
+    """Return the deadline in effect for git metadata commands, or None."""
+    return _GIT_METADATA_CONTROLS.get()[0]
+
+
+def _remaining_metadata_timeout(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
+@contextmanager
+def bounded_git_metadata(
+    *,
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
+) -> Iterator[None]:
+    """Bound git metadata and config-parser subprocesses; an outer bound still holds."""
+    outer_deadline, outer_env = _GIT_METADATA_CONTROLS.get()
+    deadlines = [bound for bound in (outer_deadline, deadline) if bound is not None]
+    token = _GIT_METADATA_CONTROLS.set(
+        (min(deadlines, default=None), {**(outer_env or {}), **(env or {})} or None)
+    )
+    try:
+        yield
+    finally:
+        _GIT_METADATA_CONTROLS.reset(token)
+
+
 def _config_values(data: bytes, keys: str, *, number: bool = False) -> list[tuple[str, str]] | None:
     """What Git reads for the ``keys`` (a pattern) in the configuration text ``data``, in order; None when it cannot parse it.
 
@@ -558,6 +638,15 @@ def _config_values(data: bytes, keys: str, *, number: bool = False) -> list[tupl
     with ``--no-includes`` (standard input follows them otherwise), so it
     lists what an include names and opens none of it.
     """
+    deadline, env_overrides = _GIT_METADATA_CONTROLS.get()
+    remaining = _remaining_metadata_timeout(deadline)
+    if remaining is not None and remaining <= 0:
+        return None
+    env = {key: value for key, value in os.environ.items() if key != "GIT_DIR"}
+    if env_overrides:
+        for key, value in env_overrides.items():
+            if key != "GIT_DIR":
+                env[key] = value
     try:
         listed = subprocess.run(
             [
@@ -568,9 +657,10 @@ def _config_values(data: bytes, keys: str, *, number: bool = False) -> list[tupl
             input=data,
             capture_output=True,
             check=False,
-            env={key: value for key, value in os.environ.items() if key != "GIT_DIR"},
+            env=env,
+            timeout=remaining,
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
     if listed.returncode not in {0, 1}:
         return None
@@ -1736,6 +1826,10 @@ def _git_metadata_input(
 
     ``excludes_file`` is the one ``_exclude_sources`` judged, or None for none at all.
     """
+    deadline, env_overrides = _GIT_METADATA_CONTROLS.get()
+    remaining = _remaining_metadata_timeout(deadline)
+    if remaining is not None and remaining <= 0:
+        return None
     pinned = str(excludes_file) if excludes_file is not None else os.devnull
     try:
         return subprocess.run(
@@ -1744,8 +1838,10 @@ def _git_metadata_input(
             input=names,
             capture_output=True,
             check=False,
+            env={**os.environ, **env_overrides} if env_overrides else None,
+            timeout=remaining,
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
 
 
@@ -1939,9 +2035,20 @@ class ProtectedMetadataInspection:
 
 
 def _git_metadata(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes] | None:
+    deadline, env_overrides = _GIT_METADATA_CONTROLS.get()
+    remaining = _remaining_metadata_timeout(deadline)
+    if remaining is not None and remaining <= 0:
+        return None
     try:
-        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=False)
-    except (OSError, ValueError):
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            check=False,
+            env={**os.environ, **env_overrides} if env_overrides else None,
+            timeout=remaining,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
 
 

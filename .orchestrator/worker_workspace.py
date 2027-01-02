@@ -5,18 +5,24 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import ctypes
 import errno
+import fcntl
 import glob
 import hashlib
+import itertools
 import os
 import secrets
 import re
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import tempfile
+import termios
 import threading
+import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -26,11 +32,19 @@ from capacity_controller import is_capacity_sidecar, parent_sidecar_refusal
 from common import execution_context_files, normalize_agent_id, utc_now
 from dispatch_policy import REASON_HELPER_CLAIM, REASON_OWNED_FINALIZE, REASON_OWNED_IN_PROGRESS, REASON_OWNED_READY, REASON_REVIEW_READY, worker_logical_dispatch_agent_id
 import verification_evidence
-from runtime_state import ACTIVE_WORKER_STATUSES, active_worker_statuses, queue_event_moved_from_worker, worker_queue_record
+from runtime_state import (
+    ACTIVE_WORKER_STATUSES,
+    LEASE_ALLOCATION_ID_FIELD,
+    LEASE_REGISTRATION_IDENTITY_FIELD,
+    active_worker_statuses,
+    queue_event_moved_from_worker,
+    worker_queue_record,
+)
 from task_archive import archive_task_path, load_archived_task
 
 # Compatibility aliases remain exports while Supervisor callers migrate to the
 # shared policy module. The runtime's scope injector resolves these names.
+import worktree_cleanliness
 from worktree_cleanliness import (
     ProtectedPathPolicyError,
     WorktreeInspection,
@@ -293,21 +307,54 @@ _INVALID_BRANCH_CHARS = re.compile(r"[\s~^:?*\[\\]")
 
 
 @_entrypoint
-def branch_name_is_usable(name: str) -> bool:
+def branch_name_is_usable(name: str, *, deadline: float | None = None) -> bool:
     if not name or name.startswith("-") or name.startswith("/") or name.endswith("/"):
         return False
     if name.endswith(".lock") or ".." in name or "@{" in name:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
         return False
     if _INVALID_BRANCH_CHARS.search(name) is not None:
         return False
     if name in {"HEAD", "@"}:
         return False
+    active_deadline = _active_git_metadata_deadline()
+    deadlines = [bound for bound in (deadline, active_deadline) if bound is not None]
+    effective_deadline = min(deadlines) if deadlines else None
     # Judged as the full ref, not with ``--branch``: that one looks for a
     # repository in the supervisor's own directory first and reads its
     # configuration, a checkout no task selected and nothing has judged.
-    return subprocess.run(
-        ["git", "check-ref-format", f"refs/heads/{name}"], capture_output=True, check=False
-    ).returncode == 0
+    if effective_deadline is None:
+        try:
+            return subprocess.run(
+                ["git", "check-ref-format", f"refs/heads/{name}"], capture_output=True, check=False
+            ).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    if time.monotonic() >= effective_deadline:
+        return False
+
+    def _check_ref() -> bool:
+        remaining = _remaining_timeout(effective_deadline)
+        if remaining is not None and remaining <= 0:
+            return False
+        return subprocess.run(
+            ["git", "check-ref-format", f"refs/heads/{name}"],
+            capture_output=True,
+            check=False,
+            timeout=remaining,
+        ).returncode == 0
+
+    try:
+        return bool(
+            worktree_cleanliness.call_before(
+                effective_deadline,
+                _check_ref,
+                name=("branch_name_is_usable", name),
+            )
+        )
+    except (TimeoutError, OSError, subprocess.SubprocessError):
+        return False
 
 
 @_entrypoint
@@ -379,15 +426,59 @@ def worker_task_worktree_path(
     repo_slug = re.sub(r"[^a-z0-9]+", "-", str(repository_id or root.name).lower()).strip("-") or "repo"
     return _worker_worktree_base_root(config, active_settings) / repo_slug / _task_id_slug(task_id)
 
+#: What one lease may spend on recording which checkout and registration it holds.
+LEASE_IDENTITY_TIMEOUT_SECONDS = 5.0
+
+NO_NETWORK_GIT_ENV: dict[str, str] = {
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_ALLOW_PROTOCOL": "",
+}
+
+
+def _remaining_timeout(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
+_active_git_metadata_deadline = worktree_cleanliness.active_git_metadata_deadline
+_bounded_git_metadata = worktree_cleanliness.bounded_git_metadata
+
+
+def _repository_source_refusal_bounded(
+    repo_root: Path,
+    *,
+    protected_paths: tuple[str, ...] = (),
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
+) -> str | None:
+    if deadline is not None and time.monotonic() >= deadline:
+        return "deadline_exceeded"
+    with _bounded_git_metadata(deadline=deadline, env=env):
+        return git_repository_source_refusal(repo_root, protected_paths=protected_paths)
+
+
 @_entrypoint
-def _git_worktree_records(repo_root: Path) -> list[dict[str, str]]:
-    proc = subprocess.run(
-        ["git", "worktree", "list", "--porcelain"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def _git_worktree_records(
+    repo_root: Path,
+    *,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> list[dict[str, str]]:
+    if timeout is not None and timeout <= 0:
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, **env} if env else None,
+            timeout=timeout,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
     if proc.returncode != 0:
         return []
     records: list[dict[str, str]] = []
@@ -715,6 +806,16 @@ class _Registration(NamedTuple):
         )
 
 
+def _registration_identity(registration: _Registration) -> dict[str, Any]:
+    """Serializable native checkout/registration identity bound to a lease."""
+    return {
+        "admin": str(registration.admin),
+        "device": registration.device,
+        "inode": registration.inode,
+        "checkout_inode": registration.checkout_inode,
+    }
+
+
 class _LinkProof(NamedTuple):
     """What a directory's link files prove: ``proven`` (with its registration), ``absent``,
     ``foreign`` (provably no checkout of this repository) or ``unknown`` (nothing proven)."""
@@ -729,16 +830,27 @@ def _read_lock_reason(directory: int) -> str:
     return read_plain_git_file("locked", dir_fd=directory).decode("utf-8").strip()
 
 
-def _common_dir(repo_root: Path) -> Path | None:
+def _common_dir(
+    repo_root: Path, *, env: dict[str, str] | None = None, deadline: float | None = None
+) -> Path | None:
     """This repository's resolved Git common directory, asked of the registry checkout itself."""
-    returncode, output = _git_output(repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir")
     try:
-        return Path(output).resolve() if returncode == 0 and output else None
+        with _bounded_git_metadata(deadline=deadline, env=env):
+            return worktree_cleanliness._git_metadata_path(
+                Path(repo_root), "rev-parse", "--path-format=absolute", "--git-common-dir"
+            )
     except (OSError, RuntimeError, ValueError):
         return None
 
 
-def _proven_registration(common_dir: Path, checkout: Path, *, protected_paths: tuple[str, ...] = ()) -> _LinkProof:
+def _proven_registration(
+    common_dir: Path,
+    checkout: Path,
+    *,
+    protected_paths: tuple[str, ...] = (),
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
+) -> _LinkProof:
     """The registration ``checkout``'s own link files prove, before Git or anything else reads through them.
 
     The link file must first pass the rule every seed obeys
@@ -788,11 +900,14 @@ def _proven_registration(common_dir: Path, checkout: Path, *, protected_paths: t
         admin_path = git_link_target(checkout.resolve(), content)
     except (OSError, RuntimeError, ValueError) as error:
         return _LinkProof("unknown", f"{link} cannot be read as a Git link: {type(error).__name__}")
+    if deadline is not None and time.monotonic() >= deadline:
+        return _LinkProof("unknown", "deadline_exceeded")
     registrations = common_dir / "worktrees"
     try:
         if admin_path.parent.resolve() != registrations.resolve():
             return _LinkProof("foreign", f"{link} leads into another repository")
-        unsafe_source = git_metadata_source_refusal(checkout, protected_paths=protected_paths)
+        with _bounded_git_metadata(deadline=deadline, env=env):
+            unsafe_source = git_metadata_source_refusal(checkout, protected_paths=protected_paths)
         if unsafe_source:
             return _LinkProof("unknown", unsafe_source)
         parent = os.open(registrations, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -836,6 +951,383 @@ def _registration_handle(registration: _Registration) -> Iterator[int | None]:
         yield handle if (found.st_dev, found.st_ino) == (registration.device, registration.inode) else None
     finally:
         os.close(handle)
+
+
+def _file_identity(path: Path) -> tuple[Any, ...] | None:
+    """What changes whenever the file or symlink at ``path`` is written or replaced; None when there is none."""
+    try:
+        found = path.stat(follow_symlinks=False)
+        target = os.readlink(path) if stat.S_ISLNK(found.st_mode) else None
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return found.st_mode, found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns, target
+
+
+def _user_git_configurations() -> list[Path]:
+    """Where Git looks for the configuration of the system and the user, whether anything is there or not."""
+    home, xdg = os.environ.get("HOME"), os.environ.get("XDG_CONFIG_HOME")
+    places = [os.environ.get("GIT_CONFIG_SYSTEM") or "/etc/gitconfig"]
+    if os.environ.get("GIT_CONFIG_GLOBAL"):
+        places.append(os.environ["GIT_CONFIG_GLOBAL"])
+    else:
+        places += [f"{home}/.gitconfig"] if home else []
+        places += [f"{xdg or f'{home}/.config'}/git/config"] if xdg or home else []
+    return [Path(place) for place in places if os.path.isabs(place)]
+
+
+def _path_steps(path: Path) -> Iterator[tuple[str, bytes]]:
+    """Each directory the kernel goes through on the way to ``path`` and the name it takes there, every link included."""
+    from collections import deque
+
+    raw = os.fspath(path)
+    if not os.path.isabs(raw):
+        raw = os.path.join(os.getcwd(), raw)
+    parts: deque[str] = deque(part for part in raw.split("/") if part and part != ".")
+    current = "/"
+    links = 0
+    while parts:
+        name = parts.popleft()
+        if name == ".":
+            continue
+        if name == "..":
+            current = os.path.dirname(current)
+            continue
+        yield current, os.fsencode(name)
+        entry = os.path.join(current, name)
+        try:
+            found = os.lstat(entry)
+        except (FileNotFoundError, NotADirectoryError):
+            current = entry
+            continue
+        if stat.S_ISLNK(found.st_mode):
+            links += 1
+            if links > 40:  # as many as the kernel follows
+                raise OSError(errno.ELOOP, "too many symbolic links", entry)
+            target = os.readlink(entry)
+            if os.path.isabs(target):
+                current = "/"
+            target_parts = [part for part in target.split("/") if part and part != "."]
+            for part in reversed(target_parts):
+                parts.appendleft(part)
+        else:
+            current = entry
+
+
+def _configuration(place: Path, git_dir: Path, common_dir: Path) -> tuple[bytes, set[Path]] | None:
+    """The settings in effect in the checkout ``place``, and every file that decides them, there or not.
+
+    The caller has proven before that Git may be asked there.
+    """
+    listed = worktree_cleanliness._git_metadata(place, "config", "--list", "--show-origin", "--includes", "-z")
+    if listed is None or listed.returncode != 0:
+        return None
+    files = {common_dir / "config", *_user_git_configurations()}
+    files |= {git_dir / name for name in ("gitdir", "commondir", "HEAD", "config.worktree")}
+    if not (place / ".git").is_dir():
+        files.add(place / ".git")
+    fields = [os.fsdecode(field) for field in listed.stdout.split(b"\0")]
+    for origin, setting in zip(fields[::2], fields[1::2], strict=False):
+        if not origin.startswith("file:"):
+            continue
+        source = place / origin.removeprefix("file:")
+        key, _, value = setting.partition("\n")
+        files.add(source)
+        if key == "include.path" or (key.startswith("includeif.") and key.endswith(".path")):
+            files.add(source.parent / os.path.expanduser(value))
+    # A configuration file or any directory step on the way may be a link, and
+    # what it leads to counts as well.
+    tracked = set(files)
+    for path in files:
+        tracked.add(Path(os.path.realpath(path)))
+        with contextlib.suppress(OSError):
+            for above, name in _path_steps(path):
+                step = Path(above, os.fsdecode(name))
+                with contextlib.suppress(OSError):
+                    if stat.S_ISLNK(step.lstat().st_mode):
+                        tracked.add(step)
+    return listed.stdout, tracked
+
+
+def _file_identities(files: Iterable[Path]) -> tuple[tuple[str, tuple[int, ...] | None], ...]:
+    return tuple((str(path), _file_identity(path)) for path in files)
+
+
+def _configuration_sources(
+    place: Path, *, protected_paths: tuple[str, ...] = (), deadline: float | None = None, env: dict[str, str] | None = None
+) -> tuple[tuple[str, tuple[int, ...] | None], ...] | None:
+    """The files that say where the remotes of ``place`` lead, as they are before that is asked; None when unproven.
+
+    Listed again after they were looked at, so none that counts by then is left out.
+    """
+    try:
+        with _bounded_git_metadata(deadline=deadline, env=env):
+            if git_metadata_source_refusal(place, protected_paths=protected_paths):
+                return None
+            places = worktree_cleanliness._git_directories(place, None, protected_paths)
+            if places.refusal or places.git_dir is None or places.common_dir is None:
+                return None
+            found = _configuration(place, places.git_dir, places.common_dir)
+            for _attempt in range(3):
+                if found is None:
+                    return None
+                seen = _file_identities(sorted(found[1]))
+                before, found = found, _configuration(place, places.git_dir, places.common_dir)
+                if found == before:
+                    return seen
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def _checkout_state(
+    common_dir: Path,
+    checkout: Path,
+    branch: str,
+    *,
+    protected_paths: tuple[str, ...] = (),
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[Any, ...] | None:
+    """All that an answer of Git about ``branch`` in ``checkout`` rests on, its registration first; None unless it is on ``branch``.
+
+    The same state before and after a few questions means that they were all
+    asked of one checkout: both links between it and its registration, the
+    ``commondir`` and the HEAD in there, every configuration file in effect with
+    what each includes, there or not, and the refs of the branch. Those refs come
+    last and by themselves: a push changes them, and nothing else says where it
+    went. All but the configuration is proven by the plain files alone, and only
+    then may Git follow what they lead to (``_proven_registration``).
+    """
+    registration = _proven_registration(
+        common_dir, checkout, protected_paths=protected_paths, deadline=deadline, env=env
+    ).registration
+    if registration is None or registration.recorded != registration.checkout:
+        return None
+    try:
+        places = worktree_cleanliness._git_directories(registration.checkout, None, protected_paths)
+        if (
+            places.refusal
+            or places.git_dir is None
+            or places.common_dir is None
+            or places.git_dir.resolve() != registration.admin
+            or places.common_dir.resolve() != common_dir
+        ):
+            return None
+        with _registration_handle(registration) as handle:
+            if handle is None or os.fsdecode(read_plain_git_file("HEAD", dir_fd=handle)).rstrip("\n") != (
+                f"ref: refs/heads/{branch}"
+            ):
+                return None
+        with _bounded_git_metadata(deadline=deadline, env=env):
+            found = _configuration(registration.checkout, registration.admin, common_dir)
+        if found is None:
+            return None
+        refs = [common_dir / ref for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}", "packed-refs")]
+        return registration, found[0], _file_identities(sorted(found[1])), _file_identities(refs)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _branch_holder_files(common_dir: Path) -> tuple[tuple[str, tuple[int, ...] | None], ...]:
+    """What changes whenever another checkout is registered, removed, moved or put on another branch.
+
+    Read before Git lists the worktrees and still the same later, it says that the
+    list holds: which checkouts there are, where each is, and what each HEAD names.
+    """
+    registrations = common_dir / "worktrees"
+    files = [common_dir / "HEAD", registrations]
+    seen = [(str(path), _file_identity(path)) for path in files]
+    with contextlib.suppress(FileNotFoundError), os.scandir(registrations) as entries:
+        for entry in entries:
+            for name in ("HEAD", "gitdir"):
+                seen.append((os.path.join(entry.path, name), _file_identity(Path(entry.path, name))))
+    return tuple(seen)
+
+
+def _checkout_unchanged(state: tuple[Any, ...]) -> bool:
+    """Whether every file a ``_checkout_state`` rests on is still the one it was, without Git or reading any."""
+    registration, _settings, *files = state
+    try:
+        return (
+            registration.checkout.lstat().st_ino == registration.checkout_inode
+            and registration.admin.lstat().st_ino == registration.inode
+            and all(_file_identity(Path(path)) == seen for path, seen in itertools.chain(*files))
+        )
+    except OSError:
+        return False
+
+
+class _FileWatch:
+    """What the kernel reports of some files from now on (inotify(7)), there or not.
+
+    Comparing files one after another leaves each of them open to change until the
+    last one was read. The kernel notes every change as it happens, and asking it
+    whether there was one opens no file and waits for nothing. OSError when it
+    cannot watch them.
+    """
+
+    # MODIFY, ATTRIB, CLOSE_WRITE, MOVED_FROM, MOVED_TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF
+    _CHANGES = 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800
+    # Of the watched directory itself: gone, moved, unmounted, no longer watched, or too much to report.
+    _LOST = 0x400 | 0x800 | 0x2000 | 0x4000 | 0x8000
+
+    def __init__(self, files: Iterable[Path], directories: Iterable[Path] = ()) -> None:
+        """Watch ``files``, and every entry of ``directories``.
+
+        Every directory is watched before anything in it, so what appears in between
+        is either there to be watched or reported. Path sets and symlink identities
+        are re-collected after all watches are installed; any mismatch marks the
+        watch changed so callers discard the stale proof and re-verify.
+        """
+        self._handle = -1
+        self._changed = False
+        self._names: dict[int, set[bytes] | None] = {}
+        files_list = list(files)
+        dirs_list = list(directories)
+        steps, before_identities, before_ok = self._collect(files_list, dirs_list)
+        if not before_ok:
+            self._changed = True
+        libc = ctypes.CDLL(None, use_errno=True)
+        self._handle = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self._handle < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        for directory, names in sorted(steps.items(), key=lambda step: len(Path(step[0]).parts)):
+            watch = libc.inotify_add_watch(self._handle, os.fsencode(directory), self._CHANGES)
+            if watch >= 0:
+                known = self._names.get(watch, set())
+                self._names[watch] = None if names is None or known is None else known | names
+            elif (error := ctypes.get_errno()) not in {errno.ENOENT, errno.ENOTDIR}:
+                # What is not there is reported where it would appear.
+                self.close()
+                raise OSError(error, "inotify_add_watch", directory)
+        after_steps, after_identities, after_ok = self._collect(files_list, dirs_list)
+        if not after_ok or after_steps != steps or after_identities != before_identities:
+            self._changed = True
+
+    @classmethod
+    def _collect(
+        cls, files: list[Path], directories: list[Path]
+    ) -> tuple[dict[str, set[bytes] | None], tuple[tuple[str, tuple[Any, ...] | None], ...], bool]:
+        steps: dict[str, set[bytes] | None] = {}
+        identities: dict[str, tuple[Any, ...] | None] = {}
+        targets: set[str] = set()
+        complete = True
+        for path in (*files, *directories):
+            targets.add(os.path.abspath(os.fspath(path)))
+            with contextlib.suppress(OSError):
+                targets.add(os.path.realpath(path))
+            try:
+                for above, name in cls._steps(path):
+                    steps.setdefault(above, set())
+                    if steps[above] is not None:
+                        steps[above].add(name)
+                    entry = os.path.join(above, os.fsdecode(name))
+                    if entry not in identities:
+                        identities[entry] = _file_identity(Path(entry))
+            except OSError:
+                complete = False
+        for directory in directories:
+            try:
+                resolved = os.path.realpath(directory)
+                steps[resolved] = None
+                identities[resolved] = _file_identity(Path(resolved))
+            except OSError:
+                complete = False
+        # Unrelated sibling writes inside traversed ancestor directories (e.g.
+        # /tmp) change directory mtime/ctime/size without changing any watched
+        # entry. Keep full metadata for files, symlinks, missing entries, and
+        # whole watched directories; compare (mode, dev, ino, target) for pure
+        # ancestor directories.
+        whole_dirs = {directory for directory, names in steps.items() if names is None}
+        normalized: list[tuple[str, tuple[Any, ...] | None]] = []
+        for entry, ident in sorted(identities.items()):
+            if (
+                ident is not None
+                and stat.S_ISDIR(ident[0])
+                and entry not in targets
+                and entry not in whole_dirs
+            ):
+                normalized.append((entry, (ident[0], ident[1], ident[2], ident[6])))
+            else:
+                normalized.append((entry, ident))
+        return steps, tuple(normalized), complete
+
+    _steps = staticmethod(_path_steps)
+
+    def changed(self, deadline: float | None = None) -> bool:
+        """Whether any of it changed since this was made and until now, or may have.
+
+        Drains up to two ``FIONREAD`` snapshots so notifications that arrive while
+        parsing an unrelated batch are still observed, never performs filesystem
+        metadata I/O, and conservatively reports ``True`` when notifications remain
+        unconsumed or when ``deadline`` is crossed during or after a drained batch.
+        """
+        if self._handle < 0:
+            return True
+        drained_any = False
+        for _pass in range(2):
+            if self._changed:
+                return True
+            waiting = struct.unpack("i", fcntl.ioctl(self._handle, termios.FIONREAD, bytes(4)))[0]
+            if waiting <= 0:
+                break
+            drained_any = True
+            while waiting > 0 and not self._changed:
+                if deadline is not None and time.monotonic() >= deadline:
+                    self._changed = True
+                    return True
+                try:
+                    reported = os.read(self._handle, 1 << 16)
+                except BlockingIOError:
+                    break
+                if not reported:
+                    break
+                waiting -= len(reported)
+                at = 0
+                while at < len(reported):
+                    watch, mask, _cookie, length = struct.unpack_from("iIII", reported, at)
+                    name = reported[at + 16 : at + 16 + length].rstrip(b"\0")
+                    at += 16 + length
+                    names = self._names.get(watch, set())
+                    self._changed |= bool(mask & self._LOST) or (bool(name) and (names is None or name in names))
+            if deadline is not None and time.monotonic() >= deadline:
+                self._changed = True
+                return True
+        if not self._changed:
+            if drained_any and deadline is not None and time.monotonic() >= deadline:
+                self._changed = True
+                return True
+            waiting = struct.unpack("i", fcntl.ioctl(self._handle, termios.FIONREAD, bytes(4)))[0]
+            if waiting > 0:
+                self._changed = True
+        return self._changed
+
+    def close(self) -> None:
+        handle, self._handle = self._handle, -1
+        if handle >= 0:
+            os.close(handle)
+
+    # One made for a caller who stopped waiting is nobody's to close.
+    __del__ = close
+
+
+def _watch_checkout(state: tuple[Any, ...] | None, *others: Path) -> tuple[_FileWatch | None, bool]:
+    """``(watch, unchanged)``: a watch on all that ``state`` rests on and on ``others``, and whether ``state`` still holds.
+
+    Compared after the watch began, so a state that is unchanged holds for as long
+    as the watch reports nothing. The watch is None when the kernel allows none.
+    """
+    files = [] if state is None else list(itertools.chain(*state[2:]))
+    watch = None
+    with contextlib.suppress(OSError):
+        watch = _FileWatch(
+            [*others, *(Path(path) for path, _seen in files)],
+            [Path(path) for path, seen in files if seen and stat.S_ISDIR(seen[0])],
+        )
+    unchanged = state is None or _checkout_unchanged(state)
+    if watch is not None and watch._changed:
+        unchanged = False
+    return watch, unchanged
 
 
 def _lock_reason(handle: int) -> str | None:
@@ -1351,8 +1843,15 @@ def _classify_worktree_dirt(
     return "real", []
 
 @_entrypoint
-def _git_output(cwd: Path, *args: str, env: dict[str, str] | None = None) -> tuple[int, str]:
+def _git_output(
+    cwd: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> tuple[int, str]:
     if not cwd or not Path(cwd).exists():
+        return 1, ""
+    if timeout is not None and timeout <= 0:
         return 1, ""
     try:
         proc = subprocess.run(
@@ -1362,9 +1861,10 @@ def _git_output(cwd: Path, *args: str, env: dict[str, str] | None = None) -> tup
             text=True,
             check=False,
             env={**os.environ, **env} if env else None,
+            timeout=timeout,
         )
         return proc.returncode, (proc.stdout or "").strip()
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return 1, ""
 
 @_entrypoint
@@ -1398,8 +1898,19 @@ def _run_git_network_command(
         return None, f"git network command could not start: {type(exc).__name__}: {exc}"
 
 @_entrypoint
-def _git_commit_oid(cwd: Path, ref: str) -> str | None:
-    returncode, output = _git_output(cwd, "rev-parse", "--verify", f"{ref}^{{commit}}")
+def _git_commit_oid(
+    cwd: Path,
+    ref: str,
+    *,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> str | None:
+    kwargs: dict[str, Any] = {}
+    if env is not None:
+        kwargs["env"] = env
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    returncode, output = _git_output(cwd, "rev-parse", "--verify", f"{ref}^{{commit}}", **kwargs)
     oid = output.splitlines()[0].strip() if output else ""
     return oid if returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{40,64}", oid) else None
 
@@ -3753,6 +4264,15 @@ def _resolve_worker_lease_target(
         fallback=binding.repo_id or "pantheon",
     )
     recorded_branch = str((task_record or {}).get("branch") or "").strip()
+    if isinstance(task_metadata, dict) and "branch" in task_metadata and canonical_record is not None:
+        queued_branch = str(task_metadata.get("branch") or "").strip()
+        canonical_branch = str(canonical_record.get("branch") or "").strip()
+        if queued_branch != canonical_branch:
+            return None, (
+                f"Cannot lease isolated worker worktree for {workspace_task_id}: "
+                f"canonical branch {canonical_branch or '(unset)'} drifted from "
+                f"queued event branch {queued_branch or '(unset)'}."
+            ), None
     branch = recorded_branch or worker_task_branch(config, workspace_task_id, task_record)
     if not branch_name_is_usable(branch):
         return None, "Cannot lease isolated worker worktree: invalid task branch.", None
@@ -5282,6 +5802,28 @@ def _lease_worker_workspace(
     # then tells the worker to run `$PANTHEON_STATUS_ROOT/scripts/ai-status.sh`
     # inside a repository that has no `scripts/` at all.
     fleet_root = config_path(config, "status_file").parents[0]
+    allocation_id = f"wlease-{secrets.token_hex(16)}"
+    # Only a later excuse for an unpublished branch needs this identity, so a Git
+    # that does not answer costs the launch no more than these seconds.
+    identity_deadline = time.monotonic() + LEASE_IDENTITY_TIMEOUT_SECONDS
+
+    def lease_identity() -> dict[str, Any] | None:
+        common_dir = _common_dir(repo_root, deadline=identity_deadline)
+        registration = (
+            _proven_registration(
+                common_dir, worktree_path, protected_paths=protected_paths, deadline=identity_deadline
+            ).registration
+            if common_dir is not None
+            else None
+        )
+        return _registration_identity(registration) if registration is not None else None
+
+    try:
+        registration_identity = worktree_cleanliness.call_before(
+            identity_deadline, lease_identity, name=("lease identity", str(worktree_path))
+        )
+    except TimeoutError:
+        registration_identity = None
     request.metadata.update(
         {
             "workspace_mode": "isolated_worktree",
@@ -5292,8 +5834,11 @@ def _lease_worker_workspace(
             "base_ref": base.remote_ref,
             "base_sha": base.sha,
             "base_relation": base_relation,
+            LEASE_ALLOCATION_ID_FIELD: allocation_id,
         }
     )
+    if registration_identity is not None:
+        request.metadata[LEASE_REGISTRATION_IDENTITY_FIELD] = dict(registration_identity)
     if protected_paths:
         request.metadata["protected_paths"] = list(protected_paths)
     materialized_context_files = materialize_worker_context_files(config, request, worktree_path)
@@ -5320,11 +5865,14 @@ def _lease_worker_workspace(
         "last_queue_event_id": queue_event_id,
         "last_target_agent": target_agent,
         "last_used_at": utc_now(),
+        LEASE_ALLOCATION_ID_FIELD: allocation_id,
         "materialized_context_files": materialized_context_files,
         "materialized_file_metadata": seed_metadata,
         "materialized_source_manifest": request.metadata.get("materialized_source_manifest", []),
         "source_manifest": request.metadata.get("source_manifest", []),
     }
+    if registration_identity is not None:
+        leases[workspace_task_id][LEASE_REGISTRATION_IDENTITY_FIELD] = dict(registration_identity)
     if protected_paths:
         leases[workspace_task_id]["protected_paths"] = list(protected_paths)
     if frozen_base is not None:

@@ -28,8 +28,12 @@ gate edited the done gate. So this one is deliberately incapable of choosing
 between two possible truths. When it cannot tell, it says so and stops.
 """
 
+import re
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
+
+from worker_workspace import branch_name_is_usable
 
 MERGE_ROUTE_FIELD = "merge_route"
 
@@ -55,6 +59,8 @@ REVIEW_GATE_STATUSES = frozenset({"review", "review_approved"})
 DELIVERY_EVIDENCE_FIELDS = frozenset(
     {
         "pr_number",
+        "pr_url",
+        "pr",
         "review_submission",
         "approved_head",
         "last_approved_head",
@@ -65,6 +71,10 @@ DELIVERY_EVIDENCE_FIELDS = frozenset(
         "delivery_blockers",
     }
 )
+
+_PULL_URL_PATH_RE = re.compile(r"^/([^/\s]+)/([^/\s]+)/pull/([1-9]\d*)$")
+_MAX_PR_NUMBER = (1 << 63) - 1
+_MAX_PR_NUMBER_DIGITS = len(str(_MAX_PR_NUMBER))
 
 _UNSET: Any = object()
 
@@ -123,34 +133,233 @@ def task_has_unresolved_blocker_or_wait(
     return bool(_text(task.get("waiting_for"))) and waiting_for_is_historical is not True
 
 
+def _pr_field_declared(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (dict, list, tuple, set)):
+        return bool(value)
+    if isinstance(value, int):
+        return value != 0
+    return bool(_text(value))
+
+
+def _positive_pr_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 < value <= _MAX_PR_NUMBER else None
+    text = _text(value)
+    if not text or len(text) > _MAX_PR_NUMBER_DIGITS:
+        return None
+    if text.isascii() and text.isdigit():
+        stripped = text.lstrip("0")
+        if not stripped:
+            return None
+        try:
+            number = int(stripped)
+        except ValueError:
+            return None
+        return number if 0 < number <= _MAX_PR_NUMBER else None
+    return None
+
+
+def _parse_pr_url_number(
+    raw: Any,
+    *,
+    repository: str | None = None,
+    host: str | None = None,
+) -> int | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+        or (port is not None and port != 443)
+    ):
+        return None
+    expected_host = (host or "github.com").strip().lower()
+    if not expected_host or (parsed.hostname or "").strip().lower() != expected_host:
+        return None
+    trimmed_path = (parsed.path or "").rstrip("/")
+    match = _PULL_URL_PATH_RE.fullmatch(trimmed_path)
+    if not match:
+        return None
+    owner, repo, num_str = match.groups()
+    if repository is not None and f"{owner}/{repo}".casefold() != repository.strip().casefold():
+        return None
+    return _positive_pr_int(num_str)
+
+
+def task_pull_request_reference(
+    task: dict[str, Any],
+    *,
+    repository: str | None = None,
+    host: str | None = None,
+) -> tuple[bool, int | None]:
+    """Return ``(has_declared_pr, resolved_pr_number)`` across ``pr_number``, ``pr_url``, and legacy ``pr``.
+
+    Only ``(False, None)`` confirms that the task declares no PR. Any declared
+    but malformed, cross-host, cross-repo, or conflicting field returns
+    ``(True, None)`` so callers keep PR status unknown (fail-closed) and never
+    query another host or repository.
+    """
+    declared_any = False
+    numbers: set[int] = set()
+    invalid = False
+
+    raw_number = task.get("pr_number")
+    if _pr_field_declared(raw_number):
+        declared_any = True
+        parsed = _positive_pr_int(raw_number)
+        if parsed is None:
+            invalid = True
+        else:
+            numbers.add(parsed)
+
+    raw_url = task.get("pr_url")
+    if _pr_field_declared(raw_url):
+        declared_any = True
+        parsed = _parse_pr_url_number(raw_url, repository=repository, host=host)
+        if parsed is None:
+            invalid = True
+        else:
+            numbers.add(parsed)
+
+    raw_legacy = task.get("pr")
+    if _pr_field_declared(raw_legacy):
+        declared_any = True
+        if isinstance(raw_legacy, bool):
+            invalid = True
+        elif isinstance(raw_legacy, int):
+            parsed = _positive_pr_int(raw_legacy)
+            if parsed is not None:
+                numbers.add(parsed)
+            else:
+                invalid = True
+        elif isinstance(raw_legacy, str):
+            text = raw_legacy.strip()
+            candidate = text[1:] if text.startswith("#") else text
+            parsed = _positive_pr_int(candidate)
+            if parsed is None:
+                parsed = _parse_pr_url_number(text, repository=repository, host=host)
+            if parsed is None:
+                invalid = True
+            else:
+                numbers.add(parsed)
+        elif isinstance(raw_legacy, dict):
+            sub_declared = False
+            sub_num = raw_legacy.get("number")
+            if _pr_field_declared(sub_num):
+                sub_declared = True
+                parsed = _positive_pr_int(sub_num)
+                if parsed is None:
+                    invalid = True
+                else:
+                    numbers.add(parsed)
+            sub_url = raw_legacy.get("url")
+            if _pr_field_declared(sub_url):
+                sub_declared = True
+                parsed = _parse_pr_url_number(sub_url, repository=repository, host=host)
+                if parsed is None:
+                    invalid = True
+                else:
+                    numbers.add(parsed)
+            if not sub_declared:
+                invalid = True
+        else:
+            invalid = True
+
+    if not declared_any:
+        return False, None
+    if invalid or len(numbers) != 1:
+        return True, None
+    return True, next(iter(numbers))
+
+
 def task_has_delivery_evidence(task: dict[str, Any]) -> bool:
     """Return whether a task record proves that branch work was materialized.
 
-    A positive PR number is evidence even when the PR lookup later fails.  The
-    other fields are records written by review, routing, and delivery paths;
-    any non-empty value must keep the missing-branch guard fail-closed.
+    A positive PR number, PR URL, or legacy ``pr`` field is evidence even when
+    the PR lookup later fails. The other fields are records written by review,
+    routing, and delivery paths; any non-empty value must keep the
+    missing-branch guard fail-closed.
     """
 
-    pr_number = task.get("pr_number")
-    if isinstance(pr_number, bool):
-        if pr_number:
-            return True
-    else:
-        try:
-            if int(pr_number or 0) > 0:
+    for pr_field in ("pr_number", "pr"):
+        value = task.get(pr_field)
+        if isinstance(value, bool):
+            if value:
                 return True
-        except (TypeError, ValueError):
-            if _text(pr_number):
+        elif isinstance(value, (dict, list, tuple, set)):
+            if value:
                 return True
+        else:
+            raw_text = _text(value)
+            if len(raw_text) > _MAX_PR_NUMBER_DIGITS:
+                return True
+            try:
+                if int(value or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                if raw_text:
+                    return True
 
-    for field in DELIVERY_EVIDENCE_FIELDS - {"pr_number"}:
+    for field in DELIVERY_EVIDENCE_FIELDS - {"pr_number", "pr"}:
         value = task.get(field)
-        if isinstance(value, (dict, list, tuple, set)):
+        if isinstance(value, bool):
+            if value:
+                return True
+        elif isinstance(value, (dict, list, tuple, set)):
             if value:
                 return True
         elif _text(value):
             return True
     return False
+
+
+def _pull_request_head_is_same_repository(pull_request_record: dict[str, Any]) -> bool:
+    """Confirm an OPEN PR's head branch lives in the same repository as its base.
+
+    Fail closed when ``isCrossRepository`` is missing or not ``False``, or when
+    explicit repository metadata disagrees with ``baseRepository``.
+    """
+    if pull_request_record.get("isCrossRepository") is not False:
+        return False
+    if "headRepositoryMatchesBase" in pull_request_record and (
+        pull_request_record.get("headRepositoryMatchesBase") is not True
+    ):
+        return False
+    base_repo = _text(pull_request_record.get("baseRepository"))
+    if base_repo and (
+        "headRepository" in pull_request_record
+        or "headRepositoryOwner" in pull_request_record
+    ):
+        head_repo = pull_request_record.get("headRepository")
+        head_owner = pull_request_record.get("headRepositoryOwner")
+        head_slug = ""
+        if isinstance(head_repo, dict):
+            head_slug = _text(head_repo.get("nameWithOwner"))
+            if not head_slug:
+                owner_login = _text(
+                    head_owner.get("login") if isinstance(head_owner, dict) else ""
+                )
+                repo_name = _text(head_repo.get("name"))
+                if owner_login and repo_name:
+                    head_slug = f"{owner_login}/{repo_name}"
+        if not head_slug or head_slug.casefold() != base_repo.casefold():
+            return False
+    return True
 
 
 def task_reality_findings(
@@ -162,6 +371,9 @@ def task_reality_findings(
     merge_group_recovery: bool | str = False,
     board_obligation_reason: Any = _UNSET,
     waiting_for_is_historical: bool = False,
+    unpublished_initial_execution: bool = False,
+    pr_head_branch_exists: bool | None = None,
+    pr_head_branch_usable: Any = _UNSET,
 ) -> list[dict[str, Any]]:
     """Describe every way ``task`` disagrees with what it names.
 
@@ -182,6 +394,9 @@ def task_reality_findings(
     board probes keep warning removal fail-closed. ``waiting_for_is_historical``
     is positive proof from ai_status.waiting_for_is_historical_resolved_pointer;
     worker waits not covered by the obligation verdict still need this proof.
+    ``unpublished_initial_execution`` is positive proof that the task's first
+    dispatched run still holds its lease on exactly this branch and has never
+    pushed it; anything but ``True`` is no proof.
 
     Every finding carries ``repairable``. A repairable finding states the single
     value reality allows; the rest carry only a description.
@@ -201,17 +416,43 @@ def task_reality_findings(
 
     # Assignment creates the durable task before the per-task branch is
     # published.  That is an expected pre-materialization state only for a
-    # plain todo record.  Once the task has advanced, or any PR/delivery fact
-    # exists, a missing branch remains an integrity failure.
+    # plain todo record, and for the started one whose first execution is
+    # proven to be still working towards its first push.  Once the task has
+    # advanced further, or any PR/delivery fact or open obligation exists, a
+    # missing branch remains an integrity failure.
     pre_materialization = (
-        status == "todo"
-        and pull_request_record is None
+        pull_request_record is None
         and not task_has_delivery_evidence(task)
+        and (
+            status == "todo"
+            or (
+                status == "in_progress"
+                and unpublished_initial_execution is True
+                and pull_request_confirmed_absent
+                and not task_has_unresolved_blocker_or_wait(
+                    task,
+                    board_obligation_reason=board_obligation_reason,
+                    waiting_for_is_historical=waiting_for_is_historical,
+                )
+            )
+        )
     )
     if branch and branch_exists is False and not pre_materialization:
         # A branch that no longer resolves cannot be leased, and every dispatch
         # fails `unverifiable_refs` until someone corrects the record.
-        if pr_state == "OPEN" and pr_head_ref and pr_head_ref != branch:
+        if (
+            pr_state == "OPEN"
+            and pull_request_record is not None
+            and pr_head_ref
+            and pr_head_ref != branch
+            and pr_head_branch_exists is True
+            and _pull_request_head_is_same_repository(pull_request_record)
+            and (
+                pr_head_branch_usable is True
+                if pr_head_branch_usable is not _UNSET
+                else branch_name_is_usable(pr_head_ref)
+            )
+        ):
             findings.append(
                 {
                     "kind": "branch_missing",
@@ -225,14 +466,19 @@ def task_reality_findings(
                 }
             )
         else:
+            pr_suffix = (
+                "its PR status could not be verified"
+                if pull_request is _UNSET
+                else "no open PR names a replacement"
+            )
             findings.append(
                 {
                     "kind": "branch_missing",
                     "repairable": False,
                     "field": "branch",
                     "detail": (
-                        f"recorded branch `{branch}` does not exist on the remote and no open "
-                        "PR names a replacement; an owner must point the task at real work"
+                        f"recorded branch `{branch}` does not exist on the remote and "
+                        f"{pr_suffix}; an owner must point the task at real work"
                     ),
                 }
             )
@@ -397,8 +643,8 @@ def reconcile_tasks(
 
     ``probe`` supplies the reality for one task as a mapping with
     ``pull_request``, ``branch_exists`` and optionally ``head_has_review_gate``,
-    ``merge_group_recovery``, ``board_obligation_reason`` and
-    ``waiting_for_is_historical``. Only an explicit clear board verdict permits
+    ``merge_group_recovery``, ``board_obligation_reason``,
+    ``waiting_for_is_historical`` and ``unpublished_initial_execution``. Only an explicit clear board verdict permits
     removal of an obsolete warning; independent findings do not need it.
     Injecting it keeps this module free of network calls and testable against
     the exact drifts observed in production.
@@ -428,6 +674,9 @@ def reconcile_tasks(
             merge_group_recovery=reality.get("merge_group_recovery") or False,
             board_obligation_reason=reality.get("board_obligation_reason", _UNSET),
             waiting_for_is_historical=reality.get("waiting_for_is_historical", False),
+            unpublished_initial_execution=reality.get("unpublished_initial_execution", False),
+            pr_head_branch_exists=reality.get("pr_head_branch_exists"),
+            pr_head_branch_usable=reality.get("pr_head_branch_usable", _UNSET),
         )
         if not findings:
             continue

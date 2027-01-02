@@ -46,6 +46,7 @@ from multi_repo_registry import (
 )
 from runtime_state import enqueue_event
 from watch_events import render_wakeup_message
+from worktree_cleanliness import call_before
 
 COMMENT_MARKER = "<!-- pantheon-bus -->"
 BUS_END_MARKER = "<!-- /pantheon-bus -->"
@@ -414,21 +415,27 @@ def remote_branch_heads(remote: str = "origin") -> dict[str, str]:
     return heads
 
 
+_GITHUB_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+
+
 def run_gh_process(
     args: list[str],
     *,
     timeout_seconds: float,
     gh_binary: str | None = None,
+    host: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     # Avoid subprocess.run(..., timeout=...) here: if gh gets wedged in I/O,
     # subprocess.run waits on teardown and can stall the supervisor heartbeat.
     binary = gh_binary or resolve_gh_binary() or "gh"
+    env = {**os.environ, "GH_HOST": host} if host is not None else None
     with tempfile.TemporaryFile() as stdout_handle, tempfile.TemporaryFile() as stderr_handle:
         process = subprocess.Popen(
             [binary, *args],
             cwd=str(ROOT),
             stdout=stdout_handle,
             stderr=stderr_handle,
+            env=env,
             start_new_session=True,
         )
         try:
@@ -494,23 +501,64 @@ def run_git_network_process(
         return subprocess.CompletedProcess(["git", *args], process.returncode or 0, stdout, stderr)
 
 
-def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.CompletedProcess[str]:
-    gh_binary = resolve_gh_binary()
+def run_gh(
+    args: list[str],
+    *,
+    allow_offline: bool = True,
+    deadline: float | None = None,
+    config: dict[str, Any] | None = None,
+    host: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``gh`` and return its successful result.
+
+    ``deadline`` is a ``time.monotonic`` value for all of it: finding the CLI,
+    starting it, reading its answer and cleaning up after it, also while one of
+    them does not return (``call_before``). An answer that comes later is refused.
+    The timeout is then the one in ``config``, which the caller holds already:
+    reading the file again would wait on the disk outside the deadline.
+    When ``host`` is given, it is validated and forwarded as ``GH_HOST`` so the
+    request cannot silently fall back to ``gh``'s default configured host.
+    """
+    normalized_host: str | None = None
+    if host is not None:
+        normalized_host = str(host).strip().lower()
+        if not normalized_host or not _GITHUB_HOST_RE.match(normalized_host):
+            raise GitHubBusError(f"Invalid GitHub host: {host!r}")
+
+    def timed_out(seconds: float) -> GitHubBusError:
+        message = f"GitHub CLI timed out after {int(seconds)}s while running: gh {' '.join(args)}"
+        return GitHubBusOffline(message) if allow_offline else GitHubBusError(message)
+
+    if deadline is not None and time.monotonic() >= deadline:
+        raise timed_out(0)
+    try:
+        gh_binary = call_before(deadline, resolve_gh_binary, name="gh lookup")
+    except TimeoutError as exc:
+        raise timed_out(0) from exc
     if not gh_binary:
         raise GitHubBusError("GitHub CLI `gh` is not installed.")
     timeout_seconds = 8.0
     try:
-        cfg = load_config()
+        cfg = load_config() if deadline is None else config or {}
         timeout_seconds = float((cfg.get("github_bus", {}) or {}).get("command_timeout_seconds", 8))
     except Exception:
         timeout_seconds = 8.0
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise timed_out(0)
+        timeout_seconds = min(timeout_seconds, remaining) if timeout_seconds > 0 else remaining
+    extra_kwargs = {"host": normalized_host} if normalized_host is not None else {}
     try:
-        proc = run_gh_process(args, timeout_seconds=timeout_seconds, gh_binary=gh_binary)
-    except subprocess.TimeoutExpired as exc:
-        message = f"GitHub CLI timed out after {int(timeout_seconds)}s while running: gh {' '.join(args)}"
-        if allow_offline:
-            raise GitHubBusOffline(message) from exc
-        raise GitHubBusError(message) from exc
+        proc = call_before(
+            deadline,
+            lambda: run_gh_process(
+                args, timeout_seconds=timeout_seconds, gh_binary=gh_binary, **extra_kwargs
+            ),
+            name=("gh", *args),
+        )
+    except (subprocess.TimeoutExpired, TimeoutError) as exc:
+        raise timed_out(timeout_seconds) from exc
     if proc.returncode == 0:
         return proc
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()

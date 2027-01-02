@@ -10,6 +10,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -27,6 +29,7 @@ import github_bus
 import github_cloud_relay
 import github_reconciliation
 import status_transition
+import worker_workspace
 from check_task_delivery_identity import inspect_delivery_identity
 from common import load_jsonl
 from github_command_parser import GitHubCommand
@@ -1500,6 +1503,197 @@ class GitHubBusProcessTests(unittest.TestCase):
                 github_bus.run_gh(["auth", "status"], allow_offline=False)
 
             self.assertEqual(run_gh_process.call_args.kwargs["gh_binary"], str(vendored))
+
+    def test_run_gh_binds_explicit_host_and_rejects_invalid_host(self) -> None:
+        answer = subprocess.CompletedProcess(["gh"], 0, "[]", "")
+        with (
+            mock.patch.object(github_bus, "resolve_gh_binary", return_value="gh"),
+            mock.patch.object(github_bus, "run_gh_process", return_value=answer) as running,
+        ):
+            github_bus.run_gh(["api", "repos/o/r/activity"], host="github.com", config={})
+            self.assertEqual(running.call_args.kwargs.get("host"), "github.com")
+            github_bus.run_gh(["api", "repos/o/r/activity"], config={})
+            self.assertNotIn("host", running.call_args.kwargs)
+            for bad in ("", "   ", "https://github.com", "github.com/extra", "bad host", "-bad"):
+                with self.subTest(bad_host=bad), self.assertRaises(github_bus.GitHubBusError):
+                    github_bus.run_gh(["api", "repos/o/r/activity"], host=bad, config={})
+            self.assertEqual(running.call_count, 2)
+
+        place = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fake_gh = place / "gh"
+        fake_gh.write_text("#!/bin/sh\nprintf '%s' \"${GH_HOST-__UNSET__}\"\n", encoding="utf-8")
+        fake_gh.chmod(0o755)
+        with (
+            mock.patch.object(common, "ROOT", place),
+            mock.patch.dict(os.environ, {"GH_HOST": "ghe.example.test"}, clear=False),
+        ):
+            proc = github_bus.run_gh_process(
+                ["api", "repos/o/r/activity"], timeout_seconds=5.0, gh_binary=str(fake_gh), host="github.com"
+            )
+            self.assertEqual(proc.stdout, "github.com")
+            proc_default = github_bus.run_gh_process(
+                ["api", "repos/o/r/activity"], timeout_seconds=5.0, gh_binary=str(fake_gh)
+            )
+            self.assertEqual(proc_default.stdout, "ghe.example.test")
+
+    def test_run_gh_does_not_wait_for_a_lookup_that_hangs(self) -> None:
+        release, lookups = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def resolve() -> str:
+            lookups.append(threading.current_thread())
+            release.wait(60)
+            return "gh"
+
+        answer = subprocess.CompletedProcess(["gh"], 0, "[]", "")
+        with (
+            mock.patch.object(github_bus, "resolve_gh_binary", side_effect=resolve),
+            mock.patch.object(github_bus, "run_gh_process", return_value=answer) as running,
+        ):
+            # The second does not even wait its time out: the first still hangs.
+            for budget in (0.3, 60.0):
+                started = time.monotonic()
+                with self.assertRaises(github_bus.GitHubBusOffline):
+                    github_bus.run_gh(["api", "x"], deadline=started + budget, config={})
+                self.assertLess(time.monotonic() - started, 5.0)
+            self.assertEqual(len(lookups), 1)
+            release.set()
+            lookups[0].join(30)
+            self.assertFalse(lookups[0].is_alive())
+            # What it found came too late and starts nothing.
+            running.assert_not_called()
+            self.assertIs(github_bus.run_gh(["api", "x"], deadline=time.monotonic() + 60, config={}), answer)
+
+    def test_remote_commands_do_not_wait_for_a_disk_that_hangs(self) -> None:
+        """Before the process, while it starts, and once it is over but its output cannot be read."""
+        place = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        gh = place / "gh"
+        gh.write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
+        gh.chmod(0o755)
+        self.enterContext(mock.patch.object(common, "ROOT", place))
+        self.enterContext(mock.patch.object(github_bus, "resolve_gh_binary", return_value=str(gh)))
+        real_file, real_start = tempfile.TemporaryFile, subprocess.Popen
+
+        class OnDisk:
+            def __init__(self, stuck) -> None:
+                self.file, self.stuck = real_file(), stuck
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc) -> None:
+                self.file.close()
+
+            def __getattr__(self, name):
+                return getattr(self.file, name)
+
+            def read(self) -> bytes:
+                self.stuck("output")
+                return self.file.read()
+
+        def gh_call(budget):
+            try:
+                return github_bus.run_gh(["api", "x"], deadline=time.monotonic() + budget, config={}).stdout
+            except github_bus.GitHubBusOffline:
+                return "late"
+
+        url = "https://github.com/o/r"
+
+        def source_call(budget):
+            # There is no repository here, so an answer in time is None as well.
+            with mock.patch.object(dispatch_engine, "_origin_url", return_value=url):
+                try:
+                    return dispatch_engine._remote_branch_names(budget, ("github.com", "o/r"))
+                except dispatch_engine._OriginElsewhere:
+                    return "unverified"
+
+        def git_call(budget):
+            with mock.patch.object(worker_workspace, "_git_output", return_value=(0, url)):
+                return source_call(budget)
+
+        for stage in ("file", "start", "output"):
+            # Git starts here to say where the list would come from, before it asks there.
+            source = [(source_call, "unverified")] if stage == "start" else []
+            for ask, late in ((gh_call, "late"), (git_call, None), *source):
+                with self.subTest(stage=stage, ask=ask.__name__):
+                    release, waiting = threading.Event(), []
+
+                    def stuck(at, _stage=stage, _release=release, _waiting=waiting) -> None:
+                        if at == _stage:
+                            _waiting.append(threading.current_thread())
+                            _release.wait(60)
+
+                    def file(_stuck=stuck):
+                        _stuck("file")
+                        return OnDisk(_stuck)
+
+                    def start(*args, _stuck=stuck, **kwargs):
+                        _stuck("start")
+                        return real_start(*args, **kwargs)
+
+                    with (
+                        mock.patch.object(tempfile, "TemporaryFile", file),
+                        mock.patch.object(subprocess, "Popen", start),
+                    ):
+                        try:
+                            # The second call does not join the first one, which still hangs.
+                            for budget in (2.0 if stage == "output" or ask is source_call else 0.3, 60.0):
+                                started = time.monotonic()
+                                self.assertEqual(ask(budget), late)
+                                self.assertLess(time.monotonic() - started, 10.0)
+                            self.assertEqual(len(waiting), 1)
+                            self.assertIsNot(waiting[0], threading.main_thread())
+                        finally:
+                            release.set()
+                            for thread in waiting:
+                                if thread is not threading.main_thread():
+                                    thread.join(30)
+                                    self.assertFalse(thread.is_alive())
+                    self.assertEqual(ask(60.0), "[]\n" if ask is gh_call else None)
+
+    def test_run_gh_deadline_covers_finding_the_cli_and_reading_its_answer(self) -> None:
+        answer = subprocess.CompletedProcess(["gh"], 0, "[]", "")
+        for name, resolve_takes, answer_takes, configured, expected in (
+            ("in time", 1, 1, 8, 8),
+            ("the deadline is nearer than the configured timeout", 4, 1, 8, 6),
+            ("no configured timeout", 4, 1, 0, 6),
+            ("finding the CLI took all of it", 10, 0, 8, None),
+            ("the answer came after it", 1, 9, 8, 8),
+        ):
+            clock = [100.0]
+
+            def resolve(_clock=clock, _takes=resolve_takes) -> str:
+                _clock[0] += _takes
+                return "gh"
+
+            def run(_args, *, timeout_seconds, gh_binary, _clock=clock, _takes=answer_takes):
+                _clock[0] += _takes
+                return answer
+
+            with (
+                self.subTest(name),
+                mock.patch.object(github_bus.time, "monotonic", side_effect=lambda _clock=clock: _clock[0]),
+                mock.patch.object(github_bus, "resolve_gh_binary", side_effect=resolve) as resolving,
+                # The caller's configuration is used; the file is not read again.
+                mock.patch.object(github_bus, "load_config", side_effect=AssertionError("read under a deadline")),
+                mock.patch.object(github_bus, "run_gh_process", side_effect=run) as running,
+            ):
+                arguments = {"deadline": 110.0, "config": {"github_bus": {"command_timeout_seconds": configured}}}
+                if resolve_takes + answer_takes < 10:
+                    self.assertIs(github_bus.run_gh(["api", "x"], **arguments), answer)
+                else:
+                    with self.assertRaises(github_bus.GitHubBusOffline):
+                        github_bus.run_gh(["api", "x"], **arguments)
+                self.assertEqual(
+                    [call.kwargs["timeout_seconds"] for call in running.call_args_list],
+                    [] if expected is None else [expected],
+                )
+                # Once it is over, nothing is even looked for.
+                clock[0] = 110.0
+                resolving.reset_mock()
+                with self.assertRaises(github_bus.GitHubBusError):
+                    github_bus.run_gh(["api", "x"], allow_offline=False, **arguments)
+                resolving.assert_not_called()
 
 
 class GitHubCoordinationCommandTests(unittest.TestCase):
@@ -4176,6 +4370,7 @@ class MergeGroupReconciliationTests(unittest.TestCase):
             ).stdout.strip()
 
         git("init", "-q", "-b", "dev")
+        git("remote", "add", "origin", "https://github.com/o/r.git")
         git("config", "user.email", "worker@pantheon.local")
         git("config", "user.name", "Worker")
         git("commit", "-q", "--allow-empty", "-m", "bootstrap")
@@ -5775,6 +5970,7 @@ class MergeGroupReconciliationTests(unittest.TestCase):
             reality = (mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False),)
         else:
             reality = (
+                mock.patch.object(common, "ROOT", self._source_repo()),
                 mock.patch.object(dispatch_engine, "_this_repository_slug", return_value="o/r"),
                 mock.patch.object(dispatch_engine, "_remote_branch_names",
                                   return_value={str(self.task.get("branch") or "")}),
@@ -7567,6 +7763,7 @@ class MergeGroupReconciliationTests(unittest.TestCase):
         dispatch_engine._sync_supervisor_scope()
         status = supervisor.load_status(self.config)
         with (
+            mock.patch.object(common, "ROOT", self._source_repo()),
             mock.patch("github_bus.run_gh", side_effect=run_gh),
             mock.patch.object(dispatch_engine, "_this_repository_slug", return_value="o/r"),
             mock.patch.object(dispatch_engine, "_remote_branch_names",
@@ -7595,6 +7792,7 @@ class MergeGroupReconciliationTests(unittest.TestCase):
         PR is read for them. An answer naming another number is no answer.
         """
         status_path, route, _cause = self._legacy_board()
+        source_repo = self._source_repo()
         repos_root = Path(status_path).parent
         (repos_root / "ext").mkdir()
         (repos_root / "other").mkdir()
@@ -7661,6 +7859,7 @@ class MergeGroupReconciliationTests(unittest.TestCase):
         def reconcile(this_repo):
             status = supervisor.load_status(self.config)
             with (
+                mock.patch.object(common, "ROOT", source_repo),
                 mock.patch("github_bus.run_gh", side_effect=run_gh),
                 mock.patch.object(dispatch_engine, "_this_repository_slug", return_value=this_repo),
                 mock.patch.object(dispatch_engine, "_remote_branch_names", return_value=set(branches)),
