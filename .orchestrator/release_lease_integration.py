@@ -4076,7 +4076,9 @@ def _should_keep_issuing_on_transient_lookup(
     Confirmed authorization refusals or an observed duplicate original for this
     same approval must still follow the normal revoke/block path.
     """
-    if not errors or not set(errors).issubset({_LEASE_LOOKUP_FAILED, _UNKNOWN_LEASE_STATE}):
+    # An observed unknown lifecycle is a confirmed contradiction, not an
+    # unavailable read. Only a pure query failure can keep delivery pending.
+    if set(errors) != {_LEASE_LOOKUP_FAILED}:
         return False
     own_id = durable_record.get("lease_id")
     if any(
@@ -4139,6 +4141,10 @@ def _process_single_release_task(
         and previous.get("request_fingerprint") == fingerprint
         and previous.get("state") == "issuing"
     )
+    if is_pending_recovery and not _keeps_its_request(previous, request):
+        # A matching fingerprint does not prove the complete authorization is
+        # unchanged. Do not adopt a replacement request as the retry baseline.
+        return False, None, [_AUTHORIZATION_CHANGED]
     if isinstance(previous, dict) and previous.get("request_fingerprint") == fingerprint:
         if previous.get("state") in _NO_RETRY_STATES and not is_pending_recovery:
             return False, None, [

@@ -733,7 +733,7 @@ def test_archive_and_expired_submission_cannot_authorize_stale_actions(
             assert commit(config, latest)
         landed = commit(config, status)
         if state == "expired_before_dispatch" and boundary == "expired_cas":
-            assert not landed
+            assert not landed  # This invocation's stale terminal snapshot loses.
         if landed and state == "issued" and boundary.startswith("expired_"):
             clock[0] = NOW + timedelta(seconds=61)
             harness["store_clock"][0] = clock[0]
@@ -749,14 +749,25 @@ def test_archive_and_expired_submission_cannot_authorize_stale_actions(
     assert not revoked
     assert store.get(other["lease_id"]) == other_row
     assert store.get(originals[0]["lease_id"]) == (changed_rows[0] if changed_rows else originals[0])
-    settled = store.list_records(), list(default_entry["calls"])
-    default_entry["run"](commit=submit, clock=lambda: clock[0])
-    assert settled == (store.list_records(), list(default_entry["calls"]))
-    assert not revoked
     status = _read_status(harness)
     if boundary == "expired_cas":
         assert status["tasks"][1]["concurrent_note"] == "preserve competing revision"
         assert status["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issued"
+        assert status["tasks"][1][bridge.ISSUANCE_FIELD]["dispatch"] == "pending"
+    settled = store.list_records(), list(default_entry["calls"])
+    # A new cycle can settle the pending checkpoint against the latest board.
+    # Do not make the original one-shot competing CAS reject every later cycle.
+    default_entry["run"](clock=lambda: clock[0])
+    assert settled == (store.list_records(), list(default_entry["calls"]))
+    assert not revoked
+    if boundary == "expired_cas":
+        status = _read_status(harness)
+        assert status["tasks"][1]["concurrent_note"] == "preserve competing revision"
+        assert status["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "expired_before_dispatch"
+        assert status["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["admitted"] is False
+        terminal = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+        assert not default_entry["run"](clock=lambda: clock[0])
+        assert terminal == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
     terminal = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     assert not default_entry["run"](commit=submit, clock=lambda: clock[0])
     assert terminal == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
@@ -977,9 +988,26 @@ def test_a_withdrawal_after_the_issued_receipt_is_refused_and_retires_only_its_o
     calls = ["secret", "dispatch", *(["secret"] if path == "fresh" else [])]
     assert default_entry["calls"] == calls
     settled = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+    if company == "receipt":
+        # The first cycle left the other writer's snapshot untouched. A later
+        # cycle may refuse that same-bound pending checkpoint, but never deliver
+        # it, replace its audit metadata or clean up any other original.
+        assert default_entry["run"]()
+        task = _read_status(harness)["tasks"][1]
+        record = task[bridge.ISSUANCE_FIELD]
+        assert record["state"] == "blocked" and record["dispatch"] == "blocked"
+        assert record["operator_audit"] == "competing-writer"
+        assert _UNCLASSIFIED in record["receipt"]["errors"]
+        assert record["receipt"]["admitted"] is False
+        assert record["receipt"]["lease_id"] == own["lease_id"]
+        assert revoked == [own["lease_id"]]
+        after[own["lease_id"]] = store.get(own["lease_id"])
+        assert after[own["lease_id"]]["state"] == "revoked"
+        assert bridge._immutable_record(after[own["lease_id"]]) == bridge._immutable_record(own)
+        settled = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     assert not default_entry["run"]()
     assert settled == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
-    assert default_entry["calls"] == calls and len(revoked) == retired
+    assert default_entry["calls"] == calls and len(revoked) == (retired or company == "receipt")
     assert {row["lease_id"]: row for row in store.list_records()} == after
 
 
@@ -1557,6 +1585,18 @@ def test_every_confirmed_original_survives_terminal_and_publication_paths(
     assert default_entry["calls"] == [] and store.get(other["lease_id"]) == other_before
     if raced:
         assert task["concurrent_note"] == "retain after duplicate cleanup"
+    if boundary == "blocked_submission_race":
+        # Duplicate cleanup succeeded, while only the terminal board CAS lost.
+        # Recovery settles the same pending checkpoint without signing, delivery
+        # or revoking either original a second time.
+        durable = store.list_records(), list(revoked)
+        assert default_entry["run"](clock=lambda: clock[0])
+        task = _read_status(harness)["tasks"][1]
+        assert task[bridge.ISSUANCE_FIELD]["state"] == "blocked"
+        assert task[bridge.ISSUANCE_FIELD]["receipt"]["owned_lease_receipts"] == receipt["owned_lease_receipts"]
+        assert task["concurrent_note"] == "retain after duplicate cleanup"
+        assert (store.list_records(), list(revoked)) == durable
+        assert default_entry["calls"] == []
     settled = harness["status_path"].read_bytes(), store.list_records(), list(revoked)
     assert not default_entry["run"](clock=lambda: clock[0])
     assert (harness["status_path"].read_bytes(), store.list_records(), list(revoked)) == settled
@@ -4622,13 +4662,16 @@ def test_the_last_shared_read_refuses_every_contradiction_it_has_seen(
     consistent = all(row == row_c for _, row in seen) and not second
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["approval_id"] == "approval-b"
-    assert record["state"] == ("dispatched" if consistent else "blocked")
+    query_failed = kind == "listing"
+    assert record["state"] == ("dispatched" if consistent else "issued" if query_failed else "blocked")
+    if query_failed:
+        assert record["dispatch"] == "pending" and record["receipt"]["errors"] == []
     assert consistent is (kind in ("intact", "changed_after_its_read", "second_names_nobody", "moved_nobody"))
     # One listing serves every question, so a change after C's own read was not seen by anyone.
     assert [read for read, _ in seen] == (["list"] if kind == "listing" else ["list", "get"])
-    if not consistent:
+    if not consistent and not query_failed:
         assert {
-            "listing": bridge._LEASE_LOOKUP_FAILED, "listed_unknown": _UNKNOWN_STATE, "direct_unknown": _UNKNOWN_STATE,
+            "listed_unknown": _UNKNOWN_STATE, "direct_unknown": _UNKNOWN_STATE,
             "changed_between_reads": _UNKNOWN_STATE,
         }.get(kind, _HISTORICAL_CORRUPTED) in record["receipt"]["errors"]
     calls += [*(["secret"] if path == "fresh" else []), *(["dispatch"] if consistent else [])]
@@ -4640,6 +4683,13 @@ def test_the_last_shared_read_refuses_every_contradiction_it_has_seen(
     assert after[other["lease_id"]] == other_row and len(after) == 3
     assert after[row_c["lease_id"]] == (dict(row_c, state="paused") if kind.startswith("changed") else row_c)
     assert after[record["receipt"]["lease_id"]]["state"] == "issued"
+    if query_failed:
+        # The unavailable listing is not contradictory evidence. Once it is
+        # readable, resume the same original through the real entrypoint once.
+        assert default_entry["run"]()
+        calls += ["dispatch"]
+        assert default_entry["dispatched"][-1]["lease_id"] == record["receipt"]["lease_id"]
+        assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "dispatched"
     settled = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     assert not default_entry["run"]()
     assert settled == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())

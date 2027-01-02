@@ -10027,7 +10027,7 @@ def test_v26_final_authorization_and_create_share_canonical_lock(
 
 
 @pytest.mark.parametrize("first_entry", ["supervisor", "cli"])
-@pytest.mark.parametrize("recovery", ["overlap", "withdrawn", "expired", "wrong_key", "blocked"])
+@pytest.mark.parametrize("recovery", ["overlap", "withdrawn", "expired", "wrong_key", "blocked", "approved_at"])
 def test_v30_post_issued_fault_resumes_original_with_one_delivery_claim(
     harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
     first_entry: str, recovery: str,
@@ -10128,9 +10128,17 @@ def test_v30_post_issued_fault_resumes_original_with_one_delivery_claim(
             task[bridge.REQUEST_FIELD]["expires_at"] = (NOW - timedelta(seconds=1)).isoformat()
         elif recovery == "blocked":
             live.setdefault("blockers", []).append({"task_id": TASK_ID, "status": "open"})
+        elif recovery == "approved_at":
+            # The fingerprint stays equal, but this is not the authorization
+            # which owns the pending checkpoint. It cannot be adopted on retry.
+            task[bridge.REQUEST_FIELD]["approved_at"] = (NOW - timedelta(seconds=1)).isoformat()
         assert commit(harness["config"], live)
+        evidence = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
         invoke("cli")
         invoke("supervisor")
+        if recovery == "approved_at":
+            assert evidence == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
+            assert env["record"]("staging") == pending
         assert deliveries == []
         if recovery == "withdrawn":
             assert store.get(original_id)["state"] == "revoked"
