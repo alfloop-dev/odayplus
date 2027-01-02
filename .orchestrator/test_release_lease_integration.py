@@ -10285,3 +10285,114 @@ def test_startup_trusted_selection_and_disabled_issuer_keep_existing_flow(
     assert os.environ["ORCH_CONFIG_PATH"] == str(cfg)
     assert len(delivered) == (0 if selection == "disabled_external" else 1)
     assert len(harness["store"].list_records()) == len(delivered)
+
+
+@pytest.mark.parametrize("entry", ["supervisor", "cli"])
+@pytest.mark.parametrize("tasks_path", ["tasks", "items"])
+@pytest.mark.parametrize("condition", [
+    "valid", "dependency_blocked", "blocker_open", "archive_done", "archive_blocked",
+    "archive_nonce_audit", "archive_nonce_spent",
+])
+def test_configured_schema_controls_request_blocker_dependency_and_archive(
+    harness: dict, monkeypatch: pytest.MonkeyPatch, entry: str, tasks_path: str, condition: str,
+) -> None:
+    """Loaded/disk schema agree; literal id/tasks decoys never authorize or deny."""
+    config = harness["config"]
+    config["schema"] = {"tasks_path": tasks_path, "task_id_field": "key"}
+    status = _read_status(harness)
+    selected = copy.deepcopy(status["tasks"])
+    for task in selected:
+        task["key"] = task["id"]
+        task["id"] = "literal-id-is-not-the-configured-identity"
+    status["tasks"][0]["status"] = "blocked" if condition in ("valid", "archive_done") else "done"
+    status[tasks_path] = selected
+    if condition == "dependency_blocked":
+        selected[0]["status"] = "blocked"
+    if condition == "blocker_open":
+        status["blockers"] = [{"task_id": TASK_ID, "status": "open"}]
+    if condition in ("archive_done", "archive_blocked"):
+        selected.pop(0)
+        archive = harness["root"] / "ai-task-archive/tasks"
+        archive.mkdir(parents=True)
+        # The archive's envelope/snapshot identity contract is canonical id,
+        # independent of the configurable live-list schema.
+        from task_archive import archive_task_path
+
+        (archive / archive_task_path(DEPENDENCY_ID).name).write_text(json.dumps({
+            "task_id": DEPENDENCY_ID,
+            "terminal_status": "done" if condition == "archive_done" else "blocked",
+            "task": {"id": DEPENDENCY_ID, "status": "done" if condition == "archive_done" else "blocked"},
+        }), encoding="utf-8")
+    if condition.startswith("archive_nonce_"):
+        from task_archive import archive_task_path
+
+        archive = harness["root"] / "ai-task-archive/tasks"
+        archive.mkdir(parents=True)
+        (archive / archive_task_path(TASK_ID).name).write_text(json.dumps({
+            "task_id": TASK_ID,
+            "terminal_status": "done",
+            "task": {
+                "id": TASK_ID, "key": "not-the-archive-identity", "status": "done",
+                bridge.ISSUANCE_FIELD: {
+                    "state": "issuing" if condition == "archive_nonce_audit" else "issued",
+                    "request_fingerprint": bridge.request_fingerprint(TASK_ID, harness["request"]),
+                    "approval_nonce_digest": bridge._safe_digest(harness["request"]["nonce"]),
+                },
+            },
+        }), encoding="utf-8")
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+    _write_canonical_config(config)
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *_a, **_kw: True)
+    delivered = []
+    errors = []
+    observed_request_errors = []
+    validate_request = bridge.request_errors
+
+    def observe_request(*args, **kwargs):
+        result = validate_request(*args, **kwargs)
+        observed_request_errors.extend(result)
+        return result
+
+    monkeypatch.setattr(bridge, "request_errors", observe_request)
+    if entry == "supervisor":
+        bridge.process_release_lease_issuance(
+            config, commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: delivered.append(kw),
+            ref_resolver=lambda *_a, **_kw: CANDIDATE_SHA, now=NOW,
+        )
+    else:
+        lease, errors = bridge.issue_manual_release_lease(
+            config, task_id=TASK_ID, target_environment="dev",
+            github_repository="example/odayplus", dispatch_ref="dev",
+            dispatch_ref_sha=CANDIDATE_SHA,
+            state_uri=config["release_lease_issuer"]["state_uri"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            ref_resolver=lambda *_a, **_kw: CANDIDATE_SHA,
+            state_store_factory=bridge.LeaseStateStore, now=NOW,
+        )
+        if lease is not None:
+            delivered.append(lease)
+    allowed = condition in ("valid", "archive_done", "archive_nonce_audit")
+    assert len(delivered) == int(allowed), errors
+    assert len(harness["store"].list_records()) == int(allowed)
+    disk = _read_status(harness)
+    if tasks_path != "tasks":
+        assert disk["tasks"] == status["tasks"]
+    target = disk[tasks_path][-1]
+    assert target["key"] == TASK_ID and target["id"] == "literal-id-is-not-the-configured-identity"
+    if allowed:
+        assert target[bridge.ISSUANCE_FIELD]["state"] in ("issued", "dispatched")
+    elif entry == "supervisor":
+        assert target[bridge.ISSUANCE_FIELD]["state"] == "blocked"
+        errors = target[bridge.ISSUANCE_FIELD]["receipt"]["errors"]
+    if not allowed:
+        expected = "blocked or waiting" if condition == "blocker_open" else (
+            "nonce" if condition == "archive_nonce_spent" else "expected 'done'"
+        )
+        reasons = observed_request_errors if condition == "blocker_open" else errors
+        assert any(expected in error for error in reasons), reasons
+        assert not any("exactly match the task" in error or "not present" in error for error in errors)

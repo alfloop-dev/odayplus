@@ -55,6 +55,9 @@ from common import (
 from release_lease import (
     ARCHIVE_UNREADABLE,
     ISSUER_NAME,
+    _schema_fields,
+    _task_index,
+    _validated_schema_fields,
     archive_contradicts_itself,
     dependency_errors,
     issuance_errors,
@@ -206,29 +209,6 @@ def _is_known_lease_state(value: Any) -> bool:
     return isinstance(value, str) and value in LEASE_STATES
 
 
-def _validated_schema_fields(config: Any) -> tuple[str, str] | None:
-    if not isinstance(config, dict):
-        return None
-    schema = config.get("schema")
-    if schema is None:
-        return "tasks", "id"
-    if not isinstance(schema, dict):
-        return None
-    tasks_path = schema.get("tasks_path", "tasks")
-    task_id_field = schema.get("task_id_field", "id")
-    if (
-        not isinstance(tasks_path, str)
-        or not tasks_path.strip()
-        or not isinstance(task_id_field, str)
-        or not task_id_field.strip()
-    ):
-        return None
-    return tasks_path, task_id_field
-
-
-def _schema_fields(config: Any) -> tuple[str, str]:
-    validated = _validated_schema_fields(config)
-    return validated if validated is not None else ("tasks", "id")
 # The only durable-record fields a native CAS transition may change.
 _TRANSITION_DATA_FIELDS = ("consumed_at", "consumed_by", "revoked_at", "revoked_reason")
 _APPROVAL_FIELDS = ("request_fingerprint", "approval_id", "approval_nonce_digest")
@@ -775,24 +755,6 @@ def _has_lapsed(lease: dict[str, Any], public_key: Any, now: datetime) -> bool:
     return bool(errors) and all(error.startswith(_LEASE_EXPIRED_AT) for error in errors)
 
 
-def _task_index(
-    status: dict[str, Any],
-    task_id: str,
-    *,
-    config: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    if not isinstance(status, dict):
-        return None
-    tasks_path, task_id_field = _schema_fields(config)
-    tasks = status.get(tasks_path)
-    if not isinstance(tasks, list):
-        return None
-    for task in tasks:
-        if isinstance(task, dict) and str(task.get(task_id_field, task.get("id")) or "").strip() == task_id:
-            return task
-    return None
-
-
 def _open_task_blockers(status: dict[str, Any], task_id: str) -> bool:
     cleared = {"resolved", "closed", "done", "cancelled"}
     for blocker in status.get("blockers") or []:
@@ -807,14 +769,15 @@ def _open_task_blockers(status: dict[str, Any], task_id: str) -> bool:
 
 def request_errors(
     status: dict[str, Any], task: dict[str, Any], request: Any, *, now: datetime,
-    confirmed: list[str] | None = None,
+    confirmed: list[str] | None = None, config: dict[str, Any] | None = None,
 ) -> list[str]:
     """Validate the explicit Human/Ops release-admission record fail closed.
 
     An explicit withdrawal is also added to *confirmed*.
     """
 
-    task_id = str(task.get("id") or "").strip()
+    _, task_id_field = _schema_fields(config)
+    task_id = str(task.get(task_id_field) or "").strip()
     if not isinstance(request, dict):
         return ["release_lease_request must be an object"]
     errors: list[str] = []
@@ -936,7 +899,7 @@ def _nonce_reuse_errors(
         elif reused(
             task.get(ISSUANCE_FIELD),
             history,
-            str(task.get(task_id_field, task.get("id")) or "").strip(),
+            str(task.get(task_id_field) or "").strip(),
             archived=False,
         ):
             spent.append("release_lease_request nonce was already used by a different issuance")
@@ -967,7 +930,7 @@ def _nonce_reuse_errors(
         elif reused(
             archived_task.get(ISSUANCE_FIELD),
             history,
-            str(archived_task.get(task_id_field, archived_task.get("id")) or "").strip(),
+            str(archived_task.get("id") or envelope.get("task_id") or "").strip(),
             archived=True,
         ):
             spent.append("release_lease_request nonce was already used by an archived issuance")
@@ -1706,7 +1669,7 @@ def _checkpoint_before_write(
             live_req = live_task.get(REQUEST_FIELD) if isinstance(live_task, dict) else None
             if isinstance(live_task, dict) and isinstance(live_req, dict):
                 if live_req.get("status") != "approved":
-                    refusal_errors.extend(request_errors(latest, live_task, live_req, now=current_time()))
+                    refusal_errors.extend(request_errors(latest, live_task, live_req, now=current_time(), config=config))
             if not refusal_errors:
                 refusal_errors.append(_AUTHORIZATION_CHANGED)
         return False
@@ -1886,7 +1849,7 @@ def _commit_result(
     expected_history: list[Any] | None = None,
 ) -> bool:
     tasks_path, task_id_field = _schema_fields(config)
-    target_id = str(task.get(task_id_field, task.get("id")) or "").strip()
+    target_id = str(task.get(task_id_field) or "").strip()
 
     with _task_issuance_lock(config):
         latest = load_status(config)
@@ -1921,7 +1884,7 @@ def _commit_result(
             task[ISSUANCE_FIELD] = record
             if target_id and isinstance(status.get(tasks_path), list):
                 for live_task in status[tasks_path]:
-                    if isinstance(live_task, dict) and str(live_task.get(task_id_field, live_task.get("id")) or "").strip() == target_id:
+                    if isinstance(live_task, dict) and str(live_task.get(task_id_field) or "").strip() == target_id:
                         if live_task is not task:
                             live_task[ISSUANCE_FIELD] = record
                             if ISSUANCE_HISTORY_FIELD in task:
@@ -2542,7 +2505,7 @@ def _revalidate_reserved_admission(
         {}, task_id, fingerprint, _safe_digest(request_before.get("nonce")),
         archive_dir=archive_dir, config=config,
     )
-    archived_dep_states = resolve_archived_dependency_states(status_hint, task_id, archive_dir)
+    archived_dep_states = resolve_archived_dependency_states(status_hint, task_id, archive_dir, config=config)
 
     # 3. Enumerate and direct-read native durable store once.
     mid = _status_still_reserved(
@@ -2723,7 +2686,7 @@ def _revalidate_reserved_admission(
     confirmed = [*archive_spent, *board_spent]
     if stop_evidence_reads:
         eligibility_errors = dependency_errors(
-            status, task_id, archive_dir=None, archived_states=archived_dep_states,
+            status, task_id, archive_dir=None, archived_states=archived_dep_states, config=config,
         )
         binding_errors: list[str] = []
         build_errors: list[str] = []
@@ -2739,6 +2702,7 @@ def _revalidate_reserved_admission(
             archive_dir=None,
             root=root,
             archived_states=archived_dep_states,
+            config=config,
         )
         binding_errors = _exact_binding_errors(request, registry, manifest)
         build_errors = _build_run_binding_errors(request, registry)
@@ -2748,7 +2712,7 @@ def _revalidate_reserved_admission(
     config_drift_errors = _effective_config_errors(config, loaded_issuer=loaded_issuer)
     errors = [
         *config_drift_errors,
-        *request_errors(status, task, request, now=now, confirmed=confirmed),
+        *request_errors(status, task, request, now=now, confirmed=confirmed, config=config),
         *binding_errors,
         *build_errors,
         *input_errors, *ref_errors, *durable_errors,
@@ -2774,6 +2738,7 @@ def _revalidate_reserved_admission(
 
 def _refusal_errors(
     status: dict[str, Any], task: dict[str, Any], request: dict[str, Any], reasons: list[str], *, now: datetime,
+    config: dict[str, Any],
 ) -> list[str]:
     """Assemble what every refusal receipt says, whichever branch refuses.
 
@@ -2781,7 +2746,7 @@ def _refusal_errors(
     *reasons* starts with everything the last admission found (release inputs, this
     approval's originals, other leases) and adds what the branch itself refuses.
     """
-    return [*request_errors(status, task, request, now=now), *reasons]
+    return [*request_errors(status, task, request, now=now, config=config), *reasons]
 
 
 def _record_blocked(
@@ -2810,7 +2775,7 @@ def _record_blocked(
     retire_unwritten: bool = False,
 ) -> bool:
     _, task_id_field = _schema_fields(config)
-    task_id = str(task.get(task_id_field, task.get("id")) or "").strip()
+    task_id = str(task.get(task_id_field) or "").strip()
     for _ in range(2):
         if expected_issuance is not None:
             if retire_unwritten:
@@ -2851,7 +2816,7 @@ def _record_blocked(
             settings=settings,
             receipt=_receipt(
                 None,
-                errors=_refusal_errors(status, task, request, errors, now=current_time()),
+                errors=_refusal_errors(status, task, request, errors, now=current_time(), config=config),
                 issued_at=_utc(),
                 github_repository=settings.get("github_repository"),
                 dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
@@ -3811,14 +3776,14 @@ def _issuance_write_guard(
                 live_task = _task_index(latest, task_id, config=config)
                 live_req = live_task.get(REQUEST_FIELD) if isinstance(live_task, dict) else None
                 if isinstance(live_task, dict) and isinstance(live_req, dict) and live_req.get("status") != "approved":
-                    refusal_errors.extend(_sanitize_errors(request_errors(latest, live_task, live_req, now=current_time())))
+                    refusal_errors.extend(_sanitize_errors(request_errors(latest, live_task, live_req, now=current_time(), config=config)))
                 if not refusal_errors:
                     refusal_errors.append(_AUTHORIZATION_CHANGED)
             yield False
             return
         latest_status, latest_task, latest_request = reserved
         now = current_time()
-        guard_errors = list(request_errors(latest_status, latest_task, latest_request, now=now))
+        guard_errors = list(request_errors(latest_status, latest_task, latest_request, now=now, config=config))
         lease = row.get("lease") if isinstance(row, dict) else None
         if not isinstance(lease, dict):
             guard_errors.append("lease payload is unavailable")
@@ -4186,7 +4151,7 @@ def _process_single_release_task(
         return False, None, [_ISSUER_SETTINGS_CHANGED]
 
     if not is_issuing_recovery and not is_pending_recovery:
-        errors = request_errors(status, task, request, now=timestamp)
+        errors = request_errors(status, task, request, now=timestamp, config=config)
         spent, unknown = _nonce_reuse_errors(
             status, task_id, fingerprint, _safe_digest(request.get("nonce")), archive_dir=archive_dir, config=config
         )
@@ -4552,6 +4517,7 @@ def _process_single_release_task(
                 registry=registry,
                 manifest=manifest,
                 manifest_errors=[],
+                config=config,
                 private_key=private_key,
                 state_store=state_store,
                 allowed_action=DEFAULT_ACTION,
@@ -4842,7 +4808,7 @@ def _deliver_issued_release(
             return changed, None, _sanitize_errors(post_errors)
         for cleanup_record in cleanup_records:
             _revoke_unused_lease(state_store, cleanup_record, reason="approval or release preconditions changed before dispatch")
-        post_errors = _refusal_errors(status, task, request, post_errors, now=current_time())
+        post_errors = _refusal_errors(status, task, request, post_errors, now=current_time(), config=config)
         # An expiry reached meanwhile only names the terminal state: whatever this
         # admission refused or found is kept by the same receipt.
         lapsed = not {_REQUEST_LAPSED, _LEASE_LAPSED}.isdisjoint(post_errors)
@@ -4918,7 +4884,7 @@ def _deliver_issued_release(
     if claimed is None:
         return changed, None, [_AUTHORIZATION_CHANGED]
     status, task, request = claimed
-    claim_errors = request_errors(status, task, request, now=current_time())
+    claim_errors = request_errors(status, task, request, now=current_time(), config=config)
     claim_errors.extend(_lease_window_errors(lease, current_time()))
     if claim_errors:
         return changed, None, _sanitize_errors(claim_errors)
@@ -5070,7 +5036,7 @@ def issue_manual_release_lease(
     root = config_path(config, "status_file").parent
     archive_dir = root / "ai-task-archive/tasks"
     if not is_issuing_recovery and not (isinstance(previous, dict) and _pending_issued_delivery(previous)):
-        pre_req_errors = request_errors(status, task, request, now=current_time())
+        pre_req_errors = request_errors(status, task, request, now=current_time(), config=config)
         spent, unknown = _nonce_reuse_errors(
             status, task_id, fingerprint, _safe_digest(request.get("nonce")),
             archive_dir=archive_dir, config=config,
@@ -5108,6 +5074,7 @@ def issue_manual_release_lease(
             task_id=task_id,
             target_environment=target_environment,
             release_sha=verified_ref_sha,
+            config=config,
             archive_dir=archive_dir,
             root=root,
         ),
@@ -5195,7 +5162,7 @@ def process_release_lease_issuance(
     for initial_task in list(raw_tasks):
         if not isinstance(initial_task, dict) or REQUEST_FIELD not in initial_task:
             continue
-        task_id = str(initial_task.get(task_id_field, initial_task.get("id")) or "").strip()
+        task_id = str(initial_task.get(task_id_field) or "").strip()
         if not task_id:
             continue
 

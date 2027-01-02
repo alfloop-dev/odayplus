@@ -86,12 +86,56 @@ ISSUER_NAME = ".orchestrator/release_lease.py"
 ARCHIVE_UNREADABLE = "release archive evidence cannot be read"
 
 
+def _validated_schema_fields(config: Any) -> tuple[str, str] | None:
+    if not isinstance(config, dict):
+        return None
+    schema = config.get("schema")
+    if schema is None:
+        return "tasks", "id"
+    if not isinstance(schema, dict):
+        return None
+    tasks_path = schema.get("tasks_path", "tasks")
+    task_id_field = schema.get("task_id_field", "id")
+    if (
+        not isinstance(tasks_path, str)
+        or not tasks_path.strip()
+        or not isinstance(task_id_field, str)
+        or not task_id_field.strip()
+    ):
+        return None
+    return tasks_path, task_id_field
+
+
+def _schema_fields(config: Any) -> tuple[str, str]:
+    validated = _validated_schema_fields(config)
+    return validated if validated is not None else ("tasks", "id")
+
+
+def _task_index(
+    status: dict[str, Any],
+    task_id: str,
+    *,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(status, dict):
+        return None
+    tasks_path, task_id_field = _schema_fields(config)
+    tasks = status.get(tasks_path)
+    if not isinstance(tasks, list):
+        return None
+    for task in tasks:
+        if isinstance(task, dict) and normalize_task_id(task.get(task_id_field)) == task_id:
+            return task
+    return None
+
+
 def dependency_errors(
     status: Any,
     task_id: str,
     *,
     archive_dir: Path | None = None,
     archived_states: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return why *task_id*'s dependency graph does not authorise a release yet.
 
@@ -103,20 +147,12 @@ def dependency_errors(
 
     if not isinstance(status, dict):
         return ["status document must be a JSON object"]
-    tasks = status.get("tasks")
-    if not isinstance(tasks, list):
+    tasks_path, _ = _schema_fields(config)
+    if not isinstance(status.get(tasks_path), list):
         return ["status document has no tasks list"]
 
-    # Key on the identity the Supervisor itself resolves. `normalize_task_id`
-    # only strips whitespace, so `odp-a` and `ODP-A` are different tasks at
-    # dispatch time; folding case here would let the issuer authorise a
-    # release against a dependency the dispatcher can never resolve.
-    index = {
-        normalize_task_id(task.get("id")): task
-        for task in tasks
-        if isinstance(task, dict) and task.get("id")
-    }
-    task = index.get(normalize_task_id(task_id))
+    # Use the same case-sensitive identity/list as request and dispatch lookup.
+    task = _task_index(status, normalize_task_id(task_id), config=config)
     if task is None:
         return [f"task {task_id} is not present in the Supervisor status document"]
 
@@ -135,7 +171,7 @@ def dependency_errors(
         if not dependency_id:
             errors.append(f"task {task_id} declares an empty dependency id")
             continue
-        state = _dependency_state(index, dependency_id, archive_dir, archived_states=archived_states)
+        state = _dependency_state(status, dependency_id, archive_dir, archived_states=archived_states, config=config)
         if state is None:
             errors.append(
                 f"dependency {dependency_id} of {task_id} cannot be resolved in the status "
@@ -170,14 +206,15 @@ def _canonical_dependency_state(task: dict[str, Any]) -> str | None:
 
 
 def _dependency_state(
-    index: dict[str, Any],
+    status: dict[str, Any],
     dependency_id: str,
     archive_dir: Path | None,
     *,
     archived_states: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> str | None:
     normalized = normalize_task_id(dependency_id)
-    task = index.get(normalized)
+    task = _task_index(status, normalized, config=config)
     if isinstance(task, dict):
         return _canonical_dependency_state(task)
     if archive_dir is not None:
@@ -281,20 +318,14 @@ def resolve_archived_dependency_states(
     status: Any,
     task_id: str,
     archive_dir: Path | None,
+    *,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, str | None]:
     """Pre-read every archived dependency state once for a fixed-order pass."""
     states: dict[str, str | None] = {}
     if archive_dir is None or not isinstance(status, dict):
         return states
-    tasks = status.get("tasks")
-    if not isinstance(tasks, list):
-        return states
-    index = {
-        normalize_task_id(task.get("id")): task
-        for task in tasks
-        if isinstance(task, dict) and task.get("id")
-    }
-    task = index.get(normalize_task_id(task_id))
+    task = _task_index(status, normalize_task_id(task_id), config=config)
     if not isinstance(task, dict):
         return states
     depends_on = task.get("depends_on")
@@ -307,7 +338,7 @@ def resolve_archived_dependency_states(
         if not dep_id:
             continue
         normalized = normalize_task_id(dep_id)
-        if normalized not in index and normalized not in states:
+        if _task_index(status, normalized, config=config) is None and normalized not in states:
             states[normalized] = _archived_dependency_state(archive_dir, dep_id)
     return states
 
@@ -324,6 +355,7 @@ def issuance_errors(
     archive_dir: Path | None = None,
     root: Path = ROOT,
     archived_states: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return every precondition that blocks issuing a lease for this request."""
 
@@ -337,6 +369,7 @@ def issuance_errors(
         task_id,
         archive_dir=archive_dir,
         archived_states=archived_states,
+        config=config,
     ))
     errors.extend(manifest_errors)
 
@@ -385,6 +418,7 @@ def issue_release_lease(
     lineage_recovery: dict[str, Any] | None = None,
     before_write: Callable[[dict[str, Any]], bool] | None = None,
     write_guard: Callable[[dict[str, Any]], AbstractContextManager[bool]] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Mint a lease and return its complete first durable issuance snapshot.
 
@@ -417,6 +451,7 @@ def issue_release_lease(
         release_sha=dispatch_ref_sha,
         archive_dir=archive_dir,
         root=root,
+        config=config,
     )
     if errors:
         raise LeaseIssuanceError(errors)
