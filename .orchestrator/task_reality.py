@@ -71,6 +71,9 @@ DELIVERY_EVIDENCE_FIELDS = frozenset(
 )
 
 _PULL_URL_PATH_RE = re.compile(r"^/([^/\s]+)/([^/\s]+)/pull/([1-9]\d*)$")
+_MAX_PR_NUMBER = (1 << 63) - 1
+_MAX_PR_NUMBER_DIGITS = len(str(_MAX_PR_NUMBER))
+_BAD_BRANCH_SUBSTRINGS = ("..", "//", "@{", "~", "^", ":", "?", "*", "[", "\\")
 
 _UNSET: Any = object()
 
@@ -143,11 +146,17 @@ def _positive_pr_int(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value if value > 0 else None
+        return value if 0 < value <= _MAX_PR_NUMBER else None
     text = _text(value)
     if text.isascii() and text.isdigit():
-        number = int(text)
-        return number if number > 0 else None
+        stripped = text.lstrip("0")
+        if not stripped or len(stripped) > _MAX_PR_NUMBER_DIGITS:
+            return None
+        try:
+            number = int(stripped)
+        except ValueError:
+            return None
+        return number if 0 < number <= _MAX_PR_NUMBER else None
     return None
 
 
@@ -186,7 +195,7 @@ def _parse_pr_url_number(
     owner, repo, num_str = match.groups()
     if repository is not None and f"{owner}/{repo}".casefold() != repository.strip().casefold():
         return None
-    return int(num_str)
+    return _positive_pr_int(num_str)
 
 
 def task_pull_request_reference(
@@ -230,8 +239,9 @@ def task_pull_request_reference(
         if isinstance(raw_legacy, bool):
             invalid = True
         elif isinstance(raw_legacy, int):
-            if raw_legacy > 0:
-                numbers.add(raw_legacy)
+            parsed = _positive_pr_int(raw_legacy)
+            if parsed is not None:
+                numbers.add(parsed)
             else:
                 invalid = True
         elif isinstance(raw_legacy, str):
@@ -312,6 +322,53 @@ def task_has_delivery_evidence(task: dict[str, Any]) -> bool:
     return False
 
 
+def _is_usable_branch_name(branch: str) -> bool:
+    if (
+        not branch
+        or branch == "HEAD"
+        or branch.startswith(("-", "/"))
+        or branch.endswith(("/", ".", ".lock"))
+    ):
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in branch):
+        return False
+    return not any(token in branch for token in _BAD_BRANCH_SUBSTRINGS)
+
+
+def _pull_request_head_is_same_repository(pull_request_record: dict[str, Any]) -> bool:
+    """Confirm an OPEN PR's head branch lives in the same repository as its base.
+
+    Fail closed when ``isCrossRepository`` is missing or not ``False``, or when
+    explicit repository metadata disagrees with ``baseRepository``.
+    """
+    if pull_request_record.get("isCrossRepository") is not False:
+        return False
+    if "headRepositoryMatchesBase" in pull_request_record and (
+        pull_request_record.get("headRepositoryMatchesBase") is not True
+    ):
+        return False
+    base_repo = _text(pull_request_record.get("baseRepository"))
+    if base_repo and (
+        "headRepository" in pull_request_record
+        or "headRepositoryOwner" in pull_request_record
+    ):
+        head_repo = pull_request_record.get("headRepository")
+        head_owner = pull_request_record.get("headRepositoryOwner")
+        head_slug = ""
+        if isinstance(head_repo, dict):
+            head_slug = _text(head_repo.get("nameWithOwner"))
+            if not head_slug:
+                owner_login = _text(
+                    head_owner.get("login") if isinstance(head_owner, dict) else ""
+                )
+                repo_name = _text(head_repo.get("name"))
+                if owner_login and repo_name:
+                    head_slug = f"{owner_login}/{repo_name}"
+        if not head_slug or head_slug.casefold() != base_repo.casefold():
+            return False
+    return True
+
+
 def task_reality_findings(
     task: dict[str, Any],
     *,
@@ -322,6 +379,7 @@ def task_reality_findings(
     board_obligation_reason: Any = _UNSET,
     waiting_for_is_historical: bool = False,
     unpublished_initial_execution: bool = False,
+    pr_head_branch_exists: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Describe every way ``task`` disagrees with what it names.
 
@@ -388,7 +446,14 @@ def task_reality_findings(
     if branch and branch_exists is False and not pre_materialization:
         # A branch that no longer resolves cannot be leased, and every dispatch
         # fails `unverifiable_refs` until someone corrects the record.
-        if pr_state == "OPEN" and pr_head_ref and pr_head_ref != branch:
+        if (
+            pr_state == "OPEN"
+            and pull_request_record is not None
+            and _pull_request_head_is_same_repository(pull_request_record)
+            and _is_usable_branch_name(pr_head_ref)
+            and pr_head_ref != branch
+            and pr_head_branch_exists is not False
+        ):
             findings.append(
                 {
                     "kind": "branch_missing",
@@ -611,6 +676,7 @@ def reconcile_tasks(
             board_obligation_reason=reality.get("board_obligation_reason", _UNSET),
             waiting_for_is_historical=reality.get("waiting_for_is_historical", False),
             unpublished_initial_execution=reality.get("unpublished_initial_execution", False),
+            pr_head_branch_exists=reality.get("pr_head_branch_exists"),
         )
         if not findings:
             continue

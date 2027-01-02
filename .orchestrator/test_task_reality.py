@@ -39,7 +39,13 @@ def _task(**overrides):
 
 
 def _pr(**overrides):
-    pr = {"number": 10, "state": "OPEN", "merged": False, "headRefName": "task/T-1"}
+    pr = {
+        "number": 10,
+        "state": "OPEN",
+        "merged": False,
+        "headRefName": "task/T-1",
+        "isCrossRepository": False,
+    }
     pr.update(overrides)
     return pr
 
@@ -2662,7 +2668,15 @@ class DriverTests(unittest.TestCase):
         self.enterContext(mock.patch.object(engine, "_origin_url", return_value="https://github.com/alfloop-dev/oday-plus"))
         heads = f"{'a' * 40}\trefs/heads/dev\n"
         updates = [{"ref": "refs/heads/dev", "timestamp": "2026-01-01T00:00:00Z"}]
-        record = {"number": 7, "state": "OPEN", "mergedAt": None, "headRefName": "dev"}
+        record = {
+            "number": 7,
+            "state": "OPEN",
+            "mergedAt": None,
+            "headRefName": "dev",
+            "isCrossRepository": False,
+            "headRepository": {"name": "oday-plus", "nameWithOwner": "alfloop-dev/oday-plus"},
+            "headRepositoryOwner": {"login": "alfloop-dev"},
+        }
         slug = "alfloop-dev/oday-plus"
         real_loads, real_parse = json.loads, github_bus.parse_remote_head_names
         for name, ask, output, expected in (
@@ -2672,7 +2686,7 @@ class DriverTests(unittest.TestCase):
                 "pull request",
                 lambda: engine._pull_request_record(7, slug, deadline=110.0, config={}),
                 json.dumps(record),
-                {**record, "merged": False},
+                {**record, "merged": False, "baseRepository": slug, "headRepositoryMatchesBase": True},
             ),
         ):
             for late in (None, "answer", "parsing"):
@@ -2813,7 +2827,7 @@ class DriverTests(unittest.TestCase):
                         time, "monotonic", side_effect=lambda _skipped=skipped: real_monotonic() + _skipped[0]
                     ),
                     mock.patch.object(self.dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", budget),
-                    mock.patch.object(self.dispatch_engine, "_remote_branch_names", return_value={"dev"}),
+                    mock.patch.object(self.dispatch_engine, "_remote_branch_names", return_value={"dev", "task/T-NEW"}),
                     mock.patch.object(
                         self.dispatch_engine, "_pull_request_record",
                         return_value=_pr(number=602, state="OPEN", headRefName="task/T-NEW"),
@@ -2995,6 +3009,84 @@ class DriverTests(unittest.TestCase):
                 self.assertTrue(task_reality.task_has_delivery_evidence(task))
                 if expected_kind == "pr_closed_unmerged":
                     self.assertIn("does not exist on the remote", task["next"])
+
+    def test_v100_pr_head_repo_branch_usability_and_overlong_pr_numbers(self) -> None:
+        slug = "alfloop-dev/oday-plus"
+        gh_url = f"https://github.com/{slug}/pull/88"
+        same_repo_pr = _pr(
+            number=88,
+            state="OPEN",
+            headRefName="task/T-REAL-HEAD",
+            isCrossRepository=False,
+            baseRepository=slug,
+            headRepository={"nameWithOwner": slug},
+            headRepositoryOwner={"login": "alfloop-dev"},
+            headRepositoryMatchesBase=True,
+        )
+        fork_pr = {
+            **same_repo_pr,
+            "isCrossRepository": True,
+            "headRepository": {"nameWithOwner": "fork-owner/oday-plus"},
+            "headRepositoryOwner": {"login": "fork-owner"},
+            "headRepositoryMatchesBase": False,
+        }
+        mismatched_repo_pr = {
+            **same_repo_pr,
+            "headRepository": {"nameWithOwner": "other/oday-plus"},
+            "headRepositoryMatchesBase": False,
+        }
+        missing_flag_pr = {k: v for k, v in same_repo_pr.items() if k != "isCrossRepository"}
+
+        for field in ("pr_url", "pr"):
+            for label, pr_rec, pr_head_exists, should_repair in (
+                ("same repo existing branch", same_repo_pr, True, True),
+                ("fork PR rejected", fork_pr, True, False),
+                ("mismatched head repo rejected", mismatched_repo_pr, True, False),
+                ("missing isCrossRepository rejected", missing_flag_pr, True, False),
+                ("nonexistent head branch rejected", same_repo_pr, False, False),
+                ("unusable head branch HEAD", {**same_repo_pr, "headRefName": "HEAD"}, True, False),
+                ("unusable head branch dotdot", {**same_repo_pr, "headRefName": "task/a..b"}, True, False),
+                ("unusable head branch lock", {**same_repo_pr, "headRefName": "task/foo.lock"}, True, False),
+                ("unusable head branch dash", {**same_repo_pr, "headRefName": "-bad"}, True, False),
+            ):
+                with self.subTest(field=field, label=label):
+                    task = _todo_task(
+                        id="T-HEAD-CHK",
+                        status="in_progress",
+                        branch="task/T-MISSING",
+                        next="Working",
+                        **{field: gh_url},
+                    )
+                    results = task_reality.reconcile_tasks(
+                        [task],
+                        probe=lambda _t, _pr_rec=pr_rec, _exists=pr_head_exists: {
+                            "branch_exists": False,
+                            "pull_request": _pr_rec,
+                            "pr_head_branch_exists": _exists,
+                        },
+                    )
+                    if should_repair:
+                        self.assertEqual(task["branch"], "task/T-REAL-HEAD")
+                        self.assertEqual(task["next"], "Working")
+                        self.assertTrue(results[0]["applied"])
+                    else:
+                        self.assertEqual(task["branch"], "task/T-MISSING")
+                        self.assertEqual(results[0]["applied"], [])
+                        self.assertFalse(results[0]["findings"][0]["repairable"])
+
+        overlong = "9" * 5000
+        for label, task in (
+            ("pr_number overlong str", {"id": "T-OV1", "pr_number": overlong}),
+            ("pr_url overlong", {"id": "T-OV2", "pr_url": f"https://github.com/{slug}/pull/{overlong}"}),
+            ("legacy pr hash overlong", {"id": "T-OV3", "pr": f"#{overlong}"}),
+            ("legacy pr int overlong", {"id": "T-OV4", "pr": 10**30}),
+            ("pr_number int overlong", {"id": "T-OV5", "pr_number": 10**30}),
+        ):
+            with self.subTest(overlong=label):
+                self.assertEqual(
+                    task_reality.task_pull_request_reference(task, repository=slug, host="github.com"),
+                    (True, None),
+                )
 
 
 if __name__ == "__main__":

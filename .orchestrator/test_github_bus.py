@@ -4370,6 +4370,7 @@ class MergeGroupReconciliationTests(unittest.TestCase):
             ).stdout.strip()
 
         git("init", "-q", "-b", "dev")
+        git("remote", "add", "origin", "https://github.com/o/r.git")
         git("config", "user.email", "worker@pantheon.local")
         git("config", "user.name", "Worker")
         git("commit", "-q", "--allow-empty", "-m", "bootstrap")

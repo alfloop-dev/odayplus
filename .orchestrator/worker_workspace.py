@@ -1170,6 +1170,10 @@ class _FileWatch:
         after_steps, after_identities, after_ok = self._collect(files_list, dirs_list)
         if not after_ok or after_steps != steps or after_identities != before_identities:
             self._changed = True
+        self._files = files_list
+        self._dirs = dirs_list
+        self._steps_snapshot = after_steps
+        self._identities_snapshot = after_identities
 
     @classmethod
     def _collect(
@@ -1224,24 +1228,54 @@ class _FileWatch:
     def changed(self, deadline: float | None = None) -> bool:
         """Whether any of it changed since this was made and until now, or may have.
 
-        Only what is reported by now is read, never what comes in meanwhile, and the
-        kernel keeps no more than a fixed number. What is not read by ``deadline`` may
-        be a change.
+        Drains up to two ``FIONREAD`` snapshots so notifications that arrive while
+        parsing an unrelated batch are still observed, bounds continuous unrelated
+        writes to one final metadata comparison, and treats crossing ``deadline``
+        during or after the last batch as a change.
         """
-        waiting = struct.unpack("i", fcntl.ioctl(self._handle, termios.FIONREAD, bytes(4)))[0]
-        while waiting > 0 and not self._changed:
+        if self._handle < 0:
+            return True
+        drained_any = False
+        for _pass in range(2):
+            if self._changed:
+                return True
+            waiting = struct.unpack("i", fcntl.ioctl(self._handle, termios.FIONREAD, bytes(4)))[0]
+            if waiting <= 0:
+                break
+            drained_any = True
+            while waiting > 0 and not self._changed:
+                if deadline is not None and time.monotonic() >= deadline:
+                    self._changed = True
+                    return True
+                reported = os.read(self._handle, 1 << 16)
+                waiting -= len(reported)
+                at = 0
+                while at < len(reported):
+                    watch, mask, _cookie, length = struct.unpack_from("iIII", reported, at)
+                    name = reported[at + 16 : at + 16 + length].rstrip(b"\0")
+                    at += 16 + length
+                    names = self._names.get(watch, set())
+                    self._changed |= bool(mask & self._LOST) or (bool(name) and (names is None or name in names))
             if deadline is not None and time.monotonic() >= deadline:
                 self._changed = True
-                break
-            reported = os.read(self._handle, 1 << 16)
-            waiting -= len(reported)
-            at = 0
-            while at < len(reported):
-                watch, mask, _cookie, length = struct.unpack_from("iIII", reported, at)
-                name = reported[at + 16 : at + 16 + length].rstrip(b"\0")
-                at += 16 + length
-                names = self._names.get(watch, set())
-                self._changed |= bool(mask & self._LOST) or (bool(name) and (names is None or name in names))
+                return True
+        if not self._changed:
+            if drained_any and deadline is not None and time.monotonic() >= deadline:
+                self._changed = True
+                return True
+            waiting = struct.unpack("i", fcntl.ioctl(self._handle, termios.FIONREAD, bytes(4)))[0]
+            if waiting > 0:
+                if deadline is not None and time.monotonic() >= deadline:
+                    self._changed = True
+                    return True
+                after_steps, after_identities, after_ok = self._collect(self._files, self._dirs)
+                if (
+                    not after_ok
+                    or after_steps != self._steps_snapshot
+                    or after_identities != self._identities_snapshot
+                    or (deadline is not None and time.monotonic() >= deadline)
+                ):
+                    self._changed = True
         return self._changed
 
     def close(self) -> None:
