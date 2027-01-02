@@ -3486,3 +3486,477 @@ def test_resume_quarantines_tampered_property_or_newly_ambiguous_intake(conn, ta
     ).fetchall()
     assert findings == [(expected_type,)]
     assert IntakeMigrator(conn).verify_shadow_comparison(tenant)["shadow_comparison_success"] is False
+
+
+# ---------------------------------------------------------------------------
+# Review v2/v3 regression coverage (all 6 buckets, SQLite + PG + CLI)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("other_state", ["absent", "excluded_by_source", "already_exists_on_resume"])
+def test_explicit_other_listing_target_never_falls_back_by_url_sqlite_and_pg(conn, other_state):
+    import sqlite3
+
+    tenant = "00000000-0000-0000-0000-000000000001"
+    url = "https://591.com.tw/explicit-other-target.html"
+    in_other = _shared_url_intake("IN-EXPLICIT-OTHER", "SRC-591", url=url, target_listing_id="L-OTHER")
+    l_other = _shared_url_listing("L-OTHER", "SRC-BROKER", "prov-other-excl", url=None)
+    l_target = _shared_url_listing("L-TARGET", "SRC-591", "prov-target-url", url=url)
+    c_target = {"id": "CS-TARGET-NO-FALLBACK", "listingId": "L-TARGET"}
+
+    # PostgreSQL run
+    pg_m = IntakeMigrator(conn)
+    if other_state == "absent":
+        res = pg_m.backfill([in_other], [l_target], [c_target], tenant_id=tenant)
+    elif other_state == "excluded_by_source":
+        res = pg_m.backfill([in_other], [l_other, l_target], [c_target], tenant_id=tenant, source_id="SRC-591")
+    else:
+        assert pg_m.backfill([], [l_other], [], tenant_id=tenant)["counts"]["listings_processed"] == 1
+        res = pg_m.backfill([in_other], [l_target], [c_target], tenant_id=tenant, resume=True)
+
+    assert res["counts"]["candidates_mapped_records"] == 0
+    assert res["counts"]["candidates_quarantined"] == 1
+    _assert_candidate_denominator(res["counts"])
+    for table in ("expansion.promotion_decisions", "expansion.candidate_sites", "workflow.outbox_events", "audit.audit_events"):
+        assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    in_other_uuid = mapped_id(conn, "intake", "IN-EXPLICIT-OTHER")
+    l_other_uuid = ensure_uuid("L-OTHER", tenant_id=tenant, namespace="listing", preserve_uuid=False)
+    stored_resolved = conn.execute("SELECT resolved_listing_id FROM intake.intakes WHERE intake_id=%s", (in_other_uuid,)).fetchone()[0]
+    if other_state == "already_exists_on_resume":
+        assert str(stored_resolved) == l_other_uuid
+    else:
+        assert stored_resolved is None
+    findings = conn.execute(
+        "SELECT finding_type, actual FROM workflow.reconciliation_findings WHERE source_kind='legacy_candidate' AND severity='BLOCKING'"
+    ).fetchall()
+    assert len(findings) == 1
+    assert findings[0][0] == "ORPHAN_REFERENCE"
+    assert in_other_uuid in findings[0][1]["other_listing_intake_ids"]
+    assert pg_m.verify_shadow_comparison(tenant)["shadow_comparison_success"] is False
+
+    # Isolated SQLite mirror
+    sq = sqlite3.connect(":memory:")
+    try:
+        sm = IntakeMigrator(sq)
+        if other_state == "absent":
+            sr = sm.backfill([in_other], [l_target], [c_target], tenant_id=tenant)
+        elif other_state == "excluded_by_source":
+            sr = sm.backfill([in_other], [l_other, l_target], [c_target], tenant_id=tenant, source_id="SRC-591")
+        else:
+            sm.backfill([], [l_other], [], tenant_id=tenant)
+            sr = sm.backfill([in_other], [l_target], [c_target], tenant_id=tenant, resume=True)
+        assert sr["counts"]["candidates_mapped_records"] == 0
+        assert sr["counts"]["candidates_quarantined"] == 1
+        assert sq.execute("SELECT count(*) FROM promotion_decisions").fetchone()[0] == 0
+        assert sq.execute("SELECT count(*) FROM candidate_sites").fetchone()[0] == 0
+        assert sm.verify_shadow_comparison(tenant)["shadow_comparison_success"] is False
+    finally:
+        sq.close()
+
+
+@pytest.mark.parametrize("outcome,stage", [
+    ("POSSIBLE_MATCH", "NEEDS_REVIEW"),
+    ("POSSIBLE_MATCH", "READY"),
+    ("NEW", "NEEDS_REVIEW"),
+])
+@pytest.mark.parametrize("with_url", [True, False])
+def test_possible_match_or_needs_review_suggestion_never_promoted(conn, outcome, stage, with_url):
+    tenant = "00000000-0000-0000-0000-000000000001"
+    url = "https://591.com.tw/possible-match-suggestion.html" if with_url else None
+    intake = _shared_url_intake(
+        "IN-PM-SUGG", "SRC-591", url=url, target_listing_id="L-PM-SUGG", intake_method="URL" if with_url else "MANUAL"
+    )
+    intake["stage"] = stage
+    intake["matchResult"]["outcome"] = outcome
+    listing = _shared_url_listing("L-PM-SUGG", "SRC-591", "prov-pm-sugg", url=url)
+    candidate = {"id": "CS-PM-SUGG", "listingId": "L-PM-SUGG"}
+
+    res = IntakeMigrator(conn).backfill([intake], [listing], [candidate], tenant_id=tenant)
+    assert res["counts"]["candidates_mapped_records"] == 0
+    assert res["counts"]["candidates_quarantined"] == 1
+    _assert_candidate_denominator(res["counts"])
+    assert conn.execute("SELECT processing_state, resolved_listing_id FROM intake.intakes").fetchall() == [(stage, None)]
+    for table in ("expansion.promotion_decisions", "expansion.candidate_sites", "workflow.outbox_events", "audit.audit_events"):
+        assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    assert IntakeMigrator(conn).verify_shadow_comparison(tenant)["shadow_comparison_success"] is False
+
+
+@pytest.mark.parametrize("declare_target", [True, False])
+@pytest.mark.parametrize("order", ["bad_first", "good_first"])
+def test_raw_quarantined_missing_source_intake_blocks_url_candidate(conn, declare_target, order):
+    tenant = "00000000-0000-0000-0000-000000000001"
+    url = "https://591.com.tw/raw-missing-source.html"
+    bad_intake = _shared_url_intake(
+        "IN-RAW-BADSRC", "SRC-591", url=url, target_listing_id="L-RAW-SRC" if declare_target else None
+    )
+    bad_intake["sourceId"] = None
+    good_intake = _shared_url_intake("IN-RAW-GOOD", "SRC-591", url=url, target_listing_id=None)
+    intakes_seq = [bad_intake, good_intake] if order == "bad_first" else [good_intake, bad_intake]
+    listing = _shared_url_listing("L-RAW-SRC", "SRC-591", "prov-raw-src", url=url)
+    candidate = {"id": "CS-RAW-SRC", "listingId": "L-RAW-SRC"}
+
+    migrator = IntakeMigrator(conn)
+    res = migrator.backfill(intakes_seq, [listing], [candidate], tenant_id=tenant)
+    assert res["counts"]["intakes_quarantined"] == 1
+    assert res["counts"]["candidates_mapped_records"] == 0
+    assert res["counts"]["candidates_quarantined"] == 1
+    _assert_candidate_denominator(res["counts"])
+    for table in ("expansion.promotion_decisions", "expansion.candidate_sites", "workflow.outbox_events", "audit.audit_events"):
+        assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    cand_findings = conn.execute(
+        "SELECT finding_type FROM workflow.reconciliation_findings WHERE source_kind='legacy_candidate' AND severity='BLOCKING'"
+    ).fetchall()
+    assert cand_findings == [("MISSING_EVIDENCE",)]
+    assert migrator.verify_shadow_comparison(tenant)["shadow_comparison_success"] is False
+
+
+@pytest.mark.parametrize("stage", ["resolved_stage1", "url_stage2"])
+def test_sqlite_malformed_existing_intake_id_never_fabricates_uuid(stage):
+    import sqlite3
+
+    tenant = "00000000-0000-0000-0000-000000000001"
+    url = "https://591.com.tw/bad-id.html"
+    conn = sqlite3.connect(":memory:")
+    try:
+        m = IntakeMigrator(conn)
+        listing = _shared_url_listing("L-BAD-ID", "SRC-591", "prov-bad-id", url=url)
+        m.backfill([], [listing], [], tenant_id=tenant)
+        l_uuid = conn.execute("SELECT listing_id FROM listings").fetchone()[0]
+        url_sha = conn.execute("SELECT canonical_url_sha256 FROM listings").fetchone()[0]
+        _insert_canonical_intake(
+            conn,
+            tenant_id=tenant,
+            intake_id="bad-id",
+            source_id="SRC-591",
+            url_sha=url_sha,
+            resolved_listing_id=l_uuid if stage == "resolved_stage1" else None,
+            original_url=url,
+        )
+        res = m.backfill([], [], [{"id": "CS-BAD-ID", "listingId": "L-BAD-ID"}], tenant_id=tenant)
+        assert res["counts"]["candidates_mapped_records"] == 0
+        assert res["counts"]["candidates_quarantined"] == 1
+        _assert_candidate_denominator(res["counts"])
+        assert conn.execute("SELECT count(*) FROM promotion_decisions").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM candidate_sites").fetchone()[0] == 0
+        findings = conn.execute(
+            "SELECT finding_type, severity, target_ids FROM reconciliation_findings WHERE source_kind='legacy_candidate' AND severity='BLOCKING'"
+        ).fetchall()
+        assert len(findings) == 1
+        assert findings[0][0] == "STATE_MAPPING_CONFLICT"
+        assert "bad-id" not in json.loads(findings[0][2])
+        assert m.verify_shadow_comparison(tenant)["shadow_comparison_success"] is False
+    finally:
+        conn.close()
+
+
+def test_duplicate_candidate_quarantined_without_failed_or_succeeded_events(conn):
+    tenant = "00000000-0000-0000-0000-000000000001"
+    intake = _shared_url_intake("IN-DUP-Q", "SRC-591", target_listing_id="L-DUP-Q")
+    listing = _shared_url_listing("L-DUP-Q", "SRC-591", "prov-dup-q")
+    c1 = {"id": "CS-DUP-1", "listingId": "L-DUP-Q"}
+    c2 = {"id": "CS-DUP-2", "listingId": "L-DUP-Q"}
+    c_rej = {"id": "CS-DUP-REJ", "listingId": "L-DUP-Q", "status": "REJECTED"}
+
+    migrator = IntakeMigrator(conn)
+    res = migrator.backfill([intake], [listing], [c1, c2, c_rej], tenant_id=tenant)
+    counts = res["counts"]
+    assert counts["candidates_received"] == 3
+    assert counts["candidates_mapped_records"] == 1
+    assert counts["candidates_quarantined"] == 2
+    assert counts["candidates_excluded"] == 0
+    _assert_candidate_denominator(counts)
+
+    assert conn.execute("SELECT status, decision_type FROM expansion.promotion_decisions").fetchall() == [
+        ("COMPLETED", "LEGACY_RECONCILED")
+    ]
+    assert conn.execute("SELECT status FROM expansion.candidate_sites").fetchall() == [("NEW",)]
+    assert conn.execute("SELECT event_type FROM workflow.outbox_events").fetchall() == [("CandidateSitePromoted",)]
+    assert conn.execute("SELECT event_type, result FROM audit.audit_events").fetchall() == [
+        ("CANDIDATE_BACKFILL", "SUCCEEDED")
+    ]
+    dup_findings = conn.execute(
+        "SELECT source_id, finding_type, severity FROM workflow.reconciliation_findings WHERE severity='BLOCKING' ORDER BY source_id"
+    ).fetchall()
+    assert dup_findings == [
+        ("CS-DUP-2", "DUPLICATE_CANDIDATE", "BLOCKING"),
+        ("CS-DUP-REJ", "STATE_MAPPING_CONFLICT", "BLOCKING"),
+    ]
+    assert migrator.verify_shadow_comparison(tenant)["shadow_comparison_success"] is False
+
+
+@pytest.mark.parametrize("tamper", ["failed_decision_on_same_listing", "missing_audit", "mismatched_audit", "mismatched_outbox"])
+def test_resume_rejects_failed_decision_or_missing_audit_outbox(conn, tamper):
+    tenant = "00000000-0000-0000-0000-000000000001"
+    intake = _shared_url_intake("IN-RES-TERM", "SRC-591", target_listing_id="L-RES-TERM")
+    listing = _shared_url_listing("L-RES-TERM", "SRC-591", "prov-res-term")
+    c1 = {"id": "CS-TERM-1", "listingId": "L-RES-TERM"}
+
+    migrator = IntakeMigrator(conn)
+    assert migrator.backfill([intake], [listing], [c1], tenant_id=tenant)["counts"]["candidates_mapped_records"] == 1
+    c1_uuid = mapped_id(conn, "candidate", "CS-TERM-1")
+    l_uuid = mapped_id(conn, "listing", "L-RES-TERM")
+    in_uuid = mapped_id(conn, "intake", "IN-RES-TERM")
+    prop_uuid = conn.execute("SELECT property_id FROM expansion.listings WHERE listing_id=%s", (l_uuid,)).fetchone()[0]
+
+    if tamper == "failed_decision_on_same_listing":
+        dec2 = ensure_uuid("DEC-TERM-FAILED-C2")
+        conn.execute(
+            "INSERT INTO expansion.promotion_decisions (promotion_decision_id, tenant_id, intake_id, listing_id, property_id, "
+            "target_format_code, status, proposer_subject_id, reason, gate_snapshot, decision_type, migration_ref, version) "
+            "VALUES (%s, %s, %s, %s, %s, 'ODAY_G2', 'FAILED', %s, 'bad', '{}', 'LEGACY_RECONCILED', 'ODP-INTAKE-MIGRATION-001', 1)",
+            (dec2, tenant, in_uuid, l_uuid, prop_uuid, ensure_uuid("system")),
+        )
+        conn.execute(
+            "UPDATE expansion.candidate_sites SET promotion_decision_id=%s WHERE candidate_site_id=%s",
+            (dec2, c1_uuid),
+        )
+    elif tamper == "missing_audit":
+        conn.execute("DELETE FROM audit.audit_events WHERE resource_id=%s", (c1_uuid,))
+    elif tamper == "mismatched_audit":
+        conn.execute("UPDATE audit.audit_events SET result='FAILED' WHERE resource_id=%s", (c1_uuid,))
+    else:
+        conn.execute(
+            "UPDATE workflow.outbox_events SET payload=%s::jsonb WHERE aggregate_id=%s",
+            (json.dumps({"candidate_site_id": c1_uuid, "status": "REJECTED"}), c1_uuid),
+        )
+    conn.commit()
+
+    if tamper == "missing_audit":
+        with pytest.raises(ValueError, match="MIGRATION_MAPPING_TARGET_MISSING"):
+            IntakeMigrator(conn).backfill([], [], [c1], tenant_id=tenant, resume=True)
+    else:
+        resumed = IntakeMigrator(conn).backfill([], [], [c1], tenant_id=tenant, resume=True)
+        assert resumed["counts"]["candidates_mapped_records"] == 0
+        assert resumed["counts"]["candidates_quarantined"] == 1
+        assert resumed["counts"]["skipped_due_to_resume"] == 0
+        _assert_candidate_denominator(resumed["counts"])
+    assert IntakeMigrator(conn).verify_shadow_comparison(tenant)["shadow_comparison_success"] is False
+
+
+def test_shadow_rejects_simultaneous_rewrite_to_another_valid_tuple(conn):
+    tenant = "00000000-0000-0000-0000-000000000001"
+    in1 = _shared_url_intake("IN-SWAP-1", "SRC-591", target_listing_id="L-SWAP-1")
+    in2 = _shared_url_intake("IN-SWAP-2", "SRC-BROKER", target_listing_id="L-SWAP-2")
+    l1 = _shared_url_listing("L-SWAP-1", "SRC-591", "prov-swap-1")
+    l2 = _shared_url_listing("L-SWAP-2", "SRC-BROKER", "prov-swap-2")
+    c1 = {"id": "CS-SWAP-1", "listingId": "L-SWAP-1"}
+
+    migrator = IntakeMigrator(conn)
+    assert migrator.backfill([in1, in2], [l1, l2], [c1], tenant_id=tenant)["counts"]["candidates_mapped_records"] == 1
+    c1_uuid = mapped_id(conn, "candidate", "CS-SWAP-1")
+    p1_uuid = mapped_id(conn, "promotion", "CS-SWAP-1")
+    l2_uuid = mapped_id(conn, "listing", "L-SWAP-2")
+    in2_uuid = mapped_id(conn, "intake", "IN-SWAP-2")
+    prop2_uuid = conn.execute("SELECT property_id FROM expansion.listings WHERE listing_id=%s", (l2_uuid,)).fetchone()[0]
+
+    # Simultaneously rewrite C1 and its promotion P1 to another valid (L2, P2, I2) preserving IDs and counts.
+    conn.execute(
+        "UPDATE expansion.candidate_sites SET source_listing_id=%s, property_id=%s WHERE candidate_site_id=%s",
+        (l2_uuid, prop2_uuid, c1_uuid),
+    )
+    conn.execute(
+        "UPDATE expansion.promotion_decisions SET listing_id=%s, property_id=%s, intake_id=%s WHERE promotion_decision_id=%s",
+        (l2_uuid, prop2_uuid, in2_uuid, p1_uuid),
+    )
+    conn.commit()
+
+    verify = IntakeMigrator(conn).verify_shadow_comparison(tenant)
+    assert verify["candidate_count"] == 1
+    assert verify["shadow_comparison_success"] is False
+    assert verify["blocking_findings"] >= 1
+    findings = conn.execute(
+        "SELECT finding_type FROM workflow.reconciliation_findings WHERE source_kind='legacy_candidate' AND severity='BLOCKING'"
+    ).fetchall()
+    assert findings == [("STATE_MAPPING_CONFLICT",)]
+
+
+def test_persisted_proof_full_quarantine_and_partial_resume_retain_unsubmitted_c2(conn):
+    tenant = "00000000-0000-0000-0000-000000000001"
+    in1 = _shared_url_intake("IN-PRT-1", "SRC-591", target_listing_id="L-PRT-1")
+    in2 = _shared_url_intake("IN-PRT-2", "SRC-BROKER", target_listing_id="L-PRT-2")
+    l1 = _shared_url_listing("L-PRT-1", "SRC-591", "prov-prt-1")
+    l2 = _shared_url_listing("L-PRT-2", "SRC-BROKER", "prov-prt-2")
+    c1 = {"id": "CS-PRT-1", "listingId": "L-PRT-1"}
+    c2 = {"id": "CS-PRT-2", "listingId": "L-PRT-2"}
+
+    # Full-quarantine resume must persist 1/0/1 in PROOF-*
+    m = IntakeMigrator(conn)
+    assert m.backfill([in1], [l1], [c1], tenant_id=tenant)["counts"]["candidates_mapped_records"] == 1
+    in1_uuid = mapped_id(conn, "intake", "IN-PRT-1")
+    c1_uuid = mapped_id(conn, "candidate", "CS-PRT-1")
+    wrong_fq_intake = ensure_uuid("WRONG-FQ-INTAKE")
+    _insert_canonical_intake(
+        conn,
+        tenant_id=tenant,
+        intake_id=wrong_fq_intake,
+        source_id="SRC-BROKER",
+        url_sha=None,
+        resolved_listing_id=None,
+        original_url=None,
+    )
+    conn.execute("UPDATE expansion.promotion_decisions SET intake_id=%s", (wrong_fq_intake,))
+    conn.commit()
+    r_fq = m.backfill([], [], [c1], tenant_id=tenant, resume=True)
+    assert (r_fq["counts"]["candidates_received"], r_fq["counts"]["candidates_mapped_records"], r_fq["counts"]["candidates_quarantined"]) == (1, 0, 1)
+    proof_fq = conn.execute("SELECT expected FROM workflow.reconciliation_findings WHERE severity='INFO'").fetchone()[0]
+    assert (proof_fq["candidates_received"], proof_fq["candidates_mapped_records"], proof_fq["candidates_quarantined"]) == (1, 0, 1)
+    assert proof_fq["candidate_ids"] == []
+    assert c1_uuid in proof_fq["candidate_bindings"]
+
+    # Restore valid C1, add C2, tamper C2, then partial resume with only C1
+    conn.execute("UPDATE expansion.promotion_decisions SET intake_id=%s", (in1_uuid,))
+    conn.commit()
+    m.backfill([in1, in2], [l1, l2], [c1, c2], tenant_id=tenant, resume=True)
+    c2_uuid = mapped_id(conn, "candidate", "CS-PRT-2")
+    l2_uuid = mapped_id(conn, "listing", "L-PRT-2")
+    conn.execute("UPDATE expansion.promotion_decisions SET intake_id=%s WHERE listing_id=%s", (in1_uuid, l2_uuid))
+    conn.commit()
+
+    m.backfill([in1, in2], [l1, l2], [c1], tenant_id=tenant, resume=True)
+    proof_partial = conn.execute("SELECT expected FROM workflow.reconciliation_findings WHERE severity='INFO'").fetchone()[0]
+    assert c1_uuid in proof_partial["candidate_ids"]
+    assert c2_uuid in proof_partial["candidate_ids"]
+    assert c2_uuid in proof_partial["candidate_bindings"]
+    verify = IntakeMigrator(conn).verify_shadow_comparison(tenant)
+    assert verify["shadow_comparison_success"] is False
+    assert verify["blocking_findings"] >= 1
+
+
+@pytest.mark.parametrize("months_order", [("2026-07", "2026-08"), ("2026-08", "2026-07")])
+def test_cross_month_intake_order_independent(months_order):
+    import sqlite3
+
+    tenant = "00000000-0000-0000-0000-000000000001"
+    intakes = []
+    for mo in months_order:
+        row = _shared_url_intake(f"IN-MO-{mo}", "SRC-591", target_listing_id="L-MO")
+        row["submittedAt"] = f"{mo}-14T06:10:00Z"
+        row["capturedAt"] = f"{mo}-14T06:11:00Z"
+        row["observedAt"] = f"{mo}-14T06:11:00Z"
+        intakes.append(row)
+    listing = _shared_url_listing("L-MO", "SRC-591", "prov-mo")
+    candidate = {"id": "CS-MO", "listingId": "L-MO"}
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        m = IntakeMigrator(conn)
+        res = m.backfill(intakes, [listing], [candidate], tenant_id=tenant, month="2026-07")
+        assert res["counts"]["candidates_mapped_records"] == 1
+        assert res["counts"]["candidates_quarantined"] == 0
+        _assert_candidate_denominator(res["counts"])
+        assert m.verify_shadow_comparison(tenant)["shadow_comparison_success"] is True
+    finally:
+        conn.close()
+
+
+def test_cli_verify_fails_nonzero_and_persists_blocking_findings_sqlite(tmp_path):
+    import sqlite3
+    import subprocess
+    import sys
+
+    tenant = "00000000-0000-0000-0000-000000000001"
+    db = tmp_path / "cli-verify.sqlite3"
+    inp = tmp_path / "cli-input.json"
+    inp.write_text(
+        json.dumps({
+            "legacy_intakes": [_shared_url_intake("IN-CLI-V", "SRC-591", target_listing_id="L-CLI-V")],
+            "legacy_listings": [_shared_url_listing("L-CLI-V", "SRC-591", "prov-cli-v")],
+            "legacy_candidates": [{"id": "CS-CLI-V", "listingId": "L-CLI-V"}],
+        }),
+        encoding="utf-8",
+    )
+    bf = subprocess.run(
+        [
+            sys.executable, "-m", "product_ops.migrations.assisted_listing_intake.migrate",
+            "--action", "backfill", "--tenant-id", tenant, "--sqlite-path", str(db), "--input-file", str(inp),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert bf.returncode == 0, bf.stderr
+
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE promotion_decisions SET intake_id=?", (ensure_uuid("WRONG-CLI-V"),))
+    conn.commit()
+    conn.close()
+
+    ver = subprocess.run(
+        [
+            sys.executable, "-m", "product_ops.migrations.assisted_listing_intake.migrate",
+            "--action", "verify", "--tenant-id", tenant, "--sqlite-path", str(db),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert ver.returncode != 0
+    payload = json.loads(ver.stdout)
+    assert payload["shadow_comparison_success"] is False
+    assert payload["blocking_findings"] >= 1
+
+    reopened = sqlite3.connect(db)
+    try:
+        persisted = reopened.execute(
+            "SELECT COUNT(*) FROM reconciliation_findings WHERE severity='BLOCKING' AND status='OPEN'"
+        ).fetchone()[0]
+        assert persisted >= 1
+    finally:
+        reopened.close()
+
+
+def test_cli_verify_fails_nonzero_and_persists_blocking_findings_pg(intake_blank_db, tmp_path):
+    import subprocess
+    import sys
+
+    admin_params = dict(intake_blank_db.server.admin_params)
+    admin_params["dbname"] = intake_blank_db.dbname
+    dsn = " ".join(f"{k}={v}" for k, v in admin_params.items())
+    tenant = "00000000-0000-0000-0000-000000000001"
+    inp = tmp_path / "cli-pg-input.json"
+    inp.write_text(
+        json.dumps({
+            "legacy_intakes": [_shared_url_intake("IN-CLI-PG", "SRC-591", target_listing_id="L-CLI-PG")],
+            "legacy_listings": [_shared_url_listing("L-CLI-PG", "SRC-591", "prov-cli-pg")],
+            "legacy_candidates": [{"id": "CS-CLI-PG", "listingId": "L-CLI-PG"}],
+        }),
+        encoding="utf-8",
+    )
+    bf = subprocess.run(
+        [
+            sys.executable, "-m", "product_ops.migrations.assisted_listing_intake.migrate",
+            "--action", "backfill", "--tenant-id", tenant, "--db-dsn", dsn, "--input-file", str(inp),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert bf.returncode == 0, bf.stderr
+
+    # Tamper intake binding via a separate PG connection
+    with intake_blank_db.connect() as conn:
+        conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        in_other_id = ensure_uuid("IN-CLI-PG-OTHER")
+        conn.execute(
+            "INSERT INTO intake.intakes (intake_id, tenant_id, heat_zone_id, submitter_subject_id, intake_method, "
+            "original_url, canonical_url, canonical_url_sha256, source_id, source_policy_state, processing_state, "
+            "resolved_listing_id, correlation_id, version, submitted_at, last_transition_at) "
+            "VALUES (%s, %s, %s, %s, 'MANUAL', NULL, NULL, NULL, 'SRC-591', 'APPROVED_RETRIEVAL', 'READY', NULL, %s, 1, "
+            "'2026-07-14T06:10:00Z', '2026-07-14T06:10:00Z')",
+            (in_other_id, tenant, ensure_uuid("HZ-CLI"), ensure_uuid("10000000-0000-0000-0000-000000000001"), ensure_uuid("corr-cli-other")),
+        )
+        conn.execute("UPDATE expansion.promotion_decisions SET intake_id=%s", (in_other_id,))
+        conn.commit()
+
+    ver = subprocess.run(
+        [
+            sys.executable, "-m", "product_ops.migrations.assisted_listing_intake.migrate",
+            "--action", "verify", "--tenant-id", tenant, "--db-dsn", dsn,
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert ver.returncode != 0
+    payload = json.loads(ver.stdout)
+    assert payload["shadow_comparison_success"] is False
+    assert payload["blocking_findings"] >= 1
+
+    with intake_blank_db.connect() as reopened:
+        reopened.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        persisted = reopened.execute(
+            "SELECT COUNT(*) FROM workflow.reconciliation_findings WHERE severity='BLOCKING' AND status='OPEN'"
+        ).fetchone()[0]
+        assert persisted >= 1
