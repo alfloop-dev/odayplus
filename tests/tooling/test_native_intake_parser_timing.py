@@ -448,6 +448,94 @@ BEGIN
 END $$;"""
 
 
+def _deidentified_error_info(stage: str, exc: BaseException, *, exit_code: int | None = None) -> dict:
+    info = {"stage": stage, **error_category(exc)}
+    if exit_code is not None:
+        info["exit_code"] = exit_code
+    return info
+
+
+def _raise_deidentified_control_error(
+    stage: str,
+    exc: BaseException,
+    *,
+    exit_code: int | None = None,
+    error_type: type[Exception] = RuntimeError,
+) -> None:
+    err = error_type(
+        json.dumps(_deidentified_error_info(stage, exc, exit_code=exit_code), sort_keys=True)
+    )
+    err.__cause__ = None
+    err.__context__ = None
+    err.__suppress_context__ = True
+    raise err
+
+
+def _call_deidentified(stage: str, fn, *args, **kwargs):
+    err_info = None
+    try:
+        return fn(*args, **kwargs)
+    except AssertionError:
+        raise
+    except Exception as exc:
+        err_info = _deidentified_error_info(stage, exc)
+    raise RuntimeError(json.dumps(err_info, sort_keys=True))
+
+
+def _summarize_nested_control_failure(
+    returncode: int,
+    records: list[dict],
+    junit_cases: list[dict] | None,
+) -> dict:
+    phase_outcomes = {}
+    operation_errors = []
+    sampler_errors = []
+    for row in records:
+        kind = row.get("type")
+        if kind == "phase":
+            key = f"{row.get('phase')}:{row.get('outcome')}"
+            phase_outcomes[key] = phase_outcomes.get(key, 0) + 1
+        elif kind == "test":
+            for op in row.get("operations") or ():
+                if op.get("error"):
+                    operation_errors.append(op["error"])
+            for err in (row.get("sampler") or {}).get("errors") or ():
+                if err not in sampler_errors:
+                    sampler_errors.append(err)
+    error_classes = []
+    error_phases = []
+    for case in junit_cases or ():
+        err_cls = case.get("error_class")
+        if err_cls and err_cls not in error_classes:
+            error_classes.append(err_cls)
+        err_phase = case.get("error_phase")
+        if err_phase and err_phase not in error_phases:
+            error_phases.append(err_phase)
+    for err in operation_errors:
+        err_cls = err.get("class")
+        if err_cls and err_cls not in error_classes:
+            error_classes.append(err_cls)
+    if phase_outcomes.get("setup:failed") or "setup" in error_phases:
+        stage = "setup"
+    elif phase_outcomes.get("call:failed") or any(
+        case.get("outcome") == "failure" for case in junit_cases or ()
+    ):
+        stage = "call"
+    elif phase_outcomes.get("teardown:failed") or "teardown" in error_phases:
+        stage = "teardown"
+    else:
+        stage = "subprocess"
+    return {
+        "stage": stage,
+        "exit_code": returncode,
+        "error_class": error_classes[0] if error_classes else None,
+        "error_classes": error_classes,
+        "phase_outcomes": phase_outcomes,
+        "operation_errors": operation_errors,
+        "sampler_errors": sampler_errors,
+    }
+
+
 def _driver_exec(driver_execute, connection, statement, params=None, *, fetch=False):
     with connection.cursor() as cursor:
         driver_execute(cursor, statement, params)
@@ -472,7 +560,7 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
             if key not in acquired:
                 return
             acquired.remove(key)
-        _unlock_one(key)
+        _call_deidentified("advisory_lock_release", _unlock_one, key)
 
     def _release_all(keys):
         errors = []
@@ -480,13 +568,20 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
             try:
                 _unlock_one(held)
             except BaseException as exc:
-                errors.append(exc)
+                errors.append(_deidentified_error_info("advisory_lock_cleanup", exc))
         return errors
 
     try:
         for index, key in enumerate(lock_keys, start=1):
             while True:
-                row = _driver_exec(
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Advisory lock acquisition timed out at lock {index}/{len(lock_keys)} "
+                        f"after {timeout}s (released {len(acquired)} prior lock(s))"
+                    )
+                row = _call_deidentified(
+                    "advisory_lock_acquire",
+                    _driver_exec,
                     driver_execute,
                     controller,
                     "SELECT pg_try_advisory_lock(%s)",
@@ -496,6 +591,12 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
                 if row == (True,):
                     with acquired_lock:
                         acquired.append(key)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Advisory lock acquisition timed out after late lock "
+                            f"{index}/{len(lock_keys)} after {timeout}s "
+                            f"(released {len(acquired)} lock(s))"
+                        )
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -519,7 +620,7 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
             acquired.clear()
         cleanup_errors = _release_all(to_release)
         if cleanup_errors:
-            raise cleanup_errors[0]
+            raise RuntimeError(json.dumps(cleanup_errors[0], sort_keys=True)) from None
 
 
 def _wait_for_backend_state(
@@ -542,7 +643,9 @@ def _wait_for_backend_state(
                 f"(expected_wait_type={expected_wait_type!r}, "
                 f"disallow_wait_type={disallow_wait_type!r}); last={row!r}"
             )
-        row = _driver_exec(
+        row = _call_deidentified(
+            "wait_backend_state",
+            _driver_exec,
             driver_execute,
             controller,
             "SELECT state, wait_event_type FROM pg_stat_activity WHERE pid=%s",
@@ -632,46 +735,57 @@ def _watch_sampler_connect(
     real_connect = psycopg.connect
     connect_errors = []
 
+    def _fail(stage, exc):
+        connect_errors.append(_deidentified_error_info(stage, exc))
+        if ready_event is not None:
+            ready_event.set()
+        raise exc
+
     def watched_connect(*args, **kwargs):
         if kwargs.get("application_name") == "parser-timing-sampler":
             if release_before_connect is not None:
                 deadline = time.monotonic() + gate_timeout
                 while True:
                     if stop_event is not None and stop_event.is_set():
-                        exc = RuntimeError("Sampler stopped before connect gate opened")
-                        connect_errors.append(exc)
-                        if ready_event is not None:
-                            ready_event.set()
-                        raise exc
-                    if release_before_connect.is_set():
-                        break
+                        _fail(
+                            "connect_gate_stop",
+                            RuntimeError("Sampler stopped before connect gate opened"),
+                        )
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        exc = TimeoutError(
-                            f"Sampler connect gate timed out after {gate_timeout}s"
+                        _fail(
+                            "connect_gate_timeout",
+                            TimeoutError(f"Sampler connect gate timed out after {gate_timeout}s"),
                         )
-                        connect_errors.append(exc)
-                        if ready_event is not None:
-                            ready_event.set()
-                        raise exc
-                    release_before_connect.wait(timeout=min(0.01, remaining))
+                    if release_before_connect.is_set():
+                        break
+                    wait_slice = min(0.01, remaining)
+                    opened = release_before_connect.wait(timeout=wait_slice)
+                    if stop_event is not None and stop_event.is_set():
+                        _fail(
+                            "connect_gate_stop",
+                            RuntimeError("Sampler stopped before connect gate opened"),
+                        )
+                    if time.monotonic() >= deadline or (not opened and wait_slice >= remaining):
+                        _fail(
+                            "connect_gate_timeout",
+                            TimeoutError(f"Sampler connect gate timed out after {gate_timeout}s"),
+                        )
+                    if opened:
+                        break
             if delay_s > 0:
                 if stop_event is not None:
                     if stop_event.wait(timeout=delay_s):
-                        exc = RuntimeError("Sampler stopped before connect delay elapsed")
-                        connect_errors.append(exc)
-                        if ready_event is not None:
-                            ready_event.set()
-                        raise exc
+                        _fail(
+                            "connect_delay_stop",
+                            RuntimeError("Sampler stopped before connect delay elapsed"),
+                        )
                 else:
                     time.sleep(delay_s)
             try:
                 return real_connect(*args, **kwargs)
             except BaseException as exc:
-                connect_errors.append(exc)
-                if ready_event is not None:
-                    ready_event.set()
-                raise
+                _fail("connect", exc)
         return real_connect(*args, **kwargs)
 
     monkeypatch.setattr(psycopg, "connect", watched_connect)
@@ -738,11 +852,15 @@ def _run_pg16_wait_controls(
     database = intake_blank_db
     monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
     real_driver_execute = psycopg.Cursor.execute
-    with database.connect(options="-c statement_timeout=5000 -c lock_timeout=5000") as connection:
-        version = int(connection.execute("SHOW server_version_num").fetchone()[0])
-        assert 160000 <= version < 170000
-        connection.execute("CREATE TABLE probe (id integer PRIMARY KEY, value integer)")
-        connection.execute("INSERT INTO probe VALUES (1, 0), (2, 0)")
+    def _setup_wait_probe():
+        with database.connect(options="-c statement_timeout=5000 -c lock_timeout=5000") as connection:
+            ver = int(connection.execute("SHOW server_version_num").fetchone()[0])
+            assert 160000 <= ver < 170000
+            connection.execute("CREATE TABLE probe (id integer PRIMARY KEY, value integer)")
+            connection.execute("INSERT INTO probe VALUES (1, 0), (2, 0)")
+            return ver
+
+    version = _call_deidentified("setup", _setup_wait_probe)
     early = mode.removesuffix("_before_the_root") if mode.endswith("_before_the_root") else None
     locked, budget, refused_at = early or mode == "lock", None, []
     use_lock_gate = mode in ("lock", "55P03_before_the_root")
@@ -795,10 +913,12 @@ def _run_pg16_wait_controls(
                 abort_event=abort_event,
             )
             if use_lock_gate:
-                gate_conn.rollback()
+                _call_deidentified("rollback", gate_conn.rollback)
                 triggered = True
             else:
-                cancelled_row = _driver_exec(
+                cancelled_row = _call_deidentified(
+                    "cancel",
+                    _driver_exec,
                     real_driver_execute,
                     observer_conn,
                     "SELECT pg_cancel_backend(%s)",
@@ -871,16 +991,21 @@ def _run_pg16_wait_controls(
     try:
         if mode != "sampling_failure":
             assert gate.ready.wait(timeout=5.0), "Background sampler did not become ready"
-            assert not connect_errors, f"Background sampler connect failed: {connect_errors}"
+            assert not connect_errors, (
+                f"Background sampler connect failed: {json.dumps(connect_errors, sort_keys=True)}"
+            )
         conn_opts = "-c statement_timeout=5000 -c lock_timeout=5000"
         with (
             database.connect(autocommit=False, options=conn_opts) as blocker,
             database.connect(autocommit=False, options=conn_opts) as actor,
         ):
-            actor.execute("SET LOCAL statement_timeout='5s'")
-            actor.execute("SET LOCAL lock_timeout='5s'")
-            if locked:
-                blocker.execute("SELECT * FROM probe WHERE id=1 FOR UPDATE")
+            def _setup_actor_and_blocker():
+                actor.execute("SET LOCAL statement_timeout='5s'")
+                actor.execute("SET LOCAL lock_timeout='5s'")
+                if locked:
+                    blocker.execute("SELECT * FROM probe WHERE id=1 FOR UPDATE")
+
+            _call_deidentified("setup", _setup_actor_and_blocker)
             with probe.observe("parser_admit") as active_op, ThreadPoolExecutor(1) as pool:
                 if locked:
                     actor_pid = actor.info.backend_pid
@@ -892,7 +1017,9 @@ def _run_pg16_wait_controls(
                         ) as gate_conn,
                     ):
                         if use_lock_gate:
-                            _driver_exec(
+                            _call_deidentified(
+                                "setup",
+                                _driver_exec,
                                 real_driver_execute,
                                 gate_conn,
                                 "SELECT 1 FROM probe WHERE id=2 FOR UPDATE NOWAIT",
@@ -919,7 +1046,7 @@ def _run_pg16_wait_controls(
                         finally:
                             abort_event.set()
                             trigger.result(timeout=10)
-                    actor.rollback()
+                    _call_deidentified("rollback", actor.rollback)
                 else:
                     actor_pid = actor.info.backend_pid
                     lock_key = (actor_pid << 8) | 1
@@ -951,11 +1078,12 @@ def _run_pg16_wait_controls(
                     gate.allow.set()
                     for _ in range(3):
                         actor.execute("SELECT pg_sleep(.080)")
-            with database.connect(options=conn_opts) as verifier:
-                assert verifier.execute("SELECT id, value FROM probe ORDER BY id").fetchall() == [
-                    (1, 0),
-                    (2, 0),
-                ]
+            def _verify_probe():
+                with database.connect(options=conn_opts) as verifier:
+                    return verifier.execute("SELECT id, value FROM probe ORDER BY id").fetchall()
+
+            rows = _call_deidentified("verify", _verify_probe)
+            assert rows == [(1, 0), (2, 0)]
     finally:
         abort_event.set()
         probe.stop.set()
@@ -1018,14 +1146,17 @@ def test_pg16_idle_in_transaction_and_overlap_remain_unknown(intake_blank_db, mo
             assert connection_source(actor) is not None
             assert connection_source(sampler) is not None
             assert connection_source(actor)[0] == connection_source(sampler)[0]
-            actor.execute("BEGIN")
-            actor.execute("SELECT 1").fetchone()
+            def _begin_idle():
+                actor.execute("BEGIN")
+                actor.execute("SELECT 1").fetchone()
+
+            _call_deidentified("setup", _begin_idle)
             with probe.observe("parser_admit"):
                 def idle_pause(*args, **kwargs):
                     for _ in range(3):
                         probe.sample(sampler)
                 probe.execute(idle_pause, SimpleNamespace(connection=actor), "SELECT 1")
-            actor.rollback()
+            _call_deidentified("rollback", actor.rollback)
 
             # Overlapping executes on the same real PG16 backend PID remain unknown.
             barrier = threading.Barrier(2)
@@ -1060,11 +1191,15 @@ def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connect
 ):
     database = intake_blank_db
     monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
-    with database.connect() as admin:
-        version = int(admin.execute("SHOW server_version_num").fetchone()[0])
-        assert 160000 <= version < 170000
-        admin.execute("CREATE TABLE probe_unobs (id integer PRIMARY KEY, value integer)")
-        admin.execute("INSERT INTO probe_unobs VALUES (1, 0)")
+    def _setup_unobs():
+        with database.connect() as admin:
+            ver = int(admin.execute("SHOW server_version_num").fetchone()[0])
+            assert 160000 <= ver < 170000
+            admin.execute("CREATE TABLE probe_unobs (id integer PRIMARY KEY, value integer)")
+            admin.execute("INSERT INTO probe_unobs VALUES (1, 0)")
+            return ver
+
+    _call_deidentified("setup", _setup_unobs)
 
     probe = TimingProbe(delay_ms=0, sample_ms=100, sampler="live")
     probe.phase = "call"
@@ -1090,12 +1225,15 @@ def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connect
             worker_errors = []
             err_lock = threading.Lock()
 
-            def record_worker(fn):
+            def record_worker(stage, fn):
                 try:
                     fn()
-                except BaseException as exc:
+                except AssertionError as exc:
                     with err_lock:
                         worker_errors.append(exc)
+                except BaseException as exc:
+                    with err_lock:
+                        worker_errors.append(_deidentified_error_info(stage, exc))
 
             def unobserved_update():
                 unobs_started.set()
@@ -1105,7 +1243,7 @@ def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connect
                 with probe.observe("parser_admit"):
                     obs_result.append(actor.execute("SELECT 1").fetchone())
 
-            t_unobs = threading.Thread(target=record_worker, args=(unobserved_update,))
+            t_unobs = threading.Thread(target=record_worker, args=("unobserved_update", unobserved_update))
             t_obs = None
             t_unobs.start()
             try:
@@ -1122,7 +1260,7 @@ def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connect
                     time.sleep(0.01)
                 assert state_row == ("active", "Lock"), f"Server Lock not reached: {state_row}"
 
-                t_obs = threading.Thread(target=record_worker, args=(observed_select,))
+                t_obs = threading.Thread(target=record_worker, args=("observed_select", observed_select))
                 t_obs.start()
 
                 deadline = time.monotonic() + 5
@@ -1146,18 +1284,29 @@ def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connect
                 ).fetchone()
                 assert state_after == ("active", "Lock"), f"Lock released during sample: {state_after}"
             finally:
-                blocker.rollback()
+                try:
+                    blocker.rollback()
+                except Exception:
+                    pass
                 t_unobs.join(timeout=10)
                 if t_obs is not None:
                     t_obs.join(timeout=10)
             assert not t_unobs.is_alive()
             assert t_obs is not None and not t_obs.is_alive()
             if worker_errors:
-                raise worker_errors[0]
+                first_error = worker_errors[0]
+                if isinstance(first_error, dict):
+                    raise RuntimeError(json.dumps(first_error, sort_keys=True)) from None
+                raise first_error
             assert obs_result == [(1,)]
-            actor.rollback()
-        with database.connect() as verifier:
-            assert verifier.execute("SELECT value FROM probe_unobs WHERE id=1").fetchone() == (0,)
+            _call_deidentified("rollback", actor.rollback)
+
+        def _verify_unobs():
+            with database.connect() as verifier:
+                return verifier.execute("SELECT value FROM probe_unobs WHERE id=1").fetchone()
+
+        value_row = _call_deidentified("verify", _verify_unobs)
+        assert value_row == (0,)
     finally:
         probe.close()
     receipt = probe.receipt()
@@ -1234,7 +1383,9 @@ def test_pg16_sampler_bypasses_outer_cursor_execute_wrapper(intake_blank_db, mon
                 patch.setattr(psycopg.Cursor, "execute", observe)
                 if mode in ("active", "delayed_ready"):
                     assert gate.ready.wait(timeout=5.0), "Background sampler did not become ready"
-                    assert not connect_errors, f"Background sampler connect failed: {connect_errors}"
+                    assert not connect_errors, (
+                        f"Background sampler connect failed: {json.dumps(connect_errors, sort_keys=True)}"
+                    )
                     lock_keys = ((actor_pid << 8) | 1, (actor_pid << 8) | 2)
                     worker_errors = []
                     abort_event = threading.Event()
@@ -1265,11 +1416,16 @@ def test_pg16_sampler_bypasses_outer_cursor_execute_wrapper(intake_blank_db, mon
                                     f"Background sampler did not finish sample for query {expected_qid}"
                                 )
                                 release_lock(key)
-                        except BaseException as exc:
+                        except AssertionError as exc:
                             worker_errors.append(exc)
+                        except BaseException as exc:
+                            worker_errors.append(_deidentified_error_info("active_controller", exc))
                         finally:
                             for key in lock_keys:
-                                release_lock(key)
+                                try:
+                                    release_lock(key)
+                                except Exception:
+                                    pass
 
                     with _controller_advisory_locks(
                         real_driver_execute, controller, lock_keys, timeout=5.0
@@ -1295,10 +1451,17 @@ def test_pg16_sampler_bypasses_outer_cursor_execute_wrapper(intake_blank_db, mon
                                 controller_thread.join(timeout=10)
                             assert not controller_thread.is_alive()
                             if worker_errors:
-                                raise worker_errors[0]
+                                first_error = worker_errors[0]
+                                if isinstance(first_error, dict):
+                                    raise RuntimeError(
+                                        json.dumps(first_error, sort_keys=True)
+                                    ) from None
+                                raise first_error
                 elif mode == "idle_before_return":
                     assert gate.ready.wait(timeout=5.0), "Background sampler did not become ready"
-                    assert not connect_errors, f"Background sampler connect failed: {connect_errors}"
+                    assert not connect_errors, (
+                        f"Background sampler connect failed: {json.dumps(connect_errors, sort_keys=True)}"
+                    )
                     with probe.observe("parser_admit"):
                         assert connection.execute("/* WITH observed AS MATERIALIZED */ SELECT 1").fetchone() == (1,)
                         assert connection.execute("/* WITH observed AS MATERIALIZED */ SELECT 2").fetchone() == (2,)
@@ -1308,7 +1471,9 @@ def test_pg16_sampler_bypasses_outer_cursor_execute_wrapper(intake_blank_db, mon
                         assert connection.execute("/* WITH observed AS MATERIALIZED */ SELECT 2").fetchone() == (2,)
                     connect_gate.set()
                     assert gate.ready.wait(timeout=5.0), "Delayed background sampler did not connect cleanly"
-                    assert not connect_errors, f"Background sampler connect failed: {connect_errors}"
+                    assert not connect_errors, (
+                        f"Background sampler connect failed: {json.dumps(connect_errors, sort_keys=True)}"
+                    )
         finally:
             probe.stop.set()
             connect_gate.set()
@@ -1430,7 +1595,9 @@ def test_pg16_watch_sampler_connect_gate_timeout_refuses_connect_and_cleans_up(
     op = receipt["operations"][0]
     assert elapsed < 3.0
     assert real_sampler_connects == []
-    assert len(connect_errors) == 1 and isinstance(connect_errors[0], TimeoutError)
+    assert connect_errors == [
+        {"stage": "connect_gate_timeout", "class": "TimeoutError", "sqlstate": None}
+    ]
     assert receipt["sampler"]["stopped"] is True
     assert probe.thread is not None and not probe.thread.is_alive()
     assert receipt["sampler"]["errors"] == [{"class": "TimeoutError", "sqlstate": None}]
@@ -1446,6 +1613,173 @@ def test_pg16_watch_sampler_connect_gate_timeout_refuses_connect_and_cleans_up(
         and q["wait"]["unknown_samples"] == 0
         for q in op["queries"]
     )
+
+
+@pytest.mark.requires_live_env
+def test_pg16_watch_sampler_connect_late_open_after_final_wait_timeout_refuses_connect(
+    intake_blank_db, monkeypatch
+):
+    import psycopg
+
+    database = intake_blank_db
+    monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
+    real_connect = psycopg.connect
+    real_sampler_connects = []
+
+    def spy_connect(*args, **kwargs):
+        if kwargs.get("application_name") == "parser-timing-sampler":
+            real_sampler_connects.append(time.monotonic())
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(psycopg, "connect", spy_connect)
+
+    class LateOpenGate:
+        def __init__(self):
+            self._event = threading.Event()
+            self.wait_timed_out = threading.Event()
+            self.allow_return = threading.Event()
+
+        def is_set(self):
+            return self._event.is_set()
+
+        def set(self):
+            self._event.set()
+
+        def wait(self, timeout=None):
+            result = self._event.wait(timeout=timeout)
+            if not result:
+                self.wait_timed_out.set()
+                # Hold thread after timeout so main thread opens the gate before wait() returns.
+                assert self.allow_return.wait(timeout=2.0)
+            return result
+
+    late_gate = LateOpenGate()
+    probe = TimingProbe(delay_ms=0, sample_ms=2, sampler="live")
+    probe.phase = "call"
+    gate = _install_sample_gate(monkeypatch, probe, gated=False)
+    connect_errors = _watch_sampler_connect(
+        monkeypatch,
+        release_before_connect=late_gate,
+        ready_event=gate.ready,
+        gate_timeout=0.008,
+        stop_event=probe.stop,
+    )
+    conn_opts = "-c statement_timeout=5000 -c lock_timeout=5000"
+    with (
+        database.connect(options=conn_opts) as connection,
+        database.connect(autocommit=True, options=conn_opts) as verifier,
+    ):
+        probe.install()
+        try:
+            with probe.observe("parser_admit"):
+                assert connection.execute(
+                    "/* WITH observed AS MATERIALIZED */ SELECT 1"
+                ).fetchone() == (1,)
+                assert late_gate.wait_timed_out.wait(timeout=2.0)
+                late_gate.set()
+                late_gate.allow_return.set()
+                assert gate.ready.wait(timeout=2.0)
+                assert connection.execute(
+                    "/* WITH observed AS MATERIALIZED */ SELECT 2"
+                ).fetchone() == (2,)
+        finally:
+            probe.stop.set()
+            late_gate.set()
+            late_gate.allow_return.set()
+            gate.release.set()
+            gate.allow.set()
+            probe.close()
+        active_samplers = verifier.execute(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname=current_database() AND application_name='parser-timing-sampler'"
+        ).fetchone()[0]
+    receipt = probe.receipt()
+    op = receipt["operations"][0]
+    assert real_sampler_connects == []
+    assert connect_errors == [
+        {"stage": "connect_gate_timeout", "class": "TimeoutError", "sqlstate": None}
+    ]
+    assert receipt["sampler"]["stopped"] is True
+    assert probe.thread is not None and not probe.thread.is_alive()
+    assert receipt["sampler"]["errors"] == [{"class": "TimeoutError", "sqlstate": None}]
+    assert receipt["sampler"]["attempts"] == 0
+    assert receipt["sampler"]["query_ms"] == 0
+    assert active_samplers == 0
+    assert [q["wait"]["status"] for q in op["queries"]] == ["unknown", "unknown"]
+    assert all(
+        q["wait"]["samples"] == 0
+        and q["wait"]["known_samples"] == 0
+        and q["wait"]["unknown_samples"] == 0
+        for q in op["queries"]
+    )
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("case", ["stop_before_gate", "stop_during_delay"])
+def test_pg16_watch_sampler_connect_stop_before_gate_and_delay_refuses_connect(
+    intake_blank_db, monkeypatch, case
+):
+    import psycopg
+
+    database = intake_blank_db
+    monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
+    real_connect = psycopg.connect
+    real_sampler_connects = []
+
+    def spy_connect(*args, **kwargs):
+        if kwargs.get("application_name") == "parser-timing-sampler":
+            real_sampler_connects.append(time.monotonic())
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(psycopg, "connect", spy_connect)
+
+    connect_gate = threading.Event()
+    probe = TimingProbe(delay_ms=0, sample_ms=2, sampler="live")
+    probe.phase = "call"
+    gate = _install_sample_gate(monkeypatch, probe, gated=False)
+    connect_errors = _watch_sampler_connect(
+        monkeypatch,
+        delay_s=0.5 if case == "stop_during_delay" else 0.0,
+        release_before_connect=connect_gate if case == "stop_before_gate" else None,
+        ready_event=gate.ready,
+        gate_timeout=5.0,
+        stop_event=probe.stop,
+    )
+    conn_opts = "-c statement_timeout=5000 -c lock_timeout=5000"
+    with (
+        database.connect(options=conn_opts) as connection,
+        database.connect(autocommit=True, options=conn_opts) as verifier,
+    ):
+        probe.install()
+        try:
+            with probe.observe("parser_admit"):
+                assert connection.execute(
+                    "/* WITH observed AS MATERIALIZED */ SELECT 1"
+                ).fetchone() == (1,)
+                probe.stop.set()
+                assert gate.ready.wait(timeout=2.0)
+        finally:
+            probe.stop.set()
+            connect_gate.set()
+            gate.release.set()
+            gate.allow.set()
+            probe.close()
+        active_samplers = verifier.execute(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname=current_database() AND application_name='parser-timing-sampler'"
+        ).fetchone()[0]
+    receipt = probe.receipt()
+    expected_stage = "connect_gate_stop" if case == "stop_before_gate" else "connect_delay_stop"
+    assert real_sampler_connects == []
+    assert connect_errors == [
+        {"stage": expected_stage, "class": "RuntimeError", "sqlstate": None}
+    ]
+    assert receipt["sampler"]["stopped"] is True
+    assert probe.thread is not None and not probe.thread.is_alive()
+    assert receipt["sampler"]["errors"] == [{"class": "RuntimeError", "sqlstate": None}]
+    assert receipt["sampler"]["attempts"] == 0
+    assert active_samplers == 0
+    assert receipt["operations"][0]["queries"][0]["wait"]["status"] == "unknown"
 
 
 @pytest.mark.requires_live_env
@@ -1508,6 +1842,284 @@ def test_pg16_controller_advisory_locks_bounded_failure_releases_prior_locks(int
 
 
 @pytest.mark.requires_live_env
+@pytest.mark.parametrize("race_mode", ["sleep_past_deadline", "late_sql_return"])
+def test_pg16_controller_advisory_locks_deadline_races_refuse_body_and_release_all(
+    intake_blank_db, monkeypatch, race_mode
+):
+    import psycopg
+
+    database = intake_blank_db
+    real_driver_execute = psycopg.Cursor.execute
+    real_sleep = time.sleep
+    conn_opts = "-c statement_timeout=5000 -c lock_timeout=5000"
+    with (
+        database.connect(autocommit=True, options=conn_opts) as actor,
+        database.connect(autocommit=True, options=conn_opts) as controller,
+        database.connect(autocommit=True, options=conn_opts) as other,
+        database.connect(autocommit=True, options=conn_opts) as verifier,
+    ):
+        actor_pid = actor.info.backend_pid
+        key1, key2 = (actor_pid << 8) | 1, (actor_pid << 8) | 2
+        ctrl_pid = controller.info.backend_pid
+        parts = [_advisory_lock_key_parts(key1), _advisory_lock_key_parts(key2)]
+
+        def held_by_pid(pid):
+            return verifier.execute(
+                "SELECT count(*) FROM pg_locks "
+                "WHERE locktype='advisory' AND pid=%s AND ((classid, objid) IN ((%s, %s), (%s, %s)))",
+                (pid, parts[0][0], parts[0][1], parts[1][0], parts[1][1]),
+            ).fetchone()[0]
+
+        body_entered = False
+        timeout = 0.08
+        tid = threading.get_ident()
+        if race_mode == "sleep_past_deadline":
+            _driver_exec(real_driver_execute, other, "SELECT pg_advisory_lock(%s)", (key2,))
+            released = [False]
+
+            def slow_sleep(seconds):
+                if threading.get_ident() == tid and not released[0]:
+                    released[0] = True
+                    real_sleep(timeout + 0.025)
+                    _driver_exec(
+                        real_driver_execute, other, "SELECT pg_advisory_unlock(%s)", (key2,)
+                    )
+                    return
+                real_sleep(seconds)
+
+            monkeypatch.setattr(time, "sleep", slow_sleep)
+            exec_fn = real_driver_execute
+        else:
+            delayed = [False]
+            saw_both_held = [False]
+
+            def late_return_exec(cursor, statement, params=None, *args, **kwargs):
+                result = real_driver_execute(cursor, statement, params, *args, **kwargs)
+                if (
+                    not delayed[0]
+                    and isinstance(statement, str)
+                    and "pg_try_advisory_lock" in statement
+                    and params == (key2,)
+                ):
+                    delayed[0] = True
+                    saw_both_held[0] = held_by_pid(ctrl_pid) == 2
+                    real_sleep(timeout + 0.025)
+                return result
+
+            exec_fn = late_return_exec
+
+        try:
+            with pytest.raises(TimeoutError):
+                with _controller_advisory_locks(
+                    exec_fn, controller, (key1, key2), timeout=timeout
+                ):
+                    body_entered = True
+        finally:
+            if race_mode == "sleep_past_deadline" and not released[0]:
+                _driver_exec(real_driver_execute, other, "SELECT pg_advisory_unlock(%s)", (key2,))
+
+        assert body_entered is False
+        if race_mode == "late_sql_return":
+            assert saw_both_held[0] is True
+        assert held_by_pid(ctrl_pid) == 0
+        # Another connection must be able to acquire both locks immediately.
+        reacquired = []
+        try:
+            for key in (key1, key2):
+                row = _driver_exec(
+                    real_driver_execute,
+                    other,
+                    "SELECT pg_try_advisory_lock(%s)",
+                    (key,),
+                    fetch=True,
+                )
+                assert row == (True,)
+                reacquired.append(key)
+        finally:
+            for key in reversed(reacquired):
+                _driver_exec(real_driver_execute, other, "SELECT pg_advisory_unlock(%s)", (key,))
+        remaining = verifier.execute(
+            "SELECT count(*) FROM pg_locks "
+            "WHERE locktype='advisory' AND ((classid, objid) IN ((%s, %s), (%s, %s)))",
+            (parts[0][0], parts[0][1], parts[1][0], parts[1][1]),
+        ).fetchone()[0]
+        assert remaining == 0
+
+
+def test_live_control_failures_are_deidentified_without_raw_markers(tmp_path, monkeypatch):
+    import psycopg
+
+    marker = "FICTIONAL_DIAG_MARKER_9F3A7C"
+
+    # 1. Nested control pytest: setup, call/rollback, teardown failures stay non-zero with zero raw text.
+    setup_file = tmp_path / "test_nested_setup.py"
+    setup_file.write_text(f"""
+import sys, pytest
+@pytest.fixture
+def broken():
+    print("{marker}")
+    print("{marker}", file=sys.stderr)
+    raise RuntimeError("{marker}")
+def test_a(broken):
+    pass
+""")
+    with pytest.raises(AdmissionNeverReached) as setup_exc:
+        _run_nested_control_pytest(
+            setup_file, tmp_path / "setup.jsonl", "unused", delay_ms=0, sampler="off"
+        )
+    setup_diag = json.loads(str(setup_exc.value))
+    assert marker not in str(setup_exc.value)
+    assert marker not in (tmp_path / "setup.jsonl").read_text(encoding="utf-8")
+    assert setup_diag["stage"] == "setup"
+    assert setup_diag["exit_code"] == 1
+    assert setup_diag["error_class"] == "RuntimeError"
+
+    call_file = tmp_path / "test_nested_call.py"
+    call_file.write_text(f"""
+import sys
+def test_a():
+    print("{marker}")
+    print("{marker}", file=sys.stderr)
+    raise ValueError("{marker}")
+""")
+    with pytest.raises(AssertionError) as call_exc:
+        _run_nested_control_pytest(
+            call_file, tmp_path / "call.jsonl", "unused", delay_ms=0, sampler="off"
+        )
+    call_diag = json.loads(str(call_exc.value))
+    assert marker not in str(call_exc.value)
+    assert marker not in (tmp_path / "call.jsonl").read_text(encoding="utf-8")
+    assert call_diag["stage"] == "call"
+    assert call_diag["exit_code"] == 1
+    assert call_diag["error_class"] == "ValueError"
+
+    teardown_file = tmp_path / "test_nested_teardown.py"
+    teardown_file.write_text(f"""
+import sys, pytest
+@pytest.fixture
+def boom():
+    yield
+    print("{marker}")
+    print("{marker}", file=sys.stderr)
+    raise RuntimeError("{marker}")
+def test_a(boom):
+    pass
+""")
+    with pytest.raises(AssertionError) as td_exc:
+        _run_nested_control_pytest(
+            teardown_file, tmp_path / "teardown.jsonl", "unused", delay_ms=0, sampler="off"
+        )
+    td_diag = json.loads(str(td_exc.value))
+    assert marker not in str(td_exc.value)
+    assert marker not in (tmp_path / "teardown.jsonl").read_text(encoding="utf-8")
+    assert td_diag["stage"] == "teardown"
+    assert td_diag["exit_code"] == 1
+    assert td_diag["error_class"] == "RuntimeError"
+
+    # Outer pytest running the nested helper must exit non-zero without leaking the marker.
+    outer_file = tmp_path / "test_outer_nested.py"
+    outer_file.write_text(f"""
+from pathlib import Path
+from tests.tooling.test_native_intake_parser_timing import _run_nested_control_pytest
+def test_outer():
+    _run_nested_control_pytest(
+        Path({str(call_file)!r}),
+        Path({str(tmp_path / "outer.jsonl")!r}),
+        "unused",
+        delay_ms=0,
+        sampler="off",
+    )
+""")
+    outer_res = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", str(outer_file)],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert outer_res.returncode == 1
+    assert marker not in outer_res.stdout + outer_res.stderr
+
+    # 2. _watch_sampler_connect redacts driver errors.
+    class FakeDriverError(RuntimeError):
+        sqlstate = "08006"
+
+    monkeypatch.setattr(
+        psycopg,
+        "connect",
+        lambda *a, **kw: (_ for _ in ()).throw(FakeDriverError(marker)),
+    )
+    connect_errors = _watch_sampler_connect(monkeypatch)
+    with pytest.raises(FakeDriverError):
+        psycopg.connect(application_name="parser-timing-sampler")
+    assert connect_errors == [
+        {"stage": "connect", "class": "FakeDriverError", "sqlstate": "08006"}
+    ]
+    assert marker not in json.dumps(connect_errors)
+
+    # 3. _controller_advisory_locks redacts acquire and cleanup driver errors with no __cause__/__context__.
+    class FakeSqlError(RuntimeError):
+        sqlstate = "57P01"
+
+    class DummyCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def fetchone(self):
+            return (True,)
+
+    dummy_conn = SimpleNamespace(cursor=lambda: DummyCursor())
+
+    def fail_acquire(cursor, statement, params=None):
+        raise FakeSqlError(marker)
+
+    with pytest.raises(RuntimeError) as acq_exc:
+        with _controller_advisory_locks(fail_acquire, dummy_conn, (101,), timeout=0.5):
+            pytest.fail("Should not enter body")
+    assert acq_exc.value.__cause__ is None and acq_exc.value.__context__ is None
+    assert marker not in str(acq_exc.value)
+    assert json.loads(str(acq_exc.value)) == {
+        "class": "FakeSqlError",
+        "sqlstate": "57P01",
+        "stage": "advisory_lock_acquire",
+    }
+
+    def fail_cleanup(cursor, statement, params=None):
+        if "pg_advisory_unlock" in statement:
+            raise FakeSqlError(marker)
+        return None
+
+    with pytest.raises(RuntimeError) as cln_exc:
+        with _controller_advisory_locks(fail_cleanup, dummy_conn, (101,), timeout=0.5):
+            pass
+    assert cln_exc.value.__cause__ is None and cln_exc.value.__context__ is None
+    assert marker not in str(cln_exc.value)
+    assert json.loads(str(cln_exc.value)) == {
+        "class": "FakeSqlError",
+        "sqlstate": "57P01",
+        "stage": "advisory_lock_cleanup",
+    }
+
+    # 4. _raise_deidentified_control_error on rollback stage preserves class/sqlstate/stage without marker.
+    class FakeRollbackError(RuntimeError):
+        sqlstate = "40001"
+
+    with pytest.raises(RuntimeError) as rb_exc:
+        _raise_deidentified_control_error("rollback", FakeRollbackError(marker))
+    assert rb_exc.value.__cause__ is None and rb_exc.value.__context__ is None
+    assert marker not in str(rb_exc.value)
+    assert json.loads(str(rb_exc.value)) == {
+        "class": "FakeRollbackError",
+        "sqlstate": "40001",
+        "stage": "rollback",
+    }
+
+
+@pytest.mark.requires_live_env
 @pytest.mark.parametrize("mode", ["lock", "55P03_before_the_root", "57014_before_the_root"])
 def test_pg16_wait_controls_with_post_ready_sampling_delay(intake_blank_db, monkeypatch, mode):
     _run_pg16_wait_controls(intake_blank_db, monkeypatch, mode, post_ready_delay_s=0.25)
@@ -1551,6 +2163,62 @@ def test_pg16_wait_controls_missing_lock_sample_exits_bounded_with_unknown(
 
 class AdmissionNeverReached(AssertionError):
     """The product's own fixtures failed first. A kept JUnit receipt has this name alone, never the output."""
+
+
+def _run_nested_control_pytest(
+    source: Path,
+    output: Path,
+    dsn: str,
+    *,
+    delay_ms: float = 6,
+    sampler: str = "live",
+) -> tuple[int, list[dict], str]:
+    junit = os.memfd_create("control-6ms-junit")
+    try:
+        result = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", "-q", "-o", "addopts=",
+                "-o", "junit_family=legacy", "-p", "no:cacheprovider",
+                "-c", str(ROOT / "pyproject.toml"), f"--rootdir={source.parent}",
+                f"--junitxml=/dev/fd/{junit}",
+                "-p", "tests.support.native_intake_parser_timing",
+                f"--parser-timing-output={output}",
+                f"--parser-timing-delay-ms={delay_ms}",
+                f"--parser-timing-sampler={sampler}",
+                str(source),
+            ],
+            cwd=ROOT,
+            env={**os.environ, "PYTHONPATH": str(ROOT), "INTAKE_TEST_DATABASE_URL": dsn},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(junit,),
+            timeout=300,
+        )
+        with os.fdopen(os.dup(junit), "rb") as stream:
+            stream.seek(0)
+            parsed = _parse_junit(stream.read())
+    finally:
+        os.close(junit)
+    text = output.read_text(encoding="utf-8") if output.exists() else ""
+    records = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            continue
+    junit_cases = parsed[0] if parsed is not None else None
+    diag = _summarize_nested_control_failure(result.returncode, records, junit_cases)
+    if diag["stage"] == "setup" or any(
+        (row["type"], row.get("phase"), row.get("outcome")) == ("phase", "setup", "failed")
+        for row in records
+    ):
+        raise AdmissionNeverReached(json.dumps({**diag, "stage": "setup"}, sort_keys=True))
+    if result.returncode != 0:
+        raise AssertionError(json.dumps(diag, sort_keys=True))
+    return result.returncode, records, text
 
 
 @pytest.mark.requires_live_env
@@ -1617,27 +2285,7 @@ def test_current_checkout_6ms_deadline_expiry_keeps_persisted_unchanged(parser_a
     assert reached == []
 ''')
     output = tmp_path / "current_checkout_6ms_expiry.jsonl"
-    result = subprocess.run(
-        [
-            sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider",
-            "-c", str(ROOT / "pyproject.toml"), "--rootdir=" + str(tmp_path),
-            "-p", "tests.support.native_intake_parser_timing",
-            "--parser-timing-output=" + str(output),
-            "--parser-timing-delay-ms=6",
-            "--parser-timing-sampler=live",
-            str(source),
-        ],
-        cwd=ROOT,
-        env={**os.environ, "PYTHONPATH": str(ROOT), "INTAKE_TEST_DATABASE_URL": dsn},
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    text = output.read_text(encoding="utf-8") if output.exists() else ""
-    records = [json.loads(line) for line in text.splitlines()]
-    if any((row["type"], row.get("phase"), row.get("outcome")) == ("phase", "setup", "failed") for row in records):
-        raise AdmissionNeverReached(result.stdout + result.stderr)
-    assert result.returncode == 0, result.stdout + result.stderr
+    _, records, text = _run_nested_control_pytest(source, output, dsn, delay_ms=6, sampler="live")
     assert "secret" not in text
     tests = [row for row in records if row["type"] == "test"]
     assert len(tests) == 1
@@ -4422,18 +5070,29 @@ def _assess_node(spec: dict, nodeid: str, call: str, record: dict | None, waits:
                 problems.append("no_sampling_attempt")
     fault = _fault_properties(spec, nodeid)
     enqueued = any(op["parser_enqueue_completed"] for op in own)
+    key_after_enqueue: bool | str = UNKNOWN
     rollback = "not_observed"
     if fault and called:
-        reached_faults, unchanged = (properties.get(key) for key in fault)
-        if reached_faults is None or unchanged is None:
+        reached_raw, unchanged = (properties.get(key) for key in fault)
+        if reached_raw is None or unchanged is None:
             problems.append("missing_rollback_evidence")
-        else:
+        if unchanged is not None:
             rollback = "unchanged" if unchanged == "True" else "changed"
             audit["rollback_violations"] += rollback == "changed"
-            if "key_after_enqueue" in reached_faults and own and not enqueued:
-                problems.append("fault_reached_without_enqueue")
-            if reached_faults == "[]" and enqueued and nodeid != ROOT_REGRESSION_NODES[5]:
-                problems.append("enqueue_without_fault_reached")
+        if reached_raw is not None:
+            expected_fault = "audit" if nodeid == ROOT_REGRESSION_NODES[5] else "key_after_enqueue"
+            try:
+                reached_list = json.loads(reached_raw)
+            except ValueError:
+                reached_list = None
+            if not isinstance(reached_list, list) or any(item != expected_fault for item in reached_list):
+                problems.append("unexpected_fault_marker")
+            elif expected_fault == "key_after_enqueue":
+                key_after_enqueue = "key_after_enqueue" in reached_list
+                if key_after_enqueue and own and not enqueued:
+                    problems.append("fault_reached_without_enqueue")
+                elif not key_after_enqueue and own and enqueued:
+                    problems.append("enqueue_without_fault_reached")
     elif outcome == "passed" and nodeid in PERSISTED_STATE_ASSERTIONS:
         rollback = "asserted_by_original_test"
     node = {
@@ -4450,6 +5109,7 @@ def _assess_node(spec: dict, nodeid: str, call: str, record: dict | None, waits:
         "deadline_reached": UNKNOWN if expiry["cause"] == UNKNOWN else expiry["cause"] == "root_deadline",
         "expiry": expiry,
         "parser_enqueue_completed": enqueued if own else UNKNOWN,
+        "key_after_enqueue": key_after_enqueue,
         "rollback": rollback,
         "waits": dict(Counter(waits[id(q)] or UNKNOWN for op in ops for q in op["queries"])) if record else UNKNOWN,
         "sampler_attempts": record["sampler"]["attempts"] if record else UNKNOWN,
@@ -4480,7 +5140,7 @@ def _unread_node(spec: dict, nodeid: str, case: dict | None, call: str) -> dict:
         "measurement_reasons": ["receipt_untrusted"],
         "operations_expected": NODE_CONTRACTS[nodeid]["operations"],
         **dict.fromkeys(("raised_class", "raised_is_deadline", "operations_observed", "not_reached", "deadline_reached",
-            "parser_enqueue_completed", "rollback", "waits", "sampler_attempts", "sampler_errors"), UNKNOWN),
+            "parser_enqueue_completed", "key_after_enqueue", "rollback", "waits", "sampler_attempts", "sampler_errors"), UNKNOWN),
         "expiry": {"cause": UNKNOWN, "evidence": None, "sqlstate": UNKNOWN},
         "control": {"name": control, "established": UNKNOWN, "reasons": ["receipt_untrusted"]} if control else None,
     }
@@ -4769,7 +5429,8 @@ def summarize_matrix_run(
         "matrix_cells": [
             {"label": r["label"], "pg_server_version_num": r["pg_server_version_num"],
                 "exit_code": exits[r["label"]], "sample_ms": r["sample_ms"], **{key: n[key] for key in ("node",
-                "call_outcome", "deadline_reached", "expiry", "parser_enqueue_completed", "rollback", "not_reached", "waits")},
+                "call_outcome", "deadline_reached", "expiry", "parser_enqueue_completed", "key_after_enqueue",
+                "rollback", "not_reached", "waits")},
                 "sql_counts": UNKNOWN if r["operations"] == UNKNOWN else [[op["sql_count"], op["deadline_sql_count"]]
                     for op in r["operations"] if op["node_ref"] == n["node_ref"]]}
             for r in runs if r["label"] in {f"{v}-{d}ms" for v in ("baseline", "candidate") for d in (0, 2, 4)}
@@ -6196,6 +6857,145 @@ def test_matrix_summary_full_13_group_positive_case(tmp_path):
     assert len(summary["matrix_cells"]) == 18 and all(c["sql_counts"] for c in summary["matrix_cells"])
     assert {c["pg_server_version_num"] for c in summary["matrix_cells"]} == {160009}
     assert {c["sample_ms"] for c in summary["matrix_cells"]} == {MATRIX_SAMPLE_MS}
+    key_node = MATRIX_NODES[0].split("::")[-1]
+    for cell in summary["matrix_cells"]:
+        if cell["node"] != key_node:
+            assert cell["key_after_enqueue"] == UNKNOWN
+        elif cell["label"].startswith("candidate-"):
+            assert cell["key_after_enqueue"] is True
+        else:
+            assert cell["key_after_enqueue"] == UNKNOWN
+    assert rollback_node["key_after_enqueue"] is False
+
+
+def test_matrix_key_after_enqueue_marker_empty_missing_and_contradictions(tmp_path):
+    key_node = MATRIX_NODES[0]
+    audit_node = ROOT_REGRESSION_NODES[5]
+
+    # 1. Present marker with probe and without probe (candidate-unloaded).
+    s_present = _summarize_one(tmp_path / "present", "candidate-0ms")
+    cell_present = next(c for c in s_present["matrix_cells"] if c["node"] == key_node.split("::")[-1])
+    assert cell_present["parser_enqueue_completed"] is True
+    assert cell_present["key_after_enqueue"] is True
+    assert cell_present["rollback"] == "unchanged"
+
+    s_unloaded = _summarize_one(tmp_path / "unloaded", "candidate-unloaded")
+    n_unloaded = s_unloaded["runs"][0]["nodes"][0]
+    assert n_unloaded["parser_enqueue_completed"] == UNKNOWN
+    assert n_unloaded["key_after_enqueue"] is True
+    assert n_unloaded["rollback"] == "unchanged"
+
+    # 2. Explicit empty marker is False (distinct from UNKNOWN).
+    no_enqueue_op = _make_synthetic_operation(
+        1, "parser_admit", delay_ms=4, stages=_ADMIT_STAGES, enqueued=False, expired=True
+    )
+    s_empty = _summarize_one(
+        tmp_path / "empty",
+        "candidate-4ms",
+        exit_code=1,
+        passed=2,
+        failed=1,
+        operations_by_node={key_node: [no_enqueue_op]},
+        properties_by_node={
+            key_node: {
+                "parser_admission_fault_reached": "[]",
+                "parser_admission_fault_rollback_unchanged": "True",
+            }
+        },
+    )
+    cell_empty = next(c for c in s_empty["matrix_cells"] if c["node"] == key_node.split("::")[-1])
+    assert cell_empty["parser_enqueue_completed"] is False
+    assert cell_empty["key_after_enqueue"] is False
+    assert cell_empty["rollback"] == "unchanged"
+    assert not any("fault_reached" in r for r in s_empty["runs"][0]["sampling"]["reasons"])
+
+    # 3. Missing marker: baseline never borrows from baseline-4ms-rollback; partial missing keeps observed side.
+    full_dir = tmp_path / "full-no-borrow"
+    _populate_full_synthetic_matrix(full_dir, baseline_4ms_exit_code=1)
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(full_dir)]) == 0
+    full_summary = json.loads((full_dir / SUMMARY_NAME).read_text(encoding="utf-8"))
+    for delay in (0, 2, 4):
+        b_cell = next(
+            c
+            for c in full_summary["matrix_cells"]
+            if c["label"] == f"baseline-{delay}ms" and c["node"] == key_node.split("::")[-1]
+        )
+        assert b_cell["key_after_enqueue"] == UNKNOWN
+    rb_node = next(r for r in full_summary["runs"] if r["label"] == "baseline-4ms-rollback")["nodes"][0]
+    assert rb_node["key_after_enqueue"] is False
+
+    s_miss_reached = _summarize_one(
+        tmp_path / "miss-reached",
+        "candidate-0ms",
+        properties_by_node={key_node: {"parser_admission_fault_rollback_unchanged": "False"}},
+    )
+    n_miss_reached = s_miss_reached["runs"][0]["nodes"][0]
+    assert n_miss_reached["key_after_enqueue"] == UNKNOWN
+    assert n_miss_reached["rollback"] == "changed"
+    assert s_miss_reached["audit"]["rollback_violations"] == 1
+    assert any(r.startswith("missing_rollback_evidence:") for r in s_miss_reached["runs"][0]["sampling"]["reasons"])
+
+    s_miss_unchanged = _summarize_one(
+        tmp_path / "miss-unchanged",
+        "candidate-0ms",
+        properties_by_node={key_node: {"parser_admission_fault_reached": '["key_after_enqueue"]'}},
+    )
+    n_miss_unchanged = s_miss_unchanged["runs"][0]["nodes"][0]
+    assert n_miss_unchanged["key_after_enqueue"] is True
+    assert n_miss_unchanged["rollback"] == "not_observed"
+    assert any(r.startswith("missing_rollback_evidence:") for r in s_miss_unchanged["runs"][0]["sampling"]["reasons"])
+
+    # 4. Contradictions: fault without enqueue, enqueue without fault, and unexpected fault markers.
+    s_no_enq = _summarize_one(
+        tmp_path / "fault-no-enq",
+        "candidate-0ms",
+        operations_by_node={key_node: [no_enqueue_op]},
+        properties_by_node={
+            key_node: {
+                "parser_admission_fault_reached": '["key_after_enqueue"]',
+                "parser_admission_fault_rollback_unchanged": "True",
+            }
+        },
+    )
+    assert any(r.startswith("fault_reached_without_enqueue:") for r in s_no_enq["runs"][0]["sampling"]["reasons"])
+
+    s_enq_no_fault = _summarize_one(
+        tmp_path / "enq-no-fault",
+        "candidate-0ms",
+        properties_by_node={
+            key_node: {
+                "parser_admission_fault_reached": "[]",
+                "parser_admission_fault_rollback_unchanged": "True",
+            }
+        },
+    )
+    assert any(r.startswith("enqueue_without_fault_reached:") for r in s_enq_no_fault["runs"][0]["sampling"]["reasons"])
+    assert s_enq_no_fault["runs"][0]["nodes"][0]["key_after_enqueue"] is False
+
+    s_wrong_marker = _summarize_one(
+        tmp_path / "wrong-marker",
+        "candidate-0ms",
+        properties_by_node={
+            key_node: {
+                "parser_admission_fault_reached": '["audit"]',
+                "parser_admission_fault_rollback_unchanged": "True",
+            }
+        },
+    )
+    assert any(r.startswith("unexpected_fault_marker:") for r in s_wrong_marker["runs"][0]["sampling"]["reasons"])
+    assert s_wrong_marker["runs"][0]["nodes"][0]["key_after_enqueue"] == UNKNOWN
+
+    s_wrong_audit = _summarize_one(
+        tmp_path / "wrong-audit",
+        "root-regressions",
+        properties_by_node={
+            audit_node: {
+                "parser_admission_fault_reached": '["key_after_enqueue"]',
+                "parser_admission_fault_rollback_unchanged": "True",
+            }
+        },
+    )
+    assert any(r.startswith("unexpected_fault_marker:") for r in s_wrong_audit["runs"][0]["sampling"]["reasons"])
 
 
 def test_matrix_summary_rejects_invalid_rollback_control_and_pg_version_pair_mismatch(tmp_path):
@@ -6531,7 +7331,7 @@ def _assert_unread(summary: dict, label: str) -> None:
     assert {run["sampling"][key] for key in ("effective_calls", "setup_errors", "teardown_errors", "call_operations")} == {UNKNOWN}
     assert run["sampling"]["complete"] is False
     for node in [*run["nodes"], *(c for c in summary["matrix_cells"] if c["label"] == label)]:
-        own = {"deadline_reached", "parser_enqueue_completed", "rollback", "waits", "not_reached", "sql_counts",
+        own = {"deadline_reached", "parser_enqueue_completed", "key_after_enqueue", "rollback", "waits", "not_reached", "sql_counts",
             "raised_class", "raised_is_deadline", "operations_observed", "sampler_attempts", "sampler_errors"} & set(node)
         assert {key: node[key] for key in own} == dict.fromkeys(own, UNKNOWN)
         assert node["expiry"] == {"cause": UNKNOWN, "evidence": None, "sqlstate": UNKNOWN}
