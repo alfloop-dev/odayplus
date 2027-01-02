@@ -35,6 +35,7 @@ from adapters.base import DeliveryResult
 # worker_workspace. Keep the implementation before any test installs one.
 _PREPARE_WORKSPACE = worker_workspace.prepare_worker_workspace
 _GIT_COMMIT_OID = worker_workspace._git_commit_oid
+_LAUNCH_PROTECTION_REFUSAL = worker_workspace.launch_protection_refusal
 
 
 class WatcherBookkeepingTests(unittest.TestCase):
@@ -484,7 +485,13 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         ]
         patches += [
             mock.patch.object(supervisor, "prepare_worker_workspace", side_effect=self.prepare_workspace),
-            mock.patch.object(supervisor, "launch_protection_refusal", return_value=None),
+            mock.patch.object(
+                supervisor, "launch_protection_refusal",
+                side_effect=lambda config, task, metadata: (
+                    _LAUNCH_PROTECTION_REFUSAL(config, task, metadata)
+                    if metadata.get("workspace_mode") == "isolated_worktree" else None
+                ),
+            ),
             mock.patch.object(
                 supervisor, "_git_commit_oid",
                 side_effect=lambda path, ref: (
@@ -1071,6 +1078,23 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 else:
                     self.assertEqual(request.metadata["task"], original)
 
+    def test_conversion_preserves_missing_evidence_through_slot_rebuild(self) -> None:
+        for field in ("review_head", "source_base", "source_head", "pre_review_at"):
+            with self.subTest(field=field):
+                self.fresh()
+                runtime = self.board()
+                self.scan(runtime, replay=True)
+                event = next(e for e in runtime_state.load_event_queue(self.config)
+                             if e["task_id"] == self.TASK and e["reason"] == "status:review")
+                event["metadata"]["task"].pop(field)
+                request = supervisor.build_request(self.config, event, agent_id_override=event["target_agent"])
+                self.assertNotIn(field, request.metadata["task"])
+                index = supervisor.task_index_from_status(self.config, supervisor.load_status(self.config))
+                self.assertIsNotNone(supervisor.stale_dispatch_skip_message(self.config, {
+                    **event, "reason": request.reason, "metadata": request.metadata,
+                }, index))
+                self.assertEqual(self.requests, [])
+
     def test_raw_direct_producer_missing_source_is_refused_not_reconstructed(self) -> None:
         runtime = self.board(watcher=False)
         self.edit(lambda state, task: state.update(tasks=[task], handoffs=[]))
@@ -1113,7 +1137,9 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 supervisor.process_queue(self.config, runtime, {})
                 (request,) = self.requests
                 self.assertEqual(request.reason, "review_ready_dispatch")
-                self.assertEqual(request.metadata["task"]["review_head"], self.HEAD)
+                observed = next(e["metadata"]["task"] for e in events if e["task_id"] == self.TASK and e["reason"] == reason)
+                for field in ("review_head", "source_base", "source_head", "pre_review_at"):
+                    self.assertEqual(request.metadata["task"][field], observed[field])
                 self.assertIn("唯讀", request.message)
                 self.assertEqual(self.last_run(runtime)["request_snapshot"]["reason"], request.reason)
 
