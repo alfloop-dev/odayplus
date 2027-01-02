@@ -2,6 +2,58 @@
 
 量測時間為 2027-01-01（UTC）。容量以 GiB 計；Docker 自報的數字為 GB。
 
+## v13／裁定 v54：v52 未結日誌保留增量；v51 接點待協調（未送審、非結案）
+
+本輪沿原分支、PR #2322、`3fc6f112caed675b51303d59039846b8fa7bc20e` 接續；接手乾淨，正常 fetch／merge 確認已包含 `origin/dev=3536b8917c251df80b4d5f8c8d68f9f3438715bc`。產品與測試 anchor 為 `d6e76e80bbe91b38a7c9b02c02dd9fae928012e6`。只修改既有 `prune_sweep_logs`、配對測試及本文件；未修改其他卡持有的 dispatch／workspace／lifecycle／supervisor tests、共用 CSV、watchdog、權限或服務。無現場清理、Docker 操作或現場用量採樣。
+
+### v52：正式 apply 跨期復原
+
+- 修前同一個新增測試的完整入帳／未知前段兩個子案例均失敗：`pending dependency was pruned`，原 unittest terminal exit 1。
+- 既有 `prune_sweep_logs` 現在從 `release-pending.json` 及 `pending/*.json` 取未結 id，沿復原既有的 `id`／`continued_from` 關聯保留日誌。即使 continuation 完整，pending 仍在就保留未知前段。未知、損毀、不可讀的 pending 無法確定依賴時整體停剪；有 pending 時，不能解析或讀取的日誌也不刪。不新增復原或入帳流程。
+- `AuditTests.test_pending_audit_survives_retention_through_formal_apply_recovery` 經 `maintain_worker_scratch → _start_sweep → main --apply` 真正建立兩組中斷：完整寫入稽核後 SIGKILL，以及首個 unlink 後、入帳前 SIGKILL。先以受控隔離拒絕保留 pending，將既有日誌老化至設定保留期限之外，再經正常成功 apply 證明相關日誌原位元組不變、無關過期日誌可剪。解除注入後，完整入帳只結算一次且可正常到期；未知前段即使餘量完成，後續輪次仍未結、不重複入帳、不變成已知。
+- 第二項測試覆蓋獨立 continuation 日誌、截斷日誌、新舊 pending 位置及 malformed／缺 id／錯型別 pending；結清後回到正常期限處理。測試中的空 proc 與隔離注入是受控夾具，**不是主機具備隔離或實際安全回收的證明**。
+
+### v51：仍未接線，保留失敗反例與必要差異
+
+本輪只完成下列責任查證，沒有用局部 v52 綠燈宣稱全卡可送審：
+
+1. `dispatch_engine.build_dispatch_event()` 在建立直接派工的原始 `task_payload` 時，沒有保存 `review_submission` 或 `source_base`／`source_head`。呼叫 `supervisor.build_request` 時已無完整原始來源，不能從新看板補回。須由 #2259 的原寫入者在這個既有 producer 保留原始完整 tuple，包含原 head／pre-review；不能只修提示或 supervisor wrapper，因 engine 內有直接呼叫。
+2. `supervisor.role_notification_execution_event()` 現只保留 review_head／pre_review_at，通知轉派工會遺失範圍；`stale_dispatch_skip_message()` 只核對 head／pre-review。此卡可修改的兩接點應在上游契約接回時沿 `watch_events._review_submission_binding` 保留原來源並重核，不再以當前看板重建舊通知。`build_request` 的 slot rebuild 亦須保留同一來源。
+3. #2270 的 `worker_lifecycle.process_queue` 在真實 prepare 後只對原 event 重驗，再啟動已準備 request。#2259 的 `worker_workspace.launch_protection_refusal` 已核對 repository 身分，但尚無原始來源／prepared actual HEAD 的同版核對。須在既有最後啟動檢查接回 request 完整範圍、最新看板及實際工作樹 HEAD；未知或不符不得啟動。**本輪未搶寫這些檔案，也未另建 launch gate。**
+4. 可重驗反例保留在原 `test_watch_events.py::test_direct_dispatch_merged_deleted_branch_switch_matches_worktree_and_diff` 第四輪。此次整檔再度通過表示仍成功重現 **錯版 runner 已啟動、exit 42**，不是舊工作樹啟動次數為零。尚未把這個已知缺口改成成功驗收或以 expectedFailure 隱藏。
+
+live 看板仍由 Antigravity 持有 #2259、Claude 持有 #2270，均 in_progress。請 Supervisor 協調原寫入責任釋放或接回上述最小差異，再於本分支整合 supervisor 三接點；接著把第四輪改成啟動前拒絕，補 watcher／直接派工同版、只換基底與準備後換版，驗證新候選只啟動一次、actual HEAD／diff／副本增量一致。原失敗測試和 v12 全部歷史證據保留。**尚未滿足 v54 的全部工程交付，故本輪不呼叫 task_finalize、不移入 review 或 done；只推送可續作增量。**
+
+### 本輪驗證（同一產品 anchor；完成以原 shell wait／exit 收據為準）
+
+執行時補回既有 `/home/lupin/.local/bin` 至 PATH 後使用既有 `uv run`。最初未補 PATH 的 `uv` exit 127 與系統 Python 缺 pytest 的 exit 1 都保留，不是產品失敗；前述修前反例另由既有直接 unittest 入口取得。
+
+| 命令 | 方法／子案例 | exit | 工具耗時（shell elapsed） |
+|---|---:|---:|---:|
+| `uv run pytest .orchestrator/test_scratch_cleanup.py --junitxml=...` | 159／275 | 0 | 146.69s（150s） |
+| `uv run pytest .orchestrator/test_watch_events.py --junitxml=...` | 26／100 | 0 | 638.26s（642s，與 scratch 同時開始） |
+| `uv run pytest .orchestrator/test_supervisor.py -k 'worker_prompt or maintain_worker_scratch or scratch' ... --junitxml=...` | 7／13 | 0 | 2.17s（9s）；此命令的 -k 也套用其他四檔，共 1141 deselected，並非那些檔案已完整驗證 |
+| `uv run pytest .orchestrator/test_supervisor_watchdog.py .orchestrator/test_supervisor_scope_injection.py .orchestrator/test_worktree_cleanliness.py --junitxml=...` | 114／447 | 0 | 88.44s（93s） |
+| `uv run ruff check`（原四檔）、`uv run python delivery_toolchain/governance/check_code_boundaries.py`、`git diff --check` | 4／1789 檔 | 均 0 | 合計 96s |
+
+另嘗試含 `test_worktree_authority.py` 的四檔整組；原工具在 1200s timeout，沒有原 pytest exit／JUnit 或 shell 完成收據，**結果未知，不計通過，不由 dot 數推斷完成**。之後將原定 watchdog／scope／cleanliness 三檔單獨執行取得上述 exit 0；authority 尚未完整驗證。未跑整份 supervisor；同候選必要 CI 與 Codex 獨審也尚未完成。
+
+本輪已完成的 306 方法及 835 子案例均 exit 0；scratch 有 200 個既有 fork warnings，watchdog 1 個。產品＋測試相對 `3fc6f112` 為 **+147/-5**（產品 +44/-5、測試 +103/-0），不把不同負載下的耗時差異當效能提升。
+
+收據根：`/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/pi-20270101T235717Z-de94d562/`；原 log、xml 與 `.receipt` 留存。
+
+| 收據 | SHA256 |
+|---|---|
+| `v52-before-unittest.log` | `f93c90c0b24570ffd5ebdd72eefceef22f9c6e5182651747debb1edecc3c7d4a` |
+| `scratch-full.xml` | `81b8232a5e514dbd779a62197250872a283c49b9ba8062362f1b512a7960f0dc` |
+| `watch-full.xml` | `575a805df3ff60dc6e35379dc35874055c3583c28b332244afe9ada1a64aa78a` |
+| `related.xml` | `d1b13e6942a420dec3eab4974a2ce319eca785e6d231fe8deb04f3eac0026250` |
+| `guards-scoped.xml` | `c8a12c8a8a17ac2cd53bff4995685433db9bb132bbede1e33a33cceeecc2de73` |
+
+**仍保留全部原驗收**：v51 啟動整合、authority 完整驗證、新 SHA 必要 CI／獨審、真實隔離能力／現場安全回收與恢復、63 個未知 Docker 磁碟區逐項歸屬、新版合法啟用前後與每日成長數據。歷史 CSV、歷史四類用量及未核實損失不變；本輪測試回收量不得當現場成果。不部署、不停他人程序、不改角色政策。
+
+---
+
 ## v12／裁定 v41：復原次輪與啟動邊界修正（隔離工程交付，非結案）
 
 接續退修提交 `4733843bdf114d417b83d1a2471a6bf6faa35a53`、原分支及 PR #2322。live canonical lease 為 `pi-20270101T212323Z-4d5649e6`，先前同卡 worker 均 completed；接手時遠端／HEAD 相同、工作區乾淨，已包含 `origin/dev=359b6d61e0`。保留原始提交、CSV 與歷史證據；只改核准五檔，不碰 #2264 清冊、#2259 工作樹／派工、#2270 lifecycle 或 watchdog。
