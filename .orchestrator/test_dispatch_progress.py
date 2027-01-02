@@ -3419,7 +3419,7 @@ class DispatchProgressRaceAndMergeTest(unittest.TestCase):
             stack.enter_context(patch.dict(os.environ))
             for name, value in (
                 ("parse_args", lambda: args), ("authoritative_status_root", lambda: self.tmp_dir),
-                ("load_config_for_status_root", lambda _root: self.config), ("runtime_selection_refusal", lambda: None),
+                ("load_config", lambda _path: self.config), ("runtime_selection_refusal", lambda: None),
                 ("terminate_other_supervisors", lambda _config: None), ("install_termination_logging", lambda _config: None),
                 ("load_discussion_planning_state", dict), ("loaded_runtime_provenance", lambda: PROVENANCE),
                 ("compute_mode_occupancy", lambda *_args: {}), ("utc_now", fake_utc_now), ("run_once", loop),
