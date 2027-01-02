@@ -43,75 +43,152 @@ test("ODP-OC-PREVIEW-001 design-preview-only smoke mounts iframe prototype and S
   });
 
   const browserErrors: string[] = [];
+  const storeOpsIssuesRoutePattern = "**/api/v1/operator/store-ops/issues*";
+  const emptyStoreOpsPayload = {
+    stores: [],
+    issues: [],
+    evidence: [],
+    auditEvents: [],
+    fourLightSummary: [],
+    count: 0,
+  };
+  const isStoreOpsIssuesUrl = (url: string) =>
+    new URL(url).pathname === "/api/v1/operator/store-ops/issues";
   let resolveStoreOpsRequestStarted: (() => void) | undefined;
   const storeOpsRequestStarted = new Promise<void>((resolve) => {
     resolveStoreOpsRequestStarted = resolve;
   });
+  let releaseStoreOpsResponse!: () => void;
+  const storeOpsResponseReleased = new Promise<void>((resolve) => {
+    releaseStoreOpsResponse = resolve;
+  });
+  const abortedStoreOpsRequests = new WeakSet<
+    import("@playwright/test").Request
+  >();
+  const pendingStoreOpsRoutes = new Set<Promise<void>>();
+  let cleaningUpStoreOpsRoute = false;
+  let storeOpsRouteActive = false;
+
   page.on("console", (message) => {
     if (message.type() === "error") {
       browserErrors.push(message.text());
     }
   });
   page.on("pageerror", (error) => browserErrors.push(error.message));
+  page.on("requestfailed", (request) => {
+    if (
+      isStoreOpsIssuesUrl(request.url()) &&
+      request.failure()?.errorText === "net::ERR_ABORTED"
+    ) {
+      abortedStoreOpsRequests.add(request);
+    }
+  });
 
-  await page.route("**/api/v1/operator/store-ops/issues*", async (route) => {
-    resolveStoreOpsRequestStarted?.();
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        stores: [],
-        issues: [],
-        evidence: [],
-        auditEvents: [],
-        fourLightSummary: [],
-        count: 0,
-      }),
+  const handleStoreOpsIssuesRoute = (
+    route: import("@playwright/test").Route,
+  ) => {
+    let completion: Promise<void>;
+    completion = (async () => {
+      resolveStoreOpsRequestStarted?.();
+      await storeOpsResponseReleased;
+      if (
+        cleaningUpStoreOpsRoute ||
+        page.isClosed() ||
+        abortedStoreOpsRequests.has(route.request())
+      ) {
+        await route.abort().catch(() => {});
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(emptyStoreOpsPayload),
+      });
+    })().finally(() => {
+      pendingStoreOpsRoutes.delete(completion);
     });
-  });
+    pendingStoreOpsRoutes.add(completion);
+    return completion;
+  };
 
-  await page.addInitScript(() => {
-    sessionStorage.removeItem("oday-plus-r3");
-  });
+  await page.route(storeOpsIssuesRoutePattern, handleStoreOpsIssuesRoute);
+  storeOpsRouteActive = true;
 
-  await page.goto("/operator");
+  try {
+    await page.addInitScript(() => {
+      sessionStorage.removeItem("oday-plus-r3");
+    });
 
-  await expect(
-    page.locator('[data-screen-label="Top Navigation"]'),
-  ).toBeVisible();
-  await expect(
-    page.locator('[data-screen-label="Today 今日工作"]'),
-  ).toBeVisible();
-  await expect(page.getByText(/林承翰 — 營運主管/)).toBeVisible();
-  await expect(page.getByText("今天最需要處理")).toBeVisible();
+    await page.goto("/operator");
 
-  await page.getByRole("button", { name: /門市營運/ }).click();
-  await expect(
-    page.locator('[data-screen-label="Store Ops 門市營運"]'),
-  ).toBeVisible();
-  await expect(
-    page.locator('[data-screen-label="Store Ops 門市營運"]'),
-  ).toHaveAttribute("data-selected-issue-id", "ISS-1024");
-  await storeOpsRequestStarted;
-  await page
-    .getByRole("button", { exact: true, name: "完成 Triage" })
-    .last()
-    .click();
-  await expect(
-    page.locator('[data-screen-label="Dialog Triage"]'),
-  ).toBeVisible();
-  await page.getByRole("button", { exact: true, name: "取消" }).click();
+    await expect(
+      page.locator('[data-screen-label="Top Navigation"]'),
+    ).toBeVisible();
+    await expect(
+      page.locator('[data-screen-label="Today 今日工作"]'),
+    ).toBeVisible();
+    await expect(page.getByText(/林承翰 — 營運主管/)).toBeVisible();
+    await expect(page.getByText("今天最需要處理")).toBeVisible();
 
-  await page.goto("/operator?ws=govern");
-  await expect(page.getByTestId("governance-workspace")).toBeVisible();
-  await expect(page.getByTestId("governance-workspace")).toContainText(
-    "核准中心",
-  );
+    await page.getByRole("button", { name: /門市營運/ }).click();
+    const storeOpsWorkspace = page.locator(
+      '[data-screen-label="Store Ops 門市營運"]',
+    );
+    await expect(storeOpsWorkspace).toBeVisible();
+    await storeOpsRequestStarted;
+    await expect(storeOpsWorkspace).toHaveAttribute(
+      "data-selected-issue-id",
+      "ISS-1024",
+    );
+    await page
+      .getByRole("button", { exact: true, name: "完成 Triage" })
+      .last()
+      .click();
+    const triageDialog = page.locator('[data-screen-label="Dialog Triage"]');
+    await expect(triageDialog).toBeVisible();
+    await page.getByRole("button", { exact: true, name: "取消" }).click();
+    await expect(triageDialog).toBeHidden();
 
-  expect(
-    browserErrors.filter((message) => !message.includes("404 (Not Found)")),
-  ).toEqual([]);
+    const emptyStoreOpsResponse = page.waitForResponse(
+      (response) =>
+        response.request().method() === "GET" &&
+        isStoreOpsIssuesUrl(response.url()),
+    );
+    releaseStoreOpsResponse();
+    const fulfilledStoreOpsResponse = await emptyStoreOpsResponse;
+    expect(fulfilledStoreOpsResponse.status()).toBe(200);
+    expect(await fulfilledStoreOpsResponse.json()).toEqual(emptyStoreOpsPayload);
+    await Promise.all(Array.from(pendingStoreOpsRoutes));
+    expect(pendingStoreOpsRoutes.size).toBe(0);
+    await expect(
+      page.getByTestId("operator-data-unavailable"),
+    ).toBeVisible();
+    await expect(
+      page.getByTestId("operator-data-unavailable"),
+    ).toHaveAttribute("data-status", "empty");
+    await page.unroute(storeOpsIssuesRoutePattern, handleStoreOpsIssuesRoute);
+    storeOpsRouteActive = false;
+
+    await page.goto("/operator?ws=govern");
+    await expect(page.getByTestId("governance-workspace")).toBeVisible();
+    await expect(page.getByTestId("governance-workspace")).toContainText(
+      "核准中心",
+    );
+
+    expect(
+      browserErrors.filter((message) => !message.includes("404 (Not Found)")),
+    ).toEqual([]);
+  } finally {
+    cleaningUpStoreOpsRoute = true;
+    releaseStoreOpsResponse();
+    if (storeOpsRouteActive && !page.isClosed()) {
+      await page
+        .unroute(storeOpsIssuesRoutePattern, handleStoreOpsIssuesRoute)
+        .catch(() => {});
+      storeOpsRouteActive = false;
+    }
+    await Promise.allSettled(Array.from(pendingStoreOpsRoutes));
+  }
 });
 
 test("ODP-FIN-FE-003 command palette and task center are API-bound", async ({
@@ -545,10 +622,20 @@ test("ODP-OC-PROD-014 productization gate rejects iframe-only or non-API-backed 
   });
 
   await page.goto("/operator");
-  await page.waitForLoadState("domcontentloaded");
-  await page.waitForTimeout(1_000);
+  const storeOpsButton = page.getByRole("button", {
+    name: /Store Ops|門市營運/,
+  });
+  await expect(storeOpsButton).toBeVisible();
+  await expect
+    .poll(() =>
+      operatorApiRequests.some(
+        ({ method, pathname }) =>
+          method === "GET" && requiredOperatorReadPaths.has(pathname),
+      ),
+    )
+    .toBe(true);
 
-  await page.getByRole("button", { name: /Store Ops|門市營運/ }).click();
+  await storeOpsButton.click();
   await expect(
     page.locator('[data-screen-label="Store Ops 門市營運"]'),
   ).toBeVisible();
