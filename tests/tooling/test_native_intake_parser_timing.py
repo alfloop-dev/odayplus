@@ -449,6 +449,8 @@ END $$;"""
 
 
 def _deidentified_error_info(stage: str, exc: BaseException, *, exit_code: int | None = None) -> dict:
+    if isinstance(exc, RuntimeError) and hasattr(exc, "_control_error_info"):
+        return dict(exc._control_error_info)
     info = {"stage": stage, **error_category(exc)}
     if exit_code is not None:
         info["exit_code"] = exit_code
@@ -462,9 +464,9 @@ def _raise_deidentified_control_error(
     exit_code: int | None = None,
     error_type: type[Exception] = RuntimeError,
 ) -> None:
-    err = error_type(
-        json.dumps(_deidentified_error_info(stage, exc, exit_code=exit_code), sort_keys=True)
-    )
+    info = _deidentified_error_info(stage, exc, exit_code=exit_code)
+    err = error_type(json.dumps(info, sort_keys=True))
+    err._control_error_info = info
     err.__cause__ = None
     err.__context__ = None
     err.__suppress_context__ = True
@@ -479,7 +481,55 @@ def _call_deidentified(stage: str, fn, *args, **kwargs):
         raise
     except Exception as exc:
         err_info = _deidentified_error_info(stage, exc)
-    raise RuntimeError(json.dumps(err_info, sort_keys=True))
+    err = RuntimeError(json.dumps(err_info, sort_keys=True))
+    err._control_error_info = err_info
+    raise err
+
+
+def _cleanup_deidentified(stage, fn, *args, **kwargs):
+    """Keep the primary failure while reporting, never swallowing, a cleanup failure."""
+    primary = sys.exception()
+    failure = None
+    try:
+        fn(*args, **kwargs)
+    except BaseException as exc:
+        failure = _deidentified_error_info(stage, exc)
+    if failure is not None:
+        if primary is not None:
+            primary.add_note(json.dumps(failure, sort_keys=True))
+        else:
+            err = RuntimeError(json.dumps(failure, sort_keys=True))
+            err._control_error_info = failure
+            raise err
+
+
+class _ControlDatabase:
+    """This file's direct driver boundary; yielded connections keep their identity."""
+
+    def __init__(self, database):
+        self.database = database
+
+    def url(self):
+        return self.database.url()
+
+    @contextmanager
+    def connect(self, **kwargs):
+        connection = _call_deidentified("connect", self.database.connect, **kwargs)
+        try:
+            _call_deidentified("context_enter", connection.__enter__)
+            failure = None
+            try:
+                yield connection
+            except AssertionError:
+                raise  # Keep the original control assertions, not driver diagnostics.
+            except Exception as exc:
+                failure = _deidentified_error_info("execute_or_fetch", exc)
+            if failure is not None:
+                err = RuntimeError(json.dumps(failure, sort_keys=True))
+                err._control_error_info = failure
+                raise err
+        finally:
+            _cleanup_deidentified("context_exit", connection.__exit__, *sys.exc_info())
 
 
 def _summarize_nested_control_failure(
@@ -609,7 +659,9 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
         with acquired_lock:
             to_release = list(acquired)
             acquired.clear()
-        _release_all(to_release)
+        cleanup_errors = _release_all(to_release)
+        for error in cleanup_errors:
+            sys.exception().add_note(json.dumps(error, sort_keys=True))
         raise
 
     try:
@@ -620,7 +672,14 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
             acquired.clear()
         cleanup_errors = _release_all(to_release)
         if cleanup_errors:
-            raise RuntimeError(json.dumps(cleanup_errors[0], sort_keys=True)) from None
+            primary = sys.exception()
+            if primary is not None:
+                for error in cleanup_errors:
+                    primary.add_note(json.dumps(error, sort_keys=True))
+            else:
+                err = RuntimeError(json.dumps(cleanup_errors[0], sort_keys=True))
+                err._control_error_info = cleanup_errors[0]
+                raise err
 
 
 def _wait_for_backend_state(
@@ -757,10 +816,10 @@ def _watch_sampler_connect(
                             "connect_gate_timeout",
                             TimeoutError(f"Sampler connect gate timed out after {gate_timeout}s"),
                         )
-                    if release_before_connect.is_set():
-                        break
+                    opened = release_before_connect.is_set()
                     wait_slice = min(0.01, remaining)
-                    opened = release_before_connect.wait(timeout=wait_slice)
+                    if not opened:
+                        opened = release_before_connect.wait(timeout=wait_slice)
                     if stop_event is not None and stop_event.is_set():
                         _fail(
                             "connect_gate_stop",
@@ -849,7 +908,7 @@ def _run_pg16_wait_controls(
 
     from modules.listing.application.native_intake_pending_commands import NativeIntakeCommandBudget
 
-    database = intake_blank_db
+    database = _ControlDatabase(intake_blank_db)
     monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
     real_driver_execute = psycopg.Cursor.execute
     def _setup_wait_probe():
@@ -929,20 +988,12 @@ def _run_pg16_wait_controls(
                 triggered = True
         finally:
             if use_lock_gate:
-                try:
-                    gate_conn.rollback()
-                except Exception:
-                    pass
+                _cleanup_deidentified("rollback_cleanup", gate_conn.rollback)
             elif not triggered:
-                try:
-                    _driver_exec(
-                        real_driver_execute,
-                        observer_conn,
-                        "SELECT pg_cancel_backend(%s)",
-                        (actor_pid,),
-                    )
-                except Exception:
-                    pass
+                _cleanup_deidentified(
+                    "cancel_cleanup", _driver_exec, real_driver_execute, observer_conn,
+                    "SELECT pg_cancel_backend(%s)", (actor_pid,),
+                )
 
     def hold_first_query(controller, actor_pid, active_op, lock_key, release_lock):
         try:
@@ -1045,7 +1096,7 @@ def _run_pg16_wait_controls(
                             assert caught.value.sqlstate in expected_states
                         finally:
                             abort_event.set()
-                            trigger.result(timeout=10)
+                            _cleanup_deidentified("controller_result", trigger.result, timeout=10)
                     _call_deidentified("rollback", actor.rollback)
                 else:
                     actor_pid = actor.info.backend_pid
@@ -1071,7 +1122,7 @@ def _run_pg16_wait_controls(
                                 abort_event.set()
                                 gate.release.set()
                                 gate.allow.set()
-                                holder.result(timeout=10)
+                                _cleanup_deidentified("controller_result", holder.result, timeout=10)
                     abort_event.clear()
                     gate.release.clear()
                     gate.ungated.set()
@@ -1136,7 +1187,7 @@ def test_pg16_wait_controls(intake_blank_db, monkeypatch, mode):
 
 @pytest.mark.requires_live_env
 def test_pg16_idle_in_transaction_and_overlap_remain_unknown(intake_blank_db, monkeypatch):
-    database = intake_blank_db
+    database = _ControlDatabase(intake_blank_db)
     monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
     probe = TimingProbe(delay_ms=0, sample_ms=2, sampler="live")
     probe.phase = "call"
@@ -1189,7 +1240,7 @@ def test_pg16_idle_in_transaction_and_overlap_remain_unknown(intake_blank_db, mo
 def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connection(
     intake_blank_db, monkeypatch
 ):
-    database = intake_blank_db
+    database = _ControlDatabase(intake_blank_db)
     monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
     def _setup_unobs():
         with database.connect() as admin:
@@ -1285,12 +1336,11 @@ def test_pg16_unobserved_lock_sql_does_not_attribute_to_observed_on_same_connect
                 assert state_after == ("active", "Lock"), f"Lock released during sample: {state_after}"
             finally:
                 try:
-                    blocker.rollback()
-                except Exception:
-                    pass
-                t_unobs.join(timeout=10)
-                if t_obs is not None:
-                    t_obs.join(timeout=10)
+                    _cleanup_deidentified("rollback_cleanup", blocker.rollback)
+                finally:
+                    t_unobs.join(timeout=10)
+                    if t_obs is not None:
+                        t_obs.join(timeout=10)
             assert not t_unobs.is_alive()
             assert t_obs is not None and not t_obs.is_alive()
             if worker_errors:
@@ -1327,6 +1377,7 @@ def test_pg16_sampler_bypasses_outer_cursor_execute_wrapper(intake_blank_db, mon
 
     database = intake_blank_db
     monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
+    database = _ControlDatabase(database)
     real_driver_execute = psycopg.Cursor.execute
     with database.connect() as admin:
         version = int(admin.execute("SHOW server_version_num").fetchone()[0])
@@ -1423,9 +1474,9 @@ def test_pg16_sampler_bypasses_outer_cursor_execute_wrapper(intake_blank_db, mon
                         finally:
                             for key in lock_keys:
                                 try:
-                                    release_lock(key)
-                                except Exception:
-                                    pass
+                                    _call_deidentified("advisory_lock_cleanup", release_lock, key)
+                                except Exception as exc:
+                                    worker_errors.append(_deidentified_error_info("advisory_lock_cleanup", exc))
 
                     with _controller_advisory_locks(
                         real_driver_execute, controller, lock_keys, timeout=5.0
@@ -1529,7 +1580,7 @@ def test_pg16_watch_sampler_connect_gate_timeout_refuses_connect_and_cleans_up(
 ):
     import psycopg
 
-    database = intake_blank_db
+    database = _ControlDatabase(intake_blank_db)
     monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
     real_connect = psycopg.connect
     real_sampler_connects = []
@@ -1616,12 +1667,13 @@ def test_pg16_watch_sampler_connect_gate_timeout_refuses_connect_and_cleans_up(
 
 
 @pytest.mark.requires_live_env
+@pytest.mark.parametrize("race", ["wait_timeout", "is_set_late", "is_set_stopped", "is_set_on_time"])
 def test_pg16_watch_sampler_connect_late_open_after_final_wait_timeout_refuses_connect(
-    intake_blank_db, monkeypatch
+    intake_blank_db, monkeypatch, race
 ):
     import psycopg
 
-    database = intake_blank_db
+    database = _ControlDatabase(intake_blank_db)
     monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
     real_connect = psycopg.connect
     real_sampler_connects = []
@@ -1638,8 +1690,13 @@ def test_pg16_watch_sampler_connect_late_open_after_final_wait_timeout_refuses_c
             self._event = threading.Event()
             self.wait_timed_out = threading.Event()
             self.allow_return = threading.Event()
+            self.entered_at = None
 
         def is_set(self):
+            if race != "wait_timeout":
+                self.entered_at = time.monotonic()
+                self.wait_timed_out.set()
+                assert self.allow_return.wait(timeout=2.0)
             return self._event.is_set()
 
         def set(self):
@@ -1656,12 +1713,12 @@ def test_pg16_watch_sampler_connect_late_open_after_final_wait_timeout_refuses_c
     late_gate = LateOpenGate()
     probe = TimingProbe(delay_ms=0, sample_ms=2, sampler="live")
     probe.phase = "call"
-    gate = _install_sample_gate(monkeypatch, probe, gated=False)
+    gate = _install_sample_gate(monkeypatch, probe, gated=True)
     connect_errors = _watch_sampler_connect(
         monkeypatch,
         release_before_connect=late_gate,
         ready_event=gate.ready,
-        gate_timeout=0.008,
+        gate_timeout=1.0 if race == "is_set_on_time" else 0.008,
         stop_event=probe.stop,
     )
     conn_opts = "-c statement_timeout=5000 -c lock_timeout=5000"
@@ -1676,6 +1733,11 @@ def test_pg16_watch_sampler_connect_late_open_after_final_wait_timeout_refuses_c
                     "/* WITH observed AS MATERIALIZED */ SELECT 1"
                 ).fetchone() == (1,)
                 assert late_gate.wait_timed_out.wait(timeout=2.0)
+                if race in ("is_set_late", "is_set_stopped"):
+                    # is_set was entered with positive remaining; resume only past the deadline.
+                    time.sleep(max(0, late_gate.entered_at + 0.020 - time.monotonic()))
+                if race == "is_set_stopped":
+                    probe.stop.set()
                 late_gate.set()
                 late_gate.allow_return.set()
                 assert gate.ready.wait(timeout=2.0)
@@ -1695,13 +1757,20 @@ def test_pg16_watch_sampler_connect_late_open_after_final_wait_timeout_refuses_c
         ).fetchone()[0]
     receipt = probe.receipt()
     op = receipt["operations"][0]
-    assert real_sampler_connects == []
-    assert connect_errors == [
-        {"stage": "connect_gate_timeout", "class": "TimeoutError", "sqlstate": None}
-    ]
+    if race == "is_set_on_time":
+        assert len(real_sampler_connects) == 1
+        assert connect_errors == []
+        assert receipt["sampler"]["errors"] == []
+    else:
+        expected_stage = "connect_gate_stop" if race == "is_set_stopped" else "connect_gate_timeout"
+        expected_class = "RuntimeError" if race == "is_set_stopped" else "TimeoutError"
+        assert real_sampler_connects == []
+        assert connect_errors == [
+            {"stage": expected_stage, "class": expected_class, "sqlstate": None}
+        ]
+        assert receipt["sampler"]["errors"] == [{"class": expected_class, "sqlstate": None}]
     assert receipt["sampler"]["stopped"] is True
     assert probe.thread is not None and not probe.thread.is_alive()
-    assert receipt["sampler"]["errors"] == [{"class": "TimeoutError", "sqlstate": None}]
     assert receipt["sampler"]["attempts"] == 0
     assert receipt["sampler"]["query_ms"] == 0
     assert active_samplers == 0
@@ -1721,7 +1790,7 @@ def test_pg16_watch_sampler_connect_stop_before_gate_and_delay_refuses_connect(
 ):
     import psycopg
 
-    database = intake_blank_db
+    database = _ControlDatabase(intake_blank_db)
     monkeypatch.setenv("INTAKE_TEST_DATABASE_URL", database.url())
     real_connect = psycopg.connect
     real_sampler_connects = []
@@ -1786,7 +1855,7 @@ def test_pg16_watch_sampler_connect_stop_before_gate_and_delay_refuses_connect(
 def test_pg16_controller_advisory_locks_bounded_failure_releases_prior_locks(intake_blank_db):
     import psycopg
 
-    database = intake_blank_db
+    database = _ControlDatabase(intake_blank_db)
     real_driver_execute = psycopg.Cursor.execute
     conn_opts = "-c statement_timeout=5000 -c lock_timeout=5000"
     with (
@@ -1848,7 +1917,7 @@ def test_pg16_controller_advisory_locks_deadline_races_refuse_body_and_release_a
 ):
     import psycopg
 
-    database = intake_blank_db
+    database = _ControlDatabase(intake_blank_db)
     real_driver_execute = psycopg.Cursor.execute
     real_sleep = time.sleep
     conn_opts = "-c statement_timeout=5000 -c lock_timeout=5000"
@@ -2148,7 +2217,7 @@ def test_pg16_wait_controls_missing_lock_sample_exits_bounded_with_unknown(
     assert receipt["sampler"]["stopped"] is True
     assert probe.thread is None or not probe.thread.is_alive()
     assert receipt["operations"][0]["queries"][0]["wait"]["status"] == "unknown"
-    with intake_blank_db.connect(
+    with _ControlDatabase(intake_blank_db).connect(
         autocommit=True, options="-c statement_timeout=5000"
     ) as verifier:
         residual = verifier.execute(
