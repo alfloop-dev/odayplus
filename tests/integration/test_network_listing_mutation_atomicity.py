@@ -10,7 +10,7 @@ import json
 import threading
 import time
 import types
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -3193,7 +3193,6 @@ _CONC_EXPECTED_READS = frozenset(
         "get_listing",
         "_listing",
         "listing_history",
-        "listing_photo_content",
         "read_intakes",
         "list_intakes",
         "get_intake",
@@ -3602,8 +3601,8 @@ def _conc_measure(monkeypatch, bundle, resolver) -> list[dict]:
 
     Nothing here decides whether a lock is taken, so a resolver that locks every
     read again is measured, and fails, as it is. ``engine_lock_ms`` is the wait
-    for the process-wide lock of the SQL engine and ``db_ms`` the time inside
-    PostgreSQL statements; both are parts of the steps around them.
+    for the process-wide lock of the SQL engine, ``db_ms`` the time inside the
+    ``sql_count`` PostgreSQL statements; they are parts of the steps around them.
     """
     import psycopg
 
@@ -3657,7 +3656,15 @@ def _conc_measure(monkeypatch, bundle, resolver) -> list[dict]:
     monkeypatch.setattr(resolver, "_invoke_service", timed("service_ms", resolver._invoke_service))
     monkeypatch.setattr(bundle.engine._lock, "_lock", _ConcTimedLock(
         bundle.engine._lock._lock, partial(add, "engine_lock_ms")))
-    monkeypatch.setattr(psycopg.Connection, "execute", timed("db_ms", psycopg.Connection.execute))
+    execute = timed("db_ms", psycopg.Connection.execute)
+
+    def counted(*args, **kwargs):
+        record = getattr(local, "record", None)
+        if record is not None:
+            record["sql_count"] = record.get("sql_count", 0) + 1
+        return execute(*args, **kwargs)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", counted)
     return records
 
 
@@ -3677,11 +3684,11 @@ def _conc_client(bundle, monkeypatch) -> tuple[TestClient, DurableTenantServiceR
     return client, resolver
 
 
-def _conc_decide(client, intake_id, *, actor=APPROVER, tenant=TENANT, version=2, **body):
+def _conc_decide(client, intake_id, *, actor=APPROVER, tenant=TENANT, version=2, key=None, **body):
     return client.post(
         f"{BASE}/intake/{intake_id}/decide",
         json={**_conc_decide_body(), **body},
-        headers=_conc_manager_headers(actor, tenant=tenant, version=version),
+        headers=_conc_manager_headers(actor, tenant=tenant, version=version, key=key),
     )
 
 
@@ -3701,13 +3708,33 @@ def _conc_persisted_intake(bundle, intake_id: str, tenant: str = TENANT) -> dict
 
 
 def _conc_business_snapshot(bundle) -> dict:
-    documents = [
-        dict(row)
-        for row in bundle.engine.query(
-            "SELECT * FROM durable_documents ORDER BY collection, doc_id"
-        )
-    ]
-    return {"documents": documents}
+    """Every business row, the tenant aggregate, replays and sequences included."""
+    return {**_business_rows(bundle.engine), **_rows(bundle.engine)}
+
+
+def _conc_after_query(monkeypatch, engine, matches, act=None, *, occurrence=1) -> list[str]:
+    """Run ``act`` right after one of this thread's queries that ``matches``.
+
+    The reader is then between two of its own statements, wherever the product
+    puts them. ``act`` writes through another engine, as another process would.
+    Returns the matching statements seen so far.
+    """
+    query, query_one, reader, seen = engine.query, engine.query_one, threading.get_ident(), []
+
+    def watched(run):
+        def call(sql, params=()):
+            rows = run(sql, params)
+            if threading.get_ident() == reader and matches(sql, params):
+                seen.append(sql)
+                if act is not None and len(seen) == occurrence:
+                    act()
+            return rows
+
+        return call
+
+    monkeypatch.setattr(engine, "query", watched(query))
+    monkeypatch.setattr(engine, "query_one", watched(query_one))
+    return seen
 
 
 @live
@@ -3789,6 +3816,9 @@ def test_postgres_decide_does_not_queue_behind_concurrent_same_tenant_slow_reads
         bundle.engine.close()
 
 
+_CONC_TIMING_ROUNDS = 3
+
+
 @live
 def test_postgres_decide_timing_beside_slow_reads_is_recorded(
     intake_blank_db, monkeypatch, record_property
@@ -3796,10 +3826,12 @@ def test_postgres_decide_timing_beside_slow_reads_is_recorded(
     """Record where a decision spends its time beside 0, 4 and 8 slow reads.
 
     Each read sleeps 0.3 s inside ``listing_history``, as in the diagnosis of the
-    original card. The durations are evidence and are never judged here, because
-    a busy host changes them; the test above proves the order. This file also
-    runs on a tree from before ``concurrent_reads``, for the same figures
-    there: run this test with ``-s`` on both and compare the ``CONC_TIMING`` lines.
+    original card. The decision is sent once every reader has called the
+    resolver and one of them is inside that method, so the others are still
+    loading or waiting. The durations are evidence and are never judged here,
+    because a busy host changes them; the test above proves the order. This file
+    also runs on a tree from before ``concurrent_reads``: run this test with
+    ``-s`` on both, one after the other, and compare the ``CONC_TIMING`` lines.
     """
     _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
     try:
@@ -3809,27 +3841,30 @@ def test_postgres_decide_timing_beside_slow_reads_is_recorded(
             tenant: _conc_listing(client, bundle, actor=actor, tenant=tenant, suffix=f"timing-{actor[-3:]}")
             for tenant, actor in managers.items()
         }
+        cells = [(tenant, reads) for tenant in managers for reads in (0, 4, 8)]
         targets = [
-            (tenant, reads, _conc_seed_review_intake(bundle, suffix=f"timing-{index}"))
-            for index, (tenant, reads) in enumerate((t, n) for t in managers for n in (0, 4, 8))
+            (*cell, _conc_seed_review_intake(bundle, suffix=f"timing-{turn}-{index}"))
+            for turn in range(_CONC_TIMING_ROUNDS) for index, cell in enumerate(cells)
         ]
+        called, inside = threading.Semaphore(0), threading.Semaphore(0)
         history = NetworkListingService.listing_history
 
         def slow_history(self, **kwargs):
+            inside.release()
             time.sleep(0.3)
             return history(self, **kwargs)
 
         monkeypatch.setattr(NetworkListingService, "listing_history", slow_history)
         records = _conc_measure(monkeypatch, bundle, resolver)
         measured_invoke = resolver._invoke
-        arrived = {"get_listing": threading.Semaphore(0), "listing_history": threading.Semaphore(0)}
 
         def arriving(tenant_id, method_name, *args, **kwargs):
-            if method_name in arrived:
-                arrived[method_name].release()
+            if method_name == "get_listing":
+                called.release()
             return measured_invoke(tenant_id, method_name, *args, **kwargs)
 
         monkeypatch.setattr(resolver, "_invoke", arriving)
+        walls: dict[tuple[str, int], list[float]] = {}
         for tenant, reads, intake_id in targets:
             records.clear()
             with ThreadPoolExecutor(max_workers=max(reads, 1)) as pool:
@@ -3837,30 +3872,34 @@ def test_postgres_decide_timing_beside_slow_reads_is_recorded(
                     client.get, f"{BASE}/listings/{listings[tenant]}/history",
                     headers=_conc_manager_headers(managers[tenant], tenant=tenant),
                 ) for _ in range(reads)]
-                # Every reader has called the resolver, and one of them its slow method.
                 for _ in futures:
-                    assert arrived["get_listing"].acquire(timeout=60)
+                    assert called.acquire(timeout=60)
                 if reads:
-                    assert arrived["listing_history"].acquire(timeout=60)
+                    assert inside.acquire(timeout=60)
                 started = time.monotonic()
                 decided = _conc_decide(client, intake_id)
                 wall_ms = (time.monotonic() - started) * 1000
                 assert [future.result(timeout=60).status_code for future in futures] == [200] * reads
-            while arrived["listing_history"].acquire(blocking=False):
+            while inside.acquire(blocking=False):
                 pass
             assert decided.status_code == 200, decided.text
             assert decided.json()["version"] == 3
             events = _conc_persisted_intake(bundle, intake_id)["operator_presentation"]["auditEvents"]
             assert [event["action"] for event in events] == ["intake.decide.create"]
             steps = {record["method"]: {key: round(value, 1) for key, value in record.items()
-                                        if key.endswith("_ms")}
+                                        if key.endswith(("_ms", "_count"))}
                      for record in records if record["tenant"] == TENANT
                      and record["method"] in {"get_intake", "decide_intake"}}
             assert set(steps) == {"get_intake", "decide_intake"}
-            row = {"readers": "same-tenant" if tenant == TENANT else "other-tenant", "reads": reads,
-                   "decide_request_ms": round(wall_ms, 1), **steps}
-            record_property(f"{row['readers']}-{reads}", json.dumps(row))
-            print("CONC_TIMING", json.dumps(row), flush=True)
+            readers = "same-tenant" if tenant == TENANT else "other-tenant"
+            walls.setdefault((readers, reads), []).append(wall_ms)
+            print("CONC_TIMING", json.dumps({"readers": readers, "reads": reads,
+                                             "decide_request_ms": round(wall_ms, 1), **steps}), flush=True)
+        for (readers, reads), values in walls.items():
+            row = {"readers": readers, "reads": reads, "rounds_ms": [round(value, 1) for value in values],
+                   "median_ms": round(sorted(values)[len(values) // 2], 1)}
+            record_property(f"{readers}-{reads}", json.dumps(row))
+            print("CONC_MEDIAN", json.dumps(row), flush=True)
     finally:
         bundle.engine.close()
 
@@ -3870,7 +3909,7 @@ _CONC_MOMENTS = {
     "snapshot": [("snapshot", step, "create") for step in (
         "_load_intakes", "_load_listings", "_load_candidates")],
     "listing": [(method, "_load_listings", "revise") for method in (
-        "get_listing", "_listing", "listing_history", "listing_photo_content", "admit_geocode_search")],
+        "get_listing", "_listing", "listing_history", "admit_geocode_search")],
     "intake": [(method, "_load_intakes", "create") for method in (
         "get_intake", "list_intakes", "read_intakes")],
 }
@@ -3881,17 +3920,20 @@ _CONC_MOMENTS = {
 def test_postgres_every_concurrent_read_answers_from_one_moment(intake_blank_db, monkeypatch, group) -> None:
     """A decision that commits while a read is loading is seen whole or not at all.
 
-    Each read stops before one of its later queries until a decision has
-    committed. The rows it loaded must then be exactly the tenant's from before
-    or after that decision, for all nine methods, and so must its answer.
+    Each read stops before one of its later queries until another process has
+    committed a decision, which no lock of this process can keep out. The rows
+    it loaded must then be exactly the tenant's from before or after that
+    decision, for every concurrent read, and so must its answer.
     """
     assert {method for cases in _CONC_MOMENTS.values() for method, _, _ in cases} == _CONC_EXPECTED_READS
     from shared.infrastructure.object_store.client import InMemoryObjectStore
 
-    _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    db, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    replica = _bundle(db, monkeypatch)
     resume = threading.Event()
     try:
         client, resolver = _conc_client(bundle, monkeypatch)
+        elsewhere = workflow._client(replica)
         objects = InMemoryObjectStore()
         monkeypatch.setattr(NetworkListingService, "_get_snapshot_service",
                             lambda _self: SimpleNamespace(object_store=objects))
@@ -3907,7 +3949,7 @@ def test_postgres_every_concurrent_read_answers_from_one_moment(intake_blank_db,
         manager = Principal(subject_id=APPROVER, roles=frozenset({Role.SITE_REVIEWER}), authenticated=True,
                             scope=Scope(tenant_id=TENANT))
 
-        def answer(method, intake_id, digest):
+        def answer(method, intake_id):
             service = resolver(_conc_dummy_request(TENANT))
             try:
                 return {
@@ -3915,8 +3957,6 @@ def test_postgres_every_concurrent_read_answers_from_one_moment(intake_blank_db,
                     "get_listing": lambda: service.get_listing(listing_id),
                     "_listing": lambda: service._listing(listing_id),
                     "listing_history": lambda: service.listing_history(principal=manager, listing_id=listing_id),
-                    "listing_photo_content": lambda: service.listing_photo_content(
-                        principal=manager, listing_id=listing_id, content_sha256=digest),
                     "read_intakes": lambda: service.read_intakes(intake_id)[0],
                     "list_intakes": lambda: service.list_intakes(tenant_id=TENANT),
                     "get_intake": lambda: service.get_intake(intake_id),
@@ -3936,12 +3976,12 @@ def test_postgres_every_concurrent_read_answers_from_one_moment(intake_blank_db,
         def pausing(step):
             original = getattr(NetworkListingService, step)
 
-            def run(self):
+            def run(self, *args):
                 if getattr(local, "pause_before", None) == step:
                     local.pause_before = None
                     paused.set()
                     assert resume.wait(60), "the paused read was never resumed"
-                return original(self)
+                return original(self, *args)
 
             return run
 
@@ -3956,34 +3996,38 @@ def test_postgres_every_concurrent_read_answers_from_one_moment(intake_blank_db,
 
         monkeypatch.setattr(resolver, "_invoke_service", serving)
 
-        def read(method, step, intake_id, digest):
+        def read(method, step, intake_id):
             local.reading, local.pause_before = True, step
-            return answer(method, intake_id, digest)
+            return answer(method, intake_id)
 
         # A read that answers alike before and after proves nothing by its answer.
         unchanged = {("admit_geocode_search", "revise")}
         with ThreadPoolExecutor(max_workers=1) as pool:
             for index, (method, step, action) in enumerate(_CONC_MOMENTS[group]):
                 case = (method, step, action)
-                evidence = photo(index)
-                intake_id = _conc_seed_review_intake(bundle, suffix=f"moment-{index}", rent=60000 + index, photos=[evidence])
-                before = rows(), answer(method, intake_id, evidence["content_sha256"])
+                intake_id = _conc_seed_review_intake(
+                    bundle, suffix=f"moment-{index}", rent=60000 + index, photos=[photo(index)])
+                before = rows(), answer(method, intake_id)
                 paused.clear()
                 resume.clear()
                 served.clear()
-                reading = pool.submit(read, method, step, intake_id, evidence["content_sha256"])
+                reading = pool.submit(read, method, step, intake_id)
                 assert paused.wait(60), case
-                decided = _conc_decide(client, intake_id, action=action, targetListingId=listing_id)
+                decided = _conc_decide(elsewhere, intake_id, action=action, targetListingId=listing_id)
                 resume.set()
                 result = reading.result(timeout=60)
                 assert decided.status_code == 200, (case, decided.text)
-                after = rows(), answer(method, intake_id, evidence["content_sha256"])
+                after = rows(), answer(method, intake_id)
                 assert before[0] != after[0], case
                 assert (before[1] == after[1]) is ((method, action) in unchanged), case
                 state, = served
                 assert {"assistedIntakes", "listings", "candidates"} & state.keys() == {
                     {"intakes": "assistedIntakes"}.get(rows_name, rows_name)
-                    for rows_name in NetworkListingService.PLAIN_READS[method]}, case
+                    for rows_name in NetworkListingService.PLAIN_READS[method] if rows_name != "native"}, case
+                if method in {"get_listing", "_listing", "listing_history"}:
+                    # These load their one listing only.
+                    for whole in (before[0], after[0]):
+                        whole["listings"] = [row for row in whole["listings"] if row["id"] == listing_id]
                 assert state in [{key: whole[key] for key in state} for whole in (before[0], after[0])], case
                 assert result in (before[1], after[1]), case
 
@@ -3992,7 +4036,7 @@ def test_postgres_every_concurrent_read_answers_from_one_moment(intake_blank_db,
                 assert _conc_decide(client, intake_id, action="reject").status_code == 409, case
                 assert _business_rows(bundle.engine)["documents"] == settled, case
 
-        history = answer("listing_history", None, None)
+        history = answer("listing_history", None)
         assert history["photos"]["current"] == history["photos"]["history"][-1]
         digest = history["photos"]["current"]["photos"][0]["contentSha256"]
         for path in ("history", f"photos/{digest}"):
@@ -4002,64 +4046,288 @@ def test_postgres_every_concurrent_read_answers_from_one_moment(intake_blank_db,
                 _CONC_OTHER_MANAGER, tenant=OTHER_TENANT)).status_code == 404
     finally:
         resume.set()
+        replica.engine.close()
         bundle.engine.close()
 
 
 @live
-def test_postgres_read_that_keeps_meeting_commits_excludes_them_for_one_load(
-    intake_blank_db, monkeypatch
-) -> None:
-    """After repeated interleaving a read loads once under the command's own lock.
+def test_postgres_intake_reads_never_mix_a_v1_assignment_with_another_sla(intake_blank_db, monkeypatch) -> None:
+    """A V1 transfer or completion between the Assignment and SLA rows is whole.
 
-    The lock covers that load only: the next decision waits for it, and then
-    completes while the read is still inside its slow method.
+    V1 commands change both in one transaction and never touch the Operator
+    aggregate or its tenant lock.
     """
-    _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    db, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    monkeypatch.setattr(workflow.listings, "datetime", network_listings.datetime)
+    replica = _bundle(db, monkeypatch)
     try:
         client, resolver = _conc_client(bundle, monkeypatch)
-        listing_id = _conc_listing(client, bundle, suffix="busy-seed")
-        intakes = [_conc_seed_review_intake(bundle, suffix=f"busy-{index}") for index in range(4)]
-        factory, reader = resolver._concurrent_reads["snapshot"], threading.get_ident()
-        builds: list[int] = []
-        decisions: list = []
-        interfere = False
+        v1 = workflow._client(replica)
+        commands = iter(range(1000))
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            def building(state, tenant_id):
-                service = factory(state, tenant_id)
-                if threading.get_ident() == reader:
-                    builds.append(len(builds))
-                    if interfere:
-                        decision = pool.submit(_conc_decide, client, intakes[len(decisions)])
-                        decisions.append(decision)
-                        if len(decisions) < len(intakes):
-                            assert decision.result(timeout=60).status_code == 200
-                        else:
-                            time.sleep(0.5)
-                            assert not decision.done(), "a decision committed during the locked load"
-                return service
+        def command(method, path, actor, version, **body):
+            response = v1.request(method, f"/api/v1/{path}", json={"reason": "Synthetic V1 command", **body}, headers={
+                **_headers(actor, key=f"conc-v1-command-{next(commands):04d}"), "If-Match": f'W/"{version}"'})
+            assert response.status_code == 200, response.text
+            return response.json()
 
-            monkeypatch.setitem(resolver._concurrent_reads, "snapshot", building)
-            quiet = resolver(_conc_dummy_request(TENANT)).snapshot(tenant_id=TENANT)
-            assert builds == [0] and quiet["counts"]["listings"] == 1
+        def of_assignments(_sql, params):
+            return "assisted_intake.assignments" in params
 
-            snapshot = NetworkListingService.snapshot
+        def moment(row):
+            return tuple(row[key] for key in (
+                "assignmentVersion", "assignmentStatus", "ownerSubjectId", "slaVersion", "slaState", "dueAt"))
 
-            def slow_snapshot(self, **kwargs):
-                assert decisions[-1].result(timeout=60).status_code == 200
-                return snapshot(self, **kwargs)
+        for method in ("snapshot", "list_intakes", "read_intakes", "get_intake"):
+            intake_id = _conc_seed_review_intake(bundle, suffix=f"v1-{method}")
 
-            monkeypatch.setattr(NetworkListingService, "snapshot", slow_snapshot)
-            builds.clear()
-            interfere = True
-            shown = resolver(_conc_dummy_request(TENANT)).snapshot(tenant_id=TENANT)
+            def read(method=method, intake_id=intake_id):
+                service = resolver(_conc_dummy_request(TENANT))
+                shown = {
+                    "snapshot": lambda: service.snapshot(tenant_id=TENANT)["assistedIntakes"],
+                    "list_intakes": lambda: service.list_intakes(tenant_id=TENANT),
+                    "read_intakes": lambda: service.read_intakes(intake_id)[0],
+                    "get_intake": lambda: [service.get_intake(intake_id)],
+                }[method]()
+                return moment(next(row for row in shown if row["id"] == intake_id))
 
-        assert builds == [0, 1, 2, 3]
-        stages = {row["id"]: row["stage"] for row in shown["assistedIntakes"]}
-        assert [stages[intake_id] for intake_id in intakes] == ["READY"] * 3 + ["NEEDS_REVIEW"]
-        assert shown["counts"]["listings"] == 4
-        assert listing_id in {row["id"] for row in shown["listings"]}
+            retained = client.get(f"{BASE}/intake/{intake_id}", headers=_headers()).json()
+            assignment = f"assignments/{retained['assignmentId']}/actions"
+            due = datetime.fromisoformat(retained["dueAt"].replace("Z", "+00:00"))
+            assigned = command("PUT", f"intakes/{intake_id}/assignment", MANAGER, retained["version"], owner_subject_id=OWNER,
+                               owner_role="expansion-staff", due_at=retained["dueAt"])
+            held: dict = {}
+
+            def transfer(assignment=assignment, due=due, version=assigned["version"], held=held):
+                held.update(command(
+                    "POST", f"{assignment}/transfer", OWNER, version, target_owner_subject_id=MANAGER,
+                    target_owner_role="site-reviewer", handoff_note="Synthetic handoff",
+                    due_at=(due + timedelta(days=1)).isoformat().replace("+00:00", "Z")))
+
+            def complete(assignment=assignment, held=held):
+                command("POST", f"{assignment}/complete", MANAGER, held["version"])
+
+            for act in (transfer, complete):
+                with monkeypatch.context() as patch:
+                    loads = _conc_after_query(patch, bundle.engine, of_assignments)
+                    before = read()
+                # The last load of the assignments is the one the read answers from.
+                with monkeypatch.context() as patch:
+                    interrupted = _conc_after_query(
+                        patch, bundle.engine, of_assignments, act, occurrence=len(loads))
+                    shown = read()
+                after = read()
+                assert len(interrupted) >= len(loads) > 0, (method, act.__name__)
+                changed = [old != new for old, new in zip(before, after, strict=True)]
+                assert any(changed[:3]) and any(changed[3:]), (method, act.__name__, before, after)
+                assert shown in (before, after), (method, act.__name__, before, shown, after)
+                if act is transfer:
+                    held.update(command("POST", f"{assignment}/claim", MANAGER, held["version"]))
+                    # Completion needs the case itself to be over.
+                    command("POST", f"intakes/{intake_id}/actions/cancel", MANAGER,
+                            _conc_persisted_intake(bundle, intake_id)["version"])
     finally:
+        replica.engine.close()
+        bundle.engine.close()
+
+
+def _conc_native_listing(db) -> dict:
+    """A synthetic SQL listing with the promotion and candidate that show it on the Radar."""
+    from tests.integration.test_operator_intake_promotion_postgresql import (
+        _seed_native_ready_intake,
+    )
+
+    ids = _seed_native_ready_intake(db)
+    with db.connect(autocommit=False) as conn:
+        conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+        promotion, candidate = str(uuid4()), str(uuid4())
+        conn.execute(
+            "INSERT INTO expansion.promotion_decisions (promotion_decision_id,tenant_id,intake_id,listing_id,"
+            "property_id,target_format_code,status,proposer_subject_id,reviewer_subject_id,reason,"
+            "gate_snapshot,candidate_site_id) "
+            "VALUES (%s,%s,%s,%s,%s,'ODAY_G2','CANDIDATE_CREATED',%s,%s,'Synthetic promotion','{}'::jsonb,%s)",
+            (promotion, TENANT, ids["intake_id"], ids["listing_id"], ids["property_id"], MANAGER, APPROVER, candidate))
+        conn.execute(
+            "INSERT INTO expansion.candidate_sites (candidate_site_id,tenant_id,property_id,source_listing_id,"
+            "promotion_decision_id,target_format_code,status) VALUES (%s,%s,%s,%s,%s,'ODAY_G2','NEW')",
+            (candidate, TENANT, ids["property_id"], ids["listing_id"], promotion))
+        conn.commit()
+    return ids
+
+
+def _conc_publish_native_revision(db, ids, number, *, move_listing) -> None:
+    """Commit one revision, and a correction of the one before it, as another process.
+
+    ``move_listing`` also points the listing at it, as the real writer does; the
+    rows alone are what a reader could meet between two history statements.
+    """
+    with db.connect(autocommit=False) as conn:
+        conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+        revision = str(uuid4())
+        conn.execute(
+            "INSERT INTO intake.human_corrections (tenant_id,intake_id,listing_id,source_snapshot_id,field_path,"
+            "field_classification,corrected_value,after_effective_value,reason,proposed_by,reviewed_by,status,reviewed_at) "
+            "SELECT tenant_id,%s,listing_id,source_snapshot_id,'rent','INTERNAL',effective_values->'rent',"
+            "effective_values->'rent','Synthetic applied correction',%s,%s,'APPLIED',created_at "
+            "FROM expansion.listing_revisions WHERE listing_id=%s AND revision_no=%s",
+            (ids["intake_id"], MANAGER, APPROVER, ids["listing_id"], number - 1))
+        conn.execute(
+            "INSERT INTO expansion.listing_revisions (listing_revision_id,tenant_id,listing_id,revision_no,"
+            "revision_kind,source_snapshot_id,normalized_values,effective_values,material_fingerprint,created_by,created_at) "
+            "SELECT %s,tenant_id,listing_id,revision_no+1,'CONTENT_CHANGED',source_snapshot_id,normalized_values,"
+            "effective_values || jsonb_build_object('rent', (effective_values->>'rent')::int + 1000),%s,created_by,"
+            "created_at + interval '1 second' "
+            "FROM expansion.listing_revisions WHERE listing_id=%s AND revision_no=%s",
+            (revision, hashlib.sha256(revision.encode()).hexdigest(), ids["listing_id"], number - 1))
+        if move_listing:
+            conn.execute("UPDATE expansion.listings SET current_revision_id=%s, version=version+1 WHERE listing_id=%s",
+                         (revision, ids["listing_id"]))
+        conn.commit()
+
+
+@live
+@pytest.mark.parametrize("moment", ["before the listing is locked", "before the history", "inside the history"])
+def test_postgres_native_history_never_mixes_two_published_versions(intake_blank_db, monkeypatch, moment) -> None:
+    """A native revision and correction committed during a read are whole or absent."""
+    db, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    try:
+        ids = _conc_native_listing(db)
+        listing_id = ids["listing_id"]
+        _, resolver = _conc_client(bundle, monkeypatch)
+        manager = Principal(subject_id=APPROVER, roles=frozenset({Role.SITE_REVIEWER}), authenticated=True,
+                            scope=Scope(tenant_id=TENANT))
+        rents: list[int] = []
+        invoke_service = resolver._invoke_service
+
+        def serving(service, *args):
+            rents.extend(row["rentPerMonth"] for row in service._state["listings"])
+            return invoke_service(service, *args)
+
+        monkeypatch.setattr(resolver, "_invoke_service", serving)
+
+        def read():
+            return resolver(_conc_dummy_request(TENANT)).listing_history(principal=manager, listing_id=listing_id)
+
+        before = read()
+        assert [row["changeKind"] for row in before["versions"]] == ["CREATED"]
+        with ThreadPoolExecutor(1) as pool:
+            writers = []
+
+            def publish():
+                writers.append(pool.submit(
+                    _conc_publish_native_revision, db, ids, 2, move_listing=moment != "inside the history"))
+                # The real writer waits for the listing row once the read has
+                # locked it; otherwise it has committed when the read goes on.
+                wait(writers, timeout=2)
+
+            with monkeypatch.context() as patch:
+                if moment == "before the history":
+                    history = DurableListingRepository.native_listing_history
+                    patch.setattr(DurableListingRepository, "native_listing_history",
+                                  lambda self, wanted: (publish(), history(self, wanted))[1])
+                else:
+                    marker = ("FROM expansion.listing_revisions WHERE tenant_id=? AND listing_id=? ORDER BY"
+                              if moment == "inside the history" else "FROM durable_documents")
+                    _conc_after_query(patch, bundle.engine, lambda sql, _params: marker in sql, publish)
+                shown = read()
+            writer, = writers
+            writer.result(timeout=60)
+        after = read()
+        assert [row["changeKind"] for row in after["versions"]] == ["CREATED", "CONTENT_CHANGED"]
+        assert before["versions"][0] != after["versions"][0], "the correction belongs to the first version"
+        assert shown == (after if moment == "before the listing is locked" else before)
+        # The listing row and the history beside it are from that same moment.
+        assert rents == ([54000, 55000, 55000] if moment == "before the listing is locked"
+                         else [54000, 54000, 54000 if moment == "inside the history" else 55000])
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_postgres_read_refused_by_every_snapshot_is_unavailable(intake_blank_db, monkeypatch) -> None:
+    """A row lock the snapshot refuses starts the load again, and only so often."""
+    db, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    replica = _bundle(db, monkeypatch)
+    try:
+        client, resolver = _conc_client(bundle, monkeypatch)
+        listing_id = _conc_listing(client, bundle, suffix="refused")
+        load, refusals, loads = resolver._concurrent_reads["get_listing"], 2, []
+
+        def locking(*args):
+            loads.append(len(loads))
+            if len(loads) <= refusals:
+                replica.engine.execute("UPDATE durable_documents SET created_at = created_at")
+            bundle.engine.query("SELECT doc_id FROM durable_documents FOR SHARE")
+            return load(*args)
+
+        monkeypatch.setitem(resolver._concurrent_reads, "get_listing", locking)
+        assert resolver(_conc_dummy_request(TENANT)).get_listing(listing_id)["id"] == listing_id
+        assert loads == [0, 1, 2]
+        loads.clear()
+        refusals = 99
+        with pytest.raises(HTTPException) as refused:
+            resolver(_conc_dummy_request(TENANT)).get_listing(listing_id)
+        assert (refused.value.status_code, refused.value.detail["operation"]) == (503, "get_listing.bind")
+        assert loads == [0, 1, 2]
+    finally:
+        replica.engine.close()
+        bundle.engine.close()
+
+
+@live
+def test_postgres_revised_photo_waits_for_a_download_and_is_then_refused(intake_blank_db, monkeypatch) -> None:
+    """A decision cannot replace a photo between its check and its download."""
+    from shared.infrastructure.object_store.client import InMemoryObjectStore
+
+    _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    resume = threading.Event()
+    try:
+        client, resolver = _conc_client(bundle, monkeypatch)
+        objects, order, checked = InMemoryObjectStore(), [], threading.Event()
+        monkeypatch.setattr(NetworkListingService, "_get_snapshot_service",
+                            lambda _self: SimpleNamespace(object_store=objects))
+
+        def photo(name):
+            content = b"\xff\xd8\xff\xe0" + name.encode()
+            digest = hashlib.sha256(content).hexdigest()
+            key = f"tenants/{TENANT}/listing-photos/{digest}.jpg"
+            objects.upload_object(TENANT, "taiwan-snapshots", key, content, "image/jpeg")
+            return {"object_uri": f"gs://taiwan-snapshots/{key}", "content_sha256": digest}
+
+        old, new = photo("old"), photo("new")
+        listing_id = _conc_listing(client, bundle, suffix="photo", photos=[old])
+        revision = _conc_seed_review_intake(bundle, suffix="photo-revised", rent=61000, photos=[new])
+
+        def get(evidence):
+            return client.get(f"{BASE}/listings/{listing_id}/photos/{evidence['content_sha256']}",
+                              headers=_conc_manager_headers())
+
+        assert (get(old).status_code, get(new).status_code) == (200, 404)
+        download, save = objects.download_object, resolver._repository.save
+
+        def held(*args, **kwargs):
+            checked.set()
+            assert resume.wait(60), "the download was never resumed"
+            content = download(*args, **kwargs)
+            order.append("downloaded")
+            return content
+
+        monkeypatch.setattr(objects, "download_object", held)
+        monkeypatch.setattr(resolver._repository, "save",
+                            lambda *args: (save(*args), order.append("revised"))[0])
+        with ThreadPoolExecutor(2) as pool:
+            reading = pool.submit(get, old)
+            assert checked.wait(60)
+            revising = pool.submit(_conc_decide, client, revision, action="revise", targetListingId=listing_id)
+            assert not wait([revising], timeout=1).done, "the photo was replaced during its download"
+            resume.set()
+            served, decided = reading.result(timeout=60), revising.result(timeout=60)
+        assert served.status_code == 200 and hashlib.sha256(served.content).hexdigest() == old["content_sha256"]
+        assert decided.status_code == 200, decided.text
+        assert order == ["downloaded", "revised"]
+        assert (get(old).status_code, get(new).status_code) == (404, 200)
+    finally:
+        resume.set()
         bundle.engine.close()
 
 
@@ -4218,6 +4486,9 @@ def test_postgres_decide_reauthorization_if_match_and_rollback_remain_enforced(
 
         before_save_fail = _conc_business_snapshot(bundle)
         fail_client, resolver = _conc_client(bundle, monkeypatch)
+        aggregate = resolver._repository.load(TENANT)
+        shown = client.get(f"{BASE}/intake/{intake_id}", headers=_conc_manager_headers()).json()
+        assert (shown["stage"], shown["version"]) == ("NEEDS_REVIEW", 2)
         orig_save = resolver._repository.save
 
         def boom_save(tenant, state):
@@ -4233,6 +4504,14 @@ def test_postgres_decide_reauthorization_if_match_and_rollback_remain_enforced(
             )
         assert failed.status_code == 503, failed.text
         assert _conc_business_snapshot(bundle) == before_save_fail
+        # A new process reads the same case, aggregate and no receipt of the attempt.
+        reloaded = _bundle(db, monkeypatch)
+        try:
+            reread, fresh = _conc_client(reloaded, monkeypatch)
+            assert fresh._repository.load(TENANT) == aggregate
+            assert reread.get(f"{BASE}/intake/{intake_id}", headers=_conc_manager_headers()).json() == shown
+        finally:
+            reloaded.engine.close()
 
         zone_client = TestClient(workflow._client(bundle).app, raise_server_exceptions=False)
         zone_client.headers["x-heat-zone-ids"] = "synthetic-zone-a"
@@ -4282,5 +4561,12 @@ def test_postgres_decide_reauthorization_if_match_and_rollback_remain_enforced(
         assert denied.status_code == 403, denied.text
         assert "SCOPE_DENIED" in denied.text
         assert _conc_business_snapshot(bundle) == before_revoke["after"]
+
+        # The rolled back key was never spent: it now decides, and only once.
+        retry = [_conc_decide(client, intake_id, key="rollback-save", version=observed_version + 1) for _ in range(2)]
+        assert [response.status_code for response in retry] == [200, 200], [response.text for response in retry]
+        assert retry[0].json() == retry[1].json()
+        events = _conc_persisted_intake(bundle, intake_id)["operator_presentation"]["auditEvents"]
+        assert [event["action"] for event in events] == ["intake.decide.create"]
     finally:
         bundle.engine.close()
