@@ -4,7 +4,7 @@ import json
 import os
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import MethodType
 
@@ -27,16 +27,30 @@ from modules.listing.application.native_intake_assisted_entry_leases import (
 from modules.listing.application.native_intake_assisted_entry_policy import (
     POLICY_ENV,
     SIGNING_KEY_ENV,
+    NativeAssistedEntryConflict,
 )
 from modules.listing.application.native_intake_assisted_entry_results import (
     SNAPSHOT_FIELDS,
     commit_assisted_result,
 )
+from modules.listing.application.native_intake_assisted_entry_settlement import (
+    _ALLOWED_SOURCE_POLICY_CONFLICT_CODES,
+    _DEFAULT_SETTLEMENT_REASON,
+    _SOURCE_POLICY_SETTLEMENT_REASONS,
+    NativeAssistedEntrySettlement,
+    _settlement_reason,
+)
 from modules.listing.application.native_intake_assisted_entry_terminal import (
+    NEGATIVE_FIELDS,
     NativeAssistedEntryTerminal,
 )
 from modules.listing.application.native_intake_pending_commands import NativeIntakeCommandBudget
 from modules.listing.application.native_intake_retrieval_quota import NativeIntakeRetrievalQuota
+from modules.listing.application.native_intake_source_policy import (
+    NativeIntakeSourcePolicyConflict,
+    NativeIntakeSourcePolicyOwner,
+    NativeSourcePolicyReevaluationRequired,
+)
 from shared.infrastructure.persistence.assisted_listing_intake import (
     NativeIntakeSnapshotMetadataRepository,
 )
@@ -778,3 +792,303 @@ def test_default_worker_authority_loss_at_cleanup_still_settles_without_deleting
     assert owner.queue.get(receipt["job_id"]).status == JobStatus.FAILED
     assert preserved_business(worker_ready) == frozen and worker_terminal(worker_ready) == {"terminal": True, "result": None}
     assert len(provider.objects) == 1 and all(call[0] != "delete" for call in provider.calls)
+
+
+DEFAULT_SETTLEMENT_REASON = (
+    "Settle this admitted job under its actual owner fences without changing Intake or human evidence."
+)
+
+
+def settlement_audit_row(case, job):
+    assisted, owner, receipt, _, _, _ = case
+    audit_id = job["payload"]["settlement_receipt"]["audit_event_id"]
+    with owner.graph.transaction(assisted[2]["tenant"]):
+        rows = owner.engine.query(
+            "SELECT audit_event_id, action, reason, after_value FROM audit.audit_events "
+            "WHERE tenant_id=? AND causation_id=? AND action=?",
+            (assisted[2]["tenant"], receipt["request_id"], SETTLED),
+        )
+    assert len(rows) == 1 and rows[0]["audit_event_id"] == audit_id
+    return rows[0]
+
+
+@pytest.mark.parametrize("stage", ["before_acceptance", "after_acceptance"])
+@pytest.mark.parametrize("kind", ["deadline", "non_deadline"])
+def test_default_worker_distinguishes_source_policy_deadline_and_non_deadline_conflicts_in_settlement_audit(
+        worker_ready, monkeypatch, stage, kind):
+    _, owner, receipt, provider, _, _ = worker_ready
+    frozen = preserved_business(worker_ready)
+    state = {"in_accept": False, "accepted": False, "fired": False}
+
+    original_accept = NativeIntakeAssistedEntryOwner._accept
+
+    def track_accept(self, *args, **kwargs):
+        state["in_accept"] = True
+        try:
+            result = original_accept(self, *args, **kwargs)
+        finally:
+            state["in_accept"] = False
+        state["accepted"] = True
+        return result
+
+    monkeypatch.setattr(NativeIntakeAssistedEntryOwner, "_accept", track_accept)
+
+    if kind == "deadline":
+        original_budget = NativeIntakeSourcePolicyOwner._admission_budget
+
+        def inject_deadline(self, deadline):
+            armed = state["in_accept"] if stage == "before_acceptance" else state["accepted"]
+            if armed and not state["fired"]:
+                state["fired"] = True
+                return original_budget(self, self._clock() - timedelta(seconds=1))
+            return original_budget(self, deadline)
+
+        monkeypatch.setattr(NativeIntakeSourcePolicyOwner, "_admission_budget", inject_deadline)
+        expected_code = "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"
+        other_code = "NATIVE_SOURCE_POLICY_ADMISSION_RECEIPT_CONFLICT"
+    else:
+        original_receipt = NativeIntakeSourcePolicyOwner._admission_receipt
+
+        def inject_non_deadline(self, job, payload, *, terminal_rows=None):
+            armed = state["in_accept"] if stage == "before_acceptance" else state["accepted"]
+            if armed and not state["fired"]:
+                state["fired"] = True
+                tampered = {
+                    **payload,
+                    "admission_receipt": {**payload["admission_receipt"], "job_status_at_admission": "RUNNING"},
+                }
+                return original_receipt(self, job, tampered, terminal_rows=terminal_rows)
+            return original_receipt(self, job, payload, terminal_rows=terminal_rows)
+
+        monkeypatch.setattr(NativeIntakeSourcePolicyOwner, "_admission_receipt", inject_non_deadline)
+        expected_code = "NATIVE_SOURCE_POLICY_ADMISSION_RECEIPT_CONFLICT"
+        other_code = "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"
+
+    job = worker_once(worker_ready)
+    assert state["fired"] is True
+    assert job["status"] == "FAILED" and job["result"] is None
+    assert job["checkpoint"] == "AWAITING_ASSISTED_ENTRY"
+    assert job["attempt"] == (0 if stage == "before_acceptance" else 1)
+    assert job["last_error"] == {"code": "NATIVE_ASSISTED_FAILED", "error_class": "NativeIntakeSourcePolicyConflict"}
+    settlement_receipt = job["payload"]["settlement_receipt"]
+    assert set(settlement_receipt) == NEGATIVE_FIELDS
+    assert settlement_receipt["accepted"] is (stage == "after_acceptance")
+    audit = settlement_audit_row(worker_ready, job)
+    expected_reason = f"{DEFAULT_SETTLEMENT_REASON[:-1]}: {expected_code}."
+    assert audit["reason"] == expected_reason
+    assert audit["reason"] != DEFAULT_SETTLEMENT_REASON
+    assert audit["reason"] != f"{DEFAULT_SETTLEMENT_REASON[:-1]}: {other_code}."
+    assert preserved_business(worker_ready) == frozen
+    if stage == "before_acceptance":
+        assert provider.calls == []
+
+    # Terminal replay twice and direct execute/negative replay leave zero duplicates
+    # and never overwrite the original audit row.
+    assert worker_terminal(worker_ready) == {"terminal": True, "result": None}
+    assert worker_terminal(worker_ready) == {"terminal": True, "result": None}
+    delivery = owner.queue.get(receipt["job_id"])
+    assert owner.execute(delivery) is None
+    assert NativeAssistedEntrySettlement(owner).negative(
+        delivery, NativeIntakeSourcePolicyConflict("NATIVE_SOURCE_POLICY_ADMISSION_AUDIT_CONFLICT")
+    ) is None
+    replayed_audit = settlement_audit_row(worker_ready, job)
+    assert replayed_audit["audit_event_id"] == audit["audit_event_id"]
+    assert replayed_audit["reason"] == expected_reason
+    assert job_audits(worker_ready, SETTLED) == 1
+    assert preserved_business(worker_ready) == frozen
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        NativeIntakeSourcePolicyConflict("SYNTHETIC_SECRET_TOKEN_99999 raw request PII"),
+        NativeIntakeSourcePolicyConflict("NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED extra"),
+        NativeIntakeSourcePolicyConflict("NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED", "secret-arg"),
+        NativeIntakeSourcePolicyConflict(),
+        NativeSourcePolicyReevaluationRequired("NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"),
+        ValueError("NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"),
+        RuntimeError("NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED secret-token"),
+        NativeAssistedEntryConflict("NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"),
+    ],
+)
+def test_default_worker_settlement_audit_keeps_generic_reason_for_unknown_forged_and_other_exceptions(
+        worker_ready, monkeypatch, error):
+    _, owner, _, provider, _, _ = worker_ready
+    frozen = preserved_business(worker_ready)
+    original_accept = NativeIntakeAssistedEntryOwner._accept
+    fired = {"done": False}
+
+    def fail_once(self, *args, **kwargs):
+        if not fired["done"]:
+            fired["done"] = True
+            raise error
+        return original_accept(self, *args, **kwargs)
+
+    monkeypatch.setattr(NativeIntakeAssistedEntryOwner, "_accept", fail_once)
+    job = worker_once(worker_ready)
+    assert fired["done"] is True
+    assert job["status"] == "FAILED" and job["result"] is None
+    assert set(job["payload"]["settlement_receipt"]) == NEGATIVE_FIELDS
+    audit = settlement_audit_row(worker_ready, job)
+    assert audit["reason"] == DEFAULT_SETTLEMENT_REASON
+    assert "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED" not in audit["reason"]
+    assert "SECRET" not in audit["reason"]
+    assert "secret" not in audit["reason"]
+    assert "PII" not in audit["reason"]
+    for serialized in (json.dumps(job["last_error"]), json.dumps(job["payload"]["settlement_receipt"])):
+        assert "SECRET" not in serialized and "secret" not in serialized and "PII" not in serialized
+    assert preserved_business(worker_ready) == frozen
+    assert provider.calls == []
+    assert worker_terminal(worker_ready) == {"terminal": True, "result": None}
+    assert job_audits(worker_ready, SETTLED) == 1
+
+
+def test_default_worker_cancelled_job_keeps_generic_settlement_reason_even_on_source_policy_deadline(
+        worker_ready, monkeypatch):
+    assisted, owner, receipt, provider, _, _ = worker_ready
+    frozen = preserved_business(worker_ready)
+    response = withdraw(assisted, receipt)
+    assert response.status_code == 200 and response.json()["status"] == "CANCELLATION_REQUESTED", response.text
+    original_accept = NativeIntakeAssistedEntryOwner._accept
+    original_budget = NativeIntakeSourcePolicyOwner._admission_budget
+    state = {"in_accept": False, "fired": False}
+
+    def track_accept(self, *args, **kwargs):
+        state["in_accept"] = True
+        try:
+            return original_accept(self, *args, **kwargs)
+        finally:
+            state["in_accept"] = False
+
+    def inject_deadline(self, deadline):
+        if state["in_accept"] and not state["fired"]:
+            state["fired"] = True
+            return original_budget(self, self._clock() - timedelta(seconds=1))
+        return original_budget(self, deadline)
+
+    monkeypatch.setattr(NativeIntakeAssistedEntryOwner, "_accept", track_accept)
+    monkeypatch.setattr(NativeIntakeSourcePolicyOwner, "_admission_budget", inject_deadline)
+    job = worker_once(worker_ready)
+    assert state["fired"] is True
+    assert job["status"] == "CANCELLED" and job["result"] is None
+    assert job["payload"]["settlement_receipt"]["code"] == "NATIVE_ASSISTED_CANCELLED"
+    assert job["payload"]["settlement_receipt"]["dead_letter_event_id"] is None
+    audit = settlement_audit_row(worker_ready, job)
+    assert audit["reason"] == DEFAULT_SETTLEMENT_REASON
+    assert "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED" not in audit["reason"]
+    assert preserved_business(worker_ready) == frozen
+    assert provider.calls == []
+    assert worker_terminal(worker_ready) == {"terminal": True, "result": None}
+    assert worker_terminal(worker_ready) == {"terminal": True, "result": None}
+    assert job_audits(worker_ready, SETTLED) == 1
+
+
+@pytest.mark.parametrize("failure_mode", ["stale_physical_fence", "stale_business_fence", "outbox_rollback"])
+def test_negative_settlement_stale_fence_and_rollback_leave_zero_audits_and_unchanged_business_data(
+        worker_ready, monkeypatch, failure_mode):
+    assisted, owner, receipt, _, _, _ = worker_ready
+    tenant = assisted[2]["tenant"]
+    defer_audit(owner.graph)
+    delivery = owner.queue.claim_next(worker_id="synthetic-settlement-fence-worker")
+    assert delivery.job_id == receipt["job_id"]
+    frozen = preserved_business(worker_ready)
+    deadline_error = NativeIntakeSourcePolicyConflict("NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED")
+
+    if failure_mode == "stale_physical_fence":
+        with owner.graph.transaction(tenant):
+            owner.engine.execute("UPDATE durable_jobs SET fence_token=fence_token+1 WHERE job_id=?", (delivery.job_id,))
+        with pytest.raises(JobFenceRejectedError, match="^NATIVE_ASSISTED_PHYSICAL_NOT_OWNED$"):
+            NativeAssistedEntrySettlement(owner).negative(delivery, deadline_error)
+        assert job_audits(worker_ready, SETTLED) == 0
+        assert preserved_business(worker_ready) == frozen
+    elif failure_mode == "stale_business_fence":
+        with owner.graph.transaction(tenant):
+            owner.engine.execute(
+                "UPDATE workflow.jobs SET fence_token=fence_token+1 WHERE tenant_id=? AND job_id=?",
+                (tenant, delivery.job_id),
+            )
+        with pytest.raises(JobFenceRejectedError, match="^NATIVE_ASSISTED_ATTEMPT_FENCE_REJECTED$"):
+            NativeAssistedEntrySettlement(owner).negative(delivery, deadline_error)
+        assert job_audits(worker_ready, SETTLED) == 0
+        assert preserved_business(worker_ready) == frozen
+    else:
+        original_outbox = owner.graph._outbox
+
+        def fail_outbox(event):
+            raise RuntimeError("SYNTHETIC_SETTLEMENT_OUTBOX_ROLLBACK")
+
+        monkeypatch.setattr(owner.graph, "_outbox", fail_outbox)
+        with pytest.raises(RuntimeError, match="SYNTHETIC_SETTLEMENT_OUTBOX_ROLLBACK"):
+            NativeAssistedEntrySettlement(owner).negative(delivery, deadline_error)
+        assert job_audits(worker_ready, SETTLED) == 0
+        assert preserved_business(worker_ready) == frozen
+
+        monkeypatch.setattr(owner.graph, "_outbox", original_outbox)
+        assert NativeAssistedEntrySettlement(owner).negative(delivery, deadline_error) is None
+        with owner.graph.transaction(tenant):
+            job = owner.graph._one(
+                "SELECT * FROM workflow.jobs WHERE tenant_id=? AND job_id=?",
+                (tenant, receipt["job_id"]),
+            )
+        job["payload"] = json.loads(job["payload"]) if isinstance(job["payload"], str) else job["payload"]
+        audit = settlement_audit_row(worker_ready, job)
+        expected_reason = f"{DEFAULT_SETTLEMENT_REASON[:-1]}: NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED."
+        assert audit["reason"] == expected_reason
+        assert job_audits(worker_ready, SETTLED) == 1
+        assert worker_terminal(worker_ready) == {"terminal": True, "result": None}
+        assert NativeAssistedEntrySettlement(owner).negative(
+            delivery, NativeIntakeSourcePolicyConflict("NATIVE_SOURCE_POLICY_ADMISSION_RECEIPT_CONFLICT")
+        ) is None
+        replayed = settlement_audit_row(worker_ready, job)
+        assert replayed["audit_event_id"] == audit["audit_event_id"]
+        assert replayed["reason"] == expected_reason
+        assert job_audits(worker_ready, SETTLED) == 1
+        assert preserved_business(worker_ready) == frozen
+
+
+def test_settlement_reason_distinguishes_deadline_and_reachable_source_policy_conflicts():
+    deadline_code = "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"
+    deadline_reason = _settlement_reason(NativeIntakeSourcePolicyConflict(deadline_code), cancelled=False)
+    assert deadline_reason == _SOURCE_POLICY_SETTLEMENT_REASONS[deadline_code]
+    assert deadline_reason != _DEFAULT_SETTLEMENT_REASON
+    for code in _ALLOWED_SOURCE_POLICY_CONFLICT_CODES:
+        if code == deadline_code:
+            continue
+        reason = _settlement_reason(NativeIntakeSourcePolicyConflict(code), cancelled=False)
+        assert reason == _SOURCE_POLICY_SETTLEMENT_REASONS[code]
+        assert reason != deadline_reason
+        assert reason != _DEFAULT_SETTLEMENT_REASON
+
+
+def test_settlement_reason_rejects_cancellation_other_types_subclasses_and_forged_messages():
+    deadline_code = "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"
+
+    class SubConflict(NativeIntakeSourcePolicyConflict):
+        pass
+
+    class SpoofStr(str):
+        pass
+
+    assert _settlement_reason(NativeIntakeSourcePolicyConflict(deadline_code), cancelled=True) == _DEFAULT_SETTLEMENT_REASON
+    for error in (
+        ValueError(deadline_code),
+        RuntimeError(deadline_code),
+        JobFenceRejectedError(deadline_code),
+        NativeAssistedEntryConflict(deadline_code),
+        NativeSourcePolicyReevaluationRequired(deadline_code),
+        SubConflict(deadline_code),
+        NativeIntakeSourcePolicyConflict(SpoofStr(deadline_code)),
+        NativeIntakeSourcePolicyConflict("SYNTHETIC_SECRET_TOKEN raw request PII"),
+        NativeIntakeSourcePolicyConflict(f"{deadline_code} extra"),
+        NativeIntakeSourcePolicyConflict(deadline_code, "extra-arg"),
+        NativeIntakeSourcePolicyConflict(),
+        NativeIntakeSourcePolicyConflict(123),
+        None,
+    ):
+        reason = _settlement_reason(error, cancelled=False)
+        assert reason == _DEFAULT_SETTLEMENT_REASON
+        assert deadline_code not in reason
+        assert "SECRET" not in reason and "PII" not in reason
+
+    with pytest.raises(TypeError):
+        _SOURCE_POLICY_SETTLEMENT_REASONS["FORGED"] = "FORGED"
