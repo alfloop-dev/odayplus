@@ -1226,7 +1226,7 @@ def _receipt_is_replaceable(task: dict[str, Any], fingerprint: str) -> bool:
     if not _recognizable_issuance(current):
         return False
     if current.get("request_fingerprint") == fingerprint:
-        if current.get("state") == "issuing":
+        if current.get("state") == "issuing" or _pending_issued_delivery(current):
             if "schema_version" not in current or not all(
                 key in current.get("receipt", {}) for key in (*_APPROVAL_FIELDS, LINEAGE_RECOVERY_FIELD)
             ):

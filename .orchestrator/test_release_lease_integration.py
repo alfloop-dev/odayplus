@@ -303,7 +303,8 @@ def default_entry(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
             payload = json.loads(kwargs["input"])
             lease = json.loads(base64.b64decode(payload["inputs"]["release_lease"]))
             record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
-            assert record["state"] == "issued"
+            assert record["state"] == "dispatch_unknown"
+            assert record["dispatch"] == "not_confirmed"
             assert record["receipt"]["lease_id"] == lease["lease_id"]
             assert harness["store"].get(lease["lease_id"])["state"] == "issued"
             calls.append("dispatch")
@@ -1258,8 +1259,9 @@ def test_release_terminal_receipt_survives_commit_reload(
 
     assert _run(harness, dispatch)
     assert len(dispatch_attempts) == 1
-    # Reservation, pinned_ref_sha checkpoint, first-original checkpoint, issued receipt, terminal result.
-    assert len(sync_calls) == 5
+    # Reservation, source checkpoint, original checkpoint, issued receipt,
+    # unique pre-dispatch claim, terminal result.
+    assert len(sync_calls) == 6
     expected = "dispatch_unknown" if dispatch_fails else "dispatched"
     snapshot = json.loads(harness["status_path"].read_text())
     record = snapshot["tasks"][1][bridge.ISSUANCE_FIELD]
@@ -8311,7 +8313,7 @@ def test_v15_concurrent_recovery_issued_cas_and_sync_failure_single_owner(
 
     def barrier_commit_result(config, st, task, record, **kwargs):
         # Synchronize BEFORE acquiring _task_issuance_lock inside _commit_result.
-        if isinstance(record, dict) and record.get("state") == "issued":
+        if isinstance(record, dict) and record.get("state") == "issued" and record.get("dispatch") == "pending":
             barrier.wait()
         return orig_commit_result(config, st, task, record, **kwargs)
 
