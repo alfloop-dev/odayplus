@@ -1466,8 +1466,9 @@ def test_v23_single_value_rollback_allows_ordinary_staging_and_refuses_initial_r
 ) -> None:
     """Workflow shape check passes single-value rollback aliases; admission distinguishes ordinary vs initial."""
     import shutil
+
     import yaml
-    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
     from delivery_toolchain.release import check_runtime_admission as cra
 
     repo_root = Path(__file__).resolve().parents[2]
