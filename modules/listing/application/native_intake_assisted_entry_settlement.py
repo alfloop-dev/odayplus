@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from types import MappingProxyType
 from uuid import uuid4
 
 from modules.listing.application.native_intake_assisted_entry_job_proof import (
@@ -15,8 +16,40 @@ from modules.listing.application.native_intake_assisted_entry_terminal import (
 )
 from modules.listing.application.native_intake_pending_commands import NativeIntakeCommandBudget
 from modules.listing.application.native_intake_retrieval_policy import canonical_json
+from modules.listing.application.native_intake_source_policy import NativeIntakeSourcePolicyConflict
 from shared.domain.events import DomainEvent
 from shared.jobs.queue import JobDeliveryState, JobFenceRejectedError, JobStatus
+
+_DEFAULT_SETTLEMENT_REASON = (
+    "Settle this admitted job under its actual owner fences without changing Intake or human evidence."
+)
+_ALLOWED_SOURCE_POLICY_CONFLICT_CODES = (
+    "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED",
+    "NATIVE_SOURCE_POLICY_ADMISSION_RECEIPT_CONFLICT",
+    "NATIVE_SOURCE_POLICY_ADMISSION_AUDIT_MISSING",
+    "NATIVE_SOURCE_POLICY_ADMISSION_AUDIT_CONFLICT",
+    "NATIVE_SOURCE_POLICY_PRODUCER_EVENT_CONFLICT",
+    "NATIVE_SOURCE_POLICY_PRODUCER_PROOF_MISSING",
+    "NATIVE_SOURCE_POLICY_PRODUCER_CURRENT_ROOT_REQUIRED",
+    "NATIVE_SOURCE_POLICY_PRODUCER_READ_ONLY_REQUIRED",
+    "NATIVE_SOURCE_POLICY_INVALID_OBJECT",
+    "NATIVE_SOURCE_POLICY_TIME_UNAVAILABLE",
+    "NATIVE_SOURCE_POLICY_TARGET_UNSUPPORTED",
+)
+_SOURCE_POLICY_SETTLEMENT_REASONS = MappingProxyType({
+    code: f"{_DEFAULT_SETTLEMENT_REASON[:-1]}: {code}."
+    for code in _ALLOWED_SOURCE_POLICY_CONFLICT_CODES
+})
+
+
+def _settlement_reason(error, *, cancelled: bool) -> str:
+    """Return a fixed audit reason; never echo arbitrary exception text."""
+    if (cancelled
+            or type(error) is not NativeIntakeSourcePolicyConflict
+            or len(error.args) != 1
+            or type(error.args[0]) is not str):
+        return _DEFAULT_SETTLEMENT_REASON
+    return _SOURCE_POLICY_SETTLEMENT_REASONS.get(error.args[0], _DEFAULT_SETTLEMENT_REASON)
 
 
 class NativeAssistedEntrySettlement:
@@ -96,7 +129,7 @@ class NativeAssistedEntrySettlement:
                 {"job_id": job["job_id"], "status": job["status"]},
                 {**receipt, "intake_mutated": False, "native_assisted_provenance": assisted_job_provenance(payload)},
                 at, audit_id=receipt["audit_event_id"], causation=payload["request_id"],
-                reason="Settle this admitted job under its actual owner fences without changing Intake or human evidence.")
+                reason=_settlement_reason(error, cancelled=cancelled))
             before()
             if not self.engine.query_one("SELECT job_id FROM durable_jobs WHERE job_id=? AND status=? "
                     "AND fence_token=? AND version=? AND locked_by=? AND lease_expires_at>clock_timestamp()",
