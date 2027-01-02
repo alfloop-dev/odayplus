@@ -9841,3 +9841,145 @@ def test_v23_overlapping_writer_fault_and_recovery_deliver_once(
     assert len(env["ids"]("staging")) == 1
     assert secret_calls == ["secret"]
     assert len(dispatched) + len(cli_deliveries) == 1
+
+
+@pytest.mark.parametrize("entry", ["supervisor", "cli"])
+def test_v26_delayed_normal_writer_preserves_first_release_revision(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    """A normal writer reads the legacy board BEFORE the release entry commits."""
+    import concurrent.futures
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    current.pop("_status_write_revision", None)
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+    commit = supervisor.commit_canonical_task_transition
+    harness["commit"] = commit
+    read_done = threading.Event()
+    release_done = threading.Event()
+
+    def delayed_normal_writer():
+        snapshot = supervisor.load_status(harness["config"])
+        assert "_status_write_revision" not in snapshot
+        snapshot["tasks"][1]["next"] = "stale ordinary update"
+        read_done.set()
+        assert release_done.wait(timeout=10)
+        return commit(harness["config"], snapshot), snapshot
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(delayed_normal_writer)
+        try:
+            assert read_done.wait(timeout=10)
+            if entry == "supervisor":
+                assert env["run"](commit=commit)
+            else:
+                lease, errors = _cli_manual_issue(harness, env, monkeypatch)
+                assert lease is not None and errors == []
+            winner = _read_status(harness)
+        finally:
+            release_done.set()
+        accepted, refreshed = writer.result(timeout=10)
+
+    assert not accepted
+    assert refreshed == winner == _read_status(harness)
+    assert winner["tasks"][1][bridge.ISSUANCE_FIELD]["state"] in ("issued", "dispatched")
+    assert len(env["ids"]("staging")) == 1
+    deliveries = len(env["dispatched"])
+    assert not env["run"](commit=commit)
+    assert len(env["dispatched"]) == deliveries
+    lease, errors = _cli_manual_issue(harness, env, monkeypatch)
+    assert lease is None and errors
+    assert len(env["ids"]("staging")) == 1
+
+
+@pytest.mark.parametrize("entry", ["supervisor", "cli"])
+@pytest.mark.parametrize("writer_wins", [True, False])
+def test_v26_final_authorization_and_create_share_canonical_lock(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    entry: str, writer_wins: bool,
+) -> None:
+    """The ordinary writer either replaces approval before admission or waits for CAS."""
+    import concurrent.futures
+    import contextlib
+    import fcntl
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+    commit = supervisor.commit_canonical_task_transition
+    harness["commit"] = commit
+    original_guard = bridge._issuance_write_guard
+    original_flock = fcntl.flock
+    lock_attempted = threading.Event()
+    cas_finished = threading.Event()
+    observed: list[bool] = []
+    lock_path = harness["status_path"].with_name("ai-status.json.lock")
+
+    def replace_approval():
+        snapshot = supervisor.load_status(harness["config"])
+        snapshot["tasks"][1][bridge.REQUEST_FIELD]["approval_id"] = "replacement-approval"
+        snapshot["tasks"][1][bridge.REQUEST_FIELD]["nonce"] = "replacement-nonce"
+        accepted = commit(harness["config"], snapshot)
+        observed.append(cas_finished.is_set())
+        return accepted
+
+    def signaling_flock(fd, operation):
+        if threading.current_thread().name.startswith("canonical-replacement") and operation == fcntl.LOCK_EX:
+            lock_attempted.set()
+        return original_flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", signaling_flock)
+
+    @contextlib.contextmanager
+    def guard(config, **kwargs):
+        if writer_wins:
+            assert replace_approval()
+        with original_guard(config, **kwargs) as allowed:
+            if allowed:
+                # A distinct open description cannot acquire the ordinary writer's
+                # lock while the final check and store CAS are in progress.
+                with lock_path.open("a+") as probe:
+                    try:
+                        original_flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        original_flock(probe.fileno(), fcntl.LOCK_UN)
+                        pytest.fail("durable creation is outside the canonical status transaction")
+                replacement = pool.submit(replace_approval)
+                pending.append(replacement)
+                assert lock_attempted.wait(timeout=10)
+                assert not replacement.done()
+                yield True
+                cas_finished.set()
+            else:
+                yield False
+
+    # Join outside the guard, after it has released the canonical lock.
+    pending: list = []
+    monkeypatch.setattr(bridge, "_issuance_write_guard", guard)
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="canonical-replacement",
+    ) as pool:
+        if entry == "supervisor":
+            env["run"](commit=commit)
+        else:
+            lease, errors = _cli_manual_issue(harness, env, monkeypatch)
+            if writer_wins:
+                assert lease is None and errors
+        for replacement in pending:
+            assert replacement.result(timeout=10)
+    if writer_wins:
+        assert observed == [False]
+        assert env["ids"]("staging") == []
+        assert env["dispatched"] == []
+    else:
+        assert cas_finished.is_set() and observed == [True]
+        assert len(env["ids"]("staging")) == 1

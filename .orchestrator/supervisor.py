@@ -382,41 +382,33 @@ def preserve_dead_worker_worktree(*args: Any, **kwargs: Any) -> QuarantineOutcom
 # source-based supervisor invariants.
 def write_status_snapshot_if_current(config: dict[str, Any], status: dict[str, Any]) -> bool:
     status_path = config_path(config, "status_file")
-    lock_path = status_path.with_name(f"{status_path.name}.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
     expected_revision = status.get(STATUS_WRITE_REVISION_FIELD)
 
-    with lock_path.open("a+", encoding="utf-8") as lock_handle:
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
-        try:
-            latest = load_json(status_path, default={}) or {}
-            actual_revision = latest.get(STATUS_WRITE_REVISION_FIELD)
-            if (
-                expected_revision is not None
-                and actual_revision is not None
-                and actual_revision != expected_revision
-            ):
-                status.clear()
-                status.update(latest)
-                write_activity_log(
-                    config,
-                    {
-                        "type": "stale_status_write_rejected",
-                        "message": (
-                            "Supervisor discarded a stale ai-status.json snapshot after "
-                            "a newer canonical writer advanced the status revision."
-                        ),
-                        "expected_revision": expected_revision,
-                        "actual_revision": actual_revision,
-                    },
-                )
-                return False
+    with status_transition.status_write_lock(config):
+        latest = load_json(status_path, default={}) or {}
+        actual_revision = latest.get(STATUS_WRITE_REVISION_FIELD)
+        # Missing is a real expected version, not permission to overwrite a
+        # board initialized by another writer since this snapshot was loaded.
+        if actual_revision != expected_revision:
+            status.clear()
+            status.update(latest)
+            write_activity_log(
+                config,
+                {
+                    "type": "stale_status_write_rejected",
+                    "message": (
+                        "Supervisor discarded a stale ai-status.json snapshot after "
+                        "a newer canonical writer advanced the status revision."
+                    ),
+                    "expected_revision": expected_revision,
+                    "actual_revision": actual_revision,
+                },
+            )
+            return False
 
-            status[STATUS_WRITE_REVISION_FIELD] = uuid.uuid4().hex
-            write_json(status_path, status)
-            return True
-        finally:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        status[STATUS_WRITE_REVISION_FIELD] = uuid.uuid4().hex
+        write_json(status_path, status)
+        return True
 
 
 def sync_status_pipeline(config: dict[str, Any], *, review_gate_task_id: str | None = None) -> bool:

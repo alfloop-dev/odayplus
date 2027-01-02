@@ -60,6 +60,7 @@ from release_lease import (
     issue_release_lease,
     resolve_archived_dependency_states,
 )
+from status_transition import status_write_lock
 
 from delivery_toolchain.release.check_runtime_admission import (
     check_candidate_ancestry,
@@ -1923,22 +1924,10 @@ def _commit_result(
                         else:
                             live_task[ISSUANCE_FIELD] = record
                         break
-        # Close the TOCTOU window between _task_issuance_lock and the canonical
-        # writer's ai-status.json.lock: supervisor.write_status_snapshot_if_current
-        # skips revision comparison when expected_revision is None, so sending a
-        # unique sentinel lets it atomically reject this snapshot if ANY normal
-        # writer initialized a revision in the meantime, and overwrite the
-        # sentinel with its own UUID when the board is still unversioned.
-        had_no_revision = status.get(_STATUS_WRITE_REVISION_FIELD) is None
-        if had_no_revision:
-            sentinel = f"unversioned-cas-{uuid.uuid4().hex}"
-            status[_STATUS_WRITE_REVISION_FIELD] = sentinel
-        else:
-            sentinel = None
+        # The canonical writer compares even a missing expected revision under
+        # its own transaction lock; there is no issuer-only version sentinel.
         if commit_status(config, status):
             return True
-        if had_no_revision and sentinel is not None and status.get(_STATUS_WRITE_REVISION_FIELD) == sentinel:
-            status.pop(_STATUS_WRITE_REVISION_FIELD, None)
         # The Supervisor commit writes the revision-checked snapshot before it runs
         # the status sync, and reports False when only that sync fails. Require our
         # exact commit token to prove THIS write landed, never a same-second receipt
@@ -3794,8 +3783,13 @@ def _issuance_write_guard(
     loaded_issuer: dict[str, Any] | None = None,
     refusal_errors: list[str] | None = None,
 ) -> Iterator[bool]:
-    """Hold the canonical issuance lock across the final check and durable create."""
-    with _task_issuance_lock(config):
+    """Serialize final authorization and durable create with ordinary board writes.
+
+    No canonical commit is made inside this guard: checkpointing happens before
+    entry, and receipt/sync happen after exit, so the status lock is never taken
+    recursively (including through a status-launcher subprocess).
+    """
+    with _task_issuance_lock(config), status_write_lock(config):
         reserved = _status_still_reserved(
             config,
             task_id=task_id,

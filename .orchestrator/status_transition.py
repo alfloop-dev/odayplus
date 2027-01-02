@@ -1,6 +1,8 @@
 from __future__ import annotations
 # ruff: noqa: F401,F821,F841,I001
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ from common import (
     REOPEN_REASON_CONTROL_PLANE_RECOVERY,
     REOPEN_REASON_WORKTREE_LEASE_MISMATCH,
     finalize_launch_note,
+    config_path,
 )
 
 
@@ -86,53 +89,28 @@ def _status_launcher_env(config: dict[str, Any]) -> dict[str, str]:
     return env
 
 
-def write_status_snapshot_if_current(config: dict[str, Any], status: dict[str, Any]) -> bool:
-    """Atomically reject stale supervisor status snapshots.
+@contextmanager
+def status_write_lock(config: dict[str, Any]) -> Iterator[None]:
+    """The canonical writer lock, also held for release authorization plus create.
 
-    Supervisor probes can spend seconds in git/GitHub calls after loading the
-    board. A worker or operator may complete a canonical status command during
-    that interval. Both writers share the same lock, and every successful write
-    advances a UUID revision, so the old Supervisor snapshot fails closed and
-    the next tick starts from canonical disk state.
+    Acquire after the release-issuance lock when both are needed. Callers must
+    not commit or run status synchronization while holding this non-reentrant
+    file lock; those operations acquire it themselves.
     """
-
-    sv = _supervisor_module()
-    status_path = sv.config_path(config, "status_file")
+    status_path = config_path(config, "status_file")
     lock_path = status_path.with_name(f"{status_path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    expected_revision = status.get(STATUS_WRITE_REVISION_FIELD)
-
     with lock_path.open("a+", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:
-            latest = sv.load_json(status_path, default={}) or {}
-            actual_revision = latest.get(STATUS_WRITE_REVISION_FIELD)
-            if (
-                expected_revision is not None
-                and actual_revision is not None
-                and actual_revision != expected_revision
-            ):
-                status.clear()
-                status.update(latest)
-                sv.write_activity_log(
-                    config,
-                    {
-                        "type": "stale_status_write_rejected",
-                        "message": (
-                            "Supervisor discarded a stale ai-status.json snapshot after "
-                            "a newer canonical writer advanced the status revision."
-                        ),
-                        "expected_revision": expected_revision,
-                        "actual_revision": actual_revision,
-                    },
-                )
-                return False
-
-            status[STATUS_WRITE_REVISION_FIELD] = uuid.uuid4().hex
-            sv.write_json(status_path, status)
-            return True
+            yield
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+
+def write_status_snapshot_if_current(config: dict[str, Any], status: dict[str, Any]) -> bool:
+    """Compatibility entry; all callers use the Supervisor's one CAS writer."""
+    return _supervisor_module().write_status_snapshot_if_current(config, status)
 
 
 def sync_status_pipeline(config: dict[str, Any], *, review_gate_task_id: str | None = None) -> bool:

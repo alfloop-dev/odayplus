@@ -1672,6 +1672,41 @@ class StatusWriteConcurrencyTests(unittest.TestCase):
             self.assertEqual(stale, latest)
             self.assertEqual(json.loads(status_path.read_text(encoding="utf-8")), latest)
 
+    def test_unversioned_snapshot_cannot_overwrite_initialized_revision(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pantheon-status-cas-") as tmp:
+            root = Path(tmp)
+            status_path = root / "ai-status.json"
+            config = {"paths": {
+                "status_file": str(status_path),
+                "activity_log": str(root / "ai-activity-log.jsonl"),
+            }}
+            stale = {"tasks": [{"id": "TASK-001", "status": "in_progress"}]}
+            latest = {
+                "_status_write_revision": "first-canonical-write",
+                "tasks": [{"id": "TASK-001", "status": "blocked"}],
+            }
+            status_path.write_text(json.dumps(latest), encoding="utf-8")
+            for writer in (
+                supervisor.write_status_snapshot_if_current,
+                supervisor.status_transition.write_status_snapshot_if_current,
+            ):
+                with self.subTest(writer=writer.__module__):
+                    candidate = deepcopy(stale)
+                    self.assertFalse(writer(config, candidate))
+                    self.assertEqual(candidate, latest)
+                    self.assertEqual(json.loads(status_path.read_text(encoding="utf-8")), latest)
+
+    def test_unversioned_current_snapshot_initializes_revision(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pantheon-status-cas-") as tmp:
+            root = Path(tmp)
+            status_path = root / "ai-status.json"
+            config = {"paths": {"status_file": str(status_path)}}
+            status = {"tasks": []}
+            status_path.write_text(json.dumps(status), encoding="utf-8")
+            self.assertTrue(supervisor.write_status_snapshot_if_current(config, status))
+            self.assertTrue(status["_status_write_revision"])
+            self.assertEqual(json.loads(status_path.read_text(encoding="utf-8")), status)
+
     def test_current_supervisor_snapshot_advances_revision_atomically(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pantheon-status-cas-") as tmp:
             root = Path(tmp)
