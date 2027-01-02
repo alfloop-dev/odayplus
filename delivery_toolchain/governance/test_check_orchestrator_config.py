@@ -136,6 +136,84 @@ def test_type_mismatch_fails(
     assert "not of type 'integer'" in captured.err
 
 
+_ENVIRONMENT = {"state_uri": "gs://unit-test/release-leases", "dispatch_ref": "release/staging"}
+
+
+@pytest.mark.parametrize("environments, refused", [
+    ({"staging": _ENVIRONMENT, "production": {**_ENVIRONMENT, "state_uri": "gs://unit-test-prod/leases"}}, None),
+    (None, None),
+    ({"qa": _ENVIRONMENT}, "qa"),
+    ({"staging": {**_ENVIRONMENT, "secret_reference": "projects/1/secrets/x"}}, "secret_reference"),
+    ({"staging": {"state_uri": "gs://unit-test/release-leases"}}, "dispatch_ref"),
+    ({"staging": {"dispatch_ref": "dev"}}, "state_uri"),
+    ({"staging": "release/staging"}, "release_lease_issuer.environments.staging"),
+    ({}, "release_lease_issuer.environments"),
+], ids=["mapped", "single", "unknown_environment", "unknown_field", "no_source", "no_store", "not_an_object", "empty"])
+def test_release_lease_issuer_environments_are_checked(
+    tmp_path: Path, valid_config_dict: dict, capsys: pytest.CaptureFixture[str],
+    environments: dict | None, refused: str | None,
+) -> None:
+    issuer = valid_config_dict["release_lease_issuer"]
+    issuer.pop("environments", None)
+    if environments is not None:
+        issuer["environments"] = environments
+    config_file = tmp_path / "issuer.json"
+    config_file.write_text(json.dumps(valid_config_dict), encoding="utf-8")
+
+    rc = guard.main(["--config", str(config_file)])
+    captured = capsys.readouterr()
+
+    assert rc == (0 if refused is None else 1), captured.err
+    assert refused is None or ("release_lease_issuer.environments" in captured.err and refused in captured.err)
+
+
+def test_makefile_bootstrap_config_example_keeps_working_single_value_default(tmp_path: Path) -> None:
+    """Finding #4: bootstrap copies config.example.json and single-value activation works."""
+    target = tmp_path / "config.json"
+    proc = subprocess.run(
+        ["make", "-f", str(guard.ROOT / "Makefile"), "bootstrap", f"LOCAL_CONFIG={target}"],
+        cwd=guard.ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Created" in proc.stdout
+    bootstrapped = json.loads(target.read_text(encoding="utf-8"))
+    assert "environments" not in bootstrapped["release_lease_issuer"]
+    assert guard.main(["--config", str(target)]) == 0
+
+    sys.path.insert(0, str(guard.ORCHESTRATOR_DIR))
+    import release_lease_integration as bridge
+
+    # Single-value enable works immediately.
+    bootstrapped["release_lease_issuer"].update(
+        enabled=True,
+        state_uri="gs://unit-test/release-leases",
+        github_repository="example/odayplus",
+        dispatch_ref="dev",
+    )
+    settings, errors = bridge.issuer_settings(bootstrapped)
+    assert errors == [] and settings is not None and settings["state_uri"] == "gs://unit-test/release-leases"
+
+    # Explicit mapping overrides single values.
+    bootstrapped["release_lease_issuer"]["environments"] = {
+        "staging": {"state_uri": "gs://unit-test-staging/leases", "dispatch_ref": "release/staging"},
+        "production": {"state_uri": "gs://unit-test-production/leases", "dispatch_ref": "release/production"},
+    }
+    mapped, mapped_errors = bridge.issuer_settings(bootstrapped)
+    assert mapped_errors == [] and mapped is not None and "environments" in mapped
+
+    # Invalid mapping disables the issuer.
+    bootstrapped["release_lease_issuer"]["environments"] = {}
+    bad, bad_errors = bridge.issuer_settings(bootstrapped)
+    assert bad is None and bad_errors
+
+    # Removing environments reverts cleanly to the single-value default.
+    bootstrapped["release_lease_issuer"].pop("environments")
+    reverted, revert_errors = bridge.issuer_settings(bootstrapped)
+    assert revert_errors == [] and reverted is not None and reverted["dispatch_ref"] == "dev"
+
+
 def test_retired_keys_are_tolerated_before_validation(
     tmp_path: Path, valid_config_dict: dict, capsys: pytest.CaptureFixture[str]
 ) -> None:

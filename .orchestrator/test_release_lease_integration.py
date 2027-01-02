@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+import release_lease as issuer_cli
 import release_lease_integration as bridge
 import supervisor
 from common import validate_config
@@ -33,6 +34,8 @@ CANDIDATE_SHA = "e" * 40
 TASK_ID = "ODP-RELEASE-DEPLOY-001"
 DEPENDENCY_ID = "ODP-RELEASE-MANIFEST-GATES-001"
 RUN_ID = "33003734045"
+_REAL_ENSURE_COMMIT_PRESENT = bridge._ensure_commit_present
+_REAL_READ_COMMIT_BLOB = bridge._read_commit_blob
 
 
 def _manifest() -> dict:
@@ -188,10 +191,30 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
         "LeaseStateStore",
         lambda uri, *, require_existing: store,
     )
+    # Synthetic reconciliation fixtures mutate harness["root"] evidence files
+    # with placeholder SHAs; real-commit tests restore the production readers.
+    monkeypatch.setattr(
+        bridge,
+        "_ensure_commit_present",
+        lambda root, repo, sha: isinstance(sha, str) and bridge.SHA_PATTERN.fullmatch(sha) is not None,
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_read_commit_blob",
+        lambda root, repo, sha, rel_path: (
+            (root / rel_path).read_bytes()
+            if isinstance(sha, str)
+            and bridge.SHA_PATTERN.fullmatch(sha) is not None
+            and (root / rel_path).is_file()
+            else None
+        ),
+    )
     # One simulated clock: the native store stamps CAS transitions with its own
     # "now", which must agree with the time the bridge is run at.
     store_clock = [NOW]
     monkeypatch.setattr(native_lease, "_utc_now", lambda: store_clock[0])
+    _write_canonical_config(config)
+    _pin_board_root(monkeypatch, tmp_path)
     return {
         "store_clock": store_clock,
         "root": tmp_path,
@@ -207,6 +230,22 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
         "config": config,
         "commit": commit,
     }
+
+
+def _pin_board_root(monkeypatch: pytest.MonkeyPatch, board_root: Path) -> None:
+    """Pin trusted canonical root env vars to an isolated test board."""
+    monkeypatch.setenv("PANTHEON_STATUS_ROOT", str(board_root.resolve()))
+    for env_name in ("ORCH_STATUS_ROOT", "ORCH_CONFIG_PATH", "PANTHEON_CONFIG_PATH"):
+        monkeypatch.delenv(env_name, raising=False)
+
+
+def _write_canonical_config(config: dict) -> Path:
+    """Persist *config* as the board root's canonical .orchestrator/config.json."""
+    board_root = Path(config["paths"]["status_file"]).resolve().parent
+    config_path = board_root / ".orchestrator" / "config.json"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    return config_path
 
 
 def _read_status(harness: dict) -> dict:
@@ -230,8 +269,10 @@ def _withdraw(harness: dict) -> None:
     harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
 
 
-def _run(harness: dict, dispatch, *, loader=None, public_loader=None, ref_resolver=None, now=NOW, clock=None) -> bool:
+def _run(harness: dict, dispatch, *, loader=None, public_loader=None, ref_resolver=None, now=NOW, clock=None, sync_config: bool = True) -> bool:
     harness["store_clock"][0] = now
+    if sync_config:
+        _write_canonical_config(harness["config"])
     return bridge.process_release_lease_issuance(
         harness["config"],
         commit_status=harness["commit"],
@@ -262,7 +303,8 @@ def default_entry(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
             payload = json.loads(kwargs["input"])
             lease = json.loads(base64.b64decode(payload["inputs"]["release_lease"]))
             record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
-            assert record["state"] == "issued"
+            assert record["state"] == "dispatch_unknown"
+            assert record["dispatch"] == "not_confirmed"
             assert record["receipt"]["lease_id"] == lease["lease_id"]
             assert harness["store"].get(lease["lease_id"])["state"] == "issued"
             calls.append("dispatch")
@@ -272,8 +314,10 @@ def default_entry(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
 
     monkeypatch.setattr(bridge.subprocess, "run", external_run)
 
-    def run(*, now=NOW, commit=None, clock=None):
+    def run(*, now=NOW, commit=None, clock=None, sync_config: bool = True):
         harness["store_clock"][0] = now
+        if sync_config:
+            _write_canonical_config(harness["config"])
         return bridge.process_release_lease_issuance(
             harness["config"], commit_status=commit or harness["commit"], now=now, clock=clock
         )
@@ -706,7 +750,7 @@ def test_gh_dispatch_uses_stdin_json_and_static_workflow_identifier(monkeypatch:
     assert json.loads(base64.b64decode(payload["inputs"]["release_lease"])) == lease
 
 
-def test_dispatch_ref_raw_sha_is_rejected_in_settings_and_never_dispatches(harness: dict) -> None:
+def test_dispatch_ref_raw_sha_is_rejected_in_settings_and_never_dispatches(harness: dict, caplog) -> None:
     harness["config"]["release_lease_issuer"]["dispatch_ref"] = "a" * 40
     settings, errors = bridge.issuer_settings(harness["config"])
     assert settings is None
@@ -717,8 +761,8 @@ def test_dispatch_ref_raw_sha_is_rejected_in_settings_and_never_dispatches(harne
         lambda **_: pytest.fail("raw SHA dispatch_ref must not dispatch"),
         loader=lambda _: pytest.fail("raw SHA dispatch_ref must not load key"),
     )
-    activity = harness["activity_path"].read_text(encoding="utf-8")
-    assert "release_lease_issuer_configuration_blocked" in activity
+    assert _activity(harness) == []
+    assert "Release lease issuer configuration is invalid" in caplog.text
 
 
 def test_dispatch_ref_invalid_characters_rejected(harness: dict) -> None:
@@ -825,12 +869,15 @@ def test_dispatch_ref_ancestry_real_git_evidence_only_passes(tmp_path: Path, mon
             "dispatch_ref": "dev",
         },
     }
+    _write_canonical_config(config)
+    _pin_board_root(monkeypatch, status_path.parent)
 
     dispatched: list[dict] = []
     assert bridge.process_release_lease_issuance(
         config,
         commit_status=lambda _, cand: status_path.write_text(json.dumps(cand), encoding="utf-8") or True,
         private_key_loader=lambda _: private_key,
+        public_key_loader=lambda *_: private_key.public_key(),
         dispatch=lambda **kwargs: dispatched.append(kwargs),
         ref_resolver=lambda root, ref, *, repository=None: dev_sha,
         now=NOW,
@@ -1094,12 +1141,15 @@ def test_dispatch_ref_ancestry_real_git_non_evidence_drift_blocks(tmp_path: Path
             "dispatch_ref": "dev",
         },
     }
+    _write_canonical_config(config)
+    _pin_board_root(monkeypatch, status_path.parent)
 
     dispatched: list[dict] = []
     assert bridge.process_release_lease_issuance(
         config,
         commit_status=lambda _, cand: status_path.write_text(json.dumps(cand), encoding="utf-8") or True,
         private_key_loader=lambda _: pytest.fail("non-evidence drift must not load signing key"),
+        public_key_loader=lambda *_: generate_keypair()[1] and None,
         dispatch=lambda **kwargs: dispatched.append(kwargs),
         ref_resolver=lambda root, ref, *, repository=None: dev_sha,
         now=NOW,
@@ -1209,8 +1259,9 @@ def test_release_terminal_receipt_survives_commit_reload(
 
     assert _run(harness, dispatch)
     assert len(dispatch_attempts) == 1
-    # Reservation, first-original checkpoint, issued receipt, terminal result.
-    assert len(sync_calls) == 4
+    # Reservation, source checkpoint, original checkpoint, issued receipt,
+    # unique pre-dispatch claim, terminal result.
+    assert len(sync_calls) == 6
     expected = "dispatch_unknown" if dispatch_fails else "dispatched"
     snapshot = json.loads(harness["status_path"].read_text())
     record = snapshot["tasks"][1][bridge.ISSUANCE_FIELD]
@@ -1252,6 +1303,8 @@ def test_two_release_requests_preserve_history_and_nonce_audit(
         "request_fingerprint": old_fingerprint,
         "approval_id": "synthetic-prior-approval",
         "approval_nonce_digest": bridge._safe_digest(old_nonce),
+        "state_uri": harness["config"]["release_lease_issuer"]["state_uri"],
+        "target_environment": "dev",
         "receipt": {"lease_id": prior_lease["lease_id"]},
     }
 
@@ -1472,7 +1525,12 @@ def test_stale_cas_issuing_recovery_with_expired_lease_keeps_it_and_blocks(harne
         request=harness["request"],
         fingerprint=bridge.request_fingerprint(TASK_ID, harness["request"]),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -1520,7 +1578,12 @@ def test_stale_cas_issuing_recovery_with_mismatched_payload_leaves_unrelated_lea
         request=harness["request"],
         fingerprint=bridge.request_fingerprint(TASK_ID, harness["request"]),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -1561,6 +1624,9 @@ def test_stale_cas_issuing_recovery_with_multiple_issued_leases_revokes_matching
         request_fingerprint=fp,
         approval_id=app_id,
         approval_nonce_digest=nonce_digest,
+        github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+        dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+        dispatch_ref_sha=CANDIDATE_SHA,
     )
     lease2 = build_lease(
         task_id=TASK_ID,
@@ -1575,6 +1641,9 @@ def test_stale_cas_issuing_recovery_with_multiple_issued_leases_revokes_matching
         request_fingerprint=fp,
         approval_id=app_id,
         approval_nonce_digest=nonce_digest,
+        github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+        dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+        dispatch_ref_sha=CANDIDATE_SHA,
     )
     harness["store"].record_issued(lease1)
     harness["store"].record_issued(lease2)
@@ -1587,7 +1656,12 @@ def test_stale_cas_issuing_recovery_with_multiple_issued_leases_revokes_matching
         request=harness["request"],
         fingerprint=bridge.request_fingerprint(TASK_ID, harness["request"]),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -1635,7 +1709,12 @@ def test_stale_cas_issuing_recovery_with_a_failed_dependency_keeps_the_lease_and
         request=harness["request"],
         fingerprint=bridge.request_fingerprint(TASK_ID, harness["request"]),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -1664,7 +1743,12 @@ def test_issuing_without_gcs_lease_terminates_blocked_without_loading_key(harnes
         request=harness["request"],
         fingerprint=bridge.request_fingerprint(TASK_ID, harness["request"]),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -1709,7 +1793,12 @@ def test_issuing_with_consumed_or_revoked_gcs_lease_terminates_blocked_without_l
         request=harness["request"],
         fingerprint=bridge.request_fingerprint(TASK_ID, harness["request"]),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -1755,7 +1844,12 @@ def test_issuing_recovery_with_invalid_signature_blocks_and_does_not_dispatch(ha
         request=harness["request"],
         fingerprint=bridge.request_fingerprint(TASK_ID, harness["request"]),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -1812,7 +1906,12 @@ def test_issuing_recovery_with_changed_approval_blocks_and_does_not_dispatch(har
         request=new_request,
         fingerprint=new_fp,
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -1865,7 +1964,12 @@ def test_issuing_recovery_with_ttl_delay_blocks_and_does_not_dispatch(harness: d
         request=harness["request"],
         fingerprint=bridge.request_fingerprint(TASK_ID, harness["request"]),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -1956,7 +2060,12 @@ def test_second_cas_rejection_during_recovery_does_not_dispatch(harness: dict) -
         request=harness["request"],
         fingerprint=bridge.request_fingerprint(TASK_ID, harness["request"]),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -1997,6 +2106,9 @@ def test_eligibility_revoked_during_storage_revokes_lease_and_blocks(harness: di
         request_fingerprint=fp,
         approval_id=app_id,
         approval_nonce_digest=nonce_digest,
+        github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+        dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+        dispatch_ref_sha=CANDIDATE_SHA,
     )
     harness["store"].record_issued(lease)
 
@@ -2008,7 +2120,12 @@ def test_eligibility_revoked_during_storage_revokes_lease_and_blocks(harness: di
         request=harness["request"],
         fingerprint=fp,
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     # Request status is 'approved' at start — valid
@@ -2115,7 +2232,12 @@ def test_state_store_list_or_read_failure_records_blocked_without_crashing_or_si
         request=harness["request"],
         fingerprint=bridge.request_fingerprint(TASK_ID, harness["request"]),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -2170,7 +2292,12 @@ def test_malformed_verifier_errors_with_bearer_sentinels_never_leak_secrets(harn
         request=harness["request"],
         fingerprint=bridge.request_fingerprint(TASK_ID, harness["request"]),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -2436,6 +2563,9 @@ def test_request_expiry_during_final_ref_validation_blocks_without_dispatch(
         request_fingerprint=fingerprint,
         approval_id=str(harness["request"]["approval_id"]),
         approval_nonce_digest=bridge._safe_digest(harness["request"]["nonce"]),
+        github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+        dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+        dispatch_ref_sha=CANDIDATE_SHA,
     )
     original = harness["store"].record_issued(lease)
     status = _read_status(harness)
@@ -2445,7 +2575,12 @@ def test_request_expiry_during_final_ref_validation_blocks_without_dispatch(
         request=harness["request"],
         fingerprint=fingerprint,
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
@@ -2542,7 +2677,12 @@ def test_schema_version_bearing_signature_value_is_sanitized(
         request=harness["request"],
         fingerprint=fp,
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -2581,7 +2721,12 @@ def test_durable_state_lookup_error_uses_safe_sentinel_not_raw_exception(
         request=harness["request"],
         fingerprint=bridge.request_fingerprint(TASK_ID, harness["request"]),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -3269,7 +3414,12 @@ def test_default_entry_recovery_without_current_lease_refuses_damaged_history(
         request=fresh,
         fingerprint=bridge.request_fingerprint(TASK_ID, fresh),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=later),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=later,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=later,
     )
     harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
@@ -3323,7 +3473,12 @@ def test_default_entry_recovery_intact_terminal_and_missing_history_reports_miss
         request=fresh,
         fingerprint=bridge.request_fingerprint(TASK_ID, fresh),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=later),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=later,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=later,
     )
     harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
@@ -3408,6 +3563,9 @@ def test_default_entry_fresh_issuance_refuses_other_approval_with_owned_leases(
             request_fingerprint=fresh_fp,
             approval_id=fresh["approval_id"],
             approval_nonce_digest=bridge._safe_digest(fresh["nonce"]),
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
         )
         harness["store"].record_issued(owned_lease)
         owned_ids.append(owned_lease["lease_id"])
@@ -3443,10 +3601,14 @@ def test_default_entry_fresh_issuance_refuses_other_approval_with_owned_leases(
 def test_default_entry_new_request_without_history_needs_no_verification_key(
     harness: dict, default_entry: dict, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Under v20 Item #4, Supervisor refuses fresh empty-store issuance without an independent public key."""
     monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
     assert default_entry["run"]()
-    assert default_entry["calls"] == ["secret", "dispatch"]
-    assert len(harness["store"].list_records()) == 1
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert record["state"] == "blocked"
+    assert record["receipt"]["errors"] == [bridge._VERIFICATION_MATERIAL_UNAVAILABLE]
+    assert default_entry["calls"] == []
+    assert harness["store"].list_records() == []
     assert not default_entry["run"]()
 
 
@@ -3556,6 +3718,9 @@ def _lease_for(harness: dict, request: dict, at: datetime, *, ttl: int = 300, **
         request_fingerprint=bridge.request_fingerprint(TASK_ID, request),
         approval_id=request["approval_id"],
         approval_nonce_digest=bridge._safe_digest(request["nonce"]),
+        github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+        dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+        dispatch_ref_sha=CANDIDATE_SHA,
     )
     if changes:
         lease.update(changes)
@@ -3572,7 +3737,12 @@ def _interrupt_issuance(harness: dict, request: dict, at: datetime) -> None:
         state="issuing", task_id=TASK_ID, request=request,
         fingerprint=bridge.request_fingerprint(TASK_ID, request),
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=at), updated_at=at,
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=at,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ), updated_at=at,
     )
     bridge._archive_replaced_issuance(task, record)
     task[bridge.ISSUANCE_FIELD] = record
@@ -4352,13 +4522,24 @@ def test_default_entry_lease_is_read_again_before_dispatch(
     monkeypatch.setattr(store, "get", get)
     revocations = _count_revocations(harness, monkeypatch)
     assert default_entry["run"](commit=commit)
-    broken.clear()
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    if change == "lookup_failed":
+        assert record["state"] == "issued" and record["dispatch"] == "pending"
+        assert record["receipt"]["errors"] == []
+        assert "dispatch" not in default_entry["calls"] and revocations == []
+        settled = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+        assert not default_entry["run"]()
+        assert settled == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
+        broken.clear()
+        assert default_entry["run"]()
+        assert len(default_entry["dispatched"]) == 1
+        assert default_entry["dispatched"][0]["lease_id"] == changed[0][0]
+        assert default_entry["calls"].count("secret") == (path == "fresh")
+        assert not default_entry["run"]() and revocations == []
+        assert len(default_entry["dispatched"]) == 1
+        return
     assert record["state"] == "blocked"
-    expected = (
-        [_LOOKUP_FAILED] if change == "lookup_failed"
-        else [_CONFLICT, _ALREADY_USED if change in {"consumed", "revoked"} else _HISTORICAL_CORRUPTED]
-    )
+    expected = [_CONFLICT, _ALREADY_USED if change in {"consumed", "revoked"} else _HISTORICAL_CORRUPTED]
     # The final history pass uses the native verifier too, retaining its safe
     # signature classification rather than collapsing it into a generic fault.
     if change in {"bad_signature", "missing_signature"}:
@@ -4486,9 +4667,23 @@ def test_default_entry_final_durable_read_reloads_exact_authorization(
     monkeypatch.setattr(store, "get", get)
     assert default_entry["run"]()
     assert competing and _read_status(harness) == competing[0]
-    assert not default_entry["run"]()
-    assert _read_status(harness) == competing[0]
     assert "dispatch" not in default_entry["calls"]
+    if change == "receipt_replaced":
+        # This cycle cannot overwrite the competing receipt. On a later cycle
+        # its explicit pending checkpoint may resume the same valid original,
+        # retaining the competing writer's audit field and never re-signing.
+        original_id = competing[0]["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["lease_id"]
+        assert default_entry["run"]()
+        record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+        assert record["operator_audit"] == "competing-writer"
+        assert len(default_entry["dispatched"]) == 1
+        assert default_entry["dispatched"][0]["lease_id"] == original_id
+        assert not default_entry["run"]()
+        assert len(default_entry["dispatched"]) == 1
+    else:
+        assert not default_entry["run"]()
+        assert _read_status(harness) == competing[0]
+        assert "dispatch" not in default_entry["calls"]
     assert default_entry["calls"].count("secret") == (path == "fresh")
 
 
@@ -4767,17 +4962,33 @@ def test_default_entry_failed_issuance_keeps_a_pointer_or_uncertainty(
 
     monkeypatch.setattr(store, "record_issued", issue)
     monkeypatch.setattr(store, "get", get)
+    # v23: lost write ack and transient readback failure cannot exclude the
+    # checkpointed original lease, so both retain `issuing` without blocking.
     assert default_entry["run"]()
-    receipt = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]
-    if failure == "readback":
-        assert receipt["lease_id"] == ids[0]
-    else:
-        assert receipt["lease_state_uncertain"] is True
+    task = _read_status(harness)["tasks"][1]
+    assert task[bridge.ISSUANCE_FIELD]["state"] == "issuing"
+    receipt = task[bridge.ISSUANCE_FIELD]["receipt"]
+    assert ids[0] in [r["lease_id"] for r in receipt["owned_lease_receipts"]]
     assert not default_entry["run"]()
+    assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issuing"
+    assert len(ids) == 1 and default_entry["calls"] == ["secret"]
     monkeypatch.setattr(store, "get", original_get)
-    # Task enumeration cannot discover this record any more. The previous
-    # rejection must still force a direct lookup or an explicit unknown stop.
-    row = original_get(ids[0])
+
+    # Recovery path (a): when the fault clears and the original is intact,
+    # the same approval recovers and delivers that exact lease once without re-signing.
+    snapshot_ok = copy.deepcopy(original_get(ids[0]))
+    saved_status = harness["status_path"].read_bytes()
+    assert default_entry["run"]()
+    recovered = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert recovered["state"] == "dispatched"
+    assert recovered["receipt"]["lease_id"] == ids[0]
+    assert default_entry["calls"] == ["secret", "dispatch"]
+    assert len(ids) == 1
+
+    # Recovery path (b): restore the issuing reservation and corrupt the record;
+    # a subsequent approval must still be refused with _HISTORICAL_CORRUPTED.
+    harness["status_path"].write_bytes(saved_status)
+    row = copy.deepcopy(snapshot_ok)
     row["lease"] = None
     replace(ids[0], row)
     later = NOW + timedelta(minutes=6)
@@ -4786,7 +4997,7 @@ def test_default_entry_failed_issuance_keeps_a_pointer_or_uncertainty(
     assert _HISTORICAL_CORRUPTED in _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["errors"]
     assert not default_entry["run"](now=later)
     assert original_get(ids[0]) == row
-    assert len(ids) == 1 and default_entry["calls"] == ["secret"]
+    assert len(ids) == 1 and default_entry["calls"] == ["secret", "dispatch"]
 
 
 @pytest.mark.parametrize("change", _SNAPSHOT_CONTRADICTIONS)
@@ -5260,6 +5471,9 @@ def test_issuing_recovery_succeeds_with_expired_historical_record_alongside_curr
         request_fingerprint=fp,
         approval_id=str(harness["request"].get("approval_id") or ""),
         approval_nonce_digest=bridge._safe_digest(harness["request"].get("nonce")),
+        github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+        dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+        dispatch_ref_sha=CANDIDATE_SHA,
     )
     harness["store"].record_issued(current_lease)
 
@@ -5272,7 +5486,12 @@ def test_issuing_recovery_succeeds_with_expired_historical_record_alongside_curr
         request=harness["request"],
         fingerprint=fp,
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -5450,6 +5669,9 @@ def test_issuing_recovery_blocks_when_unrelated_active_lease_exists_alongside_cu
         request_fingerprint=fp,
         approval_id=str(harness["request"].get("approval_id") or ""),
         approval_nonce_digest=bridge._safe_digest(harness["request"].get("nonce")),
+        github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+        dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+        dispatch_ref_sha=CANDIDATE_SHA,
     )
     harness["store"].record_issued(current_lease)
 
@@ -5461,7 +5683,12 @@ def test_issuing_recovery_blocks_when_unrelated_active_lease_exists_alongside_cu
         request=harness["request"],
         fingerprint=fp,
         settings=harness["config"]["release_lease_issuer"],
-        receipt=bridge._receipt(None, errors=[], issued_at=NOW),
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+            dispatch_ref=harness["config"]["release_lease_issuer"].get("dispatch_ref", bridge.DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=CANDIDATE_SHA,
+        ),
         updated_at=NOW,
     )
     harness["status_path"].write_text(json.dumps(current_status), encoding="utf-8")
@@ -6154,3 +6381,4043 @@ def test_v63_refusal_cannot_cleanup_a_competing_reservation(
     default_entry["run"]()
     assert competing and _read_status(harness) == competing[0]
     assert default_entry["calls"] == [] and store.list_records() == before
+
+
+# --------------------------------------------------------------------------
+# ODP-RELEASE-DISPATCH-ISOLATION-261230: one process and one loaded config
+# serve several environments, each from its own trusted store and source.
+# --------------------------------------------------------------------------
+
+_PROD_TASK_ID = "ODP-RELEASE-DEPLOY-PROD-001"
+_ENVIRONMENTS = {
+    "staging": {"state_uri": "gs://unit-test-staging/release-leases", "dispatch_ref": "release/staging"},
+    "production": {"state_uri": "gs://unit-test-production/release-leases", "dispatch_ref": "release/production"},
+}
+_ENVIRONMENT_TASKS = {"staging": TASK_ID, "production": _PROD_TASK_ID}
+
+
+class _ProcessDied(BaseException):
+    """The Supervisor is gone: nothing after this point runs."""
+
+
+def _commit_env_evidence(
+    repo: Path,
+    run_git,
+    *,
+    environment: str,
+    stage: str,
+    seen_in: str,
+    base_sha: str,
+    branch: str,
+    tag_text: str,
+) -> tuple[str, str, dict, dict]:
+    """Create a real candidate commit and an evidence-only descendant on a branch."""
+    run_git("checkout", "-B", f"build/{branch}", base_sha)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / f"src/{tag_text}.py").write_text(f"RELEASE = {tag_text!r}\n", encoding="utf-8")
+    run_git("add", f"src/{tag_text}.py")
+    run_git("commit", "-m", f"candidate {tag_text}")
+    candidate_sha = run_git("rev-parse", "HEAD")
+
+    manifest = _manifest()
+    manifest["release_id"] = f"odp-{tag_text}"
+    manifest["candidate_sha"] = candidate_sha
+    manifest["manifest_digest"] = compute_manifest_digest(manifest)
+    registry = _registry(manifest)
+    for row in (registry["release"], *registry["gates"]):
+        row.update(stage=stage, environment=seen_in, admission_target=environment)
+
+    ev_dir = repo / "docs/evidence/gates"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    (ev_dir / "RELEASE_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (ev_dir / "RELEASE_GATE_REGISTRY.json").write_text(json.dumps(registry), encoding="utf-8")
+    run_git("add", "docs/evidence/gates/RELEASE_MANIFEST.json", "docs/evidence/gates/RELEASE_GATE_REGISTRY.json")
+    run_git("commit", "-m", f"evidence {tag_text}")
+    evidence_sha = run_git("rev-parse", "HEAD")
+    return candidate_sha, evidence_sha, manifest, registry
+
+
+@pytest.fixture
+def two_environments(harness: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Two approved requests, staging then production, backed by real distinct Git commits.
+
+    The working tree stays pinned to a conflicting no-go commit ``W`` throughout every
+    test: production code reads registry/manifest strictly from each ref's resolved
+    commit SHA via the real ``_ensure_commit_present`` and ``_read_commit_blob`` helpers.
+    """
+    monkeypatch.setattr(bridge, "_ensure_commit_present", _REAL_ENSURE_COMMIT_PRESENT)
+    monkeypatch.setattr(bridge, "_read_commit_blob", _REAL_READ_COMMIT_BLOB)
+
+    repo_parent = tmp_path / "isolated-git"
+    repo_parent.mkdir()
+    repo, run_git, remote = make_repo_with_remote(repo_parent)
+
+    # Seed base commit and conflicting no-go working-tree evidence commit W.
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src/base.py").write_text("BASE = True\n", encoding="utf-8")
+    ev_dir = repo / "docs/evidence/gates"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    dummy_manifest = _manifest()
+    dummy_manifest["release_id"] = "odp-working-tree-nogo"
+    dummy_manifest["manifest_digest"] = compute_manifest_digest(dummy_manifest)
+    dummy_registry = _registry(dummy_manifest)
+    dummy_registry["release"]["decision"] = "no-go"
+    (ev_dir / "RELEASE_MANIFEST.json").write_text(json.dumps(dummy_manifest), encoding="utf-8")
+    (ev_dir / "RELEASE_GATE_REGISTRY.json").write_text(json.dumps(dummy_registry), encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "working tree no-go baseline")
+    working_sha = run_git("rev-parse", "HEAD")
+
+    c_staging, e_staging, m_staging, r_staging = _commit_env_evidence(
+        repo, run_git,
+        environment="staging", stage="dev-verified", seen_in="dev",
+        base_sha=working_sha, branch="staging", tag_text="staging",
+    )
+    # Second evidence-only descendant of c_staging (for ref-move tests).
+    (ev_dir / "staging-note.md").write_text("moved\n", encoding="utf-8")
+    run_git("add", "docs/evidence/gates/staging-note.md")
+    run_git("commit", "-m", "staging evidence 2")
+    e_staging_2 = run_git("rev-parse", "HEAD")
+
+    # Non-evidence descendant of c_staging (for ancestry refusal tests).
+    run_git("checkout", "-B", "build/staging-drift", e_staging)
+    (repo / "src/drift.py").write_text("DRIFT = True\n", encoding="utf-8")
+    run_git("add", "src/drift.py")
+    run_git("commit", "-m", "staging non-evidence drift")
+    e_staging_drift = run_git("rev-parse", "HEAD")
+
+    # Symlinked registry commit (for _read_commit_blob regular-file check).
+    run_git("checkout", "-B", "build/staging-symlink", c_staging)
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    (ev_dir / "RELEASE_MANIFEST.json").write_text(json.dumps(m_staging), encoding="utf-8")
+    reg_target = ev_dir / "REAL_REG.json"
+    reg_target.write_text(json.dumps(r_staging), encoding="utf-8")
+    reg_link = ev_dir / "RELEASE_GATE_REGISTRY.json"
+    if reg_link.exists() or reg_link.is_symlink():
+        reg_link.unlink()
+    reg_link.symlink_to("REAL_REG.json")
+    run_git("add", "docs/evidence/gates/RELEASE_MANIFEST.json", "docs/evidence/gates/REAL_REG.json", "docs/evidence/gates/RELEASE_GATE_REGISTRY.json")
+    run_git("commit", "-m", "staging symlinked registry")
+    e_staging_symlink = run_git("rev-parse", "HEAD")
+
+    c_production, e_production, m_production, r_production = _commit_env_evidence(
+        repo, run_git,
+        environment="production", stage="staging-verified", seen_in="staging",
+        base_sha=working_sha, branch="production", tag_text="production",
+    )
+    (ev_dir / "production-note.md").write_text("moved\n", encoding="utf-8")
+    run_git("add", "docs/evidence/gates/production-note.md")
+    run_git("commit", "-m", "production evidence 2")
+    e_production_2 = run_git("rev-parse", "HEAD")
+
+    # Return working tree to conflicting no-go baseline commit W and never touch it again.
+    run_git("checkout", "--detach", working_sha)
+    assert len({working_sha, c_staging, e_staging, e_staging_2, c_production, e_production, e_production_2}) == 7
+
+    def push_ref(ref: str, sha: str) -> None:
+        run_git("push", "--force", "configured", f"{sha}:refs/heads/{ref}")
+
+    push_ref("release/staging", e_staging)
+    push_ref("release/production", e_production)
+    push_ref("release/global", e_staging)
+
+    # Point harness state paths into the isolated repo root (gitignored/untracked metadata only).
+    status_path = repo / "ai-status.json"
+    activity_path = repo / "ai-activity-log.jsonl"
+    harness["root"] = repo
+    harness["status_path"] = status_path
+    harness["activity_path"] = activity_path
+    harness["commit"] = lambda _, candidate: (status_path.write_text(json.dumps(candidate), encoding="utf-8") or True)
+    harness["config"]["paths"]["status_file"] = str(status_path)
+    harness["config"]["paths"]["activity_log"] = str(activity_path)
+    _pin_board_root(monkeypatch, repo)
+    harness["manifest"] = m_staging
+    harness["registry"] = r_staging
+
+    manifests = {"staging": m_staging, "production": m_production}
+    registries = {"staging": r_staging, "production": r_production}
+    requests = {
+        environment: dict(
+            harness["request"],
+            task_id=task_id,
+            target_environment=environment,
+            candidate_sha=manifests[environment]["candidate_sha"],
+            manifest_digest=manifests[environment]["manifest_digest"],
+            approval_id=f"approval-{environment}",
+            nonce=f"nonce-{environment}",
+        )
+        for environment, task_id in _ENVIRONMENT_TASKS.items()
+    }
+    harness["request"] = copy.deepcopy(requests["staging"])
+    status = _status(requests["staging"])
+    status["tasks"].append(dict(
+        copy.deepcopy(status["tasks"][1]),
+        id=_PROD_TASK_ID,
+        **{bridge.REQUEST_FIELD: requests["production"]},
+    ))
+    status_path.write_text(json.dumps(status), encoding="utf-8")
+
+    stores, opened = {}, []
+    for name in ("unit-test-existing-bucket", "unit-test-staging", "unit-test-production"):
+        directory = tmp_path / name
+        directory.mkdir(exist_ok=True)
+        stores[f"gs://{name}/release-leases"] = LeaseStateStore(directory, require_existing=True)
+
+    def open_store(uri, *, require_existing):
+        assert require_existing
+        opened.append(uri)
+        return stores[uri]
+
+    monkeypatch.setattr(bridge, "LeaseStateStore", open_store)
+    issuer = harness["config"]["release_lease_issuer"]
+    issuer["dispatch_ref"] = "release/global"
+    issuer["environments"] = copy.deepcopy(_ENVIRONMENTS)
+    _write_canonical_config(harness["config"])
+    dispatched: list[dict] = []
+    resolved: list[str] = []
+
+    def working_tree_snapshot() -> tuple[bytes, bytes]:
+        return (
+            (repo / "docs/evidence/gates/RELEASE_GATE_REGISTRY.json").read_bytes(),
+            (repo / "docs/evidence/gates/RELEASE_MANIFEST.json").read_bytes(),
+        )
+
+    initial_wt = working_tree_snapshot()
+
+    def real_resolve(root_arg, ref, *, repository=None):
+        resolved.append(ref)
+        return bridge.resolve_ref_sha(root_arg, ref, repository=repository)
+
+    def dispatch(*, lease, request, manifest, settings):
+        dispatched.append({"environment": request["target_environment"], "lease": lease, "settings": dict(settings)})
+        # A request's settings are its own copy: nothing done to them reaches the next one.
+        settings.update(state_uri="gs://unit-test-leaked/release-leases", dispatch_ref="release/leaked")
+
+    def save(config, candidate) -> bool:
+        """Write like the Supervisor: a snapshot read before someone else's write is rejected."""
+        actual = _read_status(harness).get("_status_write_revision")
+        if actual is not None and candidate.get("_status_write_revision") != actual:
+            return False
+        candidate["_status_write_revision"] = uuid.uuid4().hex
+        return harness["commit"](config, candidate)
+
+    def run(*, commit=None, loader=None, now=NOW, ref_resolver=real_resolve, dispatch=dispatch, sync_config: bool = True) -> bool:
+        before = copy.deepcopy(harness["config"])
+        config = harness["config"]
+        harness["store_clock"][0] = now
+        if sync_config:
+            _write_canonical_config(config)
+        try:
+            return bridge.process_release_lease_issuance(
+                config, commit_status=commit or save,
+                private_key_loader=loader or (lambda _: harness["private_key"]),
+                public_key_loader=lambda *_: harness["private_key"].public_key(),
+                dispatch=dispatch, ref_resolver=ref_resolver, now=now,
+            )
+        finally:
+            assert config == before, "the process-wide config must never be written"
+            assert working_tree_snapshot() == initial_wt, "working-tree evidence must remain untouched"
+
+    def settle(**options) -> bool:
+        """Run Supervisor cycles until one has nothing left to do."""
+        for cycle in range(5):
+            if not run(**options):
+                return cycle > 0
+        pytest.fail("the issuer never settles")
+
+    def record(environment: str) -> dict | None:
+        task_id = _ENVIRONMENT_TASKS[environment]
+        task = next(task for task in _read_status(harness)["tasks"] if task["id"] == task_id)
+        return task.get(bridge.ISSUANCE_FIELD)
+
+    def interrupt(environment: str) -> None:
+        """Settle the other environment, then die with *environment*'s lease durable and its receipt not."""
+        task_id = _ENVIRONMENT_TASKS[environment]
+        env_ref = _ENVIRONMENTS[environment]["dispatch_ref"]
+        other = {"staging": "production", "production": "staging"}[environment]
+        push_ref(env_ref, {"staging": e_production, "production": e_staging}[environment])
+        assert settle() and len(dispatched) == 1 and record(environment)["state"] == "blocked"
+        assert record(other)["state"] == "dispatched"
+        _edit_task(harness, task_id, bridge.REQUEST_FIELD, approval_id="approval-again", nonce="nonce-again")
+        push_ref(env_ref, {"staging": e_staging, "production": e_production}[environment])
+
+        def commit(config, candidate):
+            task = next(task for task in candidate["tasks"] if task["id"] == task_id)
+            if task[bridge.ISSUANCE_FIELD]["state"] == "issued":
+                raise _ProcessDied
+            return save(config, candidate)
+
+        with pytest.raises(_ProcessDied):
+            run(commit=commit)
+        assert record(environment)["state"] == "issuing"
+        for seen in (dispatched, opened, resolved):
+            seen.clear()
+
+    return {
+        "issuer": issuer, "repo": repo, "remote": remote, "git": run_git, "push_ref": push_ref,
+        "commits": {
+            "working": working_sha,
+            "c_staging": c_staging, "e_staging": e_staging, "e_staging_2": e_staging_2,
+            "e_staging_drift": e_staging_drift, "e_staging_symlink": e_staging_symlink,
+            "c_production": c_production, "e_production": e_production, "e_production_2": e_production_2,
+        },
+        "manifests": manifests, "registries": registries,
+        "working_tree_snapshot": working_tree_snapshot, "initial_wt": initial_wt,
+        "run": run, "settle": settle, "record": record, "interrupt": interrupt,
+        "dispatched": dispatched, "opened": opened, "resolved": resolved,
+        "ids": lambda environment: sorted(
+            row["lease_id"] for row in stores[_ENVIRONMENTS[environment]["state_uri"]].list_records()),
+        "shared_ids": lambda: [
+            row["lease_id"] for row in stores["gs://unit-test-existing-bucket/release-leases"].list_records()],
+        "requests": requests, "stores": stores,
+    }
+
+
+def _edit_task(harness: dict, task_id: str, field: str, **changes) -> None:
+    current = _read_status(harness)
+    next(task for task in current["tasks"] if task["id"] == task_id)[field].update(changes)
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+
+def _activity(harness: dict) -> list[dict]:
+    path = harness["activity_path"]
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+def test_interleaved_environments_use_their_own_store_and_source(two_environments: dict) -> None:
+    env = two_environments
+    assert env["run"]()
+
+    assert [call["environment"] for call in env["dispatched"]] == ["staging", "production"]
+    for call in env["dispatched"]:
+        name = call["environment"]
+        expected = _ENVIRONMENTS[name]
+        record = env["record"](name)
+        assert record["state"] == "dispatched"
+        assert {key: record[key] for key in expected} == expected
+        assert {key: call["settings"][key] for key in expected} == expected
+        assert record["receipt"]["dispatch_ref"] == expected["dispatch_ref"]
+        assert call["lease"]["target_environment"] == name
+        assert env["ids"](name) == [call["lease"]["lease_id"]]
+    assert env["shared_ids"]() == []
+    assert env["opened"] == [_ENVIRONMENTS[name]["state_uri"] for name in ("staging", "production")]
+    assert set(env["resolved"]) == {"release/staging", "release/production"}
+
+    # Nothing is dispatched twice, even when each environment's ref advances to another compatible commit.
+    for name in ("staging", "production"):
+        env["push_ref"](_ENVIRONMENTS[name]["dispatch_ref"], env["commits"][f"e_{name}_2"])
+        assert not env["run"]()
+    assert len(env["dispatched"]) == 2
+    assert env["record"]("staging")["dispatch_ref_sha"] == env["commits"]["e_staging"]
+    assert env["record"]("production")["dispatch_ref_sha"] == env["commits"]["e_production"]
+    assert env["commits"]["e_staging"] != env["commits"]["e_production"]
+    assert env["working_tree_snapshot"]() == env["initial_wt"]
+
+
+def test_without_a_mapping_every_environment_keeps_the_single_store_and_source(
+    harness: dict, two_environments: dict,
+) -> None:
+    """The behaviour the mapping replaces: one store and one source for whatever is requested."""
+    env = two_environments
+    del env["issuer"]["environments"]
+    env["push_ref"]("release/global", env["commits"]["e_staging"])
+    assert env["run"]()
+    assert [call["environment"] for call in env["dispatched"]] == ["staging"]
+    assert env["record"]("production")["state"] == "blocked"
+    # Second request needs a new approval once global ref advances to production's commit.
+    env["push_ref"]("release/global", env["commits"]["e_production"])
+    _edit_task(harness, _PROD_TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-prod-2", nonce="nonce-prod-2")
+    env["settle"]()
+    assert [call["environment"] for call in env["dispatched"]] == ["staging", "production"]
+    assert set(env["opened"]) == {"gs://unit-test-existing-bucket/release-leases"}
+    assert set(env["resolved"]) == {"release/global"}
+    assert len(env["shared_ids"]()) == 2 and env["ids"]("staging") == env["ids"]("production") == []
+
+
+def test_retries_in_two_environments_leave_each_other_alone(harness: dict, two_environments: dict) -> None:
+    """Two rounds: staging is refused (misplaced commit), retried under a new approval, and production follows."""
+    env = two_environments
+    # Point staging's ref at production's commit so staging fails while production succeeds.
+    env["push_ref"]("release/staging", env["commits"]["e_production"])
+    assert env["settle"]()
+    assert [call["environment"] for call in env["dispatched"]] == ["production"]
+    refused, production = env["record"]("staging"), env["record"]("production")
+    assert refused["state"] == "blocked" and refused["state_uri"] == _ENVIRONMENTS["staging"]["state_uri"]
+    assert env["ids"]("staging") == []
+    production_ids = env["ids"]("production")
+
+    env["push_ref"]("release/staging", env["commits"]["e_staging"])
+    assert not env["run"]()  # The refused approval is spent.
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-staging-2", nonce="nonce-staging-2")
+    assert env["run"]()
+    assert [call["environment"] for call in env["dispatched"]] == ["production", "staging"]
+    assert env["ids"]("staging") == [env["dispatched"][1]["lease"]["lease_id"]]
+    assert env["record"]("production") == production and env["ids"]("production") == production_ids
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_an_interrupted_issuance_resumes_in_its_own_environment(
+    harness: dict, two_environments: dict, environment: str,
+) -> None:
+    env = two_environments
+    other = {"staging": "production", "production": "staging"}[environment]
+    env["interrupt"](environment)
+    lease_ids, other_record, other_ids = env["ids"](environment), env["record"](other), env["ids"](other)
+    assert len(lease_ids) == len(other_ids) == 1
+
+    assert env["run"](loader=lambda _: pytest.fail("a recovery never signs again"))
+    assert [call["lease"]["lease_id"] for call in env["dispatched"]] == lease_ids
+    assert env["record"](environment)["state"] == "dispatched"
+    assert env["opened"] == [_ENVIRONMENTS[environment]["state_uri"]]
+    assert set(env["resolved"]) == {_ENVIRONMENTS[environment]["dispatch_ref"]}
+    assert env["record"](other) == other_record and env["ids"](other) == other_ids
+    assert not env["run"]()
+    assert len(env["dispatched"]) == 1
+
+
+_DRIFTS = {
+    "store": lambda issuer: issuer["environments"]["staging"].update(state_uri="gs://unit-test-existing-bucket/release-leases"),
+    "source": lambda issuer: issuer["environments"]["staging"].update(dispatch_ref="release/other"),
+    "repository": lambda issuer: issuer.update(github_repository="example/another"),
+    "secret": lambda issuer: issuer.update(secret_reference="projects/999999999999/secrets/another-key"),
+    "environment_unmapped": lambda issuer: issuer["environments"].pop("staging"),
+    "mapping_removed": lambda issuer: issuer.pop("environments"),
+}
+
+
+@pytest.mark.parametrize("drift", _DRIFTS)
+def test_a_recovery_refuses_settings_its_receipt_does_not_record(
+    harness: dict, two_environments: dict, drift: str,
+) -> None:
+    env = two_environments
+    env["interrupt"]("staging")
+    reservation, lease_ids = env["record"]("staging"), env["ids"]("staging")
+    production = env["record"]("production"), env["ids"]("production")
+    assert len(lease_ids) == 1
+    trusted = copy.deepcopy(env["issuer"])
+    _DRIFTS[drift](env["issuer"])
+
+    for _ in range(2):
+        assert not env["run"](loader=lambda _: pytest.fail("a drifted recovery must not load a key"))
+    assert env["dispatched"] == [] and env["opened"] == [] and env["resolved"] == []
+    # The reservation is the only pointer to the store that holds its lease: it is kept as it was.
+    assert env["record"]("staging") == reservation and env["ids"]("staging") == lease_ids
+    assert (env["record"]("production"), env["ids"]("production")) == production
+    reports = [row for row in _activity(harness) if bridge._ISSUER_SETTINGS_CHANGED in row.get("errors", [])]
+    assert [row["task_id"] for row in reports] == [TASK_ID]
+
+    # Loading the recorded settings again resumes the same lease, once.
+    env["issuer"].clear()
+    env["issuer"].update(trusted)
+    assert env["run"]()
+    assert [call["lease"]["lease_id"] for call in env["dispatched"]] == lease_ids
+    assert not env["run"]()
+
+
+@pytest.mark.parametrize("nonce", ["nonce-staging", ""])
+def test_an_environment_without_a_mapping_is_refused_and_never_borrows_another(
+    harness: dict, two_environments: dict, nonce: str,
+) -> None:
+    env = two_environments
+    del env["issuer"]["environments"]["staging"]
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, nonce=nonce)
+    key_calls: list[str] = []
+
+    def track_loader(ref: str):
+        # Only production (which remains mapped) may load the signing key.
+        assert env["record"]("staging") is not None
+        key_calls.append(ref)
+        return harness["private_key"]
+
+    env["settle"](loader=track_loader)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked" and bridge._ENVIRONMENT_NOT_MAPPED in record["receipt"]["errors"]
+    assert record["state_uri"] is None and record["dispatch_ref"] is None
+    assert [c["environment"] for c in env["dispatched"]] == ["production"]
+    assert set(env["resolved"]) == {"release/production"}
+    assert env["opened"] == [_ENVIRONMENTS["production"]["state_uri"]] and env["shared_ids"]() == []
+    assert env["ids"]("staging") == [] and len(key_calls) == 1
+
+    # The refusal is evidence of no write, so a new approval works once the mapping is loaded.
+    env["issuer"]["environments"] = copy.deepcopy(_ENVIRONMENTS)
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-staging-2", nonce="nonce-staging-2")
+    assert env["run"]()
+    assert [call["environment"] for call in env["dispatched"]] == ["production", "staging"]
+
+
+def test_an_unknown_environment_is_refused(harness: dict, two_environments: dict) -> None:
+    env = two_environments
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, target_environment="qa")
+    env["settle"]()
+    assert bridge._ENVIRONMENT_NOT_MAPPED in env["record"]("staging")["receipt"]["errors"]
+    assert [c["environment"] for c in env["dispatched"]] == ["production"]
+    assert env["opened"] == [_ENVIRONMENTS["production"]["state_uri"]]
+
+
+def test_a_request_cannot_name_its_own_store_or_source(harness: dict, two_environments: dict) -> None:
+    env = two_environments
+    attempt = {"state_uri": "gs://unit-test-existing-bucket/release-leases", "dispatch_ref": "release/global",
+               "environments": {"staging": {"state_uri": "gs://x/y", "dispatch_ref": "z"}}}
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, **attempt)
+    env["settle"]()
+    assert {key: env["record"]("staging")[key] for key in _ENVIRONMENTS["staging"]} == _ENVIRONMENTS["staging"]
+    assert env["shared_ids"]() == [] and "release/global" not in env["resolved"]
+
+
+@pytest.mark.parametrize("change, expected", [
+    ({"expires_at": "2026-09-04T11:59:30+00:00"}, "release request or lease expired"),
+    ({"candidate_sha": "d" * 40}, None),
+])
+def test_an_expired_or_mismatched_release_is_refused_in_its_own_environment(
+    harness: dict, two_environments: dict, change: dict, expected: str | None,
+) -> None:
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, **change)
+    env["settle"](loader=lambda _: pytest.fail("a refused release must not load a key"))
+    record = env["record"]("staging")
+    assert record["state"] == "blocked" and record["receipt"]["errors"]
+    assert expected is None or expected in record["receipt"]["errors"]
+    assert record["state_uri"] == _ENVIRONMENTS["staging"]["state_uri"]
+    assert env["dispatched"] == [] and env["ids"]("staging") == env["ids"]("production") == []
+
+
+@pytest.mark.parametrize("tip_kind", ["moved_descendant", "unresolvable"])
+def test_a_source_that_moves_after_the_receipt_is_not_dispatched(
+    harness: dict, two_environments: dict, tip_kind: str,
+) -> None:
+    """The receipt pins one commit. A later tip is refused even when its ancestry would pass."""
+    env = two_environments
+    e1 = env["commits"]["e_staging"]
+    tip = env["commits"]["e_staging_2"] if tip_kind == "moved_descendant" else None
+
+    def resolve(root, ref, *, repository=None):
+        record = env["record"]("staging") or {}
+        if ref == "release/staging" and record.get("state") == "issued":
+            return tip
+        return bridge.resolve_ref_sha(root, ref, repository=repository)
+
+    env["settle"](ref_resolver=resolve)
+    record = env["record"]("staging")
+    assert env["dispatched"] == [] or all(c["environment"] != "staging" for c in env["dispatched"])
+    assert record["state"] == "blocked"
+    assert record["dispatch_ref_sha"] == e1
+    expected = bridge._DISPATCH_REF_MOVED if tip else "dispatch ref does not resolve to exactly one commit"
+    assert expected in record["receipt"]["errors"]
+    # Not one of the fixed reasons to revoke: the unused lease expires by itself.
+    assert [env["stores"][_ENVIRONMENTS["staging"]["state_uri"]].get(i)["state"] for i in env["ids"]("staging")] == ["issued"]
+
+
+def test_history_kept_in_another_environments_store_is_refused_unread(
+    harness: dict, two_environments: dict,
+) -> None:
+    """One card that deployed to staging cannot vouch for that lease in production's store."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    assert env["run"]() and len(env["dispatched"]) == 1
+    staging_ids = env["ids"]("staging")
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD,
+               target_environment="production", approval_id="approval-moved", nonce="nonce-moved")
+    env["opened"].clear()
+    env["settle"](loader=lambda _: pytest.fail("unproven history must not load a key"))
+    record = env["record"]("staging")
+    assert record["state"] == "blocked" and bridge._HISTORICAL_RECORD_CORRUPTED in record["receipt"]["errors"]
+    assert env["opened"] == [_ENVIRONMENTS["production"]["state_uri"]]
+    assert len(env["dispatched"]) == 1 and env["ids"]("staging") == staging_ids and env["ids"]("production") == []
+
+
+_BAD_MAPPINGS = {
+    "not_an_object": (lambda m: None, "environments must be"),
+    "empty": (lambda m: {}, "environments must be"),
+    "unknown_environment": (lambda m: {**m, "qa": m["staging"]}, "environments.qa"),
+    "entry_not_an_object": (lambda m: {**m, "staging": "release/staging"}, "environments.staging"),
+    "store_missing": (lambda m: {**m, "staging": {"dispatch_ref": "dev"}}, "environments.staging.state_uri"),
+    "store_not_shared": (lambda m: {**m, "staging": {**m["staging"], "state_uri": "/tmp/x"}}, "environments.staging.state_uri"),
+    "source_missing": (lambda m: {**m, "staging": {"state_uri": "gs://a/b"}}, "environments.staging.dispatch_ref"),
+    "source_is_a_sha": (lambda m: {**m, "staging": {**m["staging"], "dispatch_ref": "a" * 40}}, "environments.staging.dispatch_ref"),
+    "source_is_not_text": (lambda m: {**m, "staging": {**m["staging"], "dispatch_ref": 7}}, "environments.staging.dispatch_ref"),
+    "unknown_field": (lambda m: {**m, "staging": {**m["staging"], "github_repository": "a/b"}}, "environments.staging"),
+    "environments_share_store": (
+        lambda m: {**m, "staging": {**m["staging"], "state_uri": m["production"]["state_uri"] + "/"}},
+        "must not share a store with"),
+}
+
+
+@pytest.mark.parametrize("case", _BAD_MAPPINGS)
+def test_an_unusable_mapping_disables_the_issuer(harness: dict, two_environments: dict, case: str, caplog) -> None:
+    env = two_environments
+    change, expected = _BAD_MAPPINGS[case]
+    env["issuer"]["environments"] = change(copy.deepcopy(_ENVIRONMENTS))
+    settings, errors = bridge.issuer_settings(harness["config"])
+    assert settings is None and any(expected in error for error in errors), errors
+    before = harness["status_path"].read_bytes()
+    assert not env["run"](loader=lambda _: pytest.fail("no key under an invalid mapping"))
+    assert harness["status_path"].read_bytes() == before and env["opened"] == env["dispatched"] == []
+    assert _activity(harness) == []
+    assert "Release lease issuer configuration is invalid" in caplog.text
+
+
+def test_distinct_mapped_environments_succeed_while_single_values_are_unused(
+    harness: dict, two_environments: dict,
+) -> None:
+    issuer = two_environments["issuer"]
+    issuer["environments"] = {
+        "dev": {"state_uri": "gs://unit-test-dev/release-leases", "dispatch_ref": "dev"},
+        "staging": {"state_uri": "gs://unit-test-staging/release-leases", "dispatch_ref": "release/staging"},
+        "production": {"state_uri": "gs://unit-test-production/release-leases", "dispatch_ref": "release/production"},
+    }
+    issuer.update(state_uri="", dispatch_ref="")
+    settings, errors = bridge.issuer_settings(harness["config"])
+    assert errors == [] and settings["environments"] == issuer["environments"]
+    assert validate_config({"release_lease_issuer": issuer}, source="focused test") is not None
+
+
+# --------------------------------------------------------------------------
+# Codex v3/v6 regression coverage
+# --------------------------------------------------------------------------
+
+
+def test_store_identity_helper_is_removed_and_uses_shared_gcs_parser() -> None:
+    assert not hasattr(bridge, "_store_identity")
+    assert not hasattr(bridge, "_STATE_URI")
+
+
+@pytest.mark.parametrize(
+    ("env_a", "env_b"),
+    [
+        ("dev", "staging"),
+        ("dev", "production"),
+        ("staging", "production"),
+    ],
+)
+@pytest.mark.parametrize(
+    "alias_suffix",
+    [
+        "",
+        "/",
+        "//",
+        "?env=other",
+        "#other",
+        "///?env=other#frag",
+    ],
+)
+def test_all_explicit_environment_pairs_reject_shared_or_aliased_stores(
+    harness: dict, default_entry: dict, monkeypatch: pytest.MonkeyPatch,
+    env_a: str, env_b: str, alias_suffix: str, caplog,
+) -> None:
+    # Invalid settings must stop before source/store access. Building the real
+    # multi-commit fixture here would only hide that boundary and repeat its cost.
+    monkeypatch.setattr(bridge, "LeaseStateStore", lambda *a, **kw: pytest.fail("invalid settings must not open a store"))
+    issuer = harness["config"]["release_lease_issuer"]
+    shared_base = "gs://unit-test-shared/release-leases"
+    alias_uri = (
+        f"gs://unit-test-shared//release-leases{alias_suffix}"
+        if alias_suffix.startswith("/")
+        else f"{shared_base}{alias_suffix}"
+    )
+    issuer["environments"] = {
+        env_a: {"state_uri": shared_base, "dispatch_ref": f"release/{env_a}"},
+        env_b: {"state_uri": alias_uri, "dispatch_ref": f"release/{env_b}"},
+    }
+    settings, errors = bridge.issuer_settings(harness["config"])
+    assert settings is None
+    assert any("must not share a store with" in e for e in errors), errors
+    before = harness["status_path"].read_bytes()
+    config_before = copy.deepcopy(harness["config"])
+    evidence_dir = harness["root"] / "docs/evidence/gates"
+    evidence_before = {p: p.read_bytes() for p in evidence_dir.iterdir()}
+    assert not default_entry["run"]()
+    assert harness["status_path"].read_bytes() == before
+    assert harness["config"] == config_before
+    assert {p: p.read_bytes() for p in evidence_dir.iterdir()} == evidence_before
+    assert default_entry["calls"] == [] and default_entry["dispatched"] == []
+    assert harness["store"].list_records() == []
+    assert _activity(harness) == []
+    assert "Release lease issuer configuration is invalid" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "GS://unit-test/leases",
+        "Gs://unit-test/leases",
+        "gs:unit-test/leases",
+        "GS:unit-test/leases",
+        "gs://[bad/leases",
+        "GS://[bad/leases",
+        "gs://[::1]/leases",
+        "gs://user@unit-test/leases",
+        "gs://unit-test:443/leases",
+        "gs://BADBUCKET/leases",
+    ],
+)
+@pytest.mark.parametrize("mode", ["single", "mapped"])
+def test_invalid_gcs_uris_including_uppercase_and_bracket_authority_are_safely_rejected(
+    harness: dict, default_entry: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    bad_uri: str, mode: str, caplog,
+) -> None:
+    monkeypatch.setattr(bridge, "LeaseStateStore", lambda *a, **kw: pytest.fail("invalid URI must not open a store"))
+    issuer = harness["config"]["release_lease_issuer"]
+    issuer["environments"] = copy.deepcopy(_ENVIRONMENTS)
+    cwd = tmp_path / "isolated-cwd"
+    cwd.mkdir(exist_ok=True)
+    monkeypatch.chdir(cwd)
+    if mode == "single":
+        issuer.pop("environments", None)
+        issuer["state_uri"] = bad_uri
+    else:
+        issuer["environments"]["staging"]["state_uri"] = bad_uri
+
+    # Never raises ValueError; always returns safe configuration errors.
+    settings, errors = bridge.issuer_settings(harness["config"])
+    assert settings is None and errors
+    before = harness["status_path"].read_bytes()
+    # Returns False cleanly so the Supervisor continues subsequent dispatch work.
+    config_before = copy.deepcopy(harness["config"])
+    evidence_dir = harness["root"] / "docs/evidence/gates"
+    evidence_before = {p: p.read_bytes() for p in evidence_dir.iterdir()}
+    assert default_entry["run"]() is False
+    assert harness["status_path"].read_bytes() == before
+    assert harness["config"] == config_before
+    assert {p: p.read_bytes() for p in evidence_dir.iterdir()} == evidence_before
+    assert default_entry["calls"] == [] and default_entry["dispatched"] == []
+    assert harness["store"].list_records() == []
+    assert list(cwd.iterdir()) == []
+    assert _activity(harness) == []
+    assert "Release lease issuer configuration is invalid" in caplog.text
+
+
+def test_approval_replaced_after_pin_before_readback_retires_with_pinned_sha_and_zero_side_effects(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Finding ②: replacement between pinning SHA and post_pin keeps SHA in refusal receipts."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    pinned = env["commits"]["e_staging"]
+    injected = []
+
+    def commit(config, candidate):
+        actual = _read_status(harness).get("_status_write_revision")
+        if actual is not None and candidate.get("_status_write_revision") != actual:
+            return False
+        candidate["_status_write_revision"] = uuid.uuid4().hex
+        result = harness["commit"](config, candidate)
+        if not injected and result:
+            task = next(t for t in candidate["tasks"] if t["id"] == TASK_ID)
+            issuance = task.get(bridge.ISSUANCE_FIELD) or {}
+            if issuance.get("state") == "issuing" and issuance.get("dispatch_ref_sha") == pinned:
+                injected.append(True)
+                on_disk = _read_status(harness)
+                live = next(t for t in on_disk["tasks"] if t["id"] == TASK_ID)
+                live[bridge.REQUEST_FIELD] = dict(
+                    live[bridge.REQUEST_FIELD],
+                    approval_id="approval-new",
+                    nonce="nonce-new",
+                )
+                on_disk["_status_write_revision"] = uuid.uuid4().hex
+                harness["status_path"].write_text(json.dumps(on_disk), encoding="utf-8")
+        return result
+
+    assert env["run"](
+        commit=commit,
+        loader=lambda _: pytest.fail("replaced approval after pin must not load key or sign"),
+    )
+    assert injected
+    after = _read_status(harness)
+    live = next(t for t in after["tasks"] if t["id"] == TASK_ID)
+    record = live[bridge.ISSUANCE_FIELD]
+    assert record["state"] == "blocked"
+    assert record["dispatch_ref_sha"] == pinned
+    assert record["receipt"]["dispatch_ref_sha"] == pinned
+    assert record["receipt"]["issuance_not_attempted"] is True
+    assert bridge._AUTHORIZATION_CHANGED in record["receipt"]["errors"]
+    assert live[bridge.REQUEST_FIELD]["approval_id"] == "approval-new"
+    assert live[bridge.REQUEST_FIELD]["nonce"] == "nonce-new"
+    assert env["ids"]("staging") == []
+    blocked_events = [row for row in _activity(harness) if row["type"] == "release_lease_issue_blocked"]
+    assert blocked_events and blocked_events[-1]["dispatch_ref_sha"] == pinned
+
+    assert env["settle"]()
+    staging_dispatches = [c for c in env["dispatched"] if c["environment"] == "staging"]
+    assert len(staging_dispatches) == 1
+    assert staging_dispatches[0]["lease"]["approval_id"] == "approval-new"
+
+
+def test_approval_replaced_before_presign_admission_retires_with_pinned_sha_and_zero_side_effects(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Finding ②: replacement right after key load before pre-sign admission preserves pinned SHA."""
+    env = two_environments
+    pinned = env["commits"]["e_staging"]
+
+    def loader(_secret_ref):
+        on_disk = _read_status(harness)
+        live = next(t for t in on_disk["tasks"] if t["id"] == TASK_ID)
+        live[bridge.REQUEST_FIELD] = dict(
+            live[bridge.REQUEST_FIELD],
+            approval_id="approval-after-key",
+            nonce="nonce-after-key",
+        )
+        harness["status_path"].write_text(json.dumps(on_disk), encoding="utf-8")
+        return harness["private_key"]
+
+    assert env["run"](loader=loader)
+    after = _read_status(harness)
+    live = next(t for t in after["tasks"] if t["id"] == TASK_ID)
+    record = live[bridge.ISSUANCE_FIELD]
+    assert record["state"] == "blocked"
+    assert record["dispatch_ref_sha"] == pinned
+    assert record["receipt"]["dispatch_ref_sha"] == pinned
+    assert record["receipt"]["issuance_not_attempted"] is True
+    assert bridge._AUTHORIZATION_CHANGED in record["receipt"]["errors"]
+    assert live[bridge.REQUEST_FIELD]["approval_id"] == "approval-after-key"
+    assert env["ids"]("staging") == []
+
+
+@pytest.mark.parametrize(
+    "prefixless_uri",
+    [
+        "gs://unit-test-staging",
+        "gs://unit-test-staging/",
+        "gs://unit-test-staging///",
+        "gs://unit-test-staging?env=staging",
+        "gs://unit-test-staging/#staging",
+    ],
+)
+def test_prefixless_gcs_uris_are_rejected(
+    harness: dict, prefixless_uri: str,
+) -> None:
+    issuer = harness["config"]["release_lease_issuer"]
+    issuer["environments"] = copy.deepcopy(_ENVIRONMENTS)
+    issuer["environments"]["staging"]["state_uri"] = prefixless_uri
+    settings, errors = bridge.issuer_settings(harness["config"])
+    assert settings is None
+    assert any("environments.staging.state_uri" in e for e in errors), errors
+
+
+def test_distinct_prefixes_in_same_bucket_remain_isolated(
+    harness: dict,
+) -> None:
+    harness["config"]["release_lease_issuer"]["environments"] = {
+        "staging": {"state_uri": "gs://shared-bucket/staging-leases", "dispatch_ref": "release/staging"},
+        "production": {"state_uri": "gs://shared-bucket/production-leases", "dispatch_ref": "release/production"},
+    }
+    settings, errors = bridge.issuer_settings(harness["config"])
+    assert errors == [] and settings is not None
+
+
+def test_end_to_end_issuer_to_admission_refuses_moved_compatible_descendant(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Finding #1: Supervisor pins E1 in signed lease; admission refuses E2 (still real descendant of C)."""
+    from delivery_toolchain.release.check_runtime_admission import admit_release
+
+    env = two_environments
+    e1, e2 = env["commits"]["e_production"], env["commits"]["e_production_2"]
+    assert env["settle"]()
+    prod_call = next(c for c in env["dispatched"] if c["environment"] == "production")
+    lease = prod_call["lease"]
+    assert lease["github_repository"] == harness["config"]["release_lease_issuer"]["github_repository"]
+    assert lease["dispatch_ref"] == _ENVIRONMENTS["production"]["dispatch_ref"]
+    assert lease["dispatch_ref_sha"] == e1
+
+    prod_store = env["stores"][_ENVIRONMENTS["production"]["state_uri"]]
+    registry = env["registries"]["production"]
+    manifest = env["manifests"]["production"]
+
+    # Ref moves to real compatible descendant E2 after Supervisor's last query: refused with zero consumption.
+    admitted, errors, _ = admit_release(
+        registry, lease,
+        release_sha=e2, environment="production", task_id=_PROD_TASK_ID,
+        public_key=harness["private_key"].public_key(), state_store=prod_store,
+        manifest=manifest, manifest_digest=manifest["manifest_digest"],
+        consumed_by="run-moved",
+        dispatch_repository=lease["github_repository"],
+        dispatch_ref=lease["dispatch_ref"],
+        require_dispatch_binding=True,
+        root=env["repo"], now=NOW,
+    )
+    assert not admitted
+    assert any("lease.dispatch_ref_sha" in e for e in errors), errors
+    assert prod_store.get(lease["lease_id"])["state"] == "issued"
+
+    # Exact E1 succeeds and consumes once.
+    ok, ok_errors, _ = admit_release(
+        registry, lease,
+        release_sha=e1, environment="production", task_id=_PROD_TASK_ID,
+        public_key=harness["private_key"].public_key(), state_store=prod_store,
+        manifest=manifest, manifest_digest=manifest["manifest_digest"],
+        consumed_by="run-exact",
+        dispatch_repository=lease["github_repository"],
+        dispatch_ref=lease["dispatch_ref"],
+        require_dispatch_binding=True,
+        root=env["repo"], now=NOW,
+    )
+    assert ok and ok_errors == [], ok_errors
+    assert prod_store.get(lease["lease_id"])["state"] == "consumed"
+
+    replay, _, _ = admit_release(
+        registry, lease,
+        release_sha=e1, environment="production", task_id=_PROD_TASK_ID,
+        public_key=harness["private_key"].public_key(), state_store=prod_store,
+        manifest=manifest, manifest_digest=manifest["manifest_digest"],
+        consumed_by="run-replay",
+        dispatch_repository=lease["github_repository"],
+        dispatch_ref=lease["dispatch_ref"],
+        require_dispatch_binding=True,
+        root=env["repo"], now=NOW,
+    )
+    assert not replay
+
+
+def test_ref_move_after_interruption_is_refused_and_keeps_original_sha(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Finding #2: crash recovery refuses real compatible tip E2 and preserves inner/outer E1."""
+    env = two_environments
+    env["interrupt"]("staging")
+    reservation = env["record"]("staging")
+    pinned = env["commits"]["e_staging"]
+    assert reservation["dispatch_ref_sha"] == pinned
+    assert reservation["receipt"]["dispatch_ref_sha"] == pinned
+
+    env["push_ref"]("release/staging", env["commits"]["e_staging_2"])
+    assert env["run"](loader=lambda _: pytest.fail("recovery must not re-sign"))
+    record = env["record"]("staging")
+    assert env["dispatched"] == [] and record["state"] == "blocked"
+    assert bridge._DISPATCH_REF_MOVED in record["receipt"]["errors"]
+    assert record["dispatch_ref_sha"] == pinned
+    assert record["receipt"]["dispatch_ref_sha"] == pinned
+
+
+def test_ref_move_after_receipt_cas_conflict_is_refused_and_keeps_original_sha(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Finding #2: CAS conflict retry refuses real compatible tip E2 and preserves inner/outer E1."""
+    env = two_environments
+    pinned = env["commits"]["e_staging"]
+    moved = env["commits"]["e_staging_2"]
+    rejected = []
+
+    def commit(config, candidate):
+        task = next(t for t in candidate["tasks"] if t["id"] == TASK_ID)
+        if not rejected and task.get(bridge.ISSUANCE_FIELD, {}).get("state") == "issued":
+            rejected.append(True)
+            env["push_ref"]("release/staging", moved)
+            return False
+        return harness["commit"](config, candidate)
+
+    env["settle"](commit=commit)
+    assert rejected
+    record = env["record"]("staging")
+    assert all(c["environment"] != "staging" for c in env["dispatched"])
+    assert record["state"] == "blocked"
+    assert bridge._DISPATCH_REF_MOVED in record["receipt"]["errors"]
+    assert record["dispatch_ref_sha"] == pinned
+    assert record["receipt"]["dispatch_ref_sha"] == pinned
+
+
+def test_post_admission_refusal_on_moved_ref_never_overwrites_inner_receipt_sha(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Finding #2: post-admission refusal keeps inner receipt SHA equal to outer pinned SHA."""
+    env = two_environments
+    pinned = env["commits"]["e_staging"]
+    moved = env["commits"]["e_staging_2"]
+
+    def resolve(root, ref, *, repository=None):
+        record = env["record"]("staging") or {}
+        if ref == "release/staging" and record.get("state") == "issued":
+            return moved
+        return bridge.resolve_ref_sha(root, ref, repository=repository)
+
+    env["settle"](ref_resolver=resolve)
+    record = env["record"]("staging")
+    assert all(c["environment"] != "staging" for c in env["dispatched"])
+    assert record["state"] == "blocked"
+    assert bridge._DISPATCH_REF_MOVED in record["receipt"]["errors"]
+    assert record["dispatch_ref_sha"] == pinned
+    assert record["receipt"]["dispatch_ref_sha"] == pinned
+
+
+@pytest.mark.parametrize("missing_field", ["github_repository", "dispatch_ref_sha"])
+def test_legacy_reservation_missing_source_is_kept_and_refused_even_if_repo_switches(
+    harness: dict, two_environments: dict, missing_field: str,
+) -> None:
+    """Finding #2: old reservation without repository or SHA is never resumed or overwritten."""
+    env = two_environments
+    env["interrupt"]("staging")
+    current = _read_status(harness)
+    task = next(t for t in current["tasks"] if t["id"] == TASK_ID)
+    legacy = copy.deepcopy(task[bridge.ISSUANCE_FIELD])
+    legacy.pop(missing_field, None)
+    if missing_field == "github_repository":
+        legacy["receipt"].pop("github_repository", None)
+    elif missing_field == "dispatch_ref_sha":
+        legacy["receipt"].pop("dispatch_ref_sha", None)
+        legacy["dispatch_ref_sha"] = None
+    task[bridge.ISSUANCE_FIELD] = legacy
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    # Switch repository too: missing github_repository must NEVER match another repo.
+    env["issuer"]["github_repository"] = "attacker/other-repo"
+    before = harness["status_path"].read_bytes()
+    assert not env["run"](loader=lambda _: pytest.fail("legacy sourceless reservation must not load key"))
+    assert harness["status_path"].read_bytes() == before
+    assert env["dispatched"] == [] and env["opened"] == [] and env["resolved"] == []
+    reports = [row for row in _activity(harness) if bridge._ISSUER_SETTINGS_CHANGED in row.get("errors", [])]
+    assert reports
+
+
+@pytest.mark.parametrize("field", ["github_repository", "dispatch_ref", "dispatch_ref_sha"])
+def test_inner_outer_source_mismatch_is_refused_and_preserved(
+    harness: dict, two_environments: dict, field: str,
+) -> None:
+    """Finding #2: inconsistent inner/outer source fields are rejected as corrupted evidence."""
+    env = two_environments
+    env["interrupt"]("staging")
+    current = _read_status(harness)
+    task = next(t for t in current["tasks"] if t["id"] == TASK_ID)
+    damaged = copy.deepcopy(task[bridge.ISSUANCE_FIELD])
+    bad_value = {
+        "github_repository": "attacker/other-repo",
+        "dispatch_ref": "release/other",
+        "dispatch_ref_sha": "f" * 40,
+    }[field]
+    damaged["receipt"][field] = bad_value
+    assert not bridge._recognizable_issuance(damaged)
+    task[bridge.ISSUANCE_FIELD] = damaged
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    before = harness["status_path"].read_bytes()
+    assert not env["run"](loader=lambda _: pytest.fail("corrupted reservation must not load key"))
+    assert harness["status_path"].read_bytes() == before
+    assert env["dispatched"] == [] and env["opened"] == [] and env["resolved"] == []
+    reports = [row for row in _activity(harness) if bridge._HISTORICAL_RECORD_CORRUPTED in row.get("errors", [])]
+    assert reports
+
+
+@pytest.mark.parametrize("with_lease", [False, True])
+def test_unwritten_pre_pinning_reservation_settles_safely_and_never_dispatches(
+    harness: dict, two_environments: dict, with_lease: bool,
+) -> None:
+    """Our writer's pre-pinning reservation (dispatch_ref_sha=None, no checkpoint) settles safely."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    task = next(t for t in current["tasks"] if t["id"] == TASK_ID)
+    request = task[bridge.REQUEST_FIELD]
+    settings = bridge._settings_for_environment(
+        bridge.issuer_settings(harness["config"])[0], request["target_environment"],
+    )
+    task[bridge.ISSUANCE_FIELD] = bridge._issuance_record(
+        state="issuing",
+        task_id=TASK_ID,
+        request=request,
+        fingerprint=bridge.request_fingerprint(TASK_ID, request),
+        settings=settings,
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository=settings["github_repository"],
+            dispatch_ref=settings["dispatch_ref"],
+        ),
+        updated_at=NOW,
+    )
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    if with_lease:
+        lease = build_lease(
+            task_id=TASK_ID,
+            release_id=str(harness["manifest"]["release_id"]),
+            candidate_sha=request["candidate_sha"],
+            manifest_digest=request["manifest_digest"],
+            target_environment="staging",
+            private_key=harness["private_key"],
+            ttl_seconds=300,
+            issued_at=NOW,
+            request_fingerprint=bridge.request_fingerprint(TASK_ID, request),
+            approval_id=request["approval_id"],
+            approval_nonce_digest=bridge._safe_digest(request["nonce"]),
+            github_repository=settings["github_repository"],
+            dispatch_ref=settings["dispatch_ref"],
+            dispatch_ref_sha=request["candidate_sha"],
+        )
+        env["stores"][settings["state_uri"]].record_issued(lease)
+        env["run"](loader=lambda _: pytest.fail("unpinned recovery with durable lease must not load key"))
+        after = env["record"]("staging")
+        assert after["state"] == "issuing" and after["dispatch_ref_sha"] is None
+        assert [r["lease_id"] for r in after["receipt"]["owned_lease_receipts"]] == [lease["lease_id"]]
+        assert env["dispatched"] == []
+        reports = [row for row in _activity(harness) if bridge._ISSUER_SETTINGS_CHANGED in row.get("errors", [])]
+        assert reports
+        # Subsequent cycles leave the checkpointed unpinned record untouched.
+        assert not env["run"](loader=lambda _: pytest.fail("unpinned recovery must stay blocked"))
+        assert env["record"]("staging") == after
+        return
+
+    # Without any durable lease, the unwritten pre-pinning reservation settles blocked.
+    assert env["run"](loader=lambda _: pytest.fail("pre-pinning recovery must not load signing key"))
+    settled = env["record"]("staging")
+    assert settled["state"] == "blocked"
+    assert settled["receipt"].get("issuance_not_attempted") is True
+    assert env["dispatched"] == []
+
+
+def test_config_example_bootstrap_enables_single_value_and_reverts_cleanly(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Finding #4: config.example.json ships single-value defaults with no empty environments."""
+    example = json.loads((Path(__file__).resolve().parents[1] / ".orchestrator/config.example.json").read_text(encoding="utf-8"))
+    assert "environments" not in example["release_lease_issuer"]
+    example["release_lease_issuer"].update(
+        enabled=True,
+        state_uri="gs://unit-test-existing-bucket/release-leases",
+        github_repository="example/odayplus",
+        dispatch_ref="dev",
+    )
+    settings, errors = bridge.issuer_settings(example)
+    assert errors == [] and settings is not None
+    assert settings["state_uri"] == "gs://unit-test-existing-bucket/release-leases"
+    assert settings["dispatch_ref"] == "dev"
+
+    # Adding explicit mapping activates isolation; removing it reverts cleanly.
+    example["release_lease_issuer"]["environments"] = copy.deepcopy(_ENVIRONMENTS)
+    mapped, mapped_errors = bridge.issuer_settings(example)
+    assert mapped_errors == [] and mapped is not None and "environments" in mapped
+    example["release_lease_issuer"].pop("environments")
+    reverted, revert_errors = bridge.issuer_settings(example)
+    assert revert_errors == [] and reverted is not None and reverted["dispatch_ref"] == "dev"
+
+
+# --------------------------------------------------------------------------
+# One environment changes its store (ruling v9): single value <-> mapping
+# --------------------------------------------------------------------------
+
+_SINGLE_STORE = "gs://unit-test-existing-bucket/release-leases"
+_MAPPED_STORE = _ENVIRONMENTS["staging"]["state_uri"]
+
+
+@pytest.fixture
+def store_change(harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """One staging card that deployed once, before its environment changes store."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    monkeypatch.setattr(issuer_cli, "LeaseStateStore", bridge.LeaseStateStore)
+
+    def deploy_first(direction: str) -> dict:
+        old, new = {"to_mapping": (_SINGLE_STORE, _MAPPED_STORE), "to_single": (_MAPPED_STORE, _SINGLE_STORE)}[direction]
+        mapping = env["issuer"].pop("environments")
+        if direction == "to_single":
+            env["issuer"]["environments"] = mapping
+        assert env["run"]() and len(env["dispatched"]) == 1
+        lease = env["dispatched"][0]["lease"]
+        assert env["stores"][old].get(lease["lease_id"])["state"] == "issued"
+        # The one normal load of a changed configuration: a new object, the same process.
+        env["issuer"].pop("environments", None)
+        if direction == "to_mapping":
+            env["issuer"]["environments"] = mapping
+        env["issuer"]["retired_state_uris"] = {"staging": [old]}
+        env["opened"].clear()
+        return {"old": old, "new": new, "lease": lease, "old_store": env["stores"][old], "new_store": env["stores"][new]}
+
+    def approve(name: str, now: datetime = NOW, **changes) -> dict:
+        _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id=f"approval-{name}", nonce=f"nonce-{name}",
+                   approved_at=now.isoformat(), expires_at=(now + timedelta(minutes=5)).isoformat(), **changes)
+        env["run"](now=now)
+        return env["record"]("staging")
+
+    return {**env, "deploy_first": deploy_first, "approve": approve}
+
+
+@pytest.mark.parametrize("direction", ["to_mapping", "to_single"])
+@pytest.mark.parametrize("ending", ["revoked", "expired"])
+def test_after_a_store_change_the_same_card_takes_a_new_approval_once_its_lease_ended(
+    harness: dict, store_change: dict, capsys, direction: str, ending: str,
+) -> None:
+    env = store_change
+    moved = env["deploy_first"](direction)
+    lease_id = moved["lease"]["lease_id"]
+
+    # Still usable in the store it was issued in: refused, and never revoked on the card's behalf.
+    active = env["approve"]("too-early")
+    assert active["state"] == "blocked" and bridge._OTHER_APPROVAL_ACTIVE in active["receipt"]["errors"]
+    assert moved["old_store"].get(lease_id)["state"] == "issued" and moved["new_store"].list_records() == []
+    assert len(env["dispatched"]) == 1
+
+    now = NOW
+    if ending == "revoked":
+        # The README's command, naming the store the lease was issued in.
+        assert issuer_cli.main(["revoke", lease_id, "--reason", "store change", "--state-dir", moved["old"]]) == 0
+        capsys.readouterr()
+    else:
+        now = NOW + timedelta(minutes=10)
+    ended = moved["old_store"].list_records()
+
+    record = env["approve"]("after", now)
+    assert record["state"] == "dispatched", record["receipt"]["errors"]
+    assert record["state_uri"] == moved["new"]
+    assert len(env["dispatched"]) == 2
+    sent = env["dispatched"][1]["lease"]
+    assert [row["lease_id"] for row in moved["new_store"].list_records()] == [sent["lease_id"]] != [lease_id]
+    # The old store was only read, and its lease never became a pointer into the new one.
+    assert moved["old_store"].list_records() == ended
+    assert lease_id not in json.dumps(record["receipt"])
+    assert set(env["opened"]) == {moved["old"], moved["new"]}
+    assert not env["run"](now=now) and len(env["dispatched"]) == 2
+
+    # Changing back later needs no other declaration: a store may be both listed and present.
+    env["issuer"]["retired_state_uris"] = {"staging": [_SINGLE_STORE, _MAPPED_STORE]}
+    settings = bridge._settings_for_environment(bridge.issuer_settings(harness["config"])[0], "staging")
+    assert settings["retired_state_uris"] == [moved["old"]]
+
+
+def _consume(env: dict, moved: dict) -> None:
+    moved["old_store"].consume(moved["lease"], consumed_by="run-1")
+
+
+def _copy_to_the_new_store(env: dict, moved: dict) -> None:
+    """A snapshot taken before the lease was consumed says nothing about what happened to it since."""
+    moved["new_store"].record_issued(moved["lease"], issued_by=bridge.ISSUER_NAME)
+    _consume(env, moved)
+    env["issuer"].pop("retired_state_uris")
+
+
+def _lose_the_record(env: dict, moved: dict) -> None:
+    _write_old(moved, None)
+
+
+def _change_the_record(env: dict, moved: dict) -> None:
+    record = moved["old_store"].get(moved["lease"]["lease_id"])
+    record["lease"]["expires_at"] = (NOW - timedelta(hours=1)).isoformat()
+    _write_old(moved, record)
+
+
+def _write_old(moved: dict, record: dict | None) -> None:
+    path = moved["old_store"].directory / f"{moved['lease']['lease_id']}.json"
+    path.unlink()
+    if record is not None:
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+
+_UNSETTLED_STORES = {
+    "consumed": (_consume, bridge._RETIRED_LEASE_CONSUMED),
+    "not_declared": (lambda env, moved: env["issuer"].pop("retired_state_uris"), bridge._HISTORY_STORE_UNTRUSTED),
+    "declared_for_another_environment": (
+        lambda env, moved: env["issuer"].update(retired_state_uris={"dev": [moved["old"]]}), bridge._HISTORY_STORE_UNTRUSTED),
+    "copied_to_the_new_store": (_copy_to_the_new_store, bridge._HISTORY_STORE_UNTRUSTED),
+    "record_missing": (_lose_the_record, bridge._HISTORICAL_RECORD_CORRUPTED),
+    "record_changed": (_change_the_record, bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE),
+    "store_cannot_be_opened": (lambda env, moved: env["stores"].pop(moved["old"]), bridge._LEASE_LOOKUP_FAILED),
+}
+
+
+@pytest.mark.parametrize("direction", ["to_mapping", "to_single"])
+@pytest.mark.parametrize("case", _UNSETTLED_STORES)
+def test_after_a_store_change_anything_but_a_proven_end_keeps_refusing(
+    harness: dict, store_change: dict, direction: str, case: str,
+) -> None:
+    """Long after expiry, so only what the old store can prove is left to decide."""
+    env = store_change
+    moved = env["deploy_first"](direction)
+    change, expected = _UNSETTLED_STORES[case]
+    change(env, moved)
+    old, new = moved["old_store"].list_records(), moved["new_store"].list_records()
+    config = copy.deepcopy(harness["config"])
+    for attempt in range(2):
+        record = env["approve"](f"again-{attempt}", NOW + timedelta(minutes=10 * (attempt + 1)))
+        assert record["state"] == "blocked" and expected in record["receipt"]["errors"], record["receipt"]["errors"]
+        assert record["receipt"]["issuance_not_attempted"] is True
+    assert len(env["dispatched"]) == 1 and harness["config"] == config
+    assert moved["old_store"].list_records() == old and moved["new_store"].list_records() == new
+
+
+def test_a_lease_the_card_has_no_receipt_for_is_still_found_in_a_retired_store(
+    harness: dict, store_change: dict,
+) -> None:
+    env = store_change
+    moved = env["deploy_first"]("to_mapping")
+    current = _read_status(harness)
+    del current["tasks"][1][bridge.ISSUANCE_FIELD]
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    record = env["approve"]("unaware")
+    assert record["state"] == "blocked" and bridge._OTHER_APPROVAL_ACTIVE in record["receipt"]["errors"]
+    assert moved["old_store"].list_records()[0]["state"] == "issued" and moved["new_store"].list_records() == []
+
+
+def test_a_retired_lease_of_this_very_approval_is_never_dispatched_or_revoked(
+    harness: dict, store_change: dict,
+) -> None:
+    """Its receipt is gone and the approval is live again: it still is not the present store's lease."""
+    env = store_change
+    moved = env["deploy_first"]("to_mapping")
+    current = _read_status(harness)
+    del current["tasks"][1][bridge.ISSUANCE_FIELD]
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    assert env["run"]()
+    record = env["record"]("staging")
+    assert record["state"] == "blocked" and bridge._CURRENT_LEASE_USED in record["receipt"]["errors"]
+    assert len(env["dispatched"]) == 1 and moved["old_store"].list_records()[0]["state"] == "issued"
+    assert moved["new_store"].list_records() == []
+
+
+@pytest.mark.parametrize("died", ["before_the_write", "after_the_write"])
+def test_an_interrupted_issuance_survives_a_store_change(
+    harness: dict, store_change: dict, died: str,
+) -> None:
+    """Its reservation waits untouched; a new approval follows once the old store settles it."""
+    env = store_change
+    mapping = env["issuer"].pop("environments")
+
+    def die(config, candidate):
+        receipt = candidate["tasks"][1][bridge.ISSUANCE_FIELD]
+        if receipt["state"] == "issued":
+            raise _ProcessDied
+        return harness["commit"](config, candidate)
+
+    def no_key(_):
+        raise _ProcessDied
+
+    with pytest.raises(_ProcessDied):
+        env["run"](commit=die, loader=no_key if died == "before_the_write" else None)
+    reservation = env["record"]("staging")
+    assert reservation["state"] == "issuing" and reservation["state_uri"] == _SINGLE_STORE
+    env["issuer"].update(environments=mapping, retired_state_uris={"staging": [_SINGLE_STORE]})
+    assert not env["run"](loader=lambda _: pytest.fail("a reservation never continues in another store"))
+    assert env["record"]("staging") == reservation and env["dispatched"] == []
+
+    if died == "after_the_write":
+        early = env["approve"]("early")
+        assert early["state"] == "blocked" and bridge._OTHER_APPROVAL_ACTIVE in early["receipt"]["errors"]
+    record = env["approve"]("next", NOW + timedelta(minutes=10))
+    assert record["state"] == "dispatched", record["receipt"]["errors"]
+    assert [call["lease"]["approval_id"] for call in env["dispatched"]] == ["approval-next"]
+    assert record["state_uri"] == _MAPPED_STORE
+
+
+def test_a_reservation_resumes_under_another_spelling_of_its_store_and_repository(
+    harness: dict, two_environments: dict,
+) -> None:
+    env = two_environments
+    env["interrupt"]("staging")
+    lease_ids = env["ids"]("staging")
+    spelled = _MAPPED_STORE + "/"
+    env["stores"][spelled] = env["stores"][_MAPPED_STORE]
+    env["issuer"]["environments"]["staging"]["state_uri"] = spelled
+    env["issuer"]["github_repository"] = "Example/ODayPlus"
+    assert env["run"](loader=lambda _: pytest.fail("a recovery never signs again"))
+    assert [call["lease"]["lease_id"] for call in env["dispatched"]] == lease_ids
+    assert env["dispatched"][0]["settings"]["github_repository"] == "example/odayplus"
+
+
+@pytest.mark.parametrize("retired", [
+    None, {}, [], "gs://a/b", {"qa": ["gs://a/b"]}, {"staging": []}, {"staging": "gs://a/b"}, {"staging": ["/tmp/leases"]},
+    {"staging": ["GS://a/b"]}, {"staging": ["gs://a"]}, {"staging": ["gs://[bad/leases"]}, {"staging": [7]},
+])
+def test_unusable_retired_stores_disable_the_issuer(harness: dict, two_environments: dict, retired) -> None:
+    env = two_environments
+    env["issuer"]["retired_state_uris"] = retired
+    settings, errors = bridge.issuer_settings(harness["config"])
+    assert settings is None and any("retired_state_uris" in error for error in errors), errors
+    before = harness["status_path"].read_bytes()
+    assert not env["run"](loader=lambda _: pytest.fail("no key under invalid settings"))
+    assert harness["status_path"].read_bytes() == before and env["opened"] == env["dispatched"] == []
+
+
+def test_the_signed_commit_is_judged_by_the_registry_in_the_supervisor_too(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bridge and the shared issuer judge one SHA: the resolved commit, never the candidate in its place."""
+    from delivery_toolchain.e2e.check_release_gate_registry import (
+        check_candidate_ancestry as real_ancestry,
+    )
+
+    judged: list[str] = []
+
+    def ancestry(candidate_sha, release_sha, root):
+        judged.append(release_sha)
+        return real_ancestry(candidate_sha, release_sha, root)
+
+    monkeypatch.setattr("delivery_toolchain.release.check_runtime_admission.check_candidate_ancestry", ancestry)
+    signing: list[str] = []
+    issue = bridge.issue_release_lease
+
+    def observed(**kwargs):
+        judged.clear()
+        try:
+            return issue(**dict(kwargs, before_write=lambda row: signing.extend(judged) or kwargs["before_write"](row)))
+        finally:
+            assert "release_sha" not in kwargs
+
+    monkeypatch.setattr(bridge, "issue_release_lease", observed)
+    env = two_environments
+    assert env["run"]()
+    assert signing == [env["commits"]["e_staging"], env["commits"]["e_production"]]
+    assert {call["lease"]["dispatch_ref_sha"] for call in env["dispatched"]} == {
+        env["commits"]["e_staging"], env["commits"]["e_production"],
+    }
+
+
+# --------------------------------------------------------------------------
+# Ruling v12 regressions: unified CLI/Supervisor, independent retired stores,
+# cross-environment attribution, commit-pinned evidence, and rollback safety.
+# --------------------------------------------------------------------------
+
+
+def _cli_manual_issue(
+    harness: dict,
+    env: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    task_id: str = TASK_ID,
+    environment: str = "staging",
+    state_uri: str | None = None,
+    dispatch_ref: str | None = None,
+    dispatch_ref_sha: str | None = None,
+    now: datetime = NOW,
+    private_key_loader=None,
+    sync_config: bool = True,
+) -> tuple[dict | None, list[str]]:
+    harness["store_clock"][0] = now
+    if sync_config:
+        _write_canonical_config(harness["config"])
+    monkeypatch.setattr(issuer_cli, "LeaseStateStore", bridge.LeaseStateStore)
+    expected = _ENVIRONMENTS.get(environment, {})
+    return bridge.issue_manual_release_lease(
+        harness["config"],
+        task_id=task_id,
+        target_environment=environment,
+        github_repository=harness["config"]["release_lease_issuer"]["github_repository"],
+        dispatch_ref=dispatch_ref if dispatch_ref is not None else expected.get("dispatch_ref"),
+        dispatch_ref_sha=(
+            dispatch_ref_sha if dispatch_ref_sha is not None else env["commits"].get(f"e_{environment}")
+        ),
+        state_uri=state_uri if state_uri is not None else expected.get("state_uri"),
+        commit_status=harness["commit"],
+        private_key_loader=private_key_loader or (lambda _: harness["private_key"]),
+        public_key_loader=lambda *_: harness["private_key"].public_key(),
+        state_store_factory=bridge.LeaseStateStore,
+        now=now,
+    )
+
+
+def test_v12_group1_cli_and_supervisor_interleave_on_same_card_at_most_once(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Group 1: CLI and Supervisor share canonical approval, nonce, receipt, and store checks."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    # 1. CLI issues first; second CLI call and Supervisor both produce zero new leases/dispatches.
+    lease, errors = _cli_manual_issue(harness, env, monkeypatch)
+    assert lease is not None and errors == []
+    assert env["record"]("staging")["state"] == "issued"
+    assert env["ids"]("staging") == [lease["lease_id"]]
+
+    second_lease, second_errors = _cli_manual_issue(harness, env, monkeypatch)
+    assert second_lease is None and any("already reached terminal state" in e for e in second_errors)
+    assert env["ids"]("staging") == [lease["lease_id"]]
+    assert not env["run"]() and env["dispatched"] == []
+
+    # 2. Same card with new approval while original lease is still active: BOTH CLI and Supervisor refuse.
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-early", nonce="nonce-early")
+    blocked_lease, blocked_errors = _cli_manual_issue(harness, env, monkeypatch)
+    assert blocked_lease is None and bridge._OTHER_APPROVAL_ACTIVE in blocked_errors
+    assert env["ids"]("staging") == [lease["lease_id"]]
+    assert not env["run"]() and env["dispatched"] == []
+
+    # 3. Once original is revoked and a new valid approval exists, CLI succeeds once and Supervisor skips.
+    env["stores"][_ENVIRONMENTS["staging"]["state_uri"]].revoke(lease, reason="superseded")
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-retry", nonce="nonce-retry")
+    retried_lease, retried_errors = _cli_manual_issue(harness, env, monkeypatch)
+    assert retried_lease is not None and retried_errors == []
+    assert retried_lease["lease_id"] != lease["lease_id"]
+    assert env["record"]("staging")["state"] == "issued"
+    assert len(env["ids"]("staging")) == 2
+    assert not env["run"]() and env["dispatched"] == []
+
+    # 4. Supervisor dispatches first on a fresh approval -> CLI refuses with zero new leases.
+    later = NOW + timedelta(minutes=10)
+    _edit_task(
+        harness, TASK_ID, bridge.REQUEST_FIELD,
+        approval_id="approval-sv", nonce="nonce-sv",
+        approved_at=later.isoformat(), expires_at=(later + timedelta(minutes=5)).isoformat(),
+    )
+    assert env["run"](now=later) and len(env["dispatched"]) == 1
+    sv_ids = env["ids"]("staging")
+    after_sv, after_sv_errors = _cli_manual_issue(harness, env, monkeypatch, now=later)
+    assert after_sv is None and any("already reached terminal state" in e for e in after_sv_errors)
+    assert env["ids"]("staging") == sv_ids
+
+    # 5. Missing approval on a card -> CLI refuses before opening any store or loading key.
+    current = _read_status(harness)
+    del current["tasks"][1][bridge.REQUEST_FIELD]
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    env["opened"].clear()
+    no_req, no_req_errors = _cli_manual_issue(
+        harness, env, monkeypatch, now=later,
+        private_key_loader=lambda _: pytest.fail("missing approval must not load key"),
+    )
+    assert no_req is None and no_req_errors
+    assert env["opened"] == [] and env["ids"]("staging") == sv_ids
+
+
+def test_v12_group1_cli_refuses_when_retired_store_blocks_same_card(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Group 1: when a retired store has a consumed lease, CLI refuses identically to Supervisor."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    old_uri = "gs://unit-test-existing-bucket/release-leases"
+    old_store = env["stores"][old_uri]
+    old_req = dict(env["requests"]["staging"], approval_id="approval-consumed", nonce="nonce-consumed")
+    old_lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW,
+        request_fingerprint=bridge.request_fingerprint(TASK_ID, old_req),
+        approval_id="approval-consumed",
+        approval_nonce_digest=bridge._safe_digest("nonce-consumed"),
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    old_store.record_issued(old_lease, issued_by=bridge.ISSUER_NAME)
+    old_store.consume(old_lease, consumed_by="run-consumed")
+    env["issuer"]["retired_state_uris"] = {"staging": [old_uri]}
+    later = NOW + timedelta(minutes=10)
+    _edit_task(
+        harness, TASK_ID, bridge.REQUEST_FIELD,
+        approval_id="approval-new", nonce="nonce-new",
+        approved_at=later.isoformat(), expires_at=(later + timedelta(minutes=5)).isoformat(),
+    )
+
+    lease, errors = _cli_manual_issue(harness, env, monkeypatch, now=later)
+    assert lease is None and bridge._RETIRED_LEASE_CONSUMED in errors
+    assert env["ids"]("staging") == [] and env["dispatched"] == []
+
+    # Same refusal via Supervisor with zero new leases or dispatches.
+    _edit_task(
+        harness, TASK_ID, bridge.REQUEST_FIELD,
+        approval_id="approval-new-2", nonce="nonce-new-2",
+        approved_at=later.isoformat(), expires_at=(later + timedelta(minutes=5)).isoformat(),
+    )
+    assert env["run"](now=later) and env["dispatched"] == []
+    assert bridge._RETIRED_LEASE_CONSUMED in env["record"]("staging")["receipt"]["errors"]
+    assert env["ids"]("staging") == []
+
+
+def test_v12_group1_cli_refuses_when_approval_replaced_before_write(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Group 1: approval replaced during CLI key load stops before writing a lease."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    def swap_and_load(_):
+        on_disk = _read_status(harness)
+        on_disk["tasks"][1][bridge.REQUEST_FIELD].update(approval_id="approval-swapped", nonce="nonce-swapped")
+        harness["status_path"].write_text(json.dumps(on_disk), encoding="utf-8")
+        return harness["private_key"]
+
+    lease, errors = _cli_manual_issue(harness, env, monkeypatch, private_key_loader=swap_and_load)
+    assert lease is None and bridge._AUTHORIZATION_CHANGED in errors
+    assert env["ids"]("staging") == [] and env["dispatched"] == []
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+@pytest.mark.parametrize("ending", ["revoked", "expired"])
+@pytest.mark.parametrize("pointer", ["null_id", "explicit_id"])
+def test_v12_group2_two_retired_stores_never_let_a_copy_settle_a_missing_original(
+    harness: dict, two_environments: dict, tmp_path: Path,
+    order: tuple[str, str], ending: str, pointer: str,
+) -> None:
+    """Group 2: both retired-store orders refuse when store B lost its original and store A has a copy."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    uris = {"a": "gs://unit-test-retired-a/leases", "b": "gs://unit-test-retired-b/leases"}
+    for key, uri in uris.items():
+        d = tmp_path / f"retired-{key}"
+        d.mkdir()
+        env["stores"][uri] = LeaseStateStore(d, require_existing=True)
+
+    old_req = dict(
+        env["requests"]["staging"], approval_id="approval-old", nonce="nonce-old",
+        approved_at=(NOW - timedelta(minutes=10)).isoformat(),
+        expires_at=(NOW - timedelta(minutes=5)).isoformat(),
+    )
+    old_fp = bridge.request_fingerprint(TASK_ID, old_req)
+    old_lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW - timedelta(minutes=10),
+        request_fingerprint=old_fp, approval_id="approval-old",
+        approval_nonce_digest=bridge._safe_digest("nonce-old"),
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    # Revoked or expired copy lives ONLY in store A; store B (the original store) is empty.
+    harness["store_clock"][0] = NOW - timedelta(minutes=9)
+    env["stores"][uris["a"]].record_issued(old_lease, issued_by=bridge.ISSUER_NAME)
+    if ending == "revoked":
+        env["stores"][uris["a"]].revoke(old_lease, reason="copy-in-other-store")
+    harness["store_clock"][0] = NOW
+
+    history_entry = bridge._issuance_record(
+        state="blocked", task_id=TASK_ID, request=old_req, fingerprint=old_fp,
+        settings={
+            "secret_reference": harness["config"]["release_lease_issuer"]["secret_reference"],
+            "state_uri": uris["b"],
+            "github_repository": "example/odayplus",
+            "dispatch_ref": "release/staging",
+        },
+        receipt=bridge._receipt(
+            None if pointer == "null_id" else old_lease,
+            errors=["issuing reservation has no durable lease record"],
+            issued_at=NOW - timedelta(minutes=9),
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+        ),
+        updated_at=NOW - timedelta(minutes=9),
+    )
+    if pointer == "explicit_id":
+        history_entry["receipt"]["lease_id"] = old_lease["lease_id"]
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD] = [history_entry]
+    status["tasks"][1][bridge.REQUEST_FIELD] = dict(
+        env["requests"]["staging"], approval_id="approval-new", nonce="nonce-new",
+        approved_at=NOW.isoformat(), expires_at=(NOW + timedelta(minutes=5)).isoformat(),
+    )
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+    env["issuer"]["retired_state_uris"] = {"staging": [uris[order[0]], uris[order[1]]]}
+
+    assert env["run"](now=NOW)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert bridge._HISTORICAL_RECORD_CORRUPTED in record["receipt"]["errors"]
+    assert env["dispatched"] == [] and env["ids"]("staging") == []
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+def test_v12_group2_two_retired_stores_with_unknown_state_refuse_in_both_orders(
+    harness: dict, two_environments: dict, tmp_path: Path, order: tuple[str, str],
+) -> None:
+    """Group 2: an unknown lease state in either retired store refuses in both orders."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    uris = {"a": "gs://unit-test-retired-a/leases", "b": "gs://unit-test-retired-b/leases"}
+    for key, uri in uris.items():
+        d = tmp_path / f"unk-{key}"
+        d.mkdir()
+        env["stores"][uri] = LeaseStateStore(d, require_existing=True)
+    # Write a lease with an unknown state into store B.
+    weird = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW - timedelta(minutes=10),
+        request_fingerprint=bridge._safe_digest("old-fp"),
+        approval_id="approval-unk",
+        approval_nonce_digest=bridge._safe_digest("nonce-unk"),
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    row = env["stores"][uris["b"]].record_issued(weird, issued_by=bridge.ISSUER_NAME)
+    row["state"] = "corrupted_unknown_state"
+    (env["stores"][uris["b"]].directory / f"{weird['lease_id']}.json").write_text(json.dumps(row), encoding="utf-8")
+    env["issuer"]["retired_state_uris"] = {"staging": [uris[order[0]], uris[order[1]]]}
+
+    assert env["run"](now=NOW)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert bridge._UNKNOWN_LEASE_STATE in record["receipt"]["errors"]
+    assert env["dispatched"] == [] and env["ids"]("staging") == []
+
+
+@pytest.mark.parametrize("direction", ["to_mapping", "to_single"])
+@pytest.mark.parametrize("ending", ["revoked", "expired"])
+def test_v12_group2_cross_environment_signed_lease_with_lost_receipt_is_refused(
+    harness: dict, two_environments: dict, direction: str, ending: str,
+) -> None:
+    """Group 2: even with a lost card receipt, another environment's ended lease refuses both directions."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    shared_uri = "gs://unit-test-existing-bucket/release-leases"
+    mapped_uri = _ENVIRONMENTS["staging"]["state_uri"]
+    prod_req = dict(
+        env["requests"]["production"], approval_id="prod-old", nonce="prod-old-nonce",
+        approved_at=(NOW - timedelta(minutes=10)).isoformat(),
+        expires_at=(NOW - timedelta(minutes=5)).isoformat(),
+    )
+    prod_lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["production"]["release_id"],
+        candidate_sha=env["commits"]["c_production"],
+        manifest_digest=env["manifests"]["production"]["manifest_digest"],
+        target_environment="production", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW - timedelta(minutes=10),
+        request_fingerprint=bridge.request_fingerprint(TASK_ID, prod_req),
+        approval_id="prod-old",
+        approval_nonce_digest=bridge._safe_digest("prod-old-nonce"),
+        github_repository="example/odayplus",
+        dispatch_ref="release/production",
+        dispatch_ref_sha=env["commits"]["e_production"],
+    )
+    harness["store_clock"][0] = NOW - timedelta(minutes=9)
+    # Place the production lease in the shared store (retired in to_mapping, present in to_single).
+    env["stores"][shared_uri].record_issued(prod_lease, issued_by=bridge.ISSUER_NAME)
+    if ending == "revoked":
+        env["stores"][shared_uri].revoke(prod_lease, reason="prod-cancelled")
+    harness["store_clock"][0] = NOW
+
+    if direction == "to_mapping":
+        env["issuer"]["retired_state_uris"] = {"staging": [shared_uri]}
+    else:
+        env["issuer"].pop("environments", None)
+        env["issuer"]["retired_state_uris"] = {"staging": [mapped_uri]}
+        env["push_ref"]("release/global", env["commits"]["e_staging"])
+
+    assert env["run"](now=NOW)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert bridge._CROSS_ENVIRONMENT_LEASE in record["receipt"]["errors"]
+    assert env["dispatched"] == []
+
+
+def test_v12_group2_revert_to_shared_store_refuses_consumed_lease_already_in_shared_store(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Group 2: reverting to a shared store still refuses a card whose lease there was consumed."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    shared_uri = "gs://unit-test-existing-bucket/release-leases"
+    mapped_uri = _ENVIRONMENTS["staging"]["state_uri"]
+    old_req = dict(env["requests"]["staging"], approval_id="st-shared", nonce="st-shared-nonce")
+    old_lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW - timedelta(minutes=10),
+        request_fingerprint=bridge.request_fingerprint(TASK_ID, old_req),
+        approval_id="st-shared",
+        approval_nonce_digest=bridge._safe_digest("st-shared-nonce"),
+        github_repository="example/odayplus",
+        dispatch_ref="release/global",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    harness["store_clock"][0] = NOW - timedelta(minutes=9)
+    env["stores"][shared_uri].record_issued(old_lease, issued_by=bridge.ISSUER_NAME)
+    env["stores"][shared_uri].consume(old_lease, consumed_by="run-earlier")
+    harness["store_clock"][0] = NOW
+
+    env["issuer"].pop("environments", None)
+    env["issuer"]["retired_state_uris"] = {"staging": [mapped_uri]}
+    env["push_ref"]("release/global", env["commits"]["e_staging"])
+    assert env["run"](now=NOW)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert bridge._RETIRED_LEASE_CONSUMED in record["receipt"]["errors"]
+    assert env["dispatched"] == []
+
+
+@pytest.mark.parametrize("bad_kind", ["misplaced_env", "symlink_registry", "non_evidence_drift"])
+def test_v12_group3_commit_pinned_evidence_refuses_bad_commits_and_keeps_working_tree_clean(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, bad_kind: str,
+) -> None:
+    """Group 3: misplaced, symlinked, or non-evidence commits are refused by both CLI and Supervisor."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    bad_sha = {
+        "misplaced_env": env["commits"]["e_production"],
+        "symlink_registry": env["commits"]["e_staging_symlink"],
+        "non_evidence_drift": env["commits"]["e_staging_drift"],
+    }[bad_kind]
+    env["push_ref"]("release/staging", bad_sha)
+
+    cli_lease, cli_errors = _cli_manual_issue(harness, env, monkeypatch, dispatch_ref_sha=bad_sha)
+    assert cli_lease is None and cli_errors
+    assert env["ids"]("staging") == [] and env["dispatched"] == []
+
+    assert env["run"]()
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert env["ids"]("staging") == [] and env["dispatched"] == []
+    assert env["working_tree_snapshot"]() == env["initial_wt"]
+
+
+@pytest.mark.parametrize("ref_kind", ["branch", "lightweight_tag", "annotated_tag", "ambiguous_collision"])
+def test_v12_group4_branch_tag_peeled_tag_and_collision_through_supervisor_and_cli(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, ref_kind: str,
+) -> None:
+    """Group 4: real git branch/tag/peeled tag resolution and ambiguous collision refusal."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    ref_name = f"cutover-{ref_kind.replace('_', '-')}"
+    e_sha = env["commits"]["e_staging"]
+    other_sha = env["commits"]["e_staging_2"]
+    run_git = env["git"]
+    if ref_kind == "branch":
+        run_git("push", "--force", "configured", f"{e_sha}:refs/heads/{ref_name}")
+    elif ref_kind == "lightweight_tag":
+        run_git("tag", "-f", ref_name, e_sha)
+        run_git("push", "--force", "configured", f"refs/tags/{ref_name}:refs/tags/{ref_name}")
+    elif ref_kind == "annotated_tag":
+        run_git("tag", "-f", "-a", ref_name, "-m", "annotated release", e_sha)
+        run_git("push", "--force", "configured", f"refs/tags/{ref_name}:refs/tags/{ref_name}")
+    elif ref_kind == "ambiguous_collision":
+        run_git("push", "--force", "configured", f"{e_sha}:refs/heads/{ref_name}")
+        run_git("tag", "-f", "-a", ref_name, "-m", "conflicting tag", other_sha)
+        run_git("push", "--force", "configured", f"refs/tags/{ref_name}:refs/tags/{ref_name}")
+    env["issuer"]["environments"]["staging"]["dispatch_ref"] = ref_name
+
+    if ref_kind == "ambiguous_collision":
+        cli_lease, cli_errors = _cli_manual_issue(harness, env, monkeypatch, dispatch_ref=ref_name, dispatch_ref_sha=e_sha)
+        assert cli_lease is None and any("does not resolve to exactly one commit" in e for e in cli_errors)
+        assert env["run"]() and env["dispatched"] == []
+        assert env["record"]("staging")["state"] == "blocked"
+        assert env["ids"]("staging") == []
+    else:
+        assert env["run"]() and len(env["dispatched"]) == 1
+        assert env["dispatched"][0]["lease"]["dispatch_ref"] == ref_name
+        assert env["dispatched"][0]["lease"]["dispatch_ref_sha"] == e_sha
+
+
+def test_v12_group4_single_value_rollback_blocks_staging_initial_release_same_store_lineage(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Group 4: single-value rollback cannot satisfy staging initial-release lineage with the same store."""
+    from delivery_toolchain.release.check_runtime_admission import (
+        initial_release_admission_errors,
+    )
+
+    shared_store = two_environments["stores"]["gs://unit-test-existing-bucket/release-leases"]
+    prod_lease = build_lease(
+        task_id=_PROD_TASK_ID, release_id="odp-prod-existing",
+        candidate_sha=two_environments["commits"]["c_production"],
+        manifest_digest=two_environments["manifests"]["production"]["manifest_digest"],
+        target_environment="production", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW,
+    )
+    shared_store.record_issued(prod_lease, issued_by=bridge.ISSUER_NAME)
+    before = shared_store.list_records()
+    manifest = dict(
+        two_environments["manifests"]["staging"],
+        initial_release_recovery={"environment": "staging", "recovery_method": "hold"},
+    )
+    errors = initial_release_admission_errors(
+        manifest,
+        environment="staging",
+        receipt={},
+        state_store=shared_store,
+        lineage_state_store=shared_store,
+        now=NOW,
+    )
+    assert any("--lineage-state-uri names the staging lease store itself" in e for e in errors), errors
+    assert shared_store.list_records() == before
+
+
+@pytest.mark.parametrize("ending", ["revoked", "expired"])
+def test_v12_group4_full_rollback_old_verifier_refuses_new_signed_leases_and_preserves_evidence(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, ending: str,
+) -> None:
+    """Group 4: pre-cutover verifier cannot verify new signed leases (even revoked/expired) and keeps them intact."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    assert env["run"]() and len(env["dispatched"]) == 1
+    new_lease = env["dispatched"][0]["lease"]
+    store = env["stores"][_ENVIRONMENTS["staging"]["state_uri"]]
+    harness["store_clock"][0] = NOW
+    if ending == "revoked":
+        store.revoke(new_lease, reason="rollback-pause")
+        check_now = NOW
+    else:
+        check_now = NOW + timedelta(minutes=10)
+    before_records = store.list_records()
+
+    # Simulate pre-cutover origin/dev verifier whose LEASE_FIELDS lack dispatch binding fields.
+    with monkeypatch.context() as old_verifier:
+        old_verifier.setattr(
+            native_lease,
+            "LEASE_FIELDS",
+            tuple(
+                field for field in native_lease.LEASE_FIELDS
+                if field not in ("github_repository", "dispatch_ref", "dispatch_ref_sha")
+            ),
+        )
+        _edit_task(
+            harness, TASK_ID, bridge.REQUEST_FIELD,
+            approval_id="approval-after-rollback", nonce="nonce-after-rollback",
+            approved_at=check_now.isoformat(), expires_at=(check_now + timedelta(minutes=5)).isoformat(),
+        )
+        assert env["run"](now=check_now)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE in record["receipt"]["errors"]
+    assert store.list_records() == before_records
+    assert len(env["dispatched"]) == 1
+
+
+# --------------------------------------------------------------------------
+# Ruling v15 regressions: true concurrent recovery & pre-write mutual
+# exclusion, store/env attribution, git replace & early stop, cutover drain.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["normal_cas", "winner_sync_failure"])
+def test_v15_concurrent_recovery_issued_cas_and_sync_failure_single_owner(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """Race A: concurrent Supervisor & CLI recovering via real Supervisor writer yield exactly 1 delivery."""
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    # Seed an issuing reservation with a pinned SHA and an existing verified durable lease.
+    req = _read_status(harness)["tasks"][1][bridge.REQUEST_FIELD]
+    fp = bridge.request_fingerprint(TASK_ID, req)
+    settings = {
+        "secret_reference": harness["config"]["release_lease_issuer"]["secret_reference"],
+        "state_uri": _ENVIRONMENTS["staging"]["state_uri"],
+        "github_repository": "example/odayplus",
+        "dispatch_ref": "release/staging",
+    }
+    store = env["stores"][settings["state_uri"]]
+    lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW,
+        request_fingerprint=fp, approval_id=req["approval_id"],
+        approval_nonce_digest=bridge._safe_digest(req["nonce"]),
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    row = store.record_issued(lease, issued_by=bridge.ISSUER_NAME)
+    reservation = bridge._issuance_record(
+        state="issuing", task_id=TASK_ID, request=req, fingerprint=fp, settings=settings,
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository="example/odayplus", dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+        ),
+        updated_at=NOW,
+    )
+    bridge._retain_owned_receipts(reservation["receipt"], [row])
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_FIELD] = reservation
+    status["_status_write_revision"] = "rev-initial"
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+    _write_canonical_config(harness["config"])
+
+    barrier = threading.Barrier(2, timeout=10)
+    sync_lock = threading.Lock()
+    sync_failed_once = {"done": False}
+    dispatched: list[dict] = []
+    cli_result: list[tuple[dict | None, list[str]]] = []
+
+    orig_commit_result = bridge._commit_result
+
+    def barrier_commit_result(config, st, task, record, **kwargs):
+        # Synchronize BEFORE acquiring _task_issuance_lock inside _commit_result.
+        if isinstance(record, dict) and record.get("state") == "issued" and record.get("dispatch") == "pending":
+            barrier.wait()
+        return orig_commit_result(config, st, task, record, **kwargs)
+
+    def sync_hook(config):
+        with sync_lock:
+            latest = _read_status(harness)
+            issuance = latest["tasks"][1].get(bridge.ISSUANCE_FIELD)
+            if (
+                mode == "winner_sync_failure"
+                and isinstance(issuance, dict)
+                and issuance.get("state") == "issued"
+                and not sync_failed_once["done"]
+            ):
+                sync_failed_once["done"] = True
+                return False  # Snapshot landed; only post-write sync failed!
+        return True
+
+    monkeypatch.setattr(bridge, "_commit_result", barrier_commit_result)
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", sync_hook)
+
+    def sv_worker() -> None:
+        bridge.process_release_lease_issuance(
+            harness["config"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: dispatched.append(kw),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            now=NOW,
+        )
+
+    def cli_worker() -> None:
+        res = bridge.issue_manual_release_lease(
+            harness["config"],
+            task_id=TASK_ID,
+            target_environment="staging",
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+            state_uri=settings["state_uri"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            state_store_factory=bridge.LeaseStateStore,
+            now=NOW,
+        )
+        cli_result.append(res)
+
+    t1 = threading.Thread(target=sv_worker)
+    t2 = threading.Thread(target=cli_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=20)
+    t2.join(timeout=20)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    cli_lease = cli_result[0][0]
+    deliveries = len(dispatched) + (1 if cli_lease is not None else 0)
+    assert deliveries == 1, f"mode={mode}: dispatched={len(dispatched)} cli_lease={cli_lease is not None} cli_err={cli_result[0][1]}"
+    assert len(env["ids"]("staging")) == 1
+    if mode == "winner_sync_failure":
+        assert sync_failed_once["done"]
+
+
+@pytest.mark.parametrize("pair", ["supervisor_fresh_cli_recovery", "cli_fresh_supervisor_recovery"])
+@pytest.mark.parametrize("winner", ["recovery_blocks_first", "fresh_creates_first"])
+def test_v15_concurrent_fresh_vs_recovery_prewrite_exclusion(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, pair: str, winner: str,
+) -> None:
+    """Race B: pre-write mutual exclusion via real Supervisor writer and deterministic events."""
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    _write_canonical_config(harness["config"])
+
+    settings_uri = _ENVIRONMENTS["staging"]["state_uri"]
+    store = env["stores"][settings_uri]
+    orig_record_issued = store.record_issued
+    orig_get = store.get
+    orig_list = store.list_keyed_records
+    orig_revoke = store.revoke
+
+    checkpoint_ready = threading.Event()
+    recovery_empty_seen = threading.Event()
+    let_recovery_block = threading.Event()
+    let_fresh_create = threading.Event()
+    fresh_created = threading.Event()
+    dispatched: list[dict] = []
+    cli_fresh_res: list[tuple[dict | None, list[str]]] = []
+    cli_rec_res: list[tuple[dict | None, list[str]]] = []
+    revoked_calls: list[str] = []
+
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+    monkeypatch.setattr(store, "revoke", lambda *a, **kw: (revoked_calls.append("revoke"), orig_revoke(*a, **kw))[1])
+
+    fresh_tid: list[int] = []
+    recovery_tid: list[int] = []
+
+    def gated_record_issued(lease, *, issued_by="supervisor", before_write=None, write_guard=None):
+        def wrapped_before_write(row):
+            ok = before_write(row) if before_write is not None else True
+            if ok:
+                checkpoint_ready.set()
+                assert recovery_empty_seen.wait(timeout=10)
+                if winner == "recovery_blocks_first":
+                    let_recovery_block.set()
+                    assert let_fresh_create.wait(timeout=10)
+                else:
+                    let_fresh_create.set()
+            return ok
+
+        result = orig_record_issued(
+            lease, issued_by=issued_by, before_write=wrapped_before_write, write_guard=write_guard,
+        )
+        fresh_created.set()
+        return result
+
+    def gated_list_keyed_records():
+        rows = orig_list()
+        if threading.get_ident() == (recovery_tid[0] if recovery_tid else -1):
+            recovery_empty_seen.set()
+            if winner == "recovery_blocks_first":
+                assert let_recovery_block.wait(timeout=10)
+            else:
+                assert let_fresh_create.wait(timeout=10)
+                assert fresh_created.wait(timeout=10)
+        return rows
+
+    monkeypatch.setattr(store, "record_issued", gated_record_issued)
+    monkeypatch.setattr(store, "list_keyed_records", gated_list_keyed_records)
+    monkeypatch.setattr(store, "get", orig_get)
+
+    def run_sv(is_fresh: bool) -> None:
+        if is_fresh:
+            fresh_tid.append(threading.get_ident())
+        else:
+            recovery_tid.append(threading.get_ident())
+            assert checkpoint_ready.wait(timeout=10)
+        bridge.process_release_lease_issuance(
+            harness["config"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: dispatched.append(kw),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            now=NOW,
+        )
+        if not is_fresh and winner == "recovery_blocks_first":
+            let_fresh_create.set()
+
+    def run_cli(is_fresh: bool) -> None:
+        if is_fresh:
+            fresh_tid.append(threading.get_ident())
+        else:
+            recovery_tid.append(threading.get_ident())
+            assert checkpoint_ready.wait(timeout=10)
+        res = bridge.issue_manual_release_lease(
+            harness["config"],
+            task_id=TASK_ID,
+            target_environment="staging",
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+            state_uri=settings_uri,
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            state_store_factory=bridge.LeaseStateStore,
+            now=NOW,
+        )
+        (cli_fresh_res if is_fresh else cli_rec_res).append(res)
+        if not is_fresh and winner == "recovery_blocks_first":
+            let_fresh_create.set()
+
+    sv_fresh = pair == "supervisor_fresh_cli_recovery"
+    t_fresh = threading.Thread(target=run_sv if sv_fresh else run_cli, args=(True,))
+    t_rec = threading.Thread(target=run_cli if sv_fresh else run_sv, args=(False,))
+    t_fresh.start()
+    t_rec.start()
+    t_fresh.join(timeout=20)
+    t_rec.join(timeout=20)
+    assert not t_fresh.is_alive() and not t_rec.is_alive()
+
+    cli_fresh_lease = cli_fresh_res[0][0] if cli_fresh_res else None
+    cli_rec_lease = cli_rec_res[0][0] if cli_rec_res else None
+    deliveries = len(dispatched) + (1 if cli_fresh_lease is not None else 0) + (1 if cli_rec_lease is not None else 0)
+    assert revoked_calls == [], "must use pre-write mutual exclusion, not post-hoc revocation"
+    if winner == "recovery_blocks_first":
+        assert env["ids"]("staging") == []
+        assert deliveries == 0
+        assert env["record"]("staging")["state"] == "blocked"
+    else:
+        assert len(env["ids"]("staging")) == 1
+        assert deliveries == 1
+        assert env["record"]("staging")["state"] in ("issued", "dispatched")
+
+
+@pytest.mark.parametrize("damage", ["missing_state_uri", "null_state_uri", "missing_target_env", "null_target_env"])
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+def test_v15_missing_or_null_store_attribution_never_settled_by_copy(
+    harness: dict, two_environments: dict, tmp_path: Path, damage: str, order: tuple[str, str],
+) -> None:
+    """Missing/null state_uri or target_environment cannot be attributed to active store or settled by a copy."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    uris = {"a": "gs://unit-test-retired-a/leases", "b": "gs://unit-test-retired-b/leases"}
+    for key, uri in uris.items():
+        d = tmp_path / f"v15-ret-{key}"
+        d.mkdir(exist_ok=True)
+        env["stores"][uri] = LeaseStateStore(d, require_existing=True)
+
+    old_req = dict(
+        env["requests"]["staging"], approval_id="approval-old", nonce="nonce-old",
+        approved_at=(NOW - timedelta(minutes=10)).isoformat(),
+        expires_at=(NOW - timedelta(minutes=5)).isoformat(),
+    )
+    old_fp = bridge.request_fingerprint(TASK_ID, old_req)
+    old_lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW - timedelta(minutes=10),
+        request_fingerprint=old_fp, approval_id="approval-old",
+        approval_nonce_digest=bridge._safe_digest("nonce-old"),
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    harness["store_clock"][0] = NOW - timedelta(minutes=9)
+    # Place revoked copy in active store AND retired store A, leaving store B empty.
+    for target_uri in (_ENVIRONMENTS["staging"]["state_uri"], uris["a"]):
+        env["stores"][target_uri].record_issued(old_lease, issued_by=bridge.ISSUER_NAME)
+        env["stores"][target_uri].revoke(old_lease, reason="copy")
+    harness["store_clock"][0] = NOW
+
+    history_entry = bridge._issuance_record(
+        state="blocked", task_id=TASK_ID, request=old_req, fingerprint=old_fp,
+        settings={
+            "secret_reference": harness["config"]["release_lease_issuer"]["secret_reference"],
+            "state_uri": uris["b"],
+            "github_repository": "example/odayplus",
+            "dispatch_ref": "release/staging",
+        },
+        receipt=bridge._receipt(
+            old_lease,
+            errors=["old refusal"],
+            issued_at=NOW - timedelta(minutes=9),
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+        ),
+        updated_at=NOW - timedelta(minutes=9),
+    )
+    if damage == "missing_state_uri":
+        history_entry.pop("state_uri", None)
+    elif damage == "null_state_uri":
+        history_entry["state_uri"] = None
+    elif damage == "missing_target_env":
+        history_entry.pop("target_environment", None)
+    elif damage == "null_target_env":
+        history_entry["target_environment"] = None
+
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD] = [history_entry]
+    status["tasks"][1][bridge.REQUEST_FIELD] = dict(
+        env["requests"]["staging"], approval_id="approval-new", nonce="nonce-new",
+        approved_at=NOW.isoformat(), expires_at=(NOW + timedelta(minutes=5)).isoformat(),
+    )
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+    env["issuer"]["retired_state_uris"] = {"staging": [uris[order[0]], uris[order[1]]]}
+
+    assert env["run"](now=NOW)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert bridge._HISTORICAL_RECORD_CORRUPTED in record["receipt"]["errors"]
+    assert env["dispatched"] == []
+    assert env["ids"]("staging") == [old_lease["lease_id"]]
+
+
+def test_v15_unreserved_refusal_without_store_still_allows_new_valid_approval(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Preserved exception: a genuine unreserved refusal (state_uri=None) does not block a new valid approval."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    old_req = dict(
+        env["requests"]["staging"], approval_id="approval-unres", nonce="nonce-unres",
+        approved_at=(NOW - timedelta(minutes=10)).isoformat(),
+        expires_at=(NOW - timedelta(minutes=5)).isoformat(),
+    )
+    unreserved = bridge._issuance_record(
+        state="blocked", task_id=TASK_ID, request=old_req,
+        fingerprint=bridge.request_fingerprint(TASK_ID, old_req),
+        settings={
+            "secret_reference": harness["config"]["release_lease_issuer"]["secret_reference"],
+            "state_uri": None,
+            "github_repository": "example/odayplus",
+            "dispatch_ref": None,
+        },
+        receipt=bridge._receipt(
+            None, errors=[bridge._ENVIRONMENT_NOT_MAPPED],
+            issued_at=NOW - timedelta(minutes=9),
+            github_repository="example/odayplus",
+        ),
+        updated_at=NOW - timedelta(minutes=9),
+    )
+    unreserved["receipt"]["reservation_not_attempted"] = True
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD] = [unreserved]
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+
+    assert env["run"](now=NOW)
+    assert len(env["dispatched"]) == 1
+    assert env["record"]("staging")["state"] == "dispatched"
+
+
+def test_v15_git_replace_refused_and_source_mismatch_stops_reads(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local git replace cannot forge a go commit or hide non-evidence drift; source mismatch stops reads."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    run_git = env["git"]
+
+    # 1. Replace drift commit parent with candidate so naive git ancestry hides src/app.py change.
+    drift_sha = env["commits"]["e_staging_drift"]
+    cand_sha = env["commits"]["c_staging"]
+    run_git("replace", "--graft", drift_sha, cand_sha)
+    try:
+        env["push_ref"]("release/staging", drift_sha)
+        cli_lease, cli_errors = _cli_manual_issue(harness, env, monkeypatch, dispatch_ref_sha=drift_sha)
+        assert cli_lease is None and cli_errors
+        assert env["run"]() and env["dispatched"] == [] and env["ids"]("staging") == []
+    finally:
+        run_git("replace", "-d", drift_sha)
+
+    # 2. Source mismatch stops before _ensure_commit_present / _read_release_inputs (fresh approval).
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-src-check", nonce="nonce-src-check")
+    monkeypatch.setattr(
+        bridge, "_ensure_commit_present",
+        lambda *a, **kw: pytest.fail("must not fetch after source refusal"),
+    )
+    monkeypatch.setattr(
+        bridge, "_read_release_inputs",
+        lambda *a, **kw: pytest.fail("must not read commit evidence after source refusal"),
+    )
+    env["push_ref"]("release/staging", env["commits"]["e_staging"])
+    cli_lease, cli_errors = _cli_manual_issue(harness, env, monkeypatch, dispatch_ref_sha="f" * 40)
+    assert cli_lease is None and any("not the commit example/odayplus holds" in e for e in cli_errors)
+    assert env["ids"]("staging") == [] and env["dispatched"] == []
+
+
+def test_v15_cutover_freeze_drain_disable_recheck(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disabling early blocks in-flight issuing recovery; draining under original config succeeds cleanly."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    req = _read_status(harness)["tasks"][1][bridge.REQUEST_FIELD]
+    fp = bridge.request_fingerprint(TASK_ID, req)
+    settings = {
+        "secret_reference": harness["config"]["release_lease_issuer"]["secret_reference"],
+        "state_uri": _ENVIRONMENTS["staging"]["state_uri"],
+        "github_repository": "example/odayplus",
+        "dispatch_ref": "release/staging",
+    }
+    store = env["stores"][settings["state_uri"]]
+    lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW,
+        request_fingerprint=fp, approval_id=req["approval_id"],
+        approval_nonce_digest=bridge._safe_digest(req["nonce"]),
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    row = store.record_issued(lease, issued_by=bridge.ISSUER_NAME)
+    reservation = bridge._issuance_record(
+        state="issuing", task_id=TASK_ID, request=req, fingerprint=fp, settings=settings,
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository="example/odayplus", dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+        ),
+        updated_at=NOW,
+    )
+    bridge._retain_owned_receipts(reservation["receipt"], [row])
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_FIELD] = reservation
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+
+    # Premature enabled=false strands the issuing reservation in BOTH Supervisor and CLI.
+    env["issuer"]["enabled"] = False
+    assert not env["run"]()
+    assert env["record"]("staging")["state"] == "issuing"
+    cli_lease, cli_errors = _cli_manual_issue(harness, env, monkeypatch)
+    assert cli_lease is None and cli_errors
+    assert env["record"]("staging")["state"] == "issuing"
+
+    # Drain under original enabled=true config -> reservation settles cleanly.
+    env["issuer"]["enabled"] = True
+    assert env["run"]()
+    assert env["record"]("staging")["state"] == "dispatched"
+    assert len(env["dispatched"]) == 1
+
+    # Now disable and recheck: zero issuing reservations remain.
+    env["issuer"]["enabled"] = False
+    assert not env["run"]()
+    assert all(
+        t.get(bridge.ISSUANCE_FIELD, {}).get("state") != "issuing"
+        for t in _read_status(harness)["tasks"]
+    )
+
+
+# --------------------------------------------------------------------------
+# Ruling v20 regressions: incomplete-lookup Race B preservation, lock-wait
+# re-validation, unversioned legacy board CAS, config drift & key parity.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pair", ["supervisor_fresh_cli_recovery", "cli_fresh_supervisor_recovery"])
+@pytest.mark.parametrize("fault_kind", ["list", "get"])
+@pytest.mark.parametrize("timing", ["before_create", "after_create"])
+def test_v20_race_b_incomplete_lookup_preserves_issuing_and_delivers_once(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    pair: str, fault_kind: str, timing: str,
+) -> None:
+    """Item 1: transient list/get failures on checkpointed issuing keep it issuing until settled."""
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    _write_canonical_config(harness["config"])
+
+    settings_uri = _ENVIRONMENTS["staging"]["state_uri"]
+    store = env["stores"][settings_uri]
+    orig_record_issued = store.record_issued
+    orig_list = store.list_keyed_records
+    orig_get = store.get
+
+    checkpoint_ready = threading.Event()
+    recovery_faulted = threading.Event()
+    fresh_created = threading.Event()
+    let_recovery_finish = threading.Event()
+    fault_active = {"on": True}
+    fresh_tid: list[int] = []
+    recovery_tid: list[int] = []
+    dispatched: list[dict] = []
+    cli_results: list[tuple[dict | None, list[str]]] = []
+
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+
+    def gated_record_issued(lease, *, issued_by="supervisor", before_write=None, write_guard=None):
+        def wrapped_before_write(row):
+            ok = before_write(row) if before_write is not None else True
+            if ok:
+                checkpoint_ready.set()
+                if timing == "before_create":
+                    assert recovery_faulted.wait(timeout=10)
+            return ok
+
+        result = orig_record_issued(
+            lease, issued_by=issued_by, before_write=wrapped_before_write, write_guard=write_guard,
+        )
+        fresh_created.set()
+        if timing == "after_create":
+            assert recovery_faulted.wait(timeout=10)
+        return result
+
+    def gated_list():
+        if fault_active["on"] and fault_kind == "list" and threading.get_ident() == (recovery_tid[0] if recovery_tid else -1):
+            if timing == "after_create":
+                assert fresh_created.wait(timeout=10)
+            recovery_faulted.set()
+            assert let_recovery_finish.wait(timeout=10)
+            raise LeaseStateError("transient-list-failure")
+        return orig_list()
+
+    def gated_get(lease_id):
+        if fault_active["on"] and fault_kind == "get" and threading.get_ident() == (recovery_tid[0] if recovery_tid else -1):
+            if timing == "after_create":
+                assert fresh_created.wait(timeout=10)
+            recovery_faulted.set()
+            assert let_recovery_finish.wait(timeout=10)
+            raise LeaseStateError("transient-get-failure")
+        return orig_get(lease_id)
+
+    monkeypatch.setattr(store, "record_issued", gated_record_issued)
+    monkeypatch.setattr(store, "list_keyed_records", gated_list)
+    monkeypatch.setattr(store, "get", gated_get)
+
+    def run_sv(is_fresh: bool) -> None:
+        if is_fresh:
+            fresh_tid.append(threading.get_ident())
+        else:
+            recovery_tid.append(threading.get_ident())
+            assert checkpoint_ready.wait(timeout=10)
+            if timing == "after_create":
+                assert fresh_created.wait(timeout=10)
+        bridge.process_release_lease_issuance(
+            harness["config"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: dispatched.append(kw),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            now=NOW,
+        )
+
+    def run_cli(is_fresh: bool) -> None:
+        if is_fresh:
+            fresh_tid.append(threading.get_ident())
+        else:
+            recovery_tid.append(threading.get_ident())
+            assert checkpoint_ready.wait(timeout=10)
+            if timing == "after_create":
+                assert fresh_created.wait(timeout=10)
+        res = bridge.issue_manual_release_lease(
+            harness["config"],
+            task_id=TASK_ID,
+            target_environment="staging",
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+            state_uri=settings_uri,
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            state_store_factory=bridge.LeaseStateStore,
+            now=NOW,
+        )
+        cli_results.append(res)
+
+    sv_fresh = pair == "supervisor_fresh_cli_recovery"
+    t_fresh = threading.Thread(target=run_sv if sv_fresh else run_cli, args=(True,))
+    t_rec = threading.Thread(target=run_cli if sv_fresh else run_sv, args=(False,))
+    t_fresh.start()
+    t_rec.start()
+    assert recovery_faulted.wait(timeout=10)
+    let_recovery_finish.set()
+    t_fresh.join(timeout=20)
+    t_rec.join(timeout=20)
+    assert not t_fresh.is_alive() and not t_rec.is_alive()
+
+    # After the transient read fault clears, ensure the board never transitioned to blocked.
+    state_after_race = env["record"]("staging")["state"]
+    assert state_after_race in ("issuing", "issued", "dispatched"), state_after_race
+    assert len(env["ids"]("staging")) == 1
+
+    fault_active["on"] = False
+    cli_deliveries = sum(1 for lease, _ in cli_results if lease is not None)
+    deliveries = len(dispatched) + cli_deliveries
+    if deliveries == 0:
+        assert env["run"](commit=supervisor.commit_canonical_task_transition)
+        deliveries = len(dispatched) + len(env["dispatched"])
+    assert deliveries == 1
+    assert len(env["ids"]("staging")) == 1
+    assert env["record"]("staging")["state"] in ("issued", "dispatched")
+
+
+@pytest.mark.parametrize("entry", ["supervisor", "cli"])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "approval_expired",
+        "lease_expired",
+        "task_paused",
+        "task_blocker_field",
+        "board_open_blocker",
+        "request_withdrawn",
+    ],
+)
+def test_v20_issuance_write_guard_revalidates_after_lock_wait(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    entry: str, mutation: str,
+) -> None:
+    """Item 2: authorization/clock changes occurring while waiting on _task_issuance_lock yield zero leases."""
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    _write_canonical_config(harness["config"])
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+
+    clock_val = [NOW]
+    if mutation == "lease_expired":
+        # Keep the approval window valid well past the 300s lease TTL so the
+        # guard specifically catches lease expiry rather than approval expiry.
+        cur = _read_status(harness)
+        cur["tasks"][1][bridge.REQUEST_FIELD]["expires_at"] = (NOW + timedelta(minutes=30)).isoformat()
+        harness["status_path"].write_text(json.dumps(cur), encoding="utf-8")
+
+    settings_uri = _ENVIRONMENTS["staging"]["state_uri"]
+    store = env["stores"][settings_uri]
+    orig_record_issued = store.record_issued
+    holder_acquired = threading.Event()
+    writer_ready = threading.Event()
+    release_holder = threading.Event()
+    holder_holder: list[threading.Thread] = []
+    orig_guard = bridge._issuance_write_guard
+
+    def lock_holder() -> None:
+        with bridge._task_issuance_lock(harness["config"]):
+            holder_acquired.set()
+            assert writer_ready.wait(timeout=10)
+            # Mutate state/clock while holding the outer issuance lock (simulating another env's write).
+            if mutation == "approval_expired":
+                clock_val[0] = NOW + timedelta(minutes=6)
+            elif mutation == "lease_expired":
+                clock_val[0] = NOW + timedelta(seconds=301)
+            elif mutation == "task_paused":
+                cur = _read_status(harness)
+                cur["tasks"][1]["status"] = "paused"
+                harness["status_path"].write_text(json.dumps(cur), encoding="utf-8")
+            elif mutation == "task_blocker_field":
+                cur = _read_status(harness)
+                cur["tasks"][1]["blocker"] = "ops-hold"
+                harness["status_path"].write_text(json.dumps(cur), encoding="utf-8")
+            elif mutation == "board_open_blocker":
+                cur = _read_status(harness)
+                cur.setdefault("blockers", []).append({"task_id": TASK_ID, "status": "open"})
+                harness["status_path"].write_text(json.dumps(cur), encoding="utf-8")
+            elif mutation == "request_withdrawn":
+                cur = _read_status(harness)
+                cur["tasks"][1][bridge.REQUEST_FIELD]["status"] = "withdrawn"
+                harness["status_path"].write_text(json.dumps(cur), encoding="utf-8")
+            release_holder.set()
+
+    def gated_record_issued(lease, *, issued_by="supervisor", before_write=None, write_guard=None):
+        def wrapped_before_write(row):
+            ok = before_write(row) if before_write is not None else True
+            if ok:
+                t = threading.Thread(target=lock_holder)
+                holder_holder.append(t)
+                t.start()
+                assert holder_acquired.wait(timeout=10)
+            return ok
+
+        return orig_record_issued(
+            lease, issued_by=issued_by, before_write=wrapped_before_write, write_guard=write_guard,
+        )
+
+    def signaling_guard(config, **kwargs):
+        writer_ready.set()
+        return orig_guard(config, **kwargs)
+
+    monkeypatch.setattr(store, "record_issued", gated_record_issued)
+    monkeypatch.setattr(bridge, "_issuance_write_guard", signaling_guard)
+
+    dispatched: list[dict] = []
+    cli_out: list[tuple[dict | None, list[str]]] = []
+
+    if entry == "supervisor":
+        bridge.process_release_lease_issuance(
+            harness["config"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: dispatched.append(kw),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            clock=lambda: clock_val[0],
+        )
+    else:
+        res = bridge.issue_manual_release_lease(
+            harness["config"],
+            task_id=TASK_ID,
+            target_environment="staging",
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+            state_uri=settings_uri,
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            state_store_factory=bridge.LeaseStateStore,
+            clock=lambda: clock_val[0],
+        )
+        cli_out.append(res)
+
+    assert holder_holder and release_holder.wait(timeout=10)
+    holder_holder[0].join(timeout=10)
+    assert not holder_holder[0].is_alive()
+
+    assert env["ids"]("staging") == []
+    assert dispatched == []
+    assert not cli_out or cli_out[0][0] is None
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert record["receipt"].get("issuance_not_attempted") is True
+
+
+@pytest.mark.parametrize("order", ["supervisor_first", "cli_first", "single_writer_init"])
+def test_v20_unversioned_legacy_board_rejects_stale_snapshot_with_real_writer(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, order: str,
+) -> None:
+    """Item 3: legacy board missing _status_write_revision rejects stale overwrite via real writer."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    current.pop("_status_write_revision", None)
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    _write_canonical_config(harness["config"])
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+
+    if order == "single_writer_init":
+        assert env["run"](commit=supervisor.commit_canonical_task_transition)
+        assert env["record"]("staging")["state"] == "dispatched"
+        assert _read_status(harness).get("_status_write_revision")
+        assert len(env["ids"]("staging")) == 1
+        assert len(env["dispatched"]) == 1
+        return
+
+    stale_snapshot = _read_status(harness)
+    assert "_status_write_revision" not in stale_snapshot
+
+    if order == "supervisor_first":
+        assert env["run"](commit=supervisor.commit_canonical_task_transition)
+        winner = _read_status(harness)
+        assert winner["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "dispatched"
+        deliveries = len(env["dispatched"])
+    else:
+        cli_lease, cli_errors = bridge.issue_manual_release_lease(
+            harness["config"],
+            task_id=TASK_ID,
+            target_environment="staging",
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+            state_uri=_ENVIRONMENTS["staging"]["state_uri"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            state_store_factory=bridge.LeaseStateStore,
+            now=NOW,
+        )
+        assert cli_lease is not None and cli_errors == []
+        winner = _read_status(harness)
+        assert winner["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issued"
+        deliveries = 1
+
+    stale_req = stale_snapshot["tasks"][1][bridge.REQUEST_FIELD]
+    stale_fp = bridge.request_fingerprint(TASK_ID, stale_req)
+    stale_record = bridge._issuance_record(
+        state="issuing", task_id=TASK_ID, request=stale_req, fingerprint=stale_fp,
+        settings={
+            "secret_reference": harness["config"]["release_lease_issuer"]["secret_reference"],
+            "state_uri": _ENVIRONMENTS["staging"]["state_uri"],
+            "github_repository": "example/odayplus",
+            "dispatch_ref": "release/staging",
+        },
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository="example/odayplus", dispatch_ref="release/staging",
+        ),
+        updated_at=NOW,
+    )
+    assert not bridge._commit_result(
+        harness["config"], stale_snapshot, stale_snapshot["tasks"][1], stale_record,
+        commit_status=supervisor.commit_canonical_task_transition,
+    )
+    assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD] == winner["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert deliveries == 1
+    assert len(env["ids"]("staging")) == 1
+
+
+@pytest.mark.parametrize("entry", ["supervisor", "cli"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "config_json_drift",
+        "local_overlay_drift",
+        "missing_config",
+        "corrupt_config",
+        "missing_public_key",
+        "mismatched_public_key",
+    ],
+)
+def test_v20_config_drift_overlay_and_missing_verification_key_yield_zero_leases(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    entry: str, case: str,
+) -> None:
+    """Item 4: both entries enforce identical canonical config+overlay parity and independent public key."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    cfg_path = _write_canonical_config(harness["config"])
+    overlay_path = cfg_path.with_name("config.local.json")
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+    monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY", raising=False)
+
+    def _default_pub_loader(*_):
+        return harness["private_key"].public_key()
+
+    public_key_loader = _default_pub_loader
+    if case == "config_json_drift":
+        drifted = copy.deepcopy(harness["config"])
+        drifted["release_lease_issuer"]["environments"]["staging"]["dispatch_ref"] = "release/drifted"
+        cfg_path.write_text(json.dumps(drifted), encoding="utf-8")
+    elif case == "local_overlay_drift":
+        overlay_path.write_text(
+            json.dumps({"release_lease_issuer": {"ttl_seconds": 120}}),
+            encoding="utf-8",
+        )
+    elif case == "missing_config":
+        cfg_path.unlink()
+    elif case == "corrupt_config":
+        cfg_path.write_text("{broken json", encoding="utf-8")
+    elif case == "missing_public_key":
+        public_key_loader = None
+    elif case == "mismatched_public_key":
+        _, other_pub_pem = generate_keypair()
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+        other_pub = load_pem_public_key(other_pub_pem)
+
+        def _other_pub_loader(*_):
+            return other_pub
+
+        public_key_loader = _other_pub_loader
+
+    dispatched: list[dict] = []
+    if entry == "supervisor":
+        bridge.process_release_lease_issuance(
+            harness["config"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=public_key_loader,
+            dispatch=lambda **kw: dispatched.append(kw),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            now=NOW,
+        )
+        assert dispatched == []
+    else:
+        lease, errors = bridge.issue_manual_release_lease(
+            harness["config"],
+            task_id=TASK_ID,
+            target_environment="staging",
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+            state_uri=_ENVIRONMENTS["staging"]["state_uri"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=public_key_loader,
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            state_store_factory=bridge.LeaseStateStore,
+            now=NOW,
+        )
+        assert lease is None and errors
+
+    assert env["ids"]("staging") == []
+    assert env["ids"]("production") == []
+
+
+@pytest.mark.parametrize("entry", ["supervisor", "cli"])
+def test_v20_mid_cycle_overlay_drift_refused_and_matching_overlay_succeeds(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    """Item 4: overlay drift introduced mid-cycle during lock wait refuses with zero durable leases."""
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    cfg_path = _write_canonical_config(harness["config"])
+    overlay_path = cfg_path.with_name("config.local.json")
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+
+    settings_uri = _ENVIRONMENTS["staging"]["state_uri"]
+    store = env["stores"][settings_uri]
+    orig_record_issued = store.record_issued
+    holder_acquired = threading.Event()
+    writer_ready = threading.Event()
+    release_holder = threading.Event()
+    holder_holder: list[threading.Thread] = []
+    orig_guard = bridge._issuance_write_guard
+
+    def lock_holder() -> None:
+        with bridge._task_issuance_lock(harness["config"]):
+            holder_acquired.set()
+            assert writer_ready.wait(timeout=10)
+            overlay_path.write_text(
+                json.dumps({"release_lease_issuer": {"ttl_seconds": 120}}),
+                encoding="utf-8",
+            )
+            release_holder.set()
+
+    def gated_record_issued(lease, *, issued_by="supervisor", before_write=None, write_guard=None):
+        def wrapped_before_write(row):
+            ok = before_write(row) if before_write is not None else True
+            if ok:
+                t = threading.Thread(target=lock_holder)
+                holder_holder.append(t)
+                t.start()
+                assert holder_acquired.wait(timeout=10)
+            return ok
+
+        return orig_record_issued(
+            lease, issued_by=issued_by, before_write=wrapped_before_write, write_guard=write_guard,
+        )
+
+    def signaling_guard(config, **kwargs):
+        writer_ready.set()
+        return orig_guard(config, **kwargs)
+
+    monkeypatch.setattr(store, "record_issued", gated_record_issued)
+    monkeypatch.setattr(bridge, "_issuance_write_guard", signaling_guard)
+
+    dispatched: list[dict] = []
+    cli_out: list[tuple[dict | None, list[str]]] = []
+
+    if entry == "supervisor":
+        bridge.process_release_lease_issuance(
+            harness["config"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: dispatched.append(kw),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            now=NOW,
+        )
+    else:
+        res = bridge.issue_manual_release_lease(
+            harness["config"],
+            task_id=TASK_ID,
+            target_environment="staging",
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+            state_uri=settings_uri,
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            state_store_factory=bridge.LeaseStateStore,
+            now=NOW,
+        )
+        cli_out.append(res)
+
+    assert holder_holder and release_holder.wait(timeout=10)
+    holder_holder[0].join(timeout=10)
+    assert not holder_holder[0].is_alive()
+
+    assert env["ids"]("staging") == []
+    assert dispatched == []
+    assert not cli_out or cli_out[0][0] is None
+    assert env["record"]("staging")["state"] == "blocked"
+    assert bridge._ISSUER_CONFIG_DRIFT in env["record"]("staging")["receipt"]["errors"]
+
+    # When loaded config matches canonical config.json + config.local.json overlay, a fresh approval succeeds.
+    monkeypatch.setattr(store, "record_issued", orig_record_issued)
+    monkeypatch.setattr(bridge, "_issuance_write_guard", orig_guard)
+    loaded = bridge.load_trusted_issuer_config()
+    fresh_status = _read_status(harness)
+    fresh_status["tasks"][1][bridge.REQUEST_FIELD]["approval_id"] = "approval-overlay-ok"
+    fresh_status["tasks"][1][bridge.REQUEST_FIELD]["nonce"] = "nonce-overlay-ok"
+    harness["status_path"].write_text(json.dumps(fresh_status), encoding="utf-8")
+    if entry == "supervisor":
+        assert bridge.process_release_lease_issuance(
+            loaded,
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: dispatched.append(kw),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            now=NOW,
+        )
+        assert len(dispatched) == 1
+    else:
+        lease, errors = bridge.issue_manual_release_lease(
+            loaded,
+            task_id=TASK_ID,
+            target_environment="staging",
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+            state_uri=_ENVIRONMENTS["staging"]["state_uri"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            state_store_factory=bridge.LeaseStateStore,
+            now=NOW,
+        )
+        assert lease is not None and errors == []
+    assert len(env["ids"]("staging")) == 1
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "lost_write_ack",
+        "readback_failure",
+        "post_write_revalidation_list_failure",
+        "post_write_revalidation_get_failure",
+        "retry_revalidation_failure",
+        "post_issued_list_failure",
+        "post_issued_get_failure",
+    ],
+)
+@pytest.mark.parametrize(
+    "pair",
+    ["supervisor_only", "cli_only", "supervisor_then_cli", "cli_then_supervisor"],
+)
+def test_v23_writer_transient_faults_keep_issuing_and_recover_once(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    fault: str, pair: str,
+) -> None:
+    """v23 Item 2: writer's own transient write/readback/revalidation faults keep issuing and deliver once."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    _write_canonical_config(harness["config"])
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+
+    settings_uri = _ENVIRONMENTS["staging"]["state_uri"]
+    store = env["stores"][settings_uri]
+    orig_record_issued = store.record_issued
+    orig_get = store.get
+    orig_list = store.list_keyed_records
+    orig_commit = supervisor.commit_canonical_task_transition
+
+    state = {"fault_active": True, "wrote": False, "injected": False, "rejected_once": False, "issued_committed": False}
+
+    def record_issued(lease, **kwargs):
+        row = orig_record_issued(lease, **kwargs)
+        state["wrote"] = True
+        if state["fault_active"] and fault == "lost_write_ack":
+            state["injected"] = True
+            raise LeaseStateError("synthetic-lost-write-ack")
+        return row
+
+    def gated_get(lease_id):
+        if state["fault_active"] and state["wrote"]:
+            if fault == "readback_failure" and not state["injected"]:
+                state["injected"] = True
+                raise LeaseStateError("synthetic-readback-failure")
+            if fault == "post_write_revalidation_get_failure" or (
+                fault == "post_issued_get_failure" and state["issued_committed"]
+            ):
+                state["injected"] = True
+                raise LeaseStateError("synthetic-post-reval-get-failure")
+        return orig_get(lease_id)
+
+    def gated_list():
+        if state["fault_active"] and state["wrote"]:
+            if fault == "post_write_revalidation_list_failure" or (
+                fault == "post_issued_list_failure" and state["issued_committed"]
+            ):
+                state["injected"] = True
+                raise LeaseStateError("synthetic-post-reval-list-failure")
+            if fault == "retry_revalidation_failure" and state["rejected_once"]:
+                state["injected"] = True
+                raise LeaseStateError("synthetic-retry-reval-list-failure")
+        return orig_list()
+
+    def gated_commit(cfg, candidate):
+        if fault == "retry_revalidation_failure" and state["wrote"] and not state["rejected_once"]:
+            live = _task_on_disk(candidate, TASK_ID)
+            if isinstance(live, dict) and (live.get(bridge.ISSUANCE_FIELD) or {}).get("state") == "issued":
+                state["rejected_once"] = True
+                return False
+        result = orig_commit(cfg, candidate)
+        live = _task_on_disk(_read_status(harness), TASK_ID)
+        if result and (live.get(bridge.ISSUANCE_FIELD) or {}).get("state") == "issued":
+            state["issued_committed"] = True
+        return result
+
+    def _task_on_disk(doc, tid):
+        return next((t for t in doc.get("tasks", []) if t.get("id") == tid), None)
+
+    monkeypatch.setattr(store, "record_issued", record_issued)
+    monkeypatch.setattr(store, "get", gated_get)
+    monkeypatch.setattr(store, "list_keyed_records", gated_list)
+
+    dispatched: list[dict] = []
+    cli_deliveries: list[dict] = []
+    secret_calls: list[str] = []
+
+    def load_key(_):
+        secret_calls.append("secret")
+        return harness["private_key"]
+
+    def invoke(who: str, commit_fn=None) -> None:
+        if who == "supervisor":
+            bridge.process_release_lease_issuance(
+                harness["config"],
+                commit_status=commit_fn or orig_commit,
+                private_key_loader=load_key,
+                public_key_loader=lambda *_: harness["private_key"].public_key(),
+                dispatch=lambda **kw: dispatched.append(kw),
+                ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+                now=NOW,
+            )
+        else:
+            lease, _ = bridge.issue_manual_release_lease(
+                harness["config"],
+                task_id=TASK_ID,
+                target_environment="staging",
+                github_repository="example/odayplus",
+                dispatch_ref="release/staging",
+                dispatch_ref_sha=env["commits"]["e_staging"],
+                state_uri=settings_uri,
+                commit_status=commit_fn or orig_commit,
+                private_key_loader=load_key,
+                public_key_loader=lambda *_: harness["private_key"].public_key(),
+                ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+                state_store_factory=bridge.LeaseStateStore,
+                now=NOW,
+            )
+            if lease is not None:
+                cli_deliveries.append(lease)
+
+    first, second = {
+        "supervisor_only": ("supervisor", "supervisor"),
+        "cli_only": ("cli", "cli"),
+        "supervisor_then_cli": ("supervisor", "cli"),
+        "cli_then_supervisor": ("cli", "supervisor"),
+    }[pair]
+
+    def _count_rows() -> int:
+        prev = state["fault_active"]
+        state["fault_active"] = False
+        try:
+            return len(orig_list())
+        finally:
+            state["fault_active"] = prev
+
+    invoke(first, commit_fn=gated_commit)
+    assert state["injected"], f"fault {fault} was not injected"
+    expected_state = "issued" if fault.startswith("post_issued_") else "issuing"
+    assert env["record"]("staging")["state"] == expected_state
+    if expected_state == "issued":
+        assert state["issued_committed"]
+        assert env["record"]("staging")["dispatch"] == "pending"
+    assert _count_rows() == 1
+    assert dispatched == [] and cli_deliveries == []
+    assert secret_calls == ["secret"]
+
+    # While the transient fault persists, a retry never blocks or re-signs.
+    if fault != "lost_write_ack" and fault != "readback_failure":
+        invoke(second)
+        assert env["record"]("staging")["state"] == expected_state
+        assert _count_rows() == 1
+        assert secret_calls == ["secret"]
+
+    # Clear the fault: recovery delivers the exact original lease ONCE without re-signing.
+    state["fault_active"] = False
+    invoke(second)
+    assert env["record"]("staging")["state"] in ("issued", "dispatched")
+    assert len(env["ids"]("staging")) == 1
+    assert len(dispatched) + len(cli_deliveries) == 1
+    assert secret_calls == ["secret"]
+
+    # Further call from the other entry delivers nothing more.
+    invoke(first)
+    assert len(dispatched) + len(cli_deliveries) == 1
+    assert secret_calls == ["secret"]
+
+
+def test_v23_confirmed_refusal_after_write_still_blocks_and_revokes(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v23 Item 2: confirmed withdrawal after durable write still revokes and blocks."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    _write_canonical_config(harness["config"])
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+
+    settings_uri = _ENVIRONMENTS["staging"]["state_uri"]
+    store = env["stores"][settings_uri]
+    orig_record_issued = store.record_issued
+
+    def withdraw_after_write(lease, **kwargs):
+        row = orig_record_issued(lease, **kwargs)
+        disk = _read_status(harness)
+        disk["tasks"][1][bridge.REQUEST_FIELD]["status"] = "withdrawn"
+        assert supervisor.commit_canonical_task_transition(harness["config"], disk)
+        return row
+
+    monkeypatch.setattr(store, "record_issued", withdraw_after_write)
+    assert env["run"](commit=supervisor.commit_canonical_task_transition)
+    assert env["dispatched"] == []
+    assert env["record"]("staging")["state"] == "blocked"
+    ids = env["ids"]("staging")
+    assert len(ids) == 1 and store.get(ids[0])["state"] == "revoked"
+
+
+@pytest.mark.parametrize("entry", ["supervisor", "cli"])
+@pytest.mark.parametrize("concurrent_update", ["withdrawal", "blocker", "ai_status_sync_revision"])
+def test_v23_unversioned_board_real_writer_barrier_preserves_concurrent_update(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    entry: str, concurrent_update: str,
+) -> None:
+    """v23 Item 3: barrier between _task_issuance_lock precheck and real supervisor lock preserves updates."""
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    current.pop("_status_write_revision", None)
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    _write_canonical_config(harness["config"])
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+
+    orig_commit = supervisor.commit_canonical_task_transition
+    barrier_hit = threading.Event()
+    writer_done = threading.Event()
+    observed_writer_rev: list[str] = []
+    injected = {"done": False}
+
+    def barrier_commit(cfg, candidate):
+        if not injected["done"] and not threading.current_thread().name.startswith("concurrent-writer"):
+            injected["done"] = True
+            barrier_hit.set()
+            assert writer_done.wait(timeout=10)
+        return orig_commit(cfg, candidate)
+
+    def concurrent_canonical_write() -> None:
+        assert barrier_hit.wait(timeout=10)
+        live = _read_status(harness)
+        if concurrent_update == "withdrawal":
+            live["tasks"][1][bridge.REQUEST_FIELD]["status"] = "withdrawn"
+        elif concurrent_update == "blocker":
+            live.setdefault("blockers", []).append({"task_id": TASK_ID, "status": "open"})
+        else:
+            live["tasks"][1]["concurrent_note"] = "normal-writer-update"
+        assert orig_commit(harness["config"], live)
+        observed_writer_rev.append(live["_status_write_revision"])
+        writer_done.set()
+
+    writer = threading.Thread(target=concurrent_canonical_write, name="concurrent-writer")
+    writer.start()
+
+    dispatched: list[dict] = []
+    cli_out: list[tuple[dict | None, list[str]]] = []
+    if entry == "supervisor":
+        bridge.process_release_lease_issuance(
+            harness["config"],
+            commit_status=barrier_commit,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: dispatched.append(kw),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            now=NOW,
+        )
+    else:
+        cli_out.append(
+            bridge.issue_manual_release_lease(
+                harness["config"],
+                task_id=TASK_ID,
+                target_environment="staging",
+                github_repository="example/odayplus",
+                dispatch_ref="release/staging",
+                dispatch_ref_sha=env["commits"]["e_staging"],
+                state_uri=_ENVIRONMENTS["staging"]["state_uri"],
+                commit_status=barrier_commit,
+                private_key_loader=lambda _: harness["private_key"],
+                public_key_loader=lambda *_: harness["private_key"].public_key(),
+                ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+                state_store_factory=bridge.LeaseStateStore,
+                now=NOW,
+            )
+        )
+    writer.join(timeout=10)
+    assert not writer.is_alive() and injected["done"] and observed_writer_rev
+
+    disk = _read_status(harness)
+    assert disk["_status_write_revision"] == observed_writer_rev[0]
+    assert bridge.ISSUANCE_FIELD not in disk["tasks"][1]
+    if concurrent_update == "withdrawal":
+        assert disk["tasks"][1][bridge.REQUEST_FIELD]["status"] == "withdrawn"
+    elif concurrent_update == "blocker":
+        assert {"task_id": TASK_ID, "status": "open"} in disk["blockers"]
+    else:
+        assert disk["tasks"][1]["concurrent_note"] == "normal-writer-update"
+    assert env["ids"]("staging") == []
+    assert dispatched == []
+    assert not cli_out or cli_out[0][0] is None
+    activity = harness["activity_path"].read_text(encoding="utf-8")
+    assert "stale_status_write_rejected" in activity
+
+
+@pytest.mark.parametrize("entry", ["supervisor", "cli"])
+@pytest.mark.parametrize(
+    "drift_case",
+    [
+        "conflicting_status_root_env",
+        "config_path_pin_mismatch",
+        "absolute_status_file_other_valid_board",
+        "absolute_activity_log_other_valid_board",
+        "overlay_tasks_path_drift",
+        "overlay_task_id_field_drift",
+        "overlay_invalid_schema",
+    ],
+)
+def test_v23_trusted_config_root_absolute_path_and_schema_drift_refused(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, entry: str, drift_case: str,
+) -> None:
+    """v23 Item 4: both entries reject root/pin conflicts, other-board absolute paths, and schema drift."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    cfg_path = _write_canonical_config(harness["config"])
+    overlay_path = cfg_path.with_name("config.local.json")
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+
+    loaded_cfg = copy.deepcopy(harness["config"])
+    other_board = tmp_path / "other-valid-board"
+    (other_board / ".orchestrator").mkdir(parents=True, exist_ok=True)
+    other_status = other_board / "ai-status.json"
+    other_activity = other_board / "ai-activity-log.jsonl"
+    other_status.write_text(json.dumps(current), encoding="utf-8")
+    other_cfg = copy.deepcopy(harness["config"])
+    other_cfg["paths"]["status_file"] = str(other_status)
+    other_cfg["paths"]["activity_log"] = str(other_activity)
+    other_cfg_path = other_board / ".orchestrator" / "config.json"
+    other_cfg_path.write_text(json.dumps(other_cfg), encoding="utf-8")
+
+    if drift_case == "conflicting_status_root_env":
+        monkeypatch.setenv("ORCH_STATUS_ROOT", str(other_board))
+    elif drift_case == "config_path_pin_mismatch":
+        monkeypatch.setenv("ORCH_CONFIG_PATH", str(other_cfg_path))
+    elif drift_case == "absolute_status_file_other_valid_board":
+        loaded_cfg = other_cfg
+    elif drift_case == "absolute_activity_log_other_valid_board":
+        loaded_cfg["paths"]["activity_log"] = str(other_activity)
+    elif drift_case == "overlay_tasks_path_drift":
+        overlay_path.write_text(json.dumps({"schema": {"tasks_path": "items"}}), encoding="utf-8")
+    elif drift_case == "overlay_task_id_field_drift":
+        overlay_path.write_text(json.dumps({"schema": {"task_id_field": "key"}}), encoding="utf-8")
+    elif drift_case == "overlay_invalid_schema":
+        overlay_path.write_text(json.dumps({"schema": {"tasks_path": ""}}), encoding="utf-8")
+
+    board_paths = [harness["status_path"], harness["activity_path"], other_status, other_activity]
+    before = {path: path.read_bytes() if path.exists() else None for path in board_paths}
+    dispatched: list[dict] = []
+    if entry == "supervisor":
+        assert not bridge.process_release_lease_issuance(
+            loaded_cfg,
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: pytest.fail("config drift must not load signing key"),
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: dispatched.append(kw),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            now=NOW,
+        )
+        assert dispatched == []
+    else:
+        lease, errors = bridge.issue_manual_release_lease(
+            loaded_cfg,
+            task_id=TASK_ID,
+            target_environment="staging",
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+            state_uri=_ENVIRONMENTS["staging"]["state_uri"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: pytest.fail("config drift must not load signing key"),
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            state_store_factory=bridge.LeaseStateStore,
+            now=NOW,
+        )
+        assert lease is None and bridge._ISSUER_CONFIG_DRIFT in errors
+
+    assert env["ids"]("staging") == []
+    assert env["ids"]("production") == []
+    assert {path: path.read_bytes() if path.exists() else None for path in board_paths} == before
+
+
+@pytest.mark.parametrize(
+    "pair",
+    ["supervisor_fresh_cli_recovery", "cli_fresh_supervisor_recovery"],
+)
+@pytest.mark.parametrize("fault", ["lost_write_ack", "readback_failure"])
+def test_v23_overlapping_writer_fault_and_recovery_deliver_once(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    pair: str, fault: str,
+) -> None:
+    """v23 Item 2: fresh writer write/readback fault overlapping recovery keeps issuing and delivers once."""
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    _write_canonical_config(harness["config"])
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+
+    settings_uri = _ENVIRONMENTS["staging"]["state_uri"]
+    store = env["stores"][settings_uri]
+    orig_record_issued = store.record_issued
+    orig_get = store.get
+    orig_list = store.list_keyed_records
+
+    fault_active = {"on": True}
+    wrote = threading.Event()
+    fresh_fault_hit = threading.Event()
+    recovery_done = threading.Event()
+    fresh_tid: list[int] = []
+    recovery_tid: list[int] = []
+    secret_calls: list[str] = []
+    dispatched: list[dict] = []
+    cli_deliveries: list[dict] = []
+
+    def _load_key(_):
+        secret_calls.append("secret")
+        return harness["private_key"]
+
+    def gated_record_issued(lease, **kwargs):
+        row = orig_record_issued(lease, **kwargs)
+        wrote.set()
+        if fault_active["on"] and fault == "lost_write_ack":
+            fresh_fault_hit.set()
+            assert recovery_done.wait(timeout=10)
+            raise LeaseStateError("synthetic-overlap-lost-ack")
+        return row
+
+    def gated_get(lease_id):
+        if fault_active["on"] and wrote.is_set():
+            tid = threading.get_ident()
+            if fault == "readback_failure" and tid == (fresh_tid[0] if fresh_tid else -1):
+                fresh_fault_hit.set()
+                assert recovery_done.wait(timeout=10)
+                raise LeaseStateError("synthetic-overlap-readback-fault")
+            if tid == (recovery_tid[0] if recovery_tid else -1):
+                raise LeaseStateError("synthetic-overlap-recovery-get-fault")
+        return orig_get(lease_id)
+
+    def gated_list():
+        if fault_active["on"] and wrote.is_set() and threading.get_ident() == (recovery_tid[0] if recovery_tid else -1):
+            raise LeaseStateError("synthetic-overlap-recovery-list-fault")
+        return orig_list()
+
+    monkeypatch.setattr(store, "record_issued", gated_record_issued)
+    monkeypatch.setattr(store, "get", gated_get)
+    monkeypatch.setattr(store, "list_keyed_records", gated_list)
+
+    def run_sv(is_fresh: bool) -> None:
+        if is_fresh:
+            fresh_tid.append(threading.get_ident())
+        else:
+            recovery_tid.append(threading.get_ident())
+            assert fresh_fault_hit.wait(timeout=10)
+        try:
+            bridge.process_release_lease_issuance(
+                harness["config"],
+                commit_status=supervisor.commit_canonical_task_transition,
+                private_key_loader=_load_key,
+                public_key_loader=lambda *_: harness["private_key"].public_key(),
+                dispatch=lambda **kw: dispatched.append(kw),
+                ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+                now=NOW,
+            )
+        finally:
+            if not is_fresh:
+                recovery_done.set()
+
+    def run_cli(is_fresh: bool) -> None:
+        if is_fresh:
+            fresh_tid.append(threading.get_ident())
+        else:
+            recovery_tid.append(threading.get_ident())
+            assert fresh_fault_hit.wait(timeout=10)
+        try:
+            lease, _ = bridge.issue_manual_release_lease(
+                harness["config"],
+                task_id=TASK_ID,
+                target_environment="staging",
+                github_repository="example/odayplus",
+                dispatch_ref="release/staging",
+                dispatch_ref_sha=env["commits"]["e_staging"],
+                state_uri=settings_uri,
+                commit_status=supervisor.commit_canonical_task_transition,
+                private_key_loader=_load_key,
+                public_key_loader=lambda *_: harness["private_key"].public_key(),
+                ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+                state_store_factory=bridge.LeaseStateStore,
+                now=NOW,
+            )
+            if lease is not None:
+                cli_deliveries.append(lease)
+        finally:
+            if not is_fresh:
+                recovery_done.set()
+
+    sv_fresh = pair == "supervisor_fresh_cli_recovery"
+    t_fresh = threading.Thread(target=run_sv if sv_fresh else run_cli, args=(True,))
+    t_rec = threading.Thread(target=run_cli if sv_fresh else run_sv, args=(False,))
+    t_fresh.start()
+    t_rec.start()
+    t_fresh.join(timeout=20)
+    t_rec.join(timeout=20)
+    assert not t_fresh.is_alive() and not t_rec.is_alive()
+
+    fault_active["on"] = False
+    assert env["record"]("staging")["state"] == "issuing"
+    assert len(env["ids"]("staging")) == 1
+    assert secret_calls == ["secret"]
+    assert dispatched == [] and cli_deliveries == []
+
+    # After the transient faults clear, recovery delivers the original lease exactly once.
+    if sv_fresh:
+        run_cli(False)
+        assert len(cli_deliveries) == 1
+    else:
+        run_sv(False)
+        assert len(dispatched) == 1
+    assert env["record"]("staging")["state"] in ("issued", "dispatched")
+    assert len(env["ids"]("staging")) == 1
+    assert secret_calls == ["secret"]
+    assert len(dispatched) + len(cli_deliveries) == 1
+
+
+@pytest.mark.parametrize("entry", ["supervisor", "cli"])
+def test_v26_delayed_normal_writer_preserves_first_release_revision(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    """A normal writer reads the legacy board BEFORE the release entry commits."""
+    import concurrent.futures
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    current.pop("_status_write_revision", None)
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+    commit = supervisor.commit_canonical_task_transition
+    harness["commit"] = commit
+    read_done = threading.Event()
+    release_done = threading.Event()
+
+    def delayed_normal_writer():
+        snapshot = supervisor.load_status(harness["config"])
+        assert "_status_write_revision" not in snapshot
+        snapshot["tasks"][1]["next"] = "stale ordinary update"
+        read_done.set()
+        assert release_done.wait(timeout=10)
+        return commit(harness["config"], snapshot), snapshot
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(delayed_normal_writer)
+        try:
+            assert read_done.wait(timeout=10)
+            if entry == "supervisor":
+                assert env["run"](commit=commit)
+            else:
+                lease, errors = _cli_manual_issue(harness, env, monkeypatch)
+                assert lease is not None and errors == []
+            winner = _read_status(harness)
+        finally:
+            release_done.set()
+        accepted, refreshed = writer.result(timeout=10)
+
+    assert not accepted
+    assert refreshed == winner == _read_status(harness)
+    assert winner["tasks"][1][bridge.ISSUANCE_FIELD]["state"] in ("issued", "dispatched")
+    assert len(env["ids"]("staging")) == 1
+    deliveries = len(env["dispatched"])
+    assert not env["run"](commit=commit)
+    assert len(env["dispatched"]) == deliveries
+    lease, errors = _cli_manual_issue(harness, env, monkeypatch)
+    assert lease is None and errors
+    assert len(env["ids"]("staging")) == 1
+
+
+@pytest.mark.parametrize("entry", ["supervisor", "cli"])
+@pytest.mark.parametrize("writer_wins", [True, False])
+def test_v26_final_authorization_and_create_share_canonical_lock(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    entry: str, writer_wins: bool,
+) -> None:
+    """The ordinary writer either replaces approval before admission or waits for CAS."""
+    import concurrent.futures
+    import contextlib
+    import fcntl
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+    commit = supervisor.commit_canonical_task_transition
+    harness["commit"] = commit
+    original_guard = bridge._issuance_write_guard
+    original_flock = fcntl.flock
+    lock_attempted = threading.Event()
+    cas_finished = threading.Event()
+    observed: list[bool] = []
+    lock_path = harness["status_path"].with_name("ai-status.json.lock")
+
+    def replace_approval():
+        snapshot = supervisor.load_status(harness["config"])
+        snapshot["tasks"][1][bridge.REQUEST_FIELD]["approval_id"] = "replacement-approval"
+        snapshot["tasks"][1][bridge.REQUEST_FIELD]["nonce"] = "replacement-nonce"
+        accepted = commit(harness["config"], snapshot)
+        observed.append(cas_finished.is_set())
+        return accepted
+
+    def signaling_flock(fd, operation):
+        if threading.current_thread().name.startswith("canonical-replacement") and operation == fcntl.LOCK_EX:
+            lock_attempted.set()
+        return original_flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", signaling_flock)
+
+    @contextlib.contextmanager
+    def guard(config, **kwargs):
+        if writer_wins:
+            assert replace_approval()
+        with original_guard(config, **kwargs) as allowed:
+            if allowed:
+                # A distinct open description cannot acquire the ordinary writer's
+                # lock while the final check and store CAS are in progress.
+                with lock_path.open("a+") as probe:
+                    try:
+                        original_flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        original_flock(probe.fileno(), fcntl.LOCK_UN)
+                        pytest.fail("durable creation is outside the canonical status transaction")
+                replacement = pool.submit(replace_approval)
+                pending.append(replacement)
+                assert lock_attempted.wait(timeout=10)
+                assert not replacement.done()
+                yield True
+                cas_finished.set()
+            else:
+                yield False
+
+    # Join outside the guard, after it has released the canonical lock.
+    pending: list = []
+    monkeypatch.setattr(bridge, "_issuance_write_guard", guard)
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="canonical-replacement",
+    ) as pool:
+        if entry == "supervisor":
+            env["run"](commit=commit)
+        else:
+            lease, errors = _cli_manual_issue(harness, env, monkeypatch)
+            if writer_wins:
+                assert lease is None and errors
+        for replacement in pending:
+            assert replacement.result(timeout=10)
+    if writer_wins:
+        assert observed == [False]
+        assert env["ids"]("staging") == []
+        assert env["dispatched"] == []
+    else:
+        assert cas_finished.is_set() and observed == [True]
+        assert len(env["ids"]("staging")) == 1
+
+
+@pytest.mark.parametrize("first_entry", ["supervisor", "cli"])
+@pytest.mark.parametrize("recovery", ["overlap", "withdrawn", "expired", "wrong_key", "blocked", "approved_at"])
+def test_v30_post_issued_fault_resumes_original_with_one_delivery_claim(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    first_entry: str, recovery: str,
+) -> None:
+    """Fault only AFTER the real issued CAS; recover through the two formal entries."""
+    import concurrent.futures
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    _write_canonical_config(harness["config"])
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+    commit = supervisor.commit_canonical_task_transition
+    store = env["stores"][_ENVIRONMENTS["staging"]["state_uri"]]
+    original_list = store.list_keyed_records
+    state = {"fault": True, "issued": False}
+    signing_calls: list[str] = []
+    deliveries: list[dict] = []
+
+    def committing(cfg, doc):
+        accepted = commit(cfg, doc)
+        record = env["record"]("staging")
+        if accepted and record and record["state"] == "issued":
+            state["issued"] = True
+        return accepted
+
+    def listing():
+        if state["issued"] and state["fault"]:
+            raise LeaseStateError("post-issued-only-lookup-fault")
+        return original_list()
+
+    monkeypatch.setattr(store, "list_keyed_records", listing)
+
+    def load_key(_):
+        signing_calls.append("sign")
+        return harness["private_key"]
+
+    def invoke(entry):
+        public_key = (
+            native_lease.Ed25519PrivateKey.generate().public_key()
+            if recovery == "wrong_key" and not state["fault"]
+            else harness["private_key"].public_key()
+        )
+        options = dict(
+            commit_status=committing, private_key_loader=load_key,
+            public_key_loader=lambda *_: public_key,
+            ref_resolver=bridge.resolve_ref_sha, now=NOW,
+        )
+        if entry == "cli":
+            lease, _ = bridge.issue_manual_release_lease(
+                harness["config"], task_id=TASK_ID, target_environment="staging",
+                github_repository="example/odayplus", dispatch_ref="release/staging",
+                dispatch_ref_sha=env["commits"]["e_staging"],
+                state_uri=_ENVIRONMENTS["staging"]["state_uri"],
+                state_store_factory=bridge.LeaseStateStore, **options,
+            )
+            if lease is not None:
+                deliveries.append(lease)
+        else:
+            bridge.process_release_lease_issuance(
+                harness["config"], dispatch=lambda **kw: deliveries.append(kw["lease"]), **options,
+            )
+
+    invoke(first_entry)
+    pending = env["record"]("staging")
+    assert state["issued"] and pending["state"] == "issued" and pending["dispatch"] == "pending"
+    assert signing_calls == ["sign"] and deliveries == []
+    original_id = pending["receipt"]["lease_id"]
+    assert len(original_list()) == 1
+    state["fault"] = False
+
+    if recovery == "overlap":
+        rendezvous = threading.Barrier(2)
+        original_admission = bridge._revalidate_reserved_admission
+
+        def admission(*args, **kwargs):
+            result = original_admission(*args, **kwargs)
+            if kwargs.get("expected_state") == "issued":
+                assert result is not None and not result[4]
+                rendezvous.wait(timeout=20)
+            return result
+
+        monkeypatch.setattr(bridge, "_revalidate_reserved_admission", admission)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(invoke, entry) for entry in ("cli", "supervisor")]
+            for future in futures:
+                future.result(timeout=60)
+        monkeypatch.setattr(bridge, "_revalidate_reserved_admission", original_admission)
+        assert len(deliveries) == 1 and deliveries[0]["lease_id"] == original_id
+    else:
+        live = _read_status(harness)
+        task = live["tasks"][1]
+        if recovery == "withdrawn":
+            task[bridge.REQUEST_FIELD]["status"] = "withdrawn"
+        elif recovery == "expired":
+            task[bridge.REQUEST_FIELD]["expires_at"] = (NOW - timedelta(seconds=1)).isoformat()
+        elif recovery == "blocked":
+            live.setdefault("blockers", []).append({"task_id": TASK_ID, "status": "open"})
+        elif recovery == "approved_at":
+            # The fingerprint stays equal, but this is not the authorization
+            # which owns the pending checkpoint. It cannot be adopted on retry.
+            task[bridge.REQUEST_FIELD]["approved_at"] = (NOW - timedelta(seconds=1)).isoformat()
+        assert commit(harness["config"], live)
+        evidence = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+        invoke("cli")
+        invoke("supervisor")
+        if recovery == "approved_at":
+            assert evidence == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
+            assert env["record"]("staging") == pending
+        assert deliveries == []
+        if recovery == "withdrawn":
+            assert store.get(original_id)["state"] == "revoked"
+
+    # Terminal delivery claims and confirmed refusals never sign a replacement.
+    invoke("cli")
+    invoke("supervisor")
+    assert signing_calls == ["sign"]
+    assert len(original_list()) == 1
+    assert len(deliveries) == (1 if recovery == "overlap" else 0)
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        "primary_config_pin", "legacy_config_pin", "cli_other_config",
+        "primary_root_relative", "primary_root_missing", "primary_root_file",
+        "legacy_root_relative", "legacy_root_missing", "roots_disagree", "no_root_other_config",
+        "status_path", "activity_path", "overlay_activity_path",
+    ],
+)
+def test_startup_preserves_original_declarations_and_refuses_without_board_writes(
+    harness: dict, monkeypatch: pytest.MonkeyPatch, conflict: str,
+) -> None:
+    """Use main's real selection/loading, before locks, runtime writes or issuance."""
+    import os
+    import sys
+
+    cfg = _write_canonical_config(harness["config"])
+    other = harness["root"] / "other-board"
+    other.mkdir()
+    other_cfg = copy.deepcopy(harness["config"])
+    other_cfg["paths"] = {
+        "status_file": str(other / "ai-status.json"),
+        "activity_log": str(other / "ai-activity-log.jsonl"),
+    }
+    other_config = _write_canonical_config(other_cfg)
+    paths = [harness["status_path"], harness["activity_path"], *(Path(p) for p in other_cfg["paths"].values())]
+    paths[1].write_text("{\"type\":\"original-board\"}\n", encoding="utf-8")
+    paths[2].write_bytes(harness["status_path"].read_bytes())
+    paths[3].write_text("{\"type\":\"other-board\"}\n", encoding="utf-8")
+    selected = cfg
+    if conflict == "primary_config_pin":
+        monkeypatch.setenv("ORCH_CONFIG_PATH", str(other_config))
+    elif conflict == "legacy_config_pin":
+        monkeypatch.setenv("PANTHEON_CONFIG_PATH", str(other_config))
+    elif conflict == "cli_other_config":
+        selected = other_config
+    elif conflict.startswith("primary_root_") or conflict.startswith("legacy_root_"):
+        name = "ORCH_STATUS_ROOT" if conflict.startswith("primary") else "PANTHEON_STATUS_ROOT"
+        kind = conflict.rsplit("_", 1)[1]
+        value = {"relative": "relative-board", "missing": str(other / "missing"), "file": str(paths[2])}[kind]
+        monkeypatch.setenv(name, value)
+    elif conflict == "roots_disagree":
+        monkeypatch.setenv("ORCH_STATUS_ROOT", str(other))
+    elif conflict == "no_root_other_config":
+        selected = other_config
+        monkeypatch.delenv("PANTHEON_STATUS_ROOT")
+        monkeypatch.setattr(bridge, "__file__", str(cfg.parent / "release_lease_integration.py"))
+    elif conflict in ("status_path", "activity_path"):
+        key = "status_file" if conflict == "status_path" else "activity_log"
+        harness["config"]["paths"][key] = other_cfg["paths"][key]
+        cfg.write_text(json.dumps(harness["config"]), encoding="utf-8")
+    else:
+        cfg.with_name("config.local.json").write_text(
+            json.dumps({"paths": {"activity_log": other_cfg["paths"]["activity_log"]}}), encoding="utf-8",
+        )
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("untrusted startup must stop before touching either fleet")
+
+    for name in (
+        "acquire_singleton_lock", "terminate_other_supervisors", "write_supervisor_pid",
+        "install_termination_logging", "bootstrap_supervisor_runtime_state", "run_once",
+    ):
+        monkeypatch.setattr(supervisor, name, forbidden)
+    monkeypatch.setattr(sys, "argv", ["supervisor.py", "--config", str(selected), "--once", "--no-watch"])
+    names = ("ORCH_STATUS_ROOT", "PANTHEON_STATUS_ROOT", "ORCH_CONFIG_PATH", "PANTHEON_CONFIG_PATH")
+    declarations = {name: os.environ.get(name) for name in names}
+    before = {path: path.read_bytes() for path in paths}
+    assert supervisor.main() == os.EX_CONFIG
+    assert {name: os.environ.get(name) for name in names} == declarations
+    assert {path: path.read_bytes() for path in paths} == before
+    assert harness["store"].list_records() == []
+
+
+@pytest.mark.parametrize("selection", ["cli", "root_default", "no_declared_root", "no_declared_root_default", "disabled_external"])
+def test_startup_trusted_selection_and_disabled_issuer_keep_existing_flow(
+    harness: dict, monkeypatch: pytest.MonkeyPatch, selection: str,
+) -> None:
+    import os
+    import sys
+    from unittest.mock import patch
+
+    import common
+
+    config = harness["config"]
+    cfg = _write_canonical_config(config)
+    argv = ["supervisor.py", "--once", "--no-watch"]
+    if selection not in ("root_default", "no_declared_root_default"):
+        argv.extend(["--config", str(cfg)])
+    if selection.startswith("no_declared_root"):
+        monkeypatch.delenv("PANTHEON_STATUS_ROOT")
+        # Simulate the code checkout's documented default, not an inferred board.
+        monkeypatch.setattr(bridge, "__file__", str(cfg.parent / "release_lease_integration.py"))
+    elif selection == "disabled_external":
+        config["release_lease_issuer"]["enabled"] = False
+        _write_canonical_config(config)
+        monkeypatch.setenv("ORCH_STATUS_ROOT", "invalid-but-ordinary-disabled-startup")
+        monkeypatch.delenv("PANTHEON_STATUS_ROOT")
+    # The real resolve_path/load_config must operate solely on the synthetic checkout.
+    code_root = harness["root"] / "separate-code-checkout" if selection == "root_default" else harness["root"]
+    monkeypatch.setattr(common, "ROOT", code_root)
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(supervisor, "acquire_singleton_lock", lambda _: True)
+    monkeypatch.setattr(supervisor, "runtime_selection_refusal", lambda: None)
+    for name in (
+        "terminate_other_supervisors", "write_supervisor_pid", "install_termination_logging",
+        "bootstrap_supervisor_runtime_state",
+    ):
+        monkeypatch.setattr(supervisor, name, lambda *_a, **_kw: None)
+    monkeypatch.setattr(supervisor.atexit, "register", lambda *_a: None)
+    delivered = []
+    cycles = []
+
+    def once(loaded, **_kwargs):
+        cycles.append(loaded)
+        return bridge.process_release_lease_issuance(
+            loaded, commit_status=harness["commit"], now=NOW,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: delivered.append(kw),
+            ref_resolver=lambda *_a, **_kw: CANDIDATE_SHA,
+        )
+
+    monkeypatch.setattr(supervisor, "run_once", once)
+    declarations = dict(os.environ)
+    # main exports selected paths for its workers. In a clean CI process the
+    # fixture's delenv(..., raising=False) has no old value to restore, so those
+    # direct exports must stay inside this invocation rather than later tests.
+    with patch.dict(os.environ):
+        assert supervisor.main() == 0
+        assert len(cycles) == 1
+        assert os.environ["ORCH_CONFIG_PATH"] == str(cfg)
+        assert len(delivered) == (0 if selection == "disabled_external" else 1)
+        assert len(harness["store"].list_records()) == len(delivered)
+    assert dict(os.environ) == declarations
+
+
+@pytest.mark.parametrize("entry", ["supervisor", "cli"])
+@pytest.mark.parametrize("tasks_path", ["tasks", "items"])
+@pytest.mark.parametrize("condition", [
+    "valid", "dependency_blocked", "blocker_open", "archive_done", "archive_blocked",
+    "archive_nonce_audit", "archive_nonce_spent",
+])
+def test_configured_schema_controls_request_blocker_dependency_and_archive(
+    harness: dict, monkeypatch: pytest.MonkeyPatch, entry: str, tasks_path: str, condition: str,
+) -> None:
+    """Loaded/disk schema agree; literal id/tasks decoys never authorize or deny."""
+    config = harness["config"]
+    config["schema"] = {"tasks_path": tasks_path, "task_id_field": "key"}
+    status = _read_status(harness)
+    selected = copy.deepcopy(status["tasks"])
+    for task in selected:
+        task["key"] = task["id"]
+        task["id"] = "literal-id-is-not-the-configured-identity"
+    status["tasks"][0]["status"] = "blocked" if condition in ("valid", "archive_done") else "done"
+    status[tasks_path] = selected
+    if condition == "dependency_blocked":
+        selected[0]["status"] = "blocked"
+    if condition == "blocker_open":
+        status["blockers"] = [{"task_id": TASK_ID, "status": "open"}]
+    if condition in ("archive_done", "archive_blocked"):
+        selected.pop(0)
+        archive = harness["root"] / "ai-task-archive/tasks"
+        archive.mkdir(parents=True)
+        # The archive's envelope/snapshot identity contract is canonical id,
+        # independent of the configurable live-list schema.
+        from task_archive import archive_task_path
+
+        (archive / archive_task_path(DEPENDENCY_ID).name).write_text(json.dumps({
+            "task_id": DEPENDENCY_ID,
+            "terminal_status": "done" if condition == "archive_done" else "blocked",
+            "task": {"id": DEPENDENCY_ID, "status": "done" if condition == "archive_done" else "blocked"},
+        }), encoding="utf-8")
+    if condition.startswith("archive_nonce_"):
+        from task_archive import archive_task_path
+
+        archive = harness["root"] / "ai-task-archive/tasks"
+        archive.mkdir(parents=True)
+        (archive / archive_task_path(TASK_ID).name).write_text(json.dumps({
+            "task_id": TASK_ID,
+            "terminal_status": "done",
+            "task": {
+                "id": TASK_ID, "key": "not-the-archive-identity", "status": "done",
+                bridge.ISSUANCE_FIELD: {
+                    "state": "issuing" if condition == "archive_nonce_audit" else "issued",
+                    "request_fingerprint": bridge.request_fingerprint(TASK_ID, harness["request"]),
+                    "approval_nonce_digest": bridge._safe_digest(harness["request"]["nonce"]),
+                },
+            },
+        }), encoding="utf-8")
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+    _write_canonical_config(config)
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *_a, **_kw: True)
+    delivered = []
+    errors = []
+    observed_request_errors = []
+    validate_request = bridge.request_errors
+
+    def observe_request(*args, **kwargs):
+        result = validate_request(*args, **kwargs)
+        observed_request_errors.extend(result)
+        return result
+
+    monkeypatch.setattr(bridge, "request_errors", observe_request)
+    if entry == "supervisor":
+        bridge.process_release_lease_issuance(
+            config, commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: delivered.append(kw),
+            ref_resolver=lambda *_a, **_kw: CANDIDATE_SHA, now=NOW,
+        )
+    else:
+        lease, errors = bridge.issue_manual_release_lease(
+            config, task_id=TASK_ID, target_environment="dev",
+            github_repository="example/odayplus", dispatch_ref="dev",
+            dispatch_ref_sha=CANDIDATE_SHA,
+            state_uri=config["release_lease_issuer"]["state_uri"],
+            commit_status=supervisor.commit_canonical_task_transition,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            ref_resolver=lambda *_a, **_kw: CANDIDATE_SHA,
+            state_store_factory=bridge.LeaseStateStore, now=NOW,
+        )
+        if lease is not None:
+            delivered.append(lease)
+    allowed = condition in ("valid", "archive_done", "archive_nonce_audit")
+    assert len(delivered) == int(allowed), errors
+    assert len(harness["store"].list_records()) == int(allowed)
+    disk = _read_status(harness)
+    if tasks_path != "tasks":
+        assert disk["tasks"] == status["tasks"]
+    target = disk[tasks_path][-1]
+    assert target["key"] == TASK_ID and target["id"] == "literal-id-is-not-the-configured-identity"
+    if allowed:
+        assert target[bridge.ISSUANCE_FIELD]["state"] in ("issued", "dispatched")
+    elif entry == "supervisor":
+        assert target[bridge.ISSUANCE_FIELD]["state"] == "blocked"
+        errors = target[bridge.ISSUANCE_FIELD]["receipt"]["errors"]
+    if not allowed:
+        expected = "blocked or waiting" if condition == "blocker_open" else (
+            "nonce" if condition == "archive_nonce_spent" else "expected 'done'"
+        )
+        reasons = observed_request_errors if condition == "blocker_open" else errors
+        assert any(expected in error for error in reasons), reasons
+        assert not any("exactly match the task" in error or "not present" in error for error in errors)

@@ -70,7 +70,6 @@ from common import (
     is_task_brief_stale,
     isoformat_utc,
     load_config,
-    load_config_for_status_root,
     load_json,
     load_status,
     new_runtime_id,
@@ -382,41 +381,33 @@ def preserve_dead_worker_worktree(*args: Any, **kwargs: Any) -> QuarantineOutcom
 # source-based supervisor invariants.
 def write_status_snapshot_if_current(config: dict[str, Any], status: dict[str, Any]) -> bool:
     status_path = config_path(config, "status_file")
-    lock_path = status_path.with_name(f"{status_path.name}.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
     expected_revision = status.get(STATUS_WRITE_REVISION_FIELD)
 
-    with lock_path.open("a+", encoding="utf-8") as lock_handle:
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
-        try:
-            latest = load_json(status_path, default={}) or {}
-            actual_revision = latest.get(STATUS_WRITE_REVISION_FIELD)
-            if (
-                expected_revision is not None
-                and actual_revision is not None
-                and actual_revision != expected_revision
-            ):
-                status.clear()
-                status.update(latest)
-                write_activity_log(
-                    config,
-                    {
-                        "type": "stale_status_write_rejected",
-                        "message": (
-                            "Supervisor discarded a stale ai-status.json snapshot after "
-                            "a newer canonical writer advanced the status revision."
-                        ),
-                        "expected_revision": expected_revision,
-                        "actual_revision": actual_revision,
-                    },
-                )
-                return False
+    with status_transition.status_write_lock(config):
+        latest = load_json(status_path, default={}) or {}
+        actual_revision = latest.get(STATUS_WRITE_REVISION_FIELD)
+        # Missing is a real expected version, not permission to overwrite a
+        # board initialized by another writer since this snapshot was loaded.
+        if actual_revision != expected_revision:
+            status.clear()
+            status.update(latest)
+            write_activity_log(
+                config,
+                {
+                    "type": "stale_status_write_rejected",
+                    "message": (
+                        "Supervisor discarded a stale ai-status.json snapshot after "
+                        "a newer canonical writer advanced the status revision."
+                    ),
+                    "expected_revision": expected_revision,
+                    "actual_revision": actual_revision,
+                },
+            )
+            return False
 
-            status[STATUS_WRITE_REVISION_FIELD] = uuid.uuid4().hex
-            write_json(status_path, status)
-            return True
-        finally:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        status[STATUS_WRITE_REVISION_FIELD] = uuid.uuid4().hex
+        write_json(status_path, status)
+        return True
 
 
 def sync_status_pipeline(config: dict[str, Any], *, review_gate_task_id: str | None = None) -> bool:
@@ -6750,26 +6741,33 @@ def main() -> int:
     global SUPERVISOR_LOG_QUIET
     args = parse_args()
     SUPERVISOR_LOG_QUIET = args.quiet
+    status_root = authoritative_status_root()
     selected_config = str(
         args.config
         or os.environ.get(CONFIG_PATH_ENV_VAR)
         or os.environ.get("PANTHEON_CONFIG_PATH")
-        or ".orchestrator/config.json"
+        or (status_root / ".orchestrator/config.json" if status_root is not None else ".orchestrator/config.json")
     )
     selected_config_path = resolve_path(selected_config)
     if selected_config_path is None:
         raise RuntimeError(f"Unable to resolve orchestrator config path: {args.config}")
+    config_repo_root = (
+        selected_config_path.parent.parent
+        if selected_config_path.parent.name == ".orchestrator"
+        else selected_config_path.parent
+    )
+    config = anchor_config_paths(load_config(selected_config_path), status_root or config_repo_root)
+    raw_issuer = config.get("release_lease_issuer")
+    if isinstance(raw_issuer, dict) and raw_issuer.get("enabled") is True:
+        # Judge the original declarations before exporting a selected config or
+        # inferring a root for workers. Otherwise --config can erase a conflicting
+        # pin, and an invalid declared root can be silently replaced by a guess.
+        # The bridge owns the same provenance/effective-config rule for both entries.
+        if release_lease_integration._effective_config_errors(config, config_override=selected_config_path):
+            console_log("supervisor refused: untrusted release lease issuer configuration", quiet=args.quiet)
+            return os.EX_CONFIG
     os.environ[CONFIG_PATH_ENV_VAR] = str(selected_config_path)
-    status_root = authoritative_status_root()
-    if status_root is not None:
-        config = load_config_for_status_root(status_root)
-    else:
-        config_repo_root = (
-            selected_config_path.parent.parent
-            if selected_config_path.parent.name == ".orchestrator"
-            else selected_config_path.parent
-        )
-        config = anchor_config_paths(load_config(selected_config_path), config_repo_root)
+    if status_root is None:
         os.environ[STATUS_ROOT_ENV_VAR] = str(config_repo_root)
     if args.clear_provider_pause:
         state = load_runtime_state(config)

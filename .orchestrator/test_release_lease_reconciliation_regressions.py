@@ -301,12 +301,14 @@ def test_recovery_requires_the_exact_native_empty_reservation(
     elif change == "metadata":
         entry.pop("state_uri")
     elif change == "outer_ref_sha":
+        entry["receipt"].pop("dispatch_ref_sha", None)
         entry["dispatch_ref_sha"] = CANDIDATE_SHA
     elif change == "outer_ref_type":
         entry["dispatch_ref"] = 7
     elif change == "inner_ref":
-        entry["receipt"]["dispatch_ref"] = "dev"
+        entry["receipt"]["dispatch_ref"] = "release/other"
     elif change == "inner_ref_sha":
+        entry["dispatch_ref_sha"] = None
         entry["receipt"]["dispatch_ref_sha"] = CANDIDATE_SHA
     else:
         entry.pop("schema_version")
@@ -731,7 +733,7 @@ def test_archive_and_expired_submission_cannot_authorize_stale_actions(
             assert commit(config, latest)
         landed = commit(config, status)
         if state == "expired_before_dispatch" and boundary == "expired_cas":
-            assert not landed
+            assert not landed  # This invocation's stale terminal snapshot loses.
         if landed and state == "issued" and boundary.startswith("expired_"):
             clock[0] = NOW + timedelta(seconds=61)
             harness["store_clock"][0] = clock[0]
@@ -747,14 +749,25 @@ def test_archive_and_expired_submission_cannot_authorize_stale_actions(
     assert not revoked
     assert store.get(other["lease_id"]) == other_row
     assert store.get(originals[0]["lease_id"]) == (changed_rows[0] if changed_rows else originals[0])
-    settled = store.list_records(), list(default_entry["calls"])
-    default_entry["run"](commit=submit, clock=lambda: clock[0])
-    assert settled == (store.list_records(), list(default_entry["calls"]))
-    assert not revoked
     status = _read_status(harness)
     if boundary == "expired_cas":
         assert status["tasks"][1]["concurrent_note"] == "preserve competing revision"
         assert status["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issued"
+        assert status["tasks"][1][bridge.ISSUANCE_FIELD]["dispatch"] == "pending"
+    settled = store.list_records(), list(default_entry["calls"])
+    # A new cycle can settle the pending checkpoint against the latest board.
+    # Do not make the original one-shot competing CAS reject every later cycle.
+    default_entry["run"](clock=lambda: clock[0])
+    assert settled == (store.list_records(), list(default_entry["calls"]))
+    assert not revoked
+    if boundary == "expired_cas":
+        status = _read_status(harness)
+        assert status["tasks"][1]["concurrent_note"] == "preserve competing revision"
+        assert status["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "expired_before_dispatch"
+        assert status["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["admitted"] is False
+        terminal = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+        assert not default_entry["run"](clock=lambda: clock[0])
+        assert terminal == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
     terminal = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     assert not default_entry["run"](commit=submit, clock=lambda: clock[0])
     assert terminal == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
@@ -975,9 +988,26 @@ def test_a_withdrawal_after_the_issued_receipt_is_refused_and_retires_only_its_o
     calls = ["secret", "dispatch", *(["secret"] if path == "fresh" else [])]
     assert default_entry["calls"] == calls
     settled = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+    if company == "receipt":
+        # The first cycle left the other writer's snapshot untouched. A later
+        # cycle may refuse that same-bound pending checkpoint, but never deliver
+        # it, replace its audit metadata or clean up any other original.
+        assert default_entry["run"]()
+        task = _read_status(harness)["tasks"][1]
+        record = task[bridge.ISSUANCE_FIELD]
+        assert record["state"] == "blocked" and record["dispatch"] == "blocked"
+        assert record["operator_audit"] == "competing-writer"
+        assert _UNCLASSIFIED in record["receipt"]["errors"]
+        assert record["receipt"]["admitted"] is False
+        assert record["receipt"]["lease_id"] == own["lease_id"]
+        assert revoked == [own["lease_id"]]
+        after[own["lease_id"]] = store.get(own["lease_id"])
+        assert after[own["lease_id"]]["state"] == "revoked"
+        assert bridge._immutable_record(after[own["lease_id"]]) == bridge._immutable_record(own)
+        settled = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     assert not default_entry["run"]()
     assert settled == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
-    assert default_entry["calls"] == calls and len(revoked) == retired
+    assert default_entry["calls"] == calls and len(revoked) == (retired or company == "receipt")
     assert {row["lease_id"]: row for row in store.list_records()} == after
 
 
@@ -1397,9 +1427,13 @@ def test_lost_persistence_response_requires_the_exact_original_before_new_approv
 
     monkeypatch.setattr(store, "record_issued", lost_response)
     revoked = _count_revocations(harness, monkeypatch)
-    _assert_settled(harness, default_entry, now=NOW, expected=["lease validation failed"], calls=["secret"])
+    # v23: a lost persistence acknowledgement cannot exclude the checkpointed write,
+    # so the issuing reservation stays intact instead of terminating as blocked.
+    assert default_entry["run"](now=NOW)
     old = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
-    assert old["receipt"]["lease_state_uncertain"] is True and len(snapshots) == 1
+    assert old["state"] == "issuing" and len(snapshots) == 1
+    assert snapshots[0]["lease_id"] in [r["lease_id"] for r in old["receipt"]["owned_lease_receipts"]]
+    assert default_entry["calls"] == ["secret"]
     row = snapshots[0]
     if lifecycle == "revoked":
         store.revoke(row["lease"], reason="confirmed cancellation", expected_record=row)
@@ -1551,6 +1585,18 @@ def test_every_confirmed_original_survives_terminal_and_publication_paths(
     assert default_entry["calls"] == [] and store.get(other["lease_id"]) == other_before
     if raced:
         assert task["concurrent_note"] == "retain after duplicate cleanup"
+    if boundary == "blocked_submission_race":
+        # Duplicate cleanup succeeded, while only the terminal board CAS lost.
+        # Recovery settles the same pending checkpoint without signing, delivery
+        # or revoking either original a second time.
+        durable = store.list_records(), list(revoked)
+        assert default_entry["run"](clock=lambda: clock[0])
+        task = _read_status(harness)["tasks"][1]
+        assert task[bridge.ISSUANCE_FIELD]["state"] == "blocked"
+        assert task[bridge.ISSUANCE_FIELD]["receipt"]["owned_lease_receipts"] == receipt["owned_lease_receipts"]
+        assert task["concurrent_note"] == "retain after duplicate cleanup"
+        assert (store.list_records(), list(revoked)) == durable
+        assert default_entry["calls"] == []
     settled = harness["status_path"].read_bytes(), store.list_records(), list(revoked)
     assert not default_entry["run"](clock=lambda: clock[0])
     assert (harness["status_path"].read_bytes(), store.list_records(), list(revoked)) == settled
@@ -2100,7 +2146,8 @@ def test_fresh_b_unrelated_note_on_archive_read_preserves_evidence(
         assert default_entry["run"](now=later)
         assert len(written_b) == 1
         b_rec = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
-        assert b_rec["state"] == "blocked" and b_rec["receipt"].get("lease_state_uncertain") is True
+        assert b_rec["state"] == "issuing"
+        assert written_b[0]["lease_id"] in [r["lease_id"] for r in b_rec["receipt"]["owned_lease_receipts"]]
         monkeypatch.setattr(store, "record_issued", orig_rec)
         # Hide B's persisted row to prove lost-receipt control refuses C even without listing match.
         hidden = copy.deepcopy(written_b[0])
@@ -2461,12 +2508,11 @@ def test_prewrite_postsync_transient_refusal_persists_no_write_and_allows_c(
     if with_note:
         assert task["concurrent_note"] == "retain transient competitor"
     b_rec = task[bridge.ISSUANCE_FIELD]
-    assert b_rec["state"] == "blocked"
 
     if loss == "lost_write_ack":
+        assert b_rec["state"] == "issuing"
         assert accepted_results == [True]
         assert len(written_rows) == 1
-        assert b_rec["receipt"].get("lease_state_uncertain") is True
         assert not b_rec["receipt"].get("issuance_not_attempted")
         assert written_rows[0]["lease_id"] in [r["lease_id"] for r in b_rec["receipt"]["owned_lease_receipts"]]
         # Restore & replace with hidden damaged row to prove lost ack remains unrecoverable.
@@ -2478,6 +2524,7 @@ def test_prewrite_postsync_transient_refusal_persists_no_write_and_allows_c(
         _approve(harness, "c-after-lost-ack", later)
         _assert_settled(harness, default_entry, now=later, expected=[_HISTORICAL_CORRUPTED], calls=[])
     else:
+        assert b_rec["state"] == "blocked"
         assert accepted_results == [False]
         assert written_rows == []
         assert store.list_records() == before_records
@@ -2836,10 +2883,11 @@ def _fail_git(monkeypatch: pytest.MonkeyPatch, reason: str) -> list[str]:
             return completed(command, 128 if failed else 0, stdout="" if failed else f"{'d' * 40}\trefs/heads/dev\n")
         if command[0] != "git":
             return external(command, **kwargs)
+        subcmd = command[2] if command[1:2] == ["--no-replace-objects"] and len(command) > 2 else command[1]
         status = {("git_not_ancestor", "merge-base"): 1, ("git_merge_base_failed", "merge-base"): 128,
-                  ("git_diff_failed", "diff"): 128, ("git_log_failed", "log"): 128}.get((reason, command[1]), 0)
-        if status or reason == "git_other_paths" and command[1] in ("diff", "log"):
-            fired.append(command[1])
+                  ("git_diff_failed", "diff"): 128, ("git_log_failed", "log"): 128}.get((reason, subcmd), 0)
+        if status or reason == "git_other_paths" and subcmd in ("diff", "log"):
+            fired.append(subcmd)
         if status and kwargs.get("check"):
             raise bridge.subprocess.CalledProcessError(status, command, stderr="test-only-denied")
         return completed(command, status, stdout="apps/api/main.py\n" if reason == "git_other_paths" else "")
@@ -2997,9 +3045,7 @@ def test_only_the_fixed_list_revokes_a_confirmed_original(
     request = _approve(harness, "a", NOW, **_LAPSED_WINDOWS.get(reason, {}))
     own = _lease_for(harness, request, NOW - timedelta(hours=1) if reason == "own_expired" else NOW,
                      **({"release_id": "test-only-other-release"} if reason == "own_other_release" else {}))
-    if path == "recovery" and reason in _LAPSED_WINDOWS:
-        _interrupt_dev_writer(harness)
-    elif path == "recovery":
+    if path == "recovery":
         _interrupt_issuance(harness, request, NOW)
     if reason == "registry_candidate_other":
         _fail_git(monkeypatch, reason)  # Git confirms the ancestry; only the binding differs.
@@ -3049,7 +3095,7 @@ def test_a_kept_original_yields_only_after_it_expires(
     own = _lease_for(harness, request, NOW)
     kept, revoked = store.get(own["lease_id"]), _count_revocations(harness, monkeypatch)
     if path == "recovery":
-        _interrupt_dev_writer(harness)
+        _interrupt_issuance(harness, request, NOW)
     _install_refusal(harness, monkeypatch, isolated_native_store, request, own, reason)
     _assert_settled(harness, default_entry, now=NOW, expected=[_KEEPS[reason]], calls=[])
     _damage_registry(harness)  # Restores the intact registry.
@@ -3086,7 +3132,7 @@ def test_expiry_during_any_admission_keeps_its_refusal_and_the_original(
     harness["config"]["release_lease_issuer"]["ttl_seconds"] = ttl
     request = _approve(harness, "a", NOW, **({"expires_at": deadline.isoformat()} if lapsed == "request" else {}))
     if path == "recovery":
-        _interrupt_dev_writer(harness)
+        _interrupt_issuance(harness, request, NOW)
     target, clock, admissions, fired = _ADMISSIONS[path, stage], [NOW], [], []
     revokes = cause == "duplicate" and not lapsed
     duplicated = cause == "duplicate" or stage == "pre_sign"
@@ -3529,7 +3575,7 @@ def test_a_store_that_cannot_be_opened_keeps_every_other_refusal(
     request = _approve(harness, "a", NOW, **_LAPSED_WINDOWS.get(window, {"expires_at": deadline.isoformat()}))
     if path == "recovery":
         _lease_for(harness, request, NOW)
-        _interrupt_dev_writer(harness)
+        _interrupt_issuance(harness, request, NOW)
     status = _read_status(harness)
     status["tasks"][0]["status"] = dependency
     harness["status_path"].write_text(json.dumps(status))
@@ -3719,7 +3765,7 @@ def test_a_refusal_judges_the_request_deadline_when_it_is_written(
 
 @pytest.mark.parametrize("lookup", ["read", "failed"])
 @pytest.mark.parametrize("crossed", [None, "prewrite", "issuing"])
-@pytest.mark.parametrize("key, found", [("same", []), ("other", [_OTHER_KEY]), ("missing", [])])
+@pytest.mark.parametrize("key, found", [("same", []), ("other", [_OTHER_KEY]), ("missing", [bridge._VERIFICATION_MATERIAL_UNAVAILABLE])])
 def test_a_lease_this_round_signed_expires_only_under_a_key_that_verifies_it(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
     key: str, found: list[str], crossed: str | None, lookup: str,
@@ -3753,14 +3799,34 @@ def test_a_lease_this_round_signed_expires_only_under_a_key_that_verifies_it(
     monkeypatch.setattr(bridge, "issuance_errors", evaluate)
     monkeypatch.setattr(store, "list_keyed_records", list_keyed_records)
     revoked = _count_revocations(harness, monkeypatch)
-    written = crossed != "prewrite"
-    expired = crossed is not None and key != "other"
+    # Under v20 Item #4, a missing or mismatched independent verification key refuses
+    # BEFORE secret load and durable write (zero new durable leases written).
+    written = crossed != "prewrite" and key == "same"
+    expired = crossed is not None and key == "same"
     failed = written and lookup == "failed"
-    assert default_entry["run"](clock=lambda: clock[0])
+    keep_issuing = failed and not expired and key == "same"
+    changed = default_entry["run"](clock=lambda: clock[0])
+    assert changed is True
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert bool(listing) is failed
-    dispatched = key != "other" and not expired and not failed
-    assert default_entry["calls"] == ["secret", *(["dispatch"] if dispatched else [])]
+    dispatched = key == "same" and not expired and not failed
+    assert default_entry["calls"] == ([] if key == "missing" else ["secret", *(["dispatch"] if dispatched else [])])
+    if keep_issuing:
+        assert record["state"] == "issuing"
+        durable = {row["lease_id"]: row for row in store.list_records()}
+        assert len(durable) == 2 and {row["state"] for row in durable.values()} == {"issued"}
+        assert not revoked and native_get(other["lease_id"]) == other_row
+        # Once the transient listing fault clears, recovery delivers the original lease once without re-signing.
+        monkeypatch.setattr(store, "list_keyed_records", native_list)
+        assert default_entry["run"](clock=lambda: clock[0])
+        recovered = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+        assert recovered["state"] == "dispatched"
+        assert default_entry["calls"] == ["secret", "dispatch"]
+        assert {row["lease_id"]: row for row in store.list_records()} == durable
+        settled = harness["status_path"].read_bytes()
+        assert not default_entry["run"](clock=lambda: clock[0])
+        assert harness["status_path"].read_bytes() == settled
+        return
     if dispatched:
         assert record["state"] == "dispatched"
     else:
@@ -4020,18 +4086,31 @@ def test_an_interrupted_issuance_yields_only_when_it_provably_never_wrote(
         return _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
 
     if order == "a_recovers_first":
-        recovered = settle()
-        # Never signed again. Only a complete original may still go, and go once.
-        calls += ["dispatch"] if died_at == "written" else []
-        assert default_entry["calls"] == calls
-        assert recovered["state"] == ("dispatched" if died_at == "written" else "blocked")
-        if died_at != "written":
-            assert recovered["receipt"].get("issuance_not_attempted", False) is (refusal is None)
-            assert recovered["receipt"].get("lease_state_uncertain", False) is (refusal is not None)
-        assert recovered["approval_nonce_digest"] == reserved["approval_nonce_digest"]
-        if evidence == "listing":
-            assert refusal in recovered["receipt"]["errors"]
-            refusal = _HISTORICAL_CORRUPTED  # What could not be read then leaves A's outcome unknown for good.
+        if died_at == "reserved_by_the_dev_writer":
+            # Sourceless legacy reservation has no github_repository or dispatch_ref_sha:
+            # keep it untouched on the board and refuse without reading store or signing.
+            kept_bytes = harness["status_path"].read_bytes()
+            assert not default_entry["run"](now=at)
+            assert harness["status_path"].read_bytes() == kept_bytes
+            assert default_entry["calls"] == calls
+            reports = [
+                json.loads(line)
+                for line in harness["activity_path"].read_text(encoding="utf-8").splitlines()
+            ]
+            assert any(bridge._ISSUER_SETTINGS_CHANGED in row.get("errors", []) for row in reports)
+        else:
+            recovered = settle()
+            # Never signed again. Only a complete original may still go, and go once.
+            calls += ["dispatch"] if died_at == "written" else []
+            assert default_entry["calls"] == calls
+            assert recovered["state"] == ("dispatched" if died_at == "written" else "blocked")
+            if died_at != "written":
+                assert recovered["receipt"].get("issuance_not_attempted", False) is (refusal is None)
+                assert recovered["receipt"].get("lease_state_uncertain", False) is (refusal is not None)
+            assert recovered["approval_nonce_digest"] == reserved["approval_nonce_digest"]
+            if evidence == "listing":
+                assert refusal in recovered["receipt"]["errors"]
+                refusal = _HISTORICAL_CORRUPTED  # What could not be read then leaves A's outcome unknown for good.
     _approve(harness, "b", at)
     result = settle()
     assert result["approval_id"] == "approval-b"
@@ -4070,6 +4149,11 @@ _DAMAGED_IDENTITY = {
 }
 
 
+def _damaged_identity_errors(damage: str) -> list[str]:
+    """Every damage is lost evidence; a store nobody vouches for is also named as such."""
+    return [_HISTORICAL_CORRUPTED, *([bridge._HISTORY_STORE_UNTRUSTED] if damage == "store_other" else [])]
+
+
 @pytest.mark.parametrize("damaged", ["reserved", "recovered"])
 @pytest.mark.parametrize("damage", ["none", *_DAMAGED_IDENTITY])
 def test_a_reservation_that_lost_its_identity_never_proves_it_was_unwritten(
@@ -4092,7 +4176,7 @@ def test_a_reservation_that_lost_its_identity_never_proves_it_was_unwritten(
     harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
     request = _approve(harness, "b", NOW)
     going = damage == "none"
-    _assert_settled(harness, default_entry, now=NOW, expected=None if going else [_HISTORICAL_CORRUPTED],
+    _assert_settled(harness, default_entry, now=NOW, expected=None if going else _damaged_identity_errors(damage),
                     calls=["secret", "dispatch"] if going else [])
     task = _read_status(harness)["tasks"][1]
     assert task[bridge.ISSUANCE_HISTORY_FIELD] == [record]
@@ -4123,7 +4207,7 @@ def test_a_damaged_reservation_is_neither_resumed_nor_yielded(
     settled = harness["status_path"].read_bytes()
     assert not default_entry["run"]() and harness["status_path"].read_bytes() == settled
     _approve(harness, "b", NOW)
-    _assert_settled(harness, default_entry, now=NOW, expected=[_HISTORICAL_CORRUPTED], calls=[])
+    _assert_settled(harness, default_entry, now=NOW, expected=_damaged_identity_errors(damage), calls=[])
     assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD] == [recovered]
     assert default_entry["calls"] == [] and not revoked and store.list_records() == []
 
@@ -4347,6 +4431,12 @@ def test_a_second_record_naming_this_approvals_lease_refuses_it(
         status["tasks"][1].setdefault(bridge.ISSUANCE_HISTORY_FIELD, []).append(status["tasks"][1][bridge.ISSUANCE_FIELD])
         harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
         _interrupt_dev_writer(harness)
+        status = _read_status(harness)
+        legacy = status["tasks"][1][bridge.ISSUANCE_FIELD]
+        legacy["github_repository"] = harness["config"]["release_lease_issuer"]["github_repository"]
+        legacy["dispatch_ref_sha"] = CANDIDATE_SHA
+        legacy["receipt"]["dispatch_ref_sha"] = CANDIDATE_SHA
+        harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
     before = store.list_records()
     if not pending:
         place(next(row["lease_id"] for row in before if row["lease"]["task_id"] == TASK_ID))
@@ -4443,6 +4533,12 @@ def test_a_checkpoint_is_recovered_only_while_its_writer_and_request_are_proven(
     if writer == "dev":
         _lease_for(harness, request, NOW)
         _interrupt_dev_writer(harness)
+        status = _read_status(harness)
+        legacy = status["tasks"][1][bridge.ISSUANCE_FIELD]
+        legacy["github_repository"] = harness["config"]["release_lease_issuer"]["github_repository"]
+        legacy["dispatch_ref_sha"] = CANDIDATE_SHA
+        legacy["receipt"]["dispatch_ref_sha"] = CANDIDATE_SHA
+        harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
     _die_during_issuance(harness, default_entry, store, monkeypatch, at="written" if writer == "this" else "checkpoint")
     status = _read_status(harness)
     task = status["tasks"][1]
@@ -4566,13 +4662,16 @@ def test_the_last_shared_read_refuses_every_contradiction_it_has_seen(
     consistent = all(row == row_c for _, row in seen) and not second
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["approval_id"] == "approval-b"
-    assert record["state"] == ("dispatched" if consistent else "blocked")
+    query_failed = kind == "listing"
+    assert record["state"] == ("dispatched" if consistent else "issued" if query_failed else "blocked")
+    if query_failed:
+        assert record["dispatch"] == "pending" and record["receipt"]["errors"] == []
     assert consistent is (kind in ("intact", "changed_after_its_read", "second_names_nobody", "moved_nobody"))
     # One listing serves every question, so a change after C's own read was not seen by anyone.
     assert [read for read, _ in seen] == (["list"] if kind == "listing" else ["list", "get"])
-    if not consistent:
+    if not consistent and not query_failed:
         assert {
-            "listing": bridge._LEASE_LOOKUP_FAILED, "listed_unknown": _UNKNOWN_STATE, "direct_unknown": _UNKNOWN_STATE,
+            "listed_unknown": _UNKNOWN_STATE, "direct_unknown": _UNKNOWN_STATE,
             "changed_between_reads": _UNKNOWN_STATE,
         }.get(kind, _HISTORICAL_CORRUPTED) in record["receipt"]["errors"]
     calls += [*(["secret"] if path == "fresh" else []), *(["dispatch"] if consistent else [])]
@@ -4584,6 +4683,13 @@ def test_the_last_shared_read_refuses_every_contradiction_it_has_seen(
     assert after[other["lease_id"]] == other_row and len(after) == 3
     assert after[row_c["lease_id"]] == (dict(row_c, state="paused") if kind.startswith("changed") else row_c)
     assert after[record["receipt"]["lease_id"]]["state"] == "issued"
+    if query_failed:
+        # The unavailable listing is not contradictory evidence. Once it is
+        # readable, resume the same original through the real entrypoint once.
+        assert default_entry["run"]()
+        calls += ["dispatch"]
+        assert default_entry["dispatched"][-1]["lease_id"] == record["receipt"]["lease_id"]
+        assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "dispatched"
     settled = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     assert not default_entry["run"]()
     assert settled == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())

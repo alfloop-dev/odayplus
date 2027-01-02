@@ -1306,12 +1306,31 @@ jobs:
           path: .odp_data/release/release-environment-receipt.json
           if-no-files-found: warn
 
+      # Provision the locked environment before any Python step imports project
+      # modules (`Validate shared lease store configuration` imports
+      # `parse_gcs_state_uri` from `release_lease.py`, which depends on
+      # cryptography, and `Validate supervisor release admission` reads gs://
+      # lease state via google-cloud-storage).
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install locked project dependencies
+        run: uv sync --frozen
+
       # The binding gate covers variable presence; this covers the one shape
       # requirement it cannot express -- lease state must be shared, not local.
       # Production's store, when staging is handed it as first-release lineage,
       # is held to the same shape: a runner-local directory or a bare bucket is
       # not production's history. Unset, it is not passed and the verifier
-      # refuses a staging first release on its own.
+      # refuses a staging first release on its own. Same-store refusal between
+      # staging and production lineage is enforced only for initial-release
+      # manifests inside `check_runtime_admission.py` before lease consumption,
+      # so a single-value rollback does not block ordinary staging releases.
       - name: Validate shared lease store configuration
         env:
           RELEASE_ENVIRONMENT: ${{ inputs.environment }}
@@ -1319,15 +1338,34 @@ jobs:
           PRODUCTION_LEASE_STATE_URI: ${{ vars.ODP_PRODUCTION_RELEASE_LEASE_STATE_URI }}
         run: |
           set -euo pipefail
-          if [[ ! "${RELEASE_LEASE_STATE_URI}" =~ ^gs://[^/]+/.+ ]]; then
-            echo "Error: durable lease admission requires a shared gs://bucket/prefix state URI." >&2
-            exit 1
-          fi
-          if [ "${RELEASE_ENVIRONMENT}" = "staging" ] && [ -n "${PRODUCTION_LEASE_STATE_URI:-}" ] \
-            && [[ ! "${PRODUCTION_LEASE_STATE_URI}" =~ ^gs://[^/]+/.+ ]]; then
-            echo "Error: ODP_PRODUCTION_RELEASE_LEASE_STATE_URI must be production's shared gs://bucket/prefix lease store." >&2
-            exit 1
-          fi
+          uv run --frozen python - <<'PY'
+          import os
+          import sys
+          from delivery_toolchain.release.release_lease import LeaseStateError, parse_gcs_state_uri
+
+          environment = os.environ.get("RELEASE_ENVIRONMENT", "")
+          active_uri = os.environ.get("RELEASE_LEASE_STATE_URI", "")
+          prod_uri = os.environ.get("PRODUCTION_LEASE_STATE_URI", "")
+
+          try:
+              parse_gcs_state_uri(active_uri, require_prefix=True)
+          except LeaseStateError:
+              print(
+                  "Error: durable lease admission requires a shared gs://bucket/prefix state URI.",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+
+          if environment == "staging" and prod_uri:
+              try:
+                  parse_gcs_state_uri(prod_uri, require_prefix=True)
+              except LeaseStateError:
+                  print(
+                      "Error: ODP_PRODUCTION_RELEASE_LEASE_STATE_URI must be production's shared gs://bucket/prefix lease store.",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+          PY
 
       - name: Authenticate to Google Cloud for durable lease admission (WIF)
         uses: google-github-actions/auth@v2
@@ -1413,26 +1451,13 @@ jobs:
       # to C through `expected_candidate_sha`, which the verifier reads from the
       # registry rather than from `--sha`, so widening `--sha` to E does not
       # widen what the lease authorises.
-      # `check_runtime_admission.py` reads the durable lease state from the
-      # gs:// store, which needs google-cloud-storage. This job used to call the
-      # runner's bare python3, which has no project dependencies at all, so every
-      # gs://-backed admission failed with 'google-cloud-storage is required for
-      # gs:// lease state' before it could verify a single signature. The build and
-      # deploy jobs already provision the locked environment the same way.
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: Set up Python
-        run: uv python install 3.12
-
-      - name: Install locked project dependencies
-        run: uv sync --frozen
-
+      # The locked environment provisioned earlier in this job carries
+      # google-cloud-storage and cryptography for `check_runtime_admission.py`.
       - name: Validate supervisor release admission
         env:
           EVENT_SHA: ${{ github.sha }}
+          EVENT_REPOSITORY: ${{ github.repository }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
           RELEASE_ENVIRONMENT: ${{ inputs.environment }}
           RELEASE_TASK_ID: ${{ inputs.task_id }}
           RELEASE_LEASE: ${{ inputs.release_lease }}
@@ -1518,6 +1543,9 @@ jobs:
           fi
           uv run python delivery_toolchain/release/check_runtime_admission.py \
             --sha "${EVENT_SHA}" \
+            --dispatch-repository "${EVENT_REPOSITORY}" \
+            --dispatch-ref "${EVENT_REF_NAME}" \
+            --require-dispatch-binding \
             --environment "${RELEASE_ENVIRONMENT}" \
             --task-id "${RELEASE_TASK_ID}" \
             --action deploy \

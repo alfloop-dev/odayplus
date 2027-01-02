@@ -97,7 +97,9 @@ from delivery_toolchain.e2e.check_release_gate_registry import (  # noqa: E402
 )
 from delivery_toolchain.release.release_lease import (  # noqa: E402
     DEFAULT_ACTION,
+    DISPATCH_REF_PATTERN,
     LINEAGE_RECOVERY_FIELD,
+    REPOSITORY_PATTERN,
     SHA256_DIGEST_PATTERN,
     SHA_PATTERN,
     LeaseKeyError,
@@ -105,9 +107,11 @@ from delivery_toolchain.release.release_lease import (  # noqa: E402
     LeaseStateStore,
     admit_and_consume,
     build_receipt,
+    is_gcs_state_uri,
     lineage_recovery_errors,
     load_lease,
     load_public_key,
+    parse_gcs_state_uri,
     signature_errors,
 )
 from delivery_toolchain.release.release_manifest import (  # noqa: E402
@@ -136,6 +140,23 @@ DEPLOYABLE_ENVIRONMENTS = ("dev", "staging", "production")
 PASSING_RECEIPT_RESULT = "pass"
 NOT_APPLICABLE_STATUS = "not-applicable"
 VERIFIER_NAME = "delivery_toolchain/release/check_runtime_admission.py"
+
+
+def _gcs_prefix_error(uri: str, label: str) -> str | None:
+    if not is_gcs_state_uri(uri):
+        return None
+    try:
+        parse_gcs_state_uri(uri, require_prefix=True)
+    except LeaseStateError as exc:
+        return f"{label}: {exc}"
+    return None
+
+
+def _store_identity(store: LeaseStateStore) -> tuple[str, Any]:
+    raw = str(store.directory)
+    if is_gcs_state_uri(raw):
+        return ("gcs", parse_gcs_state_uri(raw, require_prefix=True))
+    return ("local", Path(raw).resolve())
 
 
 def _staging_snapshot_source_errors(manifest: dict[str, Any]) -> list[str]:
@@ -385,15 +406,24 @@ def initial_release_admission_errors(
     lineage_errors: list[str] = list(lineage_store_errors or [])
     records: Any = None
     cross_environment = environment != INITIAL_RELEASE_LINEAGE_TARGET
+    try:
+        active_identity: tuple[str, Any] | None = _store_identity(state_store)
+    except LeaseStateError as exc:
+        lineage_errors.append(f"invalid lease state store URI: {exc}")
+        active_identity = None
     if not cross_environment:
         store: LeaseStateStore | None = state_store
-        if lineage_state_store is not None and str(lineage_state_store.directory) != str(
-            state_store.directory
-        ):
-            lineage_errors.append(
-                f"{INITIAL_RELEASE_LINEAGE_TARGET} admission reads its lineage from its "
-                "own lease store; a different --lineage-state-uri is refused"
+        if lineage_state_store is not None:
+            lineage_prefix_err = _gcs_prefix_error(
+                str(lineage_state_store.directory), "--lineage-state-uri"
             )
+            if lineage_prefix_err is not None:
+                lineage_errors.append(lineage_prefix_err)
+            elif active_identity is not None and _store_identity(lineage_state_store) != active_identity:
+                lineage_errors.append(
+                    f"{INITIAL_RELEASE_LINEAGE_TARGET} admission reads its lineage from its "
+                    "own lease store; a different --lineage-state-uri is refused"
+                )
     else:
         store = lineage_state_store
         if store is None and not lineage_errors:
@@ -404,13 +434,20 @@ def initial_release_admission_errors(
                 f"{INITIAL_RELEASE_LINEAGE_TARGET} admission, so it cannot prove "
                 f"{INITIAL_RELEASE_LINEAGE_TARGET} has never admitted a release"
             )
-        elif store is not None and str(store.directory) == str(state_store.directory):
-            lineage_errors.append(
-                f"--lineage-state-uri names the {environment} lease store itself; "
-                f"{INITIAL_RELEASE_LINEAGE_TARGET}'s lineage has to be read from "
-                f"{INITIAL_RELEASE_LINEAGE_TARGET}'s store"
+        elif store is not None:
+            lineage_prefix_err = _gcs_prefix_error(
+                str(store.directory), "--lineage-state-uri"
             )
-            store = None
+            if lineage_prefix_err is not None:
+                lineage_errors.append(lineage_prefix_err)
+                store = None
+            elif active_identity is not None and _store_identity(store) == active_identity:
+                lineage_errors.append(
+                    f"--lineage-state-uri names the {environment} lease store itself; "
+                    f"{INITIAL_RELEASE_LINEAGE_TARGET}'s lineage has to be read from "
+                    f"{INITIAL_RELEASE_LINEAGE_TARGET}'s store"
+                )
+                store = None
     if store is not None and not lineage_errors:
         try:
             keyed_records = store.list_keyed_records()
@@ -481,6 +518,9 @@ def admit_release(
     target_registry: str | None = None,
     allowed_action: str = DEFAULT_ACTION,
     consumed_by: str,
+    dispatch_repository: str | None = None,
+    dispatch_ref: str | None = None,
+    require_dispatch_binding: bool = False,
     initial_release_receipt: Any = None,
     lineage_state_store: LeaseStateStore | None = None,
     lineage_store_errors: list[str] | None = None,
@@ -490,6 +530,9 @@ def admit_release(
     """Run the whole admission decision and consume the lease when it passes."""
 
     extra = list(manifest_errors or [])
+    active_store_err = _gcs_prefix_error(str(state_store.directory), "--lease-state-dir")
+    if active_store_err is not None and active_store_err not in extra:
+        extra.append(active_store_err)
     extra.extend(
         error
         for error in initial_release_admission_errors(
@@ -548,6 +591,37 @@ def admit_release(
         if isinstance(candidate, str) and SHA_PATTERN.fullmatch(candidate):
             expected_candidate_sha = candidate
 
+    lease_dict = lease if isinstance(lease, dict) else {}
+    expected_dispatch_ref_sha: str | None = None
+    expected_github_repository: str | None = None
+    expected_dispatch_ref: str | None = None
+    any_dispatch_binding = (
+        require_dispatch_binding
+        or dispatch_repository is not None
+        or dispatch_ref is not None
+        or any(field in lease_dict for field in ("github_repository", "dispatch_ref", "dispatch_ref_sha"))
+    )
+    if any_dispatch_binding:
+        expected_dispatch_ref_sha = release_sha
+        repo = (dispatch_repository or "").strip()
+        if not repo or not REPOSITORY_PATTERN.fullmatch(repo):
+            extra.append(
+                "--dispatch-repository is required and must be an owner/repository identifier"
+            )
+            if repo:
+                expected_github_repository = repo
+        else:
+            expected_github_repository = repo
+        ref = (dispatch_ref or "").strip()
+        if not ref or SHA_PATTERN.fullmatch(ref) or not DISPATCH_REF_PATTERN.fullmatch(ref):
+            extra.append(
+                "--dispatch-ref is required and must be a git branch or tag reference"
+            )
+            if ref:
+                expected_dispatch_ref = ref
+        else:
+            expected_dispatch_ref = ref
+
     staging_manifest = manifest if environment == "staging" and isinstance(manifest, dict) else None
     if not extra and staging_manifest and staging_manifest.get("data_snapshot") is not None and (
         not manifest_digest or manifest_digest != compute_manifest_digest(staging_manifest)
@@ -565,6 +639,9 @@ def admit_release(
         expected_manifest_digest=manifest_digest,
         expected_environment=environment,
         expected_action=allowed_action,
+        expected_github_repository=expected_github_repository,
+        expected_dispatch_ref=expected_dispatch_ref,
+        expected_dispatch_ref_sha=expected_dispatch_ref_sha,
         now=now,
         before_consumption=partial(_staging_snapshot_source_errors, staging_manifest) if staging_manifest else None,
     )
@@ -675,6 +752,30 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--dispatch-repository",
+        default="",
+        help=(
+            "Trusted owner/repository that emitted this workflow event (from github.repository). "
+            "Bound against the signed lease when supplied or when --require-dispatch-binding is set."
+        ),
+    )
+    parser.add_argument(
+        "--dispatch-ref",
+        default="",
+        help=(
+            "Trusted git branch or tag ref name that emitted this workflow event (from github.ref_name). "
+            "Bound against the signed lease when supplied or when --require-dispatch-binding is set."
+        ),
+    )
+    parser.add_argument(
+        "--require-dispatch-binding",
+        action="store_true",
+        help=(
+            "Refuse to admit unless the signed lease binds exact github_repository, dispatch_ref, "
+            "and dispatch_ref_sha matching the trusted workflow event."
+        ),
+    )
+    parser.add_argument(
         "--initial-release-receipt",
         type=Path,
         default=None,
@@ -700,6 +801,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     expected_manifest_digest = str(args.manifest_digest or "").strip()
+    dispatch_repository = str(args.dispatch_repository or "").strip()
+    dispatch_ref = str(args.dispatch_ref or "").strip()
 
     now = datetime.now(UTC)
     lease, lease_load_errors = load_lease(args.lease_file)
@@ -715,6 +818,14 @@ def main(argv: list[str] | None = None) -> int:
             "digest_binding_required": bool(args.require_manifest_digest),
         }
 
+    def dispatch_binding() -> dict[str, Any]:
+        return {
+            "event_sha": args.release_sha,
+            "dispatch_repository": dispatch_repository or None,
+            "dispatch_ref": dispatch_ref or None,
+            "dispatch_binding_required": bool(args.require_dispatch_binding),
+        }
+
     def fail(errors: list[str]) -> int:
         receipt = build_receipt(
             lease,
@@ -724,6 +835,7 @@ def main(argv: list[str] | None = None) -> int:
             verifier=VERIFIER_NAME,
         )
         receipt["manifest_transport"] = manifest_transport()
+        receipt["dispatch_binding"] = dispatch_binding()
         return _blocked(errors, receipt, args.receipt)
 
     if lease_load_errors:
@@ -747,11 +859,45 @@ def main(argv: list[str] | None = None) -> int:
                 "manifest the checkout happens to carry"
             ]
         )
+    if dispatch_repository and not REPOSITORY_PATTERN.fullmatch(dispatch_repository):
+        return fail(
+            [
+                "--dispatch-repository must be an owner/repository identifier, got: "
+                f"{dispatch_repository!r}"
+            ]
+        )
+    if dispatch_ref and (
+        SHA_PATTERN.fullmatch(dispatch_ref) or not DISPATCH_REF_PATTERN.fullmatch(dispatch_ref)
+    ):
+        return fail(
+            [
+                "--dispatch-ref must be a git branch or tag reference, got: "
+                f"{dispatch_ref!r}"
+            ]
+        )
+    if args.require_dispatch_binding:
+        missing_dispatch = []
+        if not dispatch_repository:
+            missing_dispatch.append("--dispatch-repository is required when --require-dispatch-binding is set")
+        if not dispatch_ref:
+            missing_dispatch.append("--dispatch-ref is required when --require-dispatch-binding is set")
+        if missing_dispatch:
+            return fail(missing_dispatch)
 
     try:
         public_key = load_public_key(key_path=args.public_key_file)
     except LeaseKeyError as exc:
         return fail([str(exc)])
+
+    active_uri_err = _gcs_prefix_error(args.lease_state_dir, "--lease-state-dir")
+    if active_uri_err is not None:
+        return fail([active_uri_err])
+
+    lineage_uri = str(args.lineage_state_uri or "").strip()
+    if lineage_uri:
+        lineage_uri_err = _gcs_prefix_error(lineage_uri, "invalid --lineage-state-uri")
+        if lineage_uri_err is not None:
+            return fail([lineage_uri_err])
 
     try:
         state_store = LeaseStateStore(args.lease_state_dir, require_existing=True)
@@ -796,7 +942,6 @@ def main(argv: list[str] | None = None) -> int:
     # admission errors, which refuse before the lease is consumed.
     lineage_state_store: LeaseStateStore | None = None
     lineage_store_errors: list[str] = []
-    lineage_uri = str(args.lineage_state_uri or "").strip()
     if (
         lineage_uri
         and isinstance(manifest, dict)
@@ -835,6 +980,9 @@ def main(argv: list[str] | None = None) -> int:
         target_registry=args.target_registry,
         allowed_action=args.action,
         consumed_by=_consumer_label(args.environment, args.release_sha),
+        dispatch_repository=dispatch_repository or None,
+        dispatch_ref=dispatch_ref or None,
+        require_dispatch_binding=bool(args.require_dispatch_binding),
         initial_release_receipt=initial_release_receipt,
         lineage_state_store=lineage_state_store,
         lineage_store_errors=lineage_store_errors,
@@ -845,6 +993,7 @@ def main(argv: list[str] | None = None) -> int:
     receipt["component_images"] = dict(sorted(component_images.items()))
     receipt["target_registry"] = args.target_registry
     receipt["manifest_transport"] = manifest_transport()
+    receipt["dispatch_binding"] = dispatch_binding()
     # The deploy phase reads the acceptance scope from here and nowhere else, so
     # it is only recorded for a manifest that verified against its digest.
     receipt["release_profile"] = (

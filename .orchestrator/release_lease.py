@@ -12,7 +12,9 @@ The binding is derived, never asserted. `candidate_sha`, `manifest_digest`, and
 `release_id` come from the committed registry and manifest, so a caller cannot
 ask for a lease that names a release the repository does not describe. The only
 things a caller chooses are which task, which environment, which action, and how
-long the lease lives.
+long the lease lives. The repository, ref, commit and store a caller names are
+only compared: the values used are those of the Supervisor's own configuration
+and of the configured remote (``release_lease_integration``).
 
 Verification lives in `delivery_toolchain/release/release_lease.py` and the
 admission entrypoint in `delivery_toolchain/release/check_runtime_admission.py`.
@@ -29,16 +31,23 @@ that pretended otherwise would be the same shape-only fiction this replaces.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import os
 import sys
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+THIS_DIR = Path(__file__).resolve().parent
+ROOT = THIS_DIR.parent
+SCRIPTS_DIR = ROOT / "scripts"
+for _entry in (str(ROOT), str(THIS_DIR), str(SCRIPTS_DIR)):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
 
 from task_archive import (  # noqa: E402
     TERMINAL_OUTCOME_SUPERSEDED,
@@ -64,15 +73,11 @@ from delivery_toolchain.release.release_lease import (  # noqa: E402
     LeaseIssuanceError,
     LeaseStateStore,
     build_lease,
+    dispatch_binding_errors,
     load_private_key,
+    load_public_key,
+    public_key_id,
 )
-from delivery_toolchain.release.release_manifest import load_manifest  # noqa: E402
-
-DEFAULT_STATUS = ROOT / "ai-status.json"
-DEFAULT_REGISTRY = ROOT / "docs/evidence/gates/RELEASE_GATE_REGISTRY.json"
-DEFAULT_MANIFEST = ROOT / "docs/evidence/gates/RELEASE_MANIFEST.json"
-DEFAULT_STATE_DIR = ROOT / ".orchestrator/state/release-leases"
-DEFAULT_ARCHIVE_DIR = ROOT / "ai-task-archive/tasks"
 
 DONE_STATUS = "done"
 ISSUER_NAME = ".orchestrator/release_lease.py"
@@ -81,12 +86,56 @@ ISSUER_NAME = ".orchestrator/release_lease.py"
 ARCHIVE_UNREADABLE = "release archive evidence cannot be read"
 
 
+def _validated_schema_fields(config: Any) -> tuple[str, str] | None:
+    if not isinstance(config, dict):
+        return None
+    schema = config.get("schema")
+    if schema is None:
+        return "tasks", "id"
+    if not isinstance(schema, dict):
+        return None
+    tasks_path = schema.get("tasks_path", "tasks")
+    task_id_field = schema.get("task_id_field", "id")
+    if (
+        not isinstance(tasks_path, str)
+        or not tasks_path.strip()
+        or not isinstance(task_id_field, str)
+        or not task_id_field.strip()
+    ):
+        return None
+    return tasks_path, task_id_field
+
+
+def _schema_fields(config: Any) -> tuple[str, str]:
+    validated = _validated_schema_fields(config)
+    return validated if validated is not None else ("tasks", "id")
+
+
+def _task_index(
+    status: dict[str, Any],
+    task_id: str,
+    *,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(status, dict):
+        return None
+    tasks_path, task_id_field = _schema_fields(config)
+    tasks = status.get(tasks_path)
+    if not isinstance(tasks, list):
+        return None
+    for task in tasks:
+        if isinstance(task, dict) and normalize_task_id(task.get(task_id_field)) == task_id:
+            return task
+    return None
+
+
 def dependency_errors(
     status: Any,
     task_id: str,
     *,
     archive_dir: Path | None = None,
     archived_states: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return why *task_id*'s dependency graph does not authorise a release yet.
 
@@ -98,20 +147,12 @@ def dependency_errors(
 
     if not isinstance(status, dict):
         return ["status document must be a JSON object"]
-    tasks = status.get("tasks")
-    if not isinstance(tasks, list):
+    tasks_path, _ = _schema_fields(config)
+    if not isinstance(status.get(tasks_path), list):
         return ["status document has no tasks list"]
 
-    # Key on the identity the Supervisor itself resolves. `normalize_task_id`
-    # only strips whitespace, so `odp-a` and `ODP-A` are different tasks at
-    # dispatch time; folding case here would let the issuer authorise a
-    # release against a dependency the dispatcher can never resolve.
-    index = {
-        normalize_task_id(task.get("id")): task
-        for task in tasks
-        if isinstance(task, dict) and task.get("id")
-    }
-    task = index.get(normalize_task_id(task_id))
+    # Use the same case-sensitive identity/list as request and dispatch lookup.
+    task = _task_index(status, normalize_task_id(task_id), config=config)
     if task is None:
         return [f"task {task_id} is not present in the Supervisor status document"]
 
@@ -130,7 +171,7 @@ def dependency_errors(
         if not dependency_id:
             errors.append(f"task {task_id} declares an empty dependency id")
             continue
-        state = _dependency_state(index, dependency_id, archive_dir, archived_states=archived_states)
+        state = _dependency_state(status, dependency_id, archive_dir, archived_states=archived_states, config=config)
         if state is None:
             errors.append(
                 f"dependency {dependency_id} of {task_id} cannot be resolved in the status "
@@ -165,14 +206,15 @@ def _canonical_dependency_state(task: dict[str, Any]) -> str | None:
 
 
 def _dependency_state(
-    index: dict[str, Any],
+    status: dict[str, Any],
     dependency_id: str,
     archive_dir: Path | None,
     *,
     archived_states: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> str | None:
     normalized = normalize_task_id(dependency_id)
-    task = index.get(normalized)
+    task = _task_index(status, normalized, config=config)
     if isinstance(task, dict):
         return _canonical_dependency_state(task)
     if archive_dir is not None:
@@ -276,20 +318,14 @@ def resolve_archived_dependency_states(
     status: Any,
     task_id: str,
     archive_dir: Path | None,
+    *,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, str | None]:
     """Pre-read every archived dependency state once for a fixed-order pass."""
     states: dict[str, str | None] = {}
     if archive_dir is None or not isinstance(status, dict):
         return states
-    tasks = status.get("tasks")
-    if not isinstance(tasks, list):
-        return states
-    index = {
-        normalize_task_id(task.get("id")): task
-        for task in tasks
-        if isinstance(task, dict) and task.get("id")
-    }
-    task = index.get(normalize_task_id(task_id))
+    task = _task_index(status, normalize_task_id(task_id), config=config)
     if not isinstance(task, dict):
         return states
     depends_on = task.get("depends_on")
@@ -302,7 +338,7 @@ def resolve_archived_dependency_states(
         if not dep_id:
             continue
         normalized = normalize_task_id(dep_id)
-        if normalized not in index and normalized not in states:
+        if _task_index(status, normalized, config=config) is None and normalized not in states:
             states[normalized] = _archived_dependency_state(archive_dir, dep_id)
     return states
 
@@ -319,6 +355,7 @@ def issuance_errors(
     archive_dir: Path | None = None,
     root: Path = ROOT,
     archived_states: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return every precondition that blocks issuing a lease for this request."""
 
@@ -332,6 +369,7 @@ def issuance_errors(
         task_id,
         archive_dir=archive_dir,
         archived_states=archived_states,
+        config=config,
     ))
     errors.extend(manifest_errors)
 
@@ -368,23 +406,41 @@ def issue_release_lease(
     state_store: LeaseStateStore,
     allowed_action: str = DEFAULT_ACTION,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
-    release_sha: str | None = None,
     archive_dir: Path | None = None,
     issued_at: datetime | None = None,
     root: Path = ROOT,
     request_fingerprint: str | None = None,
     approval_id: str | None = None,
     approval_nonce_digest: str | None = None,
+    github_repository: str | None = None,
+    dispatch_ref: str | None = None,
+    dispatch_ref_sha: str | None = None,
     lineage_recovery: dict[str, Any] | None = None,
     before_write: Callable[[dict[str, Any]], bool] | None = None,
+    write_guard: Callable[[dict[str, Any]], AbstractContextManager[bool]] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Mint a lease and return its complete first durable issuance snapshot.
+
+    The registry judges the commit that is signed, ``dispatch_ref_sha``: it is the
+    commit the workflow runs from, and the candidate it may only add evidence to
+    comes from the registry and manifest. Callers resolve the source from trusted
+    settings first (``release_lease_integration``); this never takes a second SHA.
 
     The caller must preserve this exact record through readback and cleanup CAS;
     a later read cannot redefine which record this signing operation wrote.
     The CLI exposes only its nested lease, never the state-store envelope.
     """
 
+    binding_errors = dispatch_binding_errors(
+        github_repository=github_repository,
+        dispatch_ref=dispatch_ref,
+        dispatch_ref_sha=dispatch_ref_sha,
+        required=True,
+    )
+    if binding_errors:
+        # Without an exact commit there is nothing for the registry to judge.
+        raise LeaseIssuanceError(binding_errors)
     errors = issuance_errors(
         status=status,
         registry=registry,
@@ -392,9 +448,10 @@ def issue_release_lease(
         manifest_errors=manifest_errors,
         task_id=task_id,
         target_environment=target_environment,
-        release_sha=release_sha,
+        release_sha=dispatch_ref_sha,
         archive_dir=archive_dir,
         root=root,
+        config=config,
     )
     if errors:
         raise LeaseIssuanceError(errors)
@@ -417,73 +474,104 @@ def issue_release_lease(
         request_fingerprint=request_fingerprint,
         approval_id=approval_id,
         approval_nonce_digest=approval_nonce_digest,
+        github_repository=github_repository,
+        dispatch_ref=dispatch_ref,
+        dispatch_ref_sha=dispatch_ref_sha,
         lineage_recovery=lineage_recovery,
     )
-    return state_store.record_issued(lease, issued_by=ISSUER_NAME, before_write=before_write)
-
-
-def _load_json(path: Path, label: str) -> tuple[Any, list[str]]:
-    try:
-        return json.loads(path.read_text(encoding="utf-8")), []
-    except (OSError, json.JSONDecodeError) as exc:
-        return None, [f"cannot read {label} at {path}: {exc}"]
+    record_kwargs: dict[str, Any] = {
+        "issued_by": ISSUER_NAME,
+        "before_write": before_write,
+    }
+    if write_guard is not None:
+        sig = inspect.signature(state_store.record_issued)
+        if "write_guard" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        ):
+            record_kwargs["write_guard"] = write_guard
+    return state_store.record_issued(lease, **record_kwargs)
 
 
 def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--state-dir",
         type=str,
-        default=str(DEFAULT_STATE_DIR),
-        help="Supervisor lease state directory or gs://bucket/prefix.",
+        required=True,
+        help=(
+            "The gs://bucket/prefix store the lease belongs to. There is no default: issue "
+            "refuses any store but the trusted one of the environment, and revoke and show "
+            "must name the store the lease was issued in."
+        ),
     )
     parser.add_argument(
         "--private-key-file",
         type=Path,
         default=None,
-        help="Ed25519 signing key; defaults to the ODP_RELEASE_LEASE_PRIVATE_KEY env var.",
+        help=(
+            "Optional Ed25519 offline key (or ODP_RELEASE_LEASE_PRIVATE_KEY); issue still "
+            "requires and verifies the configured Secret Manager signer identity."
+        ),
     )
 
 
 def _cmd_issue(args: argparse.Namespace) -> int:
-    status, status_errors = _load_json(args.status, "Supervisor status document")
-    registry, registry_errors = _load_json(args.registry, "release gate registry")
-    blockers = status_errors + registry_errors
-    if blockers:
-        return _print_blocked(blockers)
-
-    candidate_sha = None
-    release = registry.get("release") if isinstance(registry, dict) else None
-    if isinstance(release, dict):
-        candidate = release.get("candidate_sha")
-        if isinstance(candidate, str) and SHA_PATTERN.fullmatch(candidate):
-            candidate_sha = candidate
-    manifest, manifest_errors = load_manifest(
-        args.manifest, expected_candidate_sha=candidate_sha
+    # Imported here because the Supervisor bridge imports this module.
+    from common import ConfigError
+    from release_lease_integration import (
+        issue_manual_release_lease,
+        load_private_key_from_secret_reference,
+        load_trusted_issuer_config,
     )
+    from supervisor import commit_canonical_task_transition
 
     try:
-        private_key = load_private_key(key_path=args.private_key_file)
-        state_store = LeaseStateStore(args.state_dir)
-        record = issue_release_lease(
-            task_id=args.task_id,
-            target_environment=args.environment,
-            status=status,
-            registry=registry,
-            manifest=manifest,
-            manifest_errors=manifest_errors,
-            private_key=private_key,
-            state_store=state_store,
-            allowed_action=args.action,
-            ttl_seconds=args.ttl_seconds,
-            release_sha=args.release_sha,
-            archive_dir=args.archive_dir,
-        )
-    except LeaseIssuanceError as exc:
-        return _print_blocked(exc.errors)
-    except LeaseError as exc:
+        config = load_trusted_issuer_config(ROOT)
+    except ConfigError as exc:
         return _print_blocked([str(exc)])
 
-    lease = record["lease"]
+    has_override = args.private_key_file is not None or bool(os.environ.get("ODP_RELEASE_LEASE_PRIVATE_KEY"))
+
+    @cache
+    def _private_key_loader(secret_reference: str):
+        # An offline key is a convenience input, not an alternative authority.
+        # Pin it to the very same configured signer the Supervisor uses. Keep
+        # the key only in this invocation, never in a file/child environment.
+        configured_key = load_private_key_from_secret_reference(secret_reference)
+        if has_override:
+            override = load_private_key(key_path=args.private_key_file)
+            if public_key_id(override.public_key()) != public_key_id(configured_key.public_key()):
+                raise LeaseIssuanceError("offline signing key_id does not match the configured signer")
+        return configured_key
+
+    def _public_key_loader(secret_reference: str):
+        # The operator's mutually matching private/public pair cannot establish
+        # its own identity. The bridge calls this existing verification hook
+        # before opening a store or claiming the canonical approval.
+        public_key = load_public_key()
+        configured_key = _private_key_loader(secret_reference)
+        if public_key_id(public_key) != public_key_id(configured_key.public_key()):
+            raise LeaseIssuanceError("verification key_id does not match the configured signer")
+        return public_key
+
+    lease, errors = issue_manual_release_lease(
+        config,
+        task_id=args.task_id,
+        target_environment=args.environment,
+        github_repository=args.github_repository,
+        dispatch_ref=args.dispatch_ref,
+        dispatch_ref_sha=args.dispatch_ref_sha,
+        state_uri=args.state_dir,
+        allowed_action=args.action,
+        ttl_seconds=args.ttl_seconds,
+        commit_status=commit_canonical_task_transition,
+        private_key_loader=_private_key_loader,
+        public_key_loader=_public_key_loader if has_override else None,
+        state_store_factory=LeaseStateStore,
+    )
+    if lease is None or errors:
+        return _print_blocked(errors or ["release lease issuance blocked"])
+
     document = json.dumps(lease, indent=2, ensure_ascii=False) + "\n"
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -547,15 +635,26 @@ def main(argv: list[str] | None = None) -> int:
     issue.add_argument("--task-id", required=True)
     issue.add_argument("--environment", required=True, choices=list(TARGET_ENVIRONMENTS))
     issue.add_argument("--action", default=DEFAULT_ACTION)
-    issue.add_argument("--ttl-seconds", type=int, default=DEFAULT_TTL_SECONDS)
-    issue.add_argument("--status", type=Path, default=DEFAULT_STATUS)
-    issue.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
-    issue.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
-    issue.add_argument("--archive-dir", type=Path, default=DEFAULT_ARCHIVE_DIR)
     issue.add_argument(
-        "--release-sha",
+        "--ttl-seconds",
+        type=int,
         default=None,
-        help="Deployed SHA when it differs from the candidate SHA (evidence-only descendant).",
+        help="Optional TTL override (must not exceed the trusted config ttl_seconds).",
+    )
+    issue.add_argument(
+        "--github-repository",
+        default=None,
+        help="Expected owner/repository; must name the repository the Supervisor is configured for.",
+    )
+    issue.add_argument(
+        "--dispatch-ref",
+        default=None,
+        help="Expected git branch or tag; must be the ref configured for the environment.",
+    )
+    issue.add_argument(
+        "--dispatch-ref-sha",
+        default=None,
+        help="Approved commit; must be what the configured remote holds at that ref now.",
     )
     issue.add_argument("--output", type=Path, default=None)
     _add_common_arguments(issue)

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -739,10 +740,13 @@ def check_candidate_ancestry(
     if candidate_sha == expected_sha:
         return []
 
+    git_env = os.environ.copy()
+    git_env["GIT_NO_REPLACE_OBJECTS"] = "1"
     try:
         proc = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", candidate_sha, expected_sha],
+            ["git", "--no-replace-objects", "merge-base", "--is-ancestor", candidate_sha, expected_sha],
             cwd=root,
+            env=git_env,
             check=False,
             capture_output=True,
             text=True,
@@ -756,8 +760,9 @@ def check_candidate_ancestry(
         # --no-renames: rename detection lists only the destination, which would
         # hide a refused file moved under an exempt prefix.
         diff_proc = subprocess.run(
-            ["git", "diff", "--no-renames", "--name-only", candidate_sha, expected_sha],
+            ["git", "--no-replace-objects", "diff", "--no-renames", "--name-only", candidate_sha, expected_sha],
             cwd=root,
+            env=git_env,
             check=True,
             capture_output=True,
             text=True,
@@ -765,6 +770,7 @@ def check_candidate_ancestry(
         log_proc = subprocess.run(
             [
                 "git",
+                "--no-replace-objects",
                 "log",
                 "--no-renames",
                 "--format=",
@@ -774,6 +780,7 @@ def check_candidate_ancestry(
                 f"{candidate_sha}..{expected_sha}",
             ],
             cwd=root,
+            env=git_env,
             check=True,
             capture_output=True,
             text=True,

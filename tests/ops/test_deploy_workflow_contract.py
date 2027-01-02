@@ -826,10 +826,21 @@ def test_admission_reads_the_registry_at_e_but_binds_everything_else_to_c() -> N
 
     admit = _named_step(jobs["admission"], "Validate supervisor release admission")
     assert admit["env"]["EVENT_SHA"] == ADMISSION_EVENT_SHA_EXPRESSION
+    assert admit["env"]["EVENT_REPOSITORY"] == "${{ github.repository }}"
+    assert admit["env"]["EVENT_REF_NAME"] == "${{ github.ref_name }}"
     assert '--sha "${EVENT_SHA}"' in admit["run"]
+    assert '--dispatch-repository "${EVENT_REPOSITORY}"' in admit["run"]
+    assert '--dispatch-ref "${EVENT_REF_NAME}"' in admit["run"]
+    assert "--require-dispatch-binding" in admit["run"]
     assert "RELEASE_SHA" not in admit.get("env", {}), (
         "the candidate SHA is not admission's registry lookup key; the registry names it"
     )
+    # No unsigned workflow_dispatch input may supply the expected dispatch SHA/ref/repo.
+    parsed_workflow = yaml.safe_load((WORKFLOW_DIR / "deploy-dev.yml").read_text(encoding="utf-8"))
+    trigger = parsed_workflow.get("on", parsed_workflow.get(True))
+    dispatch_inputs = trigger["workflow_dispatch"]["inputs"]
+    for forbidden in ("dispatch_ref", "dispatch_ref_sha", "github_repository"):
+        assert forbidden not in dispatch_inputs
 
     # Identity that must stay on the candidate.
     manifest_download = _named_step(
@@ -1244,10 +1255,20 @@ def test_admission_uses_protected_wif_and_shared_gcs_lease_state() -> None:
         for index, step in enumerate(steps)
         if isinstance(step, dict) and step.get("name") == "Validate supervisor release admission"
     )
+    # Verify clean-runner dependency provisioning precedes the first Python step.
+    for required in ("Install uv", "Set up Python", "Install locked project dependencies"):
+        dep_index = next(
+            index
+            for index, step in enumerate(steps)
+            if isinstance(step, dict) and step.get("name") == required
+        )
+        assert binding_index < dep_index < validate_index
     assert binding_index < validate_index < auth_index < admission_index
 
     validation = steps[validate_index]
     assert validation["env"]["RELEASE_LEASE_STATE_URI"] == "${{ vars.ODP_RELEASE_LEASE_STATE_URI }}"
+    assert "uv run --frozen python -" in validation["run"]
+    assert "\n          python3 -" not in validation["run"]
     assert "requires a shared gs://bucket/prefix state URI" in validation["run"]
 
     admission_run = steps[admission_index]["run"]
@@ -1255,6 +1276,162 @@ def test_admission_uses_protected_wif_and_shared_gcs_lease_state() -> None:
     assert "ODP_RELEASE_LEASE_STATE_DIR" not in "\n".join(
         str(step) for step in steps if isinstance(step, dict)
     )
+
+
+def test_each_environment_brings_its_own_store_and_staging_brings_productions_lineage() -> None:
+    """The stores the cutover instructions synchronise are the only ones admission opens."""
+    admission = _release_jobs()["admission"]
+    admit = _named_step(admission, "Validate supervisor release admission")
+    for step in (admit, _named_step(admission, "Validate shared lease store configuration")):
+        assert step["env"]["RELEASE_LEASE_STATE_URI"] == "${{ vars.ODP_RELEASE_LEASE_STATE_URI }}"
+        assert step["env"]["PRODUCTION_LEASE_STATE_URI"] == "${{ vars.ODP_PRODUCTION_RELEASE_LEASE_STATE_URI }}"
+    assert admit["run"].count("--lease-state-dir ") == 1
+    assert '--lease-state-dir "${RELEASE_LEASE_STATE_URI}"' in admit["run"]
+    # Production's history is handed to a staging admission only, and never in place of its own store.
+    lineage = admit["run"].index("--lineage-state-uri")
+    guard = admit["run"].rindex("if [", 0, lineage)
+    assert '"${RELEASE_ENVIRONMENT}" = "staging"' in admit["run"][guard:lineage]
+    assert admit["run"].count("--lineage-state-uri") == 1
+
+    # The verifier that runs is the dispatched ref's own, so each ref is upgraded by itself.
+    checkout = next(step for step in admission["steps"] if step.get("uses") == "actions/checkout@v4")
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+
+
+def test_cutover_instructions_name_every_store_and_never_allow_one_side_first() -> None:
+    readme = (ROOT / "docs/evidence/runtime/ODP-RELEASE-BUILD-PHASE-BOOTSTRAP-001/README.md").read_text(encoding="utf-8")
+    assert "先升級簽發端再切換 workflow" not in readme
+    assert "停用期間 Supervisor 與 `issue` 都不簽發" not in readme
+    assert "git fetch origin <該 SHA>" not in readme
+    assert "不可以先單獨升級簽發端" in readme
+    for required in (
+        "ODP_RELEASE_LEASE_STATE_URI",
+        "ODP_PRODUCTION_RELEASE_LEASE_STATE_URI",
+        "ODP_RELEASE_LEASE_PUBLIC_KEY",
+        "PANTHEON_STATUS_ROOT",
+        "retired_state_uris",
+        "non-evidence paths",
+        "enabled: false",
+        "required_reviewers",
+        "不得把 `enabled: false` 當作舊 CLI 已停用",
+        "phase=deploy",
+        "refs/heads/<ref>",
+        "refs/tags/<ref>",
+        "refs/tags/<ref>^{}",
+        "同名歧義",
+        "git --no-replace-objects ls-remote",
+        "git --no-replace-objects fetch --no-tags --no-write-fetch-head",
+        "git --no-replace-objects grep",
+        "git --no-replace-objects show",
+        "實際 40 碼 commit SHA",
+        "實際 40 碼 SHA",
+        "RELEASE_GATE_REGISTRY.json",
+        "RELEASE_MANIFEST.json",
+        "--lineage-state-uri names the staging lease store itself",
+        "無法驗證新版簽署租約的簽章",
+        "所有在現用庫或退役庫留有新版",
+        "零新增耐久租約與零派送",
+        "開啟可信紀錄庫對帳或驗證簽署金鑰身分後拒絕",
+        "保留 canonical `blocked` 拒絕收據",
+        "凍結新增請求與舊入口",
+        "在原設定下排清在途工作",
+        "停用並重查",
+        "提前切到 `enabled: false` 或修改設定會連恢復都不執行",
+    ):
+        assert required in readme, required
+    # Verify safe cutover/rollback order: freeze -> drain under original config -> disable -> recheck.
+    window = readme.split("#### 1. 開始暫停窗口", 1)[1].split("#### 2.", 1)[0]
+    freeze_pos = window.index("凍結新增請求與舊入口")
+    drain_pos = window.index("在原設定下排清在途工作")
+    disable_pos = window.index("套用 `release_lease_issuer.enabled: false`")
+    recheck_pos = window.index("重新核對一次")
+    assert freeze_pos < drain_pos < disable_pos < recheck_pos
+    commands = [
+        block.split("```", 1)[0].replace("\\\n", " ") for block in readme.split("```bash\n")[1:]
+    ]
+    lease_commands = [
+        line for block in commands for line in block.splitlines() if ".orchestrator/release_lease.py" in line
+    ]
+    assert {line.split("release_lease.py ")[1].split()[0] for line in lease_commands} == {"issue", "show", "revoke"}
+    assert all("--state-dir gs://" in line for line in lease_commands)
+    for forbidden in ("--release-sha", "--status ", "--registry ", "--manifest ", "--archive-dir "):
+        assert all(forbidden not in line for line in lease_commands)
+
+    # Confirm process-global GIT_NO_REPLACE_OBJECTS mutation helper is removed.
+    for path in (
+        ROOT / "delivery_toolchain/release/check_runtime_admission.py",
+        ROOT / ".orchestrator/release_lease_integration.py",
+    ):
+        assert "without_git_replace_objects" not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("environment", "active_uri", "prod_uri", "expected_rc", "expected_err"),
+    [
+        ("dev", "gs://bkt/dev-leases", "", 0, ""),
+        ("staging", "gs://bkt/staging-leases", "gs://bkt/prod-leases", 0, ""),
+        ("staging", "gs://bkt/staging-leases", "", 0, ""),
+        # Single-value rollback may point both staging vars at the same store;
+        # the shape step allows it so ordinary staging releases still reach
+        # check_runtime_admission.py (which refuses initial releases unspent).
+        ("staging", "gs://bkt/shared", "gs://bkt//shared///?env=prod#frag", 0, ""),
+        ("dev", "gs://bkt", "", 1, "requires a shared gs://bucket/prefix state URI"),
+        ("dev", "gs://bkt/", "", 1, "requires a shared gs://bucket/prefix state URI"),
+        ("dev", "gs://bkt///", "", 1, "requires a shared gs://bucket/prefix state URI"),
+        ("dev", "gs://bkt/?env=dev", "", 1, "requires a shared gs://bucket/prefix state URI"),
+        ("dev", "gs://bkt/#dev", "", 1, "requires a shared gs://bucket/prefix state URI"),
+        ("dev", "GS://bkt/dev-leases", "", 1, "requires a shared gs://bucket/prefix state URI"),
+        ("staging", "gs://bkt/staging-leases", "gs://bkt///", 1, "ODP_PRODUCTION_RELEASE_LEASE_STATE_URI"),
+        ("staging", "gs://bkt/staging-leases", "gs://bkt/?env=prod", 1, "ODP_PRODUCTION_RELEASE_LEASE_STATE_URI"),
+    ],
+)
+def test_validate_shared_lease_store_step_uses_canonical_parser(
+    environment: str, active_uri: str, prod_uri: str, expected_rc: int, expected_err: str,
+) -> None:
+    import shutil
+
+    # Confirm a bare isolated Python without installed third-party packages fails to
+    # import the parser, proving this step genuinely requires the uv-synced venv.
+    bare_proc = subprocess.run(
+        [
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            "import sys; sys.path.insert(0, '.'); from delivery_toolchain.release.release_lease import parse_gcs_state_uri",
+        ],
+        cwd=ROOT,
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bare_proc.returncode != 0
+    assert "ModuleNotFoundError" in bare_proc.stderr
+
+    uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+    assert Path(uv_bin).is_file(), "uv binary is required to run workflow step cleanly"
+    clean_path = f"{Path(uv_bin).parent}:/usr/bin:/bin"
+    admission = _release_jobs()["admission"]
+    step = _named_step(admission, "Validate shared lease store configuration")
+    env = {
+        "PATH": clean_path,
+        "HOME": str(Path.home()),
+        "RELEASE_ENVIRONMENT": environment if environment in ("dev", "staging", "production") else "dev",
+        "RELEASE_LEASE_STATE_URI": active_uri,
+        "PRODUCTION_LEASE_STATE_URI": prod_uri,
+    }
+    proc = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+    if expected_err:
+        assert expected_err in proc.stderr, proc.stderr
 
 
 def test_environment_inputs_support_dev_staging_production() -> None:

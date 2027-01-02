@@ -1106,6 +1106,105 @@ def test_cli_expected_sha_ancestry_sibling_audit_file_rejected(
     assert any("docs/audits/some-other-audit.json" in err for err in errors)
 
 
+def test_check_candidate_ancestry_ignores_git_replace_and_never_mutates_process_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """check_candidate_ancestry scopes --no-replace-objects to its own git subprocesses."""
+    import os
+    import threading
+
+    module = load_checker_module()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def run_git(*args: str) -> str:
+        res = subprocess.run(
+            ["git", *args], cwd=repo, capture_output=True, text=True, check=True
+        )
+        return res.stdout.strip()
+
+    run_git("init")
+    run_git("config", "user.email", "test@example.com")
+    run_git("config", "user.name", "Test")
+
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("print('candidate')\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "candidate")
+    candidate_sha = run_git("rev-parse", "HEAD")
+
+    (repo / "src" / "app.py").write_text("print('smuggled')\n", encoding="utf-8")
+    (repo / "docs" / "evidence" / "gates").mkdir(parents=True)
+    (repo / "docs" / "evidence" / "gates" / "e1.md").write_text("ev\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "smuggled change")
+    drift_sha = run_git("rev-parse", "HEAD")
+
+    run_git("checkout", "--detach", candidate_sha)
+    (repo / "docs" / "evidence" / "gates").mkdir(parents=True, exist_ok=True)
+    (repo / "docs" / "evidence" / "gates" / "e1.md").write_text("ev\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "forged clean evidence")
+    clean_sha = run_git("rev-parse", "HEAD")
+
+    # Rename non-evidence file under docs/evidence/ must also be rejected.
+    run_git("checkout", "--detach", candidate_sha)
+    (repo / "docs" / "evidence" / "gates").mkdir(parents=True, exist_ok=True)
+    run_git("mv", "src/app.py", "docs/evidence/gates/moved.py")
+    run_git("commit", "-m", "rename non-evidence into evidence")
+    rename_sha = run_git("rev-parse", "HEAD")
+
+    # Merge commit introducing non-evidence change on side branch must be rejected.
+    run_git("checkout", "--detach", candidate_sha)
+    (repo / "src" / "side.py").write_text("print('side')\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "side branch code")
+    side_sha = run_git("rev-parse", "HEAD")
+    run_git("checkout", "--detach", clean_sha)
+    run_git("merge", "--no-ff", "-m", "merge side code", side_sha)
+    merge_sha = run_git("rev-parse", "HEAD")
+
+    run_git("replace", drift_sha, clean_sha)
+    monkeypatch.delenv("GIT_NO_REPLACE_OBJECTS", raising=False)
+    sibling_env_values: list[str | None] = []
+    results: dict[str, list[str]] = {}
+    barrier = threading.Barrier(2, timeout=10)
+
+    def run_ancestry() -> None:
+        barrier.wait()
+        results["drift"] = module.check_candidate_ancestry(candidate_sha, drift_sha, repo)
+        results["clean"] = module.check_candidate_ancestry(candidate_sha, clean_sha, repo)
+        results["rename"] = module.check_candidate_ancestry(candidate_sha, rename_sha, repo)
+        results["merge"] = module.check_candidate_ancestry(candidate_sha, merge_sha, repo)
+
+    def run_sibling_env_probe() -> None:
+        barrier.wait()
+        for _ in range(5):
+            proc = subprocess.run(
+                [sys.executable, "-c", "import os; print(os.environ.get('GIT_NO_REPLACE_OBJECTS', 'UNSET'))"],
+                capture_output=True, text=True, check=True,
+            )
+            sibling_env_values.append(proc.stdout.strip())
+
+    try:
+        t1 = threading.Thread(target=run_ancestry)
+        t2 = threading.Thread(target=run_sibling_env_probe)
+        t1.start()
+        t2.start()
+        t1.join(timeout=20)
+        t2.join(timeout=20)
+        assert not t1.is_alive() and not t2.is_alive()
+    finally:
+        run_git("replace", "-d", drift_sha)
+
+    assert "GIT_NO_REPLACE_OBJECTS" not in os.environ
+    assert sibling_env_values == ["UNSET"] * 5
+    assert results["clean"] == []
+    assert any("src/app.py" in err for err in results["drift"]), results["drift"]
+    assert any("src/app.py" in err for err in results["rename"]), results["rename"]
+    assert any("src/side.py" in err for err in results["merge"]), results["merge"]
+
+
 def test_cli_expected_sha_match_passes() -> None:
     result = run_checker("--expected-sha", CANDIDATE_SHA)
 

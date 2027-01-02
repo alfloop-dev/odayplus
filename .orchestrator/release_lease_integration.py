@@ -20,11 +20,17 @@ and is disabled unless the authoritative config explicitly enables it.
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import hashlib
 import json
+import logging
+import os
 import re
 import subprocess
-from collections.abc import Callable
+import threading
+import uuid
+from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -33,23 +39,44 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-from common import config_path, load_status, parse_iso_timestamp, write_activity_log
+from common import (
+    CONFIG_PATH_ENV_VAR,
+    LEGACY_CONFIG_PATH_ENV_VAR,
+    LEGACY_STATUS_ROOT_ENV_VAR,
+    STATUS_ROOT_ENV_VAR,
+    ConfigError,
+    anchor_config_paths,
+    config_path,
+    load_config,
+    load_status,
+    parse_iso_timestamp,
+    write_activity_log,
+)
 from release_lease import (
     ARCHIVE_UNREADABLE,
     ISSUER_NAME,
+    _schema_fields,
+    _task_index,
+    _validated_schema_fields,
     archive_contradicts_itself,
+    dependency_errors,
     issuance_errors,
     issue_release_lease,
     resolve_archived_dependency_states,
 )
+from status_transition import status_write_lock
 
-from delivery_toolchain.release.check_runtime_admission import check_candidate_ancestry
+from delivery_toolchain.release.check_runtime_admission import (
+    check_candidate_ancestry,
+)
 from delivery_toolchain.release.release_lease import (
     DEFAULT_ACTION,
+    DISPATCH_REF_PATTERN,
     LEASE_ID_PATTERN,
     LEASE_STATES,
     LINEAGE_RECOVERY_FIELD,
     NOT_BEFORE_SKEW_SECONDS,
+    REPOSITORY_PATTERN,
     SHA256_DIGEST_PATTERN,
     SHA_PATTERN,
     STATE_CONSUMED,
@@ -58,20 +85,24 @@ from delivery_toolchain.release.release_lease import (
     Ed25519PublicKey,
     LeaseError,
     LeaseIssuanceError,
+    LeaseStateError,
     LeaseStateStore,
     _parse_timestamp,
     _validity_window_errors,
     build_receipt,
+    canonical_repository,
+    dispatch_binding_errors,
     json_values_equal,
     leases_for_task,
     lineage_recovery_errors,
     load_private_key_material,
     load_public_key,
     load_public_key_material,
+    parse_gcs_state_uri,
     signature_errors,
     verify_lease,
 )
-from delivery_toolchain.release.release_manifest import load_manifest
+from delivery_toolchain.release.release_manifest import validate_manifest
 
 REQUEST_FIELD = "release_lease_request"
 ISSUANCE_FIELD = "release_lease_issuance"
@@ -79,6 +110,8 @@ ISSUANCE_HISTORY_FIELD = "release_lease_issuance_history"
 REQUEST_KIND = "runtime_release_deploy"
 RUNTIME_RELEASE_WORKFLOW_PATH = ".github/workflows/deploy-dev.yml"
 RUNTIME_RELEASE_WORKFLOW_ID = "deploy-dev.yml"
+RELEASE_REGISTRY_RELPATH = "docs/evidence/gates/RELEASE_GATE_REGISTRY.json"
+RELEASE_MANIFEST_RELPATH = "docs/evidence/gates/RELEASE_MANIFEST.json"
 DEFAULT_DISPATCH_REF = "dev"
 # A read-only `git ls-remote` against one repository; long enough to survive a
 # slow round trip, short enough that a hung remote blocks the lease instead of
@@ -93,14 +126,22 @@ MIN_ISSUER_TTL_SECONDS = 60
 _SECRET_REFERENCE = re.compile(
     r"^projects/(?P<project>[0-9]+)/secrets/(?P<secret>[A-Za-z0-9_-]{1,255})$"
 )
-_REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_TARGET_ENVIRONMENTS = ("dev", "staging", "production")
+# What a target environment selects for itself; everything else is one value for the issuer.
+_ENVIRONMENT_SETTINGS = ("state_uri", "dispatch_ref")
+# What a reservation records of the settings it was made under.
+_RECORDED_SETTINGS = ("secret_reference", "state_uri", "github_repository", "workflow", "dispatch_ref")
+_SOURCE_RECEIPT_FIELDS = ("github_repository", "dispatch_ref", "dispatch_ref_sha")
+_REPOSITORY = REPOSITORY_PATTERN
 _MANIFEST_RUN_ID = re.compile(r"^[1-9][0-9]{0,18}$")
-_REF_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
+_REF_PATTERN = DISPATCH_REF_PATTERN
 # The only withdrawal values Human/Ops has recorded; any other status just refuses.
 _WITHDRAWN_REQUEST_STATUSES = ("revoked", "withdrawn")
 _LINEAGE_DIGEST_FIELD = f"{LINEAGE_RECOVERY_FIELD}_digest"
 _REQUEST_DIGEST_FIELD = "request_digest"
 _REQUEST_BINDING_FIELD = "request_binding_digest"
+_COMMIT_ID_FIELD = "issuance_commit_id"
+_COMMIT_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 # What this writer's checkpoint found when the reservation under it is an earlier writer's.
 _CHECKPOINT_SOURCE_FIELD = "checkpoint_source"
 # Only this writer emits these; the origin/dev writer it replaces emits none of them.
@@ -128,6 +169,15 @@ _UNKNOWN_LEASE_STATE = "durable lease state is unknown"
 _LEASE_LOOKUP_FAILED = "durable lease state lookup failed"
 _MANIFEST_UNAVAILABLE = "release manifest is unavailable for lease reconciliation"
 _AUTHORIZATION_CHANGED = "release authorization changed before the durable lease write"
+_ENVIRONMENT_NOT_MAPPED = "release target environment has no trusted issuer mapping"
+_ISSUER_SETTINGS_CHANGED = "release issuer settings do not match the interrupted issuance"
+_DISPATCH_REF_MOVED = "dispatch ref moved after the release receipt was written"
+_ISSUER_NOT_ENABLED = "the trusted configuration does not enable a release lease issuer"
+_ISSUER_CONFIG_DRIFT = "trusted release lease issuer configuration drifted or is unavailable"
+_HISTORY_STORE_UNTRUSTED = "release history names a lease store the trusted settings do not assign to this environment"
+_RETIRED_LEASE_CONSUMED = "a retired lease store of this environment holds a consumed lease of this task"
+_CROSS_ENVIRONMENT_LEASE = "a durable lease of this task was signed for another environment"
+_STATUS_WRITE_REVISION_FIELD = "_status_write_revision"
 _RECONCILIATION_DIAGNOSTICS = frozenset({
     _VERIFICATION_MATERIAL_UNAVAILABLE,
     _HISTORICAL_SIGNATURE_UNVERIFIABLE,
@@ -141,6 +191,13 @@ _RECONCILIATION_DIAGNOSTICS = frozenset({
     _UNKNOWN_LEASE_STATE,
     _MANIFEST_UNAVAILABLE,
     _AUTHORIZATION_CHANGED,
+    _ENVIRONMENT_NOT_MAPPED,
+    _ISSUER_SETTINGS_CHANGED,
+    _ISSUER_CONFIG_DRIFT,
+    _DISPATCH_REF_MOVED,
+    _HISTORY_STORE_UNTRUSTED,
+    _RETIRED_LEASE_CONSUMED,
+    _CROSS_ENVIRONMENT_LEASE,
 })
 _RELEASE_ID_MISMATCH = "durable lease release_id does not match manifest"
 _REQUEST_LAPSED = "release_lease_request has expired"
@@ -152,16 +209,6 @@ def _is_known_lease_state(value: Any) -> bool:
     return isinstance(value, str) and value in LEASE_STATES
 
 
-def _schema_fields(config: Any) -> tuple[str, str]:
-    schema = config.get("schema") if isinstance(config, dict) else None
-    if not isinstance(schema, dict):
-        return "tasks", "id"
-    tasks_path = schema.get("tasks_path", "tasks")
-    task_id_field = schema.get("task_id_field", "id")
-    return (
-        tasks_path if isinstance(tasks_path, str) and tasks_path else "tasks",
-        task_id_field if isinstance(task_id_field, str) and task_id_field else "id",
-    )
 # The only durable-record fields a native CAS transition may change.
 _TRANSITION_DATA_FIELDS = ("consumed_at", "consumed_by", "revoked_at", "revoked_reason")
 _APPROVAL_FIELDS = ("request_fingerprint", "approval_id", "approval_nonce_digest")
@@ -219,7 +266,11 @@ def _checkpoint_source(record: dict[str, Any], request_digest: Any) -> dict[str,
 
     It does not claim to know the request that reservation was written for: nothing recorded that.
     """
-    found = {key: value for key, value in record.items() if key != _CHECKPOINT_SOURCE_FIELD}
+    found = {
+        key: value
+        for key, value in record.items()
+        if key not in (_CHECKPOINT_SOURCE_FIELD, _COMMIT_ID_FIELD)
+    }
     found["receipt"] = {key: value for key, value in record["receipt"].items() if key not in _CHECKPOINT_RECEIPT_FIELDS}
     return {
         _REQUEST_DIGEST_FIELD: request_digest,
@@ -257,8 +308,205 @@ def _keeps_its_request(record: dict[str, Any], request: dict[str, Any] | None = 
     )
 
 
+def _dispatch_ref_errors(dispatch_ref: str, label: str) -> list[str]:
+    if not dispatch_ref:
+        return [f"{label} must not be empty"]
+    if SHA_PATTERN.fullmatch(dispatch_ref):
+        return [f"{label} must be a git branch or tag reference, not a commit SHA"]
+    if not _REF_PATTERN.fullmatch(dispatch_ref):
+        return [f"{label} {dispatch_ref!r} is not a valid git branch or tag reference"]
+    return []
+
+
+def _parse_valid_state_uri(uri: Any) -> tuple[str, str] | None:
+    """Return ``(bucket, prefix)`` via the native backend parser, or ``None`` if invalid."""
+    try:
+        return parse_gcs_state_uri(uri, require_prefix=True)
+    except LeaseStateError:
+        return None
+
+
+def _same_store(left: Any, right: Any) -> bool:
+    """Return True when two URIs open one store, however each of them is spelled."""
+    store = _parse_valid_state_uri(left)
+    return store is not None and store == _parse_valid_state_uri(right)
+
+
+def _retired_store_settings(raw: Any) -> tuple[dict[str, list[str]], list[str]]:
+    """Validate the stores each environment used before its present one.
+
+    They are only ever read, to settle the history a card wrote there. Nothing is
+    issued into, dispatched from or revoked in them. One store may be listed for
+    several environments, or still serve another one: the single ``state_uri`` was
+    shared by all of them.
+    """
+    if not isinstance(raw, dict) or not raw:
+        return {}, ["retired_state_uris must be an object naming at least one target environment"]
+    retired: dict[str, list[str]] = {}
+    errors: list[str] = []
+    for name, uris in raw.items():
+        label = f"retired_state_uris.{name}"
+        if name not in _TARGET_ENVIRONMENTS:
+            errors.append(f"{label} is not a target environment ({', '.join(_TARGET_ENVIRONMENTS)})")
+        elif not isinstance(uris, list) or not uris or any(_parse_valid_state_uri(uri) is None for uri in uris):
+            errors.append(f"{label} must be a list of gs://bucket/prefix CAS stores")
+        else:
+            retired[name] = [uri for at, uri in enumerate(uris) if not any(_same_store(uri, seen) for seen in uris[:at])]
+    return retired, errors
+
+
+def _environment_settings(raw: Any) -> tuple[dict[str, dict[str, str]], list[str]]:
+    """Validate the trusted target_environment mapping; nothing in it has a default."""
+    if not isinstance(raw, dict) or not raw:
+        return {}, ["environments must be an object naming at least one target environment; "
+                    "remove it to use the single state_uri and dispatch_ref"]
+    environments: dict[str, dict[str, str]] = {}
+    errors: list[str] = []
+    for name, entry in raw.items():
+        label = f"environments.{name}"
+        if name not in _TARGET_ENVIRONMENTS:
+            errors.append(f"{label} is not a target environment ({', '.join(_TARGET_ENVIRONMENTS)})")
+            continue
+        if not isinstance(entry, dict) or not set(entry).issubset(_ENVIRONMENT_SETTINGS):
+            errors.append(f"{label} must be an object holding only {' and '.join(_ENVIRONMENT_SETTINGS)}")
+            continue
+        values = {
+            key: entry[key].strip() if isinstance(entry.get(key), str) else "" for key in _ENVIRONMENT_SETTINGS
+        }
+        if _parse_valid_state_uri(values["state_uri"]) is None:
+            errors.append(f"{label}.state_uri must be an existing gs://bucket/prefix CAS store")
+        errors.extend(_dispatch_ref_errors(values["dispatch_ref"], f"{label}.dispatch_ref"))
+        environments[name] = values
+    # Every explicitly mapped environment must own a distinct normalized GCS
+    # store; omitting ``environments`` keeps the legacy single-value behavior.
+    seen_stores: dict[tuple[str, str], str] = {}
+    for name, entry in environments.items():
+        store = _parse_valid_state_uri(entry["state_uri"])
+        if store is None:
+            continue
+        owner = seen_stores.get(store)
+        if owner is not None:
+            errors.append(
+                f"environments.{name}.state_uri must not share a store with environments.{owner}.state_uri"
+            )
+        else:
+            seen_stores[store] = name
+    return environments, errors
+
+
+def _settings_for_environment(issuer: dict[str, Any], target_environment: Any) -> dict[str, Any]:
+    """Return one request's own copy of the issuer settings.
+
+    Without a mapping every environment uses the single store and source. With one,
+    an environment it does not name gets neither, and never another one's. Its own
+    retired stores come along for reading history; the present store is never one.
+    """
+    settings = {key: value for key, value in issuer.items() if key not in ("environments", "retired_state_uris")}
+    if "environments" in issuer:
+        selected = issuer["environments"].get(target_environment) if isinstance(target_environment, str) else None
+        settings.update(selected or dict.fromkeys(_ENVIRONMENT_SETTINGS))
+    retired = issuer.get("retired_state_uris", {}).get(target_environment, []) if isinstance(target_environment, str) else []
+    settings["retired_state_uris"] = [uri for uri in retired if not _same_store(uri, settings["state_uri"])]
+    return settings
+
+
+def _resolve_status_root_env(raw: str, name: str) -> Path:
+    candidate = Path(os.path.expanduser(raw))
+    if not candidate.is_absolute():
+        raise ConfigError(f"{name} must be an absolute path: {raw}")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise ConfigError(f"{name} does not resolve to an existing directory: {raw}") from exc
+    if not resolved.is_dir():
+        raise ConfigError(f"{name} is not a valid canonical status root: {raw}")
+    return resolved
+
+
+def load_trusted_issuer_config(
+    root: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    config_override: Path | None = None,
+) -> dict[str, Any]:
+    """Load the one canonical issuer config pinned to the active status root.
+
+    Rejects conflicting or invalid status-root env vars, config-path overrides
+    pointing away from the canonical status root's ``.orchestrator/config.json``,
+    and ``paths.status_file`` / ``paths.activity_log`` pointing to another board.
+    """
+    source = env if env is not None else os.environ
+    roots: list[tuple[str, Path]] = []
+    for name in (STATUS_ROOT_ENV_VAR, LEGACY_STATUS_ROOT_ENV_VAR):
+        raw = str(source.get(name) or "").strip()
+        if raw:
+            roots.append((name, _resolve_status_root_env(raw, name)))
+    if len(roots) == 2 and roots[0][1] != roots[1][1]:
+        raise ConfigError(
+            f"conflicting {STATUS_ROOT_ENV_VAR} ({roots[0][1]}) and "
+            f"{LEGACY_STATUS_ROOT_ENV_VAR} ({roots[1][1]})"
+        )
+    canonical_root = roots[0][1] if roots else (root or Path(__file__).resolve().parents[1]).resolve()
+    expected_config = (canonical_root / ".orchestrator" / "config.json").resolve()
+
+    selected_configs: list[tuple[str, Path]] = []
+    for name in (CONFIG_PATH_ENV_VAR, LEGACY_CONFIG_PATH_ENV_VAR):
+        raw = str(source.get(name) or "").strip()
+        if not raw:
+            continue
+        candidate = Path(os.path.expanduser(raw))
+        if not candidate.is_absolute():
+            candidate = canonical_root / candidate
+        selected_configs.append((name, candidate.resolve()))
+    if len(selected_configs) == 2 and selected_configs[0][1] != selected_configs[1][1]:
+        raise ConfigError(
+            f"conflicting {CONFIG_PATH_ENV_VAR} ({selected_configs[0][1]}) and "
+            f"{LEGACY_CONFIG_PATH_ENV_VAR} ({selected_configs[1][1]})"
+        )
+    if config_override is not None:
+        selected_configs.append(("--config", config_override.resolve()))
+    for name, resolved_cfg in selected_configs:
+        if resolved_cfg != expected_config:
+            raise ConfigError(
+                f"{name} ({resolved_cfg}) does not match canonical status root config {expected_config}"
+            )
+    if not expected_config.is_file():
+        raise ConfigError(f"Orchestrator config does not exist: {expected_config}")
+    local_overlay = expected_config.with_name("config.local.json")
+    config = anchor_config_paths(
+        load_config(expected_config, overlay_paths=(local_overlay,)),
+        canonical_root,
+    )
+    expected_status = (canonical_root / "ai-status.json").resolve()
+    expected_activity = (canonical_root / "ai-activity-log.jsonl").resolve()
+    try:
+        resolved_status = config_path(config, "status_file", str(expected_status)).resolve()
+        resolved_activity = config_path(config, "activity_log", str(expected_activity)).resolve()
+    except (KeyError, OSError, ValueError, TypeError, AttributeError) as exc:
+        raise ConfigError(f"configured paths.status_file/activity_log is invalid: {exc}") from exc
+    if resolved_status != expected_status:
+        raise ConfigError(
+            f"configured paths.status_file diverges from canonical status root {expected_status}"
+        )
+    if resolved_activity != expected_activity:
+        raise ConfigError(
+            f"configured paths.activity_log diverges from canonical status root {expected_activity}"
+        )
+    if _validated_schema_fields(config) is None:
+        raise ConfigError("configured schema.tasks_path/task_id_field is invalid")
+    paths = config.setdefault("paths", {})
+    if isinstance(paths, dict):
+        paths.setdefault("status_file", str(expected_status))
+        paths.setdefault("activity_log", str(expected_activity))
+    return config
+
+
 def issuer_settings(config: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
-    """Return the public issuer settings, or only safe configuration errors."""
+    """Return the public issuer settings, or only safe configuration errors.
+
+    With ``environments``, each request takes its store and source from there and the
+    single ``state_uri`` and ``dispatch_ref`` are not used, so they are not judged.
+    """
 
     raw = config.get("release_lease_issuer")
     if raw is None:
@@ -275,20 +523,24 @@ def issuer_settings(config: dict[str, Any]) -> tuple[dict[str, Any] | None, list
     raw_ref = raw.get("dispatch_ref")
     dispatch_ref = str(raw_ref if raw_ref is not None else DEFAULT_DISPATCH_REF).strip()
     errors: list[str] = []
+    if "environments" in raw:
+        environments, errors = _environment_settings(raw["environments"])
+        selected: dict[str, Any] = {"environments": environments}
+    else:
+        selected = {"state_uri": state_uri, "dispatch_ref": dispatch_ref}
+        if _parse_valid_state_uri(state_uri) is None:
+            errors.append("state_uri must be an existing gs://bucket/prefix CAS store")
+        errors.extend(_dispatch_ref_errors(dispatch_ref, "dispatch_ref"))
+    if "retired_state_uris" in raw:
+        selected["retired_state_uris"], retired_errors = _retired_store_settings(raw["retired_state_uris"])
+        errors.extend(retired_errors)
     if not _SECRET_REFERENCE.fullmatch(secret_reference):
         errors.append("secret_reference must be a Secret Manager projects/<number>/secrets/<id> reference")
-    if not re.fullmatch(r"gs://[^/]+/.+", state_uri):
-        errors.append("state_uri must be an existing gs://bucket/prefix CAS store")
-    if not _REPOSITORY.fullmatch(repository):
+    repository = canonical_repository(repository)
+    if repository is None:
         errors.append("github_repository must be an owner/repository identifier")
     if workflow != RUNTIME_RELEASE_WORKFLOW_PATH:
         errors.append("workflow must remain the existing .github/workflows/deploy-dev.yml Runtime Release")
-    if not dispatch_ref:
-        errors.append("dispatch_ref must not be empty")
-    elif SHA_PATTERN.fullmatch(dispatch_ref):
-        errors.append("dispatch_ref must be a git branch or tag reference, not a commit SHA")
-    elif not _REF_PATTERN.fullmatch(dispatch_ref):
-        errors.append(f"dispatch_ref {dispatch_ref!r} is not a valid git branch or tag reference")
     try:
         ttl_seconds = int(raw.get("ttl_seconds", DEFAULT_TTL_SECONDS))
     except (TypeError, ValueError):
@@ -301,12 +553,91 @@ def issuer_settings(config: dict[str, Any]) -> tuple[dict[str, Any] | None, list
         return None, errors
     return {
         "secret_reference": secret_reference,
-        "state_uri": state_uri,
         "github_repository": repository,
         "workflow": workflow,
         "ttl_seconds": ttl_seconds,
-        "dispatch_ref": dispatch_ref,
+        **selected,
     }, []
+
+
+def _normalized_store_key(uri: Any) -> str | None:
+    parsed = _parse_valid_state_uri(uri)
+    if parsed is None:
+        return None
+    bucket, prefix = parsed
+    return f"gs://{bucket}/{prefix}"
+
+
+def _normalized_issuer_identity(issuer: dict[str, Any]) -> dict[str, Any]:
+    """Build a canonical comparable representation of effective issuer settings."""
+    identity: dict[str, Any] = {
+        "secret_reference": issuer.get("secret_reference"),
+        "github_repository": issuer.get("github_repository"),
+        "workflow": issuer.get("workflow"),
+        "ttl_seconds": issuer.get("ttl_seconds"),
+    }
+    if "environments" in issuer and isinstance(issuer["environments"], dict):
+        identity["environments"] = {
+            env_name: {
+                "state_uri": _normalized_store_key(entry.get("state_uri")),
+                "dispatch_ref": entry.get("dispatch_ref"),
+            }
+            for env_name, entry in sorted(issuer["environments"].items())
+            if isinstance(entry, dict)
+        }
+    else:
+        identity["state_uri"] = _normalized_store_key(issuer.get("state_uri"))
+        identity["dispatch_ref"] = issuer.get("dispatch_ref")
+    retired_raw = issuer.get("retired_state_uris")
+    if isinstance(retired_raw, dict):
+        identity["retired_state_uris"] = {
+            env_name: sorted({
+                key
+                for uri in uris
+                if (key := _normalized_store_key(uri)) is not None
+            })
+            for env_name, uris in sorted(retired_raw.items())
+            if isinstance(uris, list)
+        }
+    return identity
+
+
+def _effective_config_errors(
+    config: dict[str, Any],
+    *,
+    loaded_issuer: dict[str, Any] | None = None,
+    config_override: Path | None = None,
+) -> list[str]:
+    """Verify the loaded config still matches canonical config.json + config.local.json."""
+    try:
+        disk_config = load_trusted_issuer_config(config_override=config_override)
+        if config_path(config, "status_file").resolve() != config_path(disk_config, "status_file").resolve():
+            return [_ISSUER_CONFIG_DRIFT]
+        if config_path(config, "activity_log").resolve() != config_path(disk_config, "activity_log").resolve():
+            return [_ISSUER_CONFIG_DRIFT]
+    except (ConfigError, KeyError, OSError, ValueError, TypeError, AttributeError):
+        return [_ISSUER_CONFIG_DRIFT]
+    loaded_schema = _validated_schema_fields(config)
+    disk_schema = _validated_schema_fields(disk_config)
+    if loaded_schema is None or disk_schema is None or loaded_schema != disk_schema:
+        return [_ISSUER_CONFIG_DRIFT]
+    disk_issuer, disk_errors = issuer_settings(disk_config)
+    current_issuer = loaded_issuer
+    if current_issuer is None:
+        current_issuer, current_errors = issuer_settings(config)
+        if current_errors:
+            return [_ISSUER_CONFIG_DRIFT]
+    if (
+        disk_errors
+        or disk_issuer is None
+        or current_issuer is None
+        or not json_values_equal(
+            _normalized_issuer_identity(current_issuer),
+            _normalized_issuer_identity(disk_issuer),
+        )
+    ):
+        return [_ISSUER_CONFIG_DRIFT]
+    return []
 
 
 def load_private_key_from_secret_reference(secret_reference: str):
@@ -424,24 +755,6 @@ def _has_lapsed(lease: dict[str, Any], public_key: Any, now: datetime) -> bool:
     return bool(errors) and all(error.startswith(_LEASE_EXPIRED_AT) for error in errors)
 
 
-def _task_index(
-    status: dict[str, Any],
-    task_id: str,
-    *,
-    config: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    if not isinstance(status, dict):
-        return None
-    tasks_path, task_id_field = _schema_fields(config)
-    tasks = status.get(tasks_path)
-    if not isinstance(tasks, list):
-        return None
-    for task in tasks:
-        if isinstance(task, dict) and str(task.get(task_id_field, task.get("id")) or "").strip() == task_id:
-            return task
-    return None
-
-
 def _open_task_blockers(status: dict[str, Any], task_id: str) -> bool:
     cleared = {"resolved", "closed", "done", "cancelled"}
     for blocker in status.get("blockers") or []:
@@ -456,14 +769,15 @@ def _open_task_blockers(status: dict[str, Any], task_id: str) -> bool:
 
 def request_errors(
     status: dict[str, Any], task: dict[str, Any], request: Any, *, now: datetime,
-    confirmed: list[str] | None = None,
+    confirmed: list[str] | None = None, config: dict[str, Any] | None = None,
 ) -> list[str]:
     """Validate the explicit Human/Ops release-admission record fail closed.
 
     An explicit withdrawal is also added to *confirmed*.
     """
 
-    task_id = str(task.get("id") or "").strip()
+    _, task_id_field = _schema_fields(config)
+    task_id = str(task.get(task_id_field) or "").strip()
     if not isinstance(request, dict):
         return ["release_lease_request must be an object"]
     errors: list[str] = []
@@ -525,7 +839,7 @@ def _release_identity_errors(request: dict[str, Any]) -> list[str]:
     manifest_digest = request.get("manifest_digest")
     if not isinstance(manifest_digest, str) or not SHA256_DIGEST_PATTERN.fullmatch(manifest_digest):
         errors.append("release_lease_request.manifest_digest must be a sha256:<64 lowercase hex> digest")
-    if str(request.get("target_environment") or "") not in {"dev", "staging", "production"}:
+    if str(request.get("target_environment") or "") not in _TARGET_ENVIRONMENTS:
         errors.append("release_lease_request.target_environment must be dev, staging, or production")
     if str(request.get("action") or "") != DEFAULT_ACTION:
         errors.append("release_lease_request.action must be deploy")
@@ -585,7 +899,7 @@ def _nonce_reuse_errors(
         elif reused(
             task.get(ISSUANCE_FIELD),
             history,
-            str(task.get(task_id_field, task.get("id")) or "").strip(),
+            str(task.get(task_id_field) or "").strip(),
             archived=False,
         ):
             spent.append("release_lease_request nonce was already used by a different issuance")
@@ -616,7 +930,7 @@ def _nonce_reuse_errors(
         elif reused(
             archived_task.get(ISSUANCE_FIELD),
             history,
-            str(archived_task.get(task_id_field, archived_task.get("id")) or "").strip(),
+            str(archived_task.get("id") or envelope.get("task_id") or "").strip(),
             archived=True,
         ):
             spent.append("release_lease_request nonce was already used by an archived issuance")
@@ -711,18 +1025,52 @@ def _recognizable_issuance(record: Any) -> bool:
                 return False
             if not isinstance(record.get("approval_id"), str) or not record["approval_id"]:
                 return False
+        if "github_repository" in record and (
+            not isinstance(record["github_repository"], str)
+            or not _REPOSITORY.fullmatch(record["github_repository"])
+        ):
+            return False
+        if "github_repository" in receipt and (
+            not isinstance(receipt["github_repository"], str)
+            or not _REPOSITORY.fullmatch(receipt["github_repository"])
+            or not json_values_equal(record.get("github_repository"), receipt["github_repository"])
+        ):
+            return False
+        if "dispatch_ref" in receipt and not json_values_equal(
+            record.get("dispatch_ref"), receipt["dispatch_ref"]
+        ):
+            return False
+        if "dispatch_ref_sha" in record and record["dispatch_ref_sha"] is not None and (
+            not isinstance(record["dispatch_ref_sha"], str)
+            or not SHA_PATTERN.fullmatch(record["dispatch_ref_sha"])
+        ):
+            return False
+        if "dispatch_ref_sha" in receipt and (
+            not isinstance(receipt["dispatch_ref_sha"], str)
+            or not SHA_PATTERN.fullmatch(receipt["dispatch_ref_sha"])
+            or not json_values_equal(record.get("dispatch_ref_sha"), receipt["dispatch_ref_sha"])
+        ):
+            return False
+        if (
+            "durable_record_digest" not in receipt
+            and record.get("dispatch_ref_sha") is not None
+            and not json_values_equal(receipt.get("dispatch_ref_sha"), record["dispatch_ref_sha"])
+        ):
+            return False
         if record["state"] == "issuing":
             # The reservation writer emits ONLY an empty, unadmitted receipt.
             # A dispatched/unknown receipt relabelled issuing is spent evidence,
             # not a crash reservation. Preserve it rather than dispatching twice.
             if (
                 errors or "dispatch" in record
-                or record.get("dispatch_ref_sha", "missing") is not None
                 or not isinstance(record.get("dispatch_ref"), str)
                 or not _REF_PATTERN.fullmatch(record["dispatch_ref"])
                 or SHA_PATTERN.fullmatch(record["dispatch_ref"])
                 or not json_values_equal(
-                    {k: v for k, v in receipt.items() if k not in _CHECKPOINT_RECEIPT_FIELDS},
+                    {
+                        k: v for k, v in receipt.items()
+                        if k not in (*_CHECKPOINT_RECEIPT_FIELDS, *_SOURCE_RECEIPT_FIELDS)
+                    },
                     dict(empty, event="lease_issue_blocked"),
                 )
                 or ("related_lease_ids" in receipt and "owned_lease_receipts" not in receipt)
@@ -744,6 +1092,23 @@ def _recognizable_issuance(record: Any) -> bool:
             or receipt.get("related_lease_ids") or receipt.get("lease_state_uncertain")
         ):
             return False
+        unreserved_refusal = (
+            no_reservation
+            or (
+                record["state"] == "blocked"
+                and receipt.get("reservation_not_attempted") is True
+                and lease_id is None
+                and not receipt.get("related_lease_ids")
+                and not receipt.get("owned_lease_receipts")
+                and not receipt.get("lease_state_uncertain")
+            )
+        )
+        if not unreserved_refusal and (
+            "state_uri" not in record
+            or not isinstance(record["state_uri"], str)
+            or _parse_valid_state_uri(record["state_uri"]) is None
+        ):
+            return False
         if (no_reservation or record["state"] == "issuing") and (
             not all(k in record for k in (
                 "task_id", "approval_id", "candidate_sha", "manifest_digest", "target_environment",
@@ -753,7 +1118,12 @@ def _recognizable_issuance(record: Any) -> bool:
             or not isinstance(record["task_id"], str) or not record["task_id"]
             or not isinstance(record["approval_id"], str)
             or not isinstance(record["secret_reference"], str) or not _SECRET_REFERENCE.fullmatch(record["secret_reference"])
-            or not isinstance(record["state_uri"], str) or not re.fullmatch(r"gs://[^/]+/.+", record["state_uri"])
+            or not (
+                _parse_valid_state_uri(record["state_uri"]) is not None if isinstance(record["state_uri"], str)
+                # Refused before reserving, an environment without a mapping has no store to name.
+                else record["state_uri"] is None and record["dispatch_ref"] is None and no_reservation
+                and receipt.get("reservation_not_attempted") is True
+            )
             or record["workflow"] != RUNTIME_RELEASE_WORKFLOW_PATH
             or _parse_aware_timestamp(record["updated_at"]) is None
         ):
@@ -782,6 +1152,11 @@ def _recognizable_issuance(record: Any) -> bool:
     if "request_digest" in record and not (
         isinstance(record["request_digest"], str)
         and SHA256_DIGEST_PATTERN.fullmatch(record["request_digest"])
+    ):
+        return False
+    if _COMMIT_ID_FIELD in record and not (
+        isinstance(record[_COMMIT_ID_FIELD], str)
+        and _COMMIT_ID_PATTERN.fullmatch(record[_COMMIT_ID_FIELD])
     ):
         return False
     known_ids = [lease_id, *receipt.get("related_lease_ids", [])]
@@ -819,7 +1194,7 @@ def _receipt_is_replaceable(task: dict[str, Any], fingerprint: str) -> bool:
     if not _recognizable_issuance(current):
         return False
     if current.get("request_fingerprint") == fingerprint:
-        if current.get("state") == "issuing":
+        if current.get("state") == "issuing" or _pending_issued_delivery(current):
             if "schema_version" not in current or not all(
                 key in current.get("receipt", {}) for key in (*_APPROVAL_FIELDS, LINEAGE_RECOVERY_FIELD)
             ):
@@ -902,6 +1277,12 @@ _SENTINEL_MAP: list[tuple[Callable[[str], bool], str]] = [
      "lease validity window exceeds maximum TTL"),
     (lambda t: "lease is not valid until" in t.lower(),
      "lease is not yet valid"),
+    (lambda t: "lease.dispatch_ref_sha" in t.lower(),
+     "durable lease dispatch_ref_sha does not match"),
+    (lambda t: "lease.dispatch_ref" in t.lower(),
+     "durable lease dispatch_ref does not match"),
+    (lambda t: "lease.github_repository" in t.lower(),
+     "durable lease github_repository does not match"),
     (lambda t: "durable lease release_id does not match manifest" in t.lower(),
      _RELEASE_ID_MISMATCH),
     # Schema version sentinel
@@ -976,6 +1357,7 @@ def _receipt(
     *,
     errors: list[str],
     issued_at: datetime,
+    github_repository: str | None = None,
     dispatch_ref: str | None = None,
     dispatch_ref_sha: str | None = None,
     durable_record: dict[str, Any] | None = None,
@@ -995,6 +1377,8 @@ def _receipt(
             raise LeaseError("durable record has no safe lookup identity")
         document["lease_id"] = lease_id
         document["durable_record_digest"] = _stable_digest(_immutable_record(durable_record), ensure_ascii=True)
+    if github_repository is not None:
+        document["github_repository"] = github_repository
     if dispatch_ref is not None:
         document["dispatch_ref"] = dispatch_ref
     if dispatch_ref_sha is not None:
@@ -1195,6 +1579,9 @@ def _checkpoint_before_write(
     refusal_errors: list[str] | None = None,
     seen_originals: list[dict[str, Any]] | None = None,
     seen_lease_ids: list[str] | None = None,
+    receipt_ref_sha: str | None = None,
+    state_store_factory: Callable[..., LeaseStateStore] | None = None,
+    loaded_issuer: dict[str, Any] | None = None,
 ) -> bool:
     """Commit the owned-original checkpoint and run the single shared admission check.
 
@@ -1271,6 +1658,9 @@ def _checkpoint_before_write(
         allow_withdrawn=False,
         is_prewrite=True,
         seen_originals=seen_originals,
+        receipt_ref_sha=receipt_ref_sha,
+        state_store_factory=state_store_factory,
+        loaded_issuer=loaded_issuer,
     )
     if admission is None:
         if refusal_errors is not None:
@@ -1279,7 +1669,7 @@ def _checkpoint_before_write(
             live_req = live_task.get(REQUEST_FIELD) if isinstance(live_task, dict) else None
             if isinstance(live_task, dict) and isinstance(live_req, dict):
                 if live_req.get("status") != "approved":
-                    refusal_errors.extend(request_errors(latest, live_task, live_req, now=current_time()))
+                    refusal_errors.extend(request_errors(latest, live_task, live_req, now=current_time(), config=config))
             if not refusal_errors:
                 refusal_errors.append(_AUTHORIZATION_CHANGED)
         return False
@@ -1291,18 +1681,29 @@ def _checkpoint_before_write(
         reasons.append(_MANIFEST_UNAVAILABLE)
     elif lease.get("release_id") != manifest.get("release_id"):
         reasons.append(_RELEASE_ID_MISMATCH)
+    for field, expected in (
+        ("github_repository", settings.get("github_repository")),
+        ("dispatch_ref", settings.get("dispatch_ref")),
+        ("dispatch_ref_sha", receipt_ref_sha),
+    ):
+        if expected is not None and not json_values_equal(lease.get(field), expected):
+            reasons.append(f"lease.{field} does not match the reserved source")
+    sig_errors = (
+        signature_errors(lease, public_key=public_key)
+        if public_key is not None
+        else [_VERIFICATION_MATERIAL_UNAVAILABLE]
+    )
+    if sig_errors:
+        reasons.extend(sig_errors)
     window_errors = _lease_window_errors(lease, current_time())
-    if window_errors:
+    if window_errors and not sig_errors:
         # Without a signature the configured key verifies, the dates prove nothing.
-        unverified = signature_errors(lease, public_key=public_key) if public_key is not None else []
-        reasons.extend(unverified or window_errors)
+        reasons.extend(window_errors)
     if reasons:
         if refusal_errors is not None:
             refusal_errors.extend(_sanitize_errors(reasons))
         return False
 
-    if unwritten_lease_ids is not None:
-        unwritten_lease_ids.clear()
     return True
 
 
@@ -1331,6 +1732,7 @@ def _issuance_record(
         "manifest_run_id": request.get("manifest_run_id"),
         "secret_reference": settings["secret_reference"],
         "state_uri": settings["state_uri"],
+        "github_repository": settings["github_repository"],
         "workflow": RUNTIME_RELEASE_WORKFLOW_PATH,
         "dispatch_ref": settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
         "dispatch_ref_sha": receipt.get("dispatch_ref_sha"),
@@ -1345,6 +1747,53 @@ def _issuance_record(
         record[_REQUEST_DIGEST_FIELD] = digest
         record[_REQUEST_BINDING_FIELD] = _request_binding_digest(fingerprint, digest)
     return record
+
+
+def _settings_match_reservation(reservation: dict[str, Any], settings: dict[str, Any]) -> bool:
+    """Return True when the loaded settings and pinned SHA match *reservation*.
+
+    Its lease can only be in the store it names, and its approval is for the
+    exact repository, ref, and commit it recorded. Legacy reservations missing
+    ``github_repository`` or ``dispatch_ref_sha`` are refused without inventing
+    values and left intact on the board. An unwritten pre-pinning reservation
+    of this writer (no checkpoint, no lease id, carrying ``request_digest``)
+    may still settle cleanly through reconciliation without re-signing.
+    """
+    if not all(
+        key in reservation and (
+            _same_store(reservation[key], settings[key]) if key == "state_uri"
+            else canonical_repository(reservation[key]) == settings[key] if key == "github_repository"
+            else json_values_equal(reservation[key], settings[key])
+        )
+        for key in _RECORDED_SETTINGS
+    ):
+        return False
+    receipt = reservation.get("receipt")
+    if not isinstance(receipt, dict):
+        return False
+    pinned_sha = reservation.get("dispatch_ref_sha")
+    if pinned_sha is None:
+        return (
+            _REQUEST_DIGEST_FIELD in reservation
+            and receipt.get("lease_id") is None
+            and "owned_lease_receipts" not in receipt
+            and "related_lease_ids" not in receipt
+        )
+    return (
+        isinstance(pinned_sha, str)
+        and SHA_PATTERN.fullmatch(pinned_sha) is not None
+        and json_values_equal(receipt.get("dispatch_ref_sha"), pinned_sha)
+    )
+
+
+def _report_kept_evidence(
+    config: dict[str, Any], task_id: str, fingerprint: str, record: dict[str, Any],
+) -> None:
+    """Log once per process a refusal that the board has no safe place for."""
+    reported = (str(config_path(config, "status_file")), task_id, fingerprint)
+    if reported not in _REPORTED_KEPT_EVIDENCE:
+        _REPORTED_KEPT_EVIDENCE.add(reported)
+        _write_activity(config, "release_lease_issue_blocked", task_id=task_id, record=record)
 
 
 def _write_activity(
@@ -1377,6 +1826,17 @@ def _write_activity(
     )
 
 
+def _status_revision(doc: Any) -> Any:
+    if not isinstance(doc, dict):
+        return None
+    revision = doc.get(_STATUS_WRITE_REVISION_FIELD)
+    if revision is None:
+        return None
+    if isinstance(revision, str) and not revision.strip():
+        return None
+    return revision
+
+
 def _commit_result(
     config: dict[str, Any],
     status: dict[str, Any],
@@ -1389,63 +1849,221 @@ def _commit_result(
     expected_history: list[Any] | None = None,
 ) -> bool:
     tasks_path, task_id_field = _schema_fields(config)
-    target_id = str(task.get(task_id_field, task.get("id")) or "").strip()
+    target_id = str(task.get(task_id_field) or "").strip()
 
-    if expected_issuance is not None:
-        # The callback may have refreshed the snapshot and its CAS revision.
-        # That revision does not grant this old result ownership of a newer
-        # issuance, even when it belongs to the same request fingerprint.
-        live_task = _task_index(status, target_id, config=config)
-        if (
-            not isinstance(live_task, dict)
-            or not json_values_equal(live_task.get(ISSUANCE_FIELD), expected_issuance)
-            or not json_values_equal(live_task.get(REQUEST_FIELD), expected_request)
-            or (expected_history is not None and not json_values_equal(live_task.get(ISSUANCE_HISTORY_FIELD, []), expected_history))
-        ):
-            return False
-        # Publish only our field on the refreshed task. Concurrent history and
-        # unrelated task updates belong to their writer and must be retained.
-        live_task[ISSUANCE_FIELD] = record
-    else:
-        if not _archive_replaced_issuance(task, record):
-            return False
-        task[ISSUANCE_FIELD] = record
-        if target_id and isinstance(status.get(tasks_path), list):
-            for live_task in status[tasks_path]:
-                if isinstance(live_task, dict) and str(live_task.get(task_id_field, live_task.get("id")) or "").strip() == target_id:
-                    if live_task is not task:
-                        live_task[ISSUANCE_FIELD] = record
-                        if ISSUANCE_HISTORY_FIELD in task:
-                            live_task[ISSUANCE_HISTORY_FIELD] = deepcopy(task[ISSUANCE_HISTORY_FIELD])
-                    else:
-                        live_task[ISSUANCE_FIELD] = record
-                    break
-    if commit_status(config, status):
-        return True
-    # The Supervisor commit writes the revision-checked snapshot before it runs
-    # the status sync, and reports False when only that sync fails. The record
-    # is then already canonical, so a False here proves nothing by itself; only
-    # the exact record being absent from disk means this write did not land.
-    landed = _task_index(load_status(config), target_id, config=config)
-    return isinstance(landed, dict) and json_values_equal(landed.get(ISSUANCE_FIELD), record)
+    with _task_issuance_lock(config):
+        latest = load_status(config)
+        expected_revision = _status_revision(status)
+        actual_revision = _status_revision(latest)
+        if expected_revision is None or actual_revision is None:
+            if expected_revision != actual_revision:
+                return False
+            if not isinstance(latest, dict) or not json_values_equal(latest, status):
+                return False
+
+        commit_id = uuid.uuid4().hex
+        record[_COMMIT_ID_FIELD] = commit_id
+        if expected_issuance is not None:
+            # The callback may have refreshed the snapshot and its CAS revision.
+            # That revision does not grant this old result ownership of a newer
+            # issuance, even when it belongs to the same request fingerprint.
+            live_task = _task_index(status, target_id, config=config)
+            if (
+                not isinstance(live_task, dict)
+                or not json_values_equal(live_task.get(ISSUANCE_FIELD), expected_issuance)
+                or not json_values_equal(live_task.get(REQUEST_FIELD), expected_request)
+                or (expected_history is not None and not json_values_equal(live_task.get(ISSUANCE_HISTORY_FIELD, []), expected_history))
+            ):
+                return False
+            # Publish only our field on the refreshed task. Concurrent history and
+            # unrelated task updates belong to their writer and must be retained.
+            live_task[ISSUANCE_FIELD] = record
+        else:
+            if not _archive_replaced_issuance(task, record):
+                return False
+            task[ISSUANCE_FIELD] = record
+            if target_id and isinstance(status.get(tasks_path), list):
+                for live_task in status[tasks_path]:
+                    if isinstance(live_task, dict) and str(live_task.get(task_id_field) or "").strip() == target_id:
+                        if live_task is not task:
+                            live_task[ISSUANCE_FIELD] = record
+                            if ISSUANCE_HISTORY_FIELD in task:
+                                live_task[ISSUANCE_HISTORY_FIELD] = deepcopy(task[ISSUANCE_HISTORY_FIELD])
+                        else:
+                            live_task[ISSUANCE_FIELD] = record
+                        break
+        # The canonical writer compares even a missing expected revision under
+        # its own transaction lock; there is no issuer-only version sentinel.
+        if commit_status(config, status):
+            return True
+        # The Supervisor commit writes the revision-checked snapshot before it runs
+        # the status sync, and reports False when only that sync fails. Require our
+        # exact commit token to prove THIS write landed, never a same-second receipt
+        # written by another attempt.
+        landed = _task_index(load_status(config), target_id, config=config)
+        landed_issuance = landed.get(ISSUANCE_FIELD) if isinstance(landed, dict) else None
+        return (
+            isinstance(landed_issuance, dict)
+            and landed_issuance.get(_COMMIT_ID_FIELD) == commit_id
+            and json_values_equal(landed_issuance, record)
+        )
 
 
-def _read_release_inputs(root: Path, candidate_sha: str) -> tuple[Any, dict[str, Any] | None, list[str]]:
-    registry_path = root / "docs/evidence/gates/RELEASE_GATE_REGISTRY.json"
-    manifest_path = root / "docs/evidence/gates/RELEASE_MANIFEST.json"
+def _git_no_replace_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return env
+
+
+def _ensure_commit_present(root: Path, repository: str | None, commit_sha: str | None) -> bool:
+    """Ensure immutable commit *commit_sha* exists in *root*'s object database.
+
+    Reads only from the trusted repository URL via ``--no-tags`` and
+    ``--no-write-fetch-head`` so no local branch, tag, ``FETCH_HEAD``, or
+    working-tree file is ever mutated.
+    """
+    repo = canonical_repository(repository)
+    if repo is None or not isinstance(commit_sha, str) or not SHA_PATTERN.fullmatch(commit_sha):
+        return False
+    git_env = _git_no_replace_env()
     try:
-        registry = json.loads(registry_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        present = subprocess.run(
+            ["git", "--no-replace-objects", "cat-file", "-e", f"{commit_sha}^{{commit}}"],
+            cwd=root,
+            env=git_env,
+            capture_output=True,
+            check=False,
+            timeout=REMOTE_QUERY_TIMEOUT_SECONDS,
+        )
+        if present.returncode == 0:
+            return True
+        subprocess.run(
+            [
+                "git", "--no-replace-objects", "fetch", "--no-tags", "--no-write-fetch-head", "--",
+                f"https://github.com/{repo}.git", commit_sha,
+            ],
+            cwd=root,
+            env=git_env,
+            capture_output=True,
+            check=False,
+            timeout=REMOTE_QUERY_TIMEOUT_SECONDS,
+        )
+        recheck = subprocess.run(
+            ["git", "--no-replace-objects", "cat-file", "-e", f"{commit_sha}^{{commit}}"],
+            cwd=root,
+            env=git_env,
+            capture_output=True,
+            check=False,
+            timeout=REMOTE_QUERY_TIMEOUT_SECONDS,
+        )
+        return recheck.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _read_commit_blob(
+    root: Path, repository: str | None, commit_sha: str | None, rel_path: str,
+) -> bytes | None:
+    """Read a regular file blob at *rel_path* from exact commit *commit_sha*.
+
+    Rejects symlinks, trees, submodules, missing paths, and unreadable commits.
+    """
+    if not _ensure_commit_present(root, repository, commit_sha):
+        return None
+    git_env = _git_no_replace_env()
+    try:
+        listed = subprocess.run(
+            ["git", "--no-replace-objects", "ls-tree", "--", str(commit_sha), rel_path],
+            cwd=root,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=REMOTE_QUERY_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if listed.returncode != 0:
+        return None
+    lines = [line for line in listed.stdout.splitlines() if line.strip()]
+    if len(lines) != 1 or "\t" not in lines[0]:
+        return None
+    meta, found_path = lines[0].split("\t", 1)
+    parts = meta.split()
+    if len(parts) != 3:
+        return None
+    mode, obj_type, oid = parts
+    if (
+        mode not in ("100644", "100755")
+        or obj_type != "blob"
+        or found_path != rel_path
+        or not SHA_PATTERN.fullmatch(oid)
+    ):
+        return None
+    try:
+        blob = subprocess.run(
+            ["git", "--no-replace-objects", "cat-file", "blob", oid],
+            cwd=root,
+            env=git_env,
+            capture_output=True,
+            check=False,
+            timeout=REMOTE_QUERY_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if blob.returncode != 0:
+        return None
+    return blob.stdout
+
+
+def _read_release_inputs(
+    root: Path,
+    candidate_sha: str,
+    *,
+    ref_sha: str | None = None,
+    repository: str | None = None,
+) -> tuple[Any, dict[str, Any] | None, list[str]]:
+    """Load gate registry and release manifest committed at exact *ref_sha*.
+
+    Never falls back to mutable working-tree files: every issuer entry point,
+    revalidation pass, and workflow admission reads the evidence belonging to
+    the exact commit being signed and dispatched.
+    """
+    if (
+        not isinstance(ref_sha, str)
+        or not SHA_PATTERN.fullmatch(ref_sha)
+        or canonical_repository(repository) is None
+    ):
+        return None, None, [_MANIFEST_UNAVAILABLE]
+
+    registry_bytes = _read_commit_blob(root, repository, ref_sha, RELEASE_REGISTRY_RELPATH)
+    if registry_bytes is None:
         registry = None
+    else:
+        try:
+            registry = json.loads(registry_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            registry = None
+
+    manifest_bytes = _read_commit_blob(root, repository, ref_sha, RELEASE_MANIFEST_RELPATH)
+    if manifest_bytes is None:
+        return registry, None, [_MANIFEST_UNAVAILABLE]
     try:
-        manifest, manifest_errors = load_manifest(manifest_path, expected_candidate_sha=candidate_sha)
+        payload = json.loads(manifest_bytes.decode("utf-8"))
+        manifest_errors = validate_manifest(
+            payload,
+            expected_candidate_sha=candidate_sha,
+        )
     except (UnicodeDecodeError, UnicodeEncodeError):
         # A JSON escape can decode successfully yet have no canonical UTF-8
         # bytes for the native digest. Both failures mean no release binding.
-        manifest, manifest_errors = None, [_MANIFEST_UNAVAILABLE]
-    # The loader also returns a parsed object on schema/binding failure. Such
-    # an object is diagnostic input, not evidence authorizing destructive CAS.
-    return registry, manifest if not manifest_errors else None, manifest_errors
+        return registry, None, [_MANIFEST_UNAVAILABLE]
+    except ValueError as exc:
+        return registry, None, [f"manifest cannot be read as JSON: {exc}"]
+    # The validator may accept a parsed object while returning errors. Such an
+    # object is diagnostic input, not evidence authorizing destructive CAS.
+    manifest = payload if isinstance(payload, dict) and not manifest_errors else None
+    return registry, manifest, manifest_errors
 
 
 def _exact_binding_errors(request: dict[str, Any], registry: Any, manifest: dict[str, Any] | None) -> list[str]:
@@ -1535,6 +2153,7 @@ def _remote_ref_lines(root: Path, remote: str, patterns: list[str]) -> list[str]
         proc = subprocess.run(
             ["git", "ls-remote", remote, *patterns],
             cwd=root,
+            env=_git_no_replace_env(),
             capture_output=True,
             text=True,
             check=False,
@@ -1604,10 +2223,16 @@ def check_dispatch_ref_errors(
     root: Path,
     *,
     ref_resolver: Callable[..., str | None] = resolve_ref_sha,
+    expected_ref_sha: str | None = None,
+    mismatch_error: str | None = None,
+    stop_on_mismatch: bool = True,
 ) -> tuple[str | None, list[str]]:
     """Verify that dispatch_ref resolves in git and is compatible with candidate_sha.
 
-    Returns (resolved_ref_sha, errors).
+    Returns (resolved_ref_sha, errors). When *expected_ref_sha* is supplied and
+    differs from the resolved remote commit, never fetches commit objects. When
+    *stop_on_mismatch* is True (default), also returns immediately before
+    running ancestry checks.
     """
     dispatch_ref = str(settings.get("dispatch_ref") or DEFAULT_DISPATCH_REF).strip()
     if not dispatch_ref:
@@ -1624,8 +2249,64 @@ def check_dispatch_ref_errors(
             f"{repository or 'the configured repository'}; a lease is never signed against "
             "a local ref or an unreadable remote"
         ]
+    mismatch = expected_ref_sha is not None and ref_sha != expected_ref_sha
+    if mismatch and stop_on_mismatch:
+        return ref_sha, [mismatch_error or _DISPATCH_REF_MOVED]
+    if not mismatch and candidate_sha != ref_sha:
+        _ensure_commit_present(root, repository, ref_sha)
     ancestry_errors = check_candidate_ancestry(candidate_sha, ref_sha, root)
+    if mismatch:
+        ancestry_errors = [*ancestry_errors, mismatch_error or _DISPATCH_REF_MOVED]
     return ref_sha, ancestry_errors
+
+
+def trusted_dispatch_source(
+    config: dict[str, Any],
+    target_environment: str,
+    *,
+    candidate_sha: str,
+    root: Path,
+    github_repository: str | None,
+    dispatch_ref: str | None,
+    dispatch_ref_sha: str | None,
+    state_uri: str | None,
+    ref_resolver: Callable[..., str | None] = resolve_ref_sha,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Return the settings an operator's issuance must use, or why it may not be issued.
+
+    What the operator names is only compared. Store, repository and ref are the ones
+    this Supervisor would use for the environment, and the commit is the one the
+    configured remote holds now, by the same rules as its own issuance. An unknown or
+    different source is refused before the remote is asked, a store opened or a key read.
+    """
+    errors = dispatch_binding_errors(
+        github_repository=github_repository, dispatch_ref=dispatch_ref, dispatch_ref_sha=dispatch_ref_sha, required=True,
+    )
+    issuer, settings_errors = issuer_settings(config)
+    if issuer is None:
+        return None, [*errors, *(settings_errors or [_ISSUER_NOT_ENABLED])]
+    settings = _settings_for_environment(issuer, target_environment)
+    if settings["state_uri"] is None:
+        return None, [*errors, _ENVIRONMENT_NOT_MAPPED]
+    if errors:
+        return None, errors
+    if canonical_repository(github_repository) != settings["github_repository"]:
+        errors.append("github_repository is not the repository the trusted settings name")
+    if dispatch_ref != settings["dispatch_ref"]:
+        errors.append(f"dispatch_ref is not the trusted ref of {target_environment}")
+    if not _same_store(state_uri, settings["state_uri"]):
+        errors.append(f"state store is not the trusted store of {target_environment}")
+    if errors:
+        return None, errors
+    ref_sha, errors = check_dispatch_ref_errors(
+        settings,
+        candidate_sha,
+        root,
+        ref_resolver=ref_resolver,
+        expected_ref_sha=dispatch_ref_sha,
+        mismatch_error=f"dispatch_ref_sha is not the commit {settings['github_repository']} holds at {dispatch_ref!r}",
+    )
+    return (None if errors else dict(settings, dispatch_ref_sha=ref_sha)), errors
 
 
 def dispatch_runtime_release(
@@ -1740,6 +2421,10 @@ def _revalidate_reserved_admission(
     is_prewrite: bool = False,
     seen_originals: list[dict[str, Any]] | None = None,
     reserved_history: list[Any] | None = None,
+    receipt_ref_sha: str | None = None,
+    expected_dispatch_ref_sha: str | None = None,
+    state_store_factory: Callable[..., LeaseStateStore] | None = None,
+    loaded_issuer: dict[str, Any] | None = None,
 ) -> tuple[
     dict[str, Any],
     dict[str, Any],
@@ -1780,18 +2465,47 @@ def _revalidate_reserved_admission(
     status_hint, _, request_before = before
     candidate_sha = str(request_before.get("candidate_sha") or "")
 
-    # 1. Remote ref, then release inputs.
-    ref_sha, ref_errors = check_dispatch_ref_errors(
-        settings, candidate_sha, root, ref_resolver=ref_resolver,
+    # 1. Remote ref, then release inputs committed at that exact SHA.
+    expected_ref = receipt_ref_sha if receipt_ref_sha is not None else expected_dispatch_ref_sha
+    expected_mismatch = (
+        _DISPATCH_REF_MOVED
+        if receipt_ref_sha is not None
+        else f"dispatch_ref_sha is not the commit {settings['github_repository']} holds at {settings['dispatch_ref']!r}"
     )
-    registry, manifest, input_errors = _read_release_inputs(root, candidate_sha)
+    ref_sha, ref_errors = check_dispatch_ref_errors(
+        settings,
+        candidate_sha,
+        root,
+        ref_resolver=ref_resolver,
+        expected_ref_sha=expected_ref,
+        mismatch_error=expected_mismatch if expected_ref is not None else None,
+        stop_on_mismatch=(receipt_ref_sha is None),
+    )
+    if receipt_ref_sha is not None and ref_sha is not None and ref_sha != receipt_ref_sha and _DISPATCH_REF_MOVED not in ref_errors:
+        # The receipt pins the commit this release runs from, a compatible newer one included.
+        ref_errors = [*ref_errors, _DISPATCH_REF_MOVED]
+    if expected_dispatch_ref_sha is not None and ref_sha is not None and ref_sha != expected_dispatch_ref_sha and expected_mismatch not in ref_errors:
+        ref_errors = [*ref_errors, expected_mismatch]
+    source_refused = bool(ref_errors) or not isinstance(ref_sha, str) or not SHA_PATTERN.fullmatch(ref_sha)
+    stop_evidence_reads = source_refused and receipt_ref_sha is None
+    if stop_evidence_reads:
+        evidence_ref_sha: str | None = None
+        registry, manifest, input_errors = None, None, []
+    else:
+        evidence_ref_sha = receipt_ref_sha if receipt_ref_sha is not None else ref_sha
+        registry, manifest, input_errors = _read_release_inputs(
+            root,
+            candidate_sha,
+            ref_sha=evidence_ref_sha,
+            repository=settings.get("github_repository"),
+        )
 
     # 2. Archive nonce and archive dependencies.
     archive_spent, archive_unknown = _nonce_reuse_errors(
         {}, task_id, fingerprint, _safe_digest(request_before.get("nonce")),
         archive_dir=archive_dir, config=config,
     )
-    archived_dep_states = resolve_archived_dependency_states(status_hint, task_id, archive_dir)
+    archived_dep_states = resolve_archived_dependency_states(status_hint, task_id, archive_dir, config=config)
 
     # 3. Enumerate and direct-read native durable store once.
     mid = _status_still_reserved(
@@ -1819,14 +2533,45 @@ def _revalidate_reserved_admission(
     # Resolved once, and after the store reads unless one of them has to be verified to be placed.
     verification_key = cache(
         lambda: _resolve_public_key(public_key_loader, settings) if initial_admission else public_key)
+    current_view, retired_views, history_untrusted, history_unattributed = _history_by_store(
+        reconciled_task, settings
+    )
+    entries = [
+        entry for entry in (reconciled_task.get(ISSUANCE_FIELD), *(_issuance_history(reconciled_task) or []))
+        if isinstance(entry, dict)
+    ]
+    store_factory = state_store_factory or LeaseStateStore
+    retired_snapshots: list[dict[str, Any]] = []
+    retired: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    retired_uncertain = retired_failed = False
+    for retired_uri, view in retired_views:
+        # Reconcile every retired store independently in its own buffers before
+        # combining results: a copy in one retired store must never settle a
+        # missing or unconfirmed record attributed to another store.
+        store_snapshots: list[dict[str, Any]] = []
+        store_records: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+        store_stored: list[tuple[str, dict[str, Any]]] = []
+        try:
+            uncertain, failed, _ = _reconciled_durable_records(
+                store_factory(retired_uri, require_existing=True), task_id, view,
+                store_snapshots, store_records,
+                entries=entries, state_uri=retired_uri, stored=store_stored,
+                verification_key=verification_key,
+            )
+        except Exception:
+            uncertain, failed = False, True
+        retired_snapshots.extend(store_snapshots)
+        retired.extend(store_records)
+        retired_uncertain, retired_failed = retired_uncertain or uncertain, retired_failed or failed
     if state_store is not None:
         try:
             history_uncertain, lookup_failed, pending_seen = _reconciled_durable_records(
                 state_store,
                 task_id,
-                reconciled_task,
+                current_view,
                 snapshots,
                 records,
+                entries=entries,
                 state_uri=settings["state_uri"],
                 stored=stored,
                 verification_key=verification_key,
@@ -1902,13 +2647,26 @@ def _revalidate_reserved_admission(
         history_uncertain = True
     try:
         reconciliation = _classify_approval_leases(
-            snapshots, records, history_uncertain, task_id, request, fingerprint, public_key, manifest, current_time,
+            snapshots, records,
+            history_uncertain or history_untrusted or history_unattributed or retired_uncertain,
+            task_id, request, fingerprint, public_key, manifest, current_time,
+            expected_github_repository=settings.get("github_repository"),
+            expected_dispatch_ref=settings.get("dispatch_ref"),
+            expected_dispatch_ref_sha=receipt_ref_sha,
+            retired=retired,
+            retired_snapshots=retired_snapshots,
+            has_retired_stores=bool(settings["retired_state_uris"]),
+            source_refused=stop_evidence_reads,
         )
     except Exception:
         reconciliation = _LeaseReconciliation(snapshots, public_key=public_key)
         lookup_failed = True
     reconciliation.stored = stored
     conflicts: list[str] = []
+    if history_untrusted:
+        reconciliation.unowned_errors.append(_HISTORY_STORE_UNTRUSTED)
+    if retired_failed and not lookup_failed:
+        reconciliation.unowned_errors.insert(0, _LEASE_LOOKUP_FAILED)
     if lookup_failed:
         reconciliation.unowned_errors.insert(0, _LEASE_LOOKUP_FAILED)
     elif durable_record is None:
@@ -1926,28 +2684,47 @@ def _revalidate_reserved_admission(
     # Each source names only the refusals it has proved. Everything else, git
     # relationships, dependencies, the registry and expiry included, stays off this list.
     confirmed = [*archive_spent, *board_spent]
-    eligibility_errors = issuance_errors(
-        status=status,
-        registry=registry,
-        manifest=manifest,
-        manifest_errors=input_errors,
-        task_id=task_id,
-        target_environment=str(request.get("target_environment") or ""),
-        release_sha=str(request.get("candidate_sha") or ""),
-        archive_dir=None,
-        root=root,
-        archived_states=archived_dep_states,
-    )
+    if stop_evidence_reads:
+        eligibility_errors = dependency_errors(
+            status, task_id, archive_dir=None, archived_states=archived_dep_states, config=config,
+        )
+        binding_errors: list[str] = []
+        build_errors: list[str] = []
+    else:
+        eligibility_errors = issuance_errors(
+            status=status,
+            registry=registry,
+            manifest=manifest,
+            manifest_errors=input_errors,
+            task_id=task_id,
+            target_environment=str(request.get("target_environment") or ""),
+            release_sha=evidence_ref_sha or "",
+            archive_dir=None,
+            root=root,
+            archived_states=archived_dep_states,
+            config=config,
+        )
+        binding_errors = _exact_binding_errors(request, registry, manifest)
+        build_errors = _build_run_binding_errors(request, registry)
     now = current_time()
     if any(_has_lapsed(row["lease"], public_key, now) for row in reconciliation.owned):
         reconciliation.owned_errors.append("an original of this approval has expired")
+    config_drift_errors = _effective_config_errors(config, loaded_issuer=loaded_issuer)
     errors = [
-        *request_errors(status, task, request, now=now, confirmed=confirmed),
-        *_exact_binding_errors(request, registry, manifest),
-        *_build_run_binding_errors(request, registry),
+        *config_drift_errors,
+        *request_errors(status, task, request, now=now, confirmed=confirmed, config=config),
+        *binding_errors,
+        *build_errors,
         *input_errors, *ref_errors, *durable_errors,
         *archive_spent, *archive_unknown, *board_spent, *board_unknown, *eligibility_errors,
     ]
+    if (
+        public_key is None
+        and _VERIFICATION_MATERIAL_UNAVAILABLE not in reconciliation.owned_errors
+        and _VERIFICATION_MATERIAL_UNAVAILABLE not in reconciliation.unowned_errors
+        and _VERIFICATION_MATERIAL_UNAVAILABLE not in errors
+    ):
+        errors.append(_VERIFICATION_MATERIAL_UNAVAILABLE)
     if not initial_admission:
         errors.extend([*reconciliation.owned_errors, *reconciliation.unowned_errors, *conflicts])
     if durable_record is not None and _has_lapsed(durable_record["lease"], public_key, now):
@@ -1961,6 +2738,7 @@ def _revalidate_reserved_admission(
 
 def _refusal_errors(
     status: dict[str, Any], task: dict[str, Any], request: dict[str, Any], reasons: list[str], *, now: datetime,
+    config: dict[str, Any],
 ) -> list[str]:
     """Assemble what every refusal receipt says, whichever branch refuses.
 
@@ -1968,7 +2746,7 @@ def _refusal_errors(
     *reasons* starts with everything the last admission found (release inputs, this
     approval's originals, other leases) and adds what the branch itself refuses.
     """
-    return [*request_errors(status, task, request, now=now), *reasons]
+    return [*request_errors(status, task, request, now=now, config=config), *reasons]
 
 
 def _record_blocked(
@@ -1997,7 +2775,7 @@ def _record_blocked(
     retire_unwritten: bool = False,
 ) -> bool:
     _, task_id_field = _schema_fields(config)
-    task_id = str(task.get(task_id_field, task.get("id")) or "").strip()
+    task_id = str(task.get(task_id_field) or "").strip()
     for _ in range(2):
         if expected_issuance is not None:
             if retire_unwritten:
@@ -2025,6 +2803,11 @@ def _record_blocked(
         else:
             commit_expected_request = expected_request
             commit_expected_history = expected_history
+        effective_ref_sha = dispatch_ref_sha
+        if effective_ref_sha is None and isinstance(expected_issuance, dict):
+            saved_ref_sha = expected_issuance.get("dispatch_ref_sha")
+            if isinstance(saved_ref_sha, str) and SHA_PATTERN.fullmatch(saved_ref_sha):
+                effective_ref_sha = saved_ref_sha
         record = _issuance_record(
             state="blocked",
             task_id=task_id,
@@ -2033,10 +2816,11 @@ def _record_blocked(
             settings=settings,
             receipt=_receipt(
                 None,
-                errors=_refusal_errors(status, task, request, errors, now=current_time()),
+                errors=_refusal_errors(status, task, request, errors, now=current_time(), config=config),
                 issued_at=_utc(),
+                github_repository=settings.get("github_repository"),
                 dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
-                dispatch_ref_sha=dispatch_ref_sha,
+                dispatch_ref_sha=effective_ref_sha,
             ),
             updated_at=_utc(),
         )
@@ -2115,10 +2899,7 @@ def _record_blocked(
         if not retire_unwritten and not _receipt_is_replaceable(task, fingerprint):
             # The refusal has nowhere to be stored without destroying the evidence
             # it is about. Leave the board alone and make the reason visible once.
-            reported = (str(config_path(config, "status_file")), task_id, fingerprint)
-            if reported not in _REPORTED_KEPT_EVIDENCE:
-                _REPORTED_KEPT_EVIDENCE.add(reported)
-                _write_activity(config, "release_lease_issue_blocked", task_id=task_id, record=record)
+            _report_kept_evidence(config, task_id, fingerprint, record)
             return False
         if _commit_result(
             config, status, task, record, commit_status=commit_status,
@@ -2140,10 +2921,7 @@ def _record_blocked(
 def _resolve_public_key(
     loader: Callable[..., Any] | None,
     settings: dict[str, Any],
-    private_key: Any | None = None,
 ) -> Any | None:
-    if private_key is not None and hasattr(private_key, "public_key"):
-        return private_key.public_key()
     if loader is not None:
         try:
             return loader(settings.get("secret_reference"))
@@ -2271,6 +3049,65 @@ def _history_receipts(
     return by_lease_id, unresolved, malformed
 
 
+def _history_by_store(
+    task: dict[str, Any], settings: dict[str, Any],
+) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]], bool, bool]:
+    """Split the card's history by the store that can vouch for each entry.
+
+    A lease id means something only in the store it was recorded with: not finding it
+    in another one proves nothing, and neither does a copy found there. Returns the
+    present store's view, a view for every retired store of the requested environment,
+    whether any entry names a store that is neither of them or was written for
+    another environment, and whether any non-unreserved entry lost its store or
+    environment attribution. Every retired store is read, whatever the history says.
+    """
+    history = _issuance_history(task)
+    if history is None:
+        return task, [], False, False  # Damaged; the present store's reading refuses it.
+    request = task.get(REQUEST_FIELD)
+    environment = request.get("target_environment") if isinstance(request, dict) else None
+    present: list[Any] = []
+    retired: list[tuple[str, list[Any]]] = [(uri, []) for uri in settings["retired_state_uris"]]
+    untrusted = False
+    unattributed = False
+    for entry in history:
+        uri = entry.get("state_uri")
+        receipt = entry.get("receipt") if isinstance(entry.get("receipt"), dict) else {}
+        # What was refused before reserving never had a store to write to.
+        unreserved = (
+            entry.get("state") == "blocked"
+            and not receipt.get("lease_state_uncertain")
+            and receipt.get("lease_id") is None
+            and not receipt.get("related_lease_ids")
+            and not receipt.get("owned_lease_receipts")
+            and (
+                receipt.get("reservation_not_attempted") is True
+                or entry.get("approval_nonce_digest", "missing") is None
+            )
+        )
+        if unreserved:
+            present.append(entry)
+            continue
+        entry_env = entry.get("target_environment")
+        if _parse_valid_state_uri(uri) is None or entry_env not in _TARGET_ENVIRONMENTS:
+            unattributed = True
+            continue
+        if _same_store(uri, settings["state_uri"]):
+            present.append(entry)
+            continue
+        vouching = (
+            next((kept for known, kept in retired if _same_store(uri, known)), None)
+            if entry_env == environment
+            else None
+        )
+        if vouching is not None:
+            vouching.append(entry)
+        else:
+            untrusted = True
+    views = [(uri, {ISSUANCE_HISTORY_FIELD: kept}) for uri, kept in retired]
+    return {**task, ISSUANCE_HISTORY_FIELD: present}, views, untrusted, unattributed
+
+
 def _names_its_own_approval(entry: dict[str, Any], task_id: str, state_uri: Any) -> bool:
     """Return True when a receipt of this writer still names the approval it reserved.
 
@@ -2283,7 +3120,7 @@ def _names_its_own_approval(entry: dict[str, Any], task_id: str, state_uri: Any)
     release = dict(entry, action=DEFAULT_ACTION)
     return (
         _REQUEST_DIGEST_FIELD in entry and _keeps_its_request(entry)
-        and entry.get("task_id") == task_id and entry.get("state_uri") == state_uri
+        and entry.get("task_id") == task_id and _same_store(entry.get("state_uri"), state_uri)
         and isinstance(entry.get("approval_id"), str) and bool(entry["approval_id"].strip())
         and not _release_identity_errors(release)
         and entry.get("request_fingerprint") == _identity_fingerprint(
@@ -2434,6 +3271,7 @@ def _reconciled_durable_records(
     snapshots: list[dict[str, Any]],
     reconciled: list[tuple[dict[str, Any], list[dict[str, Any]]]],
     *,
+    entries: list[dict[str, Any]],
     state_uri: Any,
     stored: list[tuple[str, dict[str, Any]]],
     verification_key: Callable[[], Any],
@@ -2443,7 +3281,9 @@ def _reconciled_durable_records(
     """Read every durable lease of the task twice and keep what both reads support.
 
     The store is listed once, into *stored*; every question about it, by task,
-    lease id, fingerprint or nonce, is answered from that one listing.
+    lease id, fingerprint or nonce, is answered from that one listing. *task* carries
+    the history this store can vouch for; *entries* is all of the card's, by which
+    any store may hold evidence of it.
     Adds every record of the task to *snapshots* and every reconciled record, with the
     receipts that name it, to *reconciled*. Returns whether any evidence is
     contradictory or missing, whether a direct read failed (that refuses, but it
@@ -2508,7 +3348,6 @@ def _reconciled_durable_records(
             lookup_failed = True
     # A damaged record may no longer name the task. It is still this task's evidence, and
     # it joins that lease's listing: a second row, or one its direct read contradicts.
-    entries = [entry for entry in (current, *(_issuance_history(task) or [])) if isinstance(entry, dict)]
     known_ids = {*listed, *(lease_id for _, row in own_records for lease_id in _claimed_lease_ids(row)),
                  *([pending_lease_id] if pending_lease_id is not None else [])}
     for key, row in _records_naming(stored, entries, task_id, verification_key, lease_ids=known_ids):
@@ -2658,12 +3497,17 @@ def _historical_record_identity_matches(
         and receipt.get("nonce_digest") is None and receipt.get("signature_digest") is None
     )
 
+    def _differs(field: str, recorded: Any, actual: Any) -> bool:
+        if field == "github_repository" and canonical_repository(recorded) is not None:
+            return canonical_repository(recorded) != canonical_repository(actual)
+        return not json_values_equal(recorded, actual)
+
     def _disagrees(field: str, actual: Any) -> bool:
         # Native lookup pointers carry explicit null lease placeholders. Legacy
         # receipts may omit a field, but an explicit malformed value is damage,
         # not permission to skip its identity/digest check.
         sources = (history_entry,) if native_pointer else (receipt, history_entry)
-        return any(field in source and not json_values_equal(source[field], actual) for source in sources)
+        return any(field in source and _differs(field, source[field], actual) for source in sources)
 
     for field in (
         "task_id",
@@ -2689,6 +3533,13 @@ def _historical_record_identity_matches(
     if not native_pointer and ("schema_version" in history_entry or LINEAGE_RECOVERY_FIELD in receipt):
         if not json_values_equal(stored_lease.get(LINEAGE_RECOVERY_FIELD), receipt.get(LINEAGE_RECOVERY_FIELD)):
             return False
+    has_source_receipt = not native_pointer and "github_repository" in receipt
+    for field in _SOURCE_RECEIPT_FIELDS:
+        if field in stored_lease or has_source_receipt:
+            if native_pointer and field == "dispatch_ref_sha" and history_entry.get(field) is None:
+                continue
+            if _disagrees(field, stored_lease.get(field)):
+                return False
     sig = stored_lease.get("signature")
     sig = sig if isinstance(sig, dict) else {}
     if _disagrees("signature_key_id", sig.get("key_id")):
@@ -2807,6 +3658,8 @@ def _unowned_lease_conflict(
     if record.get("state") != STATE_ISSUED:
         if not _terminal_transition_is_consistent(record, stored_lease, now):
             return _HISTORICAL_RECORD_CORRUPTED, False
+        if current_conflict is None and stored_lease.get("target_environment") != request.get("target_environment"):
+            return _CROSS_ENVIRONMENT_LEASE, False
         return current_conflict, False
     if _has_transition_data(record):
         return _HISTORICAL_RECORD_CORRUPTED, False
@@ -2818,6 +3671,8 @@ def _unowned_lease_conflict(
     if not window_errors:
         return current_conflict or _OTHER_APPROVAL_ACTIVE, True
     if len(window_errors) == 1 and window_errors[0].startswith(_LEASE_EXPIRED_AT):
+        if current_conflict is None and stored_lease.get("target_environment") != request.get("target_environment"):
+            return _CROSS_ENVIRONMENT_LEASE, False
         return current_conflict, False
     if any(
         "must be an rfc3339 timestamp with a timezone" in err.lower()
@@ -2826,6 +3681,176 @@ def _unowned_lease_conflict(
     ):
         return _HISTORICAL_TIMESTAMPS_UNCERTAIN, False
     return _HISTORICAL_VALIDITY_WINDOW_INVALID, False
+
+
+_ISSUANCE_THREAD_LOCKS_GUARD = threading.Lock()
+_ISSUANCE_THREAD_LOCKS: dict[Path, threading.RLock] = {}
+_ISSUANCE_LOCK_DEPTH = threading.local()
+
+
+@contextlib.contextmanager
+def _task_issuance_lock(config: dict[str, Any]) -> Iterator[None]:
+    """Serialize durable lease creation against concurrent reservation blocking.
+
+    Ordered strictly OUTER to ``ai-status.json.lock`` (which ``commit_status``
+    acquires internally) so cross-process and cross-thread writers cannot
+    deadlock while ensuring a reservation cannot transition to ``blocked``
+    between a fresh writer's final pre-write check and its durable create.
+    Re-entrant per thread and lock path so nested ``_commit_result`` calls do
+    not self-deadlock on ``flock``.
+    """
+    status_path = config_path(config, "status_file").resolve()
+    lock_path = status_path.with_name(f"{status_path.stem}.release-issuance.json.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _ISSUANCE_THREAD_LOCKS_GUARD:
+        thread_lock = _ISSUANCE_THREAD_LOCKS.setdefault(lock_path, threading.RLock())
+    depths = getattr(_ISSUANCE_LOCK_DEPTH, "counts", None)
+    if depths is None:
+        depths = {}
+        _ISSUANCE_LOCK_DEPTH.counts = depths
+    with thread_lock:
+        current_depth = depths.get(lock_path, 0)
+        if current_depth == 0:
+            handle = lock_path.open("a+", encoding="utf-8")
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except Exception:
+                handle.close()
+                raise
+            handles = getattr(_ISSUANCE_LOCK_DEPTH, "handles", None)
+            if handles is None:
+                handles = {}
+                _ISSUANCE_LOCK_DEPTH.handles = handles
+            handles[lock_path] = handle
+        depths[lock_path] = current_depth + 1
+        try:
+            yield
+        finally:
+            remaining = depths[lock_path] - 1
+            if remaining == 0:
+                depths.pop(lock_path, None)
+                handle = _ISSUANCE_LOCK_DEPTH.handles.pop(lock_path, None)
+                if handle is not None:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        handle.close()
+            else:
+                depths[lock_path] = remaining
+
+
+@contextlib.contextmanager
+def _issuance_write_guard(
+    config: dict[str, Any],
+    *,
+    task_id: str,
+    fingerprint: str,
+    row: dict[str, Any],
+    current_time: Callable[[], datetime],
+    expected_issuance: dict[str, Any],
+    expected_request: dict[str, Any],
+    expected_history: list[Any] | None,
+    loaded_issuer: dict[str, Any] | None = None,
+    refusal_errors: list[str] | None = None,
+) -> Iterator[bool]:
+    """Serialize final authorization and durable create with ordinary board writes.
+
+    No canonical commit is made inside this guard: checkpointing happens before
+    entry, and receipt/sync happen after exit, so the status lock is never taken
+    recursively (including through a status-launcher subprocess).
+    """
+    with _task_issuance_lock(config), status_write_lock(config):
+        reserved = _status_still_reserved(
+            config,
+            task_id=task_id,
+            fingerprint=fingerprint,
+            expected_state="issuing",
+            expected_issuance=expected_issuance,
+            expected_request=expected_request,
+            expected_history=expected_history,
+            allow_withdrawn=False,
+        )
+        if reserved is None:
+            if refusal_errors is not None:
+                latest = load_status(config)
+                live_task = _task_index(latest, task_id, config=config)
+                live_req = live_task.get(REQUEST_FIELD) if isinstance(live_task, dict) else None
+                if isinstance(live_task, dict) and isinstance(live_req, dict) and live_req.get("status") != "approved":
+                    refusal_errors.extend(_sanitize_errors(request_errors(latest, live_task, live_req, now=current_time(), config=config)))
+                if not refusal_errors:
+                    refusal_errors.append(_AUTHORIZATION_CHANGED)
+            yield False
+            return
+        latest_status, latest_task, latest_request = reserved
+        now = current_time()
+        guard_errors = list(request_errors(latest_status, latest_task, latest_request, now=now, config=config))
+        lease = row.get("lease") if isinstance(row, dict) else None
+        if not isinstance(lease, dict):
+            guard_errors.append("lease payload is unavailable")
+        else:
+            guard_errors.extend(_lease_window_errors(lease, now))
+        guard_errors.extend(_effective_config_errors(config, loaded_issuer=loaded_issuer))
+        if guard_errors:
+            if refusal_errors is not None:
+                refusal_errors.extend(_sanitize_errors(guard_errors))
+            yield False
+            return
+        yield True
+
+
+def _reservation_checkpointed_lease_ids(reservation: dict[str, Any]) -> set[str]:
+    """Return every valid lease id already checkpointed onto *reservation*."""
+    receipt = reservation.get("receipt")
+    if not isinstance(receipt, dict):
+        return set()
+    candidate_ids: set[str] = set()
+    raw_id = receipt.get("lease_id")
+    if isinstance(raw_id, str) and LEASE_ID_PATTERN.fullmatch(raw_id):
+        candidate_ids.add(raw_id)
+    raw_related = receipt.get("related_lease_ids")
+    if isinstance(raw_related, list):
+        for value in raw_related:
+            if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value):
+                candidate_ids.add(value)
+    raw_originals = receipt.get("owned_lease_receipts")
+    if isinstance(raw_originals, list):
+        for row in raw_originals:
+            if isinstance(row, dict):
+                value = row.get("lease_id")
+                if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value):
+                    candidate_ids.add(value)
+    return candidate_ids
+
+
+def _reservation_write_cannot_be_excluded(
+    state_store: LeaseStateStore | None,
+    reservation: dict[str, Any],
+    *,
+    stored: list[tuple[str, dict[str, Any]]],
+    lookup_failed: bool,
+) -> bool:
+    """Return True if a checkpointed lease on *reservation* may have been written or is unknown."""
+    candidate_ids = _reservation_checkpointed_lease_ids(reservation)
+    if not candidate_ids:
+        return False
+    if state_store is None or lookup_failed:
+        return True
+    seen_by_id: dict[str, list[dict[str, Any]]] = {}
+    for key, row in stored:
+        for lease_key in (key, *_claimed_lease_ids(row)):
+            seen_by_id.setdefault(lease_key, []).append(row)
+    for lease_id in sorted(candidate_ids):
+        rows = seen_by_id.get(lease_id)
+        if rows:
+            if any(not _is_known_lease_state(row.get("state")) for row in rows):
+                return True
+            continue
+        try:
+            if state_store.get(lease_id) is not None:
+                return True
+        except Exception:
+            return True
+    return False
 
 
 def _current_lease_errors(
@@ -2837,6 +3862,10 @@ def _current_lease_errors(
     fingerprint: str,
     now: datetime,
     manifest: dict[str, Any] | None = None,
+    expected_github_repository: str | None = None,
+    expected_dispatch_ref: str | None = None,
+    expected_dispatch_ref_sha: str | None = None,
+    source_refused: bool = False,
 ) -> list[str]:
     """Verify this approval's own durable lease against its exact request.
 
@@ -2857,6 +3886,9 @@ def _current_lease_errors(
             expected_request_fingerprint=fingerprint,
             expected_approval_id=str(request.get("approval_id") or ""),
             expected_approval_nonce_digest=_safe_digest(request.get("nonce")),
+            expected_github_repository=expected_github_repository,
+            expected_dispatch_ref=expected_dispatch_ref,
+            expected_dispatch_ref_sha=expected_dispatch_ref_sha,
             now=now,
         )
     except UnicodeEncodeError:
@@ -2864,7 +3896,8 @@ def _current_lease_errors(
     except OverflowError:
         return ["lease timestamps are outside the comparable range"]
     if not isinstance(manifest, dict):
-        verify_errs.append(_MANIFEST_UNAVAILABLE)
+        if not source_refused:
+            verify_errs.append(_MANIFEST_UNAVAILABLE)
     elif not verify_errs and lease.get("release_id") != manifest.get("release_id"):
         verify_errs.append(_RELEASE_ID_MISMATCH)
     return verify_errs
@@ -2918,10 +3951,23 @@ def _classify_approval_leases(
     snapshots: list[dict[str, Any]], records: list[tuple[dict[str, Any], list[dict[str, Any]]]],
     uncertain: bool, task_id: str, request: dict[str, Any], fingerprint: str, public_key: Any,
     manifest: dict[str, Any] | None, current_time: Callable[[], datetime],
+    *,
+    expected_github_repository: str | None = None,
+    expected_dispatch_ref: str | None = None,
+    expected_dispatch_ref_sha: str | None = None,
+    retired: list[tuple[dict[str, Any], list[dict[str, Any]]]],
+    retired_snapshots: list[dict[str, Any]] | None = None,
+    has_retired_stores: bool = False,
+    source_refused: bool = False,
 ) -> _LeaseReconciliation:
-    """Classify the same evidence at initial, pre-sign and final admission boundaries."""
+    """Classify the same evidence at initial, pre-sign and final admission boundaries.
+
+    A record of a *retired* store is never this approval's own. After a store change a
+    new approval may only follow a lease that was revoked, or that expired unconsumed,
+    and was signed for the same target environment.
+    """
     result = _LeaseReconciliation(snapshots, public_key=public_key)
-    if any(not _is_known_lease_state(row.get("state")) for row in snapshots):
+    if any(not _is_known_lease_state(row.get("state")) for row in (*snapshots, *(retired_snapshots or ()))):
         result.unowned_errors.append(_UNKNOWN_LEASE_STATE)
     for record, history_entries in records:
         if (
@@ -2933,6 +3979,10 @@ def _classify_approval_leases(
                 errors = _current_lease_errors(
                     record, public_key=public_key, task_id=task_id, request=request,
                     fingerprint=fingerprint, now=current_time(), manifest=manifest,
+                    expected_github_repository=expected_github_repository,
+                    expected_dispatch_ref=expected_dispatch_ref,
+                    expected_dispatch_ref_sha=expected_dispatch_ref_sha,
+                    source_refused=source_refused,
                 )
                 result.owned_errors.extend(errors)
                 if not errors:
@@ -2949,6 +3999,20 @@ def _classify_approval_leases(
             result.confirmed_current_ids.append(record["lease_id"])
         if conflict in (_CURRENT_LEASE_MISMATCH, _CURRENT_LEASE_USED):
             result.unowned_errors.append(_CURRENT_LEASE_CONFLICT)
+        if conflict is None and has_retired_stores and record.get("state") == STATE_CONSUMED:
+            # Reverting to a previously shared store must not allow a card that
+            # already consumed a lease in that store to re-issue under a new approval.
+            conflict = _RETIRED_LEASE_CONSUMED
+        if conflict is not None:
+            result.unowned_errors.append(conflict)
+    for record, history_entries in retired:
+        conflict, active = _unowned_lease_conflict(
+            record, public_key, current_time(), task_id=task_id, request=request,
+            fingerprint=fingerprint, history_entries=history_entries,
+        )
+        result.active_unowned_count += active
+        if conflict is None and record.get("state") == STATE_CONSUMED:
+            conflict = _RETIRED_LEASE_CONSUMED
         if conflict is not None:
             result.unowned_errors.append(conflict)
     if uncertain:
@@ -2961,6 +4025,1085 @@ def _classify_approval_leases(
         # Nothing could be verified, so nothing is known to conflict.
         result.owned_errors.append(_VERIFICATION_MATERIAL_UNAVAILABLE)
     return result
+
+
+def _pending_issued_delivery(record: dict[str, Any]) -> bool:
+    # Legacy issued receipts may already have been handed to an operator. Only
+    # the explicit pre-delivery checkpoint written by this writer is resumable.
+    return record.get("state") == "issued" and record.get("dispatch") == "pending"
+
+
+def _should_keep_issuing_on_transient_lookup(
+    errors: list[str],
+    *,
+    task_id: str,
+    request: dict[str, Any],
+    durable_record: dict[str, Any],
+    reconciliation: _LeaseReconciliation,
+) -> bool:
+    """Keep an issuing reservation intact when post-write errors are only transient lookups.
+
+    Confirmed authorization refusals or an observed duplicate original for this
+    same approval must still follow the normal revoke/block path.
+    """
+    # An observed unknown lifecycle is a confirmed contradiction, not an
+    # unavailable read. Only a pure query failure can keep delivery pending.
+    if set(errors) != {_LEASE_LOOKUP_FAILED}:
+        return False
+    own_id = durable_record.get("lease_id")
+    if any(
+        isinstance(row, dict)
+        and row.get("lease_id") != own_id
+        and _has_exact_lease_ownership(row.get("lease"), task_id, request)
+        for row in reconciliation.snapshots
+    ):
+        return False
+    return True
+
+
+def _process_single_release_task(
+    config: dict[str, Any],
+    *,
+    status: dict[str, Any],
+    task_id: str,
+    issuer: dict[str, Any],
+    root: Path,
+    archive_dir: Path,
+    commit_status: Callable[[dict[str, Any], dict[str, Any]], bool],
+    private_key_loader: Callable[[str], Any],
+    public_key_loader: Callable[..., Any] | None,
+    dispatch: Callable[..., None] | None,
+    ref_resolver: Callable[..., str | None],
+    current_time: Callable[[], datetime],
+    state_store_factory: Callable[..., LeaseStateStore] | None = None,
+    expected_dispatch_ref_sha: str | None = None,
+    settings_override: dict[str, Any] | None = None,
+) -> tuple[bool, dict[str, Any] | None, list[str]]:
+    """Execute the single canonical issuance state machine for one task.
+
+    When *dispatch* is supplied (Supervisor), a verified ``issued`` receipt
+    proceeds to ``dispatch``. When *dispatch* is ``None`` (manual CLI), it stops
+    after the same canonical ``issued`` commit and post-admission check and
+    returns the signed lease so neither entry point can double-issue or bypass
+    any approval, nonce, retired-store, or commit-pinned evidence check.
+    """
+    store_factory = state_store_factory or LeaseStateStore
+    timestamp = current_time()
+    changed = False
+    # Reacquire the full live task before archiving/reserving and after snapshot changes
+    live_task = _task_index(status, task_id, config=config)
+    if not isinstance(live_task, dict) or REQUEST_FIELD not in live_task:
+        return False, None, ["release_lease_request is missing on the canonical task"]
+    task = live_task
+    request = task.get(REQUEST_FIELD)
+    if not isinstance(request, dict):
+        return False, None, ["release_lease_request must be an object"]
+    fingerprint = request_fingerprint(task_id, request)
+    known_lease_ids: list[str] = []
+    previous = task.get(ISSUANCE_FIELD)
+    is_pending_recovery = (
+        isinstance(previous, dict)
+        and previous.get("request_fingerprint") == fingerprint
+        and _pending_issued_delivery(previous)
+    )
+    is_issuing_recovery = (
+        isinstance(previous, dict)
+        and previous.get("request_fingerprint") == fingerprint
+        and previous.get("state") == "issuing"
+    )
+    if is_pending_recovery and not _keeps_its_request(previous, request):
+        # A matching fingerprint does not prove the complete authorization is
+        # unchanged. Do not adopt a replacement request as the retry baseline.
+        return False, None, [_AUTHORIZATION_CHANGED]
+    if isinstance(previous, dict) and previous.get("request_fingerprint") == fingerprint:
+        if previous.get("state") in _NO_RETRY_STATES and not is_pending_recovery:
+            return False, None, [
+                f"release approval already reached terminal state {previous['state']!r}; "
+                "a new Human/Ops approval is required"
+            ]
+
+    settings = (
+        dict(settings_override)
+        if settings_override is not None
+        else _settings_for_environment(issuer, request.get("target_environment"))
+    )
+    if _issuance_history(task) is None or not _receipt_is_replaceable(task, fingerprint):
+        # Refuse before reserving: a new receipt would replace, or build on,
+        # evidence that is already damaged (including inner/outer source mismatch).
+        changed = _record_blocked(
+            config, status, task, request, fingerprint, settings,
+            [_HISTORICAL_RECORD_CORRUPTED], commit_status=commit_status, current_time=current_time,
+            lease_state_uncertain=is_issuing_recovery,
+        ) or changed
+        return changed, None, [_HISTORICAL_RECORD_CORRUPTED]
+
+    if is_issuing_recovery and not _settings_match_reservation(previous, settings):
+        # Only the recorded store and source can vouch for this approval's lease.
+        # Missing repository/SHA or drifted settings keep the reservation intact.
+        _report_kept_evidence(config, task_id, fingerprint, dict(
+            previous, state="blocked",
+            receipt=_receipt(
+                None, errors=[_ISSUER_SETTINGS_CHANGED], issued_at=timestamp,
+                github_repository=previous.get("github_repository") if isinstance(previous.get("github_repository"), str) else None,
+                dispatch_ref=previous.get("dispatch_ref") if isinstance(previous.get("dispatch_ref"), str) else None,
+                dispatch_ref_sha=previous.get("dispatch_ref_sha") if isinstance(previous.get("dispatch_ref_sha"), str) else None,
+            )))
+        return False, None, [_ISSUER_SETTINGS_CHANGED]
+
+    if not is_issuing_recovery and not is_pending_recovery:
+        errors = request_errors(status, task, request, now=timestamp, config=config)
+        spent, unknown = _nonce_reuse_errors(
+            status, task_id, fingerprint, _safe_digest(request.get("nonce")), archive_dir=archive_dir, config=config
+        )
+        errors.extend([*spent, *unknown])
+        if settings["state_uri"] is None:
+            errors.append(_ENVIRONMENT_NOT_MAPPED)
+        if errors:
+            changed = _record_blocked(
+                config, status, task, request, fingerprint, settings, errors, commit_status=commit_status, current_time=current_time,
+                reservation_not_attempted=True,
+            ) or changed
+            return changed, None, _sanitize_errors(errors)
+
+    if is_pending_recovery:
+        if not _settings_match_reservation(previous, settings):
+            return False, None, [_ISSUER_SETTINGS_CHANGED]
+        public_key = _resolve_public_key(public_key_loader, settings)
+        if public_key is None:
+            return False, None, [_VERIFICATION_MATERIAL_UNAVAILABLE]
+        try:
+            state_store = store_factory(settings["state_uri"], require_existing=True)
+            durable_record = state_store.get(previous["receipt"]["lease_id"])
+        except Exception:
+            return False, None, [_LEASE_LOOKUP_FAILED]
+        if (
+            not isinstance(durable_record, dict)
+            or not isinstance(durable_record.get("lease"), dict)
+            or not _is_native_lease_document(
+                durable_record, durable_record["lease"], public_key,
+                task_id=task_id, now=current_time(),
+            )
+        ):
+            return False, None, [_HISTORICAL_RECORD_CORRUPTED]
+        return _deliver_issued_release(
+            config, task_id=task_id, fingerprint=fingerprint, issuer=issuer,
+            issued_record=deepcopy(previous), expected_request=deepcopy(request),
+            reserved_history=deepcopy(task.get(ISSUANCE_HISTORY_FIELD, [])),
+            settings=settings, root=root, archive_dir=archive_dir,
+            commit_status=commit_status, ref_resolver=ref_resolver, current_time=current_time,
+            state_store=state_store, durable_record=durable_record, public_key=public_key,
+            dispatch=dispatch, state_store_factory=store_factory,
+            expected_dispatch_ref_sha=expected_dispatch_ref_sha,
+        )
+
+    reserved_request = deepcopy(request)
+    if not is_issuing_recovery:
+        # Reserve the exact approval BEFORE any external I/O (git ls-remote,
+        # Secret Manager, or GCS). Once the initial admission resolves the
+        # source commit, we immediately checkpoint it onto this reservation
+        # before any key load, signing, or store write.
+        pinned_ref_sha: str | None = None
+        reservation = _issuance_record(
+            state="issuing",
+            task_id=task_id,
+            request=request,
+            fingerprint=fingerprint,
+            settings=settings,
+            receipt=_receipt(
+                None, errors=[], issued_at=timestamp,
+                github_repository=settings["github_repository"],
+                dispatch_ref=settings["dispatch_ref"],
+            ),
+            updated_at=timestamp,
+        )
+        if not _receipt_is_replaceable(task, fingerprint):
+            return False, None, [_HISTORICAL_RECORD_CORRUPTED]
+        if not _commit_result(config, status, task, reservation, commit_status=commit_status):
+            return False, None, [_AUTHORIZATION_CHANGED]
+        committed_task = _task_index(status, task_id, config=config) or task
+        reserved_history = deepcopy(committed_task.get(ISSUANCE_HISTORY_FIELD, []))
+        changed = True
+        _write_activity(config, "release_lease_issuance_reserved", task_id=task_id, record=reservation)
+    else:
+        reservation = deepcopy(previous)
+        pinned_ref_sha = reservation["dispatch_ref_sha"]
+        reserved_history = deepcopy(task.get(ISSUANCE_HISTORY_FIELD, []))
+    reservation_context = {
+        "expected_issuance": reservation,
+        "expected_request": reserved_request,
+        "expected_history": reserved_history,
+    }
+    known_owned_records: list[dict[str, Any]] = []
+
+    def retire_replaced(live: dict[str, Any], seen=known_owned_records, tid=task_id,
+                        fp=fingerprint, req=reserved_request, cfg_settings=settings,
+                        context=reservation_context,
+                        dispatch_ref_sha: str | None = None) -> bool:
+        """Settle our own unwritten reservation once a newer authorization displaced it.
+
+        Nothing was signed, so this refusal is final. The CAS still names our
+        exact reservation: another writer's reservation, request, history and
+        notes are all kept.
+        """
+        saved_ref_sha = dispatch_ref_sha
+        if saved_ref_sha is None:
+            expected_issuance = context.get("expected_issuance")
+            if isinstance(expected_issuance, dict):
+                candidate_sha = expected_issuance.get("dispatch_ref_sha")
+                if isinstance(candidate_sha, str) and SHA_PATTERN.fullmatch(candidate_sha):
+                    saved_ref_sha = candidate_sha
+        return _record_blocked(
+            config, live, {"id": tid}, req, fp, cfg_settings, [_AUTHORIZATION_CHANGED],
+            commit_status=commit_status, current_time=current_time, owned_records=seen,
+            issuance_not_attempted=True, retire_unwritten=True,
+            dispatch_ref_sha=saved_ref_sha, **context,
+        )
+
+    reserved = _status_still_reserved(config, task_id=task_id, fingerprint=fingerprint, **reservation_context)
+    if reserved is None:
+        changed = (not is_issuing_recovery and retire_replaced(status)) or changed
+        return changed, None, [_AUTHORIZATION_CHANGED]
+    status, task, request = reserved
+    try:
+        state_store = store_factory(settings["state_uri"], require_existing=True)
+    except Exception:
+        state_store = None  # The admission reports it with every other refusal.
+    # Initial, pre-sign, recovery and final admission use ONE read ordering
+    # and precondition decision. The slow ref query precedes the release
+    # inputs, and every read precedes the final board and dependency checks.
+    admission = _revalidate_reserved_admission(
+        config, task_id=task_id, fingerprint=fingerprint, settings=settings,
+        root=root, archive_dir=archive_dir, ref_resolver=ref_resolver,
+        current_time=current_time, commit_status=commit_status,
+        state_store=state_store, public_key_loader=public_key_loader,
+        initial_admission=True, is_issuing_recovery=is_issuing_recovery,
+        seen_originals=known_owned_records, receipt_ref_sha=pinned_ref_sha,
+        expected_dispatch_ref_sha=expected_dispatch_ref_sha,
+        state_store_factory=store_factory,
+        loaded_issuer=issuer,
+        **reservation_context,
+    )
+    if admission is None:
+        changed = (not is_issuing_recovery and retire_replaced(status)) or changed
+        return changed, None, [_AUTHORIZATION_CHANGED]
+    status, task, request, ref_sha, errors, registry, manifest, cleanup_records, known_lease_ids, reconciliation = admission
+    public_key = reconciliation.public_key
+    durable_records = reconciliation.snapshots
+    owned_records = reconciliation.owned
+    verified_owned = reconciliation.verified
+    owned_errors = reconciliation.owned_errors
+    unowned_conflicts = reconciliation.unowned_errors
+    active_unowned_count = reconciliation.active_unowned_count
+    confirmed_current_ids = reconciliation.confirmed_current_ids
+    # A store that was not read in full, or holds a state nobody knows, proves
+    # neither a missing nor a conflicting original.
+    unsettled = not {_LEASE_LOOKUP_FAILED, _UNKNOWN_LEASE_STATE}.isdisjoint(unowned_conflicts)
+    unwritten = not is_issuing_recovery
+    if not (unwritten or unsettled or owned_records or _HISTORICAL_RECORD_CORRUPTED in unowned_conflicts):
+        # Interrupted before its checkpoint, an issuance ends like any refusal before a write.
+        unwritten = _never_written(
+            [reservation], task_id, settings["state_uri"], reconciliation.stored, lambda key=public_key: key)
+    refusal_context = dict(reservation_context, owned_records=known_owned_records,
+                           issuance_not_attempted=unwritten)
+    recovery_uncertain = not unwritten and (
+        unsettled or (not owned_records and not confirmed_current_ids)
+    )
+    # An existing issuing reservation with no provable exact durable lease
+    # (including consumed/revoked/absent) must terminate non-dispatchably without
+    # loading the key or re-signing.
+    reasons: list[str] = []
+    if is_issuing_recovery and not unsettled:
+        if not durable_records:
+            reasons.append("issuing reservation has no durable lease record in state store; re-signing is prohibited without a new approval request")
+        elif not owned_records and active_unowned_count == 1:
+            reasons.append("durable lease payload does not match current request parameters or exact approval identity")
+        elif not owned_records and not active_unowned_count:
+            found_states = ", ".join(sorted({r["state"] for r in durable_records}))
+            reasons.append(f"issuing reservation has no active issued lease in durable state (found states: {found_states}); re-signing is prohibited without a new approval request")
+        elif not owned_records or (verified_owned and len(verified_owned) + active_unowned_count > 1):
+            reasons.append("multiple conflicting unconsumed leases in durable state")
+    refusals = [*errors, *owned_errors, *reasons, *unowned_conflicts]
+    if refusals:
+        # Hold the canonical issuance lock when settling an issuing recovery so
+        # we never race a fresh writer between its pre-write check and durable
+        # create. If a checkpointed lease just appeared, abort without blocking
+        # so the writer that owns the lock can finish issuing cleanly.
+        guard = _task_issuance_lock(config) if is_issuing_recovery else contextlib.nullcontext()
+        with guard:
+            if is_issuing_recovery:
+                still_reserved = _status_still_reserved(
+                    config,
+                    task_id=task_id,
+                    fingerprint=fingerprint,
+                    **reservation_context,
+                )
+                if still_reserved is None:
+                    return changed, None, [_AUTHORIZATION_CHANGED]
+                status, task, request = still_reserved
+                lookup_failed = _LEASE_LOOKUP_FAILED in unowned_conflicts
+                if _reservation_write_cannot_be_excluded(
+                    state_store,
+                    reservation,
+                    stored=reconciliation.stored,
+                    lookup_failed=lookup_failed,
+                ):
+                    return (
+                        changed,
+                        None,
+                        _sanitize_errors(refusals) if (lookup_failed or state_store is None) else [_AUTHORIZATION_CHANGED],
+                    )
+            # Uncertainty about another record refuses dispatch, but it is
+            # not a reason to revoke this approval's own verified lease.
+            for owned_record in cleanup_records:
+                _revoke_unused_lease(state_store, owned_record, reason="existing unconsumed lease failed reconciliation or preconditions")
+            changed = _record_blocked(
+                config,
+                status,
+                task,
+                request,
+                fingerprint,
+                settings,
+                refusals,
+                **refusal_context,
+                lease_state_uncertain=recovery_uncertain,
+                lease_ids=known_lease_ids,
+                commit_status=commit_status, current_time=current_time,
+                dispatch_ref_sha=pinned_ref_sha,
+            ) or changed
+        return changed, None, _sanitize_errors(refusals)
+
+    # Only a fresh issuance may go on without a verified original, and sign one.
+    durable_record: dict[str, Any] | None = verified_owned[0] if verified_owned or is_issuing_recovery else None
+    if is_issuing_recovery and pinned_ref_sha is None:
+        # Never adopt a newly observed SHA or dispatch from an unpinned reservation.
+        _report_kept_evidence(config, task_id, fingerprint, dict(
+            previous, state="blocked",
+            receipt=_receipt(
+                None, errors=[_ISSUER_SETTINGS_CHANGED], issued_at=timestamp,
+                github_repository=previous.get("github_repository") if isinstance(previous.get("github_repository"), str) else None,
+                dispatch_ref=previous.get("dispatch_ref") if isinstance(previous.get("dispatch_ref"), str) else None,
+            )))
+        return changed, None, [_ISSUER_SETTINGS_CHANGED]
+    if pinned_ref_sha is None:
+        if not isinstance(ref_sha, str) or not SHA_PATTERN.fullmatch(ref_sha):
+            ref_msg = (
+                f"dispatch_ref {settings['dispatch_ref']!r} does not resolve to exactly one commit in "
+                f"{settings['github_repository']}; a lease is never signed against "
+                "a local ref or an unreadable remote"
+            )
+            changed = _record_blocked(
+                config, status, task, request, fingerprint, settings,
+                [ref_msg],
+                **refusal_context,
+                lease_ids=known_lease_ids,
+                commit_status=commit_status, current_time=current_time,
+                dispatch_ref_sha=None,
+            ) or changed
+            return changed, None, _sanitize_errors([ref_msg])
+        pinned_ref_sha = ref_sha
+        pinned_reservation = deepcopy(reservation)
+        pinned_reservation["dispatch_ref_sha"] = pinned_ref_sha
+        pinned_reservation["receipt"] = dict(
+            pinned_reservation["receipt"],
+            github_repository=settings["github_repository"],
+            dispatch_ref=settings["dispatch_ref"],
+            dispatch_ref_sha=pinned_ref_sha,
+        )
+        if not _commit_result(
+            config, status, task, pinned_reservation,
+            commit_status=commit_status, **reservation_context,
+        ):
+            changed = retire_replaced(status) or changed
+            return changed, None, [_AUTHORIZATION_CHANGED]
+        reservation = pinned_reservation
+        reservation_context["expected_issuance"] = reservation
+        refusal_context["expected_issuance"] = reservation
+        # Re-sync the snapshot after checkpointing pinned_ref_sha.
+        post_pin = _status_still_reserved(config, task_id=task_id, fingerprint=fingerprint, **reservation_context)
+        if post_pin is None:
+            changed = retire_replaced(status, dispatch_ref_sha=pinned_ref_sha) or changed
+            return changed, None, [_AUTHORIZATION_CHANGED]
+        status, task, request = post_pin
+    if durable_record is None:
+        try:
+            private_key = private_key_loader(settings["secret_reference"])
+        except Exception:
+            key_msg = "Secret Manager signing key is unavailable"
+            changed = _record_blocked(
+                config,
+                status,
+                task,
+                request,
+                fingerprint,
+                settings,
+                [key_msg],
+                **refusal_context,
+                lease_ids=known_lease_ids,
+                commit_status=commit_status, current_time=current_time,
+                dispatch_ref_sha=pinned_ref_sha,
+            ) or changed
+            return changed, None, [key_msg]
+
+        admission = _revalidate_reserved_admission(
+            config, task_id=task_id, fingerprint=fingerprint, settings=settings,
+            root=root, archive_dir=archive_dir, ref_resolver=ref_resolver,
+            current_time=current_time, commit_status=commit_status,
+            state_store=state_store, public_key=public_key,
+            seen_originals=known_owned_records, receipt_ref_sha=pinned_ref_sha,
+            expected_dispatch_ref_sha=expected_dispatch_ref_sha,
+            state_store_factory=store_factory,
+            loaded_issuer=issuer,
+            **reservation_context,
+        )
+        if admission is None:
+            del private_key
+            changed = retire_replaced(status, dispatch_ref_sha=pinned_ref_sha) or changed
+            return changed, None, [_AUTHORIZATION_CHANGED]
+        status, task, request, ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = admission
+        known_lease_ids.extend(reconciled_ids)
+        if post_errors:
+            del private_key
+            for cleanup_record in cleanup_records:
+                _revoke_unused_lease(state_store, cleanup_record, reason="existing leases failed pre-sign reconciliation")
+            changed = _record_blocked(
+                config,
+                status,
+                task,
+                request,
+                fingerprint,
+                settings,
+                post_errors,
+                **refusal_context,
+                lease_ids=known_lease_ids,
+                commit_status=commit_status, current_time=current_time,
+                dispatch_ref_sha=pinned_ref_sha,
+            ) or changed
+            return changed, None, _sanitize_errors(post_errors)
+
+        lease = None
+        readback_mismatch = False
+        before_write_unwritten_ids: list[str] = []
+        before_write_refusal_errors: list[str] = []
+        refusal_context["issuance_not_attempted"] = False
+        try:
+            durable_record = issue_release_lease(
+                before_write=lambda row, tid=task_id, fp=fingerprint, cfg_settings=settings, rr=ref_resolver, context=reservation_context, pk=public_key, store=state_store, unwritten=before_write_unwritten_ids, rerrors=before_write_refusal_errors, originals=known_owned_records, ids=known_lease_ids, pinned=pinned_ref_sha: _checkpoint_before_write(
+                    config, task_id=tid, fingerprint=fp, settings=cfg_settings,
+                    ref_resolver=rr, row=row,
+                    commit_status=commit_status, state_store=store,
+                    root=root, archive_dir=archive_dir, public_key=pk,
+                    current_time=current_time,
+                    unwritten_lease_ids=unwritten,
+                    refusal_errors=rerrors,
+                    seen_originals=originals, seen_lease_ids=ids,
+                    receipt_ref_sha=pinned,
+                    state_store_factory=store_factory,
+                    loaded_issuer=issuer,
+                    **context,
+                ),
+                write_guard=lambda row, tid=task_id, fp=fingerprint, context=reservation_context, rerrors=before_write_refusal_errors, loaded=issuer: _issuance_write_guard(
+                    config,
+                    task_id=tid,
+                    fingerprint=fp,
+                    row=row,
+                    current_time=current_time,
+                    loaded_issuer=loaded,
+                    refusal_errors=rerrors,
+                    **context,
+                ),
+                task_id=task_id,
+                target_environment=str(request["target_environment"]),
+                status=status,
+                registry=registry,
+                manifest=manifest,
+                manifest_errors=[],
+                config=config,
+                private_key=private_key,
+                state_store=state_store,
+                allowed_action=DEFAULT_ACTION,
+                ttl_seconds=settings["ttl_seconds"],
+                archive_dir=archive_dir,
+                issued_at=current_time(),
+                root=root,
+                request_fingerprint=fingerprint,
+                approval_id=str(request.get("approval_id") or ""),
+                approval_nonce_digest=_safe_digest(request.get("nonce")),
+                github_repository=settings["github_repository"],
+                dispatch_ref=settings["dispatch_ref"],
+                dispatch_ref_sha=pinned_ref_sha,
+                lineage_recovery=(
+                    deepcopy(request[LINEAGE_RECOVERY_FIELD])
+                    if isinstance(request.get(LINEAGE_RECOVERY_FIELD), dict)
+                    else request.get(LINEAGE_RECOVERY_FIELD)
+                ),
+            )
+            lease = durable_record["lease"]
+            known_lease_ids.append(lease["lease_id"])
+            known_owned_records.append(deepcopy(durable_record))
+            # The first write's COMPLETE snapshot owns every later read
+            # and cleanup CAS. A same-id A' cannot become our baseline.
+            latest = state_store.get(lease["lease_id"])
+            if not _is_unused_record(durable_record) or not json_values_equal(latest, durable_record):
+                readback_mismatch = True
+                raise LeaseError("durable record does not hold the issued lease")
+        except Exception as exc:
+            # The native issuer/build validation contract raises this
+            # type BEFORE record_issued. A lost persistence acknowledgement
+            # or transient readback error after a durable write cannot exclude
+            # the original lease, so keep the checkpointed issuing reservation
+            # intact for recovery instead of terminating the approval as blocked.
+            not_attempted = lease is None and isinstance(exc, LeaseIssuanceError)
+            refusal_context["issuance_not_attempted"] = not_attempted
+            del private_key
+            write_errors = (before_write_refusal_errors or exc.errors) if not_attempted else ["lease issuance or durable GCS CAS failed"]
+            if not not_attempted and not readback_mismatch:
+                return changed, None, _sanitize_errors(write_errors)
+            changed = _record_blocked(
+                config,
+                status,
+                task,
+                request,
+                fingerprint,
+                settings,
+                write_errors,
+                **refusal_context,
+                lease_id=lease["lease_id"] if lease is not None else None,
+                lease_ids=known_lease_ids,
+                lease_state_uncertain=lease is None and not not_attempted,
+                exclude_unwritten_lease_ids=before_write_unwritten_ids if not_attempted else None,
+                retire_unwritten=not_attempted,
+                commit_status=commit_status, current_time=current_time,
+                dispatch_ref_sha=pinned_ref_sha,
+            ) or changed
+            return changed, None, _sanitize_errors(write_errors)
+        del private_key
+
+    refusal_context["issuance_not_attempted"] = False
+    lease = durable_record["lease"]
+
+    # Re-check status reservation and full eligibility after storage operations
+    reserved = _status_still_reserved(config, task_id=task_id, fingerprint=fingerprint, **reservation_context)
+    if reserved is None:
+        return changed, None, [_AUTHORIZATION_CHANGED]
+    status, task, request = reserved
+
+    admission = _revalidate_reserved_admission(
+        config,
+        task_id=task_id,
+        fingerprint=fingerprint,
+        settings=settings,
+        root=root,
+        archive_dir=archive_dir,
+        ref_resolver=ref_resolver,
+        current_time=current_time, commit_status=commit_status,
+        **reservation_context,
+        state_store=state_store, durable_record=durable_record, public_key=public_key,
+        is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
+        receipt_ref_sha=pinned_ref_sha,
+        expected_dispatch_ref_sha=expected_dispatch_ref_sha,
+        state_store_factory=store_factory,
+        loaded_issuer=issuer,
+    )
+    if admission is None:
+        # A competing reservation is not ours to replace or clean up.
+        return changed, None, [_AUTHORIZATION_CHANGED]
+    status, task, request, final_ref_sha, final_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = admission
+    known_lease_ids.extend(reconciled_ids)
+    if final_errors:
+        if _should_keep_issuing_on_transient_lookup(
+            final_errors,
+            task_id=task_id,
+            request=request,
+            durable_record=durable_record,
+            reconciliation=reconciliation,
+        ):
+            return changed, None, _sanitize_errors(final_errors)
+        for cleanup_record in cleanup_records:
+            _revoke_unused_lease(state_store, cleanup_record, reason="preconditions revoked or invalid before status receipt commit")
+        changed = _record_blocked(
+            config,
+            status,
+            task,
+            request,
+            fingerprint,
+            settings,
+            final_errors,
+            **refusal_context,
+            lease_ids=known_lease_ids,
+            commit_status=commit_status, current_time=current_time,
+            dispatch_ref_sha=pinned_ref_sha,
+        ) or changed
+        return changed, None, _sanitize_errors(final_errors)
+
+    issued_record = _issuance_record(
+        state="issued",
+        task_id=task_id,
+        request=request,
+        fingerprint=fingerprint,
+        settings=settings,
+        receipt=_receipt(
+            lease,
+            errors=[],
+            issued_at=parse_iso_timestamp(lease.get("issued_at") or "") or current_time(),
+            github_repository=settings["github_repository"],
+            dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=pinned_ref_sha,
+        ),
+        updated_at=current_time(),
+    )
+    issued_record["dispatch"] = "pending"
+    _retain_owned_receipts(issued_record["receipt"], known_owned_records)
+    if not _commit_result(config, status, task, issued_record, commit_status=commit_status, **reservation_context):
+        # A revision conflict may also carry a revoked approval or changed blockers.
+        # Re-run the full admission checks after reloading, including after ref lookup.
+        retry_admission = _revalidate_reserved_admission(
+            config,
+            task_id=task_id,
+            fingerprint=fingerprint,
+            settings=settings,
+            root=root,
+            archive_dir=archive_dir,
+            ref_resolver=ref_resolver,
+            current_time=current_time, commit_status=commit_status,
+            **reservation_context,
+            state_store=state_store, durable_record=durable_record, public_key=public_key,
+            is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
+            receipt_ref_sha=pinned_ref_sha,
+            expected_dispatch_ref_sha=expected_dispatch_ref_sha,
+            state_store_factory=store_factory,
+            loaded_issuer=issuer,
+        )
+        if retry_admission is None:
+            return changed, None, [_AUTHORIZATION_CHANGED]
+        status, task, request, retry_ref_sha, retry_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = retry_admission
+        known_lease_ids.extend(reconciled_ids)
+        if retry_errors:
+            if _should_keep_issuing_on_transient_lookup(
+                retry_errors,
+                task_id=task_id,
+                request=request,
+                durable_record=durable_record,
+                reconciliation=reconciliation,
+            ):
+                return changed, None, _sanitize_errors(retry_errors)
+            for cleanup_record in cleanup_records:
+                _revoke_unused_lease(state_store, cleanup_record, reason="approval changed after receipt CAS rejection")
+            changed = _record_blocked(
+                config,
+                status,
+                task,
+                request,
+                fingerprint,
+                settings,
+                retry_errors,
+                **refusal_context,
+                lease_ids=known_lease_ids,
+                commit_status=commit_status, current_time=current_time,
+                dispatch_ref_sha=pinned_ref_sha,
+            ) or changed
+            return changed, None, _sanitize_errors(retry_errors)
+        issued_record = _issuance_record(
+            state="issued",
+            task_id=task_id,
+            request=request,
+            fingerprint=fingerprint,
+            settings=settings,
+            receipt=_receipt(
+                lease,
+                errors=[],
+                issued_at=parse_iso_timestamp(lease.get("issued_at") or "") or current_time(),
+                github_repository=settings["github_repository"],
+                dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
+                dispatch_ref_sha=pinned_ref_sha,
+            ),
+            updated_at=current_time(),
+        )
+        issued_record["dispatch"] = "pending"
+        _retain_owned_receipts(issued_record["receipt"], known_owned_records)
+        if not _commit_result(
+            config,
+            status,
+            task,
+            issued_record,
+            commit_status=commit_status,
+            **reservation_context,
+        ):
+            # A second CAS rejection is terminal for this cycle: never dispatch.
+            return changed, None, [_AUTHORIZATION_CHANGED]
+    changed = True
+    _write_activity(config, "release_lease_issued", task_id=task_id, record=issued_record)
+    delivered_change, delivered_lease, delivery_errors = _deliver_issued_release(
+        config, task_id=task_id, fingerprint=fingerprint, issuer=issuer,
+        issued_record=issued_record, expected_request=deepcopy(request),
+        reserved_history=reserved_history, settings=settings, root=root, archive_dir=archive_dir,
+        commit_status=commit_status, ref_resolver=ref_resolver, current_time=current_time,
+        state_store=state_store, durable_record=durable_record, public_key=public_key,
+        dispatch=dispatch, state_store_factory=store_factory,
+        expected_dispatch_ref_sha=expected_dispatch_ref_sha,
+        is_issuing_recovery=is_issuing_recovery,
+    )
+    return changed or delivered_change, delivered_lease, delivery_errors
+
+
+def _deliver_issued_release(
+    config: dict[str, Any], *, task_id: str, fingerprint: str, issuer: dict[str, Any],
+    issued_record: dict[str, Any], expected_request: dict[str, Any],
+    reserved_history: list[Any], settings: dict[str, Any], root: Path, archive_dir: Path,
+    commit_status: Callable[[dict[str, Any], dict[str, Any]], bool],
+    ref_resolver: Callable[..., str | None], current_time: Callable[[], datetime],
+    state_store: LeaseStateStore, durable_record: dict[str, Any], public_key: Any,
+    dispatch: Callable[..., None] | None, state_store_factory: Callable[..., LeaseStateStore],
+    expected_dispatch_ref_sha: str | None = None, is_issuing_recovery: bool = False,
+) -> tuple[bool, dict[str, Any] | None, list[str]]:
+    """Resume the existing issued checkpoint, then claim its one delivery by CAS.
+
+    Both a fresh issuer and a later retry use the same post-admission and
+    dispatch path. No signing or new reservation occurs here.
+    """
+    changed = False
+    lease = durable_record["lease"]
+    pinned_ref_sha = issued_record["dispatch_ref_sha"]
+    known_owned_records = [deepcopy(durable_record)]
+    known_lease_ids = [lease["lease_id"]]
+    expected_issuance = deepcopy(issued_record)
+    # Revalidate after commit_status synchronization and the final ref callback.
+    # The callback can revoke approval or advance the canonical task revision.
+    post_admission = _revalidate_reserved_admission(
+        config,
+        task_id=task_id,
+        fingerprint=fingerprint,
+        settings=settings,
+        root=root,
+        archive_dir=archive_dir,
+        ref_resolver=ref_resolver,
+        current_time=current_time, commit_status=commit_status,
+        expected_state="issued",
+        expected_issuance=expected_issuance,
+        expected_request=expected_request,
+        state_store=state_store,
+        durable_record=durable_record,
+        public_key=public_key,
+        is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
+        reserved_history=reserved_history, receipt_ref_sha=pinned_ref_sha,
+        expected_dispatch_ref_sha=expected_dispatch_ref_sha,
+        state_store_factory=state_store_factory,
+        loaded_issuer=issuer,
+    )
+    if post_admission is None:
+        # A competing canonical writer is not a completed admission check.
+        # Neither its authorization nor the latest release binding has been
+        # established, so retain the original as well as its board update.
+        # A withdrawal of this same approval is no such writer: it is refused below.
+        return changed, None, [_AUTHORIZATION_CHANGED]
+    status, task, request, post_ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = post_admission
+    issued_record = deepcopy(expected_issuance)
+    known_lease_ids.extend(reconciled_ids)
+    if post_errors:
+        if _should_keep_issuing_on_transient_lookup(
+            post_errors, task_id=task_id, request=request,
+            durable_record=durable_record, reconciliation=reconciliation,
+        ):
+            # Keep the exact issued checkpoint even if the board is currently
+            # unwritable. No bearer has escaped and no dispatch was attempted.
+            return changed, None, _sanitize_errors(post_errors)
+        for cleanup_record in cleanup_records:
+            _revoke_unused_lease(state_store, cleanup_record, reason="approval or release preconditions changed before dispatch")
+        post_errors = _refusal_errors(status, task, request, post_errors, now=current_time(), config=config)
+        # An expiry reached meanwhile only names the terminal state: whatever this
+        # admission refused or found is kept by the same receipt.
+        lapsed = not {_REQUEST_LAPSED, _LEASE_LAPSED}.isdisjoint(post_errors)
+        blocked_record = dict(issued_record)
+        blocked_record["state"] = "expired_before_dispatch" if lapsed else "blocked"
+        blocked_record["updated_at"] = current_time().replace(microsecond=0).isoformat()
+        blocked_record["dispatch"] = "expired" if lapsed else "blocked"
+        blocked_record["receipt"] = _receipt(
+            lease,
+            errors=post_errors,
+            issued_at=parse_iso_timestamp(lease.get("issued_at") or "") or current_time(),
+            github_repository=settings["github_repository"],
+            dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
+            dispatch_ref_sha=pinned_ref_sha,
+        )
+        related_ids = sorted({value for value in known_lease_ids
+                              if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value)} - {lease["lease_id"]})
+        if related_ids:
+            blocked_record["receipt"]["related_lease_ids"] = related_ids
+        validated_originals = _validated_owned_lease_receipts(
+            issued_record,
+            issued_record["receipt"],
+            known_ids=[
+                issued_record["receipt"].get("lease_id"),
+                *(
+                    issued_record["receipt"].get("related_lease_ids", [])
+                    if isinstance(issued_record["receipt"].get("related_lease_ids", []), list)
+                    else []
+                ),
+            ],
+            required_ids=_required_owned_lease_ids(issued_record, issued_record["receipt"]),
+        )
+        if validated_originals:
+            blocked_record["receipt"]["owned_lease_receipts"] = deepcopy(validated_originals)
+        _retain_owned_receipts(blocked_record["receipt"], known_owned_records)
+        if _commit_result(
+            config,
+            status,
+            task,
+            blocked_record,
+            commit_status=commit_status,
+            expected_issuance=expected_issuance,
+            expected_request=request,
+        ):
+            changed = True
+            _write_activity(
+                config, f"release_lease_{blocked_record['dispatch']}_before_dispatch", task_id=task_id, record=blocked_record
+            )
+        return changed, None, _sanitize_errors(post_errors)
+
+    # Claim delivery before the external side effect. A competing fresh issuer
+    # or recovery must win this exact canonical CAS, not merely read back an
+    # identical lease. The existing unknown-dispatch state is non-retryable even
+    # when synchronization, the process, or the external acknowledgement fails.
+    delivery_claim = dict(issued_record, state="dispatch_unknown", dispatch="not_confirmed")
+    delivery_claim["updated_at"] = current_time().replace(microsecond=0).isoformat()
+    if not _commit_result(
+        config, status, task, delivery_claim, commit_status=commit_status,
+        expected_issuance=expected_issuance, expected_request=expected_request,
+        expected_history=reserved_history,
+    ):
+        return changed, None, [_AUTHORIZATION_CHANGED]
+    changed = True
+    expected_issuance = deepcopy(delivery_claim)
+    # The canonical sync callback can withdraw or replace authorization after
+    # writing the claim. Never hand off a bearer on that callback's stale view.
+    claimed = _status_still_reserved(
+        config, task_id=task_id, fingerprint=fingerprint,
+        expected_state="dispatch_unknown", expected_issuance=expected_issuance,
+        expected_request=expected_request, expected_history=reserved_history,
+        allow_withdrawn=False,
+    )
+    if claimed is None:
+        return changed, None, [_AUTHORIZATION_CHANGED]
+    status, task, request = claimed
+    claim_errors = request_errors(status, task, request, now=current_time(), config=config)
+    claim_errors.extend(_lease_window_errors(lease, current_time()))
+    if claim_errors:
+        return changed, None, _sanitize_errors(claim_errors)
+
+    if dispatch is None:
+        delivered = dict(issued_record, dispatch="accepted")
+        # Failure to publish the acknowledgement leaves the non-retryable claim.
+        _commit_result(
+            config, status, task, delivered, commit_status=commit_status,
+            expected_issuance=expected_issuance, expected_request=expected_request,
+        )
+        return changed, deepcopy(lease), []
+
+    try:
+        if not isinstance(manifest, dict):
+            raise RuntimeReleaseDispatchError("manifest is unavailable")
+        dispatch(lease=lease, request=request, manifest=manifest, settings=settings)
+    except Exception:
+        dispatch_record = dict(issued_record)
+        dispatch_record["state"] = "dispatch_unknown"
+        dispatch_record["updated_at"] = current_time().replace(microsecond=0).isoformat()
+        dispatch_record["dispatch"] = "not_confirmed"
+        if _commit_result(
+            config, status, task, dispatch_record, commit_status=commit_status,
+            expected_issuance=expected_issuance, expected_request=expected_request,
+        ):
+            changed = True
+            _write_activity(
+                config, "release_lease_dispatch_unknown", task_id=task_id, record=dispatch_record
+            )
+        return changed, None, ["Runtime Release dispatch is not confirmed"]
+
+    dispatched_record = dict(issued_record)
+    dispatched_record["state"] = "dispatched"
+    dispatched_record["updated_at"] = current_time().replace(microsecond=0).isoformat()
+    dispatched_record["dispatch"] = "accepted"
+    if _commit_result(
+        config, status, task, dispatched_record, commit_status=commit_status,
+        expected_issuance=expected_issuance, expected_request=expected_request,
+    ):
+        changed = True
+        _write_activity(
+            config, "release_lease_runtime_release_dispatched", task_id=task_id, record=dispatched_record
+        )
+    return changed, deepcopy(lease), []
+
+
+def issue_manual_release_lease(
+    config: dict[str, Any],
+    *,
+    task_id: str,
+    target_environment: str,
+    github_repository: str | None,
+    dispatch_ref: str | None,
+    dispatch_ref_sha: str | None,
+    state_uri: str | None,
+    allowed_action: str = DEFAULT_ACTION,
+    ttl_seconds: int | None = None,
+    commit_status: Callable[[dict[str, Any], dict[str, Any]], bool],
+    private_key_loader: Callable[[str], Any],
+    public_key_loader: Callable[..., Any] | None = None,
+    ref_resolver: Callable[..., str | None] = resolve_ref_sha,
+    state_store_factory: Callable[..., LeaseStateStore] = LeaseStateStore,
+    now: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Issue a signed lease for the CLI through the exact canonical Supervisor path.
+
+    Refuses any untrusted source, mismatched store, missing/used/invalid canonical
+    approval, damaged history, retired-store conflict, or commit-pinned evidence
+    failure BEFORE opening any lease store, loading the signing key, or writing a
+    reservation. Once past preflight, delegates to ``_process_single_release_task``
+    with ``dispatch=None`` so the task's canonical ``issued`` receipt prevents
+    either entry point from double-issuing for the same approval.
+    """
+    errors = dispatch_binding_errors(
+        github_repository=github_repository,
+        dispatch_ref=dispatch_ref,
+        dispatch_ref_sha=dispatch_ref_sha,
+        required=True,
+    )
+    issuer, settings_errors = issuer_settings(config)
+    if issuer is None:
+        return None, list(dict.fromkeys([*errors, *(settings_errors or [_ISSUER_NOT_ENABLED])]))
+    drift_errors = _effective_config_errors(config, loaded_issuer=issuer)
+    if drift_errors:
+        return None, list(dict.fromkeys([*errors, *drift_errors]))
+    settings = _settings_for_environment(issuer, target_environment)
+    if settings["state_uri"] is None:
+        return None, list(dict.fromkeys([*errors, _ENVIRONMENT_NOT_MAPPED]))
+    if allowed_action != DEFAULT_ACTION:
+        errors.append(f"allowed_action must be {DEFAULT_ACTION!r}")
+    if ttl_seconds is not None:
+        if (
+            isinstance(ttl_seconds, bool)
+            or not isinstance(ttl_seconds, int)
+            or not MIN_ISSUER_TTL_SECONDS <= ttl_seconds <= settings["ttl_seconds"]
+        ):
+            errors.append(
+                f"ttl_seconds must be an integer between {MIN_ISSUER_TTL_SECONDS} "
+                f"and {settings['ttl_seconds']}"
+            )
+    if not errors:
+        if canonical_repository(github_repository) != settings["github_repository"]:
+            errors.append("github_repository is not the repository the trusted settings name")
+        if dispatch_ref != settings["dispatch_ref"]:
+            errors.append(f"dispatch_ref is not the trusted ref of {target_environment}")
+        if not _same_store(state_uri, settings["state_uri"]):
+            errors.append(f"state store is not the trusted store of {target_environment}")
+    if errors:
+        return None, list(dict.fromkeys(errors))
+
+    effective_settings = dict(settings, ttl_seconds=ttl_seconds) if ttl_seconds is not None else dict(settings)
+    status = load_status(config)
+    if not isinstance(status, dict):
+        return None, ["status document must be a JSON object"]
+    task = _task_index(status, task_id, config=config)
+    if not isinstance(task, dict):
+        return None, [f"task {task_id} is not present in the Supervisor status document"]
+    request = task.get(REQUEST_FIELD)
+    if not isinstance(request, dict):
+        return None, ["release_lease_request must be an object"]
+    if str(request.get("target_environment") or "") != target_environment:
+        return None, ["release_lease_request.target_environment does not match --environment"]
+
+    fingerprint = request_fingerprint(task_id, request)
+    previous = task.get(ISSUANCE_FIELD)
+    is_issuing_recovery = (
+        isinstance(previous, dict)
+        and previous.get("request_fingerprint") == fingerprint
+        and previous.get("state") == "issuing"
+    )
+    if isinstance(previous, dict) and previous.get("request_fingerprint") == fingerprint:
+        if previous.get("state") in _NO_RETRY_STATES and not _pending_issued_delivery(previous):
+            return None, [
+                f"release approval already reached terminal state {previous['state']!r}; "
+                "a new Human/Ops approval is required"
+            ]
+    if _issuance_history(task) is None or not _receipt_is_replaceable(task, fingerprint):
+        return None, [_HISTORICAL_RECORD_CORRUPTED]
+    if is_issuing_recovery and not _settings_match_reservation(previous, effective_settings):
+        return None, [_ISSUER_SETTINGS_CHANGED]
+
+    time_source = clock or (lambda: now)
+
+    def current_time() -> datetime:
+        return _utc(time_source())
+
+    root = config_path(config, "status_file").parent
+    archive_dir = root / "ai-task-archive/tasks"
+    if not is_issuing_recovery and not (isinstance(previous, dict) and _pending_issued_delivery(previous)):
+        pre_req_errors = request_errors(status, task, request, now=current_time(), config=config)
+        spent, unknown = _nonce_reuse_errors(
+            status, task_id, fingerprint, _safe_digest(request.get("nonce")),
+            archive_dir=archive_dir, config=config,
+        )
+        pre_req_errors.extend([*spent, *unknown])
+        if pre_req_errors:
+            return None, list(dict.fromkeys(pre_req_errors))
+
+    candidate_sha = str(request.get("candidate_sha") or "")
+    trusted, source_errors = trusted_dispatch_source(
+        config,
+        target_environment,
+        candidate_sha=candidate_sha,
+        root=root,
+        github_repository=github_repository,
+        dispatch_ref=dispatch_ref,
+        dispatch_ref_sha=dispatch_ref_sha,
+        state_uri=state_uri,
+        ref_resolver=ref_resolver,
+    )
+    if trusted is None or source_errors:
+        return None, list(dict.fromkeys(source_errors or [_ISSUER_NOT_ENABLED]))
+    verified_ref_sha = trusted["dispatch_ref_sha"]
+    registry, manifest, input_errors = _read_release_inputs(
+        root, candidate_sha, ref_sha=verified_ref_sha, repository=trusted["github_repository"],
+    )
+    precheck_errors = [
+        *_exact_binding_errors(request, registry, manifest),
+        *_build_run_binding_errors(request, registry),
+        *issuance_errors(
+            status=status,
+            registry=registry,
+            manifest=manifest,
+            manifest_errors=input_errors,
+            task_id=task_id,
+            target_environment=target_environment,
+            release_sha=verified_ref_sha,
+            config=config,
+            archive_dir=archive_dir,
+            root=root,
+        ),
+    ]
+    if precheck_errors:
+        return None, list(dict.fromkeys(precheck_errors))
+
+    independent_public_key = _resolve_public_key(public_key_loader, effective_settings)
+    if independent_public_key is None:
+        return None, [_VERIFICATION_MATERIAL_UNAVAILABLE]
+
+    _, lease, refusal_errors = _process_single_release_task(
+        config,
+        status=status,
+        task_id=task_id,
+        issuer=issuer,
+        root=root,
+        archive_dir=archive_dir,
+        commit_status=commit_status,
+        private_key_loader=private_key_loader,
+        public_key_loader=lambda *_: independent_public_key,
+        dispatch=None,
+        ref_resolver=ref_resolver,
+        current_time=current_time,
+        state_store_factory=state_store_factory,
+        expected_dispatch_ref_sha=verified_ref_sha,
+        settings_override=effective_settings,
+    )
+    return lease, refusal_errors
 
 
 def process_release_lease_issuance(
@@ -2982,19 +5125,21 @@ def process_release_lease_issuance(
     a replacement lease under the old nonce.
     """
 
-    settings, settings_errors = issuer_settings(config)
-    if settings is None:
+    issuer, settings_errors = issuer_settings(config)
+    if issuer is None:
         if settings_errors:
-            # No task is selected without valid issuer settings, therefore no
-            # secret lookup or deploy dispatch can occur.
-            write_activity_log(
-                config,
-                {
-                    "type": "release_lease_issuer_configuration_blocked",
-                    "errors": settings_errors,
-                    "message": "Release lease issuer configuration is invalid; no lease or deployment was attempted.",
-                },
+            # A rejected config cannot authorize any output path, including
+            # activity-log rotation. Diagnostics stay in the process log.
+            logging.getLogger(__name__).warning(
+                "Release lease issuer configuration is invalid; no lease or deployment was attempted."
             )
+        return False
+
+    drift_errors = _effective_config_errors(config, loaded_issuer=issuer)
+    if drift_errors:
+        logging.getLogger(__name__).warning(
+            "Release lease issuer configuration drifted from disk; no lease or deployment was attempted."
+        )
         return False
 
     changed = False
@@ -3002,9 +5147,10 @@ def process_release_lease_issuance(
     if not isinstance(status, dict):
         return False
     time_source = clock or (lambda: now)
+
     def current_time() -> datetime:
         return _utc(time_source())
-    timestamp = current_time()
+
     root = config_path(config, "status_file").parent
     archive_dir = root / "ai-task-archive/tasks"
 
@@ -3016,555 +5162,28 @@ def process_release_lease_issuance(
     for initial_task in list(raw_tasks):
         if not isinstance(initial_task, dict) or REQUEST_FIELD not in initial_task:
             continue
-        task_id = str(initial_task.get(task_id_field, initial_task.get("id")) or "").strip()
+        task_id = str(initial_task.get(task_id_field) or "").strip()
         if not task_id:
             continue
 
-        # Reacquire the full live task before archiving/reserving and after snapshot changes
-        live_task = _task_index(status, task_id, config=config)
-        if not isinstance(live_task, dict) or REQUEST_FIELD not in live_task:
-            continue
-        task = live_task
-        request = task.get(REQUEST_FIELD)
-        if not isinstance(request, dict):
-            continue
-        fingerprint = request_fingerprint(task_id, request)
-        known_lease_ids: list[str] = []
-        lease_public_key = None
-        previous = task.get(ISSUANCE_FIELD)
-        is_issuing_recovery = (
-            isinstance(previous, dict)
-            and previous.get("request_fingerprint") == fingerprint
-            and previous.get("state") == "issuing"
-        )
-        if isinstance(previous, dict) and previous.get("request_fingerprint") == fingerprint:
-            if previous.get("state") in _NO_RETRY_STATES:
-                continue
-
-        if _issuance_history(task) is None or not _receipt_is_replaceable(task, fingerprint):
-            # Refuse before reserving: a new receipt would replace, or build on,
-            # evidence that is already damaged.
-            changed = _record_blocked(
-                config, status, task, request, fingerprint, settings,
-                [_HISTORICAL_RECORD_CORRUPTED], commit_status=commit_status, current_time=current_time,
-                lease_state_uncertain=is_issuing_recovery,
-            ) or changed
-            continue
-
-        if not is_issuing_recovery:
-            errors = request_errors(status, task, request, now=timestamp)
-            spent, unknown = _nonce_reuse_errors(
-                status, task_id, fingerprint, _safe_digest(request.get("nonce")), archive_dir=archive_dir, config=config
-            )
-            errors.extend([*spent, *unknown])
-            if errors:
-                changed = _record_blocked(
-                    config, status, task, request, fingerprint, settings, errors, commit_status=commit_status, current_time=current_time,
-                    reservation_not_attempted=True,
-                ) or changed
-                continue
-
-        reserved_request = deepcopy(request)
-        if not is_issuing_recovery:
-            # Reserve the exact approval before any secret or GCS access. A later
-            # CAS conflict means the request may have changed, so it cannot issue.
-            reservation = _issuance_record(
-                state="issuing",
-                task_id=task_id,
-                request=request,
-                fingerprint=fingerprint,
-                settings=settings,
-                receipt=_receipt(None, errors=[], issued_at=timestamp),
-                updated_at=timestamp,
-            )
-            if not _archive_replaced_issuance(task, reservation):
-                continue
-            task[ISSUANCE_FIELD] = deepcopy(reservation)
-            reserved_history = deepcopy(task.get(ISSUANCE_HISTORY_FIELD, []))
-            if not _commit_result(config, status, task, deepcopy(reservation), commit_status=commit_status):
-                continue
-            changed = True
-            _write_activity(config, "release_lease_issuance_reserved", task_id=task_id, record=reservation)
-        else:
-            reservation = deepcopy(previous)
-            reserved_history = deepcopy(task.get(ISSUANCE_HISTORY_FIELD, []))
-        reservation_context = {
-            "expected_issuance": reservation,
-            "expected_request": reserved_request,
-            "expected_history": reserved_history,
-        }
-        known_owned_records: list[dict[str, Any]] = []
-
-        def retire_replaced(live: dict[str, Any], seen=known_owned_records, tid=task_id,
-                            fp=fingerprint, req=reserved_request, context=reservation_context) -> bool:
-            """Settle our own unwritten reservation once a newer authorization displaced it.
-
-            Nothing was signed, so this refusal is final. The CAS still names our
-            exact reservation: another writer's reservation, request, history and
-            notes are all kept.
-            """
-            return _record_blocked(
-                config, live, {"id": tid}, req, fp, settings, [_AUTHORIZATION_CHANGED],
-                commit_status=commit_status, current_time=current_time, owned_records=seen,
-                issuance_not_attempted=True, retire_unwritten=True, **context,
-            )
-
-        reserved = _status_still_reserved(config, task_id=task_id, fingerprint=fingerprint, **reservation_context)
-        if reserved is None:
-            changed = (not is_issuing_recovery and retire_replaced(status)) or changed
-            continue
-        status, task, request = reserved
-        try:
-            state_store = LeaseStateStore(settings["state_uri"], require_existing=True)
-        except Exception:
-            state_store = None  # The admission reports it with every other refusal.
-        # Initial, pre-sign, recovery and final admission use ONE read ordering
-        # and precondition decision. The slow ref query precedes the release
-        # inputs, and every read precedes the final board and dependency checks.
-        admission = _revalidate_reserved_admission(
-            config, task_id=task_id, fingerprint=fingerprint, settings=settings,
-            root=root, archive_dir=archive_dir, ref_resolver=ref_resolver,
-            current_time=current_time, commit_status=commit_status,
-            state_store=state_store, public_key_loader=public_key_loader,
-            initial_admission=True, is_issuing_recovery=is_issuing_recovery,
-            seen_originals=known_owned_records, **reservation_context,
-        )
-        if admission is None:
-            changed = (not is_issuing_recovery and retire_replaced(status)) or changed
-            continue
-        status, task, request, ref_sha, errors, registry, manifest, cleanup_records, known_lease_ids, reconciliation = admission
-        public_key = reconciliation.public_key
-        durable_records = reconciliation.snapshots
-        owned_records = reconciliation.owned
-        verified_owned = reconciliation.verified
-        owned_errors = reconciliation.owned_errors
-        unowned_conflicts = reconciliation.unowned_errors
-        active_unowned_count = reconciliation.active_unowned_count
-        confirmed_current_ids = reconciliation.confirmed_current_ids
-        # A store that was not read in full, or holds a state nobody knows, proves
-        # neither a missing nor a conflicting original.
-        unsettled = not {_LEASE_LOOKUP_FAILED, _UNKNOWN_LEASE_STATE}.isdisjoint(unowned_conflicts)
-        unwritten = not is_issuing_recovery
-        if not (unwritten or unsettled or owned_records or _HISTORICAL_RECORD_CORRUPTED in unowned_conflicts):
-            # Interrupted before its checkpoint, an issuance ends like any refusal before a write.
-            unwritten = _never_written(
-                [reservation], task_id, settings["state_uri"], reconciliation.stored, lambda key=public_key: key)
-        refusal_context = dict(reservation_context, owned_records=known_owned_records,
-                               issuance_not_attempted=unwritten)
-        recovery_uncertain = not unwritten and (
-            unsettled or (not owned_records and not confirmed_current_ids)
-        )
-        # An existing issuing reservation with no provable exact durable lease
-        # (including consumed/revoked/absent) must terminate non-dispatchably without
-        # loading the key or re-signing.
-        reasons: list[str] = []
-        if is_issuing_recovery and not unsettled:
-            if not durable_records:
-                reasons.append("issuing reservation has no durable lease record in state store; re-signing is prohibited without a new approval request")
-            elif not owned_records and active_unowned_count == 1:
-                reasons.append("durable lease payload does not match current request parameters or exact approval identity")
-            elif not owned_records and not active_unowned_count:
-                found_states = ", ".join(sorted({r["state"] for r in durable_records}))
-                reasons.append(f"issuing reservation has no active issued lease in durable state (found states: {found_states}); re-signing is prohibited without a new approval request")
-            elif not owned_records or (verified_owned and len(verified_owned) + active_unowned_count > 1):
-                reasons.append("multiple conflicting unconsumed leases in durable state")
-        refusals = [*errors, *owned_errors, *reasons, *unowned_conflicts]
-        if refusals:
-            # Uncertainty about another record refuses dispatch, but it is
-            # not a reason to revoke this approval's own verified lease.
-            for owned_record in cleanup_records:
-                _revoke_unused_lease(state_store, owned_record, reason="existing unconsumed lease failed reconciliation or preconditions")
-            changed = _record_blocked(
-                config,
-                status,
-                task,
-                request,
-                fingerprint,
-                settings,
-                refusals,
-                **refusal_context,
-                lease_state_uncertain=recovery_uncertain,
-                lease_ids=known_lease_ids,
-                commit_status=commit_status, current_time=current_time,
-                dispatch_ref_sha=ref_sha,
-            ) or changed
-            continue
-
-        # Only a fresh issuance may go on without a verified original, and sign one.
-        durable_record: dict[str, Any] | None = verified_owned[0] if verified_owned or is_issuing_recovery else None
-        if durable_record is None:
-            try:
-                private_key = private_key_loader(settings["secret_reference"])
-            except Exception:
-                changed = _record_blocked(
-                    config,
-                    status,
-                    task,
-                    request,
-                    fingerprint,
-                    settings,
-                    ["Secret Manager signing key is unavailable"],
-                    **refusal_context,
-                    lease_ids=known_lease_ids,
-                    commit_status=commit_status, current_time=current_time,
-                    dispatch_ref_sha=ref_sha,
-                ) or changed
-                continue
-
-            admission = _revalidate_reserved_admission(
-                config, task_id=task_id, fingerprint=fingerprint, settings=settings,
-                root=root, archive_dir=archive_dir, ref_resolver=ref_resolver,
-                current_time=current_time, commit_status=commit_status,
-                state_store=state_store, public_key=public_key,
-                seen_originals=known_owned_records, **reservation_context,
-            )
-            if admission is None:
-                del private_key
-                changed = retire_replaced(status) or changed
-                continue
-            status, task, request, ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = admission
-            known_lease_ids.extend(reconciled_ids)
-            if post_errors:
-                del private_key
-                for cleanup_record in cleanup_records:
-                    _revoke_unused_lease(state_store, cleanup_record, reason="existing leases failed pre-sign reconciliation")
-                changed = _record_blocked(
-                    config,
-                    status,
-                    task,
-                    request,
-                    fingerprint,
-                    settings,
-                    post_errors,
-                    **refusal_context,
-                    lease_ids=known_lease_ids,
-                    commit_status=commit_status, current_time=current_time,
-                    dispatch_ref_sha=ref_sha,
-                ) or changed
-                continue
-
-            lease = None
-            before_write_unwritten_ids: list[str] = []
-            before_write_refusal_errors: list[str] = []
-            refusal_context["issuance_not_attempted"] = False
-            try:
-                durable_record = issue_release_lease(
-                    before_write=lambda row, tid=task_id, fp=fingerprint, cfg_settings=settings, rr=ref_resolver, context=reservation_context, pk=public_key, store=state_store, unwritten=before_write_unwritten_ids, rerrors=before_write_refusal_errors, originals=known_owned_records, ids=known_lease_ids: _checkpoint_before_write(
-                        config, task_id=tid, fingerprint=fp, settings=cfg_settings,
-                        ref_resolver=rr, row=row,
-                        commit_status=commit_status, state_store=store,
-                        root=root, archive_dir=archive_dir, public_key=pk,
-                        current_time=current_time,
-                        unwritten_lease_ids=unwritten,
-                        refusal_errors=rerrors,
-                        seen_originals=originals, seen_lease_ids=ids,
-                        **context,
-                    ),
-                    task_id=task_id,
-                    target_environment=str(request["target_environment"]),
-                    status=status,
-                    registry=registry,
-                    manifest=manifest,
-                    manifest_errors=[],
-                    private_key=private_key,
-                    state_store=state_store,
-                    allowed_action=DEFAULT_ACTION,
-                    ttl_seconds=settings["ttl_seconds"],
-                    release_sha=str(request["candidate_sha"]),
-                    archive_dir=archive_dir,
-                    issued_at=current_time(),
-                    root=root,
-                    request_fingerprint=fingerprint,
-                    approval_id=str(request.get("approval_id") or ""),
-                    approval_nonce_digest=_safe_digest(request.get("nonce")),
-                    lineage_recovery=(
-                        deepcopy(request[LINEAGE_RECOVERY_FIELD])
-                        if isinstance(request.get(LINEAGE_RECOVERY_FIELD), dict)
-                        else request.get(LINEAGE_RECOVERY_FIELD)
-                    ),
-                )
-                lease = durable_record["lease"]
-                lease_public_key = private_key.public_key()
-                known_lease_ids.append(lease["lease_id"])
-                known_owned_records.append(deepcopy(durable_record))
-                # The first write's COMPLETE snapshot owns every later read
-                # and cleanup CAS. A same-id A' cannot become our baseline.
-                latest = state_store.get(lease["lease_id"])
-                if not _is_unused_record(durable_record) or not json_values_equal(latest, durable_record):
-                    raise LeaseError("durable record does not hold the issued lease")
-            except Exception as exc:
-                # The native issuer/build validation contract raises this
-                # type BEFORE record_issued. All other failures, including
-                # a lost persistence acknowledgement, remain unknown. A
-                # readback failure after a returned lease is never no-write.
-                not_attempted = lease is None and isinstance(exc, LeaseIssuanceError)
-                refusal_context["issuance_not_attempted"] = not_attempted
-                del private_key
-                changed = _record_blocked(
-                    config,
-                    status,
-                    task,
-                    request,
-                    fingerprint,
-                    settings,
-                    (before_write_refusal_errors or exc.errors) if not_attempted else ["lease issuance or durable GCS CAS failed"],
-                    **refusal_context,
-                    lease_id=lease["lease_id"] if lease is not None else None,
-                    lease_ids=known_lease_ids,
-                    lease_state_uncertain=lease is None and not not_attempted,
-                    exclude_unwritten_lease_ids=before_write_unwritten_ids if not_attempted else None,
-                    retire_unwritten=not_attempted,
-                    commit_status=commit_status, current_time=current_time,
-                    dispatch_ref_sha=ref_sha,
-                ) or changed
-                continue
-            del private_key
-
-        refusal_context["issuance_not_attempted"] = False
-        lease = durable_record["lease"]
-        # Re-check status reservation and full eligibility after storage operations
-        reserved = _status_still_reserved(config, task_id=task_id, fingerprint=fingerprint, **reservation_context)
-        if reserved is None:
-            continue
-        status, task, request = reserved
-
-        admission = _revalidate_reserved_admission(
+        live_status = load_status(config)
+        if not isinstance(live_status, dict):
+            break
+        task_changed, _, _ = _process_single_release_task(
             config,
+            status=live_status,
             task_id=task_id,
-            fingerprint=fingerprint,
-            settings=settings,
+            issuer=issuer,
             root=root,
             archive_dir=archive_dir,
+            commit_status=commit_status,
+            private_key_loader=private_key_loader,
+            public_key_loader=public_key_loader,
+            dispatch=dispatch,
             ref_resolver=ref_resolver,
-            current_time=current_time, commit_status=commit_status,
-            **reservation_context,
-            state_store=state_store, durable_record=durable_record, public_key=public_key or lease_public_key,
-            is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
+            current_time=current_time,
         )
-        if admission is None:
-            # A competing reservation is not ours to replace or clean up.
-            continue
-        status, task, request, final_ref_sha, final_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = admission
-        known_lease_ids.extend(reconciled_ids)
-        if final_errors:
-            for cleanup_record in cleanup_records:
-                _revoke_unused_lease(state_store, cleanup_record, reason="preconditions revoked or invalid before status receipt commit")
-            changed = _record_blocked(
-                config,
-                status,
-                task,
-                request,
-                fingerprint,
-                settings,
-                final_errors,
-                **refusal_context,
-                lease_ids=known_lease_ids,
-                commit_status=commit_status, current_time=current_time,
-                dispatch_ref_sha=final_ref_sha or ref_sha,
-            ) or changed
-            continue
-        ref_sha = final_ref_sha
-
-        issued_record = _issuance_record(
-            state="issued",
-            task_id=task_id,
-            request=request,
-            fingerprint=fingerprint,
-            settings=settings,
-            receipt=_receipt(
-                lease,
-                errors=[],
-                issued_at=parse_iso_timestamp(lease.get("issued_at") or "") or current_time(),
-                dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
-                dispatch_ref_sha=ref_sha,
-            ),
-            updated_at=current_time(),
-        )
-        _retain_owned_receipts(issued_record["receipt"], known_owned_records)
-        expected_issuance = deepcopy(issued_record)
-        expected_request = deepcopy(request)
-        if not _commit_result(config, status, task, issued_record, commit_status=commit_status, **reservation_context):
-            # A revision conflict may also carry a revoked approval or changed blockers.
-            # Re-run the full admission checks after reloading, including after ref lookup.
-            retry_admission = _revalidate_reserved_admission(
-                config,
-                task_id=task_id,
-                fingerprint=fingerprint,
-                settings=settings,
-                root=root,
-                archive_dir=archive_dir,
-                ref_resolver=ref_resolver,
-                current_time=current_time, commit_status=commit_status,
-                **reservation_context,
-                state_store=state_store, durable_record=durable_record, public_key=public_key or lease_public_key,
-                is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
-            )
-            if retry_admission is None:
-                continue
-            status, task, request, retry_ref_sha, retry_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = retry_admission
-            known_lease_ids.extend(reconciled_ids)
-            if retry_errors:
-                for cleanup_record in cleanup_records:
-                    _revoke_unused_lease(state_store, cleanup_record, reason="approval changed after receipt CAS rejection")
-                changed = _record_blocked(
-                    config,
-                    status,
-                    task,
-                    request,
-                    fingerprint,
-                    settings,
-                    retry_errors,
-                    **refusal_context,
-                    lease_ids=known_lease_ids,
-                    commit_status=commit_status, current_time=current_time,
-                    dispatch_ref_sha=retry_ref_sha,
-                ) or changed
-                continue
-            ref_sha = retry_ref_sha
-            issued_record = _issuance_record(
-                state="issued",
-                task_id=task_id,
-                request=request,
-                fingerprint=fingerprint,
-                settings=settings,
-                receipt=_receipt(
-                    lease,
-                    errors=[],
-                    issued_at=parse_iso_timestamp(lease.get("issued_at") or "") or current_time(),
-                    dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
-                    dispatch_ref_sha=ref_sha,
-                ),
-                updated_at=current_time(),
-            )
-            _retain_owned_receipts(issued_record["receipt"], known_owned_records)
-            expected_issuance = deepcopy(issued_record)
-            expected_request = deepcopy(request)
-            if not _commit_result(
-                config,
-                status,
-                task,
-                issued_record,
-                commit_status=commit_status,
-                **reservation_context,
-            ):
-                # A second CAS rejection is terminal for this cycle: never dispatch.
-                continue
-        changed = True
-        _write_activity(config, "release_lease_issued", task_id=task_id, record=issued_record)
-
-        # Revalidate after commit_status synchronization and the final ref callback.
-        # The callback can revoke approval or advance the canonical task revision.
-        post_admission = _revalidate_reserved_admission(
-            config,
-            task_id=task_id,
-            fingerprint=fingerprint,
-            settings=settings,
-            root=root,
-            archive_dir=archive_dir,
-            ref_resolver=ref_resolver,
-            current_time=current_time, commit_status=commit_status,
-            expected_state="issued",
-            expected_issuance=expected_issuance,
-            expected_request=expected_request,
-            state_store=state_store,
-            durable_record=durable_record,
-            public_key=public_key or lease_public_key,
-            is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
-            reserved_history=reserved_history,
-        )
-        if post_admission is None:
-            # A competing canonical writer is not a completed admission check.
-            # Neither its authorization nor the latest release binding has been
-            # established, so retain the original as well as its board update.
-            # A withdrawal of this same approval is no such writer: it is refused below.
-            continue
-        status, task, request, post_ref_sha, post_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = post_admission
-        issued_record = deepcopy(expected_issuance)
-        known_lease_ids.extend(reconciled_ids)
-        if post_errors:
-            for cleanup_record in cleanup_records:
-                _revoke_unused_lease(state_store, cleanup_record, reason="approval or release preconditions changed before dispatch")
-            post_errors = _refusal_errors(status, task, request, post_errors, now=current_time())
-            # An expiry reached meanwhile only names the terminal state: whatever this
-            # admission refused or found is kept by the same receipt.
-            lapsed = not {_REQUEST_LAPSED, _LEASE_LAPSED}.isdisjoint(post_errors)
-            blocked_record = dict(issued_record)
-            blocked_record["state"] = "expired_before_dispatch" if lapsed else "blocked"
-            blocked_record["updated_at"] = current_time().replace(microsecond=0).isoformat()
-            blocked_record["dispatch"] = "expired" if lapsed else "blocked"
-            blocked_record["receipt"] = _receipt(
-                lease,
-                errors=post_errors,
-                issued_at=parse_iso_timestamp(lease.get("issued_at") or "") or current_time(),
-                dispatch_ref=settings.get("dispatch_ref", DEFAULT_DISPATCH_REF),
-                dispatch_ref_sha=post_ref_sha,
-            )
-            related_ids = sorted({value for value in known_lease_ids
-                                  if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value)} - {lease["lease_id"]})
-            if related_ids:
-                blocked_record["receipt"]["related_lease_ids"] = related_ids
-            validated_originals = _validated_owned_lease_receipts(
-                issued_record,
-                issued_record["receipt"],
-                known_ids=[
-                    issued_record["receipt"].get("lease_id"),
-                    *(
-                        issued_record["receipt"].get("related_lease_ids", [])
-                        if isinstance(issued_record["receipt"].get("related_lease_ids", []), list)
-                        else []
-                    ),
-                ],
-                required_ids=_required_owned_lease_ids(issued_record, issued_record["receipt"]),
-            )
-            if validated_originals:
-                blocked_record["receipt"]["owned_lease_receipts"] = deepcopy(validated_originals)
-            _retain_owned_receipts(blocked_record["receipt"], known_owned_records)
-            if _commit_result(
-                config,
-                status,
-                task,
-                blocked_record,
-                commit_status=commit_status,
-                expected_issuance=expected_issuance,
-                expected_request=request,
-            ):
-                changed = True
-                _write_activity(
-                    config, f"release_lease_{blocked_record['dispatch']}_before_dispatch", task_id=task_id, record=blocked_record
-                )
-            continue
-
-        try:
-            if not isinstance(manifest, dict):
-                raise RuntimeReleaseDispatchError("manifest is unavailable")
-            dispatch(lease=lease, request=request, manifest=manifest, settings=settings)
-        except Exception:
-            dispatch_record = dict(issued_record)
-            dispatch_record["state"] = "dispatch_unknown"
-            dispatch_record["updated_at"] = current_time().replace(microsecond=0).isoformat()
-            dispatch_record["dispatch"] = "not_confirmed"
-            if _commit_result(
-                config, status, task, dispatch_record, commit_status=commit_status,
-                expected_issuance=expected_issuance, expected_request=expected_request,
-            ):
-                changed = True
-                _write_activity(
-                    config, "release_lease_dispatch_unknown", task_id=task_id, record=dispatch_record
-                )
-            continue
-
-        dispatched_record = dict(issued_record)
-        dispatched_record["state"] = "dispatched"
-        dispatched_record["updated_at"] = current_time().replace(microsecond=0).isoformat()
-        dispatched_record["dispatch"] = "accepted"
-        if _commit_result(
-            config, status, task, dispatched_record, commit_status=commit_status,
-            expected_issuance=expected_issuance, expected_request=expected_request,
-        ):
-            changed = True
-            _write_activity(
-                config, "release_lease_runtime_release_dispatched", task_id=task_id, record=dispatched_record
-            )
+        changed = task_changed or changed
 
     return changed
 
@@ -3580,10 +5199,13 @@ __all__ = [
     "RUNTIME_RELEASE_WORKFLOW_PATH",
     "check_dispatch_ref_errors",
     "dispatch_runtime_release",
+    "issue_manual_release_lease",
     "issuer_settings",
     "load_private_key_from_secret_reference",
+    "load_trusted_issuer_config",
     "process_release_lease_issuance",
     "request_errors",
     "request_fingerprint",
     "resolve_ref_sha",
+    "trusted_dispatch_source",
 ]
