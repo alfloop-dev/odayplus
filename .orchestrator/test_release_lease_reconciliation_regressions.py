@@ -1399,9 +1399,13 @@ def test_lost_persistence_response_requires_the_exact_original_before_new_approv
 
     monkeypatch.setattr(store, "record_issued", lost_response)
     revoked = _count_revocations(harness, monkeypatch)
-    _assert_settled(harness, default_entry, now=NOW, expected=["lease validation failed"], calls=["secret"])
+    # v23: a lost persistence acknowledgement cannot exclude the checkpointed write,
+    # so the issuing reservation stays intact instead of terminating as blocked.
+    assert default_entry["run"](now=NOW)
     old = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
-    assert old["receipt"]["lease_state_uncertain"] is True and len(snapshots) == 1
+    assert old["state"] == "issuing" and len(snapshots) == 1
+    assert snapshots[0]["lease_id"] in [r["lease_id"] for r in old["receipt"]["owned_lease_receipts"]]
+    assert default_entry["calls"] == ["secret"]
     row = snapshots[0]
     if lifecycle == "revoked":
         store.revoke(row["lease"], reason="confirmed cancellation", expected_record=row)
@@ -2102,7 +2106,8 @@ def test_fresh_b_unrelated_note_on_archive_read_preserves_evidence(
         assert default_entry["run"](now=later)
         assert len(written_b) == 1
         b_rec = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
-        assert b_rec["state"] == "blocked" and b_rec["receipt"].get("lease_state_uncertain") is True
+        assert b_rec["state"] == "issuing"
+        assert written_b[0]["lease_id"] in [r["lease_id"] for r in b_rec["receipt"]["owned_lease_receipts"]]
         monkeypatch.setattr(store, "record_issued", orig_rec)
         # Hide B's persisted row to prove lost-receipt control refuses C even without listing match.
         hidden = copy.deepcopy(written_b[0])
@@ -2463,12 +2468,11 @@ def test_prewrite_postsync_transient_refusal_persists_no_write_and_allows_c(
     if with_note:
         assert task["concurrent_note"] == "retain transient competitor"
     b_rec = task[bridge.ISSUANCE_FIELD]
-    assert b_rec["state"] == "blocked"
 
     if loss == "lost_write_ack":
+        assert b_rec["state"] == "issuing"
         assert accepted_results == [True]
         assert len(written_rows) == 1
-        assert b_rec["receipt"].get("lease_state_uncertain") is True
         assert not b_rec["receipt"].get("issuance_not_attempted")
         assert written_rows[0]["lease_id"] in [r["lease_id"] for r in b_rec["receipt"]["owned_lease_receipts"]]
         # Restore & replace with hidden damaged row to prove lost ack remains unrecoverable.
@@ -2480,6 +2484,7 @@ def test_prewrite_postsync_transient_refusal_persists_no_write_and_allows_c(
         _approve(harness, "c-after-lost-ack", later)
         _assert_settled(harness, default_entry, now=later, expected=[_HISTORICAL_CORRUPTED], calls=[])
     else:
+        assert b_rec["state"] == "blocked"
         assert accepted_results == [False]
         assert written_rows == []
         assert store.list_records() == before_records
@@ -3759,11 +3764,29 @@ def test_a_lease_this_round_signed_expires_only_under_a_key_that_verifies_it(
     written = crossed != "prewrite" and key == "same"
     expired = crossed is not None and key == "same"
     failed = written and lookup == "failed"
-    assert default_entry["run"](clock=lambda: clock[0])
+    keep_issuing = failed and not expired and key == "same"
+    changed = default_entry["run"](clock=lambda: clock[0])
+    assert changed is True
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert bool(listing) is failed
     dispatched = key == "same" and not expired and not failed
     assert default_entry["calls"] == ([] if key == "missing" else ["secret", *(["dispatch"] if dispatched else [])])
+    if keep_issuing:
+        assert record["state"] == "issuing"
+        durable = {row["lease_id"]: row for row in store.list_records()}
+        assert len(durable) == 2 and {row["state"] for row in durable.values()} == {"issued"}
+        assert not revoked and native_get(other["lease_id"]) == other_row
+        # Once the transient listing fault clears, recovery delivers the original lease once without re-signing.
+        monkeypatch.setattr(store, "list_keyed_records", native_list)
+        assert default_entry["run"](clock=lambda: clock[0])
+        recovered = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+        assert recovered["state"] == "dispatched"
+        assert default_entry["calls"] == ["secret", "dispatch"]
+        assert {row["lease_id"]: row for row in store.list_records()} == durable
+        settled = harness["status_path"].read_bytes()
+        assert not default_entry["run"](clock=lambda: clock[0])
+        assert harness["status_path"].read_bytes() == settled
+        return
     if dispatched:
         assert record["state"] == "dispatched"
     else:

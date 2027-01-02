@@ -1458,3 +1458,160 @@ def test_staging_initial_release_rejects_normalized_gcs_lineage_alias_without_co
         now=datetime.now(UTC),
     )
     assert any("a different --lineage-state-uri is refused" in e for e in prod_errors), prod_errors
+
+
+@pytest.mark.parametrize("release_kind", ["ordinary", "initial"])
+def test_v23_single_value_rollback_allows_ordinary_staging_and_refuses_initial_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_kind: str,
+) -> None:
+    """Workflow shape check passes single-value rollback aliases; admission distinguishes ordinary vs initial."""
+    import shutil
+    import yaml
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+    from delivery_toolchain.release import check_runtime_admission as cra
+
+    repo_root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load((repo_root / ".github/workflows/deploy-dev.yml").read_text(encoding="utf-8"))
+    step = next(
+        s for s in workflow["jobs"]["admission"]["steps"]
+        if isinstance(s, dict) and s.get("name") == "Validate shared lease store configuration"
+    )
+    active_uri = "gs://bkt/shared"
+    lineage_alias = "gs://bkt//shared///?env=prod#frag"
+    uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+    shape_proc = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=repo_root,
+        env={
+            "PATH": f"{Path(uv_bin).parent}:/usr/bin:/bin",
+            "HOME": str(Path.home()),
+            "RELEASE_ENVIRONMENT": "staging",
+            "RELEASE_LEASE_STATE_URI": active_uri,
+            "PRODUCTION_LEASE_STATE_URI": lineage_alias,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert shape_proc.returncode == 0, shape_proc.stdout + shape_proc.stderr
+
+    repo, candidate, e1, _ = _evidence_chain(tmp_path)
+    private_pem, public_pem = generate_keypair()
+    private_key = load_pem_private_key(private_pem, password=None)
+    public_key_path = tmp_path / "lease.pub"
+    public_key_path.write_bytes(public_pem)
+
+    manifest = build_manifest(candidate_sha=candidate)
+    from google.cloud import storage
+    raw_sql = _forecast_staging_snapshot_bytes()
+    manifest["data_snapshot"]["uri"] = "gs://odayplus-snapshots/masked/snap-test-001.sql"
+    manifest["data_snapshot"]["content_sha256"] = "sha256:" + sha256(raw_sql).hexdigest()
+    gcs_client = Mock()
+    gcs_client.bucket.return_value.blob.return_value.open.return_value = BytesIO(raw_sql)
+    monkeypatch.setattr(storage, "Client", Mock(return_value=gcs_client))
+    monkeypatch.setenv("ODP_RESIDENCY_APPROVED_BUCKETS_TW_ONLY", "odayplus-snapshots")
+    if release_kind == "initial":
+        manifest.pop("rollback_release", None)
+        manifest["initial_release_recovery"] = {
+            "reason": "test initial release under single-value rollback",
+            "target_environments": ["staging"],
+            "verified_absence": True,
+        }
+    manifest["manifest_digest"] = compute_manifest_digest(manifest)
+    manifest_path = tmp_path / "RELEASE_MANIFEST.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    registry = build_registry(
+        candidate_sha=candidate,
+        manifest_digest=manifest["manifest_digest"],
+        stage="dev-verified",
+        environment="dev",
+        admission_target="staging",
+    )
+    registry_path = tmp_path / "RELEASE_GATE_REGISTRY.json"
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+
+    backing_dir = tmp_path / "shared-leases"
+    backing_store = LeaseStateStore(backing_dir)
+    lease = build_lease(
+        task_id=TASK_ID,
+        release_id=RELEASE_ID,
+        candidate_sha=candidate,
+        manifest_digest=manifest["manifest_digest"],
+        target_environment="staging",
+        allowed_action="deploy",
+        private_key=private_key,
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=e1,
+    )
+    backing_store.record_issued(lease)
+    lease_path = tmp_path / "lease.json"
+    lease_path.write_text(json.dumps(lease), encoding="utf-8")
+
+    class _AliasedStore:
+        def __init__(self, uri: str, *, require_existing: bool = True) -> None:
+            self.directory = uri
+
+        def get(self, lease_id: str):
+            return backing_store.get(lease_id)
+
+        def consume(self, presented, **kwargs):
+            return backing_store.consume(presented, **kwargs)
+
+        def list_keyed_records(self):
+            return backing_store.list_keyed_records()
+
+    receipt_path = tmp_path / "receipt.json"
+    initial_receipt_path = tmp_path / "initial-receipt.json"
+    initial_receipt_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "environment": "staging",
+            "candidate_sha": candidate,
+            "manifest_digest": manifest["manifest_digest"],
+            "verified_at": datetime.now(UTC).isoformat(),
+            "targets_absent": True,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cra, "LeaseStateStore", _AliasedStore)
+    orig_admit_release = cra.admit_release
+    monkeypatch.setattr(
+        cra,
+        "admit_release",
+        lambda *args, **kwargs: orig_admit_release(*args, **{**kwargs, "root": repo}),
+    )
+    monkeypatch.chdir(repo)
+
+    argv = [
+        "--sha", e1,
+        "--environment", "staging",
+        "--task-id", TASK_ID,
+        "--lease-file", str(lease_path),
+        "--lease-state-dir", active_uri,
+        "--lineage-state-uri", lineage_alias,
+        "--public-key-file", str(public_key_path),
+        "--registry", str(registry_path),
+        "--manifest", str(manifest_path),
+        "--manifest-digest", manifest["manifest_digest"],
+        "--require-manifest-digest",
+        "--dispatch-repository", "example/odayplus",
+        "--dispatch-ref", "release/staging",
+        "--require-dispatch-binding",
+        "--receipt", str(receipt_path),
+    ]
+    if release_kind == "initial":
+        argv.extend(["--initial-release-receipt", str(initial_receipt_path)])
+
+    rc = main(argv)
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if release_kind == "ordinary":
+        assert rc == 0, receipt
+        assert receipt["admitted"] is True
+        assert backing_store.get(lease["lease_id"])["state"] == STATE_CONSUMED
+    else:
+        assert rc == 1, receipt
+        assert receipt["admitted"] is False
+        assert any("--lineage-state-uri names the staging lease store itself" in e for e in receipt["errors"]), receipt["errors"]
+        assert backing_store.get(lease["lease_id"])["state"] == STATE_ISSUED

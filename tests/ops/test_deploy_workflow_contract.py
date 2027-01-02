@@ -1255,10 +1255,20 @@ def test_admission_uses_protected_wif_and_shared_gcs_lease_state() -> None:
         for index, step in enumerate(steps)
         if isinstance(step, dict) and step.get("name") == "Validate supervisor release admission"
     )
+    # Verify clean-runner dependency provisioning precedes the first Python step.
+    for required in ("Install uv", "Set up Python", "Install locked project dependencies"):
+        dep_index = next(
+            index
+            for index, step in enumerate(steps)
+            if isinstance(step, dict) and step.get("name") == required
+        )
+        assert binding_index < dep_index < validate_index
     assert binding_index < validate_index < auth_index < admission_index
 
     validation = steps[validate_index]
     assert validation["env"]["RELEASE_LEASE_STATE_URI"] == "${{ vars.ODP_RELEASE_LEASE_STATE_URI }}"
+    assert "uv run --frozen python -" in validation["run"]
+    assert "\n          python3 -" not in validation["run"]
     assert "requires a shared gs://bucket/prefix state URI" in validation["run"]
 
     admission_run = steps[admission_index]["run"]
@@ -1361,6 +1371,10 @@ def test_cutover_instructions_name_every_store_and_never_allow_one_side_first() 
         ("dev", "gs://bkt/dev-leases", "", 0, ""),
         ("staging", "gs://bkt/staging-leases", "gs://bkt/prod-leases", 0, ""),
         ("staging", "gs://bkt/staging-leases", "", 0, ""),
+        # Single-value rollback may point both staging vars at the same store;
+        # the shape step allows it so ordinary staging releases still reach
+        # check_runtime_admission.py (which refuses initial releases unspent).
+        ("staging", "gs://bkt/shared", "gs://bkt//shared///?env=prod#frag", 0, ""),
         ("dev", "gs://bkt", "", 1, "requires a shared gs://bucket/prefix state URI"),
         ("dev", "gs://bkt/", "", 1, "requires a shared gs://bucket/prefix state URI"),
         ("dev", "gs://bkt///", "", 1, "requires a shared gs://bucket/prefix state URI"),
@@ -1369,24 +1383,41 @@ def test_cutover_instructions_name_every_store_and_never_allow_one_side_first() 
         ("dev", "GS://bkt/dev-leases", "", 1, "requires a shared gs://bucket/prefix state URI"),
         ("staging", "gs://bkt/staging-leases", "gs://bkt///", 1, "ODP_PRODUCTION_RELEASE_LEASE_STATE_URI"),
         ("staging", "gs://bkt/staging-leases", "gs://bkt/?env=prod", 1, "ODP_PRODUCTION_RELEASE_LEASE_STATE_URI"),
-        (
-            "staging",
-            "gs://bkt/shared",
-            "gs://bkt//shared///?env=prod#frag",
-            1,
-            "must not match staging's normalized lease store",
-        ),
     ],
 )
 def test_validate_shared_lease_store_step_uses_canonical_parser(
     environment: str, active_uri: str, prod_uri: str, expected_rc: int, expected_err: str,
 ) -> None:
+    import shutil
+
+    # Confirm a bare isolated Python without installed third-party packages fails to
+    # import the parser, proving this step genuinely requires the uv-synced venv.
+    bare_proc = subprocess.run(
+        [
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            "import sys; sys.path.insert(0, '.'); from delivery_toolchain.release.release_lease import parse_gcs_state_uri",
+        ],
+        cwd=ROOT,
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bare_proc.returncode != 0
+    assert "ModuleNotFoundError" in bare_proc.stderr
+
+    uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+    assert Path(uv_bin).is_file(), "uv binary is required to run workflow step cleanly"
+    clean_path = f"{Path(uv_bin).parent}:/usr/bin:/bin"
     admission = _release_jobs()["admission"]
     step = _named_step(admission, "Validate shared lease store configuration")
     env = {
-        **os.environ,
-        "PYTHONPATH": str(ROOT),
-        "RELEASE_ENVIRONMENT": environment,
+        "PATH": clean_path,
+        "HOME": str(Path.home()),
+        "RELEASE_ENVIRONMENT": environment if environment in ("dev", "staging", "production") else "dev",
         "RELEASE_LEASE_STATE_URI": active_uri,
         "PRODUCTION_LEASE_STATE_URI": prod_uri,
     }
