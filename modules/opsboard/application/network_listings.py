@@ -716,6 +716,45 @@ def _empty_state() -> dict[str, Any]:
 class NetworkListingService:
     """Application service for R4 Listing Radar intake actions."""
 
+    # Methods that write nothing, with the rows each one answers from. A live
+    # read loads them all in one database snapshot, next to the tenant aggregate
+    # (heat zones, sources, site reviews and the Operator audit events), because
+    # other owners write several of them in one transaction:
+    #   intakes     Canonical Intake documents with their assignment and SLA,
+    #               which V1 commands change together, and legacy Operator rows.
+    #   listings    Listing, address and presentation metadata, and for a listing
+    #               SQL owns its candidate relation, revision and property.
+    #   candidates  Candidate, its metadata, and the recorded decision, approval
+    #               and score report its review state is checked against.
+    #   native      SQL revisions and applied corrections of the one listing.
+    # Which answer would be wrong if they came from different moments:
+    #   snapshot              Lists and counts; a decision changes an Intake and
+    #                         a listing together.
+    #   get_listing, _listing One listing with its address and metadata. The
+    #                         commands read and check it again before they write.
+    #   listing_history       Photos and versions, from Intakes and audit events or
+    #                         from SQL revisions and their corrections.
+    #   get_intake, list_intakes, read_intakes
+    #                         A case with its assignment and SLA. The retry answer
+    #                         of ``read_intakes`` reads jobs and the cutover flag
+    #                         later, as it always did; ``retry_intake`` decides again.
+    #   admit_geocode_search  Whether any saved row has this address; the record
+    #                         command of the lookup checks that again.
+    # ``listing_photo_content`` is not one of them: it decides which photo is
+    # current and then downloads it. The tenant lock keeps a command of this
+    # process from replacing the photo in between; it never covered writers in
+    # other processes.
+    PLAIN_READS = {
+        "snapshot": ("intakes", "listings", "candidates"),
+        "get_listing": ("listings",),
+        "_listing": ("listings",),
+        "listing_history": ("intakes", "listings", "native"),
+        "get_intake": ("intakes",),
+        "list_intakes": ("intakes",),
+        "read_intakes": ("intakes",),
+        "admit_geocode_search": ("listings", "candidates"),
+    }
+
     def __init__(
         self,
         listing_repository: Any | None = None,
@@ -723,6 +762,8 @@ class NetworkListingService:
         *,
         initial_state: dict[str, Any] | None = None,
         seed_fixtures: bool = True,
+        plain_read: str | None = None,
+        plain_read_listing_id: str | None = None,
         tenant_id: str | None = None,
         high_risk_write_guard: Callable[[str], None] | None = None,
         review_decision_repository: Any | None = None,
@@ -730,6 +771,11 @@ class NetworkListingService:
         job_queue: Any | None = None,
     ) -> None:
         self._seed_fixtures = seed_fixtures
+        # Set when this instance serves one call of a ``PLAIN_READS`` method. It
+        # loads that method's rows only, here and once, inside the snapshot its
+        # caller opened; the method itself then reads no stored row.
+        self._plain_read = plain_read
+        self._native_history: Callable[[], dict[str, Any] | None] | None = None
         self._high_risk_write_guard = high_risk_write_guard
         self._review_decision_repository = review_decision_repository
         self._feature_flags = feature_flags
@@ -749,6 +795,21 @@ class NetworkListingService:
         self._idempotency_cache = _copy(state.pop("idempotencyCache", {}))
         self._idempotency_bindings: dict[tuple[str, str], tuple[str | None, str | None]] = {}
         self._state = state
+        if plain_read is not None:
+            rows = self.PLAIN_READS[plain_read]
+            # The aggregate's own copy may be older than the rows. Without it a
+            # method that reads undeclared rows fails instead of answering.
+            for key in ("assistedIntakes", "listings", "candidates"):
+                state.pop(key, None)
+            if "intakes" in rows:
+                self._load_intakes()
+            if "listings" in rows:
+                self._load_listings(plain_read_listing_id)
+            if "candidates" in rows:
+                self._load_candidates()
+            if "native" in rows:
+                self._load_native_history(plain_read_listing_id)
+            return
         self._load_intakes()
         self._load_idempotency_cache()
         self._load_listings()
@@ -923,18 +984,39 @@ class NetworkListingService:
             "idempotencyCache": _copy(self._idempotency_cache),
         }
 
-    def _load_listings(self) -> None:
+    def _load_listings(self, listing_id: str | None = None) -> None:
+        """Load every listing, or only the one a plain read answers from."""
         if self._listing_repository is not None:
             repo_listings = self._listing_repository.list_listings()
             if repo_listings or not self._seed_fixtures:
                 self._state["listings"] = []
                 for lst in repo_listings:
-                    self._state["listings"].append(self._listing_to_dict(lst))
+                    if listing_id is None or lst.listing_id == listing_id:
+                        self._state["listings"].append(self._listing_to_dict(lst))
             elif self._seed_fixtures:
                 for lst_dict in self._state["listings"]:
                     # Persist the explicit fixture verdict and provenance with
                     # the row, so the next request reads the same evidence.
                     self._sync_listing_to_repo(lst_dict["id"], initialize_scope=True)
+
+    def _load_native_history(self, listing_id: str | None) -> None:
+        """Read one listing's SQL history now, for a method that runs later."""
+        read = getattr(self._listing_repository, "native_listing_history", None)
+        if read is None or listing_id is None:
+            return
+        try:
+            history = read(listing_id)
+        except ValueError as exc:
+            # Unusable history is refused by the method, once the caller is
+            # known to see this listing.
+            unusable = exc
+
+            def refuse() -> None:
+                raise unusable
+
+            self._native_history = refuse
+        else:
+            self._native_history = lambda: history
 
     def _load_candidates(self) -> None:
         if self._listing_repository is not None:
@@ -1695,7 +1777,7 @@ class NetworkListingService:
 
     def _saved_geocoded_address_record(self, normalized_address: str) -> str | None:
         """Return the canonical record that already saves this address's coordinates."""
-        if not self._seed_fixtures:
+        if not self._seed_fixtures and self._plain_read is None:
             self._load_listings()
             self._load_candidates()
         visible_tenant = self._tenant_id or "tenant-a"
@@ -2794,7 +2876,8 @@ class NetworkListingService:
         *,
         tenant_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        self._load_intakes()
+        if self._plain_read is None:
+            self._load_intakes()
         self._state.setdefault("assistedIntakes", [])
         intakes = self._state["assistedIntakes"]
         visible_tenant = tenant_id.strip() if tenant_id and tenant_id.strip() else self._tenant_id
@@ -2805,7 +2888,8 @@ class NetworkListingService:
         return _copy(intakes)
 
     def get_intake(self, intake_id: str) -> dict[str, Any]:
-        self._load_intakes()
+        if self._plain_read is None:
+            self._load_intakes()
         self._state.setdefault("assistedIntakes", [])
         for intake in self._state["assistedIntakes"]:
             if intake["id"] == intake_id:
@@ -4057,10 +4141,11 @@ class NetworkListingService:
         if principal.tenant_id != tenant_id or (self._tenant_id and tenant_id != self._tenant_id):
             # Another tenant's listing is reported exactly like a missing one.
             raise NetworkListingNotFound(f"listing {listing_id} not found")
-        native = getattr(self._listing_repository, "native_listing_history", None)
+        if self._plain_read is None:
+            self._load_native_history(listing_id)
         return ListingPhotoReadModel(PersistedListingRecords(
             tenant_id, listing_id,
-            native=(lambda: native(listing_id)) if native is not None else (lambda: None),
+            native=self._native_history or (lambda: None),
             intakes=self._state.get("assistedIntakes") or [],
             # The audit list is kept newest first.
             audit_events=list(reversed(self._state.get("auditEvents") or [])),
@@ -4289,9 +4374,9 @@ def search_geocode(
     """Admit, look up, then record one address search.
 
     ``service`` is a ``NetworkListingService`` or the tenant proxy of the live
-    resolver. The proxy locks the tenant for each method call, so the billable
-    HTTP lookup sits between two calls: no tenant lock or database transaction
-    is held while the provider answers.
+    resolver. Admission is a plain read there and takes no tenant lock; each
+    record call is its own locked transaction. The billable HTTP lookup sits
+    between them, so neither is held while the provider answers.
     """
     actor = {"actor_role_id": actor_role_id, "actor_name": actor_name}
     admitted = service.admit_geocode_search(address=address, **actor)

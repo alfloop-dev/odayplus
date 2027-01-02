@@ -356,15 +356,20 @@ class DurableAssistedIntakeStore:
             "value": value,
         }
 
-    def _load_collection(self, name: str, tenant_id: str) -> dict[str, Any]:
-        loaded: dict[str, Any] = {}
-        for persisted in self._store.list_all(_STATE_COLLECTIONS[name]):
-            if not isinstance(persisted, dict) or persisted.get("_tenant_id") != tenant_id:
-                continue
-            key = self._key_for(name, persisted)
-            if key is None:
-                continue
-            loaded[key] = deepcopy(self._unwrap(persisted))
+    def load_collections(self, tenant_id: str, names: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Read the tenant's committed rows of ``names`` without binding them.
+
+        Each collection is its own query. A caller that compares them, such as
+        an assignment with its SLA, holds the command's locks or one snapshot.
+        """
+        loaded: dict[str, dict[str, Any]] = {name: {} for name in names}
+        for name, rows in loaded.items():
+            for persisted in self._store.list_all(_STATE_COLLECTIONS[name]):
+                if not isinstance(persisted, dict) or persisted.get("_tenant_id") != tenant_id:
+                    continue
+                key = self._key_for(name, persisted)
+                if key is not None:
+                    rows[key] = self._unwrap(persisted)
         return loaded
 
     def refresh(self, tenant_id: str) -> None:
@@ -373,9 +378,7 @@ class DurableAssistedIntakeStore:
         normalized_tenant = str(tenant_id or "").strip()
         if not normalized_tenant:
             raise AssistedIntakeSchemaError("Assisted Intake store requires a verified tenant_id")
-        loaded = {
-            name: self._load_collection(name, normalized_tenant) for name in _STATE_COLLECTIONS
-        }
+        loaded = self.load_collections(normalized_tenant, _STATE_COLLECTIONS)
         self._local.tenant_id = normalized_tenant
         self._local.collections = {
             name: list(values.values()) if name == "saved_views" else values
@@ -530,7 +533,7 @@ class DurableAssistedIntakeStore:
                     # rows. These reads take no parent locks. Later receipt
                     # commits carry their own events, so a concurrent receipt
                     # cannot be lost between this snapshot and search commit.
-                    for receipt in self._load_collection("intakes", tenant_id).values():
+                    for receipt in self.load_collections(tenant_id, ("intakes",))["intakes"].values():
                         delivery.stage(kind="receipt", value=receipt)
             elif name == "intakes":
                 delivery.stage(kind="receipt", value=value)

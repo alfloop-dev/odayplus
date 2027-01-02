@@ -5,8 +5,12 @@ legacy marker's SQL transaction boundary, not physical identity execution,
 producer-owned revision CAS, human acceptance, or production cloud delivery.
 """
 
+import hashlib
 import json
-from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
+import types
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -22,7 +26,22 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from apps.api.app.routes.operator import create_operator_router
+from apps.api.app.routes.operator_modules import (
+    governance as _conc_governance_routes,
+)
+from apps.api.app.routes.operator_modules import (
+    growth as _conc_growth_routes,
+)
 from apps.api.app.routes.operator_modules import network_listings as routes
+from apps.api.app.routes.operator_modules import (
+    network_rebalance as _conc_rebalance_routes,
+)
+from apps.api.app.routes.operator_modules import (
+    network_reviews as _conc_review_routes,
+)
+from apps.api.app.routes.operator_modules import (
+    network_scoring as _conc_scoring_routes,
+)
 from apps.api.app.routes.operator_modules.live_service import DurableTenantServiceResolver
 from modules.opsboard.application import network_listings
 from modules.opsboard.application.network_listings import (
@@ -32,6 +51,7 @@ from modules.opsboard.application.network_listings import (
 from shared.audit import AuditEvent
 from shared.auth import Principal, Role, Scope
 from shared.auth.feature_flags import FeatureFlag, FlagScope, FlagScopeBinding
+from shared.infrastructure.persistence.assisted_listing_intake import apply_upgrade_to_database
 from shared.infrastructure.persistence.audit_log import DurableAuditLog
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
@@ -61,6 +81,7 @@ from tests.intake_registry_fixture import (
     AT,
     MANAGER,
     OWNER,
+    _audit_retention_row,
     _calendar_row,
     _workflow_row,
 )
@@ -69,6 +90,8 @@ from tests.integration.test_intake_registry_calendar_postgresql import (
     _bundle,
     _database_now,
     _insert_policy,
+    _seed_identities,
+    _upgrade,
 )
 from tests.integration.test_operator_intake_workflow_postgresql import (
     BASE,
@@ -3160,3 +3183,1390 @@ def test_retained_v1_refusal_and_flag_change_finish_when_they_interleave(bridge_
         changed.set()
         bundle.engine.close()
         admin.engine.close()
+
+
+# --- Concurrent listing reads vs Intake decision serialization (DEV-FIX-79D2A4039C9C29FD) ---
+
+_CONC_EXPECTED_READS = frozenset(
+    {
+        "snapshot",
+        "get_listing",
+        "_listing",
+        "listing_history",
+        "read_intakes",
+        "list_intakes",
+        "get_intake",
+        "admit_geocode_search",
+    }
+)
+_CONC_OTHER_MANAGER = "00000000-0000-0000-0000-000000000201"
+
+
+class _ConcMemoryDomainRepo:
+    domain = "test-concurrency"
+    engine = None
+
+    def load(self, tenant_id: str) -> dict:
+        return {}
+
+    def save(self, tenant_id: str, state: dict) -> None:
+        pass
+
+
+def _conc_dummy_request(tenant_id: str) -> types.SimpleNamespace:
+    return types.SimpleNamespace(state=types.SimpleNamespace(operator_tenant_id=tenant_id))
+
+
+def _conc_capture_resolvers(
+    tmp_path, monkeypatch, *, allow_test_reset: bool
+) -> dict[str, DurableTenantServiceResolver]:
+    engine = SqliteEngine(tmp_path / f"resolvers-{allow_test_reset}.sqlite3")
+    store = SqliteDocumentStore(engine)
+    captured: dict[str, DurableTenantServiceResolver] = {}
+
+    try:
+        with monkeypatch.context() as patch:
+            for mod, attr, key in (
+                (routes, "create_network_listings_sub_router", "listings"),
+                (_conc_scoring_routes, "create_network_scoring_sub_router", "scoring"),
+                (_conc_review_routes, "create_network_review_sub_router", "reviews"),
+                (_conc_rebalance_routes, "create_network_rebalance_sub_router", "rebalance"),
+                (_conc_growth_routes, "create_growth_sub_router", "growth"),
+                (_conc_governance_routes, "create_governance_sub_router", "governance"),
+            ):
+                orig = getattr(mod, attr)
+
+                def _make_wrapper(orig_fn, name):
+                    def _wrapped(*args, **kwargs):
+                        captured[name] = kwargs["service_resolver"]
+                        return orig_fn(*args, **kwargs)
+
+                    return _wrapped
+
+                patch.setattr(mod, attr, _make_wrapper(orig, key))
+
+            create_operator_router(
+                document_store=store,
+                require_live_data=True,
+                allow_test_reset=allow_test_reset,
+                listing_repository_for_tenant=lambda tenant: DurableListingRepository(
+                    TenantScopedDocumentStore(store, tenant)
+                ),
+                sitescore_decision_repository_for_tenant=lambda tenant: DurableDecisionStore(
+                    TenantScopedDocumentStore(store, tenant)
+                ),
+            )
+        return captured
+    finally:
+        engine.close()
+
+
+def test_resolver_rejects_overlap_between_mutating_and_concurrent_read_methods() -> None:
+    with pytest.raises(ValueError, match="decide_intake"):
+        DurableTenantServiceResolver(
+            _ConcMemoryDomainRepo(),
+            factory=lambda state, tenant: object(),
+            exporter=lambda svc: {},
+            mutating_methods={"decide_intake", "archive_listing"},
+            concurrent_reads=dict.fromkeys(("get_intake", "decide_intake"), lambda *_: object()),
+        )
+
+
+def test_default_resolver_preserves_read_locking_for_other_services(tmp_path, monkeypatch) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    second_done = threading.Event()
+
+    class _Svc:
+        def read(self):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(5)
+            return "ok"
+
+        def mutate(self):
+            second_done.set()
+            return "mutated"
+
+    resolver = DurableTenantServiceResolver(
+        _ConcMemoryDomainRepo(),
+        factory=lambda state, tenant: _Svc(),
+        exporter=lambda svc: {},
+        mutating_methods={"mutate"},
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_read = pool.submit(lambda: resolver(_conc_dummy_request("tenant-a")).read())
+        assert entered.wait(5)
+        f_mut = pool.submit(lambda: resolver(_conc_dummy_request("tenant-a")).mutate())
+        assert not second_done.wait(0.15)
+        release.set()
+        assert f_read.result(timeout=5) == "ok"
+        assert f_mut.result(timeout=5) == "mutated"
+        assert second_done.is_set()
+
+    resolvers = _conc_capture_resolvers(tmp_path, monkeypatch, allow_test_reset=False)
+    for name in ("scoring", "reviews", "rebalance", "growth", "governance"):
+        assert resolvers[name]._concurrent_reads == {}, name
+
+
+def test_listing_resolver_concurrent_reads_gated_by_allow_test_reset(tmp_path, monkeypatch) -> None:
+    fixture_resolvers = _conc_capture_resolvers(tmp_path, monkeypatch, allow_test_reset=True)
+    assert fixture_resolvers["listings"]._concurrent_reads == {}
+
+    live_resolvers = _conc_capture_resolvers(tmp_path, monkeypatch, allow_test_reset=False)
+    listing_resolver = live_resolvers["listings"]
+    assert listing_resolver._concurrent_reads.keys() == _CONC_EXPECTED_READS
+    assert listing_resolver._concurrent_reads.keys().isdisjoint(listing_resolver._mutating_methods)
+
+
+def test_barrier_slow_reads_do_not_block_same_tenant_mutation_or_other_reads() -> None:
+    read_count = 8
+    barrier = threading.Barrier(read_count, timeout=5)
+    all_reads_entered = threading.Event()
+    entered_lock = threading.Lock()
+    entered_reads = 0
+    release_reads = threading.Event()
+
+    mut_lock = threading.Lock()
+    active_mutations = 0
+    max_active_same_tenant_mutations = 0
+    mut_entered = threading.Event()
+    mut_release = threading.Event()
+    other_tenant_mut_entered = threading.Event()
+
+    class _Svc:
+        def listing_history(self):
+            nonlocal entered_reads
+            barrier.wait()
+            with entered_lock:
+                entered_reads += 1
+                if entered_reads == read_count:
+                    all_reads_entered.set()
+            assert release_reads.wait(5), "reads were never released"
+            return "history"
+
+        def get_intake(self):
+            return "intake"
+
+        def decide_intake(self, tenant: str, pause: bool = False):
+            nonlocal active_mutations, max_active_same_tenant_mutations
+            if tenant == "tenant-a":
+                with mut_lock:
+                    active_mutations += 1
+                    max_active_same_tenant_mutations = max(
+                        max_active_same_tenant_mutations, active_mutations
+                    )
+                if pause:
+                    mut_entered.set()
+                    assert mut_release.wait(5)
+                with mut_lock:
+                    active_mutations -= 1
+            else:
+                other_tenant_mut_entered.set()
+            return f"decided:{tenant}"
+
+    resolver = DurableTenantServiceResolver(
+        _ConcMemoryDomainRepo(),
+        factory=lambda state, tenant: _Svc(),
+        exporter=lambda svc: {},
+        mutating_methods={"decide_intake"},
+        concurrent_reads=dict.fromkeys(("listing_history", "get_intake"), lambda *_: _Svc()),
+    )
+
+    with ThreadPoolExecutor(max_workers=read_count + 4) as pool:
+        read_futs = [
+            pool.submit(lambda: resolver(_conc_dummy_request("tenant-a")).listing_history())
+            for _ in range(read_count)
+        ]
+        assert all_reads_entered.wait(5), "not all reads reached barrier"
+        get_fut = pool.submit(lambda: resolver(_conc_dummy_request("tenant-a")).get_intake())
+        decide_fut = pool.submit(
+            lambda: resolver(_conc_dummy_request("tenant-a")).decide_intake("tenant-a")
+        )
+        assert get_fut.result(timeout=5) == "intake"
+        assert decide_fut.result(timeout=5) == "decided:tenant-a"
+        release_reads.set()
+        assert [f.result(timeout=5) for f in read_futs] == ["history"] * read_count
+
+        m1 = pool.submit(
+            lambda: resolver(_conc_dummy_request("tenant-a")).decide_intake("tenant-a", pause=True)
+        )
+        assert mut_entered.wait(5)
+        m2 = pool.submit(
+            lambda: resolver(_conc_dummy_request("tenant-a")).decide_intake("tenant-a", pause=False)
+        )
+        m_other = pool.submit(
+            lambda: resolver(_conc_dummy_request("tenant-b")).decide_intake("tenant-b", pause=False)
+        )
+        assert other_tenant_mut_entered.wait(5)
+        assert m_other.result(timeout=5) == "decided:tenant-b"
+        assert not m2.done()
+        mut_release.set()
+        assert m1.result(timeout=5) == "decided:tenant-a"
+        assert m2.result(timeout=5) == "decided:tenant-a"
+        assert max_active_same_tenant_mutations == 1
+
+
+def _conc_pg_ready_env(intake_blank_db, monkeypatch):
+    db = intake_blank_db
+    _upgrade(db, "head")
+    apply_upgrade_to_database(db.url())
+    policy = _workflow_row()
+    params = deepcopy(policy.parameters)
+    params["assignee_role_bindings"]["site-reviewer"] = Role.SITE_REVIEWER.value
+    with db.connect() as conn:
+        _seed_identities(conn)
+        _insert_policy(conn, replace(policy, parameters=params))
+        _insert_policy(conn, _calendar_row(at=AT))
+        _insert_policy(conn, _audit_retention_row())
+        for role in (Role.SITE_REVIEWER, Role.EXPANSION_USER):
+            conn.execute(
+                "INSERT INTO identity.account_roles(account_id,role,granted_by) "
+                "VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
+                (APPROVER, role.value, "isolated-concurrency-test"),
+            )
+        conn.execute(
+            "INSERT INTO core.tenants(tenant_id,tenant_name) VALUES (%s,%s)",
+            (OTHER_TENANT, "isolated-other-tenant"),
+        )
+        conn.execute(
+            "INSERT INTO identity.accounts(account_id,tenant_id,username,email,status,created_by) "
+            "VALUES (%s,%s,%s,%s,'active','isolated-concurrency-test')",
+            (_CONC_OTHER_MANAGER, OTHER_TENANT, "other-mgr", "other-mgr@example.invalid"),
+        )
+        for role in (Role.SITE_REVIEWER, Role.EXPANSION_USER):
+            conn.execute(
+                "INSERT INTO identity.account_roles(account_id,role,granted_by) "
+                "VALUES (%s,%s,%s)",
+                (_CONC_OTHER_MANAGER, role.value, "isolated-concurrency-test"),
+            )
+        conn.execute(
+            "INSERT INTO identity.account_scopes(account_id) VALUES (%s)",
+            (_CONC_OTHER_MANAGER,),
+        )
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return AT.astimezone(tz or UTC)
+
+    monkeypatch.setattr(network_listings, "datetime", Clock)
+    bundle = _bundle(db, monkeypatch)
+    return db, bundle
+
+
+def _conc_manager_headers(actor=APPROVER, *, tenant=TENANT, key=None, version=None):
+    headers = {
+        **_headers(actor, tenant=tenant, key=key or f"conc-{uuid4().hex[:12]}"),
+        "x-roles": "site_reviewer,expansion_user",
+        "x-operator-role": "expansion-manager",
+    }
+    if version is not None:
+        headers["If-Match"] = f'W/"{version}"'
+    return headers
+
+
+def _conc_seed_review_intake(bundle, *, tenant=TENANT, suffix="c", rent=55000, photos=None):
+    store = bundle.assisted_intake_store
+    if tenant == TENANT:
+        intake_id = _seed_historical_submission(bundle, f"https://rent.591.com.tw/{suffix}")["id"]
+    else:
+        intake_id = str(uuid4())
+        now = AT.isoformat().replace("+00:00", "Z")
+        store.refresh(tenant)
+        with store.transaction():
+            store.intakes[intake_id] = {
+                "intake_id": intake_id,
+                "id": intake_id,
+                "scope": {"tenant_id": tenant},
+                "submitted_by": _CONC_OTHER_MANAGER,
+                "submitted_at": now,
+                "updated_at": now,
+                "last_observed_at": now,
+                "state": "NEEDS_REVIEW",
+                "intake_method": "URL",
+                "version": 2,
+                "original_url": f"https://rent.591.com.tw/{suffix}",
+                "canonical_url": f"https://rent.591.com.tw/{suffix}",
+                "source_id": "synthetic.retained-source",
+                "policy_state": "APPROVED_RETRIEVAL",
+                "correlation_id": str(uuid4()),
+                "fields": [],
+                "audit": [],
+                "processing_history": [],
+                "operator_presentation": {
+                    "id": intake_id,
+                    "tenantId": tenant,
+                    "stage": "NEEDS_REVIEW",
+                    "version": 2,
+                    "sourceId": "synthetic.retained-source",
+                    "originalUrl": f"https://rent.591.com.tw/{suffix}",
+                    "canonicalUrl": f"https://rent.591.com.tw/{suffix}",
+                    "parsedFields": {},
+                    "matchResult": None,
+                    "auditEvents": [],
+                },
+            }
+            store.flush()
+    store.refresh(tenant)
+    with store.transaction():
+        row = store.intakes[intake_id]
+        row["state"] = "NEEDS_REVIEW"
+        row["version"] = 2
+        row["operator_presentation"]["parsedFields"] = {
+            "address": {
+                "key": "address",
+                "label": "address",
+                "sourceValue": f"台北市信義區松仁路100號1F-{suffix}",
+                "normalizedValue": f"台北市信義區松仁路100號1F-{suffix}",
+                "correctedValue": None,
+                "correctionReason": None,
+                "identity": True,
+                "lowConfidence": False,
+            },
+            "rent": {
+                "key": "rent",
+                "label": "rent",
+                "sourceValue": rent,
+                "normalizedValue": rent,
+                "correctedValue": None,
+                "correctionReason": None,
+                "identity": True,
+                "lowConfidence": False,
+            },
+            "areaPing": {
+                "key": "areaPing",
+                "label": "areaPing",
+                "sourceValue": 20,
+                "normalizedValue": 20,
+                "correctedValue": None,
+                "correctionReason": None,
+                "identity": True,
+                "lowConfidence": False,
+            },
+            "floor": {
+                "key": "floor",
+                "label": "floor",
+                "sourceValue": "1F",
+                "normalizedValue": "1F",
+                "correctedValue": None,
+                "correctionReason": None,
+                "identity": False,
+                "lowConfidence": False,
+            },
+        }
+        if photos is not None:
+            row["operator_presentation"]["parsedFields"]["photos"] = {
+                "key": "photos", "normalizedValue": photos, "correctedValue": None,
+            }
+        store.flush()
+    return intake_id
+
+
+def _conc_decide_body(action="create", reason="Isolated concurrency test decision"):
+    return {
+        "action": action,
+        "reason": reason,
+        "riskSummary": "Isolated concurrency risk acknowledgement",
+        "riskAcknowledged": True,
+    }
+
+
+class _ConcTimedLock:
+    """A lock the product chose, with the time each caller waited for it."""
+
+    def __init__(self, lock, waited) -> None:
+        self._lock, self._waited = lock, waited
+
+    def acquire(self, *args, **kwargs):
+        started = time.monotonic()
+        try:
+            return self._lock.acquire(*args, **kwargs)
+        finally:
+            self._waited(started)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+def _conc_measure(monkeypatch, bundle, resolver) -> list[dict]:
+    """Time the steps of each call while the product's own ``_invoke`` runs them.
+
+    Nothing here decides whether a lock is taken, so a resolver that locks every
+    read again is measured, and fails, as it is. ``engine_lock_ms`` is the wait
+    for the process-wide lock of the SQL engine, ``db_ms`` the time inside the
+    ``sql_count`` PostgreSQL statements; they are parts of the steps around them.
+    """
+    import psycopg
+
+    records: list[dict] = []
+    local = threading.local()
+
+    def add(step: str, started: float) -> None:
+        record = getattr(local, "record", None)
+        if record is not None:
+            record[step] = record.get(step, 0.0) + (time.monotonic() - started) * 1000
+
+    def timed(step: str, call):
+        def run(*args, **kwargs):
+            started = time.monotonic()
+            try:
+                return call(*args, **kwargs)
+            finally:
+                add(step, started)
+
+        return run
+
+    invoke, lock_for, transaction = resolver._invoke, resolver._lock_for, resolver._mutation_transaction
+
+    def recorded(tenant_id, method_name, *args, **kwargs):
+        started = time.monotonic()
+        local.record = {"tenant": tenant_id, "method": method_name}
+        records.append(local.record)
+        try:
+            return invoke(tenant_id, method_name, *args, **kwargs)
+        finally:
+            add("total_ms", started)
+            local.record = None
+
+    @contextmanager
+    def timed_transaction(tenant_id, method_name):
+        started = time.monotonic()
+        with transaction(tenant_id, method_name):
+            add("tx_enter_ms", started)
+            yield
+            started = time.monotonic()
+        add("tx_commit_ms", started)
+
+    monkeypatch.setattr(resolver, "_invoke", recorded)
+    monkeypatch.setattr(resolver, "_lock_for", lambda tenant_id: _ConcTimedLock(
+        lock_for(tenant_id), partial(add, "tenant_lock_ms")))
+    monkeypatch.setattr(resolver, "_mutation_transaction", timed_transaction)
+    monkeypatch.setattr(resolver._repository, "load", timed("load_ms", resolver._repository.load))
+    monkeypatch.setattr(resolver, "_factory", timed("factory_ms", resolver._factory))
+    for method, factory in getattr(resolver, "_concurrent_reads", {}).items():
+        monkeypatch.setitem(resolver._concurrent_reads, method, timed("factory_ms", factory))
+    monkeypatch.setattr(resolver, "_invoke_service", timed("service_ms", resolver._invoke_service))
+    monkeypatch.setattr(bundle.engine._lock, "_lock", _ConcTimedLock(
+        bundle.engine._lock._lock, partial(add, "engine_lock_ms")))
+    execute = timed("db_ms", psycopg.Connection.execute)
+
+    def counted(*args, **kwargs):
+        record = getattr(local, "record", None)
+        if record is not None:
+            record["sql_count"] = record.get("sql_count", 0) + 1
+        return execute(*args, **kwargs)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", counted)
+    return records
+
+
+def _conc_client(bundle, monkeypatch) -> tuple[TestClient, DurableTenantServiceResolver]:
+    """The production router composition and the listing resolver it built."""
+    captured: list[DurableTenantServiceResolver] = []
+    create = routes.create_network_listings_sub_router
+
+    def capture(*args, **kwargs):
+        captured.append(kwargs["service_resolver"])
+        return create(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routes, "create_network_listings_sub_router", capture)
+        client = TestClient(workflow._client(bundle).app, raise_server_exceptions=False)
+    resolver, = captured
+    return client, resolver
+
+
+def _conc_decide(client, intake_id, *, actor=APPROVER, tenant=TENANT, version=2, key=None, **body):
+    return client.post(
+        f"{BASE}/intake/{intake_id}/decide",
+        json={**_conc_decide_body(), **body},
+        headers=_conc_manager_headers(actor, tenant=tenant, version=version, key=key),
+    )
+
+
+def _conc_listing(client, bundle, *, actor=APPROVER, tenant=TENANT, suffix, photos=None) -> str:
+    """A listing created by the product's own decision."""
+    intake_id = _conc_seed_review_intake(bundle, tenant=tenant, suffix=suffix, photos=photos)
+    response = _conc_decide(client, intake_id, actor=actor, tenant=tenant)
+    assert response.status_code == 200, response.text
+    return response.json()["matchResult"]["targetListingId"]
+
+
+def _conc_persisted_intake(bundle, intake_id: str, tenant: str = TENANT) -> dict:
+    store = bundle.assisted_intake_store
+    store.refresh(tenant)
+    row = store.intakes[intake_id]
+    return deepcopy(row)
+
+
+def _conc_business_snapshot(bundle) -> dict:
+    """Every business row, the tenant aggregate, replays and sequences included."""
+    return {**_business_rows(bundle.engine), **_rows(bundle.engine)}
+
+
+def _conc_after_query(monkeypatch, engine, matches, act=None, *, occurrence=1) -> list[str]:
+    """Run ``act`` right after one of this thread's queries that ``matches``.
+
+    The reader is then between two of its own statements, wherever the product
+    puts them. ``act`` writes through another engine, as another process would.
+    Returns the matching statements seen so far.
+    """
+    query, query_one, reader, seen = engine.query, engine.query_one, threading.get_ident(), []
+
+    def watched(run):
+        def call(sql, params=()):
+            rows = run(sql, params)
+            if threading.get_ident() == reader and matches(sql, params):
+                seen.append(sql)
+                if act is not None and len(seen) == occurrence:
+                    act()
+            return rows
+
+        return call
+
+    monkeypatch.setattr(engine, "query", watched(query))
+    monkeypatch.setattr(engine, "query_one", watched(query_one))
+    return seen
+
+
+@live
+@pytest.mark.parametrize("read_count", [0, 4, 8])
+def test_postgres_decide_does_not_queue_behind_concurrent_same_tenant_slow_reads(
+    intake_blank_db, monkeypatch, read_count
+) -> None:
+    """Decisions finish while every read is still inside its method.
+
+    The proof is the order of events, not a duration: no read may return before
+    both decisions have. A resolver that locks each read lets only one of them
+    in, so the reads never all arrive.
+    """
+    _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    release = threading.Event()
+    try:
+        client, _ = _conc_client(bundle, monkeypatch)
+        seed_intake = _conc_seed_review_intake(bundle, suffix="held-seed")
+        seeded = _conc_decide(client, seed_intake)
+        assert seeded.status_code == 200, seeded.text
+        listing_id = seeded.json()["matchResult"]["targetListingId"]
+        target_intake = _conc_seed_review_intake(bundle, suffix="held-target")
+        other_intake = _conc_seed_review_intake(bundle, tenant=OTHER_TENANT, suffix="held-other")
+        other = {"actor": _CONC_OTHER_MANAGER, "tenant": OTHER_TENANT}
+        assert client.get(
+            f"{BASE}/intake/{target_intake}",
+            headers=_conc_manager_headers(_CONC_OTHER_MANAGER, tenant=OTHER_TENANT),
+        ).status_code == 404
+        assert _conc_decide(client, target_intake, **other).status_code == 404
+
+        inside = threading.Semaphore(0)
+        returned: list[str] = []
+
+        def held(method):
+            original = getattr(NetworkListingService, method)
+
+            def run(self, *args, **kwargs):
+                if method != "get_intake" or args == (seed_intake,):
+                    inside.release()
+                    assert release.wait(60), "held reads were never released"
+                return original(self, *args, **kwargs)
+
+            return run
+
+        for method in ("listing_history", "snapshot", "list_intakes", "get_intake"):
+            monkeypatch.setattr(NetworkListingService, method, held(method))
+        urls = [f"{BASE}/listings/{listing_id}/history", BASE, f"{BASE}/intake", f"{BASE}/intake/{seed_intake}"]
+
+        def read(index):
+            response = client.get(urls[index % len(urls)], headers=_conc_manager_headers(MANAGER))
+            returned.append("read")
+            assert response.status_code == 200, response.text
+            return response
+
+        with ThreadPoolExecutor(max_workers=max(read_count, 1)) as pool:
+            try:
+                reads = [pool.submit(read, index) for index in range(read_count)]
+                for _ in reads:
+                    assert inside.acquire(timeout=20), "a slow read kept the other reads waiting"
+                decided = _conc_decide(client, target_intake)
+                other_decided = _conc_decide(client, other_intake, **other)
+                returned.append("decisions")
+            finally:
+                release.set()
+            responses = [future.result(timeout=60) for future in reads]
+
+        assert returned == ["decisions", *["read"] * read_count]
+        for response in (decided, other_decided):
+            assert response.status_code == 200, response.text
+            assert (response.json()["stage"], response.json()["version"]) == ("READY", 3)
+        assert [response.status_code for response in responses] == [200] * read_count
+        for intake_id, tenant in ((target_intake, TENANT), (other_intake, OTHER_TENANT)):
+            persisted = _conc_persisted_intake(bundle, intake_id, tenant)
+            assert (persisted["state"], persisted["version"]) == ("READY", 3)
+            assert [event["action"] for event in persisted["operator_presentation"]["auditEvents"]] == [
+                "intake.decide.create"]
+    finally:
+        release.set()
+        bundle.engine.close()
+
+
+_CONC_TIMING_ROUNDS = 3
+
+
+@live
+def test_postgres_decide_timing_beside_slow_reads_is_recorded(
+    intake_blank_db, monkeypatch, record_property
+) -> None:
+    """Record where a decision spends its time beside 0, 4 and 8 slow reads.
+
+    Each read sleeps 0.3 s inside ``listing_history``, as in the diagnosis of the
+    original card. The decision is sent once every reader has called the
+    resolver and one of them is inside that method, so the others are still
+    loading or waiting. The durations are evidence and are never judged here,
+    because a busy host changes them; the test above proves the order. This file
+    also runs on a tree from before ``concurrent_reads``: run this test with
+    ``-s`` on both, one after the other, and compare the ``CONC_TIMING`` lines.
+    """
+    _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    try:
+        client, resolver = _conc_client(bundle, monkeypatch)
+        managers = {TENANT: APPROVER, OTHER_TENANT: _CONC_OTHER_MANAGER}
+        listings = {
+            tenant: _conc_listing(client, bundle, actor=actor, tenant=tenant, suffix=f"timing-{actor[-3:]}")
+            for tenant, actor in managers.items()
+        }
+        cells = [(tenant, reads) for tenant in managers for reads in (0, 4, 8)]
+        targets = [
+            (*cell, _conc_seed_review_intake(bundle, suffix=f"timing-{turn}-{index}"))
+            for turn in range(_CONC_TIMING_ROUNDS) for index, cell in enumerate(cells)
+        ]
+        called, inside = threading.Semaphore(0), threading.Semaphore(0)
+        history = NetworkListingService.listing_history
+
+        def slow_history(self, **kwargs):
+            inside.release()
+            time.sleep(0.3)
+            return history(self, **kwargs)
+
+        monkeypatch.setattr(NetworkListingService, "listing_history", slow_history)
+        records = _conc_measure(monkeypatch, bundle, resolver)
+        measured_invoke = resolver._invoke
+
+        def arriving(tenant_id, method_name, *args, **kwargs):
+            if method_name == "get_listing":
+                called.release()
+            return measured_invoke(tenant_id, method_name, *args, **kwargs)
+
+        monkeypatch.setattr(resolver, "_invoke", arriving)
+        walls: dict[tuple[str, int], list[float]] = {}
+        for tenant, reads, intake_id in targets:
+            records.clear()
+            with ThreadPoolExecutor(max_workers=max(reads, 1)) as pool:
+                futures = [pool.submit(
+                    client.get, f"{BASE}/listings/{listings[tenant]}/history",
+                    headers=_conc_manager_headers(managers[tenant], tenant=tenant),
+                ) for _ in range(reads)]
+                for _ in futures:
+                    assert called.acquire(timeout=60)
+                if reads:
+                    assert inside.acquire(timeout=60)
+                started = time.monotonic()
+                decided = _conc_decide(client, intake_id)
+                wall_ms = (time.monotonic() - started) * 1000
+                assert [future.result(timeout=60).status_code for future in futures] == [200] * reads
+            while inside.acquire(blocking=False):
+                pass
+            assert decided.status_code == 200, decided.text
+            assert decided.json()["version"] == 3
+            events = _conc_persisted_intake(bundle, intake_id)["operator_presentation"]["auditEvents"]
+            assert [event["action"] for event in events] == ["intake.decide.create"]
+            steps = {record["method"]: {key: round(value, 1) for key, value in record.items()
+                                        if key.endswith(("_ms", "_count"))}
+                     for record in records if record["tenant"] == TENANT
+                     and record["method"] in {"get_intake", "decide_intake"}}
+            assert set(steps) == {"get_intake", "decide_intake"}
+            readers = "same-tenant" if tenant == TENANT else "other-tenant"
+            walls.setdefault((readers, reads), []).append(wall_ms)
+            print("CONC_TIMING", json.dumps({"readers": readers, "reads": reads,
+                                             "decide_request_ms": round(wall_ms, 1), **steps}), flush=True)
+        for (readers, reads), values in walls.items():
+            row = {"readers": readers, "reads": reads, "rounds_ms": [round(value, 1) for value in values],
+                   "median_ms": round(sorted(values)[len(values) // 2], 1)}
+            record_property(f"{readers}-{reads}", json.dumps(row))
+            print("CONC_MEDIAN", json.dumps(row), flush=True)
+    finally:
+        bundle.engine.close()
+
+
+# method, the later query it stops before, and the decision that commits there.
+_CONC_MOMENTS = {
+    "snapshot": [("snapshot", step, "create") for step in (
+        "_load_intakes", "_load_listings", "_load_candidates")],
+    "listing": [(method, "_load_listings", "revise") for method in (
+        "get_listing", "_listing", "listing_history", "admit_geocode_search")],
+    "intake": [(method, "_load_intakes", "create") for method in (
+        "get_intake", "list_intakes", "read_intakes")],
+}
+
+
+@live
+@pytest.mark.parametrize("group", sorted(_CONC_MOMENTS))
+def test_postgres_every_concurrent_read_answers_from_one_moment(intake_blank_db, monkeypatch, group) -> None:
+    """A decision that commits while a read is loading is seen whole or not at all.
+
+    Each read stops before one of its later queries until another process has
+    committed a decision, which no lock of this process can keep out. The rows
+    it loaded must then be exactly the tenant's from before or after that
+    decision, for every concurrent read, and so must its answer.
+    """
+    assert {method for cases in _CONC_MOMENTS.values() for method, _, _ in cases} == _CONC_EXPECTED_READS
+    from shared.infrastructure.object_store.client import InMemoryObjectStore
+
+    db, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    replica = _bundle(db, monkeypatch)
+    resume = threading.Event()
+    try:
+        client, resolver = _conc_client(bundle, monkeypatch)
+        elsewhere = workflow._client(replica)
+        objects = InMemoryObjectStore()
+        monkeypatch.setattr(NetworkListingService, "_get_snapshot_service",
+                            lambda _self: SimpleNamespace(object_store=objects))
+
+        def photo(index):
+            content = b"\xff\xd8\xff\xe0" + f"synthetic-photo-{index}".encode()
+            digest = hashlib.sha256(content).hexdigest()
+            key = f"tenants/{TENANT}/listing-photos/{digest}.jpg"
+            objects.upload_object(TENANT, "taiwan-snapshots", key, content, "image/jpeg")
+            return {"object_uri": f"gs://taiwan-snapshots/{key}", "content_sha256": digest}
+
+        listing_id = _conc_listing(client, bundle, suffix="moment-seed", photos=[photo("seed")])
+        manager = Principal(subject_id=APPROVER, roles=frozenset({Role.SITE_REVIEWER}), authenticated=True,
+                            scope=Scope(tenant_id=TENANT))
+
+        def answer(method, intake_id):
+            service = resolver(_conc_dummy_request(TENANT))
+            try:
+                return {
+                    "snapshot": lambda: service.snapshot(tenant_id=TENANT),
+                    "get_listing": lambda: service.get_listing(listing_id),
+                    "_listing": lambda: service._listing(listing_id),
+                    "listing_history": lambda: service.listing_history(principal=manager, listing_id=listing_id),
+                    "read_intakes": lambda: service.read_intakes(intake_id)[0],
+                    "list_intakes": lambda: service.list_intakes(tenant_id=TENANT),
+                    "get_intake": lambda: service.get_intake(intake_id),
+                    "admit_geocode_search": lambda: service.admit_geocode_search(
+                        address="台北市信義區松仁路1號", actor_role_id="site_reviewer", actor_name=APPROVER),
+                }[method]()
+            except network_listings.NetworkListingNotFound as exc:
+                return str(exc)
+
+        def rows():
+            return resolver._factory(resolver._repository.load(TENANT), TENANT).export_state()
+
+        local = threading.local()
+        paused = threading.Event()
+        served: list[dict] = []
+
+        def pausing(step):
+            original = getattr(NetworkListingService, step)
+
+            def run(self, *args):
+                if getattr(local, "pause_before", None) == step:
+                    local.pause_before = None
+                    paused.set()
+                    assert resume.wait(60), "the paused read was never resumed"
+                return original(self, *args)
+
+            return run
+
+        for step in ("_load_intakes", "_load_listings", "_load_candidates"):
+            monkeypatch.setattr(NetworkListingService, step, pausing(step))
+        invoke_service = resolver._invoke_service
+
+        def serving(service, tenant_id, method_name, args, kwargs):
+            if getattr(local, "reading", False):
+                served.append(deepcopy(service._state))
+            return invoke_service(service, tenant_id, method_name, args, kwargs)
+
+        monkeypatch.setattr(resolver, "_invoke_service", serving)
+
+        def read(method, step, intake_id):
+            local.reading, local.pause_before = True, step
+            return answer(method, intake_id)
+
+        # A read that answers alike before and after proves nothing by its answer.
+        unchanged = {("admit_geocode_search", "revise")}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for index, (method, step, action) in enumerate(_CONC_MOMENTS[group]):
+                case = (method, step, action)
+                intake_id = _conc_seed_review_intake(
+                    bundle, suffix=f"moment-{index}", rent=60000 + index, photos=[photo(index)])
+                before = rows(), answer(method, intake_id)
+                paused.clear()
+                resume.clear()
+                served.clear()
+                reading = pool.submit(read, method, step, intake_id)
+                assert paused.wait(60), case
+                decided = _conc_decide(elsewhere, intake_id, action=action, targetListingId=listing_id)
+                resume.set()
+                result = reading.result(timeout=60)
+                assert decided.status_code == 200, (case, decided.text)
+                after = rows(), answer(method, intake_id)
+                assert before[0] != after[0], case
+                assert (before[1] == after[1]) is ((method, action) in unchanged), case
+                state, = served
+                assert {"assistedIntakes", "listings", "candidates"} & state.keys() == {
+                    {"intakes": "assistedIntakes"}.get(rows_name, rows_name)
+                    for rows_name in NetworkListingService.PLAIN_READS[method] if rows_name != "native"}, case
+                if method in {"get_listing", "_listing", "listing_history"}:
+                    # These load their one listing only.
+                    for whole in (before[0], after[0]):
+                        whole["listings"] = [row for row in whole["listings"] if row["id"] == listing_id]
+                assert state in [{key: whole[key] for key in state} for whole in (before[0], after[0])], case
+                assert result in (before[1], after[1]), case
+
+                # Whatever the read showed, the version it showed cannot be written again.
+                settled = _business_rows(bundle.engine)["documents"]
+                assert _conc_decide(client, intake_id, action="reject").status_code == 409, case
+                assert _business_rows(bundle.engine)["documents"] == settled, case
+
+        history = answer("listing_history", None)
+        assert history["photos"]["current"] == history["photos"]["history"][-1]
+        digest = history["photos"]["current"]["photos"][0]["contentSha256"]
+        for path in ("history", f"photos/{digest}"):
+            url = f"{BASE}/listings/{listing_id}/{path}"
+            assert client.get(url, headers=_conc_manager_headers()).status_code == 200
+            assert client.get(url, headers=_conc_manager_headers(
+                _CONC_OTHER_MANAGER, tenant=OTHER_TENANT)).status_code == 404
+    finally:
+        resume.set()
+        replica.engine.close()
+        bundle.engine.close()
+
+
+@live
+def test_postgres_intake_reads_never_mix_a_v1_assignment_with_another_sla(intake_blank_db, monkeypatch) -> None:
+    """A V1 transfer or completion between the Assignment and SLA rows is whole.
+
+    V1 commands change both in one transaction and never touch the Operator
+    aggregate or its tenant lock.
+    """
+    db, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    monkeypatch.setattr(workflow.listings, "datetime", network_listings.datetime)
+    replica = _bundle(db, monkeypatch)
+    try:
+        client, resolver = _conc_client(bundle, monkeypatch)
+        v1 = workflow._client(replica)
+        commands = iter(range(1000))
+
+        def command(method, path, actor, version, **body):
+            response = v1.request(method, f"/api/v1/{path}", json={"reason": "Synthetic V1 command", **body}, headers={
+                **_headers(actor, key=f"conc-v1-command-{next(commands):04d}"), "If-Match": f'W/"{version}"'})
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def of_assignments(_sql, params):
+            return "assisted_intake.assignments" in params
+
+        def moment(row):
+            return tuple(row[key] for key in (
+                "assignmentVersion", "assignmentStatus", "ownerSubjectId", "slaVersion", "slaState", "dueAt"))
+
+        for method in ("snapshot", "list_intakes", "read_intakes", "get_intake"):
+            intake_id = _conc_seed_review_intake(bundle, suffix=f"v1-{method}")
+
+            def read(method=method, intake_id=intake_id):
+                service = resolver(_conc_dummy_request(TENANT))
+                shown = {
+                    "snapshot": lambda: service.snapshot(tenant_id=TENANT)["assistedIntakes"],
+                    "list_intakes": lambda: service.list_intakes(tenant_id=TENANT),
+                    "read_intakes": lambda: service.read_intakes(intake_id)[0],
+                    "get_intake": lambda: [service.get_intake(intake_id)],
+                }[method]()
+                return moment(next(row for row in shown if row["id"] == intake_id))
+
+            retained = client.get(f"{BASE}/intake/{intake_id}", headers=_headers()).json()
+            assignment = f"assignments/{retained['assignmentId']}/actions"
+            due = datetime.fromisoformat(retained["dueAt"].replace("Z", "+00:00"))
+            assigned = command("PUT", f"intakes/{intake_id}/assignment", MANAGER, retained["version"], owner_subject_id=OWNER,
+                               owner_role="expansion-staff", due_at=retained["dueAt"])
+            held: dict = {}
+
+            def transfer(assignment=assignment, due=due, version=assigned["version"], held=held):
+                held.update(command(
+                    "POST", f"{assignment}/transfer", OWNER, version, target_owner_subject_id=MANAGER,
+                    target_owner_role="site-reviewer", handoff_note="Synthetic handoff",
+                    due_at=(due + timedelta(days=1)).isoformat().replace("+00:00", "Z")))
+
+            def complete(assignment=assignment, held=held):
+                command("POST", f"{assignment}/complete", MANAGER, held["version"])
+
+            for act in (transfer, complete):
+                with monkeypatch.context() as patch:
+                    loads = _conc_after_query(patch, bundle.engine, of_assignments)
+                    before = read()
+                # The last load of the assignments is the one the read answers from.
+                with monkeypatch.context() as patch:
+                    interrupted = _conc_after_query(
+                        patch, bundle.engine, of_assignments, act, occurrence=len(loads))
+                    shown = read()
+                after = read()
+                assert len(interrupted) >= len(loads) > 0, (method, act.__name__)
+                changed = [old != new for old, new in zip(before, after, strict=True)]
+                assert any(changed[:3]) and any(changed[3:]), (method, act.__name__, before, after)
+                assert shown in (before, after), (method, act.__name__, before, shown, after)
+                if act is transfer:
+                    held.update(command("POST", f"{assignment}/claim", MANAGER, held["version"]))
+                    # Completion needs the case itself to be over.
+                    command("POST", f"intakes/{intake_id}/actions/cancel", MANAGER,
+                            _conc_persisted_intake(bundle, intake_id)["version"])
+    finally:
+        replica.engine.close()
+        bundle.engine.close()
+
+
+def _conc_native_listing(db) -> dict:
+    """A synthetic SQL listing with the promotion and candidate that show it on the Radar."""
+    from tests.integration.test_operator_intake_promotion_postgresql import (
+        _seed_native_ready_intake,
+    )
+
+    ids = _seed_native_ready_intake(db)
+    with db.connect(autocommit=False) as conn:
+        conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+        promotion, candidate = str(uuid4()), str(uuid4())
+        conn.execute(
+            "INSERT INTO expansion.promotion_decisions (promotion_decision_id,tenant_id,intake_id,listing_id,"
+            "property_id,target_format_code,status,proposer_subject_id,reviewer_subject_id,reason,"
+            "gate_snapshot,candidate_site_id) "
+            "VALUES (%s,%s,%s,%s,%s,'ODAY_G2','CANDIDATE_CREATED',%s,%s,'Synthetic promotion','{}'::jsonb,%s)",
+            (promotion, TENANT, ids["intake_id"], ids["listing_id"], ids["property_id"], MANAGER, APPROVER, candidate))
+        conn.execute(
+            "INSERT INTO expansion.candidate_sites (candidate_site_id,tenant_id,property_id,source_listing_id,"
+            "promotion_decision_id,target_format_code,status) VALUES (%s,%s,%s,%s,%s,'ODAY_G2','NEW')",
+            (candidate, TENANT, ids["property_id"], ids["listing_id"], promotion))
+        conn.commit()
+    return ids
+
+
+def _conc_publish_native_revision(db, ids, number, *, move_listing) -> None:
+    """Commit one revision, and a correction of the one before it, as another process.
+
+    ``move_listing`` also points the listing at it, as the real writer does; the
+    rows alone are what a reader could meet between two history statements.
+    """
+    with db.connect(autocommit=False) as conn:
+        conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+        revision = str(uuid4())
+        conn.execute(
+            "INSERT INTO intake.human_corrections (tenant_id,intake_id,listing_id,source_snapshot_id,field_path,"
+            "field_classification,corrected_value,after_effective_value,reason,proposed_by,reviewed_by,status,reviewed_at) "
+            "SELECT tenant_id,%s,listing_id,source_snapshot_id,'rent','INTERNAL',effective_values->'rent',"
+            "effective_values->'rent','Synthetic applied correction',%s,%s,'APPLIED',created_at "
+            "FROM expansion.listing_revisions WHERE listing_id=%s AND revision_no=%s",
+            (ids["intake_id"], MANAGER, APPROVER, ids["listing_id"], number - 1))
+        conn.execute(
+            "INSERT INTO expansion.listing_revisions (listing_revision_id,tenant_id,listing_id,revision_no,"
+            "revision_kind,source_snapshot_id,normalized_values,effective_values,material_fingerprint,created_by,created_at) "
+            "SELECT %s,tenant_id,listing_id,revision_no+1,'CONTENT_CHANGED',source_snapshot_id,normalized_values,"
+            "effective_values || jsonb_build_object('rent', (effective_values->>'rent')::int + 1000),%s,created_by,"
+            "created_at + interval '1 second' "
+            "FROM expansion.listing_revisions WHERE listing_id=%s AND revision_no=%s",
+            (revision, hashlib.sha256(revision.encode()).hexdigest(), ids["listing_id"], number - 1))
+        if move_listing:
+            conn.execute("UPDATE expansion.listings SET current_revision_id=%s, version=version+1 WHERE listing_id=%s",
+                         (revision, ids["listing_id"]))
+        conn.commit()
+
+
+@live
+@pytest.mark.parametrize("moment", ["before the listing is locked", "before the history", "inside the history"])
+def test_postgres_native_history_never_mixes_two_published_versions(intake_blank_db, monkeypatch, moment) -> None:
+    """A native revision and correction committed during a read are whole or absent."""
+    db, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    try:
+        ids = _conc_native_listing(db)
+        listing_id = ids["listing_id"]
+        _, resolver = _conc_client(bundle, monkeypatch)
+        manager = Principal(subject_id=APPROVER, roles=frozenset({Role.SITE_REVIEWER}), authenticated=True,
+                            scope=Scope(tenant_id=TENANT))
+        rents: list[int] = []
+        invoke_service = resolver._invoke_service
+
+        def serving(service, *args):
+            rents.extend(row["rentPerMonth"] for row in service._state["listings"])
+            return invoke_service(service, *args)
+
+        monkeypatch.setattr(resolver, "_invoke_service", serving)
+
+        def read():
+            return resolver(_conc_dummy_request(TENANT)).listing_history(principal=manager, listing_id=listing_id)
+
+        before = read()
+        assert [row["changeKind"] for row in before["versions"]] == ["CREATED"]
+        with ThreadPoolExecutor(1) as pool:
+            writers = []
+
+            def publish():
+                writers.append(pool.submit(
+                    _conc_publish_native_revision, db, ids, 2, move_listing=moment != "inside the history"))
+                # The real writer waits for the listing row once the read has
+                # locked it; otherwise it has committed when the read goes on.
+                wait(writers, timeout=2)
+
+            with monkeypatch.context() as patch:
+                if moment == "before the history":
+                    history = DurableListingRepository.native_listing_history
+                    patch.setattr(DurableListingRepository, "native_listing_history",
+                                  lambda self, wanted: (publish(), history(self, wanted))[1])
+                else:
+                    marker = ("FROM expansion.listing_revisions WHERE tenant_id=? AND listing_id=? ORDER BY"
+                              if moment == "inside the history" else "FROM durable_documents")
+                    _conc_after_query(patch, bundle.engine, lambda sql, _params: marker in sql, publish)
+                shown = read()
+            writer, = writers
+            writer.result(timeout=60)
+        after = read()
+        assert [row["changeKind"] for row in after["versions"]] == ["CREATED", "CONTENT_CHANGED"]
+        assert before["versions"][0] != after["versions"][0], "the correction belongs to the first version"
+        assert shown == (after if moment == "before the listing is locked" else before)
+        # The listing row and the history beside it are from that same moment.
+        assert rents == ([54000, 55000, 55000] if moment == "before the listing is locked"
+                         else [54000, 54000, 54000 if moment == "inside the history" else 55000])
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_postgres_read_refused_by_every_snapshot_is_unavailable(intake_blank_db, monkeypatch) -> None:
+    """A row lock the snapshot refuses starts the load again, and only so often."""
+    db, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    replica = _bundle(db, monkeypatch)
+    try:
+        client, resolver = _conc_client(bundle, monkeypatch)
+        listing_id = _conc_listing(client, bundle, suffix="refused")
+        load, refusals, loads = resolver._concurrent_reads["get_listing"], 2, []
+
+        def locking(*args):
+            loads.append(len(loads))
+            if len(loads) <= refusals:
+                replica.engine.execute("UPDATE durable_documents SET created_at = created_at")
+            bundle.engine.query("SELECT doc_id FROM durable_documents FOR SHARE")
+            return load(*args)
+
+        monkeypatch.setitem(resolver._concurrent_reads, "get_listing", locking)
+        assert resolver(_conc_dummy_request(TENANT)).get_listing(listing_id)["id"] == listing_id
+        assert loads == [0, 1, 2]
+        loads.clear()
+        refusals = 99
+        with pytest.raises(HTTPException) as refused:
+            resolver(_conc_dummy_request(TENANT)).get_listing(listing_id)
+        assert (refused.value.status_code, refused.value.detail["operation"]) == (503, "get_listing.bind")
+        assert loads == [0, 1, 2]
+    finally:
+        replica.engine.close()
+        bundle.engine.close()
+
+
+@live
+def test_postgres_revised_photo_waits_for_a_download_and_is_then_refused(intake_blank_db, monkeypatch) -> None:
+    """A decision cannot replace a photo between its check and its download."""
+    from shared.infrastructure.object_store.client import InMemoryObjectStore
+
+    _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    resume = threading.Event()
+    try:
+        client, resolver = _conc_client(bundle, monkeypatch)
+        objects, order, checked = InMemoryObjectStore(), [], threading.Event()
+        monkeypatch.setattr(NetworkListingService, "_get_snapshot_service",
+                            lambda _self: SimpleNamespace(object_store=objects))
+
+        def photo(name):
+            content = b"\xff\xd8\xff\xe0" + name.encode()
+            digest = hashlib.sha256(content).hexdigest()
+            key = f"tenants/{TENANT}/listing-photos/{digest}.jpg"
+            objects.upload_object(TENANT, "taiwan-snapshots", key, content, "image/jpeg")
+            return {"object_uri": f"gs://taiwan-snapshots/{key}", "content_sha256": digest}
+
+        old, new = photo("old"), photo("new")
+        listing_id = _conc_listing(client, bundle, suffix="photo", photos=[old])
+        revision = _conc_seed_review_intake(bundle, suffix="photo-revised", rent=61000, photos=[new])
+
+        def get(evidence):
+            return client.get(f"{BASE}/listings/{listing_id}/photos/{evidence['content_sha256']}",
+                              headers=_conc_manager_headers())
+
+        assert (get(old).status_code, get(new).status_code) == (200, 404)
+        download, save = objects.download_object, resolver._repository.save
+
+        def held(*args, **kwargs):
+            checked.set()
+            assert resume.wait(60), "the download was never resumed"
+            content = download(*args, **kwargs)
+            order.append("downloaded")
+            return content
+
+        monkeypatch.setattr(objects, "download_object", held)
+        monkeypatch.setattr(resolver._repository, "save",
+                            lambda *args: (save(*args), order.append("revised"))[0])
+        with ThreadPoolExecutor(2) as pool:
+            reading = pool.submit(get, old)
+            assert checked.wait(60)
+            revising = pool.submit(_conc_decide, client, revision, action="revise", targetListingId=listing_id)
+            assert not wait([revising], timeout=1).done, "the photo was replaced during its download"
+            resume.set()
+            served, decided = reading.result(timeout=60), revising.result(timeout=60)
+        assert served.status_code == 200 and hashlib.sha256(served.content).hexdigest() == old["content_sha256"]
+        assert decided.status_code == 200, decided.text
+        assert order == ["downloaded", "revised"]
+        assert (get(old).status_code, get(new).status_code) == (404, 200)
+    finally:
+        resume.set()
+        bundle.engine.close()
+
+
+@live
+def test_postgres_concurrent_reads_and_decide_preserve_single_commit_and_consistency(
+    intake_blank_db, monkeypatch
+) -> None:
+    _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    try:
+        client = workflow._client(bundle)
+        seed_intake = _conc_seed_review_intake(bundle, suffix="race-seed")
+        seed_resp = client.post(
+            f"{BASE}/intake/{seed_intake}/decide",
+            json=_conc_decide_body(reason="seed listing"),
+            headers=_conc_manager_headers(key="race-seed", version=2),
+        )
+        assert seed_resp.status_code == 200, seed_resp.text
+        listing_id = seed_resp.json()["matchResult"]["targetListingId"]
+
+        target_intake = _conc_seed_review_intake(bundle, suffix="race-target")
+        urls = [
+            f"{BASE}",
+            f"{BASE}/intake",
+            f"{BASE}/intake/{target_intake}",
+            f"{BASE}/listings/{listing_id}/history",
+        ] * 2
+        gate = threading.Barrier(len(urls) + 1, timeout=15)
+
+        def read_call(idx: int):
+            gate.wait()
+            return urls[idx], client.get(urls[idx], headers=_conc_manager_headers(MANAGER))
+
+        def decide_call():
+            gate.wait()
+            return client.post(
+                f"{BASE}/intake/{target_intake}/decide",
+                json=_conc_decide_body(reason="read write race"),
+                headers=_conc_manager_headers(key="race-decide", version=2),
+            )
+
+        with ThreadPoolExecutor(max_workers=len(urls) + 1) as pool:
+            rfuts = [pool.submit(read_call, i) for i in range(len(urls))]
+            dfut = pool.submit(decide_call)
+            decide_resp = dfut.result(timeout=20)
+            reads = [f.result(timeout=20) for f in rfuts]
+
+        assert decide_resp.status_code == 200, decide_resp.text
+        for url, resp in reads:
+            assert resp.status_code == 200, (url, resp.status_code, resp.text)
+            if url == f"{BASE}/intake/{target_intake}":
+                body = resp.json()
+                assert (body["stage"], body["version"]) in {
+                    ("NEEDS_REVIEW", 2),
+                    ("READY", 3),
+                }
+
+        persisted = _conc_persisted_intake(bundle, target_intake)
+        assert persisted["state"] == "READY"
+        assert persisted["version"] == 3
+        events = persisted["operator_presentation"]["auditEvents"]
+        assert [e["action"] for e in events] == ["intake.decide.create"]
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_postgres_concurrent_same_tenant_writes_serialize_for_same_key_and_distinct_keys(
+    intake_blank_db, monkeypatch
+) -> None:
+    _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    try:
+        client = workflow._client(bundle)
+
+        intake_a = _conc_seed_review_intake(bundle, suffix="same-key")
+        gate_a = threading.Barrier(2, timeout=15)
+        body_a = _conc_decide_body(reason="same key race")
+
+        def send_a():
+            gate_a.wait()
+            return client.post(
+                f"{BASE}/intake/{intake_a}/decide",
+                json=body_a,
+                headers=_conc_manager_headers(key="same-key-once", version=2),
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(send_a)
+            f2 = pool.submit(send_a)
+            r1, r2 = f1.result(timeout=20), f2.result(timeout=20)
+        assert r1.status_code == 200, r1.text
+        assert r2.status_code == 200, r2.text
+        assert r1.json() == r2.json()
+        persisted_a = _conc_persisted_intake(bundle, intake_a)
+        assert persisted_a["version"] == 3
+        assert [e["action"] for e in persisted_a["operator_presentation"]["auditEvents"]] == [
+            "intake.decide.create"
+        ]
+
+        before_mismatch = _conc_business_snapshot(bundle)
+        mismatch = client.post(
+            f"{BASE}/intake/{intake_a}/decide",
+            json=_conc_decide_body(action="reject", reason="different payload"),
+            headers=_conc_manager_headers(key="same-key-once", version=2),
+        )
+        assert mismatch.status_code == 409, mismatch.text
+        assert "IDEMPOTENCY_CONFLICT" in mismatch.text
+        assert _conc_business_snapshot(bundle) == before_mismatch
+
+        intake_b = _conc_seed_review_intake(bundle, suffix="diff-key")
+        gate_b = threading.Barrier(2, timeout=15)
+
+        def send_b(idx: int):
+            gate_b.wait()
+            return client.post(
+                f"{BASE}/intake/{intake_b}/decide",
+                json=_conc_decide_body(reason=f"distinct key {idx}"),
+                headers=_conc_manager_headers(key=f"diff-key-{idx}", version=2),
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            g1 = pool.submit(send_b, 1)
+            g2 = pool.submit(send_b, 2)
+            resps = sorted([g1.result(timeout=20), g2.result(timeout=20)], key=lambda r: r.status_code)
+        assert [r.status_code for r in resps] == [200, 409], [(r.status_code, r.text) for r in resps]
+        assert "VERSION_CONFLICT" in resps[1].text
+        persisted_b = _conc_persisted_intake(bundle, intake_b)
+        assert persisted_b["state"] == "READY"
+        assert persisted_b["version"] == 3
+        assert [e["action"] for e in persisted_b["operator_presentation"]["auditEvents"]] == [
+            "intake.decide.create"
+        ]
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_postgres_decide_reauthorization_if_match_and_rollback_remain_enforced(
+    intake_blank_db, monkeypatch
+) -> None:
+    db, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
+    try:
+        client = workflow._client(bundle)
+        intake_id = _conc_seed_review_intake(bundle, suffix="guards")
+        missing = client.post(
+            f"{BASE}/intake/{intake_id}/decide",
+            json=_conc_decide_body(reason="missing version"),
+            headers=_conc_manager_headers(key="missing-if-match"),
+        )
+        assert missing.status_code == 428, missing.text
+        stale = client.post(
+            f"{BASE}/intake/{intake_id}/decide",
+            json=_conc_decide_body(reason="stale version"),
+            headers=_conc_manager_headers(key="stale-if-match", version=1),
+        )
+        assert stale.status_code == 409, stale.text
+
+        before_save_fail = _conc_business_snapshot(bundle)
+        fail_client, resolver = _conc_client(bundle, monkeypatch)
+        aggregate = resolver._repository.load(TENANT)
+        shown = client.get(f"{BASE}/intake/{intake_id}", headers=_conc_manager_headers()).json()
+        assert (shown["stage"], shown["version"]) == ("NEEDS_REVIEW", 2)
+        orig_save = resolver._repository.save
+
+        def boom_save(tenant, state):
+            orig_save(tenant, state)
+            raise RuntimeError("synthetic failure after save")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(resolver._repository, "save", boom_save)
+            failed = fail_client.post(
+                f"{BASE}/intake/{intake_id}/decide",
+                json=_conc_decide_body(reason="rollback after save"),
+                headers=_conc_manager_headers(key="rollback-save", version=2),
+            )
+        assert failed.status_code == 503, failed.text
+        assert _conc_business_snapshot(bundle) == before_save_fail
+        # A new process reads the same case, aggregate and no receipt of the attempt.
+        reloaded = _bundle(db, monkeypatch)
+        try:
+            reread, fresh = _conc_client(reloaded, monkeypatch)
+            assert fresh._repository.load(TENANT) == aggregate
+            assert reread.get(f"{BASE}/intake/{intake_id}", headers=_conc_manager_headers()).json() == shown
+        finally:
+            reloaded.engine.close()
+
+        zone_client = TestClient(workflow._client(bundle).app, raise_server_exceptions=False)
+        zone_client.headers["x-heat-zone-ids"] = "synthetic-zone-a"
+        store = bundle.assisted_intake_store
+        store.refresh(TENANT)
+        with store.transaction():
+            row = store.intakes[intake_id]
+            row["version"] += 1
+            row["scope"]["heat_zone_id"] = "synthetic-zone-a"
+            row["operator_presentation"]["heatZoneId"] = "synthetic-zone-a"
+            row["operator_presentation"]["version"] = row["version"]
+            store.flush()
+            observed_version = row["version"]
+        before_revoke = _conc_business_snapshot(bundle)
+        orig_tx = DurableTenantServiceResolver._mutation_transaction
+        revoked = []
+
+        @contextmanager
+        def revoke_before_tx(self, tenant_id, method_name):
+            if method_name == "decide_intake" and not revoked:
+                revoked.append(True)
+                admin_bundle = _bundle(db, monkeypatch)
+                try:
+                    admin_store = admin_bundle.assisted_intake_store
+                    admin_store.refresh(TENANT)
+                    with admin_store.transaction():
+                        admin_row = admin_store.intakes[intake_id]
+                        admin_row["version"] += 1
+                        admin_row["scope"]["heat_zone_id"] = "synthetic-zone-b"
+                        admin_row["operator_presentation"]["heatZoneId"] = "synthetic-zone-b"
+                        admin_row["operator_presentation"]["version"] = admin_row["version"]
+                        admin_store.flush()
+                finally:
+                    admin_bundle.engine.close()
+                before_revoke["after"] = _conc_business_snapshot(bundle)
+            with orig_tx(self, tenant_id, method_name):
+                yield
+
+        with monkeypatch.context() as patch:
+            patch.setattr(DurableTenantServiceResolver, "_mutation_transaction", revoke_before_tx)
+            denied = zone_client.post(
+                f"{BASE}/intake/{intake_id}/decide",
+                json=_conc_decide_body(reason="grant revoked in flight"),
+                headers=_conc_manager_headers(key="revoked-grant", version=observed_version),
+            )
+        assert revoked == [True]
+        assert denied.status_code == 403, denied.text
+        assert "SCOPE_DENIED" in denied.text
+        assert _conc_business_snapshot(bundle) == before_revoke["after"]
+
+        # The rolled back key was never spent: it now decides, and only once.
+        retry = [_conc_decide(client, intake_id, key="rollback-save", version=observed_version + 1) for _ in range(2)]
+        assert [response.status_code for response in retry] == [200, 200], [response.text for response in retry]
+        assert retry[0].json() == retry[1].json()
+        events = _conc_persisted_intake(bundle, intake_id)["operator_presentation"]["auditEvents"]
+        assert [event["action"] for event in events] == ["intake.decide.create"]
+    finally:
+        bundle.engine.close()

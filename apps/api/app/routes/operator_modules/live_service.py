@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from contextlib import contextmanager, nullcontext
 from threading import RLock
 from typing import Any
@@ -14,16 +14,29 @@ from shared.infrastructure.persistence.operator_domains import (
 )
 
 ServiceFactory = Callable[[dict[str, Any] | None, str], Any]
+# Also receives the positional and keyword arguments of the call.
+ReadServiceFactory = Callable[[dict[str, Any] | None, str, tuple[Any, ...], dict[str, Any]], Any]
 ServiceExporter = Callable[[Any], dict[str, Any]]
 AfterSave = Callable[[Any, str], None]
+
+# A row lock inside a snapshot is refused once its row has changed since. The
+# whole load then starts again on a new snapshot, at most this often.
+_READ_ATTEMPTS = 3
+_SERIALIZATION_FAILURE = "40001"
 
 
 class DurableTenantServiceResolver:
     """Resolve a fresh tenant aggregate for every service method invocation.
 
-    Mutations are serialized per tenant in-process.  A successful mutation
-    writes the complete aggregate, including its idempotency records, before
-    returning the response.
+    Methods are serialized per tenant in-process.  A successful mutation writes
+    the complete aggregate, including its idempotency records, before returning
+    the response.
+
+    ``concurrent_reads`` are the exception: they run without the tenant lock, so
+    a command never waits for them one by one.  Each names the factory that
+    loads, from one database snapshot, every row the method answers from.
+    Declare a method only if it writes nothing and its service reads none of
+    those rows later.
     """
 
     def __init__(
@@ -33,6 +46,7 @@ class DurableTenantServiceResolver:
         factory: ServiceFactory,
         exporter: ServiceExporter,
         mutating_methods: Collection[str],
+        concurrent_reads: Mapping[str, ReadServiceFactory] | None = None,
         after_save: AfterSave | None = None,
         transactional_mutations: bool = False,
     ) -> None:
@@ -40,6 +54,13 @@ class DurableTenantServiceResolver:
         self._factory = factory
         self._exporter = exporter
         self._mutating_methods = frozenset(mutating_methods)
+        self._concurrent_reads = dict(concurrent_reads or {})
+        overlap = self._mutating_methods & self._concurrent_reads.keys()
+        if overlap:
+            raise ValueError(
+                "Methods cannot be both mutating and concurrent reads: "
+                + ", ".join(sorted(overlap))
+            )
         self._after_save = after_save
         self._transactional_mutations = transactional_mutations
         self._locks: dict[str, RLock] = {}
@@ -65,38 +86,75 @@ class DurableTenantServiceResolver:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
+        if method_name in self._concurrent_reads:
+            service = self._read_service(partition_tenant_id, method_name, args, kwargs)
+            return self._invoke_service(service, partition_tenant_id, method_name, args, kwargs)
         with self._lock_for(partition_tenant_id), self._mutation_transaction(partition_tenant_id, method_name):
-            try:
-                persisted_state = self._repository.load(partition_tenant_id)
-            except HTTPException:
-                raise
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail={
-                        "code": "OPERATOR_DOMAIN_PERSISTENCE_UNAVAILABLE",
-                        "operation": f"{method_name}.load",
-                        "message": f"{type(exc).__name__}: {exc}",
-                    },
-                ) from exc
-            try:
-                service = self._factory(persisted_state, partition_tenant_id)
+            state = self._load(partition_tenant_id, method_name)
+            with self._unavailable(f"{method_name}.bind"):
+                service = self._factory(state, partition_tenant_id)
                 mutation = method_name in self._mutating_methods
                 scope = (service.transaction_scope(self._repository.engine, partition_tenant_id)
                          if mutation and self._transactional_mutations else nullcontext())
-            except HTTPException:
-                raise
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail={
-                        "code": "OPERATOR_DOMAIN_PERSISTENCE_UNAVAILABLE",
-                        "operation": f"{method_name}.bind",
-                        "message": f"{type(exc).__name__}: {exc}",
-                    },
-                ) from exc
             with scope:
                 return self._invoke_service(service, partition_tenant_id, method_name, args, kwargs)
+
+    def _read_service(self, tenant_id: str, method_name: str, args: tuple, kwargs: dict[str, Any]) -> Any:
+        """Build a service whose rows are all from one moment of the database.
+
+        Each row comes from its own query, and a command, a V1 command or a
+        worker of any process may commit between two of them.  One snapshot for
+        all of them shows such a commit whole or not at all.  The method runs
+        after the snapshot is closed, so it holds no lock however slow it is.
+        """
+        attempt = 1
+        while True:
+            try:
+                with self._unavailable(f"{method_name}.bind"), self._read_snapshot():
+                    service = self._concurrent_reads[method_name](
+                        self._load(tenant_id, method_name), tenant_id, args, kwargs)
+                    if self._transactional_mutations:
+                        # Rows on another engine would be outside this snapshot.
+                        service.transaction_scope(self._repository.engine, tenant_id)
+                    return service
+            except HTTPException as exc:
+                if (attempt == _READ_ATTEMPTS
+                        or getattr(exc.__cause__, "sqlstate", None) != _SERIALIZATION_FAILURE):
+                    raise
+                attempt += 1
+
+    @contextmanager
+    def _read_snapshot(self):
+        engine = self._repository.engine
+        if engine is None:
+            yield
+            return
+        with engine.transaction():
+            # SQLite has one connection, which this transaction already holds.
+            if getattr(engine, "dialect", None) == "postgresql":
+                engine.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            yield
+
+    def _load(self, tenant_id: str, method_name: str) -> dict[str, Any] | None:
+        with self._unavailable(f"{method_name}.load"):
+            return self._repository.load(tenant_id)
+
+    @staticmethod
+    @contextmanager
+    def _unavailable(operation: str):
+        try:
+            yield
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "OPERATOR_DOMAIN_PERSISTENCE_UNAVAILABLE",
+                    "operation": operation,
+                    "message": f"{type(exc).__name__}: {exc}",
+                },
+            ) from exc
 
     @contextmanager
     def _mutation_transaction(self, tenant_id: str, method_name: str):

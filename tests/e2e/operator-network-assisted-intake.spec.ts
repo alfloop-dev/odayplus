@@ -1034,6 +1034,13 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
     const contexts: import("@playwright/test").BrowserContext[] = [];
     try {
     const id = scenario.intake_id;
+    // Every decide request of this case, from any of its browser contexts.
+    const decisions: import("@playwright/test").Request[] = [];
+    const countDecisions = (browser: import("@playwright/test").BrowserContext) => browser.on("request", (request) => {
+      if (request.method() === "POST"
+        && new URL(request.url()).pathname === `/api/v1/operator/network-listings/intake/${id}/decide`) decisions.push(request);
+    });
+    countDecisions(context);
     const headers = { "x-subject-id": scenario.proposer_id, "x-tenant-id": scenario.tenant_id,
       "x-roles": "expansion_user,site_reviewer", "x-operator-role": "expansion-manager" };
 
@@ -1057,6 +1064,7 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
     // Create a fresh browser context to prove durability
     const freshContext = await context.browser()!.newContext({ baseURL: PG_WEB, extraHTTPHeaders: headers });
     contexts.push(freshContext);
+    countDecisions(freshContext);
     const freshPage = await freshContext.newPage();
 
     await freshPage.addInitScript(({ actor, tenant }) => {
@@ -1084,7 +1092,7 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
       .getByTestId("intake-decide-reason")
       .fill("Durability test decision reason");
     await freshPage.getByTestId("intake-decide-risk-ack").check();
-    await submitDecision(freshPage, scenario, { stage: "READY", version: 3 });
+    const decided = await submitDecision(freshPage, scenario, { stage: "READY", version: 3 });
 
     await freshPage.close();
     await freshContext.close();
@@ -1092,6 +1100,7 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
     // Reopen in another fresh context to ensure final decision stage is durable
     const anotherContext = await context.browser()!.newContext({ baseURL: PG_WEB, extraHTTPHeaders: headers });
     contexts.push(anotherContext);
+    countDecisions(anotherContext);
     const anotherPage = await anotherContext.newPage();
     await anotherPage.addInitScript(({ actor, tenant }) => {
       sessionStorage.setItem("oday.operator.role", "expansion-manager");
@@ -1115,6 +1124,9 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
       parsedFields: { address: { correctedValue: "新北市板橋區府中路 26 號 1F" } } });
     expect(durable.auditEvents.filter((event: any) => event.action === "intake.correct")).toHaveLength(1);
     expect(durable.auditEvents.filter((event: any) => event.action === "intake.decide.create")).toHaveLength(1);
+    // One HTTP request, one stored decision, and the same case after the reopen.
+    expect(decisions).toHaveLength(1);
+    expect(durable).toEqual(decided);
     } finally {
       for (const isolated of contexts) await isolated.close();
       await api.dispose();
