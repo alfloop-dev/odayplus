@@ -1504,6 +1504,38 @@ class GitHubBusProcessTests(unittest.TestCase):
 
             self.assertEqual(run_gh_process.call_args.kwargs["gh_binary"], str(vendored))
 
+    def test_run_gh_binds_explicit_host_and_rejects_invalid_host(self) -> None:
+        answer = subprocess.CompletedProcess(["gh"], 0, "[]", "")
+        with (
+            mock.patch.object(github_bus, "resolve_gh_binary", return_value="gh"),
+            mock.patch.object(github_bus, "run_gh_process", return_value=answer) as running,
+        ):
+            github_bus.run_gh(["api", "repos/o/r/activity"], host="github.com", config={})
+            self.assertEqual(running.call_args.kwargs.get("host"), "github.com")
+            github_bus.run_gh(["api", "repos/o/r/activity"], config={})
+            self.assertNotIn("host", running.call_args.kwargs)
+            for bad in ("", "   ", "https://github.com", "github.com/extra", "bad host", "-bad"):
+                with self.subTest(bad_host=bad), self.assertRaises(github_bus.GitHubBusError):
+                    github_bus.run_gh(["api", "repos/o/r/activity"], host=bad, config={})
+            self.assertEqual(running.call_count, 2)
+
+        place = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fake_gh = place / "gh"
+        fake_gh.write_text("#!/bin/sh\nprintf '%s' \"${GH_HOST-__UNSET__}\"\n", encoding="utf-8")
+        fake_gh.chmod(0o755)
+        with (
+            mock.patch.object(common, "ROOT", place),
+            mock.patch.dict(os.environ, {"GH_HOST": "ghe.example.test"}, clear=False),
+        ):
+            proc = github_bus.run_gh_process(
+                ["api", "repos/o/r/activity"], timeout_seconds=5.0, gh_binary=str(fake_gh), host="github.com"
+            )
+            self.assertEqual(proc.stdout, "github.com")
+            proc_default = github_bus.run_gh_process(
+                ["api", "repos/o/r/activity"], timeout_seconds=5.0, gh_binary=str(fake_gh)
+            )
+            self.assertEqual(proc_default.stdout, "ghe.example.test")
+
     def test_run_gh_does_not_wait_for_a_lookup_that_hangs(self) -> None:
         release, lookups = threading.Event(), []
         self.addCleanup(release.set)

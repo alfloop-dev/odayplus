@@ -415,21 +415,27 @@ def remote_branch_heads(remote: str = "origin") -> dict[str, str]:
     return heads
 
 
+_GITHUB_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+
+
 def run_gh_process(
     args: list[str],
     *,
     timeout_seconds: float,
     gh_binary: str | None = None,
+    host: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     # Avoid subprocess.run(..., timeout=...) here: if gh gets wedged in I/O,
     # subprocess.run waits on teardown and can stall the supervisor heartbeat.
     binary = gh_binary or resolve_gh_binary() or "gh"
+    env = {**os.environ, "GH_HOST": host} if host is not None else None
     with tempfile.TemporaryFile() as stdout_handle, tempfile.TemporaryFile() as stderr_handle:
         process = subprocess.Popen(
             [binary, *args],
             cwd=str(ROOT),
             stdout=stdout_handle,
             stderr=stderr_handle,
+            env=env,
             start_new_session=True,
         )
         try:
@@ -501,6 +507,7 @@ def run_gh(
     allow_offline: bool = True,
     deadline: float | None = None,
     config: dict[str, Any] | None = None,
+    host: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``gh`` and return its successful result.
 
@@ -509,7 +516,14 @@ def run_gh(
     them does not return (``call_before``). An answer that comes later is refused.
     The timeout is then the one in ``config``, which the caller holds already:
     reading the file again would wait on the disk outside the deadline.
+    When ``host`` is given, it is validated and forwarded as ``GH_HOST`` so the
+    request cannot silently fall back to ``gh``'s default configured host.
     """
+    normalized_host: str | None = None
+    if host is not None:
+        normalized_host = str(host).strip().lower()
+        if not normalized_host or not _GITHUB_HOST_RE.match(normalized_host):
+            raise GitHubBusError(f"Invalid GitHub host: {host!r}")
 
     def timed_out(seconds: float) -> GitHubBusError:
         message = f"GitHub CLI timed out after {int(seconds)}s while running: gh {' '.join(args)}"
@@ -534,10 +548,13 @@ def run_gh(
         if remaining <= 0:
             raise timed_out(0)
         timeout_seconds = min(timeout_seconds, remaining) if timeout_seconds > 0 else remaining
+    extra_kwargs = {"host": normalized_host} if normalized_host is not None else {}
     try:
         proc = call_before(
             deadline,
-            lambda: run_gh_process(args, timeout_seconds=timeout_seconds, gh_binary=gh_binary),
+            lambda: run_gh_process(
+                args, timeout_seconds=timeout_seconds, gh_binary=gh_binary, **extra_kwargs
+            ),
             name=("gh", *args),
         )
     except (subprocess.TimeoutExpired, TimeoutError) as exc:

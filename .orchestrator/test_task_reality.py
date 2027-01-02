@@ -67,6 +67,8 @@ def _board_verdict(task, *, blockers=(), handoffs=()):
 def _delivery_evidence_samples() -> dict[str, object]:
     return {
         "pr_number": 812,
+        "pr_url": "https://github.com/alfloop-dev/oday-plus/pull/812",
+        "pr": "https://github.com/alfloop-dev/oday-plus/pull/812",
         "review_submission": {"pr_number": 812, "remote_sha": HEAD},
         "approved_head": HEAD,
         "last_approved_head": HEAD,
@@ -193,6 +195,8 @@ class BranchDriftTests(unittest.TestCase):
                     depends_on=[],
                     next="Assignment created",
                     pr_number=pr_value,
+                    pr_url="" if pr_value is None else "   ",
+                    pr=pr_value,
                     review_submission={},
                     approved_head="",
                     last_approved_head=None,
@@ -2866,7 +2870,7 @@ class DriverTests(unittest.TestCase):
         queried_rounds: list[list[int]] = []
         current_round: list[int] = []
 
-        def fake_pr(pr_number: int, _repo: str, *, deadline: float, config: dict):
+        def fake_pr(pr_number: int, _repo: str, *, deadline: float, config: dict, **_kwargs):
             current_round.append(pr_number)
             if pr_number == 601:
                 # It uses up all the time that the PRs have.
@@ -2944,6 +2948,53 @@ class DriverTests(unittest.TestCase):
         self.assertEqual([f["kind"] for f in findings_unset], ["branch_missing"])
         self.assertIn("its PR status could not be verified", findings_unset[0]["detail"])
         self.assertNotIn("no open PR", findings_unset[0]["detail"])
+
+    def test_pr_url_and_legacy_pr_are_delivery_evidence_and_resolve_consistently(self) -> None:
+        config, slug = self._local_repo_config()
+        gh_url = f"https://github.com/{slug}/pull/88"
+        other_host_url = f"https://ghe.example.test/{slug}/pull/88"
+        other_repo_url = "https://github.com/other/repo/pull/88"
+        pr_closed = _pr(number=88, state="CLOSED", merged=False, headRefName="task/T-URL-CLOSED")
+
+        cases = [
+            ("pr_url only in_progress missing", {"pr_url": gh_url}, None, "branch_missing", "its PR status could not be verified"),
+            ("legacy pr url only missing", {"pr": gh_url}, None, "branch_missing", "its PR status could not be verified"),
+            ("legacy pr int only missing", {"pr": 88}, None, "branch_missing", "its PR status could not be verified"),
+            ("legacy pr hash string only", {"pr": "#88"}, None, "branch_missing", "its PR status could not be verified"),
+            ("pr_url closed PR", {"id": "T-URL-CLOSED", "branch": "task/T-URL-CLOSED", "pr_url": gh_url}, pr_closed, "pr_closed_unmerged", "closed without merging"),
+            ("legacy pr closed PR", {"id": "T-URL-CLOSED", "branch": "task/T-URL-CLOSED", "pr": gh_url}, pr_closed, "pr_closed_unmerged", "closed without merging"),
+            ("foreign host pr_url", {"pr_url": other_host_url}, pr_closed, "branch_missing", "its PR status could not be verified"),
+            ("foreign repo pr_url", {"pr_url": other_repo_url}, pr_closed, "branch_missing", "its PR status could not be verified"),
+            ("conflicting pr_number and pr_url", {"pr_number": 99, "pr_url": gh_url}, pr_closed, "branch_missing", "its PR status could not be verified"),
+            ("malformed pr_url", {"pr_url": "not-a-url"}, pr_closed, "branch_missing", "its PR status could not be verified"),
+        ]
+        for label, extra, pr_reply, expected_kind, expected_text in cases:
+            with self.subTest(label=label):
+                task = _todo_task(
+                    id=str(extra.get("id") or "T-URL"),
+                    status="in_progress",
+                    branch=str(extra.get("branch") or "task/T-URL"),
+                    next="Has PR",
+                    **{k: v for k, v in extra.items() if k not in {"id", "branch"}},
+                )
+                status = {"tasks": [task]}
+                with (
+                    mock.patch.object(self.dispatch_engine, "_remote_branch_names", return_value=set()),
+                    mock.patch.object(self.dispatch_engine, "_pull_request_record", return_value=pr_reply) as pr_mock,
+                    mock.patch.object(self.dispatch_engine, "write_activity_log", create=True),
+                    mock.patch.object(self.dispatch_engine, "commit_canonical_task_transition"),
+                ):
+                    changed = self.dispatch_engine.reconcile_task_reality(config, status)
+                self.assertTrue(changed)
+                self.assertIn(expected_text, task["next"])
+                if label in {"foreign host pr_url", "foreign repo pr_url", "conflicting pr_number and pr_url", "malformed pr_url"}:
+                    pr_mock.assert_not_called()
+                elif pr_reply is not None:
+                    pr_mock.assert_called_once()
+                    self.assertEqual(pr_mock.call_args.args[0], 88)
+                self.assertTrue(task_reality.task_has_delivery_evidence(task))
+                if expected_kind == "pr_closed_unmerged":
+                    self.assertIn("does not exist on the remote", task["next"])
 
 
 if __name__ == "__main__":

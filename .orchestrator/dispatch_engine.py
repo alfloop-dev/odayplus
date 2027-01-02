@@ -467,6 +467,7 @@ def _pull_request_record(
     *,
     deadline: float | None = None,
     config: dict[str, Any] | None = None,
+    host: str | None = None,
 ) -> dict[str, Any] | None:
     """The PR's state, or None when there is no readable PR.
 
@@ -475,16 +476,17 @@ def _pull_request_record(
     when GitHub says MERGED and names when. A MERGED state without a merge
     time is not proof of a merge.
 
-    The read is bound to the verified `repository` slug: without `--repo`,
-    `gh` answers for whatever repository the supervisor's cwd points at, and
-    a same-numbered PR there is not this task's PR. An answer for any other
-    number is not an answer either.
+    The read is bound to the verified `host` and `repository` slug: without
+    them, `gh` answers for whatever host or repository its default config or
+    cwd points at, and a same-numbered PR there is not this task's PR. An
+    answer for any other number is not an answer either.
     """
     import json as _json
 
     from github_bus import GitHubBusError, GitHubBusOffline, run_gh
 
-    if not _is_repository_slug(repository):
+    target_host = _github_api_host() if host is None else str(host).strip().lower()
+    if not target_host or not _GITHUB_HOST_RE.match(target_host) or not _is_repository_slug(repository):
         return None
     try:
         proc = run_gh(
@@ -497,6 +499,7 @@ def _pull_request_record(
                 "--json",
                 "number,state,mergedAt,headRefName",
             ],
+            host=target_host,
             **({} if deadline is None else {"deadline": deadline, "config": config}),
         )
         payload = call_before(
@@ -570,21 +573,32 @@ def _this_repository_slug() -> str | None:
 
 
 def _branch_activity(
-    config: dict[str, Any], repository: str, deadline: float, branch: str = ""
+    config: dict[str, Any],
+    repository: str,
+    deadline: float,
+    branch: str = "",
+    *,
+    host: str | None = None,
 ) -> list[dict[str, Any]] | None:
-    """The newest branch updates GitHub recorded, or None when unreadable in time.
+    """The newest branch updates GitHub recorded on ``host``, or None when unreadable in time.
 
     With ``branch``, that branch's newest update alone. The record outlives a
     branch, so it also knows one pushed and deleted between two polls.
     """
     from github_bus import GitHubBusError, run_gh
 
-    if not _is_repository_slug(repository):
+    target_host = _github_api_host() if host is None else str(host).strip().lower()
+    if not target_host or not _GITHUB_HOST_RE.match(target_host) or not _is_repository_slug(repository):
         return None
     ref = f"refs/heads/{branch}"
     query = f"ref={quote(ref, safe='')}&per_page=1" if branch else "per_page=100"
     try:
-        proc = run_gh(["api", f"repos/{repository}/activity?{query}"], deadline=deadline, config=config)
+        proc = run_gh(
+            ["api", f"repos/{repository}/activity?{query}", "--hostname", target_host],
+            deadline=deadline,
+            config=config,
+            host=target_host,
+        )
         updates = call_before(
             deadline, lambda: json.loads(proc.stdout or ""), name=("branch updates", repository, branch)
         )
@@ -806,6 +820,7 @@ def _verified_github_history_repository(
     protected_paths: tuple[str, ...] = (),
     deadline: float | None = None,
     verified_places: dict[tuple[Path, tuple[str, ...]], tuple[Any, ...] | None] | None = None,
+    host: str | None = None,
 ) -> bool:
     """Confirm local roots, leased checkout origin URLs, and registry binding match one GitHub repo.
 
@@ -815,10 +830,11 @@ def _verified_github_history_repository(
     """
     from multi_repo_registry import normalized_repository_slug
 
-    github_host = _github_api_host()
+    github_host = _github_api_host() if host is None else str(host).strip().lower()
     wanted_slug = normalized_repository_slug(expected_slug)
     if (
         not github_host
+        or not _GITHUB_HOST_RE.match(github_host)
         or not wanted_slug
         or not _is_repository_slug(expected_slug)
         or binding is None
@@ -1242,9 +1258,10 @@ class _InitialExecutions:
         root: Path,
         repository: str,
         deadline: float,
+        host: str | None = None,
     ) -> None:
         self.config, self.state, self.task_map, self.bindings = config, state, task_map, bindings
-        self.root, self.repository, self.deadline = root, repository, deadline
+        self.root, self.repository, self.deadline, self.host = root, repository, deadline, host
         self._repositories: dict[tuple[Any, ...], tuple[Path, list[dict[str, str]], tuple[Any, ...]] | None] = {}
         self._verified_places: dict[tuple[Path, tuple[str, ...]], tuple[Any, ...] | None] = {}
         #: The runs whose checkout showed the trace of a push in this pass, in an answer that
@@ -1256,6 +1273,16 @@ class _InitialExecutions:
         self._held: dict[
             str, tuple[_InitialRun, worker_workspace._FileWatch, int | None, contextlib.ExitStack]
         ] = {}
+        #: Tasks whose watch observed a change (re-verification must complete before alerting).
+        self.observed_change: set[str] = set()
+        #: Tasks proven invalid (ended process, expired lease, or changed run record).
+        self.confirmed_invalid: set[str] = set()
+
+    def _refresh_queue_if_changed(self, deadline: float) -> None:
+        if "_queue" in self.__dict__ and runtime_state.event_queue_file_state(
+            self.config, deadline=deadline
+        ) != self._queue[0]:
+            del self._queue
 
     @cached_property
     def _queue(self) -> tuple[Any, list[dict[str, Any]] | None]:
@@ -1281,6 +1308,7 @@ class _InitialExecutions:
         run, seen = execution.run, execution.checkout
         task = self.task_map[run.task_id]
         self._release(run.task_id)
+        self.confirmed_invalid.discard(run.task_id)
         queue = runtime_state.config_path(self.config, "event_queue")
         with contextlib.ExitStack() as holding:
             try:
@@ -1296,15 +1324,21 @@ class _InitialExecutions:
             if watch is not None:
                 holding.callback(watch.close)
             if not unchanged:
+                self.observed_change.add(run.task_id)
                 holding.close()
                 self._repositories, self._verified_places = {}, {}
+                self._refresh_queue_if_changed(deadline)
                 again = self.prove(task, 2)
-                return again if again is not None and again.run == run else None
-            if runtime_state.event_queue_file_state(self.config, deadline=deadline) != self._queue[0]:
-                del self._queue
+                if again is None or again.run != run:
+                    self.observed_change.discard(run.task_id)
+                    return None
+                return again
+            self._refresh_queue_if_changed(deadline)
             process = holding.enter_context(_watched_process(run.process[0]))
             if self.recorded(task, deadline) != run:
+                self.observed_change.discard(run.task_id)
                 return None
+            self.observed_change.discard(run.task_id)
             if watch is not None:
                 self._held[run.task_id] = (run, watch, process, holding.pop_all())
         return execution
@@ -1317,8 +1351,14 @@ class _InitialExecutions:
         if task_id not in self._held:
             return False
         run, watch, process, _holding = self._held[task_id]
-        if not watch.changed(deadline) and not _has_ended(process) and run.ends_at > datetime.now(UTC):
+        changed = watch.changed(deadline)
+        if not changed and not _has_ended(process) and run.ends_at > datetime.now(UTC):
             return True
+        if changed:
+            self.observed_change.add(task_id)
+        else:
+            self.confirmed_invalid.add(task_id)
+            self.observed_change.discard(task_id)
         self._release(task_id)
         return False
 
@@ -1493,6 +1533,7 @@ class _InitialExecutions:
             protected_paths=protected_paths,
             deadline=deadline,
             verified_places=verified,
+            host=self.host,
         ):
             return None
         # The full name of a commit this checkout has locally and still builds on.
@@ -1555,8 +1596,8 @@ def reconcile_task_reality(
     # it, so a slow one cannot use up what the later ones are left with.
     started = time.monotonic()
     budget = TASK_REALITY_RECHECK_BUDGET_SECONDS
-    setup_end, list_end, pr_end, proof_end, earlier_end, relist_end, recent_end, last_proof_end, end = (
-        started + budget * share for share in (0.14, 0.26, 0.38, 0.54, 0.64, 0.74, 0.82, 0.93, 1.0)
+    setup_end, list_end, pr_end, proof_end, earlier_end, relist_end, recent_end, board_end, last_proof_end, end = (
+        started + budget * share for share in (0.13, 0.24, 0.35, 0.50, 0.60, 0.70, 0.77, 0.82, 0.92, 1.0)
     )
 
     from common import ROOT as _root
@@ -1646,6 +1687,8 @@ def reconcile_task_reality(
         named = lease.get(runtime_state.LEASE_ALLOCATION_ID_FIELD) if isinstance(lease, dict) else None
         return named.strip() if isinstance(named, str) else ""
 
+    github_host = _github_api_host()
+
     def branch_list(end: float) -> tuple[set[str] | None, tuple[datetime, datetime]]:
         unmarked = {
             (task_id, allocation(task_id)): str(task.get("branch") or "")
@@ -1654,7 +1697,7 @@ def reconcile_task_reality(
             and not leases[task_id].get(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD)
         }
         asked_at = datetime.now(UTC)
-        names = _remote_branch_names(end - time.monotonic(), (_github_api_host(), wanted))
+        names = _remote_branch_names(end - time.monotonic(), (github_host, wanted))
         published.update(held for held, branch in unmarked.items() if branch in (names or ()))
         return names, (asked_at, datetime.now(UTC))
 
@@ -1689,24 +1732,27 @@ def reconcile_task_reality(
             break
 
     # Read before the branches below, so nothing slow comes after those. A card
-    # whose PR was not read has no entry: unknown, never absent.
+    # whose PR was not read (or whose declared PR reference could not be verified)
+    # has no entry: unknown, never absent.
     pull_requests: dict[str, dict[str, Any] | None] = {}
     pr_cards: list[tuple[dict[str, Any], int]] = []
     for task in tasks:
-        try:
-            pr_number = int(task.get("pr_number") or 0)
-        except (TypeError, ValueError):
-            pr_number = 0
-        if pr_number > 0:
+        task_id = str(task[task_id_field])
+        has_pr, pr_number = task_reality.task_pull_request_reference(
+            task, repository=wanted, host=github_host
+        )
+        if not has_pr:
+            pull_requests[task_id] = None
+        elif pr_number is not None:
             pr_cards.append((task, pr_number))
-        else:
-            pull_requests[str(task[task_id_field])] = None
     for index, (task, pr_number) in enumerate(pr_cards):
         record = None
         asked = time.monotonic() < pr_end
         if asked:
             with contextlib.suppress(Exception):
-                record = _pull_request_record(pr_number, str(this_repo), deadline=pr_end, config=config)
+                record = _pull_request_record(
+                    pr_number, str(this_repo), deadline=pr_end, config=config, host=github_host
+                )
         if isinstance(record, dict):
             pull_requests[str(task[task_id_field])] = record
         elif time.monotonic() >= pr_end:
@@ -1721,7 +1767,7 @@ def reconcile_task_reality(
     def first_executions(deadline: float) -> _InitialExecutions:
         return _InitialExecutions(
             config, state, {str(task.get(task_id_field)): task for task in all_tasks}, bindings,
-            root=_root, repository=str(this_repo), deadline=deadline,
+            root=_root, repository=str(this_repo), deadline=deadline, host=github_host,
         )
 
     unlisted = [
@@ -1757,7 +1803,11 @@ def reconcile_task_reality(
                 proven[str(task[task_id_field])] = execution
     earlier = {
         task_id: _branch_activity(
-            config, str(this_repo), _share_end(earlier_end, len(proven) - index), execution.run.branch
+            config,
+            str(this_repo),
+            _share_end(earlier_end, len(proven) - index),
+            execution.run.branch,
+            host=github_host,
         )
         for index, (task_id, execution) in enumerate(proven.items())
     }
@@ -1770,7 +1820,7 @@ def reconcile_task_reality(
         except _OriginElsewhere:
             # No first execution can be proven then either, which says nothing of them.
             led_astray = {str(task[task_id_field]) for task in running}
-    recent = _branch_activity(config, str(this_repo), recent_end) if proven else None
+    recent = _branch_activity(config, str(this_repo), recent_end, host=github_host) if proven else None
 
     def updates_of(branch: str) -> list[dict[str, Any]]:
         """GitHub's newest updates of ``branch``, as read last of all."""
@@ -1805,6 +1855,40 @@ def reconcile_task_reality(
         ):
             lease[runtime_state.REMOTE_BRANCH_OBSERVED_FIELD] = utc_now()
 
+    # Precompute board obligation, recovery, and historical wait verdicts BEFORE
+    # the final proof so potentially blocking config/disk reads never run after
+    # watches and pidfds are checked or adopted.
+    board_facts: dict[str, dict[str, Any] | None] = {}
+    for index, task in enumerate(tasks):
+        task_id = str(task[task_id_field])
+        try:
+            board_facts[task_id] = call_before(
+                _share_end(board_end, len(tasks) - index),
+                lambda task=task: {
+                    "merge_group_recovery": runtime_ai_status.merge_group_route_recovery_hold(
+                        task, status.get("handoffs")
+                    ),
+                    "board_obligation_reason": (
+                        runtime_ai_status.task_unresolved_board_obligation_reason(task, state=status)
+                        if board_readable
+                        else "unreadable board obligations"
+                    ),
+                    "waiting_for_is_historical": (
+                        board_readable
+                        and runtime_ai_status.waiting_for_is_historical_resolved_pointer(task, status)
+                    ),
+                },
+                name=("board obligations", task_id),
+            )
+        except TimeoutError:
+            board_facts[task_id] = {
+                "merge_group_recovery": task_reality.MERGE_ROUTE_RECOVERY_UNRESOLVED,
+                "board_obligation_reason": "unreadable board obligations",
+                "waiting_for_is_historical": False,
+            }
+        except Exception:
+            board_facts[task_id] = None
+
     # Reading all that took time, in which a run may have ended, lost its lease or
     # pushed: what excuses a missing branch has to hold now.
     at_last = first_executions(last_proof_end)
@@ -1821,28 +1905,46 @@ def reconcile_task_reality(
             if execution is not None and execution.run == proven[task_id].run:
                 now[task_id] = execution
 
-    # The cards are judged by what holds for all of them at one moment: when each was
-    # asked in a row, without waiting for anything, and none had changed. What changed
-    # while another card was read is read again before that, a few times at most, and a
-    # card that is still changing then, or that the kernel does not watch, is not proven.
+    # The cards are judged while watches and pidfds remain open until each card's
+    # verdict is actually taken. What changed while another card was read is
+    # re-verified within the shared deadline; an observed change whose recheck
+    # timed out stays unknown instead of letting stale lists overwrite progress.
     unsettled: set[str] = set()
-    with contextlib.closing(at_last):
-        for attempt in range(INITIAL_EXECUTION_READS + 2):
-            changed_since = [task_id for task_id in now if not at_last.holds(task_id, end)]
-            if not changed_since:
-                break
-            for index, task_id in enumerate(changed_since):
-                execution = now.pop(task_id)
-                if attempt > INITIAL_EXECUTION_READS:
-                    unsettled.add(task_id)
-                    continue
-                with contextlib.suppress(Exception):
-                    held = at_last.hold(execution, _share_end(end, len(changed_since) - index))
-                    if held is not None:
-                        now[task_id] = held
-    traces: dict[str, bool] = {}
-    for run, trace in (*at_first.traces.items(), *at_last.traces.items()):
-        traces[run.task_id] = trace or traces.get(run.task_id, False)
+    incomplete_recheck: set[str] = set()
+    attempts_used: dict[str, int] = {}
+
+    def trace_of(task_id: str) -> bool | None:
+        seen_trace: bool | None = None
+        for run, trace in (*at_first.traces.items(), *at_last.traces.items()):
+            if run.task_id == task_id:
+                seen_trace = trace or bool(seen_trace)
+        return seen_trace
+
+    def recheck_one(task_id: str, deadline: float) -> bool:
+        if task_id in at_last.confirmed_invalid:
+            now.pop(task_id, None)
+            return False
+        execution = now.pop(task_id)
+        used = attempts_used.get(task_id, 0)
+        if used > INITIAL_EXECUTION_READS:
+            if task_id in at_last.observed_change and time.monotonic() >= deadline:
+                incomplete_recheck.add(task_id)
+            else:
+                unsettled.add(task_id)
+            return False
+        attempts_used[task_id] = used + 1
+        try:
+            held = at_last.hold(execution, deadline)
+        except TimeoutError:
+            if task_id in at_last.observed_change:
+                incomplete_recheck.add(task_id)
+            return False
+        except Exception:
+            return False
+        if held is None:
+            return False
+        now[task_id] = held
+        return True
 
     def branch_state(task: dict[str, Any]) -> tuple[bool | None, bool]:
         """``(exists, unpublished)``: whether the card's branch is on origin, or why it cannot be yet."""
@@ -1858,17 +1960,32 @@ def reconcile_task_reality(
             read = (own, updates_of(branch)) if relisted else (None, own, updates_of(branch))
             return _on_origin(listed, listed_at, *read), False
         pushed = task_id in proven and proven[task_id].pushed
-        if traces.get(task_id) and not pushed:
+        if task_id in now:
+            while task_id in now and not at_last.holds(task_id, end):
+                if trace_of(task_id) is True and not pushed:
+                    break
+                if not recheck_one(task_id, end):
+                    break
+            at_last._release(task_id)
+        trace = trace_of(task_id)
+        if trace is True and not pushed:
             # Pushed while this round was reading, whatever became of the trace or the run since.
             return None, False
         if task_id not in now:
             # Nothing excuses it here, which says nothing of origin: that it is missing there
-            # the lists say, unless the last one is older than what its run may have pushed.
-            return (None if task_id in led_astray or (task_id in unsettled and not relisted) else False), False
+            # the lists say, unless the last one is older than what its run may have pushed or
+            # an observed change could not finish re-verification before the deadline.
+            return (
+                None
+                if task_id in led_astray
+                or task_id in incomplete_recheck
+                or (task_id in unsettled and not relisted)
+                else False
+            ), False
         unpublished = not pushed and _never_published(
             branch, now[task_id].run.queued_at, earlier[task_id], recent
         )
-        if unpublished and now[task_id].pushed is not None and task_id not in traces:
+        if unpublished and now[task_id].pushed is not None and trace is None:
             return False, True
         # A late checkout leaves the card open, and so does a trace that may be of another
         # place. Without GitHub's record the list stands, unless it is the old one: the
@@ -1877,29 +1994,24 @@ def reconcile_task_reality(
 
     def probe(task: dict[str, Any]) -> dict[str, Any]:
         task_id = str(task[task_id_field])
-        # A route bound to a committed merge_group recovery cause is that
-        # recovery's admission record, not a stale merge attempt; a recovery
-        # the cause rule cannot resolve keeps it as evidence, fail-closed.
-        reality: dict[str, Any] = {
-            "merge_group_recovery": runtime_ai_status.merge_group_route_recovery_hold(
-                task, status.get("handoffs")
-            ),
-        }
+        facts = board_facts.get(task_id)
+        if facts is None:
+            raise RuntimeError(f"board obligations unreadable for {task_id}")
+        reality: dict[str, Any] = dict(facts)
         if task_id in pull_requests:
             reality["pull_request"] = pull_requests[task_id]
-        reality["board_obligation_reason"] = (
-            runtime_ai_status.task_unresolved_board_obligation_reason(task, state=status)
-            if board_readable else "unreadable board obligations"
-        )
-        reality["waiting_for_is_historical"] = (
-            board_readable
-            and runtime_ai_status.waiting_for_is_historical_resolved_pointer(task, status)
-        )
-        # Last, as what excuses a missing branch can end at any time.
+        # Last, while watches and pidfds are still live for this card.
         reality["branch_exists"], reality["unpublished_initial_execution"] = branch_state(task)
         return reality
 
-    results = task_reality.reconcile_tasks(tasks, probe=probe)
+    with contextlib.closing(at_last):
+        for _attempt in range(INITIAL_EXECUTION_READS + 2):
+            changed_since = [task_id for task_id in now if not at_last.holds(task_id, end)]
+            if not changed_since:
+                break
+            for index, task_id in enumerate(changed_since):
+                recheck_one(task_id, _share_end(end, len(changed_since) - index))
+        results = task_reality.reconcile_tasks(tasks, probe=probe)
     if not results:
         return False
 

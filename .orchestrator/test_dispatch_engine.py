@@ -1293,7 +1293,22 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             if args[0] != "api" or not args[1].startswith(prefix):
                 return real_run_gh_process(args, **kwargs)
             query = parse_qs(args[1][len(prefix):])
+            explicit_host = kwargs.get("host")
+            if explicit_host is None and "--hostname" in args:
+                idx = args.index("--hostname")
+                explicit_host = args[idx + 1] if idx + 1 < len(args) else ""
+            effective_host = (
+                str(explicit_host or os.environ.get("GH_HOST") or self.default_gh_host).strip().lower()
+            )
             self.activity_reads.append(query)
+            self.activity_hosts.append(effective_host)
+            if effective_host != "github.com" and self.foreign_activity is not None:
+                if self.foreign_activity == "unreadable":
+                    return subprocess.CompletedProcess(args, 1, "", "foreign outage")
+                updates = list(self.foreign_activity)
+                if "ref" in query:
+                    updates = [update for update in updates if update["ref"] == query["ref"][0]]
+                return subprocess.CompletedProcess(args, 0, json.dumps(updates[: int(query["per_page"][0])]), "")
             if self.activity == "unreadable":
                 return subprocess.CompletedProcess(args, 1, "", "synthetic outage")
             lines = self.origin_activity_path.read_text().splitlines() if self.origin_activity_path.exists() else []
@@ -1355,6 +1370,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         # What GitHub's record of branch updates answers; "complete" is the truth.
         self.activity = "complete"
         self.activity_reads: list[dict[str, list[str]]] = []
+        self.activity_hosts: list[str] = []
+        self.default_gh_host = "github.com"
+        self.foreign_activity: list[dict[str, Any]] | str | None = None
         self._stack.enter_context(mock.patch.object(github_bus, "run_gh_process", side_effect=_run_gh_process))
 
         real_origin_remote_urls = self.real_origin_remote_urls = dispatch_engine._origin_remote_urls
@@ -7376,9 +7394,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     b: str = "",
                     _act_calls: list[int] = act_calls,
                     _cfg_key: str = cfg_key,
+                    **_kwargs: Any,
                 ):
                     _act_calls[0] += 1
-                    res = real_activity(config, repository, deadline, b)
+                    res = real_activity(config, repository, deadline, b, **_kwargs)
                     if not b and _act_calls[0] == 2:
                         self._git("config", "--worktree", _cfg_key, str(other_origin), cwd=wt_path)
                         if _cfg_key == "remote.origin.pushurl":
@@ -8244,6 +8263,350 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(self.task_record(task_id)["next"], warning)
 
         self._terminate_tracked_worker(ctx["pid"], ctx["child_pid"], timeout=5.0)
+        self._assert_no_checkout_leakage()
+
+    def test_v94_adoption_watch_recheck_host_and_pr_url_regressions(self) -> None:
+        """Shared dual-card regression through dispatch_ready_tasks covering all five v94 findings."""
+        note_a, note_b = "Working A", "Working B"
+        ctx_a = self.launch_first_dispatch_before_first_push("T-V94-A", progress_note=note_a)
+        ctx_b = self.launch_first_dispatch_before_first_push(
+            "T-V94-B", progress_note=note_b, state=ctx_a["state"]
+        )
+        task_a, task_b = ctx_a["task_id"], ctx_b["task_id"]
+        branch_a = ctx_a["branch"]
+        state = ctx_b["state"]
+        board_text = self.status_path.read_text(encoding="utf-8")
+        queue_text = self.event_queue_path.read_text(encoding="utf-8")
+        warning_a = self._exact_missing_branch_warning(task_a)
+        warning_b = self._exact_missing_branch_warning(task_b)
+        marker = runtime_state.REMOTE_BRANCH_OBSERVED_FIELD
+        runs = {run_id: worker["pid"] for run_id, worker in state["workers"].items()}
+        head_a = Path(state["worker_worktrees"]["leases"][task_a][
+            runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD
+        ]["admin"]) / "HEAD"
+        head_b = Path(state["worker_worktrees"]["leases"][task_b][
+            runtime_state.LEASE_REGISTRATION_IDENTITY_FIELD
+        ]["admin"]) / "HEAD"
+        on_branch_a = head_a.read_text(encoding="utf-8")
+        detached_a = self._git("rev-parse", "HEAD", cwd=ctx_a["worktree_path"]) + "\n"
+        real_read = os.read
+        real_has_ended = dispatch_engine._has_ended
+        real_obligation = supervisor.runtime_ai_status.task_unresolved_board_obligation_reason
+        real_queue = supervisor.load_event_queue
+        real_steps = worker_workspace._FileWatch._steps
+        real_add_watch = ctypes.CDLL
+
+        def watching() -> collections.Counter[str]:
+            kinds: collections.Counter[str] = collections.Counter()
+            for handle in os.listdir("/proc/self/fd"):
+                with contextlib.suppress(OSError):
+                    target = os.readlink(f"/proc/self/fd/{handle}")
+                    kinds.update(kind for kind in ("inotify", "pidfd") if kind in target)
+            return kinds
+
+        def drop_event_a() -> None:
+            events = self.read_events()
+            runtime_state.replace_event_queue(
+                self.config, original_events=events,
+                retained_events=[event for event in events if event["event_id"] != ctx_a["event_id"]],
+            )
+
+        def reset_card_state(order: tuple[str, str], extra_tasks: tuple[dict[str, Any], ...] = ()) -> dict[str, Any]:
+            board = json.loads(board_text)
+            board["tasks"].sort(key=lambda t: order.index(t["id"]))
+            board["tasks"].extend(copy.deepcopy(list(extra_tasks)))
+            self.write_board(board)
+            self.event_queue_path.write_text(queue_text, encoding="utf-8")
+            head_a.write_text(on_branch_a, encoding="utf-8")
+            self._forget_pushes(ctx_a, ctx_b)
+            self.activity = "complete"
+            self.default_gh_host = "github.com"
+            self.foreign_activity = None
+            self.activity_reads.clear()
+            self.activity_hosts.clear()
+            return copy.deepcopy(state)
+
+        def dispatch_round(of: dict[str, Any]) -> None:
+            supervisor.runtime_ai_status.clear_ai_status_caches()
+            self.run_dispatch_round(of)
+
+        self.enterContext(mock.patch.object(self, "_reality_round", dispatch_round))
+
+        # --- Item 1: invalidations during B's board obligation read and B's last-batch inotify parse ---
+        for order in ((task_a, task_b), (task_b, task_a)):
+            for trigger in ("obligation", "notify_parse"):
+                for failure in ("exit", "detach", "event"):
+                    with self.subTest(item=1, order=order, trigger=trigger, failure=failure):
+                        after = reset_card_state(order)
+                        before_fds = watching()
+                        fired = [False]
+                        armed = [False]
+
+                        def trigger_failure() -> None:
+                            if fired[0]:
+                                return
+                            fired[0] = True
+                            if failure == "exit":
+                                pass
+                            elif failure == "detach":
+                                head_a.write_text(detached_a, encoding="utf-8")
+                            else:
+                                drop_event_a()
+
+                        def obligation(task, *args, **kwargs):
+                            if trigger == "obligation" and armed[0] and task.get("id") == task_b:
+                                trigger_failure()
+                            return real_obligation(task, *args, **kwargs)
+
+                        def has_ended(process):
+                            ended = real_has_ended(process)
+                            if failure == "exit" and fired[0]:
+                                of = re.search(r"^Pid:\t(\d+)$", Path(f"/proc/self/fdinfo/{process}").read_text(), re.M)
+                                if of and int(of[1]) == ctx_a["pid"]:
+                                    return True
+                            return ended
+
+                        def read(handle, size):
+                            data = real_read(handle, size)
+                            if (
+                                trigger == "notify_parse"
+                                and armed[0]
+                                and not fired[0]
+                                and "inotify" in os.readlink(f"/proc/self/fd/{handle}")
+                            ):
+                                trigger_failure()
+                            return data
+
+                        real_hold = dispatch_engine._InitialExecutions.hold
+
+                        def hold_with_unrelated(self_exec, execution, deadline):
+                            res = real_hold(self_exec, execution, deadline)
+                            if (
+                                trigger == "notify_parse"
+                                and armed[0]
+                                and not fired[0]
+                                and execution.run.task_id == task_b
+                            ):
+                                self._write_unrelated(head_b.parent, 1)
+                            return res
+
+                        def arm_after_recent() -> None:
+                            armed[0] = True
+
+                        with (
+                            mock.patch.object(
+                                supervisor.runtime_ai_status, "task_unresolved_board_obligation_reason", side_effect=obligation
+                            ),
+                            mock.patch.object(dispatch_engine, "_has_ended", side_effect=has_ended),
+                            mock.patch.object(dispatch_engine._InitialExecutions, "hold", hold_with_unrelated),
+                            mock.patch.object(os, "read", side_effect=read),
+                        ):
+                            for _rnd in range(2):
+                                _reads, judged = self._watched_round(after, after={"recent": arm_after_recent})
+                                self.assertTrue(fired[0])
+                                self.assertEqual(judged[task_a], (False, False))
+                                self.assertEqual(judged[task_b], (False, True))
+                                self.assertEqual(self.task_record(task_a)["next"], warning_a)
+                                self.assertEqual(self.task_record(task_b)["next"], note_b)
+                                self.assertEqual({r: w["pid"] for r, w in after["workers"].items()}, runs)
+                                self.assertEqual(watching(), before_fds)
+                        head_a.write_text(on_branch_a, encoding="utf-8")
+
+        # --- Item 2: symlink swap during _FileWatch installation, then inner symlink switched during B's read ---
+        shared = self.repo_root / ".git" / "config"
+        shared_before = shared.read_text(encoding="utf-8")
+        sym_root = self.tmp_path / "v94-sym"
+        old_target = sym_root / "old_dir"
+        new_target = sym_root / "new_dir"
+        inner_clean = sym_root / "inner_clean"
+        inner_foreign = sym_root / "inner_foreign"
+        for d in (old_target, new_target, inner_clean, inner_foreign):
+            d.mkdir(parents=True, exist_ok=True)
+        (inner_foreign / "inc.cfg").write_text(
+            f'[remote "origin"]\n\tpushurl = {self.tmp_path / "foreign.git"}\n', encoding="utf-8"
+        )
+        top_link = sym_root / "top"
+        inner_link = new_target / "inner"
+        include_path = top_link / "inner" / "inc.cfg"
+        self._git("config", f"includeIf.gitdir:{head_a.parent}.path", str(include_path))
+        try:
+            for order in ((task_a, task_b), (task_b, task_a)):
+                with self.subTest(item=2, order=order):
+                    if top_link.is_symlink() or top_link.exists():
+                        top_link.unlink()
+                    if inner_link.is_symlink() or inner_link.exists():
+                        inner_link.unlink()
+                    top_link.symlink_to(old_target)
+                    inner_link.symlink_to(inner_clean)
+                    after = reset_card_state(order)
+                    swapped = [False]
+                    flipped = [False]
+                    armed = [False]
+
+                    class InstallSwapKernel:
+                        def __init__(self, *args, **kwargs) -> None:
+                            self._lib = real_add_watch(*args, **kwargs)
+
+                        def __getattr__(self, name):
+                            return getattr(self._lib, name)
+
+                        def inotify_add_watch(self, handle, directory, mask) -> int:
+                            if armed[0] and not swapped[0] and directory == os.fsencode(str(sym_root)):
+                                swapped[0] = True
+                                top_link.unlink()
+                                top_link.symlink_to(new_target)
+                            return self._lib.inotify_add_watch(handle, directory, mask)
+
+                    def steps_spy(path):
+                        return real_steps(path)
+
+                    real_hold = dispatch_engine._InitialExecutions.hold
+
+                    def hold_flip(self_exec, execution, deadline):
+                        res = real_hold(self_exec, execution, deadline)
+                        if armed[0] and swapped[0] and not flipped[0] and execution.run.task_id == task_b:
+                            flipped[0] = True
+                            inner_link.unlink()
+                            inner_link.symlink_to(inner_foreign)
+                        return res
+
+                    with (
+                        mock.patch.object(ctypes, "CDLL", InstallSwapKernel),
+                        mock.patch.object(worker_workspace._FileWatch, "_steps", staticmethod(steps_spy)),
+                        mock.patch.object(dispatch_engine._InitialExecutions, "hold", hold_flip),
+                    ):
+                        for _rnd in range(2):
+                            _reads, judged = self._watched_round(after, after={"recent": lambda: armed.__setitem__(0, True)})
+                            self.assertTrue(swapped[0] and flipped[0])
+                            self.assertEqual(judged[task_a], (False, False))
+                            self.assertEqual(self.task_record(task_a)["next"], warning_a)
+                            self.assertEqual(judged[task_b], (False, True))
+                            self.assertEqual(self.task_record(task_b)["next"], note_b)
+        finally:
+            shared.write_text(shared_before, encoding="utf-8")
+            shutil.rmtree(sym_root, ignore_errors=True)
+
+        # --- Item 3: push invalidates watch, then re-verification times out -> keep unknown, do NOT overwrite ---
+        real_hold = dispatch_engine._InitialExecutions.hold
+        real_call_before = dispatch_engine.call_before
+        for late_target in ("queue", "proc"):
+            with self.subTest(item=3, late_target=late_target):
+                after = reset_card_state((task_a, task_b))
+                pushed = [False]
+                timed_out = [False]
+                in_last_proof = [False]
+
+                def push_on_hold(self_exec, execution, deadline):
+                    res = real_hold(self_exec, execution, deadline)
+                    if in_last_proof[0] and not pushed[0] and execution.run.task_id == task_b:
+                        pushed[0] = True
+                        self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=ctx_a["worktree_path"])
+                        if late_target == "queue":
+                            self.event_queue_path.write_text(queue_text, encoding="utf-8")
+                    return res
+
+                def queue_timeout(*args, **kwargs):
+                    if late_target == "queue" and pushed[0] and not timed_out[0]:
+                        timed_out[0] = True
+                        raise TimeoutError("queue recheck timeout")
+                    return real_queue(*args, **kwargs)
+
+                def call_before_timeout(deadline, fn, *, name):
+                    if late_target == "proc" and pushed[0] and name == ("records", task_a):
+                        timed_out[0] = True
+                        raise TimeoutError("proc recheck timeout")
+                    return real_call_before(deadline, fn, name=name)
+
+                with (
+                    mock.patch.object(dispatch_engine._InitialExecutions, "hold", push_on_hold),
+                    mock.patch.object(supervisor, "load_event_queue", side_effect=queue_timeout),
+                    mock.patch.object(dispatch_engine, "call_before", side_effect=call_before_timeout),
+                ):
+                    reads, judged = self._watched_round(after, after={"recent": lambda: in_last_proof.__setitem__(0, True)})
+                self.assertEqual(len(reads), 5)
+                self.assertTrue(pushed[0] and timed_out[0])
+                self.assertEqual(judged[task_a], (None, False))
+                self.assertEqual(self.task_record(task_a)["next"], note_a)
+                self.assertEqual(judged[task_b], (False, True))
+                self.assertEqual(self.task_record(task_b)["next"], note_b)
+                # Round 2: branch is now visible on origin, preserves progress, records marker, zero redispatch.
+                _reads2, judged2 = self._watched_round(after)
+                self.assertEqual(judged2[task_a], (True, False))
+                self.assertEqual(self.task_record(task_a)["next"], note_a)
+                self.assertIn(marker, after["worker_worktrees"]["leases"][task_a])
+                self.assertEqual(judged2[task_b], (False, True))
+                self.assertEqual(self.task_record(task_b)["next"], note_b)
+                self.assertEqual({r: w["pid"] for r, w in after["workers"].items()}, runs)
+
+        # --- Item 4: same slug on another GH host (GH_HOST unset, default gh host = enterprise) ---
+        zero = "0" * 40
+        one = "1" * 40
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GH_HOST", None)
+            with self.subTest(item=4, case="foreign empty must not exempt pushed-and-deleted"):
+                after = reset_card_state((task_a, task_b))
+                self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=ctx_a["worktree_path"])
+                self._git("push", "origin", f":refs/heads/{branch_a}")
+                self._git("update-ref", "-d", f"refs/remotes/origin/{branch_a}")
+                self.default_gh_host = "ghe.example.test"
+                self.foreign_activity = [{
+                    "ref": "refs/heads/dev", "before": zero, "after": one,
+                    "activity_type": "branch_creation", "timestamp": "2020-01-01T00:00:00Z",
+                }]
+                _reads, judged = self._watched_round(after)
+                self.assertTrue(self.activity_hosts)
+                self.assertTrue(all(h == "github.com" for h in self.activity_hosts), self.activity_hosts)
+                self.assertEqual(judged[task_a], (False, False))
+                self.assertEqual(self.task_record(task_a)["next"], warning_a)
+                self.assertIn(marker, after["worker_worktrees"]["leases"][task_a])
+
+            with self.subTest(item=4, case="foreign positive must not mark observed"):
+                after = reset_card_state((task_a, task_b))
+                self.default_gh_host = "ghe.example.test"
+                self.foreign_activity = [{
+                    "ref": f"refs/heads/{branch_a}", "before": zero, "after": one,
+                    "activity_type": "branch_creation", "timestamp": common.utc_now(),
+                }]
+                _reads, judged = self._watched_round(after)
+                self.assertTrue(self.activity_hosts)
+                self.assertTrue(all(h == "github.com" for h in self.activity_hosts), self.activity_hosts)
+                self.assertNotIn(marker, after["worker_worktrees"]["leases"][task_a])
+                self.assertEqual(judged[task_a], (False, True))
+
+        # --- Item 5: pr_url-only, legacy pr-only, unknown PR, no-delivery, and invalid lease ---
+        gh_url = f"https://github.com/{self.REPO_SLUG}/pull/91"
+        url_only = self._make_task("T-V94-URL", status="in_progress", next="URL PR open", pr_url=gh_url)
+        legacy_closed = self._make_task("T-V94-LEG", status="in_progress", next="Legacy PR", pr=gh_url)
+        url_unknown = self._make_task("T-V94-UNK", status="in_progress", next="Unknown PR", pr_url=f"https://github.com/{self.REPO_SLUG}/pull/92")
+        no_delivery = self._make_task("T-V94-NONE", status="in_progress", next="No delivery")
+        self._pr_record_stub.side_effect = lambda number, *_a, **_kw: (
+            {"number": number, "state": "CLOSED", "merged": False, "headRefName": "task/T-V94-LEG"}
+            if number == 91 else None
+        )
+        after = reset_card_state((task_a, task_b), extra_tasks=(url_only, legacy_closed, url_unknown, no_delivery))
+        after["worker_worktrees"]["leases"][task_a]["branch"] = "task/WRONG"
+        reconciled_next: dict[str, str] = {}
+        real_rec = dispatch_engine.reconcile_task_reality
+
+        def capture_rec(*args, **kwargs):
+            res = real_rec(*args, **kwargs)
+            for t in self.read_board()["tasks"]:
+                reconciled_next[t["id"]] = str(t.get("next") or "")
+            return res
+
+        with mock.patch.object(dispatch_engine, "reconcile_task_reality", side_effect=capture_rec):
+            _reads, judged = self._watched_round(after)
+        self.assertIn("closed without merging", reconciled_next["T-V94-URL"])
+        self.assertIn("closed without merging", reconciled_next["T-V94-LEG"])
+        self.assertIn("its PR status could not be verified", reconciled_next["T-V94-UNK"])
+        self.assertEqual(reconciled_next["T-V94-NONE"], self._exact_missing_branch_warning("T-V94-NONE"))
+        self.assertEqual(judged[task_a], (False, False))
+        self.assertEqual(reconciled_next[task_a], warning_a)
+        self.assertEqual(judged[task_b], (False, True))
+        self.assertEqual(reconciled_next[task_b], note_b)
+
+        self._reset_pr_stubs()
+        self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
 
 

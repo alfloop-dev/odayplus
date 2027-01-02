@@ -920,13 +920,14 @@ def _registration_handle(registration: _Registration) -> Iterator[int | None]:
         os.close(handle)
 
 
-def _file_identity(path: Path) -> tuple[int, ...] | None:
-    """What changes whenever the file at ``path`` is written or replaced; None when there is none."""
+def _file_identity(path: Path) -> tuple[Any, ...] | None:
+    """What changes whenever the file or symlink at ``path`` is written or replaced; None when there is none."""
     try:
         found = path.stat(follow_symlinks=False)
+        target = os.readlink(path) if stat.S_ISLNK(found.st_mode) else None
     except (FileNotFoundError, NotADirectoryError):
         return None
-    return found.st_mode, found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns
+    return found.st_mode, found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns, target
 
 
 def _user_git_configurations() -> list[Path]:
@@ -939,6 +940,44 @@ def _user_git_configurations() -> list[Path]:
         places += [f"{home}/.gitconfig"] if home else []
         places += [f"{xdg or f'{home}/.config'}/git/config"] if xdg or home else []
     return [Path(place) for place in places if os.path.isabs(place)]
+
+
+def _path_steps(path: Path) -> Iterator[tuple[str, bytes]]:
+    """Each directory the kernel goes through on the way to ``path`` and the name it takes there, every link included."""
+    from collections import deque
+
+    raw = os.fspath(path)
+    if not os.path.isabs(raw):
+        raw = os.path.join(os.getcwd(), raw)
+    parts: deque[str] = deque(part for part in raw.split("/") if part and part != ".")
+    current = "/"
+    links = 0
+    while parts:
+        name = parts.popleft()
+        if name == ".":
+            continue
+        if name == "..":
+            current = os.path.dirname(current)
+            continue
+        yield current, os.fsencode(name)
+        entry = os.path.join(current, name)
+        try:
+            found = os.lstat(entry)
+        except (FileNotFoundError, NotADirectoryError):
+            current = entry
+            continue
+        if stat.S_ISLNK(found.st_mode):
+            links += 1
+            if links > 40:  # as many as the kernel follows
+                raise OSError(errno.ELOOP, "too many symbolic links", entry)
+            target = os.readlink(entry)
+            if os.path.isabs(target):
+                current = "/"
+            target_parts = [part for part in target.split("/") if part and part != "."]
+            for part in reversed(target_parts):
+                parts.appendleft(part)
+        else:
+            current = entry
 
 
 def _configuration(place: Path, git_dir: Path, common_dir: Path) -> tuple[bytes, set[Path]] | None:
@@ -962,8 +1001,18 @@ def _configuration(place: Path, git_dir: Path, common_dir: Path) -> tuple[bytes,
         files.add(source)
         if key == "include.path" or (key.startswith("includeif.") and key.endswith(".path")):
             files.add(source.parent / os.path.expanduser(value))
-    # A configuration file may be a link, and then what it leads to counts as well.
-    return listed.stdout, files | {Path(os.path.realpath(path)) for path in files}
+    # A configuration file or any directory step on the way may be a link, and
+    # what it leads to counts as well.
+    tracked = set(files)
+    for path in files:
+        tracked.add(Path(os.path.realpath(path)))
+        with contextlib.suppress(OSError):
+            for above, name in _path_steps(path):
+                step = Path(above, os.fsdecode(name))
+                with contextlib.suppress(OSError):
+                    if stat.S_ISLNK(step.lstat().st_mode):
+                        tracked.add(step)
+    return listed.stdout, tracked
 
 
 def _file_identities(files: Iterable[Path]) -> tuple[tuple[str, tuple[int, ...] | None], ...]:
@@ -1093,21 +1142,22 @@ class _FileWatch:
         """Watch ``files``, and every entry of ``directories``.
 
         Every directory is watched before anything in it, so what appears in between
-        is either there to be watched or reported.
+        is either there to be watched or reported. Path sets and symlink identities
+        are re-collected after all watches are installed; any mismatch marks the
+        watch changed so callers discard the stale proof and re-verify.
         """
         self._handle = -1
+        self._changed = False
+        self._names: dict[int, set[bytes] | None] = {}
+        files_list = list(files)
+        dirs_list = list(directories)
+        steps, before_identities, before_ok = self._collect(files_list, dirs_list)
+        if not before_ok:
+            self._changed = True
         libc = ctypes.CDLL(None, use_errno=True)
         self._handle = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
         if self._handle < 0:
             raise OSError(ctypes.get_errno(), "inotify_init1")
-        #: Per watched directory the names that count in it, each a step on the way to a file; None for all.
-        self._names: dict[int, set[bytes] | None] = {}
-        self._changed = False
-        steps: dict[str, set[bytes] | None] = {}
-        for path in files:
-            for above, name in self._steps(path):
-                steps.setdefault(above, set()).add(name)
-        steps.update((os.path.realpath(directory), None) for directory in directories)
         for directory, names in sorted(steps.items(), key=lambda step: len(Path(step[0]).parts)):
             watch = libc.inotify_add_watch(self._handle, os.fsencode(directory), self._CHANGES)
             if watch >= 0:
@@ -1117,22 +1167,59 @@ class _FileWatch:
                 # What is not there is reported where it would appear.
                 self.close()
                 raise OSError(error, "inotify_add_watch", directory)
+        after_steps, after_identities, after_ok = self._collect(files_list, dirs_list)
+        if not after_ok or after_steps != steps or after_identities != before_identities:
+            self._changed = True
 
-    @staticmethod
-    def _steps(path: Path) -> Iterator[tuple[str, bytes]]:
-        """Each directory the kernel goes through on the way to ``path`` and the name it takes there, every link included."""
-        ways, links = {os.path.abspath(path), os.path.realpath(path)}, 0
-        while ways:
-            place, rest = ways.pop(), ""
-            while place != (above := os.path.dirname(place)):
-                name = os.path.basename(place)
-                yield above, os.fsencode(name)
-                with contextlib.suppress(OSError):
-                    target = os.readlink(place)
-                    links += 1
-                    if links <= 40:  # as many as the kernel follows
-                        ways.add(os.path.normpath(os.path.join(above, target, rest)))
-                place, rest = above, os.path.join(name, rest)
+    @classmethod
+    def _collect(
+        cls, files: list[Path], directories: list[Path]
+    ) -> tuple[dict[str, set[bytes] | None], tuple[tuple[str, tuple[Any, ...] | None], ...], bool]:
+        steps: dict[str, set[bytes] | None] = {}
+        identities: dict[str, tuple[Any, ...] | None] = {}
+        targets: set[str] = set()
+        complete = True
+        for path in (*files, *directories):
+            targets.add(os.path.abspath(os.fspath(path)))
+            with contextlib.suppress(OSError):
+                targets.add(os.path.realpath(path))
+            try:
+                for above, name in cls._steps(path):
+                    steps.setdefault(above, set())
+                    if steps[above] is not None:
+                        steps[above].add(name)
+                    entry = os.path.join(above, os.fsdecode(name))
+                    if entry not in identities:
+                        identities[entry] = _file_identity(Path(entry))
+            except OSError:
+                complete = False
+        for directory in directories:
+            try:
+                resolved = os.path.realpath(directory)
+                steps[resolved] = None
+                identities[resolved] = _file_identity(Path(resolved))
+            except OSError:
+                complete = False
+        # Unrelated sibling writes inside traversed ancestor directories (e.g.
+        # /tmp) change directory mtime/ctime/size without changing any watched
+        # entry. Keep full metadata for files, symlinks, missing entries, and
+        # whole watched directories; compare (mode, dev, ino, target) for pure
+        # ancestor directories.
+        whole_dirs = {directory for directory, names in steps.items() if names is None}
+        normalized: list[tuple[str, tuple[Any, ...] | None]] = []
+        for entry, ident in sorted(identities.items()):
+            if (
+                ident is not None
+                and stat.S_ISDIR(ident[0])
+                and entry not in targets
+                and entry not in whole_dirs
+            ):
+                normalized.append((entry, (ident[0], ident[1], ident[2], ident[6])))
+            else:
+                normalized.append((entry, ident))
+        return steps, tuple(normalized), complete
+
+    _steps = staticmethod(_path_steps)
 
     def changed(self, deadline: float | None = None) -> bool:
         """Whether any of it changed since this was made and until now, or may have.
@@ -1179,7 +1266,10 @@ def _watch_checkout(state: tuple[Any, ...] | None, *others: Path) -> tuple[_File
             [*others, *(Path(path) for path, _seen in files)],
             [Path(path) for path, seen in files if seen and stat.S_ISDIR(seen[0])],
         )
-    return watch, state is None or _checkout_unchanged(state)
+    unchanged = state is None or _checkout_unchanged(state)
+    if watch is not None and watch._changed:
+        unchanged = False
+    return watch, unchanged
 
 
 def _lock_reason(handle: int) -> str | None:

@@ -28,8 +28,10 @@ gate edited the done gate. So this one is deliberately incapable of choosing
 between two possible truths. When it cannot tell, it says so and stops.
 """
 
+import re
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 MERGE_ROUTE_FIELD = "merge_route"
 
@@ -55,6 +57,8 @@ REVIEW_GATE_STATUSES = frozenset({"review", "review_approved"})
 DELIVERY_EVIDENCE_FIELDS = frozenset(
     {
         "pr_number",
+        "pr_url",
+        "pr",
         "review_submission",
         "approved_head",
         "last_approved_head",
@@ -65,6 +69,8 @@ DELIVERY_EVIDENCE_FIELDS = frozenset(
         "delivery_blockers",
     }
 )
+
+_PULL_URL_PATH_RE = re.compile(r"^/([^/\s]+)/([^/\s]+)/pull/([1-9]\d*)$")
 
 _UNSET: Any = object()
 
@@ -123,29 +129,182 @@ def task_has_unresolved_blocker_or_wait(
     return bool(_text(task.get("waiting_for"))) and waiting_for_is_historical is not True
 
 
+def _pr_field_declared(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (dict, list, tuple, set)):
+        return bool(value)
+    if isinstance(value, int):
+        return value != 0
+    return bool(_text(value))
+
+
+def _positive_pr_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    text = _text(value)
+    if text.isascii() and text.isdigit():
+        number = int(text)
+        return number if number > 0 else None
+    return None
+
+
+def _parse_pr_url_number(
+    raw: Any,
+    *,
+    repository: str | None = None,
+    host: str | None = None,
+) -> int | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+        or (port is not None and port != 443)
+    ):
+        return None
+    expected_host = (host or "github.com").strip().lower()
+    if not expected_host or (parsed.hostname or "").strip().lower() != expected_host:
+        return None
+    trimmed_path = (parsed.path or "").rstrip("/")
+    match = _PULL_URL_PATH_RE.fullmatch(trimmed_path)
+    if not match:
+        return None
+    owner, repo, num_str = match.groups()
+    if repository is not None and f"{owner}/{repo}".casefold() != repository.strip().casefold():
+        return None
+    return int(num_str)
+
+
+def task_pull_request_reference(
+    task: dict[str, Any],
+    *,
+    repository: str | None = None,
+    host: str | None = None,
+) -> tuple[bool, int | None]:
+    """Return ``(has_declared_pr, resolved_pr_number)`` across ``pr_number``, ``pr_url``, and legacy ``pr``.
+
+    Only ``(False, None)`` confirms that the task declares no PR. Any declared
+    but malformed, cross-host, cross-repo, or conflicting field returns
+    ``(True, None)`` so callers keep PR status unknown (fail-closed) and never
+    query another host or repository.
+    """
+    declared_any = False
+    numbers: set[int] = set()
+    invalid = False
+
+    raw_number = task.get("pr_number")
+    if _pr_field_declared(raw_number):
+        declared_any = True
+        parsed = _positive_pr_int(raw_number)
+        if parsed is None:
+            invalid = True
+        else:
+            numbers.add(parsed)
+
+    raw_url = task.get("pr_url")
+    if _pr_field_declared(raw_url):
+        declared_any = True
+        parsed = _parse_pr_url_number(raw_url, repository=repository, host=host)
+        if parsed is None:
+            invalid = True
+        else:
+            numbers.add(parsed)
+
+    raw_legacy = task.get("pr")
+    if _pr_field_declared(raw_legacy):
+        declared_any = True
+        if isinstance(raw_legacy, bool):
+            invalid = True
+        elif isinstance(raw_legacy, int):
+            if raw_legacy > 0:
+                numbers.add(raw_legacy)
+            else:
+                invalid = True
+        elif isinstance(raw_legacy, str):
+            text = raw_legacy.strip()
+            candidate = text[1:] if text.startswith("#") else text
+            parsed = _positive_pr_int(candidate)
+            if parsed is None:
+                parsed = _parse_pr_url_number(text, repository=repository, host=host)
+            if parsed is None:
+                invalid = True
+            else:
+                numbers.add(parsed)
+        elif isinstance(raw_legacy, dict):
+            sub_declared = False
+            sub_num = raw_legacy.get("number")
+            if _pr_field_declared(sub_num):
+                sub_declared = True
+                parsed = _positive_pr_int(sub_num)
+                if parsed is None:
+                    invalid = True
+                else:
+                    numbers.add(parsed)
+            sub_url = raw_legacy.get("url")
+            if _pr_field_declared(sub_url):
+                sub_declared = True
+                parsed = _parse_pr_url_number(sub_url, repository=repository, host=host)
+                if parsed is None:
+                    invalid = True
+                else:
+                    numbers.add(parsed)
+            if not sub_declared:
+                invalid = True
+        else:
+            invalid = True
+
+    if not declared_any:
+        return False, None
+    if invalid or len(numbers) != 1:
+        return True, None
+    return True, next(iter(numbers))
+
+
 def task_has_delivery_evidence(task: dict[str, Any]) -> bool:
     """Return whether a task record proves that branch work was materialized.
 
-    A positive PR number is evidence even when the PR lookup later fails.  The
-    other fields are records written by review, routing, and delivery paths;
-    any non-empty value must keep the missing-branch guard fail-closed.
+    A positive PR number, PR URL, or legacy ``pr`` field is evidence even when
+    the PR lookup later fails. The other fields are records written by review,
+    routing, and delivery paths; any non-empty value must keep the
+    missing-branch guard fail-closed.
     """
 
-    pr_number = task.get("pr_number")
-    if isinstance(pr_number, bool):
-        if pr_number:
-            return True
-    else:
-        try:
-            if int(pr_number or 0) > 0:
+    for pr_field in ("pr_number", "pr"):
+        value = task.get(pr_field)
+        if isinstance(value, bool):
+            if value:
                 return True
-        except (TypeError, ValueError):
-            if _text(pr_number):
+        elif isinstance(value, (dict, list, tuple, set)):
+            if value:
                 return True
+        else:
+            try:
+                if int(value or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                if _text(value):
+                    return True
 
-    for field in DELIVERY_EVIDENCE_FIELDS - {"pr_number"}:
+    for field in DELIVERY_EVIDENCE_FIELDS - {"pr_number", "pr"}:
         value = task.get(field)
-        if isinstance(value, (dict, list, tuple, set)):
+        if isinstance(value, bool):
+            if value:
+                return True
+        elif isinstance(value, (dict, list, tuple, set)):
             if value:
                 return True
         elif _text(value):
