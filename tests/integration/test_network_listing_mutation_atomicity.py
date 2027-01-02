@@ -3269,7 +3269,7 @@ def test_resolver_rejects_overlap_between_mutating_and_concurrent_read_methods()
             factory=lambda state, tenant: object(),
             exporter=lambda svc: {},
             mutating_methods={"decide_intake", "archive_listing"},
-            concurrent_reads=dict.fromkeys(("get_intake", "decide_intake"), lambda state, tenant: object()),
+            concurrent_reads=dict.fromkeys(("get_intake", "decide_intake"), lambda *_: object()),
         )
 
 
@@ -3371,7 +3371,7 @@ def test_barrier_slow_reads_do_not_block_same_tenant_mutation_or_other_reads() -
         factory=lambda state, tenant: _Svc(),
         exporter=lambda svc: {},
         mutating_methods={"decide_intake"},
-        concurrent_reads=dict.fromkeys(("listing_history", "get_intake"), lambda state, tenant: _Svc()),
+        concurrent_reads=dict.fromkeys(("listing_history", "get_intake"), lambda *_: _Svc()),
     )
 
     with ThreadPoolExecutor(max_workers=read_count + 4) as pool:
@@ -3759,6 +3759,7 @@ def test_postgres_decide_does_not_queue_behind_concurrent_same_tenant_slow_reads
         def read(index):
             response = client.get(urls[index % len(urls)], headers=_conc_manager_headers(MANAGER))
             returned.append("read")
+            assert response.status_code == 200, response.text
             return response
 
         with ThreadPoolExecutor(max_workers=max(read_count, 1)) as pool:

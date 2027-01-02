@@ -34,7 +34,7 @@ Backward-compat note:
 
 from __future__ import annotations
 
-from functools import partial
+import inspect
 from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
@@ -926,7 +926,7 @@ def create_operator_router(
             )
 
         def listing_service(
-            state: dict[str, Any] | None, tenant_id: str, plain_read: str | None = None,
+            state: dict[str, Any] | None, tenant_id: str, **plain_read: Any,
         ) -> NetworkListingService:
             return NetworkListingService(
                 listing_repository=require_tenant_repository(
@@ -940,7 +940,6 @@ def create_operator_router(
                 # test-reset gate (ODP_E2E_MODE): production keeps the durable
                 # listing aggregate fail-closed empty until real intake writes.
                 seed_fixtures=allow_test_reset,
-                plain_read=plain_read,
                 tenant_id=tenant_id,
                 high_risk_write_guard=listing_write_guard,
                 feature_flags=listing_write_flags,
@@ -948,19 +947,29 @@ def create_operator_router(
                 review_decision_repository=require_tenant_repository(
                     sitescore_decision_repository_for_tenant, "sitescore_decision_repository", tenant_id,
                 ),
+                **plain_read,
             )
+
+        def listing_read(method: str) -> Any:
+            signature = inspect.signature(getattr(NetworkListingService, method))
+
+            def load(state: dict[str, Any] | None, tenant_id: str, args: tuple[Any, ...],
+                     kwargs: dict[str, Any]) -> NetworkListingService:
+                call = signature.bind_partial(None, *args, **kwargs)
+                return listing_service(state, tenant_id, plain_read=method,
+                                       plain_read_listing_id=call.arguments.get("listing_id"))
+
+            return load
 
         listing_resolver = DurableTenantServiceResolver(
             listing_state_repository,
             factory=listing_service,
             exporter=lambda service: service.export_state(),
             transactional_mutations=True,
-            # Writers outside this resolver never took its lock, so these reads
-            # lose nothing there. Fixture seeding writes on load, so the
-            # test-reset composition keeps every method serialized.
+            # Fixture seeding writes on load, so the test-reset composition
+            # keeps every method serialized.
             concurrent_reads={} if allow_test_reset else {
-                method: partial(listing_service, plain_read=method)
-                for method in NetworkListingService.PLAIN_READS
+                method: listing_read(method) for method in NetworkListingService.PLAIN_READS
             },
             mutating_methods={
                 "reset",

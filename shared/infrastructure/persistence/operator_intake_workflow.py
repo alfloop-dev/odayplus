@@ -116,7 +116,6 @@ class OperatorIntakeWorkflowRepository:
         self._tenant_id = tenant_id
         self._policy = policy
         self._in_transaction = False
-        store.refresh(tenant_id)
 
     def __getattr__(self, name: str) -> Any:
         # Presentation metadata and existing actor-bound replay records retain
@@ -125,8 +124,7 @@ class OperatorIntakeWorkflowRepository:
 
     @contextmanager
     def transaction(self, *, intake_id: str | None = None):
-        self._canonical.refresh(self._tenant_id)
-        with self._canonical.transaction():
+        with self._canonical._engine.lock:
             self._canonical._engine.query_one(
                 "SELECT pg_advisory_xact_lock(hashtextextended(?, 0)) AS locked",
                 (f"operator-intake-submission:{self._tenant_id}",),
@@ -136,13 +134,16 @@ class OperatorIntakeWorkflowRepository:
                 # Lock it before the refreshed authorization read; this also
                 # works across replicas that do not take our tenant lock.
                 self._canonical._read_locked(_STATE_COLLECTIONS["intakes"], f"{self._tenant_id}:{intake_id}")
+            # The one load of this command: everything it decides from is read
+            # after the locks above, and a failure puts back these rows.
             self._canonical.refresh(self._tenant_id)
-            self._in_transaction = True
-            try:
-                yield
-                self._canonical.flush()
-            finally:
-                self._in_transaction = False
+            with self._canonical.transaction():
+                self._in_transaction = True
+                try:
+                    yield
+                    self._canonical.flush()
+                finally:
+                    self._in_transaction = False
 
     def prepare_async_submission(self, job_queue: Any) -> None:
         if getattr(job_queue, "_engine", None) is not self._canonical._engine:
@@ -154,14 +155,17 @@ class OperatorIntakeWorkflowRepository:
 
         return DurableOutboxRepository(self._canonical._engine)
 
-    def _project(self, value: dict[str, Any]) -> dict[str, Any]:
-        return project_operator_intake(value, self._canonical.assignments, self._canonical.slas)
+    def _rows(self, *names: str) -> list[dict[str, Any]]:
+        """This command's own rows, or the committed ones read for this call."""
+        if self._in_transaction:
+            return [getattr(self._canonical, name) for name in names]
+        loaded = self._canonical.load_collections(self._tenant_id, names)
+        return [loaded[name] for name in names]
 
     def list_intakes(self) -> list[dict[str, Any]]:
-        if not self._in_transaction:
-            self._canonical.refresh(self._tenant_id)
+        intakes, assignments, slas = self._rows("intakes", "assignments", "slas")
         canonical = {
-            key: self._project(value) for key, value in self._canonical.intakes.items()
+            key: project_operator_intake(value, assignments, slas) for key, value in intakes.items()
             if value.get("scope", {}).get("tenant_id") == self._tenant_id
         }
         legacy = []
@@ -231,7 +235,7 @@ class OperatorIntakeWorkflowRepository:
         self._canonical.intakes[intake_id] = current
         if is_new:
             initialize_intake_workflow(self._canonical, current, self._policy)
-        intake.update(self._project(current))
+        intake.update(project_operator_intake(current, self._canonical.assignments, self._canonical.slas))
 
     def create_intake_if_absent(self, intake: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         with self.transaction(intake_id=intake["id"]):
@@ -242,14 +246,14 @@ class OperatorIntakeWorkflowRepository:
             return deepcopy(intake), True
 
     def get_promotion(self, promotion_id: str) -> dict[str, Any] | None:
-        value = self._canonical.promotions.get(promotion_id)
+        value = self._rows("promotions")[0].get(promotion_id)
         if value is None:
             value = self._legacy.get_promotion(promotion_id)
         return deepcopy(value) if value and value.get("tenant_id") == self._tenant_id else None
 
     def list_promotions(self) -> list[dict[str, Any]]:
         values = {value["promotion_decision_id"]: value for value in self._legacy.list_promotions()}
-        values.update(self._canonical.promotions)
+        values.update(self._rows("promotions")[0])
         return [deepcopy(value) for value in values.values() if value.get("tenant_id") == self._tenant_id]
 
     def save_promotion(self, promotion: dict[str, Any]) -> None:

@@ -14,13 +14,15 @@ from shared.infrastructure.persistence.operator_domains import (
 )
 
 ServiceFactory = Callable[[dict[str, Any] | None, str], Any]
+# Also receives the positional and keyword arguments of the call.
+ReadServiceFactory = Callable[[dict[str, Any] | None, str, tuple[Any, ...], dict[str, Any]], Any]
 ServiceExporter = Callable[[Any], dict[str, Any]]
 AfterSave = Callable[[Any, str], None]
 
-# How many times a concurrent read loads its rows, the first time included, and
-# finds that a command of the same tenant committed meanwhile, before it excludes
-# commands for one last load.
-_READ_LOADS = 3
+# A row lock inside a snapshot is refused once its row has changed since. The
+# whole load then starts again on a new snapshot, at most this often.
+_READ_ATTEMPTS = 3
+_SERIALIZATION_FAILURE = "40001"
 
 
 class DurableTenantServiceResolver:
@@ -32,9 +34,9 @@ class DurableTenantServiceResolver:
 
     ``concurrent_reads`` are the exception: they run without the tenant lock, so
     a command never waits for them one by one.  Each names the factory that
-    loads the rows it answers from.  Declare a method only if it writes nothing
-    and reads no more of those rows later; ``_read_service`` keeps them from
-    mixing two commands.
+    loads, from one database snapshot, every row the method answers from.
+    Declare a method only if it writes nothing and its service reads none of
+    those rows later.
     """
 
     def __init__(
@@ -44,7 +46,7 @@ class DurableTenantServiceResolver:
         factory: ServiceFactory,
         exporter: ServiceExporter,
         mutating_methods: Collection[str],
-        concurrent_reads: Mapping[str, ServiceFactory] | None = None,
+        concurrent_reads: Mapping[str, ReadServiceFactory] | None = None,
         after_save: AfterSave | None = None,
         transactional_mutations: bool = False,
     ) -> None:
@@ -85,58 +87,63 @@ class DurableTenantServiceResolver:
         **kwargs: Any,
     ) -> Any:
         if method_name in self._concurrent_reads:
-            service = self._read_service(partition_tenant_id, method_name)
+            service = self._read_service(partition_tenant_id, method_name, args, kwargs)
             return self._invoke_service(service, partition_tenant_id, method_name, args, kwargs)
         with self._lock_for(partition_tenant_id), self._mutation_transaction(partition_tenant_id, method_name):
-            service, scope = self._bind(
-                partition_tenant_id, method_name, self._load(partition_tenant_id, method_name),
-            )
+            state = self._load(partition_tenant_id, method_name)
+            with self._unavailable(f"{method_name}.bind"):
+                service = self._factory(state, partition_tenant_id)
+                mutation = method_name in self._mutating_methods
+                scope = (service.transaction_scope(self._repository.engine, partition_tenant_id)
+                         if mutation and self._transactional_mutations else nullcontext())
             with scope:
                 return self._invoke_service(service, partition_tenant_id, method_name, args, kwargs)
 
-    def _read_service(self, tenant_id: str, method_name: str) -> Any:
-        """Build a service whose rows all precede, or all follow, each command.
+    def _read_service(self, tenant_id: str, method_name: str, args: tuple, kwargs: dict[str, Any]) -> Any:
+        """Build a service whose rows are all from one moment of the database.
 
-        The rows come from several queries, and a command may commit between
-        two of them.  Every command saves the aggregate in the transaction of
-        its other writes, so an aggregate that is unchanged after the last
-        query proves that none did.  If commands keep committing, the last load
-        runs under the exclusion a command itself takes.  The method runs after
-        that lock is released, however slow it is.
+        Each row comes from its own query, and a command, a V1 command or a
+        worker of any process may commit between two of them.  One snapshot for
+        all of them shows such a commit whole or not at all.  The method runs
+        after the snapshot is closed, so it holds no lock however slow it is.
         """
-        state = self._load(tenant_id, method_name)
-        for _ in range(_READ_LOADS):
-            service, _ = self._bind(tenant_id, method_name, state)
-            loaded, state = state, self._load(tenant_id, method_name)
-            if state == loaded:
-                return service
-        with self._lock_for(tenant_id), self._tenant_transaction(tenant_id, method_name):
-            service, _ = self._bind(tenant_id, method_name, self._load(tenant_id, method_name))
-            return service
+        attempt = 1
+        while True:
+            try:
+                with self._unavailable(f"{method_name}.bind"), self._read_snapshot():
+                    service = self._concurrent_reads[method_name](
+                        self._load(tenant_id, method_name), tenant_id, args, kwargs)
+                    if self._transactional_mutations:
+                        # Rows on another engine would be outside this snapshot.
+                        service.transaction_scope(self._repository.engine, tenant_id)
+                    return service
+            except HTTPException as exc:
+                if (attempt == _READ_ATTEMPTS
+                        or getattr(exc.__cause__, "sqlstate", None) != _SERIALIZATION_FAILURE):
+                    raise
+                attempt += 1
+
+    @contextmanager
+    def _read_snapshot(self):
+        engine = self._repository.engine
+        if engine is None:
+            yield
+            return
+        with engine.transaction():
+            # SQLite has one connection, which this transaction already holds.
+            if getattr(engine, "dialect", None) == "postgresql":
+                engine.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            yield
 
     def _load(self, tenant_id: str, method_name: str) -> dict[str, Any] | None:
-        try:
+        with self._unavailable(f"{method_name}.load"):
             return self._repository.load(tenant_id)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={
-                    "code": "OPERATOR_DOMAIN_PERSISTENCE_UNAVAILABLE",
-                    "operation": f"{method_name}.load",
-                    "message": f"{type(exc).__name__}: {exc}",
-                },
-            ) from exc
 
-    def _bind(self, tenant_id: str, method_name: str, state: dict[str, Any] | None) -> tuple[Any, Any]:
-        """Return the fresh service and the scope its method must run in."""
+    @staticmethod
+    @contextmanager
+    def _unavailable(operation: str):
         try:
-            service = self._concurrent_reads.get(method_name, self._factory)(state, tenant_id)
-            scope = (service.transaction_scope(self._repository.engine, tenant_id)
-                     if method_name in self._mutating_methods and self._transactional_mutations
-                     else nullcontext())
-            return service, scope
+            yield
         except HTTPException:
             raise
         except Exception as exc:
@@ -144,21 +151,14 @@ class DurableTenantServiceResolver:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail={
                     "code": "OPERATOR_DOMAIN_PERSISTENCE_UNAVAILABLE",
-                    "operation": f"{method_name}.bind",
+                    "operation": operation,
                     "message": f"{type(exc).__name__}: {exc}",
                 },
             ) from exc
 
     @contextmanager
     def _mutation_transaction(self, tenant_id: str, method_name: str):
-        with (self._tenant_transaction(tenant_id, method_name)
-              if method_name in self._mutating_methods else nullcontext()):
-            yield
-
-    @contextmanager
-    def _tenant_transaction(self, tenant_id: str, method_name: str):
-        """Exclude every command of this tenant, in any process, until it ends."""
-        if not self._transactional_mutations:
+        if not self._transactional_mutations or method_name not in self._mutating_methods:
             yield
             return
         engine = self._repository.engine
