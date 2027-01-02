@@ -8278,7 +8278,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         board_text = self.status_path.read_text(encoding="utf-8")
         queue_text = self.event_queue_path.read_text(encoding="utf-8")
         warning_a = self._exact_missing_branch_warning(task_a)
-        warning_b = self._exact_missing_branch_warning(task_b)
         marker = runtime_state.REMOTE_BRANCH_OBSERVED_FIELD
         runs = {run_id: worker["pid"] for run_id, worker in state["workers"].items()}
         head_a = Path(state["worker_worktrees"]["leases"][task_a][
@@ -8342,56 +8341,68 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         fired = [False]
                         armed = [False]
 
-                        def trigger_failure() -> None:
-                            if fired[0]:
+                        def trigger_failure(_fired=fired, _failure=failure) -> None:
+                            if _fired[0]:
                                 return
-                            fired[0] = True
-                            if failure == "exit":
+                            _fired[0] = True
+                            if _failure == "exit":
                                 pass
-                            elif failure == "detach":
+                            elif _failure == "detach":
                                 head_a.write_text(detached_a, encoding="utf-8")
                             else:
                                 drop_event_a()
 
-                        def obligation(task, *args, **kwargs):
-                            if trigger == "obligation" and armed[0] and task.get("id") == task_b:
-                                trigger_failure()
+                        def obligation(
+                            task, *args, _trigger=trigger, _armed=armed, _fire=trigger_failure, **kwargs
+                        ):
+                            if _trigger == "obligation" and _armed[0] and task.get("id") == task_b:
+                                _fire()
                             return real_obligation(task, *args, **kwargs)
 
-                        def has_ended(process):
+                        def has_ended(process, _failure=failure, _fired=fired):
                             ended = real_has_ended(process)
-                            if failure == "exit" and fired[0]:
+                            if _failure == "exit" and _fired[0]:
                                 of = re.search(r"^Pid:\t(\d+)$", Path(f"/proc/self/fdinfo/{process}").read_text(), re.M)
                                 if of and int(of[1]) == ctx_a["pid"]:
                                     return True
                             return ended
 
-                        def read(handle, size):
+                        def read(
+                            handle, size, _trigger=trigger, _armed=armed, _fired=fired, _fire=trigger_failure
+                        ):
                             data = real_read(handle, size)
                             if (
-                                trigger == "notify_parse"
-                                and armed[0]
-                                and not fired[0]
+                                _trigger == "notify_parse"
+                                and _armed[0]
+                                and not _fired[0]
                                 and "inotify" in os.readlink(f"/proc/self/fd/{handle}")
                             ):
-                                trigger_failure()
+                                _fire()
                             return data
 
                         real_hold = dispatch_engine._InitialExecutions.hold
 
-                        def hold_with_unrelated(self_exec, execution, deadline):
-                            res = real_hold(self_exec, execution, deadline)
+                        def hold_with_unrelated(
+                            self_exec,
+                            execution,
+                            deadline,
+                            _real_hold=real_hold,
+                            _trigger=trigger,
+                            _armed=armed,
+                            _fired=fired,
+                        ):
+                            res = _real_hold(self_exec, execution, deadline)
                             if (
-                                trigger == "notify_parse"
-                                and armed[0]
-                                and not fired[0]
+                                _trigger == "notify_parse"
+                                and _armed[0]
+                                and not _fired[0]
                                 and execution.run.task_id == task_b
                             ):
                                 self._write_unrelated(head_b.parent, 1)
                             return res
 
-                        def arm_after_recent() -> None:
-                            armed[0] = True
+                        def arm_after_recent(_armed=armed) -> None:
+                            _armed[0] = True
 
                         with (
                             mock.patch.object(
@@ -8444,15 +8455,17 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     armed = [False]
 
                     class InstallSwapKernel:
-                        def __init__(self, *args, **kwargs) -> None:
+                        def __init__(self, *args, _armed=armed, _swapped=swapped, **kwargs) -> None:
                             self._lib = real_add_watch(*args, **kwargs)
+                            self._armed = _armed
+                            self._swapped = _swapped
 
                         def __getattr__(self, name):
                             return getattr(self._lib, name)
 
                         def inotify_add_watch(self, handle, directory, mask) -> int:
-                            if armed[0] and not swapped[0] and directory == os.fsencode(str(sym_root)):
-                                swapped[0] = True
+                            if self._armed[0] and not self._swapped[0] and directory == os.fsencode(str(sym_root)):
+                                self._swapped[0] = True
                                 top_link.unlink()
                                 top_link.symlink_to(new_target)
                             return self._lib.inotify_add_watch(handle, directory, mask)
@@ -8462,10 +8475,18 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
                     real_hold = dispatch_engine._InitialExecutions.hold
 
-                    def hold_flip(self_exec, execution, deadline):
-                        res = real_hold(self_exec, execution, deadline)
-                        if armed[0] and swapped[0] and not flipped[0] and execution.run.task_id == task_b:
-                            flipped[0] = True
+                    def hold_flip(
+                        self_exec,
+                        execution,
+                        deadline,
+                        _real_hold=real_hold,
+                        _armed=armed,
+                        _swapped=swapped,
+                        _flipped=flipped,
+                    ):
+                        res = _real_hold(self_exec, execution, deadline)
+                        if _armed[0] and _swapped[0] and not _flipped[0] and execution.run.task_id == task_b:
+                            _flipped[0] = True
                             inner_link.unlink()
                             inner_link.symlink_to(inner_foreign)
                         return res
@@ -8476,7 +8497,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         mock.patch.object(dispatch_engine._InitialExecutions, "hold", hold_flip),
                     ):
                         for _rnd in range(2):
-                            _reads, judged = self._watched_round(after, after={"recent": lambda: armed.__setitem__(0, True)})
+                            _reads, judged = self._watched_round(
+                                after, after={"recent": lambda _armed=armed: _armed.__setitem__(0, True)}
+                            )
                             self.assertTrue(swapped[0] and flipped[0])
                             self.assertEqual(judged[task_a], (False, False))
                             self.assertEqual(self.task_record(task_a)["next"], warning_a)
@@ -8496,24 +8519,35 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 timed_out = [False]
                 in_last_proof = [False]
 
-                def push_on_hold(self_exec, execution, deadline):
+                def push_on_hold(
+                    self_exec,
+                    execution,
+                    deadline,
+                    _in_last=in_last_proof,
+                    _pushed=pushed,
+                    _late_target=late_target,
+                ):
                     res = real_hold(self_exec, execution, deadline)
-                    if in_last_proof[0] and not pushed[0] and execution.run.task_id == task_b:
-                        pushed[0] = True
+                    if _in_last[0] and not _pushed[0] and execution.run.task_id == task_b:
+                        _pushed[0] = True
                         self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=ctx_a["worktree_path"])
-                        if late_target == "queue":
+                        if _late_target == "queue":
                             self.event_queue_path.write_text(queue_text, encoding="utf-8")
                     return res
 
-                def queue_timeout(*args, **kwargs):
-                    if late_target == "queue" and pushed[0] and not timed_out[0]:
-                        timed_out[0] = True
+                def queue_timeout(
+                    *args, _late_target=late_target, _pushed=pushed, _timed_out=timed_out, **kwargs
+                ):
+                    if _late_target == "queue" and _pushed[0] and not _timed_out[0]:
+                        _timed_out[0] = True
                         raise TimeoutError("queue recheck timeout")
                     return real_queue(*args, **kwargs)
 
-                def call_before_timeout(deadline, fn, *, name):
-                    if late_target == "proc" and pushed[0] and name == ("records", task_a):
-                        timed_out[0] = True
+                def call_before_timeout(
+                    deadline, fn, *, name, _late_target=late_target, _pushed=pushed, _timed_out=timed_out
+                ):
+                    if _late_target == "proc" and _pushed[0] and name == ("records", task_a):
+                        _timed_out[0] = True
                         raise TimeoutError("proc recheck timeout")
                     return real_call_before(deadline, fn, name=name)
 
@@ -8522,7 +8556,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     mock.patch.object(supervisor, "load_event_queue", side_effect=queue_timeout),
                     mock.patch.object(dispatch_engine, "call_before", side_effect=call_before_timeout),
                 ):
-                    reads, judged = self._watched_round(after, after={"recent": lambda: in_last_proof.__setitem__(0, True)})
+                    reads, judged = self._watched_round(
+                        after, after={"recent": lambda _in_last=in_last_proof: _in_last.__setitem__(0, True)}
+                    )
                 self.assertEqual(len(reads), 5)
                 self.assertTrue(pushed[0] and timed_out[0])
                 self.assertEqual(judged[task_a], (None, False))
