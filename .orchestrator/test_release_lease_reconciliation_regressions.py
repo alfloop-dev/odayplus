@@ -2838,10 +2838,11 @@ def _fail_git(monkeypatch: pytest.MonkeyPatch, reason: str) -> list[str]:
             return completed(command, 128 if failed else 0, stdout="" if failed else f"{'d' * 40}\trefs/heads/dev\n")
         if command[0] != "git":
             return external(command, **kwargs)
+        subcmd = command[2] if command[1:2] == ["--no-replace-objects"] and len(command) > 2 else command[1]
         status = {("git_not_ancestor", "merge-base"): 1, ("git_merge_base_failed", "merge-base"): 128,
-                  ("git_diff_failed", "diff"): 128, ("git_log_failed", "log"): 128}.get((reason, command[1]), 0)
-        if status or reason == "git_other_paths" and command[1] in ("diff", "log"):
-            fired.append(command[1])
+                  ("git_diff_failed", "diff"): 128, ("git_log_failed", "log"): 128}.get((reason, subcmd), 0)
+        if status or reason == "git_other_paths" and subcmd in ("diff", "log"):
+            fired.append(subcmd)
         if status and kwargs.get("check"):
             raise bridge.subprocess.CalledProcessError(status, command, stderr="test-only-denied")
         return completed(command, status, stdout="apps/api/main.py\n" if reason == "git_other_paths" else "")
@@ -3719,7 +3720,7 @@ def test_a_refusal_judges_the_request_deadline_when_it_is_written(
 
 @pytest.mark.parametrize("lookup", ["read", "failed"])
 @pytest.mark.parametrize("crossed", [None, "prewrite", "issuing"])
-@pytest.mark.parametrize("key, found", [("same", []), ("other", [_OTHER_KEY]), ("missing", [])])
+@pytest.mark.parametrize("key, found", [("same", []), ("other", [_OTHER_KEY]), ("missing", [bridge._VERIFICATION_MATERIAL_UNAVAILABLE])])
 def test_a_lease_this_round_signed_expires_only_under_a_key_that_verifies_it(
     harness: dict, default_entry: dict, isolated_native_store, monkeypatch: pytest.MonkeyPatch,
     key: str, found: list[str], crossed: str | None, lookup: str,
@@ -3753,16 +3754,16 @@ def test_a_lease_this_round_signed_expires_only_under_a_key_that_verifies_it(
     monkeypatch.setattr(bridge, "issuance_errors", evaluate)
     monkeypatch.setattr(store, "list_keyed_records", list_keyed_records)
     revoked = _count_revocations(harness, monkeypatch)
-    # Under v15 Finding #4, a configured verification key that rejects the signing key
-    # refuses BEFORE durable write (zero new durable leases written by a wrong key).
-    written = crossed != "prewrite" and key != "other"
-    expired = crossed is not None and key != "other"
+    # Under v20 Item #4, a missing or mismatched independent verification key refuses
+    # BEFORE secret load and durable write (zero new durable leases written).
+    written = crossed != "prewrite" and key == "same"
+    expired = crossed is not None and key == "same"
     failed = written and lookup == "failed"
     assert default_entry["run"](clock=lambda: clock[0])
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert bool(listing) is failed
-    dispatched = key != "other" and not expired and not failed
-    assert default_entry["calls"] == ["secret", *(["dispatch"] if dispatched else [])]
+    dispatched = key == "same" and not expired and not failed
+    assert default_entry["calls"] == ([] if key == "missing" else ["secret", *(["dispatch"] if dispatched else [])])
     if dispatched:
         assert record["state"] == "dispatched"
     else:

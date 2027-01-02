@@ -1313,3 +1313,148 @@ def test_registry_admission_and_admit_release_ignore_git_replace_graft(
         assert bound["store"].get(bound["lease"]["lease_id"])["state"] == STATE_ISSUED
     finally:
         run_git("replace", "-d", drift_sha)
+
+
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "gs://bucket",
+        "gs://bucket/",
+        "gs://bucket///",
+        "gs://bucket?env=staging",
+        "gs://bucket/?env=staging",
+        "gs://bucket/#frag",
+        "GS://bucket/leases",
+    ],
+)
+def test_prefixless_or_invalid_gcs_active_and_lineage_uris_rejected_with_zero_consumption(
+    tmp_path: Path, bad_uri: str,
+) -> None:
+    """Hosted active and lineage URIs require a normalized non-empty GCS prefix."""
+    from delivery_toolchain.release.check_runtime_admission import admit_release
+
+    repo, candidate, e1, _ = _evidence_chain(tmp_path)
+    bound = _make_bound_release(
+        tmp_path,
+        candidate,
+        e1,
+        github_repository="example/odayplus",
+        dispatch_ref="release/dev",
+        dispatch_ref_sha=e1,
+    )
+
+    # 1. CLI rejects bad active --lease-state-dir before opening any store.
+    rc_active = main([
+        "--sha", e1,
+        "--environment", "staging",
+        "--task-id", TASK_ID,
+        "--lease-file", str(bound["lease_path"]),
+        "--lease-state-dir", bad_uri,
+        "--public-key-file", str(bound["public_key_path"]),
+        "--registry", str(bound["registry_path"]),
+        "--manifest", str(bound["manifest_path"]),
+        "--manifest-digest", bound["manifest"]["manifest_digest"],
+        "--require-manifest-digest",
+        "--dispatch-repository", "example/odayplus",
+        "--dispatch-ref", "release/dev",
+        "--require-dispatch-binding",
+        "--receipt", str(bound["receipt_path"]),
+    ])
+    assert rc_active == 1
+    assert bound["store"].get(bound["lease"]["lease_id"])["state"] == STATE_ISSUED
+
+    # 2. CLI rejects bad --lineage-state-uri before opening any store or consuming.
+    rc_lineage = main([
+        "--sha", e1,
+        "--environment", "staging",
+        "--task-id", TASK_ID,
+        "--lease-file", str(bound["lease_path"]),
+        "--lease-state-dir", str(bound["state_dir"]),
+        "--lineage-state-uri", bad_uri,
+        "--public-key-file", str(bound["public_key_path"]),
+        "--registry", str(bound["registry_path"]),
+        "--manifest", str(bound["manifest_path"]),
+        "--manifest-digest", bound["manifest"]["manifest_digest"],
+        "--require-manifest-digest",
+        "--dispatch-repository", "example/odayplus",
+        "--dispatch-ref", "release/dev",
+        "--require-dispatch-binding",
+        "--receipt", str(bound["receipt_path"]),
+    ])
+    assert rc_lineage == 1
+    receipt = json.loads(bound["receipt_path"].read_text(encoding="utf-8"))
+    assert any("--lineage-state-uri" in e for e in receipt["errors"]), receipt["errors"]
+    assert bound["store"].get(bound["lease"]["lease_id"])["state"] == STATE_ISSUED
+
+    # 3. Direct admit_release API also refuses a prefixless active store URI with zero consumption.
+    class _FakePrefixlessStore:
+        directory = bad_uri
+
+        def get(self, lease_id: str):
+            return bound["store"].get(lease_id)
+
+        def consume(self, *args, **kwargs):
+            pytest.fail("prefixless GCS store must never consume")
+
+    admitted, errors, _ = admit_release(
+        bound["registry"],
+        bound["lease"],
+        release_sha=e1,
+        environment="dev",
+        task_id=TASK_ID,
+        public_key=bound["public_key"],
+        state_store=_FakePrefixlessStore(),
+        manifest=bound["manifest"],
+        manifest_digest=bound["manifest"]["manifest_digest"],
+        consumed_by="run-prefixless",
+        dispatch_repository="example/odayplus",
+        dispatch_ref="release/dev",
+        require_dispatch_binding=True,
+        root=repo,
+    )
+    assert not admitted
+    assert any("--lease-state-dir" in e for e in errors), errors
+    assert bound["store"].get(bound["lease"]["lease_id"])["state"] == STATE_ISSUED
+
+
+def test_staging_initial_release_rejects_normalized_gcs_lineage_alias_without_consuming(
+    tmp_path: Path,
+) -> None:
+    """Alias URIs for the same GCS bucket/prefix are caught as staging's own store."""
+    from delivery_toolchain.release.check_runtime_admission import (
+        initial_release_admission_errors,
+    )
+
+    class _FakeStore:
+        def __init__(self, directory: str) -> None:
+            self.directory = directory
+
+        def list_keyed_records(self):
+            pytest.fail("same-store alias must not be read as production lineage")
+
+    manifest = {
+        "schema_version": 2,
+        "release_id": RELEASE_ID,
+        "candidate_sha": SHA,
+        "manifest_digest": "sha256:" + "a" * 64,
+        "initial_release_recovery": {"reason": "test"},
+    }
+    errors = initial_release_admission_errors(
+        manifest,
+        environment="staging",
+        receipt={"verified_at": datetime.now(UTC).isoformat()},
+        state_store=_FakeStore("gs://shared-bucket/staging-leases"),
+        lineage_state_store=_FakeStore("gs://shared-bucket//staging-leases///?env=prod#frag"),
+        now=datetime.now(UTC),
+    )
+    assert any("--lineage-state-uri names the staging lease store itself" in e for e in errors), errors
+
+    prod_errors = initial_release_admission_errors(
+        manifest,
+        environment="production",
+        receipt={"verified_at": datetime.now(UTC).isoformat()},
+        state_store=_FakeStore("gs://shared-bucket/prod-leases"),
+        lineage_state_store=_FakeStore("gs://shared-bucket/other-leases"),
+        now=datetime.now(UTC),
+    )
+    assert any("a different --lineage-state-uri is refused" in e for e in prod_errors), prod_errors

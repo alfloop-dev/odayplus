@@ -3821,21 +3821,29 @@ def _reservation_checkpointed_lease_ids(reservation: dict[str, Any]) -> set[str]
     return candidate_ids
 
 
-def _reservation_lease_now_present(
-    state_store: LeaseStateStore,
+def _reservation_write_cannot_be_excluded(
+    state_store: LeaseStateStore | None,
     reservation: dict[str, Any],
     *,
-    seen_keys: set[str] | frozenset[str] = frozenset(),
+    stored: list[tuple[str, dict[str, Any]]],
+    lookup_failed: bool,
 ) -> bool:
-    """Return True if any lease id checkpointed on *reservation* newly appeared.
-
-    Called only while holding ``_task_issuance_lock`` so a concurrent writer that
-    just won the lock and created its durable lease is never mistakenly blocked.
-    Skips IDs already in *seen_keys* (seen during initial admission) and fails
-    closed (returns True) on any lookup error so the reservation stays intact.
-    """
+    """Return True if a checkpointed lease on *reservation* may have been written or is unknown."""
     candidate_ids = _reservation_checkpointed_lease_ids(reservation)
-    for lease_id in sorted(candidate_ids - set(seen_keys)):
+    if not candidate_ids:
+        return False
+    if state_store is None or lookup_failed:
+        return True
+    seen_by_id: dict[str, list[dict[str, Any]]] = {}
+    for key, row in stored:
+        for lease_key in (key, *_claimed_lease_ids(row)):
+            seen_by_id.setdefault(lease_key, []).append(row)
+    for lease_id in sorted(candidate_ids):
+        rows = seen_by_id.get(lease_id)
+        if rows:
+            if any(not _is_known_lease_state(row.get("state")) for row in rows):
+                return True
+            continue
         try:
             if state_store.get(lease_id) is not None:
                 return True
@@ -4257,23 +4265,17 @@ def _process_single_release_task(
                 if still_reserved is None:
                     return changed, None, [_AUTHORIZATION_CHANGED]
                 status, task, request = still_reserved
-                if _reservation_checkpointed_lease_ids(reservation) and (
-                    unsettled
-                    or state_store is None
-                    or _reservation_lease_now_present(
-                        state_store,
-                        reservation,
-                        seen_keys={
-                            lease_key
-                            for key, row in reconciliation.stored
-                            for lease_key in (key, *_claimed_lease_ids(row))
-                        },
-                    )
+                lookup_failed = _LEASE_LOOKUP_FAILED in unowned_conflicts
+                if _reservation_write_cannot_be_excluded(
+                    state_store,
+                    reservation,
+                    stored=reconciliation.stored,
+                    lookup_failed=lookup_failed,
                 ):
                     return (
                         changed,
                         None,
-                        _sanitize_errors(refusals) if (unsettled or state_store is None) else [_AUTHORIZATION_CHANGED],
+                        _sanitize_errors(refusals) if (lookup_failed or state_store is None) else [_AUTHORIZATION_CHANGED],
                     )
             # Uncertainty about another record refuses dispatch, but it is
             # not a reason to revoke this approval's own verified lease.

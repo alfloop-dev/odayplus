@@ -1335,6 +1335,27 @@ def test_v15_clean_subprocess_cli_starts_and_handles_refusal_and_valid_issue(tmp
     assert not out_file.exists()
     assert list(gcs_dir.rglob("*.json")) == []
 
+    # 1b. Missing independent verification public key refuses cleanly in a clean subprocess.
+    (canonical_root / "ai-status.json").write_text(
+        json.dumps(build_status(dependency_status="done", request=build_request(manifest))),
+        encoding="utf-8",
+    )
+    env_no_pub = {k: v for k, v in clean_env.items() if k != "ODP_RELEASE_LEASE_PUBLIC_KEY"}
+    no_pub = subprocess.run(base_cmd, cwd=canonical_root, env=env_no_pub, capture_output=True, text=True, check=False)
+    assert no_pub.returncode == 1, no_pub.stdout + no_pub.stderr
+    assert bridge._VERIFICATION_MATERIAL_UNAVAILABLE in no_pub.stderr
+    assert not out_file.exists()
+    assert list(gcs_dir.rglob("*.json")) == []
+
+    # 1c. Mismatched independent verification public key refuses cleanly in a clean subprocess.
+    _, wrong_public_pem = generate_keypair()
+    env_wrong_pub = dict(clean_env, ODP_RELEASE_LEASE_PUBLIC_KEY=wrong_public_pem.decode())
+    wrong_pub = subprocess.run(base_cmd, cwd=canonical_root, env=env_wrong_pub, capture_output=True, text=True, check=False)
+    assert wrong_pub.returncode == 1, wrong_pub.stdout + wrong_pub.stderr
+    assert "key_id" in wrong_pub.stderr or "signature" in wrong_pub.stderr
+    assert not out_file.exists()
+    assert list(gcs_dir.rglob("*.json")) == []
+
     # 2. Valid request succeeds end-to-end in the clean subprocess.
     (canonical_root / "ai-status.json").write_text(
         json.dumps(build_status(dependency_status="done", request=build_request(manifest))),

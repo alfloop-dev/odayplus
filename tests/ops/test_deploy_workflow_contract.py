@@ -1297,6 +1297,8 @@ def test_cutover_instructions_name_every_store_and_never_allow_one_side_first() 
     for required in (
         "ODP_RELEASE_LEASE_STATE_URI",
         "ODP_PRODUCTION_RELEASE_LEASE_STATE_URI",
+        "ODP_RELEASE_LEASE_PUBLIC_KEY",
+        "PANTHEON_STATUS_ROOT",
         "retired_state_uris",
         "non-evidence paths",
         "enabled: false",
@@ -1307,7 +1309,12 @@ def test_cutover_instructions_name_every_store_and_never_allow_one_side_first() 
         "refs/tags/<ref>",
         "refs/tags/<ref>^{}",
         "同名歧義",
-        "git fetch --no-tags --no-write-fetch-head",
+        "git --no-replace-objects ls-remote",
+        "git --no-replace-objects fetch --no-tags --no-write-fetch-head",
+        "git --no-replace-objects grep",
+        "git --no-replace-objects show",
+        "實際 40 碼 commit SHA",
+        "實際 40 碼 SHA",
         "RELEASE_GATE_REGISTRY.json",
         "RELEASE_MANIFEST.json",
         "--lineage-state-uri names the staging lease store itself",
@@ -1339,6 +1346,61 @@ def test_cutover_instructions_name_every_store_and_never_allow_one_side_first() 
     assert all("--state-dir gs://" in line for line in lease_commands)
     for forbidden in ("--release-sha", "--status ", "--registry ", "--manifest ", "--archive-dir "):
         assert all(forbidden not in line for line in lease_commands)
+
+    # Confirm process-global GIT_NO_REPLACE_OBJECTS mutation helper is removed.
+    for path in (
+        ROOT / "delivery_toolchain/release/check_runtime_admission.py",
+        ROOT / ".orchestrator/release_lease_integration.py",
+    ):
+        assert "without_git_replace_objects" not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("environment", "active_uri", "prod_uri", "expected_rc", "expected_err"),
+    [
+        ("dev", "gs://bkt/dev-leases", "", 0, ""),
+        ("staging", "gs://bkt/staging-leases", "gs://bkt/prod-leases", 0, ""),
+        ("staging", "gs://bkt/staging-leases", "", 0, ""),
+        ("dev", "gs://bkt", "", 1, "requires a shared gs://bucket/prefix state URI"),
+        ("dev", "gs://bkt/", "", 1, "requires a shared gs://bucket/prefix state URI"),
+        ("dev", "gs://bkt///", "", 1, "requires a shared gs://bucket/prefix state URI"),
+        ("dev", "gs://bkt/?env=dev", "", 1, "requires a shared gs://bucket/prefix state URI"),
+        ("dev", "gs://bkt/#dev", "", 1, "requires a shared gs://bucket/prefix state URI"),
+        ("dev", "GS://bkt/dev-leases", "", 1, "requires a shared gs://bucket/prefix state URI"),
+        ("staging", "gs://bkt/staging-leases", "gs://bkt///", 1, "ODP_PRODUCTION_RELEASE_LEASE_STATE_URI"),
+        ("staging", "gs://bkt/staging-leases", "gs://bkt/?env=prod", 1, "ODP_PRODUCTION_RELEASE_LEASE_STATE_URI"),
+        (
+            "staging",
+            "gs://bkt/shared",
+            "gs://bkt//shared///?env=prod#frag",
+            1,
+            "must not match staging's normalized lease store",
+        ),
+    ],
+)
+def test_validate_shared_lease_store_step_uses_canonical_parser(
+    environment: str, active_uri: str, prod_uri: str, expected_rc: int, expected_err: str,
+) -> None:
+    admission = _release_jobs()["admission"]
+    step = _named_step(admission, "Validate shared lease store configuration")
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(ROOT),
+        "RELEASE_ENVIRONMENT": environment,
+        "RELEASE_LEASE_STATE_URI": active_uri,
+        "PRODUCTION_LEASE_STATE_URI": prod_uri,
+    }
+    proc = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+    if expected_err:
+        assert expected_err in proc.stderr, proc.stderr
 
 
 def test_environment_inputs_support_dev_staging_production() -> None:
