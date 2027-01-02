@@ -373,6 +373,7 @@ def task_reality_findings(
     waiting_for_is_historical: bool = False,
     unpublished_initial_execution: bool = False,
     pr_head_branch_exists: bool | None = None,
+    pr_head_branch_usable: Any = _UNSET,
 ) -> list[dict[str, Any]]:
     """Describe every way ``task`` disagrees with what it names.
 
@@ -442,10 +443,15 @@ def task_reality_findings(
         if (
             pr_state == "OPEN"
             and pull_request_record is not None
-            and _pull_request_head_is_same_repository(pull_request_record)
-            and branch_name_is_usable(pr_head_ref)
+            and pr_head_ref
             and pr_head_ref != branch
             and pr_head_branch_exists is True
+            and _pull_request_head_is_same_repository(pull_request_record)
+            and (
+                pr_head_branch_usable is True
+                if pr_head_branch_usable is not _UNSET
+                else branch_name_is_usable(pr_head_ref)
+            )
         ):
             findings.append(
                 {
@@ -670,6 +676,7 @@ def reconcile_tasks(
             waiting_for_is_historical=reality.get("waiting_for_is_historical", False),
             unpublished_initial_execution=reality.get("unpublished_initial_execution", False),
             pr_head_branch_exists=reality.get("pr_head_branch_exists"),
+            pr_head_branch_usable=reality.get("pr_head_branch_usable", _UNSET),
         )
         if not findings:
             continue

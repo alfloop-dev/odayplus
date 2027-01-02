@@ -3496,14 +3496,13 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 self.assertEqual(
                     poll("recent", change, activity="unreadable", unanswered=("list 2",)), (warning, False)
                 )
-        # A last proof whose queue/records read times out cannot rule out a
-        # post-`recent` first push, so it stays unknown instead of overwriting
-        # `next` from pre-push lists (v100 item 1A). Once the event is confirmed
-        # replaced or the checkout finishes while pruned, the warning stands.
+        # A last proof that ran out of time excuses nothing by what the first one
+        # read: the queue must have confirmed the event again. Once it has, a late
+        # checkout leaves the card open.
         for late, unanswered, change, left in (
-            ("queue", (), nothing, note),
-            ("queue", (), prune_event, note),
-            ("queue", ("list 2",), prune_event, note),
+            ("queue", (), nothing, warning),
+            ("queue", (), prune_event, warning),
+            ("queue", ("list 2",), prune_event, warning),
             # It opened the queue before the event was taken off, and read it in time.
             ("replaced", (), nothing, warning),
             ("replaced", ("list 2",), nothing, warning),
@@ -4235,8 +4234,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                             )
                             # Where the main checkout leads counts for both.
                             of_healthy = unproven if ends == "another origin, by the main checkout" else excused
+                            of_delivered = (None, False) if ends == "another origin, by the main checkout" else unproven
                             self.assertEqual(
-                                judged, {"T-A-SLOW": of_slow, "T-B-HEALTHY": of_healthy, "T-C-DELIVERED": unproven}
+                                judged, {"T-A-SLOW": of_slow, "T-B-HEALTHY": of_healthy, "T-C-DELIVERED": of_delivered}
                             )
                             self.assertEqual(
                                 self.task_record("T-A-SLOW")["next"], warned if of_slow == unproven else "Slow disk"
@@ -4285,8 +4285,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("before the last proof", False, "recent", (None, False)),
             ("its files, once it was proven for the last time", False, "recent", (None, False)),
             ("its process, before anything is proven", False, "list 1", unproven),
-            # First `at_last.prove` timed out on a proven-unpublished run: stays unknown (v100 item 1A).
-            ("its process, before the last proof", False, "recent", (None, False)),
+            ("its process, before the last proof", False, "recent", unproven),
             # It saw the trace of a push and came back while the healthy card was read, when its
             # event was gone: nobody was waiting for that answer any more.
             ("its trace, in front", False, "recent", unproven),
@@ -5246,9 +5245,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         ):
             self._reality_round(st_scan)
         self.assertEqual(meta_calls[0], 0)
-        # What the list said is remembered all the same.
+        # Once the shared deadline is exhausted, live source verification cannot confirm the main
+        # checkout before recording a remote branch publication marker.
         for ctx in (ctx1, ctx2):
-            self.assertIn(
+            self.assertNotIn(
                 runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, st_scan["worker_worktrees"]["leases"][ctx["task_id"]]
             )
 
@@ -8633,7 +8633,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ("Git does not say in time", own_url, resolving(TimeoutError()), unknown, None),
             ("Git cannot say so for the second list", own_url, resolving(None, (128, "")), excused, True),
             ("corrected after the first list", mirror, {"after": {"list 1": lambda: lead_to(own_url)}}, unknown, None),
-            ("after the first list", own_url, {"after": {"list 1": lambda: lead_to(mirror)}}, unknown, True),
+            ("after the first list", own_url, {"after": {"list 1": lambda: lead_to(mirror)}}, unknown, None),
             ("while the first list is read", own_url, while_read(1, lead_to), excused, True),
             ("while the second list is read", own_url, while_read(2, lead_to), excused, True),
             ("rewritten while the first list is read", own_url, while_read(1, rewrite_to), excused, True),
@@ -9386,9 +9386,35 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     after, after={"recent": lambda _armed=armed: _armed.__setitem__(0, True)}
                 )
             self.assertTrue(crossed[0])
+            self.assertEqual(judged[task_a], (False, False))
+            self.assertEqual(self.task_record(task_a)["next"], warning_a)
+            self.assertEqual(judged[task_b], (False, True))
+            self.assertEqual(self.task_record(task_b)["next"], note_b)
+            self.assertEqual(watching(), before_fds)
+
+        # Paired checkout-only timeout with verified event/lease keeps note_a as (None, False).
+        with self.subTest(item="2C_checkout_only_timeout_keeps_unknown"):
+            after = reset_state((task_a, task_b))
+            before_fds = watching()
+            in_last = [False]
+            checkout_timed_out = [False]
+            real_watch_checkout = worker_workspace._watch_checkout
+
+            def watch_checkout_timeout(seen, queue, _in_last=in_last, _timed=checkout_timed_out):
+                if _in_last[0] and seen is not None and not _timed[0]:
+                    _timed[0] = True
+                    raise TimeoutError("checkout watch timeout")
+                return real_watch_checkout(seen, queue)
+
+            with mock.patch.object(worker_workspace, "_watch_checkout", side_effect=watch_checkout_timeout):
+                _reads, judged = self._watched_round(
+                    after, after={"recent": lambda _in_last=in_last: _in_last.__setitem__(0, True)}
+                )
+            self.assertTrue(checkout_timed_out[0])
             self.assertEqual(judged[task_a], (None, False))
             self.assertEqual(self.task_record(task_a)["next"], note_a)
             self.assertEqual(judged[task_b], (False, True))
+            self.assertEqual(self.task_record(task_b)["next"], note_b)
             self.assertEqual(watching(), before_fds)
 
         # --- Credible remote deletion control: pushed then deleted -> warning NOT suppressed ---
@@ -9771,6 +9797,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 self.assertEqual(self.task_record("T-V103-SLOW-SRC")["next"], "Keep slow src")
 
                 # 8B: Origin switches to foreign host AFTER setup during refs OR during PR query -> no PR repair, no lease marker.
+                # Also include a task whose lease branch IS present in remote_branches so marker suppression is genuinely exercised.
                 for swap_at in ("list 1", "pr"):
                     with self.subTest(item="8B_origin_swap", swap_at=swap_at):
                         swapped_host = [False]
@@ -9783,6 +9810,13 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                             pr_number=203,
                             next="Keep swap note",
                         )
+                        marker_task = self._make_task(
+                            "T-V103-SWAP-MARKER",
+                            status="in_progress",
+                            branch=swap_branch,
+                            repository="v103_alt_repo",
+                            next="Keep swap marker note",
+                        )
                         valid_pr_task = self._make_task(
                             "T-V103-VALID-PR",
                             status="in_progress",
@@ -9790,11 +9824,11 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                             pr_number=204,
                             next="Keep valid note",
                         )
-                        after = reset_state((task_a, task_b), extra_tasks=(swap_task, valid_pr_task))
-                        after["worker_worktrees"]["leases"]["T-V103-SWAP"] = {
-                            "task_id": "T-V103-SWAP",
-                            "workspace_task_id": "T-V103-SWAP",
-                            "branch": "task/T-V103-MISSING",
+                        after = reset_state((task_a, task_b), extra_tasks=(swap_task, marker_task, valid_pr_task))
+                        after["worker_worktrees"]["leases"]["T-V103-SWAP-MARKER"] = {
+                            "task_id": "T-V103-SWAP-MARKER",
+                            "workspace_task_id": "T-V103-SWAP-MARKER",
+                            "branch": swap_branch,
                             "repository_id": "v103_alt_repo",
                             runtime_state.LEASE_ALLOCATION_ID_FIELD: "alloc-v103-swap",
                         }
@@ -9832,7 +9866,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                         self.assertTrue(swapped_host[0])
                         self.assertGreaterEqual(post_swap_url_checks[0], 1)
                         self.assertEqual(self.task_record("T-V103-SWAP")["branch"], "task/T-V103-MISSING")
-                        self.assertNotIn(marker, after["worker_worktrees"]["leases"]["T-V103-SWAP"])
+                        self.assertNotIn(marker, after["worker_worktrees"]["leases"]["T-V103-SWAP-MARKER"])
                         self.assertEqual(self.task_record("T-V103-VALID-PR")["branch"], alt_branch)
             finally:
                 release_slow.set()
@@ -9879,6 +9913,465 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             finally:
                 self._git("push", "origin", f":refs/heads/{good_branch}")
                 self._git("push", "origin", ":refs/heads/@")
+
+        # --- Item 10 (v109 #1): Zero check-ref-format for skipped heads & bounded slow git check-ref-format ---
+        real_sub_run = subprocess.run
+        real_rec_v109 = dispatch_engine.reconcile_task_reality
+        good_pr_10 = "task/T-V109-PR-OK"
+        self._git("push", "origin", f"HEAD:refs/heads/{good_pr_10}")
+        try:
+            with self.subTest(item="10A_skip_check_ref_format_and_repair_valid"):
+                same_t = self._make_task("T-V109-SAME", status="in_progress", owner="Claude", reviewer="Codex", branch="task/T-V109-SAME", pr_number=401, next="Same")
+                miss_t = self._make_task("T-V109-MISS", status="in_progress", owner="Claude", reviewer="Codex", branch="task/T-V109-MISS", pr_number=402, next="Miss")
+                unk_t = self._make_task("T-V109-UNK", status="in_progress", owner="Claude", reviewer="Codex", branch="task/T-V109-UNK", pr_number=403, next="Unk")
+                ok_t = self._make_task("T-V109-OK", status="in_progress", owner="Claude", reviewer="Codex", branch="task/T-V109-OLD", pr_number=404, next="Ok")
+                self._pr_record_stub.side_effect = lambda num, *_a, **_kw: {
+                    401: {"number": 401, "state": "OPEN", "merged": False, "headRefName": "task/T-V109-SAME", "isCrossRepository": False, "baseRepository": self.REPO_SLUG, "headRepository": {"nameWithOwner": self.REPO_SLUG}, "headRepositoryMatchesBase": True},
+                    402: {"number": 402, "state": "OPEN", "merged": False, "headRefName": "task/T-V109-NO-REMOTE", "isCrossRepository": False, "baseRepository": self.REPO_SLUG, "headRepository": {"nameWithOwner": self.REPO_SLUG}, "headRepositoryMatchesBase": True},
+                    404: {"number": 404, "state": "OPEN", "merged": False, "headRefName": good_pr_10, "isCrossRepository": False, "baseRepository": self.REPO_SLUG, "headRepository": {"nameWithOwner": self.REPO_SLUG}, "headRepositoryMatchesBase": True},
+                }.get(num)
+                checked_refs: list[str] = []
+                in_reconcile_10a = [False]
+                reconciled_10a: dict[str, dict[str, Any]] = {}
+
+                def capture_10a(*args, **kwargs):
+                    in_reconcile_10a[0] = True
+                    try:
+                        res = real_rec_v109(*args, **kwargs)
+                    finally:
+                        in_reconcile_10a[0] = False
+                    for t in self.read_board()["tasks"]:
+                        reconciled_10a[t["id"]] = copy.deepcopy(t)
+                    return res
+
+                def spy_check_ref(cmd, *_a, **_kw):
+                    if in_reconcile_10a[0] and isinstance(cmd, list) and cmd[:2] == ["git", "check-ref-format"]:
+                        checked_refs.append(cmd[2])
+                    return real_sub_run(cmd, *_a, **_kw)
+
+                after = reset_state((task_a, task_b), extra_tasks=(same_t, miss_t, unk_t, ok_t))
+                with (
+                    mock.patch.object(dispatch_engine, "reconcile_task_reality", side_effect=capture_10a),
+                    mock.patch.object(worker_workspace.subprocess, "run", side_effect=spy_check_ref),
+                ):
+                    self._watched_round(after)
+                self.assertEqual(checked_refs, [f"refs/heads/{good_pr_10}"])
+                self.assertEqual(reconciled_10a["T-V109-OK"]["branch"], good_pr_10)
+                self.assertEqual(reconciled_10a["T-V109-OK"]["next"], "Ok")
+                self.assertIn("does not exist on the remote", reconciled_10a["T-V109-MISS"]["next"])
+                self.assertIn("its PR status could not be verified", reconciled_10a["T-V109-UNK"]["next"])
+
+            for order in ((task_a, task_b), (task_b, task_a)):
+                for block_mode in ("startup", "exit"):
+                    with self.subTest(item="10B_slow_check_ref_format", order=order, block_mode=block_mode):
+                        good_pr_10b = f"task/T-V109-PR-OK-{block_mode}-{order[0]}"
+                        self._git("push", "origin", f"HEAD:refs/heads/{good_pr_10b}")
+                        slow_pr = self._make_task(
+                            "T-V109-SLOW-REF", status="in_progress", owner="Claude", reviewer="Codex", priority="P3",
+                            branch="task/T-V109-GONE", pr_number=405, next="Keep slow ref",
+                        )
+                        healthy_todo = self._make_task(
+                            "T-V109-CTRL-TODO", status="todo", owner="Codex", priority="P0", next="Ready"
+                        )
+                        self._pr_record_stub.side_effect = lambda num, *_a, _b=good_pr_10b, **_kw: (
+                            {
+                                "number": 405, "state": "OPEN", "merged": False, "headRefName": _b,
+                                "isCrossRepository": False, "baseRepository": self.REPO_SLUG,
+                                "headRepository": {"nameWithOwner": self.REPO_SLUG}, "headRepositoryMatchesBase": True,
+                            }
+                            if num == 405 else None
+                        )
+                        after = reset_state(order, extra_tasks=(slow_pr, healthy_todo))
+                        after.pop("task_reality_reconciled_at", None)
+                        self.state_path.unlink(missing_ok=True)
+                        runtime_state.save_runtime_state(self.config, after)
+                        release = threading.Event()
+                        entered = threading.Event()
+                        self.addCleanup(release.set)
+                        reconciled_10b: dict[str, dict[str, Any]] = {}
+                        reconcile_elapsed_10b: list[float] = []
+
+                        def capture_10b(*args, _rec=reconciled_10b, _el=reconcile_elapsed_10b, **kwargs):
+                            rec_t0 = real_monotonic()
+                            try:
+                                res = real_rec_v109(*args, **kwargs)
+                            finally:
+                                _el.append(real_monotonic() - rec_t0)
+                            for t in self.read_board()["tasks"]:
+                                _rec[t["id"]] = copy.deepcopy(t)
+                            return res
+
+                        def slow_check_ref(cmd, *_a, _mode=block_mode, _b=good_pr_10b, _release=release, _entered=entered, **_kw):
+                            if isinstance(cmd, list) and cmd[:2] == ["git", "check-ref-format"] and cmd[2] == f"refs/heads/{_b}":
+                                _entered.set()
+                                _release.wait(15.0)
+                                if _mode == "startup":
+                                    raise OSError("slow git startup released")
+                                return subprocess.CompletedProcess(cmd, 0, "", "")
+                            return real_sub_run(cmd, *_a, **_kw)
+
+                        started_at = datetime.now(UTC).replace(microsecond=0)
+                        t0 = real_monotonic()
+                        try:
+                            with (
+                                mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 6.0),
+                                mock.patch.object(dispatch_engine, "reconcile_task_reality", side_effect=capture_10b),
+                                mock.patch.object(worker_workspace.subprocess, "run", side_effect=slow_check_ref),
+                            ):
+                                after, _cap, _rec = self._run_supervisor_boot_cycle()
+                        finally:
+                            release.set()
+                            for rid, worker in list((after.get("workers") or {}).items()):
+                                if rid not in runs:
+                                    pid = worker.get("pid")
+                                    if isinstance(pid, int) and pid > 0:
+                                        with contextlib.suppress(OSError):
+                                            os.kill(pid, 15)
+                            self.state_path.unlink(missing_ok=True)
+                            self._git("push", "origin", f":refs/heads/{good_pr_10b}")
+                        self.assertTrue(entered.is_set())
+                        self.assertTrue(reconcile_elapsed_10b)
+                        self.assertLess(reconcile_elapsed_10b[0], 14.0)
+                        self.assertLess(real_monotonic() - t0, 90.0)
+                        self.assertEqual(reconciled_10b["T-V109-SLOW-REF"]["branch"], "task/T-V109-GONE")
+                        self.assertIn("does not exist on the remote", reconciled_10b["T-V109-SLOW-REF"]["next"])
+                        self.assertEqual(self.task_record(task_b)["next"], note_b)
+                        ctrl_runs = [w for w in after["workers"].values() if w.get("task_id") == "T-V109-CTRL-TODO"]
+                        self.assertEqual(len(ctrl_runs), 1)
+                        self.assertGreaterEqual(
+                            runtime_state._proven_time(after["supervisor"]["last_heartbeat_at"]), started_at
+                        )
+        finally:
+            self._git("push", "origin", f":refs/heads/{good_pr_10}")
+
+        # --- Item 11 (v109 #2): PR alt branch deleted after relist while B triggers recent -> no repair ---
+        alt_pr_branch = "task/T-V109-ALT-DEL"
+        keep_pr_branch = "task/T-V109-ALT-KEEP"
+        self._git("push", "origin", f"HEAD:refs/heads/{keep_pr_branch}")
+        try:
+            for order in ((task_a, task_b), (task_b, task_a)):
+                for delete_alt in (True, False):
+                    with self.subTest(item="11_pr_alt_branch_recent_delete", order=order, delete_alt=delete_alt):
+                        target_branch = alt_pr_branch if delete_alt else keep_pr_branch
+                        if delete_alt:
+                            self._git("push", "origin", f"HEAD:refs/heads/{alt_pr_branch}")
+                        pr_rec = {
+                            "number": 411, "state": "OPEN", "merged": False, "headRefName": target_branch,
+                            "isCrossRepository": False, "baseRepository": self.REPO_SLUG,
+                            "headRepository": {"nameWithOwner": self.REPO_SLUG}, "headRepositoryMatchesBase": True,
+                        }
+                        self._pr_record_stub.side_effect = lambda num, *_a, _pr=pr_rec, **_kw: _pr if num == 411 else None
+                        alt_card = self._make_task(
+                            "T-V109-ALT-CARD", status="in_progress", owner="Claude", reviewer="Codex",
+                            branch="task/T-V109-ALT-OLD", pr_number=411, next="Keep alt",
+                        )
+                        after = reset_state(order, extra_tasks=(alt_card,))
+                        deleted = [False]
+                        reconciled_11: dict[str, dict[str, Any]] = {}
+
+                        def capture_11(*args, _rec=reconciled_11, **kwargs):
+                            res = real_rec_v109(*args, **kwargs)
+                            for t in self.read_board()["tasks"]:
+                                _rec[t["id"]] = copy.deepcopy(t)
+                            return res
+
+                        def delete_after_relist(_del=delete_alt, _deleted=deleted):
+                            if _del and not _deleted[0]:
+                                _deleted[0] = True
+                                self._git("push", "origin", f":refs/heads/{alt_pr_branch}")
+
+                        with mock.patch.object(dispatch_engine, "reconcile_task_reality", side_effect=capture_11):
+                            _reads_11, judged_11 = self._watched_round(after, after={"list 2": delete_after_relist})
+                        self.assertEqual(judged_11[task_b], (False, True))
+                        self.assertEqual(self.task_record(task_b)["next"], note_b)
+                        if delete_alt:
+                            self.assertTrue(deleted[0])
+                            self.assertEqual(reconciled_11["T-V109-ALT-CARD"]["branch"], "task/T-V109-ALT-OLD")
+                            self.assertIn("does not exist on the remote", reconciled_11["T-V109-ALT-CARD"]["next"])
+                        else:
+                            self.assertEqual(reconciled_11["T-V109-ALT-CARD"]["branch"], keep_pr_branch)
+                            self.assertEqual(reconciled_11["T-V109-ALT-CARD"]["next"], "Keep alt")
+        finally:
+            self._git("push", "origin", f":refs/heads/{keep_pr_branch}")
+
+        # --- Item 12 (v109 #3): Main origin host swap & non-main local_path repointing (pos & neg, real listed lease branch) ---
+        live_main_branch = "task/T-V109-MAIN-LIVE"
+        live_alt_branch = "task/T-V109-ALT-LIVE"
+        alt_head_12 = "task/T-V109-PR-HEAD-12"
+        self._git("push", "origin", f"HEAD:refs/heads/{live_main_branch}")
+        self._git("push", "origin", f"HEAD:refs/heads/{live_alt_branch}")
+        self._git("push", "origin", f"HEAD:refs/heads/{alt_head_12}")
+        main_good_url = f"https://github.com/{self.REPO_SLUG}.git"
+        main_bad_url = f"https://ghe.example.test/{self.REPO_SLUG}.git"
+        alt_origin_12 = self.tmp_path / "v109-alt" / f"{self.REPO_SLUG}.git"
+        alt_origin_12.parent.mkdir(parents=True, exist_ok=True)
+        alt_real_12 = self.tmp_path / "v109-alt-real"
+        alt_decoy_12 = self.tmp_path / "v109-alt-decoy"
+        alt_link_12 = self.tmp_path / "v109-alt-link"
+        self._git("init", "--bare", alt_origin_12, cwd=self.tmp_path)
+        self._git("clone", alt_origin_12, alt_real_12, cwd=self.tmp_path)
+        self._git("clone", alt_origin_12, alt_decoy_12, cwd=self.tmp_path)
+        alt_link_12.symlink_to(alt_real_12)
+        saved_repos_12 = copy.deepcopy(self.config["coordination"]["repositories"])
+        real_urls_12 = dispatch_engine._origin_remote_urls
+        try:
+            # 12A: Main-root origin swap vs unchanged positive control.
+            for swap_main in (True, False):
+                with self.subTest(item="12A_main_origin_swap", swap_main=swap_main):
+                    self.config["coordination"]["repositories"] = copy.deepcopy(saved_repos_12)
+                    self.config["coordination"]["repositories"]["pantheon"] = {
+                        "repo": self.REPO_SLUG,
+                        "local_path": str(self.repo_root),
+                        "default_branch": "dev",
+                    }
+                    main_pr_task = self._make_task(
+                        "T-V109-MAIN-PR", status="in_progress", owner="Claude", reviewer="Codex", branch="task/T-V109-MAIN-MISS",
+                        repository="pantheon", pr_number=421, next="Keep main pr",
+                    )
+                    main_mark_task = self._make_task(
+                        "T-V109-MAIN-MARK", status="in_progress", owner="Claude", reviewer="Codex", branch=live_main_branch,
+                        repository="pantheon", waiting_for="Human/Ops", next="Keep main mark",
+                    )
+                    self._pr_record_stub.side_effect = lambda num, *_a, **_kw: (
+                        {
+                            "number": 421, "state": "OPEN", "merged": False, "headRefName": alt_head_12,
+                            "isCrossRepository": False, "baseRepository": self.REPO_SLUG,
+                            "headRepository": {"nameWithOwner": self.REPO_SLUG}, "headRepositoryMatchesBase": True,
+                        }
+                        if num == 421 else None
+                    )
+                    after = reset_state((task_a, task_b), extra_tasks=(main_pr_task, main_mark_task))
+                    after["worker_worktrees"]["leases"]["T-V109-MAIN-MARK"] = {
+                        "task_id": "T-V109-MAIN-MARK",
+                        "workspace_task_id": "T-V109-MAIN-MARK",
+                        "branch": live_main_branch,
+                        "repository_id": "pantheon",
+                        runtime_state.LEASE_ALLOCATION_ID_FIELD: "alloc-v109-main",
+                    }
+                    swapped = [False]
+                    reconciled_12a: dict[str, dict[str, Any]] = {}
+                    reconciled_leases_12a: dict[str, dict[str, Any]] = {}
+
+                    def capture_12a(*args, _rec=reconciled_12a, _leases=reconciled_leases_12a, **kwargs):
+                        res = real_rec_v109(*args, **kwargs)
+                        for t in self.read_board()["tasks"]:
+                            _rec[t["id"]] = copy.deepcopy(t)
+                        st_arg = args[2] if len(args) > 2 else kwargs.get("state")
+                        if isinstance(st_arg, dict):
+                            _leases.update(copy.deepcopy((st_arg.get("worker_worktrees") or {}).get("leases") or {}))
+                        return res
+
+                    def main_urls(p, _swapped=swapped, **kw):
+                        if _swapped[0] and Path(p).resolve() == self.repo_root.resolve():
+                            return ((main_bad_url,), (main_bad_url,))
+                        return real_urls_12(p, **kw)
+
+                    hooks = {"list 2": lambda _s=swapped, _on=swap_main: _s.__setitem__(0, _on)}
+                    with (
+                        mock.patch.object(dispatch_engine, "reconcile_task_reality", side_effect=capture_12a),
+                        mock.patch.object(dispatch_engine, "_origin_remote_urls", side_effect=main_urls),
+                    ):
+                        self._watched_round(after, after=hooks)
+                    if swap_main:
+                        self.assertTrue(swapped[0])
+                        self.assertEqual(reconciled_12a["T-V109-MAIN-PR"]["branch"], "task/T-V109-MAIN-MISS")
+                        self.assertEqual(reconciled_12a["T-V109-MAIN-PR"]["next"], "Keep main pr")
+                        self.assertNotIn(marker, reconciled_leases_12a["T-V109-MAIN-MARK"])
+                        self.assertNotIn(marker, after["worker_worktrees"]["leases"]["T-V109-MAIN-MARK"])
+                    else:
+                        self.assertEqual(reconciled_12a["T-V109-MAIN-PR"]["branch"], alt_head_12)
+                        self.assertIn(marker, reconciled_leases_12a["T-V109-MAIN-MARK"])
+                        self.assertIn(marker, after["worker_worktrees"]["leases"]["T-V109-MAIN-MARK"])
+
+            # 12B: Non-main local_path repointing (symlink retarget, config mutation, and unchanged positive control).
+            for mode in ("symlink", "config", "unchanged"):
+                with self.subTest(item="12B_non_main_local_path_repoint", mode=mode):
+                    if alt_link_12.is_symlink():
+                        alt_link_12.unlink()
+                    alt_link_12.symlink_to(alt_real_12)
+                    self.config["coordination"]["repositories"] = copy.deepcopy(saved_repos_12)
+                    self.config["coordination"]["repositories"]["v109_alt"] = {
+                        "repo": self.REPO_SLUG,
+                        "local_path": str(alt_link_12),
+                        "default_branch": "dev",
+                    }
+                    alt_pr_task = self._make_task(
+                        "T-V109-ALT-PR", status="in_progress", owner="Claude", reviewer="Codex", branch="task/T-V109-ALT-MISS",
+                        repository="v109_alt", pr_number=422, next="Keep alt pr",
+                    )
+                    alt_mark_task = self._make_task(
+                        "T-V109-ALT-MARK", status="in_progress", owner="Claude", reviewer="Codex", branch=live_alt_branch,
+                        repository="v109_alt", waiting_for="Human/Ops", next="Keep alt mark",
+                    )
+                    self._pr_record_stub.side_effect = lambda num, *_a, **_kw: (
+                        {
+                            "number": 422, "state": "OPEN", "merged": False, "headRefName": alt_head_12,
+                            "isCrossRepository": False, "baseRepository": self.REPO_SLUG,
+                            "headRepository": {"nameWithOwner": self.REPO_SLUG}, "headRepositoryMatchesBase": True,
+                        }
+                        if num == 422 else None
+                    )
+                    after = reset_state((task_a, task_b), extra_tasks=(alt_pr_task, alt_mark_task))
+                    after["worker_worktrees"]["leases"]["T-V109-ALT-MARK"] = {
+                        "task_id": "T-V109-ALT-MARK",
+                        "workspace_task_id": "T-V109-ALT-MARK",
+                        "branch": live_alt_branch,
+                        "repository_id": "v109_alt",
+                        runtime_state.LEASE_ALLOCATION_ID_FIELD: "alloc-v109-alt",
+                    }
+                    reconciled_12b: dict[str, dict[str, Any]] = {}
+                    reconciled_leases_12b: dict[str, dict[str, Any]] = {}
+
+                    def capture_12b(*args, _rec=reconciled_12b, _leases=reconciled_leases_12b, **kwargs):
+                        res = real_rec_v109(*args, **kwargs)
+                        for t in self.read_board()["tasks"]:
+                            _rec[t["id"]] = copy.deepcopy(t)
+                        st_arg = args[2] if len(args) > 2 else kwargs.get("state")
+                        if isinstance(st_arg, dict):
+                            _leases.update(copy.deepcopy((st_arg.get("worker_worktrees") or {}).get("leases") or {}))
+                        return res
+
+                    def repoint(_mode=mode):
+                        if _mode == "symlink":
+                            alt_link_12.unlink()
+                            alt_link_12.symlink_to(alt_decoy_12)
+                        elif _mode == "config":
+                            self.config["coordination"]["repositories"]["v109_alt"]["local_path"] = str(alt_decoy_12)
+
+                    def alt_urls(p, **kw):
+                        if Path(p).resolve() in {alt_real_12.resolve(), alt_decoy_12.resolve()}:
+                            return ((main_good_url,), (main_good_url,))
+                        return real_urls_12(p, **kw)
+
+                    with (
+                        mock.patch.object(dispatch_engine, "reconcile_task_reality", side_effect=capture_12b),
+                        mock.patch.object(dispatch_engine, "_origin_remote_urls", side_effect=alt_urls),
+                    ):
+                        self._watched_round(after, after={"list 1": repoint})
+                    if mode == "unchanged":
+                        self.assertEqual(reconciled_12b["T-V109-ALT-PR"]["branch"], alt_head_12)
+                        self.assertIn(marker, reconciled_leases_12b["T-V109-ALT-MARK"])
+                        self.assertIn(marker, after["worker_worktrees"]["leases"]["T-V109-ALT-MARK"])
+                    else:
+                        self.assertEqual(reconciled_12b["T-V109-ALT-PR"]["branch"], "task/T-V109-ALT-MISS")
+                        self.assertNotIn(marker, reconciled_leases_12b["T-V109-ALT-MARK"])
+                        self.assertNotIn(marker, after["worker_worktrees"]["leases"]["T-V109-ALT-MARK"])
+        finally:
+            self.config["coordination"]["repositories"] = saved_repos_12
+            if alt_link_12.is_symlink():
+                alt_link_12.unlink()
+            for br in (live_main_branch, live_alt_branch, alt_head_12):
+                self._git("push", "origin", f":refs/heads/{br}")
+
+        # --- Item 13 (v109 #4): Pruned event / replaced allocation + last-read timeout with live PID & unexpired lease ---
+        for order in ((task_a, task_b), (task_b, task_a)):
+            for drift in ("prune_event", "allocation_drift"):
+                for timeout_at in ("at_last_prove", "recheck_one"):
+                    with self.subTest(item="13_drift_plus_timeout_live_pid", order=order, drift=drift, timeout_at=timeout_at):
+                        after = reset_state(order)
+                        before_fds = watching()
+                        in_last = [False]
+                        drifted = [False]
+                        timed = [False]
+
+                        def apply_drift(_after=after, _drift=drift, _drifted=drifted):
+                            if _drifted[0]:
+                                return
+                            _drifted[0] = True
+                            if _drift == "prune_event":
+                                drop_event_a()
+                            else:
+                                _after["worker_worktrees"]["leases"][task_a][
+                                    runtime_state.LEASE_ALLOCATION_ID_FIELD
+                                ] = "wlease-drifted-v109"
+
+                        def prove_13(self_exec, task, waiting, _in_last=in_last, _timed=timed, _at=timeout_at, _drift=apply_drift):
+                            if _in_last[0] and task.get("id") == task_a and _at == "at_last_prove" and not _timed[0]:
+                                _drift()
+                                _timed[0] = True
+                                raise TimeoutError("last prove timeout after drift")
+                            return real_prove(self_exec, task, waiting)
+
+                        def hold_13(self_exec, execution, deadline, _in_last=in_last, _drifted=drifted, _timed=timed, _at=timeout_at, _drift=apply_drift):
+                            if _in_last[0] and _at == "recheck_one" and execution.run.task_id == task_a:
+                                if not _drifted[0]:
+                                    res = real_hold(self_exec, execution, deadline)
+                                    _drift()
+                                    self._write_unrelated(head_a.parent, 1)
+                                    return res
+                                _timed[0] = True
+                                raise TimeoutError("recheck_one timeout after drift")
+                            return real_hold(self_exec, execution, deadline)
+
+                        def holds_13(self_exec, tid, deadline, _in_last=in_last, _drifted=drifted, _at=timeout_at):
+                            if _in_last[0] and _at == "recheck_one" and _drifted[0] and tid == task_a:
+                                return False
+                            return real_holds(self_exec, tid, deadline)
+
+                        with (
+                            mock.patch.object(dispatch_engine._InitialExecutions, "prove", prove_13),
+                            mock.patch.object(dispatch_engine._InitialExecutions, "hold", hold_13),
+                            mock.patch.object(dispatch_engine._InitialExecutions, "holds", holds_13),
+                        ):
+                            _reads_13, judged_13 = self._watched_round(
+                                after, after={"recent": lambda _in_last=in_last: _in_last.__setitem__(0, True)}
+                            )
+                        self.assertTrue(drifted[0] and timed[0])
+                        self.assertEqual(judged_13[task_a], (False, False))
+                        self.assertEqual(self.task_record(task_a)["next"], warning_a)
+                        self.assertEqual(judged_13[task_b], (False, True))
+                        self.assertEqual(self.task_record(task_b)["next"], note_b)
+                        self.assertEqual(watching(), before_fds)
+                        # Second round after disk reload keeps warning_a and healthy sibling B intact with unique PIDs.
+                        self.state_path.unlink(missing_ok=True)
+                        runtime_state.save_runtime_state(self.config, after)
+                        reloaded = runtime_state.load_runtime_state(self.config)
+                        _reads_13b, judged_13b = self._watched_round(reloaded)
+                        self.assertEqual(judged_13b[task_a], (False, False))
+                        self.assertEqual(self.task_record(task_a)["next"], warning_a)
+                        self.assertEqual(judged_13b[task_b], (False, True))
+                        self.assertEqual(self.task_record(task_b)["next"], note_b)
+                        self.assertEqual({r: w["pid"] for r, w in reloaded["workers"].items()}, runs)
+
+        # Positive control: late push right before recheck_one timeout keeps note_a via probe_late_push_trace.
+        with self.subTest(item="13_late_push_on_recheck_one_timeout"):
+            after = reset_state((task_a, task_b))
+            before_fds = watching()
+            in_last = [False]
+            pushed = [False]
+            timed = [False]
+
+            def hold_late_push(self_exec, execution, deadline, _in_last=in_last, _pushed=pushed, _timed=timed):
+                if _in_last[0] and execution.run.task_id == task_a:
+                    if not _pushed[0]:
+                        res = real_hold(self_exec, execution, deadline)
+                        _pushed[0] = True
+                        self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=ctx_a["worktree_path"])
+                        return res
+                    _timed[0] = True
+                    raise TimeoutError("recheck_one timeout after late push")
+                return real_hold(self_exec, execution, deadline)
+
+            def holds_late_push(self_exec, tid, deadline, _in_last=in_last, _pushed=pushed):
+                if _in_last[0] and _pushed[0] and tid == task_a:
+                    return False
+                return real_holds(self_exec, tid, deadline)
+
+            with (
+                mock.patch.object(dispatch_engine._InitialExecutions, "hold", hold_late_push),
+                mock.patch.object(dispatch_engine._InitialExecutions, "holds", holds_late_push),
+            ):
+                _reads_lp, judged_lp = self._watched_round(
+                    after, after={"recent": lambda _in_last=in_last: _in_last.__setitem__(0, True)}
+                )
+            self.assertTrue(pushed[0] and timed[0])
+            self.assertEqual(judged_lp[task_a], (None, False))
+            self.assertEqual(self.task_record(task_a)["next"], note_a)
+            self.assertEqual(judged_lp[task_b], (False, True))
+            self.assertEqual(watching(), before_fds)
+            _reads_lp2, judged_lp2 = self._watched_round(after)
+            self.assertEqual(judged_lp2[task_a], (True, False))
+            self.assertIn(marker, after["worker_worktrees"]["leases"][task_a])
 
         self._reset_pr_stubs()
         self._cleanup_active_workers(timeout=5.0)

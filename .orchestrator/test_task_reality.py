@@ -1226,10 +1226,35 @@ class DriverTests(unittest.TestCase):
         import github_bus
 
         url = f"https://github.com/{slug}.git"
-        real_url, real_network = self.dispatch_engine._origin_url, github_bus.run_git_network_process
+        real_url, real_urls, real_network = (
+            self.dispatch_engine._origin_url,
+            self.dispatch_engine._origin_remote_urls,
+            github_bus.run_git_network_process,
+        )
         self.enterContext(mock.patch.object(
             self.dispatch_engine, "_origin_url",
             side_effect=lambda: url if real_url() == str(origin) else real_url(),
+        ))
+
+        def _origin_remote_urls_stub(repo_root: Path, **kwargs):
+            urls = real_urls(repo_root, **kwargs)
+            if urls is None:
+                return None
+            fetch_urls, push_urls = urls
+            if len(fetch_urls) == 1 and len(push_urls) == 1:
+                try:
+                    if (
+                        Path(fetch_urls[0]).resolve() == origin.resolve()
+                        and Path(push_urls[0]).resolve() == origin.resolve()
+                    ):
+                        return (url,), (url,)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            return urls
+
+        self.enterContext(mock.patch.object(
+            self.dispatch_engine, "_origin_remote_urls",
+            side_effect=_origin_remote_urls_stub,
         ))
         self.enterContext(mock.patch.object(
             github_bus, "run_git_network_process",
@@ -3079,10 +3104,72 @@ class DriverTests(unittest.TestCase):
                         self.assertEqual(results[0]["applied"], [])
                         self.assertFalse(results[0]["findings"][0]["repairable"])
 
+        import threading
+        import time
+
         import worker_workspace
 
         self.assertFalse(worker_workspace.branch_name_is_usable("@"))
         self.assertTrue(worker_workspace.branch_name_is_usable("task/T-REAL-HEAD"))
+
+        # Same-name, missing, unknown, closed, and cross-repo PR heads must never
+        # invoke branch_name_is_usable; probe-supplied usability must skip post-probe calls.
+        with mock.patch.object(task_reality, "branch_name_is_usable") as usable_spy:
+            for label, branch_name, pr_rec, pr_exists, pr_usable in (
+                ("same name", "task/T-REAL-HEAD", same_repo_pr, True, task_reality._UNSET),
+                ("missing head", "task/T-MISSING", same_repo_pr, False, task_reality._UNSET),
+                ("unknown head", "task/T-MISSING", same_repo_pr, None, task_reality._UNSET),
+                ("closed pr", "task/T-MISSING", {**same_repo_pr, "state": "CLOSED"}, True, task_reality._UNSET),
+                ("fork pr", "task/T-MISSING", fork_pr, True, task_reality._UNSET),
+                ("probe supplied usable", "task/T-MISSING", same_repo_pr, True, True),
+            ):
+                with self.subTest(skip_usable=label):
+                    candidate = _todo_task(
+                        id="T-SKIP-USABLE",
+                        status="in_progress",
+                        branch=branch_name,
+                        next="Working",
+                        pr_number=88,
+                    )
+                    probe_data = {
+                        "branch_exists": False,
+                        "pull_request": pr_rec,
+                        "pr_head_branch_exists": pr_exists,
+                    }
+                    if pr_usable is not task_reality._UNSET:
+                        probe_data["pr_head_branch_usable"] = pr_usable
+                    task_reality.reconcile_tasks([candidate], probe=lambda _t, _d=probe_data: _d)
+            usable_spy.assert_not_called()
+
+        # Bounded branch_name_is_usable returns False promptly when git blocks on startup or exit.
+        real_sub_run = subprocess.run
+        for block_mode in ("startup", "exit"):
+            with self.subTest(slow_check_ref_format=block_mode):
+                release = threading.Event()
+                started = threading.Event()
+
+                def hanging_run(cmd, *_a, _mode=block_mode, _release=release, _started=started, **_kw):
+                    if isinstance(cmd, list) and cmd[:2] == ["git", "check-ref-format"]:
+                        _started.set()
+                        if _mode == "startup":
+                            _release.wait(10.0)
+                            raise OSError("slow startup released")
+                        _release.wait(10.0)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return real_sub_run(cmd, *_a, **_kw)
+
+                branch_name = f"task/T-SLOW-{block_mode}"
+                t0 = time.monotonic()
+                try:
+                    with mock.patch.object(worker_workspace.subprocess, "run", side_effect=hanging_run):
+                        ok = worker_workspace.branch_name_is_usable(
+                            branch_name, deadline=time.monotonic() + 0.15
+                        )
+                finally:
+                    release.set()
+                self.assertTrue(started.is_set())
+                self.assertFalse(ok)
+                self.assertLess(time.monotonic() - t0, 2.0)
 
         overlong = "9" * 5000
         leading_zero_overlong = ("0" * 5000) + "88"

@@ -5970,6 +5970,7 @@ class MergeGroupReconciliationTests(unittest.TestCase):
             reality = (mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False),)
         else:
             reality = (
+                mock.patch.object(common, "ROOT", self._source_repo()),
                 mock.patch.object(dispatch_engine, "_this_repository_slug", return_value="o/r"),
                 mock.patch.object(dispatch_engine, "_remote_branch_names",
                                   return_value={str(self.task.get("branch") or "")}),
@@ -7762,6 +7763,7 @@ class MergeGroupReconciliationTests(unittest.TestCase):
         dispatch_engine._sync_supervisor_scope()
         status = supervisor.load_status(self.config)
         with (
+            mock.patch.object(common, "ROOT", self._source_repo()),
             mock.patch("github_bus.run_gh", side_effect=run_gh),
             mock.patch.object(dispatch_engine, "_this_repository_slug", return_value="o/r"),
             mock.patch.object(dispatch_engine, "_remote_branch_names",
@@ -7790,6 +7792,7 @@ class MergeGroupReconciliationTests(unittest.TestCase):
         PR is read for them. An answer naming another number is no answer.
         """
         status_path, route, _cause = self._legacy_board()
+        source_repo = self._source_repo()
         repos_root = Path(status_path).parent
         (repos_root / "ext").mkdir()
         (repos_root / "other").mkdir()
@@ -7856,6 +7859,7 @@ class MergeGroupReconciliationTests(unittest.TestCase):
         def reconcile(this_repo):
             status = supervisor.load_status(self.config)
             with (
+                mock.patch.object(common, "ROOT", source_repo),
                 mock.patch("github_bus.run_gh", side_effect=run_gh),
                 mock.patch.object(dispatch_engine, "_this_repository_slug", return_value=this_repo),
                 mock.patch.object(dispatch_engine, "_remote_branch_names", return_value=set(branches)),

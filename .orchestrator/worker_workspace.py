@@ -307,7 +307,7 @@ _INVALID_BRANCH_CHARS = re.compile(r"[\s~^:?*\[\\]")
 
 
 @_entrypoint
-def branch_name_is_usable(name: str) -> bool:
+def branch_name_is_usable(name: str, *, deadline: float | None = None) -> bool:
     if not name or name.startswith("-") or name.startswith("/") or name.endswith("/"):
         return False
     if name.endswith(".lock") or ".." in name or "@{" in name:
@@ -318,14 +318,42 @@ def branch_name_is_usable(name: str) -> bool:
         return False
     if name in {"HEAD", "@"}:
         return False
+    active_deadline = _active_git_metadata_deadline()
+    deadlines = [bound for bound in (deadline, active_deadline) if bound is not None]
+    effective_deadline = min(deadlines) if deadlines else None
     # Judged as the full ref, not with ``--branch``: that one looks for a
     # repository in the supervisor's own directory first and reads its
     # configuration, a checkout no task selected and nothing has judged.
-    try:
+    if effective_deadline is None:
+        try:
+            return subprocess.run(
+                ["git", "check-ref-format", f"refs/heads/{name}"], capture_output=True, check=False
+            ).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    if time.monotonic() >= effective_deadline:
+        return False
+
+    def _check_ref() -> bool:
+        remaining = _remaining_timeout(effective_deadline)
+        if remaining is not None and remaining <= 0:
+            return False
         return subprocess.run(
-            ["git", "check-ref-format", f"refs/heads/{name}"], capture_output=True, check=False
+            ["git", "check-ref-format", f"refs/heads/{name}"],
+            capture_output=True,
+            check=False,
+            timeout=remaining,
         ).returncode == 0
-    except (OSError, subprocess.SubprocessError):
+
+    try:
+        return bool(
+            worktree_cleanliness.call_before(
+                effective_deadline,
+                _check_ref,
+                name=("branch_name_is_usable", name),
+            )
+        )
+    except (TimeoutError, OSError, subprocess.SubprocessError):
         return False
 
 
