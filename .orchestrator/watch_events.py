@@ -427,15 +427,8 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
         )
         finalize_guardrails = ""
     elif normalized_reason in {"review_ready_dispatch", "status:review"}:
-        submission = task_payload.get("review_submission") if isinstance(task_payload.get("review_submission"), dict) else {}
-        source_base = str(task_payload.get("source_base") or submission.get("source_base") or "").strip()
-        source_head = str(task_payload.get("source_head") or submission.get("source_head") or "").strip()
-        submitted_sha = str(
-            source_head
-            or task_payload.get("review_head")
-            or submission.get("remote_sha")
-            or ""
-        ).strip()
+        review_head, source_base, source_head = _review_submission_binding(task_payload)
+        submitted_sha = source_head or review_head
         # Only the queued event binds this range. A matching SHA on today's
         # board does not prove the old notification observed today's base.
         if submitted_sha:

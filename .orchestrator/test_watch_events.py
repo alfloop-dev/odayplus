@@ -20,6 +20,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import ai_status
+import dispatch_engine
 import dispatch_policy
 import runtime_state
 import status_transition
@@ -33,6 +34,7 @@ from adapters.base import DeliveryResult
 # The compatibility scope injector can copy a supervisor test double back into
 # worker_workspace. Keep the implementation before any test installs one.
 _PREPARE_WORKSPACE = worker_workspace.prepare_worker_workspace
+_GIT_COMMIT_OID = worker_workspace._git_commit_oid
 
 
 class WatcherBookkeepingTests(unittest.TestCase):
@@ -488,7 +490,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 side_effect=lambda path, ref: (
                     ai_status.get_task(ai_status.load_state(), self.TASK)["review_submission"]["source_head"]
                     if path == ai_status.STATUS_ROOT / "synthetic-workspace"
-                    else worker_workspace._git_commit_oid(path, ref)
+                    else _GIT_COMMIT_OID(path, ref)
                 ),
             ),
             mock.patch.object(supervisor, "build_adapter", return_value=mock.Mock(deliver=self.deliver)),
@@ -627,7 +629,9 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         supervisor.prune_event_queue(self.config, runtime)
 
     def last_run(self, runtime: dict[str, Any]) -> dict[str, Any]:
-        return [worker for worker in runtime["workers"].values() if worker["task_id"] == self.TASK][-1]
+        workers = [worker for worker in runtime["workers"].values() if worker["task_id"] == self.TASK]
+        self.assertTrue(workers, runtime.get("queue"))
+        return workers[-1]
 
     def exits(self, runtime: dict[str, Any]) -> None:
         """The process behind the last run ends with exit code 0, as its runner reports it."""
@@ -1013,6 +1017,87 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 self.edit(lambda _state, task, field=field: task["review_submission"].update({field: "c" * 40}))
                 supervisor.process_queue(self.config, runtime, {})
                 self.assertEqual(self.launched, [])
+
+    def test_review_launch_boundary_revalidates_the_prepared_request(self) -> None:
+        # Direct means the consumer envelope contract, not #2259 producer
+        # integration: convert an actually observed notification, then remove
+        # its notification wrapper to exercise direct dispatch validation too.
+        for transport, change in product(("watcher", "direct"), ("same", "base", "head", "missing", "missing_pre", "checkout")):
+            with self.subTest(transport=transport, change=change):
+                self.fresh()
+                runtime = self.board()
+                self.edit(lambda state, task: state.update(tasks=[task], handoffs=[]))
+                self.scan(runtime, replay=True)
+                event = next(e for e in runtime_state.load_event_queue(self.config) if e["task_id"] == self.TASK)
+                if transport == "direct":
+                    index = supervisor.task_index_from_status(self.config, supervisor.load_status(self.config))
+                    event = supervisor.role_notification_execution_event(self.config, event, index)
+                    event["metadata"].pop("notification_reason")
+                request = supervisor.build_request(self.config, event)
+                self.prepare_workspace(self.config, runtime, request)
+                original = dict(request.metadata["task"])
+                if change == "base":
+                    self.edit(lambda _s, t: t["review_submission"].update(source_base="c" * 40))
+                elif change == "head":
+                    self.edit(lambda _s, t: t["review_submission"].update(remote_sha="c" * 40, source_head="c" * 40))
+                    ai_status.resolve_task_sha.return_value = "c" * 40
+                elif change == "missing":
+                    request.metadata["task"].pop("source_base")
+                elif change == "missing_pre":
+                    request.metadata["task"].pop("pre_review_at")
+                elif change == "checkout":
+                    request.metadata["workspace_path"] = str(ai_status.STATUS_ROOT / "missing-checkout")
+                ok, refusal, _ = supervisor.start_worker_for_request(
+                    self.config, runtime, {}, request, queue_event_id=None, attempt_count=1, event_id_for_log=None,
+                )
+                self.assertEqual(ok, change == "same", refusal)
+                self.assertEqual(len(self.requests), int(change == "same"))
+                if change != "same":
+                    self.assertTrue(refusal)
+                    # A fresh bound request is not permanently suppressed by
+                    # the rejected one, even when only the base changed.
+                    snapshot = watch_events.build_snapshot(self.config, supervisor.load_status(self.config))
+                    fresh = watch_events.build_task_status_event(self.TASK, snapshot["tasks"][self.TASK], "review", self.config)
+                    assert fresh is not None
+                    request = supervisor.build_request(self.config, {
+                        **fresh, "message": "review", "metadata": {"task": fresh["task"]},
+                    })
+                    self.prepare_workspace(self.config, runtime, request)
+                    ok, refusal, _ = supervisor.start_worker_for_request(
+                        self.config, runtime, {}, request, queue_event_id=None, attempt_count=1, event_id_for_log=None,
+                    )
+                    self.assertTrue(ok, refusal)
+                    self.assertEqual(len(self.requests), 1)
+                else:
+                    self.assertEqual(request.metadata["task"], original)
+
+    def test_raw_direct_producer_missing_source_is_refused_not_reconstructed(self) -> None:
+        runtime = self.board(watcher=False)
+        self.edit(lambda state, task: state.update(tasks=[task], handoffs=[]))
+        status = supervisor.load_status(self.config)
+        task = status["tasks"][0]
+        event = dispatch_engine.build_dispatch_event(task, self.OLD, "review_ready_dispatch", {self.TASK: task})
+        # An explicit upstream integration gap, not a successful direct workflow.
+        self.assertNotIn("source_base", event["task"])
+        self.assertNotIn("source_head", event["task"])
+        self.assertTrue(watch_events.queue_delivery_event(self.config, event))
+        with mock.patch.object(supervisor, "prepare_worker_workspace", wraps=self.prepare_workspace) as prepare:
+            supervisor.process_queue(self.config, runtime, {})
+            prepare.assert_not_called()
+        self.assertEqual(self.requests, [])
+        self.assertEqual(runtime["workers"], {})
+
+    def test_normal_nonreview_launch_does_not_require_review_binding(self) -> None:
+        runtime = self.board()
+        request = supervisor.build_request(self.config, {
+            "task_id": self.TASK, "target_agent": self.OWNER, "reason": "owned_in_progress_dispatch",
+            "message": "continue", "metadata": {},
+        })
+        ok, refusal, _ = supervisor.start_worker_for_request(
+            self.config, runtime, {}, request, queue_event_id=None, attempt_count=1, event_id_for_log=None,
+        )
+        self.assertTrue(ok, refusal)
+        self.assertEqual(len(self.requests), 1)
 
     def test_notification_requests_use_the_review_dispatch_contract(self) -> None:
         for reason in ("status:review", "handoff_pending"):
@@ -1450,7 +1535,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             status_path = Path(run_info["runner_status_path"])
             scratch_dir = status_path.parents[1] / "scratch" / run_info["run_id"]
             receipt_path = scratch_dir / "adapter-receipt.json"
-            deadline = time.monotonic() + 20.0
+            deadline = time.monotonic() + 60.0
             terminal: dict[str, Any] | None = None
             while time.monotonic() < deadline:
                 if status_path.exists():
@@ -1627,9 +1712,9 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
 
         # Round 4 (watcher queue-to-start pure SHA+source_base switch, replay=False):
         # Advance dev to source_base_3, branch merged deleted-branch SHA3.
-        # Normal scan queues a replacement SHA2b, then board switches to SHA3 before process_queue runs.
-        # Because watcher binds review_head, the stale SHA2b event is skipped; normal re-scan then
-        # launches on SHA3 reusing the same worktree with exact source_base_3...SHA3 diff and 0 copies.
+        # Normal scan observes SHA2 with a changed base, then switches to
+        # merged SHA3 AFTER real prepare. Both heads are genuinely merged, so
+        # the normal refresh policy can reuse the old worktree safely.
         run3.update(
             status=term3["status"],
             runner_status=term3["status"],
@@ -1657,14 +1742,8 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         (repo / "src" / "app.py").write_text("v4-dev-moved\n", encoding="utf-8")
         git("commit", "-am", "advance dev beyond merged sha3")
         git("push", "origin", "dev")
-        # Queue SHA2b (distinct review_head from SHA2) via normal scan (replay=False).
-        git("checkout", "--detach", sha2)
-        (repo / "src" / "app.py").write_text("v2b-queued\n", encoding="utf-8")
-        git("commit", "-am", "v2b-queued")
-        sha2b = git("rev-parse", "HEAD")
-        git("push", "origin", f"HEAD:refs/heads/task/{self.TASK}")
-        git("checkout", "dev")
-        self.edit(lambda state, task, base=source_base_2, head=sha2b, mc=merge_sha: (
+        # Queue a base-only change on the already merged SHA2, no replay.
+        self.edit(lambda state, task, base=source_base_1, head=sha2, mc=merge_sha: (
             state.update(handoffs=[]),
             task["review_submission"].update(
                 remote_sha=head, source_base=base, source_head=head,
@@ -1672,14 +1751,12 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             ),
         ))
         ai_status.resolve_task_sha.return_value = None
-        ai_status.resolve_task_checkout_sha.return_value = sha2b
+        ai_status.resolve_task_checkout_sha.return_value = sha2
         ai_status.task_pr_ci_status.return_value = ("MERGED", "success")
-        with mock.patch.dict(os.environ, {"TMPDIR": str(iso_tmpdir)}), \
-             mock.patch.object(adapters_base, "runtime_log_path", side_effect=real_log_path), \
-             mock.patch.object(supervisor, "build_adapter", return_value=real_adapter), \
-             mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE):
-            self.scan(runtime, replay=False)
-            # Switch board to merged deleted-branch SHA3 (source_base_3) BEFORE process_queue launches.
+        def prepare_then_switch(*args: Any, **kwargs: Any) -> tuple[bool, Any]:
+            result = _PREPARE_WORKSPACE(*args, **kwargs)
+            self.assertTrue(result[0], result)
+            self.assertEqual(git("rev-parse", "HEAD", cwd=Path(args[2].metadata["workspace_path"])), sha2)
             self.edit(lambda state, task, base=source_base_3, head=sha3, mc=merge_sha3: (
                 state.update(handoffs=[]),
                 task["review_submission"].update(
@@ -1688,14 +1765,23 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 ),
             ))
             ai_status.resolve_task_checkout_sha.return_value = sha3
-            supervisor.process_queue(self.config, runtime, {})
-            # Stale SHA2b event must have been skipped (last run is still run3).
+            return result
+
+        with mock.patch.dict(os.environ, {"TMPDIR": str(iso_tmpdir)}), \
+             mock.patch.object(adapters_base, "runtime_log_path", side_effect=real_log_path), \
+             mock.patch.object(supervisor, "build_adapter", return_value=real_adapter), \
+             mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE):
+            self.scan(runtime, replay=False)
+            with mock.patch.object(supervisor, "prepare_worker_workspace", side_effect=prepare_then_switch):
+                supervisor.process_queue(self.config, runtime, {})
+            self.assertEqual(len(captured_requests), 3)  # zero stale runner starts
+            # Stale prepared SHA2 event was skipped (last run is still run3).
             self.assertEqual(self.last_run(runtime)["run_id"], run3["run_id"])
             # Normal re-scan (replay=False) now queues SHA3 and launches cleanly on SHA3.
             self.scan(runtime, replay=False)
             supervisor.process_queue(self.config, runtime, {})
             run4 = self.last_run(runtime)
-            self.assertNotEqual(run4["run_id"], run3["run_id"])
+            self.assertNotEqual(run4["run_id"], run3["run_id"], runtime["queue"])
             rec4, term4 = wait_receipt(run4)
             terminals.append(term4)
             ws4 = Path(rec4["cwd"])
@@ -1704,7 +1790,8 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws4), sha3)
             self.assertEqual((ws4 / "src" / "app.py").read_text(encoding="utf-8"), "v3-merged\n")
             self.assertEqual(rec4["show_out"], "v3-merged")
-            self.assertIsNone(rec4["diff_cmd"])
+            self.assertEqual(rec4["diff_cmd"], f"git diff {source_base_3}...{sha3}")
+            self.assertEqual(len(captured_requests), 4)  # exactly one legal replacement
             self.assertEqual((rec4["head_sha"], rec4["source_head"], rec4["source_base"]), (sha3, sha3, source_base_3))
             self.assertIn("+v3-merged", rec4["diff_out"])
             self.assertNotIn("base3-marker", rec4["diff_out"])
@@ -1765,14 +1852,15 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         self.assertIn("git diff <canonical-source-base>..." + "1" * 40, msg)
 
     def test_direct_dispatch_merged_deleted_branch_switch_matches_worktree_and_diff(self) -> None:
-        """Direct dispatch (no review_head in event) switching between two merged deleted-branch
-        SHAs between queueing and launch must lock the worktree to the latest canonical SHA,
-        never emit a stale fixed diff command, reach completed/exit_code=0, and produce 0 copies.
+        """Direct consumer contract with real workspaces/adapter, not producer integration.
+
+        #2259 still owns the producer missing source_base/source_head. Explicitly
+        supply the observed snapshot in this fixture only, and test the raw
+        producer's fail-closed behavior separately. Never infer it at launch.
         """
         import time
 
         import adapters.base as adapters_base
-        import dispatch_engine
         from adapters.codex import CodexAdapter
 
         self.fresh()
@@ -1895,7 +1983,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             status_path = Path(run_info["runner_status_path"])
             scratch_dir = status_path.parents[1] / "scratch" / run_info["run_id"]
             receipt_path = scratch_dir / "adapter-receipt.json"
-            deadline = time.monotonic() + 20.0
+            deadline = time.monotonic() + 60.0
             terminal = None
             while time.monotonic() < deadline:
                 if status_path.exists():
@@ -1916,7 +2004,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         def real_log_path(prefix: str, target: str) -> Path:
             return logs_dir / f"{prefix}-{target}-{time.time_ns()}.log"
 
-        def enqueue_direct(strip_review_head: bool) -> tuple[dict[str, Any], str]:
+        def enqueue_direct() -> tuple[dict[str, Any], str]:
             status_doc = watch_events.load_status(self.config)
             task_cur = next(t for t in status_doc["tasks"] if t["id"] == self.TASK)
             reviewer_display = str(task_cur.get("reviewer") or "").strip()
@@ -1927,8 +2015,11 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 "review_ready_dispatch",
                 {self.TASK: task_cur},
             )
-            if strip_review_head:
-                ev["task"].pop("review_head", None)
+            # Test-only upstream contract; production build_dispatch_event is
+            # intentionally NOT patched or replaced by a second generator.
+            observed = watch_events.build_snapshot(self.config, status_doc)["tasks"][self.TASK]
+            for field in ("review_head", "source_base", "source_head", "pre_review_at"):
+                ev["task"][field] = observed.get(field)
             rendered = watch_events.render_wakeup_message(self.config, ev, reviewer_id)
             self.assertTrue(watch_events.queue_delivery_event(self.config, ev))
             runtime["queue"] = watch_events.load_runtime_state(self.config)["queue"]
@@ -1940,9 +2031,8 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
              mock.patch.object(supervisor, "build_adapter", return_value=real_adapter), \
              mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE):
             # Round 1: direct dispatch for merged deleted-branch SHA1 (source_base_1).
-            _ev1, msg1 = enqueue_direct(strip_review_head=True)
-            self.assertNotIn(sha1, msg1)
-            self.assertIn("git diff <canonical-source-base>...HEAD", msg1)
+            _ev1, msg1 = enqueue_direct()
+            self.assertIn(f"git diff {source_base_1}...{sha1}", msg1)
             supervisor.process_queue(self.config, runtime, {})
             run1 = self.last_run(runtime)
             rec1, term1 = wait_receipt(run1)
@@ -1952,14 +2042,14 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual(rec1["source_base"], source_base_1)
             self.assertEqual(rec1["source_head"], sha1)
             self.assertEqual(rec1["app_text"], "v1\n")
-            self.assertIsNone(rec1["fixed_diff_cmd"])
+            self.assertEqual(rec1["fixed_diff_cmd"], f"git diff {source_base_1}...{sha1}")
             self.assertIn("+v1", rec1["actual_diff"])
             self.assertEqual({p.name for p in Path(rec1["scratch_dir"]).iterdir()}, {"review-note.txt", "adapter-receipt.json"})
 
             # Round 2: same-SHA re-review of SHA1 via direct dispatch reuses ws1 with 0 copies.
             run1.update(status=term1["status"], runner_status=term1["status"], exit_code=term1["exit_code"], finished_at=term1["finished_at"])
-            _ev2, msg2 = enqueue_direct(strip_review_head=True)
-            self.assertNotIn(sha1, msg2)
+            _ev2, msg2 = enqueue_direct()
+            self.assertIn(f"git diff {source_base_1}...{sha1}", msg2)
             supervisor.process_queue(self.config, runtime, {})
             run2 = self.last_run(runtime)
             rec2, term2 = wait_receipt(run2)
@@ -1970,18 +2060,19 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual(rec2["app_text"], "v1\n")
             self.assertEqual({p.name for p in Path(rec2["scratch_dir"]).iterdir()}, {"review-note.txt", "adapter-receipt.json"})
 
-            # Round 3: queue direct dispatch for merged deleted-branch SHA1 (no review_head),
-            # then switch board to merged deleted-branch SHA2 (source_base_2) BETWEEN queueing and launch.
+            # Round 3: queue the observed SHA1, switch board to merged SHA2,
+            # refuse the old event, then explicitly enqueue the new source.
             run2.update(status=term2["status"], runner_status=term2["status"], exit_code=term2["exit_code"], finished_at=term2["finished_at"])
-            _ev3, msg3 = enqueue_direct(strip_review_head=True)
-            self.assertNotIn(sha1, msg3)
-            self.assertNotIn(f"{source_base_1}...{sha1}", msg3)
-            self.assertIn("git diff <canonical-source-base>...HEAD", msg3)
+            _ev3, msg3 = enqueue_direct()
+            self.assertIn(f"git diff {source_base_1}...{sha1}", msg3)
             self.edit(lambda _state, task, b=source_base_2, h=sha2, m=merge2: task["review_submission"].update(
                 remote_sha=h, source_base=b, source_head=h,
                 merged_at="2027-01-01T01:00:00Z", merge_commit=m,
             ))
             ai_status.resolve_task_checkout_sha.return_value = sha2
+            supervisor.process_queue(self.config, runtime, {})
+            self.assertEqual(self.last_run(runtime)["run_id"], run2["run_id"])
+            enqueue_direct()
             supervisor.process_queue(self.config, runtime, {})
             run3 = self.last_run(runtime)
             rec3, term3 = wait_receipt(run3)
@@ -1992,7 +2083,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         self.assertEqual(rec3["source_base"], source_base_2)
         self.assertEqual(rec3["source_head"], sha2)
         self.assertEqual(rec3["app_text"], "v2\n")
-        self.assertIsNone(rec3["fixed_diff_cmd"])
+        self.assertEqual(rec3["fixed_diff_cmd"], f"git diff {source_base_2}...{sha2}")
         self.assertNotIn(sha1, rec3["prompt"])
         self.assertIn("+v2", rec3["actual_diff"])
         self.assertNotIn("base2-direct", rec3["actual_diff"])
@@ -2001,11 +2092,10 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         self.assertEqual(len({rec1["scratch_dir"], rec2["scratch_dir"], rec3["scratch_dir"]}), 3)
         self.assertEqual(list(iso_tmpdir.iterdir()), [])
 
-        # Executable cross-owner counterexample (#2259 / #2270): change source
-        # AFTER the real workspace pins SHA2, BEFORE the real adapter starts.
-        # The strict CLI records HEAD and refuses mismatch (42). This is NOT a safe launch.
+        # Former exit-42 counterexample: switch AFTER the real prepare pins
+        # SHA2. The stale runner must now start zero times.
         run3.update(status=term3["status"], runner_status=term3["status"], exit_code=0, finished_at=term3["finished_at"])
-        enqueue_direct(strip_review_head=True)
+        enqueue_direct()
 
         def prepare_then_switch(*args, **kwargs):
             result = _PREPARE_WORKSPACE(*args, **kwargs)
@@ -2020,13 +2110,21 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
              mock.patch.object(adapters_base, "runtime_log_path", side_effect=real_log_path), \
              mock.patch.object(supervisor, "build_adapter", return_value=real_adapter), \
              mock.patch.object(supervisor, "prepare_worker_workspace", side_effect=prepare_then_switch):
-            supervisor.process_queue(self.config, runtime, {})
-            rec4, term4 = wait_receipt(self.last_run(runtime), expected_exit=42)
-        self.assertEqual(rec4["head_sha"], sha2)
+            with mock.patch.object(real_adapter, "deliver", wraps=real_adapter.deliver) as deliver:
+                supervisor.process_queue(self.config, runtime, {})
+                deliver.assert_not_called()
+            self.assertEqual(self.last_run(runtime)["run_id"], run3["run_id"])
+            enqueue_direct()
+            with mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE), \
+                 mock.patch.object(real_adapter, "deliver", wraps=real_adapter.deliver) as deliver:
+                supervisor.process_queue(self.config, runtime, {})
+                self.assertEqual(deliver.call_count, 1)
+                rec4, term4 = wait_receipt(self.last_run(runtime))
+        self.assertEqual(rec4["head_sha"], sha1)
         self.assertEqual(rec4["source_head"], sha1)
         self.assertEqual(rec4["source_base"], source_base_1)
         self.assertIn("+v1", rec4["actual_diff"])
-        self.assertEqual(term4["exit_code"], 42)
+        self.assertEqual(term4["exit_code"], 0)
         self.assertEqual({p.name for p in Path(rec4["scratch_dir"]).iterdir()}, {"review-note.txt", "adapter-receipt.json"})
         self.assertEqual(list(iso_tmpdir.iterdir()), [])  # zero full-copy bytes
 

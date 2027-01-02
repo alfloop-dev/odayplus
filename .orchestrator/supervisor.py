@@ -6074,7 +6074,10 @@ def role_notification_execution_event(
     metadata = dict(event.get("metadata") or {})
     queued_task = metadata.get("task") or event.get("task") or {}
     # Never fill a missing observed version, range or pre-review from today's board.
-    dispatch["task"].update({field: queued_task.get(field) for field in observed_fields})
+    for field in observed_fields:
+        dispatch["task"].pop(field, None)
+        if field in queued_task:
+            dispatch["task"][field] = queued_task[field]
     metadata.update(task=dispatch["task"], notification_reason=event.get("reason"))
     return {
         **event,
@@ -6172,8 +6175,10 @@ def stale_dispatch_skip_message(
         binding = _review_submission_binding(dispatched)
         if not all(binding) or binding != _review_submission_binding(task):
             return f"Skipped stale queued wake event for {event.get('task_id')}: missing or changed review source range."
-        if dispatched.get("pre_review_at") != (runtime_ai_status.current_pre_review(task) or {}).get("at"):
-            return f"Skipped stale queued wake event for {event.get('task_id')}: its pre-review changed."
+        if "pre_review_at" not in dispatched or dispatched["pre_review_at"] != (
+            runtime_ai_status.current_pre_review(task) or {}
+        ).get("at"):
+            return f"Skipped stale queued wake event for {event.get('task_id')}: its pre-review is missing or changed."
     head_field = {REASON_OWNED_FINALIZE: "approved_head"}.get(reason)
     if head_field and (head_field in dispatched or metadata.get("notification_reason")):
         current_head = (
