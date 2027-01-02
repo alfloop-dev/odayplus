@@ -3753,7 +3753,9 @@ def test_a_lease_this_round_signed_expires_only_under_a_key_that_verifies_it(
     monkeypatch.setattr(bridge, "issuance_errors", evaluate)
     monkeypatch.setattr(store, "list_keyed_records", list_keyed_records)
     revoked = _count_revocations(harness, monkeypatch)
-    written = crossed != "prewrite"
+    # Under v15 Finding #4, a configured verification key that rejects the signing key
+    # refuses BEFORE durable write (zero new durable leases written by a wrong key).
+    written = crossed != "prewrite" and key != "other"
     expired = crossed is not None and key != "other"
     failed = written and lookup == "failed"
     assert default_entry["run"](clock=lambda: clock[0])

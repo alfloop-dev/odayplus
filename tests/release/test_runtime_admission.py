@@ -1243,3 +1243,73 @@ def test_partial_dispatch_binding_lease_is_refused_unspent_even_without_require_
     assert not admitted
     assert any(dropped_field in e for e in errors), errors
     assert bound["store"].get(partial["lease_id"])["state"] == STATE_ISSUED
+
+
+def test_registry_admission_and_admit_release_ignore_git_replace_graft(
+    tmp_path: Path,
+) -> None:
+    """Local git replace grafts cannot hide non-evidence changes between candidate and release SHA."""
+    from delivery_toolchain.release.check_runtime_admission import admit_release
+
+    repo, run_git = make_repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("print('candidate')\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "candidate")
+    candidate = run_git("rev-parse", "HEAD")
+
+    (repo / "src" / "app.py").write_text("print('smuggled')\n", encoding="utf-8")
+    (repo / "docs" / "evidence" / "gates").mkdir(parents=True, exist_ok=True)
+    (repo / "docs" / "evidence" / "gates" / "e1.md").write_text("evidence\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "non-evidence drift")
+    drift_sha = run_git("rev-parse", "HEAD")
+
+    # Replace drift_sha with a clean evidence-only commit via git replace.
+    run_git("checkout", "--detach", candidate)
+    (repo / "docs" / "evidence" / "gates").mkdir(parents=True, exist_ok=True)
+    (repo / "docs" / "evidence" / "gates" / "e1.md").write_text("evidence\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "forged clean evidence")
+    clean_sha = run_git("rev-parse", "HEAD")
+    run_git("replace", drift_sha, clean_sha)
+
+    try:
+        bound = _make_bound_release(
+            tmp_path,
+            candidate,
+            drift_sha,
+            github_repository="example/odayplus",
+            dispatch_ref="release/dev",
+            dispatch_ref_sha=drift_sha,
+        )
+        reg_errors = registry_admission_errors(
+            bound["registry"],
+            release_sha=drift_sha,
+            environment="dev",
+            expected_manifest_digest=bound["manifest"]["manifest_digest"],
+            root=repo,
+        )
+        assert any("non-evidence paths" in e and "src/app.py" in e for e in reg_errors), reg_errors
+
+        admitted, errors, _ = admit_release(
+            bound["registry"],
+            bound["lease"],
+            release_sha=drift_sha,
+            environment="dev",
+            task_id=TASK_ID,
+            public_key=bound["public_key"],
+            state_store=bound["store"],
+            manifest=bound["manifest"],
+            manifest_digest=bound["manifest"]["manifest_digest"],
+            consumed_by="run-replace",
+            dispatch_repository="example/odayplus",
+            dispatch_ref="release/dev",
+            require_dispatch_binding=True,
+            root=repo,
+        )
+        assert not admitted
+        assert any("non-evidence paths" in e and "src/app.py" in e for e in errors), errors
+        assert bound["store"].get(bound["lease"]["lease_id"])["state"] == STATE_ISSUED
+    finally:
+        run_git("replace", "-d", drift_sha)

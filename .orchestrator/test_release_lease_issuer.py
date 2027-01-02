@@ -195,9 +195,12 @@ def trust(
     the status sync hook, and the key reader. Configuration, canonical request checks,
     commit-pinned evidence reading, source resolution, and ancestry are all real.
     """
-    config_path = tmp_path / "trusted-config.json"
-    effective_status = status_path or (tmp_path / "ai-status.json")
-    effective_activity = activity_path or (tmp_path / "ai-activity-log.jsonl")
+    canonical_root = (repo_root or tmp_path).resolve()
+    config_dir = canonical_root / ".orchestrator"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_path = config_dir / "config.json"
+    effective_status = status_path or (canonical_root / "ai-status.json")
+    effective_activity = activity_path or (canonical_root / "ai-activity-log.jsonl")
     settings = {
         "enabled": True,
         "secret_reference": "projects/999999999999/secrets/test-release-lease-key",
@@ -225,7 +228,9 @@ def trust(
         )
 
     configure()
-    monkeypatch.setenv("ORCH_CONFIG_PATH", str(config_path))
+    monkeypatch.setenv("PANTHEON_STATUS_ROOT", str(canonical_root))
+    for _env_name in ("ORCH_STATUS_ROOT", "ORCH_CONFIG_PATH", "PANTHEON_CONFIG_PATH"):
+        monkeypatch.delenv(_env_name, raising=False)
     monkeypatch.setattr(supervisor_module, "sync_status_pipeline", lambda config: True)
     queried: list[str] = []
     opened: list[str] = []
@@ -1163,3 +1168,342 @@ def test_cli_issue_to_admission_cutover_contract_refuses_descendant_drift_and_le
     legacy_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert any("lease.dispatch_ref_sha" in e for e in legacy_receipt["errors"]), legacy_receipt["errors"]
     assert store.get(legacy["lease_id"])["state"] == STATE_ISSUED
+
+
+# --------------------------------------------------------------------------
+# Ruling v15 regressions: clean subprocess startup, trusted canonical board,
+# independent verification key, source-refusal early stop, git replacement.
+# --------------------------------------------------------------------------
+
+
+def test_v15_clean_subprocess_cli_starts_and_handles_refusal_and_valid_issue(tmp_path: Path) -> None:
+    """README manual issue command runs in a clean Python process with zero supervisor pre-import."""
+    import os
+    import sys
+
+    private_pem, public_pem = generate_keypair()
+    priv_path = tmp_path / "lease.key"
+    priv_path.write_bytes(private_pem)
+    canonical_root = tmp_path / "canonical"
+    git, _ = _init_git_repo(canonical_root)
+    (canonical_root / "src").mkdir()
+    (canonical_root / "src/app.py").write_text("print('clean-cli')\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "candidate")
+    candidate_sha = git("rev-parse", "HEAD")
+
+    manifest = build_manifest(candidate_sha=candidate_sha)
+    registry = build_registry(manifest)
+    ev_dir = canonical_root / "docs/evidence/gates"
+    ev_dir.mkdir(parents=True)
+    (ev_dir / "RELEASE_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (ev_dir / "RELEASE_GATE_REGISTRY.json").write_text(json.dumps(registry), encoding="utf-8")
+    git("add", "docs/evidence/gates")
+    git("commit", "-m", "evidence")
+    evidence_sha = git("rev-parse", "HEAD")
+
+    bare_remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(bare_remote)], check=True, capture_output=True)
+    git("push", str(bare_remote), f"{evidence_sha}:refs/heads/dev")
+
+    orch_dir = canonical_root / ".orchestrator"
+    orch_dir.mkdir(parents=True, exist_ok=True)
+    (orch_dir / "config.json").write_text(
+        json.dumps({
+            "paths": {
+                "status_file": "ai-status.json",
+                "activity_log": "ai-activity-log.jsonl",
+            },
+            "release_lease_issuer": {
+                "enabled": True,
+                "secret_reference": "projects/999999999999/secrets/test-release-lease-key",
+                "state_uri": "",
+                "github_repository": REPOSITORY,
+                "workflow": ".github/workflows/deploy-dev.yml",
+                "ttl_seconds": 300,
+                "environments": {"dev": {"state_uri": STATE_URI, "dispatch_ref": "dev"}},
+            },
+        }),
+        encoding="utf-8",
+    )
+    scripts_dir = canonical_root / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    launcher = scripts_dir / "ai-status.sh"
+    launcher.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+
+    # Provide only a minimal in-process fake google.cloud.storage backend via sitecustomize
+    # so the real CLI sys.path bootstrap, canonical writer, and git checks run untouched.
+    gcs_dir = tmp_path / "fake-gcs"
+    gcs_dir.mkdir()
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    (site_dir / "sitecustomize.py").write_text(
+        "import os, pathlib, sys, types\n"
+        "root = pathlib.Path(os.environ['FAKE_GCS_DIR'])\n"
+        "class NotFound(Exception): pass\n"
+        "class PreconditionFailed(Exception): pass\n"
+        "class _Blob:\n"
+        "    def __init__(self, bucket, name):\n"
+        "        self._bucket = bucket\n"
+        "        self.name = name\n"
+        "        self.generation = None\n"
+        "    def _path(self):\n"
+        "        p = self._bucket._root / self.name\n"
+        "        p.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        return p\n"
+        "    def reload(self):\n"
+        "        p = self._path()\n"
+        "        if not p.is_file():\n"
+        "            raise NotFound(self.name)\n"
+        "        self.generation = p.stat().st_mtime_ns\n"
+        "    def download_as_text(self, if_generation_match=None):\n"
+        "        p = self._path()\n"
+        "        if not p.is_file():\n"
+        "            raise NotFound(self.name)\n"
+        "        return p.read_text(encoding='utf-8')\n"
+        "    def upload_from_string(self, data, content_type=None, if_generation_match=None):\n"
+        "        p = self._path()\n"
+        "        if if_generation_match == 0:\n"
+        "            try:\n"
+        "                fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)\n"
+        "            except FileExistsError as exc:\n"
+        "                raise PreconditionFailed(self.name) from exc\n"
+        "            with os.fdopen(fd, 'w', encoding='utf-8') as h:\n"
+        "                h.write(data)\n"
+        "        else:\n"
+        "            if not p.is_file() or p.stat().st_mtime_ns != if_generation_match:\n"
+        "                raise PreconditionFailed(self.name)\n"
+        "            p.write_text(data, encoding='utf-8')\n"
+        "class _Bucket:\n"
+        "    def __init__(self, name):\n"
+        "        self._root = root / name\n"
+        "        self._root.mkdir(parents=True, exist_ok=True)\n"
+        "    def exists(self): return True\n"
+        "    def blob(self, name): return _Blob(self, name)\n"
+        "class _Client:\n"
+        "    def bucket(self, name): return _Bucket(name)\n"
+        "    def list_blobs(self, bucket, prefix=''):\n"
+        "        out = []\n"
+        "        for p in sorted(bucket._root.rglob('*.json')):\n"
+        "            rel = p.relative_to(bucket._root).as_posix()\n"
+        "            if rel.startswith(prefix):\n"
+        "                out.append(_Blob(bucket, rel))\n"
+        "        return out\n"
+        "google = types.ModuleType('google')\n"
+        "cloud = types.ModuleType('google.cloud')\n"
+        "storage = types.ModuleType('google.cloud.storage')\n"
+        "storage.Client = _Client\n"
+        "cloud.storage = storage\n"
+        "google.cloud = cloud\n"
+        "sys.modules['google'] = google\n"
+        "sys.modules['google.cloud'] = cloud\n"
+        "sys.modules['google.cloud.storage'] = storage\n",
+        encoding="utf-8",
+    )
+
+    clean_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "PANTHEON_STATUS_ROOT": str(canonical_root),
+        "ODP_RELEASE_LEASE_PUBLIC_KEY": public_pem.decode(),
+        "FAKE_GCS_DIR": str(gcs_dir),
+        "PYTHONPATH": str(site_dir),
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.file://{bare_remote}.insteadOf",
+        "GIT_CONFIG_VALUE_0": f"https://github.com/{REPOSITORY}.git",
+    }
+    cli_script = Path(issuer_module.__file__).resolve()
+    out_file = tmp_path / "lease.json"
+    base_cmd = [
+        sys.executable, str(cli_script), "issue",
+        "--task-id", TASK_ID, "--environment", "dev",
+        "--github-repository", REPOSITORY, "--dispatch-ref", "dev",
+        "--dispatch-ref-sha", evidence_sha, "--state-dir", STATE_URI,
+        "--private-key-file", str(priv_path), "--output", str(out_file),
+    ]
+
+    # 1. Blocked dependency refuses cleanly (no ModuleNotFoundError, zero lease written).
+    (canonical_root / "ai-status.json").write_text(
+        json.dumps(build_status(dependency_status="blocked", request=build_request(manifest))),
+        encoding="utf-8",
+    )
+    refused = subprocess.run(base_cmd, cwd=canonical_root, env=clean_env, capture_output=True, text=True, check=False)
+    assert refused.returncode == 1, refused.stdout + refused.stderr
+    assert "ModuleNotFoundError" not in refused.stderr
+    assert "release lease issuance blocked" in refused.stderr
+    assert not out_file.exists()
+    assert list(gcs_dir.rglob("*.json")) == []
+
+    # 2. Valid request succeeds end-to-end in the clean subprocess.
+    (canonical_root / "ai-status.json").write_text(
+        json.dumps(build_status(dependency_status="done", request=build_request(manifest))),
+        encoding="utf-8",
+    )
+    accepted = subprocess.run(base_cmd, cwd=canonical_root, env=clean_env, capture_output=True, text=True, check=False)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    issued_lease = json.loads(out_file.read_text(encoding="utf-8"))
+    assert issued_lease["dispatch_ref_sha"] == evidence_sha
+    assert len(list(gcs_dir.rglob("*.json"))) == 1
+    board = json.loads((canonical_root / "ai-status.json").read_text(encoding="utf-8"))
+    assert board["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issued"
+    assert board["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["lease_id"] == issued_lease["lease_id"]
+
+
+@pytest.mark.parametrize(
+    "conflict_kind",
+    [
+        "conflicting_status_roots",
+        "orch_config_override",
+        "pantheon_config_override",
+        "status_file_redirect",
+        "activity_log_redirect",
+        "local_overlay_status_redirect",
+    ],
+)
+def test_v15_cli_refuses_conflicting_status_root_and_config_overrides(
+    supervisor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, conflict_kind: str,
+) -> None:
+    """Manual issue refuses any env/config redirection away from the canonical status root."""
+    other = tmp_path / "other-board"
+    (other / ".orchestrator").mkdir(parents=True)
+    other_cfg = other / ".orchestrator" / "config.json"
+    other_cfg.write_text(supervisor["trusted"]["config_path"].read_text(encoding="utf-8"), encoding="utf-8")
+    trusted = supervisor["trusted"]
+
+    if conflict_kind == "conflicting_status_roots":
+        monkeypatch.setenv("ORCH_STATUS_ROOT", str(other))
+    elif conflict_kind == "orch_config_override":
+        monkeypatch.setenv("ORCH_CONFIG_PATH", str(other_cfg))
+    elif conflict_kind == "pantheon_config_override":
+        monkeypatch.setenv("PANTHEON_CONFIG_PATH", str(other_cfg))
+    elif conflict_kind == "status_file_redirect":
+        data = json.loads(trusted["config_path"].read_text(encoding="utf-8"))
+        data["paths"]["status_file"] = str(other / "ai-status.json")
+        trusted["config_path"].write_text(json.dumps(data), encoding="utf-8")
+    elif conflict_kind == "activity_log_redirect":
+        data = json.loads(trusted["config_path"].read_text(encoding="utf-8"))
+        data["paths"]["activity_log"] = str(other / "ai-activity-log.jsonl")
+        trusted["config_path"].write_text(json.dumps(data), encoding="utf-8")
+    elif conflict_kind == "local_overlay_status_redirect":
+        (trusted["config_path"].with_name("config.local.json")).write_text(
+            json.dumps({"paths": {"status_file": str(other / "ai-status.json")}}),
+            encoding="utf-8",
+        )
+
+    output = tmp_path / "refused.json"
+    assert main(cli_issue_args(supervisor, output)) == 1
+    assert "release lease issuance blocked" in capsys.readouterr().err
+    assert trusted["opened"] == trusted["keys"] == trusted["queried"] == []
+    assert not output.exists() and not supervisor["state_dir"].exists()
+
+
+def test_v15_cli_requires_independent_public_key_and_refuses_wrong_signing_key_before_write(
+    supervisor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    """CLI refuses missing independent verification key and rejects mismatched signing key pre-write."""
+    trusted = supervisor["trusted"]
+    output = tmp_path / "refused.json"
+
+    # 1. Missing independent verification key -> refused before store open or private key load.
+    monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY", raising=False)
+    assert main(cli_issue_args(supervisor, output)) == 1
+    assert bridge._VERIFICATION_MATERIAL_UNAVAILABLE in capsys.readouterr().err
+    assert trusted["opened"] == trusted["keys"] == []
+    assert not output.exists() and not supervisor["state_dir"].exists()
+
+    # 2. Wrong signing key (does not match configured public key) -> refused BEFORE durable write.
+    wrong_priv_pem, _ = generate_keypair()
+    wrong_priv_path = tmp_path / "wrong.key"
+    wrong_priv_path.write_bytes(wrong_priv_pem)
+    monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", (
+        supervisor["public_key"].public_bytes(
+            encoding=__import__("cryptography.hazmat.primitives.serialization", fromlist=["Encoding"]).Encoding.PEM,
+            format=__import__("cryptography.hazmat.primitives.serialization", fromlist=["PublicFormat"]).PublicFormat.SubjectPublicKeyInfo,
+        ).decode()
+    ))
+    args = cli_issue_args(supervisor, output)
+    args[args.index("--private-key-file") + 1] = str(wrong_priv_path)
+    assert main(args) == 1
+    err = capsys.readouterr().err
+    assert "key_id" in err or "signature" in err, err
+    assert not output.exists()
+    assert not supervisor["state_dir"].exists() or list(supervisor["state_dir"].glob("*.json")) == []
+
+    # 3. Omitting --private-key-file and env key uses secret_reference loader (with a fresh approval).
+    supervisor["status_path"].write_text(
+        json.dumps(build_status(request=build_request(
+            supervisor["manifest"], approval_id="approval-cli-002", nonce="nonce-cli-002",
+        ))),
+        encoding="utf-8",
+    )
+    seen_refs: list[str] = []
+    monkeypatch.delenv("ODP_RELEASE_LEASE_PRIVATE_KEY", raising=False)
+    monkeypatch.setattr(
+        bridge,
+        "load_private_key_from_secret_reference",
+        lambda ref: seen_refs.append(ref) or supervisor["private_key"],
+    )
+    args_no_key = cli_issue_args(supervisor, output)
+    idx = args_no_key.index("--private-key-file")
+    del args_no_key[idx:idx + 2]
+    assert main(args_no_key) == 0
+    assert seen_refs == [trusted["settings"]["secret_reference"]]
+    assert output.is_file()
+
+
+def test_v15_cli_source_refusal_stops_evidence_reads_and_ignores_git_replace(
+    supervisor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    """Source mismatch stops before fetch/tree reads; local git replace cannot forge a go commit."""
+    repo = supervisor["tmp_path"]
+    trusted = supervisor["trusted"]
+    output = tmp_path / "refused.json"
+
+    # 1. Source SHA mismatch stops BEFORE _ensure_commit_present / _read_release_inputs.
+    monkeypatch.setattr(
+        bridge, "_ensure_commit_present",
+        lambda *a, **kw: pytest.fail("must stop before fetching after source refusal"),
+    )
+    monkeypatch.setattr(
+        bridge, "_read_release_inputs",
+        lambda *a, **kw: pytest.fail("must stop before reading commit evidence after source refusal"),
+    )
+    assert main(cli_issue_args(supervisor, output, dispatch_ref_sha="f" * 40)) == 1
+    assert "not the commit example/odayplus holds" in capsys.readouterr().err
+    assert trusted["opened"] == trusted["keys"] == [] and not output.exists()
+
+    # 2. Local git replace swapping a no-go commit for a forged go commit is ignored.
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    monkeypatch.undo()
+    # Re-pin trusted environment after undo.
+    monkeypatch.setenv("PANTHEON_STATUS_ROOT", str(repo))
+    for _env_name in ("ORCH_STATUS_ROOT", "ORCH_CONFIG_PATH", "PANTHEON_CONFIG_PATH"):
+        monkeypatch.delenv(_env_name, raising=False)
+    monkeypatch.setattr(bridge, "_remote_ref_lines", lambda r, u, p: [f"{nogo_sha}\trefs/heads/dev"])
+    monkeypatch.setattr(issuer_module, "LeaseStateStore", lambda uri, *, require_existing=False: LeaseStateStore(supervisor["state_dir"]))
+    monkeypatch.setattr(issuer_module, "ROOT", repo)
+    monkeypatch.setattr(supervisor_module, "sync_status_pipeline", lambda config: True)
+    monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", (
+        supervisor["public_key"].public_bytes(
+            encoding=__import__("cryptography.hazmat.primitives.serialization", fromlist=["Encoding"]).Encoding.PEM,
+            format=__import__("cryptography.hazmat.primitives.serialization", fromlist=["PublicFormat"]).PublicFormat.SubjectPublicKeyInfo,
+        ).decode()
+    ))
+
+    go_sha = supervisor["evidence_sha"]
+    nogo_reg = json.loads((repo / "docs/evidence/gates/RELEASE_GATE_REGISTRY.json").read_text(encoding="utf-8"))
+    nogo_reg["release"]["decision"] = "no-go"
+    (repo / "docs/evidence/gates/RELEASE_GATE_REGISTRY.json").write_text(json.dumps(nogo_reg), encoding="utf-8")
+    git("add", "docs/evidence/gates/RELEASE_GATE_REGISTRY.json")
+    git("commit", "-m", "no-go evidence")
+    nogo_sha = git("rev-parse", "HEAD")
+    git("replace", nogo_sha, go_sha)
+    try:
+        assert main(cli_issue_args(supervisor, output, dispatch_ref_sha=nogo_sha)) == 1
+        assert not output.exists()
+        assert not supervisor["state_dir"].exists() or list(supervisor["state_dir"].glob("*.json")) == []
+    finally:
+        git("replace", "-d", nogo_sha)

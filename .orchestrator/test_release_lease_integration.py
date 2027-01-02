@@ -1273,6 +1273,8 @@ def test_two_release_requests_preserve_history_and_nonce_audit(
         "request_fingerprint": old_fingerprint,
         "approval_id": "synthetic-prior-approval",
         "approval_nonce_digest": bridge._safe_digest(old_nonce),
+        "state_uri": harness["config"]["release_lease_issuer"]["state_uri"],
+        "target_environment": "dev",
         "receipt": {"lease_id": prior_lease["lease_id"]},
     }
 
@@ -8183,3 +8185,516 @@ def test_v12_group4_full_rollback_old_verifier_refuses_new_signed_leases_and_pre
     assert bridge._HISTORICAL_SIGNATURE_UNVERIFIABLE in record["receipt"]["errors"]
     assert store.list_records() == before_records
     assert len(env["dispatched"]) == 1
+
+
+# --------------------------------------------------------------------------
+# Ruling v15 regressions: true concurrent recovery & pre-write mutual
+# exclusion, store/env attribution, git replace & early stop, cutover drain.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["normal_cas", "winner_sync_failure"])
+def test_v15_concurrent_recovery_issued_cas_and_sync_failure_single_owner(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """Race A: concurrent Supervisor & CLI recovering the same issuing reservation yield exactly 1 delivery."""
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    # Seed an issuing reservation with a pinned SHA and an existing verified durable lease.
+    req = _read_status(harness)["tasks"][1][bridge.REQUEST_FIELD]
+    fp = bridge.request_fingerprint(TASK_ID, req)
+    settings = {
+        "secret_reference": harness["config"]["release_lease_issuer"]["secret_reference"],
+        "state_uri": _ENVIRONMENTS["staging"]["state_uri"],
+        "github_repository": "example/odayplus",
+        "dispatch_ref": "release/staging",
+    }
+    store = env["stores"][settings["state_uri"]]
+    lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW,
+        request_fingerprint=fp, approval_id=req["approval_id"],
+        approval_nonce_digest=bridge._safe_digest(req["nonce"]),
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    row = store.record_issued(lease, issued_by=bridge.ISSUER_NAME)
+    reservation = bridge._issuance_record(
+        state="issuing", task_id=TASK_ID, request=req, fingerprint=fp, settings=settings,
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository="example/odayplus", dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+        ),
+        updated_at=NOW,
+    )
+    bridge._retain_owned_receipts(reservation["receipt"], [row])
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_FIELD] = reservation
+    status["_status_write_revision"] = "rev-initial"
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+
+    barrier = threading.Barrier(2, timeout=10)
+    disk_lock = threading.Lock()
+    sync_failed_once = {"done": False}
+    winner_thread: list[int] = []
+    dispatched: list[dict] = []
+    cli_result: list[tuple[dict | None, list[str]]] = []
+
+    def cas_commit(config, candidate) -> bool:
+        issuance = candidate["tasks"][1].get(bridge.ISSUANCE_FIELD)
+        if isinstance(issuance, dict) and issuance.get("state") == "issued":
+            barrier.wait()
+        with disk_lock:
+            latest = _read_status(harness)
+            if candidate.get("_status_write_revision") != latest.get("_status_write_revision"):
+                return False
+            candidate["_status_write_revision"] = uuid.uuid4().hex
+            harness["status_path"].write_text(json.dumps(candidate), encoding="utf-8")
+            if (
+                mode == "winner_sync_failure"
+                and isinstance(issuance, dict)
+                and issuance.get("state") == "issued"
+                and not sync_failed_once["done"]
+            ):
+                sync_failed_once["done"] = True
+                winner_thread.append(threading.get_ident())
+                return False  # Snapshot landed; only post-write sync failed!
+            return True
+
+    def sv_worker() -> None:
+        bridge.process_release_lease_issuance(
+            harness["config"],
+            commit_status=cas_commit,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: dispatched.append(kw),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            now=NOW,
+        )
+
+    def cli_worker() -> None:
+        res = bridge.issue_manual_release_lease(
+            harness["config"],
+            task_id=TASK_ID,
+            target_environment="staging",
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+            state_uri=settings["state_uri"],
+            commit_status=cas_commit,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            state_store_factory=bridge.LeaseStateStore,
+            now=NOW,
+        )
+        cli_result.append(res)
+
+    t1 = threading.Thread(target=sv_worker)
+    t2 = threading.Thread(target=cli_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=20)
+    t2.join(timeout=20)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    cli_lease = cli_result[0][0]
+    deliveries = len(dispatched) + (1 if cli_lease is not None else 0)
+    assert deliveries == 1, f"mode={mode}: dispatched={len(dispatched)} cli_lease={cli_lease is not None} cli_err={cli_result[0][1]}"
+    assert len(env["ids"]("staging")) == 1
+    if mode == "winner_sync_failure":
+        assert sync_failed_once["done"]
+
+
+@pytest.mark.parametrize("pair", ["supervisor_fresh_cli_recovery", "cli_fresh_supervisor_recovery"])
+@pytest.mark.parametrize("winner", ["recovery_blocks_first", "fresh_creates_first"])
+def test_v15_concurrent_fresh_vs_recovery_prewrite_exclusion(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch, pair: str, winner: str,
+) -> None:
+    """Race B: pre-write mutual exclusion guarantees either 0 leases/0 dispatches or 1 lease/1 dispatch."""
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    settings_uri = _ENVIRONMENTS["staging"]["state_uri"]
+    store = env["stores"][settings_uri]
+    orig_record_issued = store.record_issued
+    orig_get = store.get
+
+    checkpoint_ready = threading.Event()
+    recovery_empty_seen = threading.Event()
+    let_recovery_block = threading.Event()
+    let_fresh_create = threading.Event()
+    disk_lock = threading.Lock()
+    dispatched: list[dict] = []
+    cli_fresh_res: list[tuple[dict | None, list[str]]] = []
+    cli_rec_res: list[tuple[dict | None, list[str]]] = []
+    revoked_calls: list[str] = []
+
+    orig_revoke = store.revoke
+
+    def tracked_revoke(*args, **kwargs):
+        revoked_calls.append("revoke")
+        return orig_revoke(*args, **kwargs)
+
+    monkeypatch.setattr(store, "revoke", tracked_revoke)
+
+    fresh_tid: list[int] = []
+    recovery_tid: list[int] = []
+
+    def cas_commit(config, candidate) -> bool:
+        with disk_lock:
+            latest = _read_status(harness)
+            if candidate.get("_status_write_revision") != latest.get("_status_write_revision"):
+                return False
+            candidate["_status_write_revision"] = uuid.uuid4().hex
+            harness["status_path"].write_text(json.dumps(candidate), encoding="utf-8")
+            return True
+
+    def gated_record_issued(lease, *, issued_by="supervisor", before_write=None, write_guard=None):
+        def wrapped_before_write(row):
+            ok = before_write(row) if before_write is not None else True
+            if ok:
+                checkpoint_ready.set()
+                assert recovery_empty_seen.wait(timeout=10)
+                if winner == "recovery_blocks_first":
+                    let_recovery_block.set()
+                    assert let_fresh_create.wait(timeout=10)
+                else:
+                    let_fresh_create.set()
+            return ok
+
+        return orig_record_issued(
+            lease, issued_by=issued_by, before_write=wrapped_before_write, write_guard=write_guard,
+        )
+
+    def gated_list_keyed_records():
+        rows = orig_list()
+        if threading.get_ident() == (recovery_tid[0] if recovery_tid else -1):
+            recovery_empty_seen.set()
+            if winner == "recovery_blocks_first":
+                assert let_recovery_block.wait(timeout=10)
+            else:
+                assert let_fresh_create.wait(timeout=10)
+                # Give fresh writer a head start into write_guard.
+                threading.Event().wait(0.05)
+        return rows
+
+    orig_list = store.list_keyed_records
+    monkeypatch.setattr(store, "record_issued", gated_record_issued)
+    monkeypatch.setattr(store, "list_keyed_records", gated_list_keyed_records)
+
+    def gated_get(lease_id):
+        return orig_get(lease_id)
+
+    monkeypatch.setattr(store, "get", gated_get)
+
+    def run_sv(is_fresh: bool) -> None:
+        if is_fresh:
+            fresh_tid.append(threading.get_ident())
+        else:
+            recovery_tid.append(threading.get_ident())
+            assert checkpoint_ready.wait(timeout=10)
+        bridge.process_release_lease_issuance(
+            harness["config"],
+            commit_status=cas_commit,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: dispatched.append(kw),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            now=NOW,
+        )
+        if not is_fresh and winner == "recovery_blocks_first":
+            let_fresh_create.set()
+
+    def run_cli(is_fresh: bool) -> None:
+        if is_fresh:
+            fresh_tid.append(threading.get_ident())
+        else:
+            recovery_tid.append(threading.get_ident())
+            assert checkpoint_ready.wait(timeout=10)
+        res = bridge.issue_manual_release_lease(
+            harness["config"],
+            task_id=TASK_ID,
+            target_environment="staging",
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+            state_uri=settings_uri,
+            commit_status=cas_commit,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            ref_resolver=lambda r, ref, *, repository=None: bridge.resolve_ref_sha(r, ref, repository=repository),
+            state_store_factory=bridge.LeaseStateStore,
+            now=NOW,
+        )
+        (cli_fresh_res if is_fresh else cli_rec_res).append(res)
+        if not is_fresh and winner == "recovery_blocks_first":
+            let_fresh_create.set()
+
+    sv_fresh = pair == "supervisor_fresh_cli_recovery"
+    t_fresh = threading.Thread(target=run_sv if sv_fresh else run_cli, args=(True,))
+    t_rec = threading.Thread(target=run_cli if sv_fresh else run_sv, args=(False,))
+    t_fresh.start()
+    t_rec.start()
+    t_fresh.join(timeout=20)
+    t_rec.join(timeout=20)
+    assert not t_fresh.is_alive() and not t_rec.is_alive()
+
+    cli_fresh_lease = cli_fresh_res[0][0] if cli_fresh_res else None
+    cli_rec_lease = cli_rec_res[0][0] if cli_rec_res else None
+    deliveries = len(dispatched) + (1 if cli_fresh_lease is not None else 0) + (1 if cli_rec_lease is not None else 0)
+    assert revoked_calls == [], "must use pre-write mutual exclusion, not post-hoc revocation"
+    if winner == "recovery_blocks_first":
+        assert env["ids"]("staging") == []
+        assert deliveries == 0
+        assert env["record"]("staging")["state"] == "blocked"
+    else:
+        assert len(env["ids"]("staging")) == 1
+        assert deliveries == 1
+        assert env["record"]("staging")["state"] in ("issued", "dispatched")
+
+
+@pytest.mark.parametrize("damage", ["missing_state_uri", "null_state_uri", "missing_target_env", "null_target_env"])
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+def test_v15_missing_or_null_store_attribution_never_settled_by_copy(
+    harness: dict, two_environments: dict, tmp_path: Path, damage: str, order: tuple[str, str],
+) -> None:
+    """Missing/null state_uri or target_environment cannot be attributed to active store or settled by a copy."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    uris = {"a": "gs://unit-test-retired-a/leases", "b": "gs://unit-test-retired-b/leases"}
+    for key, uri in uris.items():
+        d = tmp_path / f"v15-ret-{key}"
+        d.mkdir(exist_ok=True)
+        env["stores"][uri] = LeaseStateStore(d, require_existing=True)
+
+    old_req = dict(
+        env["requests"]["staging"], approval_id="approval-old", nonce="nonce-old",
+        approved_at=(NOW - timedelta(minutes=10)).isoformat(),
+        expires_at=(NOW - timedelta(minutes=5)).isoformat(),
+    )
+    old_fp = bridge.request_fingerprint(TASK_ID, old_req)
+    old_lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW - timedelta(minutes=10),
+        request_fingerprint=old_fp, approval_id="approval-old",
+        approval_nonce_digest=bridge._safe_digest("nonce-old"),
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    harness["store_clock"][0] = NOW - timedelta(minutes=9)
+    # Place revoked copy in active store AND retired store A, leaving store B empty.
+    for target_uri in (_ENVIRONMENTS["staging"]["state_uri"], uris["a"]):
+        env["stores"][target_uri].record_issued(old_lease, issued_by=bridge.ISSUER_NAME)
+        env["stores"][target_uri].revoke(old_lease, reason="copy")
+    harness["store_clock"][0] = NOW
+
+    history_entry = bridge._issuance_record(
+        state="blocked", task_id=TASK_ID, request=old_req, fingerprint=old_fp,
+        settings={
+            "secret_reference": harness["config"]["release_lease_issuer"]["secret_reference"],
+            "state_uri": uris["b"],
+            "github_repository": "example/odayplus",
+            "dispatch_ref": "release/staging",
+        },
+        receipt=bridge._receipt(
+            old_lease,
+            errors=["old refusal"],
+            issued_at=NOW - timedelta(minutes=9),
+            github_repository="example/odayplus",
+            dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+        ),
+        updated_at=NOW - timedelta(minutes=9),
+    )
+    if damage == "missing_state_uri":
+        history_entry.pop("state_uri", None)
+    elif damage == "null_state_uri":
+        history_entry["state_uri"] = None
+    elif damage == "missing_target_env":
+        history_entry.pop("target_environment", None)
+    elif damage == "null_target_env":
+        history_entry["target_environment"] = None
+
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD] = [history_entry]
+    status["tasks"][1][bridge.REQUEST_FIELD] = dict(
+        env["requests"]["staging"], approval_id="approval-new", nonce="nonce-new",
+        approved_at=NOW.isoformat(), expires_at=(NOW + timedelta(minutes=5)).isoformat(),
+    )
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+    env["issuer"]["retired_state_uris"] = {"staging": [uris[order[0]], uris[order[1]]]}
+
+    assert env["run"](now=NOW)
+    record = env["record"]("staging")
+    assert record["state"] == "blocked"
+    assert bridge._HISTORICAL_RECORD_CORRUPTED in record["receipt"]["errors"]
+    assert env["dispatched"] == []
+    assert env["ids"]("staging") == [old_lease["lease_id"]]
+
+
+def test_v15_unreserved_refusal_without_store_still_allows_new_valid_approval(
+    harness: dict, two_environments: dict,
+) -> None:
+    """Preserved exception: a genuine unreserved refusal (state_uri=None) does not block a new valid approval."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    old_req = dict(
+        env["requests"]["staging"], approval_id="approval-unres", nonce="nonce-unres",
+        approved_at=(NOW - timedelta(minutes=10)).isoformat(),
+        expires_at=(NOW - timedelta(minutes=5)).isoformat(),
+    )
+    unreserved = bridge._issuance_record(
+        state="blocked", task_id=TASK_ID, request=old_req,
+        fingerprint=bridge.request_fingerprint(TASK_ID, old_req),
+        settings={
+            "secret_reference": harness["config"]["release_lease_issuer"]["secret_reference"],
+            "state_uri": None,
+            "github_repository": "example/odayplus",
+            "dispatch_ref": None,
+        },
+        receipt=bridge._receipt(
+            None, errors=[bridge._ENVIRONMENT_NOT_MAPPED],
+            issued_at=NOW - timedelta(minutes=9),
+            github_repository="example/odayplus",
+        ),
+        updated_at=NOW - timedelta(minutes=9),
+    )
+    unreserved["receipt"]["reservation_not_attempted"] = True
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_HISTORY_FIELD] = [unreserved]
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+
+    assert env["run"](now=NOW)
+    assert len(env["dispatched"]) == 1
+    assert env["record"]("staging")["state"] == "dispatched"
+
+
+def test_v15_git_replace_refused_and_source_mismatch_stops_reads(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local git replace cannot forge a go commit or hide non-evidence drift; source mismatch stops reads."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    run_git = env["git"]
+
+    # 1. Replace drift commit parent with candidate so naive git ancestry hides src/app.py change.
+    drift_sha = env["commits"]["e_staging_drift"]
+    cand_sha = env["commits"]["c_staging"]
+    run_git("replace", "--graft", drift_sha, cand_sha)
+    try:
+        env["push_ref"]("release/staging", drift_sha)
+        cli_lease, cli_errors = _cli_manual_issue(harness, env, monkeypatch, dispatch_ref_sha=drift_sha)
+        assert cli_lease is None and cli_errors
+        assert env["run"]() and env["dispatched"] == [] and env["ids"]("staging") == []
+    finally:
+        run_git("replace", "-d", drift_sha)
+
+    # 2. Source mismatch stops before _ensure_commit_present / _read_release_inputs (fresh approval).
+    _edit_task(harness, TASK_ID, bridge.REQUEST_FIELD, approval_id="approval-src-check", nonce="nonce-src-check")
+    monkeypatch.setattr(
+        bridge, "_ensure_commit_present",
+        lambda *a, **kw: pytest.fail("must not fetch after source refusal"),
+    )
+    monkeypatch.setattr(
+        bridge, "_read_release_inputs",
+        lambda *a, **kw: pytest.fail("must not read commit evidence after source refusal"),
+    )
+    env["push_ref"]("release/staging", env["commits"]["e_staging"])
+    cli_lease, cli_errors = _cli_manual_issue(harness, env, monkeypatch, dispatch_ref_sha="f" * 40)
+    assert cli_lease is None and any("not the commit example/odayplus holds" in e for e in cli_errors)
+    assert env["ids"]("staging") == [] and env["dispatched"] == []
+
+
+def test_v15_cutover_freeze_drain_disable_recheck(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disabling early blocks in-flight issuing recovery; draining under original config succeeds cleanly."""
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+
+    req = _read_status(harness)["tasks"][1][bridge.REQUEST_FIELD]
+    fp = bridge.request_fingerprint(TASK_ID, req)
+    settings = {
+        "secret_reference": harness["config"]["release_lease_issuer"]["secret_reference"],
+        "state_uri": _ENVIRONMENTS["staging"]["state_uri"],
+        "github_repository": "example/odayplus",
+        "dispatch_ref": "release/staging",
+    }
+    store = env["stores"][settings["state_uri"]]
+    lease = build_lease(
+        task_id=TASK_ID, release_id=env["manifests"]["staging"]["release_id"],
+        candidate_sha=env["commits"]["c_staging"],
+        manifest_digest=env["manifests"]["staging"]["manifest_digest"],
+        target_environment="staging", private_key=harness["private_key"],
+        ttl_seconds=300, issued_at=NOW,
+        request_fingerprint=fp, approval_id=req["approval_id"],
+        approval_nonce_digest=bridge._safe_digest(req["nonce"]),
+        github_repository="example/odayplus",
+        dispatch_ref="release/staging",
+        dispatch_ref_sha=env["commits"]["e_staging"],
+    )
+    row = store.record_issued(lease, issued_by=bridge.ISSUER_NAME)
+    reservation = bridge._issuance_record(
+        state="issuing", task_id=TASK_ID, request=req, fingerprint=fp, settings=settings,
+        receipt=bridge._receipt(
+            None, errors=[], issued_at=NOW,
+            github_repository="example/odayplus", dispatch_ref="release/staging",
+            dispatch_ref_sha=env["commits"]["e_staging"],
+        ),
+        updated_at=NOW,
+    )
+    bridge._retain_owned_receipts(reservation["receipt"], [row])
+    status = _read_status(harness)
+    status["tasks"][1][bridge.ISSUANCE_FIELD] = reservation
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+
+    # Premature enabled=false strands the issuing reservation in BOTH Supervisor and CLI.
+    env["issuer"]["enabled"] = False
+    assert not env["run"]()
+    assert env["record"]("staging")["state"] == "issuing"
+    cli_lease, cli_errors = _cli_manual_issue(harness, env, monkeypatch)
+    assert cli_lease is None and cli_errors
+    assert env["record"]("staging")["state"] == "issuing"
+
+    # Drain under original enabled=true config -> reservation settles cleanly.
+    env["issuer"]["enabled"] = True
+    assert env["run"]()
+    assert env["record"]("staging")["state"] == "dispatched"
+    assert len(env["dispatched"]) == 1
+
+    # Now disable and recheck: zero issuing reservations remain.
+    env["issuer"]["enabled"] = False
+    assert not env["run"]()
+    assert all(
+        t.get(bridge.ISSUANCE_FIELD, {}).get("state") != "issuing"
+        for t in _read_status(harness)["tasks"]
+    )

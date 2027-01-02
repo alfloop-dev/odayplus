@@ -421,7 +421,7 @@ def _resolve_status_root_env(raw: str, name: str) -> Path:
         resolved = candidate.resolve(strict=True)
     except OSError as exc:
         raise ConfigError(f"{name} does not resolve to an existing directory: {raw}") from exc
-    if not resolved.is_dir() or not (resolved / ".orchestrator" / "config.json").is_file():
+    if not resolved.is_dir():
         raise ConfigError(f"{name} is not a valid canonical status root: {raw}")
     return resolved
 
@@ -2128,12 +2128,14 @@ def check_dispatch_ref_errors(
     ref_resolver: Callable[..., str | None] = resolve_ref_sha,
     expected_ref_sha: str | None = None,
     mismatch_error: str | None = None,
+    stop_on_mismatch: bool = True,
 ) -> tuple[str | None, list[str]]:
     """Verify that dispatch_ref resolves in git and is compatible with candidate_sha.
 
     Returns (resolved_ref_sha, errors). When *expected_ref_sha* is supplied and
-    differs from the resolved remote commit, returns immediately before fetching
-    or reading any commit objects.
+    differs from the resolved remote commit, never fetches commit objects. When
+    *stop_on_mismatch* is True (default), also returns immediately before
+    running ancestry checks.
     """
     dispatch_ref = str(settings.get("dispatch_ref") or DEFAULT_DISPATCH_REF).strip()
     if not dispatch_ref:
@@ -2150,12 +2152,15 @@ def check_dispatch_ref_errors(
             f"{repository or 'the configured repository'}; a lease is never signed against "
             "a local ref or an unreadable remote"
         ]
-    if expected_ref_sha is not None and ref_sha != expected_ref_sha:
+    mismatch = expected_ref_sha is not None and ref_sha != expected_ref_sha
+    if mismatch and stop_on_mismatch:
         return ref_sha, [mismatch_error or _DISPATCH_REF_MOVED]
-    if candidate_sha != ref_sha:
+    if not mismatch and candidate_sha != ref_sha:
         _ensure_commit_present(root, repository, ref_sha)
     with without_git_replace_objects():
         ancestry_errors = check_candidate_ancestry(candidate_sha, ref_sha, root)
+    if mismatch:
+        ancestry_errors = [*ancestry_errors, mismatch_error or _DISPATCH_REF_MOVED]
     return ref_sha, ancestry_errors
 
 
@@ -2377,6 +2382,7 @@ def _revalidate_reserved_admission(
         ref_resolver=ref_resolver,
         expected_ref_sha=expected_ref,
         mismatch_error=expected_mismatch if expected_ref is not None else None,
+        stop_on_mismatch=(receipt_ref_sha is None),
     )
     if receipt_ref_sha is not None and ref_sha is not None and ref_sha != receipt_ref_sha and _DISPATCH_REF_MOVED not in ref_errors:
         # The receipt pins the commit this release runs from, a compatible newer one included.
@@ -2384,7 +2390,8 @@ def _revalidate_reserved_admission(
     if expected_dispatch_ref_sha is not None and ref_sha is not None and ref_sha != expected_dispatch_ref_sha and expected_mismatch not in ref_errors:
         ref_errors = [*ref_errors, expected_mismatch]
     source_refused = bool(ref_errors) or not isinstance(ref_sha, str) or not SHA_PATTERN.fullmatch(ref_sha)
-    if source_refused:
+    stop_evidence_reads = source_refused and receipt_ref_sha is None
+    if stop_evidence_reads:
         evidence_ref_sha: str | None = None
         registry, manifest, input_errors = None, None, []
     else:
@@ -2552,7 +2559,7 @@ def _revalidate_reserved_admission(
             retired=retired,
             retired_snapshots=retired_snapshots,
             has_retired_stores=bool(settings["retired_state_uris"]),
-            source_refused=source_refused,
+            source_refused=stop_evidence_reads,
         )
     except Exception:
         reconciliation = _LeaseReconciliation(snapshots, public_key=public_key)
@@ -2580,7 +2587,7 @@ def _revalidate_reserved_admission(
     # Each source names only the refusals it has proved. Everything else, git
     # relationships, dependencies, the registry and expiry included, stays off this list.
     confirmed = [*archive_spent, *board_spent]
-    if source_refused:
+    if stop_evidence_reads:
         eligibility_errors = dependency_errors(
             status, task_id, archive_dir=None, archived_states=archived_dep_states,
         )
@@ -2981,10 +2988,7 @@ def _history_by_store(
             unattributed = True
             continue
         if _same_store(uri, settings["state_uri"]):
-            if entry_env == environment:
-                present.append(entry)
-            else:
-                unattributed = True
+            present.append(entry)
             continue
         vouching = (
             next((kept for known, kept in retired if _same_store(uri, known)), None)
@@ -3635,12 +3639,15 @@ def _issuance_write_guard(
 def _reservation_lease_now_present(
     state_store: LeaseStateStore,
     reservation: dict[str, Any],
+    *,
+    seen_keys: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
-    """Return True if any lease id checkpointed on *reservation* now exists.
+    """Return True if any lease id checkpointed on *reservation* newly appeared.
 
     Called only while holding ``_task_issuance_lock`` so a concurrent writer that
     just won the lock and created its durable lease is never mistakenly blocked.
-    Any lookup error fails closed (returns True) so the reservation stays intact.
+    Skips IDs already in *seen_keys* (seen during initial admission) and fails
+    closed (returns True) on any lookup error so the reservation stays intact.
     """
     receipt = reservation.get("receipt")
     if not isinstance(receipt, dict):
@@ -3661,7 +3668,7 @@ def _reservation_lease_now_present(
                 value = row.get("lease_id")
                 if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value):
                     candidate_ids.add(value)
-    for lease_id in sorted(candidate_ids):
+    for lease_id in sorted(candidate_ids - set(seen_keys)):
         try:
             if state_store.get(lease_id) is not None:
                 return True
@@ -4083,7 +4090,19 @@ def _process_single_release_task(
                 if still_reserved is None:
                     return changed, None, [_AUTHORIZATION_CHANGED]
                 status, task, request = still_reserved
-                if not owned_records and state_store is not None and _reservation_lease_now_present(state_store, reservation):
+                if (
+                    not unsettled
+                    and state_store is not None
+                    and _reservation_lease_now_present(
+                        state_store,
+                        reservation,
+                        seen_keys={
+                            lease_key
+                            for key, row in reconciliation.stored
+                            for lease_key in (key, *_claimed_lease_ids(row))
+                        },
+                    )
+                ):
                     return changed, None, [_AUTHORIZATION_CHANGED]
             # Uncertainty about another record refuses dispatch, but it is
             # not a reason to revoke this approval's own verified lease.
