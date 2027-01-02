@@ -10237,6 +10237,7 @@ def test_startup_trusted_selection_and_disabled_issuer_keep_existing_flow(
 ) -> None:
     import os
     import sys
+    from unittest.mock import patch
 
     import common
 
@@ -10280,11 +10281,17 @@ def test_startup_trusted_selection_and_disabled_issuer_keep_existing_flow(
         )
 
     monkeypatch.setattr(supervisor, "run_once", once)
-    assert supervisor.main() == 0
-    assert len(cycles) == 1
-    assert os.environ["ORCH_CONFIG_PATH"] == str(cfg)
-    assert len(delivered) == (0 if selection == "disabled_external" else 1)
-    assert len(harness["store"].list_records()) == len(delivered)
+    declarations = dict(os.environ)
+    # main exports selected paths for its workers. In a clean CI process the
+    # fixture's delenv(..., raising=False) has no old value to restore, so those
+    # direct exports must stay inside this invocation rather than later tests.
+    with patch.dict(os.environ):
+        assert supervisor.main() == 0
+        assert len(cycles) == 1
+        assert os.environ["ORCH_CONFIG_PATH"] == str(cfg)
+        assert len(delivered) == (0 if selection == "disabled_external" else 1)
+        assert len(harness["store"].list_records()) == len(delivered)
+    assert dict(os.environ) == declarations
 
 
 @pytest.mark.parametrize("entry", ["supervisor", "cli"])
