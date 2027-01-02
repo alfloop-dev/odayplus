@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from contextlib import contextmanager, nullcontext
 from threading import RLock
 from typing import Any
@@ -29,10 +29,11 @@ class DurableTenantServiceResolver:
     the complete aggregate, including its idempotency records, before returning
     the response.
 
-    ``concurrent_read_methods`` are the exception: they run without the tenant
-    lock, so a command never waits for them one by one.  Declare a method only
-    if it writes nothing and answers from the rows its fresh service loaded;
-    ``_read_service`` keeps those rows from mixing two commands.
+    ``concurrent_reads`` are the exception: they run without the tenant lock, so
+    a command never waits for them one by one.  Each names the factory that
+    loads the rows it answers from.  Declare a method only if it writes nothing
+    and reads no more of those rows later; ``_read_service`` keeps them from
+    mixing two commands.
     """
 
     def __init__(
@@ -42,7 +43,7 @@ class DurableTenantServiceResolver:
         factory: ServiceFactory,
         exporter: ServiceExporter,
         mutating_methods: Collection[str],
-        concurrent_read_methods: Collection[str] = (),
+        concurrent_reads: Mapping[str, ServiceFactory] | None = None,
         after_save: AfterSave | None = None,
         transactional_mutations: bool = False,
     ) -> None:
@@ -50,8 +51,8 @@ class DurableTenantServiceResolver:
         self._factory = factory
         self._exporter = exporter
         self._mutating_methods = frozenset(mutating_methods)
-        self._concurrent_read_methods = frozenset(concurrent_read_methods)
-        overlap = self._mutating_methods & self._concurrent_read_methods
+        self._concurrent_reads = dict(concurrent_reads or {})
+        overlap = self._mutating_methods & self._concurrent_reads.keys()
         if overlap:
             raise ValueError(
                 "Methods cannot be both mutating and concurrent reads: "
@@ -82,7 +83,7 @@ class DurableTenantServiceResolver:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        if method_name in self._concurrent_read_methods:
+        if method_name in self._concurrent_reads:
             service = self._read_service(partition_tenant_id, method_name)
             return self._invoke_service(service, partition_tenant_id, method_name, args, kwargs)
         with self._lock_for(partition_tenant_id), self._mutation_transaction(partition_tenant_id, method_name):
@@ -130,7 +131,7 @@ class DurableTenantServiceResolver:
     def _bind(self, tenant_id: str, method_name: str, state: dict[str, Any] | None) -> tuple[Any, Any]:
         """Return the fresh service and the scope its method must run in."""
         try:
-            service = self._factory(state, tenant_id)
+            service = self._concurrent_reads.get(method_name, self._factory)(state, tenant_id)
             scope = (service.transaction_scope(self._repository.engine, tenant_id)
                      if method_name in self._mutating_methods and self._transactional_mutations
                      else nullcontext())

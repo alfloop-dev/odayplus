@@ -3269,7 +3269,7 @@ def test_resolver_rejects_overlap_between_mutating_and_concurrent_read_methods()
             factory=lambda state, tenant: object(),
             exporter=lambda svc: {},
             mutating_methods={"decide_intake", "archive_listing"},
-            concurrent_read_methods={"get_intake", "decide_intake"},
+            concurrent_reads=dict.fromkeys(("get_intake", "decide_intake"), lambda state, tenant: object()),
         )
 
 
@@ -3307,17 +3307,17 @@ def test_default_resolver_preserves_read_locking_for_other_services(tmp_path, mo
 
     resolvers = _conc_capture_resolvers(tmp_path, monkeypatch, allow_test_reset=False)
     for name in ("scoring", "reviews", "rebalance", "growth", "governance"):
-        assert resolvers[name]._concurrent_read_methods == frozenset(), name
+        assert resolvers[name]._concurrent_reads == {}, name
 
 
 def test_listing_resolver_concurrent_reads_gated_by_allow_test_reset(tmp_path, monkeypatch) -> None:
     fixture_resolvers = _conc_capture_resolvers(tmp_path, monkeypatch, allow_test_reset=True)
-    assert fixture_resolvers["listings"]._concurrent_read_methods == frozenset()
+    assert fixture_resolvers["listings"]._concurrent_reads == {}
 
     live_resolvers = _conc_capture_resolvers(tmp_path, monkeypatch, allow_test_reset=False)
     listing_resolver = live_resolvers["listings"]
-    assert listing_resolver._concurrent_read_methods == _CONC_EXPECTED_READS
-    assert listing_resolver._concurrent_read_methods.isdisjoint(listing_resolver._mutating_methods)
+    assert listing_resolver._concurrent_reads.keys() == _CONC_EXPECTED_READS
+    assert listing_resolver._concurrent_reads.keys().isdisjoint(listing_resolver._mutating_methods)
 
 
 def test_barrier_slow_reads_do_not_block_same_tenant_mutation_or_other_reads() -> None:
@@ -3371,7 +3371,7 @@ def test_barrier_slow_reads_do_not_block_same_tenant_mutation_or_other_reads() -
         factory=lambda state, tenant: _Svc(),
         exporter=lambda svc: {},
         mutating_methods={"decide_intake"},
-        concurrent_read_methods={"listing_history", "get_intake"},
+        concurrent_reads=dict.fromkeys(("listing_history", "get_intake"), lambda state, tenant: _Svc()),
     )
 
     with ThreadPoolExecutor(max_workers=read_count + 4) as pool:
@@ -3652,6 +3652,8 @@ def _conc_measure(monkeypatch, bundle, resolver) -> list[dict]:
     monkeypatch.setattr(resolver, "_mutation_transaction", timed_transaction)
     monkeypatch.setattr(resolver._repository, "load", timed("load_ms", resolver._repository.load))
     monkeypatch.setattr(resolver, "_factory", timed("factory_ms", resolver._factory))
+    for method, factory in getattr(resolver, "_concurrent_reads", {}).items():
+        monkeypatch.setitem(resolver._concurrent_reads, method, timed("factory_ms", factory))
     monkeypatch.setattr(resolver, "_invoke_service", timed("service_ms", resolver._invoke_service))
     monkeypatch.setattr(bundle.engine._lock, "_lock", _ConcTimedLock(
         bundle.engine._lock._lock, partial(add, "engine_lock_ms")))
@@ -3795,7 +3797,7 @@ def test_postgres_decide_timing_beside_slow_reads_is_recorded(
     Each read sleeps 0.3 s inside ``listing_history``, as in the diagnosis of the
     original card. The durations are evidence and are never judged here, because
     a busy host changes them; the test above proves the order. This file also
-    runs on a tree from before ``concurrent_read_methods``, for the same figures
+    runs on a tree from before ``concurrent_reads``, for the same figures
     there: run this test with ``-s`` on both and compare the ``CONC_TIMING`` lines.
     """
     _, bundle = _conc_pg_ready_env(intake_blank_db, monkeypatch)
@@ -3865,12 +3867,11 @@ def test_postgres_decide_timing_beside_slow_reads_is_recorded(
 # method, the later query it stops before, and the decision that commits there.
 _CONC_MOMENTS = {
     "snapshot": [("snapshot", step, "create") for step in (
-        "_load_intakes", "_load_idempotency_cache", "_load_listings", "_load_candidates")],
+        "_load_intakes", "_load_listings", "_load_candidates")],
     "listing": [(method, "_load_listings", "revise") for method in (
         "get_listing", "_listing", "listing_history", "listing_photo_content", "admit_geocode_search")],
-    "intake": [(method, step, "create") for method, step in (
-        ("get_intake", "_load_intakes"), ("list_intakes", "_load_intakes"),
-        ("read_intakes", "_load_intakes"), ("get_intake", "_load_listings"))],
+    "intake": [(method, "_load_intakes", "create") for method in (
+        "get_intake", "list_intakes", "read_intakes")],
 }
 
 
@@ -3880,7 +3881,7 @@ def test_postgres_every_concurrent_read_answers_from_one_moment(intake_blank_db,
     """A decision that commits while a read is loading is seen whole or not at all.
 
     Each read stops before one of its later queries until a decision has
-    committed. Its service must then hold exactly the tenant's rows from before
+    committed. The rows it loaded must then be exactly the tenant's from before
     or after that decision, for all nine methods, and so must its answer.
     """
     assert {method for cases in _CONC_MOMENTS.values() for method, _, _ in cases} == _CONC_EXPECTED_READS
@@ -3943,13 +3944,13 @@ def test_postgres_every_concurrent_read_answers_from_one_moment(intake_blank_db,
 
             return run
 
-        for step in ("_load_intakes", "_load_idempotency_cache", "_load_listings", "_load_candidates"):
+        for step in ("_load_intakes", "_load_listings", "_load_candidates"):
             monkeypatch.setattr(NetworkListingService, step, pausing(step))
         invoke_service = resolver._invoke_service
 
         def serving(service, tenant_id, method_name, args, kwargs):
             if getattr(local, "reading", False):
-                served.append(service.export_state())
+                served.append(deepcopy(service._state))
             return invoke_service(service, tenant_id, method_name, args, kwargs)
 
         monkeypatch.setattr(resolver, "_invoke_service", serving)
@@ -3978,7 +3979,11 @@ def test_postgres_every_concurrent_read_answers_from_one_moment(intake_blank_db,
                 after = rows(), answer(method, intake_id, evidence["content_sha256"])
                 assert before[0] != after[0], case
                 assert (before[1] == after[1]) is ((method, action) in unchanged), case
-                assert len(served) == 1 and served[0] in (before[0], after[0]), case
+                state, = served
+                assert {"assistedIntakes", "listings", "candidates"} & state.keys() == {
+                    {"intakes": "assistedIntakes"}.get(rows_name, rows_name)
+                    for rows_name in NetworkListingService.PLAIN_READS[method]}, case
+                assert state in [{key: whole[key] for key in state} for whole in (before[0], after[0])], case
                 assert result in (before[1], after[1]), case
 
                 # Whatever the read showed, the version it showed cannot be written again.
@@ -4013,7 +4018,7 @@ def test_postgres_read_that_keeps_meeting_commits_excludes_them_for_one_load(
         client, resolver = _conc_client(bundle, monkeypatch)
         listing_id = _conc_listing(client, bundle, suffix="busy-seed")
         intakes = [_conc_seed_review_intake(bundle, suffix=f"busy-{index}") for index in range(4)]
-        factory, reader = resolver._factory, threading.get_ident()
+        factory, reader = resolver._concurrent_reads["snapshot"], threading.get_ident()
         builds: list[int] = []
         decisions: list = []
         interfere = False
@@ -4033,7 +4038,7 @@ def test_postgres_read_that_keeps_meeting_commits_excludes_them_for_one_load(
                             assert not decision.done(), "a decision committed during the locked load"
                 return service
 
-            monkeypatch.setattr(resolver, "_factory", building)
+            monkeypatch.setitem(resolver._concurrent_reads, "snapshot", building)
             quiet = resolver(_conc_dummy_request(TENANT)).snapshot(tenant_id=TENANT)
             assert builds == [0] and quiet["counts"]["listings"] == 1
 

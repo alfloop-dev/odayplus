@@ -716,6 +716,33 @@ def _empty_state() -> dict[str, Any]:
 class NetworkListingService:
     """Application service for R4 Listing Radar intake actions."""
 
+    # Methods that write nothing, with the rows each one answers from. All rows
+    # of one answer must come from the same moment: a decision changes an Intake
+    # and a listing together, so a mixed answer would show half of it.
+    #   snapshot               The lists and their counts must agree.
+    #   get_listing, _listing  A listing with its address and metadata.
+    #   listing_history        Photo history, current photo and versions all come
+    #                          from one set of Intakes and audit events.
+    #   listing_photo_content  The current photo of that same history; the bytes
+    #                          are then checked against its recorded SHA-256.
+    #   *_intake(s)            A case with its own assignment and SLA. A command
+    #                          checks grant and version again before it writes.
+    #   admit_geocode_search   Any saved row of this address; a lookup writes
+    #                          nothing until its own record command.
+    # SQL revisions of a native listing are read in one transaction of their own;
+    # the commands of this service refuse to write them.
+    PLAIN_READS = {
+        "snapshot": ("intakes", "listings", "candidates"),
+        "get_listing": ("listings",),
+        "_listing": ("listings",),
+        "listing_history": ("intakes", "listings"),
+        "listing_photo_content": ("intakes", "listings"),
+        "get_intake": ("intakes",),
+        "list_intakes": ("intakes",),
+        "read_intakes": ("intakes",),
+        "admit_geocode_search": ("listings", "candidates"),
+    }
+
     def __init__(
         self,
         listing_repository: Any | None = None,
@@ -723,7 +750,7 @@ class NetworkListingService:
         *,
         initial_state: dict[str, Any] | None = None,
         seed_fixtures: bool = True,
-        single_call: bool = False,
+        plain_read: str | None = None,
         tenant_id: str | None = None,
         high_risk_write_guard: Callable[[str], None] | None = None,
         review_decision_repository: Any | None = None,
@@ -731,10 +758,10 @@ class NetworkListingService:
         job_queue: Any | None = None,
     ) -> None:
         self._seed_fixtures = seed_fixtures
-        # The live resolver builds one instance per call and proves that the rows
-        # loaded below belong together. A plain read then answers from them;
-        # reading some of them again could mix in a later command.
-        self._single_call = single_call
+        # Set when this instance serves one call of a ``PLAIN_READS`` method. It
+        # loads that method's rows only, here and once, so that its caller can
+        # prove they belong together.
+        self._plain_read = plain_read
         self._high_risk_write_guard = high_risk_write_guard
         self._review_decision_repository = review_decision_repository
         self._feature_flags = feature_flags
@@ -754,6 +781,16 @@ class NetworkListingService:
         self._idempotency_cache = _copy(state.pop("idempotencyCache", {}))
         self._idempotency_bindings: dict[tuple[str, str], tuple[str | None, str | None]] = {}
         self._state = state
+        if plain_read is not None:
+            for key, rows, load in (("assistedIntakes", "intakes", self._load_intakes),
+                                    ("listings", "listings", self._load_listings),
+                                    ("candidates", "candidates", self._load_candidates)):
+                # The aggregate's own copy may be older than the rows. Without it
+                # a method that reads undeclared rows fails instead of answering.
+                state.pop(key, None)
+                if rows in self.PLAIN_READS[plain_read]:
+                    load()
+            return
         self._load_intakes()
         self._load_idempotency_cache()
         self._load_listings()
@@ -1700,7 +1737,7 @@ class NetworkListingService:
 
     def _saved_geocoded_address_record(self, normalized_address: str) -> str | None:
         """Return the canonical record that already saves this address's coordinates."""
-        if not self._seed_fixtures and not self._single_call:
+        if not self._seed_fixtures and self._plain_read is None:
             self._load_listings()
             self._load_candidates()
         visible_tenant = self._tenant_id or "tenant-a"
@@ -2799,7 +2836,7 @@ class NetworkListingService:
         *,
         tenant_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        if not self._single_call:
+        if self._plain_read is None:
             self._load_intakes()
         self._state.setdefault("assistedIntakes", [])
         intakes = self._state["assistedIntakes"]
@@ -2811,7 +2848,7 @@ class NetworkListingService:
         return _copy(intakes)
 
     def get_intake(self, intake_id: str) -> dict[str, Any]:
-        if not self._single_call:
+        if self._plain_read is None:
             self._load_intakes()
         self._state.setdefault("assistedIntakes", [])
         for intake in self._state["assistedIntakes"]:
