@@ -750,7 +750,7 @@ def test_gh_dispatch_uses_stdin_json_and_static_workflow_identifier(monkeypatch:
     assert json.loads(base64.b64decode(payload["inputs"]["release_lease"])) == lease
 
 
-def test_dispatch_ref_raw_sha_is_rejected_in_settings_and_never_dispatches(harness: dict) -> None:
+def test_dispatch_ref_raw_sha_is_rejected_in_settings_and_never_dispatches(harness: dict, caplog) -> None:
     harness["config"]["release_lease_issuer"]["dispatch_ref"] = "a" * 40
     settings, errors = bridge.issuer_settings(harness["config"])
     assert settings is None
@@ -761,8 +761,8 @@ def test_dispatch_ref_raw_sha_is_rejected_in_settings_and_never_dispatches(harne
         lambda **_: pytest.fail("raw SHA dispatch_ref must not dispatch"),
         loader=lambda _: pytest.fail("raw SHA dispatch_ref must not load key"),
     )
-    activity = harness["activity_path"].read_text(encoding="utf-8")
-    assert "release_lease_issuer_configuration_blocked" in activity
+    assert _activity(harness) == []
+    assert "Release lease issuer configuration is invalid" in caplog.text
 
 
 def test_dispatch_ref_invalid_characters_rejected(harness: dict) -> None:
@@ -6948,7 +6948,7 @@ _BAD_MAPPINGS = {
 
 
 @pytest.mark.parametrize("case", _BAD_MAPPINGS)
-def test_an_unusable_mapping_disables_the_issuer(harness: dict, two_environments: dict, case: str) -> None:
+def test_an_unusable_mapping_disables_the_issuer(harness: dict, two_environments: dict, case: str, caplog) -> None:
     env = two_environments
     change, expected = _BAD_MAPPINGS[case]
     env["issuer"]["environments"] = change(copy.deepcopy(_ENVIRONMENTS))
@@ -6957,7 +6957,8 @@ def test_an_unusable_mapping_disables_the_issuer(harness: dict, two_environments
     before = harness["status_path"].read_bytes()
     assert not env["run"](loader=lambda _: pytest.fail("no key under an invalid mapping"))
     assert harness["status_path"].read_bytes() == before and env["opened"] == env["dispatched"] == []
-    assert _activity(harness)[-1]["type"] == "release_lease_issuer_configuration_blocked"
+    assert _activity(harness) == []
+    assert "Release lease issuer configuration is invalid" in caplog.text
 
 
 def test_distinct_mapped_environments_succeed_while_single_values_are_unused(
@@ -7005,7 +7006,7 @@ def test_store_identity_helper_is_removed_and_uses_shared_gcs_parser() -> None:
     ],
 )
 def test_all_explicit_environment_pairs_reject_shared_or_aliased_stores(
-    harness: dict, two_environments: dict, env_a: str, env_b: str, alias_suffix: str,
+    harness: dict, two_environments: dict, env_a: str, env_b: str, alias_suffix: str, caplog,
 ) -> None:
     env = two_environments
     shared_base = "gs://unit-test-shared/release-leases"
@@ -7025,7 +7026,8 @@ def test_all_explicit_environment_pairs_reject_shared_or_aliased_stores(
     assert not env["run"](loader=lambda _: pytest.fail("shared store mapping must not load key"))
     assert harness["status_path"].read_bytes() == before
     assert env["opened"] == [] and env["dispatched"] == []
-    assert _activity(harness)[-1]["type"] == "release_lease_issuer_configuration_blocked"
+    assert _activity(harness) == []
+    assert "Release lease issuer configuration is invalid" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -7046,7 +7048,7 @@ def test_all_explicit_environment_pairs_reject_shared_or_aliased_stores(
 @pytest.mark.parametrize("mode", ["single", "mapped"])
 def test_invalid_gcs_uris_including_uppercase_and_bracket_authority_are_safely_rejected(
     harness: dict, two_environments: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    bad_uri: str, mode: str,
+    bad_uri: str, mode: str, caplog,
 ) -> None:
     env = two_environments
     cwd = tmp_path / "isolated-cwd"
@@ -7067,7 +7069,8 @@ def test_invalid_gcs_uris_including_uppercase_and_bracket_authority_are_safely_r
     assert harness["status_path"].read_bytes() == before
     assert env["opened"] == [] and env["dispatched"] == []
     assert list(cwd.iterdir()) == []
-    assert _activity(harness)[-1]["type"] == "release_lease_issuer_configuration_blocked"
+    assert _activity(harness) == []
+    assert "Release lease issuer configuration is invalid" in caplog.text
 
 
 def test_approval_replaced_after_pin_before_readback_retires_with_pinned_sha_and_zero_side_effects(
@@ -9706,6 +9709,8 @@ def test_v23_trusted_config_root_absolute_path_and_schema_drift_refused(
     elif drift_case == "overlay_invalid_schema":
         overlay_path.write_text(json.dumps({"schema": {"tasks_path": ""}}), encoding="utf-8")
 
+    board_paths = [harness["status_path"], harness["activity_path"], other_status, other_activity]
+    before = {path: path.read_bytes() if path.exists() else None for path in board_paths}
     dispatched: list[dict] = []
     if entry == "supervisor":
         assert not bridge.process_release_lease_issuance(
@@ -9738,6 +9743,7 @@ def test_v23_trusted_config_root_absolute_path_and_schema_drift_refused(
 
     assert env["ids"]("staging") == []
     assert env["ids"]("production") == []
+    assert {path: path.read_bytes() if path.exists() else None for path in board_paths} == before
 
 
 @pytest.mark.parametrize(
@@ -10149,3 +10155,133 @@ def test_v30_post_issued_fault_resumes_original_with_one_delivery_claim(
     assert signing_calls == ["sign"]
     assert len(original_list()) == 1
     assert len(deliveries) == (1 if recovery == "overlap" else 0)
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        "primary_config_pin", "legacy_config_pin", "cli_other_config",
+        "primary_root_relative", "primary_root_missing", "primary_root_file",
+        "legacy_root_relative", "legacy_root_missing", "roots_disagree", "no_root_other_config",
+        "status_path", "activity_path", "overlay_activity_path",
+    ],
+)
+def test_startup_preserves_original_declarations_and_refuses_without_board_writes(
+    harness: dict, monkeypatch: pytest.MonkeyPatch, conflict: str,
+) -> None:
+    """Use main's real selection/loading, before locks, runtime writes or issuance."""
+    import os
+    import sys
+
+    cfg = _write_canonical_config(harness["config"])
+    other = harness["root"] / "other-board"
+    other.mkdir()
+    other_cfg = copy.deepcopy(harness["config"])
+    other_cfg["paths"] = {
+        "status_file": str(other / "ai-status.json"),
+        "activity_log": str(other / "ai-activity-log.jsonl"),
+    }
+    other_config = _write_canonical_config(other_cfg)
+    paths = [harness["status_path"], harness["activity_path"], *(Path(p) for p in other_cfg["paths"].values())]
+    paths[1].write_text("{\"type\":\"original-board\"}\n", encoding="utf-8")
+    paths[2].write_bytes(harness["status_path"].read_bytes())
+    paths[3].write_text("{\"type\":\"other-board\"}\n", encoding="utf-8")
+    selected = cfg
+    if conflict == "primary_config_pin":
+        monkeypatch.setenv("ORCH_CONFIG_PATH", str(other_config))
+    elif conflict == "legacy_config_pin":
+        monkeypatch.setenv("PANTHEON_CONFIG_PATH", str(other_config))
+    elif conflict == "cli_other_config":
+        selected = other_config
+    elif conflict.startswith("primary_root_") or conflict.startswith("legacy_root_"):
+        name = "ORCH_STATUS_ROOT" if conflict.startswith("primary") else "PANTHEON_STATUS_ROOT"
+        kind = conflict.rsplit("_", 1)[1]
+        value = {"relative": "relative-board", "missing": str(other / "missing"), "file": str(paths[2])}[kind]
+        monkeypatch.setenv(name, value)
+    elif conflict == "roots_disagree":
+        monkeypatch.setenv("ORCH_STATUS_ROOT", str(other))
+    elif conflict == "no_root_other_config":
+        selected = other_config
+        monkeypatch.delenv("PANTHEON_STATUS_ROOT")
+        monkeypatch.setattr(bridge, "__file__", str(cfg.parent / "release_lease_integration.py"))
+    elif conflict in ("status_path", "activity_path"):
+        key = "status_file" if conflict == "status_path" else "activity_log"
+        harness["config"]["paths"][key] = other_cfg["paths"][key]
+        cfg.write_text(json.dumps(harness["config"]), encoding="utf-8")
+    else:
+        cfg.with_name("config.local.json").write_text(
+            json.dumps({"paths": {"activity_log": other_cfg["paths"]["activity_log"]}}), encoding="utf-8",
+        )
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("untrusted startup must stop before touching either fleet")
+
+    for name in (
+        "acquire_singleton_lock", "terminate_other_supervisors", "write_supervisor_pid",
+        "install_termination_logging", "bootstrap_supervisor_runtime_state", "run_once",
+    ):
+        monkeypatch.setattr(supervisor, name, forbidden)
+    monkeypatch.setattr(sys, "argv", ["supervisor.py", "--config", str(selected), "--once", "--no-watch"])
+    names = ("ORCH_STATUS_ROOT", "PANTHEON_STATUS_ROOT", "ORCH_CONFIG_PATH", "PANTHEON_CONFIG_PATH")
+    declarations = {name: os.environ.get(name) for name in names}
+    before = {path: path.read_bytes() for path in paths}
+    assert supervisor.main() == os.EX_CONFIG
+    assert {name: os.environ.get(name) for name in names} == declarations
+    assert {path: path.read_bytes() for path in paths} == before
+    assert harness["store"].list_records() == []
+
+
+@pytest.mark.parametrize("selection", ["cli", "root_default", "no_declared_root", "no_declared_root_default", "disabled_external"])
+def test_startup_trusted_selection_and_disabled_issuer_keep_existing_flow(
+    harness: dict, monkeypatch: pytest.MonkeyPatch, selection: str,
+) -> None:
+    import os
+    import sys
+
+    import common
+
+    config = harness["config"]
+    cfg = _write_canonical_config(config)
+    argv = ["supervisor.py", "--once", "--no-watch"]
+    if selection not in ("root_default", "no_declared_root_default"):
+        argv.extend(["--config", str(cfg)])
+    if selection.startswith("no_declared_root"):
+        monkeypatch.delenv("PANTHEON_STATUS_ROOT")
+        # Simulate the code checkout's documented default, not an inferred board.
+        monkeypatch.setattr(bridge, "__file__", str(cfg.parent / "release_lease_integration.py"))
+    elif selection == "disabled_external":
+        config["release_lease_issuer"]["enabled"] = False
+        _write_canonical_config(config)
+        monkeypatch.setenv("ORCH_STATUS_ROOT", "invalid-but-ordinary-disabled-startup")
+        monkeypatch.delenv("PANTHEON_STATUS_ROOT")
+    # The real resolve_path/load_config must operate solely on the synthetic checkout.
+    code_root = harness["root"] / "separate-code-checkout" if selection == "root_default" else harness["root"]
+    monkeypatch.setattr(common, "ROOT", code_root)
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(supervisor, "acquire_singleton_lock", lambda _: True)
+    monkeypatch.setattr(supervisor, "runtime_selection_refusal", lambda: None)
+    for name in (
+        "terminate_other_supervisors", "write_supervisor_pid", "install_termination_logging",
+        "bootstrap_supervisor_runtime_state",
+    ):
+        monkeypatch.setattr(supervisor, name, lambda *_a, **_kw: None)
+    monkeypatch.setattr(supervisor.atexit, "register", lambda *_a: None)
+    delivered = []
+    cycles = []
+
+    def once(loaded, **_kwargs):
+        cycles.append(loaded)
+        return bridge.process_release_lease_issuance(
+            loaded, commit_status=harness["commit"], now=NOW,
+            private_key_loader=lambda _: harness["private_key"],
+            public_key_loader=lambda *_: harness["private_key"].public_key(),
+            dispatch=lambda **kw: delivered.append(kw),
+            ref_resolver=lambda *_a, **_kw: CANDIDATE_SHA,
+        )
+
+    monkeypatch.setattr(supervisor, "run_once", once)
+    assert supervisor.main() == 0
+    assert len(cycles) == 1
+    assert os.environ["ORCH_CONFIG_PATH"] == str(cfg)
+    assert len(delivered) == (0 if selection == "disabled_external" else 1)
+    assert len(harness["store"].list_records()) == len(delivered)

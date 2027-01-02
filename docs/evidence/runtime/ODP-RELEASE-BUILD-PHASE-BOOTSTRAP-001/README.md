@@ -163,9 +163,15 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
    **乾淨程序前置**：人工 `issue` 與 Supervisor **雙方**都要求獨立提供的驗證公鑰
    （`ODP_RELEASE_LEASE_PUBLIC_KEY`，內容須與 hosted admission 使用的
    `vars.ODP_RELEASE_LEASE_PUBLIC_KEY` 一致）；**嚴禁**由此次簽署私鑰自行推導驗證公鑰。
-   在乾淨程序中若缺少 `PANTHEON_STATUS_ROOT` 或 `ODP_RELEASE_LEASE_PUBLIC_KEY`、設定與磁碟
-   canonical config／`config.local.json` overlay 漂移、或公鑰與簽署私鑰不符，均拒絕簽發並
-   保證零新增耐久租約。
+   建議兩入口均明示 `PANTHEON_STATUS_ROOT`；未宣告根目錄時，兩者沿用程式 checkout 的
+   `.orchestrator/config.json`，不從 `--config` 或 `paths.status_file` 推測可信看板。明示的
+   `ORCH_STATUS_ROOT`／`PANTHEON_STATUS_ROOT` 必須是有效絕對目錄且互相一致；兩個 config
+   環境變數與 Supervisor 的 `--config` 均須指向該根的 canonical config，不得互相覆蓋衝突。
+   啟用 issuer 的 Supervisor 在輸出供 worker 繼承的設定之前，先用原始程序宣告核對；拒絕時
+   不取得 singleton lock、不寫兩邊看板或活動紀錄。issuer 設定拒絕的診斷只寫程序 log，
+   不使用被拒設定的活動路徑（含輪替）。未啟用 issuer 的一般 Supervisor 啟動保留既有行為。
+   缺少 `ODP_RELEASE_LEASE_PUBLIC_KEY`、設定與磁碟 canonical config／`config.local.json`
+   overlay 漂移、或公鑰與簽署私鑰不符，均拒絕簽發並保證零新增耐久租約。
 
    這四個來源參數只用來核對，不會被採用；`issue` 也不接受 `--status`、`--registry`、
    `--manifest`、`--archive-dir` 或 `--release-sha`。以下兩類拒絕都保證**零新增耐久租約與零派送**：

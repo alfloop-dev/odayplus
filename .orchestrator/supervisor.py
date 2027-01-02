@@ -70,7 +70,6 @@ from common import (
     is_task_brief_stale,
     isoformat_utc,
     load_config,
-    load_config_for_status_root,
     load_json,
     load_status,
     new_runtime_id,
@@ -6742,26 +6741,33 @@ def main() -> int:
     global SUPERVISOR_LOG_QUIET
     args = parse_args()
     SUPERVISOR_LOG_QUIET = args.quiet
+    status_root = authoritative_status_root()
     selected_config = str(
         args.config
         or os.environ.get(CONFIG_PATH_ENV_VAR)
         or os.environ.get("PANTHEON_CONFIG_PATH")
-        or ".orchestrator/config.json"
+        or (status_root / ".orchestrator/config.json" if status_root is not None else ".orchestrator/config.json")
     )
     selected_config_path = resolve_path(selected_config)
     if selected_config_path is None:
         raise RuntimeError(f"Unable to resolve orchestrator config path: {args.config}")
+    config_repo_root = (
+        selected_config_path.parent.parent
+        if selected_config_path.parent.name == ".orchestrator"
+        else selected_config_path.parent
+    )
+    config = anchor_config_paths(load_config(selected_config_path), status_root or config_repo_root)
+    raw_issuer = config.get("release_lease_issuer")
+    if isinstance(raw_issuer, dict) and raw_issuer.get("enabled") is True:
+        # Judge the original declarations before exporting a selected config or
+        # inferring a root for workers. Otherwise --config can erase a conflicting
+        # pin, and an invalid declared root can be silently replaced by a guess.
+        # The bridge owns the same provenance/effective-config rule for both entries.
+        if release_lease_integration._effective_config_errors(config, config_override=selected_config_path):
+            console_log("supervisor refused: untrusted release lease issuer configuration", quiet=args.quiet)
+            return os.EX_CONFIG
     os.environ[CONFIG_PATH_ENV_VAR] = str(selected_config_path)
-    status_root = authoritative_status_root()
-    if status_root is not None:
-        config = load_config_for_status_root(status_root)
-    else:
-        config_repo_root = (
-            selected_config_path.parent.parent
-            if selected_config_path.parent.name == ".orchestrator"
-            else selected_config_path.parent
-        )
-        config = anchor_config_paths(load_config(selected_config_path), config_repo_root)
+    if status_root is None:
         os.environ[STATUS_ROOT_ENV_VAR] = str(config_repo_root)
     if args.clear_provider_pause:
         state = load_runtime_state(config)

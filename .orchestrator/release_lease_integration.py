@@ -24,6 +24,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -446,6 +447,7 @@ def load_trusted_issuer_config(
     root: Path | None = None,
     *,
     env: Mapping[str, str] | None = None,
+    config_override: Path | None = None,
 ) -> dict[str, Any]:
     """Load the one canonical issuer config pinned to the active status root.
 
@@ -481,6 +483,8 @@ def load_trusted_issuer_config(
             f"conflicting {CONFIG_PATH_ENV_VAR} ({selected_configs[0][1]}) and "
             f"{LEGACY_CONFIG_PATH_ENV_VAR} ({selected_configs[1][1]})"
         )
+    if config_override is not None:
+        selected_configs.append(("--config", config_override.resolve()))
     for name, resolved_cfg in selected_configs:
         if resolved_cfg != expected_config:
             raise ConfigError(
@@ -622,10 +626,11 @@ def _effective_config_errors(
     config: dict[str, Any],
     *,
     loaded_issuer: dict[str, Any] | None = None,
+    config_override: Path | None = None,
 ) -> list[str]:
     """Verify the loaded config still matches canonical config.json + config.local.json."""
     try:
-        disk_config = load_trusted_issuer_config()
+        disk_config = load_trusted_issuer_config(config_override=config_override)
         if config_path(config, "status_file").resolve() != config_path(disk_config, "status_file").resolve():
             return [_ISSUER_CONFIG_DRIFT]
         if config_path(config, "activity_log").resolve() != config_path(disk_config, "activity_log").resolve():
@@ -5156,27 +5161,17 @@ def process_release_lease_issuance(
     issuer, settings_errors = issuer_settings(config)
     if issuer is None:
         if settings_errors:
-            # No task is selected without valid issuer settings, therefore no
-            # secret lookup or deploy dispatch can occur.
-            write_activity_log(
-                config,
-                {
-                    "type": "release_lease_issuer_configuration_blocked",
-                    "errors": settings_errors,
-                    "message": "Release lease issuer configuration is invalid; no lease or deployment was attempted.",
-                },
+            # A rejected config cannot authorize any output path, including
+            # activity-log rotation. Diagnostics stay in the process log.
+            logging.getLogger(__name__).warning(
+                "Release lease issuer configuration is invalid; no lease or deployment was attempted."
             )
         return False
 
     drift_errors = _effective_config_errors(config, loaded_issuer=issuer)
     if drift_errors:
-        write_activity_log(
-            config,
-            {
-                "type": "release_lease_issuer_configuration_blocked",
-                "errors": drift_errors,
-                "message": "Release lease issuer configuration drifted from disk; no lease or deployment was attempted.",
-            },
+        logging.getLogger(__name__).warning(
+            "Release lease issuer configuration drifted from disk; no lease or deployment was attempted."
         )
         return False
 
