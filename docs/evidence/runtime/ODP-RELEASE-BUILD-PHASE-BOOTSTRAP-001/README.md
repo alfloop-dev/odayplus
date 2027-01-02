@@ -454,6 +454,38 @@ scope 被要求（build 從不執行 migration job，在 build 要求它會是�
 `the-input-gate-no-longer-accepts-an-oidc-verdict` 的 EXIT=2 是 argparse 的
 「未知旗標」——舊的 `--oidc-configured` 已無法傳入，這個誤判在介面層就被封死。
 
+## ODP-RELEASE-DISPATCH-ISOLATION-261230：v53 分片診斷（尚未通過）
+
+本輪僅做隔離回歸，不啟用設定、簽發現場租約、部署或重啟。比對版本固定為
+`origin/dev` 的 `217a34e073255506252db3f4b9fb00be922f6bf3` 與送審前候選
+`36a5c7c4a0787faf3f3466e68df18927b89931f6`；正常合併檢查為 already up to date，
+沒有重設既有成果。完整候選的 20 個變更檔均在 canonical `owned_paths` 內。
+
+- 原收據：`41f9e438` 的本機原 runner 為 `-15`／1000.227 秒、無完整 JUnit，結果不明。
+- 候選 CI `53297383614/1` 已終止；`orchestrator-other` job `165055417665`
+  第 19 步因 15 分鐘 job 上限取消，聚合 `orchestrator` 隨之失敗。該 job 等待約
+  158 秒，啟動至測試前約 115 秒，測試步驟實跑約 798 秒。最後的 96% 不能定位卡住的節點；
+  產品與 E2E 檢查成功也不能替代這個必要分片。
+- 本機兩份固定版本各自從乾淨 detached worktree、獨立空 HOME、空 `ORCH_CONFIG_PATH`
+  啟動，先 `uv sync --locked`、`make bootstrap`，使用相同 Python 環境及 byte-identical
+  `uv.lock`（SHA256 `24a949b8cfd957651e9eb2ea0d36f786f911ec31e2f9329c5c36eb16ff23dd6c`）。
+  選案完全沿 `ci.yml` 的 `orchestrator-other` 與 `not requires_live_env`，未略過案例。
+  額外僅有觀測 plugin、每測試 60 秒堆疊及 JUnit／耗時輸出；每個測試程序上限 900 秒，
+  不調高 CI 上限。這不是 Ubuntu hosted runner 的完全複本，不能把本機堆疊當作遠端根因。
+- 基準首次量測收集 7124 節點，初始化 102.656 秒，完成 1115 節點後在既有
+  `test_github_bus.py::MergeGroupReconciliationTests::test_merged_recovery_owner_return_refuses_everything_else`
+  尚未結束時達上限；原 runner `wait()` 收到 uv exit 143、915.123 秒（含有界收尾），
+  無 JUnit。尚未進入 release 三檔，既不能認列成功，也不能計算未執行檔案的耗時。
+  這只證明此本機基準亦超時，不證明遠端原因或候選無退步。
+
+完整逐節點起訖、收集清單、逐檔耗時及原退出收據存於
+`/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/pi-20270102T131153Z-ac52f75a/`：
+`measure.py`、`shard_probe.py`、`summarize.py`、`base-full/`、`candidate-full/`。
+候選全分片及後續獨立 integration／issuer／reconciliation、前後相鄰檔的對照尚在執行，
+結果須由其原 parent receipt 核實，不以進度字串或測試數推定完成。正式分片與同版必要 CI
+尚未通過，因此此處不是送審、核准或完成證明；CI 分配仍由
+`ODP-CI-FULL-AFTER-REVIEW-261227` 唯一寫入，`github_bus` 仍由 #2259 唯一寫入。
+
 ## 這次**沒有**證明的事
 
 以下需要真實雲端執行，本 task 不宣稱已完成，也沒有產生任何部署收據：
