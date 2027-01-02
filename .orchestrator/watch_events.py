@@ -96,9 +96,13 @@ def stale_role_notification_reason(
     # Preserve the meaning of an observed range, not just its head. A head can
     # stay constant while its review base changes. Legacy unbound envelopes
     # cannot supply a definite range (nor may rendering fill one from today).
-    if task and (queued.get("source_base") or queued.get("source_head")):
-        if _review_submission_binding(queued) != _review_submission_binding(task):
-            return "the submitted source range changed since this notification was queued."
+    if task and (
+        str(task.get(config["schema"]["status_field"]) or "").lower() in review_statuses(config)
+        or queued.get("source_base") or queued.get("source_head")
+    ):
+        binding = _review_submission_binding(queued)
+        if not all(binding) or binding != _review_submission_binding(task):
+            return "the submitted source range is missing or changed since this notification was queued."
     if reason == HANDOFF_REASON:
         handoff = (event.get("metadata") or {}).get("handoff")
         if not isinstance(handoff, dict):
@@ -189,7 +193,7 @@ def _review_submission_binding(task: dict[str, Any]) -> tuple[str, str, str]:
     sub = task.get("review_submission") if isinstance(task.get("review_submission"), dict) else {}
     source_base = str(task.get("source_base") or sub.get("source_base") or "").strip()
     source_head = str(task.get("source_head") or sub.get("source_head") or "").strip()
-    review_head = str(task.get("review_head") or sub.get("remote_sha") or source_head or "").strip()
+    review_head = str(task.get("review_head") or sub.get("remote_sha") or "").strip()
     return (review_head, source_base, source_head)
 
 
@@ -197,12 +201,11 @@ def build_task_status_event(task_id: str, task: dict[str, Any], new_status: str,
     lower_status = new_status.lower()
     if lower_status in review_statuses(config) and task.get("reviewer"):
         review_head, source_base, source_head = _review_submission_binding(task)
-        head_ref = source_head or review_head
+        # Every observed authority change gets its own queue identity. In
+        # particular a replaced pre-review or remote head with the same source
+        # range must not be swallowed by a retired event's seen key.
         key = f"{task_id}:status:{lower_status}:{task.get('reviewer')}"
-        if source_base:
-            key = f"{key}:{source_base}:{head_ref}"
-        elif head_ref:
-            key = f"{key}:{head_ref}"
+        key += ":" + ":".join((review_head, source_base, source_head, str(task.get("pre_review_at") or "")))
         return {
             "key": key,
             "task_id": task_id,
@@ -298,7 +301,10 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
         review_binding_changed = (
             new_status.lower() in review_statuses(config)
             and new_status == old_status
-            and _review_submission_binding(task) != _review_submission_binding(old_task)
+            and (
+                _review_submission_binding(task) != _review_submission_binding(old_task)
+                or task.get("pre_review_at") != old_task.get("pre_review_at")
+            )
         )
         if new_status == old_status and not review_binding_changed:
             continue

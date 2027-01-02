@@ -483,6 +483,14 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         patches += [
             mock.patch.object(supervisor, "prepare_worker_workspace", side_effect=self.prepare_workspace),
             mock.patch.object(supervisor, "launch_protection_refusal", return_value=None),
+            mock.patch.object(
+                supervisor, "_git_commit_oid",
+                side_effect=lambda path, ref: (
+                    ai_status.get_task(ai_status.load_state(), self.TASK)["review_submission"]["source_head"]
+                    if path == ai_status.STATUS_ROOT / "synthetic-workspace"
+                    else worker_workspace._git_commit_oid(path, ref)
+                ),
+            ),
             mock.patch.object(supervisor, "build_adapter", return_value=mock.Mock(deliver=self.deliver)),
             mock.patch.object(supervisor, "sync_dispatched_task_status", return_value=False),
             mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None),
@@ -505,6 +513,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         self.setUp()
 
     def prepare_workspace(self, *_args: Any, **_kwargs: Any) -> tuple[bool, None]:
+        _args[2].metadata["workspace_path"] = str(ai_status.STATUS_ROOT / "synthetic-workspace")
         if self.while_preparing:
             self.while_preparing.pop()()
         return True, None
@@ -1495,7 +1504,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             s1 = Path(rec1["scratch_dir"])
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws1), sha1)
             self.assertEqual(rec1["show_out"], "v1")
-            self.assertIsNone(rec1["diff_cmd"])  # supervisor currently drops event source range
+            self.assertEqual(rec1["diff_cmd"], f"git diff {source_base_1}...{sha1}")
             self.assertEqual((rec1["head_sha"], rec1["source_head"], rec1["source_base"]), (sha1, sha1, source_base_1))
             self.assertIn("+v1", rec1["diff_out"])
             self.assertEqual(rec1["tmpdir"], str(iso_tmpdir))
@@ -1526,7 +1535,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual(ws2, ws1)
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws2), sha1)
             self.assertEqual(rec2["show_out"], "v1")
-            self.assertIsNone(rec2["diff_cmd"])
+            self.assertEqual(rec2["diff_cmd"], f"git diff {source_base_1}...{sha1}")
             self.assertEqual((rec2["head_sha"], rec2["source_head"], rec2["source_base"]), (sha1, sha1, source_base_1))
             self.assertIn("+v1", rec2["diff_out"])
             c2, b2 = copy_metrics(s2)
@@ -1600,7 +1609,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             self.assertEqual(git("rev-parse", "HEAD", cwd=ws3), sha2)
             self.assertEqual((ws3 / "src" / "app.py").read_text(encoding="utf-8"), "v2\n")
             self.assertEqual(rec3["show_out"], "v2")
-            self.assertIsNone(rec3["diff_cmd"])
+            self.assertEqual(rec3["diff_cmd"], f"git diff {source_base_2}...{sha2}")
             self.assertEqual((rec3["head_sha"], rec3["source_head"], rec3["source_base"]), (sha2, sha2, source_base_2))
             self.assertIn("+v2", rec3["diff_out"])
             self.assertNotIn("base2-marker", rec3["diff_out"])

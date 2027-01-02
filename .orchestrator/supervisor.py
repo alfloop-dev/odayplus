@@ -605,6 +605,7 @@ from runtime_state import (
 from scratch_cleanup import maintain_worker_scratch
 from task_archive import TaskResolver, load_archived_task
 from watch_events import (
+    _review_submission_binding,
     enqueue_runtime_events_enabled,
     handoff_key,
     is_role_notification,
@@ -2104,7 +2105,7 @@ def build_request(
         # changed. The queue's fresh final-launch gate retires that stale event
         # without interrupting consumption of the following valid events.
         task_id = str(event.get("task_id") or "")
-        queued_task = (event.get("metadata") or {}).get("task") or {}
+        queued_task = (event.get("metadata") or {}).get("task") or event.get("task") or {}
         event = role_notification_execution_event(config, event, {task_id: queued_task})
     logical_agent = agent_config_for(config, event["target_agent"])
     agent = agent_config_for(config, agent_id_override or event["target_agent"])
@@ -2379,6 +2380,31 @@ def start_worker_for_request(
     dispatched_at = datetime.now(UTC)
     adapter_name = agent.get("adapter", "file_inbox")
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
+    if request.reason == REASON_REVIEW_READY:
+        # Reuse the queue's authority and repository/protected-path checks for
+        # the prepared request, not just its original event. This is also the
+        # launch boundary for retries that do not pass through process_queue.
+        try:
+            latest = task_index_from_status(config, load_status(config))
+            task = latest.get(str(request.task_id or ""))
+            event = {
+                "task_id": request.task_id,
+                "reason": request.reason,
+                "target_agent": request.metadata.get("logical_agent_id") or request.agent_id,
+                "metadata": request.metadata,
+            }
+            refusal = stale_dispatch_skip_message(config, event, latest)
+            if not refusal:
+                refusal = launch_protection_refusal(config, task, request.metadata)
+            if not refusal:
+                workspace = str(request.metadata.get("workspace_path") or "")
+                head = _git_commit_oid(Path(workspace), "HEAD") if workspace else None
+                if not head or head != _review_submission_binding(request.metadata.get("task") or {})[2]:
+                    refusal = "prepared review workspace HEAD is missing or differs from the submitted source head."
+        except Exception as exc:
+            refusal = f"Review launch revalidation failed closed: {type(exc).__name__}: {exc}"
+        if refusal:
+            return False, refusal, None
     result = adapter.deliver(request)
     if not result.ok:
         dispatch_wait = result.metadata.get(model_rotation.DISPATCH_WAIT_KEY) if isinstance(result.metadata, dict) else None
@@ -6038,7 +6064,7 @@ def role_notification_execution_event(
     settings = ready_dispatch_settings(config)
     status = str(task.get("status") or "").lower()
     if status in normalized_status_set(settings.get("review_statuses"), ["review"]):
-        reason, observed_fields = REASON_REVIEW_READY, ("review_head", "pre_review_at")
+        reason, observed_fields = REASON_REVIEW_READY, ("review_head", "source_base", "source_head", "pre_review_at")
     elif status in normalized_status_set(settings.get("finalize_statuses"), ["review_approved"]):
         reason, observed_fields = REASON_OWNED_FINALIZE, ("approved_head",)
     else:
@@ -6046,8 +6072,8 @@ def role_notification_execution_event(
     target = display_name_for(config, str(event.get("target_agent") or ""))
     dispatch = build_dispatch_event(task, target, reason, task_map)
     metadata = dict(event.get("metadata") or {})
-    queued_task = metadata.get("task") or {}
-    # Never fill a missing observed version or pre-review from today's board.
+    queued_task = metadata.get("task") or event.get("task") or {}
+    # Never fill a missing observed version, range or pre-review from today's board.
     dispatch["task"].update({field: queued_task.get(field) for field in observed_fields})
     metadata.update(task=dispatch["task"], notification_reason=event.get("reason"))
     return {
@@ -6142,7 +6168,13 @@ def stale_dispatch_skip_message(
         return None
     dispatched = metadata.get("task") or {}
     task = task_map.get(str(event.get("task_id") or "")) or {}
-    head_field = {REASON_REVIEW_READY: "review_head", REASON_OWNED_FINALIZE: "approved_head"}.get(reason)
+    if reason == REASON_REVIEW_READY:
+        binding = _review_submission_binding(dispatched)
+        if not all(binding) or binding != _review_submission_binding(task):
+            return f"Skipped stale queued wake event for {event.get('task_id')}: missing or changed review source range."
+        if dispatched.get("pre_review_at") != (runtime_ai_status.current_pre_review(task) or {}).get("at"):
+            return f"Skipped stale queued wake event for {event.get('task_id')}: its pre-review changed."
+    head_field = {REASON_OWNED_FINALIZE: "approved_head"}.get(reason)
     if head_field and (head_field in dispatched or metadata.get("notification_reason")):
         current_head = (
             (task.get("review_submission") or {}).get("remote_sha")
@@ -6150,12 +6182,6 @@ def stale_dispatch_skip_message(
         )
         if not dispatched.get(head_field) or dispatched[head_field] != current_head:
             return f"Skipped stale queued wake event for {event.get('task_id')}: missing or changed {head_field}."
-        # A run is judged by whether a pre-review already existed when it was
-        # dispatched, so it may only start while the one it recorded still holds.
-        if reason == REASON_REVIEW_READY and dispatched.get("pre_review_at") != (
-            runtime_ai_status.current_pre_review(task) or {}
-        ).get("at"):
-            return f"Skipped stale queued wake event for {event.get('task_id')}: its pre-review changed."
     if reason == REASON_OWNED_FINALIZE and metadata.get("notification_reason"):
         target = display_name_for(config, str(event.get("target_agent") or ""))
         if dispatch_ops.dispatch_priority_for_task(config, task, target, task_map=task_map) != 1:
