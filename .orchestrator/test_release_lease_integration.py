@@ -9336,6 +9336,8 @@ def test_v20_mid_cycle_overlay_drift_refused_and_matching_overlay_succeeds(
         "post_write_revalidation_list_failure",
         "post_write_revalidation_get_failure",
         "retry_revalidation_failure",
+        "post_issued_list_failure",
+        "post_issued_get_failure",
     ],
 )
 @pytest.mark.parametrize(
@@ -9361,7 +9363,7 @@ def test_v23_writer_transient_faults_keep_issuing_and_recover_once(
     orig_list = store.list_keyed_records
     orig_commit = supervisor.commit_canonical_task_transition
 
-    state = {"fault_active": True, "wrote": False, "injected": False, "rejected_once": False}
+    state = {"fault_active": True, "wrote": False, "injected": False, "rejected_once": False, "issued_committed": False}
 
     def record_issued(lease, **kwargs):
         row = orig_record_issued(lease, **kwargs)
@@ -9376,14 +9378,18 @@ def test_v23_writer_transient_faults_keep_issuing_and_recover_once(
             if fault == "readback_failure" and not state["injected"]:
                 state["injected"] = True
                 raise LeaseStateError("synthetic-readback-failure")
-            if fault == "post_write_revalidation_get_failure":
+            if fault == "post_write_revalidation_get_failure" or (
+                fault == "post_issued_get_failure" and state["issued_committed"]
+            ):
                 state["injected"] = True
                 raise LeaseStateError("synthetic-post-reval-get-failure")
         return orig_get(lease_id)
 
     def gated_list():
         if state["fault_active"] and state["wrote"]:
-            if fault == "post_write_revalidation_list_failure":
+            if fault == "post_write_revalidation_list_failure" or (
+                fault == "post_issued_list_failure" and state["issued_committed"]
+            ):
                 state["injected"] = True
                 raise LeaseStateError("synthetic-post-reval-list-failure")
             if fault == "retry_revalidation_failure" and state["rejected_once"]:
@@ -9397,7 +9403,11 @@ def test_v23_writer_transient_faults_keep_issuing_and_recover_once(
             if isinstance(live, dict) and (live.get(bridge.ISSUANCE_FIELD) or {}).get("state") == "issued":
                 state["rejected_once"] = True
                 return False
-        return orig_commit(cfg, candidate)
+        result = orig_commit(cfg, candidate)
+        live = _task_on_disk(_read_status(harness), TASK_ID)
+        if result and (live.get(bridge.ISSUANCE_FIELD) or {}).get("state") == "issued":
+            state["issued_committed"] = True
+        return result
 
     def _task_on_disk(doc, tid):
         return next((t for t in doc.get("tasks", []) if t.get("id") == tid), None)
@@ -9461,7 +9471,11 @@ def test_v23_writer_transient_faults_keep_issuing_and_recover_once(
 
     invoke(first, commit_fn=gated_commit)
     assert state["injected"], f"fault {fault} was not injected"
-    assert env["record"]("staging")["state"] == "issuing"
+    expected_state = "issued" if fault.startswith("post_issued_") else "issuing"
+    assert env["record"]("staging")["state"] == expected_state
+    if expected_state == "issued":
+        assert state["issued_committed"]
+        assert env["record"]("staging")["dispatch"] == "pending"
     assert _count_rows() == 1
     assert dispatched == [] and cli_deliveries == []
     assert secret_calls == ["secret"]
@@ -9469,7 +9483,7 @@ def test_v23_writer_transient_faults_keep_issuing_and_recover_once(
     # While the transient fault persists, a retry never blocks or re-signs.
     if fault != "lost_write_ack" and fault != "readback_failure":
         invoke(second)
-        assert env["record"]("staging")["state"] == "issuing"
+        assert env["record"]("staging")["state"] == expected_state
         assert _count_rows() == 1
         assert secret_calls == ["secret"]
 
@@ -9983,3 +9997,120 @@ def test_v26_final_authorization_and_create_share_canonical_lock(
     else:
         assert cas_finished.is_set() and observed == [True]
         assert len(env["ids"]("staging")) == 1
+
+
+@pytest.mark.parametrize("first_entry", ["supervisor", "cli"])
+@pytest.mark.parametrize("recovery", ["overlap", "withdrawn", "expired", "wrong_key", "blocked"])
+def test_v30_post_issued_fault_resumes_original_with_one_delivery_claim(
+    harness: dict, two_environments: dict, monkeypatch: pytest.MonkeyPatch,
+    first_entry: str, recovery: str,
+) -> None:
+    """Fault only AFTER the real issued CAS; recover through the two formal entries."""
+    import concurrent.futures
+    import threading
+
+    env = two_environments
+    current = _read_status(harness)
+    current["tasks"].pop()
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    _write_canonical_config(harness["config"])
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", lambda *a, **kw: True)
+    commit = supervisor.commit_canonical_task_transition
+    store = env["stores"][_ENVIRONMENTS["staging"]["state_uri"]]
+    original_list = store.list_keyed_records
+    state = {"fault": True, "issued": False}
+    signing_calls: list[str] = []
+    deliveries: list[dict] = []
+
+    def committing(cfg, doc):
+        accepted = commit(cfg, doc)
+        record = env["record"]("staging")
+        if accepted and record and record["state"] == "issued":
+            state["issued"] = True
+        return accepted
+
+    def listing():
+        if state["issued"] and state["fault"]:
+            raise LeaseStateError("post-issued-only-lookup-fault")
+        return original_list()
+
+    monkeypatch.setattr(store, "list_keyed_records", listing)
+
+    def load_key(_):
+        signing_calls.append("sign")
+        return harness["private_key"]
+
+    def invoke(entry):
+        public_key = (
+            native_lease.Ed25519PrivateKey.generate().public_key()
+            if recovery == "wrong_key" and not state["fault"]
+            else harness["private_key"].public_key()
+        )
+        options = dict(
+            commit_status=committing, private_key_loader=load_key,
+            public_key_loader=lambda *_: public_key,
+            ref_resolver=bridge.resolve_ref_sha, now=NOW,
+        )
+        if entry == "cli":
+            lease, _ = bridge.issue_manual_release_lease(
+                harness["config"], task_id=TASK_ID, target_environment="staging",
+                github_repository="example/odayplus", dispatch_ref="release/staging",
+                dispatch_ref_sha=env["commits"]["e_staging"],
+                state_uri=_ENVIRONMENTS["staging"]["state_uri"],
+                state_store_factory=bridge.LeaseStateStore, **options,
+            )
+            if lease is not None:
+                deliveries.append(lease)
+        else:
+            bridge.process_release_lease_issuance(
+                harness["config"], dispatch=lambda **kw: deliveries.append(kw["lease"]), **options,
+            )
+
+    invoke(first_entry)
+    pending = env["record"]("staging")
+    assert state["issued"] and pending["state"] == "issued" and pending["dispatch"] == "pending"
+    assert signing_calls == ["sign"] and deliveries == []
+    original_id = pending["receipt"]["lease_id"]
+    assert len(original_list()) == 1
+    state["fault"] = False
+
+    if recovery == "overlap":
+        rendezvous = threading.Barrier(2)
+        original_admission = bridge._revalidate_reserved_admission
+
+        def admission(*args, **kwargs):
+            result = original_admission(*args, **kwargs)
+            if kwargs.get("expected_state") == "issued":
+                assert result is not None and not result[4]
+                rendezvous.wait(timeout=20)
+            return result
+
+        monkeypatch.setattr(bridge, "_revalidate_reserved_admission", admission)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(invoke, entry) for entry in ("cli", "supervisor")]
+            for future in futures:
+                future.result(timeout=60)
+        monkeypatch.setattr(bridge, "_revalidate_reserved_admission", original_admission)
+        assert len(deliveries) == 1 and deliveries[0]["lease_id"] == original_id
+    else:
+        live = _read_status(harness)
+        task = live["tasks"][1]
+        if recovery == "withdrawn":
+            task[bridge.REQUEST_FIELD]["status"] = "withdrawn"
+        elif recovery == "expired":
+            task[bridge.REQUEST_FIELD]["expires_at"] = (NOW - timedelta(seconds=1)).isoformat()
+        elif recovery == "blocked":
+            live.setdefault("blockers", []).append({"task_id": TASK_ID, "status": "open"})
+        assert commit(harness["config"], live)
+        invoke("cli")
+        invoke("supervisor")
+        assert deliveries == []
+        if recovery == "withdrawn":
+            assert store.get(original_id)["state"] == "revoked"
+
+    # Terminal delivery claims and confirmed refusals never sign a replacement.
+    invoke("cli")
+    invoke("supervisor")
+    assert signing_calls == ["sign"]
+    assert len(original_list()) == 1
+    assert len(deliveries) == (1 if recovery == "overlap" else 0)

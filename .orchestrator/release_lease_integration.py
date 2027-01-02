@@ -4057,6 +4057,12 @@ def _classify_approval_leases(
     return result
 
 
+def _pending_issued_delivery(record: dict[str, Any]) -> bool:
+    # Legacy issued receipts may already have been handed to an operator. Only
+    # the explicit pre-delivery checkpoint written by this writer is resumable.
+    return record.get("state") == "issued" and record.get("dispatch") == "pending"
+
+
 def _should_keep_issuing_on_transient_lookup(
     errors: list[str],
     *,
@@ -4129,7 +4135,7 @@ def _process_single_release_task(
         and previous.get("state") == "issuing"
     )
     if isinstance(previous, dict) and previous.get("request_fingerprint") == fingerprint:
-        if previous.get("state") in _NO_RETRY_STATES:
+        if previous.get("state") in _NO_RETRY_STATES and not _pending_issued_delivery(previous):
             return False, None, [
                 f"release approval already reached terminal state {previous['state']!r}; "
                 "a new Human/Ops approval is required"
@@ -4177,6 +4183,37 @@ def _process_single_release_task(
                 reservation_not_attempted=True,
             ) or changed
             return changed, None, _sanitize_errors(errors)
+
+    if isinstance(previous, dict) and previous.get("request_fingerprint") == fingerprint and _pending_issued_delivery(previous):
+        if not _settings_match_reservation(previous, settings):
+            return False, None, [_ISSUER_SETTINGS_CHANGED]
+        public_key = _resolve_public_key(public_key_loader, settings)
+        if public_key is None:
+            return False, None, [_VERIFICATION_MATERIAL_UNAVAILABLE]
+        try:
+            state_store = store_factory(settings["state_uri"], require_existing=True)
+            durable_record = state_store.get(previous["receipt"]["lease_id"])
+        except Exception:
+            return False, None, [_LEASE_LOOKUP_FAILED]
+        if (
+            not isinstance(durable_record, dict)
+            or not isinstance(durable_record.get("lease"), dict)
+            or not _is_native_lease_document(
+                durable_record, durable_record["lease"], public_key,
+                task_id=task_id, now=current_time(),
+            )
+        ):
+            return False, None, [_HISTORICAL_RECORD_CORRUPTED]
+        return _deliver_issued_release(
+            config, task_id=task_id, fingerprint=fingerprint, issuer=issuer,
+            issued_record=deepcopy(previous), expected_request=deepcopy(request),
+            reserved_history=deepcopy(task.get(ISSUANCE_HISTORY_FIELD, [])),
+            settings=settings, root=root, archive_dir=archive_dir,
+            commit_status=commit_status, ref_resolver=ref_resolver, current_time=current_time,
+            state_store=state_store, durable_record=durable_record, public_key=public_key,
+            dispatch=dispatch, state_store_factory=store_factory,
+            expected_dispatch_ref_sha=expected_dispatch_ref_sha,
+        )
 
     reserved_request = deepcopy(request)
     if not is_issuing_recovery:
@@ -4632,6 +4669,7 @@ def _process_single_release_task(
         ),
         updated_at=current_time(),
     )
+    issued_record["dispatch"] = "pending"
     _retain_owned_receipts(issued_record["receipt"], known_owned_records)
     if not _commit_result(config, status, task, issued_record, commit_status=commit_status, **reservation_context):
         # A revision conflict may also carry a revoked approval or changed blockers.
@@ -4698,6 +4736,7 @@ def _process_single_release_task(
             ),
             updated_at=current_time(),
         )
+        issued_record["dispatch"] = "pending"
         _retain_owned_receipts(issued_record["receipt"], known_owned_records)
         if not _commit_result(
             config,
@@ -4709,11 +4748,41 @@ def _process_single_release_task(
         ):
             # A second CAS rejection is terminal for this cycle: never dispatch.
             return changed, None, [_AUTHORIZATION_CHANGED]
-    expected_issuance = deepcopy(issued_record)
-    expected_request = deepcopy(request)
-    changed = True
     _write_activity(config, "release_lease_issued", task_id=task_id, record=issued_record)
+    delivered_change, delivered_lease, delivery_errors = _deliver_issued_release(
+        config, task_id=task_id, fingerprint=fingerprint, issuer=issuer,
+        issued_record=issued_record, expected_request=deepcopy(request),
+        reserved_history=reserved_history, settings=settings, root=root, archive_dir=archive_dir,
+        commit_status=commit_status, ref_resolver=ref_resolver, current_time=current_time,
+        state_store=state_store, durable_record=durable_record, public_key=public_key,
+        dispatch=dispatch, state_store_factory=store_factory,
+        expected_dispatch_ref_sha=expected_dispatch_ref_sha,
+        is_issuing_recovery=is_issuing_recovery,
+    )
+    return changed or delivered_change, delivered_lease, delivery_errors
 
+
+def _deliver_issued_release(
+    config: dict[str, Any], *, task_id: str, fingerprint: str, issuer: dict[str, Any],
+    issued_record: dict[str, Any], expected_request: dict[str, Any],
+    reserved_history: list[Any], settings: dict[str, Any], root: Path, archive_dir: Path,
+    commit_status: Callable[[dict[str, Any], dict[str, Any]], bool],
+    ref_resolver: Callable[..., str | None], current_time: Callable[[], datetime],
+    state_store: LeaseStateStore, durable_record: dict[str, Any], public_key: Any,
+    dispatch: Callable[..., None] | None, state_store_factory: Callable[..., LeaseStateStore],
+    expected_dispatch_ref_sha: str | None = None, is_issuing_recovery: bool = False,
+) -> tuple[bool, dict[str, Any] | None, list[str]]:
+    """Resume the existing issued checkpoint, then claim its one delivery by CAS.
+
+    Both a fresh issuer and a later retry use the same post-admission and
+    dispatch path. No signing or new reservation occurs here.
+    """
+    changed = False
+    lease = durable_record["lease"]
+    pinned_ref_sha = issued_record["dispatch_ref_sha"]
+    known_owned_records = [deepcopy(durable_record)]
+    known_lease_ids = [lease["lease_id"]]
+    expected_issuance = deepcopy(issued_record)
     # Revalidate after commit_status synchronization and the final ref callback.
     # The callback can revoke approval or advance the canonical task revision.
     post_admission = _revalidate_reserved_admission(
@@ -4734,7 +4803,7 @@ def _process_single_release_task(
         is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
         reserved_history=reserved_history, receipt_ref_sha=pinned_ref_sha,
         expected_dispatch_ref_sha=expected_dispatch_ref_sha,
-        state_store_factory=store_factory,
+        state_store_factory=state_store_factory,
         loaded_issuer=issuer,
     )
     if post_admission is None:
@@ -4747,6 +4816,13 @@ def _process_single_release_task(
     issued_record = deepcopy(expected_issuance)
     known_lease_ids.extend(reconciled_ids)
     if post_errors:
+        if _should_keep_issuing_on_transient_lookup(
+            post_errors, task_id=task_id, request=request,
+            durable_record=durable_record, reconciliation=reconciliation,
+        ):
+            # Keep the exact issued checkpoint even if the board is currently
+            # unwritable. No bearer has escaped and no dispatch was attempted.
+            return changed, None, _sanitize_errors(post_errors)
         for cleanup_record in cleanup_records:
             _revoke_unused_lease(state_store, cleanup_record, reason="approval or release preconditions changed before dispatch")
         post_errors = _refusal_errors(status, task, request, post_errors, now=current_time())
@@ -4800,7 +4876,43 @@ def _process_single_release_task(
             )
         return changed, None, _sanitize_errors(post_errors)
 
+    # Claim delivery before the external side effect. A competing fresh issuer
+    # or recovery must win this exact canonical CAS, not merely read back an
+    # identical lease. The existing unknown-dispatch state is non-retryable even
+    # when synchronization, the process, or the external acknowledgement fails.
+    delivery_claim = dict(issued_record, state="dispatch_unknown", dispatch="not_confirmed")
+    delivery_claim["updated_at"] = current_time().replace(microsecond=0).isoformat()
+    if not _commit_result(
+        config, status, task, delivery_claim, commit_status=commit_status,
+        expected_issuance=expected_issuance, expected_request=expected_request,
+        expected_history=reserved_history,
+    ):
+        return changed, None, [_AUTHORIZATION_CHANGED]
+    changed = True
+    expected_issuance = deepcopy(delivery_claim)
+    # The canonical sync callback can withdraw or replace authorization after
+    # writing the claim. Never hand off a bearer on that callback's stale view.
+    claimed = _status_still_reserved(
+        config, task_id=task_id, fingerprint=fingerprint,
+        expected_state="dispatch_unknown", expected_issuance=expected_issuance,
+        expected_request=expected_request, expected_history=reserved_history,
+        allow_withdrawn=False,
+    )
+    if claimed is None:
+        return changed, None, [_AUTHORIZATION_CHANGED]
+    status, task, request = claimed
+    claim_errors = request_errors(status, task, request, now=current_time())
+    claim_errors.extend(_lease_window_errors(lease, current_time()))
+    if claim_errors:
+        return changed, None, _sanitize_errors(claim_errors)
+
     if dispatch is None:
+        delivered = dict(issued_record, dispatch="accepted")
+        # Failure to publish the acknowledgement leaves the non-retryable claim.
+        _commit_result(
+            config, status, task, delivered, commit_status=commit_status,
+            expected_issuance=expected_issuance, expected_request=expected_request,
+        )
         return changed, deepcopy(lease), []
 
     try:
@@ -4923,7 +5035,7 @@ def issue_manual_release_lease(
         and previous.get("state") == "issuing"
     )
     if isinstance(previous, dict) and previous.get("request_fingerprint") == fingerprint:
-        if previous.get("state") in _NO_RETRY_STATES:
+        if previous.get("state") in _NO_RETRY_STATES and not _pending_issued_delivery(previous):
             return None, [
                 f"release approval already reached terminal state {previous['state']!r}; "
                 "a new Human/Ops approval is required"
