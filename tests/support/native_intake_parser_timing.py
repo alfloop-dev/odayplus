@@ -435,7 +435,14 @@ class TimingProbe:
 
         self.thread = threading.Thread(target=run, name="parser-timing-sampler", daemon=True)
         self.monitor["stopped"] = False
-        self.thread.start()
+        try:
+            self.thread.start()
+        except Exception as error:
+            # Sampling is optional evidence, not a prerequisite for the test's CALL.
+            # Keep an unstarted Thread for diagnosis, but never join it in close().
+            with self.lock:
+                self.record_sampler_error(error_category(error))
+                self.monitor["stopped"] = not self.thread.is_alive()
 
     def wrap_stage(self, cls, name):
         perform = getattr(cls, name)
@@ -560,7 +567,7 @@ class TimingProbe:
     def close(self):
         self.stop.set()
         try:
-            if self.thread:
+            if self.thread is not None and self.thread.ident is not None:
                 self.thread.join(timeout=self.stop_timeout)
         finally:
             self.patch.undo()

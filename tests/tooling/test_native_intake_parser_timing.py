@@ -2708,6 +2708,64 @@ def test_setup_error(broken):
         assert operation["queries"][0]["wait"]["status"] == "unknown"
 
 
+def test_sampler_start_failure_preserves_real_pytest_call_and_receipts(tmp_path):
+    (tmp_path / "conftest.py").write_text('''
+import threading
+start, join = threading.Thread.start, threading.Thread.join
+class StartFault(RuntimeError):
+    sqlstate = "08006"
+def fail_start(self, *args, **kwargs):
+    if self.name == "parser-timing-sampler":
+        raise StartFault("".join(("FICTIONAL_START_", "DIAGNOSTIC_91")))
+    return start(self, *args, **kwargs)
+def checked_join(self, *args, **kwargs):
+    assert self.ident is not None, "unstarted thread joined"
+    return join(self, *args, **kwargs)
+threading.Thread.start = fail_start
+threading.Thread.join = checked_join
+''')
+    source = tmp_path / "test_start.py"
+    source.write_text('''
+from types import SimpleNamespace
+import pytest
+@pytest.mark.parametrize("fails", [False, True])
+def test_call(request, fails):
+    probe = request.config.pluginmanager.get_plugin("parser-timing-receipts").probe
+    with probe.observe("parser_admit"):
+        probe.execute(lambda *args: None, SimpleNamespace(connection=object()), "SELECT 1")
+    assert not fails
+''')
+    output = tmp_path / "start.jsonl"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", f"--rootdir={tmp_path}",
+         "-p", "tests.support.native_intake_parser_timing", f"--parser-timing-output={output}", str(source)],
+        cwd=ROOT, env={**os.environ, "PYTHONPATH": str(ROOT)},
+        capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 1
+    assert "INTERNALERROR" not in result.stdout + result.stderr
+    assert "unstarted thread joined" not in result.stdout + result.stderr
+    text = output.read_text()
+    assert "FICTIONAL_START_DIAGNOSTIC_91" not in text + result.stdout + result.stderr
+    rows = [json.loads(line) for line in text.splitlines()]
+    assert rows[-1]["exitstatus"] == 1
+    assert rows[-1]["phase_counts"] == {
+        "setup:passed": 2, "call:passed": 1, "call:failed": 1, "teardown:passed": 2,
+    }
+    tests = [row for row in rows if row["type"] == "test"]
+    assert len(tests) == 2
+    for test in tests:
+        assert test["sampler"]["stopped"] is True
+        assert test["sampler"]["attempts"] == 0
+        assert test["sampler"]["errors"] == [{"class": "StartFault", "sqlstate": "08006"}]
+        [operation] = test["operations"]
+        assert operation["phase"] == "call" and operation["sql_count"] == 1
+        assert operation["queries"][0]["wait"] == {
+            "status": "unknown", "samples": 0, "known_samples": 0,
+            "categories": {}, "unknown_samples": 0, "lock_wait_ms": None,
+        }
+
+
 def test_error_category_does_not_emit_arbitrary_sqlstate():
     error = RuntimeError("secret")
     error.sqlstate = "secret-connection"
