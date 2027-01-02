@@ -5034,3 +5034,29 @@ def test_unreadable_receipt_of_any_reference_stops_the_shadow(attribution, ref):
     attribution.save_receipt(finding_id, receipt)
     assert attribution.shadow(ref)["shadow_comparison_success"] is False
     assert len(attribution.blocking()) == 1
+
+
+@pytest.mark.parametrize("case", ["same_url_only", "names_another_listing", "cancelled", "corrected_later"])
+def test_unrelated_known_intake_of_another_source_does_not_block(attribution, case):
+    intake, listing, candidate = _one_case(attribution)
+    other = _shared_url_intake("I-other", "SRC-BROKER", url=intake["originalUrl"], target_listing_id={
+        "same_url_only": None, "names_another_listing": "L-elsewhere"}.get(case, "L-1"))
+    if case == "cancelled":
+        other["stage"] = "CANCELLED"
+    if case == "corrected_later":
+        attribution.backfill([intake, other], [listing], [], source_id="SRC-591")
+        other = {**other, "matchResult": {**other["matchResult"], "targetListingId": "L-elsewhere"}}
+    attribution.backfill([intake, other], [listing], [candidate], source_id="SRC-591", resume=case == "corrected_later")
+    assert attribution.bound() == {_target("candidate", "C-1"): _target("intake", "I-1")}
+    shadow = attribution.shadow()
+    assert shadow["shadow_comparison_success"] is True and shadow["blocking_findings"] == 0
+
+
+def test_dry_run_on_an_unreadable_receipt_writes_nothing(attribution):
+    intake, listing, candidate = _one_case(attribution)
+    attribution.backfill([intake], [listing], [candidate])
+    (finding_id, receipt), = attribution.receipts().items()
+    attribution.save_receipt(finding_id, {**receipt, "dispositions": None})
+    with pytest.raises(ValueError, match="MIGRATION_RECEIPT_INVALID:dispositions"):
+        attribution.backfill([], [], [candidate], resume=True, dry_run=True)
+    assert attribution.blocking() == []

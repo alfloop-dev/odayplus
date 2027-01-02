@@ -1540,7 +1540,8 @@ class IntakeMigrator:
                 binding.get(key) != expected[key] for key in ("promotion_decision_id", "audit_event_id", "outbox_event_id"))),
             ("submitted_listing_differs", submitted_listing_uuid not in (None, listing_uuid)),
             ("listing_missing", not listing and "listing_missing" not in issues),
-            ("listing_property_changed", bool(listing) and "listing_property_changed" not in issues and property_uuid != _strict_uuid(listing.get("existing_property_id"))),
+            ("listing_property_changed", bool(listing) and "listing_property_changed" not in issues
+             and property_uuid != _strict_uuid(listing.get("existing_property_id"))),
             ("candidate_listing", bool(candidate) and _strict_uuid(candidate.get("source_listing_id")) != listing_uuid),
             ("candidate_property", bool(candidate) and _strict_uuid(candidate.get("property_id")) != property_uuid),
             ("candidate_decision", bool(candidate) and _strict_uuid(candidate.get("promotion_decision_id")) != ids.get("promotion")),
@@ -2209,7 +2210,8 @@ class IntakeMigrator:
                         actual={"source_id": i_source, "source_history": _intake_source_history(legacy_intake, i_tenant)},
                     )
                     continue
-                issues = [f"submitted_{name}_differs" for name in _claim_differences(existing["claim"], claim)] if existing else []
+                issues = [f"submitted_{name}_differs" for name in (
+                    _claim_differences(existing["claim"], claim) if existing else [])]
                 if existing and target_info["is_explicit_resolved"] and (
                         existing["targets"] - {target_info["declared_target_uuid"]}) and "submitted_target_differs" not in issues:
                     issues.append("submitted_target_differs")
