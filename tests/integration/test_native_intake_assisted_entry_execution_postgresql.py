@@ -34,7 +34,11 @@ from modules.listing.application.native_intake_assisted_entry_results import (
     commit_assisted_result,
 )
 from modules.listing.application.native_intake_assisted_entry_settlement import (
+    _ALLOWED_SOURCE_POLICY_CONFLICT_CODES,
+    _DEFAULT_SETTLEMENT_REASON,
+    _SOURCE_POLICY_SETTLEMENT_REASONS,
     NativeAssistedEntrySettlement,
+    _settlement_reason,
 )
 from modules.listing.application.native_intake_assisted_entry_terminal import (
     NEGATIVE_FIELDS,
@@ -1040,3 +1044,51 @@ def test_negative_settlement_stale_fence_and_rollback_leave_zero_audits_and_unch
         assert replayed["reason"] == expected_reason
         assert job_audits(worker_ready, SETTLED) == 1
         assert preserved_business(worker_ready) == frozen
+
+
+def test_settlement_reason_distinguishes_deadline_and_reachable_source_policy_conflicts():
+    deadline_code = "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"
+    deadline_reason = _settlement_reason(NativeIntakeSourcePolicyConflict(deadline_code), cancelled=False)
+    assert deadline_reason == _SOURCE_POLICY_SETTLEMENT_REASONS[deadline_code]
+    assert deadline_reason != _DEFAULT_SETTLEMENT_REASON
+    for code in _ALLOWED_SOURCE_POLICY_CONFLICT_CODES:
+        if code == deadline_code:
+            continue
+        reason = _settlement_reason(NativeIntakeSourcePolicyConflict(code), cancelled=False)
+        assert reason == _SOURCE_POLICY_SETTLEMENT_REASONS[code]
+        assert reason != deadline_reason
+        assert reason != _DEFAULT_SETTLEMENT_REASON
+
+
+def test_settlement_reason_rejects_cancellation_other_types_subclasses_and_forged_messages():
+    deadline_code = "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"
+
+    class SubConflict(NativeIntakeSourcePolicyConflict):
+        pass
+
+    class SpoofStr(str):
+        pass
+
+    assert _settlement_reason(NativeIntakeSourcePolicyConflict(deadline_code), cancelled=True) == _DEFAULT_SETTLEMENT_REASON
+    for error in (
+        ValueError(deadline_code),
+        RuntimeError(deadline_code),
+        JobFenceRejectedError(deadline_code),
+        NativeAssistedEntryConflict(deadline_code),
+        NativeSourcePolicyReevaluationRequired(deadline_code),
+        SubConflict(deadline_code),
+        NativeIntakeSourcePolicyConflict(SpoofStr(deadline_code)),
+        NativeIntakeSourcePolicyConflict("SYNTHETIC_SECRET_TOKEN raw request PII"),
+        NativeIntakeSourcePolicyConflict(f"{deadline_code} extra"),
+        NativeIntakeSourcePolicyConflict(deadline_code, "extra-arg"),
+        NativeIntakeSourcePolicyConflict(),
+        NativeIntakeSourcePolicyConflict(123),
+        None,
+    ):
+        reason = _settlement_reason(error, cancelled=False)
+        assert reason == _DEFAULT_SETTLEMENT_REASON
+        assert deadline_code not in reason
+        assert "SECRET" not in reason and "PII" not in reason
+
+    with pytest.raises(TypeError):
+        _SOURCE_POLICY_SETTLEMENT_REASONS["FORGED"] = "FORGED"
