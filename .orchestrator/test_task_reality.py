@@ -99,7 +99,7 @@ class BranchDriftTests(unittest.TestCase):
         pr = _pr(number=927, headRefName="task/SINGLE-RUNTIME-RELEASE-0D1603CF")
 
         findings = task_reality.task_reality_findings(
-            task, pull_request=pr, branch_exists=False
+            task, pull_request=pr, branch_exists=False, pr_head_branch_exists=True
         )
         applied = task_reality.apply_task_reality_repairs(task, findings)
 
@@ -285,6 +285,7 @@ class BranchDriftTests(unittest.TestCase):
             return {
                 "pull_request": _pr(number=42, state="OPEN", headRefName="task/T-LIFE-V2"),
                 "branch_exists": t["branch"] in replacement_remote_branches,
+                "pr_head_branch_exists": "task/T-LIFE-V2" in replacement_remote_branches,
             }
 
         results = task_reality.reconcile_tasks([task], probe=replacement_probe)
@@ -972,7 +973,7 @@ class BranchDriftTests(unittest.TestCase):
         pr = _pr(number=822, state="CLOSED", headRefName="single-runtime-release-0d1603cf")
 
         findings = task_reality.task_reality_findings(
-            task, pull_request=pr, branch_exists=False
+            task, pull_request=pr, branch_exists=False, pr_head_branch_exists=True
         )
 
         branch_findings = [f for f in findings if f["kind"] == "branch_missing"]
@@ -1150,6 +1151,7 @@ class ScopeTests(unittest.TestCase):
             return {
                 "pull_request": _pr(number=99, headRefName="task/T-DRIFT"),
                 "branch_exists": False,
+                "pr_head_branch_exists": True,
             }
 
         results = task_reality.reconcile_tasks([clean, drifted], probe=probe)
@@ -1191,6 +1193,7 @@ class ScopeTests(unittest.TestCase):
             return {
                 "pull_request": _pr(number=61, state="OPEN", headRefName="task/T-NEW"),
                 "branch_exists": task["branch"] in remote_branches,
+                "pr_head_branch_exists": "task/T-NEW" in remote_branches,
             }
 
         repaired_first = task_reality.reconcile_tasks([repairable], probe=repair_probe)
@@ -3044,6 +3047,8 @@ class DriverTests(unittest.TestCase):
                 ("mismatched head repo rejected", mismatched_repo_pr, True, False),
                 ("missing isCrossRepository rejected", missing_flag_pr, True, False),
                 ("nonexistent head branch rejected", same_repo_pr, False, False),
+                ("unknown head branch existence rejected", same_repo_pr, None, False),
+                ("unusable head branch @", {**same_repo_pr, "headRefName": "@"}, True, False),
                 ("unusable head branch HEAD", {**same_repo_pr, "headRefName": "HEAD"}, True, False),
                 ("unusable head branch dotdot", {**same_repo_pr, "headRefName": "task/a..b"}, True, False),
                 ("unusable head branch lock", {**same_repo_pr, "headRefName": "task/foo.lock"}, True, False),
@@ -3074,18 +3079,41 @@ class DriverTests(unittest.TestCase):
                         self.assertEqual(results[0]["applied"], [])
                         self.assertFalse(results[0]["findings"][0]["repairable"])
 
+        import worker_workspace
+
+        self.assertFalse(worker_workspace.branch_name_is_usable("@"))
+        self.assertTrue(worker_workspace.branch_name_is_usable("task/T-REAL-HEAD"))
+
         overlong = "9" * 5000
+        leading_zero_overlong = ("0" * 5000) + "88"
         for label, task in (
             ("pr_number overlong str", {"id": "T-OV1", "pr_number": overlong}),
             ("pr_url overlong", {"id": "T-OV2", "pr_url": f"https://github.com/{slug}/pull/{overlong}"}),
             ("legacy pr hash overlong", {"id": "T-OV3", "pr": f"#{overlong}"}),
             ("legacy pr int overlong", {"id": "T-OV4", "pr": 10**30}),
             ("pr_number int overlong", {"id": "T-OV5", "pr_number": 10**30}),
+            ("pr_number leading zeros overlong", {"id": "T-LZ1", "pr_number": leading_zero_overlong}),
+            ("pr_url leading zeros overlong", {"id": "T-LZ2", "pr_url": f"https://github.com/{slug}/pull/{leading_zero_overlong}"}),
+            ("legacy pr str leading zeros overlong", {"id": "T-LZ3", "pr": leading_zero_overlong}),
+            ("legacy pr hash leading zeros overlong", {"id": "T-LZ4", "pr": f"#{leading_zero_overlong}"}),
+            ("legacy pr dict leading zeros overlong", {"id": "T-LZ5", "pr": {"number": leading_zero_overlong}}),
         ):
             with self.subTest(overlong=label):
                 self.assertEqual(
                     task_reality.task_pull_request_reference(task, repository=slug, host="github.com"),
                     (True, None),
+                )
+                self.assertTrue(task_reality.task_has_delivery_evidence(task))
+
+        for label, task in (
+            ("pr_number normal int", {"id": "T-OK1", "pr_number": 88}),
+            ("pr_number short leading zero", {"id": "T-OK2", "pr_number": "088"}),
+            ("legacy pr hash short leading zero", {"id": "T-OK3", "pr": "#088"}),
+        ):
+            with self.subTest(valid_pr=label):
+                self.assertEqual(
+                    task_reality.task_pull_request_reference(task, repository=slug, host="github.com"),
+                    (True, 88),
                 )
 
 

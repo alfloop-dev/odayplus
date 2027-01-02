@@ -312,6 +312,8 @@ def branch_name_is_usable(name: str) -> bool:
         return False
     if name.endswith(".lock") or ".." in name or "@{" in name:
         return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return False
     if _INVALID_BRANCH_CHARS.search(name) is not None:
         return False
     if name in {"HEAD", "@"}:
@@ -319,9 +321,12 @@ def branch_name_is_usable(name: str) -> bool:
     # Judged as the full ref, not with ``--branch``: that one looks for a
     # repository in the supervisor's own directory first and reads its
     # configuration, a checkout no task selected and nothing has judged.
-    return subprocess.run(
-        ["git", "check-ref-format", f"refs/heads/{name}"], capture_output=True, check=False
-    ).returncode == 0
+    try:
+        return subprocess.run(
+            ["git", "check-ref-format", f"refs/heads/{name}"], capture_output=True, check=False
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 @_entrypoint
@@ -1170,10 +1175,6 @@ class _FileWatch:
         after_steps, after_identities, after_ok = self._collect(files_list, dirs_list)
         if not after_ok or after_steps != steps or after_identities != before_identities:
             self._changed = True
-        self._files = files_list
-        self._dirs = dirs_list
-        self._steps_snapshot = after_steps
-        self._identities_snapshot = after_identities
 
     @classmethod
     def _collect(
@@ -1229,9 +1230,9 @@ class _FileWatch:
         """Whether any of it changed since this was made and until now, or may have.
 
         Drains up to two ``FIONREAD`` snapshots so notifications that arrive while
-        parsing an unrelated batch are still observed, bounds continuous unrelated
-        writes to one final metadata comparison, and treats crossing ``deadline``
-        during or after the last batch as a change.
+        parsing an unrelated batch are still observed, never performs filesystem
+        metadata I/O, and conservatively reports ``True`` when notifications remain
+        unconsumed or when ``deadline`` is crossed during or after a drained batch.
         """
         if self._handle < 0:
             return True
@@ -1247,7 +1248,12 @@ class _FileWatch:
                 if deadline is not None and time.monotonic() >= deadline:
                     self._changed = True
                     return True
-                reported = os.read(self._handle, 1 << 16)
+                try:
+                    reported = os.read(self._handle, 1 << 16)
+                except BlockingIOError:
+                    break
+                if not reported:
+                    break
                 waiting -= len(reported)
                 at = 0
                 while at < len(reported):
@@ -1265,17 +1271,7 @@ class _FileWatch:
                 return True
             waiting = struct.unpack("i", fcntl.ioctl(self._handle, termios.FIONREAD, bytes(4)))[0]
             if waiting > 0:
-                if deadline is not None and time.monotonic() >= deadline:
-                    self._changed = True
-                    return True
-                after_steps, after_identities, after_ok = self._collect(self._files, self._dirs)
-                if (
-                    not after_ok
-                    or after_steps != self._steps_snapshot
-                    or after_identities != self._identities_snapshot
-                    or (deadline is not None and time.monotonic() >= deadline)
-                ):
-                    self._changed = True
+                self._changed = True
         return self._changed
 
     def close(self) -> None:

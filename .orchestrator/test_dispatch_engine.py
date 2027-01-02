@@ -7483,7 +7483,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     judged = watched(
                         lambda _state: booted.append(self._run_supervisor_boot_cycle()[0]), "oday_data_platform", history
                     )
-                    self.assertEqual(judged, {"T-A-UNREAD": (False, False), "T-B-HEALTHY": (False, True)})
+                    self.assertEqual(judged, {"T-A-UNREAD": (False, False), "T-B-HEALTHY": (None, False)})
                     self.assertTrue(batches)
                     batches.clear()
                     # Whose disk this pass has no business with is not even looked at.
@@ -7501,6 +7501,13 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     now = self.read_board()
                     next(task for task in now["tasks"] if task["id"] == "T-A-UNREAD")["next"] = "Unread"
                     self.write_board(now)
+            # Once the unrelated write storm stops, the healthy card resolves back to (False, True).
+            with mock.patch.object(worker_workspace._FileWatch, "changed", real_changed), mock.patch.object(
+                os, "read", real_read
+            ):
+                _reads_calm, judged_calm = self._watched_round(copy.deepcopy(state))
+            self.assertEqual(judged_calm["T-B-HEALTHY"], (False, True))
+            self.assertEqual(self.task_record("T-B-HEALTHY")["next"], "Healthy")
             # This repository's own registration: in time, nobody can say whose the leases are.
             judged = watched(real_round, "pantheon")
             self.assertEqual(judged, dict.fromkeys(judged, (False, False)))
@@ -9521,6 +9528,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         # --- Item 5: Overlong malformed PR number keeps card unknown without blocking healthy sibling dispatch ---
         with self.subTest(item="5_overlong_pr_number_does_not_block_healthy_card"):
             overlong = "9" * 5000
+            leading_zero_overlong = ("0" * 5000) + "88"
             bad_num = self._make_task(
                 "T-V100-BAD-NUM", status="in_progress", owner="Codex", priority="P3", pr_number=overlong, next="Bad num"
             )
@@ -9532,10 +9540,26 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 pr_url=f"https://github.com/{self.REPO_SLUG}/pull/{overlong}",
                 next="Bad url",
             )
+            bad_lz_num = self._make_task(
+                "T-V103-BAD-LZ-NUM",
+                status="in_progress",
+                owner="Codex",
+                priority="P3",
+                pr_number=leading_zero_overlong,
+                next="Bad lz num",
+            )
+            bad_lz_leg = self._make_task(
+                "T-V103-BAD-LZ-LEG",
+                status="in_progress",
+                owner="Codex",
+                priority="P3",
+                pr=f"#{leading_zero_overlong}",
+                next="Bad lz leg",
+            )
             healthy_todo = self._make_task(
                 "T-V100-HEALTHY-TODO", status="todo", owner="Codex", priority="P0", next="Assignment created"
             )
-            after = reset_state((task_a, task_b), extra_tasks=(bad_num, bad_url, healthy_todo))
+            after = reset_state((task_a, task_b), extra_tasks=(bad_num, bad_url, bad_lz_num, bad_lz_leg, healthy_todo))
             self._pr_record_stub.reset_mock()
             self._pr_record_stub.side_effect = None
             self._pr_record_stub.return_value = None
@@ -9550,11 +9574,311 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
             with mock.patch.object(dispatch_engine, "reconcile_task_reality", side_effect=capture_5):
                 self._watched_round(after)
-            self.assertIn("its PR status could not be verified", reconciled_5["T-V100-BAD-NUM"])
-            self.assertIn("its PR status could not be verified", reconciled_5["T-V100-BAD-URL"])
+            self._pr_record_stub.assert_not_called()
+            for tid in ("T-V100-BAD-NUM", "T-V100-BAD-URL", "T-V103-BAD-LZ-NUM", "T-V103-BAD-LZ-LEG"):
+                self.assertIn("its PR status could not be verified", reconciled_5[tid])
             healthy_events = [e for e in self.read_events() if e.get("task_id") == "T-V100-HEALTHY-TODO"]
             self.assertEqual(len(healthy_events), 1)
             self.assertEqual(after["queue"]["events"][healthy_events[0]["event_id"]]["status"], "started")
+
+        # --- Item 6 (v103/v104 #1): Two unrelated notification batches + atomic queue/HEAD swap while unread remain ---
+        real_collect = worker_workspace._FileWatch._collect
+        for order in ((task_a, task_b), (task_b, task_a)):
+            for swap_kind in ("queue_drop", "head_detach"):
+                with self.subTest(item="6_two_unrelated_batches_then_swap", order=order, swap_kind=swap_kind):
+                    after = reset_state(order)
+                    before_fds = watching()
+                    armed = [False]
+                    reads_seen = [0]
+                    swapped = [False]
+                    in_changed = [0]
+                    collect_in_changed = [0]
+
+                    def hold_two_batches(self_exec, execution, deadline, _armed=armed):
+                        res = real_hold(self_exec, execution, deadline)
+                        if _armed[0] and execution.run.task_id == task_a:
+                            self._write_unrelated(head_a.parent, 1)
+                        return res
+
+                    def read_after_two_batches(
+                        handle, size, _armed=armed, _reads=reads_seen, _swapped=swapped, _kind=swap_kind
+                    ):
+                        data = real_read(handle, size)
+                        if _armed[0] and "inotify" in os.readlink(f"/proc/self/fd/{handle}"):
+                            _reads[0] += 1
+                            if _reads[0] == 1:
+                                self._write_unrelated(head_a.parent, 1)
+                            elif _reads[0] == 2 and not _swapped[0]:
+                                _swapped[0] = True
+                                self._write_unrelated(head_a.parent, 1)
+                                if _kind == "queue_drop":
+                                    drop_event_a()
+                                else:
+                                    head_a.write_text(detached_a, encoding="utf-8")
+                        return data
+
+                    def collect_spy(
+                        files, dirs, _in_changed=in_changed, _hits=collect_in_changed
+                    ):
+                        if _in_changed[0] > 0:
+                            _hits[0] += 1
+                        return real_collect(files, dirs)
+
+                    def changed_no_collect(fw_self, deadline=None, _in_changed=in_changed):
+                        _in_changed[0] += 1
+                        try:
+                            return real_changed(fw_self, deadline)
+                        finally:
+                            _in_changed[0] -= 1
+
+                    with (
+                        mock.patch.object(dispatch_engine._InitialExecutions, "hold", hold_two_batches),
+                        mock.patch.object(os, "read", side_effect=read_after_two_batches),
+                        mock.patch.object(worker_workspace._FileWatch, "_collect", classmethod(lambda _cls, f, d: collect_spy(f, d))),
+                        mock.patch.object(worker_workspace._FileWatch, "changed", changed_no_collect),
+                    ):
+                        _reads_out, judged = self._watched_round(
+                            after, after={"recent": lambda _armed=armed: _armed.__setitem__(0, True)}
+                        )
+                    self.assertTrue(swapped[0])
+                    self.assertEqual(collect_in_changed[0], 0)
+                    self.assertEqual(judged[task_a], (False, False))
+                    self.assertEqual(self.task_record(task_a)["next"], warning_a)
+                    self.assertEqual(judged[task_b], (False, True))
+                    self.assertEqual(self.task_record(task_b)["next"], note_b)
+                    self.assertEqual(watching(), before_fds)
+                    self.assertEqual({r: w["pid"] for r, w in after["workers"].items()}, runs)
+
+        # --- Item 7 (v103 #2): A times out FIRST, then during B's proof/hold A expires or exits ---
+        for order in ((task_a, task_b), (task_b, task_a)):
+            for invalid_kind in ("exit", "lease_expiry"):
+                with self.subTest(item="7_a_timeout_then_b_invalidates_a", order=order, invalid_kind=invalid_kind):
+                    ShiftClock.ahead = timedelta()
+                    after = reset_state(order)
+                    if invalid_kind == "lease_expiry":
+                        soon = common.isoformat_utc(datetime.now(UTC) + timedelta(hours=1))
+                        far = common.isoformat_utc(datetime.now(UTC) + timedelta(hours=4))
+                        after["workers"][ctx_a["run_id"]]["lease_expires_at"] = soon
+                        after["queue"]["events"][ctx_a["event_id"]]["lease_expires_at"] = soon
+                        after["workers"][ctx_b["run_id"]]["lease_expires_at"] = far
+                        after["queue"]["events"][ctx_b["event_id"]]["lease_expires_at"] = far
+                    before_fds = watching()
+                    in_last = [False]
+                    a_timed_out = [False]
+                    a_invalidated_later = [False]
+
+                    def prove_a_timeout_first(
+                        self_exec, task, waiting, _in_last=in_last, _timed=a_timed_out
+                    ):
+                        if _in_last[0] and task.get("id") == task_a and not _timed[0]:
+                            _timed[0] = True
+                            raise TimeoutError("A timed out before B checked")
+                        return real_prove(self_exec, task, waiting)
+
+                    def hold_b_invalidates_a(
+                        self_exec, execution, deadline, _timed=a_timed_out, _inv=a_invalidated_later, _kind=invalid_kind
+                    ):
+                        res = real_hold(self_exec, execution, deadline)
+                        if _timed[0] and not _inv[0] and execution.run.task_id == task_b:
+                            _inv[0] = True
+                            if _kind == "lease_expiry":
+                                ShiftClock.ahead = timedelta(hours=2)
+                        return res
+
+                    def has_ended_after_b(process, _inv=a_invalidated_later, _kind=invalid_kind):
+                        ended = real_has_ended(process)
+                        if _kind == "exit" and _inv[0]:
+                            of = re.search(r"^Pid:\t(\d+)$", Path(f"/proc/self/fdinfo/{process}").read_text(), re.M)
+                            if of and int(of[1]) == ctx_a["pid"]:
+                                return True
+                        return ended
+
+                    with (
+                        mock.patch.object(dispatch_engine._InitialExecutions, "prove", prove_a_timeout_first),
+                        mock.patch.object(dispatch_engine._InitialExecutions, "hold", hold_b_invalidates_a),
+                        mock.patch.object(dispatch_engine, "_has_ended", side_effect=has_ended_after_b),
+                        mock.patch.object(supervisor, "datetime", ShiftClock),
+                        mock.patch.object(dispatch_engine, "datetime", ShiftClock),
+                    ):
+                        _reads_out, judged = self._watched_round(
+                            after, after={"recent": lambda _in_last=in_last: _in_last.__setitem__(0, True)}
+                        )
+                    ShiftClock.ahead = timedelta()
+                    self.assertTrue(a_timed_out[0] and a_invalidated_later[0])
+                    self.assertEqual(judged[task_a], (False, False))
+                    self.assertEqual(self.task_record(task_a)["next"], warning_a)
+                    self.assertEqual(judged[task_b], (False, True))
+                    self.assertEqual(self.task_record(task_b)["next"], note_b)
+                    self.assertEqual(watching(), before_fds)
+
+        # --- Item 8 (v103 #3): Same-slug non-main root slow mount + origin host swap during refs/PR ---
+        with self.subTest(item="8_non_main_root_slow_mount_and_origin_swap"):
+            other_origin = self.tmp_path / "v103-alt" / f"{self.REPO_SLUG}.git"
+            other_origin.parent.mkdir(parents=True, exist_ok=True)
+            other_root = self.tmp_path / "v103-other-root"
+            self._git("init", "--bare", other_origin, cwd=self.tmp_path)
+            self._git("clone", other_origin, other_root, cwd=self.tmp_path)
+            good_url = f"https://github.com/{self.REPO_SLUG}.git"
+            bad_url = f"https://ghe.example.test/{self.REPO_SLUG}.git"
+            alt_branch = "task/T-V103-ALT-HEAD"
+            swap_branch = "task/T-V103-SWAP"
+            self._git("push", "origin", f"HEAD:refs/heads/{alt_branch}")
+            self._git("push", "origin", f"HEAD:refs/heads/{swap_branch}")
+            saved_repos = copy.deepcopy(self.config["coordination"]["repositories"])
+            self.config["coordination"]["repositories"]["v103_alt_repo"] = {
+                "repo": self.REPO_SLUG,
+                "local_path": str(other_root),
+                "default_branch": "dev",
+            }
+            real_urls = dispatch_engine._origin_remote_urls
+            release_slow = threading.Event()
+            slow_entered = threading.Event()
+            slow_exited = threading.Event()
+            self.addCleanup(release_slow.set)
+            try:
+                # 8A: Slow mount on non-main root stays bounded and does not block healthy card B.
+                slow_task = self._make_task(
+                    "T-V103-SLOW-SRC",
+                    status="in_progress",
+                    branch=swap_branch,
+                    repository="v103_alt_repo",
+                    next="Keep slow src",
+                )
+                after = reset_state((task_a, task_b), extra_tasks=(slow_task,))
+                started_8a = real_monotonic()
+
+                def slow_urls(p, **kw):
+                    if Path(p).resolve() == other_root.resolve():
+                        slow_entered.set()
+                        try:
+                            release_slow.wait(30)
+                            return ((good_url,), (good_url,))
+                        finally:
+                            slow_exited.set()
+                    return real_urls(p, **kw)
+
+                with (
+                    mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", 12.0),
+                    mock.patch.object(dispatch_engine, "_origin_remote_urls", side_effect=slow_urls),
+                ):
+                    _reads_8a, judged_8a = self._watched_round(after)
+                release_slow.set()
+                self.assertTrue(slow_entered.is_set())
+                self.assertTrue(slow_exited.wait(5.0))
+                self.assertLess(real_monotonic() - started_8a, 18.0)
+                self.assertEqual(judged_8a[task_b], (False, True))
+                self.assertEqual(self.task_record(task_b)["next"], note_b)
+                self.assertEqual(self.task_record("T-V103-SLOW-SRC")["next"], "Keep slow src")
+
+                # 8B: Origin switches to foreign host AFTER setup during refs OR during PR query -> no PR repair, no lease marker.
+                for swap_at in ("list 1", "pr"):
+                    with self.subTest(item="8B_origin_swap", swap_at=swap_at):
+                        swapped_host = [False]
+                        post_swap_url_checks = [0]
+                        swap_task = self._make_task(
+                            "T-V103-SWAP",
+                            status="in_progress",
+                            branch="task/T-V103-MISSING",
+                            repository="v103_alt_repo",
+                            pr_number=203,
+                            next="Keep swap note",
+                        )
+                        valid_pr_task = self._make_task(
+                            "T-V103-VALID-PR",
+                            status="in_progress",
+                            branch="task/T-V103-OLD",
+                            pr_number=204,
+                            next="Keep valid note",
+                        )
+                        after = reset_state((task_a, task_b), extra_tasks=(swap_task, valid_pr_task))
+                        after["worker_worktrees"]["leases"]["T-V103-SWAP"] = {
+                            "task_id": "T-V103-SWAP",
+                            "workspace_task_id": "T-V103-SWAP",
+                            "branch": "task/T-V103-MISSING",
+                            "repository_id": "v103_alt_repo",
+                            runtime_state.LEASE_ALLOCATION_ID_FIELD: "alloc-v103-swap",
+                        }
+
+                        def pr_stub_8b(num, *_a, _swap_at=swap_at, _swapped=swapped_host, **_kw):
+                            if num == 203 and _swap_at == "pr":
+                                _swapped[0] = True
+                            return (
+                                {
+                                    "number": 203, "state": "OPEN", "merged": False, "headRefName": alt_branch,
+                                    "isCrossRepository": False, "baseRepository": self.REPO_SLUG,
+                                    "headRepository": {"nameWithOwner": self.REPO_SLUG}, "headRepositoryMatchesBase": True,
+                                }
+                                if num == 203
+                                else {
+                                    "number": 204, "state": "OPEN", "merged": False, "headRefName": alt_branch,
+                                    "isCrossRepository": False, "baseRepository": self.REPO_SLUG,
+                                    "headRepository": {"nameWithOwner": self.REPO_SLUG}, "headRepositoryMatchesBase": True,
+                                }
+                            )
+
+                        self._pr_record_stub.side_effect = pr_stub_8b
+
+                        def switching_urls(p, _swapped=swapped_host, _post=post_swap_url_checks, **kw):
+                            if Path(p).resolve() == other_root.resolve():
+                                if _swapped[0]:
+                                    _post[0] += 1
+                                    return ((bad_url,), (bad_url,))
+                                return ((good_url,), (good_url,))
+                            return real_urls(p, **kw)
+
+                        hooks = {"list 1": lambda _swapped=swapped_host: _swapped.__setitem__(0, True)} if swap_at == "list 1" else None
+                        with mock.patch.object(dispatch_engine, "_origin_remote_urls", side_effect=switching_urls):
+                            self._watched_round(after, after=hooks)
+                        self.assertTrue(swapped_host[0])
+                        self.assertGreaterEqual(post_swap_url_checks[0], 1)
+                        self.assertEqual(self.task_record("T-V103-SWAP")["branch"], "task/T-V103-MISSING")
+                        self.assertNotIn(marker, after["worker_worktrees"]["leases"]["T-V103-SWAP"])
+                        self.assertEqual(self.task_record("T-V103-VALID-PR")["branch"], alt_branch)
+            finally:
+                release_slow.set()
+                self.config["coordination"]["repositories"] = saved_repos
+                self._git("push", "origin", f":refs/heads/{alt_branch}")
+                self._git("push", "origin", f":refs/heads/{swap_branch}")
+
+        # --- Item 9 (v104): Same-repo OPEN PR with '@' on remote is NOT repaired; legitimate PR IS repaired ---
+        with self.subTest(item="9_at_branch_refused_and_valid_pr_repaired"):
+            good_branch = "task/T-V104-GOOD"
+            self._git("push", "origin", f"HEAD:refs/heads/{good_branch}")
+            self._git("push", "origin", "HEAD:refs/heads/@")
+            at_task = self._make_task("T-V104-AT", status="in_progress", pr_number=301, next="At note")
+            ok_task = self._make_task("T-V104-OK", status="in_progress", pr_number=302, next="Ok note")
+            self._pr_record_stub.side_effect = lambda num, *_a, **_kw: {
+                301: {
+                    "number": 301, "state": "OPEN", "merged": False, "headRefName": "@",
+                    "isCrossRepository": False, "baseRepository": self.REPO_SLUG,
+                    "headRepository": {"nameWithOwner": self.REPO_SLUG}, "headRepositoryMatchesBase": True,
+                },
+                302: {
+                    "number": 302, "state": "OPEN", "merged": False, "headRefName": good_branch,
+                    "isCrossRepository": False, "baseRepository": self.REPO_SLUG,
+                    "headRepository": {"nameWithOwner": self.REPO_SLUG}, "headRepositoryMatchesBase": True,
+                },
+            }.get(num)
+            try:
+                after = reset_state((task_a, task_b), extra_tasks=(at_task, ok_task))
+                reconciled_9: dict[str, dict[str, Any]] = {}
+                real_rec_9 = dispatch_engine.reconcile_task_reality
+
+                def capture_9(*args, **kwargs):
+                    res = real_rec_9(*args, **kwargs)
+                    for t in self.read_board()["tasks"]:
+                        reconciled_9[t["id"]] = copy.deepcopy(t)
+                    return res
+
+                with mock.patch.object(dispatch_engine, "reconcile_task_reality", side_effect=capture_9):
+                    self._watched_round(after)
+                self.assertEqual(reconciled_9["T-V104-AT"]["branch"], "task/T-V104-AT")
+                self.assertIn("does not exist on the remote", reconciled_9["T-V104-AT"]["next"])
+                self.assertEqual(reconciled_9["T-V104-OK"]["branch"], good_branch)
+                self.assertEqual(reconciled_9["T-V104-OK"]["next"], "Ok note")
+            finally:
+                self._git("push", "origin", f":refs/heads/{good_branch}")
+                self._git("push", "origin", ":refs/heads/@")
 
         self._reset_pr_stubs()
         self._cleanup_active_workers(timeout=5.0)

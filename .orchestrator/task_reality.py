@@ -33,6 +33,8 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
+from worker_workspace import branch_name_is_usable
+
 MERGE_ROUTE_FIELD = "merge_route"
 
 #: `merge_group_recovery` value for a pending failure cause that names the
@@ -73,7 +75,6 @@ DELIVERY_EVIDENCE_FIELDS = frozenset(
 _PULL_URL_PATH_RE = re.compile(r"^/([^/\s]+)/([^/\s]+)/pull/([1-9]\d*)$")
 _MAX_PR_NUMBER = (1 << 63) - 1
 _MAX_PR_NUMBER_DIGITS = len(str(_MAX_PR_NUMBER))
-_BAD_BRANCH_SUBSTRINGS = ("..", "//", "@{", "~", "^", ":", "?", "*", "[", "\\")
 
 _UNSET: Any = object()
 
@@ -148,9 +149,11 @@ def _positive_pr_int(value: Any) -> int | None:
     if isinstance(value, int):
         return value if 0 < value <= _MAX_PR_NUMBER else None
     text = _text(value)
+    if not text or len(text) > _MAX_PR_NUMBER_DIGITS:
+        return None
     if text.isascii() and text.isdigit():
         stripped = text.lstrip("0")
-        if not stripped or len(stripped) > _MAX_PR_NUMBER_DIGITS:
+        if not stripped:
             return None
         try:
             number = int(stripped)
@@ -302,11 +305,14 @@ def task_has_delivery_evidence(task: dict[str, Any]) -> bool:
             if value:
                 return True
         else:
+            raw_text = _text(value)
+            if len(raw_text) > _MAX_PR_NUMBER_DIGITS:
+                return True
             try:
                 if int(value or 0) > 0:
                     return True
             except (TypeError, ValueError):
-                if _text(value):
+                if raw_text:
                     return True
 
     for field in DELIVERY_EVIDENCE_FIELDS - {"pr_number", "pr"}:
@@ -320,19 +326,6 @@ def task_has_delivery_evidence(task: dict[str, Any]) -> bool:
         elif _text(value):
             return True
     return False
-
-
-def _is_usable_branch_name(branch: str) -> bool:
-    if (
-        not branch
-        or branch == "HEAD"
-        or branch.startswith(("-", "/"))
-        or branch.endswith(("/", ".", ".lock"))
-    ):
-        return False
-    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in branch):
-        return False
-    return not any(token in branch for token in _BAD_BRANCH_SUBSTRINGS)
 
 
 def _pull_request_head_is_same_repository(pull_request_record: dict[str, Any]) -> bool:
@@ -450,9 +443,9 @@ def task_reality_findings(
             pr_state == "OPEN"
             and pull_request_record is not None
             and _pull_request_head_is_same_repository(pull_request_record)
-            and _is_usable_branch_name(pr_head_ref)
+            and branch_name_is_usable(pr_head_ref)
             and pr_head_ref != branch
-            and pr_head_branch_exists is not False
+            and pr_head_branch_exists is True
         ):
             findings.append(
                 {
